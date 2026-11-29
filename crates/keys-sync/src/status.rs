@@ -159,6 +159,9 @@ pub enum MergeFailure {
     TempFile,
     /// The engine panicked during the merge.
     Crashed,
+    /// The device's head or the copy it names didn't arrive: no peer served
+    /// it in time. Each round asks again.
+    NotServed,
 }
 
 /// Why the vault file couldn't be read.

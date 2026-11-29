@@ -16,9 +16,12 @@
 //!   requests only a hash that one of the document's entries names with a
 //!   recorded size within `max_bytes`, fails once the content is known to
 //!   exceed `max_bytes`, and aborts its transfer at the cap.
-//! - **Entries are per author and key.** [`Transport::list_entries`] returns
-//!   the newest entry for each `(author, key)`, with the author that signed
-//!   it; [`Transport::set_entry`] writes under this node's own author.
+//! - **Entries are per author and key, and only those asked for.**
+//!   [`Transport::list_entries`] returns the newest entry for each `(author,
+//!   key)` an [`EntryQuery`] names, with the author that signed it, and
+//!   nothing else: what a document's writers put under other authors or
+//!   keys costs nothing to list. [`Transport::set_entry`] writes under this
+//!   node's own author.
 //! - **Events are hints.** [`TransportEvent`]s say "something may have
 //!   changed"; the core re-reads rather than trusting an event's contents,
 //!   so a dropped event costs a delay, never a wrong decision.
@@ -48,6 +51,14 @@ pub struct Entry {
     pub size: u64,
     /// The author's own timestamp, which isn't evidence of anything.
     pub timestamp_micros: u64,
+}
+
+/// Which entries a listing returns: the newest under each of `keys` for
+/// each of `authors`, so at most one per pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryQuery {
+    pub authors: Vec<AuthorId>,
+    pub keys: &'static [&'static [u8]],
 }
 
 /// Why a transport call failed. Typed codes only: no transport message
@@ -257,10 +268,12 @@ pub trait Transport: Send + Sync + 'static {
         doc: DocId,
     ) -> impl Future<Output = Result<String, TransportError>> + Send;
 
-    /// The newest entry per author and key.
+    /// The newest entry for each author and key `query` names, and no
+    /// other.
     fn list_entries(
         &self,
         doc: DocId,
+        query: EntryQuery,
     ) -> impl Future<Output = Result<Vec<Entry>, TransportError>> + Send;
 
     /// The content an entry names, read into memory, within `max_bytes`.

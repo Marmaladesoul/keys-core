@@ -92,6 +92,6 @@ pub use status::{
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
 pub use transport::{
-    DocEvent, Entry, EventSink, EventSource, NodeSecret, Transport, TransportBinder,
+    DocEvent, Entry, EntryQuery, EventSink, EventSource, NodeSecret, Transport, TransportBinder,
     TransportError, TransportEvent,
 };

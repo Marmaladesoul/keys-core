@@ -57,7 +57,7 @@ use crate::status::{
     FileProblem, MAX_KDF_CHANGES_PER_VAULT, MergeFailure, PeerKdfChange, PublishStatus,
     RefusalKind, SyncProblem,
 };
-use crate::transport::{Entry, Transport, TransportError};
+use crate::transport::{Entry, EntryQuery, Transport, TransportError};
 
 /// Which of a vault's problems a problem is: each key holds at most one, so
 /// a device has one problem at a time (its latest).
@@ -347,6 +347,18 @@ impl RoundReport {
         self.line(ActivityKind::CopyRefused(kind), Some(&owner.0), None);
     }
 
+    /// A fetch of the device's head or copy failed. Nothing is settled, so
+    /// the next round asks again; the problem says why nothing merged.
+    fn not_served(&mut self, owner: DeviceId) {
+        self.raise(
+            ProblemKey::Owner(owner),
+            SyncProblem::MergeFailed {
+                owner,
+                reason: MergeFailure::NotServed,
+            },
+        );
+    }
+
     fn fail(
         &mut self,
         author: AuthorId,
@@ -373,20 +385,47 @@ async fn bounded<R>(
         .unwrap_or(Err(TransportError::Failed))
 }
 
+/// The keys a round reads: each device's head and the copy it names.
+const LISTED_KEYS: &[&[u8]] = &[VAULT_HEAD_KEY, VAULT_COPY_KEY];
+
+/// The authors a round lists: this node's own and each the roster binds to
+/// a device. Nobody else's entries are ever read, so a listing is bounded
+/// by the roster, whatever a document's writers add.
+fn listed_authors(roster: Option<&Roster>, own_author: AuthorId) -> Vec<AuthorId> {
+    let mut authors: Vec<AuthorId> = roster
+        .into_iter()
+        .flat_map(Roster::devices)
+        .map(|d| AuthorId(d.author_id()))
+        .chain([own_author])
+        .collect();
+    authors.sort_unstable();
+    authors.dedup();
+    authors
+}
+
 /// Runs one round.
 pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     let mut report = RoundReport::new(input.memo.clone());
     for decision in std::mem::take(&mut input.decisions) {
         decide(&input, decision, &mut report).await;
     }
-    let entries = match bounded(&input.tunables, input.transport.list_entries(input.doc)).await {
+    let own_author = input.transport.author_id();
+    let query = EntryQuery {
+        authors: listed_authors(input.roster.as_deref(), own_author),
+        keys: LISTED_KEYS,
+    };
+    let entries = match bounded(
+        &input.tunables,
+        input.transport.list_entries(input.doc, query),
+    )
+    .await
+    {
         Ok(entries) => entries,
         Err(e) => {
             report.failed = Some(e);
             return report;
         }
     };
-    let own_author = input.transport.author_id();
     let mut peer_copies = BTreeSet::new();
     pull(&input, &entries, own_author, &mut peer_copies, &mut report).await;
     if report.failed.is_none() {
@@ -611,8 +650,14 @@ async fn pull<T: Transport>(
                 report.failed = Some(TransportError::NodeLost);
                 return;
             }
-            // Not served yet: the next round asks again.
-            Err(_) => continue,
+            Err(TransportError::ContentTooLarge) => {
+                report.refuse(author, head_entry.hash, device, RefusalKind::TooLarge);
+                continue;
+            }
+            Err(_) => {
+                report.not_served(device);
+                continue;
+            }
         };
         let head = match accept_vault_head(
             roster,
@@ -716,7 +761,10 @@ async fn pull<T: Transport>(
                 report.refuse(author, head_entry.hash, device, RefusalKind::TooLarge);
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                report.not_served(device);
+                continue;
+            }
         };
         if u64::try_from(copy.len()).ok() != Some(head.head.size)
             || ContentHash::of(&copy) != copy_hash

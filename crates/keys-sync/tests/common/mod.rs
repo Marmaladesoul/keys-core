@@ -20,11 +20,11 @@ use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys};
 use keys_sync::{
-    AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EventSink, FileError, IdentityError,
-    IngestError, IngestOutcome, KeyError, NodeId, NodeSecret, PersistenceTap, SyncActivity,
-    SyncConfig, SyncHost, SyncIdentityStore, SyncObserver, SyncService, Transport, TransportBinder,
-    TransportError, TransportEvent, Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId,
-    VaultKey, VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched,
+    AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EventSink, FileError,
+    IdentityError, IngestError, IngestOutcome, KeyError, NodeId, NodeSecret, PersistenceTap,
+    SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver, SyncService, Transport,
+    TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine, VaultFileSnapshot,
+    VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -184,6 +184,10 @@ struct NetState {
     fetches: Vec<(ContentHash, u64)>,
     /// Every listing of a document's entries, one per round.
     lists: usize,
+    /// The query and the number of entries returned, for each listing.
+    listed: Vec<(EntryQuery, usize)>,
+    /// Content no peer serves: a fetch of it finds nothing.
+    withheld: BTreeSet<ContentHash>,
 }
 
 #[derive(Clone, Default)]
@@ -349,6 +353,22 @@ impl FakeNet {
     /// How many times any node listed a document's entries.
     pub fn lists(&self) -> usize {
         lock(&self.0).lists
+    }
+
+    /// Stops (`true`) or resumes serving `content`.
+    pub fn withhold(&self, content: &[u8], withheld: bool) {
+        let hash = ContentHash::of(content);
+        let mut net = lock(&self.0);
+        if withheld {
+            net.withheld.insert(hash);
+        } else {
+            net.withheld.remove(&hash);
+        }
+    }
+
+    /// Each listing's query and how many entries it returned.
+    pub fn listed(&self) -> Vec<(EntryQuery, usize)> {
+        lock(&self.0).listed.clone()
     }
 
     pub fn forgotten(&self) -> Vec<(NodeId, DocId, NodeId)> {
@@ -546,15 +566,28 @@ impl Transport for FakeTransport {
         Ok(ticket_for(doc))
     }
 
-    async fn list_entries(&self, doc: DocId) -> Result<Vec<Entry>, TransportError> {
+    async fn list_entries(
+        &self,
+        doc: DocId,
+        query: EntryQuery,
+    ) -> Result<Vec<Entry>, TransportError> {
         self.up()?;
         let mut net = lock(&self.net.0);
         net.lists += 1;
-        Ok(net
+        let entries: Vec<Entry> = net
             .docs
             .get(&doc)
-            .map(|d| d.values().cloned().collect())
-            .unwrap_or_default())
+            .map(|d| {
+                d.values()
+                    .filter(|e| {
+                        query.authors.contains(&e.author) && query.keys.contains(&&e.key[..])
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        net.listed.push((query, entries.len()));
+        Ok(entries)
     }
 
     async fn fetch(
@@ -569,6 +602,7 @@ impl Transport for FakeTransport {
             net.fetches.push((hash, max_bytes));
             net.blobs
                 .get(&hash)
+                .filter(|_| !net.withheld.contains(&hash))
                 .cloned()
                 .ok_or(TransportError::ContentUnavailable)?
         };
