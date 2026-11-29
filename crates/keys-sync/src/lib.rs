@@ -9,6 +9,9 @@
 //!
 //! # The seam
 //!
+//! - [`service`]: [`SyncService`], the handle a client holds. Its verbs
+//!   enqueue and never block (those with an answer are async); its status
+//!   reads a published snapshot.
 //! - [`transport`]: the [`Transport`] trait the core drives, implemented
 //!   over the document node for real and by an in-memory fake in tests.
 //! - [`host`]: the four traits only the platform can implement: reading
@@ -28,21 +31,47 @@
 //!   owner is the device whose signing key signed its head record, accepted
 //!   only under the author the account's roster binds to that device;
 //!   nothing in an entry's key or author alone says who wrote it.
+//! - **It publishes only bytes the engine vouched for.** A publish reads
+//!   the vault file once, hashes that buffer and sends that same buffer,
+//!   only if its hash is the one the engine last reported; a file that
+//!   matches in size and age but not in bytes waits for an unlock.
+//! - **A document this device joined publishes nothing until a copy from
+//!   another device has merged into it**, so joining never overwrites the
+//!   document with a vault that hasn't seen it.
+//! - **Nothing a client calls waits on the core, and a stuck client stalls
+//!   only its own vault.** Each call into the client runs on the blocking
+//!   pool with a deadline, one at a time per vault and kind, and never
+//!   while the core holds a lock, so a callback may read status or call a
+//!   verb.
+//! - **A removal is written down before it starts**, and one cut short
+//!   finishes at the next start.
+//! - **One document belongs to one vault.** The client's list, a create and
+//!   a join can't give a document to a vault while another vault's record
+//!   or unfinished removal holds it, and a pairing whose vault was removed
+//!   meanwhile, or whose caller stopped waiting, lets its document go.
 //! - **It reads vault files and never writes them.** It writes only its own
 //!   state file and its temp directory.
 //! - **Nothing it reports is free text.** Reasons are typed codes and ids
 //!   are typed or shortened by [`redact`], so no path, address, ticket or
 //!   full id leaves through status or activity.
-//! - **It remembers only what isn't secret.** The state file ([`state_file`])
-//!   holds ids, hashes, sequences and times, parsed strictly and treated as
-//!   absent if it doesn't parse.
+//! - **It remembers only what isn't secret, and never writes over what it
+//!   can't read.** The state file ([`state_file`]) holds ids, hashes,
+//!   sequences and times, parsed strictly. One that doesn't parse is moved
+//!   aside and treated as absent; one that can't be read at all is waited
+//!   for, with nothing syncing meanwhile.
 
 pub mod activity;
+mod actor;
+mod board;
+mod budget;
 pub mod config;
 pub mod engine;
+mod foreign;
 pub mod host;
 pub mod ids;
 pub mod redact;
+mod round;
+pub mod service;
 pub mod state_file;
 pub mod status;
 pub mod transport;
@@ -57,6 +86,7 @@ pub use host::{
     VaultFileSnapshot, VaultFiles, VaultKey, VaultKeyProvider,
 };
 pub use ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId, VaultIdError};
+pub use service::{Removal, SyncHint, SyncService, VaultSyncWanted, VerbError};
 pub use status::{
     FileProblem, MergeFailure, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerKdfChange,
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,

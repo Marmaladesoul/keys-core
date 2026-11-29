@@ -1,0 +1,629 @@
+//! The lifecycle end to end over the fake network: create, publish, join,
+//! merge, turn off, remove.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use common::{Account, FakeNet, Peer, SETTLE, until, vault, wanted};
+use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
+use keys_account::{VaultHead, sign_vault_head};
+use keys_sync::state_file::{
+    Loaded, MAX_VAULTS, PersistedState, STATE_FILE_NAME, UNREADABLE_FILE_NAME, VaultRecord, load,
+    store,
+};
+use keys_sync::{
+    ContentHash, MergeStatus, NodePhase, NodeProblem, Phase, PublishStatus, Removal, SyncHint,
+    Tunables, VaultSyncWanted, VerbError, WaitReason,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_devices_pair_and_converge() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let (a, b) = (Peer::start(&net, &da), Peer::start(&net, &db));
+    for p in [&a, &b] {
+        p.service.set_roster(account.roster(&[&da, &db]));
+        p.service.set_desired(Vec::new()).await.expect("desired");
+    }
+    let v = vault("v");
+    a.files.set(&v, b"one");
+    let engine_a = a.unlock(&v).await;
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    // A document this device created publishes at once.
+    a.offers(doc, b"one").await;
+
+    let ticket = a.service.share_ticket(v.clone()).await.expect("ticket");
+    b.files.set(&v, b"b's own");
+    let engine_b = b.unlock(&v).await;
+    let joined = b.service.join(v.clone(), ticket).await.expect("join");
+    assert_eq!(joined, doc);
+    until("b to merge a's copy", || engine_b.ingest_count() == 1).await;
+    assert_eq!(b.files.get(&v).as_deref(), Some(&b"one"[..]));
+    // b's merged file is a's copy: nothing is owed.
+    until("b to be current", || {
+        b.status(&v).publish == PublishStatus::Current
+    })
+    .await;
+    assert_eq!(net.entries_by(doc, db.author), 0);
+
+    engine_b.save(b"two");
+    b.offers(doc, b"two").await;
+    until("a to merge b's copy", || engine_a.ingest_count() == 1).await;
+    assert_eq!(a.files.get(&v).as_deref(), Some(&b"two"[..]));
+    tokio::time::sleep(SETTLE).await;
+    // Neither merges its own copy back, nor merges the same head twice.
+    assert_eq!(engine_a.ingest_count(), 1);
+    assert_eq!(engine_b.ingest_count(), 1);
+    assert_eq!(a.status(&v).merge, MergeStatus::UpToDate);
+    assert!(a.status(&v).problems.is_empty(), "{:?}", a.status(&v));
+    assert!(b.status(&v).problems.is_empty(), "{:?}", b.status(&v));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn off_leaves_the_doc_and_on_reopens_it() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.service.set_roster(account.roster(&[&da]));
+    let v = vault("v");
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    a.running(&v).await;
+    let node = a.node().expect("bound");
+
+    a.service
+        .set_desired(vec![VaultSyncWanted {
+            enabled: false,
+            ..wanted(&v, Some(doc))
+        }])
+        .await
+        .expect("desired");
+    until("the vault to stop", || a.status(&v).phase == Phase::Off).await;
+    assert!(!net.is_open(node, doc));
+    // Off keeps the doc.
+    assert!(net.in_store(node, doc));
+
+    a.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    a.running(&v).await;
+    assert!(net.is_open(node, doc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_deletes_the_doc_and_the_record() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.service.set_roster(account.roster(&[&da]));
+    let v = vault("v");
+    a.files.set(&v, b"one");
+    let _engine = a.unlock(&v).await;
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.offers(doc, b"one").await;
+    let node = a.node().expect("bound");
+
+    assert_eq!(a.service.remove(v.clone()).await, Ok(Removal::Done));
+    assert!(!net.in_store(node, doc));
+    assert_eq!(net.entries_by(doc, da.author), 0);
+    assert_eq!(a.status(&v).phase, Phase::Off);
+    until("the record to go from the state file", || {
+        matches!(
+            keys_sync::state_file::load(&a.state_dir()),
+            keys_sync::state_file::Loaded::Read(state)
+                if state.vaults.is_empty() && state.tombstones.is_empty()
+        )
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphaned_docs_are_only_those_nothing_names() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let v = vault("v");
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    let node = a.node().expect("bound");
+    let stray = net.new_doc();
+    net.store(node, stray);
+    assert_eq!(a.service.orphaned_docs().await, Ok(vec![stray]));
+    a.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    assert_eq!(a.service.orphaned_docs().await, Ok(vec![stray]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_suspends_and_foreground_resumes() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let v = vault("v");
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    a.running(&v).await;
+    a.service.hint(SyncHint::AppBackground);
+    until("the vault to wait", || {
+        matches!(a.status(&v).phase, Phase::Waiting { .. })
+    })
+    .await;
+    assert!(a.node().is_none());
+    a.service.hint(SyncHint::AppForeground);
+    a.running(&v).await;
+}
+
+// ---- regressions -----------------------------------------------------------
+
+/// A node that failed to bind, with nothing left that needs it, sits still
+/// rather than waking over and over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unneeded_waiting_node_sits_still() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.faults().offline.store(true, Ordering::SeqCst);
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let refused = a.service.create_doc(vault("v")).await;
+    assert_eq!(
+        refused,
+        Err(VerbError::NodeUnavailable(WaitReason::Offline))
+    );
+    // Past every retry time.
+    tokio::time::sleep(SETTLE).await;
+    let before = a.observer.changes.load(Ordering::SeqCst);
+    tokio::time::sleep(SETTLE).await;
+    let after = a.observer.changes.load(Ordering::SeqCst);
+    assert!(
+        after - before <= 1,
+        "{} status changes while idle",
+        after - before
+    );
+}
+
+/// A list that leaves out the document create returned (sent before the
+/// client recorded it) doesn't cost the creator its right to publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_without_the_doc_keeps_the_creators_standing() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.service.set_roster(account.roster(&[&da]));
+    let v = vault("v");
+    a.files.set(&v, b"one");
+    let engine = a.unlock(&v).await;
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.offers(doc, b"one").await;
+    a.service
+        .set_desired(vec![wanted(&v, None)])
+        .await
+        .expect("desired");
+    until("the vault to stop", || a.status(&v).phase == Phase::Off).await;
+    a.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    a.running(&v).await;
+    engine.save(b"two");
+    a.offers(doc, b"two").await;
+}
+
+/// A head that arrives before its copy, round after round, costs nothing
+/// from its device's derive budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_before_its_copy_costs_no_budget() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, other) = (account.device(), account.device());
+    let a = Peer::start(&net, &da);
+    a.service.set_roster(account.roster(&[&da, &other]));
+    let v = vault("v");
+    let engine = a.unlock(&v).await;
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    let copy = b"theirs".to_vec();
+    let head = sign_vault_head(
+        other.keys.sync_keys(),
+        &doc.0,
+        1,
+        VaultHead {
+            content_hash: ContentHash::of(&copy).0,
+            size: copy.len() as u64,
+        },
+    );
+    net.write(doc, other.author, VAULT_HEAD_KEY, head);
+    let burst = common::tunables().derive_burst;
+    for _ in 0..burst * 3 {
+        a.service.hint(SyncHint::FileMayHaveChanged(v.clone()));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(a.status(&v).problems.is_empty(), "{:?}", a.status(&v));
+    // Nor is a copy not yet offered asked for.
+    assert_eq!(net.fetches_of(ContentHash::of(&copy)), Vec::<u64>::new());
+    net.write(doc, other.author, VAULT_COPY_KEY, copy);
+    until("the merge", || engine.ingest_count() == 1).await;
+}
+
+/// Every device's copy is merged, however many there are per round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_device_is_merged_past_the_per_round_cap() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let others: Vec<_> = (0..3).map(|_| account.device()).collect();
+    let a = Peer::start_tuned(
+        &net,
+        &da,
+        Tunables {
+            max_copies_per_round: 1,
+            ..common::tunables()
+        },
+    );
+    a.service.set_roster(account.roster(&[&da]));
+    let v = vault("v");
+    let engine = a.unlock(&v).await;
+    engine.script(|_| Ok(keys_sync::IngestOutcome::NoChange));
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    for (i, other) in others.iter().enumerate() {
+        net.publish_as(other, doc, 1, format!("copy {i}").as_bytes());
+    }
+    tokio::time::sleep(SETTLE).await;
+    // Every copy is there before any of them can be read.
+    let rounds = net.lists();
+    let mut members: Vec<_> = others.iter().collect();
+    members.push(&da);
+    a.service.set_roster(account.roster(&members));
+    until("every copy to merge", || {
+        engine.ingest_count() == others.len()
+    })
+    .await;
+    // One round per copy.
+    assert!(net.lists() - rounds >= others.len());
+}
+
+/// A join refused because another vault holds the document leaves that
+/// vault's session alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_join_leaves_the_holders_session_alone() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let (v, w) = (vault("v"), vault("w"));
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.running(&v).await;
+    let node = a.node().expect("bound");
+    let ticket = a.service.share_ticket(v.clone()).await.expect("ticket");
+    assert_eq!(a.service.join(w, ticket).await, Err(VerbError::DocInUse));
+    tokio::time::sleep(SETTLE).await;
+    assert!(net.is_open(node, doc));
+    assert!(matches!(a.status(&v).phase, Phase::Running { .. }));
+}
+
+/// A pairing whose caller gave up lets its document go, rather than taking
+/// the vault over unrecorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_join_lets_its_doc_go() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let v = vault("v");
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = net.new_doc();
+    a.faults().hang_pairing.store(true, Ordering::SeqCst);
+    let join = a.service.join(v.clone(), common::ticket_for(doc));
+    assert!(tokio::time::timeout(SETTLE, join).await.is_err());
+    a.faults().hang_pairing.store(false, Ordering::SeqCst);
+    tokio::time::sleep(SETTLE).await;
+    let node = a.node().expect("bound");
+    assert!(!net.is_open(node, doc));
+    assert_eq!(a.status(&v).phase, Phase::Off);
+    assert_eq!(a.service.orphaned_docs().await, Ok(vec![doc]));
+}
+
+/// A vault removed while a create for it runs gets no document: the one
+/// made is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_during_a_create_lets_its_doc_go() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let v = vault("v");
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    a.faults().hang_pairing.store(true, Ordering::SeqCst);
+    let service = Arc::clone(&a.service);
+    let creating = v.clone();
+    let create = tokio::spawn(async move { service.create_doc(creating).await });
+    until("the node to bind", || a.node().is_some()).await;
+    assert_eq!(a.service.remove(v.clone()).await, Ok(Removal::Done));
+    a.faults().hang_pairing.store(false, Ordering::SeqCst);
+    assert_eq!(create.await.expect("create"), Err(VerbError::Superseded));
+    until("the document to go", || net.drops_started().len() == 1).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(a.status(&v).phase, Phase::Off);
+    assert_eq!(a.service.orphaned_docs().await, Ok(Vec::new()));
+}
+
+/// A state file that doesn't parse is moved aside whole, not written over,
+/// and said so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_state_file_is_set_aside_and_reported() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let v = vault("v");
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.service.shutdown().await;
+    let path = a.state_dir().join(STATE_FILE_NAME);
+    let mut bytes = std::fs::read(&path).expect("state");
+    bytes.push(0);
+    std::fs::write(&path, &bytes).expect("corrupt");
+
+    let again = a.relaunch();
+    until("the problem to show", || {
+        again
+            .service
+            .node_status()
+            .problems
+            .contains(&NodeProblem::StateFileUnreadable)
+    })
+    .await;
+    again
+        .service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    until("a new state file", || {
+        matches!(load(&again.state_dir()), Loaded::Read(_))
+    })
+    .await;
+    let aside = std::fs::read(again.state_dir().join(UNREADABLE_FILE_NAME)).expect("aside");
+    assert_eq!(aside, bytes);
+}
+
+/// A state file that is there but can't be read is waited for, and never
+/// written over: once it reads, what it held still holds.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_state_file_is_waited_for_not_written_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.service.set_roster(account.roster(&[&da]));
+    let v = vault("v");
+    a.files.set(&v, b"one");
+    let _engine = a.unlock(&v).await;
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.offers(doc, b"one").await;
+    a.service.shutdown().await;
+    let path = a.state_dir().join(STATE_FILE_NAME);
+    let before = std::fs::read(&path).expect("state");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let again = a.relaunch();
+    until("the node to wait for the state", || {
+        matches!(
+            again.service.node_status().phase,
+            NodePhase::Waiting {
+                reason: WaitReason::StateUnavailable,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        again.service.create_doc(vault("w")).await,
+        Err(VerbError::NodeUnavailable(WaitReason::StateUnavailable))
+    );
+    again.service.set_roster(account.roster(&[&da]));
+    let service = Arc::clone(&again.service);
+    let list = vec![wanted(&v, Some(doc))];
+    let wanting = tokio::spawn(async move { service.set_desired(list).await });
+    tokio::time::sleep(SETTLE).await;
+    assert!(!wanting.is_finished());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(std::fs::read(&path).expect("state"), before);
+    again.service.hint(SyncHint::ScreenUnlocked);
+    assert_eq!(wanting.await.expect("desired"), Ok(()));
+    let engine = again.unlock(&v).await;
+    again.running(&v).await;
+    // The creator kept its standing: it publishes at once.
+    engine.save(b"two");
+    again.offers(doc, b"two").await;
+}
+
+/// A join of the document the vault already runs, abandoned by its caller,
+/// leaves that document running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_join_of_the_vaults_own_doc_keeps_it_open() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let v = vault("v");
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.running(&v).await;
+    let node = a.node().expect("bound");
+    a.faults().hang_pairing.store(true, Ordering::SeqCst);
+    let join = a.service.join(v.clone(), common::ticket_for(doc));
+    assert!(tokio::time::timeout(SETTLE, join).await.is_err());
+    a.faults().hang_pairing.store(false, Ordering::SeqCst);
+    tokio::time::sleep(SETTLE * 2).await;
+    assert!(matches!(a.status(&v).phase, Phase::Running { .. }));
+    assert!(net.is_open(node, doc));
+}
+
+/// One create or join per vault at a time: a second while the first runs
+/// is refused, and either ending (done or failed) lets the next one in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_pairs_one_at_a_time() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let v = vault("v");
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let doc = net.new_doc();
+    a.faults().hang_pairing.store(true, Ordering::SeqCst);
+    let service = Arc::clone(&a.service);
+    let joining = v.clone();
+    let first = tokio::spawn(async move { service.join(joining, common::ticket_for(doc)).await });
+    until("the node to bind", || a.node().is_some()).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(
+        a.service.join(v.clone(), common::ticket_for(doc)).await,
+        Err(VerbError::PairingInFlight)
+    );
+    assert_eq!(
+        a.service.create_doc(v.clone()).await,
+        Err(VerbError::PairingInFlight)
+    );
+    a.faults().hang_pairing.store(false, Ordering::SeqCst);
+    assert_eq!(first.await.expect("join"), Ok(doc));
+    a.running(&v).await;
+    assert!(net.is_open(a.node().expect("bound"), doc));
+    // A failed pairing ends too.
+    let w = vault("w");
+    assert!(matches!(
+        a.service.join(w.clone(), "not a ticket".into()).await,
+        Err(VerbError::Transport(_))
+    ));
+    assert!(a.service.create_doc(w).await.is_ok());
+}
+
+/// At the record cap, the first list after a launch keeps the records of
+/// the vaults it wants: only one it doesn't want makes way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_the_cap_a_new_list_keeps_the_records_it_wants() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    a.service.shutdown().await;
+    let doc = |n: usize| {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        id[31] = 1;
+        keys_sync::DocId(id)
+    };
+    let name = |n: usize| vault(&format!("v{n:03}"));
+    let mut state = PersistedState::default();
+    for n in 0..MAX_VAULTS {
+        state.vaults.insert(
+            name(n),
+            VaultRecord {
+                doc: Some(doc(n)),
+                proved: true,
+                ..VaultRecord::default()
+            },
+        );
+    }
+    store(&a.state_dir(), &state.encode()).expect("store");
+    let again = a.relaunch();
+    // A new vault first, then every old one but the last, all turned off.
+    let fresh = vault("zzz-new");
+    let mut list = vec![wanted(&fresh, Some(doc(MAX_VAULTS)))];
+    for n in 0..MAX_VAULTS - 1 {
+        list.push(VaultSyncWanted {
+            enabled: false,
+            ..wanted(&name(n), Some(doc(n)))
+        });
+    }
+    again.service.set_desired(list).await.expect("desired");
+    again.service.shutdown().await;
+    let Loaded::Read(after) = load(&again.state_dir()) else {
+        panic!("the state file");
+    };
+    for n in 0..MAX_VAULTS - 1 {
+        assert!(after.vaults.get(&name(n)).is_some_and(|r| r.proved), "{n}");
+    }
+    assert!(!after.vaults.contains_key(&name(MAX_VAULTS - 1)));
+    assert!(after.vaults.contains_key(&fresh));
+}
+
+/// A pairing refused for want of a node ends with its refusal: the vault
+/// pairs once the node is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_refused_for_want_of_a_node_ends() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    let v = vault("v");
+    a.faults().offline.store(true, Ordering::SeqCst);
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    for _ in 0..2 {
+        assert_eq!(
+            a.service.create_doc(v.clone()).await,
+            Err(VerbError::NodeUnavailable(WaitReason::Offline))
+        );
+    }
+    a.faults().offline.store(false, Ordering::SeqCst);
+    // Past every retry time.
+    tokio::time::sleep(SETTLE).await;
+    assert!(a.service.create_doc(v).await.is_ok());
+}
+
+/// At the record cap, a vault the engine reports on before the client's
+/// first list takes no other vault's record: none is known to be spare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_the_cap_a_vouch_before_any_list_takes_no_record() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    a.service.shutdown().await;
+    let mut state = PersistedState::default();
+    for n in 0..MAX_VAULTS {
+        state
+            .vaults
+            .insert(vault(&format!("v{n:03}")), VaultRecord::default());
+    }
+    store(&a.state_dir(), &state.encode()).expect("store");
+    let again = a.relaunch();
+    let stranger = vault("stranger");
+    again.files.set(&stranger, b"its file");
+    let _engine = again.unlock(&stranger).await;
+    tokio::time::sleep(SETTLE).await;
+    again.service.shutdown().await;
+    let Loaded::Read(after) = load(&again.state_dir()) else {
+        panic!("the state file");
+    };
+    assert_eq!(after.vaults.len(), MAX_VAULTS);
+    assert!(!after.vaults.contains_key(&stranger));
+}

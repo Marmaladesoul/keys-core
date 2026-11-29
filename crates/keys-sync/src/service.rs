@@ -1,0 +1,275 @@
+//! The service a client holds: verbs that enqueue, and status that reads a
+//! published snapshot.
+//!
+//! No verb blocks on the core's actor. Those with an answer (a document id,
+//! a ticket) are async and resolve when the actor has one; the rest return
+//! at once. [`SyncService::status`] and [`SyncService::node_status`] never
+//! touch the actor. So any of them is safe to call from anywhere, including
+//! from inside an observer callback.
+
+use std::sync::Arc;
+
+use keys_account::Roster;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::actor::{self, Input};
+use crate::board::Board;
+use crate::config::SyncConfig;
+use crate::engine::VaultEngine;
+use crate::host::SyncHost;
+use crate::ids::{DocId, NodeId, VaultId};
+use crate::status::{NodeStatus, VaultSyncStatus, WaitReason};
+use crate::transport::TransportBinder;
+
+/// What the client wants for one vault, from its registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSyncWanted {
+    pub vault: VaultId,
+    /// The vault's document, once it has one.
+    pub doc: Option<DocId>,
+    /// Whether sync is on.
+    pub enabled: bool,
+}
+
+/// Something on the platform changed that may let sync make progress.
+/// Hints carry no logic: each prompts a reconcile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncHint {
+    /// The screen unlocked, so a locked identity store may now be readable.
+    ScreenUnlocked,
+    /// The network path changed.
+    NetworkChanged,
+    /// The app came to the foreground.
+    AppForeground,
+    /// The app went to the background: the node shuts down until the next
+    /// foreground.
+    AppBackground,
+    /// A watcher saw the vault's file change before the engine did.
+    FileMayHaveChanged(VaultId),
+}
+
+/// Why a verb couldn't be done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VerbError {
+    /// Two vaults would share one document.
+    #[error("another vault already uses that document")]
+    DocInUse,
+    /// The vault has no document.
+    #[error("the vault has no document")]
+    NoDoc,
+    /// The node isn't running, and why.
+    #[error("the sync node isn't running ({0:?})")]
+    NodeUnavailable(WaitReason),
+    /// The transport refused.
+    #[error("the transport refused: {0}")]
+    Transport(crate::transport::TransportError),
+    /// The state file couldn't be written, so a removal couldn't be made
+    /// durable and wasn't started.
+    #[error("the state file couldn't be written")]
+    StateUnwritable,
+    /// Too many removals are unfinished.
+    #[error("too many removals are unfinished")]
+    TooManyRemovals,
+    /// More vaults than the core keeps records for.
+    #[error("too many vaults")]
+    TooManyVaults,
+    /// The vault was removed before this pairing finished, or no one was
+    /// still waiting for its answer; a document the vault didn't already
+    /// hold was let go.
+    #[error("the vault was removed, or the caller stopped waiting")]
+    Superseded,
+    /// A create or join for the vault is still running: one at a time.
+    #[error("a create or join for the vault is still running")]
+    PairingInFlight,
+    /// The service has shut down.
+    #[error("the sync service has shut down")]
+    ShutDown,
+}
+
+/// How a removal went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// The document, its capability, its peers, this device's entries and
+    /// the core's records for the vault are gone; its content goes at the
+    /// node's next sweep.
+    Done,
+    /// The removal is recorded and finishes the next time the node runs,
+    /// in this process or a later one.
+    Pending,
+}
+
+/// The sync lifecycle service. One per process.
+pub struct SyncService<B: TransportBinder> {
+    inputs: mpsc::UnboundedSender<Input<B::Transport>>,
+    board: Arc<Board>,
+}
+
+impl<B: TransportBinder> std::fmt::Debug for SyncService<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SyncService")
+    }
+}
+
+impl<B: TransportBinder> SyncService<B> {
+    /// Starts the service on the current tokio runtime. It does nothing
+    /// until [`Self::set_desired`] says what the client wants (removals left
+    /// unfinished by an earlier run aside, which it finishes).
+    ///
+    /// # Panics
+    /// Outside a tokio runtime.
+    #[must_use]
+    pub fn start(config: SyncConfig, host: SyncHost, binder: B) -> Self {
+        let board = Board::new(
+            Arc::clone(&host.observer),
+            config.tunables.activity_ring_capacity,
+        );
+        let inputs = actor::spawn(config, host, binder, Arc::clone(&board));
+        Self { inputs, board }
+    }
+
+    fn send(&self, input: Input<B::Transport>) {
+        // A closed channel means the service shut down; verbs then do
+        // nothing, as documented on `shutdown`.
+        let _ = self.inputs.send(input);
+    }
+
+    async fn ask<R>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<R, VerbError>>) -> Input<B::Transport>,
+    ) -> Result<R, VerbError> {
+        let (reply, answer) = oneshot::channel();
+        self.inputs
+            .send(make(reply))
+            .map_err(|_| VerbError::ShutDown)?;
+        answer.await.unwrap_or(Err(VerbError::ShutDown))
+    }
+
+    /// The client's whole list of what it wants. A vault left out is
+    /// stopped, never deleted: only [`Self::remove`] deletes. A document
+    /// stays with the vault that holds it until that vault is removed.
+    ///
+    /// # Errors
+    /// Nothing is changed on any of them:
+    /// - [`VerbError::DocInUse`] if two entries name one document, or an
+    ///   entry names a document another vault's record or unfinished
+    ///   removal holds;
+    /// - [`VerbError::TooManyVaults`] past
+    ///   [`MAX_VAULTS`](crate::state_file::MAX_VAULTS) entries;
+    /// - [`VerbError::ShutDown`].
+    ///
+    /// Until the state file has been read (before the device's first
+    /// unlock, on some platforms) this waits, and the list takes effect
+    /// once it has: don't await it ahead of wiring up the hints.
+    pub async fn set_desired(&self, wanted: Vec<VaultSyncWanted>) -> Result<(), VerbError> {
+        self.ask(|reply| Input::SetDesired { wanted, reply }).await
+    }
+
+    /// The account's devices, which decide whose copies are read at all.
+    /// Until it is set, nothing is fetched from any document.
+    pub fn set_roster(&self, roster: Roster) {
+        self.send(Input::SetRoster(Arc::new(roster)));
+    }
+
+    /// Creates a document for `vault` and starts syncing it; the client
+    /// records the id it returns in its registry. A document this device
+    /// created publishes at once.
+    ///
+    /// # Errors
+    /// [`VerbError`].
+    pub async fn create_doc(&self, vault: VaultId) -> Result<DocId, VerbError> {
+        self.ask(|reply| Input::Create { vault, reply }).await
+    }
+
+    /// Joins the document a ticket describes for `vault`; the client records
+    /// the id it returns. Nothing is published to a joined document until a
+    /// copy from another device has merged.
+    ///
+    /// # Errors
+    /// [`VerbError`].
+    pub async fn join(&self, vault: VaultId, ticket: String) -> Result<DocId, VerbError> {
+        self.ask(|reply| Input::Join {
+            vault,
+            ticket,
+            reply,
+        })
+        .await
+    }
+
+    /// A ticket for `vault`'s document, for pairing another device.
+    ///
+    /// # Errors
+    /// [`VerbError`].
+    pub async fn share_ticket(&self, vault: VaultId) -> Result<String, VerbError> {
+        self.ask(|reply| Input::Share { vault, reply }).await
+    }
+
+    /// Removes `vault` from sync for good: its document is deleted, with its
+    /// capability, peers and this device's entries, and the core's records
+    /// for it go. The removal is written down before it starts, so one cut
+    /// short by a crash finishes at the next start.
+    ///
+    /// # Errors
+    /// [`VerbError`].
+    pub async fn remove(&self, vault: VaultId) -> Result<Removal, VerbError> {
+        self.ask(|reply| Input::Remove { vault, reply }).await
+    }
+
+    /// `vault` unlocked: here is its engine.
+    pub fn attach_engine(&self, vault: VaultId, engine: Arc<dyn VaultEngine>) {
+        self.send(Input::Attach { vault, engine });
+    }
+
+    /// `vault` locked.
+    pub fn detach_engine(&self, vault: VaultId) {
+        self.send(Input::Detach { vault });
+    }
+
+    pub fn hint(&self, hint: SyncHint) {
+        self.send(Input::Hint(hint));
+    }
+
+    /// Stops dialling `peer` for `vault`'s document until it reaches this
+    /// device again.
+    pub fn forget_peer(&self, vault: VaultId, peer: NodeId) {
+        self.send(Input::Forget { vault, peer });
+    }
+
+    /// Documents in the store that no vault the client wants and no
+    /// unfinished removal names. Ask only once the client's registry has
+    /// loaded, and offer them to the user; nothing deletes them by itself.
+    ///
+    /// # Errors
+    /// [`VerbError`].
+    pub async fn orphaned_docs(&self) -> Result<Vec<DocId>, VerbError> {
+        self.ask(|reply| Input::Orphans { reply }).await
+    }
+
+    /// `vault`'s status. Cheap; never waits on the core.
+    #[must_use]
+    pub fn status(&self, vault: &VaultId) -> VaultSyncStatus {
+        self.board.vault(vault)
+    }
+
+    /// The node's status. Cheap; never waits on the core.
+    #[must_use]
+    pub fn node_status(&self) -> NodeStatus {
+        self.board.node()
+    }
+
+    /// Writes the state file, shuts the node down and stops the core,
+    /// waiting at most the configured deadline for each of the two. Verbs
+    /// do nothing afterwards.
+    pub async fn shutdown(&self) {
+        let (reply, done) = oneshot::channel();
+        if self.inputs.send(Input::Shutdown { reply }).is_ok() {
+            let _ = done.await;
+        }
+    }
+
+    /// Makes the actor panic once, to prove it restarts.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn inject_panic_for_testing(&self) {
+        self.send(Input::Panic);
+    }
+}

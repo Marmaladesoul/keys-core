@@ -15,6 +15,10 @@ workspace = true
 # no new crate to the tree. It depends on no transport and no engine: both
 # sit behind traits (`Transport`, `VaultEngine`), implemented for real
 # outside this crate and by fakes in its tests.
+[features]
+# Hooks tests use to prove the core recovers (an injected actor panic).
+testing = []
+
 [dependencies]
 # Vault head records, the account roster and the checks a reader makes.
 keys-account = { path = "../keys-account" }

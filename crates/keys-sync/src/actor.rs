@@ -1,0 +1,2507 @@
+//! The actor: the one task that owns the core's state, and the reconcile it
+//! runs after every input.
+//!
+//! Inputs arrive on a channel (verbs, transport events, operation results,
+//! timer expiries). After each, [`Actor::reconcile`] compares what the
+//! client wants with what is running and starts at most one operation per
+//! vault: bind the node, open, leave or delete a document, or run a round.
+//! Every step is idempotent, so a spurious reconcile costs a few cheap
+//! checks. Operations run as tasks of their own and report back; each
+//! carries the generation of the session it started in, and a result for an
+//! older generation is discarded, so a slow open can't revive a vault that
+//! was turned off meanwhile, nor a stale bind replace a newer one.
+//!
+//! The actor itself never waits: it makes no transport call and no call
+//! into the client. Its handlers run under a panic guard; a panic is
+//! reported as a node problem and the loop carries on from a reset of the
+//! vault sessions, keeping what the client said.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use keys_account::Roster;
+use keys_pairing::DeviceSyncKeys;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+use crate::activity::{ActivityKind, SyncActivity};
+use crate::board::Board;
+use crate::budget::backoff;
+use crate::config::SyncConfig;
+use crate::engine::{PersistenceTap, VaultEngine, Vouched};
+use crate::foreign::{Called, Gate, Trait};
+use crate::host::{IdentityError, SyncHost};
+use crate::ids::{ContentHash, DocId, NodeId, VaultId};
+use crate::redact;
+use crate::round::{self, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport};
+use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
+use crate::state_file::{
+    self, Loaded, MAX_ACCEPTED, MAX_PEERS, MAX_TOMBSTONES, MAX_VAULTS, PersistedState, Tombstone,
+    VaultRecord,
+};
+use crate::status::{
+    MAX_KDF_CHANGES_PER_VAULT, MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem,
+    NodeStatus, PeerPresence, Phase, PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
+};
+use crate::transport::{
+    DocEvent, EventSink, EventSource, NodeSecret, Transport, TransportBinder, TransportError,
+    TransportEvent,
+};
+
+/// How often a peer's last-seen time is written to the state file, at most.
+const LAST_SEEN_RESOLUTION_MS: u64 = 60_000;
+
+type Reply<R> = oneshot::Sender<Result<R, VerbError>>;
+
+/// Everything the actor can be told.
+pub(crate) enum Input<T> {
+    SetDesired {
+        wanted: Vec<VaultSyncWanted>,
+        reply: Reply<()>,
+    },
+    SetRoster(Arc<Roster>),
+    Create {
+        vault: VaultId,
+        reply: Reply<DocId>,
+    },
+    Join {
+        vault: VaultId,
+        ticket: String,
+        reply: Reply<DocId>,
+    },
+    Share {
+        vault: VaultId,
+        reply: Reply<String>,
+    },
+    Remove {
+        vault: VaultId,
+        reply: Reply<Removal>,
+    },
+    Orphans {
+        reply: Reply<Vec<DocId>>,
+    },
+    Attach {
+        vault: VaultId,
+        engine: Arc<dyn VaultEngine>,
+    },
+    Detach {
+        vault: VaultId,
+    },
+    Hint(SyncHint),
+    Forget {
+        vault: VaultId,
+        peer: NodeId,
+    },
+    Vouched {
+        vault: VaultId,
+        vouched: Vouched,
+    },
+    Merging {
+        vault: VaultId,
+        generation: u64,
+    },
+    Bound {
+        generation: u64,
+        result: Result<(Arc<T>, Arc<DeviceSyncKeys>), WaitReason>,
+    },
+    Paired {
+        vault: VaultId,
+        result: Result<DocId, VerbError>,
+        created: bool,
+        pairing: u64,
+        reply: Reply<DocId>,
+    },
+    /// An engine's subscription found an earlier one still running: ask
+    /// again, if the engine is still the one attached.
+    Retap {
+        vault: VaultId,
+        attachment: u64,
+    },
+    Done {
+        vault: VaultId,
+        generation: u64,
+        op: Op,
+    },
+    Persisted(Flushed),
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+    #[cfg(feature = "testing")]
+    Panic,
+}
+
+/// An operation's result.
+pub(crate) enum Op {
+    Opened(DocId, Result<(), TransportError>),
+    Left,
+    Dropped(Result<(), VerbError>),
+    Round(DocId, Box<RoundReport>),
+    /// A failed operation's pause is over: the reconcile may try again.
+    RetryDue,
+}
+
+/// Starts the actor, returning its input channel.
+pub(crate) fn spawn<B: TransportBinder>(
+    config: SyncConfig,
+    host: SyncHost,
+    binder: B,
+    board: Arc<Board>,
+) -> mpsc::UnboundedSender<Input<B::Transport>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let actor = Actor::new(config, host, Arc::new(binder), board, tx.downgrade());
+    tokio::spawn(actor.run(rx));
+    tx
+}
+
+enum Node<T> {
+    Unbound,
+    Binding,
+    Bound {
+        transport: Arc<T>,
+        device: Arc<DeviceSyncKeys>,
+    },
+    Waiting {
+        reason: WaitReason,
+        retry_at: Instant,
+    },
+    Suspended,
+    ShutDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotPhase {
+    Off,
+    Starting(DocId),
+    Running(DocId),
+    Waiting {
+        doc: DocId,
+        reason: WaitReason,
+        retry_at: Instant,
+    },
+    NeedsPairing(DocId),
+    Leaving(DocId),
+    Removing(DocId),
+}
+
+#[derive(Debug, Default)]
+struct Peer {
+    connected: bool,
+    failures: u32,
+    /// When rounds with it started failing, and the same in wall-clock ms.
+    failing_since: Option<(Instant, u64)>,
+}
+
+/// One vault's session.
+// Independent flags, each set and cleared by different inputs.
+#[allow(clippy::struct_excessive_bools)]
+struct Slot {
+    generation: u64,
+    phase: SlotPhase,
+    /// An operation is in flight.
+    busy: bool,
+    /// A round is due.
+    dirty: bool,
+    open_attempt: u32,
+    memo: RoundMemo,
+    /// In the order raised, oldest first.
+    problems: Vec<(ProblemKey, SyncProblem)>,
+    peers: BTreeMap<NodeId, Peer>,
+    pending_heads: u32,
+    merging: bool,
+    publish: PublishStatus,
+    last_round_ok_at_ms: Option<u64>,
+    last_merged_at_ms: Option<u64>,
+    removals: Vec<Reply<Removal>>,
+    /// Counts of what resets the memo, so a reset that lands while a round
+    /// runs is applied to the memo the round hands back.
+    resets: Resets,
+    /// The counts when the running round started.
+    resets_at_start: Resets,
+    /// A merge changed the vault (or may have) and the engine hasn't
+    /// vouched for another file since.
+    hold: Option<Hold>,
+}
+
+/// Why nothing is published for now.
+#[derive(Debug, Clone)]
+struct Hold {
+    /// The file the engine had vouched for when the merge began: it
+    /// predates the merge, so nothing is published until the engine saves
+    /// something else.
+    before: ContentHash,
+    /// Set while the only merge holding it timed out: the engine may never
+    /// have changed anything. Once its thread says it didn't, the hold
+    /// goes; once it says it did, the hold waits for its save.
+    late: Option<LateMerge>,
+}
+
+/// An engine the client attached, and the file it last reported.
+struct Attached {
+    engine: Arc<dyn VaultEngine>,
+    /// Which attach this is, so a late retry for an engine since replaced
+    /// does nothing.
+    attachment: u64,
+    /// Set by the engine's tap as it reports, ahead of the report itself,
+    /// for as long as the engine is attached: a vault removed and paired
+    /// again meanwhile keeps it.
+    latest_vouch: Arc<Mutex<Option<ContentHash>>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Resets {
+    unlocks: u64,
+    /// Vouches and file hints: each may mean the file now on disk differs.
+    file_changes: u64,
+}
+
+impl Slot {
+    /// Applies what a merge that timed out did, once its thread has
+    /// returned.
+    fn settle_late(&mut self) {
+        let Some(hold) = self.hold.as_mut() else {
+            return;
+        };
+        let Some(late) = &hold.late else {
+            return;
+        };
+        let changed = *late.lock().unwrap_or_else(PoisonError::into_inner);
+        match changed {
+            // Nothing to wait for: publish the file as it is.
+            Some(false) => {
+                self.hold = None;
+                self.dirty = true;
+            }
+            // Its save is what publishes now.
+            Some(true) => hold.late = None,
+            None => {}
+        }
+    }
+
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            phase: SlotPhase::Off,
+            busy: false,
+            dirty: false,
+            open_attempt: 0,
+            memo: RoundMemo::default(),
+            problems: Vec::new(),
+            peers: BTreeMap::new(),
+            pending_heads: 0,
+            merging: false,
+            publish: PublishStatus::Current,
+            last_round_ok_at_ms: None,
+            last_merged_at_ms: None,
+            removals: Vec::new(),
+            resets: Resets::default(),
+            resets_at_start: Resets::default(),
+            hold: None,
+        }
+    }
+
+    fn raise(&mut self, key: ProblemKey, problem: SyncProblem) {
+        self.problems.retain(|(k, _)| *k != key);
+        self.problems.push((key, problem));
+        let excess = self.problems.len().saturating_sub(MAX_PROBLEMS_PER_VAULT);
+        self.problems.drain(..excess);
+    }
+
+    fn clear(&mut self, key: ProblemKey) {
+        self.problems.retain(|(k, _)| *k != key);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Wanted {
+    doc: Option<DocId>,
+    enabled: bool,
+}
+
+enum Request {
+    Create {
+        vault: VaultId,
+        pairing: u64,
+        reply: Reply<DocId>,
+    },
+    Join {
+        vault: VaultId,
+        ticket: String,
+        pairing: u64,
+        reply: Reply<DocId>,
+    },
+    Share {
+        vault: VaultId,
+        reply: Reply<String>,
+    },
+    Orphans {
+        reply: Reply<Vec<DocId>>,
+    },
+}
+
+impl Request {
+    fn fail(self, error: VerbError) {
+        match self {
+            Self::Create { reply, .. } | Self::Join { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Share { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Orphans { reply } => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
+/// Writes the state file. Every write is of the newest snapshot offered,
+/// so an older snapshot can never land after a newer one.
+#[derive(Clone, Default)]
+struct Persister {
+    /// The newest snapshot, by sequence.
+    latest: Arc<Mutex<(u64, Vec<u8>)>>,
+    /// The sequence on disk. Held while writing, so writes don't overlap.
+    written: Arc<Mutex<u64>>,
+}
+
+/// How a write went, for the snapshot it wrote or tried to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Flushed {
+    sequence: u64,
+    ok: bool,
+}
+
+impl Persister {
+    fn offer(&self, sequence: u64, bytes: Vec<u8>) {
+        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        if sequence > latest.0 {
+            *latest = (sequence, bytes);
+        }
+    }
+
+    /// Writes the newest snapshot, unless it's on disk already.
+    fn flush(&self, dir: &Path) -> Flushed {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        let (sequence, bytes) = self
+            .latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if sequence <= *written {
+            return Flushed {
+                sequence: *written,
+                ok: true,
+            };
+        }
+        let ok = state_file::store(dir, &bytes).is_ok();
+        if ok {
+            *written = sequence;
+        }
+        Flushed { sequence, ok }
+    }
+}
+
+enum Next<T> {
+    Input(Input<T>),
+    Event(Option<TransportEvent>),
+    Timer,
+    Closed,
+}
+
+struct Actor<B: TransportBinder> {
+    config: SyncConfig,
+    host: SyncHost,
+    binder: Arc<B>,
+    board: Arc<Board>,
+    me: mpsc::WeakUnboundedSender<Input<B::Transport>>,
+    gate: Gate,
+    node: Node<B::Transport>,
+    node_generation: u64,
+    node_attempt: u32,
+    pending_source: Option<(u64, EventSource)>,
+    new_source: Option<EventSource>,
+    drop_source: bool,
+    roster: Option<Arc<Roster>>,
+    /// `None` until the client first says what it wants.
+    desired: Option<BTreeMap<VaultId, Wanted>>,
+    slots: BTreeMap<VaultId, Slot>,
+    engines: BTreeMap<VaultId, Attached>,
+    state: PersistedState,
+    state_sequence: u64,
+    state_dirty: bool,
+    persister: Persister,
+    /// The newest write whose outcome has been taken in.
+    persist_reported: u64,
+    requests: Vec<Request>,
+    /// The pairing (create or join) running for each vault, by number: a
+    /// result for any other is let go.
+    pairings: BTreeMap<VaultId, u64>,
+    node_problems: BTreeSet<NodeProblem>,
+    network_due: Option<Instant>,
+    next_safety_tick: Instant,
+    generations: u64,
+    stopped: bool,
+}
+
+impl<B: TransportBinder> Actor<B> {
+    fn new(
+        config: SyncConfig,
+        host: SyncHost,
+        binder: Arc<B>,
+        board: Arc<Board>,
+        me: mpsc::WeakUnboundedSender<Input<B::Transport>>,
+    ) -> Self {
+        let next_safety_tick = Instant::now() + config.tunables.safety_tick;
+        Self {
+            config,
+            host,
+            binder,
+            board,
+            me,
+            gate: Gate::default(),
+            node: Node::Unbound,
+            node_generation: 0,
+            node_attempt: 0,
+            pending_source: None,
+            new_source: None,
+            drop_source: false,
+            roster: None,
+            desired: None,
+            slots: BTreeMap::new(),
+            engines: BTreeMap::new(),
+            state: PersistedState::default(),
+            state_sequence: 0,
+            state_dirty: false,
+            persister: Persister::default(),
+            persist_reported: 0,
+            requests: Vec::new(),
+            pairings: BTreeMap::new(),
+            node_problems: BTreeSet::new(),
+            network_due: None,
+            next_safety_tick,
+            generations: 0,
+            stopped: false,
+        }
+    }
+
+    async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input<B::Transport>>) {
+        let Some(waiting) = self.load(&mut inputs).await else {
+            return;
+        };
+        let mut now = Instant::now();
+        let first = catch_unwind(AssertUnwindSafe(|| {
+            // What came in while the state was being read, in order.
+            for input in waiting {
+                self.handle(input);
+            }
+            self.timer(now);
+            self.reconcile(now);
+            self.publish();
+        }));
+        if first.is_err() {
+            self.recover();
+        }
+        let mut source: Option<EventSource> = None;
+        loop {
+            // From the same instant the last pass did its work at, so
+            // nothing falls due between the two.
+            let wake = self.next_wake(now);
+            let next = tokio::select! {
+                input = inputs.recv() => input.map_or(Next::Closed, Next::Input),
+                event = async {
+                    match source.as_mut() {
+                        Some(source) => source.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => Next::Event(event),
+                () = tokio::time::sleep_until(wake) => Next::Timer,
+            };
+            if matches!(next, Next::Event(None)) {
+                source = None;
+            }
+            let overflowed = source.as_ref().is_some_and(EventSource::take_overflow);
+            now = Instant::now();
+            let step = catch_unwind(AssertUnwindSafe(|| {
+                match next {
+                    Next::Input(input) => self.handle(input),
+                    Next::Event(Some(event)) => self.event(event),
+                    // The timer's work runs on every pass, below.
+                    Next::Event(None) | Next::Timer => {}
+                    Next::Closed => self.stop(None),
+                }
+                if overflowed {
+                    self.mark_all_dirty();
+                }
+                if !self.stopped {
+                    // Whatever woke the loop, what's due is done now, so
+                    // the next wake is always in the future.
+                    self.timer(now);
+                    self.reconcile(now);
+                }
+                self.publish();
+            }));
+            if step.is_err() {
+                self.recover();
+            }
+            if let Some(new) = self.new_source.take() {
+                source = Some(new);
+            }
+            if std::mem::take(&mut self.drop_source) {
+                source = None;
+            }
+            if self.stopped {
+                return;
+            }
+        }
+    }
+
+    // ---- start, persistence, plumbing ------------------------------------
+
+    /// Reads the state file. One that can't be read at all is waited for,
+    /// never written over: until it reads, verbs that need it are refused
+    /// and every other input waits (handed back, in order). `None` if the
+    /// service shut down first.
+    async fn load(
+        &mut self,
+        inputs: &mut mpsc::UnboundedReceiver<Input<B::Transport>>,
+    ) -> Option<Vec<Input<B::Transport>>> {
+        let mut waiting = Vec::new();
+        let mut attempt = 0;
+        let state = loop {
+            match self.read_state().await {
+                Loaded::Fresh => break PersistedState::default(),
+                Loaded::Read(state) => break state,
+                Loaded::Malformed => {
+                    self.node_problems.insert(NodeProblem::StateFileUnreadable);
+                    self.line(None, ActivityKind::StateFileUnreadable, None, None, None);
+                    break PersistedState::default();
+                }
+                Loaded::Unavailable => {}
+            }
+            let retry_at = Instant::now() + backoff(&self.config.tunables, attempt, b"state");
+            attempt = attempt.saturating_add(1);
+            self.board.set_node(NodeStatus {
+                phase: NodePhase::Waiting {
+                    reason: WaitReason::StateUnavailable,
+                    retry_at_ms: Some(self.wall_ms(retry_at)),
+                },
+                problems: Vec::new(),
+            });
+            loop {
+                tokio::select! {
+                    input = inputs.recv() => match input {
+                        None => return None,
+                        Some(Input::Shutdown { reply }) => {
+                            self.board.set_node(NodeStatus {
+                                phase: NodePhase::ShutDown,
+                                problems: Vec::new(),
+                            });
+                            let _ = reply.send(());
+                            return None;
+                        }
+                        Some(input) => {
+                            // An unlock may be what lets the file be read.
+                            let retry = matches!(input, Input::Hint(SyncHint::ScreenUnlocked));
+                            if let Some(input) = Self::refused_before_state(input) {
+                                waiting.push(input);
+                            }
+                            if retry {
+                                break;
+                            }
+                        }
+                    },
+                    () = tokio::time::sleep_until(retry_at) => break,
+                }
+            }
+        };
+        self.state = state;
+        for tombstone in self.state.tombstones.clone() {
+            self.slot(&tombstone.vault).phase = SlotPhase::Removing(tombstone.doc);
+        }
+        Some(waiting)
+    }
+
+    /// Reads the state file, moving one that doesn't parse aside first; one
+    /// that can't be moved counts as unreadable, so it isn't written over.
+    async fn read_state(&self) -> Loaded {
+        let dir = self.config.state_dir.clone();
+        let temp = self.config.temp_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            round::sweep_temp(&temp, None);
+            match state_file::load(&dir) {
+                Loaded::Malformed if state_file::set_aside(&dir).is_err() => Loaded::Unavailable,
+                loaded => loaded,
+            }
+        })
+        .await
+        .unwrap_or(Loaded::Unavailable)
+    }
+
+    /// Before the state is read: a pairing, share, removal or orphan list
+    /// is refused (the user can try again), and anything else, the client's
+    /// list included, is handed back to wait.
+    fn refused_before_state(input: Input<B::Transport>) -> Option<Input<B::Transport>> {
+        let unavailable = VerbError::NodeUnavailable(WaitReason::StateUnavailable);
+        match input {
+            Input::Create { reply, .. } | Input::Join { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::Share { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::Remove { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::Orphans { reply } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            input => return Some(input),
+        }
+        None
+    }
+
+    fn send(me: &mpsc::WeakUnboundedSender<Input<B::Transport>>, input: Input<B::Transport>) {
+        let _ = Self::deliver(me, input);
+    }
+
+    /// Queues `input`, or hands it back if the actor has gone.
+    fn deliver(
+        me: &mpsc::WeakUnboundedSender<Input<B::Transport>>,
+        input: Input<B::Transport>,
+    ) -> Result<(), Input<B::Transport>> {
+        match me.upgrade() {
+            Some(me) => me.send(input).map_err(|e| e.0),
+            None => Err(input),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.config.clock.now_ms()
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generations += 1;
+        self.generations
+    }
+
+    fn slot(&mut self, vault: &VaultId) -> &mut Slot {
+        self.slots.entry(vault.clone()).or_insert_with(Slot::new)
+    }
+
+    fn state_changed(&mut self) {
+        self.state_dirty = true;
+    }
+
+    fn line(
+        &self,
+        vault: Option<&VaultId>,
+        kind: ActivityKind,
+        peer: Option<String>,
+        hash: Option<String>,
+        count: Option<u64>,
+    ) {
+        self.board.activity(SyncActivity {
+            at_ms: self.now_ms(),
+            vault_token: vault.map(redact::vault_token),
+            kind,
+            peer_prefix: peer,
+            hash_prefix: hash,
+            count,
+        });
+    }
+
+    fn lines(&self, vault: &VaultId, lines: Vec<Line>) {
+        for line in lines {
+            self.line(Some(vault), line.kind, line.peer, line.hash, line.count);
+        }
+    }
+
+    /// The document `vault` should be running, if any.
+    fn wanted_doc(&self, vault: &VaultId) -> Option<DocId> {
+        if self.state.tombstones.iter().any(|t| &t.vault == vault) {
+            return None;
+        }
+        let wanted = self.desired.as_ref()?.get(vault)?;
+        wanted.enabled.then_some(wanted.doc).flatten()
+    }
+
+    /// The vault that holds `doc`, by the client's list or the core's
+    /// records.
+    fn holder_of(&self, doc: DocId) -> Option<VaultId> {
+        let desired = self
+            .desired
+            .iter()
+            .flatten()
+            .find(|(_, w)| w.doc == Some(doc))
+            .map(|(v, _)| v.clone());
+        desired
+            .or_else(|| {
+                self.state
+                    .vaults
+                    .iter()
+                    .find(|(_, r)| r.doc == Some(doc))
+                    .map(|(v, _)| v.clone())
+            })
+            .or_else(|| {
+                self.state
+                    .tombstones
+                    .iter()
+                    .find(|t| t.doc == doc)
+                    .map(|t| t.vault.clone())
+            })
+    }
+
+    fn mark_all_dirty(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.dirty = true;
+        }
+    }
+
+    fn bound(&self) -> Option<(Arc<B::Transport>, Arc<DeviceSyncKeys>)> {
+        match &self.node {
+            Node::Bound { transport, device } => Some((Arc::clone(transport), Arc::clone(device))),
+            _ => None,
+        }
+    }
+
+    fn node_unavailable(&self) -> Option<WaitReason> {
+        match &self.node {
+            Node::Waiting { reason, .. } => Some(*reason),
+            Node::Suspended | Node::ShutDown => Some(WaitReason::Suspended),
+            _ => None,
+        }
+    }
+
+    // ---- inputs ----------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn handle(&mut self, input: Input<B::Transport>) {
+        match input {
+            Input::SetDesired { wanted, reply } => {
+                let _ = reply.send(self.set_desired(wanted));
+            }
+            Input::SetRoster(roster) => {
+                self.roster = Some(roster);
+                self.mark_all_dirty();
+            }
+            Input::Create { vault, reply } => {
+                let Some(pairing) = self.begin_pairing(&vault) else {
+                    let _ = reply.send(Err(VerbError::PairingInFlight));
+                    return;
+                };
+                self.request(Request::Create {
+                    vault,
+                    pairing,
+                    reply,
+                });
+            }
+            Input::Join {
+                vault,
+                ticket,
+                reply,
+            } => {
+                let Some(pairing) = self.begin_pairing(&vault) else {
+                    let _ = reply.send(Err(VerbError::PairingInFlight));
+                    return;
+                };
+                self.request(Request::Join {
+                    vault,
+                    ticket,
+                    pairing,
+                    reply,
+                });
+            }
+            Input::Share { vault, reply } => self.request(Request::Share { vault, reply }),
+            Input::Orphans { reply } => self.request(Request::Orphans { reply }),
+            Input::Remove { vault, reply } => self.remove(&vault, reply),
+            Input::Attach { vault, engine } => self.attach(&vault, engine),
+            Input::Detach { vault } => {
+                self.engines.remove(&vault);
+                let slot = self.slot(&vault);
+                slot.merging = false;
+                slot.dirty = true;
+            }
+            Input::Hint(hint) => self.hint(hint),
+            Input::Forget { vault, peer } => self.forget(&vault, peer),
+            Input::Vouched { vault, vouched } => {
+                if self.state.tombstones.iter().any(|t| t.vault == vault) {
+                    return;
+                }
+                // A vault with no room for a record has nothing to publish.
+                let Some(record) = self.record_mut(&vault) else {
+                    return;
+                };
+                if record.vouched != Some(vouched) {
+                    record.vouched = Some(vouched);
+                    self.state_changed();
+                }
+                let slot = self.slot(&vault);
+                slot.memo.publish_mismatch = None;
+                slot.resets.file_changes += 1;
+                if slot
+                    .hold
+                    .as_ref()
+                    .is_some_and(|hold| hold.before != vouched.hash)
+                {
+                    slot.hold = None;
+                }
+                slot.dirty = true;
+            }
+            Input::Merging { vault, generation } => {
+                if let Some(slot) = self.slots.get_mut(&vault)
+                    && slot.generation == generation
+                {
+                    slot.merging = true;
+                }
+            }
+            Input::Bound { generation, result } => self.bound_done(generation, result),
+            Input::Paired {
+                vault,
+                result,
+                created,
+                pairing,
+                reply,
+            } => self.paired(&vault, result, created, pairing, reply),
+            Input::Retap { vault, attachment } => {
+                if self
+                    .engines
+                    .get(&vault)
+                    .is_some_and(|a| a.attachment == attachment)
+                {
+                    self.subscribe(&vault);
+                }
+            }
+            Input::Done {
+                vault,
+                generation,
+                op,
+            } => self.done(&vault, generation, op),
+            Input::Persisted(flushed) => {
+                // Writes report out of order; only the newest one counts.
+                if flushed.sequence < self.persist_reported {
+                    return;
+                }
+                self.persist_reported = flushed.sequence;
+                if flushed.ok {
+                    self.node_problems.remove(&NodeProblem::StateFileUnwritable);
+                } else {
+                    // Tried again with the next change, or the next tick.
+                    self.node_problems.insert(NodeProblem::StateFileUnwritable);
+                }
+            }
+            Input::Shutdown { reply } => self.stop(Some(reply)),
+            #[cfg(feature = "testing")]
+            Input::Panic => panic!("injected for testing"),
+        }
+    }
+
+    fn set_desired(&mut self, wanted: Vec<VaultSyncWanted>) -> Result<(), VerbError> {
+        if wanted.len() > MAX_VAULTS {
+            return Err(VerbError::TooManyVaults);
+        }
+        // One document, one vault (S12): within the list, and against
+        // what the core holds. A document moves to another vault only once
+        // the vault holding it is removed.
+        let mut named: BTreeMap<DocId, &VaultId> = BTreeMap::new();
+        for w in &wanted {
+            if let Some(doc) = w.doc
+                && (*named.entry(doc).or_insert(&w.vault) != &w.vault
+                    || self.held_by_other(doc, &w.vault))
+            {
+                return Err(VerbError::DocInUse);
+            }
+        }
+        // In force before any record is made, so a record that makes way at
+        // the cap is one the new list doesn't want.
+        let wanted: Vec<VaultSyncWanted> = wanted
+            .into_iter()
+            // A removal outranks a stale registry entry.
+            .filter(|w| !self.state.tombstones.iter().any(|t| t.vault == w.vault))
+            .collect();
+        self.desired = Some(
+            wanted
+                .iter()
+                .map(|w| {
+                    (
+                        w.vault.clone(),
+                        Wanted {
+                            doc: w.doc,
+                            enabled: w.enabled,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        for w in wanted {
+            // A vault's record changes document only for another document:
+            // a list that names none (one the client sent before it
+            // recorded what create or join returned) leaves the record and
+            // its proof alone. Only a removal forgets a document.
+            if let Some(doc) = w.doc
+                && self.state.vaults.get(&w.vault).map(|r| r.doc) != Some(Some(doc))
+                && let Some(record) = self.record_mut(&w.vault)
+            {
+                record.set_doc(Some(doc));
+                self.state_dirty = true;
+            }
+            self.slot(&w.vault);
+        }
+        Ok(())
+    }
+
+    /// Whether a record or an unfinished removal of a vault other than
+    /// `vault` holds `doc`.
+    fn held_by_other(&self, doc: DocId, vault: &VaultId) -> bool {
+        self.state
+            .vaults
+            .iter()
+            .any(|(v, r)| v != vault && r.doc == Some(doc))
+            || self
+                .state
+                .tombstones
+                .iter()
+                .any(|t| t.doc == doc && &t.vault != vault)
+    }
+
+    /// The vault's record, made if there is room: at the cap, a record that
+    /// neither a wanted vault nor a removal needs makes way. Until the
+    /// client has said what it wants, none is known to be spare.
+    fn record_mut(&mut self, vault: &VaultId) -> Option<&mut VaultRecord> {
+        if !self.state.vaults.contains_key(vault) && self.state.vaults.len() >= MAX_VAULTS {
+            let desired = self.desired.as_ref()?;
+            let spare = self
+                .state
+                .vaults
+                .keys()
+                .find(|v| {
+                    !desired.contains_key(*v)
+                        && !self.state.tombstones.iter().any(|t| &t.vault == *v)
+                })
+                .cloned()?;
+            self.state.vaults.remove(&spare);
+            self.state_dirty = true;
+        }
+        Some(self.state.vaults.entry(vault.clone()).or_default())
+    }
+
+    /// Starts a pairing for `vault`; `None` while one is still running.
+    /// Two at once could each let go of the document the other runs.
+    fn begin_pairing(&mut self, vault: &VaultId) -> Option<u64> {
+        if self.pairings.contains_key(vault) {
+            return None;
+        }
+        let pairing = self.next_generation();
+        self.pairings.insert(vault.clone(), pairing);
+        Some(pairing)
+    }
+
+    /// Ends the pairing, if it is still the vault's.
+    fn end_pairing(&mut self, vault: &VaultId, pairing: u64) {
+        if self.pairings.get(vault) == Some(&pairing) {
+            self.pairings.remove(vault);
+        }
+    }
+
+    /// Fails every queued request, ending the pairings among them.
+    fn fail_requests(&mut self, error: VerbError) {
+        for request in std::mem::take(&mut self.requests) {
+            self.fail_request(request, error);
+        }
+    }
+
+    fn fail_request(&mut self, request: Request, error: VerbError) {
+        if let Request::Create { vault, pairing, .. } | Request::Join { vault, pairing, .. } =
+            &request
+        {
+            self.end_pairing(vault, *pairing);
+        }
+        request.fail(error);
+    }
+
+    fn request(&mut self, request: Request) {
+        if let Some(reason) = self.node_unavailable()
+            && !matches!(self.node, Node::Waiting { retry_at, .. } if retry_at <= Instant::now())
+        {
+            self.fail_request(request, VerbError::NodeUnavailable(reason));
+            return;
+        }
+        self.requests.push(request);
+    }
+
+    fn attach(&mut self, vault: &VaultId, engine: Arc<dyn VaultEngine>) {
+        let attachment = self.next_generation();
+        self.engines.insert(
+            vault.clone(),
+            Attached {
+                engine,
+                attachment,
+                latest_vouch: Arc::default(),
+            },
+        );
+        self.subscribe(vault);
+        let slot = self.slot(vault);
+        slot.memo.unlocked();
+        slot.resets.unlocks += 1;
+        slot.dirty = true;
+    }
+
+    /// Hands the attached engine its tap. One that finds an earlier
+    /// engine's subscription still running asks again a while later, for
+    /// as long as it is the one attached.
+    fn subscribe(&mut self, vault: &VaultId) {
+        let Some(attached) = self.engines.get(vault) else {
+            return;
+        };
+        let me = self.me.clone();
+        let tapped = vault.clone();
+        let latest = Arc::clone(&attached.latest_vouch);
+        let tap = PersistenceTap::new(Arc::new(move |vouched: Vouched| {
+            // Set before the report is queued, so a merge starting after
+            // this point knows the file isn't its own save.
+            *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(vouched.hash);
+            Self::send(
+                &me,
+                Input::Vouched {
+                    vault: tapped.clone(),
+                    vouched,
+                },
+            );
+        }));
+        let subscriber = Arc::clone(&attached.engine);
+        let attachment = attached.attachment;
+        let gate = self.gate.clone();
+        let timeout = self.config.tunables.foreign_call_timeout;
+        let subscribing = vault.clone();
+        let retry = self.me.clone();
+        tokio::spawn(async move {
+            // An engine that never returns from this costs its vault one
+            // thread, and its reports: that vault publishes nothing new
+            // until another engine is attached.
+            let called = gate
+                .call(Some(&subscribing), Trait::Tap, timeout, move || {
+                    subscriber.subscribe_persistence(tap);
+                })
+                .await;
+            if matches!(called, Called::Busy) {
+                tokio::time::sleep(timeout).await;
+                Self::send(
+                    &retry,
+                    Input::Retap {
+                        vault: subscribing,
+                        attachment,
+                    },
+                );
+            }
+        });
+    }
+
+    fn hint(&mut self, hint: SyncHint) {
+        let now = Instant::now();
+        match hint {
+            SyncHint::ScreenUnlocked => {
+                if let Node::Waiting { reason, .. } = self.node
+                    && matches!(
+                        reason,
+                        WaitReason::IdentityLocked
+                            | WaitReason::IdentityFailed
+                            | WaitReason::NotEnrolled
+                    )
+                {
+                    self.node = Node::Waiting {
+                        reason,
+                        retry_at: now,
+                    };
+                    self.node_attempt = 0;
+                }
+                self.mark_all_dirty();
+            }
+            SyncHint::NetworkChanged => {
+                self.network_due = Some(now + self.config.tunables.network_debounce);
+            }
+            SyncHint::AppForeground => {
+                if matches!(self.node, Node::Suspended) {
+                    self.node = Node::Unbound;
+                }
+                self.mark_all_dirty();
+            }
+            SyncHint::AppBackground => self.suspend(),
+            SyncHint::FileMayHaveChanged(vault) => {
+                let slot = self.slot(&vault);
+                slot.memo.publish_mismatch = None;
+                slot.resets.file_changes += 1;
+                slot.dirty = true;
+            }
+        }
+    }
+
+    fn forget(&mut self, vault: &VaultId, peer: NodeId) {
+        if let Some(record) = self.state.vaults.get_mut(vault)
+            && record.doc.is_some()
+            && record.forgotten.len() < MAX_PEERS
+            && record.forgotten.insert(peer)
+        {
+            self.state_changed();
+        }
+        let slot = self.slot(vault);
+        slot.peers.remove(&peer);
+        slot.clear(ProblemKey::RoundsFailing(peer));
+        let running = match slot.phase {
+            SlotPhase::Running(doc) => Some(doc),
+            _ => None,
+        };
+        if let (Some(doc), Some((transport, _))) = (running, self.bound()) {
+            let timeout = self.config.tunables.transport_call_timeout;
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(timeout, transport.forget_peer(doc, peer)).await;
+            });
+        }
+        self.line(
+            Some(vault),
+            ActivityKind::PeerForgotten,
+            Some(redact::id_prefix(&peer.0)),
+            None,
+            None,
+        );
+    }
+
+    fn remove(&mut self, vault: &VaultId, reply: Reply<Removal>) {
+        // A pairing still running for the vault lets its document go.
+        self.pairings.remove(vault);
+        let doc = self
+            .desired
+            .as_ref()
+            .and_then(|d| d.get(vault))
+            .and_then(|w| w.doc)
+            .or_else(|| self.state.vaults.get(vault).and_then(|r| r.doc))
+            .or_else(|| match self.slots.get(vault).map(|s| s.phase) {
+                Some(
+                    SlotPhase::Starting(doc)
+                    | SlotPhase::Running(doc)
+                    | SlotPhase::Waiting { doc, .. }
+                    | SlotPhase::NeedsPairing(doc)
+                    | SlotPhase::Leaving(doc)
+                    | SlotPhase::Removing(doc),
+                ) => Some(doc),
+                _ => None,
+            });
+        if let Some(desired) = self.desired.as_mut() {
+            desired.remove(vault);
+        }
+        let Some(doc) = doc else {
+            if self.state.vaults.remove(vault).is_some() {
+                self.state_changed();
+            }
+            self.slots.remove(vault);
+            self.board.clear_vault(vault);
+            let _ = reply.send(Ok(Removal::Done));
+            return;
+        };
+        let tombstone = Tombstone {
+            vault: vault.clone(),
+            doc,
+        };
+        if !self.state.tombstones.contains(&tombstone) {
+            if self.state.tombstones.len() >= MAX_TOMBSTONES {
+                let _ = reply.send(Err(VerbError::TooManyRemovals));
+                return;
+            }
+            self.state.tombstones.insert(tombstone);
+            self.state_changed();
+        }
+        let generation = self.next_generation();
+        let unavailable = self.node_unavailable().is_some();
+        let slot = self.slot(vault);
+        slot.generation = generation;
+        slot.busy = false;
+        slot.merging = false;
+        slot.phase = SlotPhase::Removing(doc);
+        if unavailable {
+            let _ = reply.send(Ok(Removal::Pending));
+        } else {
+            slot.removals.push(reply);
+        }
+    }
+
+    fn suspend(&mut self) {
+        if let Some((transport, _)) = self.bound() {
+            tokio::spawn(async move { transport.shutdown().await });
+        }
+        self.node_generation += 1;
+        self.node = Node::Suspended;
+        self.drop_source = true;
+        self.reset_sessions();
+    }
+
+    fn stop(&mut self, reply: Option<oneshot::Sender<()>>) {
+        let transport = self.bound().map(|(t, _)| t);
+        self.node_generation += 1;
+        self.node = Node::ShutDown;
+        self.stopped = true;
+        self.fail_requests(VerbError::ShutDown);
+        for slot in self.slots.values_mut() {
+            for removal in slot.removals.drain(..) {
+                let _ = removal.send(Ok(Removal::Pending));
+            }
+        }
+        self.snapshot();
+        let dir = self.config.state_dir.clone();
+        let persister = self.persister.clone();
+        let deadline = self.config.tunables.shutdown_deadline;
+        let board = Arc::clone(&self.board);
+        tokio::spawn(async move {
+            // The state first, with a deadline of its own: what the client
+            // vouched for must survive a transport that's slow to stop.
+            let write = tokio::task::spawn_blocking(move || persister.flush(&dir));
+            let _ = tokio::time::timeout(deadline, write).await;
+            if let Some(transport) = transport {
+                let _ = tokio::time::timeout(deadline, transport.shutdown()).await;
+            }
+            board.set_node(NodeStatus {
+                phase: NodePhase::ShutDown,
+                problems: Vec::new(),
+            });
+            if let Some(reply) = reply {
+                let _ = reply.send(());
+            }
+        });
+        self.state_dirty = false;
+    }
+
+    /// Every session goes back to the start; their operations' results
+    /// will be stale.
+    fn reset_sessions(&mut self) {
+        let generation = self.next_generation();
+        for slot in self.slots.values_mut() {
+            slot.generation = generation;
+            slot.busy = false;
+            slot.merging = false;
+            slot.phase = match slot.phase {
+                SlotPhase::Removing(doc) => SlotPhase::Removing(doc),
+                _ => SlotPhase::Off,
+            };
+            for peer in slot.peers.values_mut() {
+                peer.connected = false;
+            }
+        }
+    }
+
+    fn node_lost(&mut self) {
+        if let Some((transport, _)) = self.bound() {
+            tokio::spawn(async move { transport.shutdown().await });
+        }
+        self.node_generation += 1;
+        self.node = Node::Unbound;
+        self.node_attempt += 1;
+        self.drop_source = true;
+        self.reset_sessions();
+        self.line(None, ActivityKind::NodeLost, None, None, None);
+    }
+
+    /// The loop panicked: start the sessions over, keeping what the client
+    /// said and what the state file holds.
+    fn recover(&mut self) {
+        self.node_problems.insert(NodeProblem::Restarted);
+        if matches!(self.node, Node::Binding) {
+            self.node_generation += 1;
+            self.node = Node::Unbound;
+        }
+        self.reset_sessions();
+        self.line(None, ActivityKind::Restarted, None, None, None);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.reconcile(Instant::now());
+            self.publish();
+        }));
+    }
+
+    // ---- transport events and timers -----------------------------------
+
+    fn vault_running(&self, doc: DocId) -> Option<VaultId> {
+        self.slots
+            .iter()
+            .find(|(_, s)| s.phase == SlotPhase::Running(doc))
+            .map(|(v, _)| v.clone())
+    }
+
+    fn event(&mut self, event: TransportEvent) {
+        let (doc, event) = match event {
+            TransportEvent::NodeLost => return self.node_lost(),
+            TransportEvent::Doc { doc, event } => (doc, event),
+        };
+        let Some(vault) = self.vault_running(doc) else {
+            return;
+        };
+        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let peer = match &event {
+            DocEvent::NeighborUp(p) | DocEvent::NeighborDown(p) => Some(*p),
+            DocEvent::SyncFinished { peer, .. } => Some(*peer),
+            DocEvent::EntriesChanged | DocEvent::ContentReady => None,
+        };
+        let slot = self.slot(&vault);
+        let mut seen = false;
+        let mut line = None;
+        match event {
+            DocEvent::EntriesChanged | DocEvent::ContentReady => slot.dirty = true,
+            DocEvent::NeighborUp(p) => {
+                slot.peers.entry(p).or_default().connected = true;
+                slot.dirty = true;
+                seen = true;
+                line = Some(ActivityKind::PeerUp);
+            }
+            DocEvent::NeighborDown(p) => {
+                slot.peers.entry(p).or_default().connected = false;
+                line = Some(ActivityKind::PeerDown);
+            }
+            DocEvent::SyncFinished { peer: p, ok: true } => {
+                let state = slot.peers.entry(p).or_default();
+                state.failures = 0;
+                state.failing_since = None;
+                slot.clear(ProblemKey::RoundsFailing(p));
+                slot.dirty = true;
+                seen = true;
+            }
+            DocEvent::SyncFinished { peer: p, ok: false } => {
+                let state = slot.peers.entry(p).or_default();
+                state.failures = state.failures.saturating_add(1);
+                state.failing_since.get_or_insert((now, now_ms));
+                line = Some(ActivityKind::RoundFailed);
+            }
+        }
+        if let Some(kind) = line {
+            self.line(
+                Some(&vault),
+                kind,
+                peer.map(|p| redact::id_prefix(&p.0)),
+                None,
+                None,
+            );
+        }
+        if let (true, Some(peer)) = (seen, peer) {
+            self.seen(&vault, peer, now_ms);
+        }
+    }
+
+    /// `peer` was in touch: note when, and a forgotten peer that reached
+    /// this device is remembered again.
+    fn seen(&mut self, vault: &VaultId, peer: NodeId, now_ms: u64) {
+        let Some(record) = self.state.vaults.get_mut(vault) else {
+            return;
+        };
+        if record.doc.is_none() {
+            return;
+        }
+        let mut changed = record.forgotten.remove(&peer);
+        let stale = record
+            .last_seen
+            .get(&peer)
+            .is_none_or(|at| now_ms.saturating_sub(*at) >= LAST_SEEN_RESOLUTION_MS);
+        if stale {
+            record.last_seen.insert(peer, now_ms);
+            while record.last_seen.len() > MAX_PEERS {
+                let oldest = record
+                    .last_seen
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(p, _)| *p);
+                if let Some(oldest) = oldest {
+                    record.last_seen.remove(&oldest);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.state_changed();
+        }
+    }
+
+    /// The soonest future time something falls due. A time already past
+    /// is left out: the pass that just ran did what it could with it, and
+    /// what's left waits on an input, never on the clock.
+    fn next_wake(&self, now: Instant) -> Instant {
+        let mut wake = self.next_safety_tick;
+        let mut consider = |at: Instant| {
+            if at > now {
+                wake = wake.min(at);
+            }
+        };
+        if let Some(at) = self.network_due {
+            consider(at);
+        }
+        if let Node::Waiting { retry_at, .. } = self.node {
+            consider(retry_at);
+        }
+        for slot in self.slots.values() {
+            if let SlotPhase::Waiting { retry_at, .. } = slot.phase {
+                consider(retry_at);
+            }
+            for peer in slot.peers.values() {
+                if let Some((since, _)) = peer.failing_since {
+                    consider(since + self.config.tunables.rounds_failing_after);
+                }
+            }
+            for budget in slot.memo.budgets.values() {
+                if let Some(at) = budget.next_refill(&self.config.tunables) {
+                    consider(at);
+                }
+            }
+        }
+        wake
+    }
+
+    fn timer(&mut self, now: Instant) {
+        if self.network_due.is_some_and(|at| at <= now) {
+            self.network_due = None;
+            self.network_changed(now);
+        }
+        if self.next_safety_tick <= now {
+            self.next_safety_tick = now + self.config.tunables.safety_tick;
+            self.mark_all_dirty();
+            if self
+                .node_problems
+                .contains(&NodeProblem::StateFileUnwritable)
+            {
+                self.state_dirty = true;
+            }
+        }
+        let tunables = self.config.tunables.clone();
+        for slot in self.slots.values_mut() {
+            for budget in slot.memo.budgets.values_mut() {
+                if budget.next_refill(&tunables).is_some_and(|at| at <= now) {
+                    budget.refill(&tunables, now);
+                    slot.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn network_changed(&mut self, now: Instant) {
+        if let Some((transport, _)) = self.bound() {
+            tokio::spawn(async move { transport.network_change().await });
+        }
+        if let Node::Waiting { reason, .. } = self.node
+            && matches!(reason, WaitReason::Offline | WaitReason::BindFailed)
+        {
+            self.node = Node::Waiting {
+                reason,
+                retry_at: now,
+            };
+            self.node_attempt = 0;
+        }
+        for slot in self.slots.values_mut() {
+            if let SlotPhase::Waiting { doc, reason, .. } = slot.phase
+                && matches!(reason, WaitReason::Offline | WaitReason::OpenFailed)
+            {
+                slot.phase = SlotPhase::Waiting {
+                    doc,
+                    reason,
+                    retry_at: now,
+                };
+                slot.open_attempt = 0;
+            }
+            slot.dirty = true;
+        }
+    }
+
+    // ---- the reconcile ---------------------------------------------------
+
+    fn reconcile(&mut self, now: Instant) {
+        if self.stopped {
+            return;
+        }
+        let needs_node = !self.state.tombstones.is_empty()
+            || !self.requests.is_empty()
+            || self
+                .slots
+                .keys()
+                .any(|vault| self.wanted_doc(vault).is_some());
+        match self.node {
+            Node::Unbound if needs_node => self.start_bind(),
+            Node::Waiting { retry_at, .. } if needs_node && retry_at <= now => self.start_bind(),
+            _ => {}
+        }
+        if self.bound().is_some() {
+            for request in std::mem::take(&mut self.requests) {
+                self.run_request(request);
+            }
+        }
+        let vaults: Vec<VaultId> = self.slots.keys().cloned().collect();
+        for vault in vaults {
+            self.reconcile_vault(&vault, now);
+        }
+    }
+
+    fn reconcile_vault(&mut self, vault: &VaultId, now: Instant) {
+        let wanted = self.wanted_doc(vault);
+        let bound = self.bound().is_some();
+        let Some(slot) = self.slots.get_mut(vault) else {
+            return;
+        };
+        if slot.busy {
+            return;
+        }
+        match (slot.phase, wanted) {
+            (SlotPhase::Removing(doc), _) => {
+                if bound {
+                    self.start_drop(vault, doc);
+                }
+            }
+            (SlotPhase::Running(doc), Some(w)) if w == doc => {
+                if slot.dirty {
+                    self.start_round(vault, doc);
+                }
+            }
+            (SlotPhase::Running(doc) | SlotPhase::Starting(doc), _) => {
+                self.start_leave(vault, doc);
+            }
+            (SlotPhase::Waiting { retry_at, doc, .. }, Some(w)) => {
+                if (retry_at <= now || w != doc) && bound {
+                    self.start_open(vault, w);
+                }
+            }
+            (SlotPhase::NeedsPairing(doc), Some(w)) => {
+                if w != doc && bound {
+                    self.start_open(vault, w);
+                }
+            }
+            (SlotPhase::Off, Some(w)) => {
+                if bound {
+                    self.start_open(vault, w);
+                }
+            }
+            (SlotPhase::Waiting { .. } | SlotPhase::NeedsPairing(_), None) => {
+                slot.phase = SlotPhase::Off;
+            }
+            (SlotPhase::Leaving(_), _) | (SlotPhase::Off, None) => {}
+        }
+    }
+
+    // ---- operations ------------------------------------------------------
+
+    fn start_bind(&mut self) {
+        self.node_generation += 1;
+        let generation = self.node_generation;
+        self.node = Node::Binding;
+        let (sink, source) = EventSink::new();
+        self.pending_source = Some((generation, source));
+        let identity = Arc::clone(&self.host.identity);
+        let binder = Arc::clone(&self.binder);
+        let gate = self.gate.clone();
+        let tunables = self.config.tunables.clone();
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let result = bind(identity, binder, gate, tunables, sink).await;
+            // A node nobody is left to run is shut down here.
+            if let Err(Input::Bound {
+                result: Ok((transport, _)),
+                ..
+            }) = Self::deliver(&me, Input::Bound { generation, result })
+            {
+                transport.shutdown().await;
+            }
+        });
+    }
+
+    fn bound_done(
+        &mut self,
+        generation: u64,
+        result: Result<(Arc<B::Transport>, Arc<DeviceSyncKeys>), WaitReason>,
+    ) {
+        if generation != self.node_generation || !matches!(self.node, Node::Binding) {
+            if let Ok((transport, _)) = result {
+                tokio::spawn(async move { transport.shutdown().await });
+            }
+            return;
+        }
+        let source = self
+            .pending_source
+            .take()
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, s)| s);
+        match result {
+            Ok((transport, device)) => {
+                let node = transport.node_id();
+                self.node = Node::Bound { transport, device };
+                self.node_attempt = 0;
+                self.new_source = source;
+                self.line(
+                    None,
+                    ActivityKind::NodeBound,
+                    Some(redact::id_prefix(&node.0)),
+                    None,
+                    None,
+                );
+            }
+            Err(reason) => {
+                let delay = backoff(&self.config.tunables, self.node_attempt, b"node");
+                self.node_attempt = self.node_attempt.saturating_add(1);
+                self.node = Node::Waiting {
+                    reason,
+                    retry_at: Instant::now() + delay,
+                };
+                self.fail_requests(VerbError::NodeUnavailable(reason));
+                for slot in self.slots.values_mut() {
+                    for removal in slot.removals.drain(..) {
+                        let _ = removal.send(Ok(Removal::Pending));
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_request(&mut self, request: Request) {
+        let Some((transport, _)) = self.bound() else {
+            self.requests.push(request);
+            return;
+        };
+        let me = self.me.clone();
+        let timeout = self.config.tunables.transport_call_timeout;
+        match request {
+            Request::Create {
+                vault,
+                pairing,
+                reply,
+            } => Self::spawn_pairing(
+                me,
+                timeout,
+                async move { transport.create_doc().await },
+                vault,
+                true,
+                pairing,
+                reply,
+            ),
+            Request::Join {
+                vault,
+                ticket,
+                pairing,
+                reply,
+            } => Self::spawn_pairing(
+                me,
+                timeout,
+                async move { transport.join_doc(ticket).await },
+                vault,
+                false,
+                pairing,
+                reply,
+            ),
+            Request::Share { vault, reply } => {
+                let doc = self
+                    .wanted_doc(&vault)
+                    .or_else(|| match self.slots.get(&vault) {
+                        Some(Slot {
+                            phase: SlotPhase::Running(doc),
+                            ..
+                        }) => Some(*doc),
+                        _ => None,
+                    });
+                let Some(doc) = doc else {
+                    let _ = reply.send(Err(VerbError::NoDoc));
+                    return;
+                };
+                tokio::spawn(async move {
+                    let answer =
+                        match tokio::time::timeout(timeout, transport.share_ticket(doc)).await {
+                            Ok(Ok(ticket)) => Ok(ticket),
+                            Ok(Err(e)) => Err(VerbError::Transport(e)),
+                            Err(_) => Err(VerbError::Transport(TransportError::Failed)),
+                        };
+                    let _ = reply.send(answer);
+                });
+            }
+            Request::Orphans { reply } => {
+                let named: BTreeSet<DocId> = self
+                    .desired
+                    .iter()
+                    .flatten()
+                    .filter_map(|(_, w)| w.doc)
+                    .chain(self.state.vaults.values().filter_map(|r| r.doc))
+                    .chain(self.state.tombstones.iter().map(|t| t.doc))
+                    .collect();
+                tokio::spawn(async move {
+                    let answer = match tokio::time::timeout(timeout, transport.list_docs()).await {
+                        Ok(Ok(docs)) => {
+                            Ok(docs.into_iter().filter(|d| !named.contains(d)).collect())
+                        }
+                        Ok(Err(e)) => Err(VerbError::Transport(e)),
+                        Err(_) => Err(VerbError::Transport(TransportError::Failed)),
+                    };
+                    let _ = reply.send(answer);
+                });
+            }
+        }
+    }
+
+    /// Runs a create or join, reporting the document it returns.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_pairing(
+        me: mpsc::WeakUnboundedSender<Input<B::Transport>>,
+        timeout: std::time::Duration,
+        call: impl Future<Output = Result<DocId, TransportError>> + Send + 'static,
+        vault: VaultId,
+        created: bool,
+        pairing: u64,
+        reply: Reply<DocId>,
+    ) {
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(timeout, call)
+                .await
+                .unwrap_or(Err(TransportError::Failed))
+                .map_err(VerbError::Transport);
+            Self::send(
+                &me,
+                Input::Paired {
+                    vault,
+                    result,
+                    created,
+                    pairing,
+                    reply,
+                },
+            );
+        });
+    }
+
+    fn paired(
+        &mut self,
+        vault: &VaultId,
+        result: Result<DocId, VerbError>,
+        created: bool,
+        pairing: u64,
+        reply: Reply<DocId>,
+    ) {
+        let current = self.pairings.get(vault) == Some(&pairing);
+        self.end_pairing(vault, pairing);
+        let doc = match result {
+            Ok(doc) => doc,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let holder = self.holder_of(doc);
+        let held_elsewhere = holder.as_ref().is_some_and(|holder| holder != vault);
+        // A document the vault already holds is its own, running or about
+        // to: never let go of here.
+        let held_here = holder.as_ref() == Some(vault)
+            || self.slots.get(vault).is_some_and(
+                |s| matches!(s.phase, SlotPhase::Starting(d) | SlotPhase::Running(d) if d == doc),
+            );
+        let refusal = if held_elsewhere || self.state.tombstones.iter().any(|t| &t.vault == vault) {
+            Some(VerbError::DocInUse)
+        } else if !current || reply.is_closed() {
+            // Removed meanwhile, or no one is waiting to record what it
+            // returns.
+            Some(VerbError::Superseded)
+        } else if !self.desired.as_ref().is_some_and(|d| d.contains_key(vault))
+            && self.desired.as_ref().is_some_and(|d| d.len() >= MAX_VAULTS)
+        {
+            Some(VerbError::TooManyVaults)
+        } else {
+            None
+        };
+        let record = match refusal {
+            None => self.record_mut(vault),
+            Some(_) => None,
+        };
+        let Some(record) = record else {
+            // Not left open with nothing running it: a document just made
+            // goes, one joined is left. One a vault already holds (this one
+            // or another) is that vault's, and stays as it is.
+            if !held_elsewhere
+                && !held_here
+                && let Some((transport, _)) = self.bound()
+            {
+                let timeout = self.config.tunables.transport_call_timeout;
+                tokio::spawn(async move {
+                    let _ = if created {
+                        tokio::time::timeout(timeout, transport.drop_doc(doc)).await
+                    } else {
+                        tokio::time::timeout(timeout, transport.leave_doc(doc)).await
+                    };
+                });
+            }
+            let _ = reply.send(Err(refusal.unwrap_or(VerbError::TooManyVaults)));
+            return;
+        };
+        record.set_doc(Some(doc));
+        if created {
+            record.proved = true;
+        }
+        self.state_changed();
+        self.desired.get_or_insert_with(BTreeMap::new).insert(
+            vault.clone(),
+            Wanted {
+                doc: Some(doc),
+                enabled: true,
+            },
+        );
+        let open = match self.slots.get(vault).map(|s| s.phase) {
+            Some(SlotPhase::Starting(old) | SlotPhase::Running(old)) if old != doc => Some(old),
+            _ => None,
+        };
+        if let (Some(old), Some((transport, _))) = (open, self.bound()) {
+            let timeout = self.config.tunables.transport_call_timeout;
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(timeout, transport.leave_doc(old)).await;
+            });
+        }
+        let generation = self.next_generation();
+        let slot = self.slot(vault);
+        slot.generation = generation;
+        slot.busy = false;
+        slot.merging = false;
+        slot.memo = RoundMemo::default();
+        slot.peers.clear();
+        slot.phase = SlotPhase::Running(doc);
+        slot.dirty = true;
+        let kind = if created {
+            ActivityKind::Created
+        } else {
+            ActivityKind::Joined
+        };
+        self.line(Some(vault), kind, None, None, None);
+        let _ = reply.send(Ok(doc));
+    }
+
+    fn start_open(&mut self, vault: &VaultId, doc: DocId) {
+        let Some((transport, _)) = self.bound() else {
+            return;
+        };
+        let generation = self.next_generation();
+        let forgotten: Vec<NodeId> = self
+            .state
+            .vaults
+            .get(vault)
+            .filter(|r| r.doc == Some(doc))
+            .map(|r| r.forgotten.iter().copied().collect())
+            .unwrap_or_default();
+        let slot = self.slot(vault);
+        slot.generation = generation;
+        slot.phase = SlotPhase::Starting(doc);
+        slot.busy = true;
+        let me = self.me.clone();
+        let timeout = self.config.tunables.transport_call_timeout;
+        let vault = vault.clone();
+        tokio::spawn(async move {
+            let opened = tokio::time::timeout(timeout, transport.open_doc(doc))
+                .await
+                .unwrap_or(Err(TransportError::Failed));
+            if opened.is_ok() {
+                for peer in forgotten {
+                    let _ = tokio::time::timeout(timeout, transport.forget_peer(doc, peer)).await;
+                }
+            }
+            Self::send(
+                &me,
+                Input::Done {
+                    vault,
+                    generation,
+                    op: Op::Opened(doc, opened),
+                },
+            );
+        });
+    }
+
+    fn start_leave(&mut self, vault: &VaultId, doc: DocId) {
+        let Some((transport, _)) = self.bound() else {
+            self.slot(vault).phase = SlotPhase::Off;
+            return;
+        };
+        let generation = self.next_generation();
+        let slot = self.slot(vault);
+        slot.generation = generation;
+        slot.phase = SlotPhase::Leaving(doc);
+        slot.busy = true;
+        slot.merging = false;
+        let me = self.me.clone();
+        let timeout = self.config.tunables.transport_call_timeout;
+        let vault = vault.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(timeout, transport.leave_doc(doc)).await;
+            Self::send(
+                &me,
+                Input::Done {
+                    vault,
+                    generation,
+                    op: Op::Left,
+                },
+            );
+        });
+    }
+
+    fn start_drop(&mut self, vault: &VaultId, doc: DocId) {
+        let Some((transport, _)) = self.bound() else {
+            return;
+        };
+        let generation = self.next_generation();
+        let slot = self.slot(vault);
+        slot.generation = generation;
+        slot.busy = true;
+        // The tombstone is on disk before the drop starts.
+        let sequence = self.snapshot();
+        let persister = self.persister.clone();
+        let dir = self.config.state_dir.clone();
+        let temp = self.config.temp_dir.clone();
+        let me = self.me.clone();
+        let timeout = self.config.tunables.transport_call_timeout;
+        let vault = vault.clone();
+        tokio::spawn(async move {
+            let durable = tokio::task::spawn_blocking(move || persister.flush(&dir))
+                .await
+                .is_ok_and(|f| f.ok && f.sequence >= sequence);
+            let result = if durable {
+                match tokio::time::timeout(timeout, transport.drop_doc(doc)).await {
+                    Ok(Ok(()) | Err(TransportError::DocMissing)) => {
+                        let swept = vault.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            round::sweep_temp(&temp, Some(&swept));
+                        })
+                        .await;
+                        Ok(())
+                    }
+                    Ok(Err(e)) => Err(VerbError::Transport(e)),
+                    Err(_) => Err(VerbError::Transport(TransportError::Failed)),
+                }
+            } else {
+                Err(VerbError::StateUnwritable)
+            };
+            Self::send(
+                &me,
+                Input::Done {
+                    vault,
+                    generation,
+                    op: Op::Dropped(result),
+                },
+            );
+        });
+    }
+
+    fn start_round(&mut self, vault: &VaultId, doc: DocId) {
+        let Some((transport, device)) = self.bound() else {
+            return;
+        };
+        let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
+        let attached = self.engines.get(vault);
+        let engine = attached.map(|a| Arc::clone(&a.engine));
+        let latest_vouch = attached.map_or_else(Arc::default, |a| Arc::clone(&a.latest_vouch));
+        let me = self.me.clone();
+        let generation = self.next_generation();
+        let slot = self.slot(vault);
+        slot.generation = generation;
+        slot.busy = true;
+        slot.dirty = false;
+        slot.resets_at_start = slot.resets;
+        let hold_publish = slot.hold.is_some();
+        // A copy: a round whose report goes stale leaves the budgets as they
+        // were.
+        let memo = slot.memo.clone();
+        let merging_vault = vault.clone();
+        let merging_me = me.clone();
+        let input = RoundInput {
+            vault: vault.clone(),
+            doc,
+            transport,
+            device,
+            roster: self.roster.clone(),
+            engine,
+            record,
+            memo,
+            hold_publish,
+            latest_vouch,
+            host: self.host.clone(),
+            tunables: self.config.tunables.clone(),
+            clock: Arc::clone(&self.config.clock),
+            gate: self.gate.clone(),
+            temp_dir: self.config.temp_dir.clone(),
+            merging: Box::new(move || {
+                Self::send(
+                    &merging_me,
+                    Input::Merging {
+                        vault: merging_vault.clone(),
+                        generation,
+                    },
+                );
+            }),
+        };
+        let vault = vault.clone();
+        tokio::spawn(async move {
+            let report = round::run(input).await;
+            Self::send(
+                &me,
+                Input::Done {
+                    vault,
+                    generation,
+                    op: Op::Round(doc, Box::new(report)),
+                },
+            );
+        });
+    }
+
+    fn done(&mut self, vault: &VaultId, generation: u64, op: Op) {
+        let Some(slot) = self.slots.get_mut(vault) else {
+            return;
+        };
+        if slot.generation != generation {
+            // What a stale round did to the document is still done.
+            if let Op::Round(doc, report) = op {
+                self.keep_round_effects(vault, doc, &report);
+            }
+            return;
+        }
+        slot.busy = false;
+        match op {
+            Op::Opened(doc, result) => self.opened(vault, doc, result),
+            Op::Left => {
+                slot.phase = SlotPhase::Off;
+                slot.peers.clear();
+                self.line(Some(vault), ActivityKind::Left, None, None, None);
+            }
+            Op::Dropped(result) => self.dropped(vault, result),
+            Op::Round(doc, report) => self.round_done(vault, doc, *report),
+            Op::RetryDue => {}
+        }
+    }
+
+    fn opened(&mut self, vault: &VaultId, doc: DocId, result: Result<(), TransportError>) {
+        let tunables = self.config.tunables.clone();
+        let slot = self.slot(vault);
+        let failed = |slot: &mut Slot, reason| {
+            let delay = backoff(&tunables, slot.open_attempt, vault.as_str().as_bytes());
+            slot.open_attempt = slot.open_attempt.saturating_add(1);
+            slot.phase = SlotPhase::Waiting {
+                doc,
+                reason,
+                retry_at: Instant::now() + delay,
+            };
+        };
+        match result {
+            Ok(()) => {
+                slot.phase = SlotPhase::Running(doc);
+                slot.open_attempt = 0;
+                slot.dirty = true;
+                self.line(Some(vault), ActivityKind::Opened, None, None, None);
+            }
+            Err(TransportError::DocMissing) => {
+                slot.phase = SlotPhase::NeedsPairing(doc);
+                self.line(Some(vault), ActivityKind::DocMissing, None, None, None);
+            }
+            Err(TransportError::NodeLost) => self.node_lost(),
+            Err(TransportError::Offline) => failed(slot, WaitReason::Offline),
+            Err(_) => failed(slot, WaitReason::OpenFailed),
+        }
+    }
+
+    fn dropped(&mut self, vault: &VaultId, result: Result<(), VerbError>) {
+        match result {
+            Ok(()) => {
+                let replies = self
+                    .slots
+                    .remove(vault)
+                    .map(|s| s.removals)
+                    .unwrap_or_default();
+                self.state.vaults.remove(vault);
+                self.state.tombstones.retain(|t| &t.vault != vault);
+                self.state_changed();
+                self.board.clear_vault(vault);
+                self.line(Some(vault), ActivityKind::Dropped, None, None, None);
+                for reply in replies {
+                    let _ = reply.send(Ok(Removal::Done));
+                }
+            }
+            Err(error) => {
+                let delay = backoff(&self.config.tunables, 0, vault.as_str().as_bytes());
+                let lost = error == VerbError::Transport(TransportError::NodeLost);
+                let slot = self.slot(vault);
+                for reply in slot.removals.drain(..) {
+                    let _ = reply.send(if error == VerbError::StateUnwritable {
+                        Err(error)
+                    } else {
+                        Ok(Removal::Pending)
+                    });
+                }
+                if lost {
+                    self.node_lost();
+                } else {
+                    // Retried by the reconcile after a pause, so a failing
+                    // drop doesn't spin.
+                    let slot = self.slot(vault);
+                    slot.busy = true;
+                    let generation = slot.generation;
+                    let me = self.me.clone();
+                    let vault = vault.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        Self::send(
+                            &me,
+                            Input::Done {
+                                vault,
+                                generation,
+                                op: Op::RetryDue,
+                            },
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    /// Records what a round did to the document and to this device's
+    /// standing in it: copies merged, the proof, the head it wrote.
+    fn keep_round_effects(&mut self, vault: &VaultId, doc: DocId, report: &RoundReport) {
+        if let Some(record) = self.state.vaults.get_mut(vault)
+            && record.doc == Some(doc)
+        {
+            let mut changed = false;
+            for (device, sequence) in &report.accepted {
+                if !record.accepted.contains_key(device) && record.accepted.len() >= MAX_ACCEPTED {
+                    // Room is made from devices no longer in the account.
+                    let roster = self.roster.as_deref();
+                    record.accepted.retain(|d, _| {
+                        roster.is_some_and(|r| r.devices().iter().any(|e| e.device_id() == d.0))
+                    });
+                    changed = true;
+                    if record.accepted.len() >= MAX_ACCEPTED {
+                        continue;
+                    }
+                }
+                let last = record.accepted.entry(*device).or_insert(0);
+                if *sequence > *last {
+                    *last = *sequence;
+                    changed = true;
+                }
+            }
+            if report.proved && !record.proved {
+                record.proved = true;
+                changed = true;
+            }
+            if let Some(own) = report.own_head {
+                record.own_head = Some(own);
+                changed = true;
+            }
+            if changed {
+                self.state_dirty = true;
+            }
+            let vouched = record.vouched.map(|v| v.hash);
+            let slot = self.slot(vault);
+            // Read before a new report's cell can take its place, so what
+            // an earlier merge that timed out did isn't lost unread.
+            slot.settle_late();
+            if report.changed_by_merge {
+                if let Some(before) = report.held
+                    && vouched == Some(before)
+                {
+                    // A merge known to have changed the vault keeps the
+                    // hold waiting for its save, whatever a later one does.
+                    let late = report
+                        .late
+                        .clone()
+                        .filter(|_| slot.hold.as_ref().is_none_or(|hold| hold.late.is_some()));
+                    slot.hold = Some(Hold { before, late });
+                } else {
+                    // The engine has vouched for another file since the
+                    // merge began: publish what it saved.
+                    slot.dirty = true;
+                }
+            }
+            slot.settle_late();
+        }
+    }
+
+    fn round_done(&mut self, vault: &VaultId, doc: DocId, report: RoundReport) {
+        let now_ms = self.now_ms();
+        self.keep_round_effects(vault, doc, &report);
+        let lines = report.lines;
+        let slot = self.slot(vault);
+        slot.memo = report.memo;
+        if slot.resets.unlocks != slot.resets_at_start.unlocks {
+            slot.memo.unlocked();
+        }
+        if slot.resets.file_changes != slot.resets_at_start.file_changes {
+            slot.memo.publish_mismatch = None;
+        }
+        if report.more {
+            slot.dirty = true;
+        }
+        slot.merging = false;
+        slot.pending_heads = report.pending_heads;
+        if report.failed.is_none() {
+            slot.publish = report.publish;
+        }
+        for key in report.cleared {
+            slot.clear(key);
+        }
+        let clean = report.raised.is_empty() && report.failed.is_none();
+        for (key, problem) in report.raised {
+            slot.raise(key, problem);
+        }
+        if let Some(at) = report.merged_at_ms {
+            slot.last_merged_at_ms = Some(at);
+        }
+        if clean {
+            slot.last_round_ok_at_ms = Some(now_ms);
+        }
+        self.lines(vault, lines);
+        if report.failed == Some(TransportError::NodeLost) {
+            self.node_lost();
+        }
+    }
+
+    // ---- status ----------------------------------------------------------
+
+    /// Offers the current state for writing, returning its sequence.
+    fn snapshot(&mut self) -> u64 {
+        self.state_dirty = false;
+        self.state_sequence += 1;
+        self.persister
+            .offer(self.state_sequence, self.state.encode());
+        self.state_sequence
+    }
+
+    fn publish(&mut self) {
+        if self.state_dirty && !self.stopped {
+            self.snapshot();
+            let persister = self.persister.clone();
+            let dir = self.config.state_dir.clone();
+            let me = self.me.clone();
+            drop(tokio::task::spawn_blocking(move || {
+                Self::send(&me, Input::Persisted(persister.flush(&dir)));
+            }));
+        }
+        let vaults: Vec<VaultId> = self.slots.keys().cloned().collect();
+        for vault in vaults {
+            let status = self.vault_status(&vault);
+            self.board.set_vault(&vault, status);
+        }
+        self.board.set_node(self.node_status());
+    }
+
+    fn wall_ms(&self, at: Instant) -> u64 {
+        let ahead = at.saturating_duration_since(Instant::now());
+        self.now_ms()
+            .saturating_add(u64::try_from(ahead.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn node_status(&self) -> NodeStatus {
+        let phase = match &self.node {
+            Node::Unbound => NodePhase::Unbound,
+            Node::Binding => NodePhase::Binding,
+            Node::Bound { transport, .. } => NodePhase::Bound {
+                node: transport.node_id(),
+            },
+            Node::Waiting { reason, retry_at } => NodePhase::Waiting {
+                reason: *reason,
+                retry_at_ms: Some(self.wall_ms(*retry_at)),
+            },
+            Node::Suspended => NodePhase::Suspended,
+            Node::ShutDown => NodePhase::ShutDown,
+        };
+        NodeStatus {
+            phase,
+            problems: self.node_problems.iter().copied().collect(),
+        }
+    }
+
+    fn vault_status(&self, vault: &VaultId) -> VaultSyncStatus {
+        let Some(slot) = self.slots.get(vault) else {
+            return VaultSyncStatus::off();
+        };
+        let wanted = self.wanted_doc(vault).is_some();
+        let from_node = || match &self.node {
+            Node::Waiting { reason, retry_at } => Phase::Waiting {
+                reason: *reason,
+                retry_at_ms: Some(self.wall_ms(*retry_at)),
+            },
+            Node::Suspended => Phase::Waiting {
+                reason: WaitReason::Suspended,
+                retry_at_ms: None,
+            },
+            Node::ShutDown => Phase::Off,
+            Node::Unbound | Node::Binding | Node::Bound { .. } => Phase::Starting,
+        };
+        let record = self.state.vaults.get(vault);
+        let phase = match slot.phase {
+            SlotPhase::Off if wanted => from_node(),
+            SlotPhase::Off => Phase::Off,
+            SlotPhase::Starting(_) => Phase::Starting,
+            SlotPhase::Running(_) => Phase::Running {
+                peers: slot
+                    .peers
+                    .iter()
+                    .map(|(node, peer)| PeerPresence {
+                        node: *node,
+                        connected: peer.connected,
+                        last_seen_ms: record.and_then(|r| r.last_seen.get(node).copied()),
+                    })
+                    .collect(),
+            },
+            SlotPhase::Waiting {
+                reason, retry_at, ..
+            } => Phase::Waiting {
+                reason,
+                retry_at_ms: Some(self.wall_ms(retry_at)),
+            },
+            SlotPhase::NeedsPairing(_) => Phase::NeedsPairing,
+            SlotPhase::Leaving(_) => Phase::Leaving,
+            SlotPhase::Removing(_) => Phase::Removing,
+        };
+        let merge = if slot.merging {
+            MergeStatus::Merging
+        } else if slot.pending_heads > 0 {
+            MergeStatus::PendingUnlock {
+                heads: slot.pending_heads,
+            }
+        } else {
+            MergeStatus::UpToDate
+        };
+        let mut problems: Vec<SyncProblem> = slot.problems.iter().map(|(_, p)| p.clone()).collect();
+        let now = Instant::now();
+        let tunables = &self.config.tunables;
+        for (node, peer) in &slot.peers {
+            if let Some((since, since_ms)) = peer.failing_since
+                && peer.connected
+                && peer.failures >= tunables.rounds_failing_min_failures
+                && now.saturating_duration_since(since) >= tunables.rounds_failing_after
+            {
+                problems.push(SyncProblem::RoundsFailing {
+                    peer: *node,
+                    since_ms,
+                });
+            }
+        }
+        let excess = problems.len().saturating_sub(MAX_PROBLEMS_PER_VAULT);
+        problems.drain(..excess);
+        VaultSyncStatus {
+            phase,
+            merge,
+            publish: slot.publish,
+            kdf_changes: slot
+                .memo
+                .kdf_pending
+                .values()
+                .take(MAX_KDF_CHANGES_PER_VAULT)
+                .cloned()
+                .collect(),
+            problems,
+            last_round_ok_at_ms: slot.last_round_ok_at_ms,
+            last_merged_at_ms: slot.last_merged_at_ms,
+        }
+    }
+}
+
+/// Reads (or makes) the node's identity and binds it.
+async fn bind<B: TransportBinder>(
+    identity: Arc<dyn crate::host::SyncIdentityStore>,
+    binder: Arc<B>,
+    gate: Gate,
+    tunables: crate::config::Tunables,
+    sink: EventSink,
+) -> Result<(Arc<B::Transport>, Arc<DeviceSyncKeys>), WaitReason> {
+    let timeout = tunables.foreign_call_timeout;
+    let from_identity = |e: IdentityError| match e {
+        IdentityError::Locked => WaitReason::IdentityLocked,
+        IdentityError::Failed(_) => WaitReason::IdentityFailed,
+    };
+    let store = Arc::clone(&identity);
+    let secret = match gate
+        .call(None, Trait::Identity, timeout, move || store.load())
+        .await
+    {
+        Called::Done(Ok(Some(secret))) => secret,
+        // Only a store that says it has none may get a new one.
+        Called::Done(Ok(None)) => {
+            let secret = binder
+                .new_node_secret()
+                .map_err(|_| WaitReason::BindFailed)?;
+            let copy = NodeSecret::new(Zeroizing::new(secret.expose().to_vec()));
+            let store = Arc::clone(&identity);
+            match gate
+                .call(None, Trait::Identity, timeout, move || store.store(&copy))
+                .await
+            {
+                Called::Done(Ok(())) => secret,
+                Called::Done(Err(e)) => return Err(from_identity(e)),
+                _ => return Err(WaitReason::IdentityFailed),
+            }
+        }
+        Called::Done(Err(e)) => return Err(from_identity(e)),
+        Called::TimedOut | Called::Busy | Called::Panicked => {
+            return Err(WaitReason::IdentityFailed);
+        }
+    };
+    let store = Arc::clone(&identity);
+    let device = match gate
+        .call(None, Trait::Identity, timeout, move || store.device_keys())
+        .await
+    {
+        Called::Done(Ok(Some(device))) => device,
+        Called::Done(Ok(None)) => return Err(WaitReason::NotEnrolled),
+        Called::Done(Err(e)) => return Err(from_identity(e)),
+        Called::TimedOut | Called::Busy | Called::Panicked => {
+            return Err(WaitReason::IdentityFailed);
+        }
+    };
+    match tokio::time::timeout(tunables.transport_call_timeout, binder.bind(secret, sink)).await {
+        Ok(Ok(transport)) => Ok((transport, device)),
+        Ok(Err(TransportError::Offline)) => Err(WaitReason::Offline),
+        _ => Err(WaitReason::BindFailed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_persister_writes_only_the_newest_snapshot() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let persister = Persister::default();
+        let state = |n: u8| {
+            let mut state = PersistedState::default();
+            let vault = VaultId::new(format!("v{n}")).expect("vault");
+            state
+                .vaults
+                .insert(vault, state_file::VaultRecord::default());
+            state.encode()
+        };
+        persister.offer(2, state(2));
+        // An older snapshot offered late is ignored.
+        persister.offer(1, state(1));
+        assert_eq!(
+            persister.flush(dir.path()),
+            Flushed {
+                sequence: 2,
+                ok: true
+            }
+        );
+        assert!(matches!(state_file::load(dir.path()), Loaded::Read(s)
+            if s.vaults.keys().any(|v| v.as_str() == "v2")));
+
+        // A failed write leaves the next one to write the newest.
+        let missing = dir.path().join("file-not-dir");
+        std::fs::write(&missing, b"x").expect("write");
+        persister.offer(3, state(3));
+        assert_eq!(
+            persister.flush(&missing),
+            Flushed {
+                sequence: 3,
+                ok: false
+            }
+        );
+        assert_eq!(
+            persister.flush(dir.path()),
+            Flushed {
+                sequence: 3,
+                ok: true
+            }
+        );
+        // Nothing newer: nothing written.
+        assert_eq!(
+            persister.flush(dir.path()),
+            Flushed {
+                sequence: 3,
+                ok: true
+            }
+        );
+    }
+}
