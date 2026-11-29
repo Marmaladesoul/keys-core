@@ -919,7 +919,7 @@ impl Engine {
         persisted_seq_value: i64,
     ) -> Result<(), EngineError> {
         let tx = self.conn.transaction()?;
-        write_kdbx_state_signature(&tx, &file.signature)?;
+        write_kdbx_correspondence(&tx, &file)?;
         tx.execute(
             "UPDATE setting SET value = ?1 WHERE key = 'persistence.persisted_seq'",
             rusqlite::params![persisted_seq_value],
@@ -946,7 +946,7 @@ impl Engine {
         file: crate::save::VouchedFile,
     ) -> Result<(), EngineError> {
         let tx = self.conn.transaction()?;
-        write_kdbx_state_signature(&tx, &file.signature)?;
+        write_kdbx_correspondence(&tx, &file)?;
         tx.commit()?;
         self.vouch(&file);
         Ok(())
@@ -961,6 +961,39 @@ impl Engine {
     /// removes it.
     pub fn set_persistence_tap(&mut self, tap: Option<crate::save::PersistenceTap>) {
         self.persistence_tap = tap;
+    }
+
+    /// Reports the vault file at `path` through the persistence tap if it
+    /// is still exactly the file the mirror last came to correspond with:
+    /// its bytes hash to the content hash recorded then. For a tap set on a
+    /// mirror already current with its file, which no save, ingest or
+    /// reconcile would report again. Returns whether it reported; a mirror
+    /// that recorded no content hash yet reports nothing until its next
+    /// save, ingest or settling reconcile.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Sqlite`] if the record can't be read, or the read's
+    /// error if the file can't be.
+    pub fn vouch_current_file(&self, path: &std::path::Path) -> Result<bool, EngineError> {
+        let recorded: Option<Vec<u8>> = match self.conn.query_row(
+            "SELECT value FROM setting WHERE key = ?1",
+            [KDBX_VOUCHED_CONTENT_HASH],
+            |row| row.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => return Err(EngineError::Sqlite(err)),
+        };
+        let Some(recorded) = recorded else {
+            return Ok(false);
+        };
+        let (_, file) = crate::save::VouchedFile::read(path)?;
+        if recorded != file.content_hash {
+            return Ok(false);
+        }
+        self.vouch(&file);
+        Ok(true)
     }
 
     fn vouch(&self, file: &crate::save::VouchedFile) {
@@ -1809,6 +1842,25 @@ fn unlink_sidecar_files(base: &Path) -> (u32, Option<std::io::Error>) {
 }
 
 /// Persist `sig` as the mirror's recorded KDBX state signature.
+/// The setting row holding the content hash of the file the mirror last
+/// came to correspond with ([`Engine::vouch_current_file`]). Written with
+/// the signature, so the two always describe the same file.
+const KDBX_VOUCHED_CONTENT_HASH: &str = "kdbx_vouched_content_hash";
+
+/// Records `file` as the one the mirror corresponds with: its signature and
+/// its content hash.
+fn write_kdbx_correspondence(
+    tx: &rusqlite::Transaction<'_>,
+    file: &crate::save::VouchedFile,
+) -> Result<(), EngineError> {
+    write_kdbx_state_signature(tx, &file.signature)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO setting(key, value) VALUES (?1, ?2)",
+        rusqlite::params![KDBX_VOUCHED_CONTENT_HASH, &file.content_hash[..]],
+    )?;
+    Ok(())
+}
+
 fn write_kdbx_state_signature(
     tx: &rusqlite::Transaction<'_>,
     sig: &crate::KdbxStateSignature,

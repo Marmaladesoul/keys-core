@@ -77,6 +77,14 @@ const CONSTRAINED_MAX_MEMORY_BYTES: u64 = 64 * MIB;
 /// estimate, as a change within one family is on its work.
 const MEMORY_HARD_FLOOR_BYTES: u64 = 19 * MIB;
 
+/// The fewest AES-KDF rounds a peer's settings may have for a user to be
+/// asked to adopt them ([`KdfCost::below_floor`]): `KeePass`'s long-standing
+/// default. Fewer derive in milliseconds.
+const PEER_AES_KDF_FLOOR_ROUNDS: u64 = 60_000;
+
+/// Domain separation for [`KdfCost::id`].
+const COST_ID_CONTEXT: &str = "keys-engine kdf cost id v1";
+
 /// The work a KDBX envelope's KDF demands: its [`KdfParams`] with the
 /// salt / transform seed cleared. Two envelopes with equal `KdfCost`
 /// take the same derivation work to open, whatever their salts.
@@ -175,6 +183,30 @@ impl KdfCost {
             }),
             _ => None,
         }
+    }
+
+    /// Whether this cost is under the strength floor a peer's changed
+    /// settings must meet for a user to be asked to adopt them: Argon2 with
+    /// less than 19 MiB of memory (OWASP's minimum), or AES-KDF with fewer
+    /// than 60,000 rounds. A KDF this build doesn't model is never under it;
+    /// it goes past every ceiling instead ([`Self::exceeds`]).
+    #[must_use]
+    pub fn below_floor(&self) -> bool {
+        match &self.0 {
+            KdfParams::Argon2 { memory_bytes, .. } => *memory_bytes < MEMORY_HARD_FLOOR_BYTES,
+            KdfParams::AesKdf { rounds, .. } => *rounds < PEER_AES_KDF_FLOOR_ROUNDS,
+            _ => false,
+        }
+    }
+
+    /// A digest naming this cost: equal costs have equal ids, and different
+    /// costs different ones. For remembering a cost (a user's decline)
+    /// without keeping its parameters. It digests the parameters' derived
+    /// debug form, salt cleared, so it is stable within a build; a build
+    /// whose form changed would name a remembered cost afresh.
+    #[must_use]
+    pub fn id(&self) -> [u8; 32] {
+        blake3::derive_key(COST_ID_CONTEXT, format!("{:?}", self.0).as_bytes())
     }
 
     /// Whether deriving at this cost goes past `ceiling` — or can't be
@@ -752,5 +784,23 @@ mod tests {
             KdfCost::aes_kdf(6_000_000).to_string(),
             "AES-KDF (6,000,000 rounds)"
         );
+    }
+
+    #[test]
+    fn the_floor_is_19_mib_of_argon2_or_60000_aes_kdf_rounds() {
+        assert!(argon2id(MEMORY_HARD_FLOOR_BYTES - 1, 10).below_floor());
+        assert!(!argon2id(MEMORY_HARD_FLOOR_BYTES, 1).below_floor());
+        assert!(KdfCost::aes_kdf(PEER_AES_KDF_FLOOR_ROUNDS - 1).below_floor());
+        assert!(!KdfCost::aes_kdf(PEER_AES_KDF_FLOOR_ROUNDS).below_floor());
+    }
+
+    #[test]
+    fn a_cost_id_names_the_settings_and_not_the_salt() {
+        let one = KdfCost::of(&argon2(&[1; 32], 64 * MIB));
+        let resalted = KdfCost::of(&argon2(&[2; 32], 64 * MIB));
+        let other = KdfCost::of(&argon2(&[1; 32], 65 * MIB));
+        assert_eq!(one.id(), resalted.id());
+        assert_ne!(one.id(), other.id());
+        assert_ne!(KdfCost::aes_kdf(60_000).id(), KdfCost::aes_kdf(60_001).id());
     }
 }

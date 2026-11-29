@@ -180,3 +180,23 @@ fn a_removed_tap_hears_nothing() {
     f.save();
     assert_eq!(f.heard(), Vec::new());
 }
+
+#[test]
+fn a_file_still_as_last_vouched_is_reported_again_on_request() {
+    let f = fixture();
+    assert!(f.engine.vouch_current_file(&f.kdbx_path).expect("vouch"));
+    assert_eq!(f.heard(), vec![f.on_disk()]);
+}
+
+#[test]
+fn a_file_changed_since_it_was_vouched_is_not_reported() {
+    let f = fixture();
+    let mut external = unlock(&f.kdbx_path);
+    let root = external.vault().root.id;
+    external
+        .add_entry(root, NewEntry::new("added elsewhere"))
+        .expect("add");
+    std::fs::write(&f.kdbx_path, external.save_to_bytes().expect("bytes")).expect("write");
+    assert!(!f.engine.vouch_current_file(&f.kdbx_path).expect("vouch"));
+    assert_eq!(f.heard(), Vec::new());
+}
