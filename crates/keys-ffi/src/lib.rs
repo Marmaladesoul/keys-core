@@ -86,8 +86,8 @@ pub use pairing::{
 pub use protector::{VaultFieldProtector, VaultProtectorError};
 pub use test_vault::mark_test_vault_file;
 pub use totp::{
-    TotpAlgorithm, TotpParams, totp_base32_decode, totp_generate_code, totp_parse_uri,
-    totp_progress, totp_seconds_remaining,
+    TotpAlgorithm, TotpFfiError, TotpParams, totp_base32_decode, totp_generate_code,
+    totp_parse_keepassxc, totp_parse_uri, totp_progress, totp_seconds_remaining,
 };
 pub use vault_create::{create_vault, create_vault_deterministic};
 

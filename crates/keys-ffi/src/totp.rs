@@ -70,12 +70,38 @@ impl From<eng::TotpParams> for TotpParams {
     }
 }
 
+/// Why a TOTP code can't be generated. Mirrors [`keys_engine::TotpError`],
+/// whose message it carries.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum TotpFfiError {
+    /// `digits` is outside [`keys_engine::totp::DIGITS`].
+    #[error("{}", eng::TotpError::DigitsOutOfRange { digits: *digits })]
+    DigitsOutOfRange {
+        /// The rejected code length.
+        digits: u32,
+    },
+}
+
+impl From<eng::TotpError> for TotpFfiError {
+    fn from(e: eng::TotpError) -> Self {
+        match e {
+            eng::TotpError::DigitsOutOfRange { digits } => Self::DigitsOutOfRange { digits },
+        }
+    }
+}
+
 /// Generate a TOTP code for the given `unix_seconds`.
+///
+/// # Errors
+///
+/// [`TotpFfiError::DigitsOutOfRange`] when `params.digits` is outside
+/// [`keys_engine::totp::DIGITS`]. The record can carry any `u32`, so this
+/// is checked here rather than trusted.
 #[uniffi::export]
-#[must_use]
-pub fn totp_generate_code(params: TotpParams, unix_seconds: u64) -> String {
+pub fn totp_generate_code(params: TotpParams, unix_seconds: u64) -> Result<String, TotpFfiError> {
     let engine_params: eng::TotpParams = params.into();
-    eng::totp_generate_code(&engine_params, unix_seconds)
+    Ok(eng::totp_generate_code(&engine_params, unix_seconds)?)
 }
 
 /// Seconds remaining until the current TOTP code expires.
@@ -99,6 +125,18 @@ pub fn totp_parse_uri(uri: &str) -> Option<TotpParams> {
     eng::totp_parse_uri(uri).map(Into::into)
 }
 
+/// Parse the `KeePassXC` `TOTP Seed` + optional `TOTP Settings`
+/// (`<period>;<digits>`) pair into [`TotpParams`]. `None` when the seed
+/// isn't base32 or the digits aren't a number in
+/// [`keys_engine::totp::DIGITS`]. See [`keys_engine::totp::parse_keepassxc`].
+// uniffi hands an optional string over owned; it can't lend an `Option<&str>`.
+#[allow(clippy::needless_pass_by_value)]
+#[uniffi::export]
+#[must_use]
+pub fn totp_parse_keepassxc(seed: &str, settings: Option<String>) -> Option<TotpParams> {
+    eng::totp_parse_keepassxc(seed, settings.as_deref()).map(Into::into)
+}
+
 /// Decode a base32 string (RFC 4648).
 #[uniffi::export]
 #[must_use]
@@ -120,7 +158,36 @@ mod tests {
             issuer: String::new(),
             account_name: String::new(),
         };
-        assert_eq!(totp_generate_code(params, 59), "94287082");
+        assert_eq!(totp_generate_code(params, 59).unwrap(), "94287082");
+    }
+
+    #[test]
+    fn ffi_generate_refuses_digits_out_of_range_as_an_error() {
+        for digits in [5, 11, 32, u32::MAX] {
+            let params = TotpParams {
+                secret: b"12345678901234567890".to_vec(),
+                algorithm: TotpAlgorithm::Sha1,
+                digits,
+                period: 30,
+                issuer: String::new(),
+                account_name: String::new(),
+            };
+            assert!(
+                matches!(
+                    totp_generate_code(params, 59),
+                    Err(TotpFfiError::DigitsOutOfRange { digits: d }) if d == digits
+                ),
+                "digits={digits}"
+            );
+        }
+    }
+
+    #[test]
+    fn ffi_parsers_refuse_digits_out_of_range() {
+        assert!(totp_parse_uri("otpauth://totp/x?secret=MZXW6&digits=32").is_none());
+        assert!(totp_parse_keepassxc("MZXW6", Some("30;32".into())).is_none());
+        let p = totp_parse_keepassxc("MZXW6", Some("60;8".into())).unwrap();
+        assert_eq!((p.period, p.digits), (60, 8));
     }
 
     #[test]
