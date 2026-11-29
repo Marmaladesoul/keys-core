@@ -110,6 +110,16 @@ impl FleetKey {
     }
 }
 
+impl FleetKey {
+    pub(crate) fn wrap(inner: kp::FleetKey) -> Arc<Self> {
+        Arc::new(Self { inner })
+    }
+
+    pub(crate) fn inner(&self) -> &kp::FleetKey {
+        &self.inner
+    }
+}
+
 // ─── the account's records ──────────────────────────────────────────────────
 
 #[uniffi::export]

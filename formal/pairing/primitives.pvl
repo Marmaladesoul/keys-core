@@ -143,14 +143,20 @@ fun confirm(tag): bitstring [data].
 
 (* A new device's public keys: signing, relay, vault, author id. *)
 fun deviceKeys(pkey, pkey, pkey, bitstring): bitstring [data].
-(* The pairing bundle: account identity and encryption private keys, the
-   recovery public key, the fleet document ticket and the fleet key. *)
+(* What the pairing bundle carries of the account: its identity and
+   encryption private keys, the recovery public key, the fleet document
+   ticket and the fleet key. *)
 fun bundle(skey, xsk, pkey, bitstring, aeadkey): bitstring [data].
 (* What a trusted device holds: the account identity key to sign an
-   enrolment with, and the bundle. *)
+   enrolment with, and what the bundle carries of the account. *)
 fun trustedSide(skey, bitstring): bitstring [data].
-(* The enrolment of a new device's keys, signed by the account identity key. *)
-fun enrolment(bitstring): bitstring [data].
+(* What an enrolment certifies: a new device's keys and the endpoint id the
+   pairing ran with, which the trusted device takes from the session, not
+   from the frame. Signed by the account identity key. *)
+fun enrolment(bitstring, ep): bitstring [data].
+(* The bundle's frame: the account's part and the new device's signed
+   enrolment. *)
+fun bundleFrame(bitstring, bitstring): bitstring [data].
 (* The frame a typing trusted device opens with when the new device
    displays. *)
 const opening: bitstring.
@@ -212,8 +218,10 @@ event DisplayRecorded(code, bitstring, bitstring, aeadkey, aeadkey).
 event TypeRecorded(code, bitstring, bitstring, aeadkey, aeadkey).
 
 (* Payloads. *)
-event KeysSent(code, bitstring, bitstring).
-event Enrolled(code, bitstring, bitstring).
+(* code, params, the new device's keys, the endpoint they were sent from
+   (KeysSent) or enrolled under (Enrolled). *)
+event KeysSent(code, bitstring, bitstring, ep).
+event Enrolled(code, bitstring, bitstring, ep).
 event BundleSent(code, bitstring, bitstring).
 event Installed(code, bitstring, bitstring).
 event FriendshipSent(code, bitstring, bitstring).

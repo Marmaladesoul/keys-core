@@ -13,6 +13,10 @@
 #    carries its endpoint id and nothing to dial directly;
 #  - flipped: the new device shows the code and the other one calls it.
 #
+# What the session then carries (the new device's keys, the bundle) needs an
+# account and a fleet document: account-add-device.sh runs it between two
+# keyhole processes.
+#
 # Also pins: a wrong code costs one run and the next run is a fresh stream
 # on the same connection; and a stranger on the network who reaches the new
 # device first gets one failed run out of it, never a pairing, while the
@@ -23,7 +27,7 @@ set -euo pipefail
 source "$(dirname "$0")/pairing-common.inc"
 
 # Nearby: advertisement, approach, code, session.
-net --flow device-nearby --payload "opaque bundle"
+net --flow device-nearby
 expect "new: listening role=type kind=device"
 # A fresh loopback node has no relay: version and endpoint id, nothing else.
 expect "new: advertising service=_keys-pair._udp txt-keys=v,id"
@@ -32,8 +36,6 @@ expect "trusted: approach accepted"
 expect "new: approached by=trusted"
 expect "trusted: verified kind=device"
 expect "new: verified kind=device"
-expect "session: type-to-display ok"
-expect "session: display-to-type ok"
 expect "result: verified"
 no_code_in_output
 

@@ -2304,22 +2304,34 @@ mod tests {
         // first.
         run.allow_session_frames();
         incoming.stream.allow_session_frames();
-        run.send(typing_session.seal(b"new device keys").unwrap())
-            .await
-            .unwrap();
+        run.send(
+            typing_session
+                .seal(keys_pairing::FrameKind::DeviceKeys, b"new device keys")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         let frame = incoming.stream.receive(WAIT_MS).await.unwrap();
         assert_eq!(
-            &**display_session.open(new_id, &frame).unwrap(),
+            &**display_session
+                .open(new_id, keys_pairing::FrameKind::DeviceKeys, &frame)
+                .unwrap(),
             b"new device keys"
         );
         incoming
             .stream
-            .send(display_session.seal(b"the bundle").unwrap())
+            .send(
+                display_session
+                    .seal(keys_pairing::FrameKind::Bundle, b"the bundle")
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let frame = run.receive(WAIT_MS).await.unwrap();
         assert_eq!(
-            &**typing_session.open(trusted_id, &frame).unwrap(),
+            &**typing_session
+                .open(trusted_id, keys_pairing::FrameKind::Bundle, &frame)
+                .unwrap(),
             b"the bundle"
         );
     }

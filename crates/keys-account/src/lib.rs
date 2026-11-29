@@ -7,6 +7,8 @@
 //! [`keys_pairing::keys`], because pairing binds them; this crate holds what
 //! sits on top:
 //!
+//! - [`add_device`]: what travels down a device pairing's verified
+//!   session: the new device's keys one way, the pairing bundle the other.
 //! - [`mod@recovery_code`]: the recovery secret written out for a person to
 //!   record, and read back, with check characters that point at a typo.
 //! - [`enrolment`]: the account-signed statement that makes a device one of
@@ -20,6 +22,7 @@
 //!   the roster, tombstones, vault index, holdings and settings, and how a
 //!   reader reduces its entries to one view of the account.
 
+pub mod add_device;
 pub mod enrolment;
 pub mod fleet;
 pub mod recovery_code;
@@ -29,6 +32,7 @@ pub mod vault_head;
 #[cfg(test)]
 mod test_support;
 
+pub use add_device::{AddDeviceError, NewDevice, PairingBundle, ThisDevice};
 pub use enrolment::{DeviceEnrolment, EnrolmentError};
 pub use recovery_code::{
     RecoveryCodeError, check_recovery_code, parse_recovery_code, recovery_code,

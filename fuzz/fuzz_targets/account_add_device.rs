@@ -1,0 +1,197 @@
+//! Fuzz target for Add Device's two payloads, the new device's keys and the
+//! bundle, which a verified session carries from a peer that knew the code.
+//!
+//! The first byte picks the payload:
+//! - The new device's keys, sealed by the typing side of a real device
+//!   pairing and opened by the trusted device: it opens exactly when it is
+//!   the format, and then names the bytes sent and the session's peer. The
+//!   trusted device then enrols what it opened; if the keys can be enrolled,
+//!   the bundle it sends opens on the new device as that device's.
+//! - The bundle, as bytes of the fuzzer's own or a genuine bundle altered:
+//!   whatever opens carries the identity of the account that signed the
+//!   enrolment, and the enrolment of this device, byte for byte.
+//!
+//! A panic is a bug.
+
+#![no_main]
+
+#[path = "common.rs"]
+mod common;
+
+use std::sync::OnceLock;
+
+use keys_account::add_device::{
+    self, AddDeviceError, DEVICE_KEYS_BYTES, NewDevice, PAYLOAD_VERSION, ThisDevice,
+};
+use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, FrameKind, Outcome, VerifiedSession};
+use libfuzzer_sys::fuzz_target;
+
+use common::{DISPLAY_ENDPOINT, TYPE_ENDPOINT, open_pair};
+
+/// Seed for the scripted random stream, so the account, the fleet key and
+/// the new device are the same on every run.
+const SEED: &[u8] = b"keys-account fuzz: add device";
+/// A selector that opens a device pairing (see `common::credentials`).
+const DEVICE_PAIRING: u8 = 0;
+/// A fleet ticket's stand-in: printable ASCII, as tickets are written.
+const TICKET: &[u8] = b"docaaacfleetticket";
+
+struct Fixture {
+    account: AccountKeys,
+    fleet_key: FleetKey,
+    this_device: ThisDevice,
+    /// A genuine bundle's payload for `this_device`, and its enrolment.
+    genuine: Vec<u8>,
+    enrolment: Vec<u8>,
+}
+
+static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+
+/// Both sides of a verified device pairing: (trusted, new).
+fn device_sessions() -> (Box<VerifiedSession>, Box<VerifiedSession>) {
+    let mut pair = open_pair(DEVICE_PAIRING);
+    let reply = pair.reply();
+    let confirm = pair.display.handle(TYPE_ENDPOINT, &reply).expect("handle");
+    let finish = pair.typing.handle(
+        DISPLAY_ENDPOINT,
+        &confirm.reply.expect("a Reply is answered with a Confirm"),
+    );
+    match (confirm.outcome, finish.outcome) {
+        (Outcome::Verified(trusted), Outcome::Verified(new)) => (trusted, new),
+        other => panic!("an honest device pairing verifies, got {other:?}"),
+    }
+}
+
+fn fixture() -> &'static Fixture {
+    FIXTURE.get_or_init(|| {
+        keys_pairing::script_random_for_fuzzing(SEED);
+        let (account, _) = AccountKeys::generate().expect("scripted random");
+        let fleet_key = FleetKey::generate().expect("scripted random");
+        let keys = DeviceKeys::generate()
+            .expect("scripted random")
+            .public_keys();
+        // The author id is an Ed25519 key; another device's signing key
+        // stands in for it.
+        let author_id = DeviceKeys::generate()
+            .expect("scripted random")
+            .public_keys()
+            .signing;
+        let this_device = ThisDevice {
+            keys,
+            endpoint_id: TYPE_ENDPOINT,
+            author_id,
+        };
+        let (mut trusted, mut new) = device_sessions();
+        let frame = add_device::send_device_keys(&mut new, &keys, &author_id).expect("send");
+        let new_device =
+            add_device::open_device_keys(&mut trusted, TYPE_ENDPOINT, &frame).expect("open");
+        let (enrolment, frame) =
+            add_device::send_bundle(&mut trusted, &account, &fleet_key, TICKET, new_device)
+                .expect("the fixture's keys enrol");
+        let genuine = new
+            .open(DISPLAY_ENDPOINT, FrameKind::Bundle, &frame)
+            .expect("the bundle opens")
+            .to_vec();
+        Fixture {
+            account,
+            fleet_key,
+            this_device,
+            genuine,
+            enrolment: enrolment.to_bytes().to_vec(),
+        }
+    })
+}
+
+fn key_at(bytes: &[u8], field: usize) -> [u8; PUBLIC_KEY_BYTES] {
+    // After the version byte.
+    let start = 1 + field * PUBLIC_KEY_BYTES;
+    bytes[start..start + PUBLIC_KEY_BYTES]
+        .try_into()
+        .expect("a key's bytes")
+}
+
+fn device_keys_payload(fixture: &Fixture, payload: &[u8]) {
+    let (mut trusted, mut new) = device_sessions();
+    let Ok(frame) = new.seal(FrameKind::DeviceKeys, payload) else {
+        return;
+    };
+    let opened = add_device::open_device_keys(&mut trusted, TYPE_ENDPOINT, &frame);
+    let well_formed = payload.len() == DEVICE_KEYS_BYTES && payload[0] == PAYLOAD_VERSION;
+    let new_device: NewDevice = match opened {
+        Ok(new_device) => new_device,
+        Err(error) => {
+            assert!(!well_formed, "a device's keys didn't open: {error:?}");
+            assert!(matches!(error, AddDeviceError::Malformed));
+            return;
+        }
+    };
+    assert!(well_formed, "something not a device's keys opened");
+    let keys = new_device.keys();
+    assert_eq!(keys.signing, key_at(payload, 0));
+    assert_eq!(keys.relay, key_at(payload, 1));
+    assert_eq!(keys.vault, key_at(payload, 2));
+    assert_eq!(new_device.author_id(), key_at(payload, 3));
+    assert_eq!(new_device.endpoint_id(), TYPE_ENDPOINT);
+    let this_device = ThisDevice {
+        keys,
+        endpoint_id: TYPE_ENDPOINT,
+        author_id: new_device.author_id(),
+    };
+    let sent = add_device::send_bundle(
+        &mut trusted,
+        &fixture.account,
+        &fixture.fleet_key,
+        TICKET,
+        new_device,
+    );
+    let (enrolment, frame) = match sent {
+        Ok(sent) => sent,
+        Err(error) => {
+            assert!(matches!(error, AddDeviceError::UnusableKeys), "{error:?}");
+            return;
+        }
+    };
+    let bundle = add_device::open_bundle(&mut new, DISPLAY_ENDPOINT, &frame, &this_device)
+        .expect("an enrolled device's bundle opens on it");
+    assert_eq!(bundle.enrolment.to_bytes(), enrolment.to_bytes());
+    assert_eq!(bundle.fleet_ticket.as_slice(), TICKET);
+}
+
+fn bundle_payload(fixture: &Fixture, candidate: &[u8]) {
+    let Ok(bundle) = add_device::read_bundle(candidate, &fixture.this_device) else {
+        return;
+    };
+    // Only the account can sign this device's enrolment, so whatever opens
+    // carries the account's identity, and names this device as the account
+    // enrolled it. The rest of the bundle (the account's other keys, the
+    // fleet key, the ticket) the enrolment doesn't cover: the session's AEAD
+    // is what vouches for them, and this reads the payload without one.
+    assert_eq!(
+        bundle.account.identity_public_key(),
+        fixture.account.identity_public_key(),
+        "a bundle opened with another account's identity"
+    );
+    assert_eq!(bundle.enrolment.to_bytes().as_slice(), fixture.enrolment);
+}
+
+fuzz_target!(|data: &[u8]| {
+    let fixture = fixture();
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    match mode % 3 {
+        0 => device_keys_payload(fixture, rest),
+        1 => bundle_payload(fixture, rest),
+        _ => {
+            // XOR the input over the genuine bundle, then cut or pad it to
+            // the input's length if that differs.
+            let mut altered = fixture.genuine.clone();
+            for (byte, mask) in altered.iter_mut().zip(rest) {
+                *byte ^= mask;
+            }
+            altered.resize(rest.len().max(1).min(2 * fixture.genuine.len()), 0);
+            bundle_payload(fixture, &altered);
+        }
+    }
+});

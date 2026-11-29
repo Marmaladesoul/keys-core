@@ -25,7 +25,8 @@
 //! **Secrets that cross the seam**, as plain values the client must not log:
 //! the displayed code ([`PairingDisplaySheet::shown_code`]), the typed code
 //! ([`PairingTypeSheet::submit_code`]), and every session payload in the
-//! clear ([`PairingSession::seal`], [`PairingSession::open`]). Rust can't
+//! clear ([`PairingSession::seal`], [`PairingSession::open`], and the fleet
+//! ticket of a device pairing's bundle, in `add_device`). Rust can't
 //! wipe the copies the foreign side holds.
 
 // uniffi exports take owned arguments.
@@ -76,6 +77,32 @@ pub enum PairingFfiError {
     /// typing side (which proves the typing side verified it).
     #[error("the session can't send until the other side has spoken")]
     SessionAwaitingPeer,
+    /// A frame from the peer opened but carried another kind of payload
+    /// than the one expected: in a device pairing, the other side is playing
+    /// the same part as this one. The session refuses everything from now
+    /// on.
+    #[error("the session frame carried another kind of payload than expected")]
+    SessionUnexpectedFrame,
+    /// A frame of the other kind of pairing's: a device pairing's frame in a
+    /// Person pairing's session, or the reverse. Nothing changed.
+    #[error("that kind of frame doesn't belong in this kind of pairing")]
+    SessionWrongPairingKind,
+    /// A device pairing's frame of the right kind whose payload isn't one.
+    #[error("the frame's payload is not well formed")]
+    AddDeviceMalformed,
+    /// The new device's keys can't be enrolled.
+    #[error("the new device's keys can't be enrolled")]
+    AddDeviceUnusableKeys,
+    /// The bundle's enrolment isn't signed by the bundle's account.
+    #[error("the bundle's enrolment isn't signed by its account")]
+    AddDeviceNotSignedByAccount,
+    /// The bundle's enrolment is of some other device.
+    #[error("the bundle's enrolment is not of this device")]
+    AddDeviceNotThisDevice,
+    /// The fleet ticket is empty, too long or not printable ASCII. Nothing
+    /// was sent.
+    #[error("the fleet ticket can't go in a bundle")]
+    AddDeviceInvalidTicket,
 }
 
 impl From<kp::PairingError> for PairingFfiError {
@@ -97,11 +124,13 @@ impl From<kp::SessionError> for PairingFfiError {
             kp::SessionError::Exhausted => Self::SessionExhausted,
             kp::SessionError::PayloadTooLarge => Self::SessionPayloadTooLarge,
             kp::SessionError::AwaitingPeer => Self::SessionAwaitingPeer,
+            kp::SessionError::UnexpectedFrame => Self::SessionUnexpectedFrame,
+            kp::SessionError::WrongPairingKind => Self::SessionWrongPairingKind,
         }
     }
 }
 
-fn key32(bytes: &[u8]) -> Result<[u8; kp::keys::PUBLIC_KEY_BYTES], PairingFfiError> {
+pub(crate) fn key32(bytes: &[u8]) -> Result<[u8; kp::keys::PUBLIC_KEY_BYTES], PairingFfiError> {
     key32_or(bytes, PairingFfiError::InvalidKeyLength)
 }
 
@@ -172,6 +201,31 @@ pub struct PairingDevicePublicKeys {
     pub vault: Vec<u8>,
 }
 
+impl From<kp::DevicePublicKeys> for PairingDevicePublicKeys {
+    fn from(keys: kp::DevicePublicKeys) -> Self {
+        Self {
+            signing: keys.signing.to_vec(),
+            relay: keys.relay.to_vec(),
+            vault: keys.vault.to_vec(),
+        }
+    }
+}
+
+impl PairingDevicePublicKeys {
+    /// The keys as the core takes them, or `wrong_length()` for one that
+    /// isn't 32 bytes.
+    pub(crate) fn to_core<E>(
+        &self,
+        wrong_length: impl Fn() -> E,
+    ) -> Result<kp::DevicePublicKeys, E> {
+        Ok(kp::DevicePublicKeys {
+            signing: key32_or(&self.signing, wrong_length())?,
+            relay: key32_or(&self.relay, wrong_length())?,
+            vault: key32_or(&self.vault, wrong_length())?,
+        })
+    }
+}
+
 /// An account's keys. The private halves stay on the Rust side.
 #[derive(uniffi::Object)]
 pub struct PairingAccountKeys {
@@ -236,12 +290,7 @@ impl PairingDeviceKeys {
 
     #[must_use]
     pub fn public_keys(&self) -> PairingDevicePublicKeys {
-        let keys = self.inner.public_keys();
-        PairingDevicePublicKeys {
-            signing: keys.signing.to_vec(),
-            relay: keys.relay.to_vec(),
-            vault: keys.vault.to_vec(),
-        }
+        self.inner.public_keys().into()
     }
 }
 
@@ -760,7 +809,27 @@ pub enum PairingKindFfi {
     Person,
 }
 
-/// A pairing's verified session: carries opaque payloads both ways.
+/// What a Person pairing's session frame carries. A device pairing's
+/// frames go through the Add Device methods (`add_device`) instead, which
+/// parse each one.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingPayloadKind {
+    /// A friendship's bootstrap, from the inviter.
+    Friendship,
+    /// The invitee's answer to it.
+    Profile,
+}
+
+impl From<PairingPayloadKind> for kp::FrameKind {
+    fn from(kind: PairingPayloadKind) -> Self {
+        match kind {
+            PairingPayloadKind::Friendship => Self::Friendship,
+            PairingPayloadKind::Profile => Self::Profile,
+        }
+    }
+}
+
+/// A pairing's verified session: carries typed payloads both ways.
 #[derive(uniffi::Object)]
 pub struct PairingSession {
     inner: Mutex<kp::VerifiedSession>,
@@ -771,6 +840,10 @@ impl PairingSession {
     /// a pin may name.
     pub(crate) fn verified_peer_account(&self) -> Option<kp::AccountPublicKeys> {
         lock(&self.inner).peer_account()
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, kp::VerifiedSession> {
+        lock(&self.inner)
     }
 }
 
@@ -798,32 +871,47 @@ impl PairingSession {
         lock(&self.inner).peer_confirmed()
     }
 
-    /// Seals `payload` as the next frame to send.
+    /// Seals `payload` as the next frame to send, a frame of `kind`. Person
+    /// pairings only.
     ///
     /// # Errors
+    /// [`PairingFfiError::SessionWrongPairingKind`] in a device pairing;
     /// [`PairingFfiError::SessionAwaitingPeer`] on the displaying side before
     /// this session has opened a frame from the typing side;
     /// [`PairingFfiError::SessionExhausted`];
     /// [`PairingFfiError::SessionPayloadTooLarge`]; or
     /// [`PairingFfiError::FrameRejected`] if the session is spoilt.
-    pub fn seal(&self, payload: Vec<u8>) -> Result<Vec<u8>, PairingFfiError> {
+    pub fn seal(
+        &self,
+        kind: PairingPayloadKind,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, PairingFfiError> {
         let payload = zeroize::Zeroizing::new(payload);
-        Ok(lock(&self.inner).seal(&payload)?)
+        Ok(lock(&self.inner).seal(kind.into(), &payload)?)
     }
 
     /// Opens the next frame received, given `sender`, the endpoint id the
-    /// transport authenticated it as.
+    /// transport authenticated it as, expecting a frame of `expected`.
+    /// Person pairings only.
     ///
     /// # Errors
-    /// [`PairingFfiError::InvalidKeyLength`] for a malformed endpoint id.
+    /// [`PairingFfiError::InvalidKeyLength`] for a malformed endpoint id;
+    /// [`PairingFfiError::SessionWrongPairingKind`] in a device pairing.
+    /// [`PairingFfiError::SessionUnexpectedFrame`] for a frame of another
+    /// kind, after which the session refuses everything.
     /// [`PairingFfiError::SessionWrongSender`] for a message from anyone but
     /// the session's peer and [`PairingFfiError::SessionNotAFrame`] for one
     /// that isn't a session frame: neither touches the session.
     /// [`PairingFfiError::FrameRejected`] for a frame from the peer that is
     /// anything but the next one, intact; after one such rejection the
     /// session refuses everything.
-    pub fn open(&self, sender: Vec<u8>, frame: Vec<u8>) -> Result<Vec<u8>, PairingFfiError> {
-        let plaintext = lock(&self.inner).open(key32(&sender)?, &frame)?;
+    pub fn open(
+        &self,
+        sender: Vec<u8>,
+        expected: PairingPayloadKind,
+        frame: Vec<u8>,
+    ) -> Result<Vec<u8>, PairingFfiError> {
+        let plaintext = lock(&self.inner).open(key32(&sender)?, expected.into(), &frame)?;
         Ok(plaintext.to_vec())
     }
 }

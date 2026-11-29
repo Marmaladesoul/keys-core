@@ -1,0 +1,713 @@
+//! `account-fleet-create`, `account-pair-trusted`, `account-pair-new` and
+//! `account-fleet-read`: Add Device end to end, one device per keyhole
+//! process.
+//!
+//! A directory stands in for one device: its secure storage (the stored
+//! forms, one file each, as `account-*` keeps them), its node's identity and
+//! document store, and what it keeps between fleet reads (the entries a read
+//! said to keep and the last sequence it wrote at). A later process opens
+//! the same device from it.
+//!
+//! The two pairing processes meet through a rendezvous directory, which
+//! plays the room they are in: the new device leaves its local-network
+//! advertisement there for the device already in the account to find, and
+//! the side that shows the code leaves it there for the person to read off
+//! and type on the other (`code`, owner-only). Neither ever prints it. Each
+//! side leaves a `<side>-done` file once it has read the fleet, and stays up
+//! until the other has, so each can fetch what the other wrote.
+//!
+//! The order is a client's: pair; then over the verified session the new
+//! device's keys go to the trusted device and the bundle comes back; the
+//! trusted device writes the new device's enrolment into the fleet document;
+//! the new device stores the account and fleet keys, joins the document with
+//! the bundle's ticket and writes the same enrolment as its first record,
+//! then what it says about itself and its name.
+//!
+//! Output is one `who: what` line per event, for scenarios to grep. Devices
+//! are named in it by the name records the fleet holds, so two processes
+//! name them alike.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use keys_ffi::keys_iroh_sync::{
+    DownloadPolicy, Identity, IrohNode, NodeConfig, PairingLink, PairingRole, PairingRunStream,
+    PairingTransportKind, PairingTxtEntry, bind_local_node_for_testing,
+    pairing_target_from_advertisement,
+};
+use keys_ffi::{
+    DeviceSyncKeys, DeviceVaultKey, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
+    PairingAccountKeys, PairingCredentials, PairingDeviceKeys, PairingDevicePublicKeys,
+    PairingDisplaySheet, PairingSession, PairingTypeSheet, fleet_entry_max_bytes,
+    fleet_entry_to_fetch, generate_pairing_account, read_fleet,
+};
+
+use crate::account::{
+    ACCOUNT_FILE, DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE,
+    make_secret_dir, read, store_device, write_secret,
+};
+use crate::account_net::{SYNC_POLL, SYNC_WAIT, sequence, unhex};
+use crate::pairing::kebab;
+use crate::pairing_net::{RunEnd, WAIT_MS, display_run, type_run};
+
+/// A device directory's files beyond the stored keys.
+const NODE_IDENTITY_FILE: &str = "node.identity";
+const FLEET_KEY_FILE: &str = "fleet.key";
+const FLEET_DOC_FILE: &str = "fleet.doc";
+const FLEET_KEPT_FILE: &str = "fleet.kept";
+const FLEET_SEQUENCE_FILE: &str = "fleet.sequence";
+const BLOB_DIR: &str = "node-blobs";
+const DOC_DIR: &str = "node-docs";
+
+/// A rendezvous directory's files.
+const ADVERT_FILE: &str = "advert";
+const CODE_FILE: &str = "code";
+const TRUSTED_DONE_FILE: &str = "trusted-done";
+const NEW_DONE_FILE: &str = "new-done";
+/// What a file being written is called until it is whole.
+const PARTIAL_SUFFIX: &str = ".partial";
+
+/// Where the scripted "local network" resolves the advertised device.
+const LOOPBACK_IP: &str = "127.0.0.1";
+/// How many devices the fleet holds once the new one has joined.
+const PAIRED_FLEET_DEVICES: usize = 2;
+/// The bytes of a length in the kept-entries file.
+const LENGTH_BYTES: usize = 4;
+
+/// The vault the account starts with, and how it looks.
+const VAULT_ID: [u8; 16] = [0x7a; 16];
+const VAULT_FIRST_EPOCH: u64 = 1;
+const VAULT_NAME: &str = "Family";
+const VAULT_ICON: &str = "house";
+const VAULT_COLOUR: u32 = 0x002a_7ab0;
+
+/// What each side says about itself.
+const TRUSTED_PLATFORM: &str = "macos";
+const NEW_PLATFORM: &str = "android";
+/// A record's timestamps, which these runs don't look at.
+const SCRIPTED_TIME: u64 = 1;
+
+const DEVICE: PairingTransportKind = PairingTransportKind::Device;
+
+// ─── one device, kept in a directory ────────────────────────────────────────
+
+/// A device opened from its directory: its keys and a node on the loopback
+/// interface over its own stores.
+struct Device {
+    dir: PathBuf,
+    name: &'static str,
+    node: Arc<IrohNode>,
+    sync_keys: Arc<DeviceSyncKeys>,
+    public_keys: PairingDevicePublicKeys,
+    author: Vec<u8>,
+}
+
+impl Device {
+    /// A new device in a fresh directory: its keys and its node's identity,
+    /// stored.
+    async fn create(dir: &Path, name: &'static str) -> Result<Self> {
+        make_secret_dir(dir)?;
+        store_device(dir, &PairingDeviceKeys::generate()?)?;
+        write_secret(
+            dir,
+            NODE_IDENTITY_FILE,
+            &Identity::generate().secret_key_bytes,
+        )?;
+        Self::open(dir, name).await
+    }
+
+    /// The device stored in `dir`, as a fresh process finds it.
+    async fn open(dir: &Path, name: &'static str) -> Result<Self> {
+        let sync_keys = DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?;
+        let vault = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+        let public_keys = PairingDevicePublicKeys {
+            signing: sync_keys.signing_public_key(),
+            relay: sync_keys.relay_public_key(),
+            vault: vault.public_key(),
+        };
+        let node = bind_local_node_for_testing(NodeConfig {
+            identity: Identity {
+                secret_key_bytes: read(dir, NODE_IDENTITY_FILE)?,
+            },
+            blob_dir: dir.join(BLOB_DIR).to_string_lossy().into_owned(),
+            doc_dir: dir.join(DOC_DIR).to_string_lossy().into_owned(),
+            relay_urls: Vec::new(),
+        })
+        .await?;
+        let author = unhex(&node.author_id().await?)?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            name,
+            node,
+            sync_keys,
+            public_keys,
+            author,
+        })
+    }
+
+    fn device_id(&self) -> &[u8] {
+        &self.public_keys.signing
+    }
+}
+
+/// The account's fleet document as a device keeps it, with what it kept
+/// from its last read and the last sequence it wrote at.
+struct Fleet {
+    identity: Vec<u8>,
+    key: Arc<FleetKey>,
+    doc: String,
+    kept: Vec<FleetEntryRecord>,
+    last_sequence: Option<u64>,
+}
+
+impl Fleet {
+    /// The fleet a device directory holds, read back by a fresh process.
+    fn open(dir: &Path) -> Result<Self> {
+        let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+        let last_sequence = String::from_utf8(read(dir, FLEET_SEQUENCE_FILE)?)?
+            .trim()
+            .parse()
+            .context("the stored sequence")?;
+        Ok(Self {
+            identity: account.public_keys().identity,
+            key: FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?,
+            doc: String::from_utf8(read(dir, FLEET_DOC_FILE)?)?,
+            kept: decode_kept(&read(dir, FLEET_KEPT_FILE)?)?,
+            last_sequence: Some(last_sequence),
+        })
+    }
+
+    /// Opens the fleet document from the device's own store.
+    async fn open_doc(&self, device: &Device) -> Result<()> {
+        if !device.node.open_existing_doc(self.doc.clone()).await? {
+            bail!("the fleet document isn't in this device's store");
+        }
+        Ok(())
+    }
+
+    /// Stores the fleet key and the document's id, once.
+    fn store_new(&self, dir: &Path) -> Result<()> {
+        write_secret(dir, FLEET_KEY_FILE, &self.key.stored_form())?;
+        write_secret(dir, FLEET_DOC_FILE, self.doc.as_bytes())
+    }
+
+    /// Stores what changes between reads.
+    fn store_progress(&self, dir: &Path) -> Result<()> {
+        write_whole(dir, FLEET_KEPT_FILE, &encode_kept(&self.kept))?;
+        let last = self.last_sequence.context("nothing was written")?;
+        write_whole(dir, FLEET_SEQUENCE_FILE, last.to_string().as_bytes())
+    }
+
+    /// Seals `record` at this device's next sequence and writes it.
+    async fn write(&mut self, device: &Device, record: FleetRecordInput) -> Result<()> {
+        let next = sequence(self.last_sequence)?;
+        self.last_sequence = Some(next);
+        let sealed = device.sync_keys.seal_fleet_record(
+            self.key.clone(),
+            self.identity.clone(),
+            unhex(&self.doc)?,
+            next,
+            record,
+        )?;
+        device
+            .node
+            .set_entry(self.doc.clone(), sealed.key, sealed.value)
+            .await?;
+        Ok(())
+    }
+
+    /// The reader's contract: fetch every entry small enough to be a
+    /// record, from any author, read them with what was kept last time, and
+    /// keep what the read says to keep. An entry whose fetch fails is left
+    /// for the next read.
+    async fn read(&mut self, device: &Device) -> Result<FleetReadResult> {
+        let mut input = self.kept.clone();
+        for entry in device.node.list_entries(self.doc.clone()).await? {
+            if !fleet_entry_to_fetch(entry.size_bytes) {
+                continue;
+            }
+            if let Ok(value) = device
+                .node
+                .fetch_checked_blob(self.doc.clone(), entry.hash_hex, fleet_entry_max_bytes())
+                .await
+            {
+                input.push(FleetEntryRecord {
+                    author: unhex(&entry.author)?,
+                    key: entry.key,
+                    value,
+                });
+            }
+        }
+        let read = read_fleet(
+            self.identity.clone(),
+            self.key.clone(),
+            unhex(&self.doc)?,
+            input,
+        )?;
+        self.kept.clone_from(&read.kept);
+        Ok(read)
+    }
+
+    /// Reads until the fleet holds both paired devices, each with its name
+    /// and what it says about itself, and the vault with its look: what each
+    /// side writes takes a moment to sync across.
+    async fn read_paired(&mut self, device: &Device) -> Result<FleetReadResult> {
+        let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+        loop {
+            let read = self.read(device).await?;
+            if read.devices.len() == PAIRED_FLEET_DEVICES
+                && read
+                    .devices
+                    .iter()
+                    .all(|d| d.name.is_some() && d.info.is_some())
+                && !read.vaults.is_empty()
+                && read.vaults.iter().all(|v| v.look.is_some())
+            {
+                return Ok(read);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                print_view(device, &read);
+                bail!(
+                    "{}: the other device's records never synced across",
+                    device.name
+                );
+            }
+            tokio::time::sleep(SYNC_POLL).await;
+        }
+    }
+}
+
+fn enrolment_record(enrolment: Vec<u8>) -> FleetRecordInput {
+    FleetRecordInput::Enrolment { enrolment }
+}
+
+fn info_record(platform: &str) -> FleetRecordInput {
+    FleetRecordInput::DeviceInfo {
+        platform: platform.to_owned(),
+        paired_at: SCRIPTED_TIME,
+        last_seen: SCRIPTED_TIME,
+    }
+}
+
+fn name_record(device: &Device, name: &str) -> FleetRecordInput {
+    FleetRecordInput::DeviceName {
+        device_id: device.device_id().to_vec(),
+        name: name.to_owned(),
+    }
+}
+
+/// The fleet as `device` reads it. Devices go by their names; this device
+/// is marked.
+fn print_view(device: &Device, read: &FleetReadResult) {
+    let who = device.name;
+    let named = |id: &[u8]| {
+        read.devices
+            .iter()
+            .find(|d| d.enrolment.device_id == id)
+            .and_then(|d| d.name.clone())
+            .unwrap_or_else(|| "unnamed".to_owned())
+    };
+    for record in &read.devices {
+        let enrolment = &record.enrolment;
+        println!(
+            "{who}: device {} platform={} self={}",
+            named(&enrolment.device_id),
+            record.info.as_ref().map_or("-", |i| i.platform.as_str()),
+            ok_word(enrolment.device_id == device.device_id()),
+        );
+    }
+    for vault in &read.vaults {
+        let look = vault.look.as_ref();
+        println!(
+            "{who}: vault epoch={} name={} icon={}",
+            vault.epoch,
+            look.map_or("-", |l| l.name.as_str()),
+            look.map_or("-", |l| l.icon.as_str()),
+        );
+    }
+    for refusal in &read.refused {
+        println!(
+            "{who}: refused reason={}",
+            kebab(&format!("{:?}", refusal.reason))
+        );
+    }
+    let mut roster: Vec<String> = read
+        .roster
+        .device_ids()
+        .iter()
+        .map(|id| named(id))
+        .collect();
+    roster.sort_unstable();
+    println!("{who}: roster {}", roster.join(","));
+}
+
+fn ok_word(flag: bool) -> &'static str {
+    if flag { "yes" } else { "no" }
+}
+
+// ─── the verbs ──────────────────────────────────────────────────────────────
+
+/// `account-fleet-create`: a fresh account on a fresh device, with its
+/// fleet key and document, and the device's first records: its enrolment,
+/// what it says about itself, its name, and the account's first vault.
+pub async fn fleet_create(dir: &Path, name: &str) -> Result<()> {
+    let device = Device::create(dir, "trusted").await?;
+    let account = generate_pairing_account()?;
+    write_secret(dir, ACCOUNT_FILE, &account.keys.stored_form())?;
+    write_secret(
+        dir,
+        RECOVERY_CODE_FILE,
+        account.recovery_secret.recovery_code().as_bytes(),
+    )?;
+    let mut fleet = Fleet {
+        identity: account.keys.public_keys().identity,
+        key: FleetKey::generate()?,
+        doc: device.node.create_doc().await?,
+        kept: Vec::new(),
+        last_sequence: None,
+    };
+    fleet.store_new(dir)?;
+    let enrolment = account.keys.enrol_device(
+        device.public_keys.clone(),
+        device.node.pairing_endpoint_id(),
+        device.author.clone(),
+    )?;
+    write_secret(dir, ENROLMENT_FILE, &enrolment)?;
+    let vault_doc = unhex(&device.node.create_doc().await?)?;
+    let records = [
+        enrolment_record(enrolment),
+        info_record(TRUSTED_PLATFORM),
+        name_record(&device, name),
+        FleetRecordInput::VaultEpoch {
+            vault_epoch: account.keys.sign_vault_epoch(
+                VAULT_ID.to_vec(),
+                vault_doc,
+                VAULT_FIRST_EPOCH,
+            )?,
+        },
+        FleetRecordInput::VaultLook {
+            vault_id: VAULT_ID.to_vec(),
+            name: VAULT_NAME.to_owned(),
+            icon: VAULT_ICON.to_owned(),
+            colour_rgb: VAULT_COLOUR,
+        },
+    ];
+    for record in records {
+        fleet.write(&device, record).await?;
+    }
+    let read = fleet.read(&device).await?;
+    fleet.store_progress(dir)?;
+    print_view(&device, &read);
+    device.node.shutdown().await?;
+    Ok(())
+}
+
+/// `account-fleet-read`: the fleet as the device in `dir` holds it, read by
+/// a fresh process from its own stores. `forget_kept` reads without what the
+/// last read kept, from the document store alone.
+pub async fn fleet_read(dir: &Path, forget_kept: bool) -> Result<()> {
+    let device = Device::open(dir, "reopened").await?;
+    let mut fleet = Fleet::open(dir)?;
+    if forget_kept {
+        fleet.kept.clear();
+        println!("reopened: forgets what it kept");
+    }
+    fleet.open_doc(&device).await?;
+    let read = fleet.read(&device).await?;
+    print_view(&device, &read);
+    device.node.shutdown().await?;
+    Ok(())
+}
+
+/// `account-pair-trusted`: the device in `dir`, already in the account,
+/// finds the new device's advertisement in `rendezvous` and adds it.
+/// `flipped`: the new device shows the code and this one types it.
+pub async fn pair_trusted(dir: &Path, rendezvous: &Path, flipped: bool) -> Result<()> {
+    let device = Device::open(dir, "trusted").await?;
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let mut fleet = Fleet::open(dir)?;
+    fleet.open_doc(&device).await?;
+
+    let advert = read_advert(&wait_for(rendezvous, ADVERT_FILE).await?)?;
+    let target =
+        pairing_target_from_advertisement(advert.txt, vec![LOOPBACK_IP.to_owned()], advert.port)?;
+    // The link carries the session: it lives until this side is done.
+    let link = if flipped {
+        device.node.pairing_call(target, DEVICE).await?
+    } else {
+        device.node.pairing_approach(target, DEVICE).await?
+    };
+    let (session, stream) = if flipped {
+        println!("trusted: call accepted");
+        let sheet = PairingTypeSheet::open(
+            PairingCredentials::Device,
+            device.node.pairing_endpoint_id(),
+            link.peer_endpoint_id(),
+        )?;
+        let code = read_code(rendezvous).await?;
+        verified(type_run("trusted", &sheet, &link, code).await?)?
+    } else {
+        println!("trusted: approach accepted");
+        let sheet = PairingDisplaySheet::open(
+            PairingCredentials::Device,
+            device.node.pairing_endpoint_id(),
+        )?;
+        show_code(rendezvous, &sheet)?;
+        verified(display_run("trusted", &sheet, &link).await?)?
+    };
+    stream.allow_session_frames();
+    let peer = stream.peer_endpoint_id();
+    if flipped {
+        stream.send(session.send_opening()?).await?;
+        println!("trusted: sent opening");
+    }
+    let new_device = session.open_device_keys(peer, stream.receive(WAIT_MS).await?)?;
+    println!("trusted: opened device-keys");
+    let ticket = device.node.share_doc(fleet.doc.clone(), true).await?;
+    let sent = session.send_bundle(account, fleet.key.clone(), ticket, new_device)?;
+    stream.send(sent.frame).await?;
+    // The session's last frame from this side: finished, so it arrives
+    // whatever is closed next.
+    stream.finish(WAIT_MS).await?;
+    println!("trusted: sent bundle");
+    fleet
+        .write(&device, enrolment_record(sent.enrolment))
+        .await?;
+    println!("trusted: wrote enrolment");
+
+    let read = fleet.read_paired(&device).await?;
+    fleet.store_progress(dir)?;
+    print_view(&device, &read);
+    finish(&device, rendezvous, TRUSTED_DONE_FILE, NEW_DONE_FILE).await
+}
+
+/// `account-pair-new`: a new device, created in a fresh `dir`, advertises
+/// itself in `rendezvous` and is added to the account by the device that
+/// finds it. `flipped`: this device shows the code.
+pub async fn pair_new(dir: &Path, rendezvous: &Path, name: &str, flipped: bool) -> Result<()> {
+    let device = Device::create(dir, "new").await?;
+    let role = if flipped {
+        PairingRole::Display
+    } else {
+        PairingRole::Type
+    };
+    let listener = device.node.pairing_listen(role, DEVICE)?;
+    leave_advert(rendezvous, &device.node)?;
+    println!("new: advertising");
+    let link = listener.next_link().await?;
+    let (session, stream) = if flipped {
+        println!("new: called");
+        let sheet = PairingDisplaySheet::open(
+            PairingCredentials::Device,
+            device.node.pairing_endpoint_id(),
+        )?;
+        show_code(rendezvous, &sheet)?;
+        verified(display_run("new", &sheet, &link).await?)?
+    } else {
+        println!("new: approached");
+        let sheet = PairingTypeSheet::open(
+            PairingCredentials::Device,
+            device.node.pairing_endpoint_id(),
+            link.peer_endpoint_id(),
+        )?;
+        let code = read_code(rendezvous).await?;
+        verified(type_run("new", &sheet, &link, code).await?)?
+    };
+    stream.allow_session_frames();
+    let bundle = receive_bundle(&device, &link, &session, &stream, flipped).await?;
+    stream.finish(WAIT_MS).await?;
+
+    write_secret(dir, ACCOUNT_FILE, &bundle.account.stored_form())?;
+    write_secret(dir, ENROLMENT_FILE, &bundle.enrolment)?;
+    let doc = device
+        .node
+        .join_doc(
+            bundle.fleet_ticket,
+            DownloadPolicy::NothingExcept {
+                key_prefixes: Vec::new(),
+            },
+        )
+        .await?;
+    let mut fleet = Fleet {
+        identity: bundle.account.public_keys().identity,
+        key: bundle.fleet_key,
+        doc,
+        kept: Vec::new(),
+        last_sequence: None,
+    };
+    fleet.store_new(dir)?;
+    println!("new: joined fleet");
+    for record in [
+        enrolment_record(bundle.enrolment),
+        info_record(NEW_PLATFORM),
+        name_record(&device, name),
+    ] {
+        fleet.write(&device, record).await?;
+    }
+    println!("new: wrote enrolment");
+
+    let read = fleet.read_paired(&device).await?;
+    fleet.store_progress(dir)?;
+    print_view(&device, &read);
+    finish(&device, rendezvous, NEW_DONE_FILE, TRUSTED_DONE_FILE).await
+}
+
+/// The new device's half of the frames: its keys go over, the bundle comes
+/// back, checked against this device.
+async fn receive_bundle(
+    device: &Device,
+    link: &PairingLink,
+    session: &PairingSession,
+    stream: &PairingRunStream,
+    flipped: bool,
+) -> Result<keys_ffi::PairingBundleReceived> {
+    if flipped {
+        // Showing the code, this side speaks once the trusted device has.
+        session.open_opening(link.peer_endpoint_id(), stream.receive(WAIT_MS).await?)?;
+        println!("new: opened opening");
+    }
+    stream
+        .send(session.send_device_keys(device.public_keys.clone(), device.author.clone())?)
+        .await?;
+    println!("new: sent device-keys");
+    let bundle = session.open_bundle(
+        link.peer_endpoint_id(),
+        stream.receive(WAIT_MS).await?,
+        device.public_keys.clone(),
+        device.node.pairing_endpoint_id(),
+        device.author.clone(),
+    )?;
+    println!("new: opened bundle");
+    Ok(bundle)
+}
+
+fn verified(end: RunEnd) -> Result<(Arc<PairingSession>, Arc<PairingRunStream>)> {
+    match end {
+        RunEnd::Verified { session, stream } => Ok((session, stream)),
+        RunEnd::Failed | RunEnd::DeadEnd => bail!("the pairing didn't verify"),
+    }
+}
+
+/// Says this side is done, and stays up until the other is, so the other
+/// can still fetch what this one wrote.
+async fn finish(device: &Device, rendezvous: &Path, mine: &str, theirs: &str) -> Result<()> {
+    write_whole(rendezvous, mine, b"")?;
+    wait_for(rendezvous, theirs).await?;
+    device.node.shutdown().await?;
+    println!("{}: done dir={}", device.name, device.dir.display());
+    Ok(())
+}
+
+// ─── the rendezvous ─────────────────────────────────────────────────────────
+
+/// The new device's local-network advertisement, as a browser resolves it.
+struct Advert {
+    port: u16,
+    txt: Vec<PairingTxtEntry>,
+}
+
+/// Leaves the advertisement: its port, then one `name value` line per TXT
+/// entry.
+fn leave_advert(rendezvous: &Path, node: &IrohNode) -> Result<()> {
+    let advert = node.pairing_advertisement()?;
+    let mut text = format!("{}\n", advert.port);
+    for entry in &advert.txt {
+        writeln!(text, "{} {}", entry.key, entry.value)?;
+    }
+    write_whole(rendezvous, ADVERT_FILE, text.as_bytes())
+}
+
+fn read_advert(bytes: &[u8]) -> Result<Advert> {
+    let mut lines = std::str::from_utf8(bytes)?.lines();
+    let port = lines.next().context("an empty advert")?.parse()?;
+    let txt = lines
+        .map(|line| {
+            let (key, value) = line.split_once(' ').context("an advert line")?;
+            Ok(PairingTxtEntry {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Advert { port, txt })
+}
+
+/// The person reads the code off the displaying side: left owner-only, never
+/// printed.
+fn show_code(rendezvous: &Path, sheet: &PairingDisplaySheet) -> Result<()> {
+    let code = sheet.shown_code()?.context("the sheet shows no code")?;
+    write_whole(rendezvous, CODE_FILE, code.as_bytes())
+}
+
+/// The person types the code they read.
+async fn read_code(rendezvous: &Path) -> Result<String> {
+    Ok(String::from_utf8(wait_for(rendezvous, CODE_FILE).await?)?)
+}
+
+/// Waits for the other process to leave `name`.
+async fn wait_for(rendezvous: &Path, name: &str) -> Result<Vec<u8>> {
+    let path = rendezvous.join(name);
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    loop {
+        if path.exists() {
+            return fs::read(&path).with_context(|| format!("reading {}", path.display()));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the other device never left {name}");
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
+}
+
+// ─── storage ────────────────────────────────────────────────────────────────
+
+/// Writes an owner-only file whole: the contents are written aside, then
+/// moved into place (over any older file), so a reader polling for the file
+/// (the other process, at the rendezvous) never sees it half written.
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let partial = format!("{name}{PARTIAL_SUFFIX}");
+    let _ = fs::remove_file(dir.join(&partial));
+    write_secret(dir, &partial, bytes)?;
+    fs::rename(dir.join(&partial), dir.join(name)).with_context(|| format!("replacing {name}"))
+}
+
+/// The kept entries: each field length-prefixed.
+fn encode_kept(kept: &[FleetEntryRecord]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in kept {
+        for field in [&entry.author, &entry.key, &entry.value] {
+            let len = u32::try_from(field.len()).expect("a fleet entry is small");
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(field);
+        }
+    }
+    out
+}
+
+fn decode_kept(mut bytes: &[u8]) -> Result<Vec<FleetEntryRecord>> {
+    let mut kept = Vec::new();
+    while !bytes.is_empty() {
+        kept.push(FleetEntryRecord {
+            author: take_field(&mut bytes)?,
+            key: take_field(&mut bytes)?,
+            value: take_field(&mut bytes)?,
+        });
+    }
+    Ok(kept)
+}
+
+fn take_field(bytes: &mut &[u8]) -> Result<Vec<u8>> {
+    let (len, rest) = bytes
+        .split_first_chunk::<LENGTH_BYTES>()
+        .context("a truncated kept-entries file")?;
+    let len = usize::try_from(u32::from_be_bytes(*len))?;
+    if rest.len() < len {
+        bail!("a truncated kept-entries file");
+    }
+    let (field, rest) = rest.split_at(len);
+    *bytes = rest;
+    Ok(field.to_vec())
+}

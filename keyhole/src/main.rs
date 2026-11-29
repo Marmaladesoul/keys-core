@@ -24,10 +24,12 @@ mod account;
 mod account_doc;
 mod account_fleet;
 mod account_net;
+mod account_pair;
 mod account_people;
 mod adapters;
 mod kdf;
 mod pairing;
+mod pairing_frames;
 mod pairing_net;
 
 use std::num::NonZeroUsize;
@@ -1119,6 +1121,55 @@ enum Command {
         #[arg(long, value_enum, default_value_t = account_people::PeopleCase::Honest)]
         case: account_people::PeopleCase,
     },
+    /// Create a throwaway account on a fresh device kept in `dir` (its
+    /// stored keys, its node's identity and document store), with the
+    /// account's fleet key and document and the device's first records:
+    /// its enrolment, what it says about itself, `--name`, and the
+    /// account's first vault. Prints the fleet as the device reads it.
+    /// Needs no vault and no password.
+    AccountFleetCreate {
+        dir: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// Add Device, on the side already in the account: the device kept in
+    /// `dir` (made by `account-fleet-create`) finds the new device's
+    /// advertisement in `--rendezvous`, pairs with it over the loopback
+    /// interface, sends it the bundle and writes its enrolment into the
+    /// fleet document. Run alongside `account-pair-new`. The code passes
+    /// through the rendezvous directory and is never printed. Needs no
+    /// vault and no password.
+    AccountPairTrusted {
+        dir: PathBuf,
+        #[arg(long)]
+        rendezvous: PathBuf,
+        /// The new device shows the code and this one types it.
+        #[arg(long)]
+        flipped: bool,
+    },
+    /// Add Device, on the new device: a device created in a fresh `dir`
+    /// advertises itself in `--rendezvous`, pairs, opens the bundle, stores
+    /// the account and fleet keys, joins the fleet document and writes its
+    /// enrolment, what it says about itself and `--name`. Run alongside
+    /// `account-pair-trusted`. Needs no vault and no password.
+    AccountPairNew {
+        dir: PathBuf,
+        #[arg(long)]
+        rendezvous: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// This device shows the code.
+        #[arg(long)]
+        flipped: bool,
+    },
+    /// Read the fleet as the device kept in `dir` holds it, in a fresh
+    /// process from its own stores. Needs no vault and no password.
+    AccountFleetRead {
+        dir: PathBuf,
+        /// Read without the entries the last read kept.
+        #[arg(long)]
+        forget_kept: bool,
+    },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
     /// Exits 0 either way. Needs no vault and no password.
@@ -1248,6 +1299,23 @@ async fn main() -> Result<()> {
         Command::AccountHeads { case } => return account_doc::run(*case).await,
         Command::AccountFleet { case } => return account_fleet::run(*case).await,
         Command::AccountPeople { case } => return account_people::run(*case).await,
+        Command::AccountFleetCreate { dir, name } => {
+            return account_pair::fleet_create(dir, name).await;
+        }
+        Command::AccountPairTrusted {
+            dir,
+            rendezvous,
+            flipped,
+        } => return account_pair::pair_trusted(dir, rendezvous, *flipped).await,
+        Command::AccountPairNew {
+            dir,
+            rendezvous,
+            name,
+            flipped,
+        } => return account_pair::pair_new(dir, rendezvous, name, *flipped).await,
+        Command::AccountFleetRead { dir, forget_kept } => {
+            return account_pair::fleet_read(dir, *forget_kept).await;
+        }
         Command::PairLink { text } => {
             pairing_net::parse_link(text);
             return Ok(());
@@ -1830,6 +1898,10 @@ async fn main() -> Result<()> {
         | Command::AccountHeads { .. }
         | Command::AccountFleet { .. }
         | Command::AccountPeople { .. }
+        | Command::AccountFleetCreate { .. }
+        | Command::AccountPairTrusted { .. }
+        | Command::AccountPairNew { .. }
+        | Command::AccountFleetRead { .. }
         | Command::PairLink { .. }
         | Command::PairName { .. } => {
             unreachable!("dispatched before the password read")

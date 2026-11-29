@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Scenario: a device pairing with the right code verifies on both sides and
-# yields a session that carries an opaque payload both ways.
+# yields a session that carries its typed frames: the new device's keys one
+# way, the bundle (here with a stand-in fleet ticket) the other.
 #
 # Also pins the "nothing moves until both confirmations verify" rule at the
 # session: the displaying side (the device already in the account) can't
@@ -12,7 +13,7 @@
 set -euo pipefail
 source "$(dirname "$0")/pairing-common.inc"
 
-sim --kind device --payload "opaque bundle"
+sim --kind device --payload "fleet-ticket"
 expect "display: showing reason=opened runs-left=3"
 expect "display: verified kind=device"
 expect "type: verified kind=device"
