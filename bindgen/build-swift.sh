@@ -34,7 +34,8 @@
 # Every cargo call here is `--locked`: it builds exactly the dependency
 # versions in Cargo.lock, or fails, and never re-resolves. The release
 # workflow runs this script, so an unreviewed version can't slip into a
-# published binary through a stale lock file.
+# published binary through a stale lock file. After editing a Cargo.toml,
+# update the lock first (`cargo update -p <crate>` or a plain `cargo build`).
 #
 # The Swift bindgen is a workspace bin — `cargo run -p uniffi-bindgen-swift`
 # — so its version stays locked to the `uniffi` dep in `keys-ffi/Cargo.toml`.

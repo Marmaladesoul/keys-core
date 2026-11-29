@@ -28,6 +28,11 @@ name: release
 # hand-off, not the build: a malicious build dependency could still taint
 # the binary itself, and the attestation would honestly describe that build.)
 #
+# The build compiles cold, with no rust-cache: a restored cache is build
+# output from another run, which this run would link and then attest, and
+# the cache action's own save step would run after dependency code had had
+# the workspace to itself. A release is rare enough to pay for the full build.
+#
 # Release flow: push a tag like `v0.1.0` (or run manually against an existing
 # tag via workflow_dispatch).
 #
@@ -35,6 +40,10 @@ name: release
 # the whole build -> artifact -> checksum hand-off without attesting or
 # publishing anything:
 #   gh workflow run release.yml --ref <branch> -f tag=<branch> -f dry_run=true
+# Without `dry_run`, `tag` must be an existing `v*` tag: the build stops
+# before compiling anything otherwise, so a forgotten flag can't publish a
+# branch or mint a tag. (The publish job still holds its scopes on a dry
+# run; the steps that run there are the download and the checksum only.)
 
 on:
   push:
@@ -75,12 +84,21 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref_name }}
           persist-credentials: false
 
+      # Runs before any dependency code, so its verdict can be trusted.
+      - name: Refuse to release anything but an existing version tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9] ]] || ! git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" >/dev/null; then
+            echo "error: '$TAG' is not an existing v* tag. Pass dry_run: true to build any other ref." >&2
+            exit 1
+          fi
+
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
 
       # keepass-core is a git dependency, so cargo fetches it during the build
       # — no side-by-side checkout needed.
@@ -109,7 +127,9 @@ jobs:
           name: release-bindings
           path: dist/${{ env.TARBALL }}
           if-no-files-found: error
-          retention-days: 7
+          # Long enough to re-run a failed publish job against this same
+          # build; after that, a re-run means a full rebuild.
+          retention-days: 30
 
   publish:
     name: attest + publish
