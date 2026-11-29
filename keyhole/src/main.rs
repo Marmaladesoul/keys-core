@@ -136,6 +136,13 @@ const DEFAULT_ENDPOINT_HEX: &str =
     "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7";
 const DEFAULT_AUTHOR_HEX: &str = "b2491d9502ae28630a2bacb2e0c74510ffcdd328c334ff3e1393e75b2d31e7dc";
 
+/// The scheme that marks a field value as a whole `otpauth://` URI.
+const OTPAUTH_SCHEME: &str = "otpauth://";
+/// `KeePassXC`'s TOTP secret field, and the field holding its
+/// `<period>;<digits>` settings.
+const KEEPASSXC_SEED_FIELD: &str = "TOTP Seed";
+const KEEPASSXC_SETTINGS_FIELD: &str = "TOTP Settings";
+
 #[derive(Subcommand)]
 enum Command {
     /// Create a fresh, empty test vault. Drives the same
@@ -560,6 +567,21 @@ enum Command {
         vault: PathBuf,
         /// UUID of the entry whose tags to print.
         entry: String,
+    },
+    /// Print the TOTP code for one of an entry's custom fields as
+    /// `code=<digits>`, composing the same FFI calls a client does: an
+    /// `otpauth://` value goes through `totp_parse_uri`; a `TOTP Seed`
+    /// field, with its companion `TOTP Settings`, through
+    /// `totp_parse_keepassxc`; then `totp_generate_code` at `--at` (or now).
+    /// Fails, with nothing on stdout, when the field holds no usable TOTP
+    /// configuration — the read side for TOTP-parameter policy. A pure read.
+    Totp {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the entry.
+        entry: String,
+        /// The custom field holding the TOTP secret or `otpauth://` URI.
+        field: String,
     },
     /// Print an entry's live `modified_at` (ms since the epoch) as
     /// `modified_at=<ms>` — the read side for timestamp-convergence
@@ -1530,6 +1552,16 @@ async fn main() -> Result<()> {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
             session.tags(entry)?;
+            session.finish().await?;
+        }
+        Command::Totp {
+            vault,
+            entry,
+            field,
+        } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.totp(&entry, &field, clock_ms)?;
             session.finish().await?;
         }
         Command::Times { vault, entry } => {
@@ -2534,6 +2566,63 @@ impl Session {
         for t in &tags {
             println!("{t}");
         }
+        Ok(())
+    }
+
+    /// A custom field's value, protected or not; `None` if `entry` has no
+    /// field called `name`.
+    fn custom_field_value(&self, entry: &str, name: &str) -> Result<Option<String>> {
+        let plain = self
+            .engine
+            .non_protected_custom_field(entry.to_owned(), name.to_owned())
+            .map_err(|e| anyhow::anyhow!("non_protected_custom_field: {e:?}"))?;
+        if plain.is_some() {
+            return Ok(plain);
+        }
+        let full = self
+            .engine
+            .entry(entry.to_owned())
+            .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
+            .ok_or_else(|| anyhow::anyhow!("entry not found"))?;
+        if !full
+            .custom_fields
+            .iter()
+            .any(|f| f.is_protected && f.name == name)
+        {
+            return Ok(None);
+        }
+        let revealed = self
+            .engine
+            .reveal_custom_field(entry.to_owned(), name.to_owned())
+            .map_err(|e| anyhow::anyhow!("reveal_custom_field: {e:?}"))?;
+        Ok(Some(revealed))
+    }
+
+    /// Print the TOTP code for `entry`'s `field` at `clock_ms` (or now). A
+    /// pure read.
+    fn totp(&self, entry: &str, field: &str, clock_ms: Option<i64>) -> Result<()> {
+        let value = self
+            .custom_field_value(entry, field)?
+            .ok_or_else(|| anyhow::anyhow!("entry has no field {field:?}"))?;
+        let params = if value.starts_with(OTPAUTH_SCHEME) {
+            keys_ffi::totp_parse_uri(&value)
+        } else if field == KEEPASSXC_SEED_FIELD {
+            let settings = self.custom_field_value(entry, KEEPASSXC_SETTINGS_FIELD)?;
+            keys_ffi::totp_parse_keepassxc(&value, settings)
+        } else {
+            anyhow::bail!("field {field:?} holds no TOTP configuration");
+        }
+        .ok_or_else(|| anyhow::anyhow!("refused: field {field:?} has unusable TOTP parameters"))?;
+        let unix_seconds = match clock_ms {
+            Some(ms) => u64::try_from(ms).context("--at is before the epoch")? / 1000,
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .context("system clock is before the epoch")?
+                .as_secs(),
+        };
+        let code = keys_ffi::totp_generate_code(params, unix_seconds)
+            .map_err(|e| anyhow::anyhow!("totp_generate_code: {e}"))?;
+        println!("code={code}");
         Ok(())
     }
 

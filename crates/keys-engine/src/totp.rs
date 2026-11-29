@@ -27,9 +27,18 @@
 //!    lock-step with it; see
 //!    `crates/keys-engine/src/migrations/0005_entry_has_totp.sql`.
 //!
-//! 2. **Code generation** (`generate_code`, `parse_uri`, `base32_decode`,
-//!    …) implementing RFC 6238 on top of RFC 4226, validated against
-//!    the RFC 6238 Appendix B test vectors.
+//! 2. **Code generation** (`generate_code`, `parse_uri`,
+//!    `parse_keepassxc`, `base32_decode`, …) implementing RFC 6238 on top
+//!    of RFC 4226, validated against the RFC 6238 Appendix B test vectors.
+//!
+//! Every TOTP parameter here can come from vault data — an `otpauth://`
+//! URI or a `TOTP Settings` field written by another client, an import or
+//! a sync peer — so the code-length bound ([`DIGITS`]) is enforced at
+//! every entry point: both parsers, [`TotpParams::new`] and
+//! [`generate_code`] itself, which a caller can reach with hand-built
+//! params.
+
+use std::ops::RangeInclusive;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
@@ -70,8 +79,41 @@ pub enum TotpAlgorithm {
     Sha512,
 }
 
-/// Parameters for generating a TOTP code. Defaults match the Swift
-/// `TOTPGenerator.Params` defaults — SHA-1, 6 digits, 30s period.
+/// The code lengths this module generates. RFC 4226 sets 6 as the floor;
+/// 10 is the most a 31-bit dynamic-truncation value can fill.
+pub const DIGITS: RangeInclusive<u32> = 6..=10;
+
+/// Why a TOTP code can't be generated from the given parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TotpError {
+    /// `digits` is outside [`DIGITS`].
+    #[error(
+        "TOTP codes are {} to {} digits long, not {digits}",
+        DIGITS.start(),
+        DIGITS.end()
+    )]
+    DigitsOutOfRange {
+        /// The rejected code length.
+        digits: u32,
+    },
+}
+
+/// `10^digits`, the modulus that cuts the truncated HMAC to `digits`
+/// decimal places, or why `digits` is unusable.
+fn code_modulus(digits: u32) -> Result<u64, TotpError> {
+    let out_of_range = TotpError::DigitsOutOfRange { digits };
+    if !DIGITS.contains(&digits) {
+        return Err(out_of_range);
+    }
+    10u64.checked_pow(digits).ok_or(out_of_range)
+}
+
+/// Parameters for generating a TOTP code. Defaults are SHA-1, 6 digits,
+/// 30s period.
+///
+/// The fields are public so the struct can be built and inspected
+/// directly; [`TotpParams::new`] is the checked way to build one, and
+/// [`generate_code`] re-checks whatever it's handed.
 #[derive(Debug, Clone)]
 pub struct TotpParams {
     /// Raw secret bytes (base32-decoded).
@@ -96,10 +138,40 @@ impl Default for TotpParams {
     }
 }
 
+impl TotpParams {
+    /// Build parameters, refusing a `digits` outside [`DIGITS`].
+    ///
+    /// # Errors
+    ///
+    /// [`TotpError::DigitsOutOfRange`] when `digits` is outside [`DIGITS`].
+    pub fn new(
+        secret: Vec<u8>,
+        algorithm: TotpAlgorithm,
+        digits: u32,
+        period: u32,
+        issuer: String,
+        account_name: String,
+    ) -> Result<Self, TotpError> {
+        code_modulus(digits)?;
+        Ok(Self {
+            secret,
+            algorithm,
+            digits,
+            period,
+            issuer,
+            account_name,
+        })
+    }
+}
+
 /// Generate the TOTP code for `unix_seconds` (seconds since the Unix
 /// epoch).
-#[must_use]
-pub fn generate_code(params: &TotpParams, unix_seconds: u64) -> String {
+///
+/// # Errors
+///
+/// [`TotpError::DigitsOutOfRange`] when `params.digits` is outside
+/// [`DIGITS`].
+pub fn generate_code(params: &TotpParams, unix_seconds: u64) -> Result<String, TotpError> {
     let period = u64::from(params.period.max(1));
     let counter = unix_seconds / period;
     generate_hotp(&params.secret, counter, params.digits, params.algorithm)
@@ -134,7 +206,13 @@ fn secret_keyed_tag<M: Mac + KeyInit>(secret: &[u8], message: &[u8]) -> Zeroizin
     Zeroizing::new(mac.finalize().as_bytes().to_vec())
 }
 
-fn generate_hotp(secret: &[u8], counter: u64, digits: u32, algorithm: TotpAlgorithm) -> String {
+fn generate_hotp(
+    secret: &[u8],
+    counter: u64,
+    digits: u32,
+    algorithm: TotpAlgorithm,
+) -> Result<String, TotpError> {
+    let modulus = code_modulus(digits)?;
     let counter_bytes = counter.to_be_bytes();
     let hmac = match algorithm {
         TotpAlgorithm::Sha1 => secret_keyed_tag::<Hmac<Sha1>>(secret, &counter_bytes),
@@ -149,9 +227,24 @@ fn generate_hotp(secret: &[u8], counter: u64, digits: u32, algorithm: TotpAlgori
         | (u32::from(hmac[offset + 2]) << 8)
         | u32::from(hmac[offset + 3]);
 
-    let modulus = 10u32.pow(digits);
-    let code = truncated % modulus;
-    format!("{:0width$}", code, width = digits as usize)
+    let code = u64::from(truncated) % modulus;
+    Ok(format!("{:0width$}", code, width = digits as usize))
+}
+
+/// Parse a `digits` value from vault data into `params.digits`. An empty
+/// value counts as absent and keeps the default. Anything else must be a
+/// number in [`DIGITS`]: `None` otherwise, refusing the whole
+/// configuration rather than falling back to a default, which would show
+/// a code of the wrong length.
+fn parse_digits_into(params: &mut TotpParams, value: &str) -> Option<()> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Some(());
+    }
+    let digits = value.parse::<u32>().ok()?;
+    code_modulus(digits).ok()?;
+    params.digits = digits;
+    Some(())
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -160,8 +253,9 @@ fn generate_hotp(secret: &[u8], counter: u64, digits: u32, algorithm: TotpAlgori
 
 /// Parse an `otpauth://totp/...` URI into [`TotpParams`].
 ///
-/// Returns `None` for non-`otpauth` schemes, non-`totp` hosts, or when
-/// the `secret` query parameter is missing or fails to decode.
+/// Returns `None` for non-`otpauth` schemes, non-`totp` hosts, when
+/// the `secret` query parameter is missing or fails to decode, or when a
+/// non-empty `digits` parameter is not a number in [`DIGITS`].
 #[must_use]
 pub fn parse_uri(uri: &str) -> Option<TotpParams> {
     let parsed = url::Url::parse(uri).ok()?;
@@ -201,11 +295,7 @@ pub fn parse_uri(uri: &str) -> Option<TotpParams> {
                 "SHA512" => params.algorithm = TotpAlgorithm::Sha512,
                 _ => params.algorithm = TotpAlgorithm::Sha1,
             },
-            "digits" => {
-                if let Ok(d) = value.parse::<u32>() {
-                    params.digits = d;
-                }
-            }
+            "digits" => parse_digits_into(&mut params, value.as_ref())?,
             "period" => {
                 if let Ok(p) = value.parse::<u32>() {
                     params.period = p;
@@ -216,6 +306,34 @@ pub fn parse_uri(uri: &str) -> Option<TotpParams> {
     }
 
     params.secret = secret?;
+    Some(params)
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// KeePassXC `TOTP Seed` + `TOTP Settings`
+// ────────────────────────────────────────────────────────────────────────
+
+/// Parse the `KeePassXC` pair: a base32 `TOTP Seed` plus an optional
+/// `TOTP Settings` of the form `<period>;<digits>` (SHA-1 always).
+///
+/// An empty or missing part keeps its default (30 s, 6 digits); a period
+/// that isn't a number does too, as in [`parse_uri`]. Returns `None` when
+/// the seed fails to decode or the digits part is non-empty but not a
+/// number in [`DIGITS`] — which includes `KeePassXC`'s `S` (Steam) marker,
+/// a different code alphabet this module doesn't generate.
+#[must_use]
+pub fn parse_keepassxc(seed: &str, settings: Option<&str>) -> Option<TotpParams> {
+    let mut params = TotpParams {
+        secret: base32_decode(seed)?,
+        ..TotpParams::default()
+    };
+    let mut parts = settings.unwrap_or_default().split(';').map(str::trim);
+    if let Some(Ok(period)) = parts.next().map(str::parse::<u32>) {
+        params.period = period;
+    }
+    if let Some(digits) = parts.next() {
+        parse_digits_into(&mut params, digits)?;
+    }
     Some(params)
 }
 
@@ -334,7 +452,7 @@ mod tests {
             period: 30,
             ..Default::default()
         };
-        generate_code(&params, time)
+        generate_code(&params, time).expect("8 digits is in range")
     }
 
     #[test]
@@ -561,8 +679,145 @@ mod tests {
             secret,
             ..Default::default()
         };
-        let code = generate_code(&params, 0);
+        let code = generate_code(&params, 0).expect("6 digits is in range");
         assert_eq!(code.len(), 6);
         assert!(code.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    // ── The `digits` bound, on every entry point ─────────────────────
+
+    /// Below, inside and above [`DIGITS`], plus the values that used to
+    /// wrap `10u32.pow` to zero (32) or ask for a gigabyte of padding.
+    const BELOW: [u32; 1] = [5];
+    const INSIDE: [u32; 2] = [6, 10];
+    const ABOVE: [u32; 3] = [11, 32, u32::MAX];
+
+    fn params_with_digits(digits: u32) -> TotpParams {
+        TotpParams {
+            secret: sha1_secret(),
+            digits,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn generate_code_refuses_digits_out_of_range() {
+        for digits in BELOW.into_iter().chain(ABOVE) {
+            assert_eq!(
+                generate_code(&params_with_digits(digits), 59),
+                Err(TotpError::DigitsOutOfRange { digits }),
+                "digits={digits}"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_code_fills_every_digit_in_range() {
+        for digits in INSIDE {
+            let code = generate_code(&params_with_digits(digits), 59).expect("in range");
+            assert_eq!(code.len(), digits as usize, "digits={digits}");
+            assert!(code.chars().all(|c| c.is_ascii_digit()), "{code}");
+        }
+    }
+
+    #[test]
+    fn ten_digits_is_the_whole_truncated_value() {
+        // 10^10 doesn't fit a u32. The RFC 4226 31-bit truncated value for
+        // this secret at T=59 is 1094287082 (its last 8 digits are the
+        // RFC 6238 vector 94287082), so 10 digits is that value padded.
+        let code = generate_code(&params_with_digits(10), 59).expect("in range");
+        assert_eq!(code, "1094287082");
+    }
+
+    #[test]
+    fn constructor_refuses_digits_out_of_range() {
+        let build = |digits| {
+            TotpParams::new(
+                sha1_secret(),
+                TotpAlgorithm::Sha1,
+                digits,
+                30,
+                String::new(),
+                String::new(),
+            )
+        };
+        for digits in BELOW.into_iter().chain(ABOVE) {
+            assert_eq!(
+                build(digits).map(|p| p.digits),
+                Err(TotpError::DigitsOutOfRange { digits }),
+                "digits={digits}"
+            );
+        }
+        for digits in INSIDE {
+            assert_eq!(build(digits).map(|p| p.digits), Ok(digits));
+        }
+    }
+
+    #[test]
+    fn parse_uri_refuses_digits_out_of_range() {
+        for digits in BELOW.into_iter().chain(ABOVE) {
+            let uri = format!("otpauth://totp/x?secret=MZXW6&digits={digits}");
+            assert!(parse_uri(&uri).is_none(), "digits={digits}");
+        }
+        for digits in INSIDE {
+            let uri = format!("otpauth://totp/x?secret=MZXW6&digits={digits}");
+            assert_eq!(parse_uri(&uri).map(|p| p.digits), Some(digits));
+        }
+    }
+
+    #[test]
+    fn parse_uri_refuses_digits_that_are_not_a_number() {
+        for bad in ["six", "-6", "4294967296"] {
+            let uri = format!("otpauth://totp/x?secret=MZXW6&digits={bad}");
+            assert!(parse_uri(&uri).is_none(), "digits={bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_uri_without_digits_defaults_to_six() {
+        for uri in [
+            "otpauth://totp/x?secret=MZXW6",
+            "otpauth://totp/x?secret=MZXW6&digits=",
+        ] {
+            assert_eq!(parse_uri(uri).map(|p| p.digits), Some(6), "{uri}");
+        }
+    }
+
+    #[test]
+    fn keepassxc_refuses_digits_out_of_range() {
+        for digits in BELOW.into_iter().chain(ABOVE) {
+            let settings = format!("30;{digits}");
+            assert!(
+                parse_keepassxc("MZXW6", Some(&settings)).is_none(),
+                "settings={settings}"
+            );
+        }
+        for digits in INSIDE {
+            let settings = format!("30;{digits}");
+            let p = parse_keepassxc("MZXW6", Some(&settings)).expect("in range");
+            assert_eq!(p.digits, digits);
+        }
+    }
+
+    #[test]
+    fn keepassxc_settings() {
+        let p = parse_keepassxc("MZXW6YTBOI", Some("60;8")).unwrap();
+        assert_eq!(p.secret, b"foobar");
+        assert_eq!((p.period, p.digits), (60, 8));
+        assert_eq!(p.algorithm, TotpAlgorithm::Sha1);
+        // Missing or empty parts keep their defaults.
+        for settings in [None, Some(""), Some("30"), Some("30;"), Some(" 30 ; ")] {
+            let p = parse_keepassxc("MZXW6", settings).unwrap();
+            assert_eq!((p.period, p.digits), (30, 6), "settings={settings:?}");
+        }
+        // An empty period part keeps the default; the digits part still counts.
+        let p = parse_keepassxc("MZXW6", Some(";8")).unwrap();
+        assert_eq!((p.period, p.digits), (30, 8));
+    }
+
+    #[test]
+    fn keepassxc_refuses_steam_and_bad_seed() {
+        assert!(parse_keepassxc("MZXW6", Some("30;S")).is_none());
+        assert!(parse_keepassxc("not base32!", None).is_none());
     }
 }
