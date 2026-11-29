@@ -1,0 +1,267 @@
+//! What the core reports: one status snapshot per vault and one for the
+//! node, each typed so a client renders it without parsing text.
+//!
+//! Status is state: a client re-reads it whenever it's told something
+//! changed, so a missed notification costs a refresh, not a wrong badge.
+
+use crate::host::FailureCode;
+use crate::ids::{ContentHash, DeviceId, NodeId};
+
+/// The most problems one vault's status lists; past it, the oldest go.
+pub const MAX_PROBLEMS_PER_VAULT: usize = 16;
+/// The most pending KDF changes one vault's status lists (one per device
+/// at most, the latest).
+pub const MAX_KDF_CHANGES_PER_VAULT: usize = 4;
+
+/// Why a vault (or the node) is wanted but not running, which is also what
+/// a retry waits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReason {
+    /// The identity store is locked; screen unlock or the back-off retries.
+    IdentityLocked,
+    /// The identity store failed.
+    IdentityFailed,
+    /// This device isn't enrolled in an account yet, so it has no key to
+    /// sign its head records with.
+    NotEnrolled,
+    /// The network can't be reached.
+    Offline,
+    /// Binding the node failed.
+    BindFailed,
+    /// Opening the vault's document failed.
+    OpenFailed,
+    /// The app is in the background.
+    Suspended,
+    /// The state file is there but couldn't be read (the platform refused
+    /// it, say, before the device's first unlock). Nothing syncs, and
+    /// nothing writes over the file, until a retry or a screen unlock reads
+    /// it.
+    StateUnavailable,
+}
+
+/// A peer of a running vault's document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerPresence {
+    pub node: NodeId,
+    /// Whether it is in the document's swarm now.
+    pub connected: bool,
+    /// When it was last in the swarm or finished a round, in milliseconds
+    /// since the Unix epoch.
+    pub last_seen_ms: Option<u64>,
+}
+
+/// Where a vault's session is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    /// Not wanted, or wanted with no document yet.
+    Off,
+    /// The node binding or the document opening.
+    Starting,
+    /// The document is open and syncing.
+    Running { peers: Vec<PeerPresence> },
+    /// Wanted, not running, and why; `retry_at_ms` is when it tries again
+    /// by itself, if it will.
+    Waiting {
+        reason: WaitReason,
+        retry_at_ms: Option<u64>,
+    },
+    /// The document isn't in this device's store: pair again, or clear the
+    /// vault's document id.
+    NeedsPairing,
+    /// Leaving the document (sync turned off).
+    Leaving,
+    /// Deleting the document (the vault was removed).
+    Removing,
+}
+
+/// Whether peers' copies are merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStatus {
+    UpToDate,
+    /// The vault is locked and `heads` peers' copies wait for it to unlock.
+    PendingUnlock {
+        heads: u32,
+    },
+    Merging,
+}
+
+/// Whether this device's own copy in the document is current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishStatus {
+    /// The document holds the file the engine last vouched for.
+    Current,
+    /// It doesn't, and the next round publishes it.
+    Owed,
+    /// There's nothing vouched to publish yet, or the file changed since it
+    /// was vouched: the next unlock checks it.
+    WaitingForUnlock,
+    /// The document was joined, and nothing is published to it until a copy
+    /// from another device has merged, which proves the other side holds
+    /// this vault.
+    AwaitingFirstMerge,
+}
+
+/// A peer's changed KDF settings waiting for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerKdfChange {
+    /// The device whose copy proposes them.
+    pub owner: DeviceId,
+    /// The copy the user would be approving: an approval covers exactly
+    /// this copy.
+    pub hash: ContentHash,
+    /// The settings, in the engine's display form.
+    pub proposed: String,
+    /// Weaker than the vault's in some way: approving needs a fresh
+    /// authentication.
+    pub weakens: bool,
+    /// Low-memory processes (`AutoFill`) couldn't open the vault afterwards.
+    pub exceeds_constrained: bool,
+}
+
+/// Why a peer's copy was refused outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// It is a copy of a different vault.
+    VaultIdentityMismatch,
+    /// It is the other kind of vault (test or real).
+    TestVaultMarkerMismatch,
+    /// Its KDF settings are above the ceiling or below the floor.
+    KdfOutOfBounds,
+    /// Its device has used up its merge budget; it is tried again once the
+    /// window passes.
+    Repeated,
+    /// A head record under this device's author that the device didn't
+    /// sign: someone else holds its author.
+    AuthorMismatch,
+    /// Its head or copy is over the size cap: never fetched.
+    TooLarge,
+    /// Its head record isn't a well-formed head for this document.
+    Malformed,
+}
+
+/// Why a peer's copy failed to merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeFailure {
+    /// The copy doesn't open under the vault's key. A fact about the copy:
+    /// the vault's own key is never blamed for a peer's bytes.
+    WrongKeyForCopy,
+    /// The copy that arrived isn't the one its head names.
+    CopyMismatch,
+    /// The engine failed.
+    Engine(FailureCode),
+    /// The merge took too long.
+    TimedOut,
+    /// The copy couldn't be written to the core's temp directory.
+    TempFile,
+    /// The engine panicked during the merge.
+    Crashed,
+}
+
+/// Why the vault file couldn't be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileProblem {
+    Unavailable,
+    Denied,
+    Failed(FailureCode),
+    /// The read didn't return in time.
+    TimedOut,
+}
+
+/// The sync problems a vault can have. Each says when it's raised and when
+/// it clears; every client shows them the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncProblem {
+    /// This device can't publish: a newer entry under its own author is in
+    /// the way (its clock went back, or its author is in other hands).
+    /// Clears when a publish succeeds.
+    SendingPaused,
+    /// Rounds with a neighbour keep failing: at least two failures and no
+    /// success for a while. Clears on a successful round or when the peer
+    /// is forgotten.
+    RoundsFailing { peer: NodeId, since_ms: u64 },
+    /// A device's copy failed to merge. Clears when that device's head
+    /// changes and merges.
+    MergeFailed {
+        owner: DeviceId,
+        reason: MergeFailure,
+    },
+    /// A device's copy was refused. Clears when that device's head changes
+    /// (for [`RefusalKind::Repeated`], when the window passes).
+    PeerCopyRefused { owner: DeviceId, kind: RefusalKind },
+    /// No key is saved for the vault. Clears when a later call succeeds.
+    VaultKeyUnavailable,
+    /// The vault file couldn't be read. Clears when a later read succeeds.
+    VaultFileUnavailable { reason: FileProblem },
+}
+
+/// One vault's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSyncStatus {
+    pub phase: Phase,
+    pub merge: MergeStatus,
+    pub publish: PublishStatus,
+    pub kdf_changes: Vec<PeerKdfChange>,
+    pub problems: Vec<SyncProblem>,
+    /// When a round last completed without a problem, in milliseconds since
+    /// the Unix epoch.
+    pub last_round_ok_at_ms: Option<u64>,
+    /// When a peer's copy last merged.
+    pub last_merged_at_ms: Option<u64>,
+}
+
+impl VaultSyncStatus {
+    /// The status of a vault the core knows nothing about.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            phase: Phase::Off,
+            merge: MergeStatus::UpToDate,
+            publish: PublishStatus::Current,
+            kdf_changes: Vec::new(),
+            problems: Vec::new(),
+            last_round_ok_at_ms: None,
+            last_merged_at_ms: None,
+        }
+    }
+}
+
+/// Where the process's one node is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodePhase {
+    Unbound,
+    Binding,
+    Bound {
+        node: NodeId,
+    },
+    Waiting {
+        reason: WaitReason,
+        retry_at_ms: Option<u64>,
+    },
+    /// Shut down for the background; the next foreground binds again.
+    Suspended,
+    /// Shut down for good.
+    ShutDown,
+}
+
+/// Problems with the core itself rather than one vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NodeProblem {
+    /// The state file didn't parse, so the core moved it aside (to
+    /// [`UNREADABLE_FILE_NAME`](crate::state_file::UNREADABLE_FILE_NAME))
+    /// and started with no record: vaults wait for an unlock before
+    /// publishing, every document (one this device created too) waits for
+    /// a peer's copy again, and removals it held are no longer pending.
+    /// Lasts until the next start.
+    StateFileUnreadable,
+    /// The state file couldn't be written; the core keeps trying.
+    StateFileUnwritable,
+    /// The core's loop failed and restarted.
+    Restarted,
+}
+
+/// The node's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStatus {
+    pub phase: NodePhase,
+    pub problems: Vec<NodeProblem>,
+}

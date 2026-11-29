@@ -1,0 +1,145 @@
+//! How the core is set up: its directories, its clock and its tunables.
+//!
+//! Every interval, bound and budget the core uses is a named default here,
+//! and a test can shrink any of them; nothing in the core is a bare number.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The most a peer's copy of a vault may be, in bytes: a head naming a
+/// larger copy is refused before anything is fetched.
+pub const MAX_COPY_BYTES: u64 = 50 * 1024 * 1024;
+
+/// How long a call into the client may take before the core stops waiting
+/// on it (the call's thread is left to finish; its vault makes no further
+/// call of that kind until it does).
+pub const FOREIGN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one merge may take, key derivation included.
+pub const INGEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long one transport call may take before the core treats it as
+/// failed.
+pub const TRANSPORT_CALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// How often every running vault is re-checked with no other reason, so a
+/// missed event costs at most this long.
+pub const SAFETY_TICK: Duration = Duration::from_mins(5);
+/// The first retry delay after a failure; it doubles per failure.
+pub const BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+/// The longest retry delay.
+pub const BACKOFF_MAX: Duration = Duration::from_mins(5);
+/// How long network changes are gathered before the core acts on them.
+pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(3);
+/// How many merges one device's copies may cost in a burst.
+pub const DERIVE_BURST: u32 = 6;
+/// How often one more merge comes back into a device's budget.
+pub const DERIVE_REFILL: Duration = Duration::from_secs(30);
+/// The most peers' copies one round fetches and merges; the rest wait for
+/// the next round, which follows at once.
+pub const MAX_COPIES_PER_ROUND: usize = 16;
+/// How long rounds with a neighbour must keep failing before it's a
+/// problem.
+pub const ROUNDS_FAILING_AFTER: Duration = Duration::from_mins(10);
+/// How many failed rounds that takes, at least.
+pub const ROUNDS_FAILING_MIN_FAILURES: u32 = 2;
+/// How long shutdown waits for the state file, and then for the transport.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+/// How many activity lines wait for the client before the oldest go.
+pub const ACTIVITY_RING_CAPACITY: usize = 256;
+
+/// Wall-clock time, injected so tests control it.
+pub trait Clock: Send + Sync {
+    /// Microseconds since the Unix epoch.
+    fn now_micros(&self) -> u64;
+
+    /// Milliseconds since the Unix epoch.
+    fn now_ms(&self) -> u64 {
+        self.now_micros() / 1000
+    }
+}
+
+/// The system clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_micros(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+    }
+}
+
+/// The intervals, bounds and budgets the core runs with.
+#[derive(Debug, Clone)]
+pub struct Tunables {
+    pub max_copy_bytes: u64,
+    pub foreign_call_timeout: Duration,
+    pub ingest_timeout: Duration,
+    pub transport_call_timeout: Duration,
+    pub safety_tick: Duration,
+    pub backoff_initial: Duration,
+    pub backoff_max: Duration,
+    pub network_debounce: Duration,
+    pub derive_burst: u32,
+    pub derive_refill: Duration,
+    pub max_copies_per_round: usize,
+    pub rounds_failing_after: Duration,
+    pub rounds_failing_min_failures: u32,
+    pub shutdown_deadline: Duration,
+    pub activity_ring_capacity: usize,
+}
+
+impl Default for Tunables {
+    fn default() -> Self {
+        Self {
+            max_copy_bytes: MAX_COPY_BYTES,
+            foreign_call_timeout: FOREIGN_CALL_TIMEOUT,
+            ingest_timeout: INGEST_TIMEOUT,
+            transport_call_timeout: TRANSPORT_CALL_TIMEOUT,
+            safety_tick: SAFETY_TICK,
+            backoff_initial: BACKOFF_INITIAL,
+            backoff_max: BACKOFF_MAX,
+            network_debounce: NETWORK_DEBOUNCE,
+            derive_burst: DERIVE_BURST,
+            derive_refill: DERIVE_REFILL,
+            max_copies_per_round: MAX_COPIES_PER_ROUND,
+            rounds_failing_after: ROUNDS_FAILING_AFTER,
+            rounds_failing_min_failures: ROUNDS_FAILING_MIN_FAILURES,
+            shutdown_deadline: SHUTDOWN_DEADLINE,
+            activity_ring_capacity: ACTIVITY_RING_CAPACITY,
+        }
+    }
+}
+
+/// The core's setup. The transport's own directories and relays are the
+/// transport's to hold, not the core's.
+#[derive(Clone)]
+pub struct SyncConfig {
+    /// Where the core keeps its state file. Private to the app.
+    pub state_dir: PathBuf,
+    /// Where peers' copies wait while they merge; swept at start.
+    pub temp_dir: PathBuf,
+    pub clock: Arc<dyn Clock>,
+    pub tunables: Tunables,
+}
+
+impl SyncConfig {
+    /// A setup with the system clock and the default tunables.
+    #[must_use]
+    pub fn new(state_dir: PathBuf, temp_dir: PathBuf) -> Self {
+        Self {
+            state_dir,
+            temp_dir,
+            clock: Arc::new(SystemClock),
+            tunables: Tunables::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for SyncConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncConfig")
+            .field("tunables", &self.tunables)
+            .finish_non_exhaustive()
+    }
+}

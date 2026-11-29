@@ -6,6 +6,7 @@ members = [
     "crates/keys-ffi",
     "crates/keys-iroh-sync",
     "crates/keys-pairing",
+    "crates/keys-sync",
     "crates/uniffi-bindgen-swift",
     "keyhole",
 ]

@@ -2695,6 +2695,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "keys-sync"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "keys-account",
+ "keys-pairing",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

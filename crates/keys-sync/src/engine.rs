@@ -1,0 +1,143 @@
+//! The vault engine as the core sees it: something that merges a peer's
+//! copy, and that reports every file it has accepted as the vault's own.
+//!
+//! A client attaches an engine when a vault unlocks and detaches it when the
+//! vault locks; "locked" is the absence of an attached engine. The engine
+//! stays the merge brain: its vault-identity, test-vault and KDF gates
+//! decide what merges, and the core only decides when to ask.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::host::{FailureCode, VaultKey};
+use crate::ids::{ContentHash, DeviceId};
+
+/// A file the engine accepted as the vault's own: the exact bytes it wrote,
+/// ingested from disk or adopted, by content hash. The stat fields are a
+/// hint for "maybe changed since", never a stand-in for the hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vouched {
+    pub hash: ContentHash,
+    pub mtime_ms: i64,
+    pub size: u64,
+}
+
+/// Where an attached engine reports what it vouches for. Cheap to clone;
+/// never blocks. A report from an engine since detached still counts: it
+/// names a file that engine wrote, and a publish sends only bytes that hash
+/// to the newest report, whichever engine made it.
+#[derive(Clone)]
+pub struct PersistenceTap {
+    report: Arc<dyn Fn(Vouched) + Send + Sync>,
+}
+
+impl PersistenceTap {
+    /// A tap that reports through `report`. The core makes one per attached
+    /// engine; an engine's own tests can too.
+    #[must_use]
+    pub fn new(report: Arc<dyn Fn(Vouched) + Send + Sync>) -> Self {
+        Self { report }
+    }
+
+    /// The engine saved, ingested or adopted the vault file whose bytes hash
+    /// to `vouched.hash`.
+    pub fn vouched(&self, vouched: Vouched) {
+        (self.report)(vouched);
+    }
+}
+
+impl fmt::Debug for PersistenceTap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PersistenceTap")
+    }
+}
+
+/// What merging a peer's copy did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestOutcome {
+    /// It changed the vault; the client's save path writes it out, and the
+    /// save's report is what lets the core publish again.
+    Merged,
+    /// It changed nothing: the loop ends here, so nothing is saved or
+    /// published.
+    NoChange,
+    /// It merged and parked conflicts for the user; as with
+    /// [`Self::Merged`], the client's save path writes it out, and nothing
+    /// is published until it has. The copy is offered again after the next
+    /// unlock, until they are resolved.
+    ParkedConflicts,
+}
+
+/// A peer copy's KDF settings set against what this device will derive.
+/// The engine classifies; the core decides what to do with each class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KdfBounds {
+    /// Costlier than the most this device will derive for a peer.
+    AboveCeiling,
+    /// Cheaper than the strength floor.
+    BelowFloor,
+    /// Within bounds, so the user may approve it.
+    Within {
+        /// It is weaker than the vault's settings in some way, so approving
+        /// it needs a fresh authentication.
+        weakens: bool,
+        /// Low-memory processes (`AutoFill`) couldn't open a vault with it.
+        exceeds_constrained: bool,
+    },
+}
+
+/// The KDF settings a peer's copy demands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerKdf {
+    /// The settings in display form ("Argon2id (64 MB · 2 iter · 4
+    /// threads)"), produced by the engine from the copy's header.
+    pub proposed: String,
+    pub bounds: KdfBounds,
+}
+
+/// Why a peer's copy didn't merge.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IngestError {
+    /// The copy demands different KDF settings from the vault's: refused
+    /// from its header alone, before any derive.
+    #[error("the copy's KDF settings differ from the vault's")]
+    KdfChange(PeerKdf),
+    /// The copy is of a different vault.
+    #[error("the copy is of a different vault")]
+    VaultIdentityMismatch,
+    /// The copy's test-vault marker differs from the vault's.
+    #[error("the copy is the other kind of vault")]
+    TestVaultMarkerMismatch,
+    /// The copy doesn't open under the vault's key. About the copy, never
+    /// about the key: the key just opened the vault itself.
+    #[error("the copy doesn't open under the vault's key")]
+    VaultKeyRefused,
+    /// The engine was closed (the vault locked) while it ran.
+    #[error("the engine is closed")]
+    Closed,
+    #[error("the merge failed ({0:?})")]
+    Failed(FailureCode),
+}
+
+/// An unlocked vault's engine.
+///
+/// The core calls these from its blocking pool, one at a time per vault.
+pub trait VaultEngine: Send + Sync {
+    /// Called once, when the engine is attached. From then on the engine
+    /// reports through `tap` every vault file it writes, ingests from disk
+    /// or adopts, with the hash of the exact bytes.
+    fn subscribe_persistence(&self, tap: PersistenceTap);
+
+    /// Merges the peer copy at `copy`, written by device `owner`, under the
+    /// vault's key factors.
+    ///
+    /// # Errors
+    /// [`IngestError`].
+    fn ingest_peer(
+        &self,
+        owner: DeviceId,
+        copy: &Path,
+        key: &VaultKey,
+    ) -> Result<IngestOutcome, IngestError>;
+}

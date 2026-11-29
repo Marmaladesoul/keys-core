@@ -28,6 +28,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 keys-account = { path = "../crates/keys-account" }
 keys-pairing = { path = "../crates/keys-pairing" }
+keys-sync = { path = "../crates/keys-sync" }
 
 [[bin]]
 name = "pairing_display"
@@ -137,6 +138,13 @@ bench = false
 [[bin]]
 name = "account_add_device"
 path = "fuzz_targets/account_add_device.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_state_file"
+path = "fuzz_targets/sync_state_file.rs"
 test = false
 doc = false
 bench = false
