@@ -98,7 +98,7 @@ const BLOBS_PROVIDER_MASK: EventMask = EventMask {
 /// to be short enough to fall inside a typical foreground session. A
 /// sweep lists the store's blobs and the docs' hashes, which for a
 /// handful of vaults is cheap.
-const BLOB_GC_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const BLOB_GC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The blob store's database file inside `blob_dir`: the name
 /// `FsStore::load` uses, so stores made before the sweep was switched
@@ -110,7 +110,7 @@ const BLOB_STORE_DB_FILE: &str = "blobs.db";
 const OWN_HEAD_TAG_PREFIX: &[u8] = b"keys-iroh-sync/own-head/";
 
 /// How long [`IrohNode::join_doc`] waits for its first sync round.
-const FIRST_ROUND_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const FIRST_ROUND_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The default deadline [`IrohNode::fetch_blob`] waits for content to
 /// arrive before giving up; [`IrohNode::fetch_blob_with_deadline`] lets
@@ -119,7 +119,7 @@ const FIRST_ROUND_DEADLINE: Duration = Duration::from_secs(30);
 /// an error rather than hang the caller forever. Chosen to outlast a
 /// slow first connection (relay registration + hole-punch) while still
 /// failing inside a human's patience for a stuck transfer.
-const FETCH_BLOB_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const FETCH_BLOB_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long [`IrohNode::fetch_blob`] will sit on the doc event stream
 /// before re-reading blob status regardless.
@@ -664,20 +664,21 @@ impl IrohNode {
         hash_hex: String,
         max_size_bytes: u64,
     ) -> Result<Vec<u8>> {
-        self.fetch_blob_within(
-            doc_id,
-            hash_hex,
-            FETCH_BLOB_DEADLINE,
-            FetchReach::Checked { max_size_bytes },
-        )
-        .await
+        Ok(self
+            .fetch_blob_within(
+                doc_id,
+                hash_hex,
+                FETCH_BLOB_DEADLINE,
+                FetchReach::Checked { max_size_bytes },
+            )
+            .await?)
     }
 }
 
 /// Which of a doc's entries let a fetch ask the doc's peers for a hash, and
 /// what bounds the fetch.
 #[derive(Debug, Clone, Copy)]
-enum FetchReach {
+pub(crate) enum FetchReach {
     /// An entry the doc's [`DownloadPolicy`] admits: content the doc engine
     /// would have fetched itself. `max_size_bytes` of `0` means no cap (the
     /// [`IrohNode::fetch_blob`] contract).
@@ -685,6 +686,91 @@ enum FetchReach {
     /// An entry whose recorded size is within `max_size_bytes`, whatever the
     /// policy: content the caller checked itself. The cap always applies.
     Checked { max_size_bytes: u64 },
+    /// The newest entry under `key` by `author`, if its recorded size is
+    /// within `max_size_bytes`, whatever the policy: content the caller
+    /// checked itself, looked up without reading the rest of the doc.
+    Named {
+        author: AuthorId,
+        key: &'static [u8],
+        max_size_bytes: u64,
+    },
+}
+
+/// Why a fetch failed, for callers that act on the reason. Each carries
+/// the message the exported fetches return.
+#[derive(Debug)]
+pub(crate) enum FetchFailure {
+    /// The content is known to be over the fetch's cap.
+    OverCap(SyncError),
+    /// The content didn't land before the deadline.
+    NotArrived(SyncError),
+    Failed(SyncError),
+}
+
+impl From<SyncError> for FetchFailure {
+    fn from(e: SyncError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<FetchFailure> for SyncError {
+    fn from(f: FetchFailure) -> Self {
+        match f {
+            FetchFailure::OverCap(e) | FetchFailure::NotArrived(e) | FetchFailure::Failed(e) => e,
+        }
+    }
+}
+
+/// Why a write failed, for callers that act on the reason.
+#[derive(Debug)]
+pub(crate) enum PutFailure {
+    /// A newer entry under this node's author and the key is in the store,
+    /// so the doc refused the write.
+    NewerEntryExists(SyncError),
+    Failed(SyncError),
+}
+
+impl From<SyncError> for PutFailure {
+    fn from(e: SyncError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<PutFailure> for SyncError {
+    fn from(f: PutFailure) -> Self {
+        match f {
+            PutFailure::NewerEntryExists(e) | PutFailure::Failed(e) => e,
+        }
+    }
+}
+
+/// Why a bind failed, for callers that act on the reason.
+#[derive(Debug)]
+pub(crate) enum BindFailure {
+    /// The home relay didn't answer in time: the network is out of reach.
+    RelayUnreachable(SyncError),
+    Failed(SyncError),
+}
+
+impl From<SyncError> for BindFailure {
+    fn from(e: SyncError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<BindFailure> for SyncError {
+    fn from(f: BindFailure) -> Self {
+        match f {
+            BindFailure::RelayUnreachable(e) | BindFailure::Failed(e) => e,
+        }
+    }
+}
+
+/// Where a node keeps its stores, and the relays it prefers.
+pub(crate) struct NodeDirs {
+    pub(crate) blob_dir: PathBuf,
+    pub(crate) doc_dir: PathBuf,
+    pub(crate) relay_urls: Vec<String>,
 }
 
 impl FetchReach {
@@ -692,9 +778,9 @@ impl FetchReach {
     fn cap(self) -> Option<u64> {
         match self {
             Self::Policy { max_size_bytes: 0 } => None,
-            Self::Policy { max_size_bytes } | Self::Checked { max_size_bytes } => {
-                Some(max_size_bytes)
-            }
+            Self::Policy { max_size_bytes }
+            | Self::Checked { max_size_bytes }
+            | Self::Named { max_size_bytes, .. } => Some(max_size_bytes),
         }
     }
 }
@@ -754,25 +840,26 @@ impl IrohNode {
         max_size_bytes: u64,
         deadline: std::time::Duration,
     ) -> Result<Vec<u8>> {
-        self.fetch_blob_within(
-            doc_id,
-            hash_hex,
-            deadline,
-            FetchReach::Policy { max_size_bytes },
-        )
-        .await
+        Ok(self
+            .fetch_blob_within(
+                doc_id,
+                hash_hex,
+                deadline,
+                FetchReach::Policy { max_size_bytes },
+            )
+            .await?)
     }
 
     /// The fetch behind [`Self::fetch_blob_with_deadline`] and
     /// [`Self::fetch_checked_blob`]; `reach` says which entries may name the
     /// hash for a request to go to the doc's peers, and what caps it.
-    async fn fetch_blob_within(
+    pub(crate) async fn fetch_blob_within(
         &self,
         doc_id: String,
         hash_hex: String,
         deadline: std::time::Duration,
         reach: FetchReach,
-    ) -> Result<Vec<u8>> {
+    ) -> std::result::Result<Vec<u8>, FetchFailure> {
         use iroh_blobs::api::blobs::BlobStatus;
 
         // Doc id is required so we can fail fast on "you forgot to
@@ -824,7 +911,7 @@ impl IrohNode {
             FetchReach::Policy { .. } => {
                 tokio::time::Instant::now() + MISSING_BLOB_REQUEST_INTERVAL
             }
-            FetchReach::Checked { .. } => tokio::time::Instant::now(),
+            FetchReach::Checked { .. } | FetchReach::Named { .. } => tokio::time::Instant::now(),
         };
         let cap = reach.cap();
         loop {
@@ -856,26 +943,26 @@ impl IrohNode {
                     },
                     Some(max_size_bytes),
                 ) if *validated_size > max_size_bytes => {
-                    return Err(SyncError::Generic(format!(
+                    return Err(FetchFailure::OverCap(SyncError::Generic(format!(
                         "blob {hash_hex} has validated size {validated_size} bytes, exceeds max_size_bytes {max_size_bytes}"
-                    )));
+                    ))));
                 }
                 (BlobStatus::Complete { size }, cap) => {
                     if let Some(max_size_bytes) = cap
                         && *size > max_size_bytes
                     {
-                        return Err(SyncError::Generic(format!(
+                        return Err(FetchFailure::OverCap(SyncError::Generic(format!(
                             "blob {hash_hex} completed at {size} bytes, exceeds max_size_bytes {max_size_bytes}"
-                        )));
+                        ))));
                     }
                     break;
                 }
                 _ => {}
             }
             if tokio::time::Instant::now() >= deadline_at {
-                return Err(SyncError::Generic(format!(
+                return Err(FetchFailure::NotArrived(SyncError::Generic(format!(
                     "blob {hash_hex} did not complete within {deadline:?} (status={status:?})"
-                )));
+                ))));
             }
 
             // Wait for the doc to tell us something changed, rather
@@ -897,9 +984,9 @@ impl IrohNode {
                 // or the node shut down), so nothing will queue this
                 // download now. Fail rather than idle to the deadline.
                 Ok(None) => {
-                    return Err(SyncError::Generic(format!(
+                    return Err(FetchFailure::Failed(SyncError::Generic(format!(
                         "doc {doc_id} event stream ended while waiting for blob {hash_hex}"
-                    )));
+                    ))));
                 }
             }
 
@@ -1009,6 +1096,24 @@ impl IrohNode {
                     .map_err(SyncError::from)?,
             ),
             FetchReach::Checked { max_size_bytes } => Admits::WithinCap(max_size_bytes),
+            // One entry to look at, not the whole doc.
+            FetchReach::Named {
+                author,
+                key,
+                max_size_bytes,
+            } => {
+                let named = doc
+                    .get_exact(author, key, false)
+                    .await
+                    .context("get_exact")
+                    .map_err(SyncError::from)?
+                    .is_some_and(|e| e.content_hash() == hash && e.content_len() <= max_size_bytes);
+                return if named {
+                    self.sync_peers(doc).await
+                } else {
+                    Ok(Vec::new())
+                };
+            }
         };
         let entries = doc
             .get_many(Query::all().build())
@@ -1033,6 +1138,11 @@ impl IrohNode {
         if !admitted {
             return Ok(Vec::new());
         }
+        self.sync_peers(doc).await
+    }
+
+    /// The doc's persisted sync peers.
+    async fn sync_peers(&self, doc: &Doc) -> Result<Vec<PublicKey>> {
         Ok(doc
             .get_sync_peers()
             .await
@@ -1088,17 +1198,7 @@ impl IrohNode {
     /// originates a fleet doc / vault doc / friendship doc; receiver
     /// devices use `join_doc` with the ticket the originator shared.
     pub async fn create_doc(&self) -> Result<String> {
-        let doc = self
-            .docs
-            .api()
-            .create()
-            .await
-            .context("create doc")
-            .map_err(SyncError::from)?;
-        let id = doc.id();
-        let joined = JoinedDoc::watch(doc).await?;
-        self.joined.lock().await.insert(id, joined);
-        Ok(id.to_string())
+        Ok(self.create_doc_with(None).await?.to_string())
     }
 
     /// Re-attach to a doc that this node already has on disk. Useful
@@ -1148,30 +1248,7 @@ impl IrohNode {
             .parse()
             .context("parse doc id (NamespaceId)")
             .map_err(SyncError::from)?;
-        // Already in the joined map? Idempotent success.
-        if self.joined.lock().await.contains_key(&namespace) {
-            return Ok(true);
-        }
-        let Some(doc) = self
-            .docs
-            .api()
-            .open(namespace)
-            .await
-            .context("open existing doc")
-            .map_err(SyncError::from)?
-        else {
-            return Ok(false);
-        };
-        match Self::resume(&doc, namespace).await {
-            Ok(joined) => {
-                self.joined.lock().await.insert(namespace, joined);
-                Ok(true)
-            }
-            Err(e) => {
-                release_failed_attempt(&doc, false).await;
-                Err(e)
-            }
-        }
+        self.open_existing_with(namespace, None).await
     }
 
     /// Stop re-dialling `node_id` for `doc_id` after rounds with it fail —
@@ -1313,37 +1390,7 @@ impl IrohNode {
     /// until a round with it succeeds (see `watch_redial`), so the
     /// write still reaches it once it is back.
     pub async fn set_entry(&self, doc_id: String, key: Vec<u8>, value: Vec<u8>) -> Result<String> {
-        let doc = self.get_doc(&doc_id).await?;
-        let author = self.default_author().await?;
-        let size = value.len() as u64;
-        let tag = own_head_tag(doc.id(), &key);
-        let hash = self
-            .blobs_store
-            .add_bytes(value)
-            .with_named_tag(tag)
-            .await
-            .context("store entry content")
-            .map_err(SyncError::from)?
-            .hash;
-        doc.set_hash(author, key, hash, size)
-            .await
-            .context("set_hash")
-            .map_err(SyncError::from)?;
-        // Deliver the write whatever state the live mesh is in. A local
-        // insert travels to the doc's gossip neighbours — and there may be
-        // none: an idle connection closes, both sides see `NeighborDown`,
-        // and nothing re-dials, so the write would sit here until something
-        // else restarted sync. `start_sync` on a live doc re-joins the doc's
-        // persisted peers and runs a direct sync round with each (see
-        // `open_existing_doc`), which delivers this write and restores the
-        // mesh. A peer already mid-sync just aborts the extra round. The
-        // write is already stored, so a failed re-dial must not read as a
-        // failed write. A round that fails to reach a peer is retried by
-        // the doc's re-dial watch.
-        if let Err(e) = doc.start_sync(Vec::new()).await {
-            tracing::warn!(error = ?e, "re-dial of known peers after a write failed");
-        }
-        Ok(hash.to_string())
+        Ok(self.put_entry(&doc_id, key, value).await?)
     }
 
     /// Tell the node the network may have changed: an interface came up or
@@ -1408,9 +1455,189 @@ impl IrohNode {
 }
 
 impl IrohNode {
+    /// [`IrohNode::create_doc`], with `policy` set before the doc syncs
+    /// (iroh-docs' default, everything, when `None`).
+    pub(crate) async fn create_doc_with(
+        &self,
+        policy: Option<DownloadPolicy>,
+    ) -> Result<NamespaceId> {
+        let doc = self
+            .docs
+            .api()
+            .create()
+            .await
+            .context("create doc")
+            .map_err(SyncError::from)?;
+        if let Some(policy) = policy
+            && let Err(e) = doc.set_download_policy(policy.into_iroh()).await
+        {
+            release_failed_attempt(&doc, false).await;
+            return Err(SyncError::from(e.context("set download policy")));
+        }
+        let id = doc.id();
+        let joined = JoinedDoc::watch(doc).await?;
+        self.joined.lock().await.insert(id, joined);
+        Ok(id)
+    }
+
+    /// [`IrohNode::open_existing_doc`], with `policy` set before the doc
+    /// syncs (the doc's own, as persisted, when `None`).
+    pub(crate) async fn open_existing_with(
+        &self,
+        namespace: NamespaceId,
+        policy: Option<DownloadPolicy>,
+    ) -> Result<bool> {
+        if self.joined.lock().await.contains_key(&namespace) {
+            return Ok(true);
+        }
+        // iroh-docs answers an open of a doc it no longer holds, such as
+        // one dropped, with an error rather than nothing.
+        if !self.holds_doc(namespace).await? {
+            return Ok(false);
+        }
+        let Some(doc) = self
+            .docs
+            .api()
+            .open(namespace)
+            .await
+            .context("open existing doc")
+            .map_err(SyncError::from)?
+        else {
+            return Ok(false);
+        };
+        if let Some(policy) = policy
+            && let Err(e) = doc.set_download_policy(policy.into_iroh()).await
+        {
+            release_failed_attempt(&doc, false).await;
+            return Err(SyncError::from(e.context("set download policy")));
+        }
+        match Self::resume(&doc, namespace).await {
+            Ok(joined) => {
+                self.joined.lock().await.insert(namespace, joined);
+                Ok(true)
+            }
+            Err(e) => {
+                release_failed_attempt(&doc, false).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The endpoint's bound socket addresses.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn bound_sockets(&self) -> Vec<std::net::SocketAddr> {
+        self.endpoint.bound_sockets()
+    }
+
+    /// Whether the endpoint has closed: the node is gone.
+    pub(crate) fn endpoint_closed(&self) -> bool {
+        self.endpoint.is_closed()
+    }
+
+    /// The endpoint id's bytes.
+    pub(crate) fn endpoint_id_bytes(&self) -> [u8; 32] {
+        *self.endpoint.id().as_bytes()
+    }
+
+    /// The doc handle of a joined doc.
+    pub(crate) async fn joined_doc(&self, namespace: NamespaceId) -> Option<Doc> {
+        self.joined
+            .lock()
+            .await
+            .get(&namespace)
+            .map(|joined| joined.doc.clone())
+    }
+
+    /// Every doc in the store, joined or not.
+    pub(crate) async fn doc_ids(&self) -> Result<Vec<NamespaceId>> {
+        let mut docs = self
+            .docs
+            .api()
+            .list()
+            .await
+            .context("list docs")
+            .map_err(SyncError::from)?;
+        let mut ids = Vec::new();
+        while let Some(doc) = docs.next().await {
+            let (id, _) = doc.context("list docs").map_err(SyncError::from)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+}
+
+impl IrohNode {
+    /// [`IrohNode::set_entry`], saying whether a newer entry refused it.
+    pub(crate) async fn put_entry(
+        &self,
+        doc_id: &str,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> std::result::Result<String, PutFailure> {
+        let doc = self.get_doc(doc_id).await?;
+        let author = self.default_author().await?;
+        let size = value.len() as u64;
+        let tag = own_head_tag(doc.id(), &key);
+        let key_for_check = key.clone();
+        let hash = self
+            .blobs_store
+            .add_bytes(value)
+            .with_named_tag(tag)
+            .await
+            .context("store entry content")
+            .map_err(SyncError::from)?
+            .hash;
+        // iroh-docs stamps the write with the wall clock: a write refused
+        // while an entry stamped at or after the moment it was asked for is
+        // in the store was refused for that newer entry.
+        let asked_at_micros = unix_micros_now();
+        if let Err(e) = doc.set_hash(author, key, hash, size).await {
+            let error = SyncError::from(e.context("set_hash"));
+            let newer = doc
+                .get_exact(author, &key_for_check, true)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|existing| {
+                    asked_at_micros.is_some_and(|asked| existing.timestamp() >= asked)
+                });
+            return Err(if newer {
+                PutFailure::NewerEntryExists(error)
+            } else {
+                PutFailure::Failed(error)
+            });
+        }
+        // Deliver the write whatever state the live mesh is in. A local
+        // insert travels to the doc's gossip neighbours — and there may be
+        // none: an idle connection closes, both sides see `NeighborDown`,
+        // and nothing re-dials, so the write would sit here until something
+        // else restarted sync. `start_sync` on a live doc re-joins the doc's
+        // persisted peers and runs a direct sync round with each (see
+        // `open_existing_doc`), which delivers this write and restores the
+        // mesh. A peer already mid-sync just aborts the extra round. The
+        // write is already stored, so a failed re-dial must not read as a
+        // failed write. A round that fails to reach a peer is retried by
+        // the doc's re-dial watch.
+        if let Err(e) = doc.start_sync(Vec::new()).await {
+            tracing::warn!(error = ?e, "re-dial of known peers after a write failed");
+        }
+        Ok(hash.to_string())
+    }
+}
+
+/// Now, in microseconds since the Unix epoch, as iroh-docs stamps entries;
+/// `None` for a clock set before the epoch.
+fn unix_micros_now() -> Option<u64> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(since.as_micros()).ok()
+}
+
+impl IrohNode {
     /// [`IrohNode::join_doc`] with a given wait for the first round, so a
     /// test can time out well before a dial of an absent peer gives up.
-    async fn join_doc_within(
+    pub(crate) async fn join_doc_within(
         &self,
         ticket: String,
         policy: DownloadPolicy,
@@ -1538,7 +1765,7 @@ impl IrohNode {
 
 /// Which network a node's endpoint joins.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Network {
+pub(crate) enum Network {
     /// Relays, publishing and lookup as [`endpoint_builder`] sets them up.
     Public,
     /// This machine's loopback interface only, for tests.
@@ -1549,7 +1776,7 @@ enum Network {
 /// Where the loopback nodes of one process find each other: each adds its
 /// own loopback address when it binds.
 #[cfg(any(test, feature = "test-hooks"))]
-fn loopback_lookup() -> &'static iroh::address_lookup::memory::MemoryLookup {
+pub(crate) fn loopback_lookup() -> &'static iroh::address_lookup::memory::MemoryLookup {
     static LOOKUP: std::sync::OnceLock<iroh::address_lookup::memory::MemoryLookup> =
         std::sync::OnceLock::new();
     LOOKUP.get_or_init(iroh::address_lookup::memory::MemoryLookup::new)
@@ -1612,9 +1839,27 @@ impl IrohNode {
         network: Network,
     ) -> Result<Arc<Self>> {
         let secret = config.identity.to_secret_key()?;
+        let dirs = NodeDirs {
+            blob_dir: PathBuf::from(&config.blob_dir),
+            doc_dir: PathBuf::from(&config.doc_dir),
+            relay_urls: config.relay_urls,
+        };
+        Ok(Self::bind_secret(secret, dirs, gc_interval, network).await?)
+    }
 
-        let blob_dir = PathBuf::from(&config.blob_dir);
-        let doc_dir = PathBuf::from(&config.doc_dir);
+    /// [`IrohNode::bind`] from the secret key itself, saying whether the
+    /// relay was out of reach.
+    pub(crate) async fn bind_secret(
+        secret: SecretKey,
+        dirs: NodeDirs,
+        gc_interval: Duration,
+        network: Network,
+    ) -> std::result::Result<Arc<Self>, BindFailure> {
+        let NodeDirs {
+            blob_dir,
+            doc_dir,
+            relay_urls,
+        } = dirs;
 
         // Caller owns directory lifecycle but we create the leaf if it
         // doesn't exist — saves every consumer writing the same
@@ -1633,9 +1878,8 @@ impl IrohNode {
             #[cfg(any(test, feature = "test-hooks"))]
             Network::Loopback => loopback_endpoint_builder(secret)?,
         };
-        if network == Network::Public && !config.relay_urls.is_empty() {
-            let urls = config
-                .relay_urls
+        if network == Network::Public && !relay_urls.is_empty() {
+            let urls = relay_urls
                 .iter()
                 .map(|s| {
                     s.parse::<RelayUrl>()
@@ -1721,11 +1965,11 @@ impl IrohNode {
             // leaving it live would leak QUIC sockets and a
             // background DERP-retry task.
             endpoint.close().await;
-            return Err(SyncError::Generic(
+            return Err(BindFailure::RelayUnreachable(SyncError::Generic(
                 "DERP home-relay registration did not complete within 30s — \
                  check network reachability and the configured relay_urls"
                     .into(),
-            ));
+            )));
         }
 
         Ok(Arc::new(Self {
@@ -1780,23 +2024,10 @@ impl IrohNode {
 
     /// Whether the doc store holds `namespace`, joined or not.
     async fn holds_doc(&self, namespace: NamespaceId) -> Result<bool> {
-        let mut docs = self
-            .docs
-            .api()
-            .list()
-            .await
-            .context("list docs")
-            .map_err(SyncError::from)?;
-        while let Some(doc) = docs.next().await {
-            let (held, _) = doc.context("list docs").map_err(SyncError::from)?;
-            if held == namespace {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.doc_ids().await?.contains(&namespace))
     }
 
-    async fn default_author(&self) -> Result<AuthorId> {
+    pub(crate) async fn default_author(&self) -> Result<AuthorId> {
         self.docs
             .api()
             .author_default()

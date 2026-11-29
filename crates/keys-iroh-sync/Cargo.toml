@@ -29,6 +29,9 @@ test-hooks = []
 # from its invite book. Wire formats and policy live there; this crate only
 # moves the bytes.
 keys-pairing = { path = "../keys-pairing" }
+# The sync core's transport contract, which this crate's node implements
+# (`IrohBinder`, `IrohTransport`).
+keys-sync = { path = "../keys-sync" }
 iroh = "1.0.0-rc.0"
 iroh-blobs = "0.101"
 iroh-docs = "0.99"

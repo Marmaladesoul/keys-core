@@ -2668,6 +2668,7 @@ dependencies = [
  "iroh-gossip",
  "keys-ffi",
  "keys-pairing",
+ "keys-sync",
  "n0-future",
  "tempfile",
  "thiserror",
