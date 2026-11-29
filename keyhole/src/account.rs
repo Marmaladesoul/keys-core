@@ -35,11 +35,11 @@ use keys_ffi::{
 use crate::pairing::{hex, kebab};
 
 /// The files in a device directory, one per secure-storage item.
-const ACCOUNT_FILE: &str = "account.keys";
-const DEVICE_SYNC_FILE: &str = "device-sync.keys";
-const DEVICE_VAULT_FILE: &str = "device-vault.keys";
-const ENROLMENT_FILE: &str = "enrolment";
-const RECOVERY_CODE_FILE: &str = "recovery-code";
+pub(crate) const ACCOUNT_FILE: &str = "account.keys";
+pub(crate) const DEVICE_SYNC_FILE: &str = "device-sync.keys";
+pub(crate) const DEVICE_VAULT_FILE: &str = "device-vault.keys";
+pub(crate) const ENROLMENT_FILE: &str = "enrolment";
+pub(crate) const RECOVERY_CODE_FILE: &str = "recovery-code";
 /// Owner read and write only.
 const SECRET_FILE_MODE: u32 = 0o600;
 const SECRET_DIR_MODE: u32 = 0o700;
@@ -209,17 +209,17 @@ pub fn open_enrolment(file: &Path, identity: &str) -> Result<()> {
 }
 
 /// The contents of a stored file in a device directory.
-fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
+pub(crate) fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
     let path = dir.join(name);
     fs::read(&path).with_context(|| format!("reading {}", path.display()))
 }
 
-fn store_device(dir: &Path, device: &Arc<PairingDeviceKeys>) -> Result<()> {
+pub(crate) fn store_device(dir: &Path, device: &Arc<PairingDeviceKeys>) -> Result<()> {
     write_secret(dir, DEVICE_SYNC_FILE, &device.sync_stored_form())?;
     write_secret(dir, DEVICE_VAULT_FILE, &device.vault_stored_form())
 }
 
-fn print_account(account: &PairingAccountKeys) {
+pub(crate) fn print_account(account: &PairingAccountKeys) {
     let keys = account.public_keys();
     println!("account identity {}", hex(&keys.identity));
     println!("account recovery {}", hex(&keys.recovery));
@@ -268,7 +268,7 @@ fn parse_key(text: &str, flag: &str) -> Result<[u8; 32]> {
 
 /// Creates `dir` for secrets, refusing one that already exists so a run
 /// never mixes two accounts' files.
-fn make_secret_dir(dir: &Path) -> Result<()> {
+pub(crate) fn make_secret_dir(dir: &Path) -> Result<()> {
     if dir.exists() {
         bail!(
             "{} already exists; keys go in a fresh directory",
@@ -280,7 +280,7 @@ fn make_secret_dir(dir: &Path) -> Result<()> {
 }
 
 /// Writes a new file that is owner-only from the moment it exists.
-fn write_secret(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_secret(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let path = dir.join(name);
     let mut options = fs::OpenOptions::new();

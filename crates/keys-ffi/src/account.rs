@@ -188,11 +188,7 @@ impl PairingAccountKeys {
         endpoint_id: Vec<u8>,
         author_id: Vec<u8>,
     ) -> Result<Vec<u8>, AccountFfiError> {
-        let device = kp::DevicePublicKeys {
-            signing: key32(&device.signing)?,
-            relay: key32(&device.relay)?,
-            vault: key32(&device.vault)?,
-        };
+        let device = device.to_core(|| AccountFfiError::InvalidKeyLength)?;
         let enrolment = DeviceEnrolment::sign(
             &self.inner,
             device,
@@ -389,14 +385,9 @@ pub fn open_device_enrolment(
 
 impl From<&DeviceEnrolment> for DeviceEnrolmentRecord {
     fn from(enrolment: &DeviceEnrolment) -> Self {
-        let keys = enrolment.device_keys();
         Self {
             device_id: enrolment.device_id().to_vec(),
-            keys: PairingDevicePublicKeys {
-                signing: keys.signing.to_vec(),
-                relay: keys.relay.to_vec(),
-                vault: keys.vault.to_vec(),
-            },
+            keys: enrolment.device_keys().into(),
             endpoint_id: enrolment.endpoint_id().to_vec(),
             author_id: enrolment.author_id().to_vec(),
         }

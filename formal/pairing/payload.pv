@@ -1,12 +1,12 @@
 (* Payload authenticity. Same world as agreement.pv. *)
 
 (* P1. A trusted device enrols only device keys the new device sent in that
-   run; once each. *)
-query c: code, p: bitstring, dk: bitstring;
-  inj-event(Enrolled(c, p, dk)) ==> inj-event(KeysSent(c, p, dk)) || event(Lucky(c)).
+   run, and only under the endpoint they were sent from; once each. *)
+query c: code, p: bitstring, dk: bitstring, e: ep;
+  inj-event(Enrolled(c, p, dk, e)) ==> inj-event(KeysSent(c, p, dk, e)) || event(Lucky(c)).
 
 (* P2. A new device installs only a bundle the trusted device sent in that
-   run; once each. *)
+   run, enrolment and all; once each. *)
 query c: code, p: bitstring, b: bitstring;
   inj-event(Installed(c, p, b)) ==> inj-event(BundleSent(c, p, b)) || event(Lucky(c)).
 

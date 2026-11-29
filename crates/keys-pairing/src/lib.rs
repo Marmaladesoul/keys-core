@@ -69,7 +69,7 @@ pub use keys::{
 };
 pub use link::{LinkError, PairingLink};
 pub use protocol::{Credentials, PROTOCOL_VERSION, PairingKind, RefuseReason, RunFailure};
-pub use session::{SessionError, VerifiedSession};
+pub use session::{FrameKind, SessionError, VerifiedSession};
 pub use sheet::{
     Clock, CodeReason, DisplaySheet, DisplayStatus, Failure, ManualClock, Outcome, Response,
     SystemClock, TypeSheet, TypeStatus,

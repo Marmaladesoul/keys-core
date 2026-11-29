@@ -87,19 +87,25 @@ let Display(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
        keys. *)
     let trustedSide(idsk, b) = own in
     let deviceKeys(signing, relay, vault, author) = first in
-    event Enrolled(c, p, first);
-    out(net, sign(idsk, enrolment(first)));
-    event BundleSent(c, p, b);
-    out(net, aead(kSend, seq0, b))
+    (* It enrols them under the endpoint it ran the exchange with, and
+       publishes the enrolment, as writing it into the fleet document does. *)
+    event Enrolled(c, p, first, typeEp);
+    let enr = sign(idsk, enrolment(first, typeEp)) in
+    out(net, enr);
+    event BundleSent(c, p, bundleFrame(b, enr));
+    out(net, aead(kSend, seq0, bundleFrame(b, enr)))
   ) else if f = deviceNewDisplays then (
     if first = opening then
-    event KeysSent(c, p, own);
+    event KeysSent(c, p, own, ownEp);
     out(net, aead(kSend, seq0, own));
     in(net, frame1: bitstring);
-    let b = adec(kRecv, seq1, frame1) in
-    (* A new device installs only what is shaped as a bundle. *)
-    let bundle(idsk, encsk, recpk, fleetTicket, fleetKey) = b in
-    event Installed(c, p, b);
+    let bf = adec(kRecv, seq1, frame1) in
+    (* A new device installs only what is shaped as a bundle, and only with
+       an enrolment of its own: its keys at its endpoint, signed by the
+       bundle's account. *)
+    let bundleFrame(bundle(idsk, encsk, recpk, fleetTicket, fleetKey), enr) = bf in
+    if checksign(spk(idsk), enrolment(own, ownEp), enr) = true then
+    event Installed(c, p, bf);
     event Completed(f)
   ) else (
     (* Person pairing. The typing side's key set came first; record the
@@ -154,12 +160,13 @@ let Type(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
   event TypeKeys(c, p, kRecv, kSend);
   if f = deviceTrustedDisplays then (
     (* T is the new device. *)
-    event KeysSent(c, p, own);
+    event KeysSent(c, p, own, ownEp);
     out(net, aead(kSend, seq0, own));
     in(net, frame0: bitstring);
-    let b = adec(kRecv, seq0, frame0) in
-    let bundle(idsk, encsk, recpk, fleetTicket, fleetKey) = b in
-    event Installed(c, p, b);
+    let bf = adec(kRecv, seq0, frame0) in
+    let bundleFrame(bundle(idsk, encsk, recpk, fleetTicket, fleetKey), enr) = bf in
+    if checksign(spk(idsk), enrolment(own, ownEp), enr) = true then
+    event Installed(c, p, bf);
     event Completed(f)
   ) else if f = deviceNewDisplays then (
     (* T is the trusted device. It must speak first, so it opens with a
@@ -169,10 +176,11 @@ let Type(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
     in(net, frame0: bitstring);
     let dk = adec(kRecv, seq0, frame0) in
     let deviceKeys(signing, relay, vault, author) = dk in
-    event Enrolled(c, p, dk);
-    out(net, sign(idsk, enrolment(dk)));
-    event BundleSent(c, p, b);
-    out(net, aead(kSend, seq1, b))
+    event Enrolled(c, p, dk, displayEp);
+    let enr = sign(idsk, enrolment(dk, displayEp)) in
+    out(net, enr);
+    event BundleSent(c, p, bundleFrame(b, enr));
+    out(net, aead(kSend, seq1, bundleFrame(b, enr)))
   ) else (
     (* Person pairing. Both confirmations have verified, so this side's key
        set goes first; the displaying side's comes back, and the account is

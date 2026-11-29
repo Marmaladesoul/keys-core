@@ -32,9 +32,9 @@ query a: pkey, i: skey, e: xsk, fk: aeadkey, ft: bitstring, c: code;
   attacker(ft) && event(AccountSecrets(a, i, e, fk, ft)) ==> event(Lucky(c)) && event(TrustedCode(a, c)).
 
 (* X5. P1 of payload.pv: a trusted device enrols only device keys a new
-   device sent in that run. *)
-query c: code, p: bitstring, dk: bitstring;
-  inj-event(Enrolled(c, p, dk)) ==> inj-event(KeysSent(c, p, dk)) || event(Lucky(c)).
+   device sent in that run, under the endpoint it sent them from. *)
+query c: code, p: bitstring, dk: bitstring, e: ep;
+  inj-event(Enrolled(c, p, dk, e)) ==> inj-event(KeysSent(c, p, dk, e)) || event(Lucky(c)).
 
 (* X6. P2 of payload.pv: a new device installs only a bundle a trusted
    device sent in that run. *)

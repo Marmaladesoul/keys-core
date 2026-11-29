@@ -26,8 +26,9 @@ use keys_ffi::keys_iroh_sync::{
     pairing_sanitize_display_name, pairing_target_from_advertisement,
 };
 use keys_ffi::{
-    PairingAccountKeys, PairingCredentials, PairingDisplaySheet, PairingOutcomeFfi, PairingSession,
-    PairingTypeSheet, PairingTypeStatus, generate_pairing_account,
+    PairingAccountKeys, PairingCredentials, PairingDisplaySheet, PairingOutcomeFfi,
+    PairingPayloadKind, PairingSession, PairingTypeSheet, PairingTypeStatus,
+    generate_pairing_account,
 };
 
 use crate::pairing::{describe, hex, ok, wrong};
@@ -35,7 +36,7 @@ use crate::pairing::{describe, hex, ok, wrong};
 /// How long a scripted party waits for the other end. Everything here is on
 /// the loopback interface, so this is only ever reached when something is
 /// wrong.
-const WAIT_MS: u64 = 10_000;
+pub(crate) const WAIT_MS: u64 = 10_000;
 /// How long an invite in a scenario lasts: a week.
 const INVITE_LIFETIME_SECS: u64 = 7 * 24 * 60 * 60;
 /// How long a scripted party gives an invite listener to have been told.
@@ -258,7 +259,7 @@ fn who(parties: &[&Party], id: &[u8]) -> &'static str {
         .map_or("unknown", |party| party.name)
 }
 
-fn error_name(error: &PairingTransportError) -> &'static str {
+pub(crate) fn error_name(error: &PairingTransportError) -> &'static str {
     match error {
         PairingTransportError::Address(_) => "address",
         PairingTransportError::Unreachable(_) => "unreachable",
@@ -370,7 +371,7 @@ pub(crate) async fn knock(
 // ─── carrying a run ─────────────────────────────────────────────────────────
 
 /// How one side's run ended.
-enum RunEnd {
+pub(crate) enum RunEnd {
     Verified {
         session: Arc<PairingSession>,
         stream: Arc<PairingRunStream>,
@@ -464,7 +465,7 @@ async fn run_end(
 /// When the stream fails, the sheet is told which endpoint's it was
 /// (`abandon_run_of`): a displaying sheet can hold links to several
 /// endpoints, and only the one whose run is in flight may end it.
-async fn display_run(
+pub(crate) async fn display_run(
     name: &str,
     sheet: &PairingDisplaySheet,
     link: &PairingLink,
@@ -499,7 +500,7 @@ async fn display_run(
 }
 
 /// The typing side of one run: the person has typed `code`.
-async fn type_run(
+pub(crate) async fn type_run(
     name: &str,
     sheet: &PairingTypeSheet,
     link: &PairingLink,
@@ -587,8 +588,10 @@ async fn pair(
     Ok(None)
 }
 
-/// Sends `payload` both ways down the verified session, over the run's
-/// stream, the typing side first.
+/// Sends `payload` both ways down a Person pairing's verified session,
+/// over the run's stream, the typing side first: the inviter's friendship
+/// frame and the invitee's profile. A device pairing's frames, which need
+/// an account and a fleet document, are `account-pair-*`'s.
 async fn exchange_payload(
     paired: &Paired,
     display: &Side<'_, PairingDisplaySheet>,
@@ -597,25 +600,33 @@ async fn exchange_payload(
 ) -> Result<()> {
     paired.display_stream.allow_session_frames();
     paired.type_stream.allow_session_frames();
-    let frame = paired.type_session.seal(payload.as_bytes().to_vec())?;
+    let frame = paired
+        .type_session
+        .seal(PairingPayloadKind::Friendship, payload.as_bytes().to_vec())?;
     paired.type_stream.send(frame).await?;
     let frame = paired.display_stream.receive(WAIT_MS).await?;
-    let received = paired
-        .display_session
-        .open(display.link.peer_endpoint_id(), frame)?;
+    let received = paired.display_session.open(
+        display.link.peer_endpoint_id(),
+        PairingPayloadKind::Friendship,
+        frame,
+    )?;
     println!(
         "session: type-to-display {}",
         ok(received == payload.as_bytes())
     );
-    let frame = paired.display_session.seal(payload.as_bytes().to_vec())?;
+    let frame = paired
+        .display_session
+        .seal(PairingPayloadKind::Profile, payload.as_bytes().to_vec())?;
     paired.display_stream.send(frame).await?;
     // The session's last frame: finished, so it arrives whatever is closed
     // next.
     paired.display_stream.finish(WAIT_MS).await?;
     let frame = paired.type_stream.receive(WAIT_MS).await?;
-    let received = paired
-        .type_session
-        .open(typing.link.peer_endpoint_id(), frame)?;
+    let received = paired.type_session.open(
+        typing.link.peer_endpoint_id(),
+        PairingPayloadKind::Profile,
+        frame,
+    )?;
     println!(
         "session: display-to-type {}",
         ok(received == payload.as_bytes())
@@ -676,9 +687,6 @@ async fn pair_devices(
         link: typing.1,
     };
     let paired = pair(&display_side, &type_side, script.typos).await?;
-    if let (Some(paired), Some(payload)) = (&paired, &script.payload) {
-        exchange_payload(paired, &display_side, &type_side, payload).await?;
-    }
     type_status(typing.0.name, &type_sheet);
     report_result(paired.as_ref());
     Ok(())
@@ -725,6 +733,9 @@ fn yes(flag: bool) -> &'static str {
 }
 
 async fn device_flow(script: &NetScript) -> Result<()> {
+    if script.payload.is_some() {
+        bail!("a device pairing's frames are account-pair-trusted and account-pair-new's");
+    }
     let trusted = Party::start("trusted").await?;
     let new_device = Party::start("new").await?;
     let stranger = Party::start("stranger").await?;

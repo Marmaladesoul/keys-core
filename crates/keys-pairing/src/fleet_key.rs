@@ -31,11 +31,16 @@ use zeroize::Zeroizing;
 
 use crate::PairingError;
 use crate::cpace::lv_cat;
-use crate::keys::{STORED_KIND_FLEET, StoredKeysError, random_secret, stored_fields, stored_form};
+use crate::keys::{
+    STORED_HEADER_BYTES, STORED_KIND_FLEET, StoredKeysError, random_secret, stored_fields,
+    stored_form,
+};
 use crate::secret::Secret;
 
 /// Length of the fleet key.
 pub const FLEET_KEY_BYTES: usize = 32;
+/// Length of the fleet key's stored form: the header and the key.
+pub const FLEET_KEY_STORED_BYTES: usize = STORED_HEADER_BYTES + FLEET_KEY_BYTES;
 /// Length of an entry key the fleet key names.
 pub const ENTRY_KEY_BYTES: usize = 32;
 /// The version of the sealed form. There is one.

@@ -133,3 +133,10 @@ path = "fuzz_targets/account_fleet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "account_add_device"
+path = "fuzz_targets/account_add_device.rs"
+test = false
+doc = false
+bench = false

@@ -73,7 +73,10 @@ const STORED_KIND_DEVICE_SYNC: u8 = b'S';
 const STORED_KIND_DEVICE_VAULT: u8 = b'V';
 pub(crate) const STORED_KIND_FLEET: u8 = b'F';
 /// Length of a stored form's header: the version and the kind.
-const STORED_HEADER_BYTES: usize = 2;
+pub(crate) const STORED_HEADER_BYTES: usize = 2;
+/// Length of an account's stored form: the header, the identity seed, the
+/// encryption secret and the recovery public key.
+pub const ACCOUNT_STORED_BYTES: usize = STORED_HEADER_BYTES + 3 * SECRET_KEY_BYTES;
 // A stored form's fields are all 32 bytes: secrets, and the account's
 // recovery public key.
 const _: () = assert!(PUBLIC_KEY_BYTES == SECRET_KEY_BYTES);

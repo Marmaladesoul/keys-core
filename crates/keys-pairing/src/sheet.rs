@@ -970,6 +970,7 @@ impl TypeSheet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FrameKind;
     use crate::keys::{AccountKeys, AccountPublicKeys};
 
     const DISPLAY: EndpointId = [0xd1; 32];
@@ -1122,8 +1123,12 @@ mod tests {
             display.status().unwrap(),
             DisplayStatus::VerifiedAwaitingPeer
         ));
-        let frame = typing_session.seal(b"device keys").unwrap();
-        display_session.open(TYPING, &frame).unwrap();
+        let frame = typing_session
+            .seal(FrameKind::DeviceKeys, b"device keys")
+            .unwrap();
+        display_session
+            .open(TYPING, FrameKind::DeviceKeys, &frame)
+            .unwrap();
         assert!(matches!(display.status().unwrap(), DisplayStatus::Verified));
         assert_eq!(typing.status(), TypeStatus::Verified);
     }
@@ -1737,7 +1742,7 @@ mod tests {
             DisplayStatus::VerifiedAwaitingPeer
         ));
         assert_eq!(
-            display_session.seal(b"bundle").err(),
+            display_session.seal(FrameKind::Bundle, b"bundle").err(),
             Some(crate::SessionError::AwaitingPeer)
         );
         // A retry is told the sheet is finished.
@@ -1873,11 +1878,11 @@ mod tests {
             display.status().unwrap(),
             DisplayStatus::VerifiedAwaitingPeer
         ));
-        assert!(d.seal(b"too early").is_err());
-        let frame = t.seal(b"opening frame").unwrap();
-        d.open(TYPING, &frame).unwrap();
+        assert!(d.seal(FrameKind::Profile, b"too early").is_err());
+        let frame = t.seal(FrameKind::Friendship, b"opening frame").unwrap();
+        d.open(TYPING, FrameKind::Friendship, &frame).unwrap();
         assert!(matches!(display.status().unwrap(), DisplayStatus::Verified));
-        d.seal(b"answer").unwrap();
+        d.seal(FrameKind::Profile, b"answer").unwrap();
     }
 
     #[test]
@@ -1929,7 +1934,11 @@ mod tests {
             display.status().unwrap(),
             DisplayStatus::VerifiedAwaitingPeer
         ));
-        assert!(display_session.seal(b"anything").is_err());
+        assert!(
+            display_session
+                .seal(FrameKind::DeviceKeys, b"anything")
+                .is_err()
+        );
     }
 
     #[test]
@@ -2304,10 +2313,15 @@ mod tests {
                     // Out of their boxes, as a caller is free to do.
                     let (mut display_session, mut typing_session) =
                         (*display_session, *typing_session);
-                    let frame = typing_session.seal(b"device keys").unwrap();
-                    display_session.open(TYPING, &frame).unwrap();
-                    let frame = display_session.seal(b"bundle").unwrap();
-                    typing_session.open(DISPLAY, &frame).unwrap();
+                    let (to_display, to_type) = if person {
+                        (FrameKind::Friendship, FrameKind::Profile)
+                    } else {
+                        (FrameKind::DeviceKeys, FrameKind::Bundle)
+                    };
+                    let frame = typing_session.seal(to_display, b"to display").unwrap();
+                    display_session.open(TYPING, to_display, &frame).unwrap();
+                    let frame = display_session.seal(to_type, b"to type").unwrap();
+                    typing_session.open(DISPLAY, to_type, &frame).unwrap();
                 }
                 WatchedEnding::WrongCode => {
                     let refused = display.handle(TYPING, &reply.reply.unwrap()).unwrap();

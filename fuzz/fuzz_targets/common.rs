@@ -7,12 +7,17 @@
 use std::sync::{Arc, OnceLock};
 
 use keys_pairing::{
-    AccountKeys, Credentials, DisplaySheet, DisplayStatus, EndpointId, ManualClock, Outcome,
-    PairingCode, TypeSheet,
+    AccountKeys, Credentials, DisplaySheet, DisplayStatus, EndpointId, FrameKind, ManualClock,
+    Outcome, PairingCode, TypeSheet,
 };
 
 pub const DISPLAY_ENDPOINT: EndpointId = [0xd1; 32];
-pub const TYPE_ENDPOINT: EndpointId = [0x7e; 32];
+/// The Ed25519 base point: an endpoint id a device can be enrolled under,
+/// as Add Device enrols the typing side's.
+pub const TYPE_ENDPOINT: EndpointId = [
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+];
 pub const STRANGER_ENDPOINT: EndpointId = [0x57; 32];
 
 // The random stream is scripted (below), so for a given input the honest
@@ -70,6 +75,25 @@ const CREDENTIAL_CHOICES: u8 = 3;
 /// Whether `selector` picks a Person pairing.
 pub fn is_person(selector: u8) -> bool {
     selector % CREDENTIAL_CHOICES != 0
+}
+
+/// Every kind of session frame.
+pub const FRAME_KINDS: [FrameKind; 5] = [
+    FrameKind::Opening,
+    FrameKind::DeviceKeys,
+    FrameKind::Bundle,
+    FrameKind::Friendship,
+    FrameKind::Profile,
+];
+
+/// The kinds of the frames a verified session carries first, typing side to
+/// displaying side and back, for the pairing `selector` opens.
+pub fn first_frame_kinds(selector: u8) -> (FrameKind, FrameKind) {
+    if is_person(selector) {
+        (FrameKind::Friendship, FrameKind::Profile)
+    } else {
+        (FrameKind::DeviceKeys, FrameKind::Bundle)
+    }
 }
 
 /// Selector bits the two sheet targets share, above the credential choice:

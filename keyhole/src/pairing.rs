@@ -21,9 +21,18 @@ use keys_ffi::{
     PairingTypeStatus, generate_pairing_account, pairing_policy,
 };
 
-/// Endpoint ids for the simulated parties. Arbitrary, distinct 32-byte values.
+use crate::pairing_frames::{Frames, sends};
+
+/// Endpoint ids for the simulated parties. Arbitrary, distinct 32-byte
+/// values, except that the typing side's is a usable Ed25519 key (the
+/// encoding of the group's base point), as a transport's endpoint ids are:
+/// in a device pairing it is the new device, whose endpoint is enrolled.
 const DISPLAY_ENDPOINT: [u8; 32] = [0xd1; 32];
-const TYPING_ENDPOINT: [u8; 32] = [0x71; 32];
+const TYPING_ENDPOINT: [u8; 32] = {
+    let mut base_point = [0x66; 32];
+    base_point[0] = 0x58;
+    base_point
+};
 const IMPOSTOR_ENDPOINT: [u8; 32] = [0x66; 32];
 const RELAY_ENDPOINT: [u8; 32] = [0xee; 32];
 const STRANGER_ENDPOINT: [u8; 32] = [0x57; 32];
@@ -467,11 +476,7 @@ fn report_lost_message(
         );
         println!(
             "session: display-sends-first {}",
-            if display.seal(b"bundle".to_vec()).is_err() {
-                "refused"
-            } else {
-                "ALLOWED"
-            }
+            if sends(display) { "ALLOWED" } else { "refused" }
         );
     }
     Ok(())
@@ -763,7 +768,7 @@ fn attempt(
             // The displaying side checked the typer's confirmation, but the
             // typer never accepted the displaying side's: its session must
             // still refuse to send.
-            let refused = display.seal(b"bundle".to_vec()).is_err();
+            let refused = !sends(&display);
             println!(
                 "session: display-sends-first {}",
                 if refused { "refused" } else { "ALLOWED" }
@@ -791,7 +796,7 @@ pub(crate) fn ok(flag: bool) -> &'static str {
 }
 
 /// What a session made of a message it should turn away untouched.
-fn turned_away(result: &Result<Vec<u8>, keys_ffi::PairingFfiError>) -> &'static str {
+fn turned_away<T>(result: &Result<T, keys_ffi::PairingFfiError>) -> &'static str {
     match result {
         Err(
             keys_ffi::PairingFfiError::SessionWrongSender
@@ -811,34 +816,52 @@ fn exchange_payload(
     typing: &PairingSession,
     payload: &str,
 ) -> Result<()> {
-    let early = display.seal(payload.as_bytes().to_vec());
+    let frames = Frames::of(display.kind())?;
     println!(
         "session: display-sends-first {}",
-        if early.is_err() { "refused" } else { "ALLOWED" }
+        if sends(display) { "ALLOWED" } else { "refused" }
     );
     println!(
         "session: stranger-frame {}",
-        turned_away(&display.open(STRANGER_ENDPOINT.to_vec(), FORGED_FRAME.to_vec()))
+        turned_away(&frames.open_at_display(
+            display,
+            STRANGER_ENDPOINT.to_vec(),
+            FORGED_FRAME.to_vec(),
+            payload
+        ))
     );
     println!(
         "session: stray-exchange-message {}",
-        turned_away(&display.open(TYPING_ENDPOINT.to_vec(), STRAY_CONFIRM.to_vec()))
+        turned_away(&frames.open_at_display(
+            display,
+            TYPING_ENDPOINT.to_vec(),
+            STRAY_CONFIRM.to_vec(),
+            payload
+        ))
     );
-    let to_display = typing.seal(payload.as_bytes().to_vec())?;
-    let received = display.open(TYPING_ENDPOINT.to_vec(), to_display.clone())?;
-    println!(
-        "session: type-to-display {}",
-        ok(received == payload.as_bytes())
-    );
-    let to_typing = display.seal(payload.as_bytes().to_vec())?;
-    let received = typing.open(DISPLAY_ENDPOINT.to_vec(), to_typing)?;
-    println!(
-        "session: display-to-type {}",
-        ok(received == payload.as_bytes())
-    );
+    let to_display = frames.to_display(typing, payload)?;
+    let received = frames.open_at_display(
+        display,
+        TYPING_ENDPOINT.to_vec(),
+        to_display.clone(),
+        payload,
+    )?;
+    println!("session: type-to-display {}", ok(received));
+    let to_typing = frames.to_type(display, payload)?;
+    let received = frames.open_at_type(
+        typing,
+        DISPLAY_ENDPOINT.to_vec(),
+        to_typing,
+        TYPING_ENDPOINT.to_vec(),
+        payload,
+    )?;
+    println!("session: display-to-type {}", ok(received));
     println!(
         "session: replay {}",
-        if display.open(TYPING_ENDPOINT.to_vec(), to_display).is_err() {
+        if frames
+            .open_at_display(display, TYPING_ENDPOINT.to_vec(), to_display, payload)
+            .is_err()
+        {
             "rejected"
         } else {
             "ACCEPTED"
@@ -846,9 +869,11 @@ fn exchange_payload(
     );
     // A rejected frame spoils the session: the next genuine frame is
     // refused too, and so is sending.
-    let next = typing.seal(payload.as_bytes().to_vec())?;
-    let refuses_all = display.open(TYPING_ENDPOINT.to_vec(), next).is_err()
-        && display.seal(payload.as_bytes().to_vec()).is_err();
+    let next = frames.to_display(typing, payload)?;
+    let refuses_all = frames
+        .open_at_display(display, TYPING_ENDPOINT.to_vec(), next, payload)
+        .is_err()
+        && !sends(display);
     println!(
         "session: after-rejection {}",
         if refuses_all {

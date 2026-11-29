@@ -48,7 +48,10 @@ use libfuzzer_sys::fuzz_target;
 use keys_pairing::sheet::MAX_RUNS_PER_SHEET as MAX_RUNS;
 use keys_pairing::{DisplayStatus, Outcome, PairingCode, TypeStatus, VerifiedSession};
 
-use common::{DISPLAY_ENDPOINT, Pair, STRANGER_ENDPOINT, TYPE_ENDPOINT, is_person, open_pair};
+use common::{
+    DISPLAY_ENDPOINT, Pair, STRANGER_ENDPOINT, TYPE_ENDPOINT, first_frame_kinds, is_person,
+    open_pair,
+};
 
 /// What the typing side types when told to type a wrong code, or when the
 /// displaying side shows none.
@@ -313,11 +316,14 @@ fn an_honest_run_verifies(selector: u8) {
         pair.display.status().expect("status"),
         DisplayStatus::VerifiedAwaitingPeer
     ));
-    assert!(display_session.seal(b"too early").is_err());
-    let frame = typing_session.seal(b"device keys").expect("seal");
+    let (to_display, to_type) = first_frame_kinds(selector);
+    assert!(display_session.seal(to_type, b"too early").is_err());
+    let frame = typing_session
+        .seal(to_display, b"device keys")
+        .expect("seal");
     assert_eq!(
         display_session
-            .open(TYPE_ENDPOINT, &frame)
+            .open(TYPE_ENDPOINT, to_display, &frame)
             .expect("open")
             .as_slice(),
         b"device keys"
@@ -326,10 +332,10 @@ fn an_honest_run_verifies(selector: u8) {
         pair.display.status().expect("status"),
         DisplayStatus::Verified
     ));
-    let frame = display_session.seal(b"bundle").expect("seal");
+    let frame = display_session.seal(to_type, b"bundle").expect("seal");
     assert_eq!(
         typing_session
-            .open(DISPLAY_ENDPOINT, &frame)
+            .open(DISPLAY_ENDPOINT, to_type, &frame)
             .expect("open")
             .as_slice(),
         b"bundle"

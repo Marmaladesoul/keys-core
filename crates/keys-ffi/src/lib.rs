@@ -8,6 +8,7 @@
 //! guarantee for external consumers; it is not published to crates.io.
 
 mod account;
+mod add_device;
 mod db_key_provider;
 mod engine;
 mod engine_error;
@@ -34,6 +35,7 @@ pub use account::{
     next_statement_sequence, open_device_enrolment, read_recovery_code, vault_copy_entry_key,
     vault_head_entry_key,
 };
+pub use add_device::{PairingBundleReceived, PairingBundleSent, PairingNewDevice};
 pub use db_key_provider::{VaultDbKeyProvider, VaultDbKeyProviderError};
 pub use engine::{
     Engine, SelfHealingOpen, SidecarRebuildReason, open_vault_self_healing, purge_vault_local_data,
@@ -81,8 +83,8 @@ pub use pairing::{
     GeneratedPairingAccount, PairingAccountKeys, PairingAccountPublicKeys, PairingCodeReason,
     PairingCredentials, PairingDeviceKeys, PairingDevicePublicKeys, PairingDisplaySheet,
     PairingDisplayStatus, PairingFailure, PairingFfiError, PairingKindFfi, PairingOutcomeFfi,
-    PairingPolicy, PairingRecoverySecret, PairingRefuseReason, PairingResponse, PairingSession,
-    PairingTypeSheet, PairingTypeStatus, generate_pairing_account, pairing_policy,
+    PairingPayloadKind, PairingPolicy, PairingRecoverySecret, PairingRefuseReason, PairingResponse,
+    PairingSession, PairingTypeSheet, PairingTypeStatus, generate_pairing_account, pairing_policy,
 };
 pub use people::{
     FleetInviteBookRecord, FleetInviteKnock, FleetIssuedInvite, FleetPeople, FleetPersonPin,

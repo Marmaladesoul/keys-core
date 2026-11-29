@@ -83,7 +83,9 @@ use crate::keys::{
     AccountKeys, AccountPublicKeys, PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SignedStatement,
 };
 use crate::secret::Secret;
-use crate::session::{SESSION_KEY_BYTES, SessionError, SessionKeys, SessionRole, VerifiedSession};
+use crate::session::{
+    PERSON_KEYS_WIRE, SESSION_KEY_BYTES, SessionError, SessionKeys, SessionRole, VerifiedSession,
+};
 use crate::wire::Reader;
 
 /// The pairing protocol version. Bound into CI, so two sides that disagree
@@ -396,25 +398,29 @@ impl PersonKeyExchange {
         // opened the typing side's key set, which is where
         // `DisplayingKeyExchange::finish` calls this from.
         self.session
-            .seal(&key_set)
+            .seal_wire(PERSON_KEYS_WIRE, &key_set)
             .expect("a session that has sent nothing seals its key set")
     }
 
     /// Opens the other side's key-set frame, checks the key set in it, and
     /// records the account on the session.
     fn open_peer_keys(&mut self, frame: &[u8]) -> Result<(), RunFailure> {
-        let peer = self.session.peer();
+        let peer = self.session.peer_endpoint_id();
         let key_set = self
             .session
-            .open(peer, frame)
+            .open_wire(peer, PERSON_KEYS_WIRE, frame)
             .map_err(|error| match error {
                 // Not a frame at all: an exchange message out of place, say.
                 SessionError::NotAFrame | SessionError::WrongSender => RunFailure::MalformedMessage,
-                // A frame that didn't authenticate, or wasn't the first.
-                SessionError::FrameRejected => RunFailure::InvalidPeerKeys,
+                // A frame that didn't authenticate, wasn't the first, or
+                // carried something other than a key set.
+                SessionError::FrameRejected | SessionError::UnexpectedFrame => {
+                    RunFailure::InvalidPeerKeys
+                }
                 SessionError::PayloadTooLarge
                 | SessionError::Exhausted
-                | SessionError::AwaitingPeer => {
+                | SessionError::AwaitingPeer
+                | SessionError::WrongPairingKind => {
                     unreachable!("{error:?} is an error of sealing, not of opening")
                 }
             })?;
@@ -885,6 +891,7 @@ pub(crate) fn display_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FrameKind;
 
     const DISPLAY: EndpointId = [0xd1; 32];
     const TYPING: EndpointId = [0x71; 32];
@@ -1003,7 +1010,10 @@ mod tests {
     ) -> Vec<u8> {
         let signature = sign_person_keys(signer, role, transcript, &keys);
         let key_set = lv_cat(&[&keys.identity, &keys.recovery, &keys.encryption, &signature]);
-        sender.session.seal(&key_set).unwrap()
+        sender
+            .session
+            .seal_wire(PERSON_KEYS_WIRE, &key_set)
+            .unwrap()
     }
 
     fn copy_of(transcript: &Transcript) -> Transcript {
@@ -1033,13 +1043,22 @@ mod tests {
             TYPING,
         );
         let (mut display, mut typing) = (display.unwrap(), typing.unwrap());
-        let frame = typing.seal(b"device keys").unwrap();
+        let frame = typing.seal(FrameKind::DeviceKeys, b"device keys").unwrap();
         assert_eq!(
-            display.open(TYPING, &frame).unwrap().as_slice(),
+            display
+                .open(TYPING, FrameKind::DeviceKeys, &frame)
+                .unwrap()
+                .as_slice(),
             b"device keys"
         );
-        let frame = display.seal(b"bundle").unwrap();
-        assert_eq!(typing.open(DISPLAY, &frame).unwrap().as_slice(), b"bundle");
+        let frame = display.seal(FrameKind::Bundle, b"bundle").unwrap();
+        assert_eq!(
+            typing
+                .open(DISPLAY, FrameKind::Bundle, &frame)
+                .unwrap()
+                .as_slice(),
+            b"bundle"
+        );
     }
 
     #[test]
@@ -1225,10 +1244,27 @@ mod tests {
         let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &keys);
         let mut key_set = lv_cat(&[&keys.identity, &keys.recovery, &keys.encryption, &signature]);
         key_set.push(0);
-        let frame = typing.session.seal(&key_set).unwrap();
+        let frame = typing
+            .session
+            .seal_wire(PERSON_KEYS_WIRE, &key_set)
+            .unwrap();
         assert_eq!(
             display.finish(&frame).err(),
             Some(RunFailure::MalformedMessage)
+        );
+
+        // A genuine key set, sealed as a client's frame rather than as a
+        // key set.
+        let (display, mut typing) = exchanges();
+        let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &keys);
+        let key_set = lv_cat(&[&keys.identity, &keys.recovery, &keys.encryption, &signature]);
+        let frame = typing
+            .session
+            .seal(FrameKind::Friendship, &key_set)
+            .unwrap();
+        assert_eq!(
+            display.finish(&frame).err(),
+            Some(RunFailure::InvalidPeerKeys)
         );
     }
 
@@ -1256,7 +1292,10 @@ mod tests {
             let (display, mut typing) = person_exchanges(person(&b, None), person(&a, None));
             let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &genuine);
             let key_set = lv_cat(&[&sent.identity, &sent.recovery, &sent.encryption, &signature]);
-            let frame = typing.session.seal(&key_set).unwrap();
+            let frame = typing
+                .session
+                .seal_wire(PERSON_KEYS_WIRE, &key_set)
+                .unwrap();
             assert_eq!(
                 display.finish(&frame).err(),
                 Some(RunFailure::InvalidPeerKeys),
@@ -1334,7 +1373,11 @@ mod tests {
         // Before the typing side has spoken, the displaying side's session
         // seals nothing: its key set can't leave first.
         assert_eq!(
-            display.0.session.seal(b"anything").err(),
+            display
+                .0
+                .session
+                .seal(FrameKind::Profile, b"anything")
+                .err(),
             Some(SessionError::AwaitingPeer)
         );
         let typing_keys = typing.seal_own_keys();
@@ -1343,17 +1386,22 @@ mod tests {
         // accepted it: back to not sending.
         assert!(!display.peer_confirmed());
         assert_eq!(
-            display.seal(b"too early").err(),
+            display.seal(FrameKind::Profile, b"too early").err(),
             Some(SessionError::AwaitingPeer)
         );
         let mut typing = TypingKeyExchange(typing).finish(&display_keys).unwrap();
-        let first = typing.seal(b"opening frame").unwrap();
+        let first = typing
+            .seal(FrameKind::Friendship, b"opening frame")
+            .unwrap();
         assert_eq!(
-            display.open(TYPING, &first).unwrap().as_slice(),
+            display
+                .open(TYPING, FrameKind::Friendship, &first)
+                .unwrap()
+                .as_slice(),
             b"opening frame"
         );
         assert!(display.peer_confirmed());
-        display.seal(b"answer").unwrap();
+        display.seal(FrameKind::Profile, b"answer").unwrap();
     }
 
     #[test]
@@ -1645,10 +1693,15 @@ mod tests {
                 }
                 _ => panic!("the two sides ran different kinds"),
             };
-            let frame_t = typing.seal(b"from the typing side").unwrap();
-            display.open(TYPING, &frame_t).unwrap();
-            let frame_d = display.seal(b"from the displaying side").unwrap();
-            typing.open(DISPLAY, &frame_d).unwrap();
+            let (to_display, to_type) = if person_pairing {
+                (FrameKind::Friendship, FrameKind::Profile)
+            } else {
+                (FrameKind::DeviceKeys, FrameKind::Bundle)
+            };
+            let frame_t = typing.seal(to_display, b"from the typing side").unwrap();
+            display.open(TYPING, to_display, &frame_t).unwrap();
+            let frame_d = display.seal(to_type, b"from the displaying side").unwrap();
+            typing.open(DISPLAY, to_type, &frame_d).unwrap();
             messages.push(("frame type to display", hex(&frame_t)));
             messages.push(("frame display to type", hex(&frame_d)));
             messages
@@ -1703,15 +1756,15 @@ mod tests {
         (
             "frame type to display",
             concat!(
-                "060000000000000000b3184b036de4421f80c25260bdbde108c900f94ced269f9f",
-                "888e1b10ff5cf47d6f234c50",
+                "060000000000000000d70c560120b05e12c5965f69a4bae84f9a1af44d1370b2",
+                "2504aa173f06990e330e68ef21a4",
             ),
         ),
         (
             "frame display to type",
             concat!(
-                "06000000000000000007ec0f82e91cc16491c404813d0dc376f7a714551158650b",
-                "1c9cc166a32b3329bde369faeacd07cf",
+                "06000000000000000062f81280a448dd69d480099b3e11ce6ee7a01d12424268",
+                "0a018020d5cf164436203f77f7613bb561b9",
             ),
         ),
     ];
@@ -1744,37 +1797,37 @@ mod tests {
         (
             "key set type to display",
             concat!(
-                "060000000000000000f55c4094ebc05268a5d7e13db25eef57655dd6adf9f1d1",
-                "baee4c78a32450cda6080ed8820db67b9d5835cdefd02e1dc3d5b52c824df57d",
-                "8fd4dec4665afe100abc39b46b524641e4d35e2873d85b65d2a471ca64dd2973",
-                "08fe03b64fd9efa753a93e3f396b32694d3694d514afe0c09a2361694d37ad55",
-                "36d6d43778717f319c152491ae80f5c9dab00ade61f36c5bc12a28e47038767b",
-                "e12ad9c43f2e74763757f871ac404df14c0776520d8dce019a86ab35bc",
+                "060000000000000000d18f41e3cc17650157cf13e42aa41fafdb9886a392d7a0",
+                "1ea2c5dbd4bc71ab21c694a11c8d3921763be605f9362ee151111f3262727243",
+                "6a4e270c8f0eedb3182e59becf998946b091330d88374453637d94ebdc5fe8c2",
+                "c224b58659037865528fd6e96d7d3986b9c3f6b57a17bb6889cc4cac387b186f",
+                "01cfb20f67daa1a4a886578a8b0cf18ae57f25294525b5e2aeed34122209a886",
+                "370f70314654637b1b1dce160c15780f00bf775d113cf08a0c3e93ae2954",
             ),
         ),
         (
             "key set display to type",
             concat!(
-                "060000000000000000981ba77452aae55562f3b8369785801b404d105a7a9abe",
-                "dd1c9aa5085e36ecca874fe9c0a45b77dc0453bfff463cd476e588418d90ffff",
-                "f1a6be6b957b861f9656d40992e381a511ea4a8732fa043dd5a20fc03b6245d5",
-                "faca98eb94b2fbe781c656d685b503bfefefd56c22ca10bb60a10c4de6cbebf6",
-                "8cb7dce6481ac6b3e290801249da1b251247de759dd3bfff262ac00e34167dd6",
-                "2dea3a7c4de74a58784a5fb9bf8a846465b196258049a108508f3ca265",
+                "060000000000000000bce619d143cab3c141d8813d4fcc0109b08ad089670fc9",
+                "f8cc38c27d9a3d26f76063d4a54b717836f7c9bccc243c4a943c4b19dad34436",
+                "33dc56d53966204bd01a4a2bb94b08a8b967e862d3c30f371b148afb4331c622",
+                "e149da9f9901444981efcf17b0255055f580b98ffbf70d23b5a0e2e11c9cdaf5",
+                "ab7b1ee62f7edcb6007ddded78de69dfa73bb5fd0846863545897000af67bebd",
+                "f2f35593057f3f777cfe47366fafbbecb7af0af667b6b8489b34e94bbb83",
             ),
         ),
         (
             "frame type to display",
             concat!(
-                "060000000000000001e6457ff77d914265349419df197f106fa75de0374671fa",
-                "44646226b6d9e1f68f79c45c3b",
+                "060000000000000001855162f530c55e6871c014d600781928f447ed36ce0c48",
+                "92bf163031dee09112ae6085cb19",
             ),
         ),
         (
             "frame display to type",
             concat!(
-                "060000000000000001ce6b02990a35350f4fa0a2ec01c9982f50a83dfe226f6c",
-                "a584e1435bc757907115b118983b14a9e3",
+                "060000000000000001ae7f1f9b476129020ae4aff602d5953740af34b9717561",
+                "a43d05e13f8524782a318cac713c26d39873",
             ),
         ),
     ];
