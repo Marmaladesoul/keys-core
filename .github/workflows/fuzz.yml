@@ -58,6 +58,7 @@ jobs:
           - account_stored_keys
           - account_enrolment
           - account_vault_head
+          - sync_state_file
           - account_fleet
           - account_add_device
     steps:

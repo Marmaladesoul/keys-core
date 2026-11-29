@@ -1,0 +1,34 @@
+[package]
+name = "keys-sync"
+description = "The per-vault sync session lifecycle for the Keys password manager: a level-triggered reconcile of what the client wants against what is running, over a small transport trait, with one publish rule and one status snapshot per vault."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Every dependency here is already in the workspace lockfile; this crate adds
+# no new crate to the tree. It depends on no transport and no engine: both
+# sit behind traits (`Transport`, `VaultEngine`), implemented for real
+# outside this crate and by fakes in its tests.
+[dependencies]
+# Vault head records, the account roster and the checks a reader makes.
+keys-account = { path = "../keys-account" }
+# The device signing key a head record is signed with.
+keys-pairing = { path = "../keys-pairing" }
+# The document layer's content hash, so the core can hash a vault file the
+# way the transport names it.
+blake3 = "1"
+# The actor, its channels, its timers and the blocking pool foreign calls
+# run on.
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+thiserror = "2"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
