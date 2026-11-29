@@ -31,6 +31,12 @@
 #       aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
 #   - `xcodebuild`, `lipo` (Xcode command line tools)
 #
+# Every cargo call here is `--locked`: it builds exactly the dependency
+# versions in Cargo.lock, or fails, and never re-resolves. The release
+# workflow runs this script, so an unreviewed version can't slip into a
+# published binary through a stale lock file. After editing a Cargo.toml,
+# update the lock first (`cargo update -p <crate>` or a plain `cargo build`).
+#
 # The Swift bindgen is a workspace bin — `cargo run -p uniffi-bindgen-swift`
 # — so its version stays locked to the `uniffi` dep in `keys-ffi/Cargo.toml`.
 
@@ -92,15 +98,15 @@ esac
 # the `.a`, and the final iOS app link resolves the builtin. Restricting
 # to `--crate-type staticlib` is therefore correct, not a workaround.
 for target in "${MACOS_TARGETS[@]}"; do
-    echo "==> cargo build $CARGO_PROFILE_FLAG --target $target -p $CRATE"
+    echo "==> cargo build --locked $CARGO_PROFILE_FLAG --target $target -p $CRATE"
     # shellcheck disable=SC2086
-    cargo build $CARGO_PROFILE_FLAG --target "$target" -p "$CRATE"
+    cargo build --locked $CARGO_PROFILE_FLAG --target "$target" -p "$CRATE"
 done
 if [[ "$SLICES" == all ]]; then
     for target in "$IOS_DEVICE_TARGET" "${IOS_SIM_TARGETS[@]}"; do
-        echo "==> cargo rustc $CARGO_PROFILE_FLAG --target $target -p $CRATE --crate-type staticlib"
+        echo "==> cargo rustc --locked $CARGO_PROFILE_FLAG --target $target -p $CRATE --crate-type staticlib"
         # shellcheck disable=SC2086
-        cargo rustc $CARGO_PROFILE_FLAG --target "$target" -p "$CRATE" --crate-type staticlib
+        cargo rustc --locked $CARGO_PROFILE_FLAG --target "$target" -p "$CRATE" --crate-type staticlib
     done
 fi
 
@@ -174,13 +180,13 @@ fi
 rm -rf "$HEADERS_STAGING" "$SWIFT_OUT"
 mkdir -p "$HEADERS_STAGING" "$SWIFT_OUT"
 
-cargo run --release -p uniffi-bindgen-swift -- \
+cargo run --locked --release -p uniffi-bindgen-swift -- \
     --module-name "$C_MODULE" \
     --swift-sources \
     "target/aarch64-apple-darwin/$PROFILE_DIR/$LIB_NAME" \
     "$SWIFT_OUT"
 
-cargo run --release -p uniffi-bindgen-swift -- \
+cargo run --locked --release -p uniffi-bindgen-swift -- \
     --module-name "$C_MODULE" \
     --headers \
     --modulemap \
