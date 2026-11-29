@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.psl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.1.253 -> 2.1.254"
+notes = "Published package diff reviewed by two independent reviewers; matches upstream addr-rs/psl at the v2.1.254 tag, same publisher. Data-only: five private-section suffixes added (crbts.app, {app,cdn,fn,go}.amba.host), matcher regenerated with renumbered helpers only. No build script, unsafe (forbid_unsafe), I/O or dependency changes."
+
 [[audits.sha1]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
