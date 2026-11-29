@@ -12,10 +12,11 @@
 //!   download policy that fetches no content automatically; content arrives
 //!   only through [`Transport::fetch`], so a document's writers can't fill
 //!   this device's disk.
-//! - **A fetch is bounded by the document and by its cap.** [`Transport::fetch`]
-//!   requests only a hash that one of the document's entries names with a
-//!   recorded size within `max_bytes`, fails once the content is known to
-//!   exceed `max_bytes`, and aborts its transfer at the cap.
+//! - **A fetch is bounded by its entry and by its cap.** [`Transport::fetch`]
+//!   requests a hash only if the newest entry under the [`EntryRef`] it
+//!   names records that hash with a size within `max_bytes`, fails once the
+//!   content is known to exceed `max_bytes`, and aborts its transfer at the
+//!   cap.
 //! - **Entries are per author and key, and only those asked for.**
 //!   [`Transport::list_entries`] returns the newest entry for each `(author,
 //!   key)` an [`EntryQuery`] names, with the author that signed it, and
@@ -59,6 +60,14 @@ pub struct Entry {
 pub struct EntryQuery {
     pub authors: Vec<AuthorId>,
     pub keys: &'static [&'static [u8]],
+}
+
+/// One author's entry under one key: the entry a fetch says names its
+/// content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryRef {
+    pub author: AuthorId,
+    pub key: &'static [u8],
 }
 
 /// Why a transport call failed. Typed codes only: no transport message
@@ -276,10 +285,14 @@ pub trait Transport: Send + Sync + 'static {
         query: EntryQuery,
     ) -> impl Future<Output = Result<Vec<Entry>, TransportError>> + Send;
 
-    /// The content an entry names, read into memory, within `max_bytes`.
+    /// The content `hash`, read into memory within `max_bytes`, if `entry`
+    /// names it: [`TransportError::ContentUnavailable`] if it doesn't, and
+    /// [`TransportError::ContentTooLarge`], with nothing requested, if it
+    /// records a size over `max_bytes`.
     fn fetch(
         &self,
         doc: DocId,
+        entry: EntryRef,
         hash: ContentHash,
         max_bytes: u64,
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + Send;

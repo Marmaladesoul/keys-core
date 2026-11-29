@@ -57,7 +57,7 @@ use crate::status::{
     FileProblem, MAX_KDF_CHANGES_PER_VAULT, MergeFailure, PeerKdfChange, PublishStatus,
     RefusalKind, SyncProblem,
 };
-use crate::transport::{Entry, EntryQuery, Transport, TransportError};
+use crate::transport::{Entry, EntryQuery, EntryRef, Transport, TransportError};
 
 /// Which of a vault's problems a problem is: each key holds at most one, so
 /// a device has one problem at a time (its latest).
@@ -639,6 +639,10 @@ async fn pull<T: Transport>(
             t,
             input.transport.fetch(
                 input.doc,
+                EntryRef {
+                    author,
+                    key: VAULT_HEAD_KEY,
+                },
                 head_entry.hash,
                 u64::try_from(MAX_STATEMENT_BYTES).unwrap_or(u64::MAX),
             ),
@@ -746,9 +750,15 @@ async fn pull<T: Transport>(
         }
         let copy = match bounded(
             t,
-            input
-                .transport
-                .fetch(input.doc, copy_hash, head.head.size.min(t.max_copy_bytes)),
+            input.transport.fetch(
+                input.doc,
+                EntryRef {
+                    author,
+                    key: VAULT_COPY_KEY,
+                },
+                copy_hash,
+                head.head.size.min(t.max_copy_bytes),
+            ),
         )
         .await
         {

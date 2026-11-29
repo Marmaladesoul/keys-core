@@ -20,11 +20,12 @@ use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys};
 use keys_sync::{
-    AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EventSink, FileError,
-    IdentityError, IngestError, IngestOutcome, KeyError, NodeId, NodeSecret, PersistenceTap,
-    SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver, SyncService, Transport,
-    TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine, VaultFileSnapshot,
-    VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched,
+    AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink,
+    FileError, IdentityError, IngestError, IngestOutcome, KeyError, NodeId, NodeSecret,
+    PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver,
+    SyncService, Transport, TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine,
+    VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus,
+    VaultSyncWanted, Vouched,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -592,7 +593,8 @@ impl Transport for FakeTransport {
 
     async fn fetch(
         &self,
-        _doc: DocId,
+        doc: DocId,
+        entry: EntryRef,
         hash: ContentHash,
         max_bytes: u64,
     ) -> Result<Vec<u8>, TransportError> {
@@ -600,9 +602,19 @@ impl Transport for FakeTransport {
         let mut blob = {
             let mut net = lock(&self.net.0);
             net.fetches.push((hash, max_bytes));
+            let named = net
+                .docs
+                .get(&doc)
+                .and_then(|d| d.get(&(entry.author, entry.key.to_vec())))
+                .filter(|e| e.hash == hash)
+                .map(|e| e.size);
+            if named.is_some_and(|size| size > max_bytes) {
+                return Err(TransportError::ContentTooLarge);
+            }
+            let named = named.is_some();
             net.blobs
                 .get(&hash)
-                .filter(|_| !net.withheld.contains(&hash))
+                .filter(|_| named && !net.withheld.contains(&hash))
                 .cloned()
                 .ok_or(TransportError::ContentUnavailable)?
         };
