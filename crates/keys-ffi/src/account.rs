@@ -82,6 +82,19 @@ pub enum AccountFfiError {
     /// The system random source failed.
     #[error("the system random source failed")]
     Random,
+    /// A Person id that isn't 16 bytes.
+    #[error("a person id must be 16 bytes")]
+    InvalidPersonIdLength,
+    /// An invite id that isn't 16 bytes.
+    #[error("an invite id must be 16 bytes")]
+    InvalidInviteIdLength,
+    /// A pin made from a session that isn't a verified Person pairing.
+    #[error("only a verified Person pairing's keys can be pinned")]
+    NotAPersonPairing,
+    /// A pin made from a displaying side's session before the typing side
+    /// confirmed the pairing by sending on it.
+    #[error("the other side hasn't confirmed the pairing yet")]
+    PairingNotConfirmed,
 }
 
 impl From<kp::StoredKeysError> for AccountFfiError {

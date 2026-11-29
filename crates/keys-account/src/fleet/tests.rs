@@ -1033,3 +1033,707 @@ fn a_tombstone_names_a_usable_key() {
         Err(RecordError::Invalid)
     );
 }
+
+/// The People index: its records and the reader's rules for them.
+mod people {
+    use keys_pairing::invite::INVITE_ID_BYTES;
+    use keys_pairing::{AccountPublicKeys, DeviceSyncKeys, Invite, PairingAddress};
+
+    use super::*;
+    use crate::test_support::stored;
+
+    const MUM: PersonId = [0x9e; 16];
+    const TOMAS: PersonId = [0x7b; 16];
+    const INVITE_ID: [u8; INVITE_ID_BYTES] = [0x1d; INVITE_ID_BYTES];
+    const EXPIRES: u64 = 1_800_000_000;
+    const RELAY: &str = "https://relay.example./";
+    const VERIFIED_AT: u64 = 1_800_000_000_000_000;
+
+    /// Another account's public keys, as a verification would give them.
+    fn their_keys() -> AccountPublicKeys {
+        let (theirs, _) = AccountKeys::generate().expect("rng");
+        theirs.public_keys()
+    }
+
+    fn invite(inviter_identity: [u8; 32], endpoint: [u8; 32], invite_id: [u8; 16]) -> Invite {
+        Invite {
+            inviter_identity,
+            address: PairingAddress::new(endpoint, Some(RELAY.to_owned())).expect("relay"),
+            invite_id,
+            expires_at: EXPIRES,
+            inviter_name: "Alice".to_owned(),
+        }
+    }
+
+    /// `device`'s invite to `person`, as its book issued it.
+    fn issued(fleet: &Fleet, device: &Device, person: PersonId) -> FleetRecord {
+        FleetRecord::IssuedInvite(IssuedInvite {
+            person_id: person,
+            invite: invite(fleet.identity(), device.enrolment.endpoint_id(), INVITE_ID),
+            opened_by: None,
+        })
+    }
+
+    fn opened(record: FleetRecord, opener: [u8; 32]) -> FleetRecord {
+        let FleetRecord::IssuedInvite(mut issued) = record else {
+            panic!("an issued invite");
+        };
+        issued.opened_by = Some(opener);
+        FleetRecord::IssuedInvite(issued)
+    }
+
+    fn received(person: PersonId, inviter: [u8; 32], knock: InviteKnock) -> FleetRecord {
+        FleetRecord::ReceivedInvite(ReceivedInvite {
+            person_id: person,
+            invite: invite(inviter, usable_ed25519(), [0x2e; 16]),
+            knock,
+        })
+    }
+
+    fn pin(fleet: &Fleet, person: PersonId, keys: &AccountPublicKeys, at: u64) -> FleetRecord {
+        FleetRecord::PersonPin(
+            PersonPin::sign(
+                &fleet.account,
+                &person,
+                keys,
+                &fleet.alice.enrolment.device_id(),
+                at,
+            )
+            .expect("usable keys"),
+        )
+    }
+
+    fn retired(fleet: &Fleet, person: PersonId) -> FleetRecord {
+        FleetRecord::PersonRetired(PersonRetired::sign(&fleet.account, &person))
+    }
+
+    fn person_name(person: PersonId, name: &str) -> FleetRecord {
+        FleetRecord::PersonName(PersonName {
+            person_id: person,
+            name: name.to_owned(),
+        })
+    }
+
+    fn state(read: &FleetRead, person: &PersonId) -> Option<PersonState> {
+        read.view.people.person(person).map(|p| p.state.clone())
+    }
+
+    #[test]
+    fn every_people_record_has_one_byte_form() {
+        let fleet = Fleet::new();
+        let identity = fleet.identity();
+        let records = [
+            pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+            retired(&fleet, MUM),
+            person_name(MUM, "Mum"),
+            issued(&fleet, &fleet.alice, MUM),
+            opened(issued(&fleet, &fleet.alice, MUM), usable_ed25519()),
+            received(MUM, their_keys().identity, InviteKnock::Unanswered),
+            received(MUM, their_keys().identity, InviteKnock::Opened),
+            received(MUM, their_keys().identity, InviteKnock::NotOutstanding),
+        ];
+        for record in records {
+            let bytes = record.encode().expect("encodes");
+            assert_eq!(
+                FleetRecord::decode(record.kind(), &bytes, &identity),
+                Ok(record.clone())
+            );
+            // Nothing left over, and nothing missing.
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert_eq!(
+                FleetRecord::decode(record.kind(), &longer, &identity),
+                Err(RecordError::Malformed)
+            );
+            assert!(
+                FleetRecord::decode(record.kind(), &bytes[..bytes.len() - 1], &identity).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn an_invite_with_no_relay_and_no_name_has_its_own_form() {
+        let fleet = Fleet::new();
+        let mut record = issued(&fleet, &fleet.alice, MUM);
+        if let FleetRecord::IssuedInvite(issued) = &mut record {
+            issued.invite.address =
+                PairingAddress::new(fleet.alice.enrolment.endpoint_id(), None).expect("address");
+            issued.invite.inviter_name = String::new();
+        }
+        let bytes = record.encode().expect("encodes");
+        assert_eq!(
+            FleetRecord::decode(FleetKind::IssuedInvite, &bytes, &fleet.identity()),
+            Ok(record)
+        );
+    }
+
+    #[test]
+    fn names_and_invites_are_written_only_in_their_canonical_form() {
+        let fleet = Fleet::new();
+        assert_eq!(person_name(MUM, "").encode(), Err(RecordError::Invalid));
+        assert_eq!(
+            person_name(MUM, " Mum\n").encode(),
+            Err(RecordError::Invalid)
+        );
+        let mut record = issued(&fleet, &fleet.alice, MUM);
+        if let FleetRecord::IssuedInvite(issued) = &mut record {
+            issued.invite.inviter_name = "Alice\u{202e}".to_owned();
+        }
+        assert_eq!(record.encode(), Err(RecordError::Invalid));
+    }
+
+    #[test]
+    fn a_pin_names_another_accounts_usable_keys_and_a_device() {
+        let fleet = Fleet::new();
+        let device = fleet.alice.enrolment.device_id();
+        let mut cases = vec![(fleet.account.public_keys(), device)];
+        let good = their_keys();
+        for bad in [[0; 32], IDENTITY_POINT] {
+            cases.push((
+                AccountPublicKeys {
+                    identity: bad,
+                    ..good
+                },
+                device,
+            ));
+            cases.push((
+                AccountPublicKeys {
+                    recovery: bad,
+                    ..good
+                },
+                device,
+            ));
+            cases.push((
+                AccountPublicKeys {
+                    encryption: [0; 32],
+                    ..good
+                },
+                device,
+            ));
+            cases.push((good, bad));
+        }
+        for (keys, verified_by) in cases {
+            assert_eq!(
+                PersonPin::sign(&fleet.account, &MUM, &keys, &verified_by, VERIFIED_AT),
+                Err(RecordError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn people_records_signed_by_another_account_are_refused() {
+        let fleet = Fleet::new();
+        let other = Fleet::new();
+        for record in [
+            pin(&other, MUM, &their_keys(), VERIFIED_AT),
+            retired(&other, MUM),
+        ] {
+            let bytes = record.encode().expect("encodes");
+            assert_eq!(
+                FleetRecord::decode(record.kind(), &bytes, &fleet.identity()),
+                Err(RecordError::NotAccountSigned)
+            );
+        }
+        // A pin of the account's own keys is no pin, whoever signed it.
+        let mine = pin(&other, MUM, &fleet.account.public_keys(), VERIFIED_AT);
+        let bytes = mine.encode().expect("encodes");
+        assert_eq!(
+            FleetRecord::decode(FleetKind::PersonPin, &bytes, &fleet.identity()),
+            Err(RecordError::Malformed)
+        );
+    }
+
+    #[test]
+    fn an_invite_belongs_to_one_side_of_the_account() {
+        let fleet = Fleet::new();
+        // An issued invite naming another account isn't this account's.
+        let theirs = FleetRecord::IssuedInvite(IssuedInvite {
+            person_id: MUM,
+            invite: invite(
+                their_keys().identity,
+                fleet.alice.enrolment.endpoint_id(),
+                INVITE_ID,
+            ),
+            opened_by: None,
+        });
+        let bytes = theirs.encode().expect("encodes");
+        assert_eq!(
+            FleetRecord::decode(FleetKind::IssuedInvite, &bytes, &fleet.identity()),
+            Err(RecordError::Malformed)
+        );
+        // A received invite from this account itself, or from no one's key,
+        // isn't one it receives.
+        for inviter in [fleet.identity(), IDENTITY_POINT] {
+            let bytes = received(MUM, inviter, InviteKnock::Opened)
+                .encode()
+                .expect("encodes");
+            assert_eq!(
+                FleetRecord::decode(FleetKind::ReceivedInvite, &bytes, &fleet.identity()),
+                Err(RecordError::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn people_records_known_answer() {
+        let account = kat_account();
+        let person = DeviceSyncKeys::from_stored(&stored(b'S', &[[0x66; 32], [0x88; 32]]))
+            .expect("sync form");
+        let recovery = DeviceSyncKeys::from_stored(&stored(b'S', &[[0x77; 32], [0x99; 32]]))
+            .expect("sync form");
+        let keys = AccountPublicKeys {
+            identity: person.signing_public_key(),
+            recovery: recovery.signing_public_key(),
+            encryption: person.relay_public_key(),
+        };
+        let verifier = kat_device_sync().signing_public_key();
+        let pin = FleetRecord::PersonPin(
+            PersonPin::sign(&account, &MUM, &keys, &verifier, VERIFIED_AT).expect("usable keys"),
+        );
+        assert_eq!(pin.encode().expect("encodes"), unhex(KAT_PERSON_PIN));
+        let retired = FleetRecord::PersonRetired(PersonRetired::sign(&account, &MUM));
+        assert_eq!(
+            retired.encode().expect("encodes"),
+            unhex(KAT_PERSON_RETIRED)
+        );
+    }
+
+    const KAT_PERSON_PIN: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a730d3c865a48fceb3d6118577cf2e5f228d6ff69866264757785b253cb7a4806ad759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c480006651728988000d9291e5c01e76725930315c8acef5421223728bf567f25eb9fdd1404b6e594c1cf2cbc57d7358c0c98910b4ca9c9a7d5d079ea6ce82d059d5359806c97d85200";
+    const KAT_PERSON_RETIRED: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9eca4ae556e98c88ff2da06cc7d00910e38d565a90327bf5ae95de05257f6c360bb89f567920a0248c69e6af7c4bedc822aba59494ffcbf784c24fbef97352cf01";
+
+    #[test]
+    fn an_issued_invite_is_invited_until_opened_and_restores_only_on_its_issuer() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &issued(&fleet, &fleet.alice, MUM)));
+        entries.push(fleet.own(&fleet.bob, 2, &person_name(MUM, "Mum")));
+        let read = fleet.read(entries.clone());
+        assert_eq!(reasons(&read), []);
+        let person = read.view.people.person(&MUM).expect("Mum is a Person");
+        assert_eq!(person.name.as_deref(), Some("Mum"));
+        let PersonState::Invited(invites) = &person.state else {
+            panic!("invited, got {:?}", person.state);
+        };
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].0, fleet.alice.enrolment.device_id());
+        let alice = fleet.alice.enrolment.device_id();
+        assert_eq!(
+            read.view.people.invites_to_restore(&alice),
+            [keys_pairing::InviteRecord {
+                invite_id: INVITE_ID,
+                expires_at: EXPIRES,
+                opened_by: None,
+            }]
+        );
+        assert_eq!(
+            read.view
+                .people
+                .invites_to_restore(&fleet.bob.enrolment.device_id()),
+            []
+        );
+
+        // The knock opens it, and the issuer records the opener over its
+        // own record.
+        let opener = usable_ed25519();
+        entries.push(fleet.own(
+            &fleet.alice,
+            3,
+            &opened(issued(&fleet, &fleet.alice, MUM), opener),
+        ));
+        let read = fleet.read(entries);
+        assert!(matches!(
+            state(&read, &MUM),
+            Some(PersonState::AwaitingVerification(_))
+        ));
+        assert_eq!(
+            read.view.people.invites_to_restore(&alice)[0].opened_by,
+            Some(opener)
+        );
+        let (person, invite) = read
+            .view
+            .people
+            .issued_invite(&alice, &INVITE_ID)
+            .expect("Alice's live invite");
+        assert_eq!((person.person_id, invite.opened_by), (MUM, Some(opener)));
+        assert!(
+            read.view
+                .people
+                .issued_invite(&fleet.bob.enrolment.device_id(), &INVITE_ID)
+                .is_none()
+        );
+        // Read back from what was kept alone, it is the same.
+        let again = fleet.read(read.kept.clone());
+        assert_eq!(again.view.people, read.view.people);
+    }
+
+    #[test]
+    fn a_second_invite_to_a_person_leaves_the_first_outstanding() {
+        let fleet = Fleet::new();
+        let alice = fleet.alice.enrolment.device_id();
+        let second_id = [0x2f; INVITE_ID_BYTES];
+        let FleetRecord::IssuedInvite(mut second) = issued(&fleet, &fleet.alice, MUM) else {
+            panic!("an issued invite");
+        };
+        second.invite.invite_id = second_id;
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &issued(&fleet, &fleet.alice, MUM)));
+        entries.push(fleet.own(&fleet.alice, 3, &FleetRecord::IssuedInvite(second)));
+        let read = fleet.read(entries);
+        assert_eq!(reasons(&read), []);
+        let restored: Vec<_> = read
+            .view
+            .people
+            .invites_to_restore(&alice)
+            .into_iter()
+            .map(|record| record.invite_id)
+            .collect();
+        assert_eq!(restored, [INVITE_ID, second_id]);
+        // An opening of the first is still the Person's.
+        let (person, _) = read
+            .view
+            .people
+            .issued_invite(&alice, &INVITE_ID)
+            .expect("the first invite is still live");
+        assert_eq!(person.person_id, MUM);
+    }
+
+    #[test]
+    fn an_opener_that_is_no_usable_key_is_refused() {
+        let fleet = Fleet::new();
+        let unusable = [0; 32];
+        assert_eq!(
+            opened(issued(&fleet, &fleet.alice, MUM), unusable).encode(),
+            Err(RecordError::Invalid)
+        );
+        let mut bytes = opened(issued(&fleet, &fleet.alice, MUM), usable_ed25519())
+            .encode()
+            .expect("a usable opener encodes");
+        // The opener follows the Person id and the flags.
+        bytes[PERSON_ID_BYTES + 1..PERSON_ID_BYTES + 1 + 32].copy_from_slice(&unusable);
+        assert_eq!(
+            FleetRecord::decode(FleetKind::IssuedInvite, &bytes, &fleet.identity()),
+            Err(RecordError::Malformed)
+        );
+    }
+
+    #[test]
+    fn an_invite_endpoint_that_is_no_usable_key_is_refused() {
+        let fleet = Fleet::new();
+        let unusable = [0; 32];
+        let junk = FleetRecord::ReceivedInvite(ReceivedInvite {
+            person_id: MUM,
+            invite: invite(usable_ed25519(), unusable, [0x2e; 16]),
+            knock: InviteKnock::Opened,
+        });
+        assert_eq!(junk.encode(), Err(RecordError::Invalid));
+        let mut bytes = received(MUM, usable_ed25519(), InviteKnock::Opened)
+            .encode()
+            .expect("a usable endpoint encodes");
+        // The endpoint follows the Person id, the knock and the inviter.
+        let endpoint = PERSON_ID_BYTES + 1 + 32;
+        bytes[endpoint..endpoint + 32].copy_from_slice(&unusable);
+        assert_eq!(
+            FleetRecord::decode(FleetKind::ReceivedInvite, &bytes, &fleet.identity()),
+            Err(RecordError::Malformed)
+        );
+    }
+
+    #[test]
+    fn an_invite_counts_only_from_its_issuer_and_its_issuers_endpoint() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        // Bob's record of an invite that names Alice's endpoint: Bob's book
+        // doesn't hear that knock.
+        entries.push(fleet.own(&fleet.bob, 2, &issued(&fleet, &fleet.alice, MUM)));
+        // Alice's invite written under Bob's author.
+        entries.push(fleet.entry(
+            &fleet.alice,
+            fleet.bob.author,
+            2,
+            &issued(&fleet, &fleet.alice, TOMAS),
+        ));
+        let read = fleet.read(entries);
+        assert_eq!(
+            reasons(&read),
+            [FleetRefused::ForeignInvite, FleetRefused::Unbound]
+        );
+        assert_eq!(read.view.people.people, []);
+    }
+
+    #[test]
+    fn a_removed_issuers_invites_go_with_it() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.bob, 2, &issued(&fleet, &fleet.bob, MUM)));
+        entries.push(fleet.own(&fleet.alice, 2, &person_name(MUM, "Mum")));
+        assert!(state(&fleet.read(entries.clone()), &MUM).is_some());
+        let tombstone = FleetRecord::Tombstone(
+            Tombstone::sign(&fleet.account, &fleet.bob.enrolment.device_id()).expect("usable id"),
+        );
+        entries.push(fleet.own(&fleet.alice, 3, &tombstone));
+        let read = fleet.read(entries);
+        assert_eq!(read.view.people.people, [], "a name alone is no Person");
+    }
+
+    #[test]
+    fn a_received_invite_is_they_invited_on_the_device_that_knocked() {
+        let fleet = Fleet::new();
+        let tomas = their_keys().identity;
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(
+            &fleet.bob,
+            2,
+            &received(TOMAS, tomas, InviteKnock::Unanswered),
+        ));
+        let read = fleet.read(entries.clone());
+        let Some(PersonState::TheyInvited(invites)) = state(&read, &TOMAS) else {
+            panic!("they invited");
+        };
+        assert_eq!(invites[0].0, fleet.bob.enrolment.device_id());
+        assert_eq!(invites[0].1.knock, InviteKnock::Unanswered);
+        entries.push(fleet.own(&fleet.bob, 3, &received(TOMAS, tomas, InviteKnock::Opened)));
+        let read = fleet.read(entries);
+        let Some(PersonState::TheyInvited(invites)) = state(&read, &TOMAS) else {
+            panic!("they invited");
+        };
+        assert_eq!(invites[0].1.knock, InviteKnock::Opened);
+        // An inbound invite issues nothing to restore.
+        assert_eq!(
+            read.view
+                .people
+                .invites_to_restore(&fleet.bob.enrolment.device_id()),
+            []
+        );
+    }
+
+    #[test]
+    fn an_issued_invite_outranks_a_received_one_for_the_same_person() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(
+            &fleet.bob,
+            2,
+            &received(MUM, their_keys().identity, InviteKnock::Opened),
+        ));
+        entries.push(fleet.own(&fleet.alice, 2, &issued(&fleet, &fleet.alice, MUM)));
+        assert!(matches!(
+            state(&fleet.read(entries), &MUM),
+            Some(PersonState::Invited(_))
+        ));
+    }
+
+    #[test]
+    fn a_pin_connects_and_leaves_the_invites_moot() {
+        let fleet = Fleet::new();
+        let keys = their_keys();
+        let mut entries = fleet.enrolled();
+        let invite = fleet.own(
+            &fleet.alice,
+            2,
+            &opened(issued(&fleet, &fleet.alice, MUM), usable_ed25519()),
+        );
+        entries.push(invite.clone());
+        entries.push(fleet.own(&fleet.bob, 2, &person_name(MUM, "Mum")));
+        let before = fleet.read(entries.clone());
+        // Verified from Bob, who pins her.
+        entries.push(fleet.own(&fleet.bob, 3, &pin(&fleet, MUM, &keys, VERIFIED_AT)));
+        let read = fleet.read(entries);
+        let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
+            panic!("connected");
+        };
+        assert_eq!(pinned.keys(), keys);
+        assert_eq!(
+            read.view
+                .people
+                .person(&MUM)
+                .and_then(|p| p.name.clone())
+                .as_deref(),
+            Some("Mum")
+        );
+        assert_eq!(
+            read.view.people.spent_invites,
+            [SpentInvite {
+                issued_by: fleet.alice.enrolment.device_id(),
+                invite_id: INVITE_ID,
+            }]
+        );
+        assert_eq!(
+            read.view
+                .people
+                .invites_to_restore(&fleet.alice.enrolment.device_id()),
+            []
+        );
+        assert_eq!(
+            read.view
+                .people
+                .invites_to_retire(&fleet.alice.enrolment.device_id()),
+            [INVITE_ID]
+        );
+        assert_eq!(
+            read.view
+                .people
+                .invites_to_retire(&fleet.bob.enrolment.device_id()),
+            [] as [[u8; INVITE_ID_BYTES]; 0]
+        );
+        // The invite is no longer kept; the pin and the name are.
+        assert!(!read.kept.contains(&invite));
+        assert_eq!(read.kept.len(), before.kept.len());
+        // Read back from what was kept alone, Mum is the same; the spent
+        // invite isn't listed, since it isn't kept (its issuer reads it from
+        // its own entry in the document).
+        let again = fleet.read(read.kept.clone());
+        assert_eq!(again.view.people.people, read.view.people.people);
+        assert_eq!(again.view.people.spent_invites, []);
+    }
+
+    #[test]
+    fn a_retired_person_is_gone_and_leaves_the_retirement_and_the_name() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        let enrolled_kept = fleet.read(entries.clone()).kept.len();
+        entries.push(fleet.own(&fleet.alice, 2, &issued(&fleet, &fleet.alice, MUM)));
+        entries.push(fleet.own(&fleet.bob, 2, &person_name(MUM, "Mum")));
+        // Cancelled from Bob.
+        entries.push(fleet.own(&fleet.bob, 3, &retired(&fleet, MUM)));
+        let read = fleet.read(entries.clone());
+        assert_eq!(read.view.people.people, []);
+        assert_eq!(read.view.people.spent_invites.len(), 1);
+        assert_eq!(
+            read.kept.len(),
+            enrolled_kept + 2,
+            "the invite is moot; the retirement and the name are kept"
+        );
+        // Final: Alice writing the invite again doesn't bring Mum back.
+        entries.push(fleet.own(
+            &fleet.alice,
+            4,
+            &opened(issued(&fleet, &fleet.alice, MUM), usable_ed25519()),
+        ));
+        entries.push(fleet.own(&fleet.alice, 5, &person_name(MUM, "Mum again")));
+        let read = fleet.read(entries.into_iter().chain(read.kept));
+        assert_eq!(read.view.people.people, []);
+    }
+
+    #[test]
+    fn a_pin_after_a_retirement_keeps_the_name_kept_before_it() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.bob, 2, &person_name(MUM, "Mum")));
+        entries.push(fleet.own(&fleet.bob, 3, &retired(&fleet, MUM)));
+        // A reader sees the cancel first, and keeps what still counts.
+        let first = fleet.read(entries);
+        assert_eq!(first.view.people.people, []);
+        // Then the pin from a verification racing the cancel arrives.
+        let pinned = fleet.own(
+            &fleet.alice,
+            2,
+            &pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+        );
+        let read = fleet.read(first.kept.into_iter().chain([pinned]));
+        let [mum] = read.view.people.people.as_slice() else {
+            panic!("Mum is connected: {:?}", read.view.people.people);
+        };
+        assert_eq!(mum.name.as_deref(), Some("Mum"));
+        assert!(matches!(mum.state, PersonState::Connected(_)));
+    }
+
+    #[test]
+    fn a_pin_outranks_a_retirement_whichever_came_first() {
+        for retire_first in [true, false] {
+            let fleet = Fleet::new();
+            let mut entries = fleet.enrolled();
+            let (retire_at, pin_at) = if retire_first { (2, 3) } else { (3, 2) };
+            entries.push(fleet.own(&fleet.bob, retire_at, &retired(&fleet, MUM)));
+            entries.push(fleet.own(
+                &fleet.alice,
+                pin_at,
+                &pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+            ));
+            entries.push(fleet.own(&fleet.alice, 4, &person_name(MUM, "Mum")));
+            let read = fleet.read(entries);
+            assert!(matches!(
+                state(&read, &MUM),
+                Some(PersonState::Connected(_))
+            ));
+            assert_eq!(
+                read.view
+                    .people
+                    .person(&MUM)
+                    .and_then(|p| p.name.clone())
+                    .as_deref(),
+                Some("Mum"),
+                "a retirement doesn't take a connected Person's name"
+            );
+        }
+    }
+
+    #[test]
+    fn of_two_pins_the_later_counts_and_a_reader_never_goes_back() {
+        for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
+            let fleet = Fleet::new();
+            let (old, new) = (their_keys(), their_keys());
+            let mut entries = fleet.enrolled();
+            let first = fleet.own(&fleet.alice, 2, &pin(&fleet, MUM, &old, VERIFIED_AT));
+            entries.push(first.clone());
+            entries.push(fleet.own(&fleet.bob, 2, &pin(&fleet, MUM, &new, VERIFIED_AT + 1)));
+            let read = fleet.read(entries.clone());
+            let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
+                panic!("connected");
+            };
+            assert_eq!(pinned.keys(), new);
+            assert_eq!(
+                read.kept.len(),
+                fleet.read(fleet.enrolled()).kept.len() + 1,
+                "one pin per Person is kept"
+            );
+            // The newer pin's entry is gone from the document; the older is
+            // put back. The reader keeps the newer.
+            let read = fleet.read(read.kept.into_iter().chain([first]));
+            let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
+                panic!("connected");
+            };
+            assert_eq!(pinned.keys(), new);
+        }
+    }
+
+    #[test]
+    fn copies_of_a_pin_and_a_retirement_are_kept_once() {
+        let fleet = Fleet::new();
+        let records = [
+            pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+            retired(&fleet, TOMAS),
+        ];
+        let mut entries = fleet.enrolled();
+        for record in &records {
+            entries.push(fleet.own(&fleet.alice, 2, record));
+        }
+        let honest = fleet.read(entries.clone());
+        for _ in 0..4 {
+            let copier = Fleet::device(&fleet.account);
+            for record in &records {
+                entries.push(fleet.entry(&copier, usable_ed25519(), 7, record));
+            }
+        }
+        let copied = fleet.read(entries);
+        assert_eq!(copied.view.people, honest.view.people);
+        assert_eq!(copied.kept.len(), honest.kept.len());
+    }
+
+    #[test]
+    fn the_latest_name_for_a_person_counts() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &issued(&fleet, &fleet.alice, MUM)));
+        entries.push(fleet.own(&fleet.alice, 3, &person_name(MUM, "Mum")));
+        entries.push(fleet.own(&fleet.bob, 4, &person_name(MUM, "Mother")));
+        let read = fleet.read(entries);
+        assert_eq!(
+            read.view
+                .people
+                .person(&MUM)
+                .and_then(|p| p.name.clone())
+                .as_deref(),
+            Some("Mother")
+        );
+    }
+}

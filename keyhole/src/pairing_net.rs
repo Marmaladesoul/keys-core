@@ -147,9 +147,9 @@ impl Drop for Scratch {
 }
 
 /// One device: a node on the loopback interface.
-struct Party {
-    name: &'static str,
-    node: Arc<IrohNode>,
+pub(crate) struct Party {
+    pub(crate) name: &'static str,
+    pub(crate) node: Arc<IrohNode>,
     identity: Identity,
     scratch: Scratch,
     /// What this device's invite listener has been told.
@@ -159,7 +159,7 @@ struct Party {
 impl Party {
     /// Starts a device and opens its invite book, empty, as a client does
     /// once it is up.
-    async fn start(name: &'static str) -> Result<Self> {
+    pub(crate) async fn start(name: &'static str) -> Result<Self> {
         let scratch = Scratch::new(name)?;
         let identity = Identity::generate();
         let node = bind(&identity, &scratch).await?;
@@ -176,7 +176,7 @@ impl Party {
 
     /// Opens the device's invite book with what its client had stored.
     /// Returns how many stored records the book left out.
-    fn open_invite_book(&self, stored: Vec<PairingInviteRecord>) -> Result<usize> {
+    pub(crate) fn open_invite_book(&self, stored: Vec<PairingInviteRecord>) -> Result<usize> {
         Ok(self
             .node
             .pairing_open_invite_book(stored, self.opened.clone())?
@@ -186,10 +186,37 @@ impl Party {
     /// Quits and starts again as the same device: same identity, same
     /// stores, a fresh process's worth of memory. Its invite book is not
     /// open yet: that is the client's next step.
-    async fn relaunch(&mut self) -> Result<()> {
+    pub(crate) async fn relaunch(&mut self) -> Result<()> {
         self.node.shutdown().await?;
         self.node = bind(&self.identity, &self.scratch).await?;
         Ok(())
+    }
+
+    /// Quits, loses every store it had (`rm -rf`), and starts again as the
+    /// same endpoint: what it knew is only what the account's documents
+    /// give back. Its document author is new, as a lost store's would be.
+    pub(crate) async fn relaunch_with_stores_wiped(&mut self) -> Result<()> {
+        self.node.shutdown().await?;
+        for leaf in ["blobs", "docs"] {
+            let dir = self.scratch.dir(leaf);
+            if std::path::Path::new(&dir).exists() {
+                std::fs::remove_dir_all(&dir).with_context(|| format!("wipe {dir}"))?;
+            }
+        }
+        self.node = bind(&self.identity, &self.scratch).await?;
+        Ok(())
+    }
+
+    /// What this device's invite listener has been told so far: each
+    /// opened invite's id and its opener's endpoint id. The listener is
+    /// told on a thread of its own, so this waits a moment for it.
+    pub(crate) async fn openings(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        tokio::time::sleep(LISTENER_SETTLE).await;
+        self.opened
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// How many invite openings this device has been told of. The listener
@@ -199,12 +226,12 @@ impl Party {
         self.opened.count()
     }
 
-    fn id(&self) -> Vec<u8> {
+    pub(crate) fn id(&self) -> Vec<u8> {
         self.node.pairing_endpoint_id()
     }
 
     /// Where to dial this party by endpoint id alone, as a link gives it.
-    fn target(&self) -> PairingTarget {
+    pub(crate) fn target(&self) -> PairingTarget {
         PairingTarget {
             endpoint_id: self.id(),
             relay_url: None,
@@ -315,17 +342,29 @@ fn report_meeting(
     }
 }
 
-async fn knock(from: &Party, target: PairingTarget, invite_id: &[u8]) -> Result<()> {
-    let answer = match from.node.pairing_knock(target, invite_id.to_vec()).await {
+/// `from` knocks on `target` naming `invite_id`, and says what it was told:
+/// the answer, or `None` if the knock went unanswered. Any other failure is
+/// the run's.
+pub(crate) async fn knock(
+    from: &Party,
+    target: PairingTarget,
+    invite_id: &[u8],
+) -> Result<Option<PairingKnockAnswer>> {
+    let knocked = from.node.pairing_knock(target, invite_id.to_vec()).await;
+    let said = match &knocked {
         Ok(PairingKnockAnswer::Opened) => "opened",
         Ok(PairingKnockAnswer::NotOutstanding) => "not-outstanding",
         // The other device ended the connection without answering: it
         // isn't ready to say. Worth trying again later.
         Err(PairingTransportError::Closed) => "unanswered",
-        Err(error) => error_name(&error),
+        Err(error) => error_name(error),
     };
-    println!("{}: knock {answer}", from.name);
-    Ok(())
+    println!("{}: knock {said}", from.name);
+    match knocked {
+        Ok(answer) => Ok(Some(answer)),
+        Err(PairingTransportError::Closed) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 // ─── carrying a run ─────────────────────────────────────────────────────────
@@ -495,10 +534,10 @@ struct Side<'a, Sheet> {
 }
 
 /// Both sides' sessions and streams, once a pairing has verified.
-struct Paired {
-    display_session: Arc<PairingSession>,
+pub(crate) struct Paired {
+    pub(crate) display_session: Arc<PairingSession>,
     display_stream: Arc<PairingRunStream>,
-    type_session: Arc<PairingSession>,
+    pub(crate) type_session: Arc<PairingSession>,
     type_stream: Arc<PairingRunStream>,
 }
 
@@ -855,7 +894,7 @@ fn report_invites(issuer: &Party, everyone: &[&Party]) -> Vec<PairingInviteRecor
 /// The verification of a Person pairing: `display` (the invite's opener)
 /// shows the code expecting `expected_identity`, `typing` calls it and
 /// types, wrongly for the first `typos` attempts.
-async fn verify_person(
+pub(crate) async fn verify_person(
     display: (&Party, &Arc<PairingAccountKeys>, Option<Vec<u8>>),
     typing: (&Party, &Arc<PairingAccountKeys>),
     typos: u32,

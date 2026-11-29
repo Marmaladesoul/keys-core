@@ -19,18 +19,18 @@
 //!
 //! Output is one `who: what` line per event, for scenarios to grep.
 
-use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use keys_ffi::keys_iroh_sync::DownloadPolicy;
 use keys_ffi::{
-    DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
-    PairingAccountKeys, PairingDeviceKeys, fleet_entry_max_bytes, fleet_entry_to_fetch,
-    generate_pairing_account, read_fleet,
+    DeviceSyncKeys, FleetKey, FleetReadResult, FleetRecordInput, PairingAccountKeys,
+    PairingDeviceKeys, fleet_entry_max_bytes, generate_pairing_account,
 };
 
-use crate::account_net::{Device, Names, sequence, unhex};
+use crate::account_net::{
+    Device, Fleet, FleetState, Names, Written, unhex, wait_for_all, write_raw,
+};
 use crate::pairing::kebab;
 
 /// The vault in the index.
@@ -62,35 +62,17 @@ pub enum FleetCase {
     Renamed,
 }
 
-/// The fleet document as one account sees it.
-struct Fleet {
-    identity: Vec<u8>,
-    key: Arc<FleetKey>,
-    doc: String,
-}
-
-/// A device in the fleet: the last sequence it used there, and what it kept
-/// from its last read.
+/// A device in the fleet, and what it carries between writes and reads.
 struct Member {
     device: Device,
-    last_sequence: Cell<Option<u64>>,
-    kept: RefCell<Vec<FleetEntryRecord>>,
-}
-
-/// An entry as written, to wait for on another node.
-#[derive(Clone)]
-struct Written {
-    author: Vec<u8>,
-    key: Vec<u8>,
-    hash: String,
+    fleet: FleetState,
 }
 
 impl Member {
     async fn start(name: &'static str) -> Result<Self> {
         Ok(Self {
             device: Device::start(name).await?,
-            last_sequence: Cell::new(None),
-            kept: RefCell::new(Vec::new()),
+            fleet: FleetState::default(),
         })
     }
 
@@ -106,16 +88,9 @@ impl Member {
         keys: &DeviceSyncKeys,
         record: FleetRecordInput,
     ) -> Result<Written> {
-        let next = sequence(self.last_sequence.get())?;
-        self.last_sequence.set(Some(next));
-        let sealed = keys.seal_fleet_record(
-            fleet.key.clone(),
-            fleet.identity.clone(),
-            unhex(&fleet.doc)?,
-            next,
-            record,
-        )?;
-        self.write_raw(fleet, sealed.key, sealed.value).await
+        self.fleet
+            .write(&self.device.node, &self.device.author, fleet, keys, record)
+            .await
     }
 
     async fn write(&self, fleet: &Fleet, record: FleetRecordInput) -> Result<Written> {
@@ -124,71 +99,19 @@ impl Member {
     }
 
     async fn write_raw(&self, fleet: &Fleet, key: Vec<u8>, value: Vec<u8>) -> Result<Written> {
-        let hash = self
-            .device
-            .node
-            .set_entry(fleet.doc.clone(), key.clone(), value)
-            .await?;
-        Ok(Written {
-            author: self.device.author.clone(),
-            key,
-            hash,
-        })
+        write_raw(&self.device.node, &self.device.author, fleet, key, value).await
     }
 
     async fn wait_for(&self, fleet: &Fleet, written: &[Written]) -> Result<()> {
-        for w in written {
-            self.device
-                .wait_for_entry(&fleet.doc, &w.author, &w.key, &w.hash)
-                .await?;
-        }
-        Ok(())
+        wait_for_all(&self.device.node, self.name(), &fleet.doc, written).await
     }
 
-    /// The reader's contract: fetch every entry small enough to be a record,
-    /// from any author, read them with what was kept last time, and keep
-    /// what the read says to keep. One entry's failed fetch is that entry's.
     async fn read(&self, fleet: &Fleet, names: &Names, epochs: &Epochs) -> Result<FleetReadResult> {
-        let name = self.name();
-        let mut entries = self.device.node.list_entries(fleet.doc.clone()).await?;
-        entries.sort_by(|a, b| (&a.author, &a.key).cmp(&(&b.author, &b.key)));
-        let mut found = Vec::new();
-        for entry in entries {
-            let author = unhex(&entry.author)?;
-            if !fleet_entry_to_fetch(entry.size_bytes) {
-                println!(
-                    "{name}: ignored author={} reason=too-large",
-                    names.author(&author)
-                );
-                continue;
-            }
-            match self
-                .device
-                .node
-                .fetch_checked_blob(fleet.doc.clone(), entry.hash_hex, fleet_entry_max_bytes())
-                .await
-            {
-                Ok(value) => found.push(FleetEntryRecord {
-                    author,
-                    key: entry.key,
-                    value,
-                }),
-                Err(error) => println!(
-                    "{name}: failed author={} error={error:#}",
-                    names.author(&author)
-                ),
-            }
-        }
-        let mut input = self.kept.borrow().clone();
-        input.extend(found);
-        let read = read_fleet(
-            fleet.identity.clone(),
-            fleet.key.clone(),
-            unhex(&fleet.doc)?,
-            input,
-        )?;
-        self.kept.replace(read.kept.clone());
-        print_view(name, &read, names, epochs);
+        let read = self
+            .fleet
+            .read(&self.device.node, self.name(), fleet, names)
+            .await?;
+        print_view(self.name(), &read, names, epochs);
         Ok(read)
     }
 }
@@ -568,7 +491,7 @@ pub async fn run(case: FleetCase) -> Result<()> {
     bob.read(&fleet, &names, &epochs).await?;
     if case == FleetCase::Replayed {
         // What a reader that lost its kept entries would see.
-        bob.kept.replace(Vec::new());
+        bob.fleet.kept.replace(Vec::new());
         println!("bob: forgets what it kept");
         bob.read(&fleet, &names, &epochs).await?;
     }

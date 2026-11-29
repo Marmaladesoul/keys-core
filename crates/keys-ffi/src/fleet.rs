@@ -38,6 +38,7 @@ use crate::account::{
     AccountFfiError, AccountRoster, DeviceEnrolmentRecord, DeviceSyncKeys, key32,
 };
 use crate::pairing::PairingAccountKeys;
+use crate::people::{FleetInviteKnock, FleetPeople, PersonInput};
 
 impl From<RecordError> for AccountFfiError {
     fn from(error: RecordError) -> Self {
@@ -193,6 +194,28 @@ pub enum FleetRecordInput {
     },
     /// One of the account's settings: a lower-case identifier and a value.
     Setting { name: String, value: Vec<u8> },
+    /// From [`PairingAccountKeys::sign_person_pin`].
+    PersonPin { pin: Vec<u8> },
+    /// From [`PairingAccountKeys::sign_person_retired`].
+    PersonRetired { retired: Vec<u8> },
+    /// The account's name for a Person, which any device may set. Sanitised
+    /// for display first; refused if nothing visible is left.
+    PersonName { person_id: Vec<u8>, name: String },
+    /// An invite this device issued, by its `keys://pair/person/…` link
+    /// (this account's, naming this device's endpoint), and the endpoint the
+    /// invite listener says opened it.
+    IssuedInvite {
+        person_id: Vec<u8>,
+        link: String,
+        opened_by: Option<Vec<u8>>,
+    },
+    /// Someone's invite this device opened, by its link, and what its knock
+    /// was told.
+    ReceivedInvite {
+        person_id: Vec<u8>,
+        link: String,
+        knock: FleetInviteKnock,
+    },
 }
 
 /// A sealed record: write `value` under `key`, with this device's author.
@@ -266,6 +289,33 @@ impl FleetRecordInput {
                 })
             }
             Self::Setting { name, value } => FleetRecord::Setting(Setting { name, value }),
+            Self::PersonPin { pin } => PersonInput::Pin(pin).into_record(identity)?,
+            Self::PersonRetired { retired } => {
+                PersonInput::Retired(retired).into_record(identity)?
+            }
+            Self::PersonName { person_id, name } => {
+                PersonInput::Name { person_id, name }.into_record(identity)?
+            }
+            Self::IssuedInvite {
+                person_id,
+                link,
+                opened_by,
+            } => PersonInput::Issued {
+                person_id,
+                link,
+                opened_by,
+            }
+            .into_record(identity)?,
+            Self::ReceivedInvite {
+                person_id,
+                link,
+                knock,
+            } => PersonInput::Received {
+                person_id,
+                link,
+                knock,
+            }
+            .into_record(identity)?,
         };
         Ok(record)
     }
@@ -427,6 +477,8 @@ pub enum FleetRefusal {
     Unbound,
     /// A holding statement that lists its own device as a peer.
     SelfPeer,
+    /// An issued invite whose address isn't its writer's own endpoint.
+    ForeignInvite,
 }
 
 impl From<FleetRefused> for FleetRefusal {
@@ -444,6 +496,7 @@ impl From<FleetRefused> for FleetRefusal {
             FleetRefused::Removed => Self::Removed,
             FleetRefused::Unbound => Self::Unbound,
             FleetRefused::SelfPeer => Self::SelfPeer,
+            FleetRefused::ForeignInvite => Self::ForeignInvite,
         }
     }
 }
@@ -466,6 +519,8 @@ pub struct FleetReadResult {
     /// Vaults with an epoch, ascending by vault id.
     pub vaults: Vec<FleetVaultRecord>,
     pub settings: Vec<FleetSettingRecord>,
+    /// The People index.
+    pub people: Arc<FleetPeople>,
     /// The current devices as a roster, for vault documents' heads.
     pub roster: Arc<AccountRoster>,
     /// Store these, and pass them back in with the next read.
@@ -579,6 +634,7 @@ impl From<FleetRead> for FleetReadResult {
                     value: setting.value.clone(),
                 })
                 .collect(),
+            people: FleetPeople::from_index(view.people),
             roster: AccountRoster::from_roster(view.roster),
             kept: fleet_read
                 .kept

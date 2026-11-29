@@ -1,6 +1,6 @@
 //! The account's fleet document: one per account, written by all of its
 //! devices, holding the roster, the tombstones, the vault index, what each
-//! device holds, and the account's settings.
+//! device holds, the account's settings, and its People index ([`people`]).
 //!
 //! **Every value is sealed** under the account's fleet key
 //! ([`keys_pairing::FleetKey`]), bound to its document and entry key, and
@@ -23,6 +23,7 @@
 //! every slot. Where any device may set a record (a name, a vault's look, a
 //! setting), the latest sequence wins.
 
+pub mod people;
 pub mod read;
 pub mod record;
 
@@ -31,9 +32,13 @@ use keys_pairing::FleetKey;
 use keys_pairing::fleet_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 
 use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, StatementKind};
+pub use people::{
+    InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRetired,
+    ReceivedInvite,
+};
 pub use read::{
-    FleetDevice, FleetEntry, FleetRead, FleetRefused, FleetSetting, FleetVault, FleetView, Refusal,
-    read_fleet,
+    FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting, FleetVault,
+    FleetView, PeopleIndex, PersonState, Refusal, SpentInvite, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, Setting,

@@ -56,7 +56,7 @@ secrecy = "0.10"
 zeroize = "1"
 thiserror = "2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-uuid = "1"
+uuid = { version = "1", features = ["v4"] }
 # tempfile drives the atomic `Vault::save` write loop (write-to-tempfile,
 # fsync, persist via rename(2)). Lives at the facade because keepass-core
 # only exposes `save_to_bytes`; if it ever gains a `save_to_path`, the
