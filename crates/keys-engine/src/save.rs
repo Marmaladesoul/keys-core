@@ -38,6 +38,7 @@
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use keepass_core::CompositeKey;
@@ -89,6 +90,68 @@ pub struct KdbxStateSignature {
     pub mtime_ms: i64,
     /// Byte length of the KDBX file.
     pub byte_count: u64,
+}
+
+/// A vault file the engine has accepted as the vault's own: one it wrote,
+/// ingested or settled against. `content_hash` is the BLAKE3 hash of the
+/// exact bytes it wrote or read, so it names those bytes and nothing else;
+/// `signature` is the file's stat, a hint for "maybe changed since".
+///
+/// The engine reports one through its persistence tap
+/// ([`Engine::set_persistence_tap`](crate::engine::Engine::set_persistence_tap))
+/// at every point where the mirror and its file come to correspond, and
+/// records the signature as it always has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VouchedFile {
+    pub signature: KdbxStateSignature,
+    pub content_hash: [u8; 32],
+}
+
+impl VouchedFile {
+    /// The file whose bytes are `bytes` and whose stat is `signature`.
+    #[must_use]
+    pub fn of(bytes: &[u8], signature: KdbxStateSignature) -> Self {
+        Self {
+            signature,
+            content_hash: *blake3::hash(bytes).as_bytes(),
+        }
+    }
+
+    /// Reads the file at `path` once: its bytes, and the file they make,
+    /// with the stat taken as [`KdbxStateSignature::read_file`] takes it.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] if the file can't be opened, stat'd or read.
+    pub fn read(path: &Path) -> Result<(Vec<u8>, Self), EngineError> {
+        let (bytes, signature) = KdbxStateSignature::read_file(path)?;
+        let file = Self::of(&bytes, signature);
+        Ok((bytes, file))
+    }
+}
+
+/// Where an engine reports each [`VouchedFile`]. Called synchronously on
+/// the thread that recorded the correspondence, after its transaction
+/// commits, so it must be cheap and must not call back into the engine.
+#[derive(Clone)]
+pub struct PersistenceTap(Arc<dyn Fn(&VouchedFile) + Send + Sync>);
+
+impl PersistenceTap {
+    /// A tap that reports through `report`.
+    #[must_use]
+    pub fn new(report: Arc<dyn Fn(&VouchedFile) + Send + Sync>) -> Self {
+        Self(report)
+    }
+
+    pub(crate) fn report(&self, file: &VouchedFile) {
+        (self.0)(file);
+    }
+}
+
+impl std::fmt::Debug for PersistenceTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PersistenceTap")
+    }
 }
 
 /// The engine's persistence watermark pair — the "does the KDBX still
@@ -200,7 +263,7 @@ pub(crate) fn save(
     path: &Path,
     kdbx: &mut Kdbx<Unlocked>,
     temp_dir: Option<&Path>,
-) -> Result<(), EngineError> {
+) -> Result<VouchedFile, EngineError> {
     save_inner(engine, path, kdbx, temp_dir, None)
 }
 
@@ -219,7 +282,7 @@ pub(crate) fn save_rekeyed(
     kdbx: &mut Kdbx<Unlocked>,
     new_key: &CompositeKey,
     temp_dir: Option<&Path>,
-) -> Result<(), EngineError> {
+) -> Result<VouchedFile, EngineError> {
     save_inner(engine, path, kdbx, temp_dir, Some(new_key))
 }
 
@@ -237,7 +300,7 @@ fn save_inner(
     kdbx: &mut Kdbx<Unlocked>,
     temp_dir: Option<&Path>,
     rekey: Option<&CompositeKey>,
-) -> Result<(), EngineError> {
+) -> Result<VouchedFile, EngineError> {
     // 0. Snapshot the mutation watermark BEFORE projecting. The bytes
     //    we are about to write represent the mirror as of this instant;
     //    any mutation that lands after this point (should the engine
@@ -287,8 +350,10 @@ fn save_inner(
     //    external-change event. The same call advances the persistence
     //    watermark to the sequence snapshotted at step 0 — the file
     //    just written corresponds to the mirror as of save start, not
-    //    as of now.
-    engine.record_kdbx_correspondence(KdbxStateSignature::from_path(path)?, seq_at_start)?;
+    //    as of now. The file is vouched for by the bytes just written;
+    //    the stat is only the hint that goes with them.
+    let written = VouchedFile::of(&bytes, KdbxStateSignature::from_path(path)?);
+    engine.record_kdbx_correspondence(written, seq_at_start)?;
 
     // 7. Sweep the mirror's attachment blob pool — the mirror-side twin
     //    of keepass-core's save-time `gc_binaries_pool` for the file
@@ -303,7 +368,7 @@ fn save_inner(
         eprintln!("keys-engine: attachment blob GC failed (save unaffected): {e}");
     }
 
-    Ok(())
+    Ok(written)
 }
 
 /// Write `bytes` to `path` atomically, then stat it for the self-write

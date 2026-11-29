@@ -70,7 +70,9 @@ pub use reconcile::{MergeStats, ParkConflictsResult, ParkedConflictsSummary};
 pub use keepass_merge::{
     AttachmentChoice, ConflictSide, DeleteEditChoice, Resolution as ConflictResolution,
 };
-pub use save::{KdbxStateSignature, PersistenceState, SelfWriteSignature};
+pub use save::{
+    KdbxStateSignature, PersistenceState, PersistenceTap, SelfWriteSignature, VouchedFile,
+};
 pub use strength::{Strength, strength};
 pub use totp::{
     TotpAlgorithm, TotpError, TotpParams, base32_decode as totp_base32_decode,

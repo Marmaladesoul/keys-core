@@ -736,13 +736,13 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     composite_key: &CompositeKey,
     _now: chrono::DateTime<chrono::Utc>,
     kdf: KdfPolicy<'_>,
-) -> Result<(ParkConflictsResult, crate::KdbxStateSignature), EngineError> {
+) -> Result<(ParkConflictsResult, crate::VouchedFile), EngineError> {
     // The disk file is one peer under the FILE_OWNER sentinel — the
     // file-watcher / Syncthing / external-client path. It is the vault's own
     // file, whose KDF settings its user may legitimately change in any
     // client — so a changed cost isn't refused outright like a peer's, but
     // it isn't derived until the user approves it either.
-    let (bytes, read_signature) = crate::KdbxStateSignature::read_file(kdbx_path)?;
+    let (bytes, read) = crate::VouchedFile::read(kdbx_path)?;
     let disk = parse_kdbx_header(bytes)?;
     kdf_cost::check_vault_header(&disk, recorded_kdf_cost(engine)?.as_ref(), kdf)?;
     let disk = unlock_kdbx(engine, disk, composite_key)?;
@@ -751,7 +751,7 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     // cipher / KDF cost follow the file — recorded only once the file has
     // decrypted and passed the replica gate inside the ingest.
     crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), disk.outer_header())?;
-    Ok((result, read_signature))
+    Ok((result, read))
 }
 
 /// Per-device-key sync transport: ingest a fetched peer KDBX blob under the
@@ -951,14 +951,13 @@ pub(crate) fn adopt_peer_kdf(
         })?;
     ensure_vault_file_current(engine, vault_path)?;
     let ingested = ingest_kdbx_as_owner(engine, &peer, owner)?;
-    crate::save::save(engine, vault_path, &mut template, temp_dir)?;
+    let written = crate::save::save(engine, vault_path, &mut template, temp_dir)?;
     // The adopted settings become the recorded ones. The fact rows are
     // mirror state, so the file just written still corresponds: settle the
     // watermark past them, or the mirror would owe the file a rewrite.
     crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), template.outer_header())?;
     let settled = engine.persistence_state()?.mutation_seq;
-    engine
-        .record_kdbx_correspondence(crate::KdbxStateSignature::from_path(vault_path)?, settled)?;
+    engine.record_kdbx_correspondence(written, settled)?;
     // Only now, so a failed save leaves this copy to be asked about again.
     if ingested.fully_merged {
         head.record(engine)?;

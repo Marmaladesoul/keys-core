@@ -428,7 +428,9 @@ fn digest_equal_adoption_settles_a_clean_mirror() {
     let mut f = fixture();
     f.engine
         .record_kdbx_state_signature(
-            keys_engine::KdbxStateSignature::from_path(&f.kdbx_path).expect("stat"),
+            keys_engine::VouchedFile::read(&f.kdbx_path)
+                .expect("read")
+                .1,
         )
         .expect("settle");
     assert!(!f.engine.persistence_state().expect("state").is_dirty());
@@ -481,7 +483,9 @@ fn digest_equal_adoption_never_settles_over_pending_local_change() {
     let mut f = fixture();
     f.engine
         .record_kdbx_state_signature(
-            keys_engine::KdbxStateSignature::from_path(&f.kdbx_path).expect("stat"),
+            keys_engine::VouchedFile::read(&f.kdbx_path)
+                .expect("read")
+                .1,
         )
         .expect("settle");
     let seed_uuid = f

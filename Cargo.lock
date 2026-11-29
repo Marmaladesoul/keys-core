@@ -2614,6 +2614,7 @@ version = "0.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64",
+ "blake3",
  "chrono",
  "getrandom 0.2.17",
  "hmac",
