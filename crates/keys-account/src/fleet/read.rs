@@ -177,16 +177,23 @@ impl FleetVault {
     pub fn member_state(&self, device: &DeviceId) -> Option<MemberState> {
         self.members
             .iter()
-            .find(|member| member.device_id == *device)?;
+            .find(|member| member.device_id == *device)
+            .map(|member| self.state_of(member))
+    }
+
+    /// Where one of the vault's members stands, from what it says it holds
+    /// at the vault's current epoch.
+    #[must_use]
+    pub fn state_of(&self, member: &VaultMember) -> MemberState {
         let holding = self
             .holdings
             .iter()
-            .find(|(holder, holding)| holder == device && holding.epoch == self.epoch);
-        Some(match holding {
+            .find(|(holder, holding)| *holder == member.device_id && holding.epoch == self.epoch);
+        match holding {
             None => MemberState::WaitingToSync,
             Some((_, holding)) if holding.has_secrets => MemberState::Ready,
             Some(_) => MemberState::NeedsUnlock,
-        })
+        }
     }
 }
 

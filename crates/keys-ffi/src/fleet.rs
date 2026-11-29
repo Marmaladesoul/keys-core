@@ -28,7 +28,7 @@ use keys_account::DeviceEnrolment;
 use keys_account::fleet::record::VAULT_ID_BYTES;
 use keys_account::fleet::{
     self, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, FleetRefused, Holding,
-    RecordError, SealError, Setting, Tombstone, VaultEpoch, VaultLook,
+    MemberState, RecordError, SealError, Setting, Tombstone, VaultEpoch, VaultLook,
 };
 use keys_account::statement::FleetKind;
 use keys_pairing as kp;
@@ -437,6 +437,40 @@ pub struct FleetHoldingRecord {
     pub peer_heads: Vec<PeerHead>,
 }
 
+/// Where a member stands with a vault, from what it says it holds at the
+/// vault's current epoch.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetMemberState {
+    /// It says nothing about the current epoch yet: it hasn't synced the
+    /// vault since it was switched on, or since a re-key.
+    WaitingToSync,
+    /// It holds the current epoch's copy but not its keyfile: it relays the
+    /// vault, and can open it once the app is next unlocked there.
+    NeedsUnlock,
+    /// It holds the current epoch and can open it.
+    Ready,
+}
+
+impl From<MemberState> for FleetMemberState {
+    fn from(state: MemberState) -> Self {
+        match state {
+            MemberState::WaitingToSync => Self::WaitingToSync,
+            MemberState::NeedsUnlock => Self::NeedsUnlock,
+            MemberState::Ready => Self::Ready,
+        }
+    }
+}
+
+/// A member of a vault: a device a current device has written the vault's
+/// secrets at its current epoch.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct FleetVaultMember {
+    pub device_id: Vec<u8>,
+    /// The devices that wrote it the secrets, in ascending order.
+    pub sealers: Vec<Vec<u8>>,
+    pub state: FleetMemberState,
+}
+
 /// A vault in the account's index.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct FleetVaultRecord {
@@ -447,6 +481,9 @@ pub struct FleetVaultRecord {
     pub doc_id: Vec<u8>,
     pub look: Option<FleetVaultLook>,
     pub holdings: Vec<FleetHoldingRecord>,
+    /// The vault's members, in ascending order of device id: the devices
+    /// written its secrets at its current epoch.
+    pub members: Vec<FleetVaultMember>,
 }
 
 /// One of the account's settings.
@@ -632,6 +669,19 @@ impl From<FleetRead> for FleetReadResult {
                                     head_hash: head.to_vec(),
                                 })
                                 .collect(),
+                        })
+                        .collect(),
+                    members: vault
+                        .members
+                        .iter()
+                        .map(|member| FleetVaultMember {
+                            device_id: member.device_id.to_vec(),
+                            sealers: member
+                                .sealed
+                                .iter()
+                                .map(|(sealer, _)| sealer.to_vec())
+                                .collect(),
+                            state: vault.state_of(member).into(),
                         })
                         .collect(),
                 })

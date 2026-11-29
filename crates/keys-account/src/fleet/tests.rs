@@ -1994,7 +1994,7 @@ mod vault_secrets {
         ));
         entries.push(fleet.own(&stranger.alice, 3, &secrets_for(&fleet.bob, 1)));
         let read = fleet.read(entries);
-        assert!(member_ids(&read).is_empty());
+        assert_eq!(member_ids(&read), Vec::<DeviceId>::new());
         assert_eq!(
             reasons(&read),
             [FleetRefused::Unbound, FleetRefused::Unbound]
@@ -2027,7 +2027,7 @@ mod vault_secrets {
         entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
         entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.bob, 2)));
         let early = fleet.read(entries);
-        assert!(member_ids(&early).is_empty());
+        assert_eq!(member_ids(&early), Vec::<DeviceId>::new());
         let mut later = early.kept.clone();
         later.push(fleet.own(&fleet.alice, 4, &fleet.epoch(2, [0xd3; 32])));
         assert_eq!(
