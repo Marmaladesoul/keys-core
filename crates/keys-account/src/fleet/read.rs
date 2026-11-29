@@ -40,8 +40,24 @@
 //! - **The latest wins** where any device may set a record: a device's
 //!   name, a vault's look, a setting. Latest is the highest sequence, ties
 //!   going to the higher signer id, so every reader agrees.
-//! - What a device says about itself (when it was last seen, what it holds)
-//!   counts only from that device.
+//! - What a device says about itself (when it was last seen, what it holds,
+//!   the invites it issued or opened) counts only from that device. An
+//!   issued invite also names that device's own endpoint, since that is
+//!   where its knock is heard.
+//!
+//! And the People index's ([`super::people`]):
+//! - **A Person's state follows from their records**, in this order: a pin
+//!   makes them connected, whatever else there is (of two pins, the later
+//!   `verified_at` counts); otherwise a retirement ends them; otherwise an
+//!   issued invite makes them awaiting verification if any endpoint opened
+//!   one, invited if not; otherwise a received invite is "they invited". A
+//!   name alone is no Person.
+//! - **What a Person's state has made moot isn't kept:** a settled
+//!   (connected or retired) Person's invites. The pin and the retirement
+//!   are, so the state can't go back, and so is a retired Person's name,
+//!   since a pin may yet arrive and outrank the retirement. An issued
+//!   invite made moot this way is listed in [`PeopleIndex::spent_invites`],
+//!   for its issuing device to retire from its invite book.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +66,10 @@ use keys_pairing::FleetKey;
 use keys_pairing::fleet_key::ENTRY_KEY_BYTES;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 
+use keys_pairing::invite::{InviteId, InviteRecord};
+
 use super::MAX_SEALED_BYTES;
+use super::people::{IssuedInvite, PersonId, PersonPin, ReceivedInvite};
 use super::record::{
     DeviceId, DeviceInfo, FleetRecord, Holding, RecordError, VaultEpoch, VaultId, VaultLook,
 };
@@ -101,6 +120,10 @@ pub enum FleetRefused {
     /// A holding statement that lists its own signer as a peer.
     #[error("lists itself as a peer")]
     SelfPeer,
+    /// An issued invite whose address isn't its writer's own endpoint: that
+    /// device's invite book isn't where its knock goes.
+    #[error("an invite issued from another endpoint")]
+    ForeignInvite,
 }
 
 /// An entry that doesn't count, and why.
@@ -143,6 +166,43 @@ pub struct FleetSetting {
     pub value: Vec<u8>,
 }
 
+/// One of the account's People, and where the connection stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetPerson {
+    pub person_id: PersonId,
+    /// The account's name for them, if any device has set one.
+    pub name: Option<String>,
+    pub state: PersonState,
+}
+
+/// Where a connection with a Person stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonState {
+    /// Verified: their keys are pinned.
+    Connected(PersonPin),
+    /// Invited, and some endpoint has opened an invite: any of the
+    /// account's devices can call the opener and verify. Each current
+    /// device's invite to them, in ascending order of device id.
+    AwaitingVerification(Vec<(DeviceId, IssuedInvite)>),
+    /// Invited, and no invite opened yet; only each invite's issuing device
+    /// hears its knock. Each current device's invite to them, ascending by
+    /// device.
+    Invited(Vec<(DeviceId, IssuedInvite)>),
+    /// They invited the account: each current device that opened their
+    /// invite, ascending by device. The inviter calls the endpoint that
+    /// knocked, so the verification runs on that device. Nothing in it is
+    /// verified.
+    TheyInvited(Vec<(DeviceId, ReceivedInvite)>),
+}
+
+/// An invite a Person's state has made moot (they are connected, or
+/// retired): its issuing device retires it from its invite book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpentInvite {
+    pub issued_by: DeviceId,
+    pub invite_id: InviteId,
+}
+
 /// What the account looks like.
 #[derive(Debug, Clone)]
 pub struct FleetView {
@@ -154,8 +214,84 @@ pub struct FleetView {
     pub vaults: Vec<FleetVault>,
     /// Settings, in ascending order of name.
     pub settings: Vec<FleetSetting>,
+    /// The People index.
+    pub people: PeopleIndex,
     /// The current devices as a roster, for checking vault documents.
     pub roster: Roster,
+}
+
+/// The account's People, and the invites its devices hold for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeopleIndex {
+    /// In ascending order of id: everyone with a pin or an invite that
+    /// counts, and not retired.
+    pub people: Vec<FleetPerson>,
+    /// Current devices' issued invites that a Person's state has made moot,
+    /// ascending.
+    pub spent_invites: Vec<SpentInvite>,
+}
+
+impl PeopleIndex {
+    /// The invites `device` issued that are still live, for it to hand its
+    /// invite book at launch (an expired one the book leaves out).
+    ///
+    /// The index doesn't expire invites: it reads no clock. An invite's
+    /// `expires_at` is in its record, and a Person whose invites have all
+    /// run out stays invited until the account retires them, so a client
+    /// shows that and offers to invite again or to cancel.
+    #[must_use]
+    pub fn invites_to_restore(&self, device: &DeviceId) -> Vec<InviteRecord> {
+        self.people
+            .iter()
+            .filter_map(|person| match &person.state {
+                PersonState::Invited(invites) | PersonState::AwaitingVerification(invites) => {
+                    Some(invites)
+                }
+                PersonState::Connected(_) | PersonState::TheyInvited(_) => None,
+            })
+            .flatten()
+            .filter(|(issuer, _)| issuer == device)
+            .map(|(_, issued)| issued.book_record())
+            .collect()
+    }
+
+    /// The invites `device` issued that it should retire from its invite
+    /// book: their Person is connected or retired. Retiring one already
+    /// gone does nothing. Only a current device's invites are listed: a
+    /// device that finds itself removed retires every invite in its book.
+    #[must_use]
+    pub fn invites_to_retire(&self, device: &DeviceId) -> Vec<InviteId> {
+        self.spent_invites
+            .iter()
+            .filter(|spent| &spent.issued_by == device)
+            .map(|spent| spent.invite_id)
+            .collect()
+    }
+
+    /// The Person `device`'s live invite `invite_id` is to: who to record
+    /// an opening against.
+    #[must_use]
+    pub fn issued_invite(
+        &self,
+        device: &DeviceId,
+        invite_id: &InviteId,
+    ) -> Option<(&FleetPerson, &IssuedInvite)> {
+        self.people.iter().find_map(|person| match &person.state {
+            PersonState::Invited(invites) | PersonState::AwaitingVerification(invites) => invites
+                .iter()
+                .find(|(issuer, issued)| issuer == device && &issued.invite.invite_id == invite_id)
+                .map(|(_, issued)| (person, issued)),
+            PersonState::Connected(_) | PersonState::TheyInvited(_) => None,
+        })
+    }
+
+    /// The Person with this id, if they are one of the account's.
+    #[must_use]
+    pub fn person(&self, person_id: &PersonId) -> Option<&FleetPerson> {
+        self.people
+            .iter()
+            .find(|person| &person.person_id == person_id)
+    }
 }
 
 /// The result of a read.
@@ -249,8 +385,13 @@ pub fn read_fleet(
         }
     }
 
-    let kept_opened = kept_entries(counting);
-    let view = view(&kept_opened, roster_devices, removed);
+    let moot = MootPeople::of(&counting);
+    let spent_invites = moot.spent_invites(&counting);
+    let kept_opened: Vec<Opened> = kept_entries(counting)
+        .into_iter()
+        .filter(|o| !moot.makes_moot(&o.record))
+        .collect();
+    let view = view(&kept_opened, roster_devices, removed, spent_invites);
     let mut kept: Vec<FleetEntry> = kept_opened
         .into_iter()
         .map(|o| o.entry)
@@ -366,6 +507,13 @@ fn counts(
             {
                 return Err(FleetRefused::SelfPeer);
             }
+            if let FleetRecord::IssuedInvite(issued) = record
+                && roster
+                    .get(&o.signer)
+                    .is_none_or(|device| device.endpoint_id() != *issued.invite.address.endpoint())
+            {
+                return Err(FleetRefused::ForeignInvite);
+            }
             Ok(())
         }
     }
@@ -373,14 +521,17 @@ fn counts(
 
 /// What a reader keeps: for a device's word, the newest statement per
 /// signer and slot (highest sequence, then the greater entry, so every
-/// reader keeps the same one); for an enrolment or a tombstone, one entry
-/// per slot whoever signed its statement (the least, likewise), since any
-/// copy carries the same record and a copier mustn't be able to make a
-/// reader keep more; and for each vault, the one entry carrying its highest
-/// epoch wherever it sits.
+/// reader keeps the same one); for an enrolment, a tombstone or a
+/// retirement, one entry per slot whoever signed its statement (the least,
+/// likewise), since any copy carries the same record and a copier mustn't
+/// be able to make a reader keep more; for each vault, the one entry
+/// carrying its highest epoch wherever it sits; and for each Person, the
+/// one entry carrying their latest pin.
 fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
     type CarrierRank = (u64, [u8; DOC_ID_BYTES], Reverse<FleetEntry>);
+    type PinRank = (u64, Vec<u8>, Reverse<FleetEntry>);
     let mut newest: BTreeMap<(DeviceId, Vec<u8>), Opened> = BTreeMap::new();
+    let mut pins: BTreeMap<PersonId, (PinRank, Opened)> = BTreeMap::new();
     let mut accounts: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
     let mut carriers: BTreeMap<VaultId, (CarrierRank, Opened)> = BTreeMap::new();
     for o in counting {
@@ -391,6 +542,22 @@ fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
                     Some((best, _)) if *best >= rank => {}
                     _ => {
                         carriers.insert(epoch.vault_id(), (rank, o));
+                    }
+                }
+            }
+            FleetRecord::PersonPin(pin) => {
+                // Of two pins of one Person, the later verification; then
+                // one byte form over another, so every reader agrees; then
+                // the least entry of copies of one pin.
+                let rank = (
+                    pin.verified_at(),
+                    o.record.encode().expect("a decoded record encodes"),
+                    Reverse(o.entry.clone()),
+                );
+                match pins.get(&pin.person_id()) {
+                    Some((best, _)) if *best >= rank => {}
+                    _ => {
+                        pins.insert(pin.person_id(), (rank, o));
                     }
                 }
             }
@@ -416,6 +583,7 @@ fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
         .into_values()
         .chain(accounts.into_values())
         .chain(carriers.into_values().map(|(_, carrier)| carrier))
+        .chain(pins.into_values().map(|(_, pin)| pin))
         .collect();
     kept.sort_by(|a, b| a.entry.cmp(&b.entry));
     kept
@@ -433,6 +601,7 @@ fn view(
     kept: &[Opened],
     roster_devices: BTreeMap<DeviceId, DeviceEnrolment>,
     removed: BTreeSet<DeviceId>,
+    spent_invites: Vec<SpentInvite>,
 ) -> FleetView {
     let devices = roster_devices
         .values()
@@ -529,6 +698,134 @@ fn view(
         removed: removed.into_iter().collect(),
         vaults,
         settings,
+        people: PeopleIndex {
+            people: people(kept),
+            spent_invites,
+        },
         roster,
     }
+}
+
+/// Which People a pin or a retirement settles, from the entries that
+/// count: what else is about them is moot.
+struct MootPeople {
+    pinned: BTreeSet<PersonId>,
+    retired: BTreeSet<PersonId>,
+}
+
+impl MootPeople {
+    fn of(counting: &[Opened]) -> Self {
+        let mut pinned = BTreeSet::new();
+        let mut retired = BTreeSet::new();
+        for o in counting {
+            match &o.record {
+                FleetRecord::PersonPin(pin) => {
+                    pinned.insert(pin.person_id());
+                }
+                FleetRecord::PersonRetired(person) => {
+                    retired.insert(person.person_id());
+                }
+                _ => {}
+            }
+        }
+        Self { pinned, retired }
+    }
+
+    fn is_settled(&self, person: &PersonId) -> bool {
+        self.pinned.contains(person) || self.retired.contains(person)
+    }
+
+    /// Whether a record is moot: any settled Person's invite. A retired
+    /// Person's name isn't: a pin outranks a retirement and may yet arrive,
+    /// and a name kept is a name no older copy can replace.
+    fn makes_moot(&self, record: &FleetRecord) -> bool {
+        match record {
+            FleetRecord::IssuedInvite(issued) => self.is_settled(&issued.person_id),
+            FleetRecord::ReceivedInvite(received) => self.is_settled(&received.person_id),
+            _ => false,
+        }
+    }
+
+    /// Issued invites to settled People, by issuing device.
+    fn spent_invites(&self, counting: &[Opened]) -> Vec<SpentInvite> {
+        let spent: BTreeSet<SpentInvite> = counting
+            .iter()
+            .filter_map(|o| match &o.record {
+                FleetRecord::IssuedInvite(issued) if self.is_settled(&issued.person_id) => {
+                    Some(SpentInvite {
+                        issued_by: o.signer,
+                        invite_id: issued.invite.invite_id,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        spent.into_iter().collect()
+    }
+}
+
+/// The People index, from what is kept (in which moot records are gone).
+fn people(kept: &[Opened]) -> Vec<FleetPerson> {
+    let mut ids: BTreeSet<PersonId> = BTreeSet::new();
+    let mut retired: BTreeSet<PersonId> = BTreeSet::new();
+    let mut pins: BTreeMap<PersonId, PersonPin> = BTreeMap::new();
+    let mut issued: BTreeMap<PersonId, Vec<(DeviceId, IssuedInvite)>> = BTreeMap::new();
+    let mut received: BTreeMap<PersonId, Vec<(DeviceId, ReceivedInvite)>> = BTreeMap::new();
+    for o in kept {
+        match &o.record {
+            // Kept holds one pin per Person: the latest.
+            FleetRecord::PersonPin(pin) => {
+                ids.insert(pin.person_id());
+                pins.insert(pin.person_id(), *pin);
+            }
+            FleetRecord::PersonRetired(person) => {
+                retired.insert(person.person_id());
+            }
+            FleetRecord::IssuedInvite(invite) => {
+                ids.insert(invite.person_id);
+                issued
+                    .entry(invite.person_id)
+                    .or_default()
+                    .push((o.signer, invite.clone()));
+            }
+            FleetRecord::ReceivedInvite(invite) => {
+                ids.insert(invite.person_id);
+                received
+                    .entry(invite.person_id)
+                    .or_default()
+                    .push((o.signer, invite.clone()));
+            }
+            _ => {}
+        }
+    }
+    ids.into_iter()
+        .filter_map(|id| {
+            let state = if let Some(pin) = pins.remove(&id) {
+                PersonState::Connected(pin)
+            } else if retired.contains(&id) {
+                return None;
+            } else if let Some(mut invites) = issued.remove(&id) {
+                invites.sort_by_key(|(device, invite)| (*device, invite.invite.invite_id));
+                if invites.iter().any(|(_, invite)| invite.opened_by.is_some()) {
+                    PersonState::AwaitingVerification(invites)
+                } else {
+                    PersonState::Invited(invites)
+                }
+            } else {
+                let mut invites = received.remove(&id)?;
+                invites.sort_by_key(|(device, invite)| (*device, invite.invite.invite_id));
+                PersonState::TheyInvited(invites)
+            };
+            Some(FleetPerson {
+                person_id: id,
+                name: latest(kept.iter().filter_map(|o| match &o.record {
+                    FleetRecord::PersonName(name) if name.person_id == id => {
+                        Some((o, name.name.clone()))
+                    }
+                    _ => None,
+                })),
+                state,
+            })
+        })
+        .collect()
 }

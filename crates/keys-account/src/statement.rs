@@ -69,11 +69,25 @@ pub enum FleetKind {
     Holding,
     /// One of the account's settings.
     Setting,
+    /// The account public keys a verification pinned for a Person, signed
+    /// by the account identity key.
+    PersonPin,
+    /// The end of a Person never verified, signed by the account identity
+    /// key.
+    PersonRetired,
+    /// The account's name for a Person, which any device may set.
+    PersonName,
+    /// An invite a device issued to a Person, and who opened it: that
+    /// device's own word.
+    IssuedInvite,
+    /// An invite from a Person that a device opened, and what its knock was
+    /// told: that device's own word.
+    ReceivedInvite,
 }
 
 impl FleetKind {
     /// Every fleet record kind, in wire order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 13] = [
         Self::Enrolment,
         Self::Tombstone,
         Self::VaultEpoch,
@@ -82,11 +96,16 @@ impl FleetKind {
         Self::VaultLook,
         Self::Holding,
         Self::Setting,
+        Self::PersonPin,
+        Self::PersonRetired,
+        Self::PersonName,
+        Self::IssuedInvite,
+        Self::ReceivedInvite,
     ];
 }
 
 impl StatementKind {
-    /// The wire byte: 1 for a vault head, 2 to 9 for the fleet records in
+    /// The wire byte: 1 for a vault head, 2 to 14 for the fleet records in
     /// [`FleetKind::ALL`]'s order.
     pub(crate) const fn wire(self) -> u8 {
         match self {
@@ -100,6 +119,11 @@ impl StatementKind {
                 FleetKind::VaultLook => 7,
                 FleetKind::Holding => 8,
                 FleetKind::Setting => 9,
+                FleetKind::PersonPin => 10,
+                FleetKind::PersonRetired => 11,
+                FleetKind::PersonName => 12,
+                FleetKind::IssuedInvite => 13,
+                FleetKind::ReceivedInvite => 14,
             },
         }
     }
@@ -343,7 +367,7 @@ mod tests {
             );
         }
         assert_eq!(StatementKind::from_wire(0), None);
-        assert_eq!(StatementKind::from_wire(10), None);
+        assert_eq!(StatementKind::from_wire(15), None);
     }
 
     fn place() -> Placement<'static> {

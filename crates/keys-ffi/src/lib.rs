@@ -22,6 +22,7 @@ mod kdf;
 mod keyfile;
 mod merge;
 mod pairing;
+mod people;
 mod protector;
 mod test_vault;
 mod totp;
@@ -82,6 +83,10 @@ pub use pairing::{
     PairingDisplayStatus, PairingFailure, PairingFfiError, PairingKindFfi, PairingOutcomeFfi,
     PairingPolicy, PairingRecoverySecret, PairingRefuseReason, PairingResponse, PairingSession,
     PairingTypeSheet, PairingTypeStatus, generate_pairing_account, pairing_policy,
+};
+pub use people::{
+    FleetInviteBookRecord, FleetInviteKnock, FleetIssuedInvite, FleetPeople, FleetPersonPin,
+    FleetPersonRecord, FleetPersonState, FleetReceivedInvite, new_person_id,
 };
 pub use protector::{VaultFieldProtector, VaultProtectorError};
 pub use test_vault::mark_test_vault_file;

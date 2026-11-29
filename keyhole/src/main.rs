@@ -24,6 +24,7 @@ mod account;
 mod account_doc;
 mod account_fleet;
 mod account_net;
+mod account_people;
 mod adapters;
 mod kdf;
 mod pairing;
@@ -1107,6 +1108,17 @@ enum Command {
         #[arg(long, value_enum, default_value_t = account_fleet::FleetCase::Honest)]
         case: account_fleet::FleetCase,
     },
+    /// The account's People index in its fleet document, over real document
+    /// sync and real pairing, on loopback: two devices of one account sharing
+    /// an invite's state across relaunches (one with every store wiped), and
+    /// a Person verified from the device that didn't issue the invite, with
+    /// one thing that must not work per case. Prints one `who: what` line
+    /// per event. Needs no vault and no password.
+    AccountPeople {
+        /// What else happens.
+        #[arg(long, value_enum, default_value_t = account_people::PeopleCase::Honest)]
+        case: account_people::PeopleCase,
+    },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
     /// Exits 0 either way. Needs no vault and no password.
@@ -1235,6 +1247,7 @@ async fn main() -> Result<()> {
         }
         Command::AccountHeads { case } => return account_doc::run(*case).await,
         Command::AccountFleet { case } => return account_fleet::run(*case).await,
+        Command::AccountPeople { case } => return account_people::run(*case).await,
         Command::PairLink { text } => {
             pairing_net::parse_link(text);
             return Ok(());
@@ -1816,6 +1829,7 @@ async fn main() -> Result<()> {
         | Command::PairNet { .. }
         | Command::AccountHeads { .. }
         | Command::AccountFleet { .. }
+        | Command::AccountPeople { .. }
         | Command::PairLink { .. }
         | Command::PairName { .. } => {
             unreachable!("dispatched before the password read")

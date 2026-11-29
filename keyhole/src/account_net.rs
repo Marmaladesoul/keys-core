@@ -2,13 +2,18 @@
 //! keys and a node on the loopback interface, waiting for entries to sync,
 //! and naming authors and devices in output.
 
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{Identity, IrohNode, NodeConfig, bind_local_node_for_testing};
-use keys_ffi::{DeviceSyncKeys, PairingAccountKeys, PairingDeviceKeys, next_statement_sequence};
+use keys_ffi::{
+    DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
+    PairingAccountKeys, PairingDeviceKeys, fleet_entry_max_bytes, fleet_entry_to_fetch,
+    next_statement_sequence, read_fleet,
+};
 
 use crate::pairing::hex;
 
@@ -92,21 +97,7 @@ impl Device {
         key: &[u8],
         hash: &str,
     ) -> Result<()> {
-        let author = hex(author);
-        let deadline = tokio::time::Instant::now() + SYNC_WAIT;
-        loop {
-            let entries = self.node.list_entries(doc.to_owned()).await?;
-            if entries
-                .iter()
-                .any(|e| e.author == author && e.key == key && e.hash_hex == hash)
-            {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                bail!("{}: an entry never synced across", self.name);
-            }
-            tokio::time::sleep(SYNC_POLL).await;
-        }
+        wait_for_entry(&self.node, self.name, doc, author, key, hash).await
     }
 }
 
@@ -118,6 +109,11 @@ pub(crate) fn byte_len(bytes: &[u8]) -> u64 {
 pub(crate) struct Names(Vec<(&'static str, Vec<u8>, Vec<u8>)>);
 
 impl Names {
+    /// Names for `(name, author id, device id)` triples.
+    pub(crate) fn from_parts(parts: Vec<(&'static str, Vec<u8>, Vec<u8>)>) -> Self {
+        Self(parts)
+    }
+
     pub(crate) fn of(devices: &[&Device]) -> Self {
         Self(
             devices
@@ -159,4 +155,163 @@ pub(crate) fn unhex(text: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).context("hex"))
         .collect()
+}
+
+// ─── the fleet document, as every account verb reads and writes it ─────────
+
+/// The fleet document as one account sees it.
+pub(crate) struct Fleet {
+    pub(crate) identity: Vec<u8>,
+    pub(crate) key: Arc<FleetKey>,
+    pub(crate) doc: String,
+}
+
+/// An entry as written, to wait for on another node.
+#[derive(Clone)]
+pub(crate) struct Written {
+    pub(crate) author: Vec<u8>,
+    pub(crate) key: Vec<u8>,
+    pub(crate) hash: String,
+}
+
+/// What a device carries between its fleet writes and reads: the last
+/// sequence it used there, and what it kept from its last read.
+#[derive(Default)]
+pub(crate) struct FleetState {
+    pub(crate) last_sequence: Cell<Option<u64>>,
+    pub(crate) kept: RefCell<Vec<FleetEntryRecord>>,
+}
+
+impl FleetState {
+    /// Seals `record` with `keys` for `fleet` at the next sequence and
+    /// writes it on `node` under `author`.
+    pub(crate) async fn write(
+        &self,
+        node: &IrohNode,
+        author: &[u8],
+        fleet: &Fleet,
+        keys: &DeviceSyncKeys,
+        record: FleetRecordInput,
+    ) -> Result<Written> {
+        let next = sequence(self.last_sequence.get())?;
+        self.last_sequence.set(Some(next));
+        let sealed = keys.seal_fleet_record(
+            fleet.key.clone(),
+            fleet.identity.clone(),
+            unhex(&fleet.doc)?,
+            next,
+            record,
+        )?;
+        write_raw(node, author, fleet, sealed.key, sealed.value).await
+    }
+
+    /// The reader's contract: fetch every entry small enough to be a
+    /// record, from any author, read them with what was kept last time, and
+    /// keep what the read says to keep. One entry's failed fetch is that
+    /// entry's.
+    pub(crate) async fn read(
+        &self,
+        node: &IrohNode,
+        who: &str,
+        fleet: &Fleet,
+        names: &Names,
+    ) -> Result<FleetReadResult> {
+        let mut entries = node.list_entries(fleet.doc.clone()).await?;
+        entries.sort_by(|a, b| (&a.author, &a.key).cmp(&(&b.author, &b.key)));
+        let mut found = Vec::new();
+        for entry in entries {
+            let author = unhex(&entry.author)?;
+            if !fleet_entry_to_fetch(entry.size_bytes) {
+                println!(
+                    "{who}: ignored author={} reason=too-large",
+                    names.author(&author)
+                );
+                continue;
+            }
+            match node
+                .fetch_checked_blob(fleet.doc.clone(), entry.hash_hex, fleet_entry_max_bytes())
+                .await
+            {
+                Ok(value) => found.push(FleetEntryRecord {
+                    author,
+                    key: entry.key,
+                    value,
+                }),
+                Err(error) => println!(
+                    "{who}: failed author={} error={error:#}",
+                    names.author(&author)
+                ),
+            }
+        }
+        let mut input = self.kept.borrow().clone();
+        input.extend(found);
+        let read = read_fleet(
+            fleet.identity.clone(),
+            fleet.key.clone(),
+            unhex(&fleet.doc)?,
+            input,
+        )?;
+        self.kept.replace(read.kept.clone());
+        Ok(read)
+    }
+}
+
+/// Writes `value` under `key` in `fleet` on `node`, as `author`.
+pub(crate) async fn write_raw(
+    node: &IrohNode,
+    author: &[u8],
+    fleet: &Fleet,
+    key: Vec<u8>,
+    value: Vec<u8>,
+) -> Result<Written> {
+    let hash = node
+        .set_entry(fleet.doc.clone(), key.clone(), value)
+        .await?;
+    Ok(Written {
+        author: author.to_vec(),
+        key,
+        hash,
+    })
+}
+
+/// Waits until `node` holds every entry in `written`.
+pub(crate) async fn wait_for_all(
+    node: &IrohNode,
+    who: &str,
+    doc: &str,
+    written: &[Written],
+) -> Result<()> {
+    for w in written {
+        wait_for_entry(node, who, doc, &w.author, &w.key, &w.hash).await?;
+    }
+    Ok(())
+}
+
+/// Waits until `node` holds `author`'s entry at `key` with `hash`.
+pub(crate) async fn wait_for_entry(
+    node: &IrohNode,
+    who: &str,
+    doc: &str,
+    author: &[u8],
+    key: &[u8],
+    hash: &str,
+) -> Result<()> {
+    let author = hex(author);
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    loop {
+        let entries = node.list_entries(doc.to_owned()).await?;
+        if entries
+            .iter()
+            .any(|e| e.author == author && e.key == key && e.hash_hex == hash)
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "{who}: an entry never synced across ({} entries here)",
+                entries.len()
+            );
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
 }

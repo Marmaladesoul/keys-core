@@ -4,7 +4,10 @@
 //!
 //! A panic is a bug. So is any change to what the account looks like, or to
 //! how much a reader keeps. The fixture is an account with two current
-//! devices and a removed one, and a genuine set of records; the fuzzer adds
+//! devices and a removed one, and a genuine set of records, People among
+//! them (one connected, whose invite is moot and whose later pin outranks
+//! an earlier one and a cancel, one awaiting verification, one who invited
+//! the account, and one retired); the fuzzer adds
 //! one entry, under an author it picks (a current device's, the removed
 //! device's, or no device's), whose value is one of:
 //! - its own bytes, raw or sealed under the real fleet key at an entry key
@@ -27,11 +30,12 @@ use std::sync::OnceLock;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, Setting, Tombstone, VaultEpoch,
-    read_fleet, seal_record,
+    DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, InviteKnock, IssuedInvite,
+    PersonId, PersonName, PersonPin, PersonRetired, PersonState, ReceivedInvite, Setting,
+    Tombstone, VaultEpoch, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
-use keys_pairing::{AccountKeys, DeviceKeys, FleetKey};
+use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, Invite, PairingAddress};
 use libfuzzer_sys::fuzz_target;
 
 /// Seed for the scripted random stream, so the account, the devices, the
@@ -41,6 +45,15 @@ const DOC: [u8; 32] = [0xf1; 32];
 const VAULT: [u8; 16] = [0x7a; 16];
 /// The fuzzer's choices that come before its bytes.
 const MODES: u8 = 5;
+/// The People: connected, awaiting verification, who invited the account,
+/// and retired.
+const CONNECTED: PersonId = [0xc0; 16];
+const AWAITING: PersonId = [0xa0; 16];
+const INVITING: PersonId = [0xb0; 16];
+const RETIRED: PersonId = [0xd0; 16];
+/// When the invites run out and the pin was made: any fixed time does.
+const EXPIRES_AT: u64 = 1_800_000_000;
+const VERIFIED_AT: u64 = 1_800_000_000_000_000;
 
 struct Fixture {
     identity: [u8; 32],
@@ -84,21 +97,62 @@ fn fixture() -> &'static Fixture {
         let carol = DeviceKeys::generate().expect("scripted random");
         let stranger = DeviceKeys::generate().expect("scripted random");
         let authors = [usable_key(), usable_key(), usable_key(), usable_key()];
-        let enrol = |device: &DeviceKeys, author| {
+        let alice_endpoint = usable_key();
+        let enrol = |device: &DeviceKeys, endpoint, author| {
             FleetRecord::Enrolment(
-                DeviceEnrolment::sign(&account, device.public_keys(), usable_key(), author)
+                DeviceEnrolment::sign(&account, device.public_keys(), endpoint, author)
                     .expect("usable keys"),
             )
         };
+        let identity = account.identity_public_key();
+        let invite = |inviter_identity, endpoint, invite_id| Invite {
+            inviter_identity,
+            address: PairingAddress::new(endpoint, None).expect("no relay"),
+            invite_id,
+            expires_at: EXPIRES_AT,
+            inviter_name: "Alice".to_owned(),
+        };
+        let (them, _) = AccountKeys::generate().expect("scripted random");
         let account_records = vec![
-            enrol(&alice, authors[0]),
-            enrol(&bob, authors[1]),
-            enrol(&carol, authors[2]),
+            enrol(&alice, alice_endpoint, authors[0]),
+            enrol(&bob, usable_key(), authors[1]),
+            enrol(&carol, usable_key(), authors[2]),
             FleetRecord::Tombstone(
                 Tombstone::sign(&account, &carol.public_keys().signing).expect("usable id"),
             ),
             FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &[0xd2; 32], 4)),
+            FleetRecord::PersonPin(
+                PersonPin::sign(
+                    &account,
+                    &CONNECTED,
+                    &them.public_keys(),
+                    &bob.public_keys().signing,
+                    VERIFIED_AT,
+                )
+                .expect("usable keys"),
+            ),
+            FleetRecord::PersonRetired(PersonRetired::sign(&account, &RETIRED)),
+            // An earlier pin of the connected Person, which the later one
+            // outranks, and a cancel the pin outranks too.
+            FleetRecord::PersonPin(
+                PersonPin::sign(
+                    &account,
+                    &CONNECTED,
+                    &them.public_keys(),
+                    &alice.public_keys().signing,
+                    VERIFIED_AT - 1,
+                )
+                .expect("usable keys"),
+            ),
+            FleetRecord::PersonRetired(PersonRetired::sign(&account, &CONNECTED)),
         ];
+        let issued = |person, invite_id, opened_by| {
+            FleetRecord::IssuedInvite(IssuedInvite {
+                person_id: person,
+                invite: invite(identity, alice_endpoint, invite_id),
+                opened_by,
+            })
+        };
         let write = |device: &DeviceKeys, author: [u8; 32], sequence, record: &FleetRecord| {
             entry(
                 author,
@@ -139,11 +193,65 @@ fn fixture() -> &'static Fixture {
                     value: b"on".to_vec(),
                 }),
             ),
+            write(&bob, authors[1], 4, &account_records[5]),
+            write(&alice, authors[0], 5, &account_records[6]),
+            write(
+                &alice,
+                authors[0],
+                6,
+                &issued(CONNECTED, [0x1c; 16], Some(usable_key())),
+            ),
+            write(
+                &alice,
+                authors[0],
+                7,
+                &issued(AWAITING, [0x1a; 16], Some(usable_key())),
+            ),
+            write(
+                &bob,
+                authors[1],
+                5,
+                &FleetRecord::PersonName(PersonName {
+                    person_id: AWAITING,
+                    name: "Tomás".to_owned(),
+                }),
+            ),
+            write(
+                &bob,
+                authors[1],
+                6,
+                &FleetRecord::ReceivedInvite(ReceivedInvite {
+                    person_id: INVITING,
+                    invite: invite(them.identity_public_key(), usable_key(), [0x1b; 16]),
+                    knock: InviteKnock::Opened,
+                }),
+            ),
+            write(&alice, authors[0], 8, &account_records[7]),
+            write(&alice, authors[0], 9, &account_records[8]),
         ];
-        let identity = account.identity_public_key();
         let read = read_fleet(&identity, &fleet_key, &DOC, genuine.clone());
         assert_eq!(read.view.devices.len(), 2, "Alice and Bob are current");
         assert_eq!(read.view.removed.len(), 1, "Carol is removed");
+        assert_eq!(
+            read.view.people.people.len(),
+            3,
+            "connected, awaiting and inviting; the retired Person is gone"
+        );
+        assert_eq!(
+            read.view.people.spent_invites.len(),
+            1,
+            "the connected Person's invite is spent"
+        );
+        assert!(
+            read.view
+                .people
+                .people
+                .iter()
+                .any(|person| person.person_id == CONNECTED
+                    && matches!(&person.state, PersonState::Connected(pin)
+                    if pin.verified_by() == bob.public_keys().signing)),
+            "the later pin counts, over the earlier one and the cancel"
+        );
         Fixture {
             identity,
             keys: genuine.iter().map(|e| e.key.clone()).collect(),
@@ -157,7 +265,9 @@ fn fixture() -> &'static Fixture {
     })
 }
 
-/// Everything a read shows, the roster included.
+/// Everything a read shows, the roster included. Not the spent invites: an
+/// issuer learns those from the entries that still count, and a reader of
+/// what was kept no longer holds them.
 fn same_view(a: &FleetRead, b: &FleetRead) -> bool {
     let (a, b) = (&a.view, &b.view);
     a.devices == b.devices
@@ -165,6 +275,7 @@ fn same_view(a: &FleetRead, b: &FleetRead) -> bool {
         && a.vaults == b.vaults
         && a.settings == b.settings
         && a.roster.devices() == b.roster.devices()
+        && a.people.people == b.people.people
 }
 
 /// `payload` as a record of `kind` signed by `signer` at `sequence`, sealed
@@ -273,6 +384,10 @@ fuzz_target!(|data: &[u8]| {
     assert!(
         same_view(&read, &fixture.read),
         "an entry no current device or the account signed changed the account"
+    );
+    assert_eq!(
+        read.view.people.spent_invites, fixture.read.view.people.spent_invites,
+        "an entry no current device or the account signed spent an invite"
     );
     assert_eq!(
         read.kept.len(),

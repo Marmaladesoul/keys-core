@@ -1,10 +1,11 @@
 //! The fleet document's records and their byte forms.
 //!
-//! Each record is a statement's payload ([`crate::statement`]). Three are
+//! Each record is a statement's payload ([`crate::statement`]). Five are
 //! made by the account identity key and count on that signature alone,
-//! whoever writes them: an enrolment, a tombstone and a vault epoch. The
-//! rest are a device's own word and count only from a current device under
-//! its own author ([`super::read`]).
+//! whoever writes them: an enrolment, a tombstone, a vault epoch, a
+//! Person's pin and a Person's retirement. The rest are a device's word and
+//! count only from a current device under its own author ([`super::read`]).
+//! The People index's records are in [`super::people`].
 //!
 //! Every record has a **slot**, what it is about: its kind and its subject
 //! (a device id, a vault id, a setting's name, or nothing for what a device
@@ -19,13 +20,18 @@
 //! left over. So two readers given the same bytes read the same record, and
 //! a writer can't make one record that readers read two ways.
 
-use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
+use keys_pairing::address::{MAX_DISPLAY_NAME_BYTES, MAX_RELAY_URL_BYTES};
+use keys_pairing::invite::INVITE_ID_BYTES;
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::{AccountKeys, SignedStatement, sanitize_display_name};
 
 use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError};
 use crate::statement::{DOC_ID_BYTES, FleetKind, MAX_PAYLOAD_BYTES, StatementKind};
 use crate::vault_head::CONTENT_HASH_BYTES;
+
+use super::people::{
+    IssuedInvite, PERSON_ID_BYTES, PersonName, PersonPin, PersonRetired, ReceivedInvite,
+};
 
 /// A device's id in the account: its signing public key.
 pub type DeviceId = [u8; PUBLIC_KEY_BYTES];
@@ -74,6 +80,20 @@ const _: () = assert!(
     2 * LENGTH_BYTES + MAX_SETTING_NAME_BYTES + MAX_SETTING_VALUE_BYTES <= MAX_PAYLOAD_BYTES
 );
 const _: () = assert!(ENROLMENT_BYTES <= MAX_PAYLOAD_BYTES);
+// The longest People record: a received or issued invite with the longest
+// relay URL and name (and an issued one's opener).
+const _: () = assert!(
+    PERSON_ID_BYTES
+        + 1
+        + 2 * PUBLIC_KEY_BYTES
+        + INVITE_ID_BYTES
+        + EPOCH_BYTES
+        + PUBLIC_KEY_BYTES
+        + 2 * LENGTH_BYTES
+        + MAX_RELAY_URL_BYTES
+        + MAX_DISPLAY_NAME_BYTES
+        <= MAX_PAYLOAD_BYTES
+);
 const _: () = assert!(MAX_PEER_HEADS <= u8::MAX as usize);
 
 /// Why a record was refused, or couldn't be made.
@@ -276,6 +296,11 @@ pub enum FleetRecord {
     VaultLook(VaultLook),
     Holding(Holding),
     Setting(Setting),
+    PersonPin(PersonPin),
+    PersonRetired(PersonRetired),
+    PersonName(PersonName),
+    IssuedInvite(IssuedInvite),
+    ReceivedInvite(ReceivedInvite),
 }
 
 impl FleetRecord {
@@ -290,6 +315,11 @@ impl FleetRecord {
             Self::VaultLook(_) => FleetKind::VaultLook,
             Self::Holding(_) => FleetKind::Holding,
             Self::Setting(_) => FleetKind::Setting,
+            Self::PersonPin(_) => FleetKind::PersonPin,
+            Self::PersonRetired(_) => FleetKind::PersonRetired,
+            Self::PersonName(_) => FleetKind::PersonName,
+            Self::IssuedInvite(_) => FleetKind::IssuedInvite,
+            Self::ReceivedInvite(_) => FleetKind::ReceivedInvite,
         }
     }
 
@@ -299,7 +329,11 @@ impl FleetRecord {
     pub fn is_the_accounts(&self) -> bool {
         matches!(
             self,
-            Self::Enrolment(_) | Self::Tombstone(_) | Self::VaultEpoch(_)
+            Self::Enrolment(_)
+                | Self::Tombstone(_)
+                | Self::VaultEpoch(_)
+                | Self::PersonPin(_)
+                | Self::PersonRetired(_)
         )
     }
 
@@ -315,6 +349,20 @@ impl FleetRecord {
             Self::VaultLook(look) => slot.extend_from_slice(&look.vault_id),
             Self::Holding(holding) => slot.extend_from_slice(&holding.vault_id),
             Self::Setting(setting) => slot.extend_from_slice(setting.name.as_bytes()),
+            Self::PersonPin(pin) => slot.extend_from_slice(&pin.person_id()),
+            Self::PersonRetired(retired) => slot.extend_from_slice(&retired.person_id()),
+            Self::PersonName(name) => slot.extend_from_slice(&name.person_id),
+            // One slot per invite, so a device can hold several for one
+            // Person and a newer one doesn't hide an older that is still
+            // outstanding.
+            Self::IssuedInvite(issued) => {
+                slot.extend_from_slice(&issued.person_id);
+                slot.extend_from_slice(&issued.invite.invite_id);
+            }
+            Self::ReceivedInvite(received) => {
+                slot.extend_from_slice(&received.person_id);
+                slot.extend_from_slice(&received.invite.invite_id);
+            }
         }
         slot
     }
@@ -362,6 +410,11 @@ impl FleetRecord {
                 }
                 push_field(&mut out, &setting.value);
             }
+            Self::PersonPin(pin) => pin.encode(&mut out),
+            Self::PersonRetired(retired) => retired.encode(&mut out),
+            Self::PersonName(name) => name.encode(&mut out)?,
+            Self::IssuedInvite(issued) => issued.encode(&mut out)?,
+            Self::ReceivedInvite(received) => received.encode(&mut out)?,
         }
         debug_assert!(out.len() <= MAX_PAYLOAD_BYTES);
         Ok(out)
@@ -464,6 +517,17 @@ impl FleetRecord {
                     value: value.to_vec(),
                 })
             }
+            FleetKind::PersonPin => Self::PersonPin(PersonPin::decode(&mut reader, identity)?),
+            FleetKind::PersonRetired => {
+                Self::PersonRetired(PersonRetired::decode(&mut reader, identity)?)
+            }
+            FleetKind::PersonName => Self::PersonName(PersonName::decode(&mut reader)?),
+            FleetKind::IssuedInvite => {
+                Self::IssuedInvite(IssuedInvite::decode(&mut reader, identity)?)
+            }
+            FleetKind::ReceivedInvite => {
+                Self::ReceivedInvite(ReceivedInvite::decode(&mut reader, identity)?)
+            }
         };
         Ok(record)
     }
@@ -538,7 +602,7 @@ fn peers_are_canonical(peers: &[(DeviceId, HeadHash)]) -> bool {
 
 /// `name` if it is a name as [`sanitize_display_name`] leaves it, and not
 /// empty.
-fn display_name(name: &str) -> Result<&[u8], RecordError> {
+pub(super) fn display_name(name: &str) -> Result<&[u8], RecordError> {
     if name.is_empty() || sanitize_display_name(name) != name {
         return Err(RecordError::Invalid);
     }
@@ -561,17 +625,17 @@ fn identifier(text: &str, max: usize) -> Result<&[u8], RecordError> {
     }
 }
 
-fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+pub(super) fn push_field(out: &mut Vec<u8>, field: &[u8]) {
     let length = u16::try_from(field.len()).expect("fields are capped far below 64 KiB");
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(field);
 }
 
 /// Reads a byte form front to back.
-struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {
+    pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {
         let (&array, rest) = self
             .0
             .split_first_chunk::<N>()
@@ -580,7 +644,7 @@ impl<'a> Reader<'a> {
         Ok(array)
     }
 
-    fn u64(&mut self) -> Result<u64, RecordError> {
+    pub(super) fn u64(&mut self) -> Result<u64, RecordError> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
@@ -594,11 +658,11 @@ impl<'a> Reader<'a> {
         Ok(field)
     }
 
-    fn text(&mut self) -> Result<&'a str, RecordError> {
+    pub(super) fn text(&mut self) -> Result<&'a str, RecordError> {
         std::str::from_utf8(self.field()?).map_err(|_| RecordError::Malformed)
     }
 
-    fn display_name(&mut self) -> Result<String, RecordError> {
+    pub(super) fn display_name(&mut self) -> Result<String, RecordError> {
         let name = self.text()?;
         display_name(name).map_err(|_| RecordError::Malformed)?;
         Ok(name.to_owned())
@@ -615,7 +679,7 @@ impl<'a> Reader<'a> {
         std::mem::take(&mut self.0)
     }
 
-    fn finish(&self) -> Result<(), RecordError> {
+    pub(super) fn finish(&self) -> Result<(), RecordError> {
         if self.0.is_empty() {
             Ok(())
         } else {

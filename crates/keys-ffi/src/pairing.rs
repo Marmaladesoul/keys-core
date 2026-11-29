@@ -766,6 +766,14 @@ pub struct PairingSession {
     inner: Mutex<kp::VerifiedSession>,
 }
 
+impl PairingSession {
+    /// For a Person pairing, the other account's verified public keys: what
+    /// a pin may name.
+    pub(crate) fn verified_peer_account(&self) -> Option<kp::AccountPublicKeys> {
+        lock(&self.inner).peer_account()
+    }
+}
+
 #[uniffi::export]
 impl PairingSession {
     pub fn kind(&self) -> PairingKindFfi {

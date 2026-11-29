@@ -108,6 +108,12 @@ pub enum SignedStatement {
     /// A vault's epoch: the vault id, the epoch and the id of the document
     /// that epoch syncs through.
     VaultEpoch,
+    /// A Person's pin: the account public keys a verification pinned for
+    /// one of the account's People, which device verified them, and when.
+    PersonPin,
+    /// The end of a Person who was never verified: a cancelled or declined
+    /// invite, or a verification that ended on the dead end.
+    PersonRetired,
 }
 
 impl SignedStatement {
@@ -117,6 +123,8 @@ impl SignedStatement {
             Self::DeviceEnrolment => b"keys account device enrolment",
             Self::DeviceTombstone => b"keys account device tombstone",
             Self::VaultEpoch => b"keys account vault epoch",
+            Self::PersonPin => b"keys account person pin",
+            Self::PersonRetired => b"keys account person retired",
         }
     }
 
@@ -380,7 +388,7 @@ impl AccountPublicKeys {
     /// shared secret, or another spelling of a key. The identity key's
     /// signature is checked separately, strictly.
     #[must_use]
-    pub(crate) fn are_well_formed(&self) -> bool {
+    pub fn are_well_formed(&self) -> bool {
         ed25519_public_key_is_usable(&self.identity)
             && ed25519_public_key_is_usable(&self.recovery)
             && x25519_public_key_is_usable(&self.encryption)
@@ -700,6 +708,8 @@ mod tests {
             SignedStatement::DeviceEnrolment.label(),
             SignedStatement::DeviceTombstone.label(),
             SignedStatement::VaultEpoch.label(),
+            SignedStatement::PersonPin.label(),
+            SignedStatement::PersonRetired.label(),
         ];
         for (index, label) in labels.iter().enumerate() {
             assert!(!labels[index + 1..].contains(label), "{label:?} twice");
