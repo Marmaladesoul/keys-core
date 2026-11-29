@@ -1,0 +1,23 @@
+(* Who a member takes its secrets from.
+
+   The first two queries: a member takes a ticket or keyfile as sealed by
+   an honest device only if that device sealed exactly that for exactly
+   this member, vault and epoch. So an envelope can't be moved to another
+   member, vault, epoch or honest sealer, nor a ticket opened as a keyfile.
+
+   The last two: a member takes an epoch's own ticket or keyfile as sealed
+   by a compromised device only if that device sealed it, or the secrets
+   had already been sealed for a compromised device (so the attacker held
+   them anyway). So a compromised device can't pass off an honest device's
+   envelope as its own. The exception is in events rather than attacker
+   knowledge so that ProVerif can rebuild the trace where it fails. *)
+
+query m: spkey, s: spkey, s2: spkey, m2: spkey, v: bitstring, e: bitstring, t: bitstring, k: bitstring;
+  event(AcceptedTicket(m, s, v, e, t)) ==> event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s));
+  event(AcceptedKeyfile(m, s, v, e, k)) ==> event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s));
+  event(AcceptedTicket(m, s, v, e, t)) && event(EpochSecrets(v, e, t, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)) || (event(SealedTo(s2, v, e, m2, t, k)) && event(Compromised(m2)));
+  event(AcceptedKeyfile(m, s, v, e, k)) && event(EpochSecrets(v, e, t, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)) || (event(SealedTo(s2, v, e, m2, t, k)) && event(Compromised(m2))).
+
+process World

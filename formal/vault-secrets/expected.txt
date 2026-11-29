@@ -1,0 +1,36 @@
+# What every query of every run must print, for run.sh.
+#
+# One line per ProVerif run: a model (vault-secrets/<model>.pv), the
+# transport library and the binding library it is loaded with, extra
+# options, then the result expected of each query in file order: `true`, or
+# `false` for a query that is meant to fail (a sanity check or an attack
+# witness). Nothing here expects `unproved`.
+#
+# transport: `fleet`, the fleet document, which the attacker reads and
+# writes.
+#
+# binding: `current` is the sealing as built (HPKE auth mode, the vault,
+# document, epoch and member as associated data). The weakened ones:
+# `noaad` drops the associated data, `base` drops the sender's key (HPKE
+# base mode), `none` drops both.
+#
+# run.sh refuses a manifest that leaves out a model in vault-secrets/ under
+# the fleet transport with the `current` binding, repeats a run, or lists a
+# run with no expected results.
+
+secrecy       fleet current - true true
+authenticity  fleet current - true true true true
+witness       fleet current - false false
+
+# The associated data isn't what holds any of it: the sealer's signature
+# over the record and auth mode's sender key already bind the envelope.
+secrecy       fleet noaad   - true true
+authenticity  fleet noaad   - true true true true
+
+# Secrecy doesn't rest on the sender's key. Without it, a compromised
+# device can re-sign an honest device's envelope and be taken as its
+# sealer (the last two queries fail); the signature alone still pins an
+# honest sealer (the first two hold).
+secrecy       fleet base    - true true
+authenticity  fleet base    - true true false false
+authenticity  fleet none    - true true false false

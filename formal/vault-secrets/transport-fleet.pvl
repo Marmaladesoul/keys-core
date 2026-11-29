@@ -1,0 +1,5 @@
+(* The fleet document is the network: whoever holds the fleet key, the
+   vault's write ticket or a device's store reads every record and writes
+   any entry, so the attacker reads and writes everything. *)
+
+free net: channel.

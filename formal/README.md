@@ -1,6 +1,6 @@
 # Formal models
 
-Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). So far there is one: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 1), under `pairing/`. The models are written from the protocol's definition and stand on their own. CI re-runs the proofs whenever the models or the crate's sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
+Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are two suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 1), under `pairing/`; and a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records), under `vault-secrets/`. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or the two crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
 
 A symbolic model treats cryptography as perfect and asks whether the protocol's logic holds against an attacker who controls the network. It finds and rules out logical attacks: relays, replays, reflections, mix-ups between runs, kinds and roles, misbound identities. It says nothing about the strength of a primitive, about side channels, or about whether the Rust code matches the model. Those need other tools.
 
@@ -10,9 +10,9 @@ A symbolic model treats cryptography as perfect and asks whether the protocol's 
 formal/run.sh
 ```
 
-`run.sh` takes ProVerif from `$PROVERIF`, or `proverif` on `PATH`. It runs every model in every configuration listed in `pairing/expected.txt` and compares each query's result with the one that file declares. It exits non-zero if any query differs: one expected to hold that doesn't, an attack witness expected to fail that doesn't, a query ProVerif can't decide, a missing or extra query, or a ProVerif error. It also refuses a manifest that is missing or empty, that repeats a run, that lists a run with no expected results, or that leaves out any model in `pairing/` under either transport.
+`run.sh` takes ProVerif from `$PROVERIF`, or `proverif` on `PATH`. It runs every model of every suite in every configuration listed in that suite's `expected.txt` and compares each query's result with the one the file declares. It exits non-zero if any query differs: one expected to hold that doesn't, an attack witness expected to fail that doesn't, a query ProVerif can't decide, a missing or extra query, or a ProVerif error. It also refuses a manifest that is missing or empty, that repeats a run, that lists a run with no expected results, or that leaves out any model of a suite under any of the suite's transports.
 
-The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The whole suite is 30 runs: about six minutes of CPU time, and about two minutes of wall time on a ten-core laptop.
+The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 30 runs: about six minutes of CPU time, and about two minutes of wall time on a ten-core laptop. The vault secrets suite is 9 runs and takes seconds.
 
 To run one model by hand, from `formal/pairing/`:
 
@@ -181,14 +181,54 @@ See "Frames are typed" above: this is a contract on the payload layer, proven su
 - **Person ceremonies are over-approximated.** Any honest device may type any Person code, any number of times, including the device displaying it.
 - **Name arguments.** `protocol.pvl` tells ProVerif which earlier values distinguish two instances of a fresh name, to keep terms small enough to verify quickly. ProVerif's abstraction stays sound whatever is chosen; a poor choice can only make a proof fail.
 
-## Files
+## Vault secrets, as modelled
+
+A device that holds a vault seals two secrets of the vault's current epoch for each member device: the vault document's write ticket, to the member's relay key, and the vault's keyfile key, to the member's vault key. Each is sealed with HPKE (RFC 9180) in auth mode, the sealer's own vault key as the sender's key, under an `info` of its own (ticket or keyfile key), with the vault, the epoch's document, the epoch and the member as associated data. The two envelopes go in one record, which names the vault, the member and the epoch, and the sealer signs the record with its device key and writes it to the fleet document.
+
+A member takes a record only if the sealer's enrolment is signed by the account, the record's signature is the sealer's, the record names the member itself, and the account has signed that epoch of that vault. It then opens the ticket with its relay key and the keyfile key with its vault key, each as from the sealer's vault key.
+
+The world: one account, its identity key private. Any number of honest devices, each enrolled by the account. Any number of compromised devices, also enrolled, whose every key the attacker holds: a member that leaked, a lost device not yet removed, an insider. Any number of epochs, each with a fresh document, ticket and keyfile key, signed by the account, for vault ids the attacker picks, so one vault has many epochs. Any honest device seals any epoch's secrets for any enrolled device the attacker names, compromised ones included. The fleet document is the network (`transport-fleet.pvl`): whoever holds the fleet key, a write ticket or a device's store reads and writes every entry, so the attacker reads and writes everything.
+
+HPKE is one perfect KDF over everything the RFC's auth-mode key schedule takes (both Diffie-Hellman values, the encapsulated key, both public keys and `info`), then a perfect AEAD. X25519 is an abstract group with the one equation `exp(exp(g, x), y) = exp(exp(g, y), x)`.
+
+### What is proven
+
+Each holds for unbounded devices, epochs and seals.
+
+| File | Property | Result |
+| --- | --- | --- |
+| `secrecy.pv` | An epoch's ticket, and its keyfile key, reach the attacker only if some honest device sealed them for a compromised device. So a device that isn't a member at an epoch, including a member that a re-key left out, learns neither from anything in the fleet document. | holds |
+| `authenticity.pv` (1, 2) | A member takes a ticket, or a keyfile key, as sealed by an honest device only if that device sealed exactly it for exactly this member, vault and epoch. So an envelope can't be moved to another member, vault, epoch or honest sealer, and a ticket can't be opened as a keyfile key. | holds |
+| `authenticity.pv` (3, 4) | A member takes an epoch's own ticket, or keyfile key, as sealed by a compromised device only if that device sealed it, or the secrets had already been sealed for a compromised device. So a compromised device can't pass off an honest device's envelope as its own. | holds |
+| `witness.pv` | Sanity: a member does take an epoch's secrets, and the attacker does learn them when they are sealed for a compromised device. | fails, as it should |
+
+### Weakened bindings
+
+`binding-current.pvl` is the sealing as built. Three weakened ones show what each part carries:
+
+- **`noaad`, no associated data.** Everything still holds. The associated data is defence in depth: the sealer's signature over the record, and auth mode's sender key, already bind an envelope to its vault, epoch, member and sealer.
+- **`base`, HPKE base mode (no sender key), and `none`, base mode and no associated data.** Secrecy holds, as it rests on the recipient's key alone, and so do authenticity's first two queries, which the signature carries. Its last two fail: a compromised device re-signs an honest device's record as its own, and the member takes the honest device's envelopes as the compromised device's. Auth mode is what ties an envelope to the device that sealed it.
+
+### Assumed or argued, not proven
+
+- **Who may seal.** Any honest device seals for any enrolled device here. That a sealer is a member itself, that membership is read from the secrets at the current epoch, and that a removed device's records are refused are the fleet read's rules (`keys-account`'s `fleet::read`), for its tests.
+- **Epochs move forward.** The account signs every epoch; which epoch is current, and that secrets below it are moot, are the fleet read's.
+- **The group.** As for pairing, the attacker can't use small-order points or the neutral element. The implementation's checks that an enrolment's keys are canonical and of prime order, and HPKE's refusal of an all-zero shared secret, are not modelled.
+- **Perfect primitives, no lengths.** Nothing here speaks to the byte encodings, nor to the length of a ticket showing through its envelope.
+
 
 | File | What it holds |
 | --- | --- |
-| `run.sh` | Runs everything and checks it against the manifest |
+| `run.sh` | Runs every suite and checks each against its manifest |
 | `pairing/expected.txt` | The manifest: every run and the result expected of each of its queries |
 | `pairing/primitives.pvl` | Types, cryptographic primitives, message and payload formats, events |
 | `pairing/transport-claimed.pvl`, `pairing/transport-authenticated.pvl` | The two transport variants; exactly one is loaded |
 | `pairing/binding-current.pvl`, `pairing/binding-noshares.pvl` | What the key-set signature covers: the protocol's signature, or a weakened one without the two shares, loaded only by the misbinding models; exactly one is loaded |
 | `pairing/protocol.pvl` | The two roles, the three payload flows, the attacker's levers and the world |
 | `pairing/*.pv` | One group of queries each, with the world it is asked in |
+| `vault-secrets/expected.txt` | The vault secrets suite's manifest |
+| `vault-secrets/primitives.pvl` | X25519, signatures, HPKE's key schedule and AEAD, and the signed formats |
+| `vault-secrets/transport-fleet.pvl` | The fleet document, which the attacker reads and writes |
+| `vault-secrets/binding-*.pvl` | The sealing as built (`current`) and its three weakenings; exactly one is loaded |
+| `vault-secrets/protocol.pvl` | Enrolment, epochs, sealing, opening and the world |
+| `vault-secrets/*.pv` | One group of queries each |
