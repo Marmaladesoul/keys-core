@@ -1278,7 +1278,11 @@ who = "David Cook <dcook@divviup.org>"
 criteria = "safe-to-deploy"
 version = "0.7.1"
 
-[audits.keepass-core.audits]
+[[audits.keepass-core.audits.aes]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.9.1 -> 0.9.4"
+notes = "Published package diff reviewed by three independent reviewers. Package is byte-identical to upstream tag aes-v0.9.4 and was published via crates.io trusted publishing from RustCrypto/block-ciphers. Backends restructured; key schedules, round counts and constants verified genuine; fixslice rewrite checked against FIPS-197 vectors with an independent model. No build script, I/O, statics or new dependencies."
 
 [[audits.mozilla.wildcard-audits.core-foundation]]
 who = "Bobby Holley <bobbyholley@gmail.com>"
