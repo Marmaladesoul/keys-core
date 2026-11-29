@@ -1737,3 +1737,302 @@ mod people {
         );
     }
 }
+
+mod vault_secrets {
+    use keys_pairing::vault_seal::{SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES};
+
+    use super::*;
+
+    /// A ticket's length for the tests that don't care.
+    const TICKET_BYTES: usize = 200;
+
+    /// `member`'s secrets at `epoch`, with stand-in envelopes: the reader
+    /// never opens them.
+    fn secrets_for(member: &Device, epoch: u64) -> FleetRecord {
+        secrets_of_ticket(member.enrolment.device_id(), epoch, TICKET_BYTES)
+    }
+
+    fn secrets_of_ticket(member: DeviceId, epoch: u64, ticket_bytes: usize) -> FleetRecord {
+        FleetRecord::VaultSecrets(VaultSecrets::from_parts(
+            VAULT,
+            member,
+            epoch,
+            [0xab; SEALED_KEYFILE_KEY_BYTES],
+            vec![0xcd; SEALED_OVERHEAD_BYTES + ticket_bytes],
+        ))
+    }
+
+    fn holding(epoch: u64, has_secrets: bool) -> FleetRecord {
+        FleetRecord::Holding(Holding {
+            vault_id: VAULT,
+            epoch,
+            has_secrets,
+            own_head: None,
+            peer_heads: vec![],
+        })
+    }
+
+    fn member_ids(read: &FleetRead) -> Vec<DeviceId> {
+        read.view.vaults[0]
+            .members
+            .iter()
+            .map(|member| member.device_id)
+            .collect()
+    }
+
+    fn sealers(read: &FleetRead, member: &Device) -> Vec<DeviceId> {
+        read.view.vaults[0]
+            .members
+            .iter()
+            .find(|m| m.device_id == member.enrolment.device_id())
+            .map(|m| m.sealed.iter().map(|(sealer, _)| *sealer).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_vault_secrets_record_round_trips_at_both_ticket_bounds() {
+        let identity = kat_account().identity_public_key();
+        for ticket in [1, MAX_VAULT_TICKET_BYTES] {
+            let record = secrets_of_ticket(usable_ed25519(), 4, ticket);
+            let bytes = record.encode().expect("encodes");
+            assert!(bytes.len() <= crate::statement::MAX_PAYLOAD_BYTES);
+            assert_eq!(
+                FleetRecord::decode(FleetKind::VaultSecrets, &bytes, &identity),
+                Ok(record)
+            );
+        }
+    }
+
+    #[test]
+    fn a_vault_secrets_record_is_written_and_read_only_in_its_canonical_form() {
+        let identity = kat_account().identity_public_key();
+        for ticket in [0, MAX_VAULT_TICKET_BYTES + 1] {
+            assert_eq!(
+                secrets_of_ticket(usable_ed25519(), 1, ticket).encode(),
+                Err(RecordError::Invalid),
+                "a ticket of {ticket} bytes"
+            );
+        }
+        // A member that isn't a usable key is no device: refused on read,
+        // so one device has one spelling.
+        let mut bytes = secrets_of_ticket(usable_ed25519(), 1, TICKET_BYTES)
+            .encode()
+            .expect("encodes");
+        bytes[VAULT.len()..VAULT.len() + 32].copy_from_slice(&IDENTITY_POINT);
+        assert_eq!(
+            FleetRecord::decode(FleetKind::VaultSecrets, &bytes, &identity),
+            Err(RecordError::Malformed)
+        );
+        // An empty ticket's envelope, written past the writer's check.
+        let fixed = VAULT.len() + 32 + 8 + SEALED_KEYFILE_KEY_BYTES;
+        let honest = secrets_of_ticket(usable_ed25519(), 1, 1)
+            .encode()
+            .expect("encodes");
+        assert!(FleetRecord::decode(FleetKind::VaultSecrets, &honest, &identity).is_ok());
+        let mut empty = honest[..fixed].to_vec();
+        empty.extend_from_slice(
+            &u16::try_from(SEALED_OVERHEAD_BYTES)
+                .expect("small")
+                .to_be_bytes(),
+        );
+        empty.extend_from_slice(&[0xcd; SEALED_OVERHEAD_BYTES]);
+        assert_eq!(
+            FleetRecord::decode(FleetKind::VaultSecrets, &empty, &identity),
+            Err(RecordError::Malformed)
+        );
+    }
+
+    #[test]
+    fn a_member_is_a_device_with_secrets_at_the_vaults_epoch() {
+        let fleet = Fleet::new();
+        let carol = Fleet::device(&fleet.account);
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+        entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+        entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.alice, 1)));
+        entries.push(fleet.own(&fleet.alice, 4, &secrets_for(&fleet.bob, 1)));
+        let read = fleet.read(entries);
+        assert!(read.refused.is_empty(), "{:?}", read.refused);
+        assert_eq!(
+            member_ids(&read),
+            sorted(vec![
+                fleet.alice.enrolment.device_id(),
+                fleet.bob.enrolment.device_id()
+            ])
+        );
+        let vault = &read.view.vaults[0];
+        assert_eq!(
+            vault.member_state(&carol.enrolment.device_id()),
+            None,
+            "a device written nothing is no member"
+        );
+        assert_eq!(
+            vault.member_state(&fleet.bob.enrolment.device_id()),
+            Some(MemberState::WaitingToSync)
+        );
+        assert_eq!(
+            sealers(&read, &fleet.bob),
+            [fleet.alice.enrolment.device_id()]
+        );
+    }
+
+    #[test]
+    fn a_members_state_follows_its_holding_at_the_current_epoch() {
+        let fleet = Fleet::new();
+        let bob = fleet.bob.enrolment.device_id();
+        let base = {
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(2, VAULT_DOC)));
+            entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.bob, 2)));
+            entries
+        };
+        let state = |extra: Option<FleetRecord>| {
+            let mut entries = base.clone();
+            if let Some(record) = extra {
+                entries.push(fleet.own(&fleet.bob, 5, &record));
+            }
+            fleet.read(entries).view.vaults[0].member_state(&bob)
+        };
+        assert_eq!(state(None), Some(MemberState::WaitingToSync));
+        assert_eq!(
+            state(Some(holding(1, true))),
+            Some(MemberState::WaitingToSync),
+            "a holding of an older epoch is a re-key not yet synced"
+        );
+        assert_eq!(
+            state(Some(holding(2, false))),
+            Some(MemberState::NeedsUnlock)
+        );
+        assert_eq!(state(Some(holding(2, true))), Some(MemberState::Ready));
+    }
+
+    #[test]
+    fn a_rekey_leaves_out_whoever_it_seals_nothing_for_and_older_secrets_are_not_kept() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+        entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.alice, 1)));
+        entries.push(fleet.own(&fleet.alice, 4, &secrets_for(&fleet.bob, 1)));
+        let before = fleet.read(entries.clone());
+        assert_eq!(member_ids(&before).len(), 2);
+
+        // The re-key: a new epoch, and secrets for alice alone. Bob's old
+        // secrets stay in the document (only their writer can replace them)
+        // but open the old document, so they make nobody a member.
+        entries.push(fleet.own(&fleet.alice, 5, &fleet.epoch(2, [0xd3; 32])));
+        entries.push(fleet.own(&fleet.alice, 6, &secrets_for(&fleet.alice, 2)));
+        let after = fleet.read(entries);
+        assert_eq!(member_ids(&after), [fleet.alice.enrolment.device_id()]);
+        let kept_secrets: Vec<FleetRecord> = after
+            .kept
+            .iter()
+            .filter_map(|entry| record_of(&fleet, entry))
+            .filter(|record| matches!(record, FleetRecord::VaultSecrets(_)))
+            .collect();
+        assert_eq!(kept_secrets, [secrets_for(&fleet.alice, 2)]);
+        // And reading back what was kept gives the same members.
+        assert_eq!(
+            member_ids(&fleet.read(after.kept.clone())),
+            member_ids(&after)
+        );
+    }
+
+    /// The record an entry carries, opened as a reader would.
+    fn record_of(fleet: &Fleet, entry: &FleetEntry) -> Option<FleetRecord> {
+        let plaintext = fleet.key.open(&[&DOC, &entry.key], &entry.value)?;
+        let statement = Statement::open(
+            &plaintext,
+            Placement {
+                doc_id: &DOC,
+                entry_key: &entry.key,
+            },
+        )
+        .ok()?;
+        let StatementKind::Fleet(kind) = statement.kind() else {
+            return None;
+        };
+        FleetRecord::decode(kind, statement.payload(), &fleet.identity()).ok()
+    }
+
+    #[test]
+    fn a_removed_devices_secrets_are_moot_and_a_removed_sealers_dont_count() {
+        let fleet = Fleet::new();
+        let bob = fleet.bob.enrolment.device_id();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+        entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.bob, 1)));
+        entries.push(fleet.own(&fleet.bob, 4, &secrets_for(&fleet.alice, 1)));
+        let tombstone =
+            FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &bob).expect("usable"));
+        entries.push(fleet.own(&fleet.alice, 5, &tombstone));
+        let read = fleet.read(entries);
+        assert!(member_ids(&read).is_empty(), "{:?}", member_ids(&read));
+        assert_eq!(
+            reasons(&read),
+            [FleetRefused::Removed, FleetRefused::Removed]
+        );
+        assert!(
+            read.kept
+                .iter()
+                .filter_map(|entry| record_of(&fleet, entry))
+                .all(|record| !matches!(record, FleetRecord::VaultSecrets(_))),
+            "secrets for a removed device are not kept"
+        );
+    }
+
+    #[test]
+    fn secrets_count_only_from_a_current_device_under_its_own_author() {
+        let fleet = Fleet::new();
+        let stranger = Fleet::new();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+        entries.push(fleet.entry(
+            &fleet.alice,
+            fleet.bob.author,
+            3,
+            &secrets_for(&fleet.bob, 1),
+        ));
+        entries.push(fleet.own(&stranger.alice, 3, &secrets_for(&fleet.bob, 1)));
+        let read = fleet.read(entries);
+        assert!(member_ids(&read).is_empty());
+        assert_eq!(
+            reasons(&read),
+            [FleetRefused::Unbound, FleetRefused::Unbound]
+        );
+    }
+
+    #[test]
+    fn every_writers_secrets_for_a_member_are_listed() {
+        let fleet = Fleet::new();
+        let carol = Fleet::device(&fleet.account);
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+        entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+        entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&carol, 1)));
+        entries.push(fleet.own(&fleet.bob, 4, &secrets_for(&carol, 1)));
+        let read = fleet.read(entries);
+        assert_eq!(
+            sealers(&read, &carol),
+            sorted(vec![
+                fleet.alice.enrolment.device_id(),
+                fleet.bob.enrolment.device_id()
+            ])
+        );
+    }
+
+    #[test]
+    fn secrets_ahead_of_the_epoch_a_reader_has_are_kept_until_it_arrives() {
+        let fleet = Fleet::new();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+        entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.bob, 2)));
+        let early = fleet.read(entries);
+        assert!(member_ids(&early).is_empty());
+        let mut later = early.kept.clone();
+        later.push(fleet.own(&fleet.alice, 4, &fleet.epoch(2, [0xd3; 32])));
+        assert_eq!(
+            member_ids(&fleet.read(later)),
+            [fleet.bob.enrolment.device_id()]
+        );
+    }
+}

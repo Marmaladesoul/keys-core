@@ -45,6 +45,14 @@
 //!   issued invite also names that device's own endpoint, since that is
 //!   where its knock is heard.
 //!
+//! And a vault's members' ([`super::secrets`]):
+//! - **A member is a device with secrets at the vault's epoch**: a current
+//!   device that some current device has written the vault's secrets for,
+//!   at the highest epoch the vault has. Every writer's secrets for it are
+//!   listed, so one writer's damaged envelope can't hide another's.
+//! - **Secrets made moot aren't kept:** those at an epoch below the vault's,
+//!   which can't open its current document, and those for a removed device.
+//!
 //! And the People index's ([`super::people`]):
 //! - **A Person's state follows from their records**, in this order: a pin
 //!   makes them connected, whatever else there is (of two pins, the later
@@ -73,6 +81,7 @@ use super::people::{IssuedInvite, PersonId, PersonPin, ReceivedInvite};
 use super::record::{
     DeviceId, DeviceInfo, FleetRecord, Holding, RecordError, VaultEpoch, VaultId, VaultLook,
 };
+use super::secrets::VaultSecrets;
 use crate::enrolment::DeviceEnrolment;
 use crate::statement::{DOC_ID_BYTES, Placement, Statement, StatementError, StatementKind};
 use crate::vault_head::Roster;
@@ -157,6 +166,52 @@ pub struct FleetVault {
     /// device behind, or ahead of what this reader has seen). Its peers are
     /// only current devices; a peer that isn't one is left out.
     pub holdings: Vec<(DeviceId, Holding)>,
+    /// The vault's members, in ascending order of device id.
+    pub members: Vec<VaultMember>,
+}
+
+impl FleetVault {
+    /// Where `device` stands as a member, from what it says it holds, or
+    /// `None` if it isn't a member.
+    #[must_use]
+    pub fn member_state(&self, device: &DeviceId) -> Option<MemberState> {
+        self.members
+            .iter()
+            .find(|member| member.device_id == *device)?;
+        let holding = self
+            .holdings
+            .iter()
+            .find(|(holder, holding)| holder == device && holding.epoch == self.epoch);
+        Some(match holding {
+            None => MemberState::WaitingToSync,
+            Some((_, holding)) if holding.has_secrets => MemberState::Ready,
+            Some(_) => MemberState::NeedsUnlock,
+        })
+    }
+}
+
+/// A member of a vault: a device that has been written the vault's secrets
+/// at its current epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultMember {
+    pub device_id: DeviceId,
+    /// Each current device's secrets for it at that epoch, in ascending
+    /// order of the device that sealed them, which is the sender its
+    /// envelopes open as.
+    pub sealed: Vec<(DeviceId, VaultSecrets)>,
+}
+
+/// Where a member stands with a vault, from its holding statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberState {
+    /// It says nothing about the vault's current epoch yet: it hasn't
+    /// synced it since it was switched on, or since the vault was re-keyed.
+    WaitingToSync,
+    /// It holds the current epoch's copy but not its keyfile: it relays the
+    /// vault, and can open it once the app is next unlocked there.
+    NeedsUnlock,
+    /// It holds the current epoch and can open it.
+    Ready,
 }
 
 /// One of the account's settings.
@@ -385,8 +440,8 @@ pub fn read_fleet(
         }
     }
 
-    let moot = MootPeople::of(&counting);
-    let spent_invites = moot.spent_invites(&counting);
+    let moot = Moot::of(&counting, &removed);
+    let spent_invites = moot.people.spent_invites(&counting);
     let kept_opened: Vec<Opened> = kept_entries(counting)
         .into_iter()
         .filter(|o| !moot.makes_moot(&o.record))
@@ -636,6 +691,7 @@ fn view(
         .into_values()
         .map(|epoch| {
             let id = epoch.vault_id();
+            let members = members(kept, &roster_devices, &epoch);
             let holdings = roster_devices
                 .keys()
                 .filter_map(|device| {
@@ -666,6 +722,7 @@ fn view(
                     _ => None,
                 })),
                 holdings,
+                members,
             }
         })
         .collect();
@@ -704,6 +761,79 @@ fn view(
         },
         roster,
     }
+}
+
+/// What the entries that count make moot, so a reader doesn't keep it.
+struct Moot {
+    people: MootPeople,
+    removed: BTreeSet<DeviceId>,
+    /// Each vault's highest epoch.
+    epochs: BTreeMap<VaultId, u64>,
+}
+
+impl Moot {
+    fn of(counting: &[Opened], removed: &BTreeSet<DeviceId>) -> Self {
+        let mut epochs: BTreeMap<VaultId, u64> = BTreeMap::new();
+        for o in counting {
+            if let FleetRecord::VaultEpoch(epoch) = &o.record {
+                let highest = epochs.entry(epoch.vault_id()).or_insert(epoch.epoch());
+                *highest = (*highest).max(epoch.epoch());
+            }
+        }
+        Self {
+            people: MootPeople::of(counting),
+            removed: removed.clone(),
+            epochs,
+        }
+    }
+
+    /// Whether a record is moot: a settled Person's invite (see
+    /// [`MootPeople::makes_moot`]), or a vault's secrets below its epoch or
+    /// for a removed device. Secrets above the epoch this reader has are
+    /// kept: the epoch's record may not have reached it yet.
+    fn makes_moot(&self, record: &FleetRecord) -> bool {
+        match record {
+            FleetRecord::VaultSecrets(secrets) => {
+                self.removed.contains(&secrets.member())
+                    || self
+                        .epochs
+                        .get(&secrets.vault_id())
+                        .is_some_and(|epoch| secrets.epoch() < *epoch)
+            }
+            record => self.people.makes_moot(record),
+        }
+    }
+}
+
+/// A vault's members at `epoch`, from what is kept: each current device
+/// some current device wrote the vault's secrets for at that epoch, with
+/// every such writer's.
+fn members(
+    kept: &[Opened],
+    roster: &BTreeMap<DeviceId, DeviceEnrolment>,
+    epoch: &VaultEpoch,
+) -> Vec<VaultMember> {
+    let mut members: BTreeMap<DeviceId, Vec<(DeviceId, VaultSecrets)>> = BTreeMap::new();
+    for o in kept {
+        if let FleetRecord::VaultSecrets(secrets) = &o.record
+            && secrets.vault_id() == epoch.vault_id()
+            && secrets.epoch() == epoch.epoch()
+            && roster.contains_key(&secrets.member())
+        {
+            members
+                .entry(secrets.member())
+                .or_default()
+                .push((o.signer, secrets.clone()));
+        }
+    }
+    members
+        .into_iter()
+        .map(|(device_id, mut sealed)| {
+            // Kept holds one per writer and slot, so sealers are distinct.
+            sealed.sort_by_key(|(sealer, _)| *sealer);
+            VaultMember { device_id, sealed }
+        })
+        .collect()
 }
 
 /// Which People a pin or a retirement settles, from the entries that
