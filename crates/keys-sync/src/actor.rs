@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
@@ -31,12 +31,14 @@ use crate::activity::{ActivityKind, SyncActivity};
 use crate::board::Board;
 use crate::budget::backoff;
 use crate::config::SyncConfig;
-use crate::engine::{PersistenceTap, VaultEngine, Vouched};
+use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{IdentityError, SyncHost};
-use crate::ids::{ContentHash, DocId, NodeId, VaultId};
+use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::redact;
-use crate::round::{self, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport};
+use crate::round::{
+    self, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport,
+};
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
     self, Loaded, MAX_ACCEPTED, MAX_PEERS, MAX_TOMBSTONES, MAX_VAULTS, PersistedState, Tombstone,
@@ -94,6 +96,19 @@ pub(crate) enum Input<T> {
     Forget {
         vault: VaultId,
         peer: NodeId,
+    },
+    AdoptKdf {
+        vault: VaultId,
+        owner: DeviceId,
+        hash: ContentHash,
+        vault_file: PathBuf,
+        reply: Reply<IngestOutcome>,
+    },
+    DeclineKdf {
+        vault: VaultId,
+        owner: DeviceId,
+        hash: ContentHash,
+        reply: Reply<()>,
     },
     Vouched {
         vault: VaultId,
@@ -223,6 +238,8 @@ struct Slot {
     /// A merge changed the vault (or may have) and the engine hasn't
     /// vouched for another file since.
     hold: Option<Hold>,
+    /// The user's decisions on pending KDF changes, for the next round.
+    decisions: Vec<KdfDecision>,
 }
 
 /// Why nothing is published for now.
@@ -299,6 +316,7 @@ impl Slot {
             resets: Resets::default(),
             resets_at_start: Resets::default(),
             hold: None,
+            decisions: Vec::new(),
         }
     }
 
@@ -436,6 +454,8 @@ struct Actor<B: TransportBinder> {
     /// The newest write whose outcome has been taken in.
     persist_reported: u64,
     requests: Vec<Request>,
+    /// Answers to KDF decisions, sent after the pass that applied them.
+    answers: Vec<round::DecisionAnswer>,
     /// The pairing (create or join) running for each vault, by number: a
     /// result for any other is let go.
     pairings: BTreeMap<VaultId, u64>,
@@ -478,6 +498,7 @@ impl<B: TransportBinder> Actor<B> {
             persister: Persister::default(),
             persist_reported: 0,
             requests: Vec::new(),
+            answers: Vec::new(),
             pairings: BTreeMap::new(),
             node_problems: BTreeSet::new(),
             network_due: None,
@@ -545,6 +566,9 @@ impl<B: TransportBinder> Actor<B> {
             }));
             if step.is_err() {
                 self.recover();
+            }
+            for answer in self.answers.drain(..) {
+                answer.send();
             }
             if let Some(new) = self.new_source.take() {
                 source = Some(new);
@@ -826,6 +850,27 @@ impl<B: TransportBinder> Actor<B> {
             }
             Input::Hint(hint) => self.hint(hint),
             Input::Forget { vault, peer } => self.forget(&vault, peer),
+            Input::AdoptKdf {
+                vault,
+                owner,
+                hash,
+                vault_file,
+                reply,
+            } => {
+                let verdict = if self.engines.contains_key(&vault) {
+                    KdfVerdict::Adopt { vault_file, reply }
+                } else {
+                    let _ = reply.send(Err(VerbError::VaultLocked));
+                    return;
+                };
+                self.decide(&vault, owner, hash, verdict);
+            }
+            Input::DeclineKdf {
+                vault,
+                owner,
+                hash,
+                reply,
+            } => self.decide(&vault, owner, hash, KdfVerdict::Decline { reply }),
             Input::Vouched { vault, vouched } => {
                 if self.state.tombstones.iter().any(|t| t.vault == vault) {
                     return;
@@ -1134,6 +1179,22 @@ impl<B: TransportBinder> Actor<B> {
                 slot.resets.file_changes += 1;
                 slot.dirty = true;
             }
+        }
+    }
+
+    /// Queues the user's decision on a pending KDF change for the vault's
+    /// next round, which carries it out before anything else.
+    fn decide(&mut self, vault: &VaultId, owner: DeviceId, hash: ContentHash, verdict: KdfVerdict) {
+        match self.slots.get_mut(vault) {
+            Some(slot) if matches!(slot.phase, SlotPhase::Running(_)) => {
+                slot.decisions.push(KdfDecision {
+                    owner,
+                    hash,
+                    verdict,
+                });
+                slot.dirty = true;
+            }
+            _ => verdict.fail(VerbError::NotRunning),
         }
     }
 
@@ -1539,6 +1600,11 @@ impl<B: TransportBinder> Actor<B> {
         let Some(slot) = self.slots.get_mut(vault) else {
             return;
         };
+        if !matches!(slot.phase, SlotPhase::Running(_)) {
+            for decision in slot.decisions.drain(..) {
+                decision.verdict.fail(VerbError::NotRunning);
+            }
+        }
         if slot.busy {
             return;
         }
@@ -1993,6 +2059,7 @@ impl<B: TransportBinder> Actor<B> {
         slot.dirty = false;
         slot.resets_at_start = slot.resets;
         let hold_publish = slot.hold.is_some();
+        let decisions = std::mem::take(&mut slot.decisions);
         // A copy: a round whose report goes stale leaves the budgets as they
         // were.
         let memo = slot.memo.clone();
@@ -2023,6 +2090,7 @@ impl<B: TransportBinder> Actor<B> {
                     },
                 );
             }),
+            decisions,
         };
         let vault = vault.clone();
         tokio::spawn(async move {
@@ -2038,7 +2106,11 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
-    fn done(&mut self, vault: &VaultId, generation: u64, op: Op) {
+    fn done(&mut self, vault: &VaultId, generation: u64, mut op: Op) {
+        if let Op::Round(_, report) = &mut op {
+            // Sent once what the round did is applied and published.
+            self.answers.append(&mut report.answers);
+        }
         let Some(slot) = self.slots.get_mut(vault) else {
             return;
         };
@@ -2168,6 +2240,26 @@ impl<B: TransportBinder> Actor<B> {
                 let last = record.accepted.entry(*device).or_insert(0);
                 if *sequence > *last {
                     *last = *sequence;
+                    changed = true;
+                }
+            }
+            for device in &report.undeclined {
+                changed |= record.declined.remove(device).is_some();
+            }
+            for (device, cost) in &report.declined {
+                if !record.declined.contains_key(device) && record.declined.len() >= MAX_ACCEPTED {
+                    // Room is made from devices no longer in the account;
+                    // without room, the decline lasts only this run.
+                    let roster = self.roster.as_deref();
+                    record.declined.retain(|d, _| {
+                        roster.is_some_and(|r| r.devices().iter().any(|e| e.device_id() == d.0))
+                    });
+                    changed = true;
+                    if record.declined.len() >= MAX_ACCEPTED {
+                        continue;
+                    }
+                }
+                if record.declined.insert(*device, *cost) != Some(*cost) {
                     changed = true;
                 }
             }
@@ -2379,8 +2471,8 @@ impl<B: TransportBinder> Actor<B> {
                 .memo
                 .kdf_pending
                 .values()
+                .map(|pending| pending.change.clone())
                 .take(MAX_KDF_CHANGES_PER_VAULT)
-                .cloned()
                 .collect(),
             problems,
             last_round_ok_at_ms: slot.last_round_ok_at_ms,

@@ -87,6 +87,12 @@ pub enum KdfBounds {
     },
 }
 
+/// Names one set of KDF settings, salt and seeds aside: two copies with
+/// the same settings have the same id. Opaque to the core, which only
+/// compares ids, so a declined setting isn't asked about again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KdfCostId(pub [u8; 32]);
+
 /// The KDF settings a peer's copy demands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerKdf {
@@ -94,6 +100,7 @@ pub struct PeerKdf {
     /// threads)"), produced by the engine from the copy's header.
     pub proposed: String,
     pub bounds: KdfBounds,
+    pub cost: KdfCostId,
 }
 
 /// Why a peer's copy didn't merge.
@@ -139,5 +146,25 @@ pub trait VaultEngine: Send + Sync {
         owner: DeviceId,
         copy: &Path,
         key: &VaultKey,
+    ) -> Result<IngestOutcome, IngestError>;
+
+    /// Adopts the KDF settings of the peer copy at `copy`, written by device
+    /// `owner`, which the user has approved: the copy merges, and the
+    /// vault's own file at `vault_file` is saved under the copy's KDF
+    /// settings, which the vault then keeps. The approval covers exactly
+    /// the settings the copy carries. The save is reported through the tap
+    /// like any other. The client calls this (through
+    /// [`SyncService::adopt_peer_kdf`](crate::SyncService::adopt_peer_kdf))
+    /// from inside its own file-write funnel, since it ends by writing the
+    /// vault file.
+    ///
+    /// # Errors
+    /// [`IngestError`].
+    fn adopt_peer_kdf(
+        &self,
+        owner: DeviceId,
+        copy: &Path,
+        key: &VaultKey,
+        vault_file: &Path,
     ) -> Result<IngestOutcome, IngestError>;
 }

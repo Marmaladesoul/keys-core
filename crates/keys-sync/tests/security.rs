@@ -14,8 +14,8 @@ use keys_account::{VaultHead, sign_vault_head};
 use keys_sync::state_file::{Loaded, MAX_VAULTS, load};
 use keys_sync::{
     ActivityKind, AuthorId, ContentHash, DocId, FileProblem, IngestError, IngestOutcome, KdfBounds,
-    KeyError, MergeFailure, NodeProblem, PeerKdf, Phase, PublishStatus, RefusalKind, Removal,
-    SyncHint, SyncProblem, Tunables, VaultEngine, VaultId, VerbError,
+    KdfCostId, KeyError, MergeFailure, NodeProblem, PeerKdf, Phase, PublishStatus, RefusalKind,
+    Removal, SyncHint, SyncProblem, Tunables, VaultEngine, VaultId, VerbError,
 };
 
 /// How many times the reentrant observer calls verbs.
@@ -203,6 +203,7 @@ async fn s3_an_out_of_bounds_kdf_is_refused_without_a_prompt() {
         Err(IngestError::KdfChange(PeerKdf {
             proposed: "argon2id m=64MiB t=3 p=4".to_owned(),
             bounds,
+            cost: KdfCostId([1; 32]),
         }))
     });
     me.service.set_desired(Vec::new()).await.expect("desired");
@@ -740,6 +741,7 @@ async fn a_pending_kdf_change_is_not_asked_again() {
                 weakens: false,
                 exceeds_constrained: false,
             },
+            cost: KdfCostId([1; 32]),
         }))
     });
     t.net.publish_as(&t.other, t.doc, 1, b"theirs");

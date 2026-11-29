@@ -11,7 +11,7 @@
 #![allow(clippy::unused_async_trait_impl)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -808,6 +808,8 @@ pub struct FakeEngine {
     pub subscribe_calls: AtomicUsize,
     pub closed: AtomicBool,
     pub ingested: Mutex<Vec<(DeviceId, Vec<u8>)>>,
+    /// Each adoption: the device, the copy and the vault file it saved.
+    pub adopted: Mutex<Vec<(DeviceId, Vec<u8>, PathBuf)>>,
 }
 
 impl FakeEngine {
@@ -822,6 +824,7 @@ impl FakeEngine {
             subscribe_calls: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             ingested: Mutex::new(Vec::new()),
+            adopted: Mutex::new(Vec::new()),
         })
     }
 
@@ -895,6 +898,24 @@ impl VaultEngine for FakeEngine {
         // Counted once its effects are in place.
         lock(&self.ingested).push((owner, bytes));
         outcome
+    }
+
+    /// Takes the copy as the vault file, as a real adoption's save would.
+    fn adopt_peer_kdf(
+        &self,
+        owner: DeviceId,
+        copy: &Path,
+        _key: &VaultKey,
+        vault_file: &Path,
+    ) -> Result<IngestOutcome, IngestError> {
+        let bytes =
+            std::fs::read(copy).map_err(|_| IngestError::Failed(keys_sync::FailureCode(1)))?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(IngestError::Closed);
+        }
+        self.save(&bytes);
+        lock(&self.adopted).push((owner, bytes, vault_file.to_path_buf()));
+        Ok(IngestOutcome::Merged)
     }
 }
 

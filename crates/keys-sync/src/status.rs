@@ -137,6 +137,10 @@ pub enum RefusalKind {
     TooLarge,
     /// Its head record isn't a well-formed head for this document.
     Malformed,
+    /// It carries KDF settings the user declined for this device's copies:
+    /// none of them merges until the device writes one with other settings,
+    /// or one of its copies merges some other way.
+    KdfDeclined,
 }
 
 /// Why a peer's copy failed to merge.
