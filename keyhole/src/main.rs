@@ -1210,7 +1210,9 @@ enum Command {
     /// `--name`). `--add-device <rendezvous>` then adds another device,
     /// all on the service's own node. The first run creates the
     /// vault's document (`--create <ticket file>`) or joins one (`--join
-    /// <ticket file>`); later runs reopen it. While `--lock-file` exists the
+    /// <ticket file>`); later runs reopen it, and `--establish` vouches for
+    /// the reopened document on the run's word, so this device may publish
+    /// before any peer's copy has merged. While `--lock-file` exists the
     /// vault is locked. Nodes find each other over loopback through
     /// `--peers`, a directory the devices share. `--diagnostic-log` writes
     /// the transport's own log there, as a client's diagnostic log does.
@@ -1225,6 +1227,8 @@ enum Command {
         create: Option<PathBuf>,
         #[arg(long)]
         join: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["create", "join"])]
+        establish: bool,
         #[arg(long)]
         lock_file: Option<PathBuf>,
         #[arg(long)]
@@ -1430,6 +1434,7 @@ async fn main() -> Result<()> {
             peers,
             create,
             join,
+            establish,
             lock_file,
             stop_file,
             diagnostic_log,
@@ -1449,7 +1454,7 @@ async fn main() -> Result<()> {
             let doc = match (create, join) {
                 (Some(ticket), _) => sync_serve::DocSource::Create(ticket),
                 (None, Some(ticket)) => sync_serve::DocSource::Join(ticket),
-                (None, None) => sync_serve::DocSource::Stored,
+                (None, None) => sync_serve::DocSource::Stored { establish },
             };
             sync_serve::run(sync_serve::Serve {
                 device: dir,

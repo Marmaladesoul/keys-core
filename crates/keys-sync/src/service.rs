@@ -344,6 +344,27 @@ impl<B: TransportBinder> SyncService<B> {
         self.ask(|reply| Input::Remove { vault, reply }).await
     }
 
+    /// Vouches for `doc` as `vault`'s document on the client's word, as
+    /// creating it does: this device may publish its copy before any
+    /// peer's has merged. For a document the client handed in that no
+    /// device has proved yet (one learned from elsewhere, or after the
+    /// state file was set aside), pressed on one device per vault; the
+    /// others prove it by merging that device's copy. `doc` is the document
+    /// the user was shown, so the word can't land on another the vault has
+    /// moved to since. It returns once the proof is in the state file, and
+    /// lasts until the vault is removed or moves to another document.
+    ///
+    /// # Errors
+    /// [`VerbError::NoDoc`] unless the client's list syncs `vault` on `doc`
+    /// and the core holds it there (not while it is being removed);
+    /// [`VerbError::StateUnwritable`] if the proof couldn't be written to
+    /// the state file; [`VerbError::NodeUnavailable`] until the state file
+    /// has been read (at start-up, or while it can't be).
+    pub async fn establish(&self, vault: VaultId, doc: DocId) -> Result<(), VerbError> {
+        self.ask(|reply| Input::Establish { vault, doc, reply })
+            .await
+    }
+
     /// `vault` unlocked: here is its engine.
     pub fn attach_engine(&self, vault: VaultId, engine: Arc<dyn VaultEngine>) {
         self.send(Input::Attach { vault, engine });

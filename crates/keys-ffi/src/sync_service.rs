@@ -640,6 +640,24 @@ impl SyncService {
         })
     }
 
+    /// Vouches for `doc_id` as the vault's document on the client's word,
+    /// so this device may publish its copy before any peer's has merged:
+    /// for a document handed in that no device has proved yet, pressed on
+    /// one device per vault (a "Publish from this device" action). Pass
+    /// the document the user was shown. The others prove it by merging
+    /// that copy. It lasts until the vault is removed or moves to another
+    /// document.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::NoDoc`] unless the vault syncs on that document
+    /// (and isn't being removed), or another [`SyncVerbError`].
+    pub async fn establish(&self, vault_id: String, doc_id: Vec<u8>) -> Result<(), SyncVerbError> {
+        Ok(self
+            .inner
+            .establish(self::vault_id(vault_id)?, self::doc_id(doc_id)?)
+            .await?)
+    }
+
     /// Adopts the KDF settings of the copy `owner_device_id` wrote, the one
     /// hashing to `hash`, which the user approved, or which the change says
     /// to adopt without asking ([`SyncPeerKdfChange::adopt_without_asking`]):

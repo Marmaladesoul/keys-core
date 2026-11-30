@@ -143,6 +143,11 @@ pub(crate) enum Input<T> {
         vault: VaultId,
         peer: NodeId,
     },
+    Establish {
+        vault: VaultId,
+        doc: DocId,
+        reply: Reply<()>,
+    },
     AdoptKdf {
         vault: VaultId,
         owner: DeviceId,
@@ -829,7 +834,7 @@ impl<B: TransportBinder> Actor<B> {
             Input::Orphans { reply } => {
                 let _ = reply.send(Err(unavailable));
             }
-            Input::WriteFleet { reply, .. } => {
+            Input::WriteFleet { reply, .. } | Input::Establish { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             input => return Some(input),
@@ -1081,6 +1086,23 @@ impl<B: TransportBinder> Actor<B> {
             }
             Input::Hint(hint) => self.hint(hint),
             Input::Forget { vault, peer } => self.forget(&vault, peer),
+            Input::Establish { vault, doc, reply } => {
+                if let Err(e) = self.establish(&vault, doc) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                // Answered once the proof is on disk: a client that's told
+                // it took can rely on it after a relaunch.
+                let durable = self.made_durable();
+                tokio::spawn(async move {
+                    let result = if durable.await {
+                        Ok(())
+                    } else {
+                        Err(VerbError::StateUnwritable)
+                    };
+                    let _ = reply.send(result);
+                });
+            }
             Input::AdoptKdf {
                 vault,
                 owner,
@@ -1565,6 +1587,29 @@ impl<B: TransportBinder> Actor<B> {
             None,
             None,
         );
+    }
+
+    /// Vouches for `doc` as `vault`'s document on the client's word, as if
+    /// this device had made it: what it holds may be published before any
+    /// peer's copy has merged. Only while the client's list syncs `vault`
+    /// on `doc` and the core holds it there: a word given about one
+    /// document never lands on another.
+    fn establish(&mut self, vault: &VaultId, doc: DocId) -> Result<(), VerbError> {
+        if self.wanted_doc(vault) != Some(doc) {
+            return Err(VerbError::NoDoc);
+        }
+        let record = self
+            .state
+            .vaults
+            .get_mut(vault)
+            .filter(|r| r.doc == Some(doc))
+            .ok_or(VerbError::NoDoc)?;
+        if !record.proved {
+            record.proved = true;
+            self.state_changed();
+            self.slot(vault).dirty = true;
+        }
+        Ok(())
     }
 
     fn remove(&mut self, vault: &VaultId, reply: Reply<Removal>) {
@@ -2473,15 +2518,10 @@ impl<B: TransportBinder> Actor<B> {
         fleet_record.last_sequence = Some(sequence);
         // The sequence is on disk before the write starts, so no two
         // records of this device's ever share one.
-        let snapshot = self.snapshot();
-        let persister = self.persister.clone();
-        let dir = self.config.state_dir.clone();
+        let durable = self.made_durable();
         let timeout = self.config.tunables.transport_call_timeout;
         tokio::spawn(async move {
-            let durable = tokio::task::spawn_blocking(move || persister.flush(&dir))
-                .await
-                .is_ok_and(|f| f.ok && f.sequence >= snapshot);
-            let result = if durable {
+            let result = if durable.await {
                 fleet::write(transport, config, device, sequence, record, timeout)
                     .await
                     .map_err(|failure| match failure {
@@ -2493,6 +2533,19 @@ impl<B: TransportBinder> Actor<B> {
             };
             let _ = reply.send(result);
         });
+    }
+
+    /// Writes the state as it is now; resolves to whether it reached the
+    /// disk.
+    fn made_durable(&mut self) -> impl Future<Output = bool> + Send + 'static {
+        let snapshot = self.snapshot();
+        let persister = self.persister.clone();
+        let dir = self.config.state_dir.clone();
+        async move {
+            tokio::task::spawn_blocking(move || persister.flush(&dir))
+                .await
+                .is_ok_and(|f| f.ok && f.sequence >= snapshot)
+        }
     }
 
     /// Runs a create or join, reporting the document it returns.
