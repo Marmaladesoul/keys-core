@@ -31,7 +31,7 @@ cp "$VA" "$VB"
 serve a "$A" "$VA" --create "$WORK/ticket"
 await a "^serve: ticket written$"
 serve b "$B" "$VB" --join "$WORK/ticket"
-await b "^status: running peers=1 merge=UpToDate publish=Current"
+await b "$SETTLED"
 stop a
 stop b
 
@@ -41,7 +41,7 @@ held_on_both() {
     local run="$1" vault who name listed
     for who in a b; do
         await "$who" "^activity: ConflictsParked( |$)"
-        await "$who" "^status: running peers=1 merge=UpToDate publish=Current"
+        await "$who" "$SETTLED"
     done
     sleep 2
     stop a

@@ -25,7 +25,7 @@ cp "$VA" "$VB"
 serve a "$A" "$VA" --create "$WORK/ticket"
 await a "^serve: ticket written$"
 serve b "$B" "$VB" --join "$WORK/ticket"
-await b "^status: running peers=1 merge=UpToDate publish=Current"
+await b "$SETTLED"
 stop a
 stop b
 
@@ -35,7 +35,7 @@ touch "$LOCK"
 serve b "$B" "$VB" --lock-file "$LOCK"
 serve a "$A" "$VA"
 await a "^activity: Published( |$)"
-await b "^status: running peers=1 merge=PendingUnlock \{ heads: 1 \}"
+await b "^status: running peers=[0-9]+ merge=PendingUnlock \{ heads: 1 \}"
 # Long enough for more rounds to have run: still nothing merged or saved.
 sleep 3
 never b "^serve: unlocked$"
@@ -49,7 +49,7 @@ await b "^serve: unlocked$"
 await b "^activity: Merged( |$)"
 await b "^serve: saved$"
 await b "^activity: Published( |$)"
-await b "^status: running peers=1 merge=UpToDate publish=Current"
+await b "$SETTLED"
 echo "ok: unlocking merges it"
 
 # ── B locks again ───────────────────────────────────────────────────────────

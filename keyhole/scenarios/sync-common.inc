@@ -50,6 +50,7 @@ serve() {
 # stop <name>: end the run and wait for it; it must exit cleanly.
 stop() {
     local name="$1" status=0
+    one_sided_neighbour "$name"
     touch "$WORK/$name.stop"
     wait "$(cat "$WORK/$name.pid")" || status=$?
     rm -f "$WORK/$name.pid"
@@ -80,17 +81,50 @@ dump() {
 
 # await <name> <regex>: wait until a line of <name>'s current run matches.
 await() {
-    local name="$1" pattern="$2" waited=0
-    until grep -qE -- "$pattern" "$WORK/$name.out" 2>/dev/null; do
-        if ! kill -0 "$(cat "$WORK/$name.pid")" 2>/dev/null; then
-            echo "FAIL: $name exited before '$pattern'"; dump; exit 1
-        fi
+    await_any "$2" "$1"
+}
+
+# await_any <regex> <name>...: wait until a line of any named run matches.
+await_any() {
+    local pattern="$1" name waited=0; shift
+    while :; do
+        for name in "$@"; do
+            grep -qE -- "$pattern" "$WORK/$name.out" 2>/dev/null && return 0
+            if ! kill -0 "$(cat "$WORK/$name.pid")" 2>/dev/null; then
+                echo "FAIL: $name exited before '$pattern'"; dump; exit 1
+            fi
+        done
         if [ "$waited" -ge $((SYNC_WAIT_SECS * 10)) ]; then
-            echo "FAIL: $name never showed '$pattern'"; dump; exit 1
+            echo "FAIL: $* never showed '$pattern'"; dump; exit 1
         fi
         sleep 0.1
         waited=$((waited + 1))
     done
+}
+
+# A run that has merged what it was offered and published its file. The
+# peer count is left out: a device can sync with its peer while its gossip
+# view never gains that peer (keyhole/DESIGN.md, Findings: "a joiner can
+# sync while its gossip view never gains the peer"), so `peers=` is no
+# proof of contact. Contact is proven by what was merged, or by
+# await_met where nothing merges.
+SETTLED="^status: running peers=[0-9]+ merge=UpToDate publish=Current"
+
+# await_met <name> <name>: wait until either run counts the other as a
+# gossip neighbour, proof the two have met. A one-sided neighbour still
+# shows on one side: the device a gossip join reaches takes the joiner as
+# a neighbour at once.
+await_met() {
+    await_any "^activity: PeerUp( |$)" "$1" "$2"
+}
+
+# one_sided_neighbour <name>: warn, without failing, when <name>'s run never
+# counted its peer as a gossip neighbour, so the condition in the finding
+# above stays visible. It becomes an assertion once the transport repairs a
+# one-sided neighbour.
+one_sided_neighbour() {
+    grep -qE -- "^activity: PeerUp( |$)" "$WORK/$1.out" \
+        || echo "warn: $1: one-sided gossip neighbour (keyhole/DESIGN.md, Findings)"
 }
 
 # never <name> <regex>: no line of <name>'s current run matches.

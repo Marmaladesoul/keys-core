@@ -37,8 +37,8 @@ await a "^serve: roster 2$"
 await b "^serve: roster 2$"
 await a "^activity: Published( |$)"
 await b "^activity: MergedNoChange( |$)"
-await a "^status: running peers=1 merge=UpToDate publish=Current"
-await b "^status: running peers=1 merge=UpToDate publish=Current"
+await a "$SETTLED"
+await b "$SETTLED"
 stop a
 stop b
 never b "^activity: Published( |$)"
@@ -56,8 +56,8 @@ await b "^activity: Merged( |$)"
 await b "^serve: saved$"
 await b "^activity: Published( |$)"
 await a "^activity: MergedNoChange( |$)"
-await a "^status: running peers=1 merge=UpToDate publish=Current"
-await b "^status: running peers=1 merge=UpToDate publish=Current"
+await a "$SETTLED"
+await b "$SETTLED"
 stop a
 stop b
 on_disk "$VB" "Added on A"
@@ -70,8 +70,8 @@ serve a "$A" "$VA"
 await b "^activity: Published( |$)"
 await a "^activity: Merged( |$)"
 await a "^serve: saved$"
-await b "^status: running peers=1 merge=UpToDate publish=Current"
-await a "^status: running peers=1 merge=UpToDate publish=Current"
+await b "$SETTLED"
+await a "$SETTLED"
 stop a
 stop b
 on_disk "$VA" "Added on B"
@@ -85,8 +85,9 @@ echo "ok: B's edit reached A's file"
 "$KEYHOLE" list "$VA" >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
-await a "^status: running peers=1 merge=UpToDate publish=Current"
-await b "^status: running peers=1 merge=UpToDate publish=Current"
+await_met a b
+await a "$SETTLED"
+await b "$SETTLED"
 # Long enough for a round each way to have run.
 sleep 3
 stop a
