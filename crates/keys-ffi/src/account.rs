@@ -102,9 +102,16 @@ pub enum AccountFfiError {
     #[error("the keyfile can't be read")]
     KeyfileUnreadable,
     /// Nothing of the vault's secrets at its current epoch opens for this
-    /// device: it isn't a member, or the vault isn't in the index.
+    /// device: it isn't a member.
     #[error("no vault secrets open for this device")]
     VaultSecretsNotOpened,
+    /// The vault isn't in the account's index as this read has it.
+    #[error("the vault isn't in the account's index")]
+    VaultUnknown,
+    /// The device isn't one of the account's current devices as this read
+    /// has them.
+    #[error("not one of the account's current devices")]
+    DeviceUnknown,
     /// Two of the vault's keyfile keys sealed for this device at its current
     /// epoch open and differ, so neither is taken: a current device sealed
     /// one of its own. It stands until that device's record goes: the device

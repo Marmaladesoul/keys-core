@@ -15,6 +15,7 @@
 use std::sync::OnceLock;
 
 use keys_account::DeviceEnrolment;
+use keys_account::fleet::secrets::layout;
 use keys_account::fleet::{EpochBinding, FleetRecord, VaultEpoch, VaultSecrets};
 use keys_account::statement::FleetKind;
 use keys_pairing::{AccountKeys, DeviceKeys};
@@ -30,10 +31,10 @@ const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
 const KEYFILE_KEY: [u8; 32] = [0x5a; 32];
 
 /// Where the record's parts sit: the binding it was sealed for (vault id,
-/// member, epoch), the keyfile-key envelope, then the ticket envelope as a
-/// length-prefixed field running to the end.
-const BINDING_END: usize = 16 + 32 + 8;
-const KEYFILE_KEY_END: usize = BINDING_END + 80;
+/// document, member, epoch), the keyfile-key envelope, then the ticket
+/// envelope as a length-prefixed field running to the end.
+const BINDING_END: usize = layout::SEALED_KEYFILE_KEY_AT;
+const KEYFILE_KEY_END: usize = layout::SEALED_TICKET_LENGTH_AT;
 
 struct Fixture {
     identity: [u8; 32],
@@ -64,7 +65,7 @@ fn fixture() -> &'static Fixture {
         let alice = DeviceKeys::generate().expect("scripted random");
         let bob = DeviceKeys::generate().expect("scripted random");
         let carol = DeviceKeys::generate().expect("scripted random");
-        let epoch = VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH);
+        let epoch = EpochBinding::from(&VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH));
         let secrets = VaultSecrets::seal(
             alice.vault_key(),
             &epoch,
@@ -81,7 +82,7 @@ fn fixture() -> &'static Fixture {
             sealer: enrol(&alice),
             other: enrol(&carol),
             member: bob,
-            epoch: (&epoch).into(),
+            epoch,
             genuine,
         }
     })

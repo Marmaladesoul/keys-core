@@ -29,9 +29,14 @@
 //! sealer is bound by HPKE's auth mode (its vault key) and by its signature
 //! over the record.
 //!
-//! The byte form: `vault id ‖ member ‖ epoch ‖ sealed keyfile key ‖ length ‖
-//! sealed ticket`, the member a usable Ed25519 key (its device id), each
-//! sealed field an envelope of its plaintext's length.
+//! **The record names the epoch's document too**, so a reader counts it
+//! only for the epoch it was sealed for, even where two epochs of one
+//! vault share a number.
+//!
+//! The byte form ([`layout`]): `vault id ‖ document ‖ member ‖ epoch ‖
+//! sealed keyfile key ‖ length ‖ sealed ticket`, the member a usable Ed25519
+//! key (its device id), each sealed field an envelope of its plaintext's
+//! length.
 
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::vault_seal::{
@@ -48,13 +53,30 @@ use crate::DeviceEnrolment;
 use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
 use crate::ticket::is_document_ticket;
 
+/// Where a vault secrets record's fields start in its byte form, for tools
+/// that take one apart.
+pub mod layout {
+    use super::{
+        DOC_ID_BYTES, EPOCH_BYTES, LENGTH_BYTES, PUBLIC_KEY_BYTES, SEALED_KEYFILE_KEY_BYTES,
+        VAULT_ID_BYTES,
+    };
+
+    pub const DOC_ID_AT: usize = VAULT_ID_BYTES;
+    pub const MEMBER_AT: usize = DOC_ID_AT + DOC_ID_BYTES;
+    pub const EPOCH_AT: usize = MEMBER_AT + PUBLIC_KEY_BYTES;
+    pub const SEALED_KEYFILE_KEY_AT: usize = EPOCH_AT + EPOCH_BYTES;
+    /// The sealed ticket's length, then the sealed ticket to the end.
+    pub const SEALED_TICKET_LENGTH_AT: usize = SEALED_KEYFILE_KEY_AT + SEALED_KEYFILE_KEY_BYTES;
+    pub const SEALED_TICKET_AT: usize = SEALED_TICKET_LENGTH_AT + LENGTH_BYTES;
+}
+
 /// A vault secrets record's length before its sealed ticket.
-const SECRETS_FIXED_BYTES: usize =
-    VAULT_ID_BYTES + PUBLIC_KEY_BYTES + EPOCH_BYTES + SEALED_KEYFILE_KEY_BYTES + LENGTH_BYTES;
+const SECRETS_FIXED_BYTES: usize = layout::SEALED_TICKET_AT;
 /// The longest vault document ticket a member can be sealed: what fits in
-/// a statement beside the rest of the record. A ticket is the document's
-/// write secret and the relay addresses of the devices it names, so this
-/// is several devices' worth.
+/// a statement beside the rest of the record (806 bytes). A ticket is the
+/// document's write secret and the relay and direct addresses of the
+/// device that shared it, so a device with many network interfaces can
+/// share one too long to seal, and sealing it is refused.
 pub const MAX_VAULT_TICKET_BYTES: usize =
     MAX_PAYLOAD_BYTES - SECRETS_FIXED_BYTES - SEALED_OVERHEAD_BYTES;
 
@@ -119,6 +141,7 @@ pub enum SealSecretsError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultSecrets {
     vault_id: VaultId,
+    doc_id: [u8; DOC_ID_BYTES],
     member: DeviceId,
     epoch: u64,
     sealed_keyfile_key: [u8; SEALED_KEYFILE_KEY_BYTES],
@@ -127,14 +150,15 @@ pub struct VaultSecrets {
 
 impl VaultSecrets {
     /// `epoch`'s secrets, the vault document's write ticket and the vault's
-    /// keyfile key, sealed by this device (`sealer`) for `member`.
+    /// keyfile key, sealed by this device (`sealer`) for `member`. `epoch`
+    /// is one the account signed, as a fleet read gives it.
     ///
     /// # Errors
     /// [`SealSecretsError::Ticket`] if `ticket` isn't a document ticket that
     /// fits, [`SealSecretsError::Seal`] if sealing fails.
     pub fn seal(
         sealer: &DeviceVaultKey,
-        epoch: &VaultEpoch,
+        epoch: &EpochBinding,
         member: &DeviceEnrolment,
         ticket: &[u8],
         keyfile_key: &[u8; KEYFILE_KEY_BYTES],
@@ -144,13 +168,14 @@ impl VaultSecrets {
         }
         let member_id = member.device_id();
         let keys = member.device_keys();
-        let aad = binding(&epoch.into(), &member_id);
+        let aad = binding(epoch, &member_id);
         let sealed_keyfile_key = sealer.seal_keyfile_key(&keys, &aad, keyfile_key)?;
         let sealed_ticket = sealer.seal_ticket(&keys, &aad, ticket)?;
         Ok(Self {
-            vault_id: epoch.vault_id(),
+            vault_id: epoch.vault_id,
+            doc_id: epoch.doc_id,
             member: member_id,
-            epoch: epoch.epoch(),
+            epoch: epoch.epoch,
             sealed_keyfile_key,
             sealed_ticket,
         })
@@ -191,13 +216,25 @@ impl VaultSecrets {
     /// The associated data to open with, if this record is for `me` at
     /// exactly `epoch`.
     fn binding_for(&self, me: &DeviceId, epoch: &EpochBinding) -> Option<[u8; BINDING_BYTES]> {
-        (self.member == *me && self.vault_id == epoch.vault_id && self.epoch == epoch.epoch)
-            .then(|| binding(epoch, me))
+        (self.member == *me && self.is_at(epoch)).then(|| binding(epoch, me))
+    }
+
+    /// Whether this record is for exactly `epoch`: its vault, document and
+    /// number.
+    #[must_use]
+    pub fn is_at(&self, epoch: &EpochBinding) -> bool {
+        self.vault_id == epoch.vault_id && self.doc_id == epoch.doc_id && self.epoch == epoch.epoch
     }
 
     #[must_use]
     pub fn vault_id(&self) -> VaultId {
         self.vault_id
+    }
+
+    /// The document of the epoch they are sealed for.
+    #[must_use]
+    pub fn doc_id(&self) -> [u8; DOC_ID_BYTES] {
+        self.doc_id
     }
 
     /// The device they are sealed to.
@@ -221,6 +258,7 @@ impl VaultSecrets {
             return Err(RecordError::Invalid);
         }
         out.extend_from_slice(&self.vault_id);
+        out.extend_from_slice(&self.doc_id);
         out.extend_from_slice(&self.member);
         out.extend_from_slice(&self.epoch.to_be_bytes());
         out.extend_from_slice(&self.sealed_keyfile_key);
@@ -231,6 +269,7 @@ impl VaultSecrets {
     pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
         let secrets = Self {
             vault_id: reader.array()?,
+            doc_id: reader.array()?,
             member: reader.array()?,
             epoch: reader.u64()?,
             sealed_keyfile_key: reader.array()?,
@@ -251,6 +290,7 @@ impl VaultSecrets {
     #[cfg(test)]
     pub(crate) fn from_parts(
         vault_id: VaultId,
+        doc_id: [u8; DOC_ID_BYTES],
         member: DeviceId,
         epoch: u64,
         sealed_keyfile_key: [u8; SEALED_KEYFILE_KEY_BYTES],
@@ -258,6 +298,7 @@ impl VaultSecrets {
     ) -> Self {
         Self {
             vault_id,
+            doc_id,
             member,
             epoch,
             sealed_keyfile_key,

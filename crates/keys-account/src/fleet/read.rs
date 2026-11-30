@@ -917,8 +917,7 @@ fn members(
     let mut members: BTreeMap<DeviceId, Vec<(DeviceId, VaultSecrets)>> = BTreeMap::new();
     for o in kept {
         if let FleetRecord::VaultSecrets(secrets) = &o.record
-            && secrets.vault_id() == epoch.vault_id()
-            && secrets.epoch() == epoch.epoch()
+            && secrets.is_at(&epoch.into())
             && roster.contains_key(&secrets.member())
         {
             members

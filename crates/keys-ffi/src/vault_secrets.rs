@@ -2,10 +2,12 @@
 //! member opening its own from a fleet read.
 //!
 //! A device that holds a vault writes each member its secrets at the
-//! vault's current epoch ([`DeviceVaultKey::seal_vault_secrets`], then
+//! vault's current epoch, as a fleet read has it
+//! ([`FleetVaultSecrets::seal_for`], then
 //! [`FleetRecordInput::VaultSecrets`]). Creating a vault with its first
-//! members, and switching a vault onto a device, are both that. A member
-//! opens them from what it reads ([`FleetVaultSecrets`]): the ticket with
+//! members (write the epoch, read, seal) and switching a vault onto a
+//! device are both that. A member opens them from what it reads
+//! ([`FleetVaultSecrets`]): the ticket with
 //! its relay key, so it can join the vault document while locked, and the
 //! keyfile key with its vault key, behind the app's unlock.
 //!
@@ -22,10 +24,8 @@
 
 use std::sync::Arc;
 
-use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    FleetDevice, FleetRecord, FleetVault, KeyfileKeyRefused, SealSecretsError, VaultEpoch,
-    VaultSecrets,
+    FleetDevice, FleetRecord, FleetVault, KeyfileKeyRefused, SealSecretsError, VaultSecrets,
 };
 use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, VaultSealError};
 use zeroize::Zeroizing;
@@ -40,43 +40,6 @@ impl From<SealSecretsError> for AccountFfiError {
             SealSecretsError::Seal(VaultSealError::UnusableKey) => Self::EnrolmentUnusableKey,
             SealSecretsError::Seal(VaultSealError::Random) => Self::Random,
         }
-    }
-}
-
-#[uniffi::export]
-impl DeviceVaultKey {
-    /// A vault's secrets at an epoch, sealed by this device for a member:
-    /// the vault document's write `ticket` and the key of the vault's
-    /// `keyfile` (its file contents, in any format a vault's keyfile may
-    /// take). `vault_epoch` is the epoch, from
-    /// [`crate::PairingAccountKeys::sign_vault_epoch`] or a fleet read, and
-    /// `member` the member's enrolment, both of the account whose identity
-    /// key is `account_identity`. Write the result as
-    /// [`crate::fleet::FleetRecordInput::VaultSecrets`].
-    ///
-    /// # Errors
-    /// [`AccountFfiError::InvalidKeyLength`]; the enrolment's or the epoch's
-    /// own refusal; [`AccountFfiError::VaultTicketInvalid`] for a ticket
-    /// that isn't a document ticket or is too long to seal;
-    /// [`AccountFfiError::KeyfileUnreadable`]; [`AccountFfiError::Random`].
-    pub fn seal_vault_secrets(
-        &self,
-        account_identity: Vec<u8>,
-        vault_epoch: Vec<u8>,
-        member: Vec<u8>,
-        ticket: Vec<u8>,
-        keyfile: Vec<u8>,
-    ) -> Result<Vec<u8>, AccountFfiError> {
-        let ticket = Zeroizing::new(ticket);
-        let keyfile = Zeroizing::new(keyfile);
-        let identity = key32(&account_identity)?;
-        let epoch = VaultEpoch::open(&vault_epoch, &identity)?;
-        let member = DeviceEnrolment::open(&member, &identity)?;
-        let keyfile_key = Zeroizing::new(
-            keepass_core::keyfile_hash(&keyfile).map_err(|_| AccountFfiError::KeyfileUnreadable)?,
-        );
-        let secrets = VaultSecrets::seal(self.inner(), &epoch, &member, &ticket, &keyfile_key)?;
-        Ok(FleetRecord::VaultSecrets(secrets).encode()?)
     }
 }
 
@@ -98,19 +61,69 @@ impl FleetVaultSecrets {
         self.vaults
             .iter()
             .find(|candidate| candidate.vault_id == id)
-            .ok_or(AccountFfiError::VaultSecretsNotOpened)
+            .ok_or(AccountFfiError::VaultUnknown)
     }
 }
 
 #[uniffi::export]
 impl FleetVaultSecrets {
+    /// Vault `vault_id`'s secrets at its current epoch, as this read has it,
+    /// sealed by this device (vault key `sealer`) for `member` (a current
+    /// device's id): the vault document's write `ticket` and the key of the
+    /// vault's `keyfile` (its file contents, in any format a vault's keyfile
+    /// may take). Write the result as
+    /// [`crate::fleet::FleetRecordInput::VaultSecrets`]. It replaces this
+    /// device's record for `member` at an earlier epoch, so seal from a
+    /// fresh read.
+    ///
+    /// # Errors
+    /// [`AccountFfiError::InvalidVaultIdLength`],
+    /// [`AccountFfiError::InvalidKeyLength`];
+    /// [`AccountFfiError::VaultUnknown`], [`AccountFfiError::DeviceUnknown`]
+    /// if the vault or the member isn't in this read;
+    /// [`AccountFfiError::VaultTicketInvalid`] for a ticket that isn't a
+    /// write ticket for the epoch's document, or is too long to seal;
+    /// [`AccountFfiError::KeyfileUnreadable`]; [`AccountFfiError::Random`].
+    pub fn seal_for(
+        &self,
+        vault_id: Vec<u8>,
+        member: Vec<u8>,
+        sealer: Arc<DeviceVaultKey>,
+        ticket: Vec<u8>,
+        keyfile: Vec<u8>,
+    ) -> Result<Vec<u8>, AccountFfiError> {
+        let ticket = Zeroizing::new(ticket);
+        let keyfile = Zeroizing::new(keyfile);
+        let vault = self.vault(&vault_id)?;
+        let member = key32(&member)?;
+        let member = self
+            .devices
+            .iter()
+            .find(|device| device.enrolment.device_id() == member)
+            .ok_or(AccountFfiError::DeviceUnknown)?;
+        if keys_iroh_sync::write_ticket_document(&ticket) != Some(vault.doc_id) {
+            return Err(AccountFfiError::VaultTicketInvalid);
+        }
+        let keyfile_key = Zeroizing::new(
+            keepass_core::keyfile_hash(&keyfile).map_err(|_| AccountFfiError::KeyfileUnreadable)?,
+        );
+        let secrets = VaultSecrets::seal(
+            sealer.inner(),
+            &vault.binding(),
+            &member.enrolment,
+            &ticket,
+            &keyfile_key,
+        )?;
+        Ok(FleetRecord::VaultSecrets(secrets).encode()?)
+    }
+
     /// The write ticket for vault `vault_id`'s current document, sealed to
     /// this device `me`. Only a ticket that gives write access to the
     /// document the account signed for the vault's current epoch is taken.
     /// A secret: don't log it.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidVaultIdLength`];
+    /// [`AccountFfiError::InvalidVaultIdLength`], [`AccountFfiError::VaultUnknown`];
     /// [`AccountFfiError::VaultSecretsNotOpened`] if no current device's
     /// record of the vault's secrets at its current epoch opens for this
     /// device as a write ticket for that document: it isn't a member.
@@ -136,7 +149,7 @@ impl FleetVaultSecrets {
     /// current device can seal a key of its own that opens here.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidVaultIdLength`];
+    /// [`AccountFfiError::InvalidVaultIdLength`], [`AccountFfiError::VaultUnknown`];
     /// [`AccountFfiError::VaultSecretsNotOpened`] if no current device's
     /// record of the vault's secrets at its current epoch opens for this
     /// device: it isn't a member; [`AccountFfiError::VaultSealersDisagree`]

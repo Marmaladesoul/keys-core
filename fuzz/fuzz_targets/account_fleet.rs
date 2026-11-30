@@ -237,7 +237,7 @@ fn fixture() -> &'static Fixture {
         };
         let for_bob = VaultSecrets::seal(
             alice.vault_key(),
-            epoch,
+            &epoch.into(),
             bob_enrolment,
             b"vaultdocumentticket",
             &[0x42; 32],

@@ -1742,9 +1742,17 @@ mod vault_secrets {
     use keys_pairing::vault_seal::{SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 
     use super::*;
+    use crate::fleet::secrets::layout::{MEMBER_AT, SEALED_TICKET_LENGTH_AT};
 
     /// A ticket's length for the tests that don't care.
     const TICKET_BYTES: usize = 200;
+    /// The document the vault's second epoch syncs through.
+    const NEXT_DOC: [u8; 32] = [0xd3; 32];
+
+    /// The document each epoch of these tests syncs through.
+    fn doc_at(epoch: u64) -> [u8; 32] {
+        if epoch == 1 { VAULT_DOC } else { NEXT_DOC }
+    }
 
     /// `member`'s secrets at `epoch`, with stand-in envelopes: the reader
     /// never opens them.
@@ -1755,6 +1763,7 @@ mod vault_secrets {
     fn secrets_of_ticket(member: DeviceId, epoch: u64, ticket_bytes: usize) -> FleetRecord {
         FleetRecord::VaultSecrets(VaultSecrets::from_parts(
             VAULT,
+            doc_at(epoch),
             member,
             epoch,
             [0xab; SEALED_KEYFILE_KEY_BYTES],
@@ -1818,13 +1827,13 @@ mod vault_secrets {
         let mut bytes = secrets_of_ticket(usable_ed25519(), 1, TICKET_BYTES)
             .encode()
             .expect("encodes");
-        bytes[VAULT.len()..VAULT.len() + 32].copy_from_slice(&IDENTITY_POINT);
+        bytes[MEMBER_AT..MEMBER_AT + 32].copy_from_slice(&IDENTITY_POINT);
         assert_eq!(
             FleetRecord::decode(FleetKind::VaultSecrets, &bytes, &identity),
             Err(RecordError::Malformed)
         );
         // An empty ticket's envelope, written past the writer's check.
-        let fixed = VAULT.len() + 32 + 8 + SEALED_KEYFILE_KEY_BYTES;
+        let fixed = SEALED_TICKET_LENGTH_AT;
         let honest = secrets_of_ticket(usable_ed25519(), 1, 1)
             .encode()
             .expect("encodes");
@@ -1882,7 +1891,7 @@ mod vault_secrets {
         let bob = fleet.bob.enrolment.device_id();
         let base = {
             let mut entries = fleet.enrolled();
-            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(2, VAULT_DOC)));
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(2, NEXT_DOC)));
             entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.bob, 2)));
             entries
         };
@@ -1919,7 +1928,7 @@ mod vault_secrets {
         // The re-key: a new epoch, and secrets for alice alone. Bob's old
         // secrets stay in the document (only their writer can replace them)
         // but open the old document, so they make nobody a member.
-        entries.push(fleet.own(&fleet.alice, 5, &fleet.epoch(2, [0xd3; 32])));
+        entries.push(fleet.own(&fleet.alice, 5, &fleet.epoch(2, NEXT_DOC)));
         entries.push(fleet.own(&fleet.alice, 6, &secrets_for(&fleet.alice, 2)));
         let after = fleet.read(entries);
         assert_eq!(member_ids(&after), [fleet.alice.enrolment.device_id()]);
@@ -2029,7 +2038,7 @@ mod vault_secrets {
         let early = fleet.read(entries);
         assert_eq!(member_ids(&early), Vec::<DeviceId>::new());
         let mut later = early.kept.clone();
-        later.push(fleet.own(&fleet.alice, 4, &fleet.epoch(2, [0xd3; 32])));
+        later.push(fleet.own(&fleet.alice, 4, &fleet.epoch(2, NEXT_DOC)));
         assert_eq!(
             member_ids(&fleet.read(later)),
             [fleet.bob.enrolment.device_id()]
@@ -2041,17 +2050,16 @@ mod vault_secrets {
 
         use super::*;
         use crate::fleet::record::VAULT_ID_BYTES;
+        use crate::fleet::secrets::layout::{
+            DOC_ID_AT, EPOCH_AT, MEMBER_AT, SEALED_KEYFILE_KEY_AT as KEYFILE_AT,
+            SEALED_TICKET_AT as TICKET_AT,
+        };
         use crate::fleet::{EpochBinding, KeyfileKeyRefused, SealSecretsError};
 
         const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
         /// A ticket that opens as well, but for another document.
         const OTHER_DOCUMENT_TICKET: &[u8] = b"docaaaaticketforanotherdocument";
         const KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x5a; KEYFILE_KEY_BYTES];
-        /// Where the record's fields start in its byte form.
-        const MEMBER_AT: usize = VAULT_ID_BYTES;
-        const EPOCH_AT: usize = MEMBER_AT + 32;
-        const KEYFILE_AT: usize = EPOCH_AT + 8;
-        const TICKET_AT: usize = KEYFILE_AT + SEALED_KEYFILE_KEY_BYTES + 2;
 
         fn epoch(fleet: &Fleet, vault: &VaultId, doc: &[u8; 32], number: u64) -> VaultEpoch {
             VaultEpoch::sign(&fleet.account, vault, doc, number)
@@ -2070,7 +2078,7 @@ mod vault_secrets {
         ) -> VaultSecrets {
             VaultSecrets::seal(
                 sealer.keys.vault_key(),
-                &epoch(fleet, &VAULT, &VAULT_DOC, 1),
+                &(&epoch(fleet, &VAULT, &VAULT_DOC, 1)).into(),
                 &member.enrolment,
                 ticket,
                 keyfile_key,
@@ -2192,10 +2200,13 @@ mod vault_secrets {
             let mut later = bytes_of(&secrets);
             later[EPOCH_AT..KEYFILE_AT].copy_from_slice(&2u64.to_be_bytes());
             let mut elsewhere = bytes_of(&secrets);
-            elsewhere[..MEMBER_AT].copy_from_slice(&other_vault);
+            elsewhere[..DOC_ID_AT].copy_from_slice(&other_vault);
+            let mut through_another = bytes_of(&secrets);
+            through_another[DOC_ID_AT..MEMBER_AT].copy_from_slice(&[0xd9; 32]);
             for (bytes, at) in [
                 (later, epoch(&fleet, &VAULT, &VAULT_DOC, 2)),
                 (elsewhere, epoch(&fleet, &other_vault, &VAULT_DOC, 1)),
+                (through_another, other_doc),
             ] {
                 let moved = record_of(&fleet, &bytes);
                 assert_eq!(opened(&moved, &fleet.bob, &fleet.alice, &at), (None, None));
@@ -2238,7 +2249,7 @@ mod vault_secrets {
                 assert_eq!(
                     VaultSecrets::seal(
                         fleet.alice.keys.vault_key(),
-                        &at,
+                        &(&at).into(),
                         &fleet.bob.enrolment,
                         ticket,
                         &KEYFILE_KEY,
@@ -2382,6 +2393,23 @@ mod vault_secrets {
                 .open_keyfile_key(&read.view.devices, &bob, fleet.bob.keys.vault_key())
                 .map(|key| *key);
             assert_eq!(key, Ok(KEYFILE_KEY));
+        }
+
+        #[test]
+        fn secrets_for_another_document_at_the_same_epoch_make_no_member() {
+            // Two account-signed epochs 1, through two documents: the read
+            // takes the higher document, and Alice's secrets for Bob, sealed
+            // through the other, don't make him a member of it.
+            let fleet = Fleet::new();
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            entries.push(fleet.own(&fleet.alice, 3, &fleet.epoch(1, [0xd9; 32])));
+            let alices = sealed_for(&fleet, &fleet.bob, TICKET);
+            entries.push(fleet.own(&fleet.alice, 4, &FleetRecord::VaultSecrets(alices)));
+            let read = fleet.read(entries);
+            let vault = &read.view.vaults[0];
+            assert_eq!(vault.doc_id, [0xd9; 32]);
+            assert_eq!(sealers(&read, &fleet.bob), Vec::<DeviceId>::new());
         }
 
         #[test]

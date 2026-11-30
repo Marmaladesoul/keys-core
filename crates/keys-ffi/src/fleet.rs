@@ -178,7 +178,7 @@ pub enum FleetRecordInput {
     /// From [`PairingAccountKeys::sign_vault_epoch`].
     VaultEpoch { vault_epoch: Vec<u8> },
     /// A vault's secrets for a member, from
-    /// [`crate::DeviceVaultKey::seal_vault_secrets`].
+    /// [`crate::FleetVaultSecrets::seal_for`].
     VaultSecrets { secrets: Vec<u8> },
     /// What this device says about itself. Times in microseconds since the
     /// Unix epoch; `platform` a lower-case identifier such as `macos`.

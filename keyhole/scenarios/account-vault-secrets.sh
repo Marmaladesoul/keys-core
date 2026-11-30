@@ -26,10 +26,10 @@
 #  - a thief with Alice's signing key but not her vault key moves Alice's
 #    record for Bob to the vault's next epoch, or to another vault, or makes
 #    Alice's keyfile-key envelope Bob's ticket: nothing moved opens;
-#  - Carol, current but not a member, seals Bob a write ticket for her own
-#    document and a keyfile of her own: both open, but Bob takes only the
-#    ticket for the document the account signed (Alice's), and with two
-#    keyfile keys that differ, takes neither;
+#  - Carol, a current device, can't seal Bob a write ticket for a document
+#    of her own; switched onto the vault, she seals him its ticket with a
+#    keyfile of her own, and with two keyfile keys that differ, Bob takes
+#    neither;
 #  - the vault is re-keyed to epoch 2 for Alice alone: Bob is no longer a
 #    member and opens nothing.
 
@@ -103,9 +103,10 @@ expect "bob: opened ticket=no keyfile-key=no"
 secrets swapped
 expect "bob: opened ticket=no keyfile-key=yes"
 
-# Carol's own secrets for Bob: Alice's ticket stands, the keyfile key is
-# refused.
+# Carol's own secrets for Bob: her own document's ticket isn't sealed; her
+# own keyfile key is refused beside Alice's.
 secrets own-secrets
+expect "carol: seal refused ticket=her-own-document"
 expect "bob: member family device=bob sealers=alice,carol state=ready"
 expect "bob: opened ticket=yes keyfile-key=sealers-disagree"
 expect "bob: ticket is the vault document's"
