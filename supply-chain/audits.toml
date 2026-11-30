@@ -79,6 +79,12 @@ criteria = "safe-to-deploy"
 version = "0.15.2"
 notes = "Full source review (two independent reviewers) for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM in auth mode, single shot: every packaged file blob-identical to upstream rozbb/rust-hpke @ 4165b3bd (no v0.15.2 tag). Labelled extract and expand, suite ids, the auth-mode DH order and kem_context, the empty PSK and the nonce schedule conform to RFC 9180, and the CFRG vectors for that suite reproduce. Both DH outputs are checked for all-zero in constant time. Public keys are not validated beyond that. No build script, unsafe, FFI or I/O; zeroize_derive is a build-time proc-macro via zeroize. 0.15.1 -> 0.15.2 changes nothing compiled for these features (X-Wing behind mlkem, tests, docs). Stack residue (PRKs, ephemeral bytes) is not wiped, and single_shot_open returns a plain Vec."
 
+[[audits.hybrid-array]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.4.12 -> 0.4.13"
+notes = "Published package diff reviewed: two ArraySize entries (U521, U522) added to the sizes table macro, plus version, changelog and CI workflow changes. No unsafe, build script, dependency or I/O change."
+
 [[audits.iroh]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"

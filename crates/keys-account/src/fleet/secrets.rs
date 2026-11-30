@@ -23,17 +23,30 @@
 //! keyfile, which gives the vault the same composite key as the keyfile it
 //! came from, whatever that keyfile's format.
 //!
+//! **What an envelope is for is bound in** as HPKE's associated data: the
+//! vault, the epoch's document, the epoch and the
+//! member, so an envelope opens only in the record it was sealed for. The
+//! sealer is bound by HPKE's auth mode (its vault key) and by its signature
+//! over the record.
+//!
 //! The byte form: `vault id ‖ member ‖ epoch ‖ sealed keyfile key ‖ length ‖
 //! sealed ticket`, the member a usable Ed25519 key (its device id), each
 //! sealed field an envelope of its plaintext's length.
 
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, ed25519_public_key_is_usable};
-use keys_pairing::vault_seal::{SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES};
+use keys_pairing::vault_seal::{
+    KEYFILE_KEY_BYTES, SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES, VaultSealError,
+};
+use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
+use zeroize::Zeroizing;
 
 use super::record::{
-    DeviceId, EPOCH_BYTES, LENGTH_BYTES, Reader, RecordError, VAULT_ID_BYTES, VaultId, push_field,
+    DeviceId, EPOCH_BYTES, LENGTH_BYTES, Reader, RecordError, VAULT_ID_BYTES, VaultEpoch, VaultId,
+    push_field,
 };
-use crate::statement::MAX_PAYLOAD_BYTES;
+use crate::DeviceEnrolment;
+use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
+use crate::ticket::is_document_ticket;
 
 /// A vault secrets record's length before its sealed ticket.
 const SECRETS_FIXED_BYTES: usize =
@@ -44,6 +57,43 @@ const SECRETS_FIXED_BYTES: usize =
 /// is several devices' worth.
 pub const MAX_VAULT_TICKET_BYTES: usize =
     MAX_PAYLOAD_BYTES - SECRETS_FIXED_BYTES - SEALED_OVERHEAD_BYTES;
+
+/// Labels the associated data, so it reads as nothing else.
+const BINDING_LABEL: &[u8] = b"keys vault secrets binding";
+/// Length of the associated data.
+const BINDING_BYTES: usize =
+    BINDING_LABEL.len() + VAULT_ID_BYTES + DOC_ID_BYTES + EPOCH_BYTES + PUBLIC_KEY_BYTES;
+
+/// The associated data an envelope of `epoch`'s secrets for `member` binds:
+/// the label, then the vault id, the epoch's document, the epoch and the
+/// member, every field fixed in length.
+fn binding(epoch: &VaultEpoch, member: &DeviceId) -> [u8; BINDING_BYTES] {
+    let mut out = [0; BINDING_BYTES];
+    let fields: [&[u8]; 5] = [
+        BINDING_LABEL,
+        &epoch.vault_id(),
+        &epoch.doc_id(),
+        &epoch.epoch().to_be_bytes(),
+        member,
+    ];
+    let mut at = 0;
+    for field in fields {
+        out[at..at + field.len()].copy_from_slice(field);
+        at += field.len();
+    }
+    out
+}
+
+/// Why a vault's secrets couldn't be sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SealSecretsError {
+    /// The ticket isn't a document ticket of one to
+    /// [`MAX_VAULT_TICKET_BYTES`] bytes.
+    #[error("not a vault document ticket a member can be sealed")]
+    Ticket,
+    #[error(transparent)]
+    Seal(#[from] VaultSealError),
+}
 
 /// A vault's secrets at one epoch, sealed by the device that wrote them for
 /// one member.
@@ -57,6 +107,75 @@ pub struct VaultSecrets {
 }
 
 impl VaultSecrets {
+    /// `epoch`'s secrets, the vault document's write ticket and the vault's
+    /// keyfile key, sealed by this device (`sealer`) for `member`.
+    ///
+    /// # Errors
+    /// [`SealSecretsError::Ticket`] if `ticket` isn't a document ticket that
+    /// fits, [`SealSecretsError::Seal`] if sealing fails.
+    pub fn seal(
+        sealer: &DeviceVaultKey,
+        epoch: &VaultEpoch,
+        member: &DeviceEnrolment,
+        ticket: &[u8],
+        keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+    ) -> Result<Self, SealSecretsError> {
+        if !is_document_ticket(ticket, MAX_VAULT_TICKET_BYTES) {
+            return Err(SealSecretsError::Ticket);
+        }
+        let member_id = member.device_id();
+        let keys = member.device_keys();
+        let aad = binding(epoch, &member_id);
+        let sealed_keyfile_key = sealer.seal_keyfile_key(&keys, &aad, keyfile_key)?;
+        let sealed_ticket = sealer.seal_ticket(&keys, &aad, ticket)?;
+        Ok(Self {
+            vault_id: epoch.vault_id(),
+            member: member_id,
+            epoch: epoch.epoch(),
+            sealed_keyfile_key,
+            sealed_ticket,
+        })
+    }
+
+    /// The vault document's write ticket, for this device, `me`, at
+    /// `epoch`, as sealed by `sealer`. `None` unless the record is for `me`
+    /// at exactly `epoch` and the ticket opens as sealed by `sealer`'s vault
+    /// key for exactly this.
+    #[must_use]
+    pub fn open_ticket(
+        &self,
+        me: &DeviceSyncKeys,
+        sealer: &DeviceEnrolment,
+        epoch: &VaultEpoch,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let aad = self.binding_for(&me.signing_public_key(), epoch)?;
+        let ticket = me.open_ticket(&sealer.device_keys().vault, &aad, &self.sealed_ticket)?;
+        is_document_ticket(&ticket, MAX_VAULT_TICKET_BYTES).then_some(ticket)
+    }
+
+    /// The vault's keyfile key, for this device, `me` (its device id) with
+    /// vault key `my_key`, at `epoch`, as sealed by `sealer`. `None` unless
+    /// the record is for `me` at exactly `epoch` and the key opens as sealed
+    /// by `sealer`'s vault key for exactly this.
+    #[must_use]
+    pub fn open_keyfile_key(
+        &self,
+        me: &DeviceId,
+        my_key: &DeviceVaultKey,
+        sealer: &DeviceEnrolment,
+        epoch: &VaultEpoch,
+    ) -> Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>> {
+        let aad = self.binding_for(me, epoch)?;
+        my_key.open_keyfile_key(&sealer.device_keys().vault, &aad, &self.sealed_keyfile_key)
+    }
+
+    /// The associated data to open with, if this record is for `me` at
+    /// exactly `epoch`.
+    fn binding_for(&self, me: &DeviceId, epoch: &VaultEpoch) -> Option<[u8; BINDING_BYTES]> {
+        (self.member == *me && self.vault_id == epoch.vault_id() && self.epoch == epoch.epoch())
+            .then(|| binding(epoch, me))
+    }
+
     #[must_use]
     pub fn vault_id(&self) -> VaultId {
         self.vault_id

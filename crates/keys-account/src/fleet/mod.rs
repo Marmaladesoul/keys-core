@@ -47,7 +47,7 @@ pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, Setting,
     Tombstone, VaultEpoch, VaultId, VaultLook,
 };
-pub use secrets::{MAX_VAULT_TICKET_BYTES, VaultSecrets};
+pub use secrets::{MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
 
 /// The longest fleet value: a sealed statement. A reader fetches nothing
 /// longer.

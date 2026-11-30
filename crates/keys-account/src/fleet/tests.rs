@@ -2035,4 +2035,195 @@ mod vault_secrets {
             [fleet.bob.enrolment.device_id()]
         );
     }
+
+    mod sealed {
+        use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, SEALED_KEYFILE_KEY_BYTES};
+
+        use super::*;
+        use crate::fleet::SealSecretsError;
+        use crate::fleet::record::VAULT_ID_BYTES;
+
+        const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
+        const KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x5a; KEYFILE_KEY_BYTES];
+        /// Where the record's fields start in its byte form.
+        const MEMBER_AT: usize = VAULT_ID_BYTES;
+        const EPOCH_AT: usize = MEMBER_AT + 32;
+        const KEYFILE_AT: usize = EPOCH_AT + 8;
+        const TICKET_AT: usize = KEYFILE_AT + SEALED_KEYFILE_KEY_BYTES + 2;
+
+        fn epoch(fleet: &Fleet, vault: &VaultId, doc: &[u8; 32], number: u64) -> VaultEpoch {
+            VaultEpoch::sign(&fleet.account, vault, doc, number)
+        }
+
+        fn sealed_for(fleet: &Fleet, member: &Device, ticket: &[u8]) -> VaultSecrets {
+            VaultSecrets::seal(
+                fleet.alice.keys.vault_key(),
+                &epoch(fleet, &VAULT, &VAULT_DOC, 1),
+                &member.enrolment,
+                ticket,
+                &KEYFILE_KEY,
+            )
+            .expect("seals")
+        }
+
+        /// What `member` opens of `secrets` at `at`, as sealed by `sealer`.
+        fn opened(
+            secrets: &VaultSecrets,
+            member: &Device,
+            sealer: &Device,
+            at: &VaultEpoch,
+        ) -> (Option<Vec<u8>>, Option<[u8; KEYFILE_KEY_BYTES]>) {
+            (
+                secrets
+                    .open_ticket(member.keys.sync_keys(), &sealer.enrolment, at)
+                    .map(|ticket| ticket.to_vec()),
+                secrets
+                    .open_keyfile_key(
+                        &member.enrolment.device_id(),
+                        member.keys.vault_key(),
+                        &sealer.enrolment,
+                        at,
+                    )
+                    .map(|key| *key),
+            )
+        }
+
+        fn bytes_of(secrets: &VaultSecrets) -> Vec<u8> {
+            FleetRecord::VaultSecrets(secrets.clone())
+                .encode()
+                .expect("encodes")
+        }
+
+        fn record_of(fleet: &Fleet, bytes: &[u8]) -> VaultSecrets {
+            match FleetRecord::decode(FleetKind::VaultSecrets, bytes, &fleet.identity()) {
+                Ok(FleetRecord::VaultSecrets(secrets)) => secrets,
+                other => panic!("not a vault secrets record: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_member_opens_its_secrets_after_a_write_and_a_read() {
+            let fleet = Fleet::new();
+            let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
+            let secrets = record_of(&fleet, &bytes_of(&sealed_for(&fleet, &fleet.bob, TICKET)));
+            assert_eq!(secrets.member(), fleet.bob.enrolment.device_id());
+            assert_eq!(
+                opened(&secrets, &fleet.bob, &fleet.alice, &at),
+                (Some(TICKET.to_vec()), Some(KEYFILE_KEY))
+            );
+        }
+
+        #[test]
+        fn another_device_opens_nothing_of_a_members_record() {
+            let fleet = Fleet::new();
+            let carol = Fleet::device(&fleet.account);
+            let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
+            let secrets = sealed_for(&fleet, &fleet.bob, TICKET);
+            assert_eq!(opened(&secrets, &carol, &fleet.alice, &at), (None, None));
+            // Bob's record rewritten to name Carol, as a device holding the
+            // fleet key and a device key of the account could write it.
+            let mut bytes = bytes_of(&secrets);
+            bytes[MEMBER_AT..EPOCH_AT].copy_from_slice(&carol.enrolment.device_id());
+            let renamed = record_of(&fleet, &bytes);
+            assert_eq!(opened(&renamed, &carol, &fleet.alice, &at), (None, None));
+            assert_eq!(
+                opened(&renamed, &fleet.bob, &fleet.alice, &at),
+                (None, None)
+            );
+        }
+
+        #[test]
+        fn a_record_opens_only_as_from_the_device_that_sealed_it() {
+            let fleet = Fleet::new();
+            let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
+            let secrets = sealed_for(&fleet, &fleet.bob, TICKET);
+            assert_eq!(opened(&secrets, &fleet.bob, &fleet.bob, &at), (None, None));
+            let carol = Fleet::device(&fleet.account);
+            assert_eq!(opened(&secrets, &fleet.bob, &carol, &at), (None, None));
+        }
+
+        #[test]
+        fn a_record_moved_to_another_epoch_vault_or_document_opens_nothing() {
+            let fleet = Fleet::new();
+            let secrets = sealed_for(&fleet, &fleet.bob, TICKET);
+            let other_vault = [0x7b; VAULT_ID_BYTES];
+            // Opened as is, at an epoch it wasn't sealed at: refused before
+            // anything is opened.
+            for at in [
+                epoch(&fleet, &VAULT, &VAULT_DOC, 2),
+                epoch(&fleet, &other_vault, &VAULT_DOC, 1),
+            ] {
+                assert_eq!(
+                    opened(&secrets, &fleet.bob, &fleet.alice, &at),
+                    (None, None)
+                );
+            }
+            // The same vault and epoch number, through another document.
+            let other_doc = epoch(&fleet, &VAULT, &[0xd9; 32], 1);
+            assert_eq!(
+                opened(&secrets, &fleet.bob, &fleet.alice, &other_doc),
+                (None, None)
+            );
+            // Rewritten to the other epoch or vault, and opened there: the
+            // envelopes still bind where they were sealed.
+            let mut later = bytes_of(&secrets);
+            later[EPOCH_AT..KEYFILE_AT].copy_from_slice(&2u64.to_be_bytes());
+            let mut elsewhere = bytes_of(&secrets);
+            elsewhere[..MEMBER_AT].copy_from_slice(&other_vault);
+            for (bytes, at) in [
+                (later, epoch(&fleet, &VAULT, &VAULT_DOC, 2)),
+                (elsewhere, epoch(&fleet, &other_vault, &VAULT_DOC, 1)),
+            ] {
+                let moved = record_of(&fleet, &bytes);
+                assert_eq!(opened(&moved, &fleet.bob, &fleet.alice, &at), (None, None));
+            }
+        }
+
+        #[test]
+        fn the_two_envelopes_swapped_open_nothing() {
+            let fleet = Fleet::new();
+            let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
+            // A ticket as long as a keyfile key, so the envelopes are the same
+            // length and can trade places.
+            let ticket = [b'k'; KEYFILE_KEY_BYTES];
+            let mut bytes = bytes_of(&sealed_for(&fleet, &fleet.bob, &ticket));
+            let keyfile = bytes[KEYFILE_AT..KEYFILE_AT + SEALED_KEYFILE_KEY_BYTES].to_vec();
+            let sealed_ticket = bytes[TICKET_AT..].to_vec();
+            assert_eq!(keyfile.len(), sealed_ticket.len());
+            bytes[KEYFILE_AT..KEYFILE_AT + SEALED_KEYFILE_KEY_BYTES]
+                .copy_from_slice(&sealed_ticket);
+            bytes[TICKET_AT..].copy_from_slice(&keyfile);
+            let swapped = record_of(&fleet, &bytes);
+            assert_eq!(
+                opened(&swapped, &fleet.bob, &fleet.alice, &at),
+                (None, None)
+            );
+        }
+
+        #[test]
+        fn only_a_document_ticket_that_fits_is_sealed() {
+            let fleet = Fleet::new();
+            let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
+            let longest = vec![b't'; MAX_VAULT_TICKET_BYTES];
+            let longest_record = sealed_for(&fleet, &fleet.bob, &longest);
+            assert!(bytes_of(&longest_record).len() <= crate::statement::MAX_PAYLOAD_BYTES);
+            for ticket in [
+                &b""[..],
+                &[b't'; MAX_VAULT_TICKET_BYTES + 1][..],
+                b"not\na ticket",
+            ] {
+                assert_eq!(
+                    VaultSecrets::seal(
+                        fleet.alice.keys.vault_key(),
+                        &at,
+                        &fleet.bob.enrolment,
+                        ticket,
+                        &KEYFILE_KEY,
+                    ),
+                    Err(SealSecretsError::Ticket),
+                    "{ticket:?}"
+                );
+            }
+        }
+    }
 }

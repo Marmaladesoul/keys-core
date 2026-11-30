@@ -11,8 +11,8 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Every dependency here is already in the workspace lockfile (via keepass-core
-# or the sync transport); this crate adds no new crate to the tree.
+# Every dependency here but hpke (and x25519-dalek and hkdf beneath it) is
+# already in the workspace lockfile, via keepass-core or the sync transport.
 [dependencies]
 # ristretto255 group arithmetic and RFC 9496 element derivation for CPace,
 # and the X25519 base-point multiplication for the encryption key pairs.
@@ -30,6 +30,11 @@ aes-gcm = { version = "0.11", default-features = false, features = ["aes", "allo
 # own, never a cipher (see `session.rs`).
 aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 ghash = { version = "0.6", default-features = false, features = ["zeroize"] }
+# A vault's secrets sealed to a member device (`vault_seal`): RFC 9180 in auth
+# mode, one suite only. Pinned exactly, and held from Dependabot: the
+# version's whole compiled path was source-reviewed (supply-chain/audits.toml),
+# so any move is a fresh review.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "aes", "hkdfsha2"] }
 getrandom = { version = "0.2", features = ["std"] }
 thiserror = "2"
 zeroize = "1"
