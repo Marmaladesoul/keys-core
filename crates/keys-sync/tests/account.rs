@@ -410,6 +410,10 @@ async fn the_wrong_fleet_key_takes_nothing_and_wipes_nothing() {
             .map(|r| r.view.devices.len()),
         Some(1)
     );
+    // The read kept is reported with the key it was made with, not the
+    // wrong one named since.
+    let read_key = a.service.account_status().read_key.expect("the read's key");
+    assert!(Arc::ptr_eq(&read_key, &key));
 
     // Named with the right one, it reads again.
     a.service

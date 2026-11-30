@@ -1,0 +1,68 @@
+(* Symbolic primitives for the removal models.
+
+   Perfect cryptography, no lengths: X25519 as an abstract Diffie-Hellman
+   group with one equation, Ed25519 as a perfect signature, AES-256-GCM as a
+   perfect AEAD, HPKE's key schedule as one perfect KDF over everything
+   RFC 9180 feeds it, and HMAC under the fleet key as a perfect MAC. See
+   ../README.md for what that leaves out. *)
+
+(* ─── X25519 ──────────────────────────────────────────────────────────── *)
+
+type skey.
+type G.
+const g: G.
+fun exp(G, skey): G.
+equation forall x: skey, y: skey; exp(exp(g, x), y) = exp(exp(g, y), x).
+(* What base mode puts where auth mode has the sender's DH and key. *)
+const absent: G.
+
+(* ─── Ed25519 ─────────────────────────────────────────────────────────── *)
+
+type sigkey.
+type spkey.
+fun spk(sigkey): spkey.
+fun sign(sigkey, bitstring): bitstring.
+reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
+
+(* ─── HPKE: one KDF over the key schedule's inputs, then the AEAD ─────── *)
+
+type aeadkey.
+(* key = KDF(DH(eph), DH(static), enc, pkR, pkS, info) *)
+fun kdf(G, G, G, G, G, bitstring): aeadkey.
+fun aenc(aeadkey, bitstring, bitstring): bitstring.
+reduc forall k: aeadkey, a: bitstring, m: bitstring; adec(k, a, aenc(k, a, m)) = m.
+
+(* The HPKE infos (keys-pairing vault_seal::SealedSecret). *)
+const infoTicket: bitstring.
+const infoKeyfile: bitstring.
+const infoSuccessor: bitstring.
+
+(* ─── the fleet key, and a hash for the ratchet a weakening tries ─────── *)
+
+(* HMAC under a fleet key: the successor check (keys-pairing FleetKey). *)
+fun mac(bitstring, bitstring): bitstring.
+fun hash(bitstring): bitstring.
+
+(* ─── documents, and what the account and its devices sign ───────────── *)
+
+(* A write ticket carries its document's namespace secret, whose public
+   half is the document's id: a ticket gives one document, and the id alone
+   gives no ticket. *)
+fun writeTicket(bitstring): bitstring [data].
+fun docOf(bitstring): bitstring.
+fun enrolment(spkey, G, G): bitstring [data].
+fun tombstone(spkey): bitstring [data].
+(* The account's successor: the document it leaves, the new fleet epoch
+   and the check naming the new document under the new key. *)
+fun successor(bitstring, bitstring, bitstring): bitstring [data].
+(* The new key and ticket sealed for one member: epoch, check, member, then
+   the envelope. *)
+fun successorRecord(bitstring, bitstring, spkey, G, bitstring): bitstring [data].
+fun keyAndTicket(bitstring, bitstring): bitstring [data].
+(* The associated data a successor envelope binds: the old document, the
+   epoch, the check, the sealer and the member. *)
+fun successorBound(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
+(* The associated data a vault envelope binds: vault, document, epoch,
+   sealer, member. *)
+fun vaultBound(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
+const nothingBound: bitstring.

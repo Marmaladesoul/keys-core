@@ -1,0 +1,11 @@
+(* Sanity: the world isn't empty. A remaining device does follow; the
+   attacker does hold the old fleet key once the removed device is its, and
+   the new one when it is sealed to a remaining device whose relay key
+   leaked, so the secrecy above isn't vacuous. Every query must be false. *)
+
+query m: spkey, e: bitstring, k: bitstring, t: bitstring;
+  event(Followed(m, e, k, t)) ==> false.
+query attacker(oldKey) phase 1.
+query k: bitstring; event(NewKey(k)) && attacker(k) ==> false.
+
+process World

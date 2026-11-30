@@ -140,6 +140,10 @@ pub struct AccountStatus {
     pub phase: AccountPhase,
     /// The newest read: the account's devices, vaults, people and settings.
     pub read: Option<Arc<FleetRead>>,
+    /// The fleet key `read` was made with; `None` exactly when `read` is.
+    /// A key given since for the same document may differ (until a read
+    /// with it lands); this is the one to act on `read` with.
+    pub read_key: Option<Arc<FleetKey>>,
     pub problems: Vec<AccountProblem>,
     /// When the document was last read in full, in milliseconds since the
     /// Unix epoch.
@@ -152,6 +156,7 @@ impl AccountStatus {
             identity: None,
             phase: AccountPhase::NoAccount,
             read: None,
+            read_key: None,
             problems: Vec::new(),
             last_read_ms: None,
         }

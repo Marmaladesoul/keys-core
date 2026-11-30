@@ -27,6 +27,7 @@ mod account_last_copy;
 mod account_net;
 mod account_pair;
 mod account_people;
+mod account_removal;
 mod account_vault_secrets;
 mod adapters;
 mod kdf;
@@ -1202,6 +1203,97 @@ enum Command {
         #[arg(long)]
         forget_kept: bool,
     },
+    /// Remove Device's setup, by fiat in one process: an account of four
+    /// devices (alice, bob, carol, dave), each kept in a directory under
+    /// `room`, and three vaults, `shared` (all four members), `mine` (alice
+    /// and bob) and `bobs` (bob alone). Each device keeps its fleet, the fleet epoch it accepted and,
+    /// per vault it holds, the vault document's ticket and the keyfile.
+    /// Needs no vault and no password.
+    AccountRemovalSetup {
+        room: PathBuf,
+        /// `shared`'s keyfile (its contents, any keyfile format).
+        #[arg(long)]
+        shared_keyfile: PathBuf,
+    },
+    /// Remove Device, on the device running it: the device kept in `dir`
+    /// re-keys every vault `--device` may hold, tombstones it, moves
+    /// the account to a new fleet document and carries its own word over;
+    /// then leaves a ticket for the old document in `--rendezvous` and
+    /// serves both until each `--await` device is done. Needs no vault and
+    /// no password.
+    AccountRemove {
+        dir: PathBuf,
+        /// The device to remove, by name.
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        rendezvous: PathBuf,
+        /// A device whose run to wait for, by name.
+        #[arg(long = "await")]
+        awaiting: Vec<String>,
+        /// Leave the new document's key and ticket in the rendezvous too,
+        /// for a removed device that has them anyway.
+        #[arg(long)]
+        leak: bool,
+        /// Another device removing a device from the same document at once,
+        /// by name: both plan before reading each other's entries, then each
+        /// reads the old document until it is told what the other removed.
+        #[arg(long)]
+        race_with: Option<String>,
+        /// A vault to write off rather than re-key, by name: the user's
+        /// confirmation that it was only on the removed device.
+        #[arg(long = "write-off")]
+        written_off: Vec<String>,
+    },
+    /// Remove Device, on a remaining device: the device kept in `dir` reads
+    /// the old fleet document until it names a successor, follows it,
+    /// carries its own word over and stores the new fleet in place of the
+    /// old. Run alongside `account-remove`. Needs no vault and no password.
+    AccountFollow {
+        dir: PathBuf,
+        #[arg(long)]
+        rendezvous: PathBuf,
+        /// The device running the removal, by name.
+        #[arg(long)]
+        serving: String,
+        /// Follow without the vault key, as a locked device does.
+        #[arg(long)]
+        locked: bool,
+        /// A vault the removal writes off, by name: the new document no
+        /// longer has it.
+        #[arg(long = "written-off")]
+        written_off: Vec<String>,
+    },
+    /// Remove Device, on the removed device: the device kept in `dir` reads
+    /// the old fleet document until it is removed, says so and can't follow.
+    /// Run alongside `account-remove`. Needs no vault and no password.
+    AccountRemovedWatch {
+        dir: PathBuf,
+        #[arg(long)]
+        rendezvous: PathBuf,
+        /// The device running the removal, by name.
+        #[arg(long)]
+        serving: String,
+        /// It has the new document's key and ticket anyway (`account-remove
+        /// --leak`): it reads the new document, writes there, and copies
+        /// the old document's entries into it.
+        #[arg(long)]
+        leaked: bool,
+    },
+    /// The device kept in `dir`, unlocked after following locked, opens its
+    /// re-keyed vaults' keyfile keys and seals itself the vaults it holds,
+    /// from its own store. Needs no vault and no password.
+    AccountRemovalUnlock { dir: PathBuf },
+    /// Read the fleet as the device kept in `dir` holds it after a removal,
+    /// in a fresh process from its own stores: its accepted epoch, the
+    /// vaults' members, and whether each vault ticket it holds is current.
+    /// Needs no vault and no password.
+    AccountRemovalRead {
+        dir: PathBuf,
+        /// Read without the entries the last read kept.
+        #[arg(long)]
+        forget_kept: bool,
+    },
     /// Sync the vault at `--vault` from the device kept in `dir`, through
     /// the sync lifecycle, until `--stop-file` exists. The device is one
     /// that `account-fleet-create` or `account-pair-*` made, or the run
@@ -1402,6 +1494,49 @@ async fn main() -> Result<()> {
         } => return account_pair::pair_new(dir, rendezvous, name, *flipped).await,
         Command::AccountFleetRead { dir, forget_kept } => {
             return account_pair::fleet_read(dir, *forget_kept).await;
+        }
+        Command::AccountRemovalSetup {
+            room,
+            shared_keyfile,
+        } => return account_removal::setup(room, shared_keyfile).await,
+        Command::AccountRemove {
+            dir,
+            device,
+            rendezvous,
+            awaiting,
+            leak,
+            race_with,
+            written_off,
+        } => {
+            let options = account_removal::RemoveOptions {
+                rendezvous,
+                awaiting,
+                leak: *leak,
+                race_with: race_with.as_deref(),
+                written_off,
+            };
+            return account_removal::remove(dir, device, &options).await;
+        }
+        Command::AccountFollow {
+            dir,
+            rendezvous,
+            serving,
+            locked,
+            written_off,
+        } => {
+            return account_removal::follow(dir, rendezvous, serving, *locked, written_off).await;
+        }
+        Command::AccountRemovedWatch {
+            dir,
+            rendezvous,
+            serving,
+            leaked,
+        } => {
+            return account_removal::removed_watch(dir, rendezvous, serving, *leaked).await;
+        }
+        Command::AccountRemovalUnlock { dir } => return account_removal::unlock(dir).await,
+        Command::AccountRemovalRead { dir, forget_kept } => {
+            return account_removal::read_back(dir, *forget_kept).await;
         }
         Command::PairLink { text } => {
             pairing_net::parse_link(text);
@@ -2037,6 +2172,12 @@ async fn main() -> Result<()> {
         | Command::AccountPairTrusted { .. }
         | Command::AccountPairNew { .. }
         | Command::AccountFleetRead { .. }
+        | Command::AccountRemovalSetup { .. }
+        | Command::AccountRemove { .. }
+        | Command::AccountFollow { .. }
+        | Command::AccountRemovedWatch { .. }
+        | Command::AccountRemovalUnlock { .. }
+        | Command::AccountRemovalRead { .. }
         | Command::PairLink { .. }
         | Command::PairName { .. } => {
             unreachable!("dispatched before the password read")

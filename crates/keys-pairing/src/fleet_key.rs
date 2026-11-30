@@ -22,6 +22,13 @@
 //! its place (the document id and entry key), so a sealed value moved
 //! anywhere else no longer opens. The byte form is `version ‖ salt ‖
 //! ciphertext ‖ tag`.
+//!
+//! **Successor checks.** When an account's fleet document is replaced (a
+//! device removed), the account signs a check naming the new document and
+//! its new fleet key at once: `HMAC-SHA-256(K', lv_cat(label, doc_id))`
+//! under the new key `K'`. Whoever is given a key and a document can tell
+//! whether they are the ones the account signed for; whoever holds only the
+//! old fleet key learns neither from it.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -55,6 +62,9 @@ pub const SEALED_OVERHEAD_BYTES: usize = 1 + SALT_BYTES + TAG_BYTES;
 const ENTRY_KEY_LABEL: &[u8] = b"keys fleet entry key";
 const VALUE_KEY_LABEL: &[u8] = b"keys fleet value key";
 const VALUE_AAD_LABEL: &[u8] = b"keys fleet value";
+const SUCCESSOR_CHECK_LABEL: &[u8] = b"keys fleet successor check";
+/// Length of a successor check.
+pub const SUCCESSOR_CHECK_BYTES: usize = 32;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -91,6 +101,24 @@ impl FleetKey {
     #[must_use]
     pub fn entry_key(&self, slot: &[u8]) -> [u8; ENTRY_KEY_BYTES] {
         *self.mac(&lv_cat(&[ENTRY_KEY_LABEL, slot]))
+    }
+
+    /// The check naming document `doc_id` as this key's: what the account
+    /// signs when its fleet document moves to `doc_id` under this key.
+    #[must_use]
+    pub fn successor_check(&self, doc_id: &[u8]) -> [u8; SUCCESSOR_CHECK_BYTES] {
+        *self.mac(&lv_cat(&[SUCCESSOR_CHECK_LABEL, doc_id]))
+    }
+
+    /// The key itself, for sealing it to a device.
+    pub(crate) fn as_bytes(&self) -> &[u8; FLEET_KEY_BYTES] {
+        self.0.as_bytes()
+    }
+
+    /// The fleet key with these bytes, as opened from an envelope. The
+    /// caller still owns, and must wipe, `bytes`.
+    pub(crate) fn copy_of(bytes: &[u8; FLEET_KEY_BYTES]) -> Self {
+        Self(Secret::copy_of(bytes))
     }
 
     /// Seals `plaintext` for the place `bound` names.
@@ -239,6 +267,22 @@ mod tests {
         assert_ne!(key.entry_key(b"slot"), key.entry_key(b"slot2"));
         let other = FleetKey::generate().expect("random");
         assert_ne!(key.entry_key(b"slot"), other.entry_key(b"slot"));
+    }
+
+    #[test]
+    fn a_successor_check_names_one_document_under_one_key() {
+        let key = key();
+        let check = key.successor_check(b"doc");
+        assert_eq!(check, key.successor_check(b"doc"));
+        assert_ne!(check, key.successor_check(b"other doc"));
+        let other = FleetKey::generate().expect("random");
+        assert_ne!(check, other.successor_check(b"doc"));
+        // Kept apart from entry keys of the same bytes.
+        assert_ne!(check, key.entry_key(b"doc"));
+        assert_eq!(
+            crate::hex::encode(&check),
+            "7cf74eb7b1b5d67e9643429cf3e03a136852e859f372db91328fc75cc8f01a14"
+        );
     }
 
     #[test]

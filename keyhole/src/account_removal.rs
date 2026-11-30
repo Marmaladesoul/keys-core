@@ -1,0 +1,1178 @@
+//! `account-removal-setup`, `account-remove`, `account-follow`,
+//! `account-removed-watch`, `account-removal-unlock` and
+//! `account-removal-read`: Remove Device end to end, one device per keyhole
+//! process.
+//!
+//! A directory stands in for one device, as `account-pair-*` keeps it (its
+//! stored keys, its node's identity and document store, and what it keeps
+//! between fleet reads), plus the fleet epoch it has accepted and, for each
+//! vault it holds, the vault document's write ticket and the keyfile, one
+//! file each.
+//!
+//! The setup is by fiat, in one process: an account of four devices,
+//! Alice, Bob, Carol and Dave, and three vaults, `shared` (all four
+//! members), `mine` (Alice and Bob) and `bobs` (Bob alone). What runs after is the procedure, a process
+//! per device, meeting through a rendezvous directory that stands in for
+//! the devices finding each other: one device removes another, leaves a
+//! ticket for the old fleet document there, and serves both documents until
+//! each other device says it is done; the others follow the account to its
+//! new document; the removed device reads that it was removed and stops.
+//! The members of each vault the remover re-keys are those who may hold it
+//! (its members and carried members) less the removed device: the user's
+//! choice, which this script plays.
+//!
+//! Output is one `who: what` line per event, for scenarios to grep. Devices
+//! and authors are named from a names file the setup leaves in each device
+//! directory (test bookkeeping, not a device's store), so a removed device,
+//! which has no name record left, is still named.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use keys_ffi::keys_iroh_sync::{DownloadPolicy, write_ticket_document};
+use keys_ffi::{
+    AccountFfiError, DeviceVaultKey, FleetKey, FleetReadResult, FleetRecordInput, FleetRemovalPlan,
+    FleetRemovalRace, HeldVaultInput, PairingAccountKeys, RekeyedVaultInput, SealedFleetBatch,
+    generate_keyfile, generate_pairing_account,
+};
+
+use crate::account::{ACCOUNT_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, read, write_secret};
+use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
+use crate::account_pair::{
+    Device, FLEET_DOC_FILE, FLEET_KEPT_FILE, FLEET_KEY_FILE, FLEET_SEQUENCE_FILE, Fleet,
+    encode_kept, wait_for, wait_for_within, write_whole,
+};
+use crate::pairing::{hex, kebab};
+
+/// The devices, by name.
+const ALICE: &str = "alice";
+const BOB: &str = "bob";
+const CAROL: &str = "carol";
+const DAVE: &str = "dave";
+const DEVICES: [&str; 4] = [ALICE, BOB, CAROL, DAVE];
+
+/// A vault of the account, and its first members.
+struct Vault {
+    name: &'static str,
+    id: [u8; 16],
+    members: &'static [&'static str],
+}
+
+const VAULTS: [Vault; 3] = [
+    Vault {
+        name: "shared",
+        id: [0x7a; 16],
+        members: &[ALICE, BOB, CAROL, DAVE],
+    },
+    Vault {
+        name: "mine",
+        id: [0x7c; 16],
+        members: &[ALICE, BOB],
+    },
+    Vault {
+        name: "bobs",
+        id: [0x7d; 16],
+        members: &[BOB],
+    },
+];
+const VAULT_FIRST_EPOCH: u64 = 1;
+
+/// A device directory's files beyond what `account-pair-*` keeps.
+const FLEET_EPOCH_FILE: &str = "fleet.epoch";
+const NAMES_FILE: &str = "keyhole.names";
+/// A held vault's files: `vault-<name>.ticket` and `vault-<name>.keyfile`.
+const VAULT_FILE_PREFIX: &str = "vault-";
+const TICKET_SUFFIX: &str = ".ticket";
+const KEYFILE_SUFFIX: &str = ".keyfile";
+
+/// A rendezvous directory's files.
+const OLD_TICKET_FILE: &str = "old-fleet.ticket";
+const LEAKED_KEY_FILE: &str = "leaked-fleet.key";
+const LEAKED_TICKET_FILE: &str = "leaked-fleet.ticket";
+const DONE_SUFFIX: &str = "-done";
+/// A racing remover's files: that it has planned, and its old-document
+/// ticket, `<who>-planned` and `old-fleet-<who>.ticket`.
+const PLANNED_SUFFIX: &str = "-planned";
+const RACER_TICKET_PREFIX: &str = "old-fleet-";
+
+/// How long a device waits for another's whole run: each of its reads may
+/// wait for a sync in turn.
+const PEER_RUN_WAIT: Duration = Duration::from_secs(180);
+
+/// A fleet epoch before any removal: the account's first document.
+const FIRST_FLEET_EPOCH: u64 = 0;
+/// What each device says about itself.
+const PLATFORM: &str = "macos";
+/// A record's timestamps, which these runs don't look at.
+const SCRIPTED_TIME: u64 = 1;
+
+fn nothing_downloaded() -> DownloadPolicy {
+    DownloadPolicy::NothingExcept {
+        key_prefixes: Vec::new(),
+    }
+}
+
+fn now_micros() -> Result<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("the clock is before the Unix epoch")?;
+    u64::try_from(now.as_micros()).context("the clock is out of range")
+}
+
+fn vault_by_name(name: &str) -> Result<&'static Vault> {
+    VAULTS
+        .iter()
+        .find(|vault| vault.name == name)
+        .with_context(|| format!("no vault named {name}"))
+}
+
+fn vault_named(id: &[u8]) -> &'static str {
+    VAULTS
+        .iter()
+        .find(|vault| vault.id == id)
+        .map_or("unknown", |vault| vault.name)
+}
+
+/// What a device says about itself.
+fn info_record() -> FleetRecordInput {
+    FleetRecordInput::DeviceInfo {
+        platform: PLATFORM.to_owned(),
+        paired_at: SCRIPTED_TIME,
+        last_seen: SCRIPTED_TIME,
+    }
+}
+
+fn yes(flag: bool) -> &'static str {
+    if flag { "yes" } else { "no" }
+}
+
+// ─── names ──────────────────────────────────────────────────────────────────
+
+/// Each device's name, id and author, from the setup.
+struct Names(Vec<(&'static str, Vec<u8>, Vec<u8>)>);
+
+impl Names {
+    fn of(devices: &[&Device]) -> Self {
+        Self(
+            devices
+                .iter()
+                .map(|d| (d.name, d.device_id().to_vec(), d.author.clone()))
+                .collect(),
+        )
+    }
+
+    fn store(&self, dir: &Path) -> Result<()> {
+        let mut text = String::new();
+        for (name, id, author) in &self.0 {
+            writeln!(text, "{name} {} {}", hex(id), hex(author))?;
+        }
+        write_secret(dir, NAMES_FILE, text.as_bytes())
+    }
+
+    fn load(dir: &Path) -> Result<Self> {
+        let text = String::from_utf8(read(dir, NAMES_FILE)?)?;
+        let names = text
+            .lines()
+            .map(|line| {
+                let mut words = line.split(' ');
+                let (Some(name), Some(id), Some(author)) =
+                    (words.next(), words.next(), words.next())
+                else {
+                    bail!("a names line: {line}");
+                };
+                let name = DEVICES
+                    .into_iter()
+                    .find(|known| *known == name)
+                    .with_context(|| format!("an unknown device {name}"))?;
+                Ok((name, unhex(id)?, unhex(author)?))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self(names))
+    }
+
+    fn device(&self, id: &[u8]) -> &'static str {
+        self.0
+            .iter()
+            .find(|(_, d, _)| d == id)
+            .map_or("unknown", |(name, _, _)| name)
+    }
+
+    fn author(&self, author: &[u8]) -> &'static str {
+        self.0
+            .iter()
+            .find(|(_, _, a)| a == author)
+            .map_or("unknown", |(name, _, _)| name)
+    }
+
+    fn author_of(&self, id: &[u8]) -> Option<&[u8]> {
+        self.0
+            .iter()
+            .find(|(_, d, _)| d == id)
+            .map(|(_, _, author)| author.as_slice())
+    }
+
+    fn id(&self, name: &str) -> Result<Vec<u8>> {
+        self.0
+            .iter()
+            .find(|(n, _, _)| *n == name)
+            .map(|(_, id, _)| id.clone())
+            .with_context(|| format!("no device named {name}"))
+    }
+
+    /// The device kept in `dir`, by its stored keys.
+    async fn open(&self, dir: &Path) -> Result<Device> {
+        let device = Device::open(dir, "unnamed").await?;
+        let name = self.device(device.device_id());
+        Ok(Device { name, ..device })
+    }
+}
+
+/// The fleet as `who` reads it.
+fn print_view(who: &str, read: &FleetReadResult, names: &Names, me: &[u8]) {
+    let epoch = |epoch: Option<u64>| epoch.map_or_else(|| "none".to_owned(), |e| e.to_string());
+    println!(
+        "{who}: fleet epoch={} successor={}",
+        epoch(read.epoch),
+        epoch(read.successor_epoch)
+    );
+    for device in &read.devices {
+        let id = &device.enrolment.device_id;
+        println!(
+            "{who}: device {} self={}",
+            names.device(id),
+            yes(id.as_slice() == me),
+        );
+    }
+    for id in &read.removed {
+        println!("{who}: removed {}", names.device(id));
+    }
+    for vault in &read.vaults {
+        let mut members: Vec<&str> = vault
+            .members
+            .iter()
+            .map(|member| names.device(&member.device_id))
+            .collect();
+        members.sort_unstable();
+        println!(
+            "{who}: vault {} epoch={} members={}",
+            vault_named(&vault.vault_id),
+            vault.epoch,
+            members.join(","),
+        );
+        if !vault.carried.is_empty() {
+            let mut carried: Vec<&str> = vault.carried.iter().map(|id| names.device(id)).collect();
+            carried.sort_unstable();
+            println!(
+                "{who}: vault {} carried={}",
+                vault_named(&vault.vault_id),
+                carried.join(","),
+            );
+        }
+    }
+    for refusal in &read.refused {
+        println!(
+            "{who}: refused author={} reason={}",
+            names.author(&refusal.author),
+            kebab(&format!("{:?}", refusal.reason)),
+        );
+    }
+}
+
+// ─── a device's stores ──────────────────────────────────────────────────────
+
+fn read_epoch(dir: &Path) -> Result<u64> {
+    String::from_utf8(read(dir, FLEET_EPOCH_FILE)?)?
+        .trim()
+        .parse()
+        .context("the stored fleet epoch")
+}
+
+/// Stores `fleet`, at fleet epoch `epoch`, in place of the device's fleet.
+fn store_fleet(dir: &Path, fleet: &Fleet, epoch: u64) -> Result<()> {
+    write_whole(dir, FLEET_KEY_FILE, &fleet.key.stored_form())?;
+    write_whole(dir, FLEET_DOC_FILE, fleet.doc.as_bytes())?;
+    write_whole(dir, FLEET_KEPT_FILE, &encode_kept(&fleet.kept))?;
+    let last = fleet.last_sequence.context("nothing was written")?;
+    write_whole(dir, FLEET_SEQUENCE_FILE, last.to_string().as_bytes())?;
+    write_whole(dir, FLEET_EPOCH_FILE, epoch.to_string().as_bytes())
+}
+
+fn vault_file(vault: &Vault, suffix: &str) -> String {
+    format!("{VAULT_FILE_PREFIX}{}{suffix}", vault.name)
+}
+
+/// Stores what this device holds of `vault`.
+fn store_held(dir: &Path, vault: &Vault, ticket: &[u8], keyfile: &[u8]) -> Result<()> {
+    write_whole(dir, &vault_file(vault, TICKET_SUFFIX), ticket)?;
+    write_whole(dir, &vault_file(vault, KEYFILE_SUFFIX), keyfile)
+}
+
+/// The vaults this device holds, as it keeps them.
+fn held(dir: &Path) -> Result<Vec<HeldVaultInput>> {
+    VAULTS
+        .iter()
+        .filter(|vault| dir.join(vault_file(vault, TICKET_SUFFIX)).exists())
+        .map(|vault| {
+            Ok(HeldVaultInput {
+                vault_id: vault.id.to_vec(),
+                ticket: read(dir, &vault_file(vault, TICKET_SUFFIX))?,
+                keyfile: read(dir, &vault_file(vault, KEYFILE_SUFFIX))?,
+            })
+        })
+        .collect()
+}
+
+/// Writes `batch` into `fleet`'s document from `device`, and keeps its last
+/// sequence.
+async fn write_batch(device: &Device, fleet: &mut Fleet, batch: SealedFleetBatch) -> Result<()> {
+    for entry in batch.entries {
+        device
+            .node
+            .set_entry(fleet.doc.clone(), entry.key, entry.value)
+            .await?;
+    }
+    if batch.last_sequence.is_some() {
+        fleet.last_sequence = batch.last_sequence;
+    }
+    Ok(())
+}
+
+/// Reads until `done` holds of the read: what others wrote takes a moment
+/// to sync across.
+async fn read_until(
+    device: &Device,
+    fleet: &mut Fleet,
+    names: &Names,
+    what: &str,
+    done: impl Fn(&FleetReadResult) -> bool,
+) -> Result<FleetReadResult> {
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    loop {
+        let read = fleet.read(device).await?;
+        if done(&read) {
+            return Ok(read);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            print_view(device.name, &read, names, device.device_id());
+            bail!("{}: never read {what}", device.name);
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
+}
+
+/// Says this device is done, and stays up until `serving` is, so it can
+/// still fetch what this one wrote.
+async fn finish(device: &Device, rendezvous: &Path, serving: &str) -> Result<()> {
+    write_whole(rendezvous, &format!("{}{DONE_SUFFIX}", device.name), b"")?;
+    wait_for_within(
+        rendezvous,
+        &format!("{serving}{DONE_SUFFIX}"),
+        PEER_RUN_WAIT,
+    )
+    .await?;
+    device.node.shutdown().await?;
+    println!("{}: done", device.name);
+    Ok(())
+}
+
+// ─── setup ──────────────────────────────────────────────────────────────────
+
+/// `account-removal-setup`: an account of four devices, each kept in a
+/// directory under `room`, and its two vaults, `shared`'s keyfile being
+/// `shared_keyfile` (its contents, any keyfile format). Every device reads
+/// the whole fleet before the run ends.
+pub async fn setup(room: &Path, shared_keyfile: &Path) -> Result<()> {
+    let mut devices = Vec::new();
+    for name in DEVICES {
+        devices.push(Device::create(&room.join(name), name).await?);
+    }
+    let names = Names::of(&devices.iter().collect::<Vec<_>>());
+    let account = generate_pairing_account()?;
+    let identity = account.keys.public_keys().identity;
+    let alice = &devices[0];
+    let doc = alice.node.create_doc().await?;
+    let key = FleetKey::generate()?;
+    let ticket = alice.node.share_doc(doc.clone(), true).await?;
+
+    let mut fleets = Vec::new();
+    for device in &devices {
+        if device.name != ALICE {
+            device
+                .node
+                .join_doc(ticket.clone(), nothing_downloaded())
+                .await?;
+        }
+        write_secret(&device.dir, ACCOUNT_FILE, &account.keys.stored_form())?;
+        names.store(&device.dir)?;
+        let enrolment = account.keys.enrol_device(
+            device.public_keys.clone(),
+            device.node.pairing_endpoint_id(),
+            device.author.clone(),
+        )?;
+        write_secret(&device.dir, ENROLMENT_FILE, &enrolment)?;
+        let mut fleet = Fleet {
+            identity: identity.clone(),
+            key: key.clone(),
+            doc: doc.clone(),
+            kept: Vec::new(),
+            last_sequence: None,
+        };
+        fleet.store_new(&device.dir)?;
+        for record in [
+            FleetRecordInput::Enrolment { enrolment },
+            info_record(),
+            FleetRecordInput::DeviceName {
+                device_id: device.device_id().to_vec(),
+                name: device.name.to_owned(),
+            },
+        ] {
+            fleet.write(device, record).await?;
+        }
+        fleets.push(fleet);
+    }
+
+    let all_named = |read: &FleetReadResult| {
+        read.devices.len() == DEVICES.len()
+            && read
+                .devices
+                .iter()
+                .all(|d| d.name.is_some() && d.info.is_some())
+    };
+    read_until(alice, &mut fleets[0], &names, "every device", all_named).await?;
+    create_vaults(&devices, &mut fleets, &names, &account.keys, shared_keyfile).await?;
+
+    // Each device reads every vault's members, and the others open and keep
+    // their secrets.
+    let settled = |read: &FleetReadResult| {
+        all_named(read)
+            && VAULTS.iter().all(|vault| {
+                read.vaults
+                    .iter()
+                    .any(|v| v.vault_id == vault.id && v.members.len() == vault.members.len())
+            })
+    };
+    for (device, fleet) in devices.iter().zip(fleets.iter_mut()) {
+        let view = read_until(device, fleet, &names, "the vaults' members", settled).await?;
+        let vault_key = DeviceVaultKey::from_stored(read(&device.dir, DEVICE_VAULT_FILE)?)?;
+        // The creator keeps the keyfile it made; the other members open theirs.
+        let opens = |v: &&Vault| v.members.contains(&device.name) && v.members[0] != device.name;
+        for vault in VAULTS.iter().filter(opens) {
+            let ticket = view
+                .secrets
+                .open_ticket(vault.id.to_vec(), device.sync_keys.clone())?;
+            let keyfile_key = view.secrets.open_keyfile_key(
+                vault.id.to_vec(),
+                device.sync_keys.clone(),
+                vault_key.clone(),
+            )?;
+            store_held(&device.dir, vault, &ticket, &keyfile_key)?;
+        }
+        store_fleet(&device.dir, fleet, FIRST_FLEET_EPOCH)?;
+        print_view(device.name, &view, &names, device.device_id());
+    }
+    for device in &devices {
+        device.node.shutdown().await?;
+    }
+    println!("setup: done");
+    Ok(())
+}
+
+/// Each vault's first member creates it, keeping the keyfile it made, and
+/// seals each member its secrets, so `bobs` is known to Bob alone.
+async fn create_vaults(
+    devices: &[Device],
+    fleets: &mut [Fleet],
+    names: &Names,
+    account: &PairingAccountKeys,
+    shared_keyfile: &Path,
+) -> Result<()> {
+    for vault in &VAULTS {
+        let at = creator(vault)?;
+        let (creator, fleet) = (&devices[at], &mut fleets[at]);
+        let vault_doc = creator.node.create_doc().await?;
+        let vault_ticket = creator.node.share_doc(vault_doc.clone(), true).await?;
+        fleet
+            .write(
+                creator,
+                FleetRecordInput::VaultEpoch {
+                    vault_epoch: account.sign_vault_epoch(
+                        vault.id.to_vec(),
+                        unhex(&vault_doc)?,
+                        VAULT_FIRST_EPOCH,
+                    )?,
+                },
+            )
+            .await?;
+        let keyfile = if vault.name == VAULTS[0].name {
+            std::fs::read(shared_keyfile)
+                .with_context(|| format!("reading {}", shared_keyfile.display()))?
+        } else {
+            generate_keyfile()?
+        };
+        store_held(&creator.dir, vault, vault_ticket.as_bytes(), &keyfile)?;
+        let creator_key = DeviceVaultKey::from_stored(read(&creator.dir, DEVICE_VAULT_FILE)?)?;
+        let view = read_until(creator, fleet, names, vault.name, |view| {
+            view.vaults.iter().any(|v| v.vault_id == vault.id)
+        })
+        .await?;
+        for member in vault.members {
+            let secrets = view.secrets.seal_for(
+                vault.id.to_vec(),
+                names.id(member)?,
+                creator.device_id().to_vec(),
+                creator_key.clone(),
+                vault_ticket.as_bytes().to_vec(),
+                keyfile.clone(),
+            )?;
+            fleet
+                .write(creator, FleetRecordInput::VaultSecrets { secrets })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Where in [`DEVICES`] the device that creates `vault` is: its first member.
+fn creator(vault: &Vault) -> Result<usize> {
+    DEVICES
+        .iter()
+        .position(|device| *device == vault.members[0])
+        .with_context(|| format!("{} has no creator", vault.name))
+}
+
+// ─── removing ───────────────────────────────────────────────────────────────
+
+/// Every vault `removed` may hold in `read`, re-keyed by `me`: a new
+/// document and keyfile each, for its members and carried members less the
+/// removed device.
+async fn rekey(
+    me: &Device,
+    read: &FleetReadResult,
+    removed: &[u8],
+    written_off: &[Vec<u8>],
+) -> Result<Vec<RekeyedVaultInput>> {
+    let mut rekeyed = Vec::new();
+    for vault_id in read.succession.vaults_to_rekey(removed.to_vec())? {
+        if written_off.contains(&vault_id) {
+            continue;
+        }
+        let current = read
+            .vaults
+            .iter()
+            .find(|v| v.vault_id == vault_id)
+            .context("a vault to re-key that isn't in the read")?;
+        let doc = me.node.create_doc().await?;
+        rekeyed.push(RekeyedVaultInput {
+            vault_id,
+            ticket: me.node.share_doc(doc, true).await?.into_bytes(),
+            keyfile: generate_keyfile()?,
+            members: current
+                .members
+                .iter()
+                .map(|member| &member.device_id)
+                .chain(&current.carried)
+                .filter(|id| id.as_slice() != removed)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        });
+    }
+    Ok(rekeyed)
+}
+
+/// How `account-remove` runs, beyond which device it removes.
+pub struct RemoveOptions<'a> {
+    /// Where it leaves a ticket for the old document.
+    pub rendezvous: &'a Path,
+    /// The devices whose runs it serves both documents until.
+    pub awaiting: &'a [String],
+    /// Also leave the new document's key and ticket there, for a removed
+    /// device that has them anyway.
+    pub leak: bool,
+    /// Another device removing a device from the same document at once: the
+    /// two plan before either reads the other's entries, then each reads the
+    /// old document until it is told what the other removed.
+    pub race_with: Option<&'a str>,
+    /// Vaults, by name, to write off rather than re-key: the user's
+    /// confirmation that each was only on the removed device.
+    pub written_off: &'a [String],
+}
+
+/// `account-remove`: the device kept in `dir` removes the device named
+/// `removed`, then serves the old and new fleet documents (leaving a ticket
+/// for the old one in the rendezvous) until each awaited device is done. A
+/// refused removal is reported, and nothing is written.
+pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> Result<()> {
+    let names = Names::load(dir)?;
+    let me = names.open(dir).await?;
+    let who = me.name;
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    let mut old = Fleet::open(dir)?;
+    old.open_doc(&me).await?;
+    let old_read = old.read(&me).await?;
+    let removed_id = names.id(removed)?;
+    let written_off = options
+        .written_off
+        .iter()
+        .map(|name| Ok(vault_by_name(name)?.id.to_vec()))
+        .collect::<Result<Vec<_>>>()?;
+
+    let rekeyed = rekey(&me, &old_read, &removed_id, &written_off).await?;
+
+    let new_key = FleetKey::generate()?;
+    let new_doc = me.node.create_doc().await?;
+    let new_ticket = me.node.share_doc(new_doc.clone(), true).await?;
+    let held_before = held(dir)?;
+    let rekeyed_held: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = rekeyed
+        .iter()
+        .map(|v| (v.vault_id.clone(), v.ticket.clone(), v.keyfile.clone()))
+        .collect();
+    let plan = match old_read.succession.plan_removal(
+        read_epoch(dir)?,
+        removed_id,
+        me.sync_keys.clone(),
+        my_key.clone(),
+        account,
+        new_key.clone(),
+        new_ticket.clone().into_bytes(),
+        rekeyed,
+        written_off,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return refused(&me, &error).await,
+    };
+    if let Some(other) = options.race_with {
+        both_planned(options.rendezvous, who, other).await?;
+    }
+
+    // The new document first, whole; then this device's own word in it;
+    // then, with the new fleet and the re-keyed vaults kept, the old
+    // document's keys, successor and tombstone.
+    let mut new = Fleet {
+        identity: old.identity.clone(),
+        key: new_key.clone(),
+        doc: new_doc,
+        kept: Vec::new(),
+        last_sequence: None,
+    };
+    write_batch(&me, &mut new, plan.seal_new_doc(None, now_micros()?)?).await?;
+    let new_read = new.read(&me).await?;
+    let carried = old_read.succession.carry_over(
+        new_read.succession.clone(),
+        me.sync_keys.clone(),
+        Some(my_key),
+        held_before,
+        new.last_sequence,
+        now_micros()?,
+    )?;
+    write_batch(&me, &mut new, carried.sealed).await?;
+    // The device moves over (what it holds of each re-keyed vault, and the
+    // fleet document it reads) only once the tombstone is in: a removal that
+    // stops before then is planned again from the old document. keyhole
+    // doesn't drive that retry; the plan's unit tests do.
+    let old_batch = plan.seal_old_doc(old.last_sequence, now_micros()?)?;
+    write_batch(&me, &mut old, old_batch).await?;
+    for (vault_id, ticket, keyfile) in &rekeyed_held {
+        let vault = VAULTS
+            .iter()
+            .find(|v| v.id == vault_id.as_slice())
+            .context("a re-keyed vault this script doesn't know")?;
+        store_held(dir, vault, ticket, keyfile)?;
+        println!("{who}: re-keyed {}", vault.name);
+    }
+    for name in options.written_off {
+        println!("{who}: wrote off {name}");
+    }
+    println!("{who}: removed {removed} epoch={}", plan.epoch());
+    let view = new.read(&me).await?;
+    store_fleet(dir, &new, plan.epoch())?;
+    print_view(who, &view, &names, me.device_id());
+    if let Some(other) = options.race_with {
+        return race(&me, &mut old, &plan, &names, options.rendezvous, other).await;
+    }
+    let leaked = options.leak.then_some((&new_key, new_ticket.as_str()));
+    serve(
+        &me,
+        dir,
+        &old,
+        &mut new,
+        plan.epoch(),
+        &names,
+        options,
+        leaked,
+    )
+    .await
+}
+
+/// A removal refused, said so: nothing was written.
+async fn refused(me: &Device, error: &AccountFfiError) -> Result<()> {
+    println!(
+        "{}: removal refused reason={}",
+        me.name,
+        kebab(&format!("{error:?}"))
+    );
+    me.node.shutdown().await?;
+    Ok(())
+}
+
+/// Says this racing remover has planned, and waits until `other` has too,
+/// so neither reads the other's entries before planning.
+async fn both_planned(rendezvous: &Path, who: &str, other: &str) -> Result<()> {
+    write_whole(rendezvous, &format!("{who}{PLANNED_SUFFIX}"), b"")?;
+    wait_for_within(
+        rendezvous,
+        &format!("{other}{PLANNED_SUFFIX}"),
+        PEER_RUN_WAIT,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Serves both fleet documents, leaving a ticket for the old one in the
+/// rendezvous (and the new one's key and ticket, if `leaked`), until each
+/// awaited device is done, then reads what they wrote into the new one:
+/// each remaining device's own word and, given the document, a removed
+/// device's writes, refused.
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    me: &Device,
+    dir: &Path,
+    old: &Fleet,
+    new: &mut Fleet,
+    epoch: u64,
+    names: &Names,
+    options: &RemoveOptions<'_>,
+    leaked: Option<(&Arc<FleetKey>, &str)>,
+) -> Result<()> {
+    let who = me.name;
+    let rendezvous = options.rendezvous;
+    let old_ticket = me.node.share_doc(old.doc.clone(), true).await?;
+    write_whole(rendezvous, OLD_TICKET_FILE, old_ticket.as_bytes())?;
+    if let Some((key, ticket)) = leaked {
+        write_whole(rendezvous, LEAKED_KEY_FILE, &key.stored_form())?;
+        write_whole(rendezvous, LEAKED_TICKET_FILE, ticket.as_bytes())?;
+    }
+    for other in options.awaiting {
+        wait_for_within(rendezvous, &format!("{other}{DONE_SUFFIX}"), PEER_RUN_WAIT).await?;
+    }
+    let awaited = options
+        .awaiting
+        .iter()
+        .map(|name| names.id(name))
+        .collect::<Result<Vec<_>>>()?;
+    let view = read_until(me, new, names, "the others' writes", |view| {
+        awaited.iter().all(
+            |id| match view.devices.iter().find(|d| d.enrolment.device_id == *id) {
+                Some(device) => device.info.is_some(),
+                None => {
+                    leaked.is_none()
+                        || view
+                            .refused
+                            .iter()
+                            .any(|r| Some(r.author.as_slice()) == names.author_of(id))
+                }
+            },
+        )
+    })
+    .await?;
+    store_fleet(dir, new, epoch)?;
+    print_view(who, &view, names, me.device_id());
+    write_whole(rendezvous, &format!("{who}{DONE_SUFFIX}"), b"")?;
+    me.node.shutdown().await?;
+    println!("{who}: done");
+    Ok(())
+}
+
+/// Two removals from one document at once, on one of the devices running
+/// them: it reads the old document, with the other device's entries, until
+/// it is told what the other removal removed, and says so.
+async fn race(
+    me: &Device,
+    old: &mut Fleet,
+    plan: &FleetRemovalPlan,
+    names: &Names,
+    rendezvous: &Path,
+    other: &str,
+) -> Result<()> {
+    let who = me.name;
+    let ticket = me.node.share_doc(old.doc.clone(), true).await?;
+    write_whole(
+        rendezvous,
+        &format!("{RACER_TICKET_PREFIX}{who}{TICKET_SUFFIX}"),
+        ticket.as_bytes(),
+    )?;
+    let theirs = String::from_utf8(
+        wait_for_within(
+            rendezvous,
+            &format!("{RACER_TICKET_PREFIX}{other}{TICKET_SUFFIX}"),
+            PEER_RUN_WAIT,
+        )
+        .await?,
+    )?;
+    if me.node.join_doc(theirs, nothing_downloaded()).await? != old.doc {
+        bail!("{who}: the other remover's ticket is for another document");
+    }
+    let view = read_until(me, old, names, "the other removal", |view| {
+        matches!(
+            plan.raced(view.succession.clone()),
+            Ok(Some(FleetRemovalRace::AlsoRemoved { .. }))
+        )
+    })
+    .await?;
+    let Some(FleetRemovalRace::AlsoRemoved { devices }) = plan.raced(view.succession)? else {
+        bail!("{who}: the race went unread");
+    };
+    let mut also: Vec<&str> = devices.iter().map(|id| names.device(id)).collect();
+    also.sort_unstable();
+    println!("{who}: removal raced also-removed={}", also.join(","));
+    finish(me, rendezvous, other).await
+}
+
+// ─── following ──────────────────────────────────────────────────────────────
+
+/// Joins the old fleet document again through the ticket the device running
+/// the removal left in `rendezvous`.
+async fn rejoin_old(device: &Device, fleet: &Fleet, rendezvous: &Path) -> Result<()> {
+    let ticket =
+        String::from_utf8(wait_for_within(rendezvous, OLD_TICKET_FILE, PEER_RUN_WAIT).await?)?;
+    let doc = device.node.join_doc(ticket, nothing_downloaded()).await?;
+    if doc != fleet.doc {
+        bail!(
+            "{}: the old fleet ticket is for another document",
+            device.name
+        );
+    }
+    Ok(())
+}
+
+/// `account-follow`: the device kept in `dir` reads the old fleet document
+/// (through the ticket in `rendezvous`) until it names a successor, follows
+/// it, carries its word over, opens what it was sealed of re-keyed vaults
+/// and stores the new fleet in place of the old. `locked`: without its vault
+/// key, as a locked device follows. `written_off`: vaults, by name, the
+/// removal writes off, which the new document no longer has.
+pub async fn follow(
+    dir: &Path,
+    rendezvous: &Path,
+    serving: &str,
+    locked: bool,
+    written_off: &[String],
+) -> Result<()> {
+    let names = Names::load(dir)?;
+    let me = names.open(dir).await?;
+    let who = me.name;
+    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    let accepted = read_epoch(dir)?;
+    let mut old = Fleet::open(dir)?;
+    rejoin_old(&me, &old, rendezvous).await?;
+    // The tombstone, the successor and this device's key and ticket are
+    // written together, and sync across one by one.
+    let old_read = read_until(&me, &mut old, &names, "a successor it opens", |view| {
+        !view.removed.is_empty()
+            && view
+                .succession
+                .follow(accepted, me.sync_keys.clone())
+                .is_ok()
+    })
+    .await?;
+    print_view(who, &old_read, &names, me.device_id());
+    if locked {
+        println!("{who}: locked");
+    }
+    let followed = old_read.succession.follow(accepted, me.sync_keys.clone())?;
+    let ticket = String::from_utf8(followed.ticket.clone())?;
+    let doc = me.node.join_doc(ticket, nothing_downloaded()).await?;
+    if unhex(&doc)? != followed.doc_id {
+        bail!("{who}: the successor's ticket is for another document");
+    }
+    println!("{who}: followed epoch={}", followed.epoch);
+    let mut new = Fleet {
+        identity: old.identity.clone(),
+        key: followed.key.clone(),
+        doc,
+        kept: Vec::new(),
+        last_sequence: None,
+    };
+    let me_id = me.device_id().to_vec();
+    let new_read = read_until(&me, &mut new, &names, "the new document", |view| {
+        view.epoch == Some(followed.epoch)
+            && view.devices.iter().any(|d| d.enrolment.device_id == me_id)
+            && view.vaults.len() + written_off.len() == old_read.vaults.len()
+            && view
+                .vaults
+                .iter()
+                .all(|v| !v.members.is_empty() || !v.carried.is_empty())
+    })
+    .await?;
+    let carried = old_read.succession.carry_over(
+        new_read.succession.clone(),
+        me.sync_keys.clone(),
+        (!locked).then(|| my_key.clone()),
+        held(dir)?,
+        None,
+        now_micros()?,
+    )?;
+    for vault in &carried.not_resealed {
+        println!("{who}: not resealed {}", vault_named(vault));
+    }
+    write_batch(&me, &mut new, carried.sealed).await?;
+    let view = new.read(&me).await?;
+    store_opened(dir, who, &me, &view, (!locked).then_some(&my_key))?;
+    store_fleet(dir, &new, followed.epoch)?;
+    print_view(who, &view, &names, me.device_id());
+    finish(&me, rendezvous, serving).await
+}
+
+/// Opens what this device was sealed of each vault at its current epoch and
+/// stores what differs from what it holds: the ticket with its relay key,
+/// the keyfile key with its vault key (`vault_key`, once unlocked).
+fn store_opened(
+    dir: &Path,
+    who: &str,
+    me: &Device,
+    view: &FleetReadResult,
+    vault_key: Option<&Arc<DeviceVaultKey>>,
+) -> Result<()> {
+    for vault in &VAULTS {
+        let Ok(ticket) = view
+            .secrets
+            .open_ticket(vault.id.to_vec(), me.sync_keys.clone())
+        else {
+            continue;
+        };
+        let ticket_file = vault_file(vault, TICKET_SUFFIX);
+        if dir.join(&ticket_file).exists() && read(dir, &ticket_file)? == ticket {
+            continue;
+        }
+        write_whole(dir, &ticket_file, &ticket)?;
+        let keyfile_key = vault_key.map(|key| {
+            view.secrets
+                .open_keyfile_key(vault.id.to_vec(), me.sync_keys.clone(), key.clone())
+        });
+        if let Some(keyfile_key) = keyfile_key.transpose()? {
+            write_whole(dir, &vault_file(vault, KEYFILE_SUFFIX), &keyfile_key)?;
+        }
+        println!(
+            "{who}: opened {} ticket=yes keyfile-key={}",
+            vault.name,
+            yes(vault_key.is_some()),
+        );
+    }
+    Ok(())
+}
+
+/// `account-removal-unlock`: the device kept in `dir`, unlocked after it
+/// followed locked, opens the keyfile keys of re-keyed vaults it was sealed
+/// and seals itself, from its own store, the secrets of each vault it holds
+/// that it isn't a member of at the vault's current epoch.
+pub async fn unlock(dir: &Path) -> Result<()> {
+    let names = Names::load(dir)?;
+    let me = names.open(dir).await?;
+    let who = me.name;
+    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    let epoch = read_epoch(dir)?;
+    let mut fleet = Fleet::open(dir)?;
+    fleet.open_doc(&me).await?;
+    let view = fleet.read(&me).await?;
+    for vault in &VAULTS {
+        match view
+            .secrets
+            .open_keyfile_key(vault.id.to_vec(), me.sync_keys.clone(), my_key.clone())
+        {
+            Ok(key) => {
+                let keyfile = vault_file(vault, KEYFILE_SUFFIX);
+                if read(dir, &keyfile)? != key {
+                    write_whole(dir, &keyfile, &key)?;
+                    println!("{who}: opened {} keyfile-key=yes", vault.name);
+                }
+            }
+            Err(AccountFfiError::VaultSecretsNotOpened) => {
+                let Some(held) = held(dir)?.into_iter().find(|h| h.vault_id == vault.id) else {
+                    continue;
+                };
+                let secrets = view.secrets.seal_for(
+                    vault.id.to_vec(),
+                    me.device_id().to_vec(),
+                    me.device_id().to_vec(),
+                    my_key.clone(),
+                    held.ticket,
+                    held.keyfile,
+                )?;
+                fleet
+                    .write(&me, FleetRecordInput::VaultSecrets { secrets })
+                    .await?;
+                println!("{who}: resealed {}", vault.name);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let view = fleet.read(&me).await?;
+    store_fleet(dir, &fleet, epoch)?;
+    print_view(who, &view, &names, me.device_id());
+    me.node.shutdown().await?;
+    Ok(())
+}
+
+// ─── removed ────────────────────────────────────────────────────────────────
+
+/// `account-removed-watch`: the device kept in `dir` reads the old fleet
+/// document (through the ticket in `rendezvous`) until it is removed, says
+/// so, and can't follow. It writes once more anyway, which its own read
+/// refuses. `leaked`: it is handed the new document's key and ticket too
+/// (from `rendezvous`), reads it, opens nothing of it, writes there, and
+/// copies the entries of `serving`, the device running the removal, from
+/// the old document into it verbatim.
+pub async fn removed_watch(
+    dir: &Path,
+    rendezvous: &Path,
+    serving: &str,
+    leaked: bool,
+) -> Result<()> {
+    let names = Names::load(dir)?;
+    let me = names.open(dir).await?;
+    let who = me.name;
+    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    let mut old = Fleet::open(dir)?;
+    rejoin_old(&me, &old, rendezvous).await?;
+    let me_id = me.device_id().to_vec();
+    let view = read_until(&me, &mut old, &names, "its removal", |view| {
+        view.removed.contains(&me_id) && view.successor_epoch.is_some()
+    })
+    .await?;
+    print_view(who, &view, &names, &me_id);
+    println!("{who}: this device was removed; it stops syncing");
+    match view
+        .succession
+        .follow(read_epoch(dir)?, me.sync_keys.clone())
+    {
+        Ok(_) => bail!("{who}: a removed device followed the account"),
+        Err(error) => println!(
+            "{who}: follow refused reason={}",
+            kebab(&format!("{error:?}"))
+        ),
+    }
+    old.write(&me, info_record()).await?;
+    let view = old.read(&me).await?;
+    let reasons: BTreeSet<String> = view
+        .refused
+        .iter()
+        .filter(|r| r.author == me.author)
+        .map(|r| kebab(&format!("{:?}", r.reason)))
+        .collect();
+    for reason in reasons {
+        println!("{who}: own writes refused reason={reason}");
+    }
+
+    if leaked {
+        use_leaked(&me, &old, &names, rendezvous, serving, &my_key).await?;
+    }
+    finish(&me, rendezvous, serving).await
+}
+
+/// A removed device handed the new fleet document's key and ticket anyway
+/// (from `rendezvous`): it reads the document, opens nothing of it, writes
+/// there, and copies `serving`'s entries from the old document into it
+/// verbatim.
+async fn use_leaked(
+    me: &Device,
+    old: &Fleet,
+    names: &Names,
+    rendezvous: &Path,
+    serving: &str,
+    my_key: &Arc<DeviceVaultKey>,
+) -> Result<()> {
+    let who = me.name;
+    let key = FleetKey::from_stored(wait_for(rendezvous, LEAKED_KEY_FILE).await?)?;
+    let ticket = String::from_utf8(wait_for(rendezvous, LEAKED_TICKET_FILE).await?)?;
+    let doc = me.node.join_doc(ticket, nothing_downloaded()).await?;
+    let mut new = Fleet {
+        identity: old.identity.clone(),
+        key,
+        doc,
+        kept: Vec::new(),
+        last_sequence: None,
+    };
+    let view = read_until(me, &mut new, names, "the leaked document", |view| {
+        view.epoch.is_some() && !view.vaults.is_empty()
+    })
+    .await?;
+    println!("{who}: read the leaked document");
+    for vault in &view.vaults {
+        let ticket = view
+            .secrets
+            .open_ticket(vault.vault_id.clone(), me.sync_keys.clone())
+            .is_ok();
+        let keyfile_key = view
+            .secrets
+            .open_keyfile_key(vault.vault_id.clone(), me.sync_keys.clone(), my_key.clone())
+            .is_ok();
+        println!(
+            "{who}: opened {} ticket={} keyfile-key={}",
+            vault_named(&vault.vault_id),
+            yes(ticket),
+            yes(keyfile_key),
+        );
+    }
+    new.write(me, info_record()).await?;
+    // The device running the removal's old-document entries, copied.
+    let mut copied = 0;
+    for entry in me.node.list_entries(old.doc.clone()).await? {
+        if names.author(&unhex(&entry.author)?) != serving {
+            continue;
+        }
+        let value = me
+            .node
+            .fetch_checked_blob(
+                old.doc.clone(),
+                entry.hash_hex,
+                keys_ffi::fleet_entry_max_bytes(),
+            )
+            .await?;
+        me.node.set_entry(new.doc.clone(), entry.key, value).await?;
+        copied += 1;
+    }
+    println!("{who}: copied {copied} entries from the old document");
+    Ok(())
+}
+
+// ─── reading back ───────────────────────────────────────────────────────────
+
+/// `account-removal-read`: the fleet as the device kept in `dir` holds it,
+/// read by a fresh process from its own stores, with its accepted epoch and
+/// whether its stored ticket for each vault it holds is for the vault's
+/// current document. `forget_kept` reads without what the last read kept.
+pub async fn read_back(dir: &Path, forget_kept: bool) -> Result<()> {
+    let names = Names::load(dir)?;
+    let me = names.open(dir).await?;
+    let mut fleet = Fleet::open(dir)?;
+    if forget_kept {
+        fleet.kept.clear();
+        println!("reopened: forgets what it kept");
+    }
+    fleet.open_doc(&me).await?;
+    let view = fleet.read(&me).await?;
+    println!("reopened: accepted epoch={}", read_epoch(dir)?);
+    print_view("reopened", &view, &names, me.device_id());
+    for held in held(dir)? {
+        let current = view
+            .vaults
+            .iter()
+            .find(|v| v.vault_id == held.vault_id)
+            .is_some_and(|v| {
+                write_ticket_document(&held.ticket).is_some_and(|doc| doc.as_slice() == v.doc_id)
+            });
+        println!(
+            "reopened: holds {} current={}",
+            vault_named(&held.vault_id),
+            yes(current),
+        );
+    }
+    me.node.shutdown().await?;
+    Ok(())
+}

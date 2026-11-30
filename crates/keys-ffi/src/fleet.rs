@@ -27,8 +27,8 @@ use std::sync::Arc;
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::record::VAULT_ID_BYTES;
 use keys_account::fleet::{
-    self, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, FleetRefused, Holding,
-    MemberState, RecordError, SealError, Setting, Tombstone, VaultEpoch, VaultLook,
+    self, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, FleetRefused, FleetVault,
+    Holding, MemberState, RecordError, SealError, Setting, Tombstone, VaultEpoch, VaultLook,
 };
 use keys_account::statement::FleetKind;
 use keys_pairing as kp;
@@ -40,6 +40,7 @@ use crate::account::{
 use crate::last_copy::FleetCopies;
 use crate::pairing::PairingAccountKeys;
 use crate::people::{FleetInviteKnock, FleetPeople, PersonInput};
+use crate::removal::FleetSuccession;
 use crate::vault_secrets::FleetVaultSecrets;
 
 impl From<RecordError> for AccountFfiError {
@@ -121,6 +122,11 @@ impl FleetKey {
 
     pub(crate) fn inner(&self) -> &kp::FleetKey {
         &self.inner
+    }
+
+    /// The key the sync service holds, shared back.
+    pub(crate) fn from_shared(inner: Arc<kp::FleetKey>) -> Arc<Self> {
+        Arc::new(Self { inner })
     }
 
     /// The key itself, shared: for the sync service, which seals and reads
@@ -526,6 +532,14 @@ pub struct FleetVaultRecord {
     /// The vault's members, in ascending order of device id: the devices
     /// written its secrets at its current epoch.
     pub members: Vec<FleetVaultMember>,
+    /// Current devices the account carried into this fleet document as able
+    /// to hold the vault, in ascending order of device id: members before
+    /// the account last moved to a new document, which may not have sealed
+    /// themselves the vault here yet (one locked since). This only widens
+    /// what removing a device re-keys ([`FleetSuccession::vaults_to_rekey`]);
+    /// whom a re-key seals the vault to stays the user's choice, made from
+    /// outside the fleet, never this list.
+    pub carried: Vec<Vec<u8>>,
 }
 
 /// One of the account's settings.
@@ -619,6 +633,16 @@ pub struct FleetReadResult {
     /// Store these, and pass them back in with the next read.
     pub kept: Vec<FleetEntryRecord>,
     pub refused: Vec<FleetRefusalRecord>,
+    /// This document's fleet epoch, from the account's record that names
+    /// it; `None` if that isn't here: the account's first document (epoch
+    /// 0), or one whose record hasn't reached this read yet. The device
+    /// knows which from the epoch it accepted.
+    pub epoch: Option<u64>,
+    /// The epoch of the document the account moved on to, if it has: follow
+    /// it with [`FleetSuccession::follow`].
+    pub successor_epoch: Option<u64>,
+    /// This read, for removing a device and following the account on.
+    pub succession: Arc<FleetSuccession>,
 }
 
 /// Reads fleet document `doc_id` of the account whose identity key is
@@ -656,19 +680,17 @@ pub fn read_fleet(
             }),
         }
     }
-    let mut result = FleetReadResult::from(fleet::read_fleet(
-        &identity,
-        &fleet_key.inner,
-        &doc_id,
-        readable,
-    ));
+    let read = fleet::read_fleet(&identity, &fleet_key.inner, &doc_id, readable);
+    let mut result = FleetReadResult::from_read(read, fleet_key);
     result.refused.extend(not_authors);
     Ok(result)
 }
 
-impl From<FleetRead> for FleetReadResult {
-    fn from(fleet_read: FleetRead) -> Self {
+impl FleetReadResult {
+    /// What `fleet_read`, made with `key`, shows.
+    pub(crate) fn from_read(fleet_read: FleetRead, key: Arc<FleetKey>) -> Self {
         let view = fleet_read.view;
+        let succession = FleetSuccession::new(view.clone(), key);
         Self {
             devices: view
                 .devices
@@ -684,56 +706,7 @@ impl From<FleetRead> for FleetReadResult {
                 })
                 .collect(),
             removed: view.removed.iter().map(|id| id.to_vec()).collect(),
-            vaults: view
-                .vaults
-                .iter()
-                .map(|vault| FleetVaultRecord {
-                    vault_id: vault.vault_id.to_vec(),
-                    epoch: vault.epoch,
-                    doc_id: vault.doc_id.to_vec(),
-                    look: vault.look.as_ref().map(|look| {
-                        let [red, green, blue] = look.colour;
-                        FleetVaultLook {
-                            name: look.name.clone(),
-                            icon: look.icon.clone(),
-                            colour_rgb: u32::from_be_bytes([0, red, green, blue]),
-                        }
-                    }),
-                    holdings: vault
-                        .holdings
-                        .iter()
-                        .map(|(device, holding)| FleetHoldingRecord {
-                            device_id: device.to_vec(),
-                            epoch: holding.epoch,
-                            doc_id: holding.doc_id.to_vec(),
-                            has_secrets: holding.has_secrets,
-                            own_head: holding.own_head.map(|head| head.to_vec()),
-                            peer_heads: holding
-                                .peer_heads
-                                .iter()
-                                .map(|(peer, head)| PeerHead {
-                                    device_id: peer.to_vec(),
-                                    head_hash: head.to_vec(),
-                                })
-                                .collect(),
-                            released: holding.released,
-                        })
-                        .collect(),
-                    members: vault
-                        .members
-                        .iter()
-                        .map(|member| FleetVaultMember {
-                            device_id: member.device_id.to_vec(),
-                            sealers: member
-                                .sealed
-                                .iter()
-                                .map(|(sealer, _)| sealer.to_vec())
-                                .collect(),
-                            state: vault.state_of(member).into(),
-                        })
-                        .collect(),
-                })
-                .collect(),
+            vaults: view.vaults.iter().map(FleetVaultRecord::from).collect(),
             settings: view
                 .settings
                 .iter()
@@ -764,6 +737,61 @@ impl From<FleetRead> for FleetReadResult {
                     reason: refusal.reason.into(),
                 })
                 .collect(),
+            epoch: view.epoch,
+            successor_epoch: view.successor.map(|successor| successor.epoch()),
+            succession,
+        }
+    }
+}
+
+impl From<&FleetVault> for FleetVaultRecord {
+    fn from(vault: &FleetVault) -> Self {
+        Self {
+            vault_id: vault.vault_id.to_vec(),
+            epoch: vault.epoch,
+            doc_id: vault.doc_id.to_vec(),
+            look: vault.look.as_ref().map(|look| {
+                let [red, green, blue] = look.colour;
+                FleetVaultLook {
+                    name: look.name.clone(),
+                    icon: look.icon.clone(),
+                    colour_rgb: u32::from_be_bytes([0, red, green, blue]),
+                }
+            }),
+            holdings: vault
+                .holdings
+                .iter()
+                .map(|(device, holding)| FleetHoldingRecord {
+                    device_id: device.to_vec(),
+                    epoch: holding.epoch,
+                    doc_id: holding.doc_id.to_vec(),
+                    has_secrets: holding.has_secrets,
+                    own_head: holding.own_head.map(|head| head.to_vec()),
+                    peer_heads: holding
+                        .peer_heads
+                        .iter()
+                        .map(|(peer, head)| PeerHead {
+                            device_id: peer.to_vec(),
+                            head_hash: head.to_vec(),
+                        })
+                        .collect(),
+                    released: holding.released,
+                })
+                .collect(),
+            members: vault
+                .members
+                .iter()
+                .map(|member| FleetVaultMember {
+                    device_id: member.device_id.to_vec(),
+                    sealers: member
+                        .sealed
+                        .iter()
+                        .map(|(sealer, _)| sealer.to_vec())
+                        .collect(),
+                    state: vault.state_of(member).into(),
+                })
+                .collect(),
+            carried: vault.carried.iter().map(|device| device.to_vec()).collect(),
         }
     }
 }

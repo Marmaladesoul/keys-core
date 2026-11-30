@@ -1,0 +1,15 @@
+(* Weakened: HPKE base mode, so anyone who knows a member's relay public
+   key can seal it a key and ticket. The successor check still binds. *)
+
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+  successorBound(old, e, c, s, m).
+
+letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
+  kdf(exp(recipient, ephemeral), absent, exp(g, ephemeral), recipient, absent, info).
+
+letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
+  kdf(exp(enc, recipient), absent, enc, exp(g, recipient), absent, info).
+
+letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).
+
+letfun nextKey(old: bitstring, fresh: bitstring) = fresh.

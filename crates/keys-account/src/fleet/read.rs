@@ -53,6 +53,18 @@
 //! - **Secrets made moot aren't kept:** those at an epoch below the vault's,
 //!   which can't open its current document, and those for a removed device.
 //!
+//! And the fleet document's successors' ([`super::successor`]):
+//! - **A document's own epoch** is the epoch of the account's successor
+//!   record that names it under its own fleet key; the account's first
+//!   document, which none names, is epoch 0.
+//! - **The successor** is the highest (by epoch, then check) of the
+//!   account's successor records leaving this document, the same one on
+//!   every reader that has them all; a device follows it only to a key and
+//!   document it names, and
+//!   only above every fleet epoch it has accepted
+//!   ([`FleetView::open_successor`]).
+//! - **A removed device's successor secrets aren't kept.**
+//!
 //! And the People index's ([`super::people`]):
 //! - **A Person's state follows from their records**, in this order: a pin
 //!   makes them connected, whatever else there is (of two pins, the later
@@ -86,9 +98,11 @@ use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
 use super::secrets::{EpochBinding, VaultSecrets};
+use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
 use crate::statement::{DOC_ID_BYTES, Placement, Statement, StatementError, StatementKind};
 use crate::vault_head::Roster;
+use keys_pairing::fleet_key::SUCCESSOR_CHECK_BYTES;
 
 /// An entry of the fleet document, as the document layer gives it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -173,6 +187,29 @@ pub struct FleetVault {
     pub holdings: Vec<(DeviceId, Holding)>,
     /// The vault's members, in ascending order of device id.
     pub members: Vec<VaultMember>,
+    /// Current devices some current device sealed the vault's secrets for
+    /// above its epoch, and their sealers, each with the epoch (and its
+    /// document) it was sealed
+    /// at, in ascending order of device: the record of that epoch may not
+    /// have reached this reader, so they may hold it.
+    pub sealed_ahead: Vec<(DeviceId, EpochBinding)>,
+    /// Current devices the account's carried members name for the vault's
+    /// epoch, or above it, in ascending order: devices that were members
+    /// before the account last moved to a new fleet document, and may not
+    /// have sealed themselves the vault here yet.
+    pub carried: Vec<DeviceId>,
+}
+
+/// A vault a read's entries name without its epoch record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnindexedVault {
+    pub vault_id: VaultId,
+    /// The devices that wrote those entries, ascending.
+    pub written_by: Vec<DeviceId>,
+    /// The current devices the entries say may hold it (sealed it, were
+    /// sealed it, are carried for it, or say they hold its secrets),
+    /// ascending.
+    pub names: Vec<DeviceId>,
 }
 
 /// Why a vault's keyfile key isn't taken for a device.
@@ -188,6 +225,44 @@ pub enum KeyfileKeyRefused {
 }
 
 impl FleetVault {
+    /// Whether `device` may hold this vault's secrets: it is one of the
+    /// [`holders`](Self::holders) at the vault's epoch, or was sealed them
+    /// above it. What removing it re-keys.
+    #[must_use]
+    pub fn may_hold(&self, device: &DeviceId) -> bool {
+        self.holders().contains(device)
+            || self.sealed_ahead.iter().any(|(ahead, _)| ahead == device)
+    }
+
+    /// The current devices that may hold this vault's secrets at its epoch:
+    /// its members, the devices that sealed them theirs (a sealer knows what
+    /// it sealed), the devices that say they hold the secrets, and the
+    /// account's carried members.
+    ///
+    /// Each of those rests on a record its own device could replace, so a
+    /// device that means to keep a vault can drop out of this set before it
+    /// is removed; see the crate's known security limitations.
+    #[must_use]
+    pub fn holders(&self) -> BTreeSet<DeviceId> {
+        let mut holders = BTreeSet::new();
+        for member in &self.members {
+            holders.insert(member.device_id);
+            holders.extend(member.sealed.iter().map(|(sealer, _)| *sealer));
+        }
+        holders.extend(
+            self.holdings
+                .iter()
+                .filter(|(_, holding)| {
+                    holding.has_secrets
+                        && holding.epoch == self.epoch
+                        && holding.doc_id == self.doc_id
+                })
+                .map(|(holder, _)| *holder),
+        );
+        holders.extend(self.carried.iter().copied());
+        holders
+    }
+
     /// Where `device` stands as a member, from what it says it holds, or
     /// `None` if it isn't a member.
     #[must_use]
@@ -296,6 +371,50 @@ impl FleetVault {
     }
 }
 
+/// The vaults `kept` entries name (a device's secrets for one, carried
+/// members of one, a holding of its secrets) that no epoch record in
+/// `epochs` does, ascending, each with who wrote those entries and the
+/// current devices they name.
+fn unindexed(
+    kept: &[Opened],
+    epochs: &BTreeMap<VaultId, VaultEpoch>,
+    roster: &BTreeMap<DeviceId, DeviceEnrolment>,
+) -> Vec<UnindexedVault> {
+    let mut vaults: BTreeMap<VaultId, (BTreeSet<DeviceId>, BTreeSet<DeviceId>)> = BTreeMap::new();
+    for o in kept {
+        let (vault, named_here): (VaultId, Vec<DeviceId>) = match &o.record {
+            FleetRecord::VaultSecrets(secrets) => {
+                (secrets.vault_id(), vec![secrets.member(), o.signer])
+            }
+            FleetRecord::CarriedMembers(carried) => {
+                (carried.vault_id(), carried.members().to_vec())
+            }
+            FleetRecord::Holding(holding) if holding.has_secrets && !holding.released => {
+                (holding.vault_id, vec![o.signer])
+            }
+            _ => continue,
+        };
+        if epochs.contains_key(&vault) {
+            continue;
+        }
+        let (written_by, named) = vaults.entry(vault).or_default();
+        written_by.insert(o.signer);
+        named.extend(
+            named_here
+                .into_iter()
+                .filter(|device| roster.contains_key(device)),
+        );
+    }
+    vaults
+        .into_iter()
+        .map(|(vault_id, (written_by, names))| UnindexedVault {
+            vault_id,
+            written_by: written_by.into_iter().collect(),
+            names: names.into_iter().collect(),
+        })
+        .collect()
+}
+
 /// Where a member stands, from its holding at the vault's current epoch.
 pub(super) fn held_state(holding: &Holding) -> MemberState {
     if holding.released {
@@ -385,12 +504,37 @@ pub struct SpentInvite {
 /// What the account looks like.
 #[derive(Debug, Clone)]
 pub struct FleetView {
+    /// The document read.
+    pub doc_id: [u8; DOC_ID_BYTES],
+    /// This document's fleet epoch, from the account's successor record that
+    /// names it; `None` if no such record is here: the account's first
+    /// document, which none names (its epoch is 0), or a document whose
+    /// record hasn't reached this reader. Only the device knows which: it
+    /// holds the epoch it accepted.
+    pub epoch: Option<u64>,
+    /// Where the account went next, if it has moved on from this document:
+    /// of the successors to this document, the highest by epoch, then check.
+    pub successor: Option<FleetSuccessor>,
+    /// Each current device's secrets for that successor, by the device that
+    /// sealed them, ascending by sealer then member.
+    pub successor_secrets: Vec<(DeviceId, SuccessorSecrets)>,
+    /// Every record the account identity key made that a reader keeps, a
+    /// removed device's enrolment included: what a device replacing the
+    /// document copies into the new one.
+    pub account_records: Vec<FleetRecord>,
     /// Current devices, in ascending order of device id.
     pub devices: Vec<FleetDevice>,
     /// Removed devices' ids, ascending.
     pub removed: Vec<DeviceId>,
     /// Vaults with an epoch, in ascending order of vault id.
     pub vaults: Vec<FleetVault>,
+    /// Vaults no epoch record here names that a kept entry does (a device's
+    /// secrets for one, the account's carried members of one, or a holding
+    /// of its secrets), ascending: the vault's epoch record hasn't reached
+    /// this reader, or (from a device that means to hold a removal up)
+    /// there is no such vault. A removal run from such a read would leave
+    /// the vault behind, so it is refused unless the vault is written off.
+    pub unindexed: Vec<UnindexedVault>,
     /// Settings, in ascending order of name.
     pub settings: Vec<FleetSetting>,
     /// The People index.
@@ -408,6 +552,94 @@ pub struct PeopleIndex {
     /// Current devices' issued invites that a Person's state has made moot,
     /// ascending.
     pub spent_invites: Vec<SpentInvite>,
+}
+
+/// Why a device doesn't follow the account's successor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SuccessorRefused {
+    /// The document names no successor above its own epoch.
+    #[error("the account hasn't moved on from this document")]
+    NoSuccessor,
+    /// The successor's epoch isn't above the highest fleet epoch the device
+    /// has accepted: an older move, shown again.
+    #[error("the successor's epoch {epoch} isn't above the accepted {accepted}")]
+    Stale { epoch: u64, accepted: u64 },
+    /// Nothing sealed for the device opens to the key and document the
+    /// successor names.
+    #[error("nothing sealed for this device opens to the successor")]
+    NothingOpens,
+}
+
+/// The account's new fleet document, as a device follows it: its epoch, its
+/// id, its fleet key and its write ticket.
+pub struct FollowedSuccessor {
+    pub epoch: u64,
+    pub doc_id: [u8; DOC_ID_BYTES],
+    pub key: FleetKey,
+    pub ticket: Zeroizing<Vec<u8>>,
+}
+
+/// The write ticket gives write access to the document, so it isn't shown.
+impl std::fmt::Debug for FollowedSuccessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FollowedSuccessor")
+            .field("epoch", &self.epoch)
+            .field("doc_id", &self.doc_id)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FleetView {
+    /// Whether `device` has been removed from the account.
+    #[must_use]
+    pub fn is_removed(&self, device: &DeviceId) -> bool {
+        self.removed.contains(device)
+    }
+
+    /// The account's new fleet document for this device, `me`, which has
+    /// accepted fleet epochs up to `accepted_epoch`: from the first of its
+    /// successor secrets (from current devices) that opens to a key and a
+    /// write ticket, as `write_document` reads a ticket (the document it
+    /// gives write access to, if any), that the successor names together.
+    ///
+    /// # Errors
+    /// [`SuccessorRefused::NoSuccessor`] if there is none,
+    /// [`SuccessorRefused::Stale`] if its epoch isn't above
+    /// `accepted_epoch`, [`SuccessorRefused::NothingOpens`] if nothing
+    /// sealed for `me` opens to what it names.
+    pub fn open_successor(
+        &self,
+        accepted_epoch: u64,
+        me: &DeviceSyncKeys,
+        write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    ) -> Result<FollowedSuccessor, SuccessorRefused> {
+        let successor = self.successor.ok_or(SuccessorRefused::NoSuccessor)?;
+        if successor.epoch() <= accepted_epoch {
+            return Err(SuccessorRefused::Stale {
+                epoch: successor.epoch(),
+                accepted: accepted_epoch,
+            });
+        }
+        self.successor_secrets
+            .iter()
+            .find_map(|(sealer, secrets)| {
+                let sealer = self
+                    .devices
+                    .iter()
+                    .find(|device| device.enrolment.device_id() == *sealer)?;
+                let (key, ticket) =
+                    secrets.open(&self.doc_id, &successor, me, &sealer.enrolment)?;
+                let doc_id = write_document(&ticket)?;
+                successor.names(&key, &doc_id).then_some(FollowedSuccessor {
+                    epoch: successor.epoch(),
+                    doc_id,
+                    key,
+                    ticket,
+                })
+            })
+            .ok_or(SuccessorRefused::NothingOpens)
+    }
 }
 
 impl PeopleIndex {
@@ -534,13 +766,15 @@ pub fn read_fleet(
     // A removed device's enrolment counts for nothing, but is kept (one per
     // slot, the least entry) so its ids stay spent even once the document's
     // copy is gone: the removed device could delete that itself.
-    let mut spent: BTreeMap<Vec<u8>, FleetEntry> = BTreeMap::new();
+    let mut spent: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
     for o in &opened {
         if let FleetRecord::Enrolment(enrolment) = &o.record
             && removed.contains(&enrolment.device_id())
-            && spent.get(&o.entry.key).is_none_or(|kept| o.entry < *kept)
+            && spent
+                .get(&o.entry.key)
+                .is_none_or(|kept| o.entry < kept.entry)
         {
-            spent.insert(o.entry.key.clone(), o.entry.clone());
+            spent.insert(o.entry.key.clone(), o.clone());
         }
     }
     let roster_devices: BTreeMap<DeviceId, DeviceEnrolment> = opened
@@ -570,11 +804,28 @@ pub fn read_fleet(
         .into_iter()
         .filter(|o| !moot.makes_moot(&o.record))
         .collect();
-    let view = view(&kept_opened, roster_devices, removed, spent_invites);
+    let mut account_records: Vec<FleetRecord> = kept_opened
+        .iter()
+        .chain(spent.values())
+        .filter(|o| o.record.is_the_accounts())
+        .map(|o| o.record.clone())
+        .collect();
+    account_records.sort_by_cached_key(FleetRecord::slot);
+    let view = view(
+        &kept_opened,
+        roster_devices,
+        removed,
+        spent_invites,
+        Successors {
+            doc_id: *doc_id,
+            own_check: fleet_key.successor_check(doc_id),
+            account_records,
+        },
+    );
     let mut kept: Vec<FleetEntry> = kept_opened
         .into_iter()
-        .map(|o| o.entry)
         .chain(spent.into_values())
+        .map(|o| o.entry)
         .collect();
     kept.sort();
     FleetRead {
@@ -776,12 +1027,74 @@ fn latest<'a, T>(candidates: impl Iterator<Item = (&'a Opened, T)>) -> Option<T>
         .map(|(_, record)| record)
 }
 
+/// What the view needs to say where the account went.
+struct Successors {
+    doc_id: [u8; DOC_ID_BYTES],
+    /// The check that names the document read under the key it was read
+    /// with.
+    own_check: [u8; SUCCESSOR_CHECK_BYTES],
+    account_records: Vec<FleetRecord>,
+}
+
+/// This document's epoch, its successor and that successor's secrets from
+/// current devices, from what is kept. A successor counts only in the
+/// document it leaves: one copied into any other (a later document's, put
+/// back into an earlier one) is no successor there.
+fn successor_view(
+    kept: &[Opened],
+    roster_devices: &BTreeMap<DeviceId, DeviceEnrolment>,
+    doc_id: &[u8; DOC_ID_BYTES],
+    own_check: &[u8; SUCCESSOR_CHECK_BYTES],
+) -> (
+    Option<u64>,
+    Option<FleetSuccessor>,
+    Vec<(DeviceId, SuccessorSecrets)>,
+) {
+    let all_successors = || {
+        kept.iter().filter_map(|o| match &o.record {
+            FleetRecord::FleetSuccessor(successor) => Some(*successor),
+            _ => None,
+        })
+    };
+    let epoch = all_successors()
+        .filter(|successor| successor.check() == *own_check)
+        .map(|own| own.epoch())
+        .max();
+    let successor = all_successors()
+        .filter(|successor| successor.leaves(doc_id))
+        .max_by_key(|successor| (successor.epoch(), successor.check()));
+    let mut successor_secrets: Vec<(DeviceId, SuccessorSecrets)> = successor
+        .map(|successor| {
+            kept.iter()
+                .filter_map(|o| match &o.record {
+                    FleetRecord::SuccessorSecrets(secrets)
+                        if secrets.is_for(&successor) && roster_devices.contains_key(&o.signer) =>
+                    {
+                        Some((o.signer, secrets.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    successor_secrets.sort_by_key(|(sealer, secrets)| (*sealer, secrets.member()));
+    (epoch, successor, successor_secrets)
+}
+
 fn view(
     kept: &[Opened],
     roster_devices: BTreeMap<DeviceId, DeviceEnrolment>,
     removed: BTreeSet<DeviceId>,
     spent_invites: Vec<SpentInvite>,
+    successors: Successors,
 ) -> FleetView {
+    let (epoch, successor, successor_secrets) = successor_view(
+        kept,
+        &roster_devices,
+        &successors.doc_id,
+        &successors.own_check,
+    );
+
     let devices = roster_devices
         .values()
         .map(|enrolment| {
@@ -811,6 +1124,7 @@ fn view(
             }
         }
     }
+    let unindexed = unindexed(kept, &epochs, &roster_devices);
     let vaults = epochs
         .into_values()
         .map(|epoch| {
@@ -847,10 +1161,37 @@ fn view(
                 })),
                 holdings,
                 members,
+                sealed_ahead: sealed_ahead(kept, &roster_devices, &id, epoch.epoch()),
+                carried: carried(kept, &roster_devices, &EpochBinding::from(&epoch)),
             }
         })
         .collect();
 
+    let settings = settings(kept);
+
+    let roster = Roster::from_checked(roster_devices.into_values().collect())
+        .expect("clashing enrolments are left out of the roster");
+    FleetView {
+        doc_id: successors.doc_id,
+        epoch,
+        successor,
+        successor_secrets,
+        account_records: successors.account_records,
+        devices,
+        removed: removed.into_iter().collect(),
+        vaults,
+        unindexed,
+        settings,
+        people: PeopleIndex {
+            people: people(kept),
+            spent_invites,
+        },
+        roster,
+    }
+}
+
+/// The settings, each the latest set, in ascending order of name.
+fn settings(kept: &[Opened]) -> Vec<FleetSetting> {
     let names: BTreeSet<&str> = kept
         .iter()
         .filter_map(|o| match &o.record {
@@ -858,7 +1199,7 @@ fn view(
             _ => None,
         })
         .collect();
-    let settings = names
+    names
         .into_iter()
         .filter_map(|name| {
             latest(kept.iter().filter_map(|o| match &o.record {
@@ -870,21 +1211,7 @@ fn view(
                 value: setting.value.clone(),
             })
         })
-        .collect();
-
-    let roster = Roster::from_checked(roster_devices.into_values().collect())
-        .expect("clashing enrolments are left out of the roster");
-    FleetView {
-        devices,
-        removed: removed.into_iter().collect(),
-        vaults,
-        settings,
-        people: PeopleIndex {
-            people: people(kept),
-            spent_invites,
-        },
-        roster,
-    }
+        .collect()
 }
 
 /// What the entries that count make moot, so a reader doesn't keep it.
@@ -912,9 +1239,11 @@ impl Moot {
     }
 
     /// Whether a record is moot: a settled Person's invite (see
-    /// [`MootPeople::makes_moot`]), or a vault's secrets below its epoch or
-    /// for a removed device. Secrets above the epoch this reader has are
-    /// kept: the epoch's record may not have reached it yet.
+    /// [`MootPeople::makes_moot`]), a vault's secrets below its epoch or for
+    /// a removed device, a removed device's successor secrets, or a vault's
+    /// carried members below its epoch. Secrets and carried members above
+    /// the epoch this reader has are kept: the epoch's record may not have
+    /// reached it yet.
     fn makes_moot(&self, record: &FleetRecord) -> bool {
         match record {
             FleetRecord::VaultSecrets(secrets) => {
@@ -924,6 +1253,11 @@ impl Moot {
                         .get(&secrets.vault_id())
                         .is_some_and(|epoch| secrets.epoch() < *epoch)
             }
+            FleetRecord::SuccessorSecrets(secrets) => self.removed.contains(&secrets.member()),
+            FleetRecord::CarriedMembers(carried) => self
+                .epochs
+                .get(&carried.vault_id())
+                .is_some_and(|epoch| carried.epoch() < *epoch),
             record => self.people.makes_moot(record),
         }
     }
@@ -956,6 +1290,67 @@ fn members(
             sealed.sort_by_key(|(sealer, _)| *sealer);
             VaultMember { device_id, sealed }
         })
+        .collect()
+}
+
+/// The current devices some current device sealed vault `vault_id`'s
+/// secrets for above epoch `epoch`, and the devices that sealed them, from
+/// what is kept, each with the epoch
+/// it was sealed at, in ascending order of device, then epoch and document.
+fn sealed_ahead(
+    kept: &[Opened],
+    roster: &BTreeMap<DeviceId, DeviceEnrolment>,
+    vault_id: &VaultId,
+    epoch: u64,
+) -> Vec<(DeviceId, EpochBinding)> {
+    kept.iter()
+        .filter_map(|o| match &o.record {
+            FleetRecord::VaultSecrets(secrets)
+                if secrets.vault_id() == *vault_id && secrets.epoch() > epoch =>
+            {
+                Some((o.signer, secrets))
+            }
+            _ => None,
+        })
+        // The member it was sealed for, and its sealer, who knows what it sealed.
+        .flat_map(|(sealer, secrets)| {
+            [secrets.member(), sealer].map(|device| (device, secrets.epoch(), secrets.doc_id()))
+        })
+        .filter(|(device, _, _)| roster.contains_key(device))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(member, epoch, doc_id)| {
+            (
+                member,
+                EpochBinding {
+                    vault_id: *vault_id,
+                    doc_id,
+                    epoch,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The current devices the account's carried members name for the vault at
+/// `binding`, from what is kept, in ascending order.
+fn carried(
+    kept: &[Opened],
+    roster: &BTreeMap<DeviceId, DeviceEnrolment>,
+    binding: &EpochBinding,
+) -> Vec<DeviceId> {
+    kept.iter()
+        .filter_map(|o| match &o.record {
+            FleetRecord::CarriedMembers(carried) if carried.counts_at(binding) => {
+                Some(carried.members())
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter(|member| roster.contains_key(*member))
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 

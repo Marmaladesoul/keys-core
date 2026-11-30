@@ -117,6 +117,14 @@ pub enum SignedStatement {
     /// The end of a Person who was never verified: a cancelled or declined
     /// invite, or a verification that ended on the dead end.
     PersonRetired,
+    /// The account's fleet document moving on: the document it leaves, the
+    /// new document's epoch, and a check that names the new document and its
+    /// fleet key to whoever holds that key.
+    FleetSuccessor,
+    /// The devices that may hold a vault's secrets at one epoch, carried
+    /// into a new fleet document by a removal: the vault id, its document
+    /// at that epoch, the epoch and the devices.
+    VaultCarriedMembers,
 }
 
 impl SignedStatement {
@@ -128,6 +136,8 @@ impl SignedStatement {
             Self::VaultEpoch => b"keys account vault epoch",
             Self::PersonPin => b"keys account person pin",
             Self::PersonRetired => b"keys account person retired",
+            Self::FleetSuccessor => b"keys account fleet successor",
+            Self::VaultCarriedMembers => b"keys account vault carried members",
         }
     }
 
@@ -726,6 +736,8 @@ mod tests {
             SignedStatement::VaultEpoch.label(),
             SignedStatement::PersonPin.label(),
             SignedStatement::PersonRetired.label(),
+            SignedStatement::FleetSuccessor.label(),
+            SignedStatement::VaultCarriedMembers.label(),
         ];
         for (index, label) in labels.iter().enumerate() {
             assert!(!labels[index + 1..].contains(label), "{label:?} twice");

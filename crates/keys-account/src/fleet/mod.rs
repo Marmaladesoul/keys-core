@@ -1,7 +1,9 @@
 //! The account's fleet document: one per account, written by all of its
 //! devices, holding the roster, the tombstones, the vault index, each
 //! vault's secrets for its members ([`secrets`]), what each device holds,
-//! the account's settings, and its People index ([`people`]).
+//! the account's settings, and its People index ([`people`]). When a
+//! device is removed the document is replaced by a new one ([`removal`]),
+//! and the old one says where the account went ([`successor`]).
 //!
 //! **Every value is sealed** under the account's fleet key
 //! ([`keys_pairing::FleetKey`]), bound to its document and entry key, and
@@ -24,17 +26,21 @@
 //! every slot. Where any device may set a record (a name, a vault's look, a
 //! setting), the latest sequence wins.
 
+pub mod carried;
 pub mod last_copy;
 pub mod people;
 pub mod read;
 pub mod record;
+pub mod removal;
 pub mod secrets;
+pub mod successor;
 
 use keys_pairing::DeviceSyncKeys;
 use keys_pairing::FleetKey;
 use keys_pairing::fleet_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 
 use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, StatementKind};
+pub use carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
 pub use people::{
     InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRetired,
@@ -42,14 +48,19 @@ pub use people::{
 };
 pub use read::{
     FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting, FleetVault,
-    FleetView, KeyfileKeyRefused, MemberState, PeopleIndex, PersonState, Refusal, SpentInvite,
-    VaultMember, read_fleet,
+    FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, PeopleIndex, PersonState,
+    Refusal, SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, Setting,
     Tombstone, VaultEpoch, VaultId, VaultLook,
 };
+pub use removal::{
+    CarriedOver, HeldVault, NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced,
+    RemovalRefused, Remover, carry_over, plan_removal,
+};
 pub use secrets::{EpochBinding, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
+pub use successor::{FleetSuccessor, MAX_FLEET_TICKET_BYTES, SuccessorSecrets};
 
 /// The longest fleet value: a sealed statement. A reader fetches nothing
 /// longer.
@@ -136,5 +147,7 @@ pub fn last_seen_due(last_written: Option<u64>, now: u64) -> bool {
 // Entry keys fit a statement's placement.
 const _: () = assert!(ENTRY_KEY_BYTES <= crate::statement::MAX_ENTRY_KEY_BYTES);
 
+#[cfg(test)]
+mod removal_tests;
 #[cfg(test)]
 mod tests;

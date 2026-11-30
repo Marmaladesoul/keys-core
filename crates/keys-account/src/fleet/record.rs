@@ -1,12 +1,13 @@
 //! The fleet document's records and their byte forms.
 //!
-//! Each record is a statement's payload ([`crate::statement`]). Five are
+//! Each record is a statement's payload ([`crate::statement`]). Six are
 //! made by the account identity key and count on that signature alone,
 //! whoever writes them: an enrolment, a tombstone, a vault epoch, a
-//! Person's pin and a Person's retirement. The rest are a device's word and
+//! Person's pin, a Person's retirement and a fleet successor. The rest are a device's word and
 //! count only from a current device under its own author ([`super::read`]).
 //! The People index's records are in [`super::people`], a vault's secrets
-//! for a member in [`super::secrets`].
+//! for a member in [`super::secrets`], the fleet document's successor and
+//! its secrets in [`super::successor`].
 //!
 //! Every record has a **slot**, what it is about: its kind and its subject
 //! (a device id, a vault id, a setting's name, or nothing for what a device
@@ -30,10 +31,12 @@ use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError};
 use crate::statement::{DOC_ID_BYTES, FleetKind, MAX_PAYLOAD_BYTES, StatementKind};
 use crate::vault_head::CONTENT_HASH_BYTES;
 
+use super::carried::CarriedMembers;
 use super::people::{
     IssuedInvite, PERSON_ID_BYTES, PersonName, PersonPin, PersonRetired, ReceivedInvite,
 };
 use super::secrets::VaultSecrets;
+use super::successor::{FleetSuccessor, SuccessorSecrets};
 
 /// A device's id in the account: its signing public key.
 pub type DeviceId = [u8; PUBLIC_KEY_BYTES];
@@ -350,6 +353,9 @@ pub enum FleetRecord {
     IssuedInvite(IssuedInvite),
     ReceivedInvite(ReceivedInvite),
     VaultSecrets(VaultSecrets),
+    FleetSuccessor(FleetSuccessor),
+    SuccessorSecrets(SuccessorSecrets),
+    CarriedMembers(CarriedMembers),
 }
 
 impl FleetRecord {
@@ -370,6 +376,9 @@ impl FleetRecord {
             Self::IssuedInvite(_) => FleetKind::IssuedInvite,
             Self::ReceivedInvite(_) => FleetKind::ReceivedInvite,
             Self::VaultSecrets(_) => FleetKind::VaultSecrets,
+            Self::FleetSuccessor(_) => FleetKind::FleetSuccessor,
+            Self::SuccessorSecrets(_) => FleetKind::SuccessorSecrets,
+            Self::CarriedMembers(_) => FleetKind::CarriedMembers,
         }
     }
 
@@ -384,6 +393,8 @@ impl FleetRecord {
                 | Self::VaultEpoch(_)
                 | Self::PersonPin(_)
                 | Self::PersonRetired(_)
+                | Self::FleetSuccessor(_)
+                | Self::CarriedMembers(_)
         )
     }
 
@@ -420,6 +431,18 @@ impl FleetRecord {
                     slot.extend_from_slice(part);
                 }
             }
+            Self::FleetSuccessor(successor) => {
+                for part in successor.subject() {
+                    slot.extend_from_slice(part);
+                }
+            }
+            // One slot per (successor, member) for each writer.
+            Self::SuccessorSecrets(secrets) => {
+                for part in secrets.subject() {
+                    slot.extend_from_slice(part);
+                }
+            }
+            Self::CarriedMembers(carried) => slot.extend_from_slice(&carried.subject()),
         }
         slot
     }
@@ -473,6 +496,9 @@ impl FleetRecord {
             Self::IssuedInvite(issued) => issued.encode(&mut out)?,
             Self::ReceivedInvite(received) => received.encode(&mut out)?,
             Self::VaultSecrets(secrets) => secrets.encode(&mut out)?,
+            Self::FleetSuccessor(successor) => successor.encode(&mut out),
+            Self::SuccessorSecrets(secrets) => secrets.encode(&mut out)?,
+            Self::CarriedMembers(carried) => carried.encode(&mut out)?,
         }
         debug_assert!(out.len() <= MAX_PAYLOAD_BYTES);
         Ok(out)
@@ -575,6 +601,15 @@ impl FleetRecord {
                 Self::ReceivedInvite(ReceivedInvite::decode(&mut reader, identity)?)
             }
             FleetKind::VaultSecrets => Self::VaultSecrets(VaultSecrets::decode(&mut reader)?),
+            FleetKind::FleetSuccessor => {
+                Self::FleetSuccessor(FleetSuccessor::decode(&mut reader, identity)?)
+            }
+            FleetKind::SuccessorSecrets => {
+                Self::SuccessorSecrets(SuccessorSecrets::decode(&mut reader)?)
+            }
+            FleetKind::CarriedMembers => {
+                Self::CarriedMembers(CarriedMembers::decode(&mut reader, identity)?)
+            }
         };
         Ok(record)
     }
