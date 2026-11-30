@@ -95,6 +95,16 @@ pub enum AccountFfiError {
     /// confirmed the pairing by sending on it.
     #[error("the other side hasn't confirmed the pairing yet")]
     PairingNotConfirmed,
+    /// A vault document ticket that isn't one, or is too long to seal.
+    #[error("not a vault document ticket that can be sealed")]
+    VaultTicketInvalid,
+    /// A keyfile that can't be read as one.
+    #[error("the keyfile can't be read")]
+    KeyfileUnreadable,
+    /// Nothing of the vault's secrets at its current epoch opens for this
+    /// device: it isn't a member, or the vault isn't in the index.
+    #[error("no vault secrets open for this device")]
+    VaultSecretsNotOpened,
 }
 
 impl From<kp::StoredKeysError> for AccountFfiError {
@@ -335,6 +345,12 @@ impl DeviceSyncKeys {
 #[derive(uniffi::Object)]
 pub struct DeviceVaultKey {
     inner: kp::DeviceVaultKey,
+}
+
+impl DeviceVaultKey {
+    pub(crate) fn inner(&self) -> &kp::DeviceVaultKey {
+        &self.inner
+    }
 }
 
 #[uniffi::export]

@@ -210,6 +210,33 @@ impl VaultEpoch {
         self.epoch
     }
 
+    /// Reads an epoch's byte form, as [`FleetRecord::encode`] writes it, and
+    /// checks it is signed by the account whose identity key is `identity`.
+    ///
+    /// # Errors
+    /// [`RecordError::Malformed`] if it isn't a vault epoch's byte form,
+    /// [`RecordError::NotAccountSigned`] if the account didn't sign it.
+    pub fn open(bytes: &[u8], identity: &[u8; PUBLIC_KEY_BYTES]) -> Result<Self, RecordError> {
+        Self::read(&mut Reader(bytes), identity)
+    }
+
+    fn read(
+        reader: &mut Reader<'_>,
+        identity: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, RecordError> {
+        let epoch = Self {
+            vault_id: reader.array()?,
+            doc_id: reader.array()?,
+            epoch: reader.u64()?,
+            signature: reader.array()?,
+        };
+        reader.finish()?;
+        if !epoch.verify(identity) {
+            return Err(RecordError::NotAccountSigned);
+        }
+        Ok(epoch)
+    }
+
     fn verify(&self, identity: &[u8; PUBLIC_KEY_BYTES]) -> bool {
         with_epoch_fields(&self.vault_id, &self.doc_id, self.epoch, |fields| {
             SignedStatement::VaultEpoch.verify(identity, fields, &self.signature)
@@ -469,19 +496,7 @@ impl FleetRecord {
                 }
                 Self::Tombstone(tombstone)
             }
-            FleetKind::VaultEpoch => {
-                let epoch = VaultEpoch {
-                    vault_id: reader.array()?,
-                    doc_id: reader.array()?,
-                    epoch: reader.u64()?,
-                    signature: reader.array()?,
-                };
-                reader.finish()?;
-                if !epoch.verify(identity) {
-                    return Err(RecordError::NotAccountSigned);
-                }
-                Self::VaultEpoch(epoch)
-            }
+            FleetKind::VaultEpoch => Self::VaultEpoch(VaultEpoch::read(&mut reader, identity)?),
             FleetKind::DeviceInfo => {
                 let paired_at = reader.u64()?;
                 let last_seen = reader.u64()?;

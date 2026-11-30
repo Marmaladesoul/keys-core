@@ -64,16 +64,35 @@ const BINDING_LABEL: &[u8] = b"keys vault secrets binding";
 const BINDING_BYTES: usize =
     BINDING_LABEL.len() + VAULT_ID_BYTES + DOC_ID_BYTES + EPOCH_BYTES + PUBLIC_KEY_BYTES;
 
+/// A vault's epoch as its secrets bind it: the vault, the document the
+/// epoch syncs through, and the epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochBinding {
+    pub vault_id: VaultId,
+    pub doc_id: [u8; DOC_ID_BYTES],
+    pub epoch: u64,
+}
+
+impl From<&VaultEpoch> for EpochBinding {
+    fn from(epoch: &VaultEpoch) -> Self {
+        Self {
+            vault_id: epoch.vault_id(),
+            doc_id: epoch.doc_id(),
+            epoch: epoch.epoch(),
+        }
+    }
+}
+
 /// The associated data an envelope of `epoch`'s secrets for `member` binds:
 /// the label, then the vault id, the epoch's document, the epoch and the
 /// member, every field fixed in length.
-fn binding(epoch: &VaultEpoch, member: &DeviceId) -> [u8; BINDING_BYTES] {
+fn binding(epoch: &EpochBinding, member: &DeviceId) -> [u8; BINDING_BYTES] {
     let mut out = [0; BINDING_BYTES];
     let fields: [&[u8]; 5] = [
         BINDING_LABEL,
-        &epoch.vault_id(),
-        &epoch.doc_id(),
-        &epoch.epoch().to_be_bytes(),
+        &epoch.vault_id,
+        &epoch.doc_id,
+        &epoch.epoch.to_be_bytes(),
         member,
     ];
     let mut at = 0;
@@ -125,7 +144,7 @@ impl VaultSecrets {
         }
         let member_id = member.device_id();
         let keys = member.device_keys();
-        let aad = binding(epoch, &member_id);
+        let aad = binding(&epoch.into(), &member_id);
         let sealed_keyfile_key = sealer.seal_keyfile_key(&keys, &aad, keyfile_key)?;
         let sealed_ticket = sealer.seal_ticket(&keys, &aad, ticket)?;
         Ok(Self {
@@ -146,7 +165,7 @@ impl VaultSecrets {
         &self,
         me: &DeviceSyncKeys,
         sealer: &DeviceEnrolment,
-        epoch: &VaultEpoch,
+        epoch: &EpochBinding,
     ) -> Option<Zeroizing<Vec<u8>>> {
         let aad = self.binding_for(&me.signing_public_key(), epoch)?;
         let ticket = me.open_ticket(&sealer.device_keys().vault, &aad, &self.sealed_ticket)?;
@@ -163,7 +182,7 @@ impl VaultSecrets {
         me: &DeviceId,
         my_key: &DeviceVaultKey,
         sealer: &DeviceEnrolment,
-        epoch: &VaultEpoch,
+        epoch: &EpochBinding,
     ) -> Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>> {
         let aad = self.binding_for(me, epoch)?;
         my_key.open_keyfile_key(&sealer.device_keys().vault, &aad, &self.sealed_keyfile_key)
@@ -171,8 +190,8 @@ impl VaultSecrets {
 
     /// The associated data to open with, if this record is for `me` at
     /// exactly `epoch`.
-    fn binding_for(&self, me: &DeviceId, epoch: &VaultEpoch) -> Option<[u8; BINDING_BYTES]> {
-        (self.member == *me && self.vault_id == epoch.vault_id() && self.epoch == epoch.epoch())
+    fn binding_for(&self, me: &DeviceId, epoch: &EpochBinding) -> Option<[u8; BINDING_BYTES]> {
+        (self.member == *me && self.vault_id == epoch.vault_id && self.epoch == epoch.epoch)
             .then(|| binding(epoch, me))
     }
 

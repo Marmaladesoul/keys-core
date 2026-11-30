@@ -81,7 +81,11 @@ use super::people::{IssuedInvite, PersonId, PersonPin, ReceivedInvite};
 use super::record::{
     DeviceId, DeviceInfo, FleetRecord, Holding, RecordError, VaultEpoch, VaultId, VaultLook,
 };
-use super::secrets::VaultSecrets;
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
+use zeroize::Zeroizing;
+
+use super::secrets::{EpochBinding, VaultSecrets};
 use crate::enrolment::DeviceEnrolment;
 use crate::statement::{DOC_ID_BYTES, Placement, Statement, StatementError, StatementKind};
 use crate::vault_head::Roster;
@@ -179,6 +183,64 @@ impl FleetVault {
             .iter()
             .find(|member| member.device_id == *device)
             .map(|member| self.state_of(member))
+    }
+
+    /// What this vault's secrets bind it to at its current epoch.
+    #[must_use]
+    pub fn binding(&self) -> EpochBinding {
+        EpochBinding {
+            vault_id: self.vault_id,
+            doc_id: self.doc_id,
+            epoch: self.epoch,
+        }
+    }
+
+    /// The vault document's ticket for this device, `me`, at the vault's
+    /// current epoch, from the first of its sealers (in `devices`, the
+    /// current devices) whose record opens. `None` if this device isn't a
+    /// member or nothing opens.
+    #[must_use]
+    pub fn open_ticket(
+        &self,
+        devices: &[FleetDevice],
+        me: &DeviceSyncKeys,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let binding = self.binding();
+        self.sealed_for(devices, &me.signing_public_key())
+            .find_map(|(sealer, secrets)| secrets.open_ticket(me, sealer, &binding))
+    }
+
+    /// The vault's keyfile key for this device, `me` with vault key
+    /// `my_key`, at the vault's current epoch, as for
+    /// [`open_ticket`](Self::open_ticket).
+    #[must_use]
+    pub fn open_keyfile_key(
+        &self,
+        devices: &[FleetDevice],
+        me: &DeviceId,
+        my_key: &DeviceVaultKey,
+    ) -> Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>> {
+        let binding = self.binding();
+        self.sealed_for(devices, me)
+            .find_map(|(sealer, secrets)| secrets.open_keyfile_key(me, my_key, sealer, &binding))
+    }
+
+    /// Each current sealer's enrolment and its record for `member`.
+    fn sealed_for<'a>(
+        &'a self,
+        devices: &'a [FleetDevice],
+        member: &DeviceId,
+    ) -> impl Iterator<Item = (&'a DeviceEnrolment, &'a VaultSecrets)> {
+        self.members
+            .iter()
+            .filter(move |m| m.device_id == *member)
+            .flat_map(|m| m.sealed.iter())
+            .filter_map(|(sealer, secrets)| {
+                let device = devices
+                    .iter()
+                    .find(|device| device.enrolment.device_id() == *sealer)?;
+                Some((&device.enrolment, secrets))
+            })
     }
 
     /// Where one of the vault's members stands, from what it says it holds

@@ -39,6 +39,7 @@ use crate::account::{
 };
 use crate::pairing::PairingAccountKeys;
 use crate::people::{FleetInviteKnock, FleetPeople, PersonInput};
+use crate::vault_secrets::FleetVaultSecrets;
 
 impl From<RecordError> for AccountFfiError {
     fn from(error: RecordError) -> Self {
@@ -59,7 +60,7 @@ impl From<SealError> for AccountFfiError {
     }
 }
 
-fn vault_id(bytes: &[u8]) -> Result<[u8; VAULT_ID_BYTES], AccountFfiError> {
+pub(crate) fn vault_id(bytes: &[u8]) -> Result<[u8; VAULT_ID_BYTES], AccountFfiError> {
     bytes
         .try_into()
         .map_err(|_| AccountFfiError::InvalidVaultIdLength)
@@ -176,6 +177,9 @@ pub enum FleetRecordInput {
     Tombstone { tombstone: Vec<u8> },
     /// From [`PairingAccountKeys::sign_vault_epoch`].
     VaultEpoch { vault_epoch: Vec<u8> },
+    /// A vault's secrets for a member, from
+    /// [`crate::DeviceVaultKey::seal_vault_secrets`].
+    VaultSecrets { secrets: Vec<u8> },
     /// What this device says about itself. Times in microseconds since the
     /// Unix epoch; `platform` a lower-case identifier such as `macos`.
     DeviceInfo {
@@ -247,6 +251,9 @@ impl FleetRecordInput {
             }
             Self::VaultEpoch { vault_epoch } => {
                 FleetRecord::decode(FleetKind::VaultEpoch, &vault_epoch, identity)?
+            }
+            Self::VaultSecrets { secrets } => {
+                FleetRecord::decode(FleetKind::VaultSecrets, &secrets, identity)?
             }
             Self::DeviceInfo {
                 platform,
@@ -570,6 +577,8 @@ pub struct FleetReadResult {
     pub people: Arc<FleetPeople>,
     /// The current devices as a roster, for vault documents' heads.
     pub roster: Arc<AccountRoster>,
+    /// The vaults' secrets, for this device to open its own.
+    pub secrets: Arc<FleetVaultSecrets>,
     /// Store these, and pass them back in with the next read.
     pub kept: Vec<FleetEntryRecord>,
     pub refused: Vec<FleetRefusalRecord>,
@@ -696,6 +705,7 @@ impl From<FleetRead> for FleetReadResult {
                 .collect(),
             people: FleetPeople::from_index(view.people),
             roster: AccountRoster::from_roster(view.roster),
+            secrets: FleetVaultSecrets::new(view.devices, view.vaults),
             kept: fleet_read
                 .kept
                 .into_iter()
