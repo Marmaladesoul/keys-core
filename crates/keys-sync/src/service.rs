@@ -103,6 +103,10 @@ pub enum VerbError {
     /// The engine failed while adopting the copy; the change stays waiting.
     #[error("adopting the copy failed ({0:?})")]
     AdoptFailed(MergeFailure),
+    /// Another engine call held the vault, so nothing was tried: the change
+    /// stays as it was, and can be adopted again later.
+    #[error("the vault was busy")]
+    VaultBusy,
     /// The service has shut down.
     #[error("the sync service has shut down")]
     ShutDown,
@@ -273,7 +277,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::NoSuchKdfChange`], [`VerbError::VaultLocked`],
     /// [`VerbError::KeyUnavailable`], [`VerbError::NotRunning`],
     /// [`VerbError::AdoptRefused`] (the change is gone),
-    /// [`VerbError::AdoptFailed`] (it stays waiting) or
+    /// [`VerbError::AdoptFailed`] (it stays waiting),
+    /// [`VerbError::VaultBusy`] (nothing was tried) or
     /// [`VerbError::ShutDown`].
     pub async fn adopt_peer_kdf(
         &self,

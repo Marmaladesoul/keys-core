@@ -205,7 +205,9 @@ pub enum FleetRecordInput {
     /// sync switched off here), with no secrets and no heads: write it and
     /// publish it to the fleet document before deleting the copy, so other
     /// devices stop counting this one as a copy. Switched on again, write a
-    /// fresh holding, not released.
+    /// fresh holding, not released. `peer_heads` holds at most 14 peers (as
+    /// many as fit in one statement beside the rest); more is refused, so an
+    /// account of more than 15 devices can't yet list every peer.
     Holding {
         vault_id: Vec<u8>,
         epoch: u64,

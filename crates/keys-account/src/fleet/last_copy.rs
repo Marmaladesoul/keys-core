@@ -15,7 +15,7 @@
 //! Every fact is the other device's own word: a compromised current device
 //! can claim to be up to date. That is accepted.
 
-use super::read::{FleetDevice, FleetVault, MemberState};
+use super::read::{FleetDevice, FleetVault, MemberState, held_state};
 use super::record::{DeviceId, HeadHash};
 
 /// Where another device stands with this device's latest changes to a
@@ -88,7 +88,9 @@ impl FleetVault {
                 let holding = self.current_holding(&member.device_id).filter(|holding| {
                     holding.own_head.is_some() || !holding.peer_heads.is_empty()
                 })?;
-                let state = match self.state_of(member) {
+                let state = match held_state(holding) {
+                    // Never here: a holding is in hand, and a release names
+                    // no copy.
                     MemberState::WaitingToSync | MemberState::Released => return None,
                     MemberState::NeedsUnlock => CopyState::StillSettingUp,
                     MemberState::Ready => {

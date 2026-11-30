@@ -460,6 +460,10 @@ pub enum SyncVerbError {
     AdoptRefused { kind: SyncRefusalKind },
     #[error("adopting the copy failed ({failure:?})")]
     AdoptFailed { failure: SyncMergeFailure },
+    /// Another engine call held the vault, so nothing was tried; adopt it
+    /// again later.
+    #[error("the vault was busy")]
+    VaultBusy,
     #[error("the sync service has shut down")]
     ShutDown,
 }
@@ -632,9 +636,9 @@ impl SyncService {
     /// those settings. Call it from inside the client's own file-write
     /// funnel. If the vault's own settings have changed since the change was
     /// raised, it is refused (`NoSuchKdfChange`) and raised again, judged
-    /// afresh. An unasked adoption that fails with a timeout while the
-    /// change is still marked to adopt without asking found the vault busy
-    /// and derived nothing; any other failure clears the mark.
+    /// afresh. [`SyncVerbError::VaultBusy`] means nothing was tried, so
+    /// adopt it again later; an unasked adoption that fails in any other
+    /// way clears the change's mark, and it then waits for the user.
     ///
     /// # Errors
     /// [`SyncVerbError`].
@@ -987,6 +991,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::NotRunning => Self::NotRunning,
             ks::VerbError::AdoptRefused(k) => Self::AdoptRefused { kind: k.into() },
             ks::VerbError::AdoptFailed(f) => Self::AdoptFailed { failure: f.into() },
+            ks::VerbError::VaultBusy => Self::VaultBusy,
             ks::VerbError::ShutDown => Self::ShutDown,
         }
     }

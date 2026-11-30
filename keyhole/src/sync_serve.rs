@@ -38,7 +38,7 @@ use keys_ffi::{
     DeviceSyncKeys, SyncActivity, SyncDirs, SyncIdentityError, SyncIdentityStore, SyncNodeStatus,
     SyncPhase, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
     SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
-    VaultSyncStatus,
+    SyncVerbError, VaultSyncStatus,
 };
 
 use crate::Session;
@@ -252,6 +252,8 @@ async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
             .await
         {
             Ok(outcome) => println!("serve: adopted kdf unasked ({outcome:?})"),
+            // Nothing was tried; the next pass tries again.
+            Err(SyncVerbError::VaultBusy) => println!("serve: vault busy, kdf adoption later"),
             Err(error) => println!("serve: unasked kdf adoption failed ({error:?})"),
         }
     }

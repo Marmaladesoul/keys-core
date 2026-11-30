@@ -627,7 +627,7 @@ async fn adopt<T: Transport>(
         }
         Called::Done(Err(IngestError::Failed(code))) => failed(report, MergeFailure::Engine(code)),
         // Another engine call held the vault, so nothing derived.
-        Called::Busy => Err(VerbError::AdoptFailed(MergeFailure::TimedOut)),
+        Called::Busy => Err(VerbError::VaultBusy),
         Called::TimedOut => failed(report, MergeFailure::TimedOut),
         Called::Panicked => failed(report, MergeFailure::Crashed),
     }

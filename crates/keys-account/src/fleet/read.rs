@@ -280,12 +280,8 @@ impl FleetVault {
     /// at the vault's current epoch.
     #[must_use]
     pub fn state_of(&self, member: &VaultMember) -> MemberState {
-        match self.current_holding(&member.device_id) {
-            None => MemberState::WaitingToSync,
-            Some(holding) if holding.released => MemberState::Released,
-            Some(holding) if holding.has_secrets => MemberState::Ready,
-            Some(_) => MemberState::NeedsUnlock,
-        }
+        self.current_holding(&member.device_id)
+            .map_or(MemberState::WaitingToSync, held_state)
     }
 
     /// What `device` says it holds of the vault at its current epoch (number
@@ -297,6 +293,17 @@ impl FleetVault {
                 holder == device && holding.epoch == self.epoch && holding.doc_id == self.doc_id
             })
             .map(|(_, holding)| holding)
+    }
+}
+
+/// Where a member stands, from its holding at the vault's current epoch.
+pub(super) fn held_state(holding: &Holding) -> MemberState {
+    if holding.released {
+        MemberState::Released
+    } else if holding.has_secrets {
+        MemberState::Ready
+    } else {
+        MemberState::NeedsUnlock
     }
 }
 
