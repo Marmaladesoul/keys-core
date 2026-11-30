@@ -23,6 +23,7 @@
 mod account;
 mod account_doc;
 mod account_fleet;
+mod account_last_copy;
 mod account_net;
 mod account_pair;
 mod account_people;
@@ -1129,6 +1130,17 @@ enum Command {
         #[arg(long)]
         member_keyfile: PathBuf,
     },
+    /// The last-copy guard over the fleet document's holding statements,
+    /// over real document sync on loopback: where each other device holding
+    /// a vault stands with this device's latest changes (up to date, behind
+    /// or still setting up, with last seen), asked again after a relaunch,
+    /// with one thing changed per case. Prints one `who: what` line per
+    /// event. Needs no vault and no password.
+    AccountLastCopy {
+        /// What changes.
+        #[arg(long, value_enum, default_value_t = account_last_copy::LastCopyCase::Honest)]
+        case: account_last_copy::LastCopyCase,
+    },
     /// The account's People index in its fleet document, over real document
     /// sync and real pairing, on loopback: two devices of one account sharing
     /// an invite's state across relaunches (one with every store wiped), and
@@ -1348,6 +1360,7 @@ async fn main() -> Result<()> {
             vault_keyfile,
             member_keyfile,
         } => return account_vault_secrets::run(*case, vault_keyfile, member_keyfile).await,
+        Command::AccountLastCopy { case } => return account_last_copy::run(*case).await,
         Command::AccountPeople { case } => return account_people::run(*case).await,
         Command::AccountFleetCreate { dir, name } => {
             return account_pair::fleet_create(dir, name).await;
@@ -1976,6 +1989,7 @@ async fn main() -> Result<()> {
         | Command::AccountHeads { .. }
         | Command::AccountFleet { .. }
         | Command::AccountVaultSecrets { .. }
+        | Command::AccountLastCopy { .. }
         | Command::AccountPeople { .. }
         | Command::AccountFleetCreate { .. }
         | Command::AccountPairTrusted { .. }

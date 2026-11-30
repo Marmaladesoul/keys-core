@@ -116,6 +116,14 @@ pub struct PeerKdfChange {
     pub weakens: bool,
     /// Low-memory processes (`AutoFill`) couldn't open the vault afterwards.
     pub exceeds_constrained: bool,
+    /// One of the account's own devices proposes settings at least as strong
+    /// on every axis, within what every process can open, so the client
+    /// adopts them without asking: through
+    /// [`SyncService::adopt_peer_kdf`](crate::SyncService::adopt_peer_kdf)
+    /// from its file-write funnel, as for an approval. False once such an
+    /// adoption has failed: the change then waits for the user like any
+    /// other, and isn't tried again unasked while it waits.
+    pub adopt_without_asking: bool,
 }
 
 /// Why a peer's copy was refused outright.

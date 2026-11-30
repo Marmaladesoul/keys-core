@@ -50,22 +50,18 @@ impl Drop for Scratch {
 pub(crate) struct Device {
     pub(crate) name: &'static str,
     pub(crate) node: Arc<IrohNode>,
+    identity: Identity,
     pub(crate) keys: Arc<PairingDeviceKeys>,
     pub(crate) sync_keys: Arc<DeviceSyncKeys>,
     pub(crate) author: Vec<u8>,
-    _scratch: Scratch,
+    scratch: Scratch,
 }
 
 impl Device {
     pub(crate) async fn start(name: &'static str) -> Result<Self> {
         let scratch = Scratch::new(name)?;
-        let node = bind_local_node_for_testing(NodeConfig {
-            identity: Identity::generate(),
-            blob_dir: scratch.dir("blobs"),
-            doc_dir: scratch.dir("docs"),
-            relay_urls: Vec::new(),
-        })
-        .await?;
+        let identity = Identity::generate();
+        let node = bind(&identity, &scratch).await?;
         let author = unhex(&node.author_id().await?)?;
         let device = PairingDeviceKeys::generate()?;
         // As a client does: the signing key read back from its stored form.
@@ -73,11 +69,21 @@ impl Device {
         Ok(Self {
             name,
             node,
+            identity,
             keys: device,
             sync_keys,
             author,
-            _scratch: scratch,
+            scratch,
         })
+    }
+
+    /// Quits and starts again as the same device with its stores, as a
+    /// client relaunching: its node reopens `doc` from its own store.
+    pub(crate) async fn relaunch(&mut self, doc: &str) -> Result<()> {
+        self.node.shutdown().await?;
+        self.node = bind(&self.identity, &self.scratch).await?;
+        self.node.open_existing_doc(doc.to_owned()).await?;
+        Ok(())
     }
 
     /// This device's enrolment in `account`, with its node's real ids.
@@ -99,6 +105,16 @@ impl Device {
     ) -> Result<()> {
         wait_for_entry(&self.node, self.name, doc, author, key, hash).await
     }
+}
+
+async fn bind(identity: &Identity, scratch: &Scratch) -> Result<Arc<IrohNode>> {
+    Ok(bind_local_node_for_testing(NodeConfig {
+        identity: identity.clone(),
+        blob_dir: scratch.dir("blobs"),
+        doc_dir: scratch.dir("docs"),
+        relay_urls: Vec::new(),
+    })
+    .await?)
 }
 
 pub(crate) fn byte_len(bytes: &[u8]) -> u64 {

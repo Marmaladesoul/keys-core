@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::account::{
     AccountFfiError, AccountRoster, DeviceEnrolmentRecord, DeviceSyncKeys, key32,
 };
+use crate::last_copy::FleetCopies;
 use crate::pairing::PairingAccountKeys;
 use crate::people::{FleetInviteKnock, FleetPeople, PersonInput};
 use crate::vault_secrets::FleetVaultSecrets;
@@ -198,10 +199,13 @@ pub enum FleetRecordInput {
         icon: String,
         colour_rgb: u32,
     },
-    /// Which epoch of a vault this device holds, and the copies it has.
+    /// Which epoch of a vault this device holds (its number and the
+    /// document it syncs through, as the fleet read gives them), and the
+    /// copies it has.
     Holding {
         vault_id: Vec<u8>,
         epoch: u64,
+        doc_id: Vec<u8>,
         has_secrets: bool,
         own_head: Option<Vec<u8>>,
         peer_heads: Vec<PeerHead>,
@@ -288,6 +292,7 @@ impl FleetRecordInput {
             Self::Holding {
                 vault_id,
                 epoch,
+                doc_id,
                 has_secrets,
                 own_head,
                 peer_heads,
@@ -300,6 +305,7 @@ impl FleetRecordInput {
                 FleetRecord::Holding(Holding {
                     vault_id: self::vault_id(&vault_id)?,
                     epoch,
+                    doc_id: key32(&doc_id)?,
                     has_secrets,
                     own_head: own_head.as_deref().map(key32).transpose()?,
                     peer_heads: peers,
@@ -433,12 +439,15 @@ pub struct FleetVaultLook {
     pub colour_rgb: u32,
 }
 
-/// What a device holds of a vault: that device's claim, so `epoch` may
-/// differ from the vault's. `peer_heads` lists only current devices.
+/// What a device holds of a vault: that device's claim, so `epoch` and
+/// `doc_id` may differ from the vault's. `peer_heads` lists only current
+/// devices.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct FleetHoldingRecord {
     pub device_id: Vec<u8>,
     pub epoch: u64,
+    /// Not public: keep it out of logs.
+    pub doc_id: Vec<u8>,
     pub has_secrets: bool,
     pub own_head: Option<Vec<u8>>,
     pub peer_heads: Vec<PeerHead>,
@@ -582,6 +591,8 @@ pub struct FleetReadResult {
     pub roster: Arc<AccountRoster>,
     /// The vaults' secrets, for this device to open its own.
     pub secrets: Arc<FleetVaultSecrets>,
+    /// Where each vault's copies are, before this device stops holding one.
+    pub copies: Arc<FleetCopies>,
     /// Store these, and pass them back in with the next read.
     pub kept: Vec<FleetEntryRecord>,
     pub refused: Vec<FleetRefusalRecord>,
@@ -671,6 +682,7 @@ impl From<FleetRead> for FleetReadResult {
                         .map(|(device, holding)| FleetHoldingRecord {
                             device_id: device.to_vec(),
                             epoch: holding.epoch,
+                            doc_id: holding.doc_id.to_vec(),
                             has_secrets: holding.has_secrets,
                             own_head: holding.own_head.map(|head| head.to_vec()),
                             peer_heads: holding
@@ -708,6 +720,7 @@ impl From<FleetRead> for FleetReadResult {
                 .collect(),
             people: FleetPeople::from_index(view.people),
             roster: AccountRoster::from_roster(view.roster),
+            copies: FleetCopies::new(view.devices.clone(), view.vaults.clone()),
             secrets: FleetVaultSecrets::new(view.devices, view.vaults),
             kept: fleet_read
                 .kept

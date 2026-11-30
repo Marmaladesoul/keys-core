@@ -246,8 +246,16 @@ pub struct SyncPeerKdfChange {
     /// The copy's content hash: what an adoption names.
     pub hash: Vec<u8>,
     pub proposed: String,
+    /// Weaker than the vault's in some way: approving needs a fresh
+    /// authentication (Touch ID or the password), not a tap.
     pub weakens: bool,
+    /// Low-memory processes (`AutoFill`) couldn't open the vault afterwards.
     pub exceeds_constrained: bool,
+    /// One of the account's own devices proposes settings at least as strong,
+    /// within what every process can open: adopt them without asking, with
+    /// [`SyncService::adopt_peer_kdf`] from the file-write funnel, showing
+    /// nothing. False once such an adoption has failed: ask the user.
+    pub adopt_without_asking: bool,
 }
 
 /// Why a peer's copy was refused.
@@ -618,9 +626,11 @@ impl SyncService {
     }
 
     /// Adopts the KDF settings of the copy `owner_device_id` wrote, the one
-    /// hashing to `hash`, which the user approved: the copy merges, and the
-    /// vault file at `vault_path` is saved under those settings. Call it
-    /// from inside the client's own file-write funnel.
+    /// hashing to `hash`, which the user approved, or which the change says
+    /// to adopt without asking ([`SyncPeerKdfChange::adopt_without_asking`]):
+    /// the copy merges, and the vault file at `vault_path` is saved under
+    /// those settings. Call it from inside the client's own file-write
+    /// funnel.
     ///
     /// # Errors
     /// [`SyncVerbError`].
@@ -1039,6 +1049,7 @@ impl From<ks::PeerKdfChange> for SyncPeerKdfChange {
             proposed: c.proposed,
             weakens: c.weakens,
             exceeds_constrained: c.exceeds_constrained,
+            adopt_without_asking: c.adopt_without_asking,
         }
     }
 }

@@ -863,6 +863,10 @@ pub struct FakeEngine {
     pub ingested: Mutex<Vec<(DeviceId, Vec<u8>)>>,
     /// Each adoption: the device, the copy and the vault file it saved.
     pub adopted: Mutex<Vec<Adoption>>,
+    /// While set, an adoption derives and the copy doesn't open.
+    pub adopt_refuses_key: AtomicBool,
+    /// How many adoptions it has been asked to make.
+    pub adopt_calls: AtomicUsize,
 }
 
 impl FakeEngine {
@@ -878,6 +882,8 @@ impl FakeEngine {
             closed: AtomicBool::new(false),
             ingested: Mutex::new(Vec::new()),
             adopted: Mutex::new(Vec::new()),
+            adopt_refuses_key: AtomicBool::new(false),
+            adopt_calls: AtomicUsize::new(0),
         })
     }
 
@@ -966,6 +972,10 @@ impl VaultEngine for FakeEngine {
             std::fs::read(copy).map_err(|_| IngestError::Failed(keys_sync::FailureCode(1)))?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(IngestError::Closed);
+        }
+        self.adopt_calls.fetch_add(1, Ordering::SeqCst);
+        if self.adopt_refuses_key.load(Ordering::SeqCst) {
+            return Err(IngestError::VaultKeyRefused);
         }
         self.save(&bytes);
         lock(&self.adopted).push((owner, bytes, approved, vault_file.to_path_buf()));

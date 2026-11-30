@@ -575,6 +575,15 @@ async fn adopt<T: Transport>(
         report.refuse(pending.author, pending.head_entry, owner, kind);
         Err(VerbError::AdoptRefused(kind))
     };
+    // The copy ran the derive and didn't open (or never finished): it waits
+    // for the user from now on, so a copy that passes the own-device test
+    // can't make this device derive for it again unasked.
+    let failed = |report: &mut RoundReport, failure: MergeFailure| {
+        if let Some(waiting) = report.memo.kdf_pending.get_mut(&owner) {
+            waiting.change.adopt_without_asking = false;
+        }
+        Err(VerbError::AdoptFailed(failure))
+    };
     match outcome {
         Called::Done(Ok(outcome)) => {
             report.memo.kdf_pending.remove(&owner);
@@ -606,13 +615,13 @@ async fn adopt<T: Transport>(
         }
         Called::Done(Err(IngestError::Closed)) => Err(VerbError::VaultLocked),
         Called::Done(Err(IngestError::VaultKeyRefused)) => {
-            Err(VerbError::AdoptFailed(MergeFailure::WrongKeyForCopy))
+            failed(report, MergeFailure::WrongKeyForCopy)
         }
-        Called::Done(Err(IngestError::Failed(code))) => {
-            Err(VerbError::AdoptFailed(MergeFailure::Engine(code)))
-        }
-        Called::Busy | Called::TimedOut => Err(VerbError::AdoptFailed(MergeFailure::TimedOut)),
-        Called::Panicked => Err(VerbError::AdoptFailed(MergeFailure::Crashed)),
+        Called::Done(Err(IngestError::Failed(code))) => failed(report, MergeFailure::Engine(code)),
+        // Another engine call held the vault, so nothing derived.
+        Called::Busy => Err(VerbError::AdoptFailed(MergeFailure::TimedOut)),
+        Called::TimedOut => failed(report, MergeFailure::TimedOut),
+        Called::Panicked => failed(report, MergeFailure::Crashed),
     }
 }
 
@@ -1072,8 +1081,22 @@ fn ingested(
     }
 }
 
+/// Whether a copy's changed KDF settings, within bounds, are adopted without
+/// asking (sync-security-model §2b-i): no weaker on any axis the engine
+/// judges (an unjudged change counts as weaker), and within the lowest
+/// ceiling of any process that must open the vault, the memory-constrained
+/// one, so adopting can't lock `AutoFill` out. The copy is always one of the
+/// account's own enrolled devices': a head counts only from a device the
+/// roster binds, and the roster is the account's own devices. A copy from
+/// another account's device (a Person's, in a shared vault) must never reach
+/// this unasked.
+fn adopt_without_asking(weakens: bool, exceeds_constrained: bool) -> bool {
+    !weakens && !exceeds_constrained
+}
+
 /// A copy demanding other KDF settings: refused if they're out of bounds or
-/// were declined, otherwise kept for the user's answer.
+/// were declined, otherwise kept for the user's answer, or for the client
+/// to adopt without asking.
 fn kdf_changed(
     peer: PeerKdf,
     offered: &Offered<'_>,
@@ -1118,6 +1141,7 @@ fn kdf_changed(
                 proposed: peer.proposed,
                 weakens,
                 exceeds_constrained,
+                adopt_without_asking: adopt_without_asking(weakens, exceeds_constrained),
             },
             cost: peer.cost,
             author,

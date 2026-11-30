@@ -9,6 +9,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{Account, Device, FakeEngine, FakeNet, Peer, SETTLE, until, vault, wanted};
@@ -363,4 +364,86 @@ async fn a_decision_on_a_vault_not_syncing_is_refused() {
             .decline_peer_kdf(other, t.other.id(), ContentHash::of(b"x"))
             .await;
     assert_eq!(refused, Err(VerbError::NotRunning));
+}
+
+/// The settings a copy demands, by its first byte: `s…` stronger, `w…`
+/// weaker, `c…` stronger but past what a memory-constrained process can
+/// open; anything else none (it merges).
+fn kdf_by_strength(copy: &[u8]) -> Result<IngestOutcome, IngestError> {
+    let (weakens, exceeds_constrained, cost) = match copy.first() {
+        Some(b's') => (false, false, KdfCostId([0x5e; 32])),
+        Some(b'w') => (true, false, KdfCostId([0x3a; 32])),
+        Some(b'c') => (false, true, KdfCostId([0xc0; 32])),
+        _ => return Ok(IngestOutcome::Merged),
+    };
+    Err(IngestError::KdfChange(PeerKdf {
+        proposed: "Argon2id".to_owned(),
+        bounds: KdfBounds::Within {
+            weakens,
+            exceeds_constrained,
+        },
+        cost,
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_stronger_settings_every_process_can_open_are_adopted_without_asking() {
+    for (copy, unasked) in [
+        (&b"s-stronger"[..], true),
+        (b"w-weaker", false),
+        (b"c-past-autofill", false),
+    ] {
+        let t = two().await;
+        t.engine.script(kdf_by_strength);
+        t.net.publish_as(&t.other, t.doc, 1, copy);
+        let change = t.asked().await;
+        assert_eq!(
+            change.adopt_without_asking,
+            unasked,
+            "{}",
+            String::from_utf8_lossy(copy)
+        );
+        // Nothing is adopted until the client asks for it.
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(t.engine.adopt_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unasked_adoption_whose_copy_fails_to_open_waits_for_the_user() {
+    let t = two().await;
+    t.engine.script(kdf_by_strength);
+    t.engine.adopt_refuses_key.store(true, Ordering::SeqCst);
+    t.net.publish_as(&t.other, t.doc, 1, b"s-stronger");
+    let change = t.asked().await;
+    assert!(change.adopt_without_asking);
+
+    let adopted =
+        t.me.service
+            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .await;
+    assert_eq!(
+        adopted,
+        Err(VerbError::AdoptFailed(
+            keys_sync::MergeFailure::WrongKeyForCopy
+        ))
+    );
+    // Still waiting, now for the user, and not offered unasked again by
+    // later rounds while the same copy waits.
+    t.rounds(3).await;
+    tokio::time::sleep(SETTLE).await;
+    let waiting = t.me.status(&t.v).kdf_changes;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].hash, change.hash);
+    assert!(!waiting[0].adopt_without_asking);
+    assert_eq!(t.engine.adopt_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(t.engine.ingest_count(), 1, "the copy isn't fetched again");
+
+    // The user can still adopt it once it opens.
+    t.engine.adopt_refuses_key.store(false, Ordering::SeqCst);
+    let adopted =
+        t.me.service
+            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .await;
+    assert_eq!(adopted, Ok(IngestOutcome::Merged));
 }

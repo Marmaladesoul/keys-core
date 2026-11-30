@@ -44,8 +44,9 @@ pub type VaultId = [u8; VAULT_ID_BYTES];
 /// A head's hash ([`crate::vault_head`]).
 pub type HeadHash = [u8; CONTENT_HASH_BYTES];
 
-/// The most peers a holding statement lists.
-pub const MAX_PEER_HEADS: usize = 15;
+/// The most peers a holding statement lists: as many as fit in a statement
+/// beside the rest of the holding.
+pub const MAX_PEER_HEADS: usize = 14;
 /// The longest platform identifier.
 pub const MAX_PLATFORM_BYTES: usize = 16;
 /// The longest icon identifier.
@@ -72,6 +73,7 @@ const _: () = assert!(
 const _: () = assert!(
     VAULT_ID_BYTES
         + EPOCH_BYTES
+        + DOC_ID_BYTES
         + 1
         + CONTENT_HASH_BYTES
         + 1
@@ -295,6 +297,10 @@ pub struct VaultLook {
 pub struct Holding {
     pub vault_id: VaultId,
     pub epoch: u64,
+    /// The document the vault syncs through at that epoch, so a holding is
+    /// of exactly one epoch even where two documents were signed for one
+    /// epoch number.
+    pub doc_id: [u8; DOC_ID_BYTES],
     /// Whether it holds that epoch's secrets, or so far only relays its
     /// encrypted copies.
     pub has_secrets: bool,
@@ -567,6 +573,7 @@ fn encode_holding(out: &mut Vec<u8>, holding: &Holding) -> Result<(), RecordErro
     }
     out.extend_from_slice(&holding.vault_id);
     out.extend_from_slice(&holding.epoch.to_be_bytes());
+    out.extend_from_slice(&holding.doc_id);
     let mut flags = 0;
     if holding.has_secrets {
         flags |= HOLDS_SECRETS;
@@ -589,6 +596,7 @@ fn encode_holding(out: &mut Vec<u8>, holding: &Holding) -> Result<(), RecordErro
 fn decode_holding(reader: &mut Reader<'_>) -> Result<Holding, RecordError> {
     let vault_id = reader.array()?;
     let epoch = reader.u64()?;
+    let doc_id = reader.array()?;
     let [flags] = reader.array()?;
     if flags & !(HOLDS_SECRETS | HAS_OWN_HEAD) != 0 {
         return Err(RecordError::Malformed);
@@ -609,6 +617,7 @@ fn decode_holding(reader: &mut Reader<'_>) -> Result<Holding, RecordError> {
     Ok(Holding {
         vault_id,
         epoch,
+        doc_id,
         has_secrets: flags & HOLDS_SECRETS != 0,
         own_head,
         peer_heads,
