@@ -153,6 +153,31 @@ async fn adopting_merges_the_copy_shown_and_lets_it_go() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_does_not_wait_for_the_network() {
+    let t = two().await;
+    t.net.publish_as(&t.other, t.doc, 1, b"a-theirs");
+    let change = t.asked().await;
+
+    // The document stops answering: a round's listing waits out the
+    // transport's timeout. The adoption, local work only, doesn't.
+    let faults = t.me.faults();
+    faults
+        .hang_list
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let adopted = tokio::time::timeout(
+        common::tunables().transport_call_timeout / 2,
+        t.me.service
+            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file()),
+    )
+    .await;
+    faults
+        .hang_list
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(adopted, Ok(Ok(IngestOutcome::Merged)));
+    assert_eq!(t.me.status(&t.v).kdf_changes, Vec::<PeerKdfChange>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_from_a_device_no_longer_in_the_roster_cannot_be_adopted() {
     let t = two().await;
     t.net.publish_as(&t.other, t.doc, 1, b"a-theirs");

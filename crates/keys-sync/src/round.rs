@@ -228,6 +228,17 @@ pub(crate) struct Line {
     pub(crate) count: Option<u64>,
 }
 
+/// What a round set out to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoundKind {
+    /// List, merge and publish.
+    Full,
+    /// Carry out the user's KDF decisions and nothing else: nothing is
+    /// listed, fetched or published, so the report says nothing about
+    /// pending heads or publishing.
+    DecisionsOnly,
+}
+
 /// What a round found and did.
 #[derive(Debug)]
 pub(crate) struct RoundReport {
@@ -257,6 +268,7 @@ pub(crate) struct RoundReport {
     pub(crate) late: Option<LateMerge>,
     /// Copies were left for the next round.
     pub(crate) more: bool,
+    pub(crate) kind: RoundKind,
     /// The transport failed in a way that ends the round early; `publish`
     /// then says nothing.
     pub(crate) failed: Option<TransportError>,
@@ -285,6 +297,7 @@ impl RoundReport {
             held: None,
             late: None,
             more: false,
+            kind: RoundKind::Full,
             failed: None,
             declined: BTreeMap::new(),
             undeclined: BTreeSet::new(),
@@ -422,8 +435,17 @@ pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
         .memo
         .kdf_pending
         .retain(|device, pending| still_bound(input.roster.as_deref(), pending.author, *device));
-    for decision in std::mem::take(&mut input.decisions) {
-        decide(&input, decision, &mut report).await;
+    let decisions = std::mem::take(&mut input.decisions);
+    if !decisions.is_empty() {
+        // The user's answers are waited on (an adoption from inside the
+        // client's file-write funnel), so a round with decisions does only
+        // them and reports at once; the rest of the round follows.
+        for decision in decisions {
+            decide(&input, decision, &mut report).await;
+        }
+        report.kind = RoundKind::DecisionsOnly;
+        report.more = true;
+        return report;
     }
     let own_author = input.transport.author_id();
     let query = EntryQuery {

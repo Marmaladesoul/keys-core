@@ -225,8 +225,11 @@ impl VaultEngine for SyncVaultEngine {
         let settings = crate::kdf::summary(&approved)
             .map_err(|_| IngestError::Failed(failure::COPY_UNREADABLE))?
             .settings;
-        let password = String::from_utf8(key.password.to_vec())
-            .map_err(|_| IngestError::Failed(failure::PASSWORD_NOT_TEXT))?;
+        // Checked in place, so a password that isn't text leaves no copy;
+        // the engine wraps the one it takes in a SecretString.
+        let password = std::str::from_utf8(&key.password)
+            .map_err(|_| IngestError::Failed(failure::PASSWORD_NOT_TEXT))?
+            .to_owned();
         let adopted = self.runtime.block_on(self.engine.adopt_peer_copy(
             owner_id(owner),
             copy.to_string_lossy().into_owned(),

@@ -157,6 +157,8 @@ pub struct Faults {
     pub open_failures: AtomicUsize,
     /// Creates and joins wait while set.
     pub hang_pairing: AtomicBool,
+    /// Listings wait while set.
+    pub hang_list: AtomicBool,
     /// Blobs this device fetches with their last byte changed.
     pub corrupt: Mutex<BTreeSet<ContentHash>>,
 }
@@ -572,6 +574,7 @@ impl Transport for FakeTransport {
         doc: DocId,
         query: EntryQuery,
     ) -> Result<Vec<Entry>, TransportError> {
+        hang_while(&self.faults.hang_list).await;
         self.up()?;
         let mut net = lock(&self.net.0);
         net.lists += 1;

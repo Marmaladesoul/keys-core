@@ -957,10 +957,11 @@ pub(crate) fn adopt_peer_kdf(
     let written = crate::save::save(engine, vault_path, &mut template, temp_dir)?;
     // The adopted settings become the recorded ones. The fact rows are
     // mirror state, so the file just written still corresponds: settle the
-    // watermark past them, or the mirror would owe the file a rewrite.
+    // watermark past them, or the mirror would owe the file a rewrite. The
+    // save already reported the file.
     crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), template.outer_header())?;
     let settled = engine.persistence_state()?.mutation_seq;
-    engine.record_kdbx_correspondence(written, settled)?;
+    engine.rerecord_kdbx_correspondence(&written, settled)?;
     // Only now, so a failed save leaves this copy to be asked about again.
     if ingested.fully_merged {
         head.record(engine)?;

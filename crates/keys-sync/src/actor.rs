@@ -1255,7 +1255,7 @@ impl<B: TransportBinder> Actor<B> {
             if self.state.vaults.remove(vault).is_some() {
                 self.state_changed();
             }
-            self.slots.remove(vault);
+            self.remove_slot(vault);
             self.board.clear_vault(vault);
             let _ = reply.send(Ok(Removal::Done));
             return;
@@ -2164,12 +2164,21 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// Removes `vault`'s slot, answering the KDF decisions still queued on
+    /// it: the vault isn't running any more.
+    fn remove_slot(&mut self, vault: &VaultId) -> Option<Slot> {
+        let mut slot = self.slots.remove(vault)?;
+        for decision in slot.decisions.drain(..) {
+            decision.verdict.fail(VerbError::NotRunning);
+        }
+        Some(slot)
+    }
+
     fn dropped(&mut self, vault: &VaultId, result: Result<(), VerbError>) {
         match result {
             Ok(()) => {
                 let replies = self
-                    .slots
-                    .remove(vault)
+                    .remove_slot(vault)
                     .map(|s| s.removals)
                     .unwrap_or_default();
                 self.state.vaults.remove(vault);
@@ -2227,11 +2236,7 @@ impl<B: TransportBinder> Actor<B> {
             let mut changed = false;
             for (device, sequence) in &report.accepted {
                 if !record.accepted.contains_key(device) && record.accepted.len() >= MAX_ACCEPTED {
-                    // Room is made from devices no longer in the account.
-                    let roster = self.roster.as_deref();
-                    record.accepted.retain(|d, _| {
-                        roster.is_some_and(|r| r.devices().iter().any(|e| e.device_id() == d.0))
-                    });
+                    make_room(&mut record.accepted, self.roster.as_deref());
                     changed = true;
                     if record.accepted.len() >= MAX_ACCEPTED {
                         continue;
@@ -2248,12 +2253,8 @@ impl<B: TransportBinder> Actor<B> {
             }
             for (device, cost) in &report.declined {
                 if !record.declined.contains_key(device) && record.declined.len() >= MAX_ACCEPTED {
-                    // Room is made from devices no longer in the account;
-                    // without room, the decline lasts only this run.
-                    let roster = self.roster.as_deref();
-                    record.declined.retain(|d, _| {
-                        roster.is_some_and(|r| r.devices().iter().any(|e| e.device_id() == d.0))
-                    });
+                    // Without room, the decline lasts only this run.
+                    make_room(&mut record.declined, self.roster.as_deref());
                     changed = true;
                     if record.declined.len() >= MAX_ACCEPTED {
                         continue;
@@ -2316,9 +2317,11 @@ impl<B: TransportBinder> Actor<B> {
             slot.dirty = true;
         }
         slot.merging = false;
-        slot.pending_heads = report.pending_heads;
-        if report.failed.is_none() {
-            slot.publish = report.publish;
+        if report.kind == round::RoundKind::Full {
+            slot.pending_heads = report.pending_heads;
+            if report.failed.is_none() {
+                slot.publish = report.publish;
+            }
         }
         for key in report.cleared {
             slot.clear(key);
@@ -2330,7 +2333,7 @@ impl<B: TransportBinder> Actor<B> {
         if let Some(at) = report.merged_at_ms {
             slot.last_merged_at_ms = Some(at);
         }
-        if clean {
+        if clean && report.kind == round::RoundKind::Full {
             slot.last_round_ok_at_ms = Some(now_ms);
         }
         self.lines(vault, lines);
@@ -2538,6 +2541,16 @@ async fn bind<B: TransportBinder>(
         Ok(Err(TransportError::Offline)) => Err(WaitReason::Offline),
         _ => Err(WaitReason::BindFailed),
     }
+}
+
+/// Makes room in a per-device record by dropping devices no longer in the
+/// account. With no roster, no device is known to have left, so nothing
+/// goes.
+fn make_room<V>(record: &mut BTreeMap<DeviceId, V>, roster: Option<&Roster>) {
+    let Some(roster) = roster else {
+        return;
+    };
+    record.retain(|d, _| roster.devices().iter().any(|e| e.device_id() == d.0));
 }
 
 #[cfg(test)]

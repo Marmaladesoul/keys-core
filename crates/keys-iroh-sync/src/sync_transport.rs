@@ -197,9 +197,8 @@ impl IrohTransport {
     }
 
     /// Forwards `namespace`'s live events to the core until the doc is left
-    /// or dropped, or the node goes.
-    /// Forwards the doc's events as the core's, from `events` if the open
-    /// kept them from before the doc's sync started, else from now.
+    /// or dropped, or the node goes: from `events` if the open kept them
+    /// from before the doc's sync started, else from now.
     async fn pump(
         &self,
         namespace: NamespaceId,

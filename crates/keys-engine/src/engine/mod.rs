@@ -918,14 +918,26 @@ impl Engine {
         file: crate::save::VouchedFile,
         persisted_seq_value: i64,
     ) -> Result<(), EngineError> {
+        self.rerecord_kdbx_correspondence(&file, persisted_seq_value)?;
+        self.vouch(&file);
+        Ok(())
+    }
+
+    /// [`Engine::record_kdbx_correspondence`] for a file already reported
+    /// through the tap: it moves the watermark past mirror-only state
+    /// written since, without reporting the file again.
+    pub(crate) fn rerecord_kdbx_correspondence(
+        &mut self,
+        file: &crate::save::VouchedFile,
+        persisted_seq_value: i64,
+    ) -> Result<(), EngineError> {
         let tx = self.conn.transaction()?;
-        write_kdbx_correspondence(&tx, &file)?;
+        write_kdbx_correspondence(&tx, file)?;
         tx.execute(
             "UPDATE setting SET value = ?1 WHERE key = 'persistence.persisted_seq'",
             rusqlite::params![persisted_seq_value],
         )?;
         tx.commit()?;
-        self.vouch(&file);
         Ok(())
     }
 
@@ -1844,7 +1856,6 @@ fn unlink_sidecar_files(base: &Path) -> (u32, Option<std::io::Error>) {
     (removed, first_err)
 }
 
-/// Persist `sig` as the mirror's recorded KDBX state signature.
 /// The setting row holding the content hash of the file the mirror last
 /// came to correspond with ([`Engine::vouch_current_file`]). Written with
 /// the signature, so the two always describe the same file.
@@ -1864,6 +1875,7 @@ fn write_kdbx_correspondence(
     Ok(())
 }
 
+/// Persist `sig` as the mirror's recorded KDBX state signature.
 fn write_kdbx_state_signature(
     tx: &rusqlite::Transaction<'_>,
     sig: &crate::KdbxStateSignature,
