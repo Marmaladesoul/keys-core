@@ -2357,6 +2357,54 @@ mod vault_secrets {
             );
         }
 
+        #[test]
+        fn a_record_re_signed_by_a_device_sharing_the_sealers_vault_key_opens_nothing() {
+            let fleet = Fleet::new();
+            // A device enrolled under Alice's relay and vault keys, with a
+            // signing key of its own: the account signs what it's given.
+            let alice = fleet.alice.keys.public_keys();
+            let keys = DeviceKeys::generate().expect("rng");
+            let author = usable_ed25519();
+            let enrolment = DeviceEnrolment::sign(
+                &fleet.account,
+                DevicePublicKeys {
+                    signing: keys.public_keys().signing,
+                    relay: alice.relay,
+                    vault: alice.vault,
+                },
+                usable_ed25519(),
+                author,
+            )
+            .expect("usable keys");
+            let copier = Device {
+                keys,
+                author,
+                enrolment,
+            };
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(&copier, 1, &FleetRecord::Enrolment(copier.enrolment)));
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            // Alice's genuine record for Bob, written as the copier's own.
+            let alices = sealed_for(&fleet, &fleet.bob, TICKET);
+            entries.push(fleet.own(&copier, 3, &FleetRecord::VaultSecrets(alices)));
+            let read = fleet.read(entries);
+            assert_eq!(sealers(&read, &fleet.bob), [copier.enrolment.device_id()]);
+            let devices = &read.view.devices;
+            let vault = &read.view.vaults[0];
+            assert!(
+                vault
+                    .open_ticket(devices, fleet.bob.keys.sync_keys(), write_document)
+                    .is_none()
+            );
+            let bob = fleet.bob.enrolment.device_id();
+            assert_eq!(
+                vault
+                    .open_keyfile_key(devices, &bob, fleet.bob.keys.vault_key())
+                    .map(|key| *key),
+                Err(KeyfileKeyRefused::NothingOpens)
+            );
+        }
+
         /// A read of a vault whose secrets for Bob at epoch 1 Alice and
         /// Carol, both current devices, have each sealed.
         fn sealed_by_alice_and_carol(

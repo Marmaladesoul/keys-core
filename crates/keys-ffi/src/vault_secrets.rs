@@ -83,7 +83,8 @@ impl FleetVaultSecrets {
     /// document's write `ticket` and the key of the vault's `keyfile` (its
     /// file contents, in any format a vault's keyfile may take). Write the
     /// result as [`crate::fleet::FleetRecordInput::VaultSecrets`], from this
-    /// device: it opens only as written by `sealer`. It replaces this
+    /// device: it opens only as written by `sealer`, so a `sealer` other
+    /// than the writing device gives a record that never opens. It replaces this
     /// device's record for `member` at an earlier epoch, so seal from a
     /// fresh read.
     ///
@@ -92,7 +93,11 @@ impl FleetVaultSecrets {
     /// because a device is listed as a member or shows as waiting: a
     /// member's state, and its holdings, are what that device itself wrote,
     /// so a device with the account's signing key (a stolen one, say) can
-    /// list itself and claim them.
+    /// list itself and claim them. Records this device seems to have
+    /// written are no better a source, since a thief of its signing key can
+    /// write as it. So the devices a vault is on are the client's own
+    /// record of what the user chose, kept on this device, or the user
+    /// confirms each named device again, at a re-key as at first.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`],

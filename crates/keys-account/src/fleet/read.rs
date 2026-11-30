@@ -302,16 +302,20 @@ pub struct VaultMember {
     pub sealed: Vec<(DeviceId, VaultSecrets)>,
 }
 
-/// Where a member stands with a vault, from its holding statement.
+/// Where a member stands with a vault, from its holding statement: the
+/// member device's own claim. An honest device's state is true, but a
+/// current device can list itself and claim any of them, so a state is
+/// never a reason to seal to a device or to trust it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberState {
     /// It says nothing about the vault's current epoch yet: it hasn't
     /// synced it since it was switched on, or since the vault was re-keyed.
     WaitingToSync,
-    /// It holds the current epoch's copy but not its keyfile: it relays the
-    /// vault, and can open it once the app is next unlocked there.
+    /// It says it holds the current epoch's copy but not its keyfile: it
+    /// relays the vault, and can open it once the app is next unlocked
+    /// there.
     NeedsUnlock,
-    /// It holds the current epoch and can open it.
+    /// It says it holds the current epoch and can open it.
     Ready,
 }
 

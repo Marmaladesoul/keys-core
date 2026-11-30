@@ -445,16 +445,19 @@ pub struct FleetHoldingRecord {
 }
 
 /// Where a member stands with a vault, from what it says it holds at the
-/// vault's current epoch.
+/// vault's current epoch: the member device's own claim. An honest device's
+/// state is true, but a current device can list itself and claim any of
+/// them, so a state is never a reason to seal to a device or to trust it.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FleetMemberState {
     /// It says nothing about the current epoch yet: it hasn't synced the
     /// vault since it was switched on, or since a re-key.
     WaitingToSync,
-    /// It holds the current epoch's copy but not its keyfile: it relays the
-    /// vault, and can open it once the app is next unlocked there.
+    /// It says it holds the current epoch's copy but not its keyfile: it
+    /// relays the vault, and can open it once the app is next unlocked
+    /// there.
     NeedsUnlock,
-    /// It holds the current epoch and can open it.
+    /// It says it holds the current epoch and can open it.
     Ready,
 }
 

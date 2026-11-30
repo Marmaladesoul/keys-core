@@ -19,14 +19,15 @@
    rather than attacker knowledge so that ProVerif can rebuild the trace
    where it fails. *)
 
-query m: spkey, s: spkey, s2: spkey, m2: spkey, v: bitstring, e: bitstring, t: bitstring, k: bitstring;
+query m: spkey, s: spkey, s2: spkey, m2: spkey, h: spkey, v: bitstring, e: bitstring, t: bitstring, k: bitstring;
   event(AcceptedTicket(m, s, v, e, t)) ==>
     event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s)) || event(SyncLeaked(m));
   event(AcceptedKeyfile(m, s, v, e, k)) ==> event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s));
   event(AcceptedTicket(m, s, v, e, t)) && event(EpochSecrets(v, e, t, k)) ==>
     event(SealedTo(s, v, e, m, t, k))
     || (event(SealedTo(s2, v, e, m2, t, k)) && event(Compromised(m2)))
-    || (event(SealedTo(s2, v, e, m2, t, k)) && event(SyncLeaked(m2)));
+    || (event(SealedTo(s2, v, e, m2, t, k)) && event(SyncLeaked(m2)))
+    || (event(SealedTo(s2, v, e, m2, t, k)) && event(Copier(m2, h)) && event(SyncLeaked(h)));
   event(AcceptedKeyfile(m, s, v, e, k)) && event(EpochSecrets(v, e, t, k)) ==>
     event(SealedTo(s, v, e, m, t, k)) || (event(SealedTo(s2, v, e, m2, t, k)) && event(Compromised(m2))).
 

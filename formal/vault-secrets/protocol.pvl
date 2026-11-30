@@ -8,10 +8,10 @@
    sync keys leaked but whose vault key didn't (a device taken after its
    first unlock: its signing and relay keys work while it is locked, its
    vault key is behind the app's unlock), which go on sealing and opening
-   as honest devices do. And any number of compromised devices enrolled
-   with an honest device's relay and vault public keys under a signing key
-   of their own (nothing refuses two enrolments that share a key), which
-   can't seal as that device but can re-sign its records. Any number of
+   as honest devices do. And any number of devices enrolled with an honest
+   device's relay and vault public keys under a signing key the attacker
+   holds (nothing refuses two enrolments that share a key), which can't
+   seal as that device but can re-sign its records. Any number of
    vault epochs, each with
    a fresh document, write ticket and keyfile, signed by the account, for a
    vault id the attacker picks, so one vault can have many epochs. Any
@@ -30,6 +30,9 @@ table epochs(bitstring, bitstring, bitstring, bitstring, bitstring).
 
 event Compromised(spkey).
 event SyncLeaked(spkey).
+(* A device enrolled under another's (the second) relay and vault keys. It
+   is excused only where the device it copies leaked. *)
+event Copier(spkey, spkey).
 event EpochSecrets(bitstring, bitstring, bitstring, bitstring).
 event SealedTo(spkey, bitstring, bitstring, spkey, bitstring, bitstring).
 event AcceptedTicket(spkey, spkey, bitstring, bitstring, bitstring).
@@ -59,7 +62,7 @@ let SyncLeakedDevice =
 let CopierDevice =
   get honest(hid, hsk, hrk, hvk) in
   new sk: sigkey;
-  event Compromised(spk(sk));
+  event Copier(spk(sk), hid);
   let cert = enrolment(spk(sk), exp(g, hrk), exp(g, hvk)) in
   out(net, (cert, sign(ska, cert)));
   out(net, sk).
