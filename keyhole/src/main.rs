@@ -1195,7 +1195,9 @@ enum Command {
     /// vault's document (`--create <ticket file>`) or joins one (`--join
     /// <ticket file>`); later runs reopen it. While `--lock-file` exists the
     /// vault is locked. Nodes find each other over loopback through
-    /// `--peers`, a directory the devices share. Throwaway vaults only.
+    /// `--peers`, a directory the devices share. `--diagnostic-log` writes
+    /// the transport's own log there, as a client's diagnostic log does.
+    /// Throwaway vaults only.
     SyncServe {
         dir: PathBuf,
         #[arg(long)]
@@ -1210,6 +1212,8 @@ enum Command {
         lock_file: Option<PathBuf>,
         #[arg(long)]
         stop_file: PathBuf,
+        #[arg(long)]
+        diagnostic_log: Option<PathBuf>,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -1395,6 +1399,7 @@ async fn main() -> Result<()> {
             join,
             lock_file,
             stop_file,
+            diagnostic_log,
         } => {
             let doc = match (create, join) {
                 (Some(ticket), _) => sync_serve::DocSource::Create(ticket),
@@ -1408,6 +1413,7 @@ async fn main() -> Result<()> {
                 doc,
                 lock_file,
                 stop_file,
+                diagnostic_log,
                 password,
                 keyfile,
             })

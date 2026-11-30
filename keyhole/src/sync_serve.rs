@@ -78,11 +78,17 @@ pub struct Serve {
     pub doc: DocSource,
     pub lock_file: Option<PathBuf>,
     pub stop_file: PathBuf,
+    /// Where the transport's own diagnostic log goes, if anywhere.
+    pub diagnostic_log: Option<PathBuf>,
     pub password: String,
     pub keyfile: Option<Vec<u8>>,
 }
 
 pub async fn run(serve: Serve) -> Result<()> {
+    if let Some(path) = &serve.diagnostic_log {
+        keys_ffi::keys_iroh_sync::enable_diagnostic_log(path.to_string_lossy().into_owned())
+            .context("enable the diagnostic log")?;
+    }
     let device = &serve.device;
     let kept = kept_fleet(device)?;
     println!("serve: roster {}", kept.devices.len());

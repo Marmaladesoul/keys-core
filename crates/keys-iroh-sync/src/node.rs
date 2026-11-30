@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use futures_util::{FutureExt, StreamExt};
@@ -307,6 +307,11 @@ enum RedialCommand {
     Forget(PublicKey),
     /// The network may have changed ([`IrohNode::network_change`]).
     NetworkChanged,
+    /// A local write was in the store by this time
+    /// ([`IrohNode::put_entry`]). Sent before the write's own
+    /// `start_sync`, so it reaches the watch before the outcome of any
+    /// round that call could have found already running.
+    Wrote(SystemTime),
 }
 
 impl JoinedDoc {
@@ -382,6 +387,29 @@ impl JoinedDoc {
 /// that only closes again, for no delivery — a write already re-dials
 /// on its own (see [`IrohNode::set_entry`]).
 ///
+/// A round that started before a local write may not carry it, and
+/// iroh-docs drops the write's own `start_sync` dial to a peer while a
+/// round with that peer is running: it queues a second round only for a
+/// gossip sync report, never for a direct dial. With no gossip neighbour
+/// to carry the write either (the mesh not up yet, or one-sided), the
+/// write would wait for the next round, whenever something else started
+/// one. So when a round with a peer succeeds having been running when
+/// the latest write was stored ([`RedialCommand::Wrote`]), the watch dials
+/// that peer again at once. Like every `start_sync`, that dial also
+/// reaches the doc's persisted peers, and a peer mid-round drops it. The
+/// new round with the peer starts after the write, so it carries it. A
+/// round that ended before the write can't have blocked its dial, so it
+/// starts no re-run.
+///
+/// That happens once per peer per write, so a wall clock stepped
+/// backwards costs at most one extra round, never a loop. The latest
+/// write is the latest stamp seen, so after such a step a write stamped
+/// earlier than it gets no re-run until the clock passes it again: it
+/// waits for the next round, as before this repair. A failed round is
+/// left to the owed schedule above. The watch reads its commands before
+/// its events, so a write is always known before the outcome of a round
+/// that could have missed it.
+///
 /// A network change ([`RedialCommand::NetworkChanged`]) dials at once,
 /// owed peers or not, and starts the schedule over from that dial: the
 /// paths the later steps were waiting out are gone, and a dial that beat
@@ -400,15 +428,19 @@ async fn watch_redial<F>(
     // Not awaited: the live actor awaits room in this task's event queue,
     // so waiting on its reply while not draining that queue could deadlock
     // both.
-    let dial = |owed: &HashSet<PublicKey>| {
-        let dial = start_sync(owed.iter().copied().map(EndpointAddr::new).collect());
-        AbortOnDropHandle::new(tokio::spawn(async move {
+    let dial = |peers: &HashSet<PublicKey>| {
+        let dial = start_sync(peers.iter().copied().map(EndpointAddr::new).collect());
+        async move {
             if let Err(e) = dial.await {
                 tracing::warn!(error = ?e, "re-dial of a doc's peers failed to start");
             }
-        }))
+        }
     };
     let mut peers = RedialSet::default();
+    // Re-runs of rounds that may have missed a write, held only so that
+    // aborting this task aborts them too. They are not the schedule's
+    // re-dial, so they neither replace it nor are replaced by it.
+    let mut reruns = tokio::task::JoinSet::new();
     let mut attempt = 0;
     let mut next_redial: Option<tokio::time::Instant> = None;
     // Held only for its drop: aborting this task aborts the re-dial too.
@@ -422,27 +454,21 @@ async fn watch_redial<F>(
                 None => std::future::pending().await,
             }
         };
+        while reruns.try_join_next().is_some() {}
         tokio::select! {
-            event = events.next() => match event {
-                Some(Ok(LiveEvent::SyncFinished(sync))) => {
-                    if peers.record_round(sync.peer, &sync.origin, sync.result.is_ok()) {
-                        next_redial = Some(tokio::time::Instant::now() + redial_delay(attempt));
-                    }
-                }
-                // Other events say nothing about whether a round got
-                // through; a decode failure is one lost event on a stream
-                // that carries on.
-                Some(Ok(_) | Err(_)) => {}
-                None => return,
-            },
+            // Commands before events: see `RedialCommand::Wrote`. The timer
+            // comes before events too, so a busy event stream can't hold
+            // back an owed peer's re-dial.
+            biased;
             Some(command) = commands.recv() => match command {
                 RedialCommand::Forget(peer) => peers.forget(peer),
                 RedialCommand::NetworkChanged => {
                     tracing::info!(doc = %doc_id, owed = peers.owed.len(), "re-dialling peers after a network change");
-                    _in_flight = Some(dial(&peers.owed));
+                    _in_flight = Some(AbortOnDropHandle::new(tokio::spawn(dial(&peers.owed))));
                     attempt = 0;
                     next_redial = Some(tokio::time::Instant::now() + redial_delay(attempt));
                 }
+                RedialCommand::Wrote(at) => peers.record_write(at),
             },
             () = redial_due => {
                 tracing::info!(
@@ -451,9 +477,30 @@ async fn watch_redial<F>(
                     attempt,
                     "re-dialling peers owed a sync round"
                 );
-                _in_flight = Some(dial(&peers.owed));
+                _in_flight = Some(AbortOnDropHandle::new(tokio::spawn(dial(&peers.owed))));
                 attempt += 1;
                 next_redial = Some(tokio::time::Instant::now() + redial_delay(attempt));
+            },
+            event = events.next() => match event {
+                Some(Ok(LiveEvent::SyncFinished(sync))) => {
+                    let succeeded = sync.result.is_ok();
+                    if peers.record_round(sync.peer, &sync.origin, succeeded) {
+                        next_redial = Some(tokio::time::Instant::now() + redial_delay(attempt));
+                    }
+                    if succeeded && peers.missed_write(sync.peer, sync.started, sync.finished) {
+                        tracing::info!(
+                            doc = %doc_id,
+                            peer = %sync.peer.fmt_short(),
+                            "re-running a round that started before a local write"
+                        );
+                        reruns.spawn(dial(&HashSet::from([sync.peer])));
+                    }
+                }
+                // Other events say nothing about whether a round got
+                // through; a decode failure is one lost event on a stream
+                // that carries on.
+                Some(Ok(_) | Err(_)) => {}
+                None => return,
             },
         }
         if peers.owed.is_empty() {
@@ -473,6 +520,10 @@ struct RedialSet {
     /// Peers the caller has forgotten ([`IrohNode::forget_peer`]) and no
     /// round has reached since.
     forgotten: HashSet<PublicKey>,
+    /// When the latest local write was in the store.
+    latest_write: Option<SystemTime>,
+    /// For each peer, the latest write a round with it was re-run for.
+    rerun_for: HashMap<PublicKey, SystemTime>,
 }
 
 impl RedialSet {
@@ -501,7 +552,31 @@ impl RedialSet {
     /// rounds until one with it succeeds.
     fn forget(&mut self, peer: PublicKey) {
         self.owed.remove(&peer);
+        self.rerun_for.remove(&peer);
         self.forgotten.insert(peer);
+    }
+
+    /// Note a local write that was in the store by `at`.
+    fn record_write(&mut self, at: SystemTime) {
+        self.latest_write = Some(self.latest_write.map_or(at, |latest| latest.max(at)));
+    }
+
+    /// Account for a successful round with `peer` that ran from
+    /// `started` to `finished`. Returns whether it may have missed the
+    /// latest local write and should be run again with the peer: it was
+    /// running when that write was stored, and no round with the peer was
+    /// re-run for it yet. A round that ended before the write can't have
+    /// blocked the write's own dial, so it doesn't use up the re-run that
+    /// a round running at the time may need.
+    fn missed_write(&mut self, peer: PublicKey, started: SystemTime, finished: SystemTime) -> bool {
+        let Some(write) = self.latest_write else {
+            return false;
+        };
+        if started >= write || finished < write || self.rerun_for.get(&peer) == Some(&write) {
+            return false;
+        }
+        self.rerun_for.insert(peer, write);
+        true
     }
 }
 
@@ -1586,7 +1661,11 @@ impl IrohNode {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> std::result::Result<String, PutFailure> {
-        let doc = self.get_doc(doc_id).await?;
+        let (doc, redial) = self
+            .with_joined(doc_id, |joined| {
+                (joined.doc.clone(), joined.commands.clone())
+            })
+            .await?;
         let author = self.default_author().await?;
         let size = value.len() as u64;
         let tag = own_head_tag(doc.id(), &key);
@@ -1626,10 +1705,16 @@ impl IrohNode {
         // else restarted sync. `start_sync` on a live doc re-joins the doc's
         // persisted peers and runs a direct sync round with each (see
         // `open_existing_doc`), which delivers this write and restores the
-        // mesh. A peer already mid-sync just aborts the extra round. The
-        // write is already stored, so a failed re-dial must not read as a
-        // failed write. A round that fails to reach a peer is retried by
-        // the doc's re-dial watch.
+        // mesh. iroh-docs drops that dial to a peer already mid-round, and
+        // the running round may not carry the write, so the doc's re-dial
+        // watch is told of the write first and runs such a round again
+        // once it ends (see `watch_redial`). A watch that has ended belongs
+        // to a node shutting down, or to a doc left or re-joined since it
+        // was looked up here, whose new watch dials its peers afresh. The write is
+        // already stored, so a failed re-dial must not read as a failed
+        // write. A round that fails to reach a peer is retried by the
+        // doc's re-dial watch.
+        let _ = redial.send(RedialCommand::Wrote(SystemTime::now()));
         if let Err(e) = doc.start_sync(Vec::new()).await {
             tracing::warn!(error = ?e, "re-dial of known peers after a write failed");
         }
@@ -2210,10 +2295,62 @@ mod tests {
         assert!(peers.owed.contains(&p));
     }
 
+    /// A round running when the latest write was stored is re-run once
+    /// for that write. One that started after it, ended before it, or ran
+    /// before any write, isn't, and the last two don't use up the re-run.
+    #[test]
+    fn a_round_running_at_a_write_is_rerun_once_per_write() {
+        let mut peers = RedialSet::default();
+        let p = peer();
+        let write = a_write_time();
+        let across = (before(write), after(write));
+        assert!(!peers.missed_write(p, across.0, across.1), "no write yet");
+        peers.record_write(write);
+        assert!(!peers.missed_write(p, after(write), after(after(write))));
+        assert!(!peers.missed_write(p, before(before(write)), before(write)));
+        assert!(peers.missed_write(p, across.0, across.1));
+        assert!(!peers.missed_write(p, across.0, across.1), "once per write");
+
+        let next = after(after(write));
+        peers.record_write(next);
+        assert!(
+            peers.missed_write(p, after(write), after(next)),
+            "a later write"
+        );
+        peers.record_write(write);
+        assert!(
+            !peers.missed_write(p, after(write), after(next)),
+            "an older write changes nothing"
+        );
+    }
+
+    /// When a write is in the store, in tests. Any time will do.
+    fn a_write_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000)
+    }
+
+    fn before(at: SystemTime) -> SystemTime {
+        at - Duration::from_secs(1)
+    }
+
+    fn after(at: SystemTime) -> SystemTime {
+        at + Duration::from_secs(1)
+    }
+
     /// A finished round with `peer`, as the live engine reports it.
     fn round(peer: PublicKey, origin: Origin, succeeded: bool) -> LiveEvent {
-        let at = std::time::SystemTime::UNIX_EPOCH;
-        let finished = SyncFinished {
+        let at = SystemTime::UNIX_EPOCH;
+        round_between(peer, origin, succeeded, (at, at))
+    }
+
+    /// [`round`], running from `started` to `finished`.
+    fn round_between(
+        peer: PublicKey,
+        origin: Origin,
+        succeeded: bool,
+        (started, finished): (SystemTime, SystemTime),
+    ) -> LiveEvent {
+        let details = SyncFinished {
             namespace: TEST_NAMESPACE.into(),
             peer,
             outcome: SyncOutcome::default(),
@@ -2222,10 +2359,10 @@ mod tests {
         LiveEvent::SyncFinished(SyncEvent {
             peer,
             origin,
-            started: at,
-            finished: at,
+            started,
+            finished,
             result: if succeeded {
-                Ok((&finished).into())
+                Ok((&details).into())
             } else {
                 Err("unreachable".to_owned())
             },
@@ -2296,6 +2433,16 @@ mod tests {
             settle().await;
         }
 
+        /// Tell the watch a write was in the store by `at`, and let it act.
+        async fn wrote(&self, at: SystemTime) {
+            self.command(RedialCommand::Wrote(at)).await;
+        }
+
+        /// Every peer dialled so far, one set per dial.
+        fn dialled_so_far(&mut self) -> Vec<HashSet<PublicKey>> {
+            self.dials_so_far().into_iter().map(|(_, to)| to).collect()
+        }
+
         /// Forget `peer` and let the watch act on it.
         async fn forget(&self, peer: PublicKey) {
             self.command(RedialCommand::Forget(peer)).await;
@@ -2333,6 +2480,85 @@ mod tests {
     /// only once every other task is idle.
     async fn settle() {
         tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    /// A round that succeeds having been running when a write was stored
+    /// is run again with that peer at once, and only once for that write.
+    /// A round that ended before the write, run first, doesn't use up that
+    /// re-run. Rounds that started after the write start nothing, and the
+    /// schedule stays idle.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_running_at_a_write_is_run_again_once() {
+        let mut watch = TestWatch::start();
+        let (p, other) = (peer(), peer());
+        let write = a_write_time();
+        let across = (before(write), after(write));
+        watch.wrote(write).await;
+
+        let ended_before = (before(before(write)), before(write));
+        watch
+            .report(round_between(p, DIALLED, true, ended_before))
+            .await;
+        assert_eq!(watch.dialled_so_far(), Vec::<HashSet<PublicKey>>::new());
+
+        watch
+            .report(round_between(p, Origin::Accept, true, across))
+            .await;
+        assert_eq!(watch.dialled_so_far(), [HashSet::from([p])]);
+
+        let since = (after(write), after(after(write)));
+        watch.report(round_between(p, DIALLED, true, across)).await;
+        watch.report(round_between(p, DIALLED, true, since)).await;
+        watch
+            .report(round_between(other, DIALLED, true, since))
+            .await;
+        assert_eq!(watch.dialled_so_far(), Vec::<HashSet<PublicKey>>::new());
+        assert_eq!(watch.dials_over_the_schedule().await, []);
+    }
+
+    /// A failed round that was running when a write was stored starts no
+    /// re-run of its own: an unreachable peer is the owed schedule's to re-dial.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_round_at_a_write_is_left_to_the_schedule() {
+        let mut watch = TestWatch::start();
+        let away = peer();
+        let write = a_write_time();
+        watch.wrote(write).await;
+        watch
+            .report(round_between(
+                away,
+                DIALLED,
+                false,
+                (before(write), after(write)),
+            ))
+            .await;
+        assert_eq!(watch.dialled_so_far(), Vec::<HashSet<PublicKey>>::new());
+        tokio::time::sleep(REDIAL_BACKOFF[0]).await;
+        assert_eq!(watch.dialled_so_far(), [HashSet::from([away])]);
+    }
+
+    /// A write and the outcome of a round that missed it, queued together,
+    /// still re-run the round: the watch reads the write first.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_is_read_before_a_round_queued_with_it() {
+        let mut watch = TestWatch::start();
+        let p = peer();
+        let write = a_write_time();
+        watch
+            .events
+            .send(Ok(round_between(
+                p,
+                Origin::Accept,
+                true,
+                (before(write), after(write)),
+            )))
+            .expect("watch is running");
+        watch
+            .commands
+            .send(RedialCommand::Wrote(write))
+            .expect("watch is running");
+        settle().await;
+        assert_eq!(watch.dialled_so_far(), [HashSet::from([p])]);
     }
 
     #[tokio::test(start_paused = true)]
