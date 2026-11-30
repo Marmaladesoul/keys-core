@@ -54,13 +54,13 @@ use crate::pairing::kebab;
 use crate::pairing_net::{RunEnd, WAIT_MS, display_run, type_run};
 
 /// A device directory's files beyond the stored keys.
-const NODE_IDENTITY_FILE: &str = "node.identity";
+pub(crate) const NODE_IDENTITY_FILE: &str = "node.identity";
 const FLEET_KEY_FILE: &str = "fleet.key";
 const FLEET_DOC_FILE: &str = "fleet.doc";
 const FLEET_KEPT_FILE: &str = "fleet.kept";
 const FLEET_SEQUENCE_FILE: &str = "fleet.sequence";
-const BLOB_DIR: &str = "node-blobs";
-const DOC_DIR: &str = "node-docs";
+pub(crate) const BLOB_DIR: &str = "node-blobs";
+pub(crate) const DOC_DIR: &str = "node-docs";
 
 /// A rendezvous directory's files.
 const ADVERT_FILE: &str = "advert";
@@ -420,6 +420,18 @@ pub async fn fleet_read(dir: &Path, forget_kept: bool) -> Result<()> {
     print_view(&device, &read);
     device.node.shutdown().await?;
     Ok(())
+}
+
+/// The fleet as the device in `dir` last read it, from what that read kept
+/// alone: no node, no network. What a client holds between fleet reads.
+pub(crate) fn kept_fleet(dir: &Path) -> Result<FleetReadResult> {
+    let fleet = Fleet::open(dir)?;
+    Ok(read_fleet(
+        fleet.identity,
+        fleet.key,
+        unhex(&fleet.doc)?,
+        fleet.kept,
+    )?)
 }
 
 /// `account-pair-trusted`: the device in `dir`, already in the account,

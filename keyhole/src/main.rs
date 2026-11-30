@@ -31,6 +31,7 @@ mod kdf;
 mod pairing;
 mod pairing_frames;
 mod pairing_net;
+mod sync_serve;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -1170,6 +1171,28 @@ enum Command {
         #[arg(long)]
         forget_kept: bool,
     },
+    /// Sync the vault at `--vault` from the device kept in `dir` (one that
+    /// `account-fleet-create` or `account-pair-*` made), through the sync
+    /// lifecycle, until `--stop-file` exists. The first run creates the
+    /// vault's document (`--create <ticket file>`) or joins one (`--join
+    /// <ticket file>`); later runs reopen it. While `--lock-file` exists the
+    /// vault is locked. Nodes find each other over loopback through
+    /// `--peers`, a directory the devices share. Throwaway vaults only.
+    SyncServe {
+        dir: PathBuf,
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long, conflicts_with = "join")]
+        create: Option<PathBuf>,
+        #[arg(long)]
+        join: Option<PathBuf>,
+        #[arg(long)]
+        lock_file: Option<PathBuf>,
+        #[arg(long)]
+        stop_file: PathBuf,
+    },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
     /// Exits 0 either way. Needs no vault and no password.
@@ -1341,6 +1364,32 @@ async fn main() -> Result<()> {
     };
 
     match cli.command {
+        Command::SyncServe {
+            dir,
+            vault,
+            peers,
+            create,
+            join,
+            lock_file,
+            stop_file,
+        } => {
+            let doc = match (create, join) {
+                (Some(ticket), _) => sync_serve::DocSource::Create(ticket),
+                (None, Some(ticket)) => sync_serve::DocSource::Join(ticket),
+                (None, None) => sync_serve::DocSource::Stored,
+            };
+            sync_serve::run(sync_serve::Serve {
+                device: dir,
+                vault,
+                peers,
+                doc,
+                lock_file,
+                stop_file,
+                password,
+                keyfile,
+            })
+            .await?;
+        }
         Command::Create { vault } => {
             create_vault(
                 &vault,
@@ -1915,8 +1964,8 @@ async fn main() -> Result<()> {
 /// carries held-conflict state between invocations. keyhole only ever
 /// drives throwaway test vaults, so the mirror is cleaned up by the
 /// scenario's temp-dir teardown, not by us.
-struct Session {
-    engine: Arc<Engine>,
+pub(crate) struct Session {
+    pub(crate) engine: Arc<Engine>,
     /// Kept so mutating verbs can `save_to_kdbx` back to the source.
     vault_path: PathBuf,
     password: String,
@@ -1939,7 +1988,7 @@ impl Session {
     /// - signature differs → the KDBX changed under us →
     ///   `reconcile_with_disk_park_conflicts` (the disk-watcher path:
     ///   merges, parks divergences, never blocks).
-    async fn open(
+    pub(crate) async fn open(
         vault: &Path,
         password: &str,
         clock_ms: Option<i64>,
@@ -2130,7 +2179,7 @@ impl Session {
     /// observer must not collapse what it reads) and
     /// `recycle --no-save` (the negative-control lever). Quiet on
     /// stdout (that belongs to the verbs); the loud twin is `flush`.
-    async fn finish(&self) -> Result<()> {
+    pub(crate) async fn finish(&self) -> Result<()> {
         if self.owes_write()? {
             self.save().await?;
         }
@@ -2141,7 +2190,7 @@ impl Session {
     /// check, shared by [`Session::finish`], the `flush` verb, and the
     /// verbs whose engine call can be a structural no-op (their stdout
     /// must not claim a save the teardown won't perform).
-    fn owes_write(&self) -> Result<bool> {
+    pub(crate) fn owes_write(&self) -> Result<bool> {
         Ok(self
             .engine
             .persistence_state()
@@ -2152,7 +2201,7 @@ impl Session {
     /// Write the mirror back to the source KDBX — the raw persist used
     /// by [`Session::finish`], the `flush` verb, and the reconcile
     /// write-back in [`Session::open`].
-    async fn save(&self) -> Result<()> {
+    pub(crate) async fn save(&self) -> Result<()> {
         self.engine
             .save_to_kdbx_with_keyfile(
                 self.vault_path.to_string_lossy().into_owned(),
