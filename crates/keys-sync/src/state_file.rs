@@ -5,8 +5,11 @@
 //! It holds no secrets, only ids, hashes, sequences and times: per vault,
 //! the file the engine last vouched for, whether a joined document has
 //! proved itself, this device's own head, the last head accepted from each
-//! device, the peers forgotten and when each peer was last seen; and the
-//! removals not yet finished.
+//! device, the peers forgotten and when each peer was last seen; the
+//! removals not yet finished; and, for the account's fleet document, this
+//! device's last sequence there and the entries its last read kept. Those
+//! entries are sealed under the fleet key, so the file still holds nothing
+//! readable without the account's keys.
 //!
 //! # Why it isn't authenticated
 //!
@@ -44,15 +47,23 @@
 //!   last-seen count (u16), then (node (32) | ms (u64)) ascending
 //!   declined count (u16), then (device (32) | KDF cost id (32)) ascending
 //! tombstone count (u32), then (id length | id | document id) ascending
+//! fleet (u8): 0 none, 1 then:
+//!   document id (32) | has sequence (u8: 0 or 1) [| sequence (u64)]
+//!   kept count (u16), then per entry, ascending:
+//!     author (32) | key length (u8) | key | value length (u16) | value
 //! ```
 //!
 //! Integers are big-endian. Proved, own head and the four lists belong to
-//! the vault's document, so they are empty when it has none.
+//! the vault's document, so they are empty when it has none. The fleet
+//! document is never a vault's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+use keys_account::fleet::{FleetEntry, MAX_SEALED_BYTES};
+use keys_account::statement::MAX_ENTRY_KEY_BYTES;
 
 use crate::engine::{KdfCostId, Vouched};
 use crate::ids::{ContentHash, DeviceId, DocId, MAX_VAULT_ID_BYTES, NodeId, VaultId};
@@ -64,7 +75,7 @@ pub const UNREADABLE_FILE_NAME: &str = "keys-sync.state.unreadable";
 const TEMP_FILE_NAME: &str = "keys-sync.state.tmp";
 
 const MAGIC: &[u8; 16] = b"keys-sync-state\n";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// The most vaults the file records.
 pub const MAX_VAULTS: usize = 256;
@@ -75,6 +86,9 @@ pub const MAX_ACCEPTED: usize = 32;
 pub const MAX_PEERS: usize = 32;
 /// The most removals the file holds unfinished.
 pub const MAX_TOMBSTONES: usize = 256;
+/// The most fleet entries the file keeps between reads: a read that keeps
+/// more holds them for this run only.
+pub const MAX_KEPT_FLEET_ENTRIES: usize = 2048;
 
 const FLAG_DOC: u8 = 1;
 const FLAG_VOUCHED: u8 = 2;
@@ -99,13 +113,17 @@ const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
     + 2
     + MAX_ACCEPTED * (ID + ID);
 
+const KEPT_MAX_WIRE: usize = ID + 1 + MAX_ENTRY_KEY_BYTES + 2 + MAX_SEALED_BYTES;
+const FLEET_MAX_WIRE: usize = 1 + ID + 1 + U64 + 2 + MAX_KEPT_FLEET_ENTRIES * KEPT_MAX_WIRE;
+
 /// The largest file the core writes, and so the most it reads.
 pub const MAX_STATE_FILE_BYTES: usize = MAGIC.len()
     + 1
     + 4
     + MAX_VAULTS * VAULT_MAX_WIRE
     + 4
-    + MAX_TOMBSTONES * (VAULT_ID_MAX_WIRE + ID);
+    + MAX_TOMBSTONES * (VAULT_ID_MAX_WIRE + ID)
+    + FLEET_MAX_WIRE;
 
 /// This device's own head in a vault's document, as it last wrote it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,11 +179,48 @@ pub struct Tombstone {
     pub doc: DocId,
 }
 
+/// What the core remembers about the account's fleet document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetRecord {
+    /// The document the rest of the record belongs to.
+    pub doc: DocId,
+    /// The sequence of this device's last record there.
+    pub last_sequence: Option<u64>,
+    /// What the last read said to keep, to pass back in next time, so the
+    /// document can't go back. At most [`MAX_KEPT_FLEET_ENTRIES`], each
+    /// with a key of at most `MAX_ENTRY_KEY_BYTES` and a value of at most
+    /// `MAX_SEALED_BYTES`.
+    pub kept: BTreeSet<FleetEntry>,
+}
+
+impl FleetRecord {
+    /// A record for `doc` with nothing in it yet.
+    #[must_use]
+    pub fn new(doc: DocId) -> Self {
+        Self {
+            doc,
+            last_sequence: None,
+            kept: BTreeSet::new(),
+        }
+    }
+
+    /// Whether `kept` fits the file: if not, it is held for this run only.
+    #[must_use]
+    pub fn fits(kept: &[FleetEntry]) -> bool {
+        kept.len() <= MAX_KEPT_FLEET_ENTRIES && kept.iter().all(entry_fits)
+    }
+}
+
+fn entry_fits(entry: &FleetEntry) -> bool {
+    entry.key.len() <= MAX_ENTRY_KEY_BYTES && entry.value.len() <= MAX_SEALED_BYTES
+}
+
 /// Everything in the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PersistedState {
     pub vaults: BTreeMap<VaultId, VaultRecord>,
     pub tombstones: BTreeSet<Tombstone>,
+    pub fleet: Option<FleetRecord>,
 }
 
 /// Why bytes aren't a state file. Deliberately unspecific: the reading is
@@ -194,6 +249,35 @@ impl PersistedState {
         for tombstone in tombstones {
             put_vault_id(&mut out, &tombstone.vault);
             out.extend_from_slice(&tombstone.doc.0);
+        }
+        match &self.fleet {
+            None => out.push(0),
+            Some(fleet) => {
+                out.push(1);
+                out.extend_from_slice(&fleet.doc.0);
+                match fleet.last_sequence {
+                    None => out.push(0),
+                    Some(sequence) => {
+                        out.push(1);
+                        out.extend_from_slice(&sequence.to_be_bytes());
+                    }
+                }
+                let kept: Vec<_> = fleet
+                    .kept
+                    .iter()
+                    .filter(|e| entry_fits(e))
+                    .take(MAX_KEPT_FLEET_ENTRIES)
+                    .collect();
+                put_count16(&mut out, kept.len());
+                for entry in kept {
+                    out.extend_from_slice(&entry.author);
+                    // Both lengths are capped by `entry_fits`.
+                    out.push(u8::try_from(entry.key.len()).unwrap_or(u8::MAX));
+                    out.extend_from_slice(&entry.key);
+                    put_count16(&mut out, entry.value.len());
+                    out.extend_from_slice(&entry.value);
+                }
+            }
         }
         out
     }
@@ -231,6 +315,11 @@ impl PersistedState {
             previous = Some(tombstone.clone());
             state.tombstones.insert(tombstone);
         }
+        state.fleet = match r.u8()? {
+            0 => None,
+            1 => Some(decode_fleet(&mut r)?),
+            _ => return Err(Malformed),
+        };
         if !r.0.is_empty() || !state.one_vault_per_doc() {
             return Err(Malformed);
         }
@@ -252,8 +341,38 @@ impl PersistedState {
             }
         }
         let mut removing = BTreeSet::new();
-        self.tombstones.iter().all(|t| removing.insert(&t.vault))
+        let fleet_apart = self
+            .fleet
+            .as_ref()
+            .is_none_or(|f| !holders.contains_key(&f.doc));
+        fleet_apart && self.tombstones.iter().all(|t| removing.insert(&t.vault))
     }
+}
+
+fn decode_fleet(r: &mut Reader<'_>) -> Result<FleetRecord, Malformed> {
+    let mut fleet = FleetRecord::new(DocId(r.array()?));
+    fleet.last_sequence = match r.u8()? {
+        0 => None,
+        1 => Some(r.u64()?),
+        _ => return Err(Malformed),
+    };
+    let count = r.count16(MAX_KEPT_FLEET_ENTRIES)?;
+    let mut previous: Option<FleetEntry> = None;
+    for _ in 0..count {
+        let author = r.array()?;
+        let key_len = usize::from(r.u8()?);
+        if key_len > MAX_ENTRY_KEY_BYTES {
+            return Err(Malformed);
+        }
+        let key = r.take(key_len)?.to_vec();
+        let value_len = r.count16(MAX_SEALED_BYTES)?;
+        let value = r.take(value_len)?.to_vec();
+        let entry = FleetEntry { author, key, value };
+        ascending(previous.as_ref(), &entry)?;
+        previous = Some(entry.clone());
+        fleet.kept.insert(entry);
+    }
+    Ok(fleet)
 }
 
 fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
@@ -584,7 +703,82 @@ mod tests {
             vault: vault("gone"),
             doc: DocId([9; 32]),
         });
+        let mut fleet = FleetRecord::new(DocId([10; 32]));
+        fleet.last_sequence = Some(77);
+        fleet.kept.insert(FleetEntry {
+            author: [11; 32],
+            key: vec![12; 32],
+            value: vec![13; 40],
+        });
+        fleet.kept.insert(FleetEntry {
+            author: [11; 32],
+            key: vec![14; 32],
+            value: Vec::new(),
+        });
+        state.fleet = Some(fleet);
         state
+    }
+
+    /// Where the fleet section starts in `sample()`'s bytes.
+    fn fleet_at() -> usize {
+        let mut without = sample();
+        without.fleet = None;
+        without.encode().len() - 1
+    }
+
+    #[test]
+    fn a_fleet_section_is_canonical() {
+        let bytes = sample().encode();
+        let at = fleet_at();
+        assert_eq!(bytes[at], 1);
+
+        let mut undefined = bytes.clone();
+        undefined[at] = 2;
+        assert_eq!(PersistedState::decode(&undefined), Err(Malformed));
+
+        let has_sequence = at + 1 + 32;
+        let mut bad_flag = bytes.clone();
+        bad_flag[has_sequence] = 2;
+        assert_eq!(PersistedState::decode(&bad_flag), Err(Malformed));
+
+        // The two kept entries swapped.
+        let mut state = sample();
+        let fleet = state.fleet.as_mut().unwrap();
+        let entries: Vec<_> = fleet.kept.iter().cloned().collect();
+        let mut swapped = bytes[..has_sequence + 1 + 8].to_vec();
+        swapped.extend_from_slice(&2u16.to_be_bytes());
+        for e in entries.iter().rev() {
+            swapped.extend_from_slice(&e.author);
+            swapped.push(u8::try_from(e.key.len()).unwrap());
+            swapped.extend_from_slice(&e.key);
+            swapped.extend_from_slice(&u16::try_from(e.value.len()).unwrap().to_be_bytes());
+            swapped.extend_from_slice(&e.value);
+        }
+        assert_eq!(PersistedState::decode(&swapped), Err(Malformed));
+
+        // A key past the cap.
+        fleet.kept = BTreeSet::from([FleetEntry {
+            author: [1; 32],
+            key: vec![0; MAX_ENTRY_KEY_BYTES + 1],
+            value: Vec::new(),
+        }]);
+        let mut long_key = bytes[..has_sequence + 1 + 8].to_vec();
+        long_key.extend_from_slice(&1u16.to_be_bytes());
+        long_key.extend_from_slice(&[1; 32]);
+        long_key.push(u8::try_from(MAX_ENTRY_KEY_BYTES + 1).unwrap());
+        long_key.extend_from_slice(&[0; MAX_ENTRY_KEY_BYTES + 1]);
+        long_key.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(PersistedState::decode(&long_key), Err(Malformed));
+        // ... and never written: the encoder leaves it out.
+        let written = PersistedState::decode(&state.encode()).unwrap();
+        assert!(written.fleet.unwrap().kept.is_empty());
+    }
+
+    #[test]
+    fn a_fleet_document_is_never_a_vaults() {
+        let mut state = sample();
+        state.fleet.as_mut().unwrap().doc = DocId([1; 32]);
+        assert_eq!(PersistedState::decode(&state.encode()), Err(Malformed));
     }
 
     #[test]
@@ -722,6 +916,18 @@ mod tests {
                 doc: doc(MAX_VAULTS + t),
             });
         }
+        let mut fleet = FleetRecord::new(doc(MAX_VAULTS + MAX_TOMBSTONES));
+        fleet.last_sequence = Some(u64::MAX);
+        for k in 0..MAX_KEPT_FLEET_ENTRIES {
+            let mut key = vec![0; MAX_ENTRY_KEY_BYTES];
+            key[..2].copy_from_slice(&u16::try_from(k).unwrap().to_be_bytes());
+            fleet.kept.insert(FleetEntry {
+                author: [0; 32],
+                key,
+                value: vec![0; MAX_SEALED_BYTES],
+            });
+        }
+        state.fleet = Some(fleet);
         let bytes = state.encode();
         assert_eq!(bytes.len(), MAX_STATE_FILE_BYTES);
         assert_eq!(PersistedState::decode(&bytes).unwrap(), state);

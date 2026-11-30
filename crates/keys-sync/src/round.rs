@@ -680,7 +680,7 @@ async fn pull<T: Transport>(
                 input.doc,
                 EntryRef {
                     author,
-                    key: VAULT_HEAD_KEY,
+                    key: VAULT_HEAD_KEY.to_vec(),
                 },
                 head_entry.hash,
                 u64::try_from(MAX_STATEMENT_BYTES).unwrap_or(u64::MAX),
@@ -793,7 +793,7 @@ async fn pull<T: Transport>(
                 input.doc,
                 EntryRef {
                     author,
-                    key: VAULT_COPY_KEY,
+                    key: VAULT_COPY_KEY.to_vec(),
                 },
                 copy_hash,
                 head.head.size.min(t.max_copy_bytes),

@@ -1,0 +1,475 @@
+//! The account's fleet document over the fake network: the core holds it,
+//! reads it, and takes the roster from it; a device not yet enrolled runs
+//! its node for the account alone.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use common::{Account, Device, FakeNet, Peer, until, vault, wanted};
+use keys_account::fleet::FleetRecord;
+use keys_pairing::FleetKey;
+use keys_sync::state_file::{Loaded, load};
+use keys_sync::{
+    AccountConfig, AccountPhase, AccountProblem, AuthorId, DocId, MAX_FLEET_ENTRIES, NodePhase,
+    Phase, PublishStatus, VerbError, WaitReason,
+};
+
+fn config(account: &Account, key: &Arc<FleetKey>, doc: DocId) -> AccountConfig {
+    AccountConfig {
+        identity: account.identity(),
+        fleet_key: Arc::clone(key),
+        doc,
+    }
+}
+
+fn fleet_key() -> Arc<FleetKey> {
+    Arc::new(FleetKey::generate().expect("rng"))
+}
+
+async fn devices_seen(peer: &Peer, count: usize) {
+    until("the fleet to list the devices", || {
+        peer.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.devices.len() == count)
+    })
+    .await;
+}
+
+async fn enrol(peer: &Peer, device: &Device) {
+    peer.service
+        .write_fleet(FleetRecord::Enrolment(device.enrolment))
+        .await
+        .expect("enrolment written");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_roster_comes_from_the_fleet_document() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let (a, b) = (Peer::start(&net, &da), Peer::start(&net, &db));
+    for p in [&a, &b] {
+        p.service.set_desired(Vec::new()).await.expect("desired");
+    }
+    let key = fleet_key();
+    let fleet = a.service.create_fleet().await.expect("fleet");
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&a, &da).await;
+    devices_seen(&a, 1).await;
+    assert_eq!(a.service.account_status().phase, AccountPhase::Open);
+
+    // b joins the fleet with the ticket a pairing bundle would carry, and
+    // writes its own enrolment as its first record.
+    let ticket = a.service.share_fleet().await.expect("ticket");
+    assert_eq!(b.service.join_fleet(ticket).await, Ok(fleet));
+    b.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&b, &db).await;
+    devices_seen(&b, 2).await;
+    // a learns of b with nothing from its client: the core re-reads the
+    // fleet document when it changes.
+    devices_seen(&a, 2).await;
+
+    // And syncs a vault with it on that roster alone.
+    let v = vault("v");
+    a.files.set(&v, b"one");
+    let _engine_a = a.unlock(&v).await;
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    a.offers(doc, b"one").await;
+    let vticket = a.service.share_ticket(v.clone()).await.expect("ticket");
+    b.files.set(&v, b"b's own");
+    let engine_b = b.unlock(&v).await;
+    b.service.join(v.clone(), vticket).await.expect("join");
+    until("b to merge a's copy", || engine_b.ingest_count() == 1).await;
+    until("b to be current", || {
+        b.status(&v).publish == PublishStatus::Current
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_not_yet_enrolled_runs_its_node_for_the_account() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.identity.enrolled.store(false, Ordering::SeqCst);
+    // The node binds for the asking, enrolled or not.
+    let node = a.service.node().await.expect("node");
+    let id = keys_sync::Transport::node_id(&*node);
+    until("the node to bind", || a.node() == Some(id)).await;
+    let v = vault("v");
+    let vdoc = net.new_doc();
+    net.store(id, vdoc);
+    a.service
+        .set_desired(vec![wanted(&v, Some(vdoc))])
+        .await
+        .expect("desired");
+    until("the vault to wait for enrolment", || {
+        a.status(&v).phase
+            == Phase::Waiting {
+                reason: WaitReason::NotEnrolled,
+                retry_at_ms: None,
+            }
+    })
+    .await;
+    assert!(!net.is_open(a.node().expect("node"), vdoc));
+
+    // The fleet can be made and named, but nothing is signed before the
+    // device's keys exist.
+    let key = fleet_key();
+    let fleet = a.service.create_fleet().await.expect("fleet");
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    assert_eq!(
+        a.service
+            .write_fleet(FleetRecord::Enrolment(da.enrolment))
+            .await,
+        Err(VerbError::NotEnrolled)
+    );
+
+    // Enrolled: naming the account again reads the keys before it returns,
+    // so the enrolment can be written at once, and the vault runs.
+    a.identity.enrolled.store(true, Ordering::SeqCst);
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&a, &da).await;
+    devices_seen(&a, 1).await;
+    a.running(&v).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_read_keeps_and_the_last_sequence_survive_a_relaunch() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let key = fleet_key();
+    let fleet = a.service.create_fleet().await.expect("fleet");
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&a, &da).await;
+    devices_seen(&a, 1).await;
+    a.service.shutdown().await;
+    let Loaded::Read(state) = load(&a.state_dir()) else {
+        panic!("no state file");
+    };
+    let record = state.fleet.expect("a fleet record");
+    assert_eq!(record.doc, fleet);
+    assert!(!record.kept.is_empty());
+    let first = record.last_sequence.expect("a sequence");
+
+    let a = a.relaunch();
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    devices_seen(&a, 1).await;
+    enrol(&a, &da).await;
+    a.service.shutdown().await;
+    let Loaded::Read(state) = load(&a.state_dir()) else {
+        panic!("no state file");
+    };
+    assert!(state.fleet.expect("record").last_sequence.expect("seq") > first);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fleet_document_is_never_a_vaults() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let a = Peer::start(&net, &da);
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let key = fleet_key();
+    let fleet = a.service.create_fleet().await.expect("fleet");
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    until("the fleet to open", || {
+        a.service.account_status().phase == AccountPhase::Open
+    })
+    .await;
+    let v = vault("v");
+    assert_eq!(
+        a.service.set_desired(vec![wanted(&v, Some(fleet))]).await,
+        Err(VerbError::DocInUse)
+    );
+    let ticket = a.service.share_fleet().await.expect("ticket");
+    assert_eq!(
+        a.service.join(v.clone(), ticket).await,
+        Err(VerbError::DocInUse)
+    );
+    // Refused, and not let go of.
+    assert!(net.is_open(a.node().expect("node"), fleet));
+
+    // Nor is a vault's document an account's.
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    assert_eq!(
+        a.service
+            .set_account(Some(config(&account, &key, doc)))
+            .await,
+        Err(VerbError::DocInUse)
+    );
+    // And the fleet document is no orphan.
+    assert!(
+        !a.service
+            .orphaned_docs()
+            .await
+            .expect("orphans")
+            .contains(&fleet)
+    );
+}
+
+/// A writer the account doesn't know, holding the fleet ticket.
+const STRANGER: AuthorId = AuthorId([0x5a; 32]);
+
+/// One device enrolled in a fresh account's fleet document, read once.
+async fn one_device_fleet(
+    net: &FakeNet,
+    account: &Account,
+    da: &Arc<Device>,
+) -> (Peer, Arc<FleetKey>, DocId) {
+    let a = Peer::start(net, da);
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let key = fleet_key();
+    let fleet = a.service.create_fleet().await.expect("fleet");
+    a.service
+        .set_account(Some(config(account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&a, da).await;
+    devices_seen(&a, 1).await;
+    (a, key, fleet)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_from_an_unknown_writer_still_lets_a_new_device_in() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let (a, _key, fleet) = one_device_fleet(&net, &account, &da).await;
+    // Someone holding the fleet ticket floods it past the whole-document
+    // cap, under authors of their own.
+    for n in 0..=MAX_FLEET_ENTRIES {
+        net.write(fleet, STRANGER, &n.to_be_bytes(), vec![0; 8]);
+    }
+    until("the read to note the flood", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    })
+    .await;
+    // A device the account adds, its enrolment written by a known writer,
+    // still joins the roster.
+    enrol(&a, &db).await;
+    devices_seen(&a, 2).await;
+    assert!(matches!(
+        a.service.node_status().phase,
+        NodePhase::Bound { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn known_writers_entries_dont_count_toward_the_document_cap() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db, dc, dd) = (
+        account.device(),
+        account.device(),
+        account.device(),
+        account.device(),
+    );
+    let (a, _key, fleet) = one_device_fleet(&net, &account, &da).await;
+    enrol(&a, &db).await;
+    enrol(&a, &dc).await;
+    devices_seen(&a, 3).await;
+    // The known writers between them hold more than the whole-document
+    // cap, each well within its own.
+    let each = MAX_FLEET_ENTRIES / 3 + 1;
+    for device in [&da, &db, &dc] {
+        for n in 0..each {
+            net.write(fleet, device.author, &n.to_be_bytes(), vec![0; 8]);
+        }
+    }
+    enrol(&a, &dd).await;
+    devices_seen(&a, 4).await;
+    // The listing of everyone else counts only everyone else.
+    assert!(
+        !a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_fleet_document_reopens_once_joined() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let (a, key, fleet) = one_device_fleet(&net, &account, &da).await;
+    let b = Peer::start(&net, &db);
+    b.service.set_desired(Vec::new()).await.expect("desired");
+    // Named before it is joined: not in b's store.
+    b.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    until("the document to be missing", || {
+        b.service.account_status().phase == AccountPhase::Missing
+    })
+    .await;
+    // Joined, then named again, as the client does: it opens and is read.
+    let ticket = a.service.share_fleet().await.expect("ticket");
+    assert_eq!(b.service.join_fleet(ticket).await, Ok(fleet));
+    b.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    devices_seen(&b, 1).await;
+    assert_eq!(b.service.account_status().phase, AccountPhase::Open);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entries_nobody_serves_dont_hold_back_a_read() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let (a, _key, fleet) = one_device_fleet(&net, &account, &da).await;
+    // Entries naming content whose holder never answers: each fetch would
+    // wait for its whole call timeout.
+    for n in 0u32..64 {
+        let hash = net.write(fleet, STRANGER, &n.to_be_bytes(), n.to_be_bytes().repeat(4));
+        net.hang_fetch(hash);
+    }
+    enrol(&a, &db).await;
+    // Known writers' entries are fetched first and the read ends at its
+    // deadline, so the roster grows well before 64 call timeouts would.
+    devices_seen(&a, 2).await;
+    until("the read to be marked incomplete", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::Incomplete)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wrong_fleet_key_takes_nothing_and_wipes_nothing() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let (a, key, fleet) = one_device_fleet(&net, &account, &da).await;
+    let kept: BTreeSet<_> = a
+        .service
+        .account_status()
+        .read
+        .expect("a read")
+        .kept
+        .iter()
+        .cloned()
+        .collect();
+    assert!(!kept.is_empty());
+
+    // Named again with the wrong key: nothing is taken.
+    a.service
+        .set_account(Some(config(&account, &fleet_key(), fleet)))
+        .await
+        .expect("account");
+    until("the mismatch to show", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::Mismatch)
+    })
+    .await;
+    assert_eq!(
+        a.service
+            .account_status()
+            .read
+            .map(|r| r.view.devices.len()),
+        Some(1)
+    );
+
+    // Named with the right one, it reads again.
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    until("the mismatch to clear", || {
+        !a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::Mismatch)
+    })
+    .await;
+
+    // And the wrong key again, then a relaunch: what was kept survived.
+    a.service
+        .set_account(Some(config(&account, &fleet_key(), fleet)))
+        .await
+        .expect("account");
+    until("the mismatch to show again", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::Mismatch)
+    })
+    .await;
+    a.service.shutdown().await;
+    let Loaded::Read(state) = load(&a.state_dir()) else {
+        panic!("no state file");
+    };
+    assert_eq!(state.fleet.expect("a fleet record").kept, kept);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn naming_no_account_keeps_what_was_kept() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let da = account.device();
+    let (a, _key, fleet) = one_device_fleet(&net, &account, &da).await;
+    a.service.set_account(None).await.expect("no account");
+    assert_eq!(a.service.account_status().phase, AccountPhase::NoAccount);
+    // The fleet document is still never a vault's, nor an orphan.
+    let v = vault("v");
+    assert_eq!(
+        a.service.set_desired(vec![wanted(&v, Some(fleet))]).await,
+        Err(VerbError::DocInUse)
+    );
+    assert!(
+        !a.service
+            .orphaned_docs()
+            .await
+            .expect("orphans")
+            .contains(&fleet)
+    );
+    a.service.shutdown().await;
+    let Loaded::Read(state) = load(&a.state_dir()) else {
+        panic!("no state file");
+    };
+    let record = state.fleet.expect("a fleet record");
+    assert_eq!(record.doc, fleet);
+    assert!(!record.kept.is_empty());
+    assert!(record.last_sequence.is_some());
+}

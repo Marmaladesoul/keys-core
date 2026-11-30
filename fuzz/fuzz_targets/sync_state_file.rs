@@ -18,13 +18,16 @@ use std::sync::OnceLock;
 use keys_sync::state_file::{MAX_STATE_FILE_BYTES, PersistedState};
 use libfuzzer_sys::fuzz_target;
 
-/// The magic and version: the empty state's first bytes, before its two
-/// counts.
+/// What follows the magic and version in the empty state: its two counts
+/// (u32 each) and its fleet flag (u8).
+const EMPTY_BODY_BYTES: usize = 4 + 4 + 1;
+
+/// The magic and version: the empty state's first bytes, before its body.
 fn header() -> &'static [u8] {
     static HEADER: OnceLock<Vec<u8>> = OnceLock::new();
     HEADER.get_or_init(|| {
         let empty = PersistedState::default().encode();
-        empty[..empty.len() - 8].to_vec()
+        empty[..empty.len() - EMPTY_BODY_BYTES].to_vec()
     })
 }
 

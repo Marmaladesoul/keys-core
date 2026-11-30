@@ -26,7 +26,7 @@ use iroh::{PublicKey, SecretKey};
 use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEvent};
 use keys_sync::{
     AuthorId, ContentHash, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink, NodeId,
-    NodeSecret, Transport, TransportBinder, TransportError, TransportEvent,
+    NodeSecret, Transport, TransportBinder, TransportError, TransportEvent, Writers,
 };
 use n0_future::task::AbortOnDropHandle;
 use zeroize::{Zeroize, Zeroizing};
@@ -168,6 +168,14 @@ pub struct IrohTransport {
 }
 
 impl IrohTransport {
+    /// The node itself, for what runs on its endpoint beside the documents:
+    /// pairing. Nothing reached through it may open, leave or delete a
+    /// document the core holds; those go through the core.
+    #[must_use]
+    pub fn node(&self) -> &Arc<IrohNode> {
+        &self.node
+    }
+
     /// What a failed call means: the node is gone, or the call failed.
     fn failed(&self, what: &str, error: &dyn std::fmt::Display) -> TransportError {
         if self.node.endpoint_closed() {
@@ -363,6 +371,45 @@ impl Transport for IrohTransport {
         Ok(entries)
     }
 
+    async fn list_all_entries(
+        &self,
+        doc: DocId,
+        writers: &Writers,
+        max_entries: usize,
+    ) -> Result<Vec<Entry>, TransportError> {
+        let handle = self.joined(doc).await?;
+        let query = match writers {
+            Writers::Only(author) => {
+                iroh_docs::store::Query::author(IrohAuthorId::from(&author.0)).build()
+            }
+            Writers::Except(_) => iroh_docs::store::Query::all().build(),
+        };
+        let stream = handle
+            .get_many(query)
+            .await
+            .map_err(|e| self.failed("listing a doc", &e))?;
+        tokio::pin!(stream);
+        let mut entries = Vec::new();
+        while let Some(entry) = stream.next().await {
+            let entry = entry.map_err(|e| self.failed("listing a doc", &e))?;
+            let author = AuthorId(*entry.author().as_bytes());
+            if !writers.take(&author) {
+                continue;
+            }
+            if entries.len() == max_entries {
+                return Err(TransportError::TooManyEntries);
+            }
+            entries.push(Entry {
+                author,
+                key: entry.key().to_vec(),
+                hash: ContentHash(*entry.content_hash().as_bytes()),
+                size: entry.content_len(),
+                timestamp_micros: entry.timestamp(),
+            });
+        }
+        Ok(entries)
+    }
+
     async fn fetch(
         &self,
         doc: DocId,
@@ -373,7 +420,7 @@ impl Transport for IrohTransport {
         let handle = self.joined(doc).await?;
         let author = IrohAuthorId::from(&entry.author.0);
         let named = handle
-            .get_exact(author, entry.key, false)
+            .get_exact(author, &entry.key, false)
             .await
             .map_err(|e| self.failed("reading an entry", &e))?
             .filter(|e| *e.content_hash().as_bytes() == hash.0)
@@ -657,11 +704,11 @@ mod tests {
         // Fetched only through the entry that names it, within its cap.
         let by_a = EntryRef {
             author: a.transport.author_id(),
-            key: COPY,
+            key: COPY.to_vec(),
         };
         let by_b = EntryRef {
             author: b.transport.author_id(),
-            key: COPY,
+            key: COPY.to_vec(),
         };
         assert_eq!(
             b.transport.fetch(doc, by_b, hash, 1024).await,
@@ -669,7 +716,7 @@ mod tests {
         );
         assert_eq!(
             b.transport
-                .fetch(doc, by_a, hash, copy.len() as u64 - 1)
+                .fetch(doc, by_a.clone(), hash, copy.len() as u64 - 1)
                 .await,
             Err(TransportError::ContentTooLarge)
         );
