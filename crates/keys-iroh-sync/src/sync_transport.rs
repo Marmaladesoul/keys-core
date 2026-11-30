@@ -32,8 +32,8 @@ use n0_future::task::AbortOnDropHandle;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::node::{
-    BLOB_GC_INTERVAL, BindFailure, FETCH_BLOB_DEADLINE, FIRST_ROUND_DEADLINE, FetchFailure,
-    FetchReach, IrohNode, Network, NodeDirs, PutFailure,
+    BLOB_GC_INTERVAL, BindFailure, DocEvents, FETCH_BLOB_DEADLINE, FIRST_ROUND_DEADLINE,
+    FetchFailure, FetchReach, IrohNode, Network, NodeDirs, Opened, PutFailure,
 };
 use crate::policy::DownloadPolicy;
 
@@ -198,16 +198,27 @@ impl IrohTransport {
 
     /// Forwards `namespace`'s live events to the core until the doc is left
     /// or dropped, or the node goes.
-    async fn pump(&self, namespace: NamespaceId) -> Result<(), TransportError> {
-        let doc = self
-            .node
-            .joined_doc(namespace)
-            .await
-            .ok_or(TransportError::DocMissing)?;
-        let mut stream = doc
-            .subscribe()
-            .await
-            .map_err(|e| self.failed("subscribing to a doc's events", &e))?;
+    /// Forwards the doc's events as the core's, from `events` if the open
+    /// kept them from before the doc's sync started, else from now.
+    async fn pump(
+        &self,
+        namespace: NamespaceId,
+        events: Option<DocEvents>,
+    ) -> Result<(), TransportError> {
+        let mut stream = if let Some(events) = events {
+            events
+        } else {
+            let doc = self
+                .node
+                .joined_doc(namespace)
+                .await
+                .ok_or(TransportError::DocMissing)?;
+            let events = doc
+                .subscribe()
+                .await
+                .map_err(|e| self.failed("subscribing to a doc's events", &e))?;
+            Box::pin(events)
+        };
         let sink = self.events.clone();
         let node = Arc::clone(&self.node);
         let id = DocId(*namespace.as_bytes());
@@ -253,7 +264,8 @@ impl Transport for IrohTransport {
             .create_doc_with(Some(download_nothing()))
             .await
             .map_err(|e| self.failed("creating a doc", &e))?;
-        self.pump(namespace).await?;
+        // Nothing syncs before a peer joins, so no event can come first.
+        self.pump(namespace, None).await?;
         Ok(DocId(*namespace.as_bytes()))
     }
 
@@ -263,26 +275,28 @@ impl Transport for IrohTransport {
         let parsed: DocTicket = ticket.parse().map_err(|_| TransportError::InvalidTicket)?;
         let namespace = parsed.capability.id();
         drop(parsed);
-        self.node
-            .join_doc_within(ticket.to_string(), download_nothing(), FIRST_ROUND_DEADLINE)
+        let (_, events) = self
+            .node
+            .join_doc_events(ticket.to_string(), download_nothing(), FIRST_ROUND_DEADLINE)
             .await
             .map_err(|e| self.failed("joining a doc", &e))?;
-        self.pump(namespace).await?;
+        self.pump(namespace, Some(events)).await?;
         Ok(DocId(*namespace.as_bytes()))
     }
 
     async fn open_doc(&self, doc: DocId) -> Result<(), TransportError> {
         self.up()?;
         let namespace = namespace(doc);
-        let held = self
+        let opened = self
             .node
-            .open_existing_with(namespace, Some(download_nothing()))
+            .open_existing_events(namespace, Some(download_nothing()))
             .await
             .map_err(|e| self.failed("opening a doc", &e))?;
-        if !held {
-            return Err(TransportError::DocMissing);
+        match opened {
+            Opened::NotHeld => Err(TransportError::DocMissing),
+            Opened::AlreadyOpen => self.pump(namespace, None).await,
+            Opened::Resumed(events) => self.pump(namespace, Some(events)).await,
         }
-        self.pump(namespace).await
     }
 
     async fn leave_doc(&self, doc: DocId) -> Result<(), TransportError> {
@@ -699,6 +713,29 @@ mod tests {
         })
         .await
         .expect("an entries-changed event");
+    }
+
+    /// The first events of a joined doc come while the join waits for its
+    /// first round: they reach the core all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_joiner_hears_of_the_peer_it_joined_through() {
+        let (a, mut b, doc) = shared().await;
+        let peer = a.transport.node_id();
+        tokio::time::timeout(ARRIVAL, async {
+            loop {
+                if let Some(TransportEvent::Doc {
+                    doc: got,
+                    event: DocEvent::NeighborUp(up),
+                }) = b.events.recv().await
+                    && got == doc
+                    && up == peer
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the peer to come up");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

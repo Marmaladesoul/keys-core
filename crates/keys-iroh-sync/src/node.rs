@@ -1487,13 +1487,26 @@ impl IrohNode {
         namespace: NamespaceId,
         policy: Option<DownloadPolicy>,
     ) -> Result<bool> {
+        Ok(!matches!(
+            self.open_existing_events(namespace, policy).await?,
+            Opened::NotHeld
+        ))
+    }
+
+    /// [`Self::open_existing_with`], keeping the resumed doc's events from
+    /// before its sync started.
+    pub(crate) async fn open_existing_events(
+        &self,
+        namespace: NamespaceId,
+        policy: Option<DownloadPolicy>,
+    ) -> Result<Opened> {
         if self.joined.lock().await.contains_key(&namespace) {
-            return Ok(true);
+            return Ok(Opened::AlreadyOpen);
         }
         // iroh-docs answers an open of a doc it no longer holds, such as
         // one dropped, with an error rather than nothing.
         if !self.holds_doc(namespace).await? {
-            return Ok(false);
+            return Ok(Opened::NotHeld);
         }
         let Some(doc) = self
             .docs
@@ -1503,7 +1516,7 @@ impl IrohNode {
             .context("open existing doc")
             .map_err(SyncError::from)?
         else {
-            return Ok(false);
+            return Ok(Opened::NotHeld);
         };
         if let Some(policy) = policy
             && let Err(e) = doc.set_download_policy(policy.into_iroh()).await
@@ -1512,9 +1525,9 @@ impl IrohNode {
             return Err(SyncError::from(e.context("set download policy")));
         }
         match Self::resume(&doc, namespace).await {
-            Ok(joined) => {
+            Ok((joined, events)) => {
                 self.joined.lock().await.insert(namespace, joined);
-                Ok(true)
+                Ok(Opened::Resumed(events))
             }
             Err(e) => {
                 release_failed_attempt(&doc, false).await;
@@ -1643,6 +1656,18 @@ impl IrohNode {
         policy: DownloadPolicy,
         deadline: Duration,
     ) -> Result<String> {
+        let (id, _events) = self.join_doc_events(ticket, policy, deadline).await?;
+        Ok(id)
+    }
+
+    /// [`Self::join_doc_within`], keeping the doc's events from before its
+    /// sync started.
+    pub(crate) async fn join_doc_events(
+        &self,
+        ticket: String,
+        policy: DownloadPolicy,
+        deadline: Duration,
+    ) -> Result<(String, DocEvents)> {
         let DocTicket { capability, nodes } = ticket
             .parse()
             .context("parse doc ticket")
@@ -1657,7 +1682,7 @@ impl IrohNode {
             .context("import doc")
             .map_err(SyncError::from)?;
         match self.finish_join(&doc, policy, nodes, deadline).await {
-            Ok(joined) => {
+            Ok((joined, events)) => {
                 let id = doc.id();
                 // A re-join replaces the entry; the doc handle the old
                 // entry held is closed, or it would stay open for good.
@@ -1666,7 +1691,7 @@ impl IrohNode {
                 {
                     tracing::warn!(doc = %id.fmt_short(), error = ?e, "closing the replaced doc handle");
                 }
-                Ok(id.to_string())
+                Ok((id.to_string(), events))
             }
             Err(e) => {
                 release_failed_attempt(&doc, was_joined).await;
@@ -1677,14 +1702,15 @@ impl IrohNode {
 
     /// The part of [`IrohNode::join_doc`] after the import: set the
     /// policy, watch for owed rounds, start sync and wait for the first
-    /// round. On error the caller releases what this opened.
+    /// round. Also returns the doc's events from before its sync started.
+    /// On error the caller releases what this opened.
     async fn finish_join(
         &self,
         doc: &Doc,
         policy: DownloadPolicy,
         nodes: Vec<EndpointAddr>,
         deadline: Duration,
-    ) -> Result<JoinedDoc> {
+    ) -> Result<(JoinedDoc, DocEvents)> {
         doc.set_download_policy(policy.into_iroh())
             .await
             .context("set download policy")
@@ -1698,6 +1724,7 @@ impl IrohNode {
             .await
             .context("subscribe for initial sync")
             .map_err(SyncError::from)?;
+        let kept = subscribe_events(doc).await?;
         doc.start_sync(nodes)
             .await
             .context("start sync on joined doc")
@@ -1724,7 +1751,7 @@ impl IrohNode {
             }
         }
 
-        Ok(joined)
+        Ok((joined, kept))
     }
 }
 
@@ -1732,8 +1759,9 @@ impl IrohNode {
     /// The part of [`IrohNode::open_existing_doc`] after the open: watch
     /// for owed rounds and start sync. On error the caller releases what
     /// this opened.
-    async fn resume(doc: &Doc, namespace: NamespaceId) -> Result<JoinedDoc> {
+    async fn resume(doc: &Doc, namespace: NamespaceId) -> Result<(JoinedDoc, DocEvents)> {
         let joined = JoinedDoc::watch(doc.clone()).await?;
+        let events = subscribe_events(doc).await?;
         // Which peers the resume will dial — the first thing to know when
         // a resumed doc never reaches its peer. Diagnostic only, so a
         // failed lookup doesn't fail the resume, and the lookup is skipped
@@ -1759,8 +1787,32 @@ impl IrohNode {
             .await
             .context("start sync on resumed doc")
             .map_err(SyncError::from)?;
-        Ok(joined)
+        Ok((joined, events))
     }
+}
+
+/// A subscription to `doc`'s live events.
+async fn subscribe_events(doc: &Doc) -> Result<DocEvents> {
+    let events = doc
+        .subscribe()
+        .await
+        .context("subscribe to doc events")
+        .map_err(SyncError::from)?;
+    Ok(Box::pin(events))
+}
+
+/// A doc's live events, subscribed before its sync started, so the first
+/// events (a peer coming up, the first round) are in it.
+pub(crate) type DocEvents = std::pin::Pin<Box<dyn Stream<Item = anyhow::Result<LiveEvent>> + Send>>;
+
+/// What opening a doc from the store found.
+pub(crate) enum Opened {
+    /// The store doesn't hold it.
+    NotHeld,
+    /// It was open already, its sync long started.
+    AlreadyOpen,
+    /// It was resumed now, with its events from before its sync started.
+    Resumed(DocEvents),
 }
 
 /// Which network a node's endpoint joins.
