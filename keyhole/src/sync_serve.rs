@@ -76,8 +76,9 @@ pub enum DocSource {
     Create(PathBuf),
     /// Join the document whose ticket appears here.
     Join(PathBuf),
-    /// Reopen the one `sync.doc` names.
-    Stored,
+    /// Reopen the one `sync.doc` names, vouching for it on the run's word
+    /// if `establish`.
+    Stored { establish: bool },
 }
 
 /// One `sync-serve` run.
@@ -130,11 +131,15 @@ pub async fn run(serve: Serve) -> Result<()> {
         None
     };
     match (&serve.doc, stored) {
-        (DocSource::Stored, Some(doc)) => {
+        (DocSource::Stored { establish }, Some(doc)) => {
             service.set_desired(vec![wanted(Some(doc.clone()))]).await?;
             println!("serve: doc {}", hex(&doc));
+            if *establish {
+                service.establish(VAULT_ID.to_owned(), doc.clone()).await?;
+                println!("serve: established");
+            }
         }
-        (DocSource::Stored, None) => bail!("no document yet: pass --create or --join"),
+        (DocSource::Stored { .. }, None) => bail!("no document yet: pass --create or --join"),
         (DocSource::Create(_) | DocSource::Join(_), Some(_)) => {
             bail!("the device already has a document for the vault")
         }

@@ -180,6 +180,86 @@ async fn s2_a_joined_doc_publishes_nothing_until_it_has_merged() {
     again.offers(doc, b"after the relaunch").await;
 }
 
+/// S2, on the client's word: a document handed in that no device has
+/// proved publishes nothing until the client establishes it, then
+/// publishes, and stays established across a relaunch. A vault with no
+/// document can't be established.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2_a_handed_in_doc_publishes_once_established() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (mine, other) = (account.device(), account.device());
+    let me = Peer::start(&net, &mine);
+    me.service.set_roster(account.roster(&[&mine, &other]));
+    let node = me.service.node().await.expect("node");
+    let doc = net.new_doc();
+    net.store(keys_sync::Transport::node_id(&*node), doc);
+    let v = vault("v");
+    me.files.set(&v, b"mine");
+    let _engine = me.unlock(&v).await;
+    assert_eq!(
+        me.service.establish(v.clone(), doc).await,
+        Err(VerbError::NoDoc)
+    );
+    // The word names the document the user was shown: one the vault has
+    // since moved from is refused, and the one it moved to stays unproved.
+    let earlier = net.new_doc();
+    for d in [earlier, doc] {
+        me.service
+            .set_desired(vec![wanted(&v, Some(d))])
+            .await
+            .expect("desired");
+    }
+    assert_eq!(
+        me.service.establish(v.clone(), earlier).await,
+        Err(VerbError::NoDoc)
+    );
+    until("the publish to wait", || {
+        me.status(&v).publish == PublishStatus::AwaitingFirstMerge
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(net.entries_by(doc, mine.author), 0);
+    // Nor while the client's list doesn't sync the vault.
+    me.service
+        .set_desired(vec![keys_sync::VaultSyncWanted {
+            enabled: false,
+            ..wanted(&v, Some(doc))
+        }])
+        .await
+        .expect("desired");
+    assert_eq!(
+        me.service.establish(v.clone(), doc).await,
+        Err(VerbError::NoDoc)
+    );
+    me.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+
+    me.service
+        .establish(v.clone(), doc)
+        .await
+        .expect("establish");
+    me.offers(doc, b"mine").await;
+    until("the copy to be current", || {
+        me.status(&v).publish == PublishStatus::Current
+    })
+    .await;
+
+    me.service.shutdown().await;
+    let again = me.relaunch();
+    again.service.set_roster(account.roster(&[&mine, &other]));
+    again
+        .service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    let engine = again.unlock(&v).await;
+    engine.save(b"after the relaunch");
+    again.offers(doc, b"after the relaunch").await;
+}
+
 /// S3: a copy whose KDF settings are outside the bounds is refused with no
 /// question for the user; one within them asks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
