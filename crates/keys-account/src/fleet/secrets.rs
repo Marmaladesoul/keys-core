@@ -162,11 +162,11 @@ impl VaultSecrets {
     /// `sealer_key`) for `member`. `epoch` is one the account signed, as a
     /// fleet read gives it. The record opens only as written by `sealer`.
     ///
-    /// Sealing to a device gives it the vault. Seal only to a device the user chose, by its device id as the client knows
-    /// it from outside the fleet, never from anything the fleet says
-    /// (members, states, holdings, records that seem to be this device's
-    /// own, names, device details): the rule, "Whom to seal to", is in
-    /// KNOWN-SECURITY-LIMITATIONS.md §5.
+    /// Sealing to a device gives it the vault. Seal only to a device the user
+    /// chose, by its device id as the client knows it from outside the fleet,
+    /// never from anything the fleet says (members, states, holdings, records
+    /// that seem to be this device's own, names, device details): the rule,
+    /// "Whom to seal to", is in KNOWN-SECURITY-LIMITATIONS.md §5.
     ///
     /// # Errors
     /// [`SealSecretsError::Ticket`] if `ticket` isn't a document ticket that

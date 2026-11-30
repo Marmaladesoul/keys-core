@@ -88,11 +88,11 @@ impl FleetVaultSecrets {
     /// device's record for `member` at an earlier epoch, so seal from a
     /// fresh read.
     ///
-    /// **Sealing gives `member` the vault.** Seal only to a device the user chose, by its device id as the client knows
-    /// it from outside the fleet, never from anything the fleet says
-    /// (members, states, holdings, records that seem to be this device's
-    /// own, names, device details): the rule, "Whom to seal to", is in
-    /// KNOWN-SECURITY-LIMITATIONS.md §5.
+    /// **Sealing gives `member` the vault.** Seal only to a device the user
+    /// chose, by its device id as the client knows it from outside the fleet,
+    /// never from anything the fleet says (members, states, holdings, records
+    /// that seem to be this device's own, names, device details): the rule,
+    /// "Whom to seal to", is in KNOWN-SECURITY-LIMITATIONS.md §5.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`],
