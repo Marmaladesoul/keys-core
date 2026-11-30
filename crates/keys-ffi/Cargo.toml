@@ -37,6 +37,8 @@ keys-pairing = { path = "../keys-pairing" }
 # The sync transport. Its uniffi exports ride in this crate's library, so a
 # client links one native component holding both `Engine` and `IrohNode`.
 keys-iroh-sync = { path = "../keys-iroh-sync" }
+# The sync core, exported here as `SyncService` over keys-iroh-sync's node.
+keys-sync = { path = "../keys-sync" }
 
 # uniffi, proc-macro path; the version is set once in the workspace manifest.
 # No build.rs needed — `setup_scaffolding!()` emits everything inline. The

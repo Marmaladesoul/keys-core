@@ -1,0 +1,1170 @@
+//! The sync lifecycle across the FFI: [`SyncService`] wraps
+//! [`keys_sync::SyncService`] over the iroh transport.
+//!
+//! The client says which vaults it wants synced and hands over an unlocked
+//! [`Engine`] while a vault is unlocked; the core does the rest — binding
+//! the node, opening documents, publishing every file the engine vouches
+//! for, fetching and merging peers' copies — and reports through
+//! [`SyncStatusObserver`] and [`SyncService::status`].
+//!
+//! The client supplies four things the core can't own: the vault files
+//! ([`SyncVaultFiles`]), their key factors ([`SyncVaultKeys`]), the node's
+//! secret and the device's sync keys ([`SyncIdentityStore`]), and somewhere to
+//! report ([`SyncStatusObserver`]).
+//!
+//! Ids cross as bytes: vaults by the client's own id string, documents,
+//! devices, nodes and content hashes as their 32 bytes.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use keys_iroh_sync::IrohBinder;
+use keys_sync as ks;
+use zeroize::Zeroizing;
+
+use crate::account::{AccountRoster, DeviceSyncKeys};
+use crate::engine::Engine;
+use crate::sync_engine::SyncVaultEngine;
+
+// ---------------------------------------------------------------------------
+// Host traits the client implements
+// ---------------------------------------------------------------------------
+
+/// A vault file as read: its bytes and its stat.
+#[derive(uniffi::Record)]
+pub struct SyncVaultFileSnapshot {
+    pub bytes: Vec<u8>,
+    pub mtime_ms: i64,
+    pub size: u64,
+}
+
+/// Why a vault file couldn't be read.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum SyncVaultFileError {
+    #[error("the vault file isn't available")]
+    Unavailable,
+    #[error("access to the vault file was denied")]
+    Denied,
+    #[error("the vault file couldn't be read ({code})")]
+    Failed { code: u32 },
+}
+
+/// The vault files the client holds. The core reads one to publish it, and
+/// only ever publishes bytes that hash to what the engine vouched for.
+#[uniffi::export(with_foreign)]
+pub trait SyncVaultFiles: Send + Sync {
+    /// The file of the vault with id `vault_id`, read once.
+    ///
+    /// # Errors
+    /// [`SyncVaultFileError`].
+    fn read(&self, vault_id: String) -> Result<SyncVaultFileSnapshot, SyncVaultFileError>;
+}
+
+/// A vault's key factors. Secrets: the core scrubs its copy after use.
+#[derive(uniffi::Record)]
+pub struct SyncVaultKeyFactors {
+    pub password: Vec<u8>,
+    pub keyfile: Option<Vec<u8>>,
+}
+
+/// Why a vault's key factors couldn't be had.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum SyncVaultKeyError {
+    #[error("the vault key is locked")]
+    Locked,
+    #[error("no key is saved for the vault")]
+    NotFound,
+    #[error("the vault key couldn't be read ({code})")]
+    Failed { code: u32 },
+}
+
+/// Where the core gets a vault's key factors, to merge a peer's copy into
+/// an unlocked vault.
+#[uniffi::export(with_foreign)]
+pub trait SyncVaultKeys: Send + Sync {
+    /// The key factors of the vault with id `vault_id`.
+    ///
+    /// # Errors
+    /// [`SyncVaultKeyError`].
+    fn vault_key(&self, vault_id: String) -> Result<SyncVaultKeyFactors, SyncVaultKeyError>;
+}
+
+/// Why the identity store failed.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum SyncIdentityError {
+    #[error("the identity store is locked")]
+    Locked,
+    #[error("the identity store failed ({code})")]
+    Failed { code: u32 },
+}
+
+/// Where the node's secret and this device's sync keys live.
+#[uniffi::export(with_foreign)]
+pub trait SyncIdentityStore: Send + Sync {
+    /// The node's secret, if one was stored. A secret: don't log it.
+    ///
+    /// # Errors
+    /// [`SyncIdentityError`].
+    fn load_node_secret(&self) -> Result<Option<Vec<u8>>, SyncIdentityError>;
+
+    /// Stores a fresh node secret, replacing none: the core only stores one
+    /// when [`Self::load_node_secret`] had none.
+    ///
+    /// # Errors
+    /// [`SyncIdentityError`].
+    fn store_node_secret(&self, secret: Vec<u8>) -> Result<(), SyncIdentityError>;
+
+    /// This device's sync keys, once it is enrolled in an account; `None`
+    /// until then, and the node waits.
+    ///
+    /// # Errors
+    /// [`SyncIdentityError`].
+    fn device_keys(&self) -> Result<Option<Arc<DeviceSyncKeys>>, SyncIdentityError>;
+}
+
+/// Where the core reports. Called from the core's own threads: cheap, and
+/// never calling back into the service.
+#[uniffi::export(with_foreign)]
+pub trait SyncStatusObserver: Send + Sync {
+    /// A vault's status changed (`Some`), or the node's (`None`); read it
+    /// with [`SyncService::status`] or [`SyncService::node_status`].
+    fn status_changed(&self, vault_id: Option<String>);
+
+    /// One line of the activity log. It names no secret, and vaults and
+    /// peers only by short tokens.
+    fn activity(&self, activity: SyncActivity);
+}
+
+// ---------------------------------------------------------------------------
+// What the client asks for
+// ---------------------------------------------------------------------------
+
+/// A vault the client wants synced, or wants left.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SyncVaultWanted {
+    pub vault_id: String,
+    /// The vault's document, once it has one.
+    pub doc_id: Option<Vec<u8>>,
+    pub enabled: bool,
+}
+
+/// Something the client noticed that may make a round worth running now.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum SyncNudge {
+    ScreenUnlocked,
+    NetworkChanged,
+    AppForeground,
+    AppBackground,
+    FileMayHaveChanged { vault_id: String },
+}
+
+/// What a merge or an adoption did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncIngestOutcome {
+    /// It changed the vault; the client's save path writes it out.
+    Merged,
+    /// It changed nothing.
+    NoChange,
+    /// It merged and parked conflicts for the user; the client's save path
+    /// writes it out.
+    ParkedConflicts,
+    /// It held conflicts for the user and changed nothing else.
+    ConflictsHeld,
+}
+
+/// Whether a removal finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncRemoval {
+    Done,
+    /// The document is still being dropped; the core finishes it later.
+    Pending,
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+/// Why the node, or a vault, is waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncWaitReason {
+    IdentityLocked,
+    IdentityFailed,
+    NotEnrolled,
+    Offline,
+    BindFailed,
+    OpenFailed,
+    Suspended,
+    StateUnavailable,
+}
+
+/// A peer of a vault's document.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncPeerPresence {
+    pub node_id: Vec<u8>,
+    pub connected: bool,
+    pub last_seen_ms: Option<u64>,
+}
+
+/// Where a vault's sync is.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncPhase {
+    Off,
+    Starting,
+    Running {
+        peers: Vec<SyncPeerPresence>,
+    },
+    Waiting {
+        reason: SyncWaitReason,
+        retry_at_ms: Option<u64>,
+    },
+    NeedsPairing,
+    Leaving,
+    Removing,
+}
+
+/// Whether peers' copies are merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncMergeStatus {
+    UpToDate,
+    PendingUnlock { heads: u32 },
+    Merging,
+}
+
+/// Whether this device's copy is published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncPublishStatus {
+    Current,
+    Owed,
+    WaitingForUnlock,
+    AwaitingFirstMerge,
+}
+
+/// A peer's copy whose KDF settings wait for the user to adopt or decline.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncPeerKdfChange {
+    pub owner_device_id: Vec<u8>,
+    /// The copy's content hash: what an adoption names.
+    pub hash: Vec<u8>,
+    pub proposed: String,
+    pub weakens: bool,
+    pub exceeds_constrained: bool,
+}
+
+/// Why a peer's copy was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncRefusalKind {
+    VaultIdentityMismatch,
+    TestVaultMarkerMismatch,
+    KdfOutOfBounds,
+    Repeated,
+    AuthorMismatch,
+    TooLarge,
+    Malformed,
+    KdfDeclined,
+}
+
+/// Why merging a peer's copy failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncMergeFailure {
+    WrongKeyForCopy,
+    CopyMismatch,
+    Engine { code: u32 },
+    TimedOut,
+    TempFile,
+    Crashed,
+    NotServed,
+}
+
+/// Why the vault file couldn't be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncFileProblem {
+    Unavailable,
+    Denied,
+    Failed { code: u32 },
+    TimedOut,
+}
+
+/// Something about a vault's sync the user may need to know.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncProblem {
+    SendingPaused,
+    RoundsFailing {
+        node_id: Vec<u8>,
+        since_ms: u64,
+    },
+    MergeFailed {
+        owner_device_id: Vec<u8>,
+        reason: SyncMergeFailure,
+    },
+    PeerCopyRefused {
+        owner_device_id: Vec<u8>,
+        kind: SyncRefusalKind,
+    },
+    VaultKeyUnavailable,
+    VaultFileUnavailable {
+        reason: SyncFileProblem,
+    },
+}
+
+/// A vault's sync, as the user sees it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct VaultSyncStatus {
+    pub phase: SyncPhase,
+    pub merge: SyncMergeStatus,
+    pub publish: SyncPublishStatus,
+    pub kdf_changes: Vec<SyncPeerKdfChange>,
+    pub problems: Vec<SyncProblem>,
+    pub last_round_ok_at_ms: Option<u64>,
+    pub last_merged_at_ms: Option<u64>,
+}
+
+/// Where the node is.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncNodePhase {
+    Unbound,
+    Binding,
+    Bound {
+        node_id: Vec<u8>,
+    },
+    Waiting {
+        reason: SyncWaitReason,
+        retry_at_ms: Option<u64>,
+    },
+    Suspended,
+    ShutDown,
+}
+
+/// Something about the node the user may need to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncNodeProblem {
+    StateFileUnreadable,
+    StateFileUnwritable,
+    Restarted,
+}
+
+/// The node, as the user sees it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncNodeStatus {
+    pub phase: SyncNodePhase,
+    pub problems: Vec<SyncNodeProblem>,
+}
+
+/// What a line of the activity log records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncActivityKind {
+    NodeBound,
+    NodeLost,
+    NodeShutDown,
+    Created,
+    Joined,
+    Opened,
+    DocMissing,
+    Left,
+    Dropped,
+    Published,
+    Merged,
+    MergedNoChange,
+    ConflictsParked,
+    CopyRefused { kind: SyncRefusalKind },
+    MergeFailed { reason: SyncMergeFailure },
+    KdfChangePending,
+    KdfAdopted,
+    KdfDeclined,
+    PeerUp,
+    PeerDown,
+    RoundFailed,
+    PeerForgotten,
+    StateFileUnreadable,
+    Restarted,
+    LinesDropped,
+}
+
+/// One line of the activity log.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncActivity {
+    pub at_ms: u64,
+    pub vault_token: Option<String>,
+    pub kind: SyncActivityKind,
+    pub peer_prefix: Option<String>,
+    pub hash_prefix: Option<String>,
+    pub count: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// What an id given to the service was meant to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncIdKind {
+    Vault,
+    Doc,
+    Device,
+    Node,
+    ContentHash,
+}
+
+/// Why the transport refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncTransportFailure {
+    Offline,
+    NodeLost,
+    DocMissing,
+    InvalidTicket,
+    ContentUnavailable,
+    ContentTooLarge,
+    NewerEntryExists,
+    Failed,
+}
+
+/// Why a [`SyncService`] verb failed.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum SyncVerbError {
+    #[error("not a valid {kind:?} id")]
+    InvalidId { kind: SyncIdKind },
+    #[error("another vault already uses that document")]
+    DocInUse,
+    #[error("the vault has no document")]
+    NoDoc,
+    #[error("the sync node isn't running ({reason:?})")]
+    NodeUnavailable { reason: SyncWaitReason },
+    #[error("the transport refused ({failure:?})")]
+    Transport { failure: SyncTransportFailure },
+    #[error("the state file couldn't be written")]
+    StateUnwritable,
+    #[error("too many removals are unfinished")]
+    TooManyRemovals,
+    #[error("too many vaults")]
+    TooManyVaults,
+    #[error("the vault was removed, or the caller stopped waiting")]
+    Superseded,
+    #[error("a create or join for the vault is still running")]
+    PairingInFlight,
+    #[error("no such KDF change is waiting")]
+    NoSuchKdfChange,
+    #[error("the vault is locked")]
+    VaultLocked,
+    #[error("the vault's key isn't available")]
+    KeyUnavailable,
+    #[error("the vault isn't syncing")]
+    NotRunning,
+    #[error("the copy was refused ({kind:?})")]
+    AdoptRefused { kind: SyncRefusalKind },
+    #[error("adopting the copy failed ({failure:?})")]
+    AdoptFailed { failure: SyncMergeFailure },
+    #[error("the sync service has shut down")]
+    ShutDown,
+}
+
+// ---------------------------------------------------------------------------
+// The service
+// ---------------------------------------------------------------------------
+
+/// The sync lifecycle for every vault the client syncs: one per process.
+#[derive(uniffi::Object)]
+pub struct SyncService {
+    inner: ks::SyncService<IrohBinder>,
+    /// The runtime the service started on, where an attached engine's
+    /// async work runs.
+    runtime: tokio::runtime::Handle,
+}
+
+/// Where the service keeps what it keeps.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SyncDirs {
+    /// The service's state file and declined KDF changes.
+    pub state_dir: String,
+    /// Peers' copies while they are merged or wait for the user.
+    pub temp_dir: String,
+    /// The transport's content store.
+    pub blob_dir: String,
+    /// The transport's document store.
+    pub doc_dir: String,
+}
+
+/// The client's four host traits.
+fn host(
+    files: Arc<dyn SyncVaultFiles>,
+    keys: Arc<dyn SyncVaultKeys>,
+    identity: Arc<dyn SyncIdentityStore>,
+    observer: Arc<dyn SyncStatusObserver>,
+) -> ks::SyncHost {
+    ks::SyncHost {
+        files: Arc::new(Files(files)),
+        keys: Arc::new(Keys(keys)),
+        identity: Arc::new(Identity(identity)),
+        observer: Arc::new(Observer(observer)),
+    }
+}
+
+impl SyncService {
+    /// [`Self::new`] reaching peers only over loopback, each node finding
+    /// the others through files in `peers_dir`: for tests across processes
+    /// on one machine. Rust-only, for in-process test drivers; not exported
+    /// to the foreign bindings. Call it on a tokio runtime.
+    #[cfg(feature = "pairing-test-transport")]
+    #[must_use]
+    pub fn new_loopback(
+        dirs: &SyncDirs,
+        peers_dir: PathBuf,
+        files: Arc<dyn SyncVaultFiles>,
+        keys: Arc<dyn SyncVaultKeys>,
+        identity: Arc<dyn SyncIdentityStore>,
+        observer: Arc<dyn SyncStatusObserver>,
+    ) -> Arc<Self> {
+        let binder = IrohBinder::loopback(
+            PathBuf::from(&dirs.blob_dir),
+            PathBuf::from(&dirs.doc_dir),
+            peers_dir,
+        );
+        Self::start(dirs, host(files, keys, identity, observer), binder)
+    }
+
+    fn start(dirs: &SyncDirs, host: ks::SyncHost, binder: IrohBinder) -> Arc<Self> {
+        let config = ks::SyncConfig::new(
+            PathBuf::from(&dirs.state_dir),
+            PathBuf::from(&dirs.temp_dir),
+        );
+        Arc::new(Self {
+            inner: ks::SyncService::start(config, host, binder),
+            runtime: tokio::runtime::Handle::current(),
+        })
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SyncService {
+    /// Starts the service, reaching peers through `relay_urls` (none: the
+    /// transport's defaults). It binds the node once [`SyncIdentityStore`] has
+    /// this device's sync keys, and does nothing for a vault until
+    /// [`Self::set_desired`] names it.
+    #[uniffi::constructor]
+    // Async only for the runtime it runs on: the core spawns onto it. The
+    // `_trait_impl` lint is the newer toolchain's spelling for uniffi's
+    // generated impls.
+    #[allow(clippy::unused_async)]
+    #[allow(unknown_lints, clippy::unused_async_trait_impl)]
+    pub async fn new(
+        dirs: SyncDirs,
+        relay_urls: Vec<String>,
+        files: Arc<dyn SyncVaultFiles>,
+        keys: Arc<dyn SyncVaultKeys>,
+        identity: Arc<dyn SyncIdentityStore>,
+        observer: Arc<dyn SyncStatusObserver>,
+    ) -> Arc<Self> {
+        let binder = IrohBinder::new(
+            PathBuf::from(&dirs.blob_dir),
+            PathBuf::from(&dirs.doc_dir),
+            relay_urls,
+        );
+        Self::start(&dirs, host(files, keys, identity, observer), binder)
+    }
+
+    /// Which vaults the client wants synced. Vaults it no longer names are
+    /// left; their documents stay until [`Self::remove`].
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn set_desired(&self, wanted: Vec<SyncVaultWanted>) -> Result<(), SyncVerbError> {
+        let wanted = wanted
+            .into_iter()
+            .map(|w| {
+                Ok(ks::VaultSyncWanted {
+                    vault: vault_id(w.vault_id)?,
+                    doc: w.doc_id.map(doc_id).transpose()?,
+                    enabled: w.enabled,
+                })
+            })
+            .collect::<Result<Vec<_>, SyncVerbError>>()?;
+        Ok(self.inner.set_desired(wanted).await?)
+    }
+
+    /// Creates the vault's document, returning its id for the client to
+    /// keep with the vault.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn create_doc(&self, vault_id: String) -> Result<Vec<u8>, SyncVerbError> {
+        let doc = self.inner.create_doc(self::vault_id(vault_id)?).await?;
+        Ok(doc.0.to_vec())
+    }
+
+    /// Joins the document a peer shared as `ticket`, returning its id.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn join(&self, vault_id: String, ticket: String) -> Result<Vec<u8>, SyncVerbError> {
+        let doc = self.inner.join(self::vault_id(vault_id)?, ticket).await?;
+        Ok(doc.0.to_vec())
+    }
+
+    /// A ticket for the vault's document, to share with another device.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn share_ticket(&self, vault_id: String) -> Result<String, SyncVerbError> {
+        Ok(self.inner.share_ticket(self::vault_id(vault_id)?).await?)
+    }
+
+    /// Stops syncing the vault and drops its document.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn remove(&self, vault_id: String) -> Result<SyncRemoval, SyncVerbError> {
+        Ok(match self.inner.remove(self::vault_id(vault_id)?).await? {
+            ks::Removal::Done => SyncRemoval::Done,
+            ks::Removal::Pending => SyncRemoval::Pending,
+        })
+    }
+
+    /// Adopts the KDF settings of the copy `owner_device_id` wrote, the one
+    /// hashing to `hash`, which the user approved: the copy merges, and the
+    /// vault file at `vault_path` is saved under those settings. Call it
+    /// from inside the client's own file-write funnel.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn adopt_peer_kdf(
+        &self,
+        vault_id: String,
+        owner_device_id: Vec<u8>,
+        hash: Vec<u8>,
+        vault_path: String,
+    ) -> Result<SyncIngestOutcome, SyncVerbError> {
+        let outcome = self
+            .inner
+            .adopt_peer_kdf(
+                self::vault_id(vault_id)?,
+                device_id(owner_device_id)?,
+                content_hash(hash)?,
+                PathBuf::from(vault_path),
+            )
+            .await?;
+        Ok(outcome.into())
+    }
+
+    /// Declines the KDF settings of the copy `owner_device_id` wrote, the
+    /// one hashing to `hash`. Kept across restarts: no copy of that
+    /// device's with the same settings is asked about again.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn decline_peer_kdf(
+        &self,
+        vault_id: String,
+        owner_device_id: Vec<u8>,
+        hash: Vec<u8>,
+    ) -> Result<(), SyncVerbError> {
+        Ok(self
+            .inner
+            .decline_peer_kdf(
+                self::vault_id(vault_id)?,
+                device_id(owner_device_id)?,
+                content_hash(hash)?,
+            )
+            .await?)
+    }
+
+    /// Documents in the store that no wanted vault and no unfinished
+    /// removal names, to offer the user.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn orphaned_docs(&self) -> Result<Vec<Vec<u8>>, SyncVerbError> {
+        let docs = self.inner.orphaned_docs().await?;
+        Ok(docs.into_iter().map(|d| d.0.to_vec()).collect())
+    }
+
+    /// Stops the service: the node closes and nothing more is reported.
+    pub async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+}
+
+#[uniffi::export]
+impl SyncService {
+    /// The account's devices: whose copies are merged, and whose documents
+    /// are read at all.
+    #[allow(clippy::needless_pass_by_value)] // uniffi exports take owned arguments
+    pub fn set_roster(&self, roster: Arc<AccountRoster>) {
+        self.inner.set_roster(roster.roster().clone());
+    }
+
+    /// Hands over the vault's unlocked engine, with its file at
+    /// `vault_path`. Detach it when the vault locks.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::InvalidId`].
+    pub fn attach_engine(
+        &self,
+        vault_id: String,
+        engine: Arc<Engine>,
+        vault_path: String,
+    ) -> Result<(), SyncVerbError> {
+        let adapter = SyncVaultEngine::new(engine, PathBuf::from(vault_path), self.runtime.clone());
+        self.inner
+            .attach_engine(self::vault_id(vault_id)?, Arc::new(adapter));
+        Ok(())
+    }
+
+    /// Takes the vault's engine back, as the vault locks.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::InvalidId`].
+    pub fn detach_engine(&self, vault_id: String) -> Result<(), SyncVerbError> {
+        self.inner.detach_engine(self::vault_id(vault_id)?);
+        Ok(())
+    }
+
+    /// Something the client noticed.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::InvalidId`].
+    pub fn nudge(&self, nudge: SyncNudge) -> Result<(), SyncVerbError> {
+        self.inner.hint(match nudge {
+            SyncNudge::ScreenUnlocked => ks::SyncHint::ScreenUnlocked,
+            SyncNudge::NetworkChanged => ks::SyncHint::NetworkChanged,
+            SyncNudge::AppForeground => ks::SyncHint::AppForeground,
+            SyncNudge::AppBackground => ks::SyncHint::AppBackground,
+            SyncNudge::FileMayHaveChanged { vault_id } => {
+                ks::SyncHint::FileMayHaveChanged(self::vault_id(vault_id)?)
+            }
+        });
+        Ok(())
+    }
+
+    /// Forgets what the vault knows of peer `node_id`.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::InvalidId`].
+    pub fn forget_peer(&self, vault_id: String, node_id: Vec<u8>) -> Result<(), SyncVerbError> {
+        self.inner.forget_peer(
+            self::vault_id(vault_id)?,
+            ks::NodeId(id_bytes(node_id, SyncIdKind::Node)?),
+        );
+        Ok(())
+    }
+
+    /// The vault's status. Cheap; never waits on the core.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::InvalidId`].
+    pub fn status(&self, vault_id: String) -> Result<VaultSyncStatus, SyncVerbError> {
+        Ok(self.inner.status(&self::vault_id(vault_id)?).into())
+    }
+
+    /// The node's status. Cheap; never waits on the core.
+    #[must_use]
+    pub fn node_status(&self) -> SyncNodeStatus {
+        self.inner.node_status().into()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ids
+// ---------------------------------------------------------------------------
+
+fn id_bytes<const N: usize>(bytes: Vec<u8>, kind: SyncIdKind) -> Result<[u8; N], SyncVerbError> {
+    bytes
+        .try_into()
+        .map_err(|_| SyncVerbError::InvalidId { kind })
+}
+
+fn vault_id(id: String) -> Result<ks::VaultId, SyncVerbError> {
+    ks::VaultId::new(id).map_err(|_| SyncVerbError::InvalidId {
+        kind: SyncIdKind::Vault,
+    })
+}
+
+fn doc_id(bytes: Vec<u8>) -> Result<ks::DocId, SyncVerbError> {
+    Ok(ks::DocId(id_bytes(bytes, SyncIdKind::Doc)?))
+}
+
+fn device_id(bytes: Vec<u8>) -> Result<ks::DeviceId, SyncVerbError> {
+    Ok(ks::DeviceId(id_bytes(bytes, SyncIdKind::Device)?))
+}
+
+fn content_hash(bytes: Vec<u8>) -> Result<ks::ContentHash, SyncVerbError> {
+    Ok(ks::ContentHash(id_bytes(bytes, SyncIdKind::ContentHash)?))
+}
+
+// ---------------------------------------------------------------------------
+// Host bridges: the client's traits as the core's
+// ---------------------------------------------------------------------------
+
+struct Files(Arc<dyn SyncVaultFiles>);
+
+impl ks::VaultFiles for Files {
+    fn read(&self, vault: &ks::VaultId) -> Result<ks::VaultFileSnapshot, ks::FileError> {
+        let file = self
+            .0
+            .read(vault.as_str().to_owned())
+            .map_err(|e| match e {
+                SyncVaultFileError::Unavailable => ks::FileError::Unavailable,
+                SyncVaultFileError::Denied => ks::FileError::Denied,
+                SyncVaultFileError::Failed { code } => ks::FileError::Failed(ks::FailureCode(code)),
+            })?;
+        Ok(ks::VaultFileSnapshot {
+            bytes: file.bytes,
+            mtime_ms: file.mtime_ms,
+            size: file.size,
+        })
+    }
+}
+
+struct Keys(Arc<dyn SyncVaultKeys>);
+
+impl ks::VaultKeyProvider for Keys {
+    fn vault_key(&self, vault: &ks::VaultId) -> Result<ks::VaultKey, ks::KeyError> {
+        let factors = self
+            .0
+            .vault_key(vault.as_str().to_owned())
+            .map_err(|e| match e {
+                SyncVaultKeyError::Locked => ks::KeyError::Locked,
+                SyncVaultKeyError::NotFound => ks::KeyError::NotFound,
+                SyncVaultKeyError::Failed { code } => ks::KeyError::Failed(ks::FailureCode(code)),
+            })?;
+        Ok(ks::VaultKey {
+            password: Zeroizing::new(factors.password),
+            keyfile: factors.keyfile.map(Zeroizing::new),
+        })
+    }
+}
+
+struct Identity(Arc<dyn SyncIdentityStore>);
+
+fn identity_error(e: &SyncIdentityError) -> ks::IdentityError {
+    match e {
+        SyncIdentityError::Locked => ks::IdentityError::Locked,
+        SyncIdentityError::Failed { code } => ks::IdentityError::Failed(ks::FailureCode(*code)),
+    }
+}
+
+impl ks::SyncIdentityStore for Identity {
+    fn load(&self) -> Result<Option<ks::NodeSecret>, ks::IdentityError> {
+        let secret = self.0.load_node_secret().map_err(|e| identity_error(&e))?;
+        Ok(secret.map(|s| ks::NodeSecret::new(Zeroizing::new(s))))
+    }
+
+    fn store(&self, secret: &ks::NodeSecret) -> Result<(), ks::IdentityError> {
+        self.0
+            .store_node_secret(secret.expose().to_vec())
+            .map_err(|e| identity_error(&e))
+    }
+
+    fn device_keys(&self) -> Result<Option<Arc<keys_pairing::DeviceSyncKeys>>, ks::IdentityError> {
+        let keys = self.0.device_keys().map_err(|e| identity_error(&e))?;
+        Ok(keys.map(|k| Arc::clone(&k.inner)))
+    }
+}
+
+struct Observer(Arc<dyn SyncStatusObserver>);
+
+impl ks::SyncObserver for Observer {
+    fn status_changed(&self, vault: Option<ks::VaultId>) {
+        self.0.status_changed(vault.map(|v| v.as_str().to_owned()));
+    }
+
+    fn activity(&self, activity: ks::SyncActivity) {
+        self.0.activity(activity.into());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversions out
+// ---------------------------------------------------------------------------
+
+impl From<ks::IngestOutcome> for SyncIngestOutcome {
+    fn from(o: ks::IngestOutcome) -> Self {
+        match o {
+            ks::IngestOutcome::Merged => Self::Merged,
+            ks::IngestOutcome::NoChange => Self::NoChange,
+            ks::IngestOutcome::ParkedConflicts => Self::ParkedConflicts,
+            ks::IngestOutcome::ConflictsHeld => Self::ConflictsHeld,
+        }
+    }
+}
+
+impl From<ks::WaitReason> for SyncWaitReason {
+    fn from(r: ks::WaitReason) -> Self {
+        match r {
+            ks::WaitReason::IdentityLocked => Self::IdentityLocked,
+            ks::WaitReason::IdentityFailed => Self::IdentityFailed,
+            ks::WaitReason::NotEnrolled => Self::NotEnrolled,
+            ks::WaitReason::Offline => Self::Offline,
+            ks::WaitReason::BindFailed => Self::BindFailed,
+            ks::WaitReason::OpenFailed => Self::OpenFailed,
+            ks::WaitReason::Suspended => Self::Suspended,
+            ks::WaitReason::StateUnavailable => Self::StateUnavailable,
+        }
+    }
+}
+
+impl From<ks::RefusalKind> for SyncRefusalKind {
+    fn from(k: ks::RefusalKind) -> Self {
+        match k {
+            ks::RefusalKind::VaultIdentityMismatch => Self::VaultIdentityMismatch,
+            ks::RefusalKind::TestVaultMarkerMismatch => Self::TestVaultMarkerMismatch,
+            ks::RefusalKind::KdfOutOfBounds => Self::KdfOutOfBounds,
+            ks::RefusalKind::Repeated => Self::Repeated,
+            ks::RefusalKind::AuthorMismatch => Self::AuthorMismatch,
+            ks::RefusalKind::TooLarge => Self::TooLarge,
+            ks::RefusalKind::Malformed => Self::Malformed,
+            ks::RefusalKind::KdfDeclined => Self::KdfDeclined,
+        }
+    }
+}
+
+impl From<ks::MergeFailure> for SyncMergeFailure {
+    fn from(f: ks::MergeFailure) -> Self {
+        match f {
+            ks::MergeFailure::WrongKeyForCopy => Self::WrongKeyForCopy,
+            ks::MergeFailure::CopyMismatch => Self::CopyMismatch,
+            ks::MergeFailure::Engine(code) => Self::Engine { code: code.0 },
+            ks::MergeFailure::TimedOut => Self::TimedOut,
+            ks::MergeFailure::TempFile => Self::TempFile,
+            ks::MergeFailure::Crashed => Self::Crashed,
+            ks::MergeFailure::NotServed => Self::NotServed,
+        }
+    }
+}
+
+impl From<ks::FileProblem> for SyncFileProblem {
+    fn from(p: ks::FileProblem) -> Self {
+        match p {
+            ks::FileProblem::Unavailable => Self::Unavailable,
+            ks::FileProblem::Denied => Self::Denied,
+            ks::FileProblem::Failed(code) => Self::Failed { code: code.0 },
+            ks::FileProblem::TimedOut => Self::TimedOut,
+        }
+    }
+}
+
+impl From<ks::TransportError> for SyncTransportFailure {
+    fn from(e: ks::TransportError) -> Self {
+        match e {
+            ks::TransportError::Offline => Self::Offline,
+            ks::TransportError::NodeLost => Self::NodeLost,
+            ks::TransportError::DocMissing => Self::DocMissing,
+            ks::TransportError::InvalidTicket => Self::InvalidTicket,
+            ks::TransportError::ContentUnavailable => Self::ContentUnavailable,
+            ks::TransportError::ContentTooLarge => Self::ContentTooLarge,
+            ks::TransportError::NewerEntryExists => Self::NewerEntryExists,
+            ks::TransportError::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<ks::VerbError> for SyncVerbError {
+    fn from(e: ks::VerbError) -> Self {
+        match e {
+            ks::VerbError::DocInUse => Self::DocInUse,
+            ks::VerbError::NoDoc => Self::NoDoc,
+            ks::VerbError::NodeUnavailable(r) => Self::NodeUnavailable { reason: r.into() },
+            ks::VerbError::Transport(t) => Self::Transport { failure: t.into() },
+            ks::VerbError::StateUnwritable => Self::StateUnwritable,
+            ks::VerbError::TooManyRemovals => Self::TooManyRemovals,
+            ks::VerbError::TooManyVaults => Self::TooManyVaults,
+            ks::VerbError::Superseded => Self::Superseded,
+            ks::VerbError::PairingInFlight => Self::PairingInFlight,
+            ks::VerbError::NoSuchKdfChange => Self::NoSuchKdfChange,
+            ks::VerbError::VaultLocked => Self::VaultLocked,
+            ks::VerbError::KeyUnavailable => Self::KeyUnavailable,
+            ks::VerbError::NotRunning => Self::NotRunning,
+            ks::VerbError::AdoptRefused(k) => Self::AdoptRefused { kind: k.into() },
+            ks::VerbError::AdoptFailed(f) => Self::AdoptFailed { failure: f.into() },
+            ks::VerbError::ShutDown => Self::ShutDown,
+        }
+    }
+}
+
+impl From<ks::PeerPresence> for SyncPeerPresence {
+    fn from(p: ks::PeerPresence) -> Self {
+        Self {
+            node_id: p.node.0.to_vec(),
+            connected: p.connected,
+            last_seen_ms: p.last_seen_ms,
+        }
+    }
+}
+
+impl From<ks::Phase> for SyncPhase {
+    fn from(p: ks::Phase) -> Self {
+        match p {
+            ks::Phase::Off => Self::Off,
+            ks::Phase::Starting => Self::Starting,
+            ks::Phase::Running { peers } => Self::Running {
+                peers: peers.into_iter().map(Into::into).collect(),
+            },
+            ks::Phase::Waiting {
+                reason,
+                retry_at_ms,
+            } => Self::Waiting {
+                reason: reason.into(),
+                retry_at_ms,
+            },
+            ks::Phase::NeedsPairing => Self::NeedsPairing,
+            ks::Phase::Leaving => Self::Leaving,
+            ks::Phase::Removing => Self::Removing,
+        }
+    }
+}
+
+impl From<ks::MergeStatus> for SyncMergeStatus {
+    fn from(m: ks::MergeStatus) -> Self {
+        match m {
+            ks::MergeStatus::UpToDate => Self::UpToDate,
+            ks::MergeStatus::PendingUnlock { heads } => Self::PendingUnlock { heads },
+            ks::MergeStatus::Merging => Self::Merging,
+        }
+    }
+}
+
+impl From<ks::PublishStatus> for SyncPublishStatus {
+    fn from(p: ks::PublishStatus) -> Self {
+        match p {
+            ks::PublishStatus::Current => Self::Current,
+            ks::PublishStatus::Owed => Self::Owed,
+            ks::PublishStatus::WaitingForUnlock => Self::WaitingForUnlock,
+            ks::PublishStatus::AwaitingFirstMerge => Self::AwaitingFirstMerge,
+        }
+    }
+}
+
+impl From<ks::PeerKdfChange> for SyncPeerKdfChange {
+    fn from(c: ks::PeerKdfChange) -> Self {
+        Self {
+            owner_device_id: c.owner.0.to_vec(),
+            hash: c.hash.0.to_vec(),
+            proposed: c.proposed,
+            weakens: c.weakens,
+            exceeds_constrained: c.exceeds_constrained,
+        }
+    }
+}
+
+impl From<ks::SyncProblem> for SyncProblem {
+    fn from(p: ks::SyncProblem) -> Self {
+        match p {
+            ks::SyncProblem::SendingPaused => Self::SendingPaused,
+            ks::SyncProblem::RoundsFailing { peer, since_ms } => Self::RoundsFailing {
+                node_id: peer.0.to_vec(),
+                since_ms,
+            },
+            ks::SyncProblem::MergeFailed { owner, reason } => Self::MergeFailed {
+                owner_device_id: owner.0.to_vec(),
+                reason: reason.into(),
+            },
+            ks::SyncProblem::PeerCopyRefused { owner, kind } => Self::PeerCopyRefused {
+                owner_device_id: owner.0.to_vec(),
+                kind: kind.into(),
+            },
+            ks::SyncProblem::VaultKeyUnavailable => Self::VaultKeyUnavailable,
+            ks::SyncProblem::VaultFileUnavailable { reason } => Self::VaultFileUnavailable {
+                reason: reason.into(),
+            },
+        }
+    }
+}
+
+impl From<ks::VaultSyncStatus> for VaultSyncStatus {
+    fn from(s: ks::VaultSyncStatus) -> Self {
+        Self {
+            phase: s.phase.into(),
+            merge: s.merge.into(),
+            publish: s.publish.into(),
+            kdf_changes: s.kdf_changes.into_iter().map(Into::into).collect(),
+            problems: s.problems.into_iter().map(Into::into).collect(),
+            last_round_ok_at_ms: s.last_round_ok_at_ms,
+            last_merged_at_ms: s.last_merged_at_ms,
+        }
+    }
+}
+
+impl From<ks::NodePhase> for SyncNodePhase {
+    fn from(p: ks::NodePhase) -> Self {
+        match p {
+            ks::NodePhase::Unbound => Self::Unbound,
+            ks::NodePhase::Binding => Self::Binding,
+            ks::NodePhase::Bound { node } => Self::Bound {
+                node_id: node.0.to_vec(),
+            },
+            ks::NodePhase::Waiting {
+                reason,
+                retry_at_ms,
+            } => Self::Waiting {
+                reason: reason.into(),
+                retry_at_ms,
+            },
+            ks::NodePhase::Suspended => Self::Suspended,
+            ks::NodePhase::ShutDown => Self::ShutDown,
+        }
+    }
+}
+
+impl From<ks::NodeProblem> for SyncNodeProblem {
+    fn from(p: ks::NodeProblem) -> Self {
+        match p {
+            ks::NodeProblem::StateFileUnreadable => Self::StateFileUnreadable,
+            ks::NodeProblem::StateFileUnwritable => Self::StateFileUnwritable,
+            ks::NodeProblem::Restarted => Self::Restarted,
+        }
+    }
+}
+
+impl From<ks::NodeStatus> for SyncNodeStatus {
+    fn from(s: ks::NodeStatus) -> Self {
+        Self {
+            phase: s.phase.into(),
+            problems: s.problems.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<ks::ActivityKind> for SyncActivityKind {
+    fn from(k: ks::ActivityKind) -> Self {
+        use ks::ActivityKind as A;
+        match k {
+            A::NodeBound => Self::NodeBound,
+            A::NodeLost => Self::NodeLost,
+            A::NodeShutDown => Self::NodeShutDown,
+            A::Created => Self::Created,
+            A::Joined => Self::Joined,
+            A::Opened => Self::Opened,
+            A::DocMissing => Self::DocMissing,
+            A::Left => Self::Left,
+            A::Dropped => Self::Dropped,
+            A::Published => Self::Published,
+            A::Merged => Self::Merged,
+            A::MergedNoChange => Self::MergedNoChange,
+            A::ConflictsParked => Self::ConflictsParked,
+            A::CopyRefused(kind) => Self::CopyRefused { kind: kind.into() },
+            A::MergeFailed(reason) => Self::MergeFailed {
+                reason: reason.into(),
+            },
+            A::KdfChangePending => Self::KdfChangePending,
+            A::KdfAdopted => Self::KdfAdopted,
+            A::KdfDeclined => Self::KdfDeclined,
+            A::PeerUp => Self::PeerUp,
+            A::PeerDown => Self::PeerDown,
+            A::RoundFailed => Self::RoundFailed,
+            A::PeerForgotten => Self::PeerForgotten,
+            A::StateFileUnreadable => Self::StateFileUnreadable,
+            A::Restarted => Self::Restarted,
+            A::LinesDropped => Self::LinesDropped,
+        }
+    }
+}
+
+impl From<ks::SyncActivity> for SyncActivity {
+    fn from(a: ks::SyncActivity) -> Self {
+        Self {
+            at_ms: a.at_ms,
+            vault_token: a.vault_token,
+            kind: a.kind.into(),
+            peer_prefix: a.peer_prefix,
+            hash_prefix: a.hash_prefix,
+            count: a.count,
+        }
+    }
+}

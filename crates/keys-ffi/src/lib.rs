@@ -25,6 +25,8 @@ mod merge;
 mod pairing;
 mod people;
 mod protector;
+mod sync_engine;
+mod sync_service;
 mod test_vault;
 mod totp;
 mod vault_create;
@@ -91,6 +93,15 @@ pub use people::{
     FleetPersonRecord, FleetPersonState, FleetReceivedInvite, new_person_id,
 };
 pub use protector::{VaultFieldProtector, VaultProtectorError};
+pub use sync_service::{
+    SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,
+    SyncIdentityStore, SyncIngestOutcome, SyncMergeFailure, SyncMergeStatus, SyncNodePhase,
+    SyncNodeProblem, SyncNodeStatus, SyncNudge, SyncPeerKdfChange, SyncPeerPresence, SyncPhase,
+    SyncProblem, SyncPublishStatus, SyncRefusalKind, SyncRemoval, SyncService, SyncStatusObserver,
+    SyncTransportFailure, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
+    SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
+    SyncWaitReason, VaultSyncStatus,
+};
 pub use test_vault::mark_test_vault_file;
 pub use totp::{
     TotpAlgorithm, TotpFfiError, TotpParams, totp_base32_decode, totp_generate_code,

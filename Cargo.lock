@@ -2647,6 +2647,7 @@ dependencies = [
  "keys-engine",
  "keys-iroh-sync",
  "keys-pairing",
+ "keys-sync",
  "secrecy",
  "tempfile",
  "thiserror",

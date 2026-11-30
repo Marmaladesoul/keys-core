@@ -276,7 +276,7 @@ impl PairingDeviceKeys {
 /// A device's signing and relay keys, read back from their stored form.
 #[derive(uniffi::Object)]
 pub struct DeviceSyncKeys {
-    pub(crate) inner: kp::DeviceSyncKeys,
+    pub(crate) inner: Arc<kp::DeviceSyncKeys>,
 }
 
 #[uniffi::export]
@@ -288,7 +288,7 @@ impl DeviceSyncKeys {
     pub fn from_stored(stored: Vec<u8>) -> Result<Arc<Self>, AccountFfiError> {
         let stored = Zeroizing::new(stored);
         Ok(Arc::new(Self {
-            inner: kp::DeviceSyncKeys::from_stored(&stored)?,
+            inner: Arc::new(kp::DeviceSyncKeys::from_stored(&stored)?),
         }))
     }
 
@@ -433,6 +433,11 @@ pub struct AccountRoster {
 impl AccountRoster {
     pub(crate) fn from_roster(inner: Roster) -> Arc<Self> {
         Arc::new(Self { inner })
+    }
+
+    /// The roster itself.
+    pub(crate) fn roster(&self) -> &Roster {
+        &self.inner
     }
 }
 
