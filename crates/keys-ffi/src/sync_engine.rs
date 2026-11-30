@@ -131,6 +131,7 @@ fn classify(peer: &KdfCost, vault: &KdfCost) -> PeerKdf {
     } else {
         KdfBounds::Within {
             weakens: !peer.weakenings_from(vault).is_empty(),
+            strengthens: peer.strengthens(vault),
             exceeds_constrained: peer.exceeds(KdfCeiling::MEMORY_CONSTRAINED),
         }
     };
@@ -207,21 +208,20 @@ impl VaultEngine for SyncVaultEngine {
         owner: DeviceId,
         copy: &Path,
         approved: KdfCostId,
+        judged: &KdfBounds,
         key: &VaultKey,
         vault_file: &Path,
     ) -> Result<IngestOutcome, IngestError> {
-        // The approval covers exactly the settings the user was shown, so a
-        // copy carrying any others is refused before anything derives. The
-        // engine then adopts at exactly the settings read here.
-        let approved = match cost_of_file(copy)? {
-            offered if KdfCostId(offered.id()) == approved => offered,
-            offered => {
-                return Err(IngestError::KdfChange(classify(
-                    &offered,
-                    &self.vault_cost()?,
-                )));
-            }
-        };
+        // The approval covers exactly the settings the user was shown, judged
+        // as they were then, so a copy carrying any others, or a vault whose
+        // own settings have moved since, is refused before anything derives.
+        // The engine then adopts at exactly the settings read here.
+        let offered = cost_of_file(copy)?;
+        let now = classify(&offered, &self.vault_cost()?);
+        if now.cost != approved || now.bounds != *judged {
+            return Err(IngestError::KdfChange(now));
+        }
+        let approved = offered;
         let settings = crate::kdf::summary(&approved)
             .map_err(|_| IngestError::Failed(failure::COPY_UNREADABLE))?
             .settings;
@@ -315,6 +315,7 @@ mod tests {
             classify(&argon2id(128 * MIB, 2), &vault).bounds,
             KdfBounds::Within {
                 weakens: false,
+                strengthens: true,
                 exceeds_constrained: true,
             }
         );
@@ -322,6 +323,7 @@ mod tests {
             classify(&argon2id(32 * MIB, 2), &vault).bounds,
             KdfBounds::Within {
                 weakens: true,
+                strengthens: false,
                 exceeds_constrained: false,
             }
         );

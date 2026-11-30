@@ -200,6 +200,7 @@ async fn s3_an_out_of_bounds_kdf_is_refused_without_a_prompt() {
         } else {
             KdfBounds::Within {
                 weakens: true,
+                strengthens: false,
                 exceeds_constrained: false,
             }
         };
@@ -758,6 +759,7 @@ async fn a_pending_kdf_change_is_not_asked_again() {
             proposed: "Argon2id".into(),
             bounds: KdfBounds::Within {
                 weakens: false,
+                strengthens: false,
                 exceeds_constrained: false,
             },
             cost: KdfCostId([1; 32]),

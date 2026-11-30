@@ -24,6 +24,7 @@
 //! every slot. Where any device may set a record (a name, a vault's look, a
 //! setting), the latest sequence wins.
 
+pub mod last_copy;
 pub mod people;
 pub mod read;
 pub mod record;
@@ -34,6 +35,7 @@ use keys_pairing::FleetKey;
 use keys_pairing::fleet_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 
 use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, StatementKind};
+pub use last_copy::{CopyState, LastCopy, OtherCopy};
 pub use people::{
     InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRetired,
     ReceivedInvite,

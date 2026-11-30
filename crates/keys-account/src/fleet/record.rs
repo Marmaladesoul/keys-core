@@ -44,8 +44,9 @@ pub type VaultId = [u8; VAULT_ID_BYTES];
 /// A head's hash ([`crate::vault_head`]).
 pub type HeadHash = [u8; CONTENT_HASH_BYTES];
 
-/// The most peers a holding statement lists.
-pub const MAX_PEER_HEADS: usize = 15;
+/// The most peers a holding statement lists: as many as fit in a statement
+/// beside the rest of the holding.
+pub const MAX_PEER_HEADS: usize = 14;
 /// The longest platform identifier.
 pub const MAX_PLATFORM_BYTES: usize = 16;
 /// The longest icon identifier.
@@ -59,6 +60,7 @@ const ACCOUNT_FIELDS_VERSION: u8 = 1;
 /// Holding flags.
 const HOLDS_SECRETS: u8 = 1;
 const HAS_OWN_HEAD: u8 = 2;
+const RELEASED: u8 = 4;
 /// A variable field's length prefix.
 pub(super) const LENGTH_BYTES: usize = 2;
 pub(super) const EPOCH_BYTES: usize = 8;
@@ -72,6 +74,7 @@ const _: () = assert!(
 const _: () = assert!(
     VAULT_ID_BYTES
         + EPOCH_BYTES
+        + DOC_ID_BYTES
         + 1
         + CONTENT_HASH_BYTES
         + 1
@@ -291,10 +294,24 @@ pub struct VaultLook {
 
 /// Which epoch of a vault a device holds, and the copies it has. Written by
 /// the device itself.
+///
+/// A device that lets the vault go (its sync switched off there) says so
+/// with a released holding, which names no secrets and no copies; the form
+/// refuses one that names either. It writes it, and publishes it to the
+/// fleet document, before it deletes its copy, so other devices' last-copy
+/// guards stop counting it as a copy. A device switched on again writes a
+/// fresh holding, not released. A release names its epoch like any
+/// holding, so after a re-key that still lists the device as a member, it
+/// writes its release again at the new epoch (or reads as waiting to sync
+/// there, though never as a copy).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holding {
     pub vault_id: VaultId,
     pub epoch: u64,
+    /// The document the vault syncs through at that epoch, so a holding is
+    /// of exactly one epoch even where two documents were signed for one
+    /// epoch number.
+    pub doc_id: [u8; DOC_ID_BYTES],
     /// Whether it holds that epoch's secrets, or so far only relays its
     /// encrypted copies.
     pub has_secrets: bool,
@@ -303,6 +320,8 @@ pub struct Holding {
     /// The latest head it has from each peer, in ascending order of device
     /// id, at most [`MAX_PEER_HEADS`], never itself.
     pub peer_heads: Vec<(DeviceId, HeadHash)>,
+    /// It has let the vault go and holds no copy of it.
+    pub released: bool,
 }
 
 /// One of the account's settings: a value that follows the user to every
@@ -562,17 +581,21 @@ impl FleetRecord {
 }
 
 fn encode_holding(out: &mut Vec<u8>, holding: &Holding) -> Result<(), RecordError> {
-    if !peers_are_canonical(&holding.peer_heads) {
+    if !peers_are_canonical(&holding.peer_heads) || !release_holds_nothing(holding) {
         return Err(RecordError::Invalid);
     }
     out.extend_from_slice(&holding.vault_id);
     out.extend_from_slice(&holding.epoch.to_be_bytes());
+    out.extend_from_slice(&holding.doc_id);
     let mut flags = 0;
     if holding.has_secrets {
         flags |= HOLDS_SECRETS;
     }
     if holding.own_head.is_some() {
         flags |= HAS_OWN_HEAD;
+    }
+    if holding.released {
+        flags |= RELEASED;
     }
     out.push(flags);
     if let Some(head) = &holding.own_head {
@@ -589,8 +612,9 @@ fn encode_holding(out: &mut Vec<u8>, holding: &Holding) -> Result<(), RecordErro
 fn decode_holding(reader: &mut Reader<'_>) -> Result<Holding, RecordError> {
     let vault_id = reader.array()?;
     let epoch = reader.u64()?;
+    let doc_id = reader.array()?;
     let [flags] = reader.array()?;
-    if flags & !(HOLDS_SECRETS | HAS_OWN_HEAD) != 0 {
+    if flags & !(HOLDS_SECRETS | HAS_OWN_HEAD | RELEASED) != 0 {
         return Err(RecordError::Malformed);
     }
     let own_head = if flags & HAS_OWN_HEAD == 0 {
@@ -603,16 +627,25 @@ fn decode_holding(reader: &mut Reader<'_>) -> Result<Holding, RecordError> {
     for _ in 0..count {
         peer_heads.push((reader.array()?, reader.array()?));
     }
-    if !peers_are_canonical(&peer_heads) {
-        return Err(RecordError::Malformed);
-    }
-    Ok(Holding {
+    let holding = Holding {
         vault_id,
         epoch,
+        doc_id,
         has_secrets: flags & HOLDS_SECRETS != 0,
         own_head,
         peer_heads,
-    })
+        released: flags & RELEASED != 0,
+    };
+    if !peers_are_canonical(&holding.peer_heads) || !release_holds_nothing(&holding) {
+        return Err(RecordError::Malformed);
+    }
+    Ok(holding)
+}
+
+/// A released holding names no secrets and no copies: it holds nothing.
+fn release_holds_nothing(holding: &Holding) -> bool {
+    !holding.released
+        || (!holding.has_secrets && holding.own_head.is_none() && holding.peer_heads.is_empty())
 }
 
 /// At most [`MAX_PEER_HEADS`], each a usable Ed25519 key (so one device has
