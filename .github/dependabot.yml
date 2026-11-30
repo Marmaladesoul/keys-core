@@ -75,6 +75,12 @@ updates:
         versions: [">= 1.2"]
       - dependency-name: "iroh-blobs"
         versions: [">= 0.104"]
+      # iroh-gossip moves in lockstep with iroh-docs: iroh-docs 0.101's
+      # protocol builder takes its own iroh-gossip 0.101 `Gossip`, so a lone
+      # 0.102 bump puts two incompatible versions in the graph and the
+      # workspace stops compiling. Release with the iroh-docs move above.
+      - dependency-name: "iroh-gossip"
+        versions: [">= 0.102"]
       # Newer libc gates `in6_ifreq` to macOS (0.2.190 already does), but
       # netdev 0.45 and 0.46 (via iroh's netwatch 0.19) still use it on every
       # Apple target, so the iOS staticlib stops compiling. The iOS check
