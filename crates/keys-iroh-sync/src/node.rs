@@ -20,7 +20,7 @@ use anyhow::Context;
 use futures_util::{FutureExt, StreamExt};
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher,
-    address_lookup::PkarrResolver, endpoint::presets, protocol::Router,
+    endpoint::presets, protocol::Router,
 };
 use iroh_blobs::{
     ALPN as BLOBS_ALPN, BlobsProtocol,
@@ -63,10 +63,11 @@ use crate::policy::DownloadPolicy;
 ///
 /// Upstream's default mask also disables push, but we pin our own so
 /// the posture is ours rather than inherited. A pinned mask is not the
-/// whole guard: `iroh-blobs` 0.101.0 (since yanked) checked every
-/// request kind against the `get` mode, so push was accepted whatever
-/// the mask said. The `blobs_protocol_serves_fetch_but_refuses_push`
-/// integration test is what catches that class on a dependency bump.
+/// whole guard: `iroh-blobs` 0.99.0, 0.100.0, 0.101.0, 0.102.0 and 0.103.0
+/// (all yanked; each line's .1 fixes it) checked every request kind against
+/// the `get` mode, so push was accepted whatever the mask said. The
+/// `blobs_protocol_serves_fetch_but_refuses_push` integration test is what
+/// catches that class on a dependency bump.
 ///
 /// Written as a full struct literal (no `..` spread) on purpose: a
 /// request kind added upstream then fails to compile here until
@@ -504,23 +505,21 @@ impl RedialSet {
     }
 }
 
-/// The builder every node's endpoint starts from: N0's relays, publishing
-/// and DNS lookup, plus a pkarr lookup over HTTPS.
+/// The builder every node's endpoint starts from: N0's relays, publishing,
+/// and lookup both by plain DNS and by pkarr over HTTPS.
 ///
-/// N0 resolves a peer's addressing (its home relay) only by plain
-/// DNS outside browsers, through the system resolver. A resolver that
-/// caches a negative answer for a peer's record — some home routers
-/// keep NXDOMAIN for up to an hour, ignoring the zone's zero negative
-/// TTL — leaves every NodeId-only dial to that peer failing with no
-/// addressing information, while the peer that's still up has nothing
-/// owed and never dials back. Also asking n0's pkarr relay over HTTPS
-/// (the same server our record is published to) reaches the current
-/// record without any intermediate cache. iroh runs both lookups and
-/// merges what they find.
+/// Both lookups matter. Plain DNS goes through the system resolver, and a
+/// resolver that caches a negative answer for a peer's record — some home
+/// routers keep NXDOMAIN for up to an hour, ignoring the zone's zero
+/// negative TTL — leaves every NodeId-only dial to that peer failing with
+/// no addressing information, while the peer that's still up has nothing
+/// owed and never dials back. n0's pkarr relay over HTTPS (the same server
+/// our record is published to) reaches the current record without any
+/// intermediate cache. iroh runs both lookups and merges what they find;
+/// N0 has brought both since iroh 1.x stable, and
+/// `endpoint_resolves_peers_over_https_as_well_as_dns` keeps it so.
 fn endpoint_builder(secret: SecretKey) -> iroh::endpoint::Builder {
-    Endpoint::builder(presets::N0)
-        .address_lookup(PkarrResolver::n0_dns())
-        .secret_key(secret)
+    Endpoint::builder(presets::N0).secret_key(secret)
 }
 
 /// Short display forms of a doc's persisted peer ids, for logging.
@@ -1218,7 +1217,7 @@ impl IrohNode {
     /// re-activate sync sessions that were live in the previous run.
     ///
     /// Two iroh-docs API facts make this the complete resume path
-    /// (verified against iroh-docs 0.99 source):
+    /// (verified against iroh-docs 0.99 source; unchanged in 0.101):
     ///
     /// 1. `DocsApi::open(namespace)` returns a `Doc` handle but does
     ///    NOT start live sync — it's purely "give me a handle to a
@@ -2148,9 +2147,11 @@ mod tests {
 
     use super::*;
 
-    /// N0 brings a pkarr publisher and a DNS lookup; the HTTPS pkarr
-    /// lookup must be there too, so a resolver caching a stale negative
-    /// answer can't leave a peer unaddressable.
+    /// The endpoint has a pkarr publisher, a DNS lookup and an HTTPS pkarr
+    /// lookup, the last so a resolver caching a stale negative answer can't
+    /// leave a peer unaddressable. iroh exposes only how many lookups are
+    /// registered, not which, so this catches one being dropped but not
+    /// one being swapped for another.
     #[tokio::test]
     async fn endpoint_resolves_peers_over_https_as_well_as_dns() {
         let endpoint = endpoint_builder(SecretKey::generate())

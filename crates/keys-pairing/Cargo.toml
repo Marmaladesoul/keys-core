@@ -16,9 +16,9 @@ workspace = true
 [dependencies]
 # ristretto255 group arithmetic and RFC 9496 element derivation for CPace,
 # and the X25519 base-point multiplication for the encryption key pairs.
-curve25519-dalek = { version = "5.0.0-pre.6", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+curve25519-dalek = { version = "5.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 # Account identity, recovery and device signing keys.
-ed25519-dalek = { version = "3.0.0-pre.7", default-features = false, features = ["fast", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
 hmac = { version = "0.13", features = ["zeroize"] }
 # The verified session's frames.
