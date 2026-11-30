@@ -42,10 +42,11 @@
 //!   accepted count (u16), then (device (32) | sequence (u64)) ascending
 //!   forgotten count (u16), then node (32) ascending
 //!   last-seen count (u16), then (node (32) | ms (u64)) ascending
+//!   declined count (u16), then (device (32) | KDF cost id (32)) ascending
 //! tombstone count (u32), then (id length | id | document id) ascending
 //! ```
 //!
-//! Integers are big-endian. Proved, own head and the three lists belong to
+//! Integers are big-endian. Proved, own head and the four lists belong to
 //! the vault's document, so they are empty when it has none.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +54,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::engine::Vouched;
+use crate::engine::{KdfCostId, Vouched};
 use crate::ids::{ContentHash, DeviceId, DocId, MAX_VAULT_ID_BYTES, NodeId, VaultId};
 
 /// The file's name inside the core's state directory.
@@ -94,7 +95,9 @@ const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
     + 2
     + MAX_PEERS * ID
     + 2
-    + MAX_PEERS * (ID + U64);
+    + MAX_PEERS * (ID + U64)
+    + 2
+    + MAX_ACCEPTED * (ID + ID);
 
 /// The largest file the core writes, and so the most it reads.
 pub const MAX_STATE_FILE_BYTES: usize = MAGIC.len()
@@ -132,6 +135,9 @@ pub struct VaultRecord {
     pub forgotten: BTreeSet<NodeId>,
     /// When each peer was last seen, in milliseconds since the Unix epoch.
     pub last_seen: BTreeMap<NodeId, u64>,
+    /// The KDF settings the user declined, per device: its copies with
+    /// these settings aren't asked about again. At most [`MAX_ACCEPTED`].
+    pub declined: BTreeMap<DeviceId, KdfCostId>,
 }
 
 impl VaultRecord {
@@ -299,6 +305,12 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
         out.extend_from_slice(&node.0);
         out.extend_from_slice(&ms.to_be_bytes());
     }
+    let declined: Vec<_> = record.declined.iter().take(take(MAX_ACCEPTED)).collect();
+    put_count16(out, declined.len());
+    for (device, cost) in declined {
+        out.extend_from_slice(&device.0);
+        out.extend_from_slice(&cost.0);
+    }
 }
 
 fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
@@ -350,6 +362,13 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
         ascending(previous.as_ref(), &node)?;
         previous = Some(node);
         record.last_seen.insert(node, r.u64()?);
+    }
+    let mut previous = None;
+    for _ in 0..r.count16(cap(MAX_ACCEPTED))? {
+        let device = DeviceId(r.array()?);
+        ascending(previous.as_ref(), &device)?;
+        previous = Some(device);
+        record.declined.insert(device, KdfCostId(r.array()?));
     }
     Ok(record)
 }
@@ -472,13 +491,26 @@ pub fn set_aside(state_dir: &Path) -> io::Result<()> {
     )
 }
 
+/// Creates `dir` and any missing parents, owner-only. One that already
+/// exists keeps its mode: the client chooses where it lives.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// Writes `bytes` as the state file in `state_dir`, atomically: a reader
 /// sees the old file or the new one, never part of either. Owner-only.
 ///
 /// # Errors
 /// The I/O error, with the old file left in place.
 pub fn store(state_dir: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(state_dir)?;
+    create_private_dir(state_dir)?;
     let temp: PathBuf = state_dir.join(TEMP_FILE_NAME);
     // A file made fresh, so nothing already at the path (a link, or a file
     // others may read) is written through.
@@ -533,6 +565,9 @@ mod tests {
         record.accepted.insert(DeviceId([5; 32]), 10);
         record.forgotten.insert(NodeId([6; 32]));
         record.last_seen.insert(NodeId([7; 32]), 123);
+        record
+            .declined
+            .insert(DeviceId([4; 32]), KdfCostId([9; 32]));
         state.vaults.insert(vault("b"), record);
         state.vaults.insert(
             vault("a"),
@@ -672,6 +707,12 @@ mod tests {
                 record.accepted.insert(DeviceId([i; 32]), 0);
                 record.forgotten.insert(NodeId([i; 32]));
                 record.last_seen.insert(NodeId([i; 32]), 0);
+            }
+            for i in 0..MAX_ACCEPTED {
+                let i = u8::try_from(i).unwrap();
+                record
+                    .declined
+                    .insert(DeviceId([i; 32]), KdfCostId([i; 32]));
             }
             state.vaults.insert(vault(&format!("{v:0>128}")), record);
         }

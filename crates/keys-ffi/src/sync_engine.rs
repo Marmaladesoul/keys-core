@@ -1,0 +1,338 @@
+//! An unlocked [`Engine`] as the sync core sees it: [`SyncVaultEngine`]
+//! implements [`keys_sync::VaultEngine`].
+//!
+//! The engine stays the merge brain; this adapter only translates. It
+//! reports every file the engine vouches for through the core's tap, merges
+//! a peer's copy under the vault's key, classifies a copy's changed KDF
+//! settings against the ceiling and the floor, and adopts settings the user
+//! approved.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use keepass_core::kdbx::Kdbx;
+use keys_engine::kdf_cost::{KdfCeiling, KdfCost};
+use keys_engine::{
+    EngineError as Engine2Error, ParkConflictsResult, PeerCopyIngest, PersistenceTap, VouchedFile,
+};
+use keys_sync::{
+    ContentHash, DeviceId, IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, VaultEngine,
+    VaultKey, Vouched,
+};
+
+use crate::engine::Engine;
+use crate::engine_error::EngineError;
+
+/// Why a merge or an adoption failed, as the numbers the core reports.
+pub mod failure {
+    use keys_sync::FailureCode;
+
+    /// The engine failed in a way the core has no name for.
+    pub const ENGINE: FailureCode = FailureCode(1);
+    /// The vault's key factors couldn't be made into a key.
+    pub const KEY_UNUSABLE: FailureCode = FailureCode(2);
+    /// The copy's header couldn't be read.
+    pub const COPY_UNREADABLE: FailureCode = FailureCode(3);
+    /// The mirror records no KDF settings to hold a copy to: it hasn't been
+    /// ingested from its file since they were first recorded.
+    pub const MIRROR_KDF_UNKNOWN: FailureCode = FailureCode(4);
+    /// The vault's password isn't text, which the engine's adopt path
+    /// takes it as.
+    pub const PASSWORD_NOT_TEXT: FailureCode = FailureCode(5);
+    /// The merge answered in a way this build doesn't know.
+    pub const UNRECOGNISED_OUTCOME: FailureCode = FailureCode(6);
+}
+
+/// An unlocked vault's engine, for the core. One per unlock: attach it
+/// when the vault unlocks, and detach it when the vault locks.
+pub struct SyncVaultEngine {
+    engine: Arc<Engine>,
+    /// The vault's own file, which the persistence tap reports at attach
+    /// if the mirror is already current with it.
+    vault_file: PathBuf,
+    /// Where the adopt path's async engine calls run to completion. The
+    /// core calls the engine from its blocking pool, never from a task.
+    runtime: tokio::runtime::Handle,
+}
+
+impl SyncVaultEngine {
+    #[must_use]
+    pub fn new(engine: Arc<Engine>, vault_file: PathBuf, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            engine,
+            vault_file,
+            runtime,
+        }
+    }
+
+    /// Whether a merge that applied something left the mirror owing its
+    /// file a write: the client's save path writes that, and the core waits
+    /// for the save to publish.
+    fn owes_write(&self) -> Result<bool, IngestError> {
+        self.engine
+            .with_engine(|e| Ok(e.persistence_state()?.is_dirty()))
+            .map_err(|_| IngestError::Closed)
+    }
+
+    /// The KDF settings the vault recorded for its file.
+    fn vault_cost(&self) -> Result<KdfCost, IngestError> {
+        self.engine
+            .with_engine(|e| Ok(e.recorded_kdf_cost()?))
+            .map_err(|_| IngestError::Closed)?
+            .ok_or(IngestError::Failed(failure::MIRROR_KDF_UNKNOWN))
+    }
+
+    /// What a refused merge means to the core.
+    fn refusal(error: Engine2Error) -> IngestError {
+        match error {
+            Engine2Error::KdfParametersMismatch { local, peer } => {
+                IngestError::KdfChange(classify(&peer, &local))
+            }
+            Engine2Error::VaultIdentityMismatch { .. } => IngestError::VaultIdentityMismatch,
+            Engine2Error::TestVaultMarkerMismatch { .. } => IngestError::TestVaultMarkerMismatch,
+            Engine2Error::VaultKeyRefused => IngestError::VaultKeyRefused,
+            Engine2Error::MirrorKdfUnknown => IngestError::Failed(failure::MIRROR_KDF_UNKNOWN),
+            _ => IngestError::Failed(failure::ENGINE),
+        }
+    }
+}
+
+/// What a merge did, to the core: whether it `changed` the vault, so that
+/// the client's save path writes it out, and whether the copy is `settled`,
+/// so that it needn't be offered again. A copy that held conflicts for the
+/// user is unsettled until they are resolved.
+fn outcome(changed: bool, settled: bool) -> IngestOutcome {
+    match (changed, settled) {
+        (true, true) => IngestOutcome::Merged,
+        (true, false) => IngestOutcome::ParkedConflicts,
+        (false, true) => IngestOutcome::NoChange,
+        (false, false) => IngestOutcome::ConflictsHeld,
+    }
+}
+
+/// Whether a merge's result applied anything to the mirror.
+fn applied(result: &ParkConflictsResult) -> Result<bool, IngestError> {
+    match result {
+        ParkConflictsResult::NoChange => Ok(false),
+        ParkConflictsResult::Applied { .. } => Ok(true),
+        _ => Err(IngestError::Failed(failure::UNRECOGNISED_OUTCOME)),
+    }
+}
+
+/// A peer copy's KDF settings set against the vault's: past the standard
+/// ceiling or under the floor is out of bounds; within them, whether
+/// approving them weakens the vault, and whether a memory-constrained
+/// process could still open it.
+fn classify(peer: &KdfCost, vault: &KdfCost) -> PeerKdf {
+    let bounds = if peer.exceeds(KdfCeiling::STANDARD) {
+        KdfBounds::AboveCeiling
+    } else if peer.below_floor() {
+        KdfBounds::BelowFloor
+    } else {
+        KdfBounds::Within {
+            weakens: !peer.weakenings_from(vault).is_empty(),
+            exceeds_constrained: peer.exceeds(KdfCeiling::MEMORY_CONSTRAINED),
+        }
+    };
+    PeerKdf {
+        proposed: peer.to_string(),
+        bounds,
+        cost: KdfCostId(peer.id()),
+    }
+}
+
+/// The KDF settings the KDBX file at `path` demands, from its header.
+fn cost_of_file(path: &Path) -> Result<KdfCost, IngestError> {
+    let read = Kdbx::open(path)
+        .and_then(Kdbx::read_header)
+        .map_err(|_| IngestError::Failed(failure::COPY_UNREADABLE))?;
+    KdfCost::of_header(&read).map_err(|_| IngestError::Failed(failure::COPY_UNREADABLE))
+}
+
+/// The id a merged copy is recorded under: its owner's device id, in hex.
+fn owner_id(owner: DeviceId) -> String {
+    use std::fmt::Write as _;
+    owner.0.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+impl VaultEngine for SyncVaultEngine {
+    fn subscribe_persistence(&self, tap: keys_sync::PersistenceTap) {
+        let report = move |file: &VouchedFile| {
+            tap.vouched(Vouched {
+                hash: ContentHash(file.content_hash),
+                mtime_ms: file.signature.mtime_ms,
+                size: file.signature.byte_count,
+            });
+        };
+        let vault_file = self.vault_file.clone();
+        // A locked engine has nothing to report; the core attaches another
+        // at the next unlock.
+        let _ = self.engine.with_engine_mut(|e| {
+            e.set_persistence_tap(Some(PersistenceTap::new(Arc::new(report))));
+            // A mirror already current with its file reports it now: no save,
+            // ingest or reconcile would. A file that can't be read now is
+            // reported by the next save or ingest that reads it.
+            let _ = e.vouch_current_file(&vault_file);
+            Ok(())
+        });
+    }
+
+    fn ingest_peer(
+        &self,
+        owner: DeviceId,
+        copy: &Path,
+        key: &VaultKey,
+    ) -> Result<IngestOutcome, IngestError> {
+        let composite = crate::keyfile::composite_for_engine(
+            &key.password,
+            key.keyfile.as_ref().map(|k| k.as_slice()),
+        )
+        .map_err(|_| IngestError::Failed(failure::KEY_UNUSABLE))?;
+        let owner = owner_id(owner);
+        let merged = self
+            .engine
+            .with_engine_mut(|e| Ok(e.ingest_peer_from_kdbx(copy, &composite, &owner)))
+            .map_err(|_| IngestError::Closed)?;
+        let PeerCopyIngest { result, settled } = merged.map_err(Self::refusal)?;
+        // Applied only counts once the mirror owes its file the change.
+        let changed = applied(&result)? && self.owes_write()?;
+        Ok(outcome(changed, settled))
+    }
+
+    fn adopt_peer_kdf(
+        &self,
+        owner: DeviceId,
+        copy: &Path,
+        approved: KdfCostId,
+        key: &VaultKey,
+        vault_file: &Path,
+    ) -> Result<IngestOutcome, IngestError> {
+        // The approval covers exactly the settings the user was shown, so a
+        // copy carrying any others is refused before anything derives. The
+        // engine then adopts at exactly the settings read here.
+        let approved = match cost_of_file(copy)? {
+            offered if KdfCostId(offered.id()) == approved => offered,
+            offered => {
+                return Err(IngestError::KdfChange(classify(
+                    &offered,
+                    &self.vault_cost()?,
+                )));
+            }
+        };
+        let settings = crate::kdf::summary(&approved)
+            .map_err(|_| IngestError::Failed(failure::COPY_UNREADABLE))?
+            .settings;
+        // Checked in place, so a password that isn't text leaves no copy;
+        // the engine wraps the one it takes in a SecretString.
+        let password = std::str::from_utf8(&key.password)
+            .map_err(|_| IngestError::Failed(failure::PASSWORD_NOT_TEXT))?
+            .to_owned();
+        let adopted = self.runtime.block_on(self.engine.adopt_peer_copy(
+            owner_id(owner),
+            copy.to_string_lossy().into_owned(),
+            vault_file.to_string_lossy().into_owned(),
+            password,
+            key.keyfile.as_ref().map(|k| k.to_vec()),
+            settings,
+            None,
+        ));
+        match adopted {
+            // The adoption saved the vault's file itself, so what it applied
+            // is already written.
+            Ok(PeerCopyIngest { result, settled }) => Ok(outcome(applied(&result)?, settled)),
+            Err(EngineError::NotFound { .. }) => Err(IngestError::Closed),
+            Err(EngineError::KdfParametersMismatch { .. }) => Err(IngestError::KdfChange(
+                classify(&cost_of_file(copy)?, &self.vault_cost()?),
+            )),
+            Err(EngineError::VaultIdentityMismatch { .. }) => {
+                Err(IngestError::VaultIdentityMismatch)
+            }
+            Err(EngineError::TestVaultMarkerMismatch { .. }) => {
+                Err(IngestError::TestVaultMarkerMismatch)
+            }
+            Err(EngineError::VaultKeyRefused) => Err(IngestError::VaultKeyRefused),
+            Err(_) => Err(IngestError::Failed(failure::ENGINE)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use keepass_core::format::{Argon2Variant, Argon2Version, KdfParams};
+
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn argon2id(memory_bytes: u64, iterations: u64) -> KdfCost {
+        KdfCost::of(&KdfParams::Argon2 {
+            variant: Argon2Variant::Argon2id,
+            salt: vec![1; 32],
+            iterations,
+            memory_bytes,
+            parallelism: 2,
+            version: Argon2Version::V13,
+        })
+    }
+
+    #[test]
+    fn a_merge_is_told_by_what_it_changed_and_whether_its_copy_is_done() {
+        assert_eq!(outcome(true, true), IngestOutcome::Merged);
+        assert_eq!(outcome(true, false), IngestOutcome::ParkedConflicts);
+        assert_eq!(outcome(false, true), IngestOutcome::NoChange);
+        assert_eq!(outcome(false, false), IngestOutcome::ConflictsHeld);
+    }
+
+    #[test]
+    fn settings_past_the_standard_ceiling_are_out_of_bounds() {
+        let vault = argon2id(64 * MIB, 2);
+        assert_eq!(
+            classify(&argon2id(2048 * MIB, 2), &vault).bounds,
+            KdfBounds::AboveCeiling
+        );
+    }
+
+    #[test]
+    fn settings_under_the_floor_are_out_of_bounds() {
+        let vault = argon2id(64 * MIB, 2);
+        assert_eq!(
+            classify(&argon2id(8 * MIB, 50), &vault).bounds,
+            KdfBounds::BelowFloor
+        );
+        assert_eq!(
+            classify(&KdfCost::aes_kdf(1_000), &vault).bounds,
+            KdfBounds::BelowFloor
+        );
+    }
+
+    #[test]
+    fn settings_within_bounds_say_whether_they_weaken_and_whether_autofill_copes() {
+        let vault = argon2id(64 * MIB, 2);
+        assert_eq!(
+            classify(&argon2id(128 * MIB, 2), &vault).bounds,
+            KdfBounds::Within {
+                weakens: false,
+                exceeds_constrained: true,
+            }
+        );
+        assert_eq!(
+            classify(&argon2id(32 * MIB, 2), &vault).bounds,
+            KdfBounds::Within {
+                weakens: true,
+                exceeds_constrained: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_change_names_its_settings_by_cost_id() {
+        let vault = argon2id(64 * MIB, 2);
+        let peer = argon2id(128 * MIB, 2);
+        let change = classify(&peer, &vault);
+        assert_eq!(change.cost, KdfCostId(peer.id()));
+        assert_eq!(change.proposed, peer.to_string());
+    }
+}

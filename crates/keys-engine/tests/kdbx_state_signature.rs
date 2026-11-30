@@ -89,9 +89,7 @@ fn record_after_ingest_matches_file_stat() {
 
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine
-        .record_kdbx_state_signature(
-            keys_engine::KdbxStateSignature::from_path(&kdbx_path).expect("stat"),
-        )
+        .record_kdbx_state_signature(keys_engine::VouchedFile::read(&kdbx_path).expect("read").1)
         .expect("record");
 
     let (mtime_ms, byte_count) = stat_as_signature(&kdbx_path);
@@ -140,7 +138,7 @@ fn signature_survives_engine_reopen() {
         engine.ingest_from_kdbx(&kdbx).expect("ingest");
         engine
             .record_kdbx_state_signature(
-                keys_engine::KdbxStateSignature::from_path(&kdbx_path).expect("stat"),
+                keys_engine::VouchedFile::read(&kdbx_path).expect("read").1,
             )
             .expect("record");
     }

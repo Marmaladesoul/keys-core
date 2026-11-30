@@ -736,13 +736,13 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     composite_key: &CompositeKey,
     _now: chrono::DateTime<chrono::Utc>,
     kdf: KdfPolicy<'_>,
-) -> Result<(ParkConflictsResult, crate::KdbxStateSignature), EngineError> {
+) -> Result<(ParkConflictsResult, crate::VouchedFile), EngineError> {
     // The disk file is one peer under the FILE_OWNER sentinel — the
     // file-watcher / Syncthing / external-client path. It is the vault's own
     // file, whose KDF settings its user may legitimately change in any
     // client — so a changed cost isn't refused outright like a peer's, but
     // it isn't derived until the user approves it either.
-    let (bytes, read_signature) = crate::KdbxStateSignature::read_file(kdbx_path)?;
+    let (bytes, read) = crate::VouchedFile::read(kdbx_path)?;
     let disk = parse_kdbx_header(bytes)?;
     kdf_cost::check_vault_header(&disk, recorded_kdf_cost(engine)?.as_ref(), kdf)?;
     let disk = unlock_kdbx(engine, disk, composite_key)?;
@@ -751,7 +751,7 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     // cipher / KDF cost follow the file — recorded only once the file has
     // decrypted and passed the replica gate inside the ingest.
     crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), disk.outer_header())?;
-    Ok((result, read_signature))
+    Ok((result, read))
 }
 
 /// Per-device-key sync transport: ingest a fetched peer KDBX blob under the
@@ -769,11 +769,14 @@ pub(crate) fn ingest_peer_from_kdbx(
     kdbx_path: &Path,
     composite_key: &CompositeKey,
     owner: &str,
-) -> Result<ParkConflictsResult, EngineError> {
+) -> Result<PeerCopyIngest, EngineError> {
     let bytes = std::fs::read(kdbx_path)?;
     let head = PeerHead::of(owner, &bytes);
     if head.already_applied(engine)? {
-        return Ok(ParkConflictsResult::NoChange);
+        return Ok(PeerCopyIngest {
+            result: ParkConflictsResult::NoChange,
+            settled: true,
+        });
     }
     let peer = parse_kdbx_header(bytes)?;
     ensure_same_kdf_cost(engine, &peer)?;
@@ -782,7 +785,7 @@ pub(crate) fn ingest_peer_from_kdbx(
     if ingested.fully_merged {
         head.record(engine)?;
     }
-    Ok(ingested.result)
+    Ok(ingested.into())
 }
 
 /// A peer's copy as this mirror remembers merging it: the owner it came
@@ -888,7 +891,7 @@ pub(crate) fn adopt_peer_kdf(
     ceiling: KdfCeiling,
     vault_path: &Path,
     temp_dir: Option<&Path>,
-) -> Result<ParkConflictsResult, EngineError> {
+) -> Result<PeerCopyIngest, EngineError> {
     let peer_bytes = std::fs::read(peer_path)?;
     let head = PeerHead::of(owner, &peer_bytes);
     let peer = parse_kdbx_header(peer_bytes)?;
@@ -951,20 +954,20 @@ pub(crate) fn adopt_peer_kdf(
         })?;
     ensure_vault_file_current(engine, vault_path)?;
     let ingested = ingest_kdbx_as_owner(engine, &peer, owner)?;
-    crate::save::save(engine, vault_path, &mut template, temp_dir)?;
+    let written = crate::save::save(engine, vault_path, &mut template, temp_dir)?;
     // The adopted settings become the recorded ones. The fact rows are
     // mirror state, so the file just written still corresponds: settle the
-    // watermark past them, or the mirror would owe the file a rewrite.
+    // watermark past them, or the mirror would owe the file a rewrite. The
+    // save already reported the file.
     crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), template.outer_header())?;
     let settled = engine.persistence_state()?.mutation_seq;
-    engine
-        .record_kdbx_correspondence(crate::KdbxStateSignature::from_path(vault_path)?, settled)?;
+    engine.rerecord_kdbx_correspondence(&written, settled)?;
     // Only now, so a failed save leaves this copy to be asked about again.
     if ingested.fully_merged {
         head.record(engine)?;
     }
     engine.emit(ChangeEvent::SaveCompleted);
-    Ok(ingested.result)
+    Ok(ingested.into())
 }
 
 /// Refuse with [`EngineError::VaultFileChanged`] unless the file at
@@ -1007,6 +1010,21 @@ fn unlock_kdbx(
         .map_err(|e| crate::error::unlock_failure("unlock disk kdbx", &e))
 }
 
+/// What merging one peer's copy did: its merge result, and whether the
+/// copy is settled — this mirror holds everything it carries, so it needn't
+/// be offered again.
+///
+/// A copy is unsettled when its merge held a conflict for the user (the
+/// peer's value lives only in the conflict rows, which dismissing the badge
+/// drops) or met a classify verdict this build doesn't know. A held
+/// conflict changes nothing else, so such a merge can answer
+/// [`ParkConflictsResult::NoChange`] and still leave its copy unsettled.
+#[derive(Debug, Clone)]
+pub struct PeerCopyIngest {
+    pub result: ParkConflictsResult,
+    pub settled: bool,
+}
+
 /// What [`ingest_kdbx_as_owner`] did with one copy.
 struct OwnerIngest {
     result: ParkConflictsResult,
@@ -1016,6 +1034,15 @@ struct OwnerIngest {
     /// conflict rows, which dismissing the badge drops, and an unrecognised
     /// verdict leaves its entry for a build that understands it.
     fully_merged: bool,
+}
+
+impl From<OwnerIngest> for PeerCopyIngest {
+    fn from(ingested: OwnerIngest) -> Self {
+        Self {
+            result: ingested.result,
+            settled: ingested.fully_merged,
+        }
+    }
 }
 
 fn ingest_kdbx_as_owner(

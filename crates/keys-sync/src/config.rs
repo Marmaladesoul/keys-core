@@ -117,7 +117,8 @@ impl Default for Tunables {
 pub struct SyncConfig {
     /// Where the core keeps its state file. Private to the app.
     pub state_dir: PathBuf,
-    /// Where peers' copies wait while they merge; swept at start.
+    /// Where peers' copies wait while they merge; swept at start. Private
+    /// to the app: created owner-only if missing.
     pub temp_dir: PathBuf,
     pub clock: Arc<dyn Clock>,
     pub tunables: Tunables,

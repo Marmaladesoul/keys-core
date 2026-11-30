@@ -38,6 +38,10 @@ pub enum ActivityKind {
     MergeFailed(MergeFailure),
     /// A peer proposes changed KDF settings for the user to approve.
     KdfChangePending,
+    /// The user approved a peer's KDF settings, and the vault took them.
+    KdfAdopted,
+    /// The user declined a peer's KDF settings.
+    KdfDeclined,
     /// A peer joined the document's swarm.
     PeerUp,
     /// A peer left the document's swarm.

@@ -11,7 +11,7 @@
 #![allow(clippy::unused_async_trait_impl)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -20,11 +20,12 @@ use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys};
 use keys_sync::{
-    AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EventSink, FileError, IdentityError,
-    IngestError, IngestOutcome, KeyError, NodeId, NodeSecret, PersistenceTap, SyncActivity,
-    SyncConfig, SyncHost, SyncIdentityStore, SyncObserver, SyncService, Transport, TransportBinder,
-    TransportError, TransportEvent, Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId,
-    VaultKey, VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched,
+    AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink,
+    FileError, IdentityError, IngestError, IngestOutcome, KeyError, NodeId, NodeSecret,
+    PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver,
+    SyncService, Transport, TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine,
+    VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus,
+    VaultSyncWanted, Vouched,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -156,6 +157,8 @@ pub struct Faults {
     pub open_failures: AtomicUsize,
     /// Creates and joins wait while set.
     pub hang_pairing: AtomicBool,
+    /// Listings wait while set.
+    pub hang_list: AtomicBool,
     /// Blobs this device fetches with their last byte changed.
     pub corrupt: Mutex<BTreeSet<ContentHash>>,
 }
@@ -184,6 +187,10 @@ struct NetState {
     fetches: Vec<(ContentHash, u64)>,
     /// Every listing of a document's entries, one per round.
     lists: usize,
+    /// The query and the number of entries returned, for each listing.
+    listed: Vec<(EntryQuery, usize)>,
+    /// Content no peer serves: a fetch of it finds nothing.
+    withheld: BTreeSet<ContentHash>,
 }
 
 #[derive(Clone, Default)]
@@ -349,6 +356,22 @@ impl FakeNet {
     /// How many times any node listed a document's entries.
     pub fn lists(&self) -> usize {
         lock(&self.0).lists
+    }
+
+    /// Stops (`true`) or resumes serving `content`.
+    pub fn withhold(&self, content: &[u8], withheld: bool) {
+        let hash = ContentHash::of(content);
+        let mut net = lock(&self.0);
+        if withheld {
+            net.withheld.insert(hash);
+        } else {
+            net.withheld.remove(&hash);
+        }
+    }
+
+    /// Each listing's query and how many entries it returned.
+    pub fn listed(&self) -> Vec<(EntryQuery, usize)> {
+        lock(&self.0).listed.clone()
     }
 
     pub fn forgotten(&self) -> Vec<(NodeId, DocId, NodeId)> {
@@ -546,20 +569,35 @@ impl Transport for FakeTransport {
         Ok(ticket_for(doc))
     }
 
-    async fn list_entries(&self, doc: DocId) -> Result<Vec<Entry>, TransportError> {
+    async fn list_entries(
+        &self,
+        doc: DocId,
+        query: EntryQuery,
+    ) -> Result<Vec<Entry>, TransportError> {
+        hang_while(&self.faults.hang_list).await;
         self.up()?;
         let mut net = lock(&self.net.0);
         net.lists += 1;
-        Ok(net
+        let entries: Vec<Entry> = net
             .docs
             .get(&doc)
-            .map(|d| d.values().cloned().collect())
-            .unwrap_or_default())
+            .map(|d| {
+                d.values()
+                    .filter(|e| {
+                        query.authors.contains(&e.author) && query.keys.contains(&&e.key[..])
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        net.listed.push((query, entries.len()));
+        Ok(entries)
     }
 
     async fn fetch(
         &self,
-        _doc: DocId,
+        doc: DocId,
+        entry: EntryRef,
         hash: ContentHash,
         max_bytes: u64,
     ) -> Result<Vec<u8>, TransportError> {
@@ -567,8 +605,19 @@ impl Transport for FakeTransport {
         let mut blob = {
             let mut net = lock(&self.net.0);
             net.fetches.push((hash, max_bytes));
+            let named = net
+                .docs
+                .get(&doc)
+                .and_then(|d| d.get(&(entry.author, entry.key.to_vec())))
+                .filter(|e| e.hash == hash)
+                .map(|e| e.size);
+            if named.is_some_and(|size| size > max_bytes) {
+                return Err(TransportError::ContentTooLarge);
+            }
+            let named = named.is_some();
             net.blobs
                 .get(&hash)
+                .filter(|_| named && !net.withheld.contains(&hash))
                 .cloned()
                 .ok_or(TransportError::ContentUnavailable)?
         };
@@ -794,6 +843,10 @@ impl SyncObserver for FakeObserver {
 
 type Script = Box<dyn Fn(&[u8]) -> Result<IngestOutcome, IngestError> + Send + Sync>;
 
+/// One adoption a [`FakeEngine`] made: the owner, the copy, the settings
+/// approved, and the vault file it saved.
+pub type Adoption = (DeviceId, Vec<u8>, keys_sync::KdfCostId, PathBuf);
+
 /// An unlocked vault. A merge adopts the peer's copy as the vault file and
 /// reports it, as a real engine's save would; a script can answer instead.
 pub struct FakeEngine {
@@ -808,6 +861,8 @@ pub struct FakeEngine {
     pub subscribe_calls: AtomicUsize,
     pub closed: AtomicBool,
     pub ingested: Mutex<Vec<(DeviceId, Vec<u8>)>>,
+    /// Each adoption: the device, the copy and the vault file it saved.
+    pub adopted: Mutex<Vec<Adoption>>,
 }
 
 impl FakeEngine {
@@ -822,6 +877,7 @@ impl FakeEngine {
             subscribe_calls: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             ingested: Mutex::new(Vec::new()),
+            adopted: Mutex::new(Vec::new()),
         })
     }
 
@@ -895,6 +951,25 @@ impl VaultEngine for FakeEngine {
         // Counted once its effects are in place.
         lock(&self.ingested).push((owner, bytes));
         outcome
+    }
+
+    /// Takes the copy as the vault file, as a real adoption's save would.
+    fn adopt_peer_kdf(
+        &self,
+        owner: DeviceId,
+        copy: &Path,
+        approved: keys_sync::KdfCostId,
+        _key: &VaultKey,
+        vault_file: &Path,
+    ) -> Result<IngestOutcome, IngestError> {
+        let bytes =
+            std::fs::read(copy).map_err(|_| IngestError::Failed(keys_sync::FailureCode(1)))?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(IngestError::Closed);
+        }
+        self.save(&bytes);
+        lock(&self.adopted).push((owner, bytes, approved, vault_file.to_path_buf()));
+        Ok(IngestOutcome::Merged)
     }
 }
 

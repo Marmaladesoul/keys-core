@@ -157,6 +157,9 @@ pub struct Engine {
     /// (e.g. push to a channel) — a frontend that wants async dispatch
     /// adapts inside its impl.
     observer: Option<Arc<dyn DataChangeObserver>>,
+    /// Where every file the mirror comes to correspond with is reported
+    /// ([`Engine::set_persistence_tap`]); `None` until one is set.
+    persistence_tap: Option<crate::save::PersistenceTap>,
     /// Optional file watcher. When `Some`, the engine registers an
     /// internal [`FileWatcherObserver`] on it during
     /// [`Engine::open`] that translates [`FileWatcherEvent`]s into
@@ -493,6 +496,7 @@ impl Engine {
             uuid_src,
             shared,
             observer: None,
+            persistence_tap: None,
             file_watcher,
             pending_conflicts: Arc::new(Mutex::new(HashMap::new())),
             pending_conflict_contexts: Arc::new(Mutex::new(HashMap::new())),
@@ -871,14 +875,15 @@ impl Engine {
         }
     }
 
-    /// Record `signature` as that of the KDBX file corresponding to the
-    /// engine's current `SQLite` state, and advance the persistence
-    /// watermark ([`Engine::persistence_state`]) to the current
-    /// `mutation_seq` — the two halves of one fact: "the mirror and this
-    /// file now correspond".
+    /// Record `file` as the KDBX file corresponding to the engine's current
+    /// `SQLite` state, and advance the persistence watermark
+    /// ([`Engine::persistence_state`]) to the current `mutation_seq` — the
+    /// two halves of one fact: "the mirror and this file now correspond".
+    /// The persistence tap hears of it ([`Engine::set_persistence_tap`]).
     ///
-    /// Takes the signature rather than a path, so that it comes from the read
-    /// that produced the content ([`crate::KdbxStateSignature::read_file`]).
+    /// Takes the file as read rather than a path, so that its signature and
+    /// hash come from the read that produced the content
+    /// ([`crate::VouchedFile::read`]).
     /// A stat taken now would describe whatever is at the path now, marking
     /// any change that landed since the read as seen.
     ///
@@ -894,14 +899,14 @@ impl Engine {
     /// [`EngineError::Sqlite`] on persistence failure.
     pub fn record_kdbx_state_signature(
         &mut self,
-        signature: crate::KdbxStateSignature,
+        file: crate::save::VouchedFile,
     ) -> Result<(), EngineError> {
         let seq = self.persistence_state()?.mutation_seq;
-        self.record_kdbx_correspondence(signature, seq)
+        self.record_kdbx_correspondence(file, seq)
     }
 
     /// [`Engine::record_kdbx_state_signature`] with an explicit
-    /// watermark: persist `signature` and set
+    /// watermark: persist `file`'s signature and set
     /// `persisted_seq = persisted_seq_value` in one transaction.
     ///
     /// The save path passes the `mutation_seq` it snapshotted *before*
@@ -910,11 +915,24 @@ impl Engine {
     /// next round.
     pub(crate) fn record_kdbx_correspondence(
         &mut self,
-        signature: crate::KdbxStateSignature,
+        file: crate::save::VouchedFile,
+        persisted_seq_value: i64,
+    ) -> Result<(), EngineError> {
+        self.rerecord_kdbx_correspondence(&file, persisted_seq_value)?;
+        self.vouch(&file);
+        Ok(())
+    }
+
+    /// [`Engine::record_kdbx_correspondence`] for a file already reported
+    /// through the tap: it moves the watermark past mirror-only state
+    /// written since, without reporting the file again.
+    pub(crate) fn rerecord_kdbx_correspondence(
+        &mut self,
+        file: &crate::save::VouchedFile,
         persisted_seq_value: i64,
     ) -> Result<(), EngineError> {
         let tx = self.conn.transaction()?;
-        write_kdbx_state_signature(&tx, &signature)?;
+        write_kdbx_correspondence(&tx, file)?;
         tx.execute(
             "UPDATE setting SET value = ?1 WHERE key = 'persistence.persisted_seq'",
             rusqlite::params![persisted_seq_value],
@@ -923,26 +941,77 @@ impl Engine {
         Ok(())
     }
 
-    /// Record `signature`, that of the KDBX file just ingested by
+    /// Record `file`, the KDBX file just ingested by
     /// [`Engine::ingest_from_kdbx`], as the one that arms the open-time fast
     /// path — leaving the persistence watermark as the ingest left it. That
     /// is settled, except when the ingest stamped an identity the file lacks
     /// and so still owes it a write.
     ///
     /// As with [`Engine::record_kdbx_state_signature`], it comes from the read
-    /// of the ingested bytes ([`crate::KdbxStateSignature::read_file`]).
+    /// of the ingested bytes ([`crate::VouchedFile::read`]).
     ///
     /// # Errors
     ///
     /// [`EngineError::Sqlite`] on persistence failure.
     pub fn record_ingested_kdbx_signature(
         &mut self,
-        signature: crate::KdbxStateSignature,
+        file: crate::save::VouchedFile,
     ) -> Result<(), EngineError> {
         let tx = self.conn.transaction()?;
-        write_kdbx_state_signature(&tx, &signature)?;
+        write_kdbx_correspondence(&tx, &file)?;
         tx.commit()?;
+        self.vouch(&file);
         Ok(())
+    }
+
+    /// Where the engine reports each file its mirror comes to correspond
+    /// with: every save, every ingest of the vault's file and every
+    /// reconcile that settles against it, each with the BLAKE3 hash of the
+    /// exact bytes written or read ([`crate::VouchedFile`]). It is called
+    /// after the correspondence is recorded, on the recording thread, so
+    /// it must be cheap and must not call back into the engine. `None`
+    /// removes it.
+    pub fn set_persistence_tap(&mut self, tap: Option<crate::save::PersistenceTap>) {
+        self.persistence_tap = tap;
+    }
+
+    /// Reports the vault file at `path` through the persistence tap if it
+    /// is still exactly the file the mirror last came to correspond with:
+    /// its bytes hash to the content hash recorded then. For a tap set on a
+    /// mirror already current with its file, which no save, ingest or
+    /// reconcile would report again. Returns whether it reported; a mirror
+    /// that recorded no content hash yet reports nothing until its next
+    /// save, ingest or settling reconcile.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Sqlite`] if the record can't be read, or the read's
+    /// error if the file can't be.
+    pub fn vouch_current_file(&self, path: &std::path::Path) -> Result<bool, EngineError> {
+        let recorded: Option<Vec<u8>> = match self.conn.query_row(
+            "SELECT value FROM setting WHERE key = ?1",
+            [KDBX_VOUCHED_CONTENT_HASH],
+            |row| row.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => return Err(EngineError::Sqlite(err)),
+        };
+        let Some(recorded) = recorded else {
+            return Ok(false);
+        };
+        let (_, file) = crate::save::VouchedFile::read(path)?;
+        if recorded != file.content_hash {
+            return Ok(false);
+        }
+        self.vouch(&file);
+        Ok(true)
+    }
+
+    fn vouch(&self, file: &crate::save::VouchedFile) {
+        if let Some(tap) = &self.persistence_tap {
+            tap.report(file);
+        }
     }
 
     /// The persistence watermark pair — "does the KDBX still owe a
@@ -1125,7 +1194,10 @@ impl Engine {
     /// key derivation: the mirror records them (per owner, by SHA-256) once
     /// a merge takes all they hold, parking no conflict, and loses the
     /// record when rebuilt or re-ingested from its vault file, which must
-    /// merge each peer again.
+    /// merge each peer again. Whether a merge took all they hold is the
+    /// answer's [`PeerCopyIngest::settled`](crate::PeerCopyIngest::settled):
+    /// a merge that only held a conflict answers `NoChange` with its copy
+    /// unsettled.
     ///
     /// # Errors
     ///
@@ -1143,7 +1215,7 @@ impl Engine {
         kdbx_path: &Path,
         composite_key: &CompositeKey,
         owner: &str,
-    ) -> Result<ParkConflictsResult, EngineError> {
+    ) -> Result<crate::reconcile::PeerCopyIngest, EngineError> {
         reconcile::ingest_peer_from_kdbx(self, kdbx_path, composite_key, owner)
     }
 
@@ -1196,7 +1268,7 @@ impl Engine {
         ceiling: crate::kdf_cost::KdfCeiling,
         vault_path: &Path,
         temp_dir: Option<&Path>,
-    ) -> Result<ParkConflictsResult, EngineError> {
+    ) -> Result<crate::reconcile::PeerCopyIngest, EngineError> {
         reconcile::adopt_peer_kdf(
             self,
             kdbx_path,
@@ -1782,6 +1854,25 @@ fn unlink_sidecar_files(base: &Path) -> (u32, Option<std::io::Error>) {
         }
     }
     (removed, first_err)
+}
+
+/// The setting row holding the content hash of the file the mirror last
+/// came to correspond with ([`Engine::vouch_current_file`]). Written with
+/// the signature, so the two always describe the same file.
+const KDBX_VOUCHED_CONTENT_HASH: &str = "kdbx_vouched_content_hash";
+
+/// Records `file` as the one the mirror corresponds with: its signature and
+/// its content hash.
+fn write_kdbx_correspondence(
+    tx: &rusqlite::Transaction<'_>,
+    file: &crate::save::VouchedFile,
+) -> Result<(), EngineError> {
+    write_kdbx_state_signature(tx, &file.signature)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO setting(key, value) VALUES (?1, ?2)",
+        rusqlite::params![KDBX_VOUCHED_CONTENT_HASH, &file.content_hash[..]],
+    )?;
+    Ok(())
 }
 
 /// Persist `sig` as the mirror's recorded KDBX state signature.

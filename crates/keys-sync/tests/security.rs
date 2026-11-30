@@ -14,8 +14,8 @@ use keys_account::{VaultHead, sign_vault_head};
 use keys_sync::state_file::{Loaded, MAX_VAULTS, load};
 use keys_sync::{
     ActivityKind, AuthorId, ContentHash, DocId, FileProblem, IngestError, IngestOutcome, KdfBounds,
-    KeyError, MergeFailure, NodeProblem, PeerKdf, Phase, PublishStatus, RefusalKind, Removal,
-    SyncHint, SyncProblem, Tunables, VaultEngine, VaultId, VerbError,
+    KdfCostId, KeyError, MergeFailure, NodeProblem, PeerKdf, Phase, PublishStatus, RefusalKind,
+    Removal, SyncHint, SyncProblem, Tunables, VaultEngine, VaultId, VerbError,
 };
 
 /// How many times the reentrant observer calls verbs.
@@ -203,6 +203,7 @@ async fn s3_an_out_of_bounds_kdf_is_refused_without_a_prompt() {
         Err(IngestError::KdfChange(PeerKdf {
             proposed: "argon2id m=64MiB t=3 p=4".to_owned(),
             bounds,
+            cost: KdfCostId([1; 32]),
         }))
     });
     me.service.set_desired(Vec::new()).await.expect("desired");
@@ -728,6 +729,22 @@ async fn a_parked_head_waits_for_an_unlock() {
     until("the merge after the unlock", || again.ingest_count() == 1).await;
 }
 
+/// A head whose merge only held conflicts changed nothing: nothing waits
+/// for a save, and it isn't merged again until an unlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_head_holds_nothing_and_waits_for_an_unlock() {
+    let t = two().await;
+    t.engine.script(|_| Ok(IngestOutcome::ConflictsHeld));
+    t.net.publish_as(&t.other, t.doc, 1, b"theirs");
+    until("the merge", || t.engine.ingest_count() == 1).await;
+    t.rounds(5).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(t.engine.ingest_count(), 1);
+    assert_eq!(t.me.status(&t.v).publish, PublishStatus::Current);
+    let again = t.me.unlock(&t.v).await;
+    until("the merge after the unlock", || again.ingest_count() == 1).await;
+}
+
 /// A copy waiting for the user to approve its KDF settings isn't merged
 /// again meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -740,6 +757,7 @@ async fn a_pending_kdf_change_is_not_asked_again() {
                 weakens: false,
                 exceeds_constrained: false,
             },
+            cost: KdfCostId([1; 32]),
         }))
     });
     t.net.publish_as(&t.other, t.doc, 1, b"theirs");
@@ -776,6 +794,65 @@ async fn a_vouched_file_that_differs_on_disk_is_read_once() {
         t.net.copy_of(t.doc, t.me.device.author).as_deref(),
         Some(&b"one"[..])
     );
+}
+
+/// A round lists only the roster's authors and this node's, under the head
+/// and copy keys: what a document's writers add anywhere else costs nothing
+/// to list, so a listing is bounded by the roster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_is_bounded_by_the_roster() {
+    let t = two().await;
+    let stranger = AuthorId([0x99; 32]);
+    for i in 0..50u8 {
+        t.net.write(t.doc, stranger, &[b'k', i], vec![i]);
+        t.net.write(t.doc, t.other.author, &[b'n', i], vec![i]);
+    }
+    t.net
+        .write(t.doc, stranger, VAULT_HEAD_KEY, b"not a head".to_vec());
+    let before = t.net.lists();
+    t.net.publish_as(&t.other, t.doc, 1, b"theirs");
+    until("the merge", || t.engine.ingest_count() == 1).await;
+    let listed = t.net.listed();
+    assert!(listed.len() > before);
+    let mut authors = vec![t.me.device.author, t.other.author];
+    authors.sort_unstable();
+    for (query, returned) in &listed {
+        assert_eq!(query.authors, authors);
+        assert_eq!(query.keys, [VAULT_HEAD_KEY, VAULT_COPY_KEY]);
+        assert!(*returned <= authors.len() * query.keys.len());
+    }
+}
+
+/// A head or copy that isn't served is asked for again each round, and the
+/// status says why nothing merged until it arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn content_not_served_says_so_until_it_arrives() {
+    let t = two().await;
+    let not_served = SyncProblem::MergeFailed {
+        owner: t.other.id(),
+        reason: MergeFailure::NotServed,
+    };
+    t.net.withhold(b"theirs", true);
+    t.net.publish_as(&t.other, t.doc, 1, b"theirs");
+    until("the copy to be missed", || {
+        t.me.status(&t.v).problems.contains(&not_served)
+    })
+    .await;
+    let asked = t.net.fetches_of(ContentHash::of(b"theirs")).len();
+    t.me.service.hint(SyncHint::FileMayHaveChanged(t.v.clone()));
+    until("the copy to be asked for again", || {
+        t.net.fetches_of(ContentHash::of(b"theirs")).len() > asked
+    })
+    .await;
+    assert_eq!(t.engine.ingest_count(), 0);
+
+    t.net.withhold(b"theirs", false);
+    t.me.service.hint(SyncHint::FileMayHaveChanged(t.v.clone()));
+    until("the merge", || t.engine.ingest_count() == 1).await;
+    until("the problem to clear", || {
+        !t.me.status(&t.v).problems.contains(&not_served)
+    })
+    .await;
 }
 
 // ---- no publish of a file that predates a merge -------------------------

@@ -43,6 +43,7 @@ mod identity;
 mod node;
 mod pairing;
 mod policy;
+mod sync_transport;
 
 pub use diagnostics::{
     DIAGNOSTIC_LOG_FILTER, DIAGNOSTIC_LOG_ROTATE_BYTES, ROTATED_LOG_SUFFIX, enable_diagnostic_log,
@@ -63,3 +64,4 @@ pub use pairing::{
     pairing_sanitize_display_name, pairing_target_from_advertisement,
 };
 pub use policy::DownloadPolicy;
+pub use sync_transport::{IrohBinder, IrohTransport};

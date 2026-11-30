@@ -2614,6 +2614,7 @@ version = "0.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64",
+ "blake3",
  "chrono",
  "getrandom 0.2.17",
  "hmac",
@@ -2646,6 +2647,7 @@ dependencies = [
  "keys-engine",
  "keys-iroh-sync",
  "keys-pairing",
+ "keys-sync",
  "secrecy",
  "tempfile",
  "thiserror",
@@ -2667,6 +2669,7 @@ dependencies = [
  "iroh-gossip",
  "keys-ffi",
  "keys-pairing",
+ "keys-sync",
  "n0-future",
  "tempfile",
  "thiserror",

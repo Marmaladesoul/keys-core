@@ -41,7 +41,7 @@ pub(crate) const DEVICE_VAULT_FILE: &str = "device-vault.keys";
 pub(crate) const ENROLMENT_FILE: &str = "enrolment";
 pub(crate) const RECOVERY_CODE_FILE: &str = "recovery-code";
 /// Owner read and write only.
-const SECRET_FILE_MODE: u32 = 0o600;
+pub(crate) const SECRET_FILE_MODE: u32 = 0o600;
 const SECRET_DIR_MODE: u32 = 0o700;
 
 /// `account-create`: generate and store an account and this device's keys,

@@ -1,0 +1,780 @@
+//! The node as the sync core's transport: [`IrohBinder`] binds an
+//! [`IrohNode`] for [`keys_sync`], and [`IrohTransport`] drives it.
+//!
+//! How the core's transport contract is met here:
+//!
+//! - **Nothing downloads by itself.** Every doc is created, opened and
+//!   joined with a download policy of nothing, set before the doc syncs, so
+//!   content arrives only through [`Transport::fetch`].
+//! - **A fetch is bounded by its entry and its cap.** A fetch reads the one
+//!   entry it names and requests the hash only if that entry records it
+//!   within the cap; the node's checked fetch caps what is read.
+//! - **A listing is bounded by its query.** One exact lookup per author and
+//!   key the query names; nothing else in the doc is read.
+//! - **Events are hints.** Each doc's live events are forwarded as the
+//!   core's; a doc whose events end with the node gone reports the node
+//!   lost.
+//!
+//! Errors are typed codes only: a node's messages stay in its log.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use futures_util::StreamExt;
+use iroh::{PublicKey, SecretKey};
+use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEvent};
+use keys_sync::{
+    AuthorId, ContentHash, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink, NodeId,
+    NodeSecret, Transport, TransportBinder, TransportError, TransportEvent,
+};
+use n0_future::task::AbortOnDropHandle;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::node::{
+    BLOB_GC_INTERVAL, BindFailure, DocEvents, FETCH_BLOB_DEADLINE, FIRST_ROUND_DEADLINE,
+    FetchFailure, FetchReach, IrohNode, Network, NodeDirs, Opened, PutFailure,
+};
+use crate::policy::DownloadPolicy;
+
+/// The download policy of every doc the core drives: nothing, so a doc's
+/// writers can't fill this device's disk. The core fetches what it checked.
+fn download_nothing() -> DownloadPolicy {
+    DownloadPolicy::NothingExcept {
+        key_prefixes: Vec::new(),
+    }
+}
+
+/// Binds nodes on one pair of stores, for the core.
+pub struct IrohBinder {
+    blob_dir: PathBuf,
+    doc_dir: PathBuf,
+    relay_urls: Vec<String>,
+    network: Network,
+    /// Where loopback nodes in other processes leave their addresses.
+    #[cfg(feature = "test-hooks")]
+    peers_dir: Option<PathBuf>,
+}
+
+impl IrohBinder {
+    /// Nodes on the public network, keeping their blobs in `blob_dir` and
+    /// their docs in `doc_dir`, preferring `relay_urls` (iroh's defaults
+    /// when empty).
+    #[must_use]
+    pub fn new(blob_dir: PathBuf, doc_dir: PathBuf, relay_urls: Vec<String>) -> Self {
+        Self {
+            blob_dir,
+            doc_dir,
+            relay_urls,
+            network: Network::Public,
+            #[cfg(feature = "test-hooks")]
+            peers_dir: None,
+        }
+    }
+
+    /// Test scaffolding for the headless driver: nodes on this machine's
+    /// loopback interface only, which find each other, in this process or
+    /// another, through the addresses each leaves in `peers_dir`.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn loopback(blob_dir: PathBuf, doc_dir: PathBuf, peers_dir: PathBuf) -> Self {
+        Self {
+            blob_dir,
+            doc_dir,
+            relay_urls: Vec::new(),
+            network: Network::Loopback,
+            peers_dir: Some(peers_dir),
+        }
+    }
+}
+
+impl TransportBinder for IrohBinder {
+    type Transport = IrohTransport;
+
+    fn new_node_secret(&self) -> Result<NodeSecret, TransportError> {
+        let mut bytes = SecretKey::generate().to_bytes();
+        let secret = NodeSecret::new(Zeroizing::new(bytes.to_vec()));
+        bytes.zeroize();
+        Ok(secret)
+    }
+
+    async fn bind(
+        &self,
+        secret: NodeSecret,
+        events: EventSink,
+    ) -> Result<Arc<IrohTransport>, TransportError> {
+        let mut bytes: [u8; 32] = secret
+            .expose()
+            .try_into()
+            .map_err(|_| TransportError::Failed)?;
+        let key = SecretKey::from_bytes(&bytes);
+        bytes.zeroize();
+        drop(secret);
+        let dirs = NodeDirs {
+            blob_dir: self.blob_dir.clone(),
+            doc_dir: self.doc_dir.clone(),
+            relay_urls: self.relay_urls.clone(),
+        };
+        let node = IrohNode::bind_secret(key, dirs, BLOB_GC_INTERVAL, self.network)
+            .await
+            .map_err(|failure| match failure {
+                BindFailure::RelayUnreachable(e) => {
+                    tracing::warn!(error = %e, "binding the sync node");
+                    TransportError::Offline
+                }
+                BindFailure::Failed(e) => {
+                    tracing::warn!(error = %e, "binding the sync node");
+                    TransportError::Failed
+                }
+            })?;
+        let author = match node.default_author().await {
+            Ok(author) => author,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the sync node's author");
+                let _ = node.shutdown().await;
+                return Err(TransportError::Failed);
+            }
+        };
+        #[cfg(feature = "test-hooks")]
+        let peers = match &self.peers_dir {
+            Some(dir) => Some(loopback_peers::share(&node, dir.clone()).map_err(|e| {
+                tracing::warn!(error = %e, "sharing the loopback address");
+                TransportError::Failed
+            })?),
+            None => None,
+        };
+        Ok(Arc::new(IrohTransport {
+            node_id: NodeId(node.endpoint_id_bytes()),
+            author: AuthorId(*author.as_bytes()),
+            node,
+            events,
+            pumps: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-hooks")]
+            _peers: peers,
+        }))
+    }
+}
+
+/// A bound node, driven by the core.
+pub struct IrohTransport {
+    node: Arc<IrohNode>,
+    node_id: NodeId,
+    author: AuthorId,
+    events: EventSink,
+    /// The task forwarding each open doc's events; dropping one stops it.
+    pumps: Mutex<HashMap<NamespaceId, AbortOnDropHandle<()>>>,
+    #[cfg(feature = "test-hooks")]
+    _peers: Option<AbortOnDropHandle<()>>,
+}
+
+impl IrohTransport {
+    /// What a failed call means: the node is gone, or the call failed.
+    fn failed(&self, what: &str, error: &dyn std::fmt::Display) -> TransportError {
+        if self.node.endpoint_closed() {
+            TransportError::NodeLost
+        } else {
+            tracing::debug!(error = %error, "{what}");
+            TransportError::Failed
+        }
+    }
+
+    /// [`TransportError::NodeLost`] once the node is gone.
+    fn up(&self) -> Result<(), TransportError> {
+        if self.node.endpoint_closed() {
+            Err(TransportError::NodeLost)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The joined doc, or [`TransportError::DocMissing`].
+    async fn joined(&self, doc: DocId) -> Result<iroh_docs::api::Doc, TransportError> {
+        self.up()?;
+        self.node
+            .joined_doc(namespace(doc))
+            .await
+            .ok_or(TransportError::DocMissing)
+    }
+
+    /// Forwards `namespace`'s live events to the core until the doc is left
+    /// or dropped, or the node goes: from `events` if the open kept them
+    /// from before the doc's sync started, else from now.
+    async fn pump(
+        &self,
+        namespace: NamespaceId,
+        events: Option<DocEvents>,
+    ) -> Result<(), TransportError> {
+        let mut stream = if let Some(events) = events {
+            events
+        } else {
+            let doc = self
+                .node
+                .joined_doc(namespace)
+                .await
+                .ok_or(TransportError::DocMissing)?;
+            let events = doc
+                .subscribe()
+                .await
+                .map_err(|e| self.failed("subscribing to a doc's events", &e))?;
+            Box::pin(events)
+        };
+        let sink = self.events.clone();
+        let node = Arc::clone(&self.node);
+        let id = DocId(*namespace.as_bytes());
+        let task = tokio::spawn(async move {
+            while let Some(item) = stream.next().await {
+                // A single event that fails to decode is skipped: events are
+                // hints, and the stream carries on past it.
+                if let Ok(event) = item {
+                    sink.send(TransportEvent::Doc {
+                        doc: id,
+                        event: doc_event(event),
+                    });
+                }
+            }
+            // A leave or drop stops this task before closing the doc, so a
+            // stream that ends here ended with the node.
+            if node.endpoint_closed() {
+                sink.send(TransportEvent::NodeLost);
+            }
+        });
+        lock(&self.pumps).insert(namespace, AbortOnDropHandle::new(task));
+        Ok(())
+    }
+
+    fn stop_pump(&self, doc: DocId) {
+        lock(&self.pumps).remove(&namespace(doc));
+    }
+}
+
+impl Transport for IrohTransport {
+    fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    fn author_id(&self) -> AuthorId {
+        self.author
+    }
+
+    async fn create_doc(&self) -> Result<DocId, TransportError> {
+        self.up()?;
+        let namespace = self
+            .node
+            .create_doc_with(Some(download_nothing()))
+            .await
+            .map_err(|e| self.failed("creating a doc", &e))?;
+        // Nothing syncs before a peer joins, so no event can come first.
+        self.pump(namespace, None).await?;
+        Ok(DocId(*namespace.as_bytes()))
+    }
+
+    async fn join_doc(&self, ticket: String) -> Result<DocId, TransportError> {
+        self.up()?;
+        let ticket = Zeroizing::new(ticket);
+        let parsed: DocTicket = ticket.parse().map_err(|_| TransportError::InvalidTicket)?;
+        let namespace = parsed.capability.id();
+        drop(parsed);
+        let (_, events) = self
+            .node
+            .join_doc_events(ticket.to_string(), download_nothing(), FIRST_ROUND_DEADLINE)
+            .await
+            .map_err(|e| self.failed("joining a doc", &e))?;
+        self.pump(namespace, Some(events)).await?;
+        Ok(DocId(*namespace.as_bytes()))
+    }
+
+    async fn open_doc(&self, doc: DocId) -> Result<(), TransportError> {
+        self.up()?;
+        let namespace = namespace(doc);
+        let opened = self
+            .node
+            .open_existing_events(namespace, Some(download_nothing()))
+            .await
+            .map_err(|e| self.failed("opening a doc", &e))?;
+        match opened {
+            Opened::NotHeld => Err(TransportError::DocMissing),
+            Opened::AlreadyOpen => self.pump(namespace, None).await,
+            Opened::Resumed(events) => self.pump(namespace, Some(events)).await,
+        }
+    }
+
+    async fn leave_doc(&self, doc: DocId) -> Result<(), TransportError> {
+        self.up()?;
+        self.stop_pump(doc);
+        self.node
+            .leave_doc(namespace(doc).to_string())
+            .await
+            .map_err(|e| self.failed("leaving a doc", &e))
+    }
+
+    async fn drop_doc(&self, doc: DocId) -> Result<(), TransportError> {
+        self.up()?;
+        self.stop_pump(doc);
+        self.node
+            .drop_doc(namespace(doc).to_string())
+            .await
+            .map_err(|e| self.failed("dropping a doc", &e))
+    }
+
+    async fn list_docs(&self) -> Result<Vec<DocId>, TransportError> {
+        self.up()?;
+        Ok(self
+            .node
+            .doc_ids()
+            .await
+            .map_err(|e| self.failed("listing docs", &e))?
+            .into_iter()
+            .map(|id| DocId(*id.as_bytes()))
+            .collect())
+    }
+
+    async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {
+        self.joined(doc).await?;
+        self.node
+            .share_doc(namespace(doc).to_string(), true)
+            .await
+            .map_err(|e| self.failed("sharing a doc", &e))
+    }
+
+    async fn list_entries(
+        &self,
+        doc: DocId,
+        query: EntryQuery,
+    ) -> Result<Vec<Entry>, TransportError> {
+        let handle = self.joined(doc).await?;
+        let mut entries = Vec::new();
+        for author in &query.authors {
+            for key in query.keys {
+                let found = handle
+                    .get_exact(IrohAuthorId::from(&author.0), key, false)
+                    .await
+                    .map_err(|e| self.failed("reading an entry", &e))?;
+                if let Some(entry) = found {
+                    entries.push(Entry {
+                        author: *author,
+                        key: key.to_vec(),
+                        hash: ContentHash(*entry.content_hash().as_bytes()),
+                        size: entry.content_len(),
+                        timestamp_micros: entry.timestamp(),
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn fetch(
+        &self,
+        doc: DocId,
+        entry: EntryRef,
+        hash: ContentHash,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        let handle = self.joined(doc).await?;
+        let author = IrohAuthorId::from(&entry.author.0);
+        let named = handle
+            .get_exact(author, entry.key, false)
+            .await
+            .map_err(|e| self.failed("reading an entry", &e))?
+            .filter(|e| *e.content_hash().as_bytes() == hash.0)
+            .ok_or(TransportError::ContentUnavailable)?;
+        if named.content_len() > max_bytes {
+            return Err(TransportError::ContentTooLarge);
+        }
+        let reach = FetchReach::Named {
+            author,
+            key: entry.key,
+            max_size_bytes: max_bytes,
+        };
+        self.node
+            .fetch_blob_within(
+                namespace(doc).to_string(),
+                iroh_blobs::Hash::from_bytes(hash.0).to_string(),
+                FETCH_BLOB_DEADLINE,
+                reach,
+            )
+            .await
+            .map_err(|failure| match failure {
+                FetchFailure::OverCap(_) => TransportError::ContentTooLarge,
+                FetchFailure::NotArrived(_) => TransportError::ContentUnavailable,
+                FetchFailure::Failed(e) => self.failed("fetching content", &e),
+            })
+    }
+
+    async fn set_entry(
+        &self,
+        doc: DocId,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<ContentHash, TransportError> {
+        self.joined(doc).await?;
+        let hash = self
+            .node
+            .put_entry(&namespace(doc).to_string(), key, value)
+            .await
+            .map_err(|failure| match failure {
+                PutFailure::NewerEntryExists(_) => TransportError::NewerEntryExists,
+                PutFailure::Failed(e) => self.failed("writing an entry", &e),
+            })?;
+        let hash: iroh_blobs::Hash = hash
+            .parse()
+            .map_err(|e| self.failed("reading a written entry's hash", &e))?;
+        Ok(ContentHash(*hash.as_bytes()))
+    }
+
+    async fn forget_peer(&self, doc: DocId, peer: NodeId) -> Result<(), TransportError> {
+        self.joined(doc).await?;
+        let peer = PublicKey::from_bytes(&peer.0).map_err(|_| TransportError::Failed)?;
+        self.node
+            .forget_peer(namespace(doc).to_string(), peer.to_string())
+            .await
+            .map_err(|e| self.failed("forgetting a peer", &e))
+    }
+
+    async fn network_change(&self) {
+        self.node.network_change().await;
+    }
+
+    async fn shutdown(&self) {
+        lock(&self.pumps).clear();
+        // Shutdown is best effort and never fails.
+        let _ = self.node.shutdown().await;
+    }
+}
+
+fn namespace(doc: DocId) -> NamespaceId {
+    NamespaceId::from(&doc.0)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What a live event says may have changed.
+fn doc_event(event: LiveEvent) -> DocEvent {
+    match event {
+        LiveEvent::InsertLocal { .. } | LiveEvent::InsertRemote { .. } => DocEvent::EntriesChanged,
+        LiveEvent::ContentReady { .. } | LiveEvent::PendingContentReady => DocEvent::ContentReady,
+        LiveEvent::NeighborUp(peer) => DocEvent::NeighborUp(NodeId(*peer.as_bytes())),
+        LiveEvent::NeighborDown(peer) => DocEvent::NeighborDown(NodeId(*peer.as_bytes())),
+        LiveEvent::SyncFinished(sync) => DocEvent::SyncFinished {
+            peer: NodeId(*sync.peer.as_bytes()),
+            ok: sync.result.is_ok(),
+        },
+    }
+}
+
+/// Loopback nodes in different processes finding each other: each leaves
+/// its addresses in a shared directory, under its endpoint id, and reads
+/// the others' into the lookup loopback nodes share.
+#[cfg(feature = "test-hooks")]
+mod loopback_peers {
+    use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use iroh::{EndpointAddr, PublicKey, TransportAddr};
+    use n0_future::task::AbortOnDropHandle;
+
+    use crate::node::{IrohNode, loopback_lookup};
+
+    /// How often a node reads the others' addresses.
+    const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+    /// Leaves `node`'s addresses in `dir` and reads the others' from it
+    /// until the returned task is dropped.
+    pub(super) fn share(node: &IrohNode, dir: PathBuf) -> std::io::Result<AbortOnDropHandle<()>> {
+        std::fs::create_dir_all(&dir)?;
+        let id = PublicKey::from_bytes(&node.endpoint_id_bytes())
+            .map_err(std::io::Error::other)?
+            .to_string();
+        let addrs: Vec<String> = node
+            .bound_sockets()
+            .iter()
+            .map(SocketAddr::to_string)
+            .collect();
+        // Written whole, then renamed into place, so no reader sees half.
+        let staged = dir.join(format!(".{id}.staged"));
+        std::fs::write(&staged, addrs.join("\n"))?;
+        std::fs::rename(&staged, dir.join(&id))?;
+        Ok(AbortOnDropHandle::new(tokio::spawn(async move {
+            loop {
+                read_peers(&dir);
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })))
+    }
+
+    /// Adds every address left in `dir` to the loopback lookup. A file
+    /// that isn't one node's addresses is skipped.
+    fn read_peers(dir: &Path) {
+        let Ok(files) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for file in files.flatten() {
+            let Some(id) = file
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<PublicKey>().ok())
+            else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(file.path()) else {
+                continue;
+            };
+            let addrs = text
+                .lines()
+                .filter_map(|line| line.parse::<SocketAddr>().ok())
+                .map(TransportAddr::Ip);
+            loopback_lookup().add_endpoint_info(EndpointAddr::from_parts(id, addrs));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use keys_sync::EventSource;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// How long a test waits for something to arrive over loopback.
+    const ARRIVAL: Duration = Duration::from_secs(20);
+
+    const HEAD: &[u8] = b"keys/v1/vault/head";
+    const COPY: &[u8] = b"keys/v1/vault/copy";
+    const BOTH: &[&[u8]] = &[HEAD, COPY];
+
+    struct Node {
+        dir: TempDir,
+        binder: IrohBinder,
+        transport: Arc<IrohTransport>,
+        events: EventSource,
+    }
+
+    fn binder(dir: &TempDir) -> IrohBinder {
+        IrohBinder {
+            blob_dir: dir.path().join("blobs"),
+            doc_dir: dir.path().join("docs"),
+            relay_urls: Vec::new(),
+            network: Network::Loopback,
+            #[cfg(feature = "test-hooks")]
+            peers_dir: None,
+        }
+    }
+
+    async fn node() -> Node {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binder = binder(&dir);
+        let secret = binder.new_node_secret().expect("secret");
+        let (sink, events) = EventSink::new();
+        let transport = binder.bind(secret, sink).await.expect("bind");
+        Node {
+            dir,
+            binder,
+            transport,
+            events,
+        }
+    }
+
+    /// `a` creates a doc and `b` joins it.
+    async fn shared() -> (Node, Node, DocId) {
+        let a = node().await;
+        let b = node().await;
+        let doc = a.transport.create_doc().await.expect("create");
+        let ticket = a.transport.share_ticket(doc).await.expect("ticket");
+        let joined = b.transport.join_doc(ticket).await.expect("join");
+        assert_eq!(joined, doc);
+        (a, b, doc)
+    }
+
+    fn query(authors: &[AuthorId], keys: &'static [&'static [u8]]) -> EntryQuery {
+        EntryQuery {
+            authors: authors.to_vec(),
+            keys,
+        }
+    }
+
+    /// Waits for `reader` to list `author`'s entry under `key` naming `hash`.
+    async fn until_listed(
+        reader: &IrohTransport,
+        doc: DocId,
+        author: AuthorId,
+        key: &'static [u8],
+        hash: ContentHash,
+    ) -> Entry {
+        let keys: &'static [&'static [u8]] = if key == HEAD { &[HEAD] } else { &[COPY] };
+        tokio::time::timeout(ARRIVAL, async {
+            loop {
+                let listed = reader
+                    .list_entries(doc, query(&[author], keys))
+                    .await
+                    .expect("list");
+                if let Some(entry) = listed.into_iter().find(|e| e.hash == hash) {
+                    return entry;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the entry to arrive")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_joined_doc_lists_what_was_asked_for_and_fetches_by_its_entry() {
+        let (a, b, doc) = shared().await;
+        let copy = b"a vault's bytes".to_vec();
+        let hash = a
+            .transport
+            .set_entry(doc, COPY.to_vec(), copy.clone())
+            .await
+            .expect("write");
+        assert_eq!(hash, ContentHash::of(&copy));
+        // Something under another key and by another author: never listed.
+        a.transport
+            .set_entry(doc, b"noise".to_vec(), b"noise".to_vec())
+            .await
+            .expect("write noise");
+        b.transport
+            .set_entry(doc, COPY.to_vec(), b"b's own".to_vec())
+            .await
+            .expect("write b");
+
+        let entry = until_listed(&b.transport, doc, a.transport.author_id(), COPY, hash).await;
+        assert_eq!(entry.author, a.transport.author_id());
+        assert_eq!(entry.size, copy.len() as u64);
+        let listed = b
+            .transport
+            .list_entries(doc, query(&[a.transport.author_id()], BOTH))
+            .await
+            .expect("list");
+        assert_eq!(listed, vec![entry]);
+
+        // Fetched only through the entry that names it, within its cap.
+        let by_a = EntryRef {
+            author: a.transport.author_id(),
+            key: COPY,
+        };
+        let by_b = EntryRef {
+            author: b.transport.author_id(),
+            key: COPY,
+        };
+        assert_eq!(
+            b.transport.fetch(doc, by_b, hash, 1024).await,
+            Err(TransportError::ContentUnavailable)
+        );
+        assert_eq!(
+            b.transport
+                .fetch(doc, by_a, hash, copy.len() as u64 - 1)
+                .await,
+            Err(TransportError::ContentTooLarge)
+        );
+        assert_eq!(
+            b.transport.fetch(doc, by_a, hash, copy.len() as u64).await,
+            Ok(copy)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_doc_downloads_nothing_by_itself() {
+        let (a, b, doc) = shared().await;
+        for node in [&a, &b] {
+            let handle = node.transport.joined(doc).await.expect("joined");
+            assert_eq!(
+                handle.get_download_policy().await.expect("policy"),
+                download_nothing().into_iroh()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_write_reaches_the_core_as_an_event() {
+        let (a, mut b, doc) = shared().await;
+        a.transport
+            .set_entry(doc, HEAD.to_vec(), b"head".to_vec())
+            .await
+            .expect("write");
+        tokio::time::timeout(ARRIVAL, async {
+            loop {
+                if let Some(TransportEvent::Doc {
+                    doc: got,
+                    event: DocEvent::EntriesChanged,
+                }) = b.events.recv().await
+                    && got == doc
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("an entries-changed event");
+    }
+
+    /// The first events of a joined doc come while the join waits for its
+    /// first round: they reach the core all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_joiner_hears_of_the_peer_it_joined_through() {
+        let (a, mut b, doc) = shared().await;
+        let peer = a.transport.node_id();
+        tokio::time::timeout(ARRIVAL, async {
+            loop {
+                if let Some(TransportEvent::Doc {
+                    doc: got,
+                    event: DocEvent::NeighborUp(up),
+                }) = b.events.recv().await
+                    && got == doc
+                    && up == peer
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the peer to come up");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_doc_reopens_after_a_rebind_and_is_gone_once_dropped() {
+        let (a, b, doc) = shared().await;
+        let hash = a
+            .transport
+            .set_entry(doc, COPY.to_vec(), b"kept".to_vec())
+            .await
+            .expect("write");
+        b.transport.shutdown().await;
+        assert_eq!(b.transport.list_docs().await, Err(TransportError::NodeLost));
+
+        // The same stores, bound again: the doc and its entries are there.
+        let secret = b.binder.new_node_secret().expect("secret");
+        let (sink, _events) = EventSink::new();
+        let again = b.binder.bind(secret, sink).await.expect("rebind");
+        assert_eq!(
+            again
+                .list_entries(doc, query(&[a.transport.author_id()], BOTH))
+                .await,
+            Err(TransportError::DocMissing),
+            "not open until opened"
+        );
+        again.open_doc(doc).await.expect("open");
+        until_listed(&again, doc, a.transport.author_id(), COPY, hash).await;
+        assert_eq!(again.list_docs().await, Ok(vec![doc]));
+
+        again.drop_doc(doc).await.expect("drop");
+        assert_eq!(again.list_docs().await, Ok(Vec::new()));
+        assert_eq!(again.open_doc(doc).await, Err(TransportError::DocMissing));
+        drop(b.dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ticket_that_isnt_one_is_refused() {
+        let a = node().await;
+        assert_eq!(
+            a.transport.join_doc("not a ticket".to_owned()).await,
+            Err(TransportError::InvalidTicket)
+        );
+    }
+}

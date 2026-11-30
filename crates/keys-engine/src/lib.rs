@@ -62,7 +62,7 @@ pub use predicate_builtin::{
     recycle_bin_contents, weak_password,
 };
 pub use predicate_sql::{CompileError, CompiledPredicate, compile as compile_predicate};
-pub use reconcile::{MergeStats, ParkConflictsResult, ParkedConflictsSummary};
+pub use reconcile::{MergeStats, ParkConflictsResult, ParkedConflictsSummary, PeerCopyIngest};
 // Re-export the keepass-merge resolution surface as the engine's
 // canonical "conflict resolution" carrier. Phase 4 task 4.7 mirrors
 // `keepass-merge`'s shape verbatim — wrapping it would be a layer of
@@ -70,7 +70,9 @@ pub use reconcile::{MergeStats, ParkConflictsResult, ParkedConflictsSummary};
 pub use keepass_merge::{
     AttachmentChoice, ConflictSide, DeleteEditChoice, Resolution as ConflictResolution,
 };
-pub use save::{KdbxStateSignature, PersistenceState, SelfWriteSignature};
+pub use save::{
+    KdbxStateSignature, PersistenceState, PersistenceTap, SelfWriteSignature, VouchedFile,
+};
 pub use strength::{Strength, strength};
 pub use totp::{
     TotpAlgorithm, TotpError, TotpParams, base32_decode as totp_base32_decode,

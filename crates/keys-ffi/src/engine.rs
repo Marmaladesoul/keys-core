@@ -1476,6 +1476,7 @@ impl Engine {
         .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
         self.with_engine_mut(|e| {
             Ok(e.ingest_peer_from_kdbx(&path, &composite, &owner_id)?
+                .result
                 .into())
         })
     }
@@ -1521,38 +1522,19 @@ impl Engine {
         approved_kdf: KdfSettings,
         temp_dir: Option<String>,
     ) -> Result<ParkConflictsResultFfi, EngineError> {
-        let approved = crate::kdf::cost_of_settings(&approved_kdf)?;
-        // The approval covers the vault's own file too, should it already
-        // carry the same settings (re-keyed by the same change).
-        self.sync_with_disk(
-            vault_kdbx_path.clone(),
-            password.clone(),
-            keyfile.clone(),
-            temp_dir.clone(),
-            Some(approved_kdf),
-        )
-        .await?;
-        let pw = SecretString::from(password);
-        let composite = tokio::task::spawn_blocking(move || {
-            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_deref())
-        })
-        .await
-        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
-        let peer = PathBuf::from(peer_kdbx_path);
-        let vault = PathBuf::from(vault_kdbx_path);
-        let temp_dir = temp_dir.map(PathBuf::from);
-        self.with_engine_mut(|e| {
-            Ok(e.adopt_peer_kdf(
-                &peer,
-                &composite,
-                &owner_id,
-                &approved,
-                crate::kdf::ceiling(),
-                &vault,
-                temp_dir.as_deref(),
-            )?
+        Ok(self
+            .adopt_peer_copy(
+                owner_id,
+                peer_kdbx_path,
+                vault_kdbx_path,
+                password,
+                keyfile,
+                approved_kdf,
+                temp_dir,
+            )
+            .await?
+            .result
             .into())
-        })
     }
 
     /// The KDF settings this vault recorded for its file — the settings a
@@ -1816,7 +1798,7 @@ impl Engine {
         }))
     }
 
-    fn with_engine<R>(
+    pub(crate) fn with_engine<R>(
         &self,
         f: impl FnOnce(&eng::Engine) -> Result<R, EngineError>,
     ) -> Result<R, EngineError> {
@@ -1827,7 +1809,7 @@ impl Engine {
         f(eng)
     }
 
-    fn with_engine_mut<R>(
+    pub(crate) fn with_engine_mut<R>(
         &self,
         f: impl FnOnce(&mut eng::Engine) -> Result<R, EngineError>,
     ) -> Result<R, EngineError> {
@@ -2239,4 +2221,52 @@ fn wrap_engine(inner: eng::Engine) -> Arc<Engine> {
     Arc::new(Engine {
         inner: Mutex::new(Some(inner)),
     })
+}
+
+impl Engine {
+    /// [`Self::adopt_peer_kdbx`], with whether the copy is settled
+    /// ([`keys_engine::PeerCopyIngest`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn adopt_peer_copy(
+        &self,
+        owner_id: String,
+        peer_kdbx_path: String,
+        vault_kdbx_path: String,
+        password: String,
+        keyfile: Option<Vec<u8>>,
+        approved_kdf: KdfSettings,
+        temp_dir: Option<String>,
+    ) -> Result<eng::PeerCopyIngest, EngineError> {
+        let approved = crate::kdf::cost_of_settings(&approved_kdf)?;
+        // The approval covers the vault's own file too, should it already
+        // carry the same settings (re-keyed by the same change).
+        self.sync_with_disk(
+            vault_kdbx_path.clone(),
+            password.clone(),
+            keyfile.clone(),
+            temp_dir.clone(),
+            Some(approved_kdf),
+        )
+        .await?;
+        let pw = SecretString::from(password);
+        let composite = tokio::task::spawn_blocking(move || {
+            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_deref())
+        })
+        .await
+        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
+        let peer = PathBuf::from(peer_kdbx_path);
+        let vault = PathBuf::from(vault_kdbx_path);
+        let temp_dir = temp_dir.map(PathBuf::from);
+        self.with_engine_mut(|e| {
+            Ok(e.adopt_peer_kdf(
+                &peer,
+                &composite,
+                &owner_id,
+                &approved,
+                crate::kdf::ceiling(),
+                &vault,
+                temp_dir.as_deref(),
+            )?)
+        })
+    }
 }

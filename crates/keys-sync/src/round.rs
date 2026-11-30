@@ -41,20 +41,23 @@ use keys_account::statement::MAX_STATEMENT_BYTES;
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{HeadIgnored, HeadRefused, Roster, VaultHead, accept_vault_head, head_to_fetch};
 use keys_pairing::DeviceSyncKeys;
+use tokio::sync::oneshot;
 
 use crate::activity::ActivityKind;
 use crate::budget::DeriveBudget;
 use crate::config::{Clock, Tunables};
-use crate::engine::{IngestError, IngestOutcome, KdfBounds, VaultEngine};
+use crate::engine::{IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, VaultEngine};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{FileError, KeyError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, VaultId};
 use crate::redact;
+use crate::service::VerbError;
 use crate::state_file::{OwnHead, VaultRecord};
 use crate::status::{
-    FileProblem, MergeFailure, PeerKdfChange, PublishStatus, RefusalKind, SyncProblem,
+    FileProblem, MAX_KDF_CHANGES_PER_VAULT, MergeFailure, PeerKdfChange, PublishStatus,
+    RefusalKind, SyncProblem,
 };
-use crate::transport::{Entry, Transport, TransportError};
+use crate::transport::{Entry, EntryQuery, EntryRef, Transport, TransportError};
 
 /// Which of a vault's problems a problem is: each key holds at most one, so
 /// a device has one problem at a time (its latest).
@@ -83,7 +86,7 @@ pub(crate) struct RoundMemo {
     pub(crate) settled: BTreeMap<AuthorId, (ContentHash, Settled)>,
     /// Copies waiting for the user to approve their KDF settings, per
     /// device.
-    pub(crate) kdf_pending: BTreeMap<DeviceId, PeerKdfChange>,
+    pub(crate) kdf_pending: BTreeMap<DeviceId, PendingKdf>,
     /// Heads that merged with parked conflicts since the last unlock, per
     /// device, by sequence.
     pub(crate) parked: BTreeMap<DeviceId, u64>,
@@ -101,6 +104,92 @@ impl RoundMemo {
         self.settled.retain(|_, (_, why)| *why == Settled::Refused);
         self.parked.clear();
     }
+}
+
+/// A peer's copy whose KDF settings wait for the user, kept in the core's
+/// temp directory so adopting it does only local work.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingKdf {
+    pub(crate) change: PeerKdfChange,
+    pub(crate) cost: KdfCostId,
+    /// The author and head entry that offered it, and the head's sequence.
+    pub(crate) author: AuthorId,
+    pub(crate) head_entry: ContentHash,
+    pub(crate) sequence: u64,
+    /// The copy, deleted once nothing waits on it.
+    pub(crate) copy: Arc<KeptCopy>,
+}
+
+/// A file in the core's temp directory, deleted when dropped.
+#[derive(Debug)]
+pub(crate) struct KeptCopy(PathBuf);
+
+impl Drop for KeptCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The answer to a [`KdfDecision`].
+pub(crate) type DecisionReply<R> = oneshot::Sender<Result<R, VerbError>>;
+
+/// What the user decided about a pending KDF change.
+#[derive(Debug)]
+pub(crate) enum KdfVerdict {
+    Adopt {
+        vault_file: PathBuf,
+        reply: DecisionReply<IngestOutcome>,
+    },
+    Decline {
+        reply: DecisionReply<()>,
+    },
+}
+
+impl KdfVerdict {
+    pub(crate) fn fail(self, error: VerbError) {
+        match self {
+            Self::Adopt { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Decline { reply } => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
+/// The answer to a decision, sent once the round's report is applied and
+/// the status that follows from it published, so a caller that re-reads
+/// status on the answer sees the decision taken.
+#[derive(Debug)]
+pub(crate) enum DecisionAnswer {
+    Adopt(
+        DecisionReply<IngestOutcome>,
+        Result<IngestOutcome, VerbError>,
+    ),
+    Decline(DecisionReply<()>, Result<(), VerbError>),
+}
+
+impl DecisionAnswer {
+    pub(crate) fn send(self) {
+        match self {
+            Self::Adopt(reply, answer) => {
+                let _ = reply.send(answer);
+            }
+            Self::Decline(reply, answer) => {
+                let _ = reply.send(answer);
+            }
+        }
+    }
+}
+
+/// A decision about the change `owner`'s copy `hash` proposes, carried out
+/// by the vault's next round.
+#[derive(Debug)]
+pub(crate) struct KdfDecision {
+    pub(crate) owner: DeviceId,
+    pub(crate) hash: ContentHash,
+    pub(crate) verdict: KdfVerdict,
 }
 
 /// What a round needs, taken from the actor when it starts.
@@ -126,6 +215,8 @@ pub(crate) struct RoundInput<T: Transport> {
     pub(crate) temp_dir: PathBuf,
     /// Says a merge is starting, for status.
     pub(crate) merging: Box<dyn Fn() + Send + Sync>,
+    /// What the user decided about pending KDF changes, carried out first.
+    pub(crate) decisions: Vec<KdfDecision>,
 }
 
 /// A line of activity a round asks the actor to emit.
@@ -135,6 +226,17 @@ pub(crate) struct Line {
     pub(crate) peer: Option<String>,
     pub(crate) hash: Option<String>,
     pub(crate) count: Option<u64>,
+}
+
+/// What a round set out to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoundKind {
+    /// List, merge and publish.
+    Full,
+    /// Carry out the user's KDF decisions and nothing else: nothing is
+    /// listed, fetched or published, so the report says nothing about
+    /// pending heads or publishing.
+    DecisionsOnly,
 }
 
 /// What a round found and did.
@@ -166,9 +268,16 @@ pub(crate) struct RoundReport {
     pub(crate) late: Option<LateMerge>,
     /// Copies were left for the next round.
     pub(crate) more: bool,
+    pub(crate) kind: RoundKind,
     /// The transport failed in a way that ends the round early; `publish`
     /// then says nothing.
     pub(crate) failed: Option<TransportError>,
+    /// KDF settings the user declined, per device, to keep.
+    pub(crate) declined: BTreeMap<DeviceId, KdfCostId>,
+    /// Devices one of whose copies merged: a decline of theirs is moot.
+    pub(crate) undeclined: BTreeSet<DeviceId>,
+    /// Answers to the round's decisions, for the actor to send.
+    pub(crate) answers: Vec<DecisionAnswer>,
 }
 
 impl RoundReport {
@@ -188,7 +297,38 @@ impl RoundReport {
             held: None,
             late: None,
             more: false,
+            kind: RoundKind::Full,
             failed: None,
+            declined: BTreeMap::new(),
+            undeclined: BTreeSet::new(),
+            answers: Vec::new(),
+        }
+    }
+
+    /// A copy of `device`'s at `sequence` merged (or parked its conflicts):
+    /// the vault is proved, the device's problems and any decline of its
+    /// KDF settings are moot, and the copy is accepted or parked.
+    fn merged(
+        &mut self,
+        author: AuthorId,
+        device: DeviceId,
+        sequence: u64,
+        outcome: IngestOutcome,
+        now_ms: u64,
+    ) {
+        self.undeclined.insert(device);
+        self.declined.remove(&device);
+        self.proved = true;
+        self.merged_at_ms = Some(now_ms);
+        self.clear(ProblemKey::Owner(device));
+        self.memo.settled.remove(&author);
+        if matches!(
+            outcome,
+            IngestOutcome::ParkedConflicts | IngestOutcome::ConflictsHeld
+        ) {
+            self.memo.parked.insert(device, sequence);
+        } else {
+            self.accepted.insert(device, sequence);
         }
     }
 
@@ -223,6 +363,18 @@ impl RoundReport {
         self.line(ActivityKind::CopyRefused(kind), Some(&owner.0), None);
     }
 
+    /// A fetch of the device's head or copy failed. Nothing is settled, so
+    /// the next round asks again; the problem says why nothing merged.
+    fn not_served(&mut self, owner: DeviceId) {
+        self.raise(
+            ProblemKey::Owner(owner),
+            SyncProblem::MergeFailed {
+                owner,
+                reason: MergeFailure::NotServed,
+            },
+        );
+    }
+
     fn fail(
         &mut self,
         author: AuthorId,
@@ -249,23 +401,219 @@ async fn bounded<R>(
         .unwrap_or(Err(TransportError::Failed))
 }
 
+/// The keys a round reads: each device's head and the copy it names.
+const LISTED_KEYS: &[&[u8]] = &[VAULT_HEAD_KEY, VAULT_COPY_KEY];
+
+/// The authors a round lists: this node's own and each the roster binds to
+/// a device. Nobody else's entries are ever read, so a listing is bounded
+/// by the roster, whatever a document's writers add.
+fn listed_authors(roster: Option<&Roster>, own_author: AuthorId) -> Vec<AuthorId> {
+    let mut authors: Vec<AuthorId> = roster
+        .into_iter()
+        .flat_map(Roster::devices)
+        .map(|d| AuthorId(d.author_id()))
+        .chain([own_author])
+        .collect();
+    authors.sort_unstable();
+    authors.dedup();
+    authors
+}
+
+/// Whether the roster still binds `author` to `device`.
+fn still_bound(roster: Option<&Roster>, author: AuthorId, device: DeviceId) -> bool {
+    roster
+        .and_then(|r| r.device_by_author(&author.0))
+        .is_some_and(|bound| DeviceId(bound.device_id()) == device)
+}
+
 /// Runs one round.
-pub(crate) async fn run<T: Transport>(input: RoundInput<T>) -> RoundReport {
+pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     let mut report = RoundReport::new(input.memo.clone());
-    let entries = match bounded(&input.tunables, input.transport.list_entries(input.doc)).await {
+    // A change waits only while its device is the roster's: one revoked
+    // since it was shown can't be adopted, and drops its kept copy.
+    report
+        .memo
+        .kdf_pending
+        .retain(|device, pending| still_bound(input.roster.as_deref(), pending.author, *device));
+    let decisions = std::mem::take(&mut input.decisions);
+    if !decisions.is_empty() {
+        // The user's answers are waited on (an adoption from inside the
+        // client's file-write funnel), so a round with decisions does only
+        // them and reports at once; the rest of the round follows.
+        for decision in decisions {
+            decide(&input, decision, &mut report).await;
+        }
+        report.kind = RoundKind::DecisionsOnly;
+        report.more = true;
+        return report;
+    }
+    let own_author = input.transport.author_id();
+    let query = EntryQuery {
+        authors: listed_authors(input.roster.as_deref(), own_author),
+        keys: LISTED_KEYS,
+    };
+    let entries = match bounded(
+        &input.tunables,
+        input.transport.list_entries(input.doc, query),
+    )
+    .await
+    {
         Ok(entries) => entries,
         Err(e) => {
             report.failed = Some(e);
             return report;
         }
     };
-    let own_author = input.transport.author_id();
     let mut peer_copies = BTreeSet::new();
     pull(&input, &entries, own_author, &mut peer_copies, &mut report).await;
     if report.failed.is_none() {
         publish(&input, &entries, own_author, &peer_copies, &mut report).await;
     }
     report
+}
+
+/// Carries out the user's decision about one pending KDF change. Only the
+/// exact copy the user was shown can be adopted: the change must still be
+/// waiting for that hash, and the copy kept for it must still hash to it.
+async fn decide<T: Transport>(
+    input: &RoundInput<T>,
+    decision: KdfDecision,
+    report: &mut RoundReport,
+) {
+    let KdfDecision {
+        owner,
+        hash,
+        verdict,
+    } = decision;
+    let Some(pending) = report
+        .memo
+        .kdf_pending
+        .get(&owner)
+        .filter(|p| p.change.hash == hash)
+        .cloned()
+    else {
+        report.answers.push(match verdict {
+            KdfVerdict::Adopt { reply, .. } => {
+                DecisionAnswer::Adopt(reply, Err(VerbError::NoSuchKdfChange))
+            }
+            KdfVerdict::Decline { reply } => {
+                DecisionAnswer::Decline(reply, Err(VerbError::NoSuchKdfChange))
+            }
+        });
+        return;
+    };
+    match verdict {
+        KdfVerdict::Decline { reply } => {
+            report.memo.kdf_pending.remove(&owner);
+            report.declined.insert(owner, pending.cost);
+            report.undeclined.remove(&owner);
+            report.refuse(
+                pending.author,
+                pending.head_entry,
+                owner,
+                RefusalKind::KdfDeclined,
+            );
+            report.line(ActivityKind::KdfDeclined, Some(&owner.0), Some(&hash));
+            report.answers.push(DecisionAnswer::Decline(reply, Ok(())));
+        }
+        KdfVerdict::Adopt { vault_file, reply } => {
+            let answer = adopt(input, &pending, vault_file, report).await;
+            report.answers.push(DecisionAnswer::Adopt(reply, answer));
+        }
+    }
+}
+
+async fn adopt<T: Transport>(
+    input: &RoundInput<T>,
+    pending: &PendingKdf,
+    vault_file: PathBuf,
+    report: &mut RoundReport,
+) -> Result<IngestOutcome, VerbError> {
+    let t = &input.tunables;
+    let owner = pending.change.owner;
+    let Some(engine) = input.engine.clone() else {
+        return Err(VerbError::VaultLocked);
+    };
+    let unchanged =
+        fs::read(&pending.copy.0).is_ok_and(|bytes| ContentHash::of(&bytes) == pending.change.hash);
+    if !unchanged {
+        // The next round fetches the copy again and asks again.
+        report.memo.kdf_pending.remove(&owner);
+        return Err(VerbError::NoSuchKdfChange);
+    }
+    let keys = Arc::clone(&input.host.keys);
+    let vault = input.vault.clone();
+    let Called::Done(Ok(key)) = input
+        .gate
+        .call(
+            Some(&input.vault),
+            Trait::Keys,
+            t.foreign_call_timeout,
+            move || keys.vault_key(&vault),
+        )
+        .await
+    else {
+        return Err(VerbError::KeyUnavailable);
+    };
+    let copy = pending.copy.0.clone();
+    let approved = pending.cost;
+    let outcome = input
+        .gate
+        .call(
+            Some(&input.vault),
+            Trait::Engine,
+            t.ingest_timeout,
+            move || {
+                let outcome = engine.adopt_peer_kdf(owner, &copy, approved, &key, &vault_file);
+                drop(key);
+                outcome
+            },
+        )
+        .await;
+    let refused = |report: &mut RoundReport, kind: RefusalKind| {
+        report.memo.kdf_pending.remove(&owner);
+        report.refuse(pending.author, pending.head_entry, owner, kind);
+        Err(VerbError::AdoptRefused(kind))
+    };
+    match outcome {
+        Called::Done(Ok(outcome)) => {
+            report.memo.kdf_pending.remove(&owner);
+            report.merged(
+                pending.author,
+                owner,
+                pending.sequence,
+                outcome,
+                input.clock.now_ms(),
+            );
+            report.line(
+                ActivityKind::KdfAdopted,
+                Some(&owner.0),
+                Some(&pending.change.hash),
+            );
+            Ok(outcome)
+        }
+        Called::Done(Err(IngestError::VaultIdentityMismatch)) => {
+            refused(report, RefusalKind::VaultIdentityMismatch)
+        }
+        Called::Done(Err(IngestError::TestVaultMarkerMismatch)) => {
+            refused(report, RefusalKind::TestVaultMarkerMismatch)
+        }
+        // The copy now demands settings other than the ones shown: only
+        // possible if the copy isn't the one the user saw.
+        Called::Done(Err(IngestError::KdfChange(_))) => {
+            report.memo.kdf_pending.remove(&owner);
+            Err(VerbError::NoSuchKdfChange)
+        }
+        Called::Done(Err(IngestError::Closed)) => Err(VerbError::VaultLocked),
+        Called::Done(Err(IngestError::VaultKeyRefused)) => {
+            Err(VerbError::AdoptFailed(MergeFailure::WrongKeyForCopy))
+        }
+        Called::Done(Err(IngestError::Failed(code))) => {
+            Err(VerbError::AdoptFailed(MergeFailure::Engine(code)))
+        }
+        Called::Busy | Called::TimedOut => Err(VerbError::AdoptFailed(MergeFailure::TimedOut)),
+        Called::Panicked => Err(VerbError::AdoptFailed(MergeFailure::Crashed)),
+    }
 }
 
 /// This device's own copy in the document, if the entries under its author
@@ -330,6 +678,10 @@ async fn pull<T: Transport>(
             t,
             input.transport.fetch(
                 input.doc,
+                EntryRef {
+                    author,
+                    key: VAULT_HEAD_KEY,
+                },
                 head_entry.hash,
                 u64::try_from(MAX_STATEMENT_BYTES).unwrap_or(u64::MAX),
             ),
@@ -341,8 +693,14 @@ async fn pull<T: Transport>(
                 report.failed = Some(TransportError::NodeLost);
                 return;
             }
-            // Not served yet: the next round asks again.
-            Err(_) => continue,
+            Err(TransportError::ContentTooLarge) => {
+                report.refuse(author, head_entry.hash, device, RefusalKind::TooLarge);
+                continue;
+            }
+            Err(_) => {
+                report.not_served(device);
+                continue;
+            }
         };
         let head = match accept_vault_head(
             roster,
@@ -367,7 +725,13 @@ async fn pull<T: Transport>(
             }
         };
         let copy_hash = ContentHash(head.head.content_hash);
-        let last = input.record.accepted.get(&device).copied();
+        // What this round accepted already (an adoption) counts too.
+        let last = input
+            .record
+            .accepted
+            .get(&device)
+            .copied()
+            .max(report.accepted.get(&device).copied());
         if last.is_none_or(|last| head.sequence >= last) {
             // The device's current copy; an older head put back isn't.
             peer_copies.insert(copy_hash);
@@ -379,7 +743,7 @@ async fn pull<T: Transport>(
             continue;
         }
         match report.memo.kdf_pending.get(&device) {
-            Some(pending) if pending.hash == copy_hash => continue,
+            Some(pending) if pending.change.hash == copy_hash => continue,
             Some(_) => {
                 // The device has written a new copy since: the old approval
                 // question is moot.
@@ -425,9 +789,15 @@ async fn pull<T: Transport>(
         }
         let copy = match bounded(
             t,
-            input
-                .transport
-                .fetch(input.doc, copy_hash, head.head.size.min(t.max_copy_bytes)),
+            input.transport.fetch(
+                input.doc,
+                EntryRef {
+                    author,
+                    key: VAULT_COPY_KEY,
+                },
+                copy_hash,
+                head.head.size.min(t.max_copy_bytes),
+            ),
         )
         .await
         {
@@ -440,7 +810,10 @@ async fn pull<T: Transport>(
                 report.refuse(author, head_entry.hash, device, RefusalKind::TooLarge);
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                report.not_served(device);
+                continue;
+            }
         };
         if u64::try_from(copy.len()).ok() != Some(head.head.size)
             || ContentHash::of(&copy) != copy_hash
@@ -501,7 +874,9 @@ async fn merge<T: Transport>(
         report.fail(author, head_entry, device, MergeFailure::TempFile);
         return true;
     };
-    let _cleanup = RemoveOnDrop(path.clone());
+    // Deleted when the merge is done with it, unless the copy waits for
+    // the user's answer on its KDF settings.
+    let mut kept = Some(KeptCopy(path.clone()));
     // Asked for only now, after every check on the copy, and dropped as soon
     // as the merge returns.
     let keys = Arc::clone(&input.host.keys);
@@ -591,71 +966,61 @@ async fn merge<T: Transport>(
     }
     ingested(
         outcome,
-        author,
-        head_entry,
-        device,
-        head,
+        &Offered {
+            author,
+            head_entry,
+            device,
+            head,
+            declined: input.record.declined.get(&device).copied(),
+        },
+        &mut kept,
         input.clock.now_ms(),
         report,
     )
 }
 
-/// Applies a merge's outcome to the report. `false` ends the pull.
-fn ingested(
-    outcome: Called<Result<IngestOutcome, IngestError>>,
+/// Who offered the copy a merge took, and what the user said about its
+/// device's KDF settings before.
+struct Offered<'a> {
     author: AuthorId,
     head_entry: ContentHash,
     device: DeviceId,
-    head: &keys_account::AcceptedHead,
+    head: &'a keys_account::AcceptedHead,
+    declined: Option<KdfCostId>,
+}
+
+/// Applies a merge's outcome to the report. `false` ends the pull. A copy
+/// left waiting for the user's answer on its KDF settings takes `kept`.
+fn ingested(
+    outcome: Called<Result<IngestOutcome, IngestError>>,
+    offered: &Offered<'_>,
+    kept: &mut Option<KeptCopy>,
     now_ms: u64,
     report: &mut RoundReport,
 ) -> bool {
-    let copy_hash = ContentHash(head.head.content_hash);
+    let &Offered {
+        author,
+        head_entry,
+        device,
+        head,
+        ..
+    } = offered;
     match outcome {
         Called::Done(Ok(outcome)) => {
-            report.proved = true;
-            report.merged_at_ms = Some(now_ms);
-            report.clear(ProblemKey::Owner(device));
-            report.memo.settled.remove(&author);
+            report.merged(author, device, head.sequence, outcome, now_ms);
             let kind = match outcome {
                 IngestOutcome::Merged => ActivityKind::Merged,
                 IngestOutcome::NoChange => ActivityKind::MergedNoChange,
-                IngestOutcome::ParkedConflicts => ActivityKind::ConflictsParked,
+                IngestOutcome::ParkedConflicts | IngestOutcome::ConflictsHeld => {
+                    ActivityKind::ConflictsParked
+                }
             };
-            if outcome == IngestOutcome::ParkedConflicts {
-                report.memo.parked.insert(device, head.sequence);
-            } else {
-                report.accepted.insert(device, head.sequence);
-            }
+            let copy_hash = ContentHash(head.head.content_hash);
             report.line(kind, Some(&device.0), Some(&copy_hash));
             true
         }
         Called::Done(Err(IngestError::KdfChange(peer))) => {
-            match peer.bounds {
-                KdfBounds::AboveCeiling | KdfBounds::BelowFloor => {
-                    report.refuse(author, head_entry, device, RefusalKind::KdfOutOfBounds);
-                }
-                KdfBounds::Within {
-                    weakens,
-                    exceeds_constrained,
-                } => {
-                    report.memo.kdf_pending.insert(
-                        device,
-                        PeerKdfChange {
-                            owner: device,
-                            hash: copy_hash,
-                            proposed: peer.proposed,
-                            weakens,
-                            exceeds_constrained,
-                        },
-                    );
-                    report.line(
-                        ActivityKind::KdfChangePending,
-                        Some(&device.0),
-                        Some(&copy_hash),
-                    );
-                }
-            }
+            kdf_changed(peer, offered, kept, report);
             true
         }
         Called::Done(Err(IngestError::VaultIdentityMismatch)) => {
@@ -705,6 +1070,67 @@ fn ingested(
             false
         }
     }
+}
+
+/// A copy demanding other KDF settings: refused if they're out of bounds or
+/// were declined, otherwise kept for the user's answer.
+fn kdf_changed(
+    peer: PeerKdf,
+    offered: &Offered<'_>,
+    kept: &mut Option<KeptCopy>,
+    report: &mut RoundReport,
+) {
+    let &Offered {
+        author,
+        head_entry,
+        device,
+        head,
+        declined,
+    } = offered;
+    let (weakens, exceeds_constrained) = match peer.bounds {
+        KdfBounds::AboveCeiling | KdfBounds::BelowFloor => {
+            report.refuse(author, head_entry, device, RefusalKind::KdfOutOfBounds);
+            return;
+        }
+        KdfBounds::Within { .. } if declined == Some(peer.cost) => {
+            report.refuse(author, head_entry, device, RefusalKind::KdfDeclined);
+            return;
+        }
+        KdfBounds::Within {
+            weakens,
+            exceeds_constrained,
+        } => (weakens, exceeds_constrained),
+    };
+    // A full list leaves the copy unasked; the device's derive budget
+    // bounds what asking again costs.
+    let full = report.memo.kdf_pending.len() >= MAX_KDF_CHANGES_PER_VAULT
+        && !report.memo.kdf_pending.contains_key(&device);
+    let Some(copy) = kept.take().filter(|_| !full) else {
+        return;
+    };
+    let copy_hash = ContentHash(head.head.content_hash);
+    report.memo.kdf_pending.insert(
+        device,
+        PendingKdf {
+            change: PeerKdfChange {
+                owner: device,
+                hash: copy_hash,
+                proposed: peer.proposed,
+                weakens,
+                exceeds_constrained,
+            },
+            cost: peer.cost,
+            author,
+            head_entry,
+            sequence: head.sequence,
+            copy: Arc::new(copy),
+        },
+    );
+    report.line(
+        ActivityKind::KdfChangePending,
+        Some(&device.0),
+        Some(&copy_hash),
+    );
 }
 
 async fn publish<T: Transport>(
@@ -852,7 +1278,7 @@ pub(crate) const TEMP_SUFFIX: &str = ".keys-sync-copy";
 /// Writes a peer's copy to the temp directory, owner-only.
 fn write_temp(temp_dir: &Path, vault: &VaultId, bytes: &[u8]) -> std::io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    fs::create_dir_all(temp_dir)?;
+    crate::state_file::create_private_dir(temp_dir)?;
     let path = temp_dir.join(format!(
         "{}-{}-{}{TEMP_SUFFIX}",
         redact::vault_token(vault),
@@ -887,13 +1313,5 @@ pub(crate) fn sweep_temp(temp_dir: &Path, vault: Option<&VaultId>) {
         if name.ends_with(TEMP_SUFFIX) && prefix.as_deref().is_none_or(|p| name.starts_with(p)) {
             let _ = fs::remove_file(entry.path());
         }
-    }
-}
-
-struct RemoveOnDrop(PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
     }
 }

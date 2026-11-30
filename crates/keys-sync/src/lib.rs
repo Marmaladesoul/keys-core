@@ -79,7 +79,7 @@ pub mod transport;
 pub use activity::{ActivityKind, SyncActivity};
 pub use config::{Clock, SyncConfig, SystemClock, Tunables};
 pub use engine::{
-    IngestError, IngestOutcome, KdfBounds, PeerKdf, PersistenceTap, VaultEngine, Vouched,
+    IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, PersistenceTap, VaultEngine, Vouched,
 };
 pub use host::{
     FailureCode, FileError, IdentityError, KeyError, SyncHost, SyncIdentityStore, SyncObserver,
@@ -92,6 +92,6 @@ pub use status::{
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
 pub use transport::{
-    DocEvent, Entry, EventSink, EventSource, NodeSecret, Transport, TransportBinder,
-    TransportError, TransportEvent,
+    DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, Transport,
+    TransportBinder, TransportError, TransportEvent,
 };

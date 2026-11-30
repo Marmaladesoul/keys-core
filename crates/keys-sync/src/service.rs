@@ -15,10 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::actor::{self, Input};
 use crate::board::Board;
 use crate::config::SyncConfig;
-use crate::engine::VaultEngine;
+use crate::engine::{IngestOutcome, VaultEngine};
 use crate::host::SyncHost;
-use crate::ids::{DocId, NodeId, VaultId};
-use crate::status::{NodeStatus, VaultSyncStatus, WaitReason};
+use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
+use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::transport::TransportBinder;
 
 /// What the client wants for one vault, from its registry.
@@ -81,6 +81,28 @@ pub enum VerbError {
     /// A create or join for the vault is still running: one at a time.
     #[error("a create or join for the vault is still running")]
     PairingInFlight,
+    /// No KDF change from that device for that copy is waiting: it was
+    /// answered already, the device has written another copy since, or the
+    /// copy kept for it no longer matches.
+    #[error("no such KDF change is waiting")]
+    NoSuchKdfChange,
+    /// The vault is locked (no engine is attached), so the change can't be
+    /// adopted now.
+    #[error("the vault is locked")]
+    VaultLocked,
+    /// The vault's key isn't available now.
+    #[error("the vault's key isn't available")]
+    KeyUnavailable,
+    /// The vault isn't syncing (its document isn't open), so nothing can be
+    /// decided about its peers' copies now.
+    #[error("the vault isn't syncing")]
+    NotRunning,
+    /// The engine refused the copy while adopting it.
+    #[error("the copy was refused ({0:?})")]
+    AdoptRefused(RefusalKind),
+    /// The engine failed while adopting the copy; the change stays waiting.
+    #[error("adopting the copy failed ({0:?})")]
+    AdoptFailed(MergeFailure),
     /// The service has shut down.
     #[error("the sync service has shut down")]
     ShutDown,
@@ -232,6 +254,66 @@ impl<B: TransportBinder> SyncService<B> {
     /// device again.
     pub fn forget_peer(&self, vault: VaultId, peer: NodeId) {
         self.send(Input::Forget { vault, peer });
+    }
+
+    /// Adopts the KDF settings of the copy `owner` wrote, the one hashing to
+    /// `hash` that the vault's status offers in its `kdf_changes`: the copy
+    /// merges, and the vault file at `vault_file` is saved under its KDF
+    /// settings. Call it from inside the client's own file-write funnel,
+    /// where a save would go, since it ends by writing the vault file; it
+    /// does only local work (the copy is already here) and returns once the
+    /// file is written.
+    ///
+    /// A change that weakens the vault's settings
+    /// ([`PeerKdfChange::weakens`](crate::PeerKdfChange::weakens)) wants a
+    /// fresh authentication by the user, not just a tap; the client asks
+    /// for it before calling this.
+    ///
+    /// # Errors
+    /// [`VerbError::NoSuchKdfChange`], [`VerbError::VaultLocked`],
+    /// [`VerbError::KeyUnavailable`], [`VerbError::NotRunning`],
+    /// [`VerbError::AdoptRefused`] (the change is gone),
+    /// [`VerbError::AdoptFailed`] (it stays waiting) or
+    /// [`VerbError::ShutDown`].
+    pub async fn adopt_peer_kdf(
+        &self,
+        vault: VaultId,
+        owner: DeviceId,
+        hash: ContentHash,
+        vault_file: std::path::PathBuf,
+    ) -> Result<IngestOutcome, VerbError> {
+        self.ask(|reply| Input::AdoptKdf {
+            vault,
+            owner,
+            hash,
+            vault_file,
+            reply,
+        })
+        .await
+    }
+
+    /// Declines the KDF settings of the copy `owner` wrote, the one hashing
+    /// to `hash`. The answer is kept across restarts: no copy of that
+    /// device's with the same settings is asked about again (each is
+    /// refused, [`RefusalKind::KdfDeclined`]) until one of its copies
+    /// merges some other way.
+    ///
+    /// # Errors
+    /// [`VerbError::NoSuchKdfChange`], [`VerbError::NotRunning`] or
+    /// [`VerbError::ShutDown`].
+    pub async fn decline_peer_kdf(
+        &self,
+        vault: VaultId,
+        owner: DeviceId,
+        hash: ContentHash,
+    ) -> Result<(), VerbError> {
+        self.ask(|reply| Input::DeclineKdf {
+            vault,
+            owner,
+            hash,
+            reply,
+        })
+        .await
     }
 
     /// Documents in the store that no vault the client wants and no
