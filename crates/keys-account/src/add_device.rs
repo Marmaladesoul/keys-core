@@ -367,11 +367,10 @@ pub fn read_bundle(
     })
 }
 
-/// Whether `ticket` is something a bundle carries: one to
-/// [`MAX_FLEET_TICKET_BYTES`] bytes of printable ASCII, as document tickets
-/// are written.
+/// Whether `ticket` is something a bundle carries: a document ticket of at
+/// most [`MAX_FLEET_TICKET_BYTES`].
 fn is_ticket(ticket: &[u8]) -> bool {
-    (1..=MAX_FLEET_TICKET_BYTES).contains(&ticket.len()) && ticket.iter().all(u8::is_ascii_graphic)
+    crate::ticket::is_document_ticket(ticket, MAX_FLEET_TICKET_BYTES)
 }
 
 #[cfg(test)]

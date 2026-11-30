@@ -13,6 +13,12 @@ criteria = "safe-to-deploy"
 delta = "0.22.1 -> 0.23.1"
 notes = "Published package diff reviewed by two independent reviewers; full non-test diff read including the new src/engine/simd.rs (AVX2 and NEON intrinsics, bounds-guarded, lookup tables checked against both alphabets); matches tag v0.23.1. The STANDARD and URL_SAFE engines stay scalar; SIMD engines are opt-in by type."
 
+[[audits.blake3]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.8.5 -> 1.8.7"
+notes = "Two independent reviews of the published diff: drops the arrayref dependency (macros replaced with safe slice conversions, offsets checked), build.rs directive syntax only, mmap path rewrite behind the unused mmap feature. Hash output and constant-time Hash equality unchanged; package matches upstream tag 1.8.7."
+
 [[audits.cesu8]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -66,6 +72,24 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.26.2 -> 0.26.3"
 notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.26.3. resolv.conf parsing now logs malformed lines and keeps the valid ones instead of failing."
+
+[[audits.hkdf]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.13.0"
+notes = "Full source review (two independent reviewers) as HPKE's KDF: every packaged file blob-identical to tag hkdf-v0.13.0 @ bfb3b209, published by trusted publishing. RFC 5869 extract and expand over hmac; no build script, proc-macro, unsafe, FFI or I/O. Holds no zeroize: its PRK state is not wiped, which callers must accept or cover."
+
+[[audits.hpke]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.15.2"
+notes = "Full source review (two independent reviewers) for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM in auth mode, single shot: every packaged file blob-identical to upstream rozbb/rust-hpke @ 4165b3bd (no v0.15.2 tag). Labelled extract and expand, suite ids, the auth-mode DH order and kem_context, the empty PSK and the nonce schedule conform to RFC 9180, and the CFRG vectors for that suite reproduce. Both DH outputs are checked for all-zero in constant time. Public keys are not validated beyond that. No build script, unsafe, FFI or I/O; zeroize_derive is a build-time proc-macro via zeroize. 0.15.1 -> 0.15.2 changes nothing compiled for these features (X-Wing behind mlkem, tests, docs). Stack residue (PRKs, ephemeral bytes) is not wiped, and single_shot_open returns a plain Vec."
+
+[[audits.hybrid-array]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.4.12 -> 0.4.13"
+notes = "Published package diff reviewed: two ArraySize entries (U521, U522) added to the sizes table macro, plus version, changelog and CI workflow changes. No unsafe, build script, dependency or I/O change."
 
 [[audits.iroh]]
 who = "Marmalade Soul"
@@ -265,6 +289,12 @@ criteria = "safe-to-deploy"
 delta = "2.1.253 -> 2.1.254"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream addr-rs/psl at the v2.1.254 tag, same publisher. Data-only: five private-section suffixes added (crbts.app, {app,cdn,fn,go}.amba.host), matcher regenerated with renumbered helpers only. No build script, unsafe (forbid_unsafe), I/O or dependency changes."
 
+[[audits.psl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.1.254 -> 2.1.255"
+notes = "Two independent reviews of the published diff: Public Suffix List data refresh (26 private-section rules added, 2 removed, all traced to upstream publicsuffix/list) and the regenerated match table. No code, build script or dependency changes; package matches upstream commit."
+
 [[audits.quick-xml]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -360,3 +390,9 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.48.5 -> 0.42.2"
 notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
+
+[[audits.x25519-dalek]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "3.0.0"
+notes = "Full source review (two independent reviewers) as HPKE's X25519: every packaged file blob-identical to tag x25519-3.0.0 @ 07bef73f, published by the hpke maintainer. RFC 7748 clamping and the Montgomery ladder from curve25519-dalek; no build script, proc-macro, unsafe, FFI or I/O."

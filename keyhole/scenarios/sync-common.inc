@@ -36,14 +36,19 @@ pair_devices() {
     fi
 }
 
+# How many of a run's transport log lines a failure's report shows.
+DIAG_TAIL_LINES=400
+
 # serve <name> <device dir> <vault> [sync-serve flags...]: start a run in the
-# background. Its output goes to $WORK/<name>.out (a fresh file per run),
-# its pid to $WORK/<name>.pid.
+# background. Its output goes to $WORK/<name>.out and the transport's own
+# log to $WORK/<name>.diag (fresh files per run), its pid to
+# $WORK/<name>.pid.
 serve() {
     local name="$1" dir="$2" vault="$3"; shift 3
-    rm -f "$WORK/$name.stop" "$WORK/$name.out"
+    rm -f "$WORK/$name.stop" "$WORK/$name.out" "$WORK/$name.diag"
     "$KEYHOLE" sync-serve "$dir" --vault "$vault" --peers "$PEERS" \
-        --stop-file "$WORK/$name.stop" "$@" >"$WORK/$name.out" 2>&1 &
+        --stop-file "$WORK/$name.stop" --diagnostic-log "$WORK/$name.diag" \
+        "$@" >"$WORK/$name.out" 2>&1 &
     echo $! >"$WORK/$name.pid"
 }
 
@@ -71,11 +76,18 @@ stop_all() {
 }
 trap 'stop_all; rm -rf "$WORK"' EXIT
 
-# dump: every run's output so far, for a failure's report.
+# dump: every run's output so far, for a failure's report, then the end of
+# each run's transport log: iroh-docs' sync engine (rounds started, dropped
+# and finished, inserts, downloads, neighbours) and this crate's own lines.
 dump() {
-    local out
+    local out diag
     for out in "$WORK"/*.out; do
         echo "--- $(basename "$out")"; cat "$out"
+    done
+    for diag in "$WORK"/*.diag; do
+        [ -e "$diag" ] || continue
+        echo "--- $(basename "$diag") (iroh_docs::engine and keys_iroh_sync, last $DIAG_TAIL_LINES lines)"
+        grep -E 'iroh_docs::engine|keys_iroh_sync' "$diag" | tail -n "$DIAG_TAIL_LINES" || true
     done
 }
 
@@ -120,8 +132,8 @@ await_met() {
 
 # one_sided_neighbour <name>: warn, without failing, when <name>'s run never
 # counted its peer as a gossip neighbour, so the condition in the finding
-# above stays visible. It becomes an assertion once the transport repairs a
-# one-sided neighbour.
+# above stays visible. It stays a warning: the repair is upstream, and a
+# local write still reaches the peer by a direct sync round meanwhile.
 one_sided_neighbour() {
     grep -qE -- "^activity: PeerUp( |$)" "$WORK/$1.out" \
         || echo "warn: $1: one-sided gossip neighbour (keyhole/DESIGN.md, Findings)"

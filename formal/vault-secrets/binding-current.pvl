@@ -1,0 +1,11 @@
+(* As built: HPKE auth mode, with the vault, document, epoch, sealer and
+   member as associated data. *)
+
+letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: spkey, m: spkey) = boundTo(v, doc, e, s, m).
+
+letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
+  kdf(exp(recipient, ephemeral), exp(recipient, sender), exp(g, ephemeral), recipient,
+      exp(g, sender), info).
+
+letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
+  kdf(exp(enc, recipient), exp(sender, recipient), enc, exp(g, recipient), sender, info).
