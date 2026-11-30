@@ -40,7 +40,9 @@ const infoKeyfile: bitstring.
 (* Each is a statement of its own label, so none reads as another. *)
 fun enrolment(spkey, G, G): bitstring [data].
 fun epochOf(bitstring, bitstring, bitstring): bitstring [data].
-fun secretsRecord(bitstring, spkey, bitstring, G, bitstring, G, bitstring): bitstring [data].
-(* The associated data an envelope binds: vault, document, epoch, member. *)
-fun boundTo(bitstring, bitstring, bitstring, spkey): bitstring [data].
+(* vault, document, member, epoch, then the two envelopes. *)
+fun secretsRecord(bitstring, bitstring, spkey, bitstring, G, bitstring, G, bitstring): bitstring [data].
+(* The associated data an envelope binds: vault, document, epoch, sealer,
+   member. *)
+fun boundTo(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
 const nothingBound: bitstring.

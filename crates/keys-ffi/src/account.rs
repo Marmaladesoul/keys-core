@@ -101,6 +101,12 @@ pub enum AccountFfiError {
     /// A keyfile that can't be read as one.
     #[error("the keyfile can't be read")]
     KeyfileUnreadable,
+    /// An empty keyfile: a vault's keyfile has to hold something secret.
+    #[error("the keyfile is empty")]
+    KeyfileEmpty,
+    /// A vault key that isn't the sealing device's enrolled one.
+    #[error("the vault key isn't the sealing device's enrolled one")]
+    SealerVaultKeyMismatch,
     /// Nothing of the vault's secrets at its current epoch opens for this
     /// device: it isn't a member.
     #[error("no vault secrets open for this device")]

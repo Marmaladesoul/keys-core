@@ -230,12 +230,20 @@ fn fixture() -> &'static Fixture {
             write(&alice, authors[0], 8, &account_records[7]),
             write(&alice, authors[0], 9, &account_records[8]),
         ];
-        let (FleetRecord::Enrolment(bob_enrolment), FleetRecord::VaultEpoch(epoch)) =
-            (&account_records[1], &account_records[4])
+        let (
+            FleetRecord::Enrolment(alice_enrolment),
+            FleetRecord::Enrolment(bob_enrolment),
+            FleetRecord::VaultEpoch(epoch),
+        ) = (
+            &account_records[0],
+            &account_records[1],
+            &account_records[4],
+        )
         else {
-            unreachable!("Bob's enrolment and the vault's epoch");
+            unreachable!("Alice's and Bob's enrolments and the vault's epoch");
         };
         let for_bob = VaultSecrets::seal(
+            alice_enrolment,
             alice.vault_key(),
             &epoch.into(),
             bob_enrolment,

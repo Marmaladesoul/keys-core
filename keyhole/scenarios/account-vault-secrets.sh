@@ -107,6 +107,8 @@ expect "bob: opened ticket=no keyfile-key=yes"
 # own keyfile key is refused beside Alice's.
 secrets own-secrets
 expect "carol: seal refused ticket=her-own-document"
+expect "carol: seal refused keyfile=empty"
+expect "carol: seal refused sealer=alice key=carol's"
 expect "bob: member family device=bob sealers=alice,carol state=ready"
 expect "bob: opened ticket=yes keyfile-key=sealers-disagree"
 expect "bob: ticket is the vault document's"

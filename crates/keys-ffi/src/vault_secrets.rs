@@ -37,6 +37,7 @@ impl From<SealSecretsError> for AccountFfiError {
     fn from(error: SealSecretsError) -> Self {
         match error {
             SealSecretsError::Ticket => Self::VaultTicketInvalid,
+            SealSecretsError::SealerKey => Self::SealerVaultKeyMismatch,
             SealSecretsError::Seal(VaultSealError::UnusableKey) => Self::EnrolmentUnusableKey,
             SealSecretsError::Seal(VaultSealError::Random) => Self::Random,
         }
@@ -63,52 +64,73 @@ impl FleetVaultSecrets {
             .find(|candidate| candidate.vault_id == id)
             .ok_or(AccountFfiError::VaultUnknown)
     }
+
+    /// The current device with id `device`.
+    fn device(&self, device: &[u8]) -> Result<&FleetDevice, AccountFfiError> {
+        let id = key32(device)?;
+        self.devices
+            .iter()
+            .find(|candidate| candidate.enrolment.device_id() == id)
+            .ok_or(AccountFfiError::DeviceUnknown)
+    }
 }
 
 #[uniffi::export]
 impl FleetVaultSecrets {
     /// Vault `vault_id`'s secrets at its current epoch, as this read has it,
-    /// sealed by this device (vault key `sealer`) for `member` (a current
-    /// device's id): the vault document's write `ticket` and the key of the
-    /// vault's `keyfile` (its file contents, in any format a vault's keyfile
-    /// may take). Write the result as
-    /// [`crate::fleet::FleetRecordInput::VaultSecrets`]. It replaces this
+    /// sealed by this device (`sealer`, its device id, with vault key
+    /// `sealer_key`) for `member` (a current device's id): the vault
+    /// document's write `ticket` and the key of the vault's `keyfile` (its
+    /// file contents, in any format a vault's keyfile may take). Write the
+    /// result as [`crate::fleet::FleetRecordInput::VaultSecrets`], from this
+    /// device: it opens only as written by `sealer`. It replaces this
     /// device's record for `member` at an earlier epoch, so seal from a
     /// fresh read.
+    ///
+    /// **Sealing gives `member` the vault**, so call this only when the
+    /// user has chosen to put the vault on that named device. Never seal
+    /// because a device is listed as a member or shows as waiting: a
+    /// member's state, and its holdings, are what that device itself wrote,
+    /// so a device with the account's signing key (a stolen one, say) can
+    /// list itself and claim them.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`],
     /// [`AccountFfiError::InvalidKeyLength`];
     /// [`AccountFfiError::VaultUnknown`], [`AccountFfiError::DeviceUnknown`]
-    /// if the vault or the member isn't in this read;
+    /// if the vault, the sealer or the member isn't in this read;
+    /// [`AccountFfiError::SealerVaultKeyMismatch`] if `sealer_key` isn't
+    /// `sealer`'s enrolled vault key;
     /// [`AccountFfiError::VaultTicketInvalid`] for a ticket that isn't a
     /// write ticket for the epoch's document, or is too long to seal;
-    /// [`AccountFfiError::KeyfileUnreadable`]; [`AccountFfiError::Random`].
+    /// [`AccountFfiError::KeyfileEmpty`], [`AccountFfiError::KeyfileUnreadable`];
+    /// [`AccountFfiError::Random`].
     pub fn seal_for(
         &self,
         vault_id: Vec<u8>,
         member: Vec<u8>,
-        sealer: Arc<DeviceVaultKey>,
+        sealer: Vec<u8>,
+        sealer_key: Arc<DeviceVaultKey>,
         ticket: Vec<u8>,
         keyfile: Vec<u8>,
     ) -> Result<Vec<u8>, AccountFfiError> {
         let ticket = Zeroizing::new(ticket);
         let keyfile = Zeroizing::new(keyfile);
         let vault = self.vault(&vault_id)?;
-        let member = key32(&member)?;
-        let member = self
-            .devices
-            .iter()
-            .find(|device| device.enrolment.device_id() == member)
-            .ok_or(AccountFfiError::DeviceUnknown)?;
+        let member = self.device(&member)?;
+        let sealer = self.device(&sealer)?;
         if keys_iroh_sync::write_ticket_document(&ticket) != Some(vault.doc_id) {
             return Err(AccountFfiError::VaultTicketInvalid);
+        }
+        if keyfile.is_empty() {
+            return Err(AccountFfiError::KeyfileEmpty);
         }
         let keyfile_key = Zeroizing::new(
             keepass_core::keyfile_hash(&keyfile).map_err(|_| AccountFfiError::KeyfileUnreadable)?,
         );
         let secrets = VaultSecrets::seal(
-            sealer.inner(),
+            &sealer.enrolment,
+            sealer_key.inner(),
             &vault.binding(),
             &member.enrolment,
             &ticket,

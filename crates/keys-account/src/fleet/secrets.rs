@@ -24,10 +24,13 @@
 //! came from, whatever that keyfile's format.
 //!
 //! **What an envelope is for is bound in** as HPKE's associated data: the
-//! vault, the epoch's document, the epoch and the
-//! member, so an envelope opens only in the record it was sealed for. The
-//! sealer is bound by HPKE's auth mode (its vault key) and by its signature
-//! over the record.
+//! vault, the epoch's document, the epoch, the sealer and the member, so an
+//! envelope opens only in the record it was sealed for, as written by the
+//! device that sealed it. The sealer is bound three ways: by HPKE's auth
+//! mode (its vault key), by its device id in the associated data, and by
+//! its signature over the record. The device id means an envelope copied
+//! into another device's record doesn't open there, even if that device's
+//! enrolment names the same vault key.
 //!
 //! **The record names the epoch's document too**, so a reader counts it
 //! only for the epoch it was sealed for, even where two epochs of one
@@ -84,7 +87,7 @@ pub const MAX_VAULT_TICKET_BYTES: usize =
 const BINDING_LABEL: &[u8] = b"keys vault secrets binding";
 /// Length of the associated data.
 const BINDING_BYTES: usize =
-    BINDING_LABEL.len() + VAULT_ID_BYTES + DOC_ID_BYTES + EPOCH_BYTES + PUBLIC_KEY_BYTES;
+    BINDING_LABEL.len() + VAULT_ID_BYTES + DOC_ID_BYTES + EPOCH_BYTES + 2 * PUBLIC_KEY_BYTES;
 
 /// A vault's epoch as its secrets bind it: the vault, the document the
 /// epoch syncs through, and the epoch.
@@ -105,16 +108,18 @@ impl From<&VaultEpoch> for EpochBinding {
     }
 }
 
-/// The associated data an envelope of `epoch`'s secrets for `member` binds:
-/// the label, then the vault id, the epoch's document, the epoch and the
-/// member, every field fixed in length.
-fn binding(epoch: &EpochBinding, member: &DeviceId) -> [u8; BINDING_BYTES] {
+/// The associated data an envelope of `epoch`'s secrets, sealed by
+/// `sealer` for `member`, binds: the label, then the vault id, the epoch's
+/// document, the epoch, the sealer and the member, every field fixed in
+/// length.
+fn binding(epoch: &EpochBinding, sealer: &DeviceId, member: &DeviceId) -> [u8; BINDING_BYTES] {
     let mut out = [0; BINDING_BYTES];
-    let fields: [&[u8]; 5] = [
+    let fields: [&[u8]; 6] = [
         BINDING_LABEL,
         &epoch.vault_id,
         &epoch.doc_id,
         &epoch.epoch.to_be_bytes(),
+        sealer,
         member,
     ];
     let mut at = 0;
@@ -132,6 +137,9 @@ pub enum SealSecretsError {
     /// [`MAX_VAULT_TICKET_BYTES`] bytes.
     #[error("not a vault document ticket a member can be sealed")]
     Ticket,
+    /// The vault key isn't the one the sealer's enrolment names.
+    #[error("the vault key isn't the sealing device's enrolled one")]
+    SealerKey,
     #[error(transparent)]
     Seal(#[from] VaultSealError),
 }
@@ -150,14 +158,23 @@ pub struct VaultSecrets {
 
 impl VaultSecrets {
     /// `epoch`'s secrets, the vault document's write ticket and the vault's
-    /// keyfile key, sealed by this device (`sealer`) for `member`. `epoch`
-    /// is one the account signed, as a fleet read gives it.
+    /// keyfile key, sealed by this device (enrolment `sealer`, vault key
+    /// `sealer_key`) for `member`. `epoch` is one the account signed, as a
+    /// fleet read gives it. The record opens only as written by `sealer`.
+    ///
+    /// Sealing to a device gives it the vault, so it is for the user to
+    /// authorise, for that named device: never seal because a device is
+    /// listed as a member or says it is waiting, since both are what that
+    /// device itself wrote.
     ///
     /// # Errors
     /// [`SealSecretsError::Ticket`] if `ticket` isn't a document ticket that
-    /// fits, [`SealSecretsError::Seal`] if sealing fails.
+    /// fits, [`SealSecretsError::SealerKey`] if `sealer_key` isn't
+    /// `sealer`'s enrolled vault key, [`SealSecretsError::Seal`] if sealing
+    /// fails.
     pub fn seal(
-        sealer: &DeviceVaultKey,
+        sealer: &DeviceEnrolment,
+        sealer_key: &DeviceVaultKey,
         epoch: &EpochBinding,
         member: &DeviceEnrolment,
         ticket: &[u8],
@@ -166,11 +183,14 @@ impl VaultSecrets {
         if !is_document_ticket(ticket, MAX_VAULT_TICKET_BYTES) {
             return Err(SealSecretsError::Ticket);
         }
+        if sealer_key.public_key() != sealer.device_keys().vault {
+            return Err(SealSecretsError::SealerKey);
+        }
         let member_id = member.device_id();
         let keys = member.device_keys();
-        let aad = binding(epoch, &member_id);
-        let sealed_keyfile_key = sealer.seal_keyfile_key(&keys, &aad, keyfile_key)?;
-        let sealed_ticket = sealer.seal_ticket(&keys, &aad, ticket)?;
+        let aad = binding(epoch, &sealer.device_id(), &member_id);
+        let sealed_keyfile_key = sealer_key.seal_keyfile_key(&keys, &aad, keyfile_key)?;
+        let sealed_ticket = sealer_key.seal_ticket(&keys, &aad, ticket)?;
         Ok(Self {
             vault_id: epoch.vault_id,
             doc_id: epoch.doc_id,
@@ -192,7 +212,7 @@ impl VaultSecrets {
         sealer: &DeviceEnrolment,
         epoch: &EpochBinding,
     ) -> Option<Zeroizing<Vec<u8>>> {
-        let aad = self.binding_for(&me.signing_public_key(), epoch)?;
+        let aad = self.binding_for(sealer, &me.signing_public_key(), epoch)?;
         let ticket = me.open_ticket(&sealer.device_keys().vault, &aad, &self.sealed_ticket)?;
         is_document_ticket(&ticket, MAX_VAULT_TICKET_BYTES).then_some(ticket)
     }
@@ -209,14 +229,19 @@ impl VaultSecrets {
         sealer: &DeviceEnrolment,
         epoch: &EpochBinding,
     ) -> Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>> {
-        let aad = self.binding_for(me, epoch)?;
+        let aad = self.binding_for(sealer, me, epoch)?;
         my_key.open_keyfile_key(&sealer.device_keys().vault, &aad, &self.sealed_keyfile_key)
     }
 
-    /// The associated data to open with, if this record is for `me` at
-    /// exactly `epoch`.
-    fn binding_for(&self, me: &DeviceId, epoch: &EpochBinding) -> Option<[u8; BINDING_BYTES]> {
-        (self.member == *me && self.is_at(epoch)).then(|| binding(epoch, me))
+    /// The associated data to open with, as sealed by `sealer`, if this
+    /// record is for `me` at exactly `epoch`.
+    fn binding_for(
+        &self,
+        sealer: &DeviceEnrolment,
+        me: &DeviceId,
+        epoch: &EpochBinding,
+    ) -> Option<[u8; BINDING_BYTES]> {
+        (self.member == *me && self.is_at(epoch)).then(|| binding(epoch, &sealer.device_id(), me))
     }
 
     /// Whether this record is for exactly `epoch`: its vault, document and

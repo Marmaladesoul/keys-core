@@ -1,7 +1,7 @@
 //! Tests of the fleet document: the records' byte forms, sealing, and the
 //! reader's rules.
 
-use keys_pairing::{AccountKeys, DeviceKeys, FleetKey};
+use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey};
 
 use super::read::FleetRefused;
 use super::record::MAX_PEER_HEADS;
@@ -2077,6 +2077,7 @@ mod vault_secrets {
             keyfile_key: &[u8; KEYFILE_KEY_BYTES],
         ) -> VaultSecrets {
             VaultSecrets::seal(
+                &sealer.enrolment,
                 sealer.keys.vault_key(),
                 &(&epoch(fleet, &VAULT, &VAULT_DOC, 1)).into(),
                 &member.enrolment,
@@ -2130,6 +2131,65 @@ mod vault_secrets {
                 Ok(FleetRecord::VaultSecrets(secrets)) => secrets,
                 other => panic!("not a vault secrets record: {other:?}"),
             }
+        }
+
+        #[test]
+        fn secrets_open_only_as_from_the_device_that_sealed_them() {
+            let fleet = Fleet::new();
+            let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
+            let secrets = sealed_for(&fleet, &fleet.bob, TICKET);
+            // Another enrolment naming Alice's relay and vault keys under a
+            // signing key of its own: it can write Alice's envelopes into a
+            // record of its own, but they don't open as from it.
+            let alice = fleet.alice.keys.public_keys();
+            let copier = DeviceEnrolment::sign(
+                &fleet.account,
+                DevicePublicKeys {
+                    signing: DeviceKeys::generate().expect("rng").public_keys().signing,
+                    relay: alice.relay,
+                    vault: alice.vault,
+                },
+                usable_ed25519(),
+                usable_ed25519(),
+            )
+            .expect("usable keys");
+            let binding = EpochBinding::from(&at);
+            assert!(
+                secrets
+                    .open_ticket(fleet.bob.keys.sync_keys(), &copier, &binding)
+                    .is_none()
+            );
+            assert!(
+                secrets
+                    .open_keyfile_key(
+                        &fleet.bob.enrolment.device_id(),
+                        fleet.bob.keys.vault_key(),
+                        &copier,
+                        &binding,
+                    )
+                    .is_none()
+            );
+            assert_eq!(
+                opened(&secrets, &fleet.bob, &fleet.alice, &at),
+                (Some(TICKET.to_vec()), Some(KEYFILE_KEY))
+            );
+        }
+
+        #[test]
+        fn sealing_with_a_vault_key_not_the_sealers_is_refused() {
+            let fleet = Fleet::new();
+            let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
+            assert_eq!(
+                VaultSecrets::seal(
+                    &fleet.alice.enrolment,
+                    fleet.bob.keys.vault_key(),
+                    &(&at).into(),
+                    &fleet.bob.enrolment,
+                    TICKET,
+                    &KEYFILE_KEY,
+                ),
+                Err(SealSecretsError::SealerKey)
+            );
         }
 
         #[test]
@@ -2248,6 +2308,7 @@ mod vault_secrets {
             ] {
                 assert_eq!(
                     VaultSecrets::seal(
+                        &fleet.alice.enrolment,
                         fleet.alice.keys.vault_key(),
                         &(&at).into(),
                         &fleet.bob.enrolment,

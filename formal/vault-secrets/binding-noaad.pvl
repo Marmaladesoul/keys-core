@@ -1,6 +1,6 @@
 (* Weakened: auth mode, nothing bound as associated data. *)
 
-letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, m: spkey) = nothingBound.
+letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: spkey, m: spkey) = nothingBound.
 
 letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
   kdf(exp(recipient, ephemeral), exp(recipient, sender), exp(g, ephemeral), recipient,

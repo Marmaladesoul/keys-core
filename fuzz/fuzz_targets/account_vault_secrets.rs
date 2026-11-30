@@ -66,7 +66,9 @@ fn fixture() -> &'static Fixture {
         let bob = DeviceKeys::generate().expect("scripted random");
         let carol = DeviceKeys::generate().expect("scripted random");
         let epoch = EpochBinding::from(&VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH));
+        let sealer = enrol(&alice);
         let secrets = VaultSecrets::seal(
+            &sealer,
             alice.vault_key(),
             &epoch,
             &enrol(&bob),
@@ -79,7 +81,7 @@ fn fixture() -> &'static Fixture {
             .expect("encodes");
         Fixture {
             identity: account.identity_public_key(),
-            sealer: enrol(&alice),
+            sealer,
             other: enrol(&carol),
             member: bob,
             epoch,

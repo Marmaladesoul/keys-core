@@ -208,6 +208,12 @@ fn fixed_length(sealed: Vec<u8>) -> [u8; SEALED_KEYFILE_KEY_BYTES] {
 /// encapsulation draws exactly one ephemeral key's worth, so the block is
 /// drawn beforehand through the crate's one random door, where a failure is
 /// an error rather than a panic and tests and fuzzing can script it.
+///
+/// That draw pattern is `hpke` 0.15.2's (one `fill_bytes` of 32 bytes per
+/// encapsulation), which is why the crate is pinned to exactly that
+/// version: a release that draws differently panics here, in this module's
+/// tests, rather than sealing with too little randomness. Check the draw
+/// pattern again before moving the pin.
 struct OneBlock(Option<Zeroizing<[u8; EPHEMERAL_IKM_BYTES]>>);
 
 impl TryRng for OneBlock {

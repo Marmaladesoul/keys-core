@@ -14,7 +14,8 @@
    by a compromised device only if that device sealed it, or the secrets
    had already been sealed for a device whose key for them leaked (so the
    attacker held them anyway). So a compromised device can't pass off an
-   honest device's envelope as its own. The exceptions are in events
+   honest device's envelope as its own, even one enrolled with that
+   device's vault key. The exceptions are in events
    rather than attacker knowledge so that ProVerif can rebuild the trace
    where it fails. *)
 

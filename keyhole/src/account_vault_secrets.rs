@@ -264,10 +264,72 @@ impl World {
         Ok(read.secrets.seal_for(
             VAULT_ID.to_vec(),
             member.id(),
+            sealer.id(),
             sealer.vault_key.clone(),
             ticket.as_bytes().to_vec(),
             keyfile.to_vec(),
         )?)
+    }
+}
+
+/// Carol's own secrets for Bob: what the seam refuses her, then a keyfile
+/// key of her own beside Alice's once the vault is switched onto her.
+async fn own_secrets(world: &World) -> Result<()> {
+    let carol = &world.carol;
+    let own_doc = carol.device.node.create_doc().await?;
+    let own_ticket = carol.device.node.share_doc(own_doc, true).await?;
+    match world.seal(carol, &world.bob, &own_ticket).await {
+        Err(_) => println!("carol: seal refused ticket=her-own-document"),
+        Ok(_) => bail!("Carol sealed a ticket for a document of her own"),
+    }
+    switch_onto_carol(world).await?;
+    refused_as(
+        world
+            .seal_keyfile(carol, &world.bob, &world.vault_ticket, b"")
+            .await,
+        &AccountFfiError::KeyfileEmpty,
+        "carol: seal refused keyfile=empty",
+    )?;
+    let read = carol.read_quietly(world).await?;
+    refused_as(
+        read.secrets
+            .seal_for(
+                VAULT_ID.to_vec(),
+                world.bob.id(),
+                world.alice.id(),
+                carol.vault_key.clone(),
+                world.vault_ticket.as_bytes().to_vec(),
+                world.keyfile.clone(),
+            )
+            .map_err(Into::into),
+        &AccountFfiError::SealerVaultKeyMismatch,
+        "carol: seal refused sealer=alice key=carol's",
+    )?;
+    let own = world
+        .seal_keyfile(carol, &world.bob, &world.vault_ticket, b"carol's keyfile")
+        .await?;
+    let written = carol.write(&world.fleet, secrets(own)).await?;
+    world.bob.wait_for(world, &[written]).await?;
+    let read = world.bob.read(world).await?;
+    let opened = world.bob.open(&read, &VAULT_ID);
+    if opened.ticket.as_deref() == Some(world.vault_ticket.as_bytes()) {
+        println!("bob: ticket is the vault document's");
+    }
+    Ok(())
+}
+
+/// Prints `refused` if `sealed` failed with exactly `expected`; any other
+/// outcome is the case failing.
+fn refused_as(sealed: Result<Vec<u8>>, expected: &AccountFfiError, refused: &str) -> Result<()> {
+    match sealed {
+        Ok(_) => bail!("sealed, but expected {expected:?}"),
+        Err(error) => match error.downcast_ref::<AccountFfiError>() {
+            Some(actual) if std::mem::discriminant(actual) == std::mem::discriminant(expected) => {
+                println!("{refused}");
+                Ok(())
+            }
+            _ => Err(error.context(format!("expected {expected:?}"))),
+        },
     }
 }
 
@@ -471,26 +533,7 @@ async fn play(case: SecretsCase, world: &World, member_keyfile: &Path) -> Result
             let read = written_then_read(world, &world.alice, &thief, swapped).await?;
             world.bob.open(&read, &VAULT_ID);
         }
-        SecretsCase::OwnSecrets => {
-            let carol = &world.carol;
-            let own_doc = carol.device.node.create_doc().await?;
-            let own_ticket = carol.device.node.share_doc(own_doc, true).await?;
-            match world.seal(carol, &world.bob, &own_ticket).await {
-                Err(_) => println!("carol: seal refused ticket=her-own-document"),
-                Ok(_) => bail!("Carol sealed a ticket for a document of her own"),
-            }
-            switch_onto_carol(world).await?;
-            let own = world
-                .seal_keyfile(carol, &world.bob, &world.vault_ticket, b"carol's keyfile")
-                .await?;
-            let written = carol.write(&world.fleet, secrets(own)).await?;
-            world.bob.wait_for(world, &[written]).await?;
-            let read = world.bob.read(world).await?;
-            let opened = world.bob.open(&read, &VAULT_ID);
-            if opened.ticket.as_deref() == Some(world.vault_ticket.as_bytes()) {
-                println!("bob: ticket is the vault document's");
-            }
-        }
+        SecretsCase::OwnSecrets => own_secrets(world).await?,
         SecretsCase::Rekeyed => {
             let next = world.alice.device.node.create_doc().await?;
             let next_ticket = world
