@@ -1,8 +1,8 @@
 //! A vault's secrets for a member device: sealing them for a member, and a
 //! member opening its own from a fleet read.
 //!
-//! A device that holds a vault writes each member its secrets at the
-//! vault's current epoch, as a fleet read has it
+//! A device that holds a vault writes each device the user chose its
+//! secrets at the vault's current epoch, as a fleet read has it
 //! ([`FleetVaultSecrets::seal_for`], then
 //! [`FleetRecordInput::VaultSecrets`]). Creating a vault with its first
 //! members (write the epoch, read, seal) and switching a vault onto a
@@ -88,19 +88,11 @@ impl FleetVaultSecrets {
     /// device's record for `member` at an earlier epoch, so seal from a
     /// fresh read.
     ///
-    /// **Sealing gives `member` the vault**, so call this only when the
-    /// user has chosen to put the vault on that named device. Never seal
-    /// because a device is listed as a member or shows as waiting: a
-    /// member's state, and its holdings, are what that device itself wrote,
-    /// so an enrolled device's signing key (a stolen device's, say) is
-    /// enough to list it and claim them. Records this device seems to have
-    /// written are no better a source, since a thief of its signing key can
-    /// write as it. So the devices a vault is on, at a re-key as at first,
-    /// are the client's own record of what the user chose, kept on this
-    /// device by device id. A device's name in the fleet is any current
-    /// device's word (the latest wins), so a stolen device can take
-    /// another's name: show a name as a claim, and never pick the devices to
-    /// seal to by name alone.
+    /// **Sealing gives `member` the vault.** Seal only to a device the user chose, by its device id as the client knows
+    /// it from outside the fleet, never from anything the fleet says
+    /// (members, states, holdings, records that seem to be this device's
+    /// own, names, device details): the rule, "Whom to seal to", is in
+    /// KNOWN-SECURITY-LIMITATIONS.md §5.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`],

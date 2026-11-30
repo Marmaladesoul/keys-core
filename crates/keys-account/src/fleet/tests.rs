@@ -2407,12 +2407,21 @@ mod vault_secrets {
             entries.push(fleet.own(&fleet.alice, 4, &FleetRecord::VaultSecrets(alices)));
             let read = fleet.read(entries);
             let vault = &read.view.vaults[0];
-            let ticket = vault.open_ticket(
-                &read.view.devices,
-                fleet.bob.keys.sync_keys(),
-                write_document,
-            );
+            let devices = &read.view.devices;
+            let mut both = vec![
+                copier.enrolment.device_id(),
+                fleet.alice.enrolment.device_id(),
+            ];
+            both.sort_unstable();
+            assert_eq!(sealers(&read, &fleet.bob), both);
+            let ticket = vault.open_ticket(devices, fleet.bob.keys.sync_keys(), write_document);
             assert_eq!(ticket.as_deref().map(Vec::as_slice), Some(TICKET));
+            assert_eq!(
+                vault
+                    .open_keyfile_key(devices, &bob, fleet.bob.keys.vault_key())
+                    .map(|key| *key),
+                Ok(KEYFILE_KEY)
+            );
         }
 
         /// A read of a vault whose secrets for Bob at epoch 1 Alice and
