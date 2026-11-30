@@ -132,8 +132,8 @@ await_met() {
 
 # one_sided_neighbour <name>: warn, without failing, when <name>'s run never
 # counted its peer as a gossip neighbour, so the condition in the finding
-# above stays visible. It becomes an assertion once the transport repairs a
-# one-sided neighbour.
+# above stays visible. It stays a warning: the repair is upstream, and a
+# local write still reaches the peer by a direct sync round meanwhile.
 one_sided_neighbour() {
     grep -qE -- "^activity: PeerUp( |$)" "$WORK/$1.out" \
         || echo "warn: $1: one-sided gossip neighbour (keyhole/DESIGN.md, Findings)"
