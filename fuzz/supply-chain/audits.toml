@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.blake3]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.8.5 -> 1.8.7"
+notes = "Two independent reviews of the published diff: drops the arrayref dependency (macros replaced with safe slice conversions, offsets checked), build.rs directive syntax only, mmap path rewrite behind the unused mmap feature. Hash output and constant-time Hash equality unchanged; package matches upstream tag 1.8.7."
+
 [[audits.curve25519-dalek]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
