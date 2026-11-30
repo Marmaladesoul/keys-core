@@ -455,9 +455,11 @@ pub async fn run(case: FleetCase) -> Result<()> {
             FleetRecordInput::Holding {
                 vault_id: VAULT_ID.to_vec(),
                 epoch: 1,
+                doc_id: epochs.first.clone(),
                 has_secrets: false,
                 own_head: None,
                 peer_heads: Vec::new(),
+                released: false,
             },
         )
         .await?,

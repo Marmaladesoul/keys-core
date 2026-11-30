@@ -166,8 +166,9 @@ pub struct FleetVault {
     pub doc_id: [u8; DOC_ID_BYTES],
     pub look: Option<VaultLook>,
     /// What each current device says it holds, in ascending order of
-    /// device id: its claim, so its epoch may differ from the vault's (a
-    /// device behind, or ahead of what this reader has seen). Its peers are
+    /// device id: its claim, so its epoch (number or document) may differ
+    /// from the vault's (a device behind, or ahead of what this reader has
+    /// seen). Its peers are
     /// only current devices; a peer that isn't one is left out.
     pub holdings: Vec<(DeviceId, Holding)>,
     /// The vault's members, in ascending order of device id.
@@ -279,15 +280,30 @@ impl FleetVault {
     /// at the vault's current epoch.
     #[must_use]
     pub fn state_of(&self, member: &VaultMember) -> MemberState {
-        let holding = self
-            .holdings
+        self.current_holding(&member.device_id)
+            .map_or(MemberState::WaitingToSync, held_state)
+    }
+
+    /// What `device` says it holds of the vault at its current epoch (number
+    /// and document), if it says anything.
+    pub(super) fn current_holding(&self, device: &DeviceId) -> Option<&Holding> {
+        self.holdings
             .iter()
-            .find(|(holder, holding)| *holder == member.device_id && holding.epoch == self.epoch);
-        match holding {
-            None => MemberState::WaitingToSync,
-            Some((_, holding)) if holding.has_secrets => MemberState::Ready,
-            Some(_) => MemberState::NeedsUnlock,
-        }
+            .find(|(holder, holding)| {
+                holder == device && holding.epoch == self.epoch && holding.doc_id == self.doc_id
+            })
+            .map(|(_, holding)| holding)
+    }
+}
+
+/// Where a member stands, from its holding at the vault's current epoch.
+pub(super) fn held_state(holding: &Holding) -> MemberState {
+    if holding.released {
+        MemberState::Released
+    } else if holding.has_secrets {
+        MemberState::Ready
+    } else {
+        MemberState::NeedsUnlock
     }
 }
 
@@ -317,6 +333,9 @@ pub enum MemberState {
     NeedsUnlock,
     /// It says it holds the current epoch and can open it.
     Ready,
+    /// It says it has let the vault go (its sync switched off there) and
+    /// holds no copy.
+    Released,
 }
 
 /// One of the account's settings.

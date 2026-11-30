@@ -156,16 +156,18 @@ impl Member {
         }
     }
 
-    /// What it says it holds of the vault at `epoch`.
-    async fn holds(&self, world: &World, epoch: u64, has_secrets: bool) -> Result<Written> {
+    /// What it says it holds of the vault at epoch 1.
+    async fn holds(&self, world: &World, has_secrets: bool) -> Result<Written> {
         self.write(
             &world.fleet,
             FleetRecordInput::Holding {
                 vault_id: VAULT_ID.to_vec(),
-                epoch,
+                epoch: 1,
+                doc_id: unhex(&world.vault_doc)?,
                 has_secrets,
                 own_head: None,
                 peer_heads: Vec::new(),
+                released: false,
             },
         )
         .await
@@ -218,6 +220,7 @@ fn state(state: FleetMemberState) -> &'static str {
         FleetMemberState::WaitingToSync => "waiting-to-sync",
         FleetMemberState::NeedsUnlock => "needs-unlock",
         FleetMemberState::Ready => "ready",
+        FleetMemberState::Released => "released",
     }
 }
 
@@ -408,7 +411,7 @@ async fn create(keyfile: Vec<u8>) -> Result<World> {
             .await?,
     );
     // The vault's creator holds it, keyfile and all, from the start.
-    written.push(world.alice.holds(&world, 1, true).await?);
+    written.push(world.alice.holds(&world, true).await?);
     for member in [&world.alice, &world.bob, &world.carol] {
         member.wait_for(&world, &written).await?;
     }
@@ -437,14 +440,14 @@ async fn bob_joins(world: &World, member_keyfile: &Path) -> Result<()> {
         bail!("Bob's ticket joined another document");
     }
     println!("bob: joined the vault document");
-    let locked = bob.holds(world, 1, false).await?;
+    let locked = bob.holds(world, false).await?;
     world.alice.wait_for(world, &[locked]).await?;
     world.alice.read(world).await?;
 
     let keyfile_key = keyfile_key.context("Bob's keyfile key didn't open")?;
     std::fs::write(member_keyfile, &keyfile_key)
         .with_context(|| format!("write {}", member_keyfile.display()))?;
-    let unlocked = bob.holds(world, 1, true).await?;
+    let unlocked = bob.holds(world, true).await?;
     world.alice.wait_for(world, &[unlocked]).await?;
     world.alice.read(world).await?;
     Ok(())

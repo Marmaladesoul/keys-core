@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::account::{
     AccountFfiError, AccountRoster, DeviceEnrolmentRecord, DeviceSyncKeys, key32,
 };
+use crate::last_copy::FleetCopies;
 use crate::pairing::PairingAccountKeys;
 use crate::people::{FleetInviteKnock, FleetPeople, PersonInput};
 use crate::vault_secrets::FleetVaultSecrets;
@@ -198,13 +199,23 @@ pub enum FleetRecordInput {
         icon: String,
         colour_rgb: u32,
     },
-    /// Which epoch of a vault this device holds, and the copies it has.
+    /// Which epoch of a vault this device holds (its number and the
+    /// document it syncs through, as the fleet read gives them), and the
+    /// copies it has. `released` when this device lets the vault go (its
+    /// sync switched off here), with no secrets and no heads: write it and
+    /// publish it to the fleet document before deleting the copy, so other
+    /// devices stop counting this one as a copy. Switched on again, write a
+    /// fresh holding, not released. `peer_heads` holds at most 14 peers (as
+    /// many as fit in one statement beside the rest); more is refused, so an
+    /// account of more than 15 devices can't yet list every peer.
     Holding {
         vault_id: Vec<u8>,
         epoch: u64,
+        doc_id: Vec<u8>,
         has_secrets: bool,
         own_head: Option<Vec<u8>>,
         peer_heads: Vec<PeerHead>,
+        released: bool,
     },
     /// One of the account's settings: a lower-case identifier and a value.
     Setting { name: String, value: Vec<u8> },
@@ -288,9 +299,11 @@ impl FleetRecordInput {
             Self::Holding {
                 vault_id,
                 epoch,
+                doc_id,
                 has_secrets,
                 own_head,
                 peer_heads,
+                released,
             } => {
                 let mut peers = peer_heads
                     .iter()
@@ -300,9 +313,11 @@ impl FleetRecordInput {
                 FleetRecord::Holding(Holding {
                     vault_id: self::vault_id(&vault_id)?,
                     epoch,
+                    doc_id: key32(&doc_id)?,
                     has_secrets,
                     own_head: own_head.as_deref().map(key32).transpose()?,
                     peer_heads: peers,
+                    released,
                 })
             }
             Self::Setting { name, value } => FleetRecord::Setting(Setting { name, value }),
@@ -433,15 +448,20 @@ pub struct FleetVaultLook {
     pub colour_rgb: u32,
 }
 
-/// What a device holds of a vault: that device's claim, so `epoch` may
-/// differ from the vault's. `peer_heads` lists only current devices.
+/// What a device holds of a vault: that device's claim, so `epoch` and
+/// `doc_id` may differ from the vault's. `peer_heads` lists only current
+/// devices.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct FleetHoldingRecord {
     pub device_id: Vec<u8>,
     pub epoch: u64,
+    /// Not public: keep it out of logs.
+    pub doc_id: Vec<u8>,
     pub has_secrets: bool,
     pub own_head: Option<Vec<u8>>,
     pub peer_heads: Vec<PeerHead>,
+    /// It has let the vault go and holds no copy.
+    pub released: bool,
 }
 
 /// Where a member stands with a vault, from what it says it holds at the
@@ -459,6 +479,9 @@ pub enum FleetMemberState {
     NeedsUnlock,
     /// It says it holds the current epoch and can open it.
     Ready,
+    /// It says it has let the vault go (its sync switched off there) and
+    /// holds no copy.
+    Released,
 }
 
 impl From<MemberState> for FleetMemberState {
@@ -467,6 +490,7 @@ impl From<MemberState> for FleetMemberState {
             MemberState::WaitingToSync => Self::WaitingToSync,
             MemberState::NeedsUnlock => Self::NeedsUnlock,
             MemberState::Ready => Self::Ready,
+            MemberState::Released => Self::Released,
         }
     }
 }
@@ -582,6 +606,8 @@ pub struct FleetReadResult {
     pub roster: Arc<AccountRoster>,
     /// The vaults' secrets, for this device to open its own.
     pub secrets: Arc<FleetVaultSecrets>,
+    /// Where each vault's copies are, before this device stops holding one.
+    pub copies: Arc<FleetCopies>,
     /// Store these, and pass them back in with the next read.
     pub kept: Vec<FleetEntryRecord>,
     pub refused: Vec<FleetRefusalRecord>,
@@ -671,6 +697,7 @@ impl From<FleetRead> for FleetReadResult {
                         .map(|(device, holding)| FleetHoldingRecord {
                             device_id: device.to_vec(),
                             epoch: holding.epoch,
+                            doc_id: holding.doc_id.to_vec(),
                             has_secrets: holding.has_secrets,
                             own_head: holding.own_head.map(|head| head.to_vec()),
                             peer_heads: holding
@@ -681,6 +708,7 @@ impl From<FleetRead> for FleetReadResult {
                                     head_hash: head.to_vec(),
                                 })
                                 .collect(),
+                            released: holding.released,
                         })
                         .collect(),
                     members: vault
@@ -708,6 +736,7 @@ impl From<FleetRead> for FleetReadResult {
                 .collect(),
             people: FleetPeople::from_index(view.people),
             roster: AccountRoster::from_roster(view.roster),
+            copies: FleetCopies::new(view.devices.clone(), view.vaults.clone()),
             secrets: FleetVaultSecrets::new(view.devices, view.vaults),
             kept: fleet_read
                 .kept

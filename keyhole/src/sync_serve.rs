@@ -20,6 +20,10 @@
 //! exists. Edits are made between runs with keyhole's own verbs, which is
 //! also what puts every run behind a close and reopen.
 //!
+//! A changed KDF setting the core says to adopt without asking is adopted
+//! from the loop's save point, as a client's file-write funnel would; one
+//! that waits for the user is left waiting.
+//!
 //! Output is one line per event, for scenarios to grep: `serve: …` for what
 //! keyhole did, `activity: …` for the core's activity log, `status: …` and
 //! `node: …` whenever those change.
@@ -34,7 +38,7 @@ use keys_ffi::{
     DeviceSyncKeys, SyncActivity, SyncDirs, SyncIdentityError, SyncIdentityStore, SyncNodeStatus,
     SyncPhase, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
     SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
-    VaultSyncStatus,
+    SyncVerbError, VaultSyncStatus,
 };
 
 use crate::Session;
@@ -193,6 +197,9 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
             open.save().await?;
             println!("serve: saved");
         }
+        if session.is_some() {
+            adopt_unasked(serve, service).await?;
+        }
         if let Some(open) = &session {
             let held = open
                 .engine
@@ -223,6 +230,36 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
     Ok(())
 }
 
+/// Adopts each changed KDF setting the core says to adopt without asking,
+/// from the loop's save point (the client's file-write funnel), showing
+/// nothing: one of the account's own devices made it stronger. A failed
+/// adoption is reported; the core then has the change wait for the user.
+async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
+    let unasked: Vec<_> = service
+        .status(VAULT_ID.to_owned())?
+        .kdf_changes
+        .into_iter()
+        .filter(|change| change.adopt_without_asking)
+        .collect();
+    for change in unasked {
+        match service
+            .adopt_peer_kdf(
+                VAULT_ID.to_owned(),
+                change.owner_device_id,
+                change.hash,
+                serve.vault.to_string_lossy().into_owned(),
+            )
+            .await
+        {
+            Ok(outcome) => println!("serve: adopted kdf unasked ({outcome:?})"),
+            // Nothing was tried; the next pass tries again.
+            Err(SyncVerbError::VaultBusy) => println!("serve: vault busy, kdf adoption later"),
+            Err(error) => println!("serve: unasked kdf adoption failed ({error:?})"),
+        }
+    }
+    Ok(())
+}
+
 fn wanted(doc: Option<Vec<u8>>) -> SyncVaultWanted {
     SyncVaultWanted {
         vault_id: VAULT_ID.to_owned(),
@@ -232,7 +269,8 @@ fn wanted(doc: Option<Vec<u8>>) -> SyncVaultWanted {
 }
 
 /// A status as one greppable line: the phase (with its peer count while
-/// running), merge, publish, waiting KDF changes and problems.
+/// running), merge, publish, waiting KDF changes (and how many of them are
+/// to be adopted unasked) and problems.
 fn describe(status: &VaultSyncStatus) -> String {
     let phase = match &status.phase {
         SyncPhase::Running { peers } => {
@@ -258,10 +296,15 @@ fn describe(status: &VaultSyncStatus) -> String {
         })
         .collect();
     format!(
-        "{phase} merge={:?} publish={:?} kdf-changes={} problems=[{}]",
+        "{phase} merge={:?} publish={:?} kdf-changes={} unasked={} problems=[{}]",
         status.merge,
         status.publish,
         status.kdf_changes.len(),
+        status
+            .kdf_changes
+            .iter()
+            .filter(|change| change.adopt_without_asking)
+            .count(),
         problems.join(",")
     )
 }

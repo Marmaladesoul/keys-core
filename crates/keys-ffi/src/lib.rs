@@ -21,6 +21,7 @@ mod fleet;
 mod identity;
 mod kdf;
 mod keyfile;
+mod last_copy;
 mod merge;
 mod pairing;
 mod people;
@@ -76,6 +77,7 @@ pub use keyfile::generate_keyfile;
 /// Where a vault secrets record's fields sit, for drivers that take one
 /// apart.
 pub use keys_account::fleet::secrets::layout as vault_secrets_layout;
+pub use last_copy::{FleetCopies, FleetCopyState, FleetLastCopy, FleetOtherCopy};
 pub use merge::{
     AttachmentChoiceFfi, AttachmentChoiceKindFfi, AttachmentDeltaFfi, AttachmentDeltaKindFfi,
     ConflictCustomFieldFfi, ConflictEntrySnapshotFfi, ConflictSideFfi, DeleteEditChoiceEntryFfi,

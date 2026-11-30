@@ -112,6 +112,9 @@ impl RoundMemo {
 pub(crate) struct PendingKdf {
     pub(crate) change: PeerKdfChange,
     pub(crate) cost: KdfCostId,
+    /// How the settings were judged against the vault's when the change was
+    /// raised; adopting refuses if they would be judged otherwise now.
+    pub(crate) bounds: KdfBounds,
     /// The author and head entry that offered it, and the head's sequence.
     pub(crate) author: AuthorId,
     pub(crate) head_entry: ContentHash,
@@ -557,6 +560,7 @@ async fn adopt<T: Transport>(
     };
     let copy = pending.copy.0.clone();
     let approved = pending.cost;
+    let judged = pending.bounds.clone();
     let outcome = input
         .gate
         .call(
@@ -564,7 +568,8 @@ async fn adopt<T: Transport>(
             Trait::Engine,
             t.ingest_timeout,
             move || {
-                let outcome = engine.adopt_peer_kdf(owner, &copy, approved, &key, &vault_file);
+                let outcome =
+                    engine.adopt_peer_kdf(owner, &copy, approved, &judged, &key, &vault_file);
                 drop(key);
                 outcome
             },
@@ -574,6 +579,15 @@ async fn adopt<T: Transport>(
         report.memo.kdf_pending.remove(&owner);
         report.refuse(pending.author, pending.head_entry, owner, kind);
         Err(VerbError::AdoptRefused(kind))
+    };
+    // The copy ran the derive and didn't open (or never finished): it waits
+    // for the user from now on, so a copy that passes the own-device test
+    // can't make this device derive for it again unasked.
+    let failed = |report: &mut RoundReport, failure: MergeFailure| {
+        if let Some(waiting) = report.memo.kdf_pending.get_mut(&owner) {
+            waiting.change.adopt_without_asking = false;
+        }
+        Err(VerbError::AdoptFailed(failure))
     };
     match outcome {
         Called::Done(Ok(outcome)) => {
@@ -598,21 +612,24 @@ async fn adopt<T: Transport>(
         Called::Done(Err(IngestError::TestVaultMarkerMismatch)) => {
             refused(report, RefusalKind::TestVaultMarkerMismatch)
         }
-        // The copy now demands settings other than the ones shown: only
-        // possible if the copy isn't the one the user saw.
+        // The copy now demands settings other than the ones shown (only
+        // possible if the copy isn't the one the user saw), or the vault's
+        // own settings have changed so they'd be judged otherwise (another
+        // adoption, or a change made here): the next round raises it again,
+        // judged afresh.
         Called::Done(Err(IngestError::KdfChange(_))) => {
             report.memo.kdf_pending.remove(&owner);
             Err(VerbError::NoSuchKdfChange)
         }
         Called::Done(Err(IngestError::Closed)) => Err(VerbError::VaultLocked),
         Called::Done(Err(IngestError::VaultKeyRefused)) => {
-            Err(VerbError::AdoptFailed(MergeFailure::WrongKeyForCopy))
+            failed(report, MergeFailure::WrongKeyForCopy)
         }
-        Called::Done(Err(IngestError::Failed(code))) => {
-            Err(VerbError::AdoptFailed(MergeFailure::Engine(code)))
-        }
-        Called::Busy | Called::TimedOut => Err(VerbError::AdoptFailed(MergeFailure::TimedOut)),
-        Called::Panicked => Err(VerbError::AdoptFailed(MergeFailure::Crashed)),
+        Called::Done(Err(IngestError::Failed(code))) => failed(report, MergeFailure::Engine(code)),
+        // Another engine call held the vault, so nothing derived.
+        Called::Busy => Err(VerbError::VaultBusy),
+        Called::TimedOut => failed(report, MergeFailure::TimedOut),
+        Called::Panicked => failed(report, MergeFailure::Crashed),
     }
 }
 
@@ -1073,7 +1090,8 @@ fn ingested(
 }
 
 /// A copy demanding other KDF settings: refused if they're out of bounds or
-/// were declined, otherwise kept for the user's answer.
+/// were declined, otherwise kept for the user's answer, or for the client
+/// to adopt without asking.
 fn kdf_changed(
     peer: PeerKdf,
     offered: &Offered<'_>,
@@ -1099,6 +1117,7 @@ fn kdf_changed(
         KdfBounds::Within {
             weakens,
             exceeds_constrained,
+            ..
         } => (weakens, exceeds_constrained),
     };
     // A full list leaves the copy unasked; the device's derive budget
@@ -1118,8 +1137,10 @@ fn kdf_changed(
                 proposed: peer.proposed,
                 weakens,
                 exceeds_constrained,
+                adopt_without_asking: peer.bounds.adopts_without_asking(),
             },
             cost: peer.cost,
+            bounds: peer.bounds,
             author,
             head_entry,
             sequence: head.sequence,

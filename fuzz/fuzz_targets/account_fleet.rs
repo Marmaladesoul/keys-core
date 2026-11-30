@@ -7,8 +7,8 @@
 //! devices and a removed one, and a genuine set of records, People among
 //! them (one connected, whose invite is moot and whose later pin outranks
 //! an earlier one and a cancel, one awaiting verification, one who invited
-//! the account, and one retired), and a vault's secrets sealed for a
-//! member; the fuzzer adds
+//! the account, and one retired), a vault's secrets sealed for a member,
+//! and that member's holding of Alice's present copy; the fuzzer adds
 //! one entry, under an author it picks (a current device's, the removed
 //! device's, or no device's), whose value is one of:
 //! - its own bytes, raw or sealed under the real fleet key at an entry key
@@ -20,8 +20,9 @@
 //!
 //! Without a current device's or the account's signing key it can't make a
 //! record that counts, and a copy of the account's records counts once, so
-//! the view and the number of entries kept must stay the genuine ones, and
-//! what is kept must read back as the same view. It also feeds arbitrary
+//! the view, the last-copy guard's report and the number of entries kept
+//! must stay the genuine ones, and what is kept must read back as the same
+//! view. It also feeds arbitrary
 //! bytes to every record parser: whatever parses must write back as the
 //! same bytes, so each record has one byte form.
 
@@ -31,9 +32,9 @@ use std::sync::OnceLock;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, InviteKnock, IssuedInvite,
-    PersonId, PersonName, PersonPin, PersonRetired, PersonState, ReceivedInvite, Setting,
-    Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
+    CopyState, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, Holding, InviteKnock,
+    IssuedInvite, LastCopy, PersonId, PersonName, PersonPin, PersonRetired, PersonState,
+    ReceivedInvite, Setting, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, Invite, PairingAddress};
@@ -55,6 +56,11 @@ const RETIRED: PersonId = [0xd0; 16];
 /// When the invites run out and the pin was made: any fixed time does.
 const EXPIRES_AT: u64 = 1_800_000_000;
 const VERIFIED_AT: u64 = 1_800_000_000_000_000;
+/// Alice's present copy of the vault, which Bob says he has.
+const PRESENT: [u8; 32] = [0x51; 32];
+/// A later copy of Alice's, which Bob hasn't said he has: judged against
+/// it, Bob is behind, so an entry that made him up to date would show.
+const LATER: [u8; 32] = [0x52; 32];
 
 struct Fixture {
     identity: [u8; 32],
@@ -69,6 +75,10 @@ struct Fixture {
     /// The account's records, for the fuzzer to copy.
     account_records: Vec<FleetRecord>,
     read: FleetRead,
+    /// Alice's device id, who asks the last-copy guard.
+    alice: [u8; 32],
+    /// What the guard tells her, of her present copy and of a later one.
+    last_copy: [LastCopy; 2],
 }
 
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
@@ -257,7 +267,41 @@ fn fixture() -> &'static Fixture {
             10,
             &FleetRecord::VaultSecrets(for_bob),
         ));
+        let alice_id = alice_enrolment.device_id();
+        genuine.push(write(
+            &bob,
+            authors[1],
+            7,
+            &FleetRecord::Holding(Holding {
+                vault_id: VAULT,
+                epoch: epoch.epoch(),
+                doc_id: epoch.doc_id(),
+                has_secrets: true,
+                own_head: None,
+                peer_heads: vec![(alice_id, PRESENT)],
+                released: false,
+            }),
+        ));
         let read = read_fleet(&identity, &fleet_key, &DOC, genuine.clone());
+        let last_copy = guard(&read, &alice_id);
+        for (report, state, what) in [
+            (
+                &last_copy[0],
+                CopyState::UpToDate,
+                "Bob has Alice's present copy",
+            ),
+            (
+                &last_copy[1],
+                CopyState::Behind,
+                "Bob hasn't Alice's later copy",
+            ),
+        ] {
+            assert!(
+                matches!(report, LastCopy::Elsewhere(copies)
+                    if copies.len() == 1 && copies[0].state == state),
+                "{what}"
+            );
+        }
         assert_eq!(read.view.devices.len(), 2, "Alice and Bob are current");
         assert_eq!(
             read.view.vaults[0].members.len(),
@@ -294,8 +338,16 @@ fn fixture() -> &'static Fixture {
             genuine,
             account_records,
             read,
+            alice: alice_id,
+            last_copy,
         }
     })
+}
+
+/// What the last-copy guard tells `me` of the vault, as `read` has it, of
+/// its present copy and of a later one.
+fn guard(read: &FleetRead, me: &[u8; 32]) -> [LastCopy; 2] {
+    [PRESENT, LATER].map(|head| read.view.vaults[0].last_copy(&read.view.devices, me, &head))
 }
 
 /// Everything a read shows, the roster included. Not the spent invites: an
@@ -421,6 +473,11 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(
         read.view.people.spent_invites, fixture.read.view.people.spent_invites,
         "an entry no current device or the account signed spent an invite"
+    );
+    assert_eq!(
+        guard(&read, &fixture.alice),
+        fixture.last_copy,
+        "an entry no current device or the account signed moved the vault's copies"
     );
     assert_eq!(
         read.kept.len(),

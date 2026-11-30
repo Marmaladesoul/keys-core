@@ -21,7 +21,7 @@ use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys};
 use keys_sync::{
     AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink,
-    FileError, IdentityError, IngestError, IngestOutcome, KeyError, NodeId, NodeSecret,
+    FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId, NodeSecret,
     PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver,
     SyncService, Transport, TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine,
     VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus,
@@ -863,6 +863,14 @@ pub struct FakeEngine {
     pub ingested: Mutex<Vec<(DeviceId, Vec<u8>)>>,
     /// Each adoption: the device, the copy and the vault file it saved.
     pub adopted: Mutex<Vec<Adoption>>,
+    /// While set, an adoption derives and the copy doesn't open.
+    pub adopt_refuses_key: AtomicBool,
+    /// How many adoptions it has been asked to make.
+    pub adopt_calls: AtomicUsize,
+    /// How an adoption's settings are judged against the vault's now, if
+    /// the vault's own settings have moved: an adoption judged otherwise
+    /// when raised is refused, as a real engine refuses it.
+    pub judged_now: Mutex<Option<KdfBounds>>,
 }
 
 impl FakeEngine {
@@ -878,6 +886,9 @@ impl FakeEngine {
             closed: AtomicBool::new(false),
             ingested: Mutex::new(Vec::new()),
             adopted: Mutex::new(Vec::new()),
+            adopt_refuses_key: AtomicBool::new(false),
+            adopt_calls: AtomicUsize::new(0),
+            judged_now: Mutex::new(None),
         })
     }
 
@@ -959,6 +970,7 @@ impl VaultEngine for FakeEngine {
         owner: DeviceId,
         copy: &Path,
         approved: keys_sync::KdfCostId,
+        judged: &KdfBounds,
         _key: &VaultKey,
         vault_file: &Path,
     ) -> Result<IngestOutcome, IngestError> {
@@ -966,6 +978,17 @@ impl VaultEngine for FakeEngine {
             std::fs::read(copy).map_err(|_| IngestError::Failed(keys_sync::FailureCode(1)))?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(IngestError::Closed);
+        }
+        self.adopt_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(now) = lock(&self.judged_now).clone().filter(|now| now != judged) {
+            return Err(IngestError::KdfChange(keys_sync::PeerKdf {
+                proposed: "Argon2id".to_owned(),
+                bounds: now,
+                cost: approved,
+            }));
+        }
+        if self.adopt_refuses_key.load(Ordering::SeqCst) {
+            return Err(IngestError::VaultKeyRefused);
         }
         self.save(&bytes);
         lock(&self.adopted).push((owner, bytes, approved, vault_file.to_path_buf()));

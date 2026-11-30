@@ -186,9 +186,11 @@ fn an_honest_fleet_reads_as_written() {
     let holding = Holding {
         vault_id: VAULT,
         epoch: 1,
+        doc_id: VAULT_DOC,
         has_secrets: true,
         own_head: Some([0xaa; 32]),
         peer_heads: vec![(fleet.bob.enrolment.device_id(), [0xbb; 32])],
+        released: false,
     };
     entries.push(fleet.own(&fleet.alice, 6, &FleetRecord::Holding(holding.clone())));
     entries.push(fleet.own(
@@ -542,9 +544,11 @@ fn a_holding_counts_only_from_its_device_and_never_lists_itself() {
         FleetRecord::Holding(Holding {
             vault_id: VAULT,
             epoch: 1,
+            doc_id: VAULT_DOC,
             has_secrets: false,
             own_head: None,
             peer_heads: peers,
+            released: false,
         })
     };
     let mut entries = fleet.enrolled();
@@ -624,12 +628,23 @@ fn every_record_round_trips_through_its_byte_form() {
         FleetRecord::Holding(Holding {
             vault_id: VAULT,
             epoch: 3,
+            doc_id: VAULT_DOC,
             has_secrets: true,
             own_head: Some([9; 32]),
             peer_heads: sorted((0..MAX_PEER_HEADS).map(|_| usable_ed25519()).collect())
                 .into_iter()
                 .map(|peer| (peer, [7; 32]))
                 .collect(),
+            released: false,
+        }),
+        FleetRecord::Holding(Holding {
+            vault_id: VAULT,
+            epoch: 3,
+            doc_id: VAULT_DOC,
+            has_secrets: false,
+            own_head: None,
+            peer_heads: vec![],
+            released: true,
         }),
         FleetRecord::Setting(Setting {
             name: "retention".to_owned(),
@@ -681,18 +696,22 @@ fn only_canonical_records_are_written_or_read() {
         FleetRecord::Holding(Holding {
             vault_id: VAULT,
             epoch: 1,
+            doc_id: VAULT_DOC,
             has_secrets: false,
             own_head: None,
             peer_heads: vec![([2; 32], [0; 32]), ([1; 32], [0; 32])],
+            released: false,
         }),
         FleetRecord::Holding(Holding {
             vault_id: VAULT,
             epoch: 1,
+            doc_id: VAULT_DOC,
             has_secrets: false,
             own_head: None,
             peer_heads: (0..=MAX_PEER_HEADS)
                 .map(|i| ([u8::try_from(i).expect("small"); 32], [0; 32]))
                 .collect(),
+            released: false,
         }),
         FleetRecord::Setting(Setting {
             name: "x".to_owned(),
@@ -704,16 +723,10 @@ fn only_canonical_records_are_written_or_read() {
     }
     // Read side: an unknown holding flag, a name that isn't as the
     // sanitiser leaves it, and peers out of order.
-    let mut holding = FleetRecord::Holding(Holding {
-        vault_id: VAULT,
-        epoch: 1,
-        has_secrets: false,
-        own_head: None,
-        peer_heads: vec![],
-    })
-    .encode()
-    .expect("encodes");
-    holding[16 + 8] |= 0x80;
+    let mut holding = FleetRecord::Holding(released_holding(false))
+        .encode()
+        .expect("encodes");
+    holding[HOLDING_FLAGS] |= 0x80;
     assert_eq!(
         FleetRecord::decode(FleetKind::Holding, &holding, &identity),
         Err(RecordError::Malformed)
@@ -727,11 +740,69 @@ fn only_canonical_records_are_written_or_read() {
     );
     let mut unordered = vec![0x7a; 16];
     unordered.extend_from_slice(&1u64.to_be_bytes());
+    unordered.extend_from_slice(&VAULT_DOC);
     unordered.push(0);
     unordered.push(2);
     unordered.extend_from_slice(&[[2u8; 32], [0; 32], [1; 32], [0; 32]].concat());
     assert_eq!(
         FleetRecord::decode(FleetKind::Holding, &unordered, &identity),
+        Err(RecordError::Malformed)
+    );
+}
+
+/// Where a holding's flags byte sits: after the vault id, epoch and
+/// document id.
+const HOLDING_FLAGS: usize = 16 + 8 + 32;
+
+/// A holding of the vault at epoch 1 that names nothing, `released` or not.
+fn released_holding(released: bool) -> Holding {
+    Holding {
+        vault_id: VAULT,
+        epoch: 1,
+        doc_id: VAULT_DOC,
+        has_secrets: false,
+        own_head: None,
+        peer_heads: vec![],
+        released,
+    }
+}
+
+#[test]
+fn a_released_holding_names_nothing() {
+    let identity = kat_account().identity_public_key();
+    let released = FleetRecord::Holding(released_holding(true));
+    let bytes = released.encode().expect("a released holding encodes");
+    assert_eq!(
+        FleetRecord::decode(FleetKind::Holding, &bytes, &identity),
+        Ok(released)
+    );
+    // Written: one that still names its secrets, its own copy or a peer's.
+    let naming = [
+        Holding {
+            has_secrets: true,
+            ..released_holding(true)
+        },
+        Holding {
+            own_head: Some([9; 32]),
+            ..released_holding(true)
+        },
+        Holding {
+            peer_heads: vec![(usable_ed25519(), [0; 32])],
+            ..released_holding(true)
+        },
+    ];
+    for holding in naming {
+        assert_eq!(
+            FleetRecord::Holding(holding.clone()).encode(),
+            Err(RecordError::Invalid),
+            "{holding:?}"
+        );
+    }
+    // Read: released (4) and holding secrets (1).
+    let mut bytes = bytes;
+    bytes[HOLDING_FLAGS] = 4 | 1;
+    assert_eq!(
+        FleetRecord::decode(FleetKind::Holding, &bytes, &identity),
         Err(RecordError::Malformed)
     );
 }
@@ -1006,9 +1077,11 @@ fn a_peer_is_a_usable_key_and_only_current_devices_are_shown() {
         FleetRecord::Holding(Holding {
             vault_id: VAULT,
             epoch: 1,
+            doc_id: VAULT_DOC,
             has_secrets: true,
             own_head: None,
             peer_heads: peers,
+            released: false,
         })
     };
     assert_eq!(
@@ -1772,12 +1845,18 @@ mod vault_secrets {
     }
 
     fn holding(epoch: u64, has_secrets: bool) -> FleetRecord {
+        holding_of(epoch, doc_at(epoch), has_secrets)
+    }
+
+    fn holding_of(epoch: u64, doc_id: [u8; 32], has_secrets: bool) -> FleetRecord {
         FleetRecord::Holding(Holding {
             vault_id: VAULT,
             epoch,
+            doc_id,
             has_secrets,
             own_head: None,
             peer_heads: vec![],
+            released: false,
         })
     }
 
@@ -1913,6 +1992,11 @@ mod vault_secrets {
             Some(MemberState::NeedsUnlock)
         );
         assert_eq!(state(Some(holding(2, true))), Some(MemberState::Ready));
+        assert_eq!(
+            state(Some(holding_of(2, VAULT_DOC, true))),
+            Some(MemberState::WaitingToSync),
+            "a holding of the epoch's number on another document is of another epoch"
+        );
     }
 
     #[test]
@@ -2560,6 +2644,239 @@ mod vault_secrets {
                     )
                     .is_none()
             );
+        }
+    }
+
+    mod last_copy {
+        use super::*;
+
+        /// The copy alice has now, and one she had before it.
+        const PRESENT: HeadHash = [0x51; 32];
+        const EARLIER: HeadHash = [0x50; 32];
+
+        /// What `device` says it holds of the vault at epoch 1.
+        fn holds(
+            has_secrets: bool,
+            own_head: Option<HeadHash>,
+            peer_heads: Vec<(DeviceId, HeadHash)>,
+        ) -> FleetRecord {
+            FleetRecord::Holding(Holding {
+                vault_id: VAULT,
+                epoch: 1,
+                doc_id: VAULT_DOC,
+                has_secrets,
+                own_head,
+                peer_heads,
+                released: false,
+            })
+        }
+
+        /// Alice's fleet with `others` enrolled beside alice and bob, the
+        /// vault at epoch 1 and `members` written its secrets by alice.
+        fn vault_with(fleet: &Fleet, others: &[&Device], members: &[&Device]) -> Vec<FleetEntry> {
+            let mut entries = fleet.enrolled();
+            for device in others {
+                entries.push(fleet.own(device, 1, &FleetRecord::Enrolment(device.enrolment)));
+            }
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            for (sequence, member) in (3..).zip(members) {
+                entries.push(fleet.own(&fleet.alice, sequence, &secrets_for(member, 1)));
+            }
+            entries
+        }
+
+        fn report(fleet: &Fleet, entries: Vec<FleetEntry>) -> LastCopy {
+            let read = fleet.read(entries);
+            assert!(read.refused.is_empty(), "{:?}", read.refused);
+            read.view.vaults[0].last_copy(
+                &read.view.devices,
+                &fleet.alice.enrolment.device_id(),
+                &PRESENT,
+            )
+        }
+
+        #[test]
+        fn each_other_holder_is_up_to_date_behind_or_still_setting_up_with_last_seen() {
+            let fleet = Fleet::new();
+            let alice = fleet.alice.enrolment.device_id();
+            let [carol, dave, erin, frank] = std::array::from_fn(|_| Fleet::device(&fleet.account));
+            let mut entries = vault_with(
+                &fleet,
+                &[&carol, &dave, &erin, &frank],
+                &[&fleet.alice, &fleet.bob, &carol, &dave, &erin],
+            );
+            let alice_holds = holds(true, Some(PRESENT), vec![]);
+            entries.push(fleet.own(&fleet.alice, 20, &alice_holds));
+            entries.push(fleet.own(&fleet.bob, 21, &holds(true, None, vec![(alice, PRESENT)])));
+            entries.push(fleet.own(&fleet.bob, 22, &info(1_000)));
+            entries.push(fleet.own(&carol, 23, &holds(true, None, vec![(alice, EARLIER)])));
+            entries.push(fleet.own(&dave, 24, &holds(false, None, vec![(alice, PRESENT)])));
+            entries.push(fleet.own(&dave, 25, &info(2_000)));
+            // Erin is a member that holds nothing yet; Frank says he holds
+            // the vault but was never written its secrets.
+            entries.push(fleet.own(&erin, 26, &info(3_000)));
+            entries.push(fleet.own(&frank, 27, &holds(true, None, vec![(alice, PRESENT)])));
+
+            let mut expected = vec![
+                OtherCopy {
+                    device_id: fleet.bob.enrolment.device_id(),
+                    state: CopyState::UpToDate,
+                    last_seen: Some(1_000),
+                },
+                OtherCopy {
+                    device_id: carol.enrolment.device_id(),
+                    state: CopyState::Behind,
+                    last_seen: None,
+                },
+                OtherCopy {
+                    device_id: dave.enrolment.device_id(),
+                    state: CopyState::StillSettingUp,
+                    last_seen: Some(2_000),
+                },
+            ];
+            expected.sort_by_key(|copy| copy.device_id);
+            let read = report(&fleet, entries.clone());
+            assert_eq!(read, LastCopy::Elsewhere(expected));
+            assert!(read.up_to_date_elsewhere());
+
+            // Read back from what a reader kept, it is the same.
+            let kept = fleet.read(entries).kept;
+            assert_eq!(report(&fleet, kept), read);
+        }
+
+        #[test]
+        fn an_own_copy_that_is_the_present_copy_is_up_to_date() {
+            let fleet = Fleet::new();
+            let mut entries = vault_with(&fleet, &[], &[&fleet.alice, &fleet.bob]);
+            entries.push(fleet.own(&fleet.bob, 20, &holds(true, Some(PRESENT), vec![])));
+            assert!(report(&fleet, entries).up_to_date_elsewhere());
+        }
+
+        #[test]
+        fn only_a_head_of_this_devices_counts_as_having_its_changes() {
+            let fleet = Fleet::new();
+            let carol = Fleet::device(&fleet.account);
+            let mut entries = vault_with(&fleet, &[&carol], &[&fleet.alice, &fleet.bob, &carol]);
+            let carol_id = carol.enrolment.device_id();
+            entries.push(fleet.own(
+                &fleet.bob,
+                20,
+                &holds(true, Some(EARLIER), vec![(carol_id, PRESENT)]),
+            ));
+            let read = report(&fleet, entries);
+            assert!(!read.up_to_date_elsewhere());
+            let LastCopy::Elsewhere(copies) = read else {
+                panic!("bob holds the copy");
+            };
+            assert_eq!(copies.len(), 1);
+            assert_eq!(copies[0].state, CopyState::Behind);
+        }
+
+        #[test]
+        fn a_vault_no_other_device_holds_is_only_here() {
+            let fleet = Fleet::new();
+            let alone = vault_with(&fleet, &[], &[&fleet.alice]);
+            assert_eq!(report(&fleet, alone), LastCopy::OnlyHere);
+            // A member that holds nothing yet is no copy.
+            let pending = vault_with(&fleet, &[], &[&fleet.alice, &fleet.bob]);
+            let read = report(&fleet, pending);
+            assert_eq!(read, LastCopy::OnlyHere);
+            assert!(!read.up_to_date_elsewhere());
+        }
+
+        #[test]
+        fn a_device_that_released_the_vault_is_no_copy_until_it_holds_it_again() {
+            let fleet = Fleet::new();
+            let alice = fleet.alice.enrolment.device_id();
+            let bob = fleet.bob.enrolment.device_id();
+            let mut entries = vault_with(&fleet, &[], &[&fleet.alice, &fleet.bob]);
+            entries.push(fleet.own(&fleet.bob, 20, &holds(true, None, vec![(alice, PRESENT)])));
+            assert!(report(&fleet, entries.clone()).up_to_date_elsewhere());
+
+            // Bob lets the vault go: his latest holding says so.
+            let released = FleetRecord::Holding(Holding {
+                vault_id: VAULT,
+                epoch: 1,
+                doc_id: VAULT_DOC,
+                has_secrets: false,
+                own_head: None,
+                peer_heads: vec![],
+                released: true,
+            });
+            entries.push(fleet.own(&fleet.bob, 21, &released));
+            let read = fleet.read(entries.clone());
+            assert_eq!(
+                read.view.vaults[0].member_state(&bob),
+                Some(MemberState::Released)
+            );
+            assert_eq!(report(&fleet, entries.clone()), LastCopy::OnlyHere);
+            // Read back from what a reader kept, it is the same.
+            assert_eq!(report(&fleet, read.kept), LastCopy::OnlyHere);
+
+            // Switched on again, he writes a fresh holding.
+            entries.push(fleet.own(&fleet.bob, 22, &holds(true, None, vec![(alice, PRESENT)])));
+            let read = report(&fleet, entries);
+            assert!(read.up_to_date_elsewhere());
+        }
+
+        #[test]
+        fn a_holding_that_names_no_copy_is_no_copy() {
+            let fleet = Fleet::new();
+            let base = vault_with(&fleet, &[], &[&fleet.alice, &fleet.bob]);
+            for has_secrets in [true, false] {
+                let mut entries = base.clone();
+                entries.push(fleet.own(&fleet.bob, 20, &holds(has_secrets, None, vec![])));
+                assert_eq!(
+                    report(&fleet, entries),
+                    LastCopy::OnlyHere,
+                    "has secrets: {has_secrets}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_holding_of_another_epoch_or_document_is_no_copy() {
+            let fleet = Fleet::new();
+            let alice = fleet.alice.enrolment.device_id();
+            let base = vault_with(&fleet, &[], &[&fleet.alice, &fleet.bob]);
+            for (epoch, doc_id) in [(1, NEXT_DOC), (0, VAULT_DOC)] {
+                let mut entries = base.clone();
+                entries.push(fleet.own(
+                    &fleet.bob,
+                    20,
+                    &FleetRecord::Holding(Holding {
+                        vault_id: VAULT,
+                        epoch,
+                        doc_id,
+                        has_secrets: true,
+                        own_head: Some(PRESENT),
+                        peer_heads: vec![(alice, PRESENT)],
+                        released: false,
+                    }),
+                ));
+                assert_eq!(report(&fleet, entries), LastCopy::OnlyHere, "epoch {epoch}");
+            }
+        }
+
+        #[test]
+        fn a_removed_devices_copy_is_no_copy() {
+            let fleet = Fleet::new();
+            let alice = fleet.alice.enrolment.device_id();
+            let mut entries = vault_with(&fleet, &[], &[&fleet.alice, &fleet.bob]);
+            entries.push(fleet.own(&fleet.bob, 20, &holds(true, None, vec![(alice, PRESENT)])));
+            entries.push(
+                fleet.own(
+                    &fleet.alice,
+                    21,
+                    &FleetRecord::Tombstone(
+                        Tombstone::sign(&fleet.account, &fleet.bob.enrolment.device_id())
+                            .expect("usable id"),
+                    ),
+                ),
+            );
+            let read = fleet.read(entries);
+            let report = read.view.vaults[0].last_copy(&read.view.devices, &alice, &PRESENT);
+            assert_eq!(report, LastCopy::OnlyHere);
         }
     }
 }
