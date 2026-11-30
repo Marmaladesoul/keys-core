@@ -1078,7 +1078,8 @@ fn two_engine_history_delete_propagates() {
     // Exchange both ways (re-saving so the next pull reads reconciled state).
     let applied = engine_b
         .ingest_peer_from_kdbx(&kdbx_a, &composite(), "device-a")
-        .expect("b ingest a");
+        .expect("b ingest a")
+        .result;
     assert!(
         matches!(applied, ParkConflictsResult::Applied { .. }),
         "B must apply the history-deletion (not NoChange), got {applied:?}",
@@ -1229,7 +1230,8 @@ fn two_engine_history_quota_trim_propagates() {
     // Exchange both ways (re-saving so the next pull reads reconciled state).
     let applied = engine_b
         .ingest_peer_from_kdbx(&kdbx_a, &composite(), "device-a")
-        .expect("b ingest a");
+        .expect("b ingest a")
+        .result;
     assert!(
         matches!(applied, ParkConflictsResult::Applied { .. }),
         "B must apply the quota trim (not NoChange), got {applied:?}",
@@ -1391,7 +1393,8 @@ fn two_engine_history_created_after_fork_propagates() {
     save(&mut engine_a, &kdbx_a);
     let applied = engine_b
         .ingest_peer_from_kdbx(&kdbx_a, &composite(), "device-a")
-        .expect("b ingest a again");
+        .expect("b ingest a again")
+        .result;
     assert!(
         matches!(applied, ParkConflictsResult::Applied { .. }),
         "a history-only change must apply (and so be saved), got {applied:?}",
@@ -1615,7 +1618,8 @@ fn two_engine_adopts_peer_only_group() {
     // B ingests A — adopts the group, and the move lands in it.
     let result = engine_b
         .ingest_peer_from_kdbx(&kdbx_a, &composite(), "device-a")
-        .expect("b ingest peer");
+        .expect("b ingest peer")
+        .result;
     assert!(
         matches!(result, ParkConflictsResult::Applied { .. }),
         "adopting a peer-only group is a local change → Applied, got {result:?}",
@@ -1893,7 +1897,8 @@ fn two_engine_group_delete_propagates_and_converges() {
     // B ingests A → the group (and its cascaded entry) are removed; Applied.
     let result = engine_b
         .ingest_peer_from_kdbx(&kdbx_a, &composite(), "device-a")
-        .expect("b ingest a");
+        .expect("b ingest a")
+        .result;
     assert!(
         matches!(result, ParkConflictsResult::Applied { .. }),
         "a propagated group delete is a local change → Applied, got {result:?}",

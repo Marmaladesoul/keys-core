@@ -769,11 +769,14 @@ pub(crate) fn ingest_peer_from_kdbx(
     kdbx_path: &Path,
     composite_key: &CompositeKey,
     owner: &str,
-) -> Result<ParkConflictsResult, EngineError> {
+) -> Result<PeerCopyIngest, EngineError> {
     let bytes = std::fs::read(kdbx_path)?;
     let head = PeerHead::of(owner, &bytes);
     if head.already_applied(engine)? {
-        return Ok(ParkConflictsResult::NoChange);
+        return Ok(PeerCopyIngest {
+            result: ParkConflictsResult::NoChange,
+            settled: true,
+        });
     }
     let peer = parse_kdbx_header(bytes)?;
     ensure_same_kdf_cost(engine, &peer)?;
@@ -782,7 +785,7 @@ pub(crate) fn ingest_peer_from_kdbx(
     if ingested.fully_merged {
         head.record(engine)?;
     }
-    Ok(ingested.result)
+    Ok(ingested.into())
 }
 
 /// A peer's copy as this mirror remembers merging it: the owner it came
@@ -888,7 +891,7 @@ pub(crate) fn adopt_peer_kdf(
     ceiling: KdfCeiling,
     vault_path: &Path,
     temp_dir: Option<&Path>,
-) -> Result<ParkConflictsResult, EngineError> {
+) -> Result<PeerCopyIngest, EngineError> {
     let peer_bytes = std::fs::read(peer_path)?;
     let head = PeerHead::of(owner, &peer_bytes);
     let peer = parse_kdbx_header(peer_bytes)?;
@@ -963,7 +966,7 @@ pub(crate) fn adopt_peer_kdf(
         head.record(engine)?;
     }
     engine.emit(ChangeEvent::SaveCompleted);
-    Ok(ingested.result)
+    Ok(ingested.into())
 }
 
 /// Refuse with [`EngineError::VaultFileChanged`] unless the file at
@@ -1006,6 +1009,21 @@ fn unlock_kdbx(
         .map_err(|e| crate::error::unlock_failure("unlock disk kdbx", &e))
 }
 
+/// What merging one peer's copy did: its merge result, and whether the
+/// copy is settled — this mirror holds everything it carries, so it needn't
+/// be offered again.
+///
+/// A copy is unsettled when its merge held a conflict for the user (the
+/// peer's value lives only in the conflict rows, which dismissing the badge
+/// drops) or met a classify verdict this build doesn't know. A held
+/// conflict changes nothing else, so such a merge can answer
+/// [`ParkConflictsResult::NoChange`] and still leave its copy unsettled.
+#[derive(Debug, Clone)]
+pub struct PeerCopyIngest {
+    pub result: ParkConflictsResult,
+    pub settled: bool,
+}
+
 /// What [`ingest_kdbx_as_owner`] did with one copy.
 struct OwnerIngest {
     result: ParkConflictsResult,
@@ -1015,6 +1033,15 @@ struct OwnerIngest {
     /// conflict rows, which dismissing the badge drops, and an unrecognised
     /// verdict leaves its entry for a build that understands it.
     fully_merged: bool,
+}
+
+impl From<OwnerIngest> for PeerCopyIngest {
+    fn from(ingested: OwnerIngest) -> Self {
+        Self {
+            result: ingested.result,
+            settled: ingested.fully_merged,
+        }
+    }
 }
 
 fn ingest_kdbx_as_owner(

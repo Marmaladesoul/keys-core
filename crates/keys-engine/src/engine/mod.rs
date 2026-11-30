@@ -1182,7 +1182,10 @@ impl Engine {
     /// key derivation: the mirror records them (per owner, by SHA-256) once
     /// a merge takes all they hold, parking no conflict, and loses the
     /// record when rebuilt or re-ingested from its vault file, which must
-    /// merge each peer again.
+    /// merge each peer again. Whether a merge took all they hold is the
+    /// answer's [`PeerCopyIngest::settled`](crate::PeerCopyIngest::settled):
+    /// a merge that only held a conflict answers `NoChange` with its copy
+    /// unsettled.
     ///
     /// # Errors
     ///
@@ -1200,7 +1203,7 @@ impl Engine {
         kdbx_path: &Path,
         composite_key: &CompositeKey,
         owner: &str,
-    ) -> Result<ParkConflictsResult, EngineError> {
+    ) -> Result<crate::reconcile::PeerCopyIngest, EngineError> {
         reconcile::ingest_peer_from_kdbx(self, kdbx_path, composite_key, owner)
     }
 
@@ -1253,7 +1256,7 @@ impl Engine {
         ceiling: crate::kdf_cost::KdfCeiling,
         vault_path: &Path,
         temp_dir: Option<&Path>,
-    ) -> Result<ParkConflictsResult, EngineError> {
+    ) -> Result<crate::reconcile::PeerCopyIngest, EngineError> {
         reconcile::adopt_peer_kdf(
             self,
             kdbx_path,

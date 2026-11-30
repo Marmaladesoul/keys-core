@@ -217,7 +217,8 @@ fn peer_blob_ingest_refuses_a_different_vault() {
 
     let result = f
         .engine
-        .ingest_peer_from_kdbx(&blob, &composite(), "peer-device");
+        .ingest_peer_from_kdbx(&blob, &composite(), "peer-device")
+        .map(|ingested| ingested.result);
 
     assert_identity_mismatch(result, f.root, stranger_root);
     assert_eq!(mirror_state(&f.engine), before);
