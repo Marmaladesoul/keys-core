@@ -2386,8 +2386,8 @@ mod vault_secrets {
             entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
             // Alice's genuine record for Bob, written as the copier's own.
             let alices = sealed_for(&fleet, &fleet.bob, TICKET);
-            entries.push(fleet.own(&copier, 3, &FleetRecord::VaultSecrets(alices)));
-            let read = fleet.read(entries);
+            entries.push(fleet.own(&copier, 3, &FleetRecord::VaultSecrets(alices.clone())));
+            let read = fleet.read(entries.clone());
             assert_eq!(sealers(&read, &fleet.bob), [copier.enrolment.device_id()]);
             let devices = &read.view.devices;
             let vault = &read.view.vaults[0];
@@ -2403,6 +2403,16 @@ mod vault_secrets {
                     .map(|key| *key),
                 Err(KeyfileKeyRefused::NothingOpens)
             );
+            // The same record, written by Alice herself, opens.
+            entries.push(fleet.own(&fleet.alice, 4, &FleetRecord::VaultSecrets(alices)));
+            let read = fleet.read(entries);
+            let vault = &read.view.vaults[0];
+            let ticket = vault.open_ticket(
+                &read.view.devices,
+                fleet.bob.keys.sync_keys(),
+                write_document,
+            );
+            assert_eq!(ticket.as_deref().map(Vec::as_slice), Some(TICKET));
         }
 
         /// A read of a vault whose secrets for Bob at epoch 1 Alice and

@@ -27,16 +27,17 @@ witness       fleet current - false false
 # record as the sealer, so only the associated data keeps that sealer's
 # envelopes for a member at their vault, document and epoch (the first two
 # queries fail without it). It also names the sealer, which is what stops a
-# compromised device enrolled with an honest device's vault key re-signing
-# that device's envelopes as its own (the last two fail without it).
+# device with an attacker-held signing key, enrolled under an honest
+# device's vault key, re-signing that device's envelopes as its own (the
+# last two fail without it).
 secrecy       fleet noaad   - true true
 authenticity  fleet noaad   - false false false false
 
 # Secrecy doesn't rest on the sender's key. Without it, a thief of a
 # sealer's signing key can seal secrets of its own as from that sealer (the
 # first two fail). The sealer named in the associated data still stops a
-# compromised device re-signing an honest device's envelope as its own (the
-# last two hold); with neither, every query fails.
+# device with an attacker-held signing key re-signing an honest device's
+# envelope as its own (the last two hold); with neither, every query fails.
 secrecy       fleet base    - true true
 authenticity  fleet base    - false false true true
 authenticity  fleet none    - false false false false

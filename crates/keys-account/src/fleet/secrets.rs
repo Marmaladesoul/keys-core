@@ -166,8 +166,9 @@ impl VaultSecrets {
     /// authorise, for that named device: never seal because a device is
     /// listed as a member or says it is waiting, since both are what that
     /// device itself wrote. Nor because this device's own records seem to
-    /// name it, since a thief of this device's signing key can write as it:
-    /// the user's choice of devices is kept locally, or confirmed again.
+    /// name it, since a thief of this device's signing key can write as it,
+    /// nor by a device's name, which any current device can set: the user's
+    /// choice of devices is kept on the device, by device id.
     ///
     /// # Errors
     /// [`SealSecretsError::Ticket`] if `ticket` isn't a document ticket that

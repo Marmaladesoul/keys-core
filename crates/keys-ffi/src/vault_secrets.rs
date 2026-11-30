@@ -92,12 +92,15 @@ impl FleetVaultSecrets {
     /// user has chosen to put the vault on that named device. Never seal
     /// because a device is listed as a member or shows as waiting: a
     /// member's state, and its holdings, are what that device itself wrote,
-    /// so a device with the account's signing key (a stolen one, say) can
-    /// list itself and claim them. Records this device seems to have
+    /// so an enrolled device's signing key (a stolen device's, say) is
+    /// enough to list it and claim them. Records this device seems to have
     /// written are no better a source, since a thief of its signing key can
-    /// write as it. So the devices a vault is on are the client's own
-    /// record of what the user chose, kept on this device, or the user
-    /// confirms each named device again, at a re-key as at first.
+    /// write as it. So the devices a vault is on, at a re-key as at first,
+    /// are the client's own record of what the user chose, kept on this
+    /// device by device id. A device's name in the fleet is any current
+    /// device's word (the latest wins), so a stolen device can take
+    /// another's name: show a name as a claim, and never pick the devices to
+    /// seal to by name alone.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`],
