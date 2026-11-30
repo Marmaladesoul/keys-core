@@ -637,8 +637,9 @@ impl SyncService {
     /// funnel. If the vault's own settings have changed since the change was
     /// raised, it is refused (`NoSuchKdfChange`) and raised again, judged
     /// afresh. [`SyncVerbError::VaultBusy`] means nothing was tried, so
-    /// adopt it again later; an unasked adoption that fails in any other
-    /// way clears the change's mark, and it then waits for the user.
+    /// adopt it again later; an unasked adoption that fails after the derive
+    /// ran ([`SyncVerbError::AdoptFailed`]) clears the change's mark, and it
+    /// then waits for the user.
     ///
     /// # Errors
     /// [`SyncVerbError`].
