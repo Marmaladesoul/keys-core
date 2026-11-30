@@ -44,6 +44,13 @@ updates:
       - dependency-name: "aes-gcm"
       - dependency-name: "rusqlite"
       - dependency-name: "notify"
+      # HPKE seals a vault's ticket and keyfile key to each member device.
+      # hpke is pinned exactly and its whole compiled path (with x25519-dalek
+      # and hkdf beneath it) was source-reviewed at the pinned versions; any
+      # move is a fresh review, never an auto-bump.
+      - dependency-name: "hpke"
+      - dependency-name: "x25519-dalek"
+      - dependency-name: "hkdf"
       # base64 decodes untrusted vault bytes. 0.23 is a breaking 0.x release
       # that also turns on new unsafe SIMD decode engines by default
       # (`simd-unsafe`); adopt it deliberately, with the feature decision

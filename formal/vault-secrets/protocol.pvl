@@ -1,0 +1,115 @@
+(* A vault's secrets sealed by a holding device for each member, as
+   keys-account's fleet::secrets and keys-pairing's vault_seal build them.
+
+   One account, its identity key private. Any number of honest devices,
+   enrolled by the account; any number of compromised ones, also enrolled,
+   whose every key the attacker holds (a member that leaked, a device lost
+   or not yet removed, an insider); and any number of honest devices whose
+   sync keys leaked but whose vault key didn't (a device taken after its
+   first unlock: its signing and relay keys work while it is locked, its
+   vault key is behind the app's unlock), which go on sealing and opening
+   as honest devices do. And any number of devices enrolled with an honest
+   device's relay and vault public keys under a signing key the attacker
+   holds (nothing refuses two enrolments that share a key), which can't
+   seal as that device but can re-sign its records. Any number of
+   vault epochs, each with
+   a fresh document, write ticket and keyfile, signed by the account, for a
+   vault id the attacker picks, so one vault can have many epochs. Any
+   honest device may seal any epoch's secrets for any enrolled device the
+   attacker names, compromised ones included. A member opens a record from
+   the network: it checks the sealer's enrolment, the sealer's signature,
+   that the record names it, and that the account signed that epoch of
+   that vault with the record's document, then opens the
+   ticket with its relay key and the keyfile with its vault key, each as
+   from the sealer's vault key. The network is transport-fleet.pvl's. *)
+
+free ska: sigkey [private].
+
+table honest(spkey, sigkey, skey, skey).
+table epochs(bitstring, bitstring, bitstring, bitstring, bitstring).
+
+event Compromised(spkey).
+event SyncLeaked(spkey).
+(* A device enrolled under another's (the second) relay and vault keys. It
+   is excused only where the device it copies leaked. *)
+event Copier(spkey, spkey).
+event EpochSecrets(bitstring, bitstring, bitstring, bitstring).
+event SealedTo(spkey, bitstring, bitstring, spkey, bitstring, bitstring).
+event AcceptedTicket(spkey, spkey, bitstring, bitstring, bitstring).
+event AcceptedKeyfile(spkey, spkey, bitstring, bitstring, bitstring).
+
+let HonestDevice =
+  new sk: sigkey; new rk: skey; new vk: skey;
+  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  out(net, (cert, sign(ska, cert)));
+  insert honest(spk(sk), sk, rk, vk).
+
+let CompromisedDevice =
+  new sk: sigkey; new rk: skey; new vk: skey;
+  event Compromised(spk(sk));
+  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  out(net, (cert, sign(ska, cert)));
+  out(net, (sk, rk, vk)).
+
+let SyncLeakedDevice =
+  new sk: sigkey; new rk: skey; new vk: skey;
+  event SyncLeaked(spk(sk));
+  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  out(net, (cert, sign(ska, cert)));
+  insert honest(spk(sk), sk, rk, vk);
+  out(net, (sk, rk)).
+
+let CopierDevice =
+  get honest(hid, hsk, hrk, hvk) in
+  new sk: sigkey;
+  event Copier(spk(sk), hid);
+  let cert = enrolment(spk(sk), exp(g, hrk), exp(g, hvk)) in
+  out(net, (cert, sign(ska, cert)));
+  out(net, sk).
+
+(* A re-key or a vault's creation: a user-present act, so the account key
+   signs the epoch. *)
+let Epoch =
+  in(net, v: bitstring);
+  new doc: bitstring; new e: bitstring; new ticket: bitstring; new keyfile: bitstring;
+  event EpochSecrets(v, e, ticket, keyfile);
+  let statement = epochOf(v, doc, e) in
+  out(net, (statement, sign(ska, statement)));
+  insert epochs(v, doc, e, ticket, keyfile).
+
+letfun sealed(sender: skey, recipient: G, info: bitstring, aad: bitstring, m: bitstring) =
+  new ephemeral: skey;
+  (exp(g, ephemeral), aenc(sealKey(ephemeral, sender, recipient, info), aad, m)).
+
+let Seal =
+  get honest(sid, ssk, srk, svk) in
+  get epochs(v, doc, e, ticket, keyfile) in
+  in(net, (cert: bitstring, certSig: bitstring));
+  if verify(spk(ska), cert, certSig) then
+  let enrolment(member, relay, vault) = cert in
+  let aad = aadFor(v, doc, e, sid, member) in
+  let (encT: G, ctT: bitstring) = sealed(svk, relay, infoTicket, aad, ticket) in
+  let (encK: G, ctK: bitstring) = sealed(svk, vault, infoKeyfile, aad, keyfile) in
+  event SealedTo(sid, v, e, member, ticket, keyfile);
+  let record = secretsRecord(v, doc, member, e, encK, ctK, encT, ctT) in
+  out(net, (record, sign(ssk, record))).
+
+let Open =
+  get honest(me, msk, mrk, mvk) in
+  in(net, (record: bitstring, recordSig: bitstring, cert: bitstring, certSig: bitstring,
+           statement: bitstring, statementSig: bitstring));
+  if verify(spk(ska), cert, certSig) then
+  let enrolment(sealer, sealerRelay, sealerVault) = cert in
+  if verify(sealer, record, recordSig) then
+  let secretsRecord(v, doc, =me, e, encK, ctK, encT, ctT) = record in
+  if verify(spk(ska), statement, statementSig) then
+  let epochOf(=v, =doc, =e) = statement in
+  let aad = aadFor(v, doc, e, sealer, me) in
+  let ticket = adec(openKey(mrk, sealerVault, encT, infoTicket), aad, ctT) in
+  event AcceptedTicket(me, sealer, v, e, ticket);
+  let keyfile = adec(openKey(mvk, sealerVault, encK, infoKeyfile), aad, ctK) in
+  event AcceptedKeyfile(me, sealer, v, e, keyfile).
+
+let World =
+  out(net, spk(ska));
+  (!HonestDevice | !CompromisedDevice | !SyncLeakedDevice | !CopierDevice | !Epoch | !Seal | !Open).

@@ -30,6 +30,7 @@ mod sync_service;
 mod test_vault;
 mod totp;
 mod vault_create;
+mod vault_secrets;
 
 pub use account::{
     AccountFfiError, AccountRoster, DeviceEnrolmentRecord, DeviceSyncKeys, DeviceVaultKey,
@@ -62,9 +63,9 @@ pub use engine_types::{
 pub use error::VaultError;
 pub use fleet::{
     FleetDeviceInfo, FleetDeviceRecord, FleetEntryRecord, FleetHoldingRecord, FleetKey,
-    FleetReadResult, FleetRecordInput, FleetRefusal, FleetRefusalRecord, FleetSettingRecord,
-    FleetVaultLook, FleetVaultRecord, PeerHead, SealedFleetEntry, fleet_entry_max_bytes,
-    fleet_entry_to_fetch, fleet_last_seen_due, read_fleet,
+    FleetMemberState, FleetReadResult, FleetRecordInput, FleetRefusal, FleetRefusalRecord,
+    FleetSettingRecord, FleetVaultLook, FleetVaultMember, FleetVaultRecord, PeerHead,
+    SealedFleetEntry, fleet_entry_max_bytes, fleet_entry_to_fetch, fleet_last_seen_due, read_fleet,
 };
 pub use identity::{VaultIdentityVerdict, verify_vault_identity};
 pub use kdf::{
@@ -72,6 +73,9 @@ pub use kdf::{
     read_kdbx_kdf, set_kdf_ceiling,
 };
 pub use keyfile::generate_keyfile;
+/// Where a vault secrets record's fields sit, for drivers that take one
+/// apart.
+pub use keys_account::fleet::secrets::layout as vault_secrets_layout;
 pub use merge::{
     AttachmentChoiceFfi, AttachmentChoiceKindFfi, AttachmentDeltaFfi, AttachmentDeltaKindFfi,
     ConflictCustomFieldFfi, ConflictEntrySnapshotFfi, ConflictSideFfi, DeleteEditChoiceEntryFfi,
@@ -108,6 +112,7 @@ pub use totp::{
     totp_parse_keepassxc, totp_parse_uri, totp_progress, totp_seconds_remaining,
 };
 pub use vault_create::{create_vault, create_vault_deterministic};
+pub use vault_secrets::FleetVaultSecrets;
 
 uniffi::setup_scaffolding!();
 

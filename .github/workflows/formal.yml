@@ -7,7 +7,8 @@
 # build takes about a minute; the models take a few minutes of CPU, spread
 # across the runner's cores.
 #
-# Runs when the models or the pairing crate they describe change, and weekly.
+# Runs when the models, the pairing crate or keys-account's fleet records
+# they describe change, and weekly.
 # It proves the models, not that the Rust conforms to them: a change to the
 # crate's messages, transcript or acceptance order must change the model in
 # the same pull request, and review is what checks that it did.
@@ -20,12 +21,14 @@ on:
     paths:
       - "formal/**"
       - "crates/keys-pairing/**"
+      - "crates/keys-account/src/fleet/**"
       - ".github/workflows/formal.yml"
   pull_request:
     branches: [main]
     paths:
       - "formal/**"
       - "crates/keys-pairing/**"
+      - "crates/keys-account/src/fleet/**"
       - ".github/workflows/formal.yml"
   schedule:
     - cron: "17 4 * * 1"

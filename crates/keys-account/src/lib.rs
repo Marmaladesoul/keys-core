@@ -27,6 +27,7 @@ pub mod enrolment;
 pub mod fleet;
 pub mod recovery_code;
 pub mod statement;
+mod ticket;
 pub mod vault_head;
 
 #[cfg(test)]

@@ -28,7 +28,7 @@ use keys_account::DeviceEnrolment;
 use keys_account::fleet::record::VAULT_ID_BYTES;
 use keys_account::fleet::{
     self, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, FleetRefused, Holding,
-    RecordError, SealError, Setting, Tombstone, VaultEpoch, VaultLook,
+    MemberState, RecordError, SealError, Setting, Tombstone, VaultEpoch, VaultLook,
 };
 use keys_account::statement::FleetKind;
 use keys_pairing as kp;
@@ -39,6 +39,7 @@ use crate::account::{
 };
 use crate::pairing::PairingAccountKeys;
 use crate::people::{FleetInviteKnock, FleetPeople, PersonInput};
+use crate::vault_secrets::FleetVaultSecrets;
 
 impl From<RecordError> for AccountFfiError {
     fn from(error: RecordError) -> Self {
@@ -59,7 +60,7 @@ impl From<SealError> for AccountFfiError {
     }
 }
 
-fn vault_id(bytes: &[u8]) -> Result<[u8; VAULT_ID_BYTES], AccountFfiError> {
+pub(crate) fn vault_id(bytes: &[u8]) -> Result<[u8; VAULT_ID_BYTES], AccountFfiError> {
     bytes
         .try_into()
         .map_err(|_| AccountFfiError::InvalidVaultIdLength)
@@ -176,6 +177,9 @@ pub enum FleetRecordInput {
     Tombstone { tombstone: Vec<u8> },
     /// From [`PairingAccountKeys::sign_vault_epoch`].
     VaultEpoch { vault_epoch: Vec<u8> },
+    /// A vault's secrets for a member, from
+    /// [`crate::FleetVaultSecrets::seal_for`].
+    VaultSecrets { secrets: Vec<u8> },
     /// What this device says about itself. Times in microseconds since the
     /// Unix epoch; `platform` a lower-case identifier such as `macos`.
     DeviceInfo {
@@ -247,6 +251,9 @@ impl FleetRecordInput {
             }
             Self::VaultEpoch { vault_epoch } => {
                 FleetRecord::decode(FleetKind::VaultEpoch, &vault_epoch, identity)?
+            }
+            Self::VaultSecrets { secrets } => {
+                FleetRecord::decode(FleetKind::VaultSecrets, &secrets, identity)?
             }
             Self::DeviceInfo {
                 platform,
@@ -437,6 +444,43 @@ pub struct FleetHoldingRecord {
     pub peer_heads: Vec<PeerHead>,
 }
 
+/// Where a member stands with a vault, from what it says it holds at the
+/// vault's current epoch: the member device's own claim. An honest device's
+/// state is true, but a current device can list itself and claim any of
+/// them, so a state is never a reason to seal to a device or to trust it.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetMemberState {
+    /// It says nothing about the current epoch yet: it hasn't synced the
+    /// vault since it was switched on, or since a re-key.
+    WaitingToSync,
+    /// It says it holds the current epoch's copy but not its keyfile: it
+    /// relays the vault, and can open it once the app is next unlocked
+    /// there.
+    NeedsUnlock,
+    /// It says it holds the current epoch and can open it.
+    Ready,
+}
+
+impl From<MemberState> for FleetMemberState {
+    fn from(state: MemberState) -> Self {
+        match state {
+            MemberState::WaitingToSync => Self::WaitingToSync,
+            MemberState::NeedsUnlock => Self::NeedsUnlock,
+            MemberState::Ready => Self::Ready,
+        }
+    }
+}
+
+/// A member of a vault: a device a current device has written the vault's
+/// secrets at its current epoch.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct FleetVaultMember {
+    pub device_id: Vec<u8>,
+    /// The devices that wrote it the secrets, in ascending order.
+    pub sealers: Vec<Vec<u8>>,
+    pub state: FleetMemberState,
+}
+
 /// A vault in the account's index.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct FleetVaultRecord {
@@ -447,6 +491,9 @@ pub struct FleetVaultRecord {
     pub doc_id: Vec<u8>,
     pub look: Option<FleetVaultLook>,
     pub holdings: Vec<FleetHoldingRecord>,
+    /// The vault's members, in ascending order of device id: the devices
+    /// written its secrets at its current epoch.
+    pub members: Vec<FleetVaultMember>,
 }
 
 /// One of the account's settings.
@@ -533,6 +580,8 @@ pub struct FleetReadResult {
     pub people: Arc<FleetPeople>,
     /// The current devices as a roster, for vault documents' heads.
     pub roster: Arc<AccountRoster>,
+    /// The vaults' secrets, for this device to open its own.
+    pub secrets: Arc<FleetVaultSecrets>,
     /// Store these, and pass them back in with the next read.
     pub kept: Vec<FleetEntryRecord>,
     pub refused: Vec<FleetRefusalRecord>,
@@ -634,6 +683,19 @@ impl From<FleetRead> for FleetReadResult {
                                 .collect(),
                         })
                         .collect(),
+                    members: vault
+                        .members
+                        .iter()
+                        .map(|member| FleetVaultMember {
+                            device_id: member.device_id.to_vec(),
+                            sealers: member
+                                .sealed
+                                .iter()
+                                .map(|(sealer, _)| sealer.to_vec())
+                                .collect(),
+                            state: vault.state_of(member).into(),
+                        })
+                        .collect(),
                 })
                 .collect(),
             settings: view
@@ -646,6 +708,7 @@ impl From<FleetRead> for FleetReadResult {
                 .collect(),
             people: FleetPeople::from_index(view.people),
             roster: AccountRoster::from_roster(view.roster),
+            secrets: FleetVaultSecrets::new(view.devices, view.vaults),
             kept: fleet_read
                 .kept
                 .into_iter()
