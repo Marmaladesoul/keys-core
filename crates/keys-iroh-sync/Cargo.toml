@@ -41,7 +41,7 @@ iroh-blobs = "0.103.1"
 # written by iroh-docs 0.94 to 0.98, which this crate never used, and it
 # would leave a copy of the docs store, secret keys included, beside it.
 iroh-docs = { version = "0.101", default-features = false, features = ["metrics", "rpc", "fs-store"] }
-iroh-gossip = "0.102"
+iroh-gossip = "0.101"
 # Held below noq 1.3, which holds iroh and iroh-relay at 1.1 with it.
 # noq 1.3 (noq#794) makes `read_to_end` on a stream already read
 # to its end return ClosedStream, and iroh-docs 0.101 ends every sync

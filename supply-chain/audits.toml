@@ -13,6 +13,12 @@ criteria = "safe-to-deploy"
 delta = "0.22.1 -> 0.23.1"
 notes = "Published package diff reviewed by two independent reviewers; full non-test diff read including the new src/engine/simd.rs (AVX2 and NEON intrinsics, bounds-guarded, lookup tables checked against both alphabets); matches tag v0.23.1. The STANDARD and URL_SAFE engines stay scalar; SIMD engines are opt-in by type."
 
+[[audits.blake3]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.8.5 -> 1.8.7"
+notes = "Two independent reviews of the published diff: drops the arrayref dependency (macros replaced with safe slice conversions, offsets checked), build.rs directive syntax only, mmap path rewrite behind the unused mmap feature. Hash output and constant-time Hash equality unchanged; package matches upstream tag 1.8.7."
+
 [[audits.cesu8]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -264,6 +270,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.1.253 -> 2.1.254"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream addr-rs/psl at the v2.1.254 tag, same publisher. Data-only: five private-section suffixes added (crbts.app, {app,cdn,fn,go}.amba.host), matcher regenerated with renumbered helpers only. No build script, unsafe (forbid_unsafe), I/O or dependency changes."
+
+[[audits.psl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.1.254 -> 2.1.255"
+notes = "Two independent reviews of the published diff: Public Suffix List data refresh (26 private-section rules added, 2 removed, all traced to upstream publicsuffix/list) and the regenerated match table. No code, build script or dependency changes; package matches upstream commit."
 
 [[audits.quick-xml]]
 who = "Marmalade Soul"
