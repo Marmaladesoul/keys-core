@@ -44,6 +44,7 @@ mod node;
 mod pairing;
 mod policy;
 mod sync_transport;
+mod ticket;
 
 pub use diagnostics::{
     DIAGNOSTIC_LOG_FILTER, DIAGNOSTIC_LOG_ROTATE_BYTES, ROTATED_LOG_SUFFIX, enable_diagnostic_log,
@@ -65,3 +66,4 @@ pub use pairing::{
 };
 pub use policy::DownloadPolicy;
 pub use sync_transport::{IrohBinder, IrohTransport};
+pub use ticket::write_ticket_document;

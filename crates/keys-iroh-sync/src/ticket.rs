@@ -1,0 +1,50 @@
+//! What a document ticket gives access to.
+
+use iroh_docs::{Capability, DocTicket};
+
+/// The id of the document `ticket` gives write access to, or `None` if it
+/// isn't a document ticket or gives read access only.
+#[must_use]
+pub fn write_ticket_document(ticket: &[u8]) -> Option<[u8; 32]> {
+    let ticket: DocTicket = std::str::from_utf8(ticket).ok()?.parse().ok()?;
+    match ticket.capability {
+        Capability::Write(secret) => Some(secret.id().to_bytes()),
+        Capability::Read(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::{EndpointAddr, SecretKey};
+    use iroh_docs::NamespaceSecret;
+
+    use super::*;
+
+    fn ticket(capability: Capability) -> Vec<u8> {
+        let peer = SecretKey::from_bytes(&[1; 32]).public();
+        DocTicket::new(capability, vec![EndpointAddr::new(peer)])
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn a_write_ticket_gives_its_document() {
+        let secret = NamespaceSecret::from_bytes(&[7; 32]);
+        let id = secret.id().to_bytes();
+        assert_eq!(
+            write_ticket_document(&ticket(Capability::Write(secret))),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn a_read_ticket_or_anything_else_gives_none() {
+        let secret = NamespaceSecret::from_bytes(&[7; 32]);
+        assert_eq!(
+            write_ticket_document(&ticket(Capability::Read(secret.id()))),
+            None
+        );
+        assert_eq!(write_ticket_document(b"docaaaa"), None);
+        assert_eq!(write_ticket_document(&[0xff, 0xfe]), None);
+    }
+}

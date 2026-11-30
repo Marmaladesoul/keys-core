@@ -1,0 +1,48 @@
+(* Symbolic primitives for the vault secrets models.
+
+   Perfect cryptography, no lengths: X25519 as an abstract Diffie-Hellman
+   group with one equation, Ed25519 as a perfect signature, AES-256-GCM as a
+   perfect AEAD and HPKE's key schedule as one perfect KDF over everything
+   RFC 9180 feeds it. See ../README.md for what that leaves out. *)
+
+(* ─── X25519 ──────────────────────────────────────────────────────────── *)
+
+type skey.
+type G.
+const g: G.
+fun exp(G, skey): G.
+equation forall x: skey, y: skey; exp(exp(g, x), y) = exp(exp(g, y), x).
+(* What base mode puts where auth mode has the sender's DH and key. *)
+const absent: G.
+
+(* ─── Ed25519 ─────────────────────────────────────────────────────────── *)
+
+type sigkey.
+type spkey.
+fun spk(sigkey): spkey.
+fun sign(sigkey, bitstring): bitstring.
+reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
+
+(* ─── HPKE: one KDF over the key schedule's inputs, then the AEAD ─────── *)
+
+type aeadkey.
+(* key = KDF(DH(eph), DH(static), enc, pkR, pkS, info) *)
+fun kdf(G, G, G, G, G, bitstring): aeadkey.
+fun aenc(aeadkey, bitstring, bitstring): bitstring.
+reduc forall k: aeadkey, a: bitstring, m: bitstring; adec(k, a, aenc(k, a, m)) = m.
+
+(* The two HPKE infos (keys-pairing vault_seal::SealedSecret). *)
+const infoTicket: bitstring.
+const infoKeyfile: bitstring.
+
+(* ─── what the account and its devices sign ───────────────────────────── *)
+
+(* Each is a statement of its own label, so none reads as another. *)
+fun enrolment(spkey, G, G): bitstring [data].
+fun epochOf(bitstring, bitstring, bitstring): bitstring [data].
+(* vault, document, member, epoch, then the two envelopes. *)
+fun secretsRecord(bitstring, bitstring, spkey, bitstring, G, bitstring, G, bitstring): bitstring [data].
+(* The associated data an envelope binds: vault, document, epoch, sealer,
+   member. *)
+fun boundTo(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
+const nothingBound: bitstring.

@@ -5,7 +5,8 @@
 //! whoever writes them: an enrolment, a tombstone, a vault epoch, a
 //! Person's pin and a Person's retirement. The rest are a device's word and
 //! count only from a current device under its own author ([`super::read`]).
-//! The People index's records are in [`super::people`].
+//! The People index's records are in [`super::people`], a vault's secrets
+//! for a member in [`super::secrets`].
 //!
 //! Every record has a **slot**, what it is about: its kind and its subject
 //! (a device id, a vault id, a setting's name, or nothing for what a device
@@ -32,6 +33,7 @@ use crate::vault_head::CONTENT_HASH_BYTES;
 use super::people::{
     IssuedInvite, PERSON_ID_BYTES, PersonName, PersonPin, PersonRetired, ReceivedInvite,
 };
+use super::secrets::VaultSecrets;
 
 /// A device's id in the account: its signing public key.
 pub type DeviceId = [u8; PUBLIC_KEY_BYTES];
@@ -58,8 +60,8 @@ const ACCOUNT_FIELDS_VERSION: u8 = 1;
 const HOLDS_SECRETS: u8 = 1;
 const HAS_OWN_HEAD: u8 = 2;
 /// A variable field's length prefix.
-const LENGTH_BYTES: usize = 2;
-const EPOCH_BYTES: usize = 8;
+pub(super) const LENGTH_BYTES: usize = 2;
+pub(super) const EPOCH_BYTES: usize = 8;
 const COLOUR_BYTES: usize = 3;
 
 // Every record's longest byte form fits in a statement.
@@ -208,6 +210,33 @@ impl VaultEpoch {
         self.epoch
     }
 
+    /// Reads an epoch's byte form, as [`FleetRecord::encode`] writes it, and
+    /// checks it is signed by the account whose identity key is `identity`.
+    ///
+    /// # Errors
+    /// [`RecordError::Malformed`] if it isn't a vault epoch's byte form,
+    /// [`RecordError::NotAccountSigned`] if the account didn't sign it.
+    pub fn open(bytes: &[u8], identity: &[u8; PUBLIC_KEY_BYTES]) -> Result<Self, RecordError> {
+        Self::read(&mut Reader(bytes), identity)
+    }
+
+    fn read(
+        reader: &mut Reader<'_>,
+        identity: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, RecordError> {
+        let epoch = Self {
+            vault_id: reader.array()?,
+            doc_id: reader.array()?,
+            epoch: reader.u64()?,
+            signature: reader.array()?,
+        };
+        reader.finish()?;
+        if !epoch.verify(identity) {
+            return Err(RecordError::NotAccountSigned);
+        }
+        Ok(epoch)
+    }
+
     fn verify(&self, identity: &[u8; PUBLIC_KEY_BYTES]) -> bool {
         with_epoch_fields(&self.vault_id, &self.doc_id, self.epoch, |fields| {
             SignedStatement::VaultEpoch.verify(identity, fields, &self.signature)
@@ -301,6 +330,7 @@ pub enum FleetRecord {
     PersonName(PersonName),
     IssuedInvite(IssuedInvite),
     ReceivedInvite(ReceivedInvite),
+    VaultSecrets(VaultSecrets),
 }
 
 impl FleetRecord {
@@ -320,6 +350,7 @@ impl FleetRecord {
             Self::PersonName(_) => FleetKind::PersonName,
             Self::IssuedInvite(_) => FleetKind::IssuedInvite,
             Self::ReceivedInvite(_) => FleetKind::ReceivedInvite,
+            Self::VaultSecrets(_) => FleetKind::VaultSecrets,
         }
     }
 
@@ -362,6 +393,13 @@ impl FleetRecord {
             Self::ReceivedInvite(received) => {
                 slot.extend_from_slice(&received.person_id);
                 slot.extend_from_slice(&received.invite.invite_id);
+            }
+            // One slot per (vault, member) for each writer, so a member's
+            // secrets at a new epoch replace that writer's at the old.
+            Self::VaultSecrets(secrets) => {
+                for part in secrets.subject() {
+                    slot.extend_from_slice(part);
+                }
             }
         }
         slot
@@ -415,6 +453,7 @@ impl FleetRecord {
             Self::PersonName(name) => name.encode(&mut out)?,
             Self::IssuedInvite(issued) => issued.encode(&mut out)?,
             Self::ReceivedInvite(received) => received.encode(&mut out)?,
+            Self::VaultSecrets(secrets) => secrets.encode(&mut out)?,
         }
         debug_assert!(out.len() <= MAX_PAYLOAD_BYTES);
         Ok(out)
@@ -457,19 +496,7 @@ impl FleetRecord {
                 }
                 Self::Tombstone(tombstone)
             }
-            FleetKind::VaultEpoch => {
-                let epoch = VaultEpoch {
-                    vault_id: reader.array()?,
-                    doc_id: reader.array()?,
-                    epoch: reader.u64()?,
-                    signature: reader.array()?,
-                };
-                reader.finish()?;
-                if !epoch.verify(identity) {
-                    return Err(RecordError::NotAccountSigned);
-                }
-                Self::VaultEpoch(epoch)
-            }
+            FleetKind::VaultEpoch => Self::VaultEpoch(VaultEpoch::read(&mut reader, identity)?),
             FleetKind::DeviceInfo => {
                 let paired_at = reader.u64()?;
                 let last_seen = reader.u64()?;
@@ -528,6 +555,7 @@ impl FleetRecord {
             FleetKind::ReceivedInvite => {
                 Self::ReceivedInvite(ReceivedInvite::decode(&mut reader, identity)?)
             }
+            FleetKind::VaultSecrets => Self::VaultSecrets(VaultSecrets::decode(&mut reader)?),
         };
         Ok(record)
     }
@@ -648,7 +676,7 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
-    fn field(&mut self) -> Result<&'a [u8], RecordError> {
+    pub(super) fn field(&mut self) -> Result<&'a [u8], RecordError> {
         let length = usize::from(u16::from_be_bytes(self.array()?));
         let (field, rest) = self
             .0

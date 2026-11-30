@@ -14,6 +14,8 @@
 //!   exchange that confirms them.
 //! - [`code`]: drawing and parsing the code.
 //! - [`keys`]: the account and device key sets a pairing binds.
+//! - [`vault_seal`]: a vault's secrets sealed from one of the account's
+//!   devices to another, to the recipient's device keys.
 //! - `protocol`: the four-message exchange, transcript binding and key
 //!   confirmation, and for a Person pairing the two signed key sets that
 //!   follow inside the session.
@@ -53,6 +55,7 @@ mod random;
 mod secret;
 pub mod session;
 pub mod sheet;
+pub mod vault_seal;
 mod wire;
 
 pub use address::{AddressError, PairingAddress, sanitize_display_name};

@@ -26,6 +26,7 @@ mod account_fleet;
 mod account_net;
 mod account_pair;
 mod account_people;
+mod account_vault_secrets;
 mod adapters;
 mod kdf;
 mod pairing;
@@ -1111,6 +1112,23 @@ enum Command {
         #[arg(long, value_enum, default_value_t = account_fleet::FleetCase::Honest)]
         case: account_fleet::FleetCase,
     },
+    /// A vault's secrets sealed per member device in the account's fleet
+    /// document, over real document sync on loopback: a vault created with
+    /// two of three devices as members, the member opening its ticket and
+    /// keyfile key, with one thing that must not work per case. Prints one
+    /// `who: what` line per event. Needs no vault and no password.
+    AccountVaultSecrets {
+        /// What else happens.
+        #[arg(long, value_enum, default_value_t = account_vault_secrets::SecretsCase::Created)]
+        case: account_vault_secrets::SecretsCase,
+        /// The vault's keyfile (its contents, any keyfile format).
+        #[arg(long)]
+        vault_keyfile: PathBuf,
+        /// Where the member stores the keyfile key it opens, as a raw
+        /// keyfile.
+        #[arg(long)]
+        member_keyfile: PathBuf,
+    },
     /// The account's People index in its fleet document, over real document
     /// sync and real pairing, on loopback: two devices of one account sharing
     /// an invite's state across relaunches (one with every store wiped), and
@@ -1321,6 +1339,11 @@ async fn main() -> Result<()> {
         }
         Command::AccountHeads { case } => return account_doc::run(*case).await,
         Command::AccountFleet { case } => return account_fleet::run(*case).await,
+        Command::AccountVaultSecrets {
+            case,
+            vault_keyfile,
+            member_keyfile,
+        } => return account_vault_secrets::run(*case, vault_keyfile, member_keyfile).await,
         Command::AccountPeople { case } => return account_people::run(*case).await,
         Command::AccountFleetCreate { dir, name } => {
             return account_pair::fleet_create(dir, name).await;
@@ -1946,6 +1969,7 @@ async fn main() -> Result<()> {
         | Command::PairNet { .. }
         | Command::AccountHeads { .. }
         | Command::AccountFleet { .. }
+        | Command::AccountVaultSecrets { .. }
         | Command::AccountPeople { .. }
         | Command::AccountFleetCreate { .. }
         | Command::AccountPairTrusted { .. }

@@ -317,7 +317,7 @@ impl X25519Secret {
         Ok(Self(secret))
     }
 
-    fn copy_of(bytes: &[u8; SECRET_KEY_BYTES]) -> Self {
+    pub(crate) fn copy_of(bytes: &[u8; SECRET_KEY_BYTES]) -> Self {
         Self(Secret::copy_of(bytes))
     }
 
@@ -325,6 +325,10 @@ impl X25519Secret {
     #[must_use]
     pub fn public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
         MontgomeryPoint::mul_base_clamped(*self.0.as_bytes()).to_bytes()
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; SECRET_KEY_BYTES] {
+        self.0.as_bytes()
     }
 }
 
@@ -620,6 +624,11 @@ impl DeviceSyncKeys {
         })
     }
 
+    /// The relay key's secret, which opens what is sealed to the relay key.
+    pub(crate) fn relay_secret(&self) -> &X25519Secret {
+        &self.relay
+    }
+
     #[cfg(test)]
     fn watch_secrets(&self) {
         crate::heap_watch::register(self.signing.as_bytes());
@@ -632,6 +641,10 @@ impl DeviceSyncKeys {
 pub struct DeviceVaultKey(X25519Secret);
 
 impl DeviceVaultKey {
+    pub(crate) fn secret(&self) -> &X25519Secret {
+        &self.0
+    }
+
     #[must_use]
     pub fn public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
         self.0.public_key()
