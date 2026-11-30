@@ -1,0 +1,338 @@
+//! The account across the FFI: the verbs on [`SyncService`] for the
+//! account's fleet document, and [`SyncAccountNode`], the service's node as
+//! pairing sees it.
+//!
+//! Once the client names its account ([`SyncService::set_account`]), the
+//! core holds the fleet document, reads it whenever it changes and takes the
+//! roster from each read; the client reads what it needs to show from
+//! [`SyncService::account_status`]. A device not yet enrolled still runs its
+//! node for the account, so it can create or join the fleet document and
+//! pair on the same endpoint it will sync from.
+
+use std::sync::Arc;
+
+use keys_iroh_sync::{
+    IrohNode, PairingAdvertisement, PairingInviteListener, PairingInviteRecord,
+    PairingIssuedInvite, PairingKnockAnswer, PairingLink, PairingListener, PairingRole,
+    PairingTarget, PairingTransportError, PairingTransportKind,
+};
+use keys_sync as ks;
+
+use crate::account::key32;
+use crate::fleet::{FleetKey, FleetReadResult, FleetRecordInput};
+use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError, doc_id};
+
+/// The account this device belongs to.
+#[derive(uniffi::Record)]
+pub struct SyncAccount {
+    /// The account identity public key.
+    pub identity: Vec<u8>,
+    /// The fleet key, which seals every record in the fleet document.
+    pub fleet_key: Arc<FleetKey>,
+    /// The fleet document.
+    pub doc_id: Vec<u8>,
+}
+
+/// Where the fleet document is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncAccountPhase {
+    /// No account has been named.
+    NoAccount,
+    /// The node is binding, or the document is opening.
+    Opening,
+    /// The document is open, and read whenever it changes.
+    Open,
+    /// The document isn't in this device's store: join it again.
+    Missing,
+    /// Opening the document failed; it is tried again on back-off.
+    Waiting,
+}
+
+/// Something wrong with reading the fleet document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncAccountProblem {
+    /// What this device kept doesn't open under the account as named: the
+    /// wrong fleet key or identity. Nothing is read until it does.
+    Mismatch,
+    /// A writer holds more entries than a read takes from it, or the
+    /// document more than a read lists, so some were skipped.
+    TooManyEntries,
+    /// Some entries couldn't be fetched; the read is tried again.
+    Incomplete,
+    /// The last read kept more than the state file holds, so what it kept
+    /// lasts for this run only.
+    KeptTooLarge,
+}
+
+/// What the client sees of the account.
+#[derive(uniffi::Record)]
+pub struct SyncAccountStatus {
+    pub phase: SyncAccountPhase,
+    /// The newest read: the account's devices, vaults, people and settings.
+    /// What it kept is the core's to keep; the client needn't store it.
+    pub read: Option<FleetReadResult>,
+    pub problems: Vec<SyncAccountProblem>,
+    /// When the document was last read in full, in milliseconds since the
+    /// Unix epoch.
+    pub last_read_ms: Option<u64>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SyncService {
+    /// Names the account this device belongs to (or, with `None`, says it
+    /// has none). Call it at launch, again once this device's enrolment is
+    /// stored, so its sync keys are read afresh, and again after joining a
+    /// fleet document reported [`SyncAccountPhase::Missing`], which reopens
+    /// it. It returns once the keys are read, or once reading them failed
+    /// (they're read again on the next screen-unlock hint).
+    ///
+    /// # Errors
+    /// [`SyncVerbError::InvalidId`], [`SyncVerbError::DocInUse`] if the
+    /// document is a vault's, [`SyncVerbError::ShutDown`].
+    pub async fn set_account(&self, account: Option<SyncAccount>) -> Result<(), SyncVerbError> {
+        let account = account
+            .map(|account| {
+                Ok::<_, SyncVerbError>(ks::AccountConfig {
+                    identity: key32(&account.identity).map_err(|_| SyncVerbError::InvalidId {
+                        kind: SyncIdKind::Account,
+                    })?,
+                    fleet_key: account.fleet_key.shared(),
+                    doc: doc_id(account.doc_id)?,
+                })
+            })
+            .transpose()?;
+        Ok(self.inner.set_account(account).await?)
+    }
+
+    /// The account's status. Cheap; never waits on the core. A change is
+    /// reported as `status_changed(None)`.
+    #[must_use]
+    pub fn account_status(&self) -> SyncAccountStatus {
+        let status = self.inner.account_status();
+        SyncAccountStatus {
+            phase: status.phase.into(),
+            read: status
+                .read
+                .map(|read| FleetReadResult::from(read.as_ref().clone())),
+            problems: status.problems.into_iter().map(Into::into).collect(),
+            last_read_ms: status.last_read_ms,
+        }
+    }
+
+    /// Creates a fleet document for a new account, returning its id. Name
+    /// it with [`Self::set_account`] once the account is stored.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn create_fleet(&self) -> Result<Vec<u8>, SyncVerbError> {
+        Ok(self.inner.create_fleet().await?.0.to_vec())
+    }
+
+    /// Joins the fleet document an account device shared as `ticket` (in
+    /// the pairing bundle), returning its id.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn join_fleet(&self, ticket: String) -> Result<Vec<u8>, SyncVerbError> {
+        Ok(self.inner.join_fleet(ticket).await?.0.to_vec())
+    }
+
+    /// A ticket for the account's fleet document, for the pairing bundle a
+    /// new device joins with.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::NoAccount`], or another [`SyncVerbError`].
+    pub async fn share_fleet(&self) -> Result<String, SyncVerbError> {
+        Ok(self.inner.share_fleet().await?)
+    }
+
+    /// Signs `record` with this device's keys, seals it and writes it to
+    /// the fleet document.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::NoAccount`], [`SyncVerbError::NotEnrolled`],
+    /// [`SyncVerbError::Unsealable`] if the record isn't this account's, or
+    /// another [`SyncVerbError`].
+    pub async fn write_fleet(&self, record: FleetRecordInput) -> Result<(), SyncVerbError> {
+        let identity = self
+            .inner
+            .account_status()
+            .identity
+            .ok_or(SyncVerbError::NoAccount)?;
+        let record = record
+            .into_record(&identity)
+            .map_err(|_| SyncVerbError::Unsealable)?;
+        Ok(self.inner.write_fleet(record).await?)
+    }
+
+    /// The service's node, binding it if need be, for pairing on its
+    /// endpoint and for its ids. Ask again after the node is lost; anything
+    /// opened on an older node is gone with it.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::NodeUnavailable`] or [`SyncVerbError::ShutDown`].
+    pub async fn account_node(&self) -> Result<Arc<SyncAccountNode>, SyncVerbError> {
+        let transport = self.inner.node().await?;
+        Ok(Arc::new(SyncAccountNode {
+            node: Arc::clone(transport.node()),
+            author: ks::Transport::author_id(transport.as_ref()).0.to_vec(),
+        }))
+    }
+}
+
+/// The sync service's node, as pairing and enrolment see it: its ids, and
+/// the pairing endpoint. It reaches no document; those stay the core's.
+#[derive(uniffi::Object)]
+pub struct SyncAccountNode {
+    node: Arc<IrohNode>,
+    author: Vec<u8>,
+}
+
+type PairingResult<T> = Result<T, PairingTransportError>;
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SyncAccountNode {
+    /// The author this node writes document entries under, for this
+    /// device's enrolment.
+    #[must_use]
+    pub fn author_id(&self) -> Vec<u8> {
+        self.author.clone()
+    }
+
+    /// The endpoint id this node syncs and pairs from, for this device's
+    /// enrolment.
+    #[must_use]
+    pub fn endpoint_id(&self) -> Vec<u8> {
+        self.node.pairing_endpoint_id()
+    }
+
+    /// Listens for pairing links in `role`.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub fn pairing_listen(
+        &self,
+        role: PairingRole,
+        kind: PairingTransportKind,
+    ) -> PairingResult<Arc<PairingListener>> {
+        self.node.pairing_listen(role, kind)
+    }
+
+    /// Calls a device showing a code, to type it.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub async fn pairing_call(
+        &self,
+        target: PairingTarget,
+        kind: PairingTransportKind,
+    ) -> PairingResult<Arc<PairingLink>> {
+        self.node.pairing_call(target, kind).await
+    }
+
+    /// Approaches a device that will type this device's code.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub async fn pairing_approach(
+        &self,
+        target: PairingTarget,
+        kind: PairingTransportKind,
+    ) -> PairingResult<Arc<PairingLink>> {
+        self.node.pairing_approach(target, kind).await
+    }
+
+    /// Knocks on an inviter's endpoint for the invite `invite_id`.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub async fn pairing_knock(
+        &self,
+        target: PairingTarget,
+        invite_id: Vec<u8>,
+    ) -> PairingResult<PairingKnockAnswer> {
+        self.node.pairing_knock(target, invite_id).await
+    }
+
+    /// A link another device can reach this one by.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub fn pairing_device_link(&self) -> PairingResult<String> {
+        self.node.pairing_device_link()
+    }
+
+    /// What to advertise on the local network for pairing.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub fn pairing_advertisement(&self) -> PairingResult<PairingAdvertisement> {
+        self.node.pairing_advertisement()
+    }
+
+    /// Opens the invite book with the invites stored earlier, returning
+    /// those left out.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub fn pairing_open_invite_book(
+        &self,
+        stored: Vec<PairingInviteRecord>,
+        listener: Arc<dyn PairingInviteListener>,
+    ) -> PairingResult<Vec<PairingInviteRecord>> {
+        self.node.pairing_open_invite_book(stored, listener)
+    }
+
+    /// Issues an invite from `inviter_identity`.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub fn pairing_issue_invite(
+        &self,
+        inviter_identity: Vec<u8>,
+        inviter_name: String,
+        lifetime_secs: u64,
+    ) -> PairingResult<PairingIssuedInvite> {
+        self.node
+            .pairing_issue_invite(inviter_identity, inviter_name, lifetime_secs)
+    }
+
+    /// Retires an invite; whether it was outstanding.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub fn pairing_retire_invite(&self, invite_id: Vec<u8>) -> PairingResult<bool> {
+        self.node.pairing_retire_invite(invite_id)
+    }
+
+    /// The invites in the book, to store.
+    ///
+    /// # Errors
+    /// [`PairingTransportError`].
+    pub fn pairing_invites(&self) -> PairingResult<Vec<PairingInviteRecord>> {
+        self.node.pairing_invites()
+    }
+}
+
+impl From<ks::AccountPhase> for SyncAccountPhase {
+    fn from(p: ks::AccountPhase) -> Self {
+        match p {
+            ks::AccountPhase::NoAccount => Self::NoAccount,
+            ks::AccountPhase::Opening => Self::Opening,
+            ks::AccountPhase::Open => Self::Open,
+            ks::AccountPhase::Missing => Self::Missing,
+            ks::AccountPhase::Waiting => Self::Waiting,
+        }
+    }
+}
+
+impl From<ks::AccountProblem> for SyncAccountProblem {
+    fn from(p: ks::AccountProblem) -> Self {
+        match p {
+            ks::AccountProblem::Mismatch => Self::Mismatch,
+            ks::AccountProblem::TooManyEntries => Self::TooManyEntries,
+            ks::AccountProblem::Incomplete => Self::Incomplete,
+            ks::AccountProblem::KeptTooLarge => Self::KeptTooLarge,
+        }
+    }
+}

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::activity::{ActivityKind, SyncActivity};
+use crate::fleet::AccountStatus;
 use crate::host::SyncObserver;
 use crate::ids::VaultId;
 use crate::status::{NodePhase, NodeStatus, VaultSyncStatus};
@@ -28,6 +29,9 @@ struct Pending {
 pub(crate) struct Board {
     vaults: RwLock<BTreeMap<VaultId, VaultSyncStatus>>,
     node: RwLock<NodeStatus>,
+    /// The account's status, with the actor's version of it: a new version
+    /// is a change.
+    account: RwLock<(u64, AccountStatus)>,
     pending: Mutex<Pending>,
     observer: Arc<dyn SyncObserver>,
     activity_capacity: usize,
@@ -41,6 +45,7 @@ impl Board {
                 phase: NodePhase::Unbound,
                 problems: Vec::new(),
             }),
+            account: RwLock::new((0, AccountStatus::none())),
             pending: Mutex::new(Pending::default()),
             observer,
             activity_capacity,
@@ -61,6 +66,35 @@ impl Board {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn account(&self) -> AccountStatus {
+        self.account
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .clone()
+    }
+
+    /// Publishes the account's status at `version`, telling the observer
+    /// (as a node change) if the version is new.
+    pub(crate) fn set_account(
+        self: &Arc<Self>,
+        version: u64,
+        status: impl FnOnce() -> AccountStatus,
+    ) {
+        let changed = {
+            let mut account = self.account.write().unwrap_or_else(PoisonError::into_inner);
+            if account.0 == version {
+                false
+            } else {
+                *account = (version, status());
+                true
+            }
+        };
+        if changed {
+            self.notify(None);
+        }
     }
 
     /// Publishes `status` for `vault`, telling the observer if it changed.

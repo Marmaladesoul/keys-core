@@ -22,7 +22,7 @@ use keys_iroh_sync::IrohBinder;
 use keys_sync as ks;
 use zeroize::Zeroizing;
 
-use crate::account::{AccountRoster, DeviceSyncKeys};
+use crate::account::DeviceSyncKeys;
 use crate::engine::Engine;
 use crate::sync_engine::SyncVaultEngine;
 
@@ -410,6 +410,8 @@ pub enum SyncIdKind {
     Device,
     Node,
     ContentHash,
+    /// An account identity key.
+    Account,
 }
 
 /// Why the transport refused.
@@ -422,6 +424,7 @@ pub enum SyncTransportFailure {
     ContentUnavailable,
     ContentTooLarge,
     NewerEntryExists,
+    TooManyEntries,
     Failed,
 }
 
@@ -466,6 +469,14 @@ pub enum SyncVerbError {
     VaultBusy,
     #[error("the sync service has shut down")]
     ShutDown,
+    #[error("no account has been set")]
+    NoAccount,
+    #[error("this device isn't enrolled in the account yet")]
+    NotEnrolled,
+    #[error("the record isn't this account's, or can't be sealed")]
+    Unsealable,
+    #[error("this device has no fleet sequence left")]
+    SequenceExhausted,
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +486,7 @@ pub enum SyncVerbError {
 /// The sync lifecycle for every vault the client syncs: one per process.
 #[derive(uniffi::Object)]
 pub struct SyncService {
-    inner: ks::SyncService<IrohBinder>,
+    pub(crate) inner: ks::SyncService<IrohBinder>,
     /// The runtime the service started on, where an attached engine's
     /// async work runs.
     runtime: tokio::runtime::Handle,
@@ -702,13 +713,6 @@ impl SyncService {
 
 #[uniffi::export]
 impl SyncService {
-    /// The account's devices: whose copies are merged, and whose documents
-    /// are read at all.
-    #[allow(clippy::needless_pass_by_value)] // uniffi exports take owned arguments
-    pub fn set_roster(&self, roster: Arc<AccountRoster>) {
-        self.inner.set_roster(roster.roster().clone());
-    }
-
     /// Hands over the vault's unlocked engine, with its file at
     /// `vault_path`. Detach it when the vault locks.
     ///
@@ -795,7 +799,7 @@ fn vault_id(id: String) -> Result<ks::VaultId, SyncVerbError> {
     })
 }
 
-fn doc_id(bytes: Vec<u8>) -> Result<ks::DocId, SyncVerbError> {
+pub(crate) fn doc_id(bytes: Vec<u8>) -> Result<ks::DocId, SyncVerbError> {
     Ok(ks::DocId(id_bytes(bytes, SyncIdKind::Doc)?))
 }
 
@@ -969,6 +973,7 @@ impl From<ks::TransportError> for SyncTransportFailure {
             ks::TransportError::ContentUnavailable => Self::ContentUnavailable,
             ks::TransportError::ContentTooLarge => Self::ContentTooLarge,
             ks::TransportError::NewerEntryExists => Self::NewerEntryExists,
+            ks::TransportError::TooManyEntries => Self::TooManyEntries,
             ks::TransportError::Failed => Self::Failed,
         }
     }
@@ -994,6 +999,10 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::AdoptFailed(f) => Self::AdoptFailed { failure: f.into() },
             ks::VerbError::VaultBusy => Self::VaultBusy,
             ks::VerbError::ShutDown => Self::ShutDown,
+            ks::VerbError::NoAccount => Self::NoAccount,
+            ks::VerbError::NotEnrolled => Self::NotEnrolled,
+            ks::VerbError::Unsealable => Self::Unsealable,
+            ks::VerbError::SequenceExhausted => Self::SequenceExhausted,
         }
     }
 }

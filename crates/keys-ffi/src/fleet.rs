@@ -76,7 +76,7 @@ const MAX_COLOUR_RGB: u32 = 0x00ff_ffff;
 /// names the entries.
 #[derive(uniffi::Object)]
 pub struct FleetKey {
-    inner: kp::FleetKey,
+    inner: Arc<kp::FleetKey>,
 }
 
 #[uniffi::export]
@@ -88,7 +88,7 @@ impl FleetKey {
     #[uniffi::constructor]
     pub fn generate() -> Result<Arc<Self>, AccountFfiError> {
         Ok(Arc::new(Self {
-            inner: kp::FleetKey::generate().map_err(|_| AccountFfiError::Random)?,
+            inner: Arc::new(kp::FleetKey::generate().map_err(|_| AccountFfiError::Random)?),
         }))
     }
 
@@ -101,7 +101,7 @@ impl FleetKey {
     pub fn from_stored(stored: Vec<u8>) -> Result<Arc<Self>, AccountFfiError> {
         let stored = Zeroizing::new(stored);
         Ok(Arc::new(Self {
-            inner: kp::FleetKey::from_stored(&stored)?,
+            inner: Arc::new(kp::FleetKey::from_stored(&stored)?),
         }))
     }
 
@@ -114,11 +114,19 @@ impl FleetKey {
 
 impl FleetKey {
     pub(crate) fn wrap(inner: kp::FleetKey) -> Arc<Self> {
-        Arc::new(Self { inner })
+        Arc::new(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     pub(crate) fn inner(&self) -> &kp::FleetKey {
         &self.inner
+    }
+
+    /// The key itself, shared: for the sync service, which seals and reads
+    /// the fleet document with it.
+    pub(crate) fn shared(&self) -> Arc<kp::FleetKey> {
+        Arc::clone(&self.inner)
     }
 }
 
@@ -252,7 +260,7 @@ pub struct SealedFleetEntry {
 
 impl FleetRecordInput {
     /// The record, with the account's records checked against `identity`.
-    fn into_record(self, identity: &[u8; 32]) -> Result<FleetRecord, AccountFfiError> {
+    pub(crate) fn into_record(self, identity: &[u8; 32]) -> Result<FleetRecord, AccountFfiError> {
         let record = match self {
             Self::Enrolment { enrolment } => {
                 FleetRecord::Enrolment(DeviceEnrolment::open(&enrolment, identity)?)

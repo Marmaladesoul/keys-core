@@ -33,6 +33,7 @@ mod kdf;
 mod pairing;
 mod pairing_frames;
 mod pairing_net;
+mod sync_account;
 mod sync_serve;
 
 use std::num::NonZeroUsize;
@@ -1201,9 +1202,13 @@ enum Command {
         #[arg(long)]
         forget_kept: bool,
     },
-    /// Sync the vault at `--vault` from the device kept in `dir` (one that
-    /// `account-fleet-create` or `account-pair-*` made), through the sync
-    /// lifecycle, until `--stop-file` exists. The first run creates the
+    /// Sync the vault at `--vault` from the device kept in `dir`, through
+    /// the sync lifecycle, until `--stop-file` exists. The device is one
+    /// that `account-fleet-create` or `account-pair-*` made, or the run
+    /// makes it in a fresh `dir`: with a new account (`--new-account
+    /// <name>`), or added to one from `--join-account <rendezvous>` (with
+    /// `--name`). `--add-device <rendezvous>` then adds another device,
+    /// all on the service's own node. The first run creates the
     /// vault's document (`--create <ticket file>`) or joins one (`--join
     /// <ticket file>`); later runs reopen it. While `--lock-file` exists the
     /// vault is locked. Nodes find each other over loopback through
@@ -1226,6 +1231,21 @@ enum Command {
         stop_file: PathBuf,
         #[arg(long)]
         diagnostic_log: Option<PathBuf>,
+        /// Make a new account on a fresh device with this name.
+        #[arg(long, conflicts_with = "join_account")]
+        new_account: Option<String>,
+        /// Join an account on a fresh device, added from this rendezvous.
+        #[arg(long, requires = "name")]
+        join_account: Option<PathBuf>,
+        /// The fresh device's name, with `--join-account`.
+        #[arg(long, requires = "join_account")]
+        name: Option<String>,
+        /// Add the device found in this rendezvous to the account.
+        #[arg(long, conflicts_with = "join_account")]
+        add_device: Option<PathBuf>,
+        /// In a pairing, the new device shows the code.
+        #[arg(long)]
+        flipped: bool,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -1413,7 +1433,19 @@ async fn main() -> Result<()> {
             lock_file,
             stop_file,
             diagnostic_log,
+            new_account,
+            join_account,
+            name,
+            add_device,
+            flipped,
         } => {
+            let source = match (new_account, join_account, name) {
+                (Some(name), _, _) => sync_account::AccountSource::Create { name },
+                (None, Some(rendezvous), Some(name)) => {
+                    sync_account::AccountSource::Join { rendezvous, name }
+                }
+                _ => sync_account::AccountSource::Stored,
+            };
             let doc = match (create, join) {
                 (Some(ticket), _) => sync_serve::DocSource::Create(ticket),
                 (None, Some(ticket)) => sync_serve::DocSource::Join(ticket),
@@ -1424,6 +1456,11 @@ async fn main() -> Result<()> {
                 vault,
                 peers,
                 doc,
+                account: sync_account::AccountSetup {
+                    source,
+                    add_device,
+                    flipped,
+                },
                 lock_file,
                 stop_file,
                 diagnostic_log,

@@ -27,6 +27,7 @@
 //!   changed"; the core re-reads rather than trusting an event's contents,
 //!   so a dropped event costs a delay, never a wrong decision.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -54,6 +55,26 @@ pub struct Entry {
     pub timestamp_micros: u64,
 }
 
+/// Whose entries a full listing of a document takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Writers {
+    /// Only this author's.
+    Only(AuthorId),
+    /// Every author's but these.
+    Except(BTreeSet<AuthorId>),
+}
+
+impl Writers {
+    /// Whether `author`'s entries are taken.
+    #[must_use]
+    pub fn take(&self, author: &AuthorId) -> bool {
+        match self {
+            Self::Only(only) => only == author,
+            Self::Except(left_out) => !left_out.contains(author),
+        }
+    }
+}
+
 /// Which entries a listing returns: the newest under each of `keys` for
 /// each of `authors`, so at most one per pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +85,10 @@ pub struct EntryQuery {
 
 /// One author's entry under one key: the entry a fetch says names its
 /// content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryRef {
     pub author: AuthorId,
-    pub key: &'static [u8],
+    pub key: Vec<u8>,
 }
 
 /// Why a transport call failed. Typed codes only: no transport message
@@ -92,6 +113,9 @@ pub enum TransportError {
     /// The content is larger than the fetch's cap.
     #[error("the content is over the cap")]
     ContentTooLarge,
+    /// A whole-document listing found more entries than its cap.
+    #[error("the document holds more entries than the cap")]
+    TooManyEntries,
     /// A newer entry under this node's author and the same key already
     /// exists, so the write was refused: this device's clock went back, or
     /// someone holding this node's author wrote with a later stamp.
@@ -283,6 +307,18 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         doc: DocId,
         query: EntryQuery,
+    ) -> impl Future<Output = Result<Vec<Entry>, TransportError>> + Send;
+
+    /// The newest entry for every key in the document written by `writers`:
+    /// [`TransportError::TooManyEntries`] once more than `max_entries` of
+    /// theirs are listed (entries by writers left out don't count). Only for
+    /// a document whose every writer holds its write secret by right (the
+    /// account's own), never a vault's.
+    fn list_all_entries(
+        &self,
+        doc: DocId,
+        writers: &Writers,
+        max_entries: usize,
     ) -> impl Future<Output = Result<Vec<Entry>, TransportError>> + Send;
 
     /// The content `hash`, read into memory within `max_bytes`, if `entry`

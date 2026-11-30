@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
+use keys_account::fleet::{FleetEntry, FleetRead, FleetRecord as AccountRecord};
 use keys_pairing::DeviceSyncKeys;
+use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -32,17 +34,21 @@ use crate::board::Board;
 use crate::budget::backoff;
 use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
+use crate::fleet::{
+    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, ReadFailure,
+    ReadInput, ReadOutcome, WriteFailure,
+};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{IdentityError, SyncHost};
-use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
+use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::redact;
 use crate::round::{
     self, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport,
 };
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
-    self, Loaded, MAX_ACCEPTED, MAX_PEERS, MAX_TOMBSTONES, MAX_VAULTS, PersistedState, Tombstone,
-    VaultRecord,
+    self, FleetRecord, Loaded, MAX_ACCEPTED, MAX_PEERS, MAX_TOMBSTONES, MAX_VAULTS, PersistedState,
+    Tombstone, VaultRecord,
 };
 use crate::status::{
     MAX_KDF_CHANGES_PER_VAULT, MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem,
@@ -58,6 +64,9 @@ const LAST_SEEN_RESOLUTION_MS: u64 = 60_000;
 
 type Reply<R> = oneshot::Sender<Result<R, VerbError>>;
 
+/// A bound node, and this device's keys if it has them yet.
+type Binding<T> = (Arc<T>, Option<Arc<DeviceSyncKeys>>);
+
 /// Everything the actor can be told.
 pub(crate) enum Input<T> {
     SetDesired {
@@ -65,6 +74,43 @@ pub(crate) enum Input<T> {
         reply: Reply<()>,
     },
     SetRoster(Arc<Roster>),
+    SetAccount {
+        account: Option<AccountConfig>,
+        reply: Reply<()>,
+    },
+    CreateFleet {
+        reply: Reply<DocId>,
+    },
+    JoinFleet {
+        ticket: String,
+        reply: Reply<DocId>,
+    },
+    ShareFleet {
+        reply: Reply<String>,
+    },
+    WriteFleet {
+        record: Box<AccountRecord>,
+        reply: Reply<()>,
+    },
+    /// The bound node, once there is one.
+    Node {
+        reply: Reply<Arc<T>>,
+    },
+    FleetOpened {
+        generation: u64,
+        result: Result<(), TransportError>,
+    },
+    FleetRead {
+        generation: u64,
+        result: Result<Box<ReadOutcome>, ReadFailure>,
+    },
+    /// This device's keys, read again (`None` if it isn't enrolled), or
+    /// why they couldn't be. Each of `done` is answered once they are taken.
+    DeviceKeys {
+        node_generation: u64,
+        device: Result<Option<Arc<DeviceSyncKeys>>, WaitReason>,
+        done: Vec<Reply<()>>,
+    },
     Create {
         vault: VaultId,
         reply: Reply<DocId>,
@@ -120,7 +166,7 @@ pub(crate) enum Input<T> {
     },
     Bound {
         generation: u64,
-        result: Result<(Arc<T>, Arc<DeviceSyncKeys>), WaitReason>,
+        result: Result<Binding<T>, WaitReason>,
     },
     Paired {
         vault: VaultId,
@@ -176,7 +222,10 @@ enum Node<T> {
     Binding,
     Bound {
         transport: Arc<T>,
-        device: Arc<DeviceSyncKeys>,
+        /// This device's keys from its account enrolment; `None` until it
+        /// is enrolled, when the node runs for the account alone and no
+        /// vault document opens.
+        device: Option<Arc<DeviceSyncKeys>>,
     },
     Waiting {
         reason: WaitReason,
@@ -357,21 +406,104 @@ enum Request {
     Orphans {
         reply: Reply<Vec<DocId>>,
     },
+    CreateFleet {
+        reply: Reply<DocId>,
+    },
+    JoinFleet {
+        ticket: String,
+        reply: Reply<DocId>,
+    },
+    ShareFleet {
+        reply: Reply<String>,
+    },
+    WriteFleet {
+        record: Box<AccountRecord>,
+        reply: Reply<()>,
+    },
 }
 
 impl Request {
     fn fail(self, error: VerbError) {
         match self {
-            Self::Create { reply, .. } | Self::Join { reply, .. } => {
+            Self::Create { reply, .. }
+            | Self::Join { reply, .. }
+            | Self::CreateFleet { reply }
+            | Self::JoinFleet { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
-            Self::Share { reply, .. } => {
+            Self::WriteFleet { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Share { reply, .. } | Self::ShareFleet { reply } => {
                 let _ = reply.send(Err(error));
             }
             Self::Orphans { reply } => {
                 let _ = reply.send(Err(error));
             }
         }
+    }
+}
+
+/// Where the fleet document's session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FleetPhase {
+    Closed,
+    Opening,
+    Open,
+    Missing,
+    Waiting { retry_at: Instant },
+}
+
+/// The account the client named, and the core's session with its fleet
+/// document.
+struct AccountSlot {
+    config: AccountConfig,
+    phase: FleetPhase,
+    /// An open or a read is in flight.
+    busy: bool,
+    /// The document may have changed since the last read.
+    dirty: bool,
+    /// Results for any other are stale.
+    generation: u64,
+    attempt: u32,
+    /// When an incomplete or failed read is tried again.
+    read_retry_at: Option<Instant>,
+    /// The earliest the next read starts, however often the document
+    /// changes.
+    read_not_before: Option<Instant>,
+    read: Option<Arc<FleetRead>>,
+    fetched: Arc<FetchedCache>,
+    /// What the last read kept, while it is more than the state file holds.
+    kept_over_cap: Option<Vec<FleetEntry>>,
+    problems: BTreeSet<AccountProblem>,
+    last_read_ms: Option<u64>,
+}
+
+impl AccountSlot {
+    fn new(config: AccountConfig) -> Self {
+        Self {
+            config,
+            phase: FleetPhase::Closed,
+            busy: false,
+            dirty: true,
+            generation: 0,
+            attempt: 0,
+            read_retry_at: None,
+            read_not_before: None,
+            read: None,
+            fetched: Arc::default(),
+            kept_over_cap: None,
+            problems: BTreeSet::new(),
+            last_read_ms: None,
+        }
+    }
+
+    /// When to try again after a failed open or read, backing off further
+    /// with each failure in a row.
+    fn back_off(&mut self, tunables: &crate::config::Tunables) -> Instant {
+        let delay = backoff(tunables, self.attempt, b"fleet");
+        self.attempt = self.attempt.saturating_add(1);
+        Instant::now() + delay
     }
 }
 
@@ -443,6 +575,14 @@ struct Actor<B: TransportBinder> {
     new_source: Option<EventSource>,
     drop_source: bool,
     roster: Option<Arc<Roster>>,
+    account: Option<AccountSlot>,
+    /// Bumped whenever the account's status may have changed.
+    account_version: u64,
+    /// Callers waiting for the bound node.
+    node_waiters: Vec<Reply<Arc<B::Transport>>>,
+    /// Callers waiting for this device's keys to be read again once the
+    /// binding node is bound.
+    keys_waiters: Vec<Reply<()>>,
     /// `None` until the client first says what it wants.
     desired: Option<BTreeMap<VaultId, Wanted>>,
     slots: BTreeMap<VaultId, Slot>,
@@ -489,6 +629,10 @@ impl<B: TransportBinder> Actor<B> {
             new_source: None,
             drop_source: false,
             roster: None,
+            account: None,
+            account_version: 0,
+            node_waiters: Vec::new(),
+            keys_waiters: Vec::new(),
             desired: None,
             slots: BTreeMap::new(),
             engines: BTreeMap::new(),
@@ -670,16 +814,22 @@ impl<B: TransportBinder> Actor<B> {
     fn refused_before_state(input: Input<B::Transport>) -> Option<Input<B::Transport>> {
         let unavailable = VerbError::NodeUnavailable(WaitReason::StateUnavailable);
         match input {
-            Input::Create { reply, .. } | Input::Join { reply, .. } => {
+            Input::Create { reply, .. }
+            | Input::Join { reply, .. }
+            | Input::CreateFleet { reply }
+            | Input::JoinFleet { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
-            Input::Share { reply, .. } => {
+            Input::Share { reply, .. } | Input::ShareFleet { reply } => {
                 let _ = reply.send(Err(unavailable));
             }
             Input::Remove { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             Input::Orphans { reply } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::WriteFleet { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             input => return Some(input),
@@ -784,11 +934,35 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    fn bound(&self) -> Option<(Arc<B::Transport>, Arc<DeviceSyncKeys>)> {
+    fn bound(&self) -> Option<Binding<B::Transport>> {
         match &self.node {
-            Node::Bound { transport, device } => Some((Arc::clone(transport), Arc::clone(device))),
+            Node::Bound { transport, device } => Some((Arc::clone(transport), device.clone())),
             _ => None,
         }
+    }
+
+    /// The node, once this device is enrolled: what vault documents need.
+    fn enrolled(&self) -> Option<(Arc<B::Transport>, Arc<DeviceSyncKeys>)> {
+        match self.bound() {
+            Some((transport, Some(device))) => Some((transport, device)),
+            _ => None,
+        }
+    }
+
+    fn account_doc(&self) -> Option<DocId> {
+        self.account.as_ref().map(|a| a.config.doc)
+    }
+
+    /// The fleet document the core holds for an account: the named one's,
+    /// or, until one is named, the one the state file keeps. Never a
+    /// vault's.
+    fn fleet_doc(&self) -> Option<DocId> {
+        self.account_doc()
+            .or_else(|| self.state.fleet.as_ref().map(|f| f.doc))
+    }
+
+    fn account_changed(&mut self) {
+        self.account_version += 1;
     }
 
     fn node_unavailable(&self) -> Option<WaitReason> {
@@ -807,9 +981,66 @@ impl<B: TransportBinder> Actor<B> {
             Input::SetDesired { wanted, reply } => {
                 let _ = reply.send(self.set_desired(wanted));
             }
+            // With an account named, the roster is the fleet document's
+            // alone.
             Input::SetRoster(roster) => {
-                self.roster = Some(roster);
-                self.mark_all_dirty();
+                if self.account.is_none() {
+                    self.roster = Some(roster);
+                    self.mark_all_dirty();
+                }
+            }
+            Input::SetAccount { account, reply } => match self.set_account(account.as_ref()) {
+                // Named once the device's enrolment is stored: its keys may
+                // be new, so the reply waits until they are read again. The
+                // account's status is published first, so a caller that
+                // reads it after the reply sees the account it named.
+                Ok(()) => {
+                    self.board
+                        .set_account(self.account_version, || self.account_status());
+                    self.refresh_device_keys(vec![reply]);
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
+            Input::CreateFleet { reply } => self.request(Request::CreateFleet { reply }),
+            Input::JoinFleet { ticket, reply } => {
+                self.request(Request::JoinFleet { ticket, reply });
+            }
+            Input::ShareFleet { reply } => self.request(Request::ShareFleet { reply }),
+            Input::WriteFleet { record, reply } => {
+                self.request(Request::WriteFleet { record, reply });
+            }
+            Input::Node { reply } => match (&self.node, self.node_unavailable()) {
+                (Node::Bound { transport, .. }, _) => {
+                    let _ = reply.send(Ok(Arc::clone(transport)));
+                }
+                (Node::Waiting { retry_at, .. }, Some(reason)) if *retry_at > Instant::now() => {
+                    let _ = reply.send(Err(VerbError::NodeUnavailable(reason)));
+                }
+                (Node::Suspended | Node::ShutDown, Some(reason)) => {
+                    let _ = reply.send(Err(VerbError::NodeUnavailable(reason)));
+                }
+                _ => self.node_waiters.push(reply),
+            },
+            Input::FleetOpened { generation, result } => self.fleet_opened(generation, result),
+            Input::FleetRead { generation, result } => self.fleet_read(generation, result),
+            Input::DeviceKeys {
+                node_generation,
+                device,
+                done,
+            } => {
+                // A failed read changes nothing: the keys held stay held,
+                // and are read again at the next bind or screen unlock.
+                if node_generation == self.node_generation
+                    && let Ok(device) = device
+                    && let Node::Bound { device: slot, .. } = &mut self.node
+                    && signing_key(slot.as_deref()) != signing_key(device.as_deref())
+                {
+                    *slot = device;
+                    self.mark_all_dirty();
+                }
+                answer_all(done);
             }
             Input::Create { vault, reply } => {
                 let Some(pairing) = self.begin_pairing(&vault) else {
@@ -943,6 +1174,113 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// Names the account (or, with `None`, says the device has none). A new
+    /// account's document starts with no record, and its roster with none:
+    /// nothing is read from any vault document until its first read.
+    fn set_account(&mut self, account: Option<&AccountConfig>) -> Result<(), VerbError> {
+        if let Some(config) = account {
+            let a_vaults = self
+                .state
+                .vaults
+                .values()
+                .any(|r| r.doc == Some(config.doc))
+                || self.state.tombstones.iter().any(|t| t.doc == config.doc)
+                || self
+                    .desired
+                    .iter()
+                    .flatten()
+                    .any(|(_, w)| w.doc == Some(config.doc));
+            if a_vaults {
+                return Err(VerbError::DocInUse);
+            }
+        }
+        let same = match (&mut self.account, account) {
+            (Some(slot), Some(config)) if slot.config == *config => {
+                // The same account and document: the fleet key given now
+                // is the one to read with (it may correct a wrong one).
+                slot.config.fleet_key = Arc::clone(&config.fleet_key);
+                slot.dirty = true;
+                // A document found missing is opened again: the client
+                // names the account again once it has joined it.
+                if slot.phase == FleetPhase::Missing {
+                    slot.phase = FleetPhase::Closed;
+                    self.account_version += 1;
+                }
+                true
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            // Keys read for another account, or none, are read again.
+            if let Node::Bound { device, .. } = &mut self.node {
+                *device = None;
+            }
+            // Another document named: the old one isn't this device's
+            // account any more, so stop syncing it. The same document, or
+            // none named, stays open.
+            if let Some(old) = self.fleet_doc()
+                && account.is_some_and(|config| config.doc != old)
+                && let Some((transport, _)) = self.bound()
+            {
+                let timeout = self.config.tunables.transport_call_timeout;
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(timeout, transport.leave_doc(old)).await;
+                });
+            }
+            self.account = None;
+            self.roster = None;
+            self.mark_all_dirty();
+            // With no account named, what was kept stays, held for the
+            // document it was kept for, so a client that briefly names none
+            // loses nothing; naming another document replaces it.
+            if let Some(config) = account {
+                if self.state.fleet.as_ref().map(|f| f.doc) != Some(config.doc) {
+                    self.state.fleet = Some(FleetRecord::new(config.doc));
+                    self.state_changed();
+                }
+                let mut slot = AccountSlot::new(config.clone());
+                slot.generation = self.next_generation();
+                self.account = Some(slot);
+            }
+            self.account_changed();
+        }
+        Ok(())
+    }
+
+    /// Reads this device's keys again, then answers each of `done`. A node
+    /// binding now reads them again once it is bound; one not bound at all
+    /// reads them as it binds.
+    fn refresh_device_keys(&mut self, done: Vec<Reply<()>>) {
+        match self.node {
+            Node::Bound { .. } => {}
+            Node::Binding => {
+                self.keys_waiters.extend(done);
+                return;
+            }
+            _ => {
+                answer_all(done);
+                return;
+            }
+        }
+        let store = Arc::clone(&self.host.identity);
+        let gate = self.gate.clone();
+        let timeout = self.config.tunables.foreign_call_timeout;
+        let node_generation = self.node_generation;
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let device = read_device_keys(store, &gate, timeout).await;
+            Self::send(
+                &me,
+                Input::DeviceKeys {
+                    node_generation,
+                    device,
+                    done,
+                },
+            );
+        });
+    }
+
     fn set_desired(&mut self, wanted: Vec<VaultSyncWanted>) -> Result<(), VerbError> {
         if wanted.len() > MAX_VAULTS {
             return Err(VerbError::TooManyVaults);
@@ -1000,10 +1338,12 @@ impl<B: TransportBinder> Actor<B> {
     /// Whether a record or an unfinished removal of a vault other than
     /// `vault` holds `doc`.
     fn held_by_other(&self, doc: DocId, vault: &VaultId) -> bool {
-        self.state
-            .vaults
-            .iter()
-            .any(|(v, r)| v != vault && r.doc == Some(doc))
+        self.fleet_doc() == Some(doc)
+            || self
+                .state
+                .vaults
+                .iter()
+                .any(|(v, r)| v != vault && r.doc == Some(doc))
             || self
                 .state
                 .tombstones
@@ -1150,9 +1490,7 @@ impl<B: TransportBinder> Actor<B> {
                 if let Node::Waiting { reason, .. } = self.node
                     && matches!(
                         reason,
-                        WaitReason::IdentityLocked
-                            | WaitReason::IdentityFailed
-                            | WaitReason::NotEnrolled
+                        WaitReason::IdentityLocked | WaitReason::IdentityFailed
                     )
                 {
                     self.node = Node::Waiting {
@@ -1161,6 +1499,7 @@ impl<B: TransportBinder> Actor<B> {
                     };
                     self.node_attempt = 0;
                 }
+                self.refresh_device_keys(Vec::new());
                 self.mark_all_dirty();
             }
             SyncHint::NetworkChanged => {
@@ -1292,6 +1631,11 @@ impl<B: TransportBinder> Actor<B> {
         }
         self.node_generation += 1;
         self.node = Node::Suspended;
+        for waiter in self.node_waiters.drain(..) {
+            let _ = waiter.send(Err(VerbError::NodeUnavailable(WaitReason::Suspended)));
+        }
+        // The next bind reads this device's keys afresh.
+        answer_all(std::mem::take(&mut self.keys_waiters));
         self.drop_source = true;
         self.reset_sessions();
     }
@@ -1302,6 +1646,12 @@ impl<B: TransportBinder> Actor<B> {
         self.node = Node::ShutDown;
         self.stopped = true;
         self.fail_requests(VerbError::ShutDown);
+        for waiter in self.node_waiters.drain(..) {
+            let _ = waiter.send(Err(VerbError::ShutDown));
+        }
+        for waiter in self.keys_waiters.drain(..) {
+            let _ = waiter.send(Err(VerbError::ShutDown));
+        }
         for slot in self.slots.values_mut() {
             for removal in slot.removals.drain(..) {
                 let _ = removal.send(Ok(Removal::Pending));
@@ -1347,6 +1697,13 @@ impl<B: TransportBinder> Actor<B> {
                 peer.connected = false;
             }
         }
+        if let Some(account) = self.account.as_mut() {
+            account.generation = generation;
+            account.busy = false;
+            account.dirty = true;
+            account.phase = FleetPhase::Closed;
+            self.account_version += 1;
+        }
     }
 
     fn node_lost(&mut self) {
@@ -1355,6 +1712,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         self.node_generation += 1;
         self.node = Node::Unbound;
+        answer_all(std::mem::take(&mut self.keys_waiters));
         self.node_attempt += 1;
         self.drop_source = true;
         self.reset_sessions();
@@ -1368,6 +1726,7 @@ impl<B: TransportBinder> Actor<B> {
         if matches!(self.node, Node::Binding) {
             self.node_generation += 1;
             self.node = Node::Unbound;
+            answer_all(std::mem::take(&mut self.keys_waiters));
         }
         self.reset_sessions();
         self.line(None, ActivityKind::Restarted, None, None, None);
@@ -1391,6 +1750,18 @@ impl<B: TransportBinder> Actor<B> {
             TransportEvent::NodeLost => return self.node_lost(),
             TransportEvent::Doc { doc, event } => (doc, event),
         };
+        if let Some(account) = self.account.as_mut().filter(|a| a.config.doc == doc) {
+            if matches!(
+                event,
+                DocEvent::EntriesChanged
+                    | DocEvent::ContentReady
+                    | DocEvent::NeighborUp(_)
+                    | DocEvent::SyncFinished { ok: true, .. }
+            ) {
+                account.dirty = true;
+            }
+            return;
+        }
         let Some(vault) = self.vault_running(doc) else {
             return;
         };
@@ -1494,6 +1865,19 @@ impl<B: TransportBinder> Actor<B> {
         if let Node::Waiting { retry_at, .. } = self.node {
             consider(retry_at);
         }
+        if let Some(account) = &self.account {
+            if let FleetPhase::Waiting { retry_at } = account.phase {
+                consider(retry_at);
+            }
+            if let Some(at) = account.read_retry_at {
+                consider(at);
+            }
+            if account.dirty
+                && let Some(at) = account.read_not_before
+            {
+                consider(at);
+            }
+        }
         for slot in self.slots.values() {
             if let SlotPhase::Waiting { retry_at, .. } = slot.phase {
                 consider(retry_at);
@@ -1520,6 +1904,9 @@ impl<B: TransportBinder> Actor<B> {
         if self.next_safety_tick <= now {
             self.next_safety_tick = now + self.config.tunables.safety_tick;
             self.mark_all_dirty();
+            if let Some(account) = self.account.as_mut() {
+                account.dirty = true;
+            }
             if self
                 .node_problems
                 .contains(&NodeProblem::StateFileUnwritable)
@@ -1574,6 +1961,8 @@ impl<B: TransportBinder> Actor<B> {
         }
         let needs_node = !self.state.tombstones.is_empty()
             || !self.requests.is_empty()
+            || !self.node_waiters.is_empty()
+            || self.account.is_some()
             || self
                 .slots
                 .keys()
@@ -1588,6 +1977,7 @@ impl<B: TransportBinder> Actor<B> {
                 self.run_request(request);
             }
         }
+        self.reconcile_account(now);
         let vaults: Vec<VaultId> = self.slots.keys().cloned().collect();
         for vault in vaults {
             self.reconcile_vault(&vault, now);
@@ -1596,7 +1986,10 @@ impl<B: TransportBinder> Actor<B> {
 
     fn reconcile_vault(&mut self, vault: &VaultId, now: Instant) {
         let wanted = self.wanted_doc(vault);
-        let bound = self.bound().is_some();
+        // A removal needs only the node; anything else needs this device's
+        // keys too.
+        let bound_at_all = self.bound().is_some();
+        let bound = self.enrolled().is_some();
         let Some(slot) = self.slots.get_mut(vault) else {
             return;
         };
@@ -1610,7 +2003,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         match (slot.phase, wanted) {
             (SlotPhase::Removing(doc), _) => {
-                if bound {
+                if bound_at_all {
                     self.start_drop(vault, doc);
                 }
             }
@@ -1644,6 +2037,225 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    // ---- the account's fleet document ----------------------------------
+
+    fn reconcile_account(&mut self, now: Instant) {
+        let Some((transport, _)) = self.bound() else {
+            return;
+        };
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        if account.busy {
+            return;
+        }
+        match account.phase {
+            FleetPhase::Closed => self.start_fleet_open(transport),
+            FleetPhase::Waiting { retry_at } if retry_at <= now => {
+                self.start_fleet_open(transport);
+            }
+            FleetPhase::Open
+                if (account.dirty || account.read_retry_at.is_some_and(|at| at <= now))
+                    && account.read_not_before.is_none_or(|at| at <= now) =>
+            {
+                self.start_fleet_read(transport, now);
+            }
+            FleetPhase::Open
+            | FleetPhase::Opening
+            | FleetPhase::Missing
+            | FleetPhase::Waiting { .. } => {}
+        }
+    }
+
+    fn start_fleet_open(&mut self, transport: Arc<B::Transport>) {
+        let generation = self.next_generation();
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        account.generation = generation;
+        account.busy = true;
+        account.phase = FleetPhase::Opening;
+        self.account_version += 1;
+        let doc = account.config.doc;
+        let timeout = self.config.tunables.transport_call_timeout;
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(timeout, transport.open_doc(doc))
+                .await
+                .unwrap_or(Err(TransportError::Failed));
+            Self::send(&me, Input::FleetOpened { generation, result });
+        });
+    }
+
+    fn fleet_opened(&mut self, generation: u64, result: Result<(), TransportError>) {
+        if result == Err(TransportError::NodeLost) {
+            return self.node_lost();
+        }
+        let tunables = self.config.tunables.clone();
+        let Some(account) = self.account.as_mut().filter(|a| a.generation == generation) else {
+            return;
+        };
+        account.busy = false;
+        account.phase = match result {
+            Ok(()) => {
+                account.attempt = 0;
+                account.dirty = true;
+                FleetPhase::Open
+            }
+            Err(TransportError::DocMissing) => FleetPhase::Missing,
+            Err(_) => FleetPhase::Waiting {
+                retry_at: account.back_off(&tunables),
+            },
+        };
+        self.account_version += 1;
+    }
+
+    fn start_fleet_read(&mut self, transport: Arc<B::Transport>, now: Instant) {
+        let generation = self.next_generation();
+        let kept: Vec<FleetEntry> = match (&self.account, &self.state.fleet) {
+            (
+                Some(AccountSlot {
+                    kept_over_cap: Some(kept),
+                    ..
+                }),
+                _,
+            ) => kept.clone(),
+            (Some(account), Some(fleet)) if fleet.doc == account.config.doc => {
+                fleet.kept.iter().cloned().collect()
+            }
+            _ => Vec::new(),
+        };
+        // The writers the account already knows: the roster's, those of
+        // what was kept, and this node.
+        let known: BTreeSet<AuthorId> = self
+            .roster
+            .iter()
+            .flat_map(|roster| roster.devices().iter().map(|d| AuthorId(d.author_id())))
+            .chain(kept.iter().map(|e| AuthorId(e.author)))
+            .chain(std::iter::once(transport.author_id()))
+            .collect();
+        let tunables = &self.config.tunables;
+        let (call_timeout, deadline) = (
+            tunables.transport_call_timeout,
+            tunables.fleet_read_deadline,
+        );
+        let interval = tunables.fleet_read_interval;
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        account.generation = generation;
+        account.busy = true;
+        account.dirty = false;
+        account.read_retry_at = None;
+        account.read_not_before = Some(now + interval);
+        let input = ReadInput {
+            config: account.config.clone(),
+            kept,
+            known,
+            previous: Arc::clone(&account.fetched),
+            call_timeout,
+            deadline,
+        };
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let result = fleet::read(transport, input).await.map(Box::new);
+            Self::send(&me, Input::FleetRead { generation, result });
+        });
+    }
+
+    fn fleet_read(&mut self, generation: u64, result: Result<Box<ReadOutcome>, ReadFailure>) {
+        if matches!(
+            result,
+            Err(ReadFailure::Transport(TransportError::NodeLost))
+        ) {
+            return self.node_lost();
+        }
+        let now_ms = self.now_ms();
+        let tunables = self.config.tunables.clone();
+        let Some(account) = self.account.as_mut().filter(|a| a.generation == generation) else {
+            return;
+        };
+        account.busy = false;
+        self.account_version += 1;
+        let outcome = match result {
+            Ok(outcome) => *outcome,
+            Err(ReadFailure::Transport(TransportError::DocMissing)) => {
+                account.phase = FleetPhase::Missing;
+                return;
+            }
+            Err(failure) => {
+                // A mismatch takes nothing: neither what was kept nor the
+                // roster changes until the account is named as it was.
+                if failure == ReadFailure::Mismatch {
+                    account.problems.insert(AccountProblem::Mismatch);
+                }
+                account.read_retry_at = Some(account.back_off(&tunables));
+                return;
+            }
+        };
+        account.problems.remove(&AccountProblem::Mismatch);
+        if outcome.too_many {
+            account.problems.insert(AccountProblem::TooManyEntries);
+        } else {
+            account.problems.remove(&AccountProblem::TooManyEntries);
+        }
+        if outcome.incomplete {
+            account.problems.insert(AccountProblem::Incomplete);
+            account.read_retry_at = Some(account.back_off(&tunables));
+        } else {
+            account.problems.remove(&AccountProblem::Incomplete);
+            account.attempt = 0;
+        }
+        account.fetched = Arc::new(outcome.fetched);
+        account.last_read_ms = Some(now_ms);
+        let read = outcome.read;
+        let fits = FleetRecord::fits(&read.kept);
+        account.kept_over_cap = if fits {
+            account.problems.remove(&AccountProblem::KeptTooLarge);
+            None
+        } else {
+            account.problems.insert(AccountProblem::KeptTooLarge);
+            Some(read.kept.clone())
+        };
+        let doc = account.config.doc;
+        let roster = Arc::new(read.view.roster.clone());
+        account.read = Some(Arc::new(read));
+        if fits && let Some(fleet) = self.state.fleet.as_mut().filter(|f| f.doc == doc) {
+            let kept = account
+                .read
+                .as_ref()
+                .map(|r| r.kept.iter().cloned().collect())
+                .unwrap_or_default();
+            if fleet.kept != kept {
+                fleet.kept = kept;
+                self.state_dirty = true;
+            }
+        }
+        if self.roster.as_deref() != Some(&*roster) {
+            self.roster = Some(roster);
+            self.mark_all_dirty();
+        }
+    }
+
+    fn account_status(&self) -> AccountStatus {
+        let Some(account) = &self.account else {
+            return AccountStatus::none();
+        };
+        let phase = match account.phase {
+            FleetPhase::Open => AccountPhase::Open,
+            FleetPhase::Missing => AccountPhase::Missing,
+            FleetPhase::Waiting { .. } => AccountPhase::Waiting,
+            FleetPhase::Closed | FleetPhase::Opening => AccountPhase::Opening,
+        };
+        AccountStatus {
+            identity: Some(account.config.identity),
+            phase,
+            read: account.read.clone(),
+            problems: account.problems.iter().copied().collect(),
+            last_read_ms: account.last_read_ms,
+        }
+    }
+
     // ---- operations ------------------------------------------------------
 
     fn start_bind(&mut self) {
@@ -1670,11 +2282,7 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
-    fn bound_done(
-        &mut self,
-        generation: u64,
-        result: Result<(Arc<B::Transport>, Arc<DeviceSyncKeys>), WaitReason>,
-    ) {
+    fn bound_done(&mut self, generation: u64, result: Result<Binding<B::Transport>, WaitReason>) {
         if generation != self.node_generation || !matches!(self.node, Node::Binding) {
             if let Ok((transport, _)) = result {
                 tokio::spawn(async move { transport.shutdown().await });
@@ -1689,8 +2297,20 @@ impl<B: TransportBinder> Actor<B> {
         match result {
             Ok((transport, device)) => {
                 let node = transport.node_id();
+                for waiter in self.node_waiters.drain(..) {
+                    let _ = waiter.send(Ok(Arc::clone(&transport)));
+                }
+                // The bind may have read the keys before they were stored,
+                // or before the account a waiter named.
+                let waiters = std::mem::take(&mut self.keys_waiters);
+                let read_again = device.is_none() || !waiters.is_empty();
                 self.node = Node::Bound { transport, device };
                 self.node_attempt = 0;
+                if read_again {
+                    self.refresh_device_keys(waiters);
+                } else {
+                    answer_all(waiters);
+                }
                 self.new_source = source;
                 self.line(
                     None,
@@ -1708,6 +2328,11 @@ impl<B: TransportBinder> Actor<B> {
                     retry_at: Instant::now() + delay,
                 };
                 self.fail_requests(VerbError::NodeUnavailable(reason));
+                for waiter in self.node_waiters.drain(..) {
+                    let _ = waiter.send(Err(VerbError::NodeUnavailable(reason)));
+                }
+                // The next bind reads them afresh.
+                answer_all(std::mem::take(&mut self.keys_waiters));
                 for slot in self.slots.values_mut() {
                     for removal in slot.removals.drain(..) {
                         let _ = removal.send(Ok(Removal::Pending));
@@ -1784,6 +2409,7 @@ impl<B: TransportBinder> Actor<B> {
                     .filter_map(|(_, w)| w.doc)
                     .chain(self.state.vaults.values().filter_map(|r| r.doc))
                     .chain(self.state.tombstones.iter().map(|t| t.doc))
+                    .chain(self.fleet_doc())
                     .collect();
                 tokio::spawn(async move {
                     let answer = match tokio::time::timeout(timeout, transport.list_docs()).await {
@@ -1796,7 +2422,77 @@ impl<B: TransportBinder> Actor<B> {
                     let _ = reply.send(answer);
                 });
             }
+            Request::CreateFleet { reply } => {
+                tokio::spawn(async move {
+                    let _ = reply.send(answer(timeout, transport.create_doc()).await);
+                });
+            }
+            Request::JoinFleet { ticket, reply } => {
+                tokio::spawn(async move {
+                    let _ = reply.send(answer(timeout, transport.join_doc(ticket)).await);
+                });
+            }
+            Request::ShareFleet { reply } => {
+                let Some(doc) = self.account_doc() else {
+                    let _ = reply.send(Err(VerbError::NoAccount));
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
+                });
+            }
+            Request::WriteFleet { record, reply } => self.write_fleet(transport, *record, reply),
         }
+    }
+
+    /// Seals and writes a record of this device's to the fleet document, at
+    /// its next sequence there, recorded before the write starts.
+    fn write_fleet(
+        &mut self,
+        transport: Arc<B::Transport>,
+        record: AccountRecord,
+        reply: Reply<()>,
+    ) {
+        let Some(config) = self.account.as_ref().map(|a| a.config.clone()) else {
+            let _ = reply.send(Err(VerbError::NoAccount));
+            return;
+        };
+        let Some((_, device)) = self.enrolled() else {
+            let _ = reply.send(Err(VerbError::NotEnrolled));
+            return;
+        };
+        let now_micros = self.config.clock.now_micros();
+        let Some(fleet_record) = self.state.fleet.as_mut().filter(|f| f.doc == config.doc) else {
+            let _ = reply.send(Err(VerbError::NoAccount));
+            return;
+        };
+        let Some(sequence) = fleet::next(fleet_record.last_sequence, now_micros) else {
+            let _ = reply.send(Err(VerbError::SequenceExhausted));
+            return;
+        };
+        fleet_record.last_sequence = Some(sequence);
+        // The sequence is on disk before the write starts, so no two
+        // records of this device's ever share one.
+        let snapshot = self.snapshot();
+        let persister = self.persister.clone();
+        let dir = self.config.state_dir.clone();
+        let timeout = self.config.tunables.transport_call_timeout;
+        tokio::spawn(async move {
+            let durable = tokio::task::spawn_blocking(move || persister.flush(&dir))
+                .await
+                .is_ok_and(|f| f.ok && f.sequence >= snapshot);
+            let result = if durable {
+                fleet::write(transport, config, device, sequence, record, timeout)
+                    .await
+                    .map_err(|failure| match failure {
+                        WriteFailure::Unsealable => VerbError::Unsealable,
+                        WriteFailure::Transport(e) => VerbError::Transport(e),
+                    })
+            } else {
+                Err(VerbError::StateUnwritable)
+            };
+            let _ = reply.send(result);
+        });
     }
 
     /// Runs a create or join, reporting the document it returns.
@@ -1846,7 +2542,10 @@ impl<B: TransportBinder> Actor<B> {
             }
         };
         let holder = self.holder_of(doc);
-        let held_elsewhere = holder.as_ref().is_some_and(|holder| holder != vault);
+        // The account's fleet document is never a vault's, and never let go
+        // of here.
+        let held_elsewhere =
+            holder.as_ref().is_some_and(|holder| holder != vault) || self.fleet_doc() == Some(doc);
         // A document the vault already holds is its own, running or about
         // to: never let go of here.
         let held_here = holder.as_ref() == Some(vault)
@@ -2044,7 +2743,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     fn start_round(&mut self, vault: &VaultId, doc: DocId) {
-        let Some((transport, device)) = self.bound() else {
+        let Some((transport, device)) = self.enrolled() else {
             return;
         };
         let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
@@ -2369,6 +3068,8 @@ impl<B: TransportBinder> Actor<B> {
             self.board.set_vault(&vault, status);
         }
         self.board.set_node(self.node_status());
+        let version = self.account_version;
+        self.board.set_account(version, || self.account_status());
     }
 
     fn wall_ms(&self, at: Instant) -> u64 {
@@ -2412,6 +3113,10 @@ impl<B: TransportBinder> Actor<B> {
                 retry_at_ms: None,
             },
             Node::ShutDown => Phase::Off,
+            Node::Bound { device: None, .. } => Phase::Waiting {
+                reason: WaitReason::NotEnrolled,
+                retry_at_ms: None,
+            },
             Node::Unbound | Node::Binding | Node::Bound { .. } => Phase::Starting,
         };
         let record = self.state.vaults.get(vault);
@@ -2484,6 +3189,55 @@ impl<B: TransportBinder> Actor<B> {
     }
 }
 
+/// Answers each caller waiting for this device's keys to be read.
+fn signing_key(device: Option<&DeviceSyncKeys>) -> Option<[u8; PUBLIC_KEY_BYTES]> {
+    device.map(DeviceSyncKeys::signing_public_key)
+}
+
+fn answer_all(waiters: Vec<Reply<()>>) {
+    for waiter in waiters {
+        let _ = waiter.send(Ok(()));
+    }
+}
+
+/// A transport call's answer for a verb: its own error, or a timeout as a
+/// failure.
+async fn answer<R>(
+    timeout: std::time::Duration,
+    call: impl Future<Output = Result<R, TransportError>>,
+) -> Result<R, VerbError> {
+    match tokio::time::timeout(timeout, call).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(VerbError::Transport(e)),
+        Err(_) => Err(VerbError::Transport(TransportError::Failed)),
+    }
+}
+
+fn from_identity(e: IdentityError) -> WaitReason {
+    match e {
+        IdentityError::Locked => WaitReason::IdentityLocked,
+        IdentityError::Failed(_) => WaitReason::IdentityFailed,
+    }
+}
+
+/// This device's sync keys: `None` until it is enrolled.
+async fn read_device_keys(
+    identity: Arc<dyn crate::host::SyncIdentityStore>,
+    gate: &Gate,
+    timeout: std::time::Duration,
+) -> Result<Option<Arc<DeviceSyncKeys>>, WaitReason> {
+    match gate
+        .call(None, Trait::Identity, timeout, move || {
+            identity.device_keys()
+        })
+        .await
+    {
+        Called::Done(Ok(device)) => Ok(device),
+        Called::Done(Err(e)) => Err(from_identity(e)),
+        Called::TimedOut | Called::Busy | Called::Panicked => Err(WaitReason::IdentityFailed),
+    }
+}
+
 /// Reads (or makes) the node's identity and binds it.
 async fn bind<B: TransportBinder>(
     identity: Arc<dyn crate::host::SyncIdentityStore>,
@@ -2491,12 +3245,8 @@ async fn bind<B: TransportBinder>(
     gate: Gate,
     tunables: crate::config::Tunables,
     sink: EventSink,
-) -> Result<(Arc<B::Transport>, Arc<DeviceSyncKeys>), WaitReason> {
+) -> Result<(Arc<B::Transport>, Option<Arc<DeviceSyncKeys>>), WaitReason> {
     let timeout = tunables.foreign_call_timeout;
-    let from_identity = |e: IdentityError| match e {
-        IdentityError::Locked => WaitReason::IdentityLocked,
-        IdentityError::Failed(_) => WaitReason::IdentityFailed,
-    };
     let store = Arc::clone(&identity);
     let secret = match gate
         .call(None, Trait::Identity, timeout, move || store.load())
@@ -2524,18 +3274,9 @@ async fn bind<B: TransportBinder>(
             return Err(WaitReason::IdentityFailed);
         }
     };
-    let store = Arc::clone(&identity);
-    let device = match gate
-        .call(None, Trait::Identity, timeout, move || store.device_keys())
-        .await
-    {
-        Called::Done(Ok(Some(device))) => device,
-        Called::Done(Ok(None)) => return Err(WaitReason::NotEnrolled),
-        Called::Done(Err(e)) => return Err(from_identity(e)),
-        Called::TimedOut | Called::Busy | Called::Panicked => {
-            return Err(WaitReason::IdentityFailed);
-        }
-    };
+    // Not enrolled yet: the node still runs, for the account's own work
+    // (pairing, the fleet document), and vault documents wait.
+    let device = read_device_keys(identity, &gate, timeout).await?;
     match tokio::time::timeout(tunables.transport_call_timeout, binder.bind(secret, sink)).await {
         Ok(Ok(transport)) => Ok((transport, device)),
         Ok(Err(TransportError::Offline)) => Err(WaitReason::Offline),

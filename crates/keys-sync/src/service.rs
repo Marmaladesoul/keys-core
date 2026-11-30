@@ -10,12 +10,14 @@
 use std::sync::Arc;
 
 use keys_account::Roster;
+use keys_account::fleet::FleetRecord;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::actor::{self, Input};
 use crate::board::Board;
 use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, VaultEngine};
+use crate::fleet::{AccountConfig, AccountStatus};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
@@ -103,6 +105,20 @@ pub enum VerbError {
     /// The engine failed while adopting the copy; the change stays waiting.
     #[error("adopting the copy failed ({0:?})")]
     AdoptFailed(MergeFailure),
+    /// No account has been named ([`SyncService::set_account`]).
+    #[error("no account has been named")]
+    NoAccount,
+    /// This device isn't enrolled in the account yet, so it has no key to
+    /// sign with.
+    #[error("this device isn't enrolled")]
+    NotEnrolled,
+    /// The record can't be written as given: an account record that isn't
+    /// this account's, say.
+    #[error("the record can't be sealed as given")]
+    Unsealable,
+    /// This device has used every sequence in the fleet document.
+    #[error("no sequence is left")]
+    SequenceExhausted,
     /// Another engine call held the vault, so nothing was tried: the change
     /// stays as it was, and can be adopted again later.
     #[error("the vault was busy")]
@@ -191,9 +207,97 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// The account's devices, which decide whose copies are read at all.
-    /// Until it is set, nothing is fetched from any document.
+    /// Until it is set, nothing is fetched from any document. A device with
+    /// an account names it instead ([`Self::set_account`]), and the roster
+    /// then comes from the account's fleet document, read by the core: while
+    /// an account is named, this is ignored.
     pub fn set_roster(&self, roster: Roster) {
         self.send(Input::SetRoster(Arc::new(roster)));
+    }
+
+    /// Names the account this device belongs to (or, with `None`, says it
+    /// has none). The core then keeps the account's fleet document open
+    /// whenever the node runs, reads it whenever it changes, and takes the
+    /// roster from each read. Call it at launch, again once this device's
+    /// enrolment is stored, and again after joining a document reported
+    /// missing ([`crate::AccountPhase::Missing`], which this reopens).
+    ///
+    /// This device's keys are read when the node binds, on each call here
+    /// and on [`SyncHint::ScreenUnlocked`], and nowhere else. A call returns
+    /// once they have been read, so a fleet write may follow at once; if the
+    /// read fails (the identity store locked, say), the keys held stay held
+    /// and the call still returns, with the account named.
+    ///
+    /// # Errors
+    /// [`VerbError::DocInUse`] if the document is a vault's;
+    /// [`VerbError::ShutDown`].
+    pub async fn set_account(&self, account: Option<AccountConfig>) -> Result<(), VerbError> {
+        self.ask(|reply| Input::SetAccount { account, reply }).await
+    }
+
+    /// The account's status: its fleet document's session and the newest
+    /// read of it. Cheap; never waits on the core. A change is reported to
+    /// the observer as a node change.
+    #[must_use]
+    pub fn account_status(&self) -> AccountStatus {
+        self.board.account()
+    }
+
+    /// Creates a fleet document, for a new account. Name the account with
+    /// it ([`Self::set_account`]) before writing to it. The node runs for
+    /// this whether or not the device is enrolled.
+    ///
+    /// # Errors
+    /// [`VerbError`].
+    pub async fn create_fleet(&self) -> Result<DocId, VerbError> {
+        self.ask(|reply| Input::CreateFleet { reply }).await
+    }
+
+    /// Joins the fleet document a ticket describes (the one a pairing
+    /// bundle carries), with nothing downloaded by default.
+    ///
+    /// # Errors
+    /// [`VerbError`].
+    pub async fn join_fleet(&self, ticket: String) -> Result<DocId, VerbError> {
+        self.ask(|reply| Input::JoinFleet { ticket, reply }).await
+    }
+
+    /// A ticket for the account's fleet document: its write secret, for a
+    /// pairing bundle and nothing else.
+    ///
+    /// # Errors
+    /// [`VerbError::NoAccount`], or the transport's.
+    pub async fn share_fleet(&self) -> Result<String, VerbError> {
+        self.ask(|reply| Input::ShareFleet { reply }).await
+    }
+
+    /// Writes `record` to the fleet document as this device's: signed with
+    /// its signing key at its next sequence there, and sealed under the
+    /// fleet key.
+    ///
+    /// # Errors
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
+    /// [`VerbError::Unsealable`], [`VerbError::SequenceExhausted`], or the
+    /// transport's.
+    pub async fn write_fleet(&self, record: FleetRecord) -> Result<(), VerbError> {
+        self.ask(|reply| Input::WriteFleet {
+            record: Box::new(record),
+            reply,
+        })
+        .await
+    }
+
+    /// The bound node, binding it if need be, whether or not the device is
+    /// enrolled: for what runs on its endpoint beside the documents
+    /// (pairing), and for its ids. Only those: leaving, dropping or writing
+    /// a document through it goes behind the core's back, so a binding
+    /// hands a client a narrower view of it. Ask again after the node is lost or
+    /// rebound; anything opened on an older node is gone with it.
+    ///
+    /// # Errors
+    /// [`VerbError::NodeUnavailable`] or [`VerbError::ShutDown`].
+    pub async fn node(&self) -> Result<Arc<B::Transport>, VerbError> {
+        self.ask(|reply| Input::Node { reply }).await
     }
 
     /// Creates a document for `vault` and starts syncing it; the client

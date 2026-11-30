@@ -469,11 +469,6 @@ impl AccountRoster {
     pub(crate) fn from_roster(inner: Roster) -> Arc<Self> {
         Arc::new(Self { inner })
     }
-
-    /// The roster itself.
-    pub(crate) fn roster(&self) -> &Roster {
-        &self.inner
-    }
 }
 
 /// Whether to fetch an entry as a head record.

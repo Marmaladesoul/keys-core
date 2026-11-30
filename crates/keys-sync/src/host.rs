@@ -146,7 +146,8 @@ pub trait SyncIdentityStore: Send + Sync {
 /// Told when something changed. Fire and forget: the core doesn't wait on
 /// it, and calls it from its blocking pool, coalesced.
 pub trait SyncObserver: Send + Sync {
-    /// The status of `vault` (or the node's, for `None`) changed: re-read it.
+    /// The status of `vault` changed, or (for `None`) the node's or the
+    /// account's: re-read it.
     fn status_changed(&self, vault: Option<VaultId>);
 
     /// Something happened worth a line in the client's sync log.

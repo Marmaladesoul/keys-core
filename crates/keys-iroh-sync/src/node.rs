@@ -751,7 +751,7 @@ impl IrohNode {
 
 /// Which of a doc's entries let a fetch ask the doc's peers for a hash, and
 /// what bounds the fetch.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum FetchReach {
     /// An entry the doc's [`DownloadPolicy`] admits: content the doc engine
     /// would have fetched itself. `max_size_bytes` of `0` means no cap (the
@@ -765,7 +765,7 @@ pub(crate) enum FetchReach {
     /// checked itself, looked up without reading the rest of the doc.
     Named {
         author: AuthorId,
-        key: &'static [u8],
+        key: Vec<u8>,
         max_size_bytes: u64,
     },
 }
@@ -849,8 +849,8 @@ pub(crate) struct NodeDirs {
 
 impl FetchReach {
     /// The most this fetch will read, if anything bounds it.
-    fn cap(self) -> Option<u64> {
-        match self {
+    fn cap(&self) -> Option<u64> {
+        match *self {
             Self::Policy { max_size_bytes: 0 } => None,
             Self::Policy { max_size_bytes }
             | Self::Checked { max_size_bytes }
@@ -981,7 +981,7 @@ impl IrohNode {
         // isn't duplicated; content the caller checked is requested at once,
         // since the engine may never fetch it.
         let mut requested: Option<AbortOnDropHandle<()>> = None;
-        let mut next_request_at = match reach {
+        let mut next_request_at = match &reach {
             FetchReach::Policy { .. } => {
                 tokio::time::Instant::now() + MISSING_BLOB_REQUEST_INTERVAL
             }
@@ -999,7 +999,7 @@ impl IrohNode {
             let request_live = requested.as_ref().is_some_and(|r| !r.is_finished());
             if incomplete && !request_live && tokio::time::Instant::now() >= next_request_at {
                 next_request_at = tokio::time::Instant::now() + MISSING_BLOB_REQUEST_INTERVAL;
-                requested = self.request_missing_blob(&doc, hash, reach).await;
+                requested = self.request_missing_blob(&doc, hash, reach.clone()).await;
             }
             // Reject as soon as the true size is known, without reading
             // the blob into memory. A partial entry carries a size only
@@ -1177,7 +1177,7 @@ impl IrohNode {
                 max_size_bytes,
             } => {
                 let named = doc
-                    .get_exact(author, key, false)
+                    .get_exact(author, &key, false)
                     .await
                     .context("get_exact")
                     .map_err(SyncError::from)?

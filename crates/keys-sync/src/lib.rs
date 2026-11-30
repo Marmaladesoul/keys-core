@@ -24,13 +24,20 @@
 //! - [`status`]: what the core reports, one typed snapshot per vault and one
 //!   for the node, with one family of sync problems.
 //! - [`activity`]: one typed stream of activity for a client's sync log.
+//! - [`fleet`]: the account's fleet document, which the core holds once the
+//!   client names the account ([`AccountConfig`]): it reads it whenever it
+//!   may have changed, takes the roster from each read, and writes the
+//!   records the client gives it, signed with this device's keys.
 //!
 //! # What the core guarantees
 //!
 //! - **A vault document's copies are attributed by signature.** A copy's
 //!   owner is the device whose signing key signed its head record, accepted
 //!   only under the author the account's roster binds to that device;
-//!   nothing in an entry's key or author alone says who wrote it.
+//!   nothing in an entry's key or author alone says who wrote it. Once an
+//!   account is named, the roster comes from the core's own read of the
+//!   fleet document, whose records are checked against the account
+//!   identity key.
 //! - **It publishes only bytes the engine vouched for.** A publish reads
 //!   the vault file once, hashes that buffer and sends that same buffer,
 //!   only if its hash is the one the engine last reported; a file that
@@ -66,6 +73,7 @@ mod board;
 mod budget;
 pub mod config;
 pub mod engine;
+pub mod fleet;
 mod foreign;
 pub mod host;
 pub mod ids;
@@ -81,6 +89,7 @@ pub use config::{Clock, SyncConfig, SystemClock, Tunables};
 pub use engine::{
     IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, PersistenceTap, VaultEngine, Vouched,
 };
+pub use fleet::{AccountConfig, AccountPhase, AccountProblem, AccountStatus, MAX_FLEET_ENTRIES};
 pub use host::{
     FailureCode, FileError, IdentityError, KeyError, SyncHost, SyncIdentityStore, SyncObserver,
     VaultFileSnapshot, VaultFiles, VaultKey, VaultKeyProvider,
@@ -93,5 +102,5 @@ pub use status::{
 };
 pub use transport::{
     DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, Transport,
-    TransportBinder, TransportError, TransportEvent,
+    TransportBinder, TransportError, TransportEvent, Writers,
 };

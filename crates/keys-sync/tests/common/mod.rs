@@ -25,7 +25,7 @@ use keys_sync::{
     PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver,
     SyncService, Transport, TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine,
     VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus,
-    VaultSyncWanted, Vouched,
+    VaultSyncWanted, Vouched, Writers,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -55,6 +55,8 @@ pub fn tunables() -> Tunables {
         derive_burst: 3,
         derive_refill: Duration::from_secs(600),
         rounds_failing_after: Duration::from_millis(50),
+        fleet_read_deadline: Duration::from_secs(1),
+        fleet_read_interval: Duration::from_millis(20),
         ..Tunables::default()
     }
 }
@@ -131,6 +133,11 @@ impl Account {
         })
     }
 
+    /// The account identity public key.
+    pub fn identity(&self) -> [u8; 32] {
+        self.keys.public_keys().identity
+    }
+
     pub fn roster(&self, devices: &[&Arc<Device>]) -> Roster {
         let forms: Vec<[u8; keys_account::enrolment::ENROLMENT_BYTES]> =
             devices.iter().map(|d| d.enrolment.to_bytes()).collect();
@@ -191,6 +198,9 @@ struct NetState {
     listed: Vec<(EntryQuery, usize)>,
     /// Content no peer serves: a fetch of it finds nothing.
     withheld: BTreeSet<ContentHash>,
+    /// Content a fetch waits on forever, as when its only holder never
+    /// answers.
+    hung: BTreeSet<ContentHash>,
 }
 
 #[derive(Clone, Default)]
@@ -367,6 +377,11 @@ impl FakeNet {
         } else {
             net.withheld.remove(&hash);
         }
+    }
+
+    /// Makes every fetch of `hash` wait forever.
+    pub fn hang_fetch(&self, hash: ContentHash) {
+        lock(&self.0).hung.insert(hash);
     }
 
     /// Each listing's query and how many entries it returned.
@@ -594,6 +609,30 @@ impl Transport for FakeTransport {
         Ok(entries)
     }
 
+    async fn list_all_entries(
+        &self,
+        doc: DocId,
+        writers: &Writers,
+        max_entries: usize,
+    ) -> Result<Vec<Entry>, TransportError> {
+        self.up()?;
+        let net = lock(&self.net.0);
+        let entries: Vec<Entry> = net
+            .docs
+            .get(&doc)
+            .map(|d| {
+                d.values()
+                    .filter(|e| writers.take(&e.author))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.len() > max_entries {
+            return Err(TransportError::TooManyEntries);
+        }
+        Ok(entries)
+    }
+
     async fn fetch(
         &self,
         doc: DocId,
@@ -602,13 +641,16 @@ impl Transport for FakeTransport {
         max_bytes: u64,
     ) -> Result<Vec<u8>, TransportError> {
         self.up()?;
+        if lock(&self.net.0).hung.contains(&hash) {
+            std::future::pending::<()>().await;
+        }
         let mut blob = {
             let mut net = lock(&self.net.0);
             net.fetches.push((hash, max_bytes));
             let named = net
                 .docs
                 .get(&doc)
-                .and_then(|d| d.get(&(entry.author, entry.key.to_vec())))
+                .and_then(|d| d.get(&(entry.author, entry.key.clone())))
                 .filter(|e| e.hash == hash)
                 .map(|e| e.size);
             if named.is_some_and(|size| size > max_bytes) {

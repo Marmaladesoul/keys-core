@@ -1,11 +1,13 @@
 //! `sync-serve`: one device syncing one vault through the sync lifecycle in
 //! `keys-ffi` ([`keys_ffi::SyncService`]), as a client drives it.
 //!
-//! The device is a directory that `account-fleet-create` or
-//! `account-pair-*` left: its keys, its node's identity and its document
-//! store, so the node it binds is the endpoint and author its enrolment
-//! names. The roster is read from the fleet entries the device kept from
-//! its last fleet read, with no network: what a client holds between reads.
+//! The device is a directory: its keys, its node's identity and its
+//! document store, so the node it binds is the endpoint and author its
+//! enrolment names. A run names the device's account to the service, first
+//! making it, joining it or adding a device to it if asked
+//! ([`crate::sync_account`]); the service reads the fleet document itself
+//! and takes the roster from it. The device counts as enrolled once its
+//! enrolment is stored, as a client's keys are read only then.
 //!
 //! The service keeps its own state beside the device's (`sync-state/`,
 //! `sync-temp/`), and keyhole keeps what a client's registry would: the
@@ -26,7 +28,7 @@
 //!
 //! Output is one line per event, for scenarios to grep: `serve: …` for what
 //! keyhole did, `activity: …` for the core's activity log, `status: …` and
-//! `node: …` whenever those change.
+//! `node: …`, `account: …` and `serve: roster …` whenever those change.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,10 +44,14 @@ use keys_ffi::{
 };
 
 use crate::Session;
+use crate::account::ENROLMENT_FILE;
 use crate::account::{DEVICE_SYNC_FILE, SECRET_FILE_MODE, read, write_secret};
 use crate::account_net::unhex;
-use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE, kept_fleet};
+use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE};
 use crate::pairing::hex;
+use crate::sync_account::{
+    AccountSetup, describe_account, make_device, roster_size, set_up as set_up_account,
+};
 
 /// The service's own directories, inside the device's.
 const STATE_DIR: &str = "sync-state";
@@ -80,6 +86,7 @@ pub struct Serve {
     pub vault: PathBuf,
     pub peers: PathBuf,
     pub doc: DocSource,
+    pub account: AccountSetup,
     pub lock_file: Option<PathBuf>,
     pub stop_file: PathBuf,
     /// Where the transport's own diagnostic log goes, if anywhere.
@@ -94,8 +101,9 @@ pub async fn run(serve: Serve) -> Result<()> {
             .context("enable the diagnostic log")?;
     }
     let device = &serve.device;
-    let kept = kept_fleet(device)?;
-    println!("serve: roster {}", kept.devices.len());
+    if serve.account.makes_device() {
+        make_device(device)?;
+    }
     let dirs = SyncDirs {
         state_dir: dir_in(device, STATE_DIR)?,
         temp_dir: dir_in(device, TEMP_DIR)?,
@@ -113,7 +121,7 @@ pub async fn run(serve: Serve) -> Result<()> {
         Arc::new(Identity(device.clone())),
         Arc::new(Printer),
     );
-    service.set_roster(kept.roster);
+    set_up_account(&service, device, &serve.account).await?;
 
     let doc_file = device.join(DOC_FILE);
     let stored = if doc_file.exists() {
@@ -161,6 +169,8 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
     let mut session: Option<Session> = None;
     let mut last_status = String::new();
     let mut last_node = String::new();
+    let mut last_account = String::new();
+    let mut last_roster = None;
     let mut last_held = None;
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
@@ -220,6 +230,18 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
         if node != last_node {
             println!("node: {node}");
             last_node = node;
+        }
+        let account = describe_account(service);
+        if account != last_account {
+            println!("account: {account}");
+            last_account = account;
+        }
+        let roster = roster_size(service);
+        if roster != last_roster {
+            if let Some(size) = roster {
+                println!("serve: roster {size}");
+            }
+            last_roster = roster;
         }
         tokio::time::sleep(TICK).await;
     }
@@ -430,6 +452,9 @@ impl SyncIdentityStore for Identity {
     }
 
     fn device_keys(&self) -> Result<Option<Arc<DeviceSyncKeys>>, SyncIdentityError> {
+        if !self.0.join(ENROLMENT_FILE).exists() {
+            return Ok(None);
+        }
         let stored = read(&self.0, DEVICE_SYNC_FILE).map_err(identity_failed)?;
         DeviceSyncKeys::from_stored(stored)
             .map(Some)
@@ -446,9 +471,15 @@ impl SyncStatusObserver for Printer {
     }
 
     fn activity(&self, activity: SyncActivity) {
-        match activity.count {
-            Some(count) => println!("activity: {:?} count={count}", activity.kind),
-            None => println!("activity: {:?}", activity.kind),
-        }
+        let count = activity
+            .count
+            .map(|count| format!(" count={count}"))
+            .unwrap_or_default();
+        // The copy's hash prefix, so a scenario can tell which copy merged.
+        let copy = activity
+            .hash_prefix
+            .map(|copy| format!(" copy={copy}"))
+            .unwrap_or_default();
+        println!("activity: {:?}{count}{copy}", activity.kind);
     }
 }

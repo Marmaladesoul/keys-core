@@ -26,6 +26,7 @@ mod merge;
 mod pairing;
 mod people;
 mod protector;
+mod sync_account;
 mod sync_engine;
 mod sync_service;
 mod test_vault;
@@ -99,6 +100,9 @@ pub use people::{
     FleetPersonRecord, FleetPersonState, FleetReceivedInvite, new_person_id,
 };
 pub use protector::{VaultFieldProtector, VaultProtectorError};
+pub use sync_account::{
+    SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,
+};
 pub use sync_service::{
     SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,
     SyncIdentityStore, SyncIngestOutcome, SyncMergeFailure, SyncMergeStatus, SyncNodePhase,

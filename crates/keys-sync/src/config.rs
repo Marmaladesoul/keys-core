@@ -45,6 +45,13 @@ pub const ROUNDS_FAILING_MIN_FAILURES: u32 = 2;
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 /// How many activity lines wait for the client before the oldest go.
 pub const ACTIVITY_RING_CAPACITY: usize = 256;
+/// The longest one read of the account's fleet document runs: what isn't
+/// fetched by then waits for the next read, so an entry nobody serves can't
+/// hold back what the read has.
+pub const FLEET_READ_DEADLINE: Duration = Duration::from_secs(120);
+/// The least time from the start of one read of the fleet document to the
+/// next, however often it changes.
+pub const FLEET_READ_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Wall-clock time, injected so tests control it.
 pub trait Clock: Send + Sync {
@@ -87,6 +94,8 @@ pub struct Tunables {
     pub rounds_failing_min_failures: u32,
     pub shutdown_deadline: Duration,
     pub activity_ring_capacity: usize,
+    pub fleet_read_deadline: Duration,
+    pub fleet_read_interval: Duration,
 }
 
 impl Default for Tunables {
@@ -107,6 +116,8 @@ impl Default for Tunables {
             rounds_failing_min_failures: ROUNDS_FAILING_MIN_FAILURES,
             shutdown_deadline: SHUTDOWN_DEADLINE,
             activity_ring_capacity: ACTIVITY_RING_CAPACITY,
+            fleet_read_deadline: FLEET_READ_DEADLINE,
+            fleet_read_interval: FLEET_READ_INTERVAL,
         }
     }
 }
