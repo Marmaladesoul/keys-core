@@ -1,6 +1,18 @@
 
 # cargo-vet audits file
 
+[[audits.curve25519-dalek]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "5.0.0-pre.6 -> 5.0.0"
+notes = "Published package diff reviewed by two independent reviewers; all packaged files match upstream 07bef73 (tag curve25519-5.0.0). No change to arithmetic, decompression, validation, constant-time or zeroize code. The AVX-512 backend is renamed and no longer nightly-only; it is built only under an explicit backend cfg or with avx512ifma and avx512vl target features. No new unsafe, FFI or I/O."
+
+[[audits.ed25519-dalek]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "3.0.0-pre.7 -> 3.0.0"
+notes = "Published package diff reviewed by two independent reviewers; all packaged files match upstream 07bef73 (tag ed25519-3.0.0). Additive digest-gated trait impls and a relaxed curve25519-dalek requirement; signing, verify_strict and zeroize untouched."
+
 [[audits.libfuzzer-sys]]
 who = "Marmalade Soul"
 criteria = "safe-to-run"

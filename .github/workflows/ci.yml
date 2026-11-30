@@ -161,17 +161,14 @@ jobs:
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # quick-xml < 0.41 DoS pair, reachable only as 0.39.4 via
-          # plist 1.9.0 <- netdev <- netwatch <- iroh (local system
-          # config parsing, not attacker XML). Mirrors the deny.toml
-          # ignore block — drop when plist > 1.9.0 releases.
           # RUSTSEC-2026-0459: SQLite < 3.54 -wal page-size read; no
           # SQLCipher build is patched yet. Mirrors deny.toml, which
           # carries the rationale and the drop trigger.
           # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend, built by
-          # 5.0.0-pre.6 only under a nightly-only cfg keys-core never sets.
-          # Mirrors deny.toml; drop in the iroh stable upgrade (5.1.0).
-          ignore: RUSTSEC-2026-0194,RUSTSEC-2026-0195,RUSTSEC-2026-0459,RUSTSEC-2026-0620
+          # 5.0.0 only under an explicit backend cfg or AVX-512 target
+          # features, neither of which keys-core sets. Mirrors deny.toml;
+          # drop with 5.1.0, once past the cooldown (13 Dec 2026).
+          ignore: RUSTSEC-2026-0459,RUSTSEC-2026-0620
       # The fuzz crate is its own workspace with its own lockfile, which
       # carries none of the crates ignored above except curve25519-dalek
       # (RUSTSEC-2026-0620, same reason and drop trigger). Runs even if

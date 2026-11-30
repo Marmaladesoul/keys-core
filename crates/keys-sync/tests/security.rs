@@ -14,9 +14,12 @@ use keys_account::{VaultHead, sign_vault_head};
 use keys_sync::state_file::{Loaded, MAX_VAULTS, load};
 use keys_sync::{
     ActivityKind, AuthorId, ContentHash, DocId, FileProblem, IngestError, IngestOutcome, KdfBounds,
-    KdfCostId, KeyError, MergeFailure, NodeProblem, PeerKdf, Phase, PublishStatus, RefusalKind,
-    Removal, SyncHint, SyncProblem, Tunables, VaultEngine, VaultId, VerbError,
+    KdfCostId, KeyError, MergeFailure, PeerKdf, Phase, PublishStatus, RefusalKind, Removal,
+    SyncHint, SyncProblem, Tunables, VaultEngine, VaultId, VerbError,
 };
+// Only the restart test, behind `testing`, names a node problem.
+#[cfg(feature = "testing")]
+use keys_sync::NodeProblem;
 
 /// How many times the reentrant observer calls verbs.
 const REENTRANT_VERBS: usize = 8;

@@ -1,14 +1,362 @@
 
 # cargo-vet audits file
 
+[[audits.async-trait]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.1.89 -> 0.1.92"
+notes = "Published package diff reviewed by two independent reviewers; full proc-macro diff read; matches tag 0.1.92. Port to syn 3; no longer adds #[must_use] to async trait methods. No build script, unsafe or I/O."
+
+[[audits.base64]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.22.1 -> 0.23.1"
+notes = "Published package diff reviewed by two independent reviewers; full non-test diff read including the new src/engine/simd.rs (AVX2 and NEON intrinsics, bounds-guarded, lookup tables checked against both alphabets); matches tag v0.23.1. The STANDARD and URL_SAFE engines stay scalar; SIMD engines are opt-in by type."
+
+[[audits.cesu8]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "1.1.0"
+notes = "Whole crate read by two independent reviewers (490 lines). A pure CESU-8 transcoder with no dependencies, build script or I/O; two from_utf8_unchecked calls on validated bytes. Matches upstream commit f18962a9 (2016 release, no vcs info)."
+
+[[audits.cfg_aliases]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.2.1 -> 0.2.2"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.2.2. Three trailing semicolons removed from internal macro arms; same emitted cfg lines. No dependencies or build script."
+
+[[audits.crossbeam-epoch]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.9.20 -> 0.9.21"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag crossbeam-epoch-0.9.21. const Shared::null; a TSan-only ordering change; build.rs compares TARGET to one string and prints cfg lines only."
+
+[[audits.curve25519-dalek]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "5.0.0-pre.6 -> 5.0.0"
+notes = "Published package diff reviewed by two independent reviewers; all packaged files match upstream 07bef73 (tag curve25519-5.0.0). No change to arithmetic, decompression, validation, constant-time or zeroize code. The AVX-512 backend is renamed and no longer nightly-only; it is built only under an explicit backend cfg or with avx512ifma and avx512vl target features. No new unsafe, FFI or I/O."
+
+[[audits.ed25519-dalek]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "3.0.0-pre.7 -> 3.0.0"
+notes = "Published package diff reviewed by two independent reviewers; all packaged files match upstream 07bef73 (tag ed25519-3.0.0). Additive digest-gated trait impls and a relaxed curve25519-dalek requirement; signing, verify_strict and zeroize untouched."
+
+[[audits.either]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.16.0 -> 1.19.0"
+notes = "Published package diff reviewed by two independent reviewers; full src diff read; matches tag 1.19.0. Additive API only; no unsafe, build script or dependencies."
+
+[[audits.hickory-net]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.26.2 -> 0.26.3"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.26.3. DNSSEC validator fixes and DoQ/DoH3 server handshake timeouts, all behind features not enabled here."
+
+[[audits.hickory-proto]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.26.2 -> 0.26.3"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.26.3. Only DNSSEC summary logic changed, behind a feature not enabled here."
+
+[[audits.hickory-resolver]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.26.2 -> 0.26.3"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.26.3. resolv.conf parsing now logs malformed lines and keeps the valid ones instead of failing."
+
+[[audits.iroh]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.1.0"
+notes = "Published package diff reviewed by two independent reviewers; package matches tag v1.1.0. Endpoint, connection, presets, quic, tls, address lookup, protocol, runtime, defaults and net_report read in full; socket, transport and path-selector changes read by added lines. No new unsafe, FFI, build-script, fs, process or env access. The N0 preset adds HTTPS pkarr lookups on native; default relays move from canary to production hostnames; TLS SNI is disabled; the endpoint shuts down after 8 consecutive all-transport receive failures."
+
+[[audits.iroh-base]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.1.0"
+notes = "Published package diff reviewed by two independent reviewers; full src diff read; matches tag v1.1.0. Key and signature code unchanged (doc-only). CustomAddrBytes gets hand-written plain-bytes serde, fixing a panic on a crafted inline size; Ip and Relay address encoding unchanged."
+
+[[audits.iroh-blobs]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.101.1 -> 0.103.1"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.103.1. Dependency requirements move to iroh 1.x, irpc 0.17 and iroh-util 0.6; error logging in the provider stream handler and the fs store's metadata actor; status() answers Complete for the empty hash; HashSeq::iter uses as_chunks. Provider EventMask code (per-request-kind modes), wire protocol and store on-disk code are byte-identical to 0.101.1. Not 0.103.0, which is yanked and lacks the per-request-kind mask check."
+
+[[audits.iroh-dns]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.1.0"
+notes = "Published package diff reviewed by two independent reviewers; full src diff read; matches tag v1.1.0. reqwest dropped; the Android JNI system-config read is caught in release builds too, falling back to public resolvers without a JNI context; pkarr packet code unchanged."
+
+[[audits.iroh-docs]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.99.1 -> 0.101.0"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.101.0. ed25519-dalek types replaced by iroh key types, verification still verify_strict. New default feature redb-v2-migration (a redb 3.1 conversion of stores from 0.94 to 0.98), which keys-iroh-sync disables. Sync-protocol message handling untouched."
+
+[[audits.iroh-gossip]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.99.0 -> 0.101.0"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.101.0. Dependency moves to iroh 1.x, irpc 0.17 and n0-future; protocol and wire code byte-identical."
+
+[[audits.iroh-metrics]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.0.2"
+notes = "Published package diff reviewed by two independent reviewers; full src diff read; matches tag v1.0.2. The Family constructor closure is wrapped in AssertUnwindSafe; docs.rs cfg rename. No unsafe."
+
+[[audits.iroh-relay]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.1.0"
+notes = "Published package diff reviewed by two independent reviewers; client-side diff read in full, server-feature code scanned; matches tag v1.1.0. build.rs no longer runs git (vergen removed). Happy Eyeballs relay dialing, a datagram frame length check and a new RateLimited status."
+
+[[audits.iroh-tickets]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.0.0"
+notes = "Published package diff reviewed by two independent reviewers; manifest-only change (dependency pins loosened); src byte-identical; matches tag v1.0.0."
+
+[[audits.iroh-util]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.4.0 -> 0.6.0"
+notes = "Published package diff reviewed by two independent reviewers; manifest-only change (dependency pins loosened); src byte-identical; matches tag v0.6.0."
+
+[[audits.irpc]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.15.0 -> 0.17.0"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.17.0. Three docsrs cfg_attr lines removed and dependency requirements moved; no other source change."
+
+[[audits.irpc-derive]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.15.0 -> 0.17.0"
+notes = "Published package diff reviewed by two independent reviewers; version-only change; proc-macro source byte-identical; matches tag irpc-derive-v0.17.0."
+
+[[audits.jni]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.22.4 -> 0.21.1"
+notes = "Backward delta from the newer trusted release, reviewed by two independent reviewers; every file matches jni-rs/jni-rs at tag v0.21.1. No build script. Unsafe JNI call wrappers throughout, sampled; dynamic JVM loading only behind the invocation feature, which is not enabled here. No network, process, fs or env access."
+
+[[audits.jni-sys]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.3.1"
+notes = "Reviewed by two independent reviewers: build.rs, Cargo.toml and the hand-written parts of src/lib.rs read, the function-pointer table sampled. Matches tag v0.3.1. jni.h type declarations re-exporting jni-sys 0.4; build.rs links libjvm only under upstream's own test environment variable."
+
+[[audits.moka]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.12.15 -> 0.12.16"
+notes = "Published package diff reviewed by two independent reviewers; full src diff read; matches tag v0.12.16. An is_retired flag fixes an eviction stall; MiniArc drop uses an Acquire load in place of a fence. No new unsafe blocks."
+
+[[audits.n0-error]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.0.3"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v1.0.3. The library change is one doctest-only include_str! of a markdown file; the rest is tests and release config."
+
+[[audits.n0-error-macros]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0 -> 1.0.3"
+notes = "Published package diff reviewed by two independent reviewers; full proc-macro diff read; matches tag v1.0.3. Generated impls gain allow(deprecated) and allow(unreachable_code) wrappers; output otherwise equivalent."
+
+[[audits.n0-watcher]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.0.1"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v1.0.1. The waker list moves to a slotmap DenseSlotMap with deregistration on drop, fixing a waker leak. No unsafe."
+
+[[audits.netdev]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.43.0 -> 0.45.1"
+notes = "Published package diff reviewed by one reviewer; full diff read; matches shellrow/netdev@eea23d5b. New 7-line build.rs links SystemConfiguration on Apple targets; new default features android-extra (jni, ndk-context) and apple-system-configuration-extra."
+
+[[audits.netdev]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.43.0 -> 0.46.3"
+notes = "Published package diff reviewed by one reviewer; full diff read including all hand-written unsafe (routing-socket and neighbour parsing, getifaddrs stats, iOS SystemConfiguration FFI, Android JNI, netlink I/O); matches shellrow/netdev@4505d238. Adds sockaddr length checks; netlink dumps now error on truncation; Android interface enumeration calls ConnectivityManager over JNI by default."
+
+[[audits.netlink-packet-core]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.8.1 -> 0.8.2"
+notes = "Published package diff reviewed by one reviewer; full diff read; matches rust-netlink/netlink-packet-core@571d8bb5. Adds an EthernetProtocol enum."
+
+[[audits.netlink-packet-core]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.8.1 -> 0.9.0"
+notes = "Published package diff reviewed by one reviewer; full diff read; matches @4652ced0. Drops paste and the exported buffer macros; the integer parse/emit generator is rewritten with the same bodies. No unsafe."
+
+[[audits.netlink-packet-route]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.30.0 -> 0.31.0"
+notes = "Published package diff reviewed by one reviewer; non-test source diff read in full; matches @c71b3021. No unsafe, new dependencies or build script."
+
+[[audits.netlink-packet-route]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.30.0 -> 0.33.0"
+notes = "Published package diff reviewed by one reviewer; large diff sampled (Cargo.toml, message.rs, link/stats.rs, route/next_hops.rs read) plus a full-tree grep for unsafe, extern, fs, process, env and include (no hits); matches @6d158e83. Parsing moves to zerocopy derives with explicit length errors."
+
+[[audits.netlink-proto]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.12.0 -> 0.12.2"
+notes = "Published package diff reviewed by one reviewer; full diff read; matches @93d4d6d4. futures split into futures-channel and futures-util; new request_batch."
+
+[[audits.netlink-sys]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.8.8 -> 0.9.0"
+notes = "Published package diff reviewed by one reviewer; full diff read; matches @e6408390. Adds IntoRawFd for Socket; boolean getsockopt getters return res != 0."
+
+[[audits.netwatch]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.17.0 -> 0.19.3"
+notes = "Published package diff reviewed by one reviewer; full diff read; matches n0-computer/net-tools@0030e57f. Interface types decoupled from netdev; the AF_ROUTE monitor drains with try_read; UDP receive retries on ConnectionReset. build.rs adds cfg aliases only. No new unsafe."
+
+[[audits.noq]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.2.0"
+notes = "Published package diff reviewed by two independent reviewers; package matches n0-computer/noq a62dafd (tag noq-v1.2.0). No new unsafe, FFI, build script, I/O or dependencies."
+
+[[audits.noq-proto]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.2.0"
+notes = "Published package diff reviewed by two independent reviewers; package matches tag noq-proto-v1.2.0. Hand-written protocol and crypto changes read; the opt-in BBRv3 rewrite sampled. Wire encodings and TLS key handling unchanged; a saturated server now drops Initials silently."
+
+[[audits.noq-udp]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.0-rc.0 -> 1.2.0"
+notes = "Published package diff reviewed by two independent reviewers; full src diff read including the unsafe socket code; matches tag noq-udp-v1.2.0. Unsafe changes are moves plus a Windows WSAIoctl and a WASI-only path."
+
+[[audits.plist]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.9.0 -> 1.10.3"
+notes = "Published package diff reviewed by two independent reviewers; full src diff read; matches tag v1.10.3 (trusted publishing). Binary reader caches small objects and accepts 24-bit references; out-of-range dates error instead of panicking; XML reader ported to quick-xml 0.42. No unsafe, build script or FFI."
+
+[[audits.portmapper]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.17.0 -> 0.19.3"
+notes = "Published package diff reviewed by one reviewer; manifest-only change (dependency bumps); src identical; matches net-tools@0030e57f."
+
 [[audits.psl]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.1.253 -> 2.1.254"
 notes = "Published package diff reviewed by two independent reviewers; matches upstream addr-rs/psl at the v2.1.254 tag, same publisher. Data-only: five private-section suffixes added (crbts.app, {app,cdn,fn,go}.amba.host), matcher regenerated with renumbered helpers only. No build script, unsafe (forbid_unsafe), I/O or dependency changes."
 
+[[audits.quick-xml]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.41.0 -> 0.42.0"
+notes = "Published package diff reviewed by two independent reviewers; diff read after normalising line endings; reader path read, events, name, writer and serde modules scanned; matches tag v0.42.0. forbid(unsafe_code) retained; the API moves to validated &str events."
+
+[[audits.rustc-hash]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.1.2 -> 2.1.3"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v2.1.3. Default is derived instead of macro-generated; the optional rand feature moves to 0.9. Hash output unchanged."
+
 [[audits.sha1]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.10.6 -> 0.11.0"
 notes = "Reviewed the full 0.10.6→0.11.0 diff (two independent reviewers): byte-identical to tag sha1-v0.11.0 @ 2f00175a; no build script, proc-macro, FFI or I/O; x86 SHA-NI and aarch64 sha2 intrinsics gated by cpufeatures on exactly their target features, bounds-safe unaligned loads; FIPS 180 constants and standard test vectors; zeroize feature wipes state on drop."
+
+[[audits.simple-dns]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.11.3 -> 0.12.0"
+notes = "Published package diff reviewed by two independent reviewers; full diff read; matches release commit 5c7ec98. Header accessors length-check instead of panicking; NSEC length fix; compressed-write seek fix with no effect on growing Vec writers."
+
+[[audits.slotmap]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "1.1.1"
+notes = "Reviewed by two independent reviewers: build.rs, lib.rs, util.rs and dense.rs read in full, the other maps sampled at their unsafe sites. Matches tag v1.1.1. Unchecked indexing is guarded by key version checks; build.rs is a version_check probe. No I/O or FFI."
+
+[[audits.thiserror]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 1.0.69"
+notes = "Backward delta from the newer trusted release, reviewed by two independent reviewers; every file matches dtolnay/thiserror at tag 1.0.69. build.rs is the standard rustc probe writing only under OUT_DIR. No unsafe in src."
+
+[[audits.thiserror-impl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 1.0.69"
+notes = "Backward delta from the newer trusted release, reviewed by two independent reviewers; every file matches dtolnay/thiserror at tag 1.0.69. Pure syn/quote derive; no build script, unsafe or I/O."
+
+[[audits.windows-sys]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.0 -> 0.45.0"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all packaged files match microsoft/windows-rs@ddf5ebba. Hand-written files read in full; generated bindings scanned (declarations only). No build script."
+
+[[audits.windows-targets]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.5 -> 0.42.2"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; matches windows-rs@00fe13a4. A no_std lib plus per-target selection of the first-party import-library crates."
+
+[[audits.windows_aarch64_gnullvm]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.5 -> 0.42.2"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
+
+[[audits.windows_aarch64_msvc]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.5 -> 0.42.2"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
+
+[[audits.windows_i686_gnu]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.5 -> 0.42.2"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
+
+[[audits.windows_i686_msvc]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.5 -> 0.42.2"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
+
+[[audits.windows_x86_64_gnu]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.5 -> 0.42.2"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
+
+[[audits.windows_x86_64_gnullvm]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.5 -> 0.42.2"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
+
+[[audits.windows_x86_64_msvc]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.48.5 -> 0.42.2"
+notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
