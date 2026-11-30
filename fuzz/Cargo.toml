@@ -148,3 +148,10 @@ path = "fuzz_targets/sync_state_file.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "account_vault_secrets"
+path = "fuzz_targets/account_vault_secrets.rs"
+test = false
+doc = false
+bench = false

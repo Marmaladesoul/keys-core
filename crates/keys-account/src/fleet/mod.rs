@@ -1,6 +1,7 @@
 //! The account's fleet document: one per account, written by all of its
-//! devices, holding the roster, the tombstones, the vault index, what each
-//! device holds, the account's settings, and its People index ([`people`]).
+//! devices, holding the roster, the tombstones, the vault index, each
+//! vault's secrets for its members ([`secrets`]), what each device holds,
+//! the account's settings, and its People index ([`people`]).
 //!
 //! **Every value is sealed** under the account's fleet key
 //! ([`keys_pairing::FleetKey`]), bound to its document and entry key, and
@@ -26,6 +27,7 @@
 pub mod people;
 pub mod read;
 pub mod record;
+pub mod secrets;
 
 use keys_pairing::DeviceSyncKeys;
 use keys_pairing::FleetKey;
@@ -38,12 +40,14 @@ pub use people::{
 };
 pub use read::{
     FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting, FleetVault,
-    FleetView, PeopleIndex, PersonState, Refusal, SpentInvite, read_fleet,
+    FleetView, KeyfileKeyRefused, MemberState, PeopleIndex, PersonState, Refusal, SpentInvite,
+    VaultMember, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, Setting,
     Tombstone, VaultEpoch, VaultId, VaultLook,
 };
+pub use secrets::{EpochBinding, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
 
 /// The longest fleet value: a sealed statement. A reader fetches nothing
 /// longer.

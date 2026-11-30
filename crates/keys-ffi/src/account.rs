@@ -95,6 +95,35 @@ pub enum AccountFfiError {
     /// confirmed the pairing by sending on it.
     #[error("the other side hasn't confirmed the pairing yet")]
     PairingNotConfirmed,
+    /// A vault document ticket that isn't one, or is too long to seal.
+    #[error("not a vault document ticket that can be sealed")]
+    VaultTicketInvalid,
+    /// A keyfile that can't be read as one.
+    #[error("the keyfile can't be read")]
+    KeyfileUnreadable,
+    /// An empty keyfile: a vault's keyfile has to hold something secret.
+    #[error("the keyfile is empty")]
+    KeyfileEmpty,
+    /// A vault key that isn't the sealing device's enrolled one.
+    #[error("the vault key isn't the sealing device's enrolled one")]
+    SealerVaultKeyMismatch,
+    /// Nothing of the vault's secrets at its current epoch opens for this
+    /// device: it isn't a member.
+    #[error("no vault secrets open for this device")]
+    VaultSecretsNotOpened,
+    /// The vault isn't in the account's index as this read has it.
+    #[error("the vault isn't in the account's index")]
+    VaultUnknown,
+    /// The device isn't one of the account's current devices as this read
+    /// has them.
+    #[error("not one of the account's current devices")]
+    DeviceUnknown,
+    /// Two of the vault's keyfile keys sealed for this device at its current
+    /// epoch open and differ, so neither is taken: a current device sealed
+    /// one of its own. It stands until that device's record goes: the device
+    /// seals again, or it is removed.
+    #[error("the vault's keyfile keys sealed for this device differ")]
+    VaultSealersDisagree,
 }
 
 impl From<kp::StoredKeysError> for AccountFfiError {
@@ -335,6 +364,12 @@ impl DeviceSyncKeys {
 #[derive(uniffi::Object)]
 pub struct DeviceVaultKey {
     inner: kp::DeviceVaultKey,
+}
+
+impl DeviceVaultKey {
+    pub(crate) fn inner(&self) -> &kp::DeviceVaultKey {
+        &self.inner
+    }
 }
 
 #[uniffi::export]

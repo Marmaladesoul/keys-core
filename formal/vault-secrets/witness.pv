@@ -1,0 +1,10 @@
+(* Sanity: the world isn't empty. A member does take secrets, and the
+   attacker does learn an epoch's keyfile when it is sealed for a
+   compromised device, so the exceptions above are reachable. Both queries
+   must be false. *)
+
+query m: spkey, s: spkey, v: bitstring, e: bitstring, t: bitstring, k: bitstring;
+  event(AcceptedKeyfile(m, s, v, e, k)) ==> false;
+  attacker(k) && event(EpochSecrets(v, e, t, k)) ==> false.
+
+process World

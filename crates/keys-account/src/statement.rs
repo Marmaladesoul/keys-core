@@ -83,11 +83,14 @@ pub enum FleetKind {
     /// An invite from a Person that a device opened, and what its knock was
     /// told: that device's own word.
     ReceivedInvite,
+    /// A vault's secrets at one epoch, sealed for one member device by a
+    /// device that holds the vault: that device's own word.
+    VaultSecrets,
 }
 
 impl FleetKind {
     /// Every fleet record kind, in wire order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Enrolment,
         Self::Tombstone,
         Self::VaultEpoch,
@@ -101,11 +104,12 @@ impl FleetKind {
         Self::PersonName,
         Self::IssuedInvite,
         Self::ReceivedInvite,
+        Self::VaultSecrets,
     ];
 }
 
 impl StatementKind {
-    /// The wire byte: 1 for a vault head, 2 to 14 for the fleet records in
+    /// The wire byte: 1 for a vault head, 2 to 15 for the fleet records in
     /// [`FleetKind::ALL`]'s order.
     pub(crate) const fn wire(self) -> u8 {
         match self {
@@ -124,6 +128,7 @@ impl StatementKind {
                 FleetKind::PersonName => 12,
                 FleetKind::IssuedInvite => 13,
                 FleetKind::ReceivedInvite => 14,
+                FleetKind::VaultSecrets => 15,
             },
         }
     }
@@ -367,7 +372,7 @@ mod tests {
             );
         }
         assert_eq!(StatementKind::from_wire(0), None);
-        assert_eq!(StatementKind::from_wire(15), None);
+        assert_eq!(StatementKind::from_wire(16), None);
     }
 
     fn place() -> Placement<'static> {

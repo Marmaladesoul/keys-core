@@ -1,14 +1,17 @@
 #!/bin/sh
-# Runs every ProVerif model of the keys-pairing protocol and checks each
-# query's result against pairing/expected.txt.
+# Runs every ProVerif model of every suite and checks each query's result
+# against the suite's expected.txt. A suite is a directory of models
+# (SUITES below), each loaded with its primitives, a transport, a binding
+# and its protocol.
 #
 # Exits non-zero unless every query of every run prints exactly the result
 # the manifest declares for it: a query expected to be true that isn't, an
 # attack witness expected to be false that isn't, a query ProVerif can't
 # decide, a missing or extra query, or a ProVerif error all fail the script.
 # So does a manifest that is missing, empty, repeats a run, lists a run
-# with no expected results, or leaves out a model under either transport
-# with the protocol's own binding. The log of every run that fails is printed.
+# with no expected results, or leaves out a model under any of its suite's
+# transports with the protocol's own binding. The log of every run that
+# fails is printed.
 #
 # Usage: formal/run.sh            (ProVerif from $PROVERIF, else `proverif` on PATH)
 #        JOBS=4 formal/run.sh     (runs in parallel; default is the CPU count)
@@ -22,28 +25,35 @@ if ! command -v "$PROVERIF" >/dev/null 2>&1; then
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
-models="$here/pairing"
-manifest="$models/expected.txt"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
-TRANSPORTS="claimed authenticated"
+# keys-pairing's exchange, and a vault's secrets sealed between devices.
+SUITES="pairing vault-secrets"
 # Every model must be listed with each of these. Other bindings (the
-# weakened `noshares`) are run only where the manifest lists them.
+# weakened ones) are run only where a manifest lists them.
 BINDINGS="current"
 
-# The file a run's verdict is written to. Model, transport and binding
-# identify a run; the manifest may not list the same three twice.
+# The transports every model of a suite must be listed with.
+transports_of() {
+    case "$1" in
+        pairing) echo "claimed authenticated" ;;
+        vault-secrets) echo "fleet" ;;
+    esac
+}
+
+# The file a run's verdict is written to. Suite, model, transport and
+# binding identify a run; a manifest may not list the same run twice.
 verdict_file() {
-    echo "$out/$1.$2.$3.verdict"
+    echo "$out/$1.$2.$3.$4.verdict"
 }
 
 # One manifest line: run the model, write "ok" or the reason to its verdict
 # file.
 run_one() {
-    model=$1 transport=$2 binding=$3 options=$4
-    shift 4
+    suite=$1 model=$2 transport=$3 binding=$4 options=$5
+    shift 5
     expected="$*"
-    name="$model.$transport.$binding"
-    verdict=$(verdict_file "$model" "$transport" "$binding")
+    name="$suite.$model.$transport.$binding"
+    verdict=$(verdict_file "$suite" "$model" "$transport" "$binding")
 
     set --
     case "$options" in
@@ -52,9 +62,9 @@ run_one() {
         *) echo "unknown option '$options'" > "$verdict"; return ;;
     esac
 
-    # The libraries are named by relative path, so run from the models'
+    # The libraries are named by relative path, so run from the suite's
     # directory.
-    if ! (cd "$models" && "$PROVERIF" "$@" \
+    if ! (cd "$here/$suite" && "$PROVERIF" "$@" \
             -lib primitives.pvl \
             -lib "transport-$transport.pvl" \
             -lib "binding-$binding.pvl" \
@@ -82,7 +92,7 @@ run_one() {
 # xargs re-enters this script once per manifest line.
 if [ "${1:-}" = --run-one ]; then
     shift
-    out=$KEYS_PAIRING_FORMAL_OUT
+    out=$KEYS_FORMAL_OUT
     run_one "$@"
     exit 0
 fi
@@ -92,70 +102,81 @@ fail() {
     exit 1
 }
 
-out=$(mktemp -d "${TMPDIR:-/tmp}/keys-pairing-formal.XXXXXX") || fail "can't make a scratch directory"
+out=$(mktemp -d "${TMPDIR:-/tmp}/keys-formal.XXXXXX") || fail "can't make a scratch directory"
 trap 'rm -rf "$out"' EXIT
 
-# ─── the manifest must be sound before anything runs ───────────────────────
+# ─── every manifest must be sound before anything runs ─────────────────────
 
-[ -r "$manifest" ] || fail "can't read $manifest"
+# One line per run, its suite first, across every suite.
 runs="$out/runs"
-grep -v -e '^#' -e '^[[:space:]]*$' "$manifest" | sed 's/[[:space:]]*$//' > "$runs"
-[ -s "$runs" ] || fail "$manifest lists no runs"
+: > "$runs"
+for suite in $SUITES; do
+    manifest="$here/$suite/expected.txt"
+    [ -r "$manifest" ] || fail "can't read $suite/expected.txt"
+    suite_runs="$out/$suite.runs"
+    grep -v -e '^#' -e '^[[:space:]]*$' "$manifest" | sed 's/[[:space:]]*$//' > "$suite_runs"
+    [ -s "$suite_runs" ] || fail "$suite/expected.txt lists no runs"
 
-while read -r model transport binding options expected; do
-    [ -n "${options:-}" ] || fail "manifest line for '$model' is incomplete"
-    [ -n "$expected" ] || fail "manifest lists no expected results for $model $transport $binding"
-    for result in $expected; do
-        case "$result" in
-            true|false) ;;
-            *) fail "manifest expects '$result' of $model $transport $binding; only true and false can be expected" ;;
-        esac
-    done
-    [ -f "$models/$model.pv" ] || fail "manifest names $model, but there is no pairing/$model.pv"
-done < "$runs"
+    while read -r model transport binding options expected; do
+        [ -n "${options:-}" ] || fail "$suite/expected.txt: the line for '$model' is incomplete"
+        [ -n "$expected" ] || fail "$suite/expected.txt lists no expected results for $model $transport $binding"
+        for result in $expected; do
+            case "$result" in
+                true|false) ;;
+                *) fail "$suite/expected.txt expects '$result' of $model $transport $binding; only true and false can be expected" ;;
+            esac
+        done
+        [ -f "$here/$suite/$model.pv" ] || fail "$suite/expected.txt names $model, but there is no $suite/$model.pv"
+    done < "$suite_runs"
 
-repeated=$(awk '{ print $1, $2, $3 }' "$runs" | sort | uniq -d)
-[ -z "$repeated" ] || fail "manifest lists a run more than once: $repeated"
+    repeated=$(awk '{ print $1, $2, $3 }' "$suite_runs" | sort | uniq -d)
+    [ -z "$repeated" ] || fail "$suite/expected.txt lists a run more than once: $repeated"
 
-for file in "$models"/*.pv; do
-    model=$(basename "$file" .pv)
-    for transport in $TRANSPORTS; do
-        for binding in $BINDINGS; do
-            awk -v m="$model" -v t="$transport" -v b="$binding" \
-                '$1 == m && $2 == t && $3 == b { found = 1 } END { exit !found }' "$runs" ||
-                fail "pairing/$model.pv has no manifest line for the $transport transport with the $binding binding"
+    transports=$(transports_of "$suite")
+    [ -n "$transports" ] || fail "$suite has no transports in run.sh"
+    for file in "$here/$suite"/*.pv; do
+        model=$(basename "$file" .pv)
+        for transport in $transports; do
+            for binding in $BINDINGS; do
+                awk -v m="$model" -v t="$transport" -v b="$binding" \
+                    '$1 == m && $2 == t && $3 == b { found = 1 } END { exit !found }' "$suite_runs" ||
+                    fail "$suite/$model.pv has no manifest line for the $transport transport with the $binding binding"
+            done
         done
     done
+
+    sed "s|^|$suite |" "$suite_runs" >> "$runs"
 done
 
 # ─── run ────────────────────────────────────────────────────────────────────
 
-KEYS_PAIRING_FORMAL_OUT="$out" PROVERIF="$PROVERIF" \
+KEYS_FORMAL_OUT="$out" PROVERIF="$PROVERIF" \
     xargs -P "$JOBS" -L 1 "$here/run.sh" --run-one < "$runs" ||
     fail "the job pool failed"
 
 failures=0
-while read -r model transport binding options expected; do
-    verdict=$(cat "$(verdict_file "$model" "$transport" "$binding")" 2>/dev/null ||
+while read -r suite model transport binding options expected; do
+    verdict=$(cat "$(verdict_file "$suite" "$model" "$transport" "$binding")" 2>/dev/null ||
         echo "no verdict (the run did not finish)")
     count=$(echo "$expected" | wc -w | tr -d ' ')
+    run="$suite/$model"
     if [ "$verdict" = ok ]; then
-        printf 'ok    %-18s %-14s %-8s %2s queries as expected\n' "$model" "$transport" "$binding" "$count"
+        printf 'ok    %-32s %-14s %-8s %2s queries as expected\n' "$run" "$transport" "$binding" "$count"
     else
-        printf 'FAIL  %-18s %-14s %-8s %s\n' "$model" "$transport" "$binding" "$verdict"
+        printf 'FAIL  %-32s %-14s %-8s %s\n' "$run" "$transport" "$binding" "$verdict"
         failures=$((failures + 1))
         # The scratch directory goes when the script exits, so show the
         # log now: it holds the trace ProVerif found, or its error.
         {
-            echo "──── log of $model $transport $binding ────"
-            cat "$out/$model.$transport.$binding.log" 2>/dev/null || echo "(no log)"
+            echo "──── log of $run $transport $binding ────"
+            cat "$out/$suite.$model.$transport.$binding.log" 2>/dev/null || echo "(no log)"
             echo "──── end of log ────"
         } >&2
     fi
 done < "$runs"
 
 if [ "$failures" -gt 0 ]; then
-    echo "$failures run(s) did not match pairing/expected.txt" >&2
+    echo "$failures run(s) did not match their suite's expected.txt" >&2
     exit 1
 fi
-echo "every query matched pairing/expected.txt"
+echo "every query matched its suite's expected.txt"

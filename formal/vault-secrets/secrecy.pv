@@ -1,0 +1,16 @@
+(* A vault epoch's ticket and keyfile stay secret unless a holder sealed
+   them for a compromised device, or, for the ticket, a device whose relay
+   key leaked, or for a device enrolled under such a device's relay key.
+   So a device that isn't a member of an
+   epoch learns nothing from it, however much of the fleet document it
+   reads and writes, including a member of an earlier epoch that a re-key
+   left out. *)
+
+query v: bitstring, e: bitstring, t: bitstring, k: bitstring, s: spkey, m: spkey, h: spkey;
+  attacker(t) && event(EpochSecrets(v, e, t, k)) ==>
+    (event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m)))
+    || (event(SealedTo(s, v, e, m, t, k)) && event(SyncLeaked(m)))
+    || (event(SealedTo(s, v, e, m, t, k)) && event(Copier(m, h)) && event(SyncLeaked(h)));
+  attacker(k) && event(EpochSecrets(v, e, t, k)) ==> event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m)).
+
+process World
