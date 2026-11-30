@@ -168,10 +168,14 @@ jobs:
           # RUSTSEC-2026-0459: SQLite < 3.54 -wal page-size read; no
           # SQLCipher build is patched yet. Mirrors deny.toml, which
           # carries the rationale and the drop trigger.
-          ignore: RUSTSEC-2026-0194,RUSTSEC-2026-0195,RUSTSEC-2026-0459
+          # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend, built by
+          # 5.0.0-pre.6 only under a nightly-only cfg keys-core never sets.
+          # Mirrors deny.toml; drop in the iroh stable upgrade (5.1.0).
+          ignore: RUSTSEC-2026-0194,RUSTSEC-2026-0195,RUSTSEC-2026-0459,RUSTSEC-2026-0620
       # The fuzz crate is its own workspace with its own lockfile, which
-      # carries none of the crates ignored above. Runs even if the root
-      # audit failed, so both results show.
+      # carries none of the crates ignored above except curve25519-dalek
+      # (RUSTSEC-2026-0620, same reason and drop trigger). Runs even if
+      # the root audit failed, so both results show.
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         if: success() || failure()
       - name: Install cargo-audit
@@ -179,7 +183,7 @@ jobs:
         run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
       - name: Audit fuzz/Cargo.lock
         if: success() || failure()
-        run: cargo audit --file fuzz/Cargo.lock
+        run: cargo audit --file fuzz/Cargo.lock --ignore RUSTSEC-2026-0620
 
   deny:
     name: cargo deny

@@ -79,6 +79,16 @@ ignore = [
     # keepass-core, keys-engine and keys-ffi have moved off chrono and no
     # iroh crate in the tree still depends on it.
     "RUSTSEC-2026-0543",
+    # curve25519-dalek AVX-512 backend: scalar multiplication on an
+    # attacker-chosen point can come out wrong (x86_64 only). It
+    # reaches us as 5.0.0-pre.6, pinned by ed25519-dalek 3.0.0-pre.7 <-
+    # iroh 1.0.0-rc.0 (and keys-pairing, which shares that pin). pre.6
+    # builds the AVX-512 backend only under the explicit nightly-only
+    # `--cfg curve25519_dalek_backend="unstable_avx512"`, which keys-core
+    # never sets, so the affected code is not compiled. Drop this (and
+    # the matching ignores in ci.yml's audit job) in the iroh stable
+    # upgrade, which brings the patched curve25519-dalek 5.1.0.
+    "RUSTSEC-2026-0620",
 ]
 
 # ---------------------------------------------------------------------------
