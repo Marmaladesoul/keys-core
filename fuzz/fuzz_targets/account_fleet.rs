@@ -285,8 +285,16 @@ fn fixture() -> &'static Fixture {
         let read = read_fleet(&identity, &fleet_key, &DOC, genuine.clone());
         let last_copy = guard(&read, &alice_id);
         for (report, state, what) in [
-            (&last_copy[0], CopyState::UpToDate, "Bob has Alice's present copy"),
-            (&last_copy[1], CopyState::Behind, "Bob hasn't Alice's later copy"),
+            (
+                &last_copy[0],
+                CopyState::UpToDate,
+                "Bob has Alice's present copy",
+            ),
+            (
+                &last_copy[1],
+                CopyState::Behind,
+                "Bob hasn't Alice's later copy",
+            ),
         ] {
             assert!(
                 matches!(report, LastCopy::Elsewhere(copies)
