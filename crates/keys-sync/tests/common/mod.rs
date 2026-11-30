@@ -840,6 +840,10 @@ impl SyncObserver for FakeObserver {
 
 type Script = Box<dyn Fn(&[u8]) -> Result<IngestOutcome, IngestError> + Send + Sync>;
 
+/// One adoption a [`FakeEngine`] made: the owner, the copy, the settings
+/// approved, and the vault file it saved.
+pub type Adoption = (DeviceId, Vec<u8>, keys_sync::KdfCostId, PathBuf);
+
 /// An unlocked vault. A merge adopts the peer's copy as the vault file and
 /// reports it, as a real engine's save would; a script can answer instead.
 pub struct FakeEngine {
@@ -855,7 +859,7 @@ pub struct FakeEngine {
     pub closed: AtomicBool,
     pub ingested: Mutex<Vec<(DeviceId, Vec<u8>)>>,
     /// Each adoption: the device, the copy and the vault file it saved.
-    pub adopted: Mutex<Vec<(DeviceId, Vec<u8>, PathBuf)>>,
+    pub adopted: Mutex<Vec<Adoption>>,
 }
 
 impl FakeEngine {
@@ -951,6 +955,7 @@ impl VaultEngine for FakeEngine {
         &self,
         owner: DeviceId,
         copy: &Path,
+        approved: keys_sync::KdfCostId,
         _key: &VaultKey,
         vault_file: &Path,
     ) -> Result<IngestOutcome, IngestError> {
@@ -960,7 +965,7 @@ impl VaultEngine for FakeEngine {
             return Err(IngestError::Closed);
         }
         self.save(&bytes);
-        lock(&self.adopted).push((owner, bytes, vault_file.to_path_buf()));
+        lock(&self.adopted).push((owner, bytes, approved, vault_file.to_path_buf()));
         Ok(IngestOutcome::Merged)
     }
 }

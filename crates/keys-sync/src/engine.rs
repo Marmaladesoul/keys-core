@@ -157,7 +157,9 @@ pub trait VaultEngine: Send + Sync {
     /// `owner`, which the user has approved: the copy merges, and the
     /// vault's own file at `vault_file` is saved under the copy's KDF
     /// settings, which the vault then keeps. The approval covers exactly
-    /// the settings the copy carries. The save is reported through the tap
+    /// the settings `approved` names, the ones the user was shown: a copy
+    /// carrying any others is refused with [`IngestError::KdfChange`]
+    /// before anything derives. The save is reported through the tap
     /// like any other. The client calls this (through
     /// [`SyncService::adopt_peer_kdf`](crate::SyncService::adopt_peer_kdf))
     /// from inside its own file-write funnel, since it ends by writing the
@@ -169,6 +171,7 @@ pub trait VaultEngine: Send + Sync {
         &self,
         owner: DeviceId,
         copy: &Path,
+        approved: KdfCostId,
         key: &VaultKey,
         vault_file: &Path,
     ) -> Result<IngestOutcome, IngestError>;

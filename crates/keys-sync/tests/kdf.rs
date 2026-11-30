@@ -129,7 +129,12 @@ async fn adopting_merges_the_copy_shown_and_lets_it_go() {
     assert_eq!(adopted, Ok(IngestOutcome::Merged));
     assert_eq!(
         *t.engine.adopted.lock().unwrap(),
-        vec![(t.other.id(), b"a-theirs".to_vec(), vault_file())]
+        vec![(
+            t.other.id(),
+            b"a-theirs".to_vec(),
+            KdfCostId([0xaa; 32]),
+            vault_file()
+        )]
     );
     assert_eq!(t.me.status(&t.v).kdf_changes, Vec::<PeerKdfChange>::new());
     until("the kept copy to go", || t.temp_files().is_empty()).await;
@@ -145,6 +150,26 @@ async fn adopting_merges_the_copy_shown_and_lets_it_go() {
     tokio::time::sleep(SETTLE).await;
     assert_eq!(t.engine.ingest_count(), 1);
     assert_eq!(t.me.status(&t.v).kdf_changes, Vec::<PeerKdfChange>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_from_a_device_no_longer_in_the_roster_cannot_be_adopted() {
+    let t = two().await;
+    t.net.publish_as(&t.other, t.doc, 1, b"a-theirs");
+    let change = t.asked().await;
+
+    t.me.service.set_roster(t.account.roster(&[&t.mine]));
+    until("the question to go", || {
+        t.me.status(&t.v).kdf_changes.is_empty()
+    })
+    .await;
+    until("the kept copy to go", || t.temp_files().is_empty()).await;
+    let adopted =
+        t.me.service
+            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .await;
+    assert_eq!(adopted, Err(VerbError::NoSuchKdfChange));
+    assert_eq!(*t.engine.adopted.lock().unwrap(), Vec::new());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

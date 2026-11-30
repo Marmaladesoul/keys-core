@@ -406,9 +406,22 @@ fn listed_authors(roster: Option<&Roster>, own_author: AuthorId) -> Vec<AuthorId
     authors
 }
 
+/// Whether the roster still binds `author` to `device`.
+fn still_bound(roster: Option<&Roster>, author: AuthorId, device: DeviceId) -> bool {
+    roster
+        .and_then(|r| r.device_by_author(&author.0))
+        .is_some_and(|bound| DeviceId(bound.device_id()) == device)
+}
+
 /// Runs one round.
 pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     let mut report = RoundReport::new(input.memo.clone());
+    // A change waits only while its device is the roster's: one revoked
+    // since it was shown can't be adopted, and drops its kept copy.
+    report
+        .memo
+        .kdf_pending
+        .retain(|device, pending| still_bound(input.roster.as_deref(), pending.author, *device));
     for decision in std::mem::take(&mut input.decisions) {
         decide(&input, decision, &mut report).await;
     }
@@ -521,6 +534,7 @@ async fn adopt<T: Transport>(
         return Err(VerbError::KeyUnavailable);
     };
     let copy = pending.copy.0.clone();
+    let approved = pending.cost;
     let outcome = input
         .gate
         .call(
@@ -528,7 +542,7 @@ async fn adopt<T: Transport>(
             Trait::Engine,
             t.ingest_timeout,
             move || {
-                let outcome = engine.adopt_peer_kdf(owner, &copy, &key, &vault_file);
+                let outcome = engine.adopt_peer_kdf(owner, &copy, approved, &key, &vault_file);
                 drop(key);
                 outcome
             },
@@ -1242,7 +1256,7 @@ pub(crate) const TEMP_SUFFIX: &str = ".keys-sync-copy";
 /// Writes a peer's copy to the temp directory, owner-only.
 fn write_temp(temp_dir: &Path, vault: &VaultId, bytes: &[u8]) -> std::io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    fs::create_dir_all(temp_dir)?;
+    crate::state_file::create_private_dir(temp_dir)?;
     let path = temp_dir.join(format!(
         "{}-{}-{}{TEMP_SUFFIX}",
         redact::vault_token(vault),

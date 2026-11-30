@@ -491,13 +491,26 @@ pub fn set_aside(state_dir: &Path) -> io::Result<()> {
     )
 }
 
+/// Creates `dir` and any missing parents, owner-only. One that already
+/// exists keeps its mode: the client chooses where it lives.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// Writes `bytes` as the state file in `state_dir`, atomically: a reader
 /// sees the old file or the new one, never part of either. Owner-only.
 ///
 /// # Errors
 /// The I/O error, with the old file left in place.
 pub fn store(state_dir: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(state_dir)?;
+    create_private_dir(state_dir)?;
     let temp: PathBuf = state_dir.join(TEMP_FILE_NAME);
     // A file made fresh, so nothing already at the path (a link, or a file
     // others may read) is written through.

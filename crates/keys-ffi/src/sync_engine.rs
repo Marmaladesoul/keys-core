@@ -74,6 +74,14 @@ impl SyncVaultEngine {
             .map_err(|_| IngestError::Closed)
     }
 
+    /// The KDF settings the vault recorded for its file.
+    fn vault_cost(&self) -> Result<KdfCost, IngestError> {
+        self.engine
+            .with_engine(|e| Ok(e.recorded_kdf_cost()?))
+            .map_err(|_| IngestError::Closed)?
+            .ok_or(IngestError::Failed(failure::MIRROR_KDF_UNKNOWN))
+    }
+
     /// What a refused merge means to the core.
     fn refusal(error: Engine2Error) -> IngestError {
         match error {
@@ -198,12 +206,22 @@ impl VaultEngine for SyncVaultEngine {
         &self,
         owner: DeviceId,
         copy: &Path,
+        approved: KdfCostId,
         key: &VaultKey,
         vault_file: &Path,
     ) -> Result<IngestOutcome, IngestError> {
-        // The approval covers exactly the settings this copy carries: the
-        // core checked that the copy is the one the user was shown.
-        let approved = cost_of_file(copy)?;
+        // The approval covers exactly the settings the user was shown, so a
+        // copy carrying any others is refused before anything derives. The
+        // engine then adopts at exactly the settings read here.
+        let approved = match cost_of_file(copy)? {
+            offered if KdfCostId(offered.id()) == approved => offered,
+            offered => {
+                return Err(IngestError::KdfChange(classify(
+                    &offered,
+                    &self.vault_cost()?,
+                )));
+            }
+        };
         let settings = crate::kdf::summary(&approved)
             .map_err(|_| IngestError::Failed(failure::COPY_UNREADABLE))?
             .settings;
@@ -224,7 +242,7 @@ impl VaultEngine for SyncVaultEngine {
             Ok(PeerCopyIngest { result, settled }) => Ok(outcome(applied(&result)?, settled)),
             Err(EngineError::NotFound { .. }) => Err(IngestError::Closed),
             Err(EngineError::KdfParametersMismatch { .. }) => Err(IngestError::KdfChange(
-                classify(&cost_of_file(copy)?, &approved),
+                classify(&cost_of_file(copy)?, &self.vault_cost()?),
             )),
             Err(EngineError::VaultIdentityMismatch { .. }) => {
                 Err(IngestError::VaultIdentityMismatch)
