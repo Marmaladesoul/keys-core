@@ -165,8 +165,13 @@ impl DeviceVaultKey {
             aad,
             sealed,
         )?;
-        let key: [u8; KEYFILE_KEY_BYTES] = opened.as_slice().try_into().ok()?;
-        Some(Zeroizing::new(key))
+        // Copied straight into its wiped home, never through a local.
+        let mut key = Zeroizing::new([0; KEYFILE_KEY_BYTES]);
+        if opened.len() != KEYFILE_KEY_BYTES {
+            return None;
+        }
+        key.copy_from_slice(&opened);
+        Some(key)
     }
 }
 

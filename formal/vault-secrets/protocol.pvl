@@ -4,7 +4,11 @@
    One account, its identity key private. Any number of honest devices,
    enrolled by the account; any number of compromised ones, also enrolled,
    whose every key the attacker holds (a member that leaked, a device lost
-   or not yet removed, an insider). Any number of vault epochs, each with
+   or not yet removed, an insider); and any number of honest devices whose
+   sync keys leaked but whose vault key didn't (a device taken after its
+   first unlock: its signing and relay keys work while it is locked, its
+   vault key is behind the app's unlock), which go on sealing and opening
+   as honest devices do. Any number of vault epochs, each with
    a fresh document, write ticket and keyfile, signed by the account, for a
    vault id the attacker picks, so one vault can have many epochs. Any
    honest device may seal any epoch's secrets for any enrolled device the
@@ -20,6 +24,7 @@ table honest(spkey, sigkey, skey, skey).
 table epochs(bitstring, bitstring, bitstring, bitstring, bitstring).
 
 event Compromised(spkey).
+event SyncLeaked(spkey).
 event EpochSecrets(bitstring, bitstring, bitstring, bitstring).
 event SealedTo(spkey, bitstring, bitstring, spkey, bitstring, bitstring).
 event AcceptedTicket(spkey, spkey, bitstring, bitstring, bitstring).
@@ -37,6 +42,14 @@ let CompromisedDevice =
   let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
   out(net, (cert, sign(ska, cert)));
   out(net, (sk, rk, vk)).
+
+let SyncLeakedDevice =
+  new sk: sigkey; new rk: skey; new vk: skey;
+  event SyncLeaked(spk(sk));
+  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  out(net, (cert, sign(ska, cert)));
+  insert honest(spk(sk), sk, rk, vk);
+  out(net, (sk, rk)).
 
 (* A re-key or a vault's creation: a user-present act, so the account key
    signs the epoch. *)
@@ -83,4 +96,4 @@ let Open =
 
 let World =
   out(net, spk(ska));
-  (!HonestDevice | !CompromisedDevice | !Epoch | !Seal | !Open).
+  (!HonestDevice | !CompromisedDevice | !SyncLeakedDevice | !Epoch | !Seal | !Open).

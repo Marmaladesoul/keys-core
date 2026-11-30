@@ -24,7 +24,8 @@ use std::sync::Arc;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    FleetDevice, FleetRecord, FleetVault, SealSecretsError, VaultEpoch, VaultSecrets,
+    FleetDevice, FleetRecord, FleetVault, KeyfileKeyRefused, SealSecretsError, VaultEpoch,
+    VaultSecrets,
 };
 use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, VaultSealError};
 use zeroize::Zeroizing;
@@ -104,30 +105,42 @@ impl FleetVaultSecrets {
 #[uniffi::export]
 impl FleetVaultSecrets {
     /// The write ticket for vault `vault_id`'s current document, sealed to
-    /// this device `me`. A secret: don't log it.
+    /// this device `me`. Only a ticket that gives write access to the
+    /// document the account signed for the vault's current epoch is taken.
+    /// A secret: don't log it.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`];
     /// [`AccountFfiError::VaultSecretsNotOpened`] if no current device's
     /// record of the vault's secrets at its current epoch opens for this
-    /// device: it isn't a member.
+    /// device as a write ticket for that document: it isn't a member.
     pub fn open_ticket(
         &self,
         vault_id: Vec<u8>,
         me: Arc<DeviceSyncKeys>,
     ) -> Result<Vec<u8>, AccountFfiError> {
         self.vault(&vault_id)?
-            .open_ticket(&self.devices, &me.inner)
+            .open_ticket(
+                &self.devices,
+                &me.inner,
+                keys_iroh_sync::write_ticket_document,
+            )
             .map(|ticket| ticket.to_vec())
             .ok_or(AccountFfiError::VaultSecretsNotOpened)
     }
 
     /// The key of vault `vault_id`'s keyfile at its current epoch, sealed to
     /// this device (`me`, with vault key `my_key`): 32 bytes to store as the
-    /// vault's keyfile. A secret: don't log it.
+    /// vault's keyfile. A secret: don't log it. Before storing it, check that
+    /// it opens the vault, and never write it over a keyfile that does: a
+    /// current device can seal a key of its own that opens here.
     ///
     /// # Errors
-    /// As for [`Self::open_ticket`].
+    /// [`AccountFfiError::InvalidVaultIdLength`];
+    /// [`AccountFfiError::VaultSecretsNotOpened`] if no current device's
+    /// record of the vault's secrets at its current epoch opens for this
+    /// device: it isn't a member; [`AccountFfiError::VaultSealersDisagree`]
+    /// if two open and differ.
     pub fn open_keyfile_key(
         &self,
         vault_id: Vec<u8>,
@@ -141,7 +154,10 @@ impl FleetVaultSecrets {
                 &me.inner.signing_public_key(),
                 my_key.inner(),
             )
-            .ok_or(AccountFfiError::VaultSecretsNotOpened)?;
+            .map_err(|refused| match refused {
+                KeyfileKeyRefused::NothingOpens => AccountFfiError::VaultSecretsNotOpened,
+                KeyfileKeyRefused::SealersDisagree => AccountFfiError::VaultSealersDisagree,
+            })?;
         Ok(key.to_vec())
     }
 }

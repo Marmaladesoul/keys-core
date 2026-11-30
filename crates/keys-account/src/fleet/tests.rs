@@ -2041,9 +2041,11 @@ mod vault_secrets {
 
         use super::*;
         use crate::fleet::record::VAULT_ID_BYTES;
-        use crate::fleet::{EpochBinding, SealSecretsError};
+        use crate::fleet::{EpochBinding, KeyfileKeyRefused, SealSecretsError};
 
         const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
+        /// A ticket that opens as well, but for another document.
+        const OTHER_DOCUMENT_TICKET: &[u8] = b"docaaaaticketforanotherdocument";
         const KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x5a; KEYFILE_KEY_BYTES];
         /// Where the record's fields start in its byte form.
         const MEMBER_AT: usize = VAULT_ID_BYTES;
@@ -2056,14 +2058,34 @@ mod vault_secrets {
         }
 
         fn sealed_for(fleet: &Fleet, member: &Device, ticket: &[u8]) -> VaultSecrets {
+            sealed_by(fleet, &fleet.alice, member, ticket, &KEYFILE_KEY)
+        }
+
+        fn sealed_by(
+            fleet: &Fleet,
+            sealer: &Device,
+            member: &Device,
+            ticket: &[u8],
+            keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+        ) -> VaultSecrets {
             VaultSecrets::seal(
-                fleet.alice.keys.vault_key(),
+                sealer.keys.vault_key(),
                 &epoch(fleet, &VAULT, &VAULT_DOC, 1),
                 &member.enrolment,
                 ticket,
-                &KEYFILE_KEY,
+                keyfile_key,
             )
             .expect("seals")
+        }
+
+        /// The document a ticket gives write access to, as the document
+        /// layer would read these stand-ins.
+        fn write_document(ticket: &[u8]) -> Option<[u8; 32]> {
+            match ticket {
+                TICKET => Some(VAULT_DOC),
+                OTHER_DOCUMENT_TICKET => Some([0xd9; 32]),
+                _ => None,
+            }
         }
 
         /// What `member` opens of `secrets` at `at`, as sealed by `sealer`.
@@ -2243,19 +2265,123 @@ mod vault_secrets {
             let devices = &read.view.devices;
             let vault = &read.view.vaults[0];
             assert_eq!(sealers(&read, &fleet.bob).len(), 2);
-            let ticket = vault.open_ticket(devices, fleet.bob.keys.sync_keys());
+            let ticket = vault.open_ticket(devices, fleet.bob.keys.sync_keys(), write_document);
             assert_eq!(ticket.as_deref().map(Vec::as_slice), Some(TICKET));
             let bob = fleet.bob.enrolment.device_id();
             let key = vault.open_keyfile_key(devices, &bob, fleet.bob.keys.vault_key());
-            assert_eq!(key.as_deref(), Some(&KEYFILE_KEY));
+            assert_eq!(key.as_deref(), Ok(&KEYFILE_KEY));
             // A non-member opens nothing.
-            assert!(vault.open_ticket(devices, carol.keys.sync_keys()).is_none());
-            let carol_id = carol.enrolment.device_id();
             assert!(
                 vault
-                    .open_keyfile_key(devices, &carol_id, carol.keys.vault_key())
+                    .open_ticket(devices, carol.keys.sync_keys(), write_document)
                     .is_none()
             );
+            let carol_id = carol.enrolment.device_id();
+            assert_eq!(
+                vault
+                    .open_keyfile_key(devices, &carol_id, carol.keys.vault_key())
+                    .map(|key| *key),
+                Err(KeyfileKeyRefused::NothingOpens)
+            );
+        }
+
+        /// A read of a vault whose secrets for Bob at epoch 1 Alice and
+        /// Carol, both current devices, have each sealed.
+        fn sealed_by_alice_and_carol(
+            fleet: &Fleet,
+            carol: &Device,
+            carols: VaultSecrets,
+        ) -> FleetRead {
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            entries.push(fleet.own(carol, 3, &FleetRecord::VaultSecrets(carols)));
+            let alices = sealed_for(fleet, &fleet.bob, TICKET);
+            entries.push(fleet.own(&fleet.alice, 4, &FleetRecord::VaultSecrets(alices)));
+            fleet.read(entries)
+        }
+
+        #[test]
+        fn a_ticket_that_opens_for_another_document_is_not_taken() {
+            // Whichever of the two sorts first, Bob takes Alice's ticket,
+            // for the epoch's document, and never Carol's.
+            for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
+                let fleet = Fleet::new();
+                let carol = Fleet::device(&fleet.account);
+                let carols = sealed_by(
+                    &fleet,
+                    &carol,
+                    &fleet.bob,
+                    OTHER_DOCUMENT_TICKET,
+                    &KEYFILE_KEY,
+                );
+                let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
+                let vault = &read.view.vaults[0];
+                let ticket = vault.open_ticket(
+                    &read.view.devices,
+                    fleet.bob.keys.sync_keys(),
+                    write_document,
+                );
+                assert_eq!(ticket.as_deref().map(Vec::as_slice), Some(TICKET));
+            }
+            // With Carol's alone, nothing is taken.
+            let fleet = Fleet::new();
+            let carol = Fleet::device(&fleet.account);
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            let carols = sealed_by(
+                &fleet,
+                &carol,
+                &fleet.bob,
+                OTHER_DOCUMENT_TICKET,
+                &KEYFILE_KEY,
+            );
+            entries.push(fleet.own(&carol, 3, &FleetRecord::VaultSecrets(carols)));
+            let read = fleet.read(entries);
+            let vault = &read.view.vaults[0];
+            assert!(
+                vault
+                    .open_ticket(
+                        &read.view.devices,
+                        fleet.bob.keys.sync_keys(),
+                        write_document
+                    )
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn keyfile_keys_that_differ_between_sealers_are_refused() {
+            let fleet = Fleet::new();
+            let carol = Fleet::device(&fleet.account);
+            let carols = sealed_by(
+                &fleet,
+                &carol,
+                &fleet.bob,
+                TICKET,
+                &[0x6b; KEYFILE_KEY_BYTES],
+            );
+            let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
+            let bob = fleet.bob.enrolment.device_id();
+            let key = read.view.vaults[0]
+                .open_keyfile_key(&read.view.devices, &bob, fleet.bob.keys.vault_key())
+                .map(|key| *key);
+            assert_eq!(key, Err(KeyfileKeyRefused::SealersDisagree));
+        }
+
+        #[test]
+        fn keyfile_keys_that_agree_between_sealers_are_taken() {
+            let fleet = Fleet::new();
+            let carol = Fleet::device(&fleet.account);
+            let carols = sealed_by(&fleet, &carol, &fleet.bob, TICKET, &KEYFILE_KEY);
+            let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
+            assert_eq!(sealers(&read, &fleet.bob).len(), 2);
+            let bob = fleet.bob.enrolment.device_id();
+            let key = read.view.vaults[0]
+                .open_keyfile_key(&read.view.devices, &bob, fleet.bob.keys.vault_key())
+                .map(|key| *key);
+            assert_eq!(key, Ok(KEYFILE_KEY));
         }
 
         #[test]
@@ -2271,7 +2397,11 @@ mod vault_secrets {
             assert_eq!(vault.epoch, 2);
             assert!(
                 vault
-                    .open_ticket(&read.view.devices, fleet.bob.keys.sync_keys())
+                    .open_ticket(
+                        &read.view.devices,
+                        fleet.bob.keys.sync_keys(),
+                        write_document
+                    )
                     .is_none()
             );
         }

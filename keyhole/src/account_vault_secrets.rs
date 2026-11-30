@@ -21,6 +21,8 @@
 //!   Alice's record for Bob to the vault's next epoch, or to another vault;
 //! - `swapped`: the same thief writes Bob a record whose ticket envelope is
 //!   Alice's keyfile-key envelope;
+//! - `own-secrets`: Carol, a current device but not a member, seals Bob a
+//!   write ticket for a document of her own and a keyfile of her own;
 //! - `rekeyed`: the vault moves to epoch 2 with a new document, sealed for
 //!   Alice alone.
 //!
@@ -32,8 +34,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::DownloadPolicy;
 use keys_ffi::{
-    DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetMemberState, FleetReadResult, FleetRecordInput,
-    PairingAccountKeys, generate_pairing_account,
+    AccountFfiError, DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetMemberState, FleetReadResult,
+    FleetRecordInput, PairingAccountKeys, generate_pairing_account,
 };
 
 use crate::account_net::{Device, Fleet, FleetState, Names, Written, unhex, wait_for_all};
@@ -67,6 +69,8 @@ pub enum SecretsCase {
     WrongVault,
     /// The same thief gives Bob Alice's keyfile-key envelope as his ticket.
     Swapped,
+    /// Carol seals Bob a ticket for her own document and her own keyfile.
+    OwnSecrets,
     /// The vault re-keyed for Alice alone.
     Rekeyed,
 }
@@ -129,20 +133,22 @@ impl Member {
             .secrets
             .open_ticket(vault.to_vec(), self.device.sync_keys.clone())
             .ok();
-        let keyfile_key = read
-            .secrets
-            .open_keyfile_key(
-                vault.to_vec(),
-                self.device.sync_keys.clone(),
-                self.vault_key.clone(),
-            )
-            .ok();
+        let keyfile_key = read.secrets.open_keyfile_key(
+            vault.to_vec(),
+            self.device.sync_keys.clone(),
+            self.vault_key.clone(),
+        );
+        let keyfile_key_opened = match &keyfile_key {
+            Ok(_) => "yes",
+            Err(AccountFfiError::VaultSealersDisagree) => "sealers-disagree",
+            Err(_) => "no",
+        };
         println!(
-            "{}: opened ticket={} keyfile-key={}",
+            "{}: opened ticket={} keyfile-key={keyfile_key_opened}",
             self.name(),
             yes(ticket.is_some()),
-            yes(keyfile_key.is_some())
         );
+        let keyfile_key = keyfile_key.ok();
         Opened {
             ticket,
             keyfile_key,
@@ -246,12 +252,24 @@ impl World {
         member: &Member,
         ticket: &str,
     ) -> Result<Vec<u8>> {
+        self.seal_keyfile(sealer, epoch, member, ticket, &self.keyfile)
+    }
+
+    /// As [`Self::seal`], with `keyfile` in place of the vault's.
+    fn seal_keyfile(
+        &self,
+        sealer: &Member,
+        epoch: &[u8],
+        member: &Member,
+        ticket: &str,
+        keyfile: &[u8],
+    ) -> Result<Vec<u8>> {
         Ok(sealer.vault_key.seal_vault_secrets(
             self.fleet.identity.clone(),
             epoch.to_vec(),
             member.device.enrol(&self.account)?,
             ticket.as_bytes().to_vec(),
-            self.keyfile.clone(),
+            keyfile.to_vec(),
         )?)
     }
 }
@@ -444,6 +462,21 @@ async fn play(case: SecretsCase, world: &World, member_keyfile: &Path) -> Result
             swapped.extend_from_slice(keyfile_envelope);
             let read = written_then_read(world, &world.alice, &thief, swapped).await?;
             world.bob.open(&read, &VAULT_ID);
+        }
+        SecretsCase::OwnSecrets => {
+            let carol = &world.carol;
+            let own_doc = carol.device.node.create_doc().await?;
+            let own_ticket = carol.device.node.share_doc(own_doc, true).await?;
+            let epoch = world.epoch(&VAULT_ID, &world.vault_doc, 1)?;
+            let own =
+                world.seal_keyfile(carol, &epoch, &world.bob, &own_ticket, b"carol's keyfile")?;
+            let written = carol.write(&world.fleet, secrets(own)).await?;
+            world.bob.wait_for(world, &[written]).await?;
+            let read = world.bob.read(world).await?;
+            let opened = world.bob.open(&read, &VAULT_ID);
+            if opened.ticket.as_deref() == Some(world.vault_ticket.as_bytes()) {
+                println!("bob: ticket is the vault document's");
+            }
         }
         SecretsCase::Rekeyed => {
             let next = world.alice.device.node.create_doc().await?;

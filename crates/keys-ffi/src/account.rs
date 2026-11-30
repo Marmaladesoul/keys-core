@@ -105,6 +105,12 @@ pub enum AccountFfiError {
     /// device: it isn't a member, or the vault isn't in the index.
     #[error("no vault secrets open for this device")]
     VaultSecretsNotOpened,
+    /// Two of the vault's keyfile keys sealed for this device at its current
+    /// epoch open and differ, so neither is taken: a current device sealed
+    /// one of its own. It stands until that device's record goes: the device
+    /// seals again, or it is removed.
+    #[error("the vault's keyfile keys sealed for this device differ")]
+    VaultSealersDisagree,
 }
 
 impl From<kp::StoredKeysError> for AccountFfiError {

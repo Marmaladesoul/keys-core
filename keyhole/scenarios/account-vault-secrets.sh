@@ -26,6 +26,10 @@
 #  - a thief with Alice's signing key but not her vault key moves Alice's
 #    record for Bob to the vault's next epoch, or to another vault, or makes
 #    Alice's keyfile-key envelope Bob's ticket: nothing moved opens;
+#  - Carol, current but not a member, seals Bob a write ticket for her own
+#    document and a keyfile of her own: both open, but Bob takes only the
+#    ticket for the document the account signed (Alice's), and with two
+#    keyfile keys that differ, takes neither;
 #  - the vault is re-keyed to epoch 2 for Alice alone: Bob is no longer a
 #    member and opens nothing.
 
@@ -99,6 +103,13 @@ expect "bob: opened ticket=no keyfile-key=no"
 secrets swapped
 expect "bob: opened ticket=no keyfile-key=yes"
 
+# Carol's own secrets for Bob: Alice's ticket stands, the keyfile key is
+# refused.
+secrets own-secrets
+expect "bob: member family device=bob sealers=alice,carol state=ready"
+expect "bob: opened ticket=yes keyfile-key=sealers-disagree"
+expect "bob: ticket is the vault document's"
+
 # Re-keyed for Alice alone.
 secrets rekeyed
 expect "bob: vault family epoch=2"
@@ -109,4 +120,4 @@ fi
 expect "bob: opened ticket=no keyfile-key=no"
 expect "alice: opened ticket=yes keyfile-key=yes"
 
-echo "PASS: a vault's members are the devices sealed its secrets at its current epoch; a member opens its ticket while locked and its keyfile key once unlocked, and the key opens the KDBX as a raw keyfile after a fresh ingest; a record opens for no other device, and moved to another epoch or vault, or with an envelope in the other's place, opens nothing; a re-key that leaves a device out takes its membership"
+echo "PASS: a vault's members are the devices sealed its secrets at its current epoch; a member opens its ticket while locked and its keyfile key once unlocked, and the key opens the KDBX as a raw keyfile after a fresh ingest; a record opens for no other device, and moved to another epoch or vault, or with an envelope in the other's place, opens nothing; a current device's own secrets for a member don't stand in for the vault's; a re-key that leaves a device out takes its membership"

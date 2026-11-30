@@ -40,8 +40,8 @@ pub use people::{
 };
 pub use read::{
     FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting, FleetVault,
-    FleetView, MemberState, PeopleIndex, PersonState, Refusal, SpentInvite, VaultMember,
-    read_fleet,
+    FleetView, KeyfileKeyRefused, MemberState, PeopleIndex, PersonState, Refusal, SpentInvite,
+    VaultMember, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, Setting,

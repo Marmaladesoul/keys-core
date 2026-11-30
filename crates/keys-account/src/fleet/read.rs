@@ -174,6 +174,18 @@ pub struct FleetVault {
     pub members: Vec<VaultMember>,
 }
 
+/// Why a vault's keyfile key isn't taken for a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum KeyfileKeyRefused {
+    /// Nothing sealed for the device at the vault's current epoch opens.
+    #[error("no keyfile key sealed for this device opens")]
+    NothingOpens,
+    /// Two keyfile keys sealed for the device at the vault's current epoch
+    /// open and differ.
+    #[error("the keyfile keys sealed for this device differ")]
+    SealersDisagree,
+}
+
 impl FleetVault {
     /// Where `device` stands as a member, from what it says it holds, or
     /// `None` if it isn't a member.
@@ -196,33 +208,53 @@ impl FleetVault {
     }
 
     /// The vault document's ticket for this device, `me`, at the vault's
-    /// current epoch, from the first of its sealers (in `devices`, the
-    /// current devices) whose record opens. `None` if this device isn't a
-    /// member or nothing opens.
+    /// current epoch: the first that opens, from any of its sealers (in
+    /// `devices`, the current devices), and gives write access to the
+    /// epoch's document, as `write_document` reads a ticket (the document it
+    /// gives write access to, if any). Any current device can seal a ticket
+    /// that opens, so only one for the document the account signed for this
+    /// epoch is taken; two sealers' tickets for it may differ in the peers
+    /// they name. `None` if this device isn't a member or no such ticket
+    /// opens.
     #[must_use]
     pub fn open_ticket(
         &self,
         devices: &[FleetDevice],
         me: &DeviceSyncKeys,
+        write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
     ) -> Option<Zeroizing<Vec<u8>>> {
         let binding = self.binding();
         self.sealed_for(devices, &me.signing_public_key())
-            .find_map(|(sealer, secrets)| secrets.open_ticket(me, sealer, &binding))
+            .filter_map(|(sealer, secrets)| secrets.open_ticket(me, sealer, &binding))
+            .find(|ticket| write_document(ticket) == Some(self.doc_id))
     }
 
     /// The vault's keyfile key for this device, `me` with vault key
-    /// `my_key`, at the vault's current epoch, as for
-    /// [`open_ticket`](Self::open_ticket).
-    #[must_use]
+    /// `my_key`, at the vault's current epoch, from its sealers (in
+    /// `devices`, the current devices). Every current sealer of the epoch
+    /// holds the same key, but any current device can seal one of its own
+    /// that opens, so where two that open differ, none is taken.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyfileKeyRefused::NothingOpens`] if this device isn't a member or
+    /// nothing opens; [`KeyfileKeyRefused::SealersDisagree`] if two that
+    /// open differ.
     pub fn open_keyfile_key(
         &self,
         devices: &[FleetDevice],
         me: &DeviceId,
         my_key: &DeviceVaultKey,
-    ) -> Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>> {
+    ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, KeyfileKeyRefused> {
         let binding = self.binding();
-        self.sealed_for(devices, me)
-            .find_map(|(sealer, secrets)| secrets.open_keyfile_key(me, my_key, sealer, &binding))
+        let mut opened = self
+            .sealed_for(devices, me)
+            .filter_map(|(sealer, secrets)| secrets.open_keyfile_key(me, my_key, sealer, &binding));
+        let key = opened.next().ok_or(KeyfileKeyRefused::NothingOpens)?;
+        if opened.any(|other| *other != *key) {
+            return Err(KeyfileKeyRefused::SealersDisagree);
+        }
+        Ok(key)
     }
 
     /// Each current sealer's enrolment and its record for `member`.

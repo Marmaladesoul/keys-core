@@ -22,15 +22,19 @@ secrecy       fleet current - true true
 authenticity  fleet current - true true true true
 witness       fleet current - false false
 
-# The associated data isn't what holds any of it: the sealer's signature
-# over the record and auth mode's sender key already bind the envelope.
+# The associated data holds against a thief of a sealer's sync keys alone
+# (signing and relay, as after a device's first unlock): it can sign any
+# record as the sealer, so only the associated data keeps that sealer's
+# envelopes for a member at their vault, document and epoch (the first two
+# queries fail without it). Against a fully compromised device the
+# signature and auth mode's sender key already bind (the last two hold).
 secrecy       fleet noaad   - true true
-authenticity  fleet noaad   - true true true true
+authenticity  fleet noaad   - false false true true
 
 # Secrecy doesn't rest on the sender's key. Without it, a compromised
 # device can re-sign an honest device's envelope and be taken as its
-# sealer (the last two queries fail); the signature alone still pins an
-# honest sealer (the first two hold).
+# sealer (the last two queries fail), and a thief of a sealer's signing key
+# can seal secrets of its own as from that sealer (the first two fail).
 secrecy       fleet base    - true true
-authenticity  fleet base    - true true false false
-authenticity  fleet none    - true true false false
+authenticity  fleet base    - false false false false
+authenticity  fleet none    - false false false false
