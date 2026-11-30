@@ -12,7 +12,9 @@
 //!
 //! Every fact is the other device's own word, from its holding statement:
 //! an honest device's word is true, but a current device can claim to be up
-//! to date.
+//! to date. A device that has let the vault go (a released holding) holds
+//! no copy, but says so only once its released holding reaches this device,
+//! so read the fleet afresh right before asking.
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]

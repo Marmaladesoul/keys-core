@@ -87,9 +87,35 @@ pub enum KdfBounds {
         /// It is weaker than the vault's settings in some way, so approving
         /// it needs a fresh authentication.
         weakens: bool,
+        /// It is stronger than the vault's settings: of the same family and
+        /// parallelism, weaker in no respect and stronger in at least one.
+        /// Never true of both of two settings set against each other.
+        strengthens: bool,
         /// Low-memory processes (`AutoFill`) couldn't open a vault with it.
         exceeds_constrained: bool,
     },
+}
+
+impl KdfBounds {
+    /// Whether settings judged so are adopted without asking: stronger than
+    /// the vault's, and within the lowest ceiling of any process that must
+    /// open the vault (the memory-constrained one), so adopting can't lock
+    /// `AutoFill` out. Only for a copy from one of the account's own
+    /// enrolled devices: the core reads heads only from devices the roster
+    /// binds, and the roster is the account's own devices. A copy from
+    /// another account's device (a Person's, in a shared vault) must never
+    /// be adopted unasked.
+    #[must_use]
+    pub fn adopts_without_asking(&self) -> bool {
+        matches!(
+            self,
+            Self::Within {
+                strengthens: true,
+                exceeds_constrained: false,
+                ..
+            }
+        )
+    }
 }
 
 /// Names one set of KDF settings, salt and seeds aside: two copies with
@@ -154,12 +180,15 @@ pub trait VaultEngine: Send + Sync {
     ) -> Result<IngestOutcome, IngestError>;
 
     /// Adopts the KDF settings of the peer copy at `copy`, written by device
-    /// `owner`, which the user has approved: the copy merges, and the
-    /// vault's own file at `vault_file` is saved under the copy's KDF
-    /// settings, which the vault then keeps. The approval covers exactly
-    /// the settings `approved` names, the ones the user was shown: a copy
-    /// carrying any others is refused with [`IngestError::KdfChange`]
-    /// before anything derives. The save is reported through the tap
+    /// `owner`, which the user has approved (or the core marked to adopt
+    /// without asking): the copy merges, and the vault's own file at
+    /// `vault_file` is saved under the copy's KDF settings, which the vault
+    /// then keeps. The approval covers exactly the settings `approved`
+    /// names, the ones the user was shown, judged `judged` against the
+    /// vault's settings then: a copy carrying any others, or a vault whose
+    /// settings have changed since so the judgement would differ, is
+    /// refused with [`IngestError::KdfChange`] (carrying the judgement
+    /// now) before anything derives. The save is reported through the tap
     /// like any other. The client calls this (through
     /// [`SyncService::adopt_peer_kdf`](crate::SyncService::adopt_peer_kdf))
     /// from inside its own file-write funnel, since it ends by writing the
@@ -172,6 +201,7 @@ pub trait VaultEngine: Send + Sync {
         owner: DeviceId,
         copy: &Path,
         approved: KdfCostId,
+        judged: &KdfBounds,
         key: &VaultKey,
         vault_file: &Path,
     ) -> Result<IngestOutcome, IngestError>;

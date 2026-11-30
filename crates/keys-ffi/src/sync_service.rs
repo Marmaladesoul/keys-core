@@ -251,8 +251,8 @@ pub struct SyncPeerKdfChange {
     pub weakens: bool,
     /// Low-memory processes (`AutoFill`) couldn't open the vault afterwards.
     pub exceeds_constrained: bool,
-    /// One of the account's own devices proposes settings at least as strong,
-    /// within what every process can open: adopt them without asking, with
+    /// One of the account's own devices proposes stronger settings, within
+    /// what every process can open: adopt them without asking, with
     /// [`SyncService::adopt_peer_kdf`] from the file-write funnel, showing
     /// nothing. False once such an adoption has failed: ask the user.
     pub adopt_without_asking: bool,
@@ -630,7 +630,11 @@ impl SyncService {
     /// to adopt without asking ([`SyncPeerKdfChange::adopt_without_asking`]):
     /// the copy merges, and the vault file at `vault_path` is saved under
     /// those settings. Call it from inside the client's own file-write
-    /// funnel.
+    /// funnel. If the vault's own settings have changed since the change was
+    /// raised, it is refused (`NoSuchKdfChange`) and raised again, judged
+    /// afresh. An unasked adoption that fails with a timeout while the
+    /// change is still marked to adopt without asking found the vault busy
+    /// and derived nothing; any other failure clears the mark.
     ///
     /// # Errors
     /// [`SyncVerbError`].

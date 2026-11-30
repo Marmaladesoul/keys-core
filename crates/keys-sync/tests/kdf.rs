@@ -30,6 +30,7 @@ fn kdf_by_first_byte(copy: &[u8]) -> Result<IngestOutcome, IngestError> {
         proposed: "Argon2id".to_owned(),
         bounds: KdfBounds::Within {
             weakens: false,
+            strengthens: false,
             exceeds_constrained: false,
         },
         cost,
@@ -370,21 +371,46 @@ async fn a_decision_on_a_vault_not_syncing_is_refused() {
 /// weaker, `c…` stronger but past what a memory-constrained process can
 /// open; anything else none (it merges).
 fn kdf_by_strength(copy: &[u8]) -> Result<IngestOutcome, IngestError> {
-    let (weakens, exceeds_constrained, cost) = match copy.first() {
-        Some(b's') => (false, false, KdfCostId([0x5e; 32])),
-        Some(b'w') => (true, false, KdfCostId([0x3a; 32])),
-        Some(b'c') => (false, true, KdfCostId([0xc0; 32])),
+    let (bounds, cost) = match copy.first() {
+        Some(b's') => (STRONGER, KdfCostId([0x5e; 32])),
+        Some(b'w') => (WEAKER, KdfCostId([0x3a; 32])),
+        Some(b'c') => (
+            KdfBounds::Within {
+                weakens: false,
+                strengthens: true,
+                exceeds_constrained: true,
+            },
+            KdfCostId([0xc0; 32]),
+        ),
+        // Neither weaker nor stronger: only the parallelism differs.
+        Some(b'p') => (
+            KdfBounds::Within {
+                weakens: false,
+                strengthens: false,
+                exceeds_constrained: false,
+            },
+            KdfCostId([0x9a; 32]),
+        ),
         _ => return Ok(IngestOutcome::Merged),
     };
     Err(IngestError::KdfChange(PeerKdf {
         proposed: "Argon2id".to_owned(),
-        bounds: KdfBounds::Within {
-            weakens,
-            exceeds_constrained,
-        },
+        bounds,
         cost,
     }))
 }
+
+const STRONGER: KdfBounds = KdfBounds::Within {
+    weakens: false,
+    strengthens: true,
+    exceeds_constrained: false,
+};
+
+const WEAKER: KdfBounds = KdfBounds::Within {
+    weakens: true,
+    strengthens: false,
+    exceeds_constrained: false,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_stronger_settings_every_process_can_open_are_adopted_without_asking() {
@@ -392,6 +418,7 @@ async fn only_stronger_settings_every_process_can_open_are_adopted_without_askin
         (&b"s-stronger"[..], true),
         (b"w-weaker", false),
         (b"c-past-autofill", false),
+        (b"p-other-threads", false),
     ] {
         let t = two().await;
         t.engine.script(kdf_by_strength);
@@ -446,4 +473,50 @@ async fn an_unasked_adoption_whose_copy_fails_to_open_waits_for_the_user() {
             .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
             .await;
     assert_eq!(adopted, Ok(IngestOutcome::Merged));
+}
+
+/// An unasked adoption is judged against the vault's settings as they are
+/// when it runs: if they have moved since the change was raised (another
+/// adoption, or a change made here) so the copy would now weaken the vault,
+/// it is refused and raised again for the user, never adopted unasked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unasked_adoption_the_vault_has_since_outgrown_waits_for_the_user() {
+    let t = two().await;
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let judge = Arc::clone(&moved);
+    t.engine.script(move |copy| {
+        if judge.load(Ordering::SeqCst) {
+            Err(IngestError::KdfChange(PeerKdf {
+                proposed: "Argon2id".to_owned(),
+                bounds: WEAKER,
+                cost: KdfCostId([0x5e; 32]),
+            }))
+        } else {
+            kdf_by_strength(copy)
+        }
+    });
+    t.net.publish_as(&t.other, t.doc, 1, b"s-stronger");
+    let change = t.asked().await;
+    assert!(change.adopt_without_asking);
+
+    // The vault's settings move past the copy's before the client adopts.
+    moved.store(true, Ordering::SeqCst);
+    *t.engine.judged_now.lock().unwrap() = Some(WEAKER);
+    let adopted =
+        t.me.service
+            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .await;
+    assert_eq!(adopted, Err(VerbError::NoSuchKdfChange));
+    assert!(t.engine.adopted.lock().unwrap().is_empty());
+
+    // Raised again, judged afresh: a weakening, for the user.
+    until("the change to be raised again", || {
+        t.me.status(&t.v)
+            .kdf_changes
+            .first()
+            .is_some_and(|c| c.hash == change.hash && c.weakens)
+    })
+    .await;
+    let again = &t.me.status(&t.v).kdf_changes[0];
+    assert!(!again.adopt_without_asking);
 }

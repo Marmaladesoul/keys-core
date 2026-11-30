@@ -302,6 +302,31 @@ impl KdfCost {
         }
         weakenings
     }
+
+    /// Whether this cost, proposed to replace `current`, is stronger: of
+    /// the same family, alike in the one respect [`Self::weakenings_from`]
+    /// doesn't judge (Argon2's parallelism), weaker in no respect, and
+    /// stronger in at least one, so that `current` in its place would be
+    /// weaker. A strict order: two costs are never each stronger than the
+    /// other, and a change of family, which can't be put in that order, is
+    /// never stronger.
+    #[must_use]
+    pub fn strengthens(&self, current: &KdfCost) -> bool {
+        let comparable = match (&current.0, &self.0) {
+            (
+                KdfParams::Argon2 {
+                    parallelism: current_parallelism,
+                    ..
+                },
+                KdfParams::Argon2 { parallelism, .. },
+            ) => parallelism == current_parallelism,
+            (KdfParams::AesKdf { .. }, KdfParams::AesKdf { .. }) => true,
+            _ => false,
+        };
+        comparable
+            && self.weakenings_from(current).is_empty()
+            && !current.weakenings_from(self).is_empty()
+    }
 }
 
 /// One respect in which proposed KDF settings are weaker than the ones they
@@ -760,6 +785,63 @@ mod tests {
             argon2id(MEMORY_HARD_FLOOR_BYTES, 1).weakenings_from(&current),
             NOT_WEAKER
         );
+    }
+
+    #[test]
+    fn stronger_is_a_gain_in_some_respect_and_a_loss_in_none() {
+        let current = argon2id(64 * MIB, 2);
+        for proposed in [
+            argon2id(64 * MIB, 3),
+            argon2id(128 * MIB, 2),
+            // More memory at the same work.
+            argon2id(128 * MIB, 1),
+        ] {
+            assert!(proposed.strengthens(&current), "{current} -> {proposed}");
+            assert!(!current.strengthens(&proposed), "{proposed} -> {current}");
+        }
+        let d = argon2_cost(Argon2Variant::Argon2d, 64 * MIB, 2, Argon2Version::V13);
+        assert!(current.strengthens(&d), "Argon2d -> Argon2id");
+        let v10 = argon2_cost(Argon2Variant::Argon2id, 64 * MIB, 2, Argon2Version::V10);
+        assert!(current.strengthens(&v10), "1.0 -> 1.3");
+        assert!(KdfCost::aes_kdf(6_000_001).strengthens(&KdfCost::aes_kdf(6_000_000)));
+    }
+
+    #[test]
+    fn what_isnt_judged_or_is_the_same_is_not_stronger() {
+        let current = argon2id(64 * MIB, 2);
+        assert!(!current.strengthens(&current), "the same settings");
+        // Weaker in one respect, stronger in another.
+        assert!(!argon2id(32 * MIB, 8).strengthens(&current));
+        // Only the parallelism differs, which neither judgement weighs: if
+        // it counted as stronger each way, two devices could adopt each
+        // other's settings back and forth.
+        let threads = |parallelism| {
+            KdfCost::of(&KdfParams::Argon2 {
+                variant: Argon2Variant::Argon2id,
+                salt: vec![1; 32],
+                iterations: 3,
+                memory_bytes: 64 * MIB,
+                parallelism,
+                version: Argon2Version::V13,
+            })
+        };
+        assert!(
+            !threads(4).strengthens(&current),
+            "more work, other threads"
+        );
+        assert!(!threads(2).strengthens(&threads(4)));
+        assert!(!threads(4).strengthens(&threads(2)));
+        // A change of family: not weaker, but not in the same order.
+        let aes = KdfCost::aes_kdf(100_000_000);
+        let argon2 = argon2_cost(
+            Argon2Variant::Argon2d,
+            MEMORY_HARD_FLOOR_BYTES,
+            1,
+            Argon2Version::V10,
+        );
+        assert_eq!(argon2.weakenings_from(&aes), NOT_WEAKER);
+        assert!(!argon2.strengthens(&aes));
+        assert!(!aes.strengthens(&argon2));
     }
 
     #[test]

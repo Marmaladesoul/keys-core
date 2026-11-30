@@ -25,7 +25,11 @@
 #  - Bob's holding names the epoch's number but another document: no copy;
 #  - Bob is removed: his word is refused and he is no copy;
 #  - the vault is re-keyed to epoch 2 for Alice and Bob, and nobody has said
-#    they hold it yet: only here.
+#    they hold it yet: only here;
+#  - Bob lets the vault go (its sync switched off there): his released
+#    holding holds nothing, so he is no copy;
+#  - Bob lets it go, relaunches with only his stores and is switched on
+#    again: his fresh holding counts, and he is up to date once more.
 
 set -euo pipefail
 source "$(dirname "$0")/account-common.inc"
@@ -81,5 +85,25 @@ expect "alice: re-keyed the vault to epoch 2"
 expect "alice: only here"
 same_after_relaunch
 echo "ok: after a re-key, only holdings of the new epoch count"
+
+guard released
+expect "bob: released the vault"
+expect "alice: released device=bob"
+refute_re "copy device=bob"
+expect "alice: copy device=carol state=behind last-seen=never"
+expect "alice: copy device=dave state=still-setting-up last-seen=1764100000000000"
+expect "alice: up-to-date-elsewhere=no"
+same_after_relaunch
+echo "ok: a device that let the vault go is no copy"
+
+guard back-on
+expect "bob: released the vault"
+expect "bob: relaunched"
+expect "bob: holds the vault again"
+refute_re "released device="
+expect "alice: copy device=bob state=up-to-date last-seen=1764000000000000"
+expect "alice: up-to-date-elsewhere=yes"
+same_after_relaunch
+echo "ok: switched on again, its fresh holding counts"
 
 echo "PASS: account-last-copy"

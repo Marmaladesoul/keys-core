@@ -19,7 +19,11 @@
 //!   document;
 //! - `removed`: Bob is removed from the account;
 //! - `rekeyed`: the vault moves to epoch 2 with a new document, sealed for
-//!   Alice and Bob, and nobody has said they hold it yet.
+//!   Alice and Bob, and nobody has said they hold it yet;
+//! - `released`: Bob lets the vault go (its sync switched off there), so his
+//!   latest holding is released and holds nothing;
+//! - `back-on`: Bob lets it go, relaunches from his stores, and is switched
+//!   on again: his fresh holding says he has Alice's present copy.
 //!
 //! Output is one `who: what` line per event, for scenarios to grep.
 
@@ -28,8 +32,8 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use keys_ffi::keys_iroh_sync::DownloadPolicy;
 use keys_ffi::{
-    DeviceVaultKey, FleetCopyState, FleetKey, FleetLastCopy, FleetReadResult, FleetRecordInput,
-    PairingAccountKeys, PeerHead, generate_pairing_account,
+    DeviceVaultKey, FleetCopyState, FleetKey, FleetLastCopy, FleetMemberState, FleetReadResult,
+    FleetRecordInput, PairingAccountKeys, PeerHead, generate_pairing_account,
 };
 
 use crate::account_net::{Device, Fleet, FleetState, Names, Written, unhex, wait_for_all};
@@ -62,6 +66,10 @@ pub enum LastCopyCase {
     Removed,
     /// The vault re-keyed for Alice and Bob, held by nobody else yet.
     Rekeyed,
+    /// Bob lets the vault go.
+    Released,
+    /// Bob lets the vault go, relaunches, and holds it again.
+    BackOn,
 }
 
 /// A device in the fleet.
@@ -133,6 +141,25 @@ impl Member {
                         head_hash: head.to_vec(),
                     })
                     .collect(),
+                released: false,
+            },
+        )
+        .await
+    }
+
+    /// It lets the vault at `epoch` in document `doc` go: a released
+    /// holding, naming nothing, written before it would delete its copy.
+    async fn releases(&self, world: &World, (epoch, doc): (u64, &str)) -> Result<Written> {
+        self.write(
+            &world.fleet,
+            FleetRecordInput::Holding {
+                vault_id: VAULT_ID.to_vec(),
+                epoch,
+                doc_id: unhex(doc)?,
+                has_secrets: false,
+                own_head: None,
+                peer_heads: Vec::new(),
+                released: true,
             },
         )
         .await
@@ -214,6 +241,31 @@ impl World {
 
 pub async fn run(case: LastCopyCase) -> Result<()> {
     let mut world = create().await?;
+    hold(&world, case).await?;
+    change(&mut world, case).await?;
+
+    let read = world.alice.read(&world).await?;
+    let before = report(&world, &read)?;
+    for line in &before {
+        println!("alice: {line}");
+    }
+
+    // A relaunch: the node from its stores, memory gone, nothing kept.
+    world.alice.device.relaunch(&world.fleet.doc).await?;
+    world.alice.fleet = FleetState::default();
+    println!("alice: relaunched");
+    let read = world.alice.read(&world).await?;
+    let after = report(&world, &read)?;
+    if after != before {
+        bail!("the report changed across the relaunch: {before:?} then {after:?}");
+    }
+    println!("alice: the same after relaunching");
+    Ok(())
+}
+
+/// The vault switched onto its members and what each says it holds, synced
+/// to Alice.
+async fn hold(world: &World, case: LastCopyCase) -> Result<()> {
     let epoch_1 = (1, world.vault_doc.as_str());
     let alice = world.alice.id();
     let members: Vec<&Member> = match case {
@@ -224,7 +276,7 @@ pub async fn run(case: LastCopyCase) -> Result<()> {
     written.push(
         world
             .alice
-            .holds(&world, epoch_1, true, Some(PRESENT), Vec::new())
+            .holds(world, epoch_1, true, Some(PRESENT), Vec::new())
             .await?,
     );
     let bob_has = if case == LastCopyCase::NoneUpToDate {
@@ -245,27 +297,40 @@ pub async fn run(case: LastCopyCase) -> Result<()> {
         written.push(
             world
                 .bob
-                .holds(&world, at, true, None, vec![(alice.clone(), bob_has)])
+                .holds(world, at, true, None, vec![(alice.clone(), bob_has)])
                 .await?,
         );
     }
-    written.push(world.bob.seen(&world, BOB_SEEN).await?);
+    written.push(world.bob.seen(world, BOB_SEEN).await?);
     written.push(
         world
             .carol
-            .holds(&world, epoch_1, true, None, vec![(alice.clone(), EARLIER)])
+            .holds(world, epoch_1, true, None, vec![(alice.clone(), EARLIER)])
             .await?,
     );
     written.push(
         world
             .dave
-            .holds(&world, epoch_1, false, None, vec![(alice.clone(), PRESENT)])
+            .holds(world, epoch_1, false, None, vec![(alice.clone(), PRESENT)])
             .await?,
     );
-    written.push(world.dave.seen(&world, DAVE_SEEN).await?);
-    let alice_node = &world.alice.device.node;
-    wait_for_all(alice_node, "alice", &world.fleet.doc, &written).await?;
-    // A re-key writes Alice's secrets into the slots of her epoch 1 ones.
+    written.push(world.dave.seen(world, DAVE_SEEN).await?);
+    wait_for_all(
+        &world.alice.device.node,
+        "alice",
+        &world.fleet.doc,
+        &written,
+    )
+    .await
+}
+
+/// The case's one change, synced to Alice. Waited for apart from what came
+/// before it, since a re-key writes Alice's secrets into the slots of her
+/// epoch 1 ones, and a fresh holding into a release's.
+async fn change(world: &mut World, case: LastCopyCase) -> Result<()> {
+    let doc = world.vault_doc.clone();
+    let epoch_1 = (1, doc.as_str());
+    let alice = world.alice.id();
     let mut written = Vec::new();
     match case {
         LastCopyCase::Removed => {
@@ -288,31 +353,41 @@ pub async fn run(case: LastCopyCase) -> Result<()> {
             );
             println!("alice: re-keyed the vault to epoch 2");
         }
+        LastCopyCase::Released => {
+            written.push(world.bob.releases(world, epoch_1).await?);
+            println!("bob: released the vault");
+        }
+        LastCopyCase::BackOn => {
+            // The fresh holding takes the released one's slot, so Alice
+            // waits for each in turn.
+            let released = world.bob.releases(world, epoch_1).await?;
+            println!("bob: released the vault");
+            let alice_node = &world.alice.device.node;
+            wait_for_all(alice_node, "alice", &world.fleet.doc, &[released]).await?;
+            world.bob.device.relaunch(&world.fleet.doc).await?;
+            world.bob.fleet = FleetState::default();
+            println!("bob: relaunched");
+            written.push(
+                world
+                    .bob
+                    .holds(world, epoch_1, true, None, vec![(alice.clone(), PRESENT)])
+                    .await?,
+            );
+            println!("bob: holds the vault again");
+        }
         _ => {}
     }
-    wait_for_all(alice_node, "alice", &world.fleet.doc, &written).await?;
-
-    let read = world.alice.read(&world).await?;
-    let before = report(&world, &read)?;
-    for line in &before {
-        println!("alice: {line}");
-    }
-
-    // A relaunch: the node from its stores, memory gone, nothing kept.
-    world.alice.device.relaunch(&world.fleet.doc).await?;
-    world.alice.fleet = FleetState::default();
-    println!("alice: relaunched");
-    let read = world.alice.read(&world).await?;
-    let after = report(&world, &read)?;
-    if after != before {
-        bail!("the report changed across the relaunch: {before:?} then {after:?}");
-    }
-    println!("alice: the same after relaunching");
-    Ok(())
+    wait_for_all(
+        &world.alice.device.node,
+        "alice",
+        &world.fleet.doc,
+        &written,
+    )
+    .await
 }
 
-/// The entries the read refused, then the guard's report for the vault, one
-/// line per fact, with names.
+/// The entries the read refused, the members that say they let the vault
+/// go, then the guard's report for the vault, one line per fact, with names.
 fn report(world: &World, read: &FleetReadResult) -> Result<Vec<String>> {
     let mut refused: Vec<String> = read
         .refused
@@ -326,6 +401,16 @@ fn report(world: &World, read: &FleetReadResult) -> Result<Vec<String>> {
         })
         .collect();
     refused.sort_unstable();
+    let mut released: Vec<String> = read
+        .vaults
+        .iter()
+        .filter(|vault| vault.vault_id == VAULT_ID)
+        .flat_map(|vault| &vault.members)
+        .filter(|member| member.state == FleetMemberState::Released)
+        .map(|member| format!("released device={}", world.names.device(&member.device_id)))
+        .collect();
+    released.sort_unstable();
+    refused.extend(released);
     let report = read
         .copies
         .last_copy(VAULT_ID.to_vec(), world.alice.id(), PRESENT.to_vec())?;

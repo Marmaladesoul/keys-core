@@ -201,7 +201,11 @@ pub enum FleetRecordInput {
     },
     /// Which epoch of a vault this device holds (its number and the
     /// document it syncs through, as the fleet read gives them), and the
-    /// copies it has.
+    /// copies it has. `released` when this device lets the vault go (its
+    /// sync switched off here), with no secrets and no heads: write it and
+    /// publish it to the fleet document before deleting the copy, so other
+    /// devices stop counting this one as a copy. Switched on again, write a
+    /// fresh holding, not released.
     Holding {
         vault_id: Vec<u8>,
         epoch: u64,
@@ -209,6 +213,7 @@ pub enum FleetRecordInput {
         has_secrets: bool,
         own_head: Option<Vec<u8>>,
         peer_heads: Vec<PeerHead>,
+        released: bool,
     },
     /// One of the account's settings: a lower-case identifier and a value.
     Setting { name: String, value: Vec<u8> },
@@ -296,6 +301,7 @@ impl FleetRecordInput {
                 has_secrets,
                 own_head,
                 peer_heads,
+                released,
             } => {
                 let mut peers = peer_heads
                     .iter()
@@ -309,6 +315,7 @@ impl FleetRecordInput {
                     has_secrets,
                     own_head: own_head.as_deref().map(key32).transpose()?,
                     peer_heads: peers,
+                    released,
                 })
             }
             Self::Setting { name, value } => FleetRecord::Setting(Setting { name, value }),
@@ -451,6 +458,8 @@ pub struct FleetHoldingRecord {
     pub has_secrets: bool,
     pub own_head: Option<Vec<u8>>,
     pub peer_heads: Vec<PeerHead>,
+    /// It has let the vault go and holds no copy.
+    pub released: bool,
 }
 
 /// Where a member stands with a vault, from what it says it holds at the
@@ -468,6 +477,9 @@ pub enum FleetMemberState {
     NeedsUnlock,
     /// It says it holds the current epoch and can open it.
     Ready,
+    /// It says it has let the vault go (its sync switched off there) and
+    /// holds no copy.
+    Released,
 }
 
 impl From<MemberState> for FleetMemberState {
@@ -476,6 +488,7 @@ impl From<MemberState> for FleetMemberState {
             MemberState::WaitingToSync => Self::WaitingToSync,
             MemberState::NeedsUnlock => Self::NeedsUnlock,
             MemberState::Ready => Self::Ready,
+            MemberState::Released => Self::Released,
         }
     }
 }
@@ -693,6 +706,7 @@ impl From<FleetRead> for FleetReadResult {
                                     head_hash: head.to_vec(),
                                 })
                                 .collect(),
+                            released: holding.released,
                         })
                         .collect(),
                     members: vault

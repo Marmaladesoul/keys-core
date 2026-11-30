@@ -58,6 +58,9 @@ const EXPIRES_AT: u64 = 1_800_000_000;
 const VERIFIED_AT: u64 = 1_800_000_000_000_000;
 /// Alice's present copy of the vault, which Bob says he has.
 const PRESENT: [u8; 32] = [0x51; 32];
+/// A later copy of Alice's, which Bob hasn't said he has: judged against
+/// it, Bob is behind, so an entry that made him up to date would show.
+const LATER: [u8; 32] = [0x52; 32];
 
 struct Fixture {
     identity: [u8; 32],
@@ -74,8 +77,8 @@ struct Fixture {
     read: FleetRead,
     /// Alice's device id, who asks the last-copy guard.
     alice: [u8; 32],
-    /// What the guard tells her.
-    last_copy: LastCopy,
+    /// What the guard tells her, of her present copy and of a later one.
+    last_copy: [LastCopy; 2],
 }
 
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
@@ -276,15 +279,21 @@ fn fixture() -> &'static Fixture {
                 has_secrets: true,
                 own_head: None,
                 peer_heads: vec![(alice_id, PRESENT)],
+                released: false,
             }),
         ));
         let read = read_fleet(&identity, &fleet_key, &DOC, genuine.clone());
         let last_copy = guard(&read, &alice_id);
-        assert!(
-            matches!(&last_copy, LastCopy::Elsewhere(copies)
-                if copies.len() == 1 && copies[0].state == CopyState::UpToDate),
-            "Bob has Alice's present copy"
-        );
+        for (report, state, what) in [
+            (&last_copy[0], CopyState::UpToDate, "Bob has Alice's present copy"),
+            (&last_copy[1], CopyState::Behind, "Bob hasn't Alice's later copy"),
+        ] {
+            assert!(
+                matches!(report, LastCopy::Elsewhere(copies)
+                    if copies.len() == 1 && copies[0].state == state),
+                "{what}"
+            );
+        }
         assert_eq!(read.view.devices.len(), 2, "Alice and Bob are current");
         assert_eq!(
             read.view.vaults[0].members.len(),
@@ -327,9 +336,10 @@ fn fixture() -> &'static Fixture {
     })
 }
 
-/// What the last-copy guard tells `me` of the vault, as `read` has it.
-fn guard(read: &FleetRead, me: &[u8; 32]) -> LastCopy {
-    read.view.vaults[0].last_copy(&read.view.devices, me, &PRESENT)
+/// What the last-copy guard tells `me` of the vault, as `read` has it, of
+/// its present copy and of a later one.
+fn guard(read: &FleetRead, me: &[u8; 32]) -> [LastCopy; 2] {
+    [PRESENT, LATER].map(|head| read.view.vaults[0].last_copy(&read.view.devices, me, &head))
 }
 
 /// Everything a read shows, the roster included. Not the spent invites: an

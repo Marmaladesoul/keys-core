@@ -282,6 +282,7 @@ impl FleetVault {
     pub fn state_of(&self, member: &VaultMember) -> MemberState {
         match self.current_holding(&member.device_id) {
             None => MemberState::WaitingToSync,
+            Some(holding) if holding.released => MemberState::Released,
             Some(holding) if holding.has_secrets => MemberState::Ready,
             Some(_) => MemberState::NeedsUnlock,
         }
@@ -325,6 +326,9 @@ pub enum MemberState {
     NeedsUnlock,
     /// It says it holds the current epoch and can open it.
     Ready,
+    /// It says it has let the vault go (its sync switched off there) and
+    /// holds no copy.
+    Released,
 }
 
 /// One of the account's settings.

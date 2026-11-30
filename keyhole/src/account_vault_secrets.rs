@@ -167,6 +167,7 @@ impl Member {
                 has_secrets,
                 own_head: None,
                 peer_heads: Vec::new(),
+                released: false,
             },
         )
         .await
@@ -219,6 +220,7 @@ fn state(state: FleetMemberState) -> &'static str {
         FleetMemberState::WaitingToSync => "waiting-to-sync",
         FleetMemberState::NeedsUnlock => "needs-unlock",
         FleetMemberState::Ready => "ready",
+        FleetMemberState::Released => "released",
     }
 }
 

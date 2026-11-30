@@ -6,12 +6,14 @@
 //! other member of the vault that holds its current epoch's copy is up to
 //! date, behind or still setting up, from its own holding statement, with
 //! when it last said it was seen. The user decides from those. A member
-//! that holds nothing yet (waiting to sync) holds no copy, so it isn't
-//! listed; with no other device holding the copy, the vault is on this
-//! device alone.
+//! that holds nothing (waiting to sync, released, or a holding that names
+//! no copy) isn't listed; with no other device holding the copy, the vault
+//! is on this device alone. A device that has let the vault go says so
+//! only once its released holding reaches this device's fleet document, so
+//! read the fleet afresh right before asking.
 //!
 //! Every fact is the other device's own word: a compromised current device
-//! can claim to be up to date. That is accepted (sync-identity-model §2b).
+//! can claim to be up to date. That is accepted.
 
 use super::read::{FleetDevice, FleetVault, MemberState};
 use super::record::{DeviceId, HeadHash};
@@ -81,11 +83,15 @@ impl FleetVault {
             .iter()
             .filter(|member| member.device_id != *me)
             .filter_map(|member| {
+                // A holding that names no copy, its own or a peer's, holds
+                // none.
+                let holding = self.current_holding(&member.device_id).filter(|holding| {
+                    holding.own_head.is_some() || !holding.peer_heads.is_empty()
+                })?;
                 let state = match self.state_of(member) {
-                    MemberState::WaitingToSync => return None,
+                    MemberState::WaitingToSync | MemberState::Released => return None,
                     MemberState::NeedsUnlock => CopyState::StillSettingUp,
                     MemberState::Ready => {
-                        let holding = self.current_holding(&member.device_id)?;
                         let has_present = holding.own_head.as_ref() == Some(present_head)
                             || holding
                                 .peer_heads

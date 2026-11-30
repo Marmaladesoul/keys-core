@@ -459,6 +459,7 @@ pub async fn run(case: FleetCase) -> Result<()> {
                 has_secrets: false,
                 own_head: None,
                 peer_heads: Vec::new(),
+                released: false,
             },
         )
         .await?,
