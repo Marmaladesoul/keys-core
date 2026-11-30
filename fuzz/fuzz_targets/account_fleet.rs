@@ -7,7 +7,8 @@
 //! devices and a removed one, and a genuine set of records, People among
 //! them (one connected, whose invite is moot and whose later pin outranks
 //! an earlier one and a cancel, one awaiting verification, one who invited
-//! the account, and one retired); the fuzzer adds
+//! the account, and one retired), and a vault's secrets sealed for a
+//! member; the fuzzer adds
 //! one entry, under an author it picks (a current device's, the removed
 //! device's, or no device's), whose value is one of:
 //! - its own bytes, raw or sealed under the real fleet key at an entry key
@@ -32,7 +33,7 @@ use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, InviteKnock, IssuedInvite,
     PersonId, PersonName, PersonPin, PersonRetired, PersonState, ReceivedInvite, Setting,
-    Tombstone, VaultEpoch, read_fleet, seal_record,
+    Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, Invite, PairingAddress};
@@ -159,7 +160,7 @@ fn fixture() -> &'static Fixture {
                 seal_record(&fleet_key, &DOC, device.sync_keys(), sequence, record).expect("seals"),
             )
         };
-        let genuine = vec![
+        let mut genuine = vec![
             write(&alice, authors[0], 1, &account_records[0]),
             write(&bob, authors[1], 1, &account_records[1]),
             write(&carol, authors[2], 1, &account_records[2]),
@@ -229,8 +230,32 @@ fn fixture() -> &'static Fixture {
             write(&alice, authors[0], 8, &account_records[7]),
             write(&alice, authors[0], 9, &account_records[8]),
         ];
+        let (FleetRecord::Enrolment(bob_enrolment), FleetRecord::VaultEpoch(epoch)) =
+            (&account_records[1], &account_records[4])
+        else {
+            unreachable!("Bob's enrolment and the vault's epoch");
+        };
+        let for_bob = VaultSecrets::seal(
+            alice.vault_key(),
+            epoch,
+            bob_enrolment,
+            b"vaultdocumentticket",
+            &[0x42; 32],
+        )
+        .expect("seals");
+        genuine.push(write(
+            &alice,
+            authors[0],
+            10,
+            &FleetRecord::VaultSecrets(for_bob),
+        ));
         let read = read_fleet(&identity, &fleet_key, &DOC, genuine.clone());
         assert_eq!(read.view.devices.len(), 2, "Alice and Bob are current");
+        assert_eq!(
+            read.view.vaults[0].members.len(),
+            1,
+            "Bob is the vault's member"
+        );
         assert_eq!(read.view.removed.len(), 1, "Carol is removed");
         assert_eq!(
             read.view.people.people.len(),

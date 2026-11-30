@@ -1,0 +1,157 @@
+//! Fuzz target for a vault's secrets for a member: the record any current
+//! device, or anyone holding one's signing key, can write for any device,
+//! and the two HPKE envelopes in it.
+//!
+//! A panic is a bug. So is a record that reads back as other bytes than it
+//! was read from, and so is an envelope opening that isn't the one the
+//! sealer sealed, byte for byte, under the binding it was sealed for: the
+//! fuzzer either writes bytes of its own or alters the genuine record, and
+//! the member opens whatever reads as a record, at the genuine epoch, as
+//! from the genuine sealer and from another device. The two envelopes are
+//! independent, so altering one leaves the other opening.
+
+#![no_main]
+
+use std::sync::OnceLock;
+
+use keys_account::DeviceEnrolment;
+use keys_account::fleet::{EpochBinding, FleetRecord, VaultEpoch, VaultSecrets};
+use keys_account::statement::FleetKind;
+use keys_pairing::{AccountKeys, DeviceKeys};
+use libfuzzer_sys::fuzz_target;
+
+/// Seed for the scripted random stream, so the account, the devices and the
+/// genuine record are the same on every run.
+const SEED: &[u8] = b"keys-account fuzz: vault secrets";
+const VAULT: [u8; 16] = [0x7a; 16];
+const DOC: [u8; 32] = [0xd1; 32];
+const EPOCH: u64 = 3;
+const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
+const KEYFILE_KEY: [u8; 32] = [0x5a; 32];
+
+/// Where the record's parts sit: the binding it was sealed for (vault id,
+/// member, epoch), the keyfile-key envelope, then the ticket envelope as a
+/// length-prefixed field running to the end.
+const BINDING_END: usize = 16 + 32 + 8;
+const KEYFILE_KEY_END: usize = BINDING_END + 80;
+
+struct Fixture {
+    identity: [u8; 32],
+    sealer: DeviceEnrolment,
+    other: DeviceEnrolment,
+    member: DeviceKeys,
+    epoch: EpochBinding,
+    genuine: Vec<u8>,
+}
+
+static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+
+fn usable_key() -> [u8; 32] {
+    DeviceKeys::generate()
+        .expect("scripted random")
+        .public_keys()
+        .signing
+}
+
+fn fixture() -> &'static Fixture {
+    FIXTURE.get_or_init(|| {
+        keys_pairing::script_random_for_fuzzing(SEED);
+        let (account, _) = AccountKeys::generate().expect("scripted random");
+        let enrol = |device: &DeviceKeys| {
+            DeviceEnrolment::sign(&account, device.public_keys(), usable_key(), usable_key())
+                .expect("usable keys")
+        };
+        let alice = DeviceKeys::generate().expect("scripted random");
+        let bob = DeviceKeys::generate().expect("scripted random");
+        let carol = DeviceKeys::generate().expect("scripted random");
+        let epoch = VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH);
+        let secrets = VaultSecrets::seal(
+            alice.vault_key(),
+            &epoch,
+            &enrol(&bob),
+            TICKET,
+            &KEYFILE_KEY,
+        )
+        .expect("seals");
+        let genuine = FleetRecord::VaultSecrets(secrets)
+            .encode()
+            .expect("encodes");
+        Fixture {
+            identity: account.identity_public_key(),
+            sealer: enrol(&alice),
+            other: enrol(&carol),
+            member: bob,
+            epoch: (&epoch).into(),
+            genuine,
+        }
+    })
+}
+
+/// Which of `secrets` open for the member as from `sealer`: the ticket,
+/// then the keyfile key.
+fn opens(fixture: &Fixture, secrets: &VaultSecrets, sealer: &DeviceEnrolment) -> (bool, bool) {
+    let me = fixture.member.public_keys().signing;
+    let ticket = secrets.open_ticket(fixture.member.sync_keys(), sealer, &fixture.epoch);
+    let key = secrets.open_keyfile_key(&me, fixture.member.vault_key(), sealer, &fixture.epoch);
+    if let Some(ticket) = &ticket {
+        assert_eq!(ticket.as_slice(), TICKET, "a ticket opened as another");
+    }
+    if let Some(key) = &key {
+        assert_eq!(**key, KEYFILE_KEY, "a keyfile key opened as another");
+    }
+    (ticket.is_some(), key.is_some())
+}
+
+fuzz_target!(|data: &[u8]| {
+    let fixture = fixture();
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    let candidate = if mode % 2 == 0 {
+        rest.to_vec()
+    } else {
+        // XOR the input over the genuine record, then cut or pad it to the
+        // input's length if that differs.
+        let mut altered = fixture.genuine.clone();
+        for (byte, mask) in altered.iter_mut().zip(rest) {
+            *byte ^= mask;
+        }
+        altered.resize(rest.len().max(1).min(2 * fixture.genuine.len()), 0);
+        altered
+    };
+    let Ok(FleetRecord::VaultSecrets(secrets)) =
+        FleetRecord::decode(FleetKind::VaultSecrets, &candidate, &fixture.identity)
+    else {
+        return;
+    };
+    let again = FleetRecord::VaultSecrets(secrets.clone())
+        .encode()
+        .expect("what reads writes back");
+    assert_eq!(again, candidate, "a record has one byte form");
+    assert_eq!(
+        opens(fixture, &secrets, &fixture.other),
+        (false, false),
+        "a record opened as from a device that didn't seal it"
+    );
+    let genuine = &fixture.genuine;
+    let (ticket, key) = opens(fixture, &secrets, &fixture.sealer);
+    if ticket {
+        assert_eq!(
+            candidate[..BINDING_END],
+            genuine[..BINDING_END],
+            "a ticket opened rebound"
+        );
+        assert_eq!(
+            candidate[KEYFILE_KEY_END..],
+            genuine[KEYFILE_KEY_END..],
+            "an altered ticket envelope opened"
+        );
+    }
+    if key {
+        assert_eq!(
+            candidate[..KEYFILE_KEY_END],
+            genuine[..KEYFILE_KEY_END],
+            "an altered or rebound keyfile key opened"
+        );
+    }
+});
