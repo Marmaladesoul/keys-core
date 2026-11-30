@@ -729,6 +729,22 @@ async fn a_parked_head_waits_for_an_unlock() {
     until("the merge after the unlock", || again.ingest_count() == 1).await;
 }
 
+/// A head whose merge only held conflicts changed nothing: nothing waits
+/// for a save, and it isn't merged again until an unlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_head_holds_nothing_and_waits_for_an_unlock() {
+    let t = two().await;
+    t.engine.script(|_| Ok(IngestOutcome::ConflictsHeld));
+    t.net.publish_as(&t.other, t.doc, 1, b"theirs");
+    until("the merge", || t.engine.ingest_count() == 1).await;
+    t.rounds(5).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(t.engine.ingest_count(), 1);
+    assert_eq!(t.me.status(&t.v).publish, PublishStatus::Current);
+    let again = t.me.unlock(&t.v).await;
+    until("the merge after the unlock", || again.ingest_count() == 1).await;
+}
+
 /// A copy waiting for the user to approve its KDF settings isn't merged
 /// again meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

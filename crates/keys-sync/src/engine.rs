@@ -67,6 +67,11 @@ pub enum IngestOutcome {
     /// is published until it has. The copy is offered again after the next
     /// unlock, until they are resolved.
     ParkedConflicts,
+    /// It held conflicts for the user and changed nothing else, so nothing
+    /// is saved or published for it. As with [`Self::ParkedConflicts`],
+    /// the copy is offered again after the next unlock, until they are
+    /// resolved.
+    ConflictsHeld,
 }
 
 /// A peer copy's KDF settings set against what this device will derive.

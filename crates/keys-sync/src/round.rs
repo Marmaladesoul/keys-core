@@ -309,7 +309,10 @@ impl RoundReport {
         self.merged_at_ms = Some(now_ms);
         self.clear(ProblemKey::Owner(device));
         self.memo.settled.remove(&author);
-        if outcome == IngestOutcome::ParkedConflicts {
+        if matches!(
+            outcome,
+            IngestOutcome::ParkedConflicts | IngestOutcome::ConflictsHeld
+        ) {
             self.memo.parked.insert(device, sequence);
         } else {
             self.accepted.insert(device, sequence);
@@ -972,7 +975,9 @@ fn ingested(
             let kind = match outcome {
                 IngestOutcome::Merged => ActivityKind::Merged,
                 IngestOutcome::NoChange => ActivityKind::MergedNoChange,
-                IngestOutcome::ParkedConflicts => ActivityKind::ConflictsParked,
+                IngestOutcome::ParkedConflicts | IngestOutcome::ConflictsHeld => {
+                    ActivityKind::ConflictsParked
+                }
             };
             let copy_hash = ContentHash(head.head.content_hash);
             report.line(kind, Some(&device.0), Some(&copy_hash));
