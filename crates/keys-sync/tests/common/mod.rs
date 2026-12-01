@@ -719,8 +719,10 @@ impl Transport for FakeTransport {
             && let Some(last) = blob.last_mut()
         {
             *last ^= 1;
+        } else {
+            // A store keeps only what matches its hash.
+            lock(&self.net.0).held.insert((self.endpoint, hash));
         }
-        lock(&self.net.0).held.insert((self.endpoint, hash));
         Ok(blob)
     }
 

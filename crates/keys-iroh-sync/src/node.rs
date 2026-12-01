@@ -925,10 +925,10 @@ impl IrohNode {
     }
 
     /// Waits until `peer`'s blob store holds the whole of `hash`, asking
-    /// the peer itself: an `observe` request over the blobs protocol, whose
-    /// answers say which parts of the blob the peer's store has verified,
-    /// and keep coming as more arrive. Resolves once one says the whole
-    /// blob is there. An error says the peer couldn't be dialled or stopped
+    /// the peer itself: an `observe` request over the blobs protocol. The
+    /// first answer says which parts of the blob the peer's store has
+    /// verified, and each later one what changed since; folded together
+    /// they say what it holds now. Resolves once that is the whole blob. An error says the peer couldn't be dialled or stopped
     /// answering first; nothing bounds the wait otherwise, so the caller
     /// does.
     ///
@@ -946,12 +946,13 @@ impl IrohNode {
                 .remote()
                 .observe(connection, iroh_blobs::protocol::ObserveRequest::new(hash))
         );
+        let mut held = iroh_blobs::api::proto::Bitfield::empty();
         while let Some(answer) = answers.next().await {
-            if answer
+            let change = answer
                 .context("reading a peer's blob store")
-                .map_err(SyncError::from)?
-                .is_complete()
-            {
+                .map_err(SyncError::from)?;
+            held.update(&change);
+            if held.is_complete() {
                 return Ok(());
             }
         }

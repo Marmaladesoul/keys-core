@@ -331,6 +331,18 @@ async fn a_caller_that_stops_waiting_keeps_the_vault() {
     .await;
     asking.abort();
     let _ = asking.await;
+    // The release no longer holds its place: the fresh holding the client
+    // writes to say it still has the vault is taken at once.
+    let holding = FleetRecord::Holding(Holding {
+        vault_id: FLEET_VAULT,
+        epoch: 1,
+        doc_id: doc.0,
+        has_secrets: false,
+        own_head: None,
+        peer_heads: Vec::new(),
+        released: false,
+    });
+    assert_eq!(a.service.write_fleet(holding).await, Ok(()));
     // b holds the release only once nobody is waiting on it.
     let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
     for hash in net.hashes_by(p.fleet, p.da.author) {

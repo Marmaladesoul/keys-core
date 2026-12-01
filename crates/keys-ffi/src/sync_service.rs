@@ -485,10 +485,15 @@ pub enum SyncVerbError {
     Unsealable,
     #[error("this device has no fleet sequence left")]
     SequenceExhausted,
-    /// The account's latest fleet read names no vault on this vault's
-    /// document (or nothing has been read yet); use `remove`.
+    /// The account's latest fleet read, a complete one, names no vault on
+    /// this vault's document; use `remove`.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
+    /// The account's fleet hasn't been read in full yet, so whether it
+    /// indexes the vault can't be told: ask again later, never fall back
+    /// to `remove`.
+    #[error("the fleet document hasn't been read in full yet")]
+    FleetUnread,
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
@@ -673,13 +678,15 @@ impl SyncService {
     ///
     /// While it waits, `write_fleet` refuses a holding of the vault
     /// (`ReleaseInFlight`); after `Ok`, write none again. If the call is
-    /// cancelled, or fails once the release may be written (`ReleaseUnseen`,
-    /// `Superseded`, a transport timeout), the vault keeps syncing: write a
-    /// fresh holding to say this device still has it.
+    /// cancelled (before the removal began), or fails once the release may
+    /// be written (`ReleaseUnseen`, `Superseded`, `NodeUnavailable`, a
+    /// transport timeout), the vault keeps syncing: write a fresh holding to
+    /// say this device still has it.
     ///
     /// # Errors
     /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index
-    /// (use `remove`), [`SyncVerbError::NoOtherDevice`],
+    /// (use `remove`), [`SyncVerbError::FleetUnread`] before the fleet has
+    /// been read in full (ask again; not `remove`), [`SyncVerbError::NoOtherDevice`],
     /// [`SyncVerbError::TooManyRemovals`], [`SyncVerbError::ReleaseUnseen`],
     /// [`SyncVerbError::ReleaseInFlight`], [`SyncVerbError::Superseded`], or
     /// another [`SyncVerbError`].
@@ -1078,6 +1085,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::Unsealable => Self::Unsealable,
             ks::VerbError::SequenceExhausted => Self::SequenceExhausted,
             ks::VerbError::NotInFleet => Self::NotInFleet,
+            ks::VerbError::FleetUnread => Self::FleetUnread,
             ks::VerbError::NoOtherDevice => Self::NoOtherDevice,
             ks::VerbError::ReleaseUnseen => Self::ReleaseUnseen,
             ks::VerbError::ReleaseInFlight => Self::ReleaseInFlight,

@@ -1815,6 +1815,13 @@ impl<B: TransportBinder> Actor<B> {
         for waiter in self.node_waiters.drain(..) {
             let _ = waiter.send(Err(VerbError::NodeUnavailable(WaitReason::Suspended)));
         }
+        // Nobody can be asked while the node is down; asked again, a
+        // release is written afresh on the node bound next.
+        for (_, pending) in std::mem::take(&mut self.releases) {
+            let _ = pending
+                .reply
+                .send(Err(VerbError::NodeUnavailable(WaitReason::Suspended)));
+        }
         // The next bind reads this device's keys afresh.
         answer_all(std::mem::take(&mut self.keys_waiters));
         self.drop_source = true;
@@ -2460,6 +2467,15 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     fn standing(&self) -> impl Iterator<Item = DocId> + '_ {
+        self.complete_read()
+            .into_iter()
+            .flat_map(|read| read.view.vaults.iter().map(|vault| DocId(vault.doc_id)))
+    }
+
+    /// The account's latest fleet read, unless it missed entries
+    /// (incomplete, or too many to list): what it says of an epoch or the
+    /// roster may be what the missed entries changed.
+    fn complete_read(&self) -> Option<&FleetRead> {
         self.account
             .as_ref()
             .filter(|account| {
@@ -2467,8 +2483,7 @@ impl<B: TransportBinder> Actor<B> {
                     && !account.problems.contains(&AccountProblem::TooManyEntries)
             })
             .and_then(|account| account.read.as_ref())
-            .into_iter()
-            .flat_map(|(read, _)| read.view.vaults.iter().map(|vault| DocId(vault.doc_id)))
+            .map(|(read, _)| read.as_ref())
     }
 
     fn account_status(&self) -> AccountStatus {
@@ -2679,6 +2694,7 @@ impl<B: TransportBinder> Actor<B> {
         record: &AccountRecord,
         reply: Reply<()>,
     ) {
+        self.drop_abandoned_releases();
         if let AccountRecord::Holding(holding) = record
             && self
                 .releases
@@ -2704,6 +2720,7 @@ impl<B: TransportBinder> Actor<B> {
     /// document and waits for another current device to hold it; see
     /// [`crate::SyncService::release_and_remove`].
     fn release(&mut self, transport: Arc<B::Transport>, vault: VaultId, reply: Reply<Removal>) {
+        self.drop_abandoned_releases();
         if self.releases.contains_key(&vault) {
             let _ = reply.send(Err(VerbError::ReleaseInFlight));
             return;
@@ -2732,8 +2749,12 @@ impl<B: TransportBinder> Actor<B> {
                     result,
                 },
             );
-            if written && let Some(peer) = first_holder(&transport, peers, entry, retry).await {
-                Self::send(&me, Input::ReleaseHeld { vault, entry, peer });
+            if written {
+                ask_holders(&transport, peers, entry, retry, |peer| {
+                    let vault = vault.clone();
+                    Self::send(&me, Input::ReleaseHeld { vault, entry, peer });
+                })
+                .await;
             }
         });
         self.releases.insert(
@@ -2766,9 +2787,9 @@ impl<B: TransportBinder> Actor<B> {
         VerbError,
     > {
         let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
-        let account = self.account.as_ref().ok_or(VerbError::NoAccount)?;
+        self.account.as_ref().ok_or(VerbError::NoAccount)?;
         let doc = self.wanted_doc(vault).ok_or(VerbError::NoDoc)?;
-        let (read, _) = account.read.as_ref().ok_or(VerbError::NotInFleet)?;
+        let read = self.complete_read().ok_or(VerbError::FleetUnread)?;
         let epoch = read
             .view
             .vaults
@@ -2779,8 +2800,9 @@ impl<B: TransportBinder> Actor<B> {
         if peers.is_empty() {
             return Err(VerbError::NoOtherDevice);
         }
-        // Refused now, not once the release is heard: a release no removal
-        // follows would leave the fleet saying this device let go.
+        // Refused now rather than once the release is heard, where it can
+        // be: a release no removal follows leaves the fleet saying this
+        // device let go.
         if !self.has_room_for(&Tombstone {
             vault: vault.clone(),
             doc,
@@ -2870,6 +2892,13 @@ impl<B: TransportBinder> Actor<B> {
         } else {
             let _ = pending.reply.send(Err(VerbError::Superseded));
         }
+    }
+
+    /// Forgets each release whose caller stopped waiting: it removes
+    /// nothing now, and holds no place against a fresh holding or release.
+    fn drop_abandoned_releases(&mut self) {
+        self.releases
+            .retain(|_, pending| !pending.reply.is_closed());
     }
 
     /// Releases no other device held in time give up; nothing is
@@ -3661,14 +3690,16 @@ fn answer_all(waiters: Vec<Reply<()>>) {
 /// failure.
 /// Asks each of `peers` whether its store holds `entry` whole, asking a
 /// peer again `retry` after it couldn't be reached or stopped answering,
-/// until one says it does: that one. Runs until then, so the caller bounds
-/// it.
-async fn first_holder<T: Transport>(
+/// and calls `held` with each that says it does, as it says so; whether it
+/// counts is the caller's to judge. Runs until every peer has said so, so
+/// the caller bounds it.
+async fn ask_holders<T: Transport>(
     transport: &Arc<T>,
     peers: Vec<NodeId>,
     entry: ContentHash,
     retry: std::time::Duration,
-) -> Option<NodeId> {
+    held: impl Fn(NodeId),
+) {
     let mut asking = JoinSet::new();
     for peer in peers {
         let transport = Arc::clone(transport);
@@ -3679,9 +3710,15 @@ async fn first_holder<T: Transport>(
             peer
         });
     }
-    asking.join_next().await.and_then(Result::ok)
+    while let Some(answer) = asking.join_next().await {
+        if let Ok(peer) = answer {
+            held(peer);
+        }
+    }
 }
 
+/// A transport call's answer for a verb: its own error, or a timeout as a
+/// failure.
 async fn answer<R>(
     timeout: std::time::Duration,
     call: impl Future<Output = Result<R, TransportError>>,

@@ -740,8 +740,11 @@ mod tests {
     /// it has fetched the blob, the answer waits; once it has, it comes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_peer_says_it_holds_a_blob_once_it_does() {
+        a_peer_says_it_holds(b"a record's bytes".to_vec()).await;
+    }
+
+    async fn a_peer_says_it_holds(copy: Vec<u8>) {
         let (a, b, doc) = shared().await;
-        let copy = b"a record's bytes".to_vec();
         let hash = a
             .transport
             .set_entry(doc, COPY.to_vec(), copy.clone())

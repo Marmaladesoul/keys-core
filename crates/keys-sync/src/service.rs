@@ -119,11 +119,17 @@ pub enum VerbError {
     /// This device has used every sequence in the fleet document.
     #[error("no sequence is left")]
     SequenceExhausted,
-    /// The account's latest fleet read signs no vault's epoch on this
-    /// vault's document (or nothing has been read yet): no device's guard
-    /// counts a holding of it, so [`SyncService::remove`] is the verb.
+    /// The account's latest fleet read, a complete one, signs no vault's
+    /// epoch on this vault's document: no device's guard counts a holding
+    /// of it, so [`SyncService::remove`] is the verb.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
+    /// The account's fleet document hasn't been read in full yet (nothing
+    /// read since launch, or the latest read missed entries), so whether
+    /// it names the vault can't be told. Ask again once it has been read;
+    /// [`SyncService::remove`] is not the answer to this.
+    #[error("the fleet document hasn't been read in full yet")]
+    FleetUnread,
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
@@ -379,20 +385,23 @@ impl<B: TransportBinder> SyncService<B> {
     /// While it waits, [`Self::write_fleet`] refuses a holding of the vault,
     /// which would take the release's place; once it returns `Ok`, write no
     /// holding of the vault again. A caller that stops waiting (its future
-    /// dropped) cancels the removal, not the release: the vault keeps
-    /// syncing, so write a fresh holding to say this device still has it.
+    /// dropped) cancels the removal, not the release, unless the removal
+    /// had already begun: the vault then keeps syncing, so check its status
+    /// and write a fresh holding to say this device still has it.
     /// The same goes after an error once the release may have been written
     /// ([`VerbError::ReleaseUnseen`], [`VerbError::Superseded`], or a
     /// transport timeout on the write, which may still land).
     ///
     /// # Errors
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
-    /// [`VerbError::NoDoc`], [`VerbError::NotInFleet`],
+    /// [`VerbError::NoDoc`], [`VerbError::FleetUnread`],
+    /// [`VerbError::NotInFleet`],
     /// [`VerbError::NoOtherDevice`], [`VerbError::TooManyRemovals`],
     /// [`VerbError::ReleaseInFlight`], [`VerbError::ReleaseUnseen`],
     /// [`VerbError::Superseded`] (the vault was removed or moved to another
-    /// document meanwhile, or another account was named), or the fleet
-    /// write's.
+    /// document meanwhile, or another account was named),
+    /// [`VerbError::NodeUnavailable`] (the node was suspended meanwhile), or
+    /// the fleet write's.
     pub async fn release_and_remove(&self, vault: VaultId) -> Result<Removal, VerbError> {
         self.ask(|reply| Input::Release { vault, reply }).await
     }
