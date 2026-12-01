@@ -169,6 +169,15 @@ pub struct SimScript {
     pub payload: Option<String>,
 }
 
+/// A set-up claim as scenarios grep it.
+pub(crate) fn set_up_word(set_up: Option<bool>) -> &'static str {
+    match set_up {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unstated",
+    }
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");

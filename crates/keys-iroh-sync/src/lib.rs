@@ -58,10 +58,11 @@ pub use node::{DocSubscription, EntryInfo, IrohNode, NodeConfig, node_id};
 pub use pairing::{
     DIAL_TIMEOUT, GREETING_TIMEOUT, MAX_DISPLAY_LINKS, MAX_EXCHANGE_MESSAGE_BYTES,
     MAX_INBOUND_CONNECTIONS, MAX_SESSION_FRAME_BYTES, MAX_TYPE_LINKS, PAIRING_ALPN,
-    PairingAdvertisement, PairingIncomingRun, PairingInvite, PairingInviteListener,
-    PairingInviteRecord, PairingIssuedInvite, PairingKnockAnswer, PairingLink, PairingListener,
-    PairingParsedLink, PairingRole, PairingRunStream, PairingTarget, PairingTransportError,
-    PairingTransportKind, PairingTxtEntry, SEND_TIMEOUT, pairing_parse_link,
+    PairingAdvertisedDevice, PairingAdvertisement, PairingDeviceClaims, PairingDeviceKind,
+    PairingIncomingRun, PairingInvite, PairingInviteListener, PairingInviteRecord,
+    PairingIssuedInvite, PairingKnockAnswer, PairingLink, PairingListener, PairingParsedLink,
+    PairingRole, PairingRunStream, PairingTarget, PairingTransportError, PairingTransportKind,
+    PairingTxtEntry, SEND_TIMEOUT, pairing_advertised_device, pairing_parse_link,
     pairing_sanitize_display_name, pairing_target_from_advertisement,
 };
 pub use policy::DownloadPolicy;

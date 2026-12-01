@@ -75,8 +75,9 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, TransportAddr};
 use keys_pairing::greeting::MAX_GREETING_BYTES;
 use keys_pairing::{
-    Greeting, InviteBook, InviteId, InviteRecord, KnockAnswer, KnockOutcome, MeetingAnswer,
-    PairingAddress, PairingKind, PairingLink as ParsedLink, advert,
+    DeviceClaims, DeviceKind, DeviceLink, Greeting, InviteBook, InviteId, InviteRecord,
+    KnockAnswer, KnockOutcome, MeetingAnswer, PairingAddress, PairingKind,
+    PairingLink as ParsedLink, advert,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
@@ -253,11 +254,118 @@ pub struct PairingInvite {
     pub inviter_name: String,
 }
 
+/// The kinds of device a client draws differently
+/// ([`keys_pairing::DeviceKind`]). A kind a build doesn't know reads as
+/// `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum PairingDeviceKind {
+    MacLaptop,
+    MacDesktop,
+    MacMini,
+    IPhone,
+    IPad,
+    AndroidPhone,
+    AndroidTablet,
+    Other,
+}
+
+impl PairingDeviceKind {
+    /// The kind's name as an advertisement carries it, for logs and tests.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        DeviceKind::from(self).token()
+    }
+}
+
+impl From<DeviceKind> for PairingDeviceKind {
+    fn from(kind: DeviceKind) -> Self {
+        match kind {
+            DeviceKind::MacLaptop => Self::MacLaptop,
+            DeviceKind::MacDesktop => Self::MacDesktop,
+            DeviceKind::MacMini => Self::MacMini,
+            DeviceKind::IPhone => Self::IPhone,
+            DeviceKind::IPad => Self::IPad,
+            DeviceKind::AndroidPhone => Self::AndroidPhone,
+            DeviceKind::AndroidTablet => Self::AndroidTablet,
+            DeviceKind::Other => Self::Other,
+        }
+    }
+}
+
+impl From<PairingDeviceKind> for DeviceKind {
+    fn from(kind: PairingDeviceKind) -> Self {
+        match kind {
+            PairingDeviceKind::MacLaptop => Self::MacLaptop,
+            PairingDeviceKind::MacDesktop => Self::MacDesktop,
+            PairingDeviceKind::MacMini => Self::MacMini,
+            PairingDeviceKind::IPhone => Self::IPhone,
+            PairingDeviceKind::IPad => Self::IPad,
+            PairingDeviceKind::AndroidPhone => Self::AndroidPhone,
+            PairingDeviceKind::AndroidTablet => Self::AndroidTablet,
+            PairingDeviceKind::Other => Self::Other,
+        }
+    }
+}
+
+/// What a device says about itself beside its address
+/// ([`keys_pairing::DeviceClaims`]). Claims, like its name: they choose what
+/// to show and which way a pairing goes, never whom to trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct PairingDeviceClaims {
+    /// Whether the device already belongs to an account. `None` when its
+    /// Keys predates the claim.
+    pub set_up: Option<bool>,
+    pub kind: PairingDeviceKind,
+}
+
+impl From<DeviceClaims> for PairingDeviceClaims {
+    fn from(claims: DeviceClaims) -> Self {
+        Self {
+            set_up: claims.set_up,
+            kind: claims.kind.into(),
+        }
+    }
+}
+
+/// A device found on the local network, as its advertisement alone tells
+/// it, before its address is resolved.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PairingAdvertisedDevice {
+    /// The endpoint it pairs from, so a client can leave out its own
+    /// advertisement.
+    pub endpoint_id: Vec<u8>,
+    pub claims: PairingDeviceClaims,
+}
+
+/// Reads a discovered service's TXT record as a device, without resolving
+/// where it is.
+#[uniffi::export]
+pub fn pairing_advertised_device(txt: Vec<PairingTxtEntry>) -> Result<PairingAdvertisedDevice> {
+    let entries = txt_pairs(txt);
+    let address = advert::address_from_txt(&entries)
+        .map_err(|e| PairingTransportError::Address(e.to_string()))?;
+    let claims = advert::claims_from_txt(&entries)
+        .map_err(|e| PairingTransportError::Address(e.to_string()))?;
+    Ok(PairingAdvertisedDevice {
+        endpoint_id: address.endpoint().to_vec(),
+        claims: claims.into(),
+    })
+}
+
+fn txt_pairs(txt: Vec<PairingTxtEntry>) -> Vec<(String, String)> {
+    txt.into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect()
+}
+
 /// A parsed `keys://pair/…` link.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum PairingParsedLink {
-    /// A device waiting to join an account.
-    Device { target: PairingTarget },
+    /// A device with its Add Device sheet open.
+    Device {
+        target: PairingTarget,
+        claims: PairingDeviceClaims,
+    },
     /// An invite to pair as People.
     Person { invite: PairingInvite },
 }
@@ -268,8 +376,9 @@ pub fn pairing_parse_link(text: String) -> Result<PairingParsedLink> {
     let link =
         ParsedLink::parse(&text).map_err(|e| PairingTransportError::Address(e.to_string()))?;
     Ok(match link {
-        ParsedLink::Device(address) => PairingParsedLink::Device {
-            target: PairingTarget::from_address(&address),
+        ParsedLink::Device(link) => PairingParsedLink::Device {
+            target: PairingTarget::from_address(&link.address),
+            claims: link.claims.into(),
         },
         ParsedLink::Person(invite) => PairingParsedLink::Person {
             invite: PairingInvite {
@@ -314,10 +423,7 @@ pub fn pairing_target_from_advertisement(
     resolved_ip_addresses: Vec<String>,
     port: u16,
 ) -> Result<PairingTarget> {
-    let entries: Vec<(String, String)> = txt
-        .into_iter()
-        .map(|entry| (entry.key, entry.value))
-        .collect();
+    let entries = txt_pairs(txt);
     let address = advert::address_from_txt(&entries)
         .map_err(|e| PairingTransportError::Address(e.to_string()))?;
     let mut target = PairingTarget::from_address(&address);
@@ -1323,20 +1429,30 @@ impl IrohNode {
     }
 
     /// This node's address as a `keys://pair/device/…` link: its endpoint id
-    /// and relay, nothing else. Not a secret.
+    /// and relay, with whether this device is `set_up` (belongs to an
+    /// account) and its `kind`. Not a secret.
     ///
     /// The node's home relay must pass the rules a link's relay does (an
     /// `https://` URL naming a public host, see [`PairingAddress::new`]);
     /// otherwise this, the advertisement and issuing an invite all fail
     /// with [`PairingTransportError::Address`].
-    pub fn pairing_device_link(&self) -> Result<String> {
-        Ok(ParsedLink::Device(self.pairing_address()?).to_text())
+    pub fn pairing_device_link(&self, set_up: bool, kind: PairingDeviceKind) -> Result<String> {
+        Ok(ParsedLink::Device(DeviceLink {
+            address: self.pairing_address()?,
+            claims: Self::stated_claims(set_up, kind),
+        })
+        .to_text())
     }
 
-    /// What to advertise on the local network while a pairing sheet is open.
-    /// The port is the node's IPv4 socket's, so a device that finds this
-    /// dials it over IPv4 (or through the relay).
-    pub fn pairing_advertisement(&self) -> Result<PairingAdvertisement> {
+    /// What to advertise on the local network while a pairing sheet is open,
+    /// saying whether this device is `set_up` and its `kind`. The port is the
+    /// node's IPv4 socket's, so a device that finds this dials it over IPv4
+    /// (or through the relay).
+    pub fn pairing_advertisement(
+        &self,
+        set_up: bool,
+        kind: PairingDeviceKind,
+    ) -> Result<PairingAdvertisement> {
         let port = self
             .pairing_endpoint()
             .bound_sockets()
@@ -1344,7 +1460,7 @@ impl IrohNode {
             .find(|socket| socket.is_ipv4())
             .map(SocketAddr::port)
             .ok_or_else(|| PairingTransportError::Address("no IPv4 socket is bound".into()))?;
-        let txt = advert::txt_entries(&self.pairing_address()?)
+        let txt = advert::txt_entries(&self.pairing_address()?, set_up, kind.into())
             .into_iter()
             .map(|(key, value)| PairingTxtEntry { key, value })
             .collect();
@@ -1480,6 +1596,14 @@ impl PairingHub {
 }
 
 impl IrohNode {
+    /// The claims a device states about itself: always both.
+    fn stated_claims(set_up: bool, kind: PairingDeviceKind) -> DeviceClaims {
+        DeviceClaims {
+            set_up: Some(set_up),
+            kind: kind.into(),
+        }
+    }
+
     /// This node's endpoint id and home relay.
     fn pairing_address(&self) -> Result<PairingAddress> {
         let endpoint = self.pairing_endpoint();
@@ -1530,6 +1654,11 @@ mod tests {
     }
 
     impl TestNode {
+        /// The node's advertisement, with claims the test doesn't look at.
+        fn advertisement(&self) -> PairingAdvertisement {
+            self.node.pairing_advertisement(false, ANY_KIND).unwrap()
+        }
+
         /// A node whose invite book is open and empty, as a client's is
         /// once it has started up.
         async fn bind() -> Self {
@@ -1618,7 +1747,7 @@ mod tests {
 
     /// Where `node` listens on the loopback interface.
     fn loopback_addr(node: &TestNode) -> EndpointAddr {
-        let port = node.node.pairing_advertisement().unwrap().port;
+        let port = node.advertisement().port;
         EndpointAddr::from_parts(
             node.node.pairing_endpoint().id(),
             [TransportAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port)))],
@@ -2231,7 +2360,7 @@ mod tests {
             .node
             .pairing_listen(PairingRole::Type, PairingTransportKind::Device)
             .unwrap();
-        let advert = new_device.node.pairing_advertisement().unwrap();
+        let advert = new_device.advertisement();
         assert_eq!(advert.service_type, "_keys-pair._udp");
         let target =
             pairing_target_from_advertisement(advert.txt, vec!["127.0.0.1".into()], advert.port)
@@ -2465,14 +2594,47 @@ mod tests {
         ));
     }
 
+    /// A kind for tests the claims don't matter to.
+    const ANY_KIND: PairingDeviceKind = PairingDeviceKind::Other;
+
     #[tokio::test]
-    async fn a_device_link_names_the_node_and_nothing_else() {
+    async fn an_advertisement_states_the_node_and_its_claims() {
         let node = TestNode::bind().await;
-        let link = node.node.pairing_device_link().unwrap();
+        let advert = node
+            .node
+            .pairing_advertisement(false, PairingDeviceKind::IPad)
+            .unwrap();
+        assert_eq!(
+            pairing_advertised_device(advert.txt),
+            Ok(PairingAdvertisedDevice {
+                endpoint_id: node.node.pairing_endpoint_id(),
+                claims: PairingDeviceClaims {
+                    set_up: Some(false),
+                    kind: PairingDeviceKind::IPad,
+                },
+            })
+        );
+        assert!(matches!(
+            pairing_advertised_device(Vec::new()),
+            Err(PairingTransportError::Address(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_device_link_names_the_node_and_its_claims_and_nothing_else() {
+        let node = TestNode::bind().await;
+        let link = node
+            .node
+            .pairing_device_link(true, PairingDeviceKind::MacMini)
+            .unwrap();
         assert_eq!(
             pairing_parse_link(link),
             Ok(PairingParsedLink::Device {
-                target: node.target()
+                target: node.target(),
+                claims: PairingDeviceClaims {
+                    set_up: Some(true),
+                    kind: PairingDeviceKind::MacMini,
+                },
             })
         );
         assert!(matches!(
@@ -2483,7 +2645,10 @@ mod tests {
             pairing_target_from_advertisement(Vec::new(), Vec::new(), 1),
             Err(PairingTransportError::Address(_))
         ));
-        let advert = node.node.pairing_advertisement().unwrap();
+        let advert = node
+            .node
+            .pairing_advertisement(true, PairingDeviceKind::MacMini)
+            .unwrap();
         assert!(matches!(
             pairing_target_from_advertisement(advert.txt, vec!["localhost".into()], advert.port),
             Err(PairingTransportError::Address(_))

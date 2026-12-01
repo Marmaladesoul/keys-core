@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use keys_iroh_sync::{
-    IrohNode, PairingAdvertisement, PairingInviteListener, PairingInviteRecord,
+    IrohNode, PairingAdvertisement, PairingDeviceKind, PairingInviteListener, PairingInviteRecord,
     PairingIssuedInvite, PairingKnockAnswer, PairingLink, PairingListener, PairingRole,
     PairingTarget, PairingTransportError, PairingTransportKind,
 };
@@ -261,20 +261,30 @@ impl SyncAccountNode {
         self.node.pairing_knock(target, invite_id).await
     }
 
-    /// A link another device can reach this one by.
+    /// A link another device can reach this one by, saying whether this
+    /// device is `set_up` and its `kind`.
     ///
     /// # Errors
     /// [`PairingTransportError`].
-    pub fn pairing_device_link(&self) -> PairingResult<String> {
-        self.node.pairing_device_link()
+    pub fn pairing_device_link(
+        &self,
+        set_up: bool,
+        kind: PairingDeviceKind,
+    ) -> PairingResult<String> {
+        self.node.pairing_device_link(set_up, kind)
     }
 
-    /// What to advertise on the local network for pairing.
+    /// What to advertise on the local network for pairing, saying whether
+    /// this device is `set_up` and its `kind`.
     ///
     /// # Errors
     /// [`PairingTransportError`].
-    pub fn pairing_advertisement(&self) -> PairingResult<PairingAdvertisement> {
-        self.node.pairing_advertisement()
+    pub fn pairing_advertisement(
+        &self,
+        set_up: bool,
+        kind: PairingDeviceKind,
+    ) -> PairingResult<PairingAdvertisement> {
+        self.node.pairing_advertisement(set_up, kind)
     }
 
     /// Opens the invite book with the invites stored earlier, returning

@@ -24,7 +24,8 @@ use anyhow::{Result, bail};
 use std::sync::Arc;
 
 use keys_ffi::keys_iroh_sync::{
-    PairingAdvertisement, PairingLink, PairingListener, PairingRole, PairingTarget,
+    PairingAdvertisement, PairingDeviceKind, PairingLink, PairingListener, PairingRole,
+    PairingTarget,
 };
 use keys_ffi::{
     FleetKey, FleetReadResult, PairingAccountKeys, PairingDeviceKeys, SyncAccount, SyncAccountNode,
@@ -87,8 +88,8 @@ impl PairingNode for SyncAccountNode {
         Ok(self.pairing_approach(target, DEVICE).await?)
     }
 
-    fn advertisement(&self) -> Result<PairingAdvertisement> {
-        Ok(self.pairing_advertisement()?)
+    fn advertisement(&self, set_up: bool, kind: PairingDeviceKind) -> Result<PairingAdvertisement> {
+        Ok(self.pairing_advertisement(set_up, kind)?)
     }
 }
 

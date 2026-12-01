@@ -28,7 +28,40 @@ parse "$DEVICE_LINK"
 expect "link: device"
 expect "relay: none"
 expect_re "endpoint: [0-9a-f]{64}"
+# What the device says about itself: not in an account yet, and its kind.
+expect "set-up: no"
+expect "kind: iphone"
 ENDPOINT="$(sed -n 's/^endpoint: //p' <<<"$OUT")"
+
+# forge <fields-hex>: a device link with those fields and a checksum that
+# matches, for bodies no node writes. The checksum is SHA-512 over the
+# label, the path and the fields, cut to four bytes.
+forge() {
+    local sum
+    sum="$({ printf 'keys-pairing linkdevice/'; xxd -r -p <<<"$1"; } \
+        | openssl dgst -sha512 -r | cut -c1-8)"
+    echo "keys://pair/device/$1$sum"
+}
+E1="$(printf 'e1%.0s' {1..32})"
+
+# A version 1 device link, from before the claims, still reads: it states
+# neither.
+parse "$(forge "01${E1}00")"
+expect "link: device"
+expect "set-up: unstated"
+expect "kind: other"
+# A kind this build doesn't know reads as other; the claim beside it stands.
+parse "$(forge "02${E1}0001ee")"
+expect "set-up: yes"
+expect "kind: other"
+# A reserved flag bit, or no kind after the flags: malformed.
+parse "$(forge "02${E1}000204")"
+expect "refused: the-pairing-link-is-malformed"
+parse "$(forge "02${E1}0001")"
+expect "refused: the-pairing-link-is-malformed"
+# A later device link version needs a newer Keys.
+parse "$(forge "03${E1}000104")"
+expect "refused: this-pairing-link-needs-a-newer-version-of-keys"
 
 # Case and surrounding whitespace don't matter: a link survives a channel
 # that shouts it, and a paste that picks up a newline.

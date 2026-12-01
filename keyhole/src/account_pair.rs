@@ -34,9 +34,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{
-    DownloadPolicy, Identity, IrohNode, NodeConfig, PairingAdvertisement, PairingLink,
-    PairingListener, PairingRole, PairingRunStream, PairingTarget, PairingTransportKind,
-    PairingTxtEntry, bind_local_node_for_testing, pairing_target_from_advertisement,
+    DownloadPolicy, Identity, IrohNode, NodeConfig, PairingAdvertisement, PairingDeviceKind,
+    PairingLink, PairingListener, PairingRole, PairingRunStream, PairingTarget,
+    PairingTransportKind, PairingTxtEntry, bind_local_node_for_testing, pairing_advertised_device,
+    pairing_target_from_advertisement,
 };
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
@@ -50,7 +51,7 @@ use crate::account::{
     make_secret_dir, read, store_device, write_secret,
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, sequence, unhex};
-use crate::pairing::{hex, kebab};
+use crate::pairing::{hex, kebab, set_up_word};
 use crate::pairing_net::{RunEnd, WAIT_MS, display_run, type_run};
 
 /// A device directory's files beyond the stored keys.
@@ -90,6 +91,8 @@ const VAULT_COLOUR: u32 = 0x002a_7ab0;
 /// What each side says about itself.
 pub(crate) const TRUSTED_PLATFORM: &str = "macos";
 pub(crate) const NEW_PLATFORM: &str = "android";
+/// The kind the new device advertises itself as.
+pub(crate) const NEW_KIND: PairingDeviceKind = PairingDeviceKind::AndroidPhone;
 /// A record's timestamps, which these runs don't look at.
 const SCRIPTED_TIME: u64 = 1;
 
@@ -525,7 +528,7 @@ pub(crate) trait PairingNode {
     fn listen(&self, role: PairingRole) -> Result<Arc<PairingListener>>;
     async fn call(&self, target: PairingTarget) -> Result<Arc<PairingLink>>;
     async fn approach(&self, target: PairingTarget) -> Result<Arc<PairingLink>>;
-    fn advertisement(&self) -> Result<PairingAdvertisement>;
+    fn advertisement(&self, set_up: bool, kind: PairingDeviceKind) -> Result<PairingAdvertisement>;
 }
 
 impl PairingNode for IrohNode {
@@ -545,8 +548,8 @@ impl PairingNode for IrohNode {
         Ok(self.pairing_approach(target, DEVICE).await?)
     }
 
-    fn advertisement(&self) -> Result<PairingAdvertisement> {
-        Ok(self.pairing_advertisement()?)
+    fn advertisement(&self, set_up: bool, kind: PairingDeviceKind) -> Result<PairingAdvertisement> {
+        Ok(self.pairing_advertisement(set_up, kind)?)
     }
 }
 
@@ -566,8 +569,16 @@ pub(crate) async fn pair_in(
     ticket: String,
 ) -> Result<(Vec<u8>, Arc<PairingLink>)> {
     let advert = read_advert(&wait_for(rendezvous, ADVERT_FILE).await?)?;
+    // What the new device says about itself, read before dialling: a client
+    // reads it to know which way the pairing goes.
+    let found = pairing_advertised_device(advert.txt.clone())?;
     let target =
         pairing_target_from_advertisement(advert.txt, vec![LOOPBACK_IP.to_owned()], advert.port)?;
+    println!(
+        "trusted: found set-up={} kind={}",
+        set_up_word(found.claims.set_up),
+        found.claims.kind.token()
+    );
     // The link carries the session: it lives until this side is done.
     let link = if flipped {
         node.call(target).await?
@@ -696,10 +707,10 @@ struct Advert {
     txt: Vec<PairingTxtEntry>,
 }
 
-/// Leaves the advertisement: its port, then one `name value` line per TXT
-/// entry.
+/// Leaves the advertisement of a device not yet in an account: its port,
+/// then one `name value` line per TXT entry.
 fn leave_advert(rendezvous: &Path, node: &impl PairingNode) -> Result<()> {
-    let advert = node.advertisement()?;
+    let advert = node.advertisement(false, NEW_KIND)?;
     let mut text = format!("{}\n", advert.port);
     for entry in &advert.txt {
         writeln!(text, "{} {}", entry.key, entry.value)?;
