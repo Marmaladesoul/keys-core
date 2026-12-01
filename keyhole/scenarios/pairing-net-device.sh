@@ -30,8 +30,8 @@ source "$(dirname "$0")/pairing-common.inc"
 net --flow device-nearby
 expect "new: listening role=type kind=device"
 # A fresh loopback node has no relay: version and endpoint id, nothing else.
-expect "new: advertising service=_keys-pair._udp txt-keys=v,id"
-expect "trusted: discovered endpoint-matches=yes direct-addresses=1"
+expect "new: advertising service=_keys-pair._udp txt-keys=v,id,setup,kind"
+expect "trusted: discovered endpoint-matches=yes direct-addresses=1 set-up=no kind=iphone"
 expect "trusted: approach accepted"
 expect "new: approached by=trusted"
 expect "trusted: verified kind=device"
@@ -41,23 +41,23 @@ no_code_in_output
 
 # Somewhere else: the address link, and a typo on the way.
 net --flow device-link --typos 1
-expect "trusted: parsed device-link endpoint-matches=yes"
+expect "trusted: parsed device-link endpoint-matches=yes set-up=no kind=iphone"
 expect "trusted: run-failed failure=confirmation-failed runs-left=2"
 expect "new: run-failed failure=refused-by-peer runs-left=2"
 expect "trusted: verified kind=device"
 expect "new: verified kind=device"
 expect "result: verified"
 [ "$(count "new: submit")" = "2" ] || { echo "FAIL: expected two typed codes:"; echo "$OUT"; exit 1; }
-# The link is an endpoint id and an empty relay, with a version and a
-# checksum: 38 bytes, so 76 hex characters after the path. Nothing else
-# fits in it.
+# The link is an endpoint id, an empty relay, the set-up flags and the
+# kind, with a version and a checksum: 40 bytes, so 80 hex characters
+# after the path. Nothing else fits in it.
 LINK="$(link_line)"
 case "$LINK" in
     keys://pair/device/*) ;;
     *) echo "FAIL: not a device link: $LINK"; exit 1 ;;
 esac
 BODY="${LINK#keys://pair/device/}"
-[ "${#BODY}" = "76" ] || { echo "FAIL: device link body is ${#BODY} characters, expected 76"; exit 1; }
+[ "${#BODY}" = "80" ] || { echo "FAIL: device link body is ${#BODY} characters, expected 80"; exit 1; }
 
 # Three typos spend the sheet on both sides; nothing pairs.
 net --flow device-nearby --typos 3

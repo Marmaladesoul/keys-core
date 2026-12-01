@@ -76,6 +76,8 @@ for direction in nearby flipped; do
     add_device "$direction" "${flags[@]+"${flags[@]}"}"
 
     OUT="$TRUSTED_OUT"
+    # The new device says, before any code, that it isn't in an account.
+    expect "trusted: found set-up=no kind=android-phone"
     expect "trusted: verified kind=device"
     expect "trusted: opened device-keys"
     expect "trusted: sent bundle"

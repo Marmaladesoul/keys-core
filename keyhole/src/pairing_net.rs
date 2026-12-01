@@ -20,9 +20,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{
-    Identity, IrohNode, NodeConfig, PairingInviteListener, PairingInviteRecord, PairingKnockAnswer,
-    PairingLink, PairingListener, PairingParsedLink, PairingRole, PairingRunStream, PairingTarget,
-    PairingTransportError, PairingTransportKind, bind_local_node_for_testing, pairing_parse_link,
+    Identity, IrohNode, NodeConfig, PairingDeviceKind, PairingInviteListener, PairingInviteRecord,
+    PairingKnockAnswer, PairingLink, PairingListener, PairingParsedLink, PairingRole,
+    PairingRunStream, PairingTarget, PairingTransportError, PairingTransportKind,
+    bind_local_node_for_testing, pairing_advertised_device, pairing_parse_link,
     pairing_sanitize_display_name, pairing_target_from_advertisement,
 };
 use keys_ffi::{
@@ -31,7 +32,7 @@ use keys_ffi::{
     generate_pairing_account,
 };
 
-use crate::pairing::{describe, hex, ok, wrong};
+use crate::pairing::{describe, hex, ok, set_up_word, wrong};
 
 /// How long a scripted party waits for the other end. Everything here is on
 /// the loopback interface, so this is only ever reached when something is
@@ -695,7 +696,9 @@ async fn pair_devices(
 /// The new device's sheet is open and it says so on the local network; the
 /// device in the account finds it there. Returns where to dial.
 fn discover_nearby(new_device: &Party) -> Result<PairingTarget> {
-    let advert = new_device.node.pairing_advertisement()?;
+    let advert = new_device
+        .node
+        .pairing_advertisement(false, NEW_DEVICE_KIND)?;
     let keys: Vec<&str> = advert.txt.iter().map(|entry| entry.key.as_str()).collect();
     println!(
         "{}: advertising service={} txt-keys={}",
@@ -703,12 +706,15 @@ fn discover_nearby(new_device: &Party) -> Result<PairingTarget> {
         advert.service_type,
         keys.join(",")
     );
+    let found = pairing_advertised_device(advert.txt.clone())?;
     let target =
         pairing_target_from_advertisement(advert.txt, vec![LOOPBACK_IP.to_owned()], advert.port)?;
     println!(
-        "trusted: discovered endpoint-matches={} direct-addresses={}",
-        yes(target.endpoint_id == new_device.id()),
-        target.direct_addresses.len()
+        "trusted: discovered endpoint-matches={} direct-addresses={} set-up={} kind={}",
+        yes(target.endpoint_id == new_device.id() && found.endpoint_id == new_device.id()),
+        target.direct_addresses.len(),
+        set_up_word(found.claims.set_up),
+        found.claims.kind.token()
     );
     Ok(target)
 }
@@ -716,17 +722,24 @@ fn discover_nearby(new_device: &Party) -> Result<PairingTarget> {
 /// The new device shows its address link; the device in the account reads
 /// it. Returns where to dial.
 fn discover_by_link(new_device: &Party) -> Result<PairingTarget> {
-    let link = new_device.node.pairing_device_link()?;
+    let link = new_device
+        .node
+        .pairing_device_link(false, NEW_DEVICE_KIND)?;
     println!("link: {link}");
-    let PairingParsedLink::Device { target } = pairing_parse_link(link)? else {
+    let PairingParsedLink::Device { target, claims } = pairing_parse_link(link)? else {
         bail!("a device link parsed as something else");
     };
     println!(
-        "trusted: parsed device-link endpoint-matches={}",
-        yes(target.endpoint_id == new_device.id())
+        "trusted: parsed device-link endpoint-matches={} set-up={} kind={}",
+        yes(target.endpoint_id == new_device.id()),
+        set_up_word(claims.set_up),
+        claims.kind.token()
     );
     Ok(target)
 }
+
+/// The kind the new device states in its advertisement and link.
+const NEW_DEVICE_KIND: PairingDeviceKind = PairingDeviceKind::IPhone;
 
 fn yes(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
@@ -1371,9 +1384,11 @@ pub async fn run(script: &NetScript) -> Result<()> {
 /// why it holds nothing. Exits 0 either way: a refusal is an answer.
 pub fn parse_link(text: &str) {
     match pairing_parse_link(text.to_owned()) {
-        Ok(PairingParsedLink::Device { target }) => {
+        Ok(PairingParsedLink::Device { target, claims }) => {
             println!("link: device");
             print_target(&target);
+            println!("set-up: {}", set_up_word(claims.set_up));
+            println!("kind: {}", claims.kind.token());
         }
         Ok(PairingParsedLink::Person { invite }) => {
             println!("link: person");
