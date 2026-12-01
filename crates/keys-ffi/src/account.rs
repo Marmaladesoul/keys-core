@@ -179,7 +179,8 @@ pub enum AccountFfiError {
     RemovalNotTheOldDocument,
     /// A vault to write off may be held by a remaining device, perhaps one
     /// locked since it followed: write off only a vault no remaining device
-    /// may hold.
+    /// may hold, or one that can't be re-keyed
+    /// ([`Self::RemovalVaultEpochExhausted`]).
     #[error("a remaining device may hold a vault to write off")]
     RemovalAnotherDeviceMayHold,
     /// The device running the removal may not hold a vault it re-keys, or
@@ -200,6 +201,24 @@ pub enum AccountFfiError {
     /// twice, or both.
     #[error("a vault is given twice")]
     RemovalVaultGivenTwice,
+    /// Lost or Stolen: the recovery code isn't this account's (check it
+    /// first with [`PairingAccountKeys::check_recovery_code`]), or the new
+    /// account keys aren't new keys under it.
+    #[error("the recovery code isn't this account's")]
+    RemovalNotTheRecoveryKey,
+    /// Lost or Stolen: a device chosen to remain isn't enrolled in the read,
+    /// or its enrolment clashes with another: it pairs again instead.
+    #[error("a device chosen to remain isn't enrolled")]
+    RemovalSurvivorNotEnrolled,
+    /// Lost or Stolen without the recovery code: a device chosen to remain
+    /// was removed. Only the recovery code reinstates it.
+    #[error("a device chosen to remain was removed; only the recovery code reinstates it")]
+    RemovalSurvivorRemoved,
+    /// A vault to re-key is already at the highest epoch there is, which
+    /// only a holder of the account identity key could have put it at: the
+    /// user writes that vault off by name and adds it to the account again.
+    #[error("a vault's epoch can't go any higher; write it off and add it again")]
+    RemovalVaultEpochExhausted,
 }
 
 impl From<kp::StoredKeysError> for AccountFfiError {
@@ -261,6 +280,20 @@ impl PairingAccountKeys {
     #[must_use]
     pub fn stored_form(&self) -> Vec<u8> {
         self.inner.to_stored().to_vec()
+    }
+
+    /// New identity and encryption keys for this account under the same
+    /// recovery key: what Lost or Stolen replaces these with
+    /// ([`crate::FleetSuccession::plan_lost_or_stolen`]). Store their stored
+    /// form before writing anything, so a replacement that stops part way
+    /// can be planned again with them.
+    ///
+    /// # Errors
+    /// [`AccountFfiError::Random`].
+    pub fn replaced(&self) -> Result<Arc<Self>, AccountFfiError> {
+        Ok(Arc::new(Self {
+            inner: Arc::new(self.inner.replaced().map_err(|_| AccountFfiError::Random)?),
+        }))
     }
 
     /// Checks a typed recovery code against this account: its form, its

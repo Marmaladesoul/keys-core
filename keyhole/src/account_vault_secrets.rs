@@ -354,6 +354,7 @@ async fn create(keyfile: Vec<u8>) -> Result<World> {
     let names = Names::of(&[&alice.device, &bob.device, &carol.device]);
     let fleet = Fleet {
         identity: account.public_keys().identity,
+        recovery: account.public_keys().recovery,
         key: FleetKey::generate()?,
         doc: alice.device.node.create_doc().await?,
     };

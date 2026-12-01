@@ -1214,6 +1214,36 @@ enum Command {
         /// `shared`'s keyfile (its contents, any keyfile format).
         #[arg(long)]
         shared_keyfile: PathBuf,
+        /// A device that, once the setup is done, tombstones the devices
+        /// named by `--thief-tombstones` with the account identity key.
+        #[arg(long, requires = "thief_tombstones")]
+        thief: Option<String>,
+        /// A device the thief tombstones, by name.
+        #[arg(long = "thief-tombstones", requires = "thief")]
+        thief_tombstones: Vec<String>,
+    },
+    /// Lost or Stolen, on the device running it: the device kept in `dir`
+    /// replaces the account's identity and encryption keys under the
+    /// recovery code in `--recovery-code` (without it, under the old
+    /// identity key, which reinstates nobody), keeps the devices `--keep` and
+    /// removes every other, re-keying every vault a removed device may hold
+    /// and every vault it holds, and moves the account to a new fleet
+    /// document; then serves both documents as `account-remove` does. Needs
+    /// no vault and no password.
+    AccountLostOrStolen {
+        dir: PathBuf,
+        /// A device that remains, by name.
+        #[arg(long)]
+        keep: Vec<String>,
+        /// A file holding the recovery code; left out, the old identity key
+        /// signs the replacement.
+        #[arg(long)]
+        recovery_code: Option<PathBuf>,
+        #[arg(long)]
+        rendezvous: PathBuf,
+        /// A device whose run to wait for, by name.
+        #[arg(long = "await")]
+        awaiting: Vec<String>,
     },
     /// Remove Device, on the device running it: the device kept in `dir`
     /// re-keys every vault `--device` may hold, tombstones it, moves
@@ -1498,7 +1528,30 @@ async fn main() -> Result<()> {
         Command::AccountRemovalSetup {
             room,
             shared_keyfile,
-        } => return account_removal::setup(room, shared_keyfile).await,
+            thief,
+            thief_tombstones,
+        } => {
+            let thief = thief.as_deref().map(|name| account_removal::Thief {
+                name,
+                tombstones: thief_tombstones,
+            });
+            return account_removal::setup(room, shared_keyfile, thief.as_ref()).await;
+        }
+        Command::AccountLostOrStolen {
+            dir,
+            keep,
+            recovery_code,
+            rendezvous,
+            awaiting,
+        } => {
+            let options = account_removal::LostOptions {
+                keep,
+                recovery_code: recovery_code.as_deref(),
+                rendezvous,
+                awaiting,
+            };
+            return account_removal::lost_or_stolen(dir, &options).await;
+        }
         Command::AccountRemove {
             dir,
             device,
@@ -2173,6 +2226,7 @@ async fn main() -> Result<()> {
         | Command::AccountPairNew { .. }
         | Command::AccountFleetRead { .. }
         | Command::AccountRemovalSetup { .. }
+        | Command::AccountLostOrStolen { .. }
         | Command::AccountRemove { .. }
         | Command::AccountFollow { .. }
         | Command::AccountRemovedWatch { .. }

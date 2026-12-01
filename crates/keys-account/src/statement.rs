@@ -95,11 +95,17 @@ pub enum FleetKind {
     /// The devices that may hold a vault at one epoch, carried into a new
     /// fleet document by a removal, signed by the account identity key.
     CarriedMembers,
+    /// The account's replacement keys, sealed for one device by the device
+    /// that replaced them: that device's own word.
+    SealedAccountKeys,
+    /// The account's fleet document moving on to a new one under new
+    /// account keys, authorised by the recovery key.
+    AccountReplacement,
 }
 
 impl FleetKind {
     /// Every fleet record kind, in wire order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::Enrolment,
         Self::Tombstone,
         Self::VaultEpoch,
@@ -117,11 +123,13 @@ impl FleetKind {
         Self::FleetSuccessor,
         Self::SuccessorSecrets,
         Self::CarriedMembers,
+        Self::SealedAccountKeys,
+        Self::AccountReplacement,
     ];
 }
 
 impl StatementKind {
-    /// The wire byte: 1 for a vault head, 2 to 18 for the fleet records in
+    /// The wire byte: 1 for a vault head, 2 to 20 for the fleet records in
     /// [`FleetKind::ALL`]'s order.
     pub(crate) const fn wire(self) -> u8 {
         match self {
@@ -144,6 +152,8 @@ impl StatementKind {
                 FleetKind::FleetSuccessor => 16,
                 FleetKind::SuccessorSecrets => 17,
                 FleetKind::CarriedMembers => 18,
+                FleetKind::SealedAccountKeys => 19,
+                FleetKind::AccountReplacement => 20,
             },
         }
     }
@@ -387,7 +397,7 @@ mod tests {
             );
         }
         assert_eq!(StatementKind::from_wire(0), None);
-        assert_eq!(StatementKind::from_wire(19), None);
+        assert_eq!(StatementKind::from_wire(21), None);
     }
 
     fn place() -> Placement<'static> {

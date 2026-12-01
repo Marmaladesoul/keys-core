@@ -178,6 +178,8 @@ pub(crate) fn unhex(text: &str) -> Result<Vec<u8>> {
 /// The fleet document as one account sees it.
 pub(crate) struct Fleet {
     pub(crate) identity: Vec<u8>,
+    /// The account's recovery public key, which can replace the identity key.
+    pub(crate) recovery: Vec<u8>,
     pub(crate) key: Arc<FleetKey>,
     pub(crate) doc: String,
 }
@@ -263,6 +265,7 @@ impl FleetState {
         input.extend(found);
         let read = read_fleet(
             fleet.identity.clone(),
+            fleet.recovery.clone(),
             fleet.key.clone(),
             unhex(&fleet.doc)?,
             input,

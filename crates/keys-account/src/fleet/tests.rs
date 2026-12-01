@@ -67,6 +67,13 @@ impl Fleet {
         self.account.identity_public_key()
     }
 
+    fn anchor(&self) -> AccountAnchor {
+        AccountAnchor {
+            identity: self.identity(),
+            recovery: self.account.recovery_public_key(),
+        }
+    }
+
     /// `writer`'s record at `sequence`, as an entry under `author`.
     fn entry(
         &self,
@@ -102,7 +109,7 @@ impl Fleet {
     }
 
     fn read(&self, entries: impl IntoIterator<Item = FleetEntry>) -> FleetRead {
-        read_fleet(&self.identity(), &self.key, &DOC, entries)
+        read_fleet(&self.anchor(), &self.key, &DOC, entries)
     }
 
     fn epoch(&self, epoch: u64, doc: [u8; 32]) -> FleetRecord {
@@ -273,7 +280,7 @@ fn entries_not_sealed_for_their_place_under_this_fleet_key_are_refused() {
     assert_eq!(reasons(&read), [FleetRefused::NotSealed; 3]);
     assert!(read.view.devices.is_empty() && read.kept.is_empty());
     // The same entry read in another document doesn't open either.
-    let other_doc = read_fleet(&fleet.identity(), &fleet.key, &[0x0d; 32], [genuine]);
+    let other_doc = read_fleet(&fleet.anchor(), &fleet.key, &[0x0d; 32], [genuine]);
     assert_eq!(reasons(&other_doc), [FleetRefused::NotSealed]);
 }
 
@@ -672,6 +679,68 @@ fn every_record_round_trips_through_its_byte_form() {
             }
         }
     }
+}
+
+#[test]
+fn the_accounts_records_signed_again_count_only_under_the_new_key() {
+    let account = kat_account();
+    let replaced = account.replaced().expect("rng");
+    let (old, new) = (
+        account.identity_public_key(),
+        replaced.identity_public_key(),
+    );
+    let device = usable_ed25519();
+    let person = [0x5a; PERSON_ID_BYTES];
+    let other = AccountKeys::generate().expect("rng").0.public_keys();
+    let binding = EpochBinding {
+        vault_id: VAULT,
+        doc_id: VAULT_DOC,
+        epoch: 3,
+    };
+    let account_records = [
+        FleetRecord::Enrolment(
+            DeviceEnrolment::sign(
+                &account,
+                DeviceKeys::generate().expect("rng").public_keys(),
+                usable_ed25519(),
+                usable_ed25519(),
+            )
+            .expect("usable keys"),
+        ),
+        FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id")),
+        FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3)),
+        FleetRecord::PersonPin(
+            PersonPin::sign(&account, &person, &other, &device, 7).expect("usable keys"),
+        ),
+        FleetRecord::PersonRetired(PersonRetired::sign(&account, &person)),
+        FleetRecord::CarriedMembers(
+            CarriedMembers::sign(&account, &binding, [device]).expect("usable member"),
+        ),
+    ];
+    for record in account_records {
+        let again = record
+            .signed_again(&replaced)
+            .expect("signs")
+            .expect("an account record");
+        let bytes = again.encode().expect("encodes");
+        let read = FleetRecord::decode(again.kind(), &bytes, &new).expect("the new key's");
+        assert_eq!(read.slot(), record.slot());
+        assert!(FleetRecord::decode(again.kind(), &bytes, &old).is_err());
+    }
+    // A device's own word, and a successor, aren't the account's to re-sign.
+    assert_eq!(info(5).signed_again(&replaced), Ok(None));
+    let successor = FleetSuccessor::sign(
+        &account,
+        &[1; 32],
+        2,
+        &FleetKey::generate().expect("rng"),
+        &[3; 32],
+    )
+    .expect("signs");
+    assert_eq!(
+        FleetRecord::FleetSuccessor(successor).signed_again(&replaced),
+        Ok(None)
+    );
 }
 
 #[test]

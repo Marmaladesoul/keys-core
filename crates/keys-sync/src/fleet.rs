@@ -49,8 +49,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keys_account::fleet::{
-    FleetEntry, FleetRead, FleetRecord, FleetRefused, MAX_SEALED_BYTES, fleet_entry_to_fetch,
-    read_fleet, seal_record,
+    AccountAnchor, FleetEntry, FleetRead, FleetRecord, FleetRefused, MAX_SEALED_BYTES,
+    fleet_entry_to_fetch, read_fleet, seal_record,
 };
 use keys_account::next_sequence;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
@@ -78,6 +78,11 @@ const FETCHES_AT_ONCE: usize = 8;
 pub struct AccountConfig {
     /// The account identity public key.
     pub identity: [u8; PUBLIC_KEY_BYTES],
+    /// The account's recovery public key, which can replace the identity
+    /// key ([`AccountAnchor`]). A client keeps it beside the identity key,
+    /// where it can be read while the app is locked, so a locked device
+    /// still follows a replacement.
+    pub recovery: [u8; PUBLIC_KEY_BYTES],
     /// The fleet key, which seals every record in the document.
     pub fleet_key: Arc<FleetKey>,
     /// The fleet document.
@@ -96,7 +101,17 @@ impl PartialEq for AccountConfig {
     /// The same account and document. The fleet key isn't compared: one
     /// document has one key.
     fn eq(&self, other: &Self) -> bool {
-        self.identity == other.identity && self.doc == other.doc
+        self.identity == other.identity && self.recovery == other.recovery && self.doc == other.doc
+    }
+}
+
+impl AccountConfig {
+    /// The account the document is read as.
+    fn anchor(&self) -> AccountAnchor {
+        AccountAnchor {
+            identity: self.identity,
+            recovery: self.recovery,
+        }
     }
 }
 
@@ -282,7 +297,7 @@ pub(crate) async fn read<T: Transport>(
         }
     }
     let read = tokio::task::spawn_blocking(move || {
-        read_fleet(&config.identity, &config.fleet_key, &config.doc.0, entries)
+        read_fleet(&config.anchor(), &config.fleet_key, &config.doc.0, entries)
     })
     .await
     .map_err(|_| ReadFailure::Transport(TransportError::Failed))?;
@@ -304,7 +319,7 @@ async fn kept_still_opens(
 ) -> Result<bool, ReadFailure> {
     let config = config.clone();
     let read = tokio::task::spawn_blocking(move || {
-        read_fleet(&config.identity, &config.fleet_key, &config.doc.0, kept)
+        read_fleet(&config.anchor(), &config.fleet_key, &config.doc.0, kept)
     })
     .await
     .map_err(|_| ReadFailure::Transport(TransportError::Failed))?;

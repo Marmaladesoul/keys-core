@@ -23,6 +23,12 @@
 //! to its new document ([`DeviceVaultKey::seal_fleet_successor`],
 //! [`DeviceSyncKeys::open_fleet_successor`]).
 //!
+//! A fourth when the account's own keys are replaced after a device was
+//! lost or stolen: the new account keys' stored form, to the vault key, so a
+//! device takes them up only once the app is next unlocked on it
+//! ([`DeviceVaultKey::seal_account_keys`],
+//! [`DeviceVaultKey::open_account_keys`]).
+//!
 //! An envelope is `enc ‖ ciphertext ‖ tag`: the 32-byte encapsulated key,
 //! then AES-256-GCM's output, [`SEALED_OVERHEAD_BYTES`] longer than the
 //! plaintext.
@@ -41,8 +47,8 @@ use zeroize::Zeroizing;
 
 use crate::fleet_key::{FLEET_KEY_BYTES, FleetKey};
 use crate::keys::{
-    DevicePublicKeys, DeviceSyncKeys, DeviceVaultKey, PUBLIC_KEY_BYTES, X25519Secret,
-    x25519_public_key_is_usable,
+    ACCOUNT_STORED_BYTES, AccountKeys, DevicePublicKeys, DeviceSyncKeys, DeviceVaultKey,
+    PUBLIC_KEY_BYTES, X25519Secret, x25519_public_key_is_usable,
 };
 
 /// The encapsulated key at the front of every envelope: an X25519 public key.
@@ -59,6 +65,9 @@ pub const SEALED_KEYFILE_KEY_BYTES: usize = SEALED_OVERHEAD_BYTES + KEYFILE_KEY_
 /// What a fleet successor envelope adds to its ticket: the overhead and the
 /// fleet key.
 pub const SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES: usize = SEALED_OVERHEAD_BYTES + FLEET_KEY_BYTES;
+/// Length of an envelope of an account's keys: its stored form and the
+/// overhead.
+pub const SEALED_ACCOUNT_KEYS_BYTES: usize = SEALED_OVERHEAD_BYTES + ACCOUNT_STORED_BYTES;
 
 /// The one suite.
 type Kem = X25519HkdfSha256;
@@ -79,6 +88,8 @@ enum SealedSecret {
     /// A replacement fleet key and its document's write ticket, to the
     /// recipient's relay key.
     FleetSuccessor,
+    /// Replacement account keys' stored form, to the recipient's vault key.
+    AccountKeys,
 }
 
 impl SealedSecret {
@@ -89,6 +100,7 @@ impl SealedSecret {
             Self::Ticket => b"keys vault ticket",
             Self::KeyfileKey => b"keys vault keyfile key",
             Self::FleetSuccessor => b"keys fleet successor",
+            Self::AccountKeys => b"keys account keys",
         }
     }
 
@@ -96,7 +108,7 @@ impl SealedSecret {
     fn recipient_key(self, recipient: &DevicePublicKeys) -> &[u8; PUBLIC_KEY_BYTES] {
         match self {
             Self::Ticket | Self::FleetSuccessor => &recipient.relay,
-            Self::KeyfileKey => &recipient.vault,
+            Self::KeyfileKey | Self::AccountKeys => &recipient.vault,
         }
     }
 }
@@ -163,6 +175,27 @@ impl DeviceVaultKey {
         self.seal(SealedSecret::FleetSuccessor, recipient, aad, &plaintext)
     }
 
+    /// Seals replacement account keys to `recipient`'s vault key, from this
+    /// device, binding `aad`.
+    ///
+    /// # Errors
+    /// [`VaultSealError::UnusableKey`] if the recipient's vault key isn't
+    /// usable, [`VaultSealError::Random`] if the system random source fails.
+    pub fn seal_account_keys(
+        &self,
+        recipient: &DevicePublicKeys,
+        aad: &[u8],
+        account: &AccountKeys,
+    ) -> Result<[u8; SEALED_ACCOUNT_KEYS_BYTES], VaultSealError> {
+        let sealed = self.seal(
+            SealedSecret::AccountKeys,
+            recipient,
+            aad,
+            &account.to_stored(),
+        )?;
+        Ok(fixed_length(sealed))
+    }
+
     fn seal(
         &self,
         what: SealedSecret,
@@ -205,6 +238,29 @@ impl DeviceVaultKey {
         }
         key.copy_from_slice(&opened);
         Some(key)
+    }
+}
+
+impl DeviceVaultKey {
+    /// Opens replacement account keys `sender` sealed to this device's vault
+    /// key, binding `aad`. `None` if it doesn't open (any other sender,
+    /// recipient, `aad` or purpose, any change to the envelope, an unusable
+    /// sender key), or what it holds isn't an account's stored form.
+    #[must_use]
+    pub fn open_account_keys(
+        &self,
+        sender: &[u8; PUBLIC_KEY_BYTES],
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Option<AccountKeys> {
+        let opened = open_raw(
+            SealedSecret::AccountKeys.info(),
+            self.secret(),
+            sender,
+            aad,
+            sealed,
+        )?;
+        AccountKeys::from_stored(&opened).ok()
     }
 }
 
@@ -258,8 +314,9 @@ impl DeviceSyncKeys {
     }
 }
 
-/// An envelope of a keyfile key, which is always this long.
-fn fixed_length(sealed: Vec<u8>) -> [u8; SEALED_KEYFILE_KEY_BYTES] {
+/// An envelope of a plaintext of fixed length (a keyfile key, an account's
+/// stored form), which is always its plaintext plus the overhead long.
+fn fixed_length<const N: usize>(sealed: Vec<u8>) -> [u8; N] {
     sealed
         .try_into()
         .expect("an envelope is its plaintext plus the overhead")
@@ -766,14 +823,60 @@ mod tests {
 
     #[test]
     fn the_infos_differ() {
-        assert_ne!(SealedSecret::Ticket.info(), SealedSecret::KeyfileKey.info());
-        assert_ne!(
+        let infos = [
             SealedSecret::Ticket.info(),
-            SealedSecret::FleetSuccessor.info()
-        );
-        assert_ne!(
             SealedSecret::KeyfileKey.info(),
-            SealedSecret::FleetSuccessor.info()
+            SealedSecret::FleetSuccessor.info(),
+            SealedSecret::AccountKeys.info(),
+        ];
+        for (index, info) in infos.iter().enumerate() {
+            assert!(!infos[index + 1..].contains(info), "{info:?} twice");
+        }
+    }
+
+    #[test]
+    fn account_keys_open_only_with_the_vault_key_from_their_sender() {
+        let w = World::new();
+        let (account, _) = AccountKeys::generate().expect("rng");
+        let alice = w.alice.vault_key().public_key();
+        let sealed = w
+            .alice
+            .vault_key()
+            .seal_account_keys(&w.bob.public_keys(), CONTEXT, &account)
+            .expect("seals");
+        let opened = w
+            .bob
+            .vault_key()
+            .open_account_keys(&alice, CONTEXT, &sealed)
+            .expect("opens");
+        assert_eq!(opened.public_keys(), account.public_keys());
+        assert_eq!(*opened.to_stored(), *account.to_stored());
+        // Not with another key, from another sender, for another context,
+        // or as another purpose.
+        assert!(
+            w.carol
+                .vault_key()
+                .open_account_keys(&alice, CONTEXT, &sealed)
+                .is_none()
+        );
+        let carol = w.carol.vault_key().public_key();
+        assert!(
+            w.bob
+                .vault_key()
+                .open_account_keys(&carol, CONTEXT, &sealed)
+                .is_none()
+        );
+        assert!(
+            w.bob
+                .vault_key()
+                .open_account_keys(&alice, b"elsewhere", &sealed)
+                .is_none()
+        );
+        assert!(
+            w.bob
+                .vault_key()
+                .open_keyfile_key(&alice, CONTEXT, &sealed)
+                .is_none()
         );
     }
 }

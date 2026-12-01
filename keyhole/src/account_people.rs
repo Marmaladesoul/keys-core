@@ -534,6 +534,7 @@ pub async fn run(case: PeopleCase) -> Result<()> {
     // Account creation on the Mac, and the phone enrolled into it.
     let fleet = Fleet {
         identity: account.public_keys().identity,
+        recovery: account.public_keys().recovery,
         key: FleetKey::generate()?,
         doc: mac.party.node.create_doc().await?,
     };

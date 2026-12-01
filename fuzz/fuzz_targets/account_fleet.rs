@@ -9,9 +9,12 @@
 //! an earlier one and a cancel, one awaiting verification, one who invited
 //! the account, and one retired), a vault's secrets sealed for a member,
 //! that member's holding of Alice's present copy, the account's successor
-//! record with the next document's key and ticket sealed for Bob, and the
+//! record with the next document's key and ticket sealed for Bob, the
 //! account's carried members for the vault (Alice, Bob and the removed
-//! Carol); the fuzzer adds one entry, under an author it picks (a current
+//! Carol), and Lost or Stolen's records: a replacement the recovery key
+//! signed (which outranks that successor) with its key and ticket sealed for
+//! Bob, an outranked one the old identity key signed, and the new account
+//! keys sealed for Bob; the fuzzer adds one entry, under an author it picks (a current
 //! device's, the removed device's, or no device's), whose value is one of:
 //! - its own bytes, raw or sealed under the real fleet key at an entry key
 //!   it picks (a genuine slot's, or one of its own naming);
@@ -34,10 +37,11 @@ use std::sync::OnceLock;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    CarriedMembers, CopyState, DeviceInfo, DeviceName, EpochBinding, FleetEntry, FleetRead,
-    FleetRecord, FleetSuccessor, Holding, InviteKnock, IssuedInvite, LastCopy, PersonId,
-    PersonName, PersonPin, PersonRetired, PersonState, ReceivedInvite, Setting, SuccessorSecrets,
-    Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
+    AccountAnchor, AccountReplacement, CarriedMembers, CopyState, DeviceInfo, DeviceName,
+    EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetSuccessor, Holding, InviteKnock,
+    IssuedInvite, LastCopy, PersonId, PersonName, PersonPin, PersonRetired, PersonState,
+    ReceivedInvite, ReplacementAuthority, ReplacementSigner, SealedAccountKeys, Setting,
+    SuccessorSecrets, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, Invite, PairingAddress};
@@ -50,6 +54,13 @@ const DOC: [u8; 32] = [0xf1; 32];
 /// The document the account moves on to, at fleet epoch 1, and its ticket.
 const NEXT_DOC: [u8; 32] = [0xf2; 32];
 const NEXT_TICKET: &[u8] = b"docaaaaticketforthenextfleetdocument";
+/// The documents Lost or Stolen moves the account to: under the recovery
+/// key, and under the old identity key.
+const REPLACED_DOC: [u8; 32] = [0xf3; 32];
+const REPLACED_TICKET: &[u8] = b"docaaaaticketforthereplaceddocument";
+const OLD_KEY_DOC: [u8; 32] = [0xf4; 32];
+/// Lost or Stolen's fleet epoch: above the plain successor's.
+const REPLACED_EPOCH: u64 = 2;
 const VAULT: [u8; 16] = [0x7a; 16];
 /// The vault's epoch, and the document it syncs through then.
 const VAULT_EPOCH: u64 = 4;
@@ -72,7 +83,7 @@ const PRESENT: [u8; 32] = [0x51; 32];
 const LATER: [u8; 32] = [0x52; 32];
 
 struct Fixture {
-    identity: [u8; 32],
+    account: AccountAnchor,
     fleet_key: FleetKey,
     /// Alice's author, Bob's, Carol's (removed) and one that is no device's.
     authors: [[u8; 32]; 4],
@@ -110,7 +121,7 @@ fn entry(author: [u8; 32], sealed: keys_account::fleet::SealedRecord) -> FleetEn
 fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         keys_pairing::script_random_for_fuzzing(SEED);
-        let (account, _) = AccountKeys::generate().expect("scripted random");
+        let (account, recovery) = AccountKeys::generate().expect("scripted random");
         let fleet_key = FleetKey::generate().expect("scripted random");
         let next_key = FleetKey::generate().expect("scripted random");
         let alice = DeviceKeys::generate().expect("scripted random");
@@ -136,7 +147,7 @@ fn fixture() -> &'static Fixture {
         let (them, _) = AccountKeys::generate().expect("scripted random");
         let successor =
             FleetSuccessor::sign(&account, &DOC, 1, &next_key, &NEXT_DOC).expect("epoch 1");
-        let account_records = vec![
+        let mut account_records = vec![
             enrol(&alice, alice_endpoint, authors[0]),
             enrol(&bob, usable_key(), authors[1]),
             enrol(&carol, usable_key(), authors[2]),
@@ -330,7 +341,71 @@ fn fixture() -> &'static Fixture {
             12,
             &FleetRecord::SuccessorSecrets(next_for_bob),
         ));
-        let read = read_fleet(&identity, &fleet_key, &DOC, genuine.clone());
+
+        // Lost or Stolen, run by Alice keeping Bob: under the recovery key,
+        // and an outranked one under the old identity key.
+        let survivors = [alice_enrolment.device_id(), bob_enrolment.device_id()];
+        let replace = |signer, doc_id, key: &FleetKey| {
+            let new_keys = account.replaced().expect("scripted random");
+            let replacement = AccountReplacement::sign(
+                signer,
+                &identity,
+                &recovery.public_key(),
+                &new_keys,
+                &DOC,
+                REPLACED_EPOCH,
+                key,
+                &doc_id,
+                alice_enrolment,
+                survivors,
+            )
+            .expect("signs");
+            (replacement, new_keys)
+        };
+        let replaced_key = FleetKey::generate().expect("scripted random");
+        let (replacement, new_keys) = replace(
+            ReplacementSigner::Recovery(&recovery),
+            REPLACED_DOC,
+            &replaced_key,
+        );
+        let (old_key_replacement, _) = replace(
+            ReplacementSigner::AccountKey(&account),
+            OLD_KEY_DOC,
+            &FleetKey::generate().expect("scripted random"),
+        );
+        let replaced_for_bob = SuccessorSecrets::seal(
+            &DOC,
+            &replacement.successor(),
+            alice_enrolment,
+            alice.vault_key(),
+            bob_enrolment,
+            &replaced_key,
+            REPLACED_TICKET,
+        )
+        .expect("seals");
+        let keys_for_bob = SealedAccountKeys::seal(
+            &DOC,
+            &new_keys,
+            alice_enrolment,
+            alice.vault_key(),
+            bob_enrolment,
+        )
+        .expect("seals");
+        for replacement in [replacement, old_key_replacement] {
+            account_records.push(FleetRecord::AccountReplacement(Box::new(replacement)));
+        }
+        let (at, replacements) = (account_records.len() - 2, account_records.len());
+        for (sequence, record) in (13..).zip(account_records[at..replacements].iter().chain([
+            &FleetRecord::SuccessorSecrets(replaced_for_bob),
+            &FleetRecord::SealedAccountKeys(keys_for_bob),
+        ])) {
+            genuine.push(write(&alice, authors[0], sequence, record));
+        }
+        let anchor = AccountAnchor {
+            identity,
+            recovery: recovery.public_key(),
+        };
+        let read = read_fleet(&anchor, &fleet_key, &DOC, genuine.clone());
         let last_copy = guard(&read, &alice_id);
         for (report, state, what) in [
             (
@@ -364,11 +439,28 @@ fn fixture() -> &'static Fixture {
         );
         assert_eq!(read.view.removed.len(), 1, "Carol is removed");
         assert_eq!(read.view.epoch, None, "the account's first document");
-        assert_eq!(read.view.successor.map(|s| s.epoch()), Some(1));
+        assert_eq!(
+            read.view
+                .replacing
+                .as_ref()
+                .map(AccountReplacement::authority),
+            Some(ReplacementAuthority::Recovery),
+            "the recovery key's replacement outranks the old identity key's"
+        );
+        assert_eq!(
+            read.view.successor.map(|s| s.epoch()),
+            Some(REPLACED_EPOCH),
+            "and the plain successor"
+        );
         assert_eq!(
             read.view.successor_secrets.len(),
             1,
-            "Bob's key and ticket for the next document"
+            "Bob's key and ticket for the replaced document"
+        );
+        assert_eq!(
+            read.view.sealed_account_keys.len(),
+            1,
+            "the new account keys sealed for Bob"
         );
         assert_eq!(
             read.view.people.people.len(),
@@ -391,7 +483,7 @@ fn fixture() -> &'static Fixture {
             "the later pin counts, over the earlier one and the cancel"
         );
         Fixture {
-            identity,
+            account: anchor,
             keys: genuine.iter().map(|e| e.key.clone()).collect(),
             fleet_key,
             authors,
@@ -422,6 +514,9 @@ fn same_view(a: &FleetRead, b: &FleetRead) -> bool {
         && a.account_records == b.account_records
         && a.successor == b.successor
         && a.successor_secrets == b.successor_secrets
+        && a.replacing == b.replacing
+        && a.enrolled == b.enrolled
+        && a.sealed_account_keys == b.sealed_account_keys
         && a.devices == b.devices
         && a.removed == b.removed
         && a.vaults == b.vaults
@@ -441,7 +536,7 @@ fn signed(
     payload: &[u8],
     key: Vec<u8>,
 ) -> (Vec<u8>, Vec<u8>) {
-    if let Ok(record) = FleetRecord::decode(kind, payload, &fixture.identity)
+    if let Ok(record) = FleetRecord::decode(kind, payload, &fixture.account.identity)
         && let Ok(sealed) = seal_record(
             &fixture.fleet_key,
             &DOC,
@@ -486,7 +581,7 @@ fuzz_target!(|data: &[u8]| {
     let mode = mode % MODES;
     if mode == 4 {
         // Every parser: what parses writes back as the same bytes.
-        if let Ok(record) = FleetRecord::decode(kind, rest, &fixture.identity) {
+        if let Ok(record) = FleetRecord::decode(kind, rest, &fixture.account.identity) {
             assert_eq!(record.kind(), kind);
             assert_eq!(
                 record.encode().as_deref(),
@@ -533,7 +628,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut entries = fixture.genuine.clone();
     entries.push(FleetEntry { author, key, value });
-    let read = read_fleet(&fixture.identity, &fixture.fleet_key, &DOC, entries);
+    let read = read_fleet(&fixture.account, &fixture.fleet_key, &DOC, entries);
     assert!(
         same_view(&read, &fixture.read),
         "an entry no current device or the account signed changed the account"
@@ -553,7 +648,7 @@ fuzz_target!(|data: &[u8]| {
         "an entry no current device or the account signed is kept"
     );
     let again = read_fleet(
-        &fixture.identity,
+        &fixture.account,
         &fixture.fleet_key,
         &DOC,
         read.kept.clone(),

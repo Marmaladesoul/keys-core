@@ -50,13 +50,16 @@ use crate::account::{
     make_secret_dir, read, store_device, write_secret,
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, sequence, unhex};
-use crate::pairing::kebab;
+use crate::pairing::{hex, kebab};
 use crate::pairing_net::{RunEnd, WAIT_MS, display_run, type_run};
 
 /// A device directory's files beyond the stored keys.
 pub(crate) const NODE_IDENTITY_FILE: &str = "node.identity";
 pub(crate) const FLEET_KEY_FILE: &str = "fleet.key";
 pub(crate) const FLEET_DOC_FILE: &str = "fleet.doc";
+/// The account identity key the fleet document is read as, which Lost or
+/// Stolen replaces: kept apart from the account keys, readable while locked.
+pub(crate) const FLEET_IDENTITY_FILE: &str = "fleet.identity";
 pub(crate) const FLEET_KEPT_FILE: &str = "fleet.kept";
 pub(crate) const FLEET_SEQUENCE_FILE: &str = "fleet.sequence";
 pub(crate) const BLOB_DIR: &str = "node-blobs";
@@ -164,6 +167,8 @@ pub(crate) fn device_public_keys(dir: &Path) -> Result<PairingDevicePublicKeys> 
 /// from its last read and the last sequence it wrote at.
 pub(crate) struct Fleet {
     pub(crate) identity: Vec<u8>,
+    /// The account's recovery public key, which can replace the identity key.
+    pub(crate) recovery: Vec<u8>,
     pub(crate) key: Arc<FleetKey>,
     pub(crate) doc: String,
     pub(crate) kept: Vec<FleetEntryRecord>,
@@ -179,7 +184,8 @@ impl Fleet {
             .parse()
             .context("the stored sequence")?;
         Ok(Self {
-            identity: account.public_keys().identity,
+            identity: unhex(std::str::from_utf8(&read(dir, FLEET_IDENTITY_FILE)?)?)?,
+            recovery: account.public_keys().recovery,
             key: FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?,
             doc: String::from_utf8(read(dir, FLEET_DOC_FILE)?)?,
             kept: decode_kept(&read(dir, FLEET_KEPT_FILE)?)?,
@@ -195,8 +201,10 @@ impl Fleet {
         Ok(())
     }
 
-    /// Stores the fleet key and the document's id, once.
+    /// Stores the fleet key, the document's id and the identity it is read
+    /// as, once.
     pub(crate) fn store_new(&self, dir: &Path) -> Result<()> {
+        write_secret(dir, FLEET_IDENTITY_FILE, hex(&self.identity).as_bytes())?;
         write_secret(dir, FLEET_KEY_FILE, &self.key.stored_form())?;
         write_secret(dir, FLEET_DOC_FILE, self.doc.as_bytes())
     }
@@ -250,6 +258,7 @@ impl Fleet {
         }
         let read = read_fleet(
             self.identity.clone(),
+            self.recovery.clone(),
             self.key.clone(),
             unhex(&self.doc)?,
             input,
@@ -371,6 +380,7 @@ pub async fn fleet_create(dir: &Path, name: &str) -> Result<()> {
     )?;
     let mut fleet = Fleet {
         identity: account.keys.public_keys().identity,
+        recovery: account.keys.public_keys().recovery,
         key: FleetKey::generate()?,
         doc: device.node.create_doc().await?,
         kept: Vec::new(),
@@ -484,6 +494,7 @@ pub async fn pair_new(dir: &Path, rendezvous: &Path, name: &str, flipped: bool) 
         .await?;
     let mut fleet = Fleet {
         identity: bundle.account.public_keys().identity,
+        recovery: bundle.account.public_keys().recovery,
         key: bundle.fleet_key,
         doc,
         kept: Vec::new(),

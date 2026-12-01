@@ -32,13 +32,34 @@
 //! sealer and member) and opens the keyfile keys of the vaults re-keyed for
 //! it.
 //!
+//! **Lost or Stolen** is a removal that also replaces the account's
+//! identity and encryption keys, under the recovery code or, for a user
+//! without it, the old identity key ([`FleetSuccession::plan_lost_or_stolen`]).
+//! Without the code, the lost device holds that key too and can race the
+//! replacement with one of its own: the handover says so plainly, and that
+//! the recovery code, entered later from a device still reading the old
+//! document, still outranks both there (a device that already followed the
+//! lost device's is paired again). The device running it makes
+//! the new account keys ([`PairingAccountKeys::replaced`]) and keeps them
+//! with the rest before writing anything. A device following it learns the
+//! new identity key from [`FollowedFleet::new_identity`], reads the new
+//! document as that identity's, and once unlocked takes up the new account
+//! keys ([`FleetSuccession::take_up_account_keys`]).
+//!
 //! **Removed.** A device whose read lists it among
-//! [`FleetReadResult::removed`] has been removed: it says so to the user
-//! and stops syncing. Nothing of the new document opens for it.
+//! [`FleetReadResult::removed`] has been removed, unless the read's
+//! [`FleetReadResult::replacement`] is the recovery key's
+//! ([`FleetReplacementAuthority::Recovery`]) and names it: the recovery
+//! code reinstated it, so it follows ([`FleetSuccession::follow`]). One the
+//! old identity key signed reinstates nobody. Otherwise it says so to
+//! the user (pointing at the recovery code if the account's keys may be in
+//! someone else's hands) and stops syncing; it keeps reading, in case a
+//! replacement naming it arrives. Nothing of the new document opens for it.
 //!
 //! [`FleetReadResult::succession`]: crate::fleet::FleetReadResult::succession
 //! [`FleetReadResult::successor_epoch`]: crate::fleet::FleetReadResult::successor_epoch
 //! [`FleetReadResult::removed`]: crate::fleet::FleetReadResult::removed
+//! [`FleetReadResult::replacement`]: crate::fleet::FleetReadResult::replacement
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
@@ -46,9 +67,9 @@
 use std::sync::Arc;
 
 use keys_account::fleet::{
-    self, CarriedOver, FleetRecord, FleetView, HeldVault, MAX_FLEET_TICKET_BYTES, NewFleet,
-    NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover,
-    SuccessorRefused,
+    self, CarriedOver, FleetRecord, FleetView, HeldVault, LostOrStolenPlan, MAX_FLEET_TICKET_BYTES,
+    NewAccount, NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced,
+    RemovalRefused, Remover, SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::{DeviceEnrolment, next_sequence};
@@ -56,6 +77,8 @@ use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use zeroize::Zeroizing;
 
 use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, key32};
+#[cfg(doc)]
+use crate::fleet::FleetReplacementAuthority;
 use crate::fleet::{FleetKey, SealedFleetEntry, vault_id};
 use crate::pairing::PairingAccountKeys;
 
@@ -78,6 +101,10 @@ impl From<RemovalRefused> for AccountFfiError {
             RemovalRefused::GivenTwice(_) => Self::RemovalVaultGivenTwice,
             RemovalRefused::FleetTicketNotForDocument => Self::FleetTicketInvalid,
             RemovalRefused::VaultTicketNotForDocument(_) => Self::VaultTicketInvalid,
+            RemovalRefused::NotTheRecoveryKey => Self::RemovalNotTheRecoveryKey,
+            RemovalRefused::SurvivorNotEnrolled(_) => Self::RemovalSurvivorNotEnrolled,
+            RemovalRefused::SurvivorRemoved(_) => Self::RemovalSurvivorRemoved,
+            RemovalRefused::VaultEpochExhausted(_) => Self::RemovalVaultEpochExhausted,
             RemovalRefused::Seal(error) => error.into(),
             RemovalRefused::Record(error) => error.into(),
         }
@@ -92,6 +119,19 @@ impl From<SuccessorRefused> for AccountFfiError {
             SuccessorRefused::NothingOpens => Self::FleetSuccessorNotOpened,
         }
     }
+}
+
+/// This device's enrolment from its own stored bytes, `enrolment`, if they
+/// are this device's (`me`) under the account identity key `identity`.
+fn own_enrolment(
+    enrolment: &[u8],
+    identity: &[u8; 32],
+    me: &[u8; 32],
+) -> Result<DeviceEnrolment, AccountFfiError> {
+    DeviceEnrolment::open(enrolment, identity)
+        .ok()
+        .filter(|enrolment| enrolment.device_id() == *me)
+        .ok_or(AccountFfiError::DeviceUnknown)
 }
 
 /// The document a write ticket is for: a client's ticket parser.
@@ -174,6 +214,106 @@ impl FleetSuccession {
             .find(|enrolment| enrolment.device_id() == id)
             .ok_or(AccountFfiError::DeviceUnknown)
     }
+
+    /// A removal's inputs checked and read: the new fleet document's ticket
+    /// and id (a fresh key, not the one this read was made with), and each
+    /// re-keyed vault's ticket, document and keyfile key.
+    fn removal_inputs(
+        &self,
+        new_key: &FleetKey,
+        new_ticket: Vec<u8>,
+        rekeyed: Vec<RekeyedVaultInput>,
+        written_off: Vec<Vec<u8>>,
+    ) -> Result<RemovalInputs, AccountFfiError> {
+        let written_off = written_off
+            .iter()
+            .map(|id| vault_id(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let new_ticket = Zeroizing::new(new_ticket);
+        let rekeyed: Vec<SecretRekeyedVault> = rekeyed.into_iter().map(Into::into).collect();
+        let new_doc_id = match write_document(&new_ticket) {
+            Some(doc_id) if new_ticket.len() <= MAX_FLEET_TICKET_BYTES => doc_id,
+            _ => return Err(AccountFfiError::FleetTicketInvalid),
+        };
+        // The removed device holds the old key: the new one must differ.
+        if new_key.inner().successor_check(&new_doc_id)
+            == self.key.inner().successor_check(&new_doc_id)
+        {
+            return Err(AccountFfiError::RemovalSameFleetKey);
+        }
+        let mut keyfile_keys = Vec::with_capacity(rekeyed.len());
+        let mut doc_ids = Vec::with_capacity(rekeyed.len());
+        for vault in &rekeyed {
+            keyfile_keys.push(keyfile_key(&vault.keyfile)?);
+            doc_ids.push(write_document(&vault.ticket).ok_or(AccountFfiError::VaultTicketInvalid)?);
+        }
+        Ok(RemovalInputs {
+            new_doc_id,
+            new_ticket,
+            rekeyed,
+            keyfile_keys,
+            doc_ids,
+            written_off,
+        })
+    }
+
+    /// What a planned removal or replacement seals its records with.
+    fn writes(
+        &self,
+        remover: Arc<DeviceSyncKeys>,
+        new_key: Arc<FleetKey>,
+        new_doc_id: [u8; DOC_ID_BYTES],
+    ) -> PlannedWrites {
+        PlannedWrites {
+            remover,
+            old_doc_id: self.view.doc_id,
+            old_key: Arc::clone(&self.key),
+            new_key,
+            new_doc_id,
+        }
+    }
+}
+
+/// A removal's inputs, checked, the secrets among them wiped when dropped.
+struct RemovalInputs {
+    new_doc_id: [u8; DOC_ID_BYTES],
+    new_ticket: Zeroizing<Vec<u8>>,
+    rekeyed: Vec<SecretRekeyedVault>,
+    keyfile_keys: Vec<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>,
+    doc_ids: Vec<[u8; DOC_ID_BYTES]>,
+    written_off: Vec<VaultId>,
+}
+
+impl RemovalInputs {
+    fn new_fleet<'a>(&'a self, key: &'a FleetKey) -> NewFleet<'a> {
+        NewFleet {
+            key: key.inner(),
+            doc_id: self.new_doc_id,
+            ticket: &self.new_ticket,
+        }
+    }
+
+    fn rekeyed(&self) -> Result<Vec<RekeyedVault<'_>>, AccountFfiError> {
+        self.rekeyed
+            .iter()
+            .zip(&self.keyfile_keys)
+            .zip(&self.doc_ids)
+            .map(|((vault, keyfile_key), doc_id)| {
+                Ok(RekeyedVault {
+                    vault_id: vault_id(&vault.vault_id)?,
+                    doc_id: *doc_id,
+                    ticket: &vault.ticket,
+                    keyfile_key,
+                    members: ids(&vault.members)?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Device ids, each 32 bytes.
+fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
+    devices.iter().map(|device| key32(device)).collect()
 }
 
 /// A vault re-keyed for a removal: its new document's write `ticket`, its
@@ -243,6 +383,12 @@ pub struct FollowedFleet {
     pub key: Arc<FleetKey>,
     /// The document's write ticket, to join it with. A secret: don't log it.
     pub ticket: Vec<u8>,
+    /// The account's new identity key, if the account's keys were replaced
+    /// (Lost or Stolen): store it in place of the old one, and read the new
+    /// document as that identity's (the recovery key stays). Once the app is
+    /// unlocked, take up the new account keys from the new document
+    /// ([`FleetSuccession::take_up_account_keys`]).
+    pub new_identity: Option<Vec<u8>>,
 }
 
 /// What a device says again in the account's new fleet document.
@@ -320,6 +466,18 @@ impl FleetSuccession {
     /// right is the user's to judge: it skips the check that no remaining
     /// device holds it.
     ///
+    /// A vault that can't be re-keyed
+    /// ([`AccountFfiError::RemovalVaultEpochExhausted`]: a holder of the
+    /// account identity key put it at the highest epoch there is) may be
+    /// written off too, though remaining devices hold it and are syncing it.
+    /// Tell the user, by name, that it leaves the account on every device
+    /// and that the removed device keeps its copy and its ticket. Every
+    /// remaining device then stops syncing that vault's old document once
+    /// it finds the vault gone from the new fleet document (it is among
+    /// [`FleetCarryOver::not_resealed`] at carry-over), and adding it again
+    /// means a new vault: a new document and a new keyfile, never the old
+    /// ones, which the removed device still holds.
+    ///
     /// **A re-keyed vault's members are the user's choice**, by device id as
     /// the client knows them from outside the fleet: the rule, "Whom to seal
     /// to", is in KNOWN-SECURITY-LIMITATIONS.md §5.
@@ -372,46 +530,7 @@ impl FleetSuccession {
         written_off: Vec<Vec<u8>>,
     ) -> Result<Arc<FleetRemovalPlan>, AccountFfiError> {
         let removed = key32(&removed)?;
-        let written_off = written_off
-            .iter()
-            .map(|id| vault_id(id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let new_ticket = Zeroizing::new(new_ticket);
-        let rekeyed: Vec<SecretRekeyedVault> = rekeyed.into_iter().map(Into::into).collect();
-        let new_doc_id = match write_document(&new_ticket) {
-            Some(doc_id) if new_ticket.len() <= MAX_FLEET_TICKET_BYTES => doc_id,
-            _ => return Err(AccountFfiError::FleetTicketInvalid),
-        };
-        // The removed device holds the old key: the new one must differ.
-        if new_key.inner().successor_check(&new_doc_id)
-            == self.key.inner().successor_check(&new_doc_id)
-        {
-            return Err(AccountFfiError::RemovalSameFleetKey);
-        }
-        let mut keyfile_keys = Vec::with_capacity(rekeyed.len());
-        let mut doc_ids = Vec::with_capacity(rekeyed.len());
-        for vault in &rekeyed {
-            keyfile_keys.push(keyfile_key(&vault.keyfile)?);
-            doc_ids.push(write_document(&vault.ticket).ok_or(AccountFfiError::VaultTicketInvalid)?);
-        }
-        let rekeyed = rekeyed
-            .iter()
-            .zip(&keyfile_keys)
-            .zip(doc_ids)
-            .map(|((vault, keyfile_key), doc_id)| {
-                Ok(RekeyedVault {
-                    vault_id: vault_id(&vault.vault_id)?,
-                    doc_id,
-                    ticket: &vault.ticket,
-                    keyfile_key,
-                    members: vault
-                        .members
-                        .iter()
-                        .map(|member| key32(member))
-                        .collect::<Result<_, _>>()?,
-                })
-            })
-            .collect::<Result<Vec<_>, AccountFfiError>>()?;
+        let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, written_off)?;
         let plan = fleet::plan_removal(
             &self.view,
             accepted_epoch,
@@ -421,23 +540,197 @@ impl FleetSuccession {
                 enrolment: self.enrolment_of(&me)?,
                 vault_key: my_key.inner(),
             },
-            &NewFleet {
-                key: new_key.inner(),
-                doc_id: new_doc_id,
-                ticket: &new_ticket,
-            },
-            &rekeyed,
-            &written_off,
+            &inputs.new_fleet(&new_key),
+            &inputs.rekeyed()?,
+            &inputs.written_off,
             write_document,
         )?;
-        Ok(Arc::new(FleetRemovalPlan {
-            plan,
-            remover: me,
-            old_doc_id: self.view.doc_id,
-            old_key: Arc::clone(&self.key),
-            new_key,
-            new_doc_id,
-        }))
+        let writes = self.writes(me, new_key, inputs.new_doc_id);
+        Ok(Arc::new(FleetRemovalPlan { plan, writes }))
+    }
+
+    /// The vaults, by id, that Lost or Stolen keeping the devices
+    /// `survivors` re-keys, run by the device `me`: each a removed device
+    /// may hold (every current device not among `survivors`), and each `me`
+    /// may hold, as this read has it. Pass every vault `me` holds as well:
+    /// one the old identity key tombstoned it from doesn't show here.
+    ///
+    /// # Errors
+    /// [`AccountFfiError::InvalidKeyLength`].
+    pub fn vaults_to_rekey_when_lost(
+        &self,
+        me: Arc<DeviceSyncKeys>,
+        survivors: Vec<Vec<u8>>,
+    ) -> Result<Vec<Vec<u8>>, AccountFfiError> {
+        let me = me.inner.signing_public_key();
+        let survivors = ids(&survivors)?;
+        let removed: Vec<[u8; 32]> = self
+            .view
+            .devices
+            .iter()
+            .map(|device| device.enrolment.device_id())
+            .filter(|device| *device != me && !survivors.contains(device))
+            .collect();
+        Ok(self
+            .view
+            .vaults
+            .iter()
+            .filter(|vault| vault.may_hold(&me) || removed.iter().any(|d| vault.may_hold(d)))
+            .map(|vault| vault.vault_id.to_vec())
+            .collect())
+    }
+
+    /// Plans Lost or Stolen: replacing the account's identity and encryption
+    /// keys (`account`) with `new_account` ([`PairingAccountKeys::replaced`],
+    /// stored before anything is written) under the recovery code the user
+    /// typed, `recovery_code`, or, for a user without it (`None`), under the
+    /// old identity key, keeping the devices `survivors` and removing
+    /// every other, run by this device (`me`, with its vault key `my_key`)
+    /// from this read, which must be fresh, at the fleet epoch it accepted,
+    /// `accepted_epoch` (the read may show a higher one: see below). The new
+    /// fleet document, its key, and the vaults re-keyed or written off are
+    /// as for [`Self::plan_removal`], every vault in
+    /// [`Self::vaults_to_rekey_when_lost`] among them.
+    ///
+    /// **Who remains is the user's choice**, by device as the client knows
+    /// them from outside the fleet: with the old identity key a thief can
+    /// enrol devices of its own and tombstone the account's, so with the
+    /// recovery code a device listed as removed can be chosen (it is
+    /// reinstated), and every device not chosen is removed. This device
+    /// always remains. A device whose enrolment clashes in this read can't
+    /// be chosen: it pairs again. This device names itself by its own
+    /// stored enrolment, `my_enrolment` (the one its pairing bundle
+    /// carried), not by the read's, so a thief signing an enrolment that
+    /// clashes with it can't stop it running Lost or Stolen.
+    ///
+    /// **Without the recovery code** the lost device can race the
+    /// replacement with one of its own (it holds the same old key), and
+    /// nothing is reinstated: this device and every survivor must be
+    /// current. The handover tells the user so, and that entering the
+    /// recovery code later, from a device still reading the old document,
+    /// outranks either replacement there; a device that already followed the
+    /// lost device's is paired again. This plan runs from `accepted_epoch`
+    /// whatever epoch the read shows, since the old identity key can sign a
+    /// successor that sets it; so pass a read of the document this device is
+    /// at.
+    ///
+    /// **This device re-keys only vaults it holds**, as for
+    /// [`Self::plan_removal`], but the read can't check it: the old identity
+    /// key can make the read show this device holding nothing. Switch a
+    /// vault in [`Self::vaults_to_rekey_when_lost`] that it doesn't hold onto
+    /// it first, or write it off; never re-key one it doesn't hold, which
+    /// would move the account to an empty document.
+    ///
+    /// # Errors
+    /// As [`Self::plan_removal`] but never
+    /// [`AccountFfiError::RemovalOutOfStep`] or
+    /// [`AccountFfiError::RemovalNotHeldByRemover`], and
+    /// [`AccountFfiError::RemovalNotTheRecoveryKey`] if `recovery_code`
+    /// isn't this account's or `new_account` isn't new keys under it;
+    /// [`AccountFfiError::RemovalSurvivorNotEnrolled`] if a survivor isn't
+    /// enrolled in this read; [`AccountFfiError::DeviceUnknown`] if
+    /// `my_enrolment` isn't this device's under the account identity key,
+    /// or, without the recovery code, this device isn't current;
+    /// [`AccountFfiError::RemovalSurvivorRemoved`] if, without the recovery
+    /// code, a survivor was removed; [`AccountFfiError::RemovalMovedOn`] if
+    /// the account's keys have been replaced from this document already by
+    /// the recovery key, or, without it, by anyone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_lost_or_stolen(
+        &self,
+        accepted_epoch: u64,
+        me: Arc<DeviceSyncKeys>,
+        my_enrolment: Vec<u8>,
+        my_key: Arc<DeviceVaultKey>,
+        account: Arc<PairingAccountKeys>,
+        recovery_code: Option<String>,
+        new_account: Arc<PairingAccountKeys>,
+        survivors: Vec<Vec<u8>>,
+        new_key: Arc<FleetKey>,
+        new_ticket: Vec<u8>,
+        rekeyed: Vec<RekeyedVaultInput>,
+        written_off: Vec<Vec<u8>>,
+    ) -> Result<Arc<FleetLostOrStolenPlan>, AccountFfiError> {
+        let recovery = recovery_code
+            .map(|code| {
+                let code = Zeroizing::new(code);
+                keys_account::check_recovery_code(&code, &account.inner.recovery_public_key())
+                    .map_err(|_| AccountFfiError::RemovalNotTheRecoveryKey)
+            })
+            .transpose()?;
+        let my_enrolment = own_enrolment(
+            &my_enrolment,
+            &account.inner.identity_public_key(),
+            &me.inner.signing_public_key(),
+        )?;
+        let survivors = ids(&survivors)?;
+        let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, written_off)?;
+        let plan = fleet::plan_lost_or_stolen(
+            &self.view,
+            accepted_epoch,
+            &Remover {
+                account: &account.inner,
+                enrolment: &my_enrolment,
+                vault_key: my_key.inner(),
+            },
+            &NewAccount {
+                keys: &new_account.inner,
+                recovery: recovery.as_ref(),
+            },
+            &survivors,
+            &inputs.new_fleet(&new_key),
+            &inputs.rekeyed()?,
+            &inputs.written_off,
+            write_document,
+        )?;
+        let writes = self.writes(me, new_key, inputs.new_doc_id);
+        Ok(Arc::new(FleetLostOrStolenPlan { plan, writes }))
+    }
+
+    /// The account's replacement keys sealed for this device (`me`, with its
+    /// vault key `my_key`, so once the app is unlocked) in this read of the
+    /// account's fleet document, if a current device sealed them and they
+    /// are the keys of the account this document is read as
+    /// (`account_identity`, under `account_recovery`, the recovery key this
+    /// device already holds). Store their stored form in place of the old
+    /// account keys. `None`: none here for this device, or none opens.
+    ///
+    /// # Errors
+    /// [`AccountFfiError::InvalidKeyLength`].
+    pub fn take_up_account_keys(
+        &self,
+        me: Arc<DeviceSyncKeys>,
+        my_key: Arc<DeviceVaultKey>,
+        account_identity: Vec<u8>,
+        account_recovery: Vec<u8>,
+    ) -> Result<Option<Arc<PairingAccountKeys>>, AccountFfiError> {
+        let identity = key32(&account_identity)?;
+        let recovery = key32(&account_recovery)?;
+        let me = me.inner.signing_public_key();
+        Ok(self
+            .view
+            .sealed_account_keys
+            .iter()
+            .filter(|(_, sealed)| sealed.identity() == identity)
+            .find_map(|(sealer, sealed)| {
+                let sealer = self
+                    .view
+                    .devices
+                    .iter()
+                    .find(|device| device.enrolment.device_id() == *sealer)?;
+                sealed.open(
+                    &self.view.doc_id,
+                    &me,
+                    my_key.inner(),
+                    &sealer.enrolment,
+                    &recovery,
+                )
+            })
+            .map(|keys| {
+                Arc::new(PairingAccountKeys {
+                    inner: Arc::new(keys),
+                })
+            }))
     }
 
     /// The account's next fleet document, for this device `me`, which has
@@ -466,6 +759,7 @@ impl FleetSuccession {
             doc_id: followed.doc_id.to_vec(),
             key: FleetKey::wrap(followed.key),
             ticket: followed.ticket.to_vec(),
+            new_identity: followed.new_identity.map(|identity| identity.to_vec()),
         })
     }
 
@@ -555,16 +849,55 @@ impl FleetSuccession {
 
 // ─── a planned removal ──────────────────────────────────────────────────────
 
-/// What a removal writes, sealed by the device running it.
-#[derive(uniffi::Object)]
-pub struct FleetRemovalPlan {
-    plan: RemovalPlan,
+/// Where a removal or replacement writes, and what it seals with.
+struct PlannedWrites {
     remover: Arc<DeviceSyncKeys>,
     old_doc_id: [u8; DOC_ID_BYTES],
     /// The key the old document was read with.
     old_key: Arc<FleetKey>,
     new_key: Arc<FleetKey>,
     new_doc_id: [u8; DOC_ID_BYTES],
+}
+
+impl PlannedWrites {
+    fn seal_new_doc(
+        &self,
+        records: &[FleetRecord],
+        last_sequence: Option<u64>,
+        now_micros: u64,
+    ) -> Result<SealedFleetBatch, AccountFfiError> {
+        seal_batch(
+            &self.remover,
+            &self.new_key,
+            &self.new_doc_id,
+            records,
+            last_sequence,
+            now_micros,
+        )
+    }
+
+    fn seal_old_doc(
+        &self,
+        records: &[FleetRecord],
+        last_sequence: Option<u64>,
+        now_micros: u64,
+    ) -> Result<SealedFleetBatch, AccountFfiError> {
+        seal_batch(
+            &self.remover,
+            &self.old_key,
+            &self.old_doc_id,
+            records,
+            last_sequence,
+            now_micros,
+        )
+    }
+}
+
+/// What a removal writes, sealed by the device running it.
+#[derive(uniffi::Object)]
+pub struct FleetRemovalPlan {
+    plan: RemovalPlan,
+    writes: PlannedWrites,
 }
 
 #[uniffi::export]
@@ -579,7 +912,7 @@ impl FleetRemovalPlan {
     /// The new document's id.
     #[must_use]
     pub fn new_doc_id(&self) -> Vec<u8> {
-        self.new_doc_id.to_vec()
+        self.writes.new_doc_id.to_vec()
     }
 
     /// The new document's entries, sealed by the device running the removal
@@ -595,14 +928,8 @@ impl FleetRemovalPlan {
         last_sequence: Option<u64>,
         now_micros: u64,
     ) -> Result<SealedFleetBatch, AccountFfiError> {
-        seal_batch(
-            &self.remover,
-            &self.new_key,
-            &self.new_doc_id,
-            &self.plan.new_doc,
-            last_sequence,
-            now_micros,
-        )
+        self.writes
+            .seal_new_doc(&self.plan.new_doc, last_sequence, now_micros)
     }
 
     /// The old document's entries (each remaining device's key and ticket,
@@ -619,14 +946,8 @@ impl FleetRemovalPlan {
         last_sequence: Option<u64>,
         now_micros: u64,
     ) -> Result<SealedFleetBatch, AccountFfiError> {
-        seal_batch(
-            &self.remover,
-            &self.old_key,
-            &self.old_doc_id,
-            &self.plan.old_doc,
-            last_sequence,
-            now_micros,
-        )
+        self.writes
+            .seal_old_doc(&self.plan.old_doc, last_sequence, now_micros)
     }
 
     /// Whether another removal moved the account on from the old document
@@ -634,7 +955,8 @@ impl FleetRemovalPlan {
     /// entries are in it, shows. Keep reading the old document while serving
     /// it; on [`FleetRemovalRace::AlsoRemoved`] tell the user the account
     /// split and ask them to remove each device named again, from this
-    /// device. `None`: no other removal has reached this reader.
+    /// device; on [`FleetRemovalRace::AccountReplaced`], tell them this
+    /// device pairs again. `None`: no other removal has reached this reader.
     ///
     /// # Errors
     /// [`AccountFfiError::RemovalNotTheOldDocument`] if `old_now` is a read
@@ -652,7 +974,62 @@ impl FleetRemovalPlan {
                 devices: devices.iter().map(|id| id.to_vec()).collect(),
             },
             RemovalRaced::NoOtherTombstone => FleetRemovalRace::NoOtherTombstone,
+            RemovalRaced::AccountReplaced => FleetRemovalRace::AccountReplaced,
         }))
+    }
+}
+
+/// What Lost or Stolen writes, sealed by the device running it.
+#[derive(uniffi::Object)]
+pub struct FleetLostOrStolenPlan {
+    plan: LostOrStolenPlan,
+    writes: PlannedWrites,
+}
+
+#[uniffi::export]
+impl FleetLostOrStolenPlan {
+    /// The new document's fleet epoch: store it as the epoch this device has
+    /// accepted, with the new key, document and account keys.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.plan.epoch
+    }
+
+    /// The new document's id.
+    #[must_use]
+    pub fn new_doc_id(&self) -> Vec<u8> {
+        self.writes.new_doc_id.to_vec()
+    }
+
+    /// The new document's entries, as for
+    /// [`FleetRemovalPlan::seal_new_doc`]: write them first.
+    ///
+    /// # Errors
+    /// [`AccountFfiError::FleetSequencesUsedUp`], [`AccountFfiError::Random`].
+    pub fn seal_new_doc(
+        &self,
+        last_sequence: Option<u64>,
+        now_micros: u64,
+    ) -> Result<SealedFleetBatch, AccountFfiError> {
+        self.writes
+            .seal_new_doc(&self.plan.new_doc, last_sequence, now_micros)
+    }
+
+    /// The old document's entries (each remaining device's key and ticket,
+    /// this one's included, then the recovery-signed replacement, then the
+    /// old identity key's tombstone of each device removed), sealed under
+    /// the key the old document was read with: write them, in order, once
+    /// the new document's are. Nothing is written to the old document after.
+    ///
+    /// # Errors
+    /// [`AccountFfiError::FleetSequencesUsedUp`], [`AccountFfiError::Random`].
+    pub fn seal_old_doc(
+        &self,
+        last_sequence: Option<u64>,
+        now_micros: u64,
+    ) -> Result<SealedFleetBatch, AccountFfiError> {
+        self.writes
+            .seal_old_doc(&self.plan.old_doc, last_sequence, now_micros)
     }
 }
 
@@ -682,4 +1059,56 @@ pub enum FleetRemovalRace {
     /// tombstone of a device this one didn't remove has reached this reader:
     /// read again, or it removed the same device as this one.
     NoOtherTombstone,
+    /// Lost or Stolen replaced the account's keys from the old document,
+    /// outranking this removal: every device still reading the old document
+    /// follows the replacement, and this device, like every device that
+    /// followed this removal, pairs again. Tell the user so; never follow a
+    /// replacement from here. If the user didn't run Lost or Stolen
+    /// themselves and the replacement isn't the recovery key's
+    /// ([`crate::fleet::FleetReadResult::replacement`]), the account key is in someone
+    /// else's hands: the devices on this removal's new document are
+    /// unaffected, and the user runs Lost or Stolen from there instead.
+    AccountReplaced,
+}
+
+#[cfg(test)]
+mod tests {
+    use keys_pairing::{AccountKeys, DeviceKeys};
+
+    use super::*;
+
+    #[test]
+    fn a_device_names_itself_only_by_its_own_enrolment_under_the_account() {
+        let (account, _) = AccountKeys::generate().expect("rng");
+        let (other_account, _) = AccountKeys::generate().expect("rng");
+        let enrol = |account: &AccountKeys, keys: &DeviceKeys| {
+            let id = || {
+                DeviceKeys::generate()
+                    .expect("rng")
+                    .sync_keys()
+                    .signing_public_key()
+            };
+            DeviceEnrolment::sign(account, keys.public_keys(), id(), id())
+                .expect("usable keys")
+                .to_bytes()
+                .to_vec()
+        };
+        let me = DeviceKeys::generate().expect("rng");
+        let other = DeviceKeys::generate().expect("rng");
+        let identity = account.identity_public_key();
+        let my_id = me.sync_keys().signing_public_key();
+
+        let mine = own_enrolment(&enrol(&account, &me), &identity, &my_id).expect("mine");
+        assert_eq!(mine.device_id(), my_id);
+        for bytes in [
+            enrol(&account, &other),
+            enrol(&other_account, &me),
+            Vec::new(),
+        ] {
+            assert!(matches!(
+                own_enrolment(&bytes, &identity, &my_id),
+                Err(AccountFfiError::DeviceUnknown)
+            ));
+        }
+    }
 }

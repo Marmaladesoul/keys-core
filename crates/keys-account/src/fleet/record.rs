@@ -35,6 +35,7 @@ use super::carried::CarriedMembers;
 use super::people::{
     IssuedInvite, PERSON_ID_BYTES, PersonName, PersonPin, PersonRetired, ReceivedInvite,
 };
+use super::replacement::{AccountReplacement, SealedAccountKeys};
 use super::secrets::VaultSecrets;
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 
@@ -121,6 +122,16 @@ pub enum RecordError {
     /// lower-case ASCII, or a field over its limit: nothing is written.
     #[error("the record can't be written as given")]
     Invalid,
+}
+
+impl From<EnrolmentError> for RecordError {
+    fn from(error: EnrolmentError) -> Self {
+        match error {
+            EnrolmentError::Malformed => Self::Malformed,
+            EnrolmentError::NotSignedByAccount => Self::NotAccountSigned,
+            EnrolmentError::UnusableKey => Self::UnusableKey,
+        }
+    }
 }
 
 /// A device's removal from the account. Made by the account identity key; it
@@ -356,6 +367,8 @@ pub enum FleetRecord {
     FleetSuccessor(FleetSuccessor),
     SuccessorSecrets(SuccessorSecrets),
     CarriedMembers(CarriedMembers),
+    SealedAccountKeys(SealedAccountKeys),
+    AccountReplacement(Box<AccountReplacement>),
 }
 
 impl FleetRecord {
@@ -379,11 +392,15 @@ impl FleetRecord {
             Self::FleetSuccessor(_) => FleetKind::FleetSuccessor,
             Self::SuccessorSecrets(_) => FleetKind::SuccessorSecrets,
             Self::CarriedMembers(_) => FleetKind::CarriedMembers,
+            Self::SealedAccountKeys(_) => FleetKind::SealedAccountKeys,
+            Self::AccountReplacement(_) => FleetKind::AccountReplacement,
         }
     }
 
-    /// Whether the account identity key makes this record, so it counts on
-    /// that signature alone, whoever writes it.
+    /// Whether the account makes this record, so it counts on its
+    /// signature alone, whoever writes it: the identity key's, or for a
+    /// replacement the recovery key's (which a reader checks, knowing the
+    /// account).
     #[must_use]
     pub fn is_the_accounts(&self) -> bool {
         matches!(
@@ -395,7 +412,68 @@ impl FleetRecord {
                 | Self::PersonRetired(_)
                 | Self::FleetSuccessor(_)
                 | Self::CarriedMembers(_)
+                | Self::AccountReplacement(_)
         )
+    }
+
+    /// The same statement signed by `account` instead: what replacing the
+    /// account's keys re-issues. `None` for a record a device makes (its
+    /// own word, which the account key never signed) and for a fleet
+    /// successor or replacement (which names the document it leaves, so the
+    /// replacement writes its own).
+    ///
+    /// # Errors
+    /// [`RecordError::Invalid`] if `account` can't sign it: an enrolment or
+    /// pin whose keys are `account`'s own.
+    pub fn signed_again(&self, account: &AccountKeys) -> Result<Option<Self>, RecordError> {
+        Ok(Some(match self {
+            Self::Enrolment(enrolment) => Self::Enrolment(
+                DeviceEnrolment::sign(
+                    account,
+                    enrolment.device_keys(),
+                    enrolment.endpoint_id(),
+                    enrolment.author_id(),
+                )
+                .map_err(|_| RecordError::Invalid)?,
+            ),
+            Self::Tombstone(tombstone) => {
+                Self::Tombstone(Tombstone::sign(account, &tombstone.device_id())?)
+            }
+            Self::VaultEpoch(epoch) => Self::VaultEpoch(VaultEpoch::sign(
+                account,
+                &epoch.vault_id(),
+                &epoch.doc_id(),
+                epoch.epoch(),
+            )),
+            Self::PersonPin(pin) => Self::PersonPin(PersonPin::sign(
+                account,
+                &pin.person_id(),
+                &pin.keys(),
+                &pin.verified_by(),
+                pin.verified_at(),
+            )?),
+            Self::PersonRetired(retired) => {
+                Self::PersonRetired(PersonRetired::sign(account, &retired.person_id()))
+            }
+            Self::CarriedMembers(carried) => Self::CarriedMembers(CarriedMembers::sign(
+                account,
+                &carried.binding(),
+                carried.members().iter().copied(),
+            )?),
+            Self::FleetSuccessor(_)
+            | Self::AccountReplacement(_)
+            | Self::DeviceInfo(_)
+            | Self::DeviceName(_)
+            | Self::VaultLook(_)
+            | Self::Holding(_)
+            | Self::Setting(_)
+            | Self::PersonName(_)
+            | Self::IssuedInvite(_)
+            | Self::ReceivedInvite(_)
+            | Self::VaultSecrets(_)
+            | Self::SuccessorSecrets(_)
+            | Self::SealedAccountKeys(_) => return Ok(None),
+        }))
     }
 
     /// What the record is about: its kind's wire byte and its subject.
@@ -443,6 +521,15 @@ impl FleetRecord {
                 }
             }
             Self::CarriedMembers(carried) => slot.extend_from_slice(&carried.subject()),
+            Self::AccountReplacement(replacement) => {
+                slot.extend_from_slice(&replacement.subject());
+            }
+            // One slot per member for each writer.
+            Self::SealedAccountKeys(sealed) => {
+                for part in sealed.subject() {
+                    slot.extend_from_slice(part);
+                }
+            }
         }
         slot
     }
@@ -499,6 +586,8 @@ impl FleetRecord {
             Self::FleetSuccessor(successor) => successor.encode(&mut out),
             Self::SuccessorSecrets(secrets) => secrets.encode(&mut out)?,
             Self::CarriedMembers(carried) => carried.encode(&mut out)?,
+            Self::SealedAccountKeys(sealed) => sealed.encode(&mut out),
+            Self::AccountReplacement(replacement) => replacement.encode(&mut out)?,
         }
         debug_assert!(out.len() <= MAX_PAYLOAD_BYTES);
         Ok(out)
@@ -518,14 +607,7 @@ impl FleetRecord {
         let mut reader = Reader(payload);
         let record = match kind {
             FleetKind::Enrolment => {
-                let enrolment = DeviceEnrolment::open(reader.rest(), identity).map_err(
-                    |error| match error {
-                        EnrolmentError::Malformed => RecordError::Malformed,
-                        EnrolmentError::NotSignedByAccount => RecordError::NotAccountSigned,
-                        EnrolmentError::UnusableKey => RecordError::UnusableKey,
-                    },
-                )?;
-                Self::Enrolment(enrolment)
+                Self::Enrolment(DeviceEnrolment::open(reader.rest(), identity)?)
             }
             FleetKind::Tombstone => {
                 let tombstone = Tombstone {
@@ -610,6 +692,12 @@ impl FleetRecord {
             FleetKind::CarriedMembers => {
                 Self::CarriedMembers(CarriedMembers::decode(&mut reader, identity)?)
             }
+            FleetKind::SealedAccountKeys => {
+                Self::SealedAccountKeys(SealedAccountKeys::decode(&mut reader)?)
+            }
+            FleetKind::AccountReplacement => Self::AccountReplacement(Box::new(
+                AccountReplacement::decode(&mut reader, identity)?,
+            )),
         };
         Ok(record)
     }

@@ -97,6 +97,7 @@ use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
+use super::replacement::{AccountReplacement, SealedAccountKeys};
 use super::secrets::{EpochBinding, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
@@ -151,6 +152,10 @@ pub enum FleetRefused {
     /// device's invite book isn't where its knock goes.
     #[error("an invite issued from another endpoint")]
     ForeignInvite,
+    /// A replacement of the account's keys that neither its recovery key
+    /// nor its identity key signed.
+    #[error("a replacement the account didn't authorise")]
+    ReplacementNotAuthorised,
 }
 
 /// An entry that doesn't count, and why.
@@ -513,11 +518,24 @@ pub struct FleetView {
     /// holds the epoch it accepted.
     pub epoch: Option<u64>,
     /// Where the account went next, if it has moved on from this document:
-    /// of the successors to this document, the highest by epoch, then check.
+    /// the successor of [`Self::replacing`] if there is one, which outranks
+    /// any other; otherwise, of the identity key's successors to this
+    /// document, the highest by epoch, then check.
     pub successor: Option<FleetSuccessor>,
-    /// Each current device's secrets for that successor, by the device that
-    /// sealed them, ascending by sealer then member.
+    /// The secrets for that successor, by the device that sealed them,
+    /// ascending by sealer then member: each current device's, or for a
+    /// replacement, its remover's for the devices it names.
     pub successor_secrets: Vec<(DeviceId, SuccessorSecrets)>,
+    /// The account's keys replaced from this document, if they have been:
+    /// the highest-ranked authorised replacement, recovery-signed before
+    /// old-key-signed. A device a recovery-signed one names follows it even
+    /// if the old identity key has tombstoned it; an old-key one reinstates
+    /// nobody.
+    pub replacing: Option<AccountReplacement>,
+    /// Every enrolment that doesn't clash with another ([`FleetRefused::Clashing`]),
+    /// removed devices' included, in ascending order of device id: the
+    /// devices a replacement can name as remaining.
+    pub enrolled: Vec<DeviceEnrolment>,
     /// Every record the account identity key made that a reader keeps, a
     /// removed device's enrolment included: what a device replacing the
     /// document copies into the new one.
@@ -541,6 +559,11 @@ pub struct FleetView {
     pub people: PeopleIndex,
     /// The current devices as a roster, for checking vault documents.
     pub roster: Roster,
+    /// Replacement account keys sealed by current devices, by the device
+    /// that sealed them, ascending by sealer then member. A device takes up
+    /// its own only from a document whose account they are
+    /// ([`SealedAccountKeys::open`]).
+    pub sealed_account_keys: Vec<(DeviceId, SealedAccountKeys)>,
 }
 
 /// The account's People, and the invites its devices hold for them.
@@ -571,12 +594,14 @@ pub enum SuccessorRefused {
 }
 
 /// The account's new fleet document, as a device follows it: its epoch, its
-/// id, its fleet key and its write ticket.
+/// id, its fleet key and its write ticket, and for a replacement the new
+/// account identity key the new document is read as.
 pub struct FollowedSuccessor {
     pub epoch: u64,
     pub doc_id: [u8; DOC_ID_BYTES],
     pub key: FleetKey,
     pub ticket: Zeroizing<Vec<u8>>,
+    pub new_identity: Option<[u8; PUBLIC_KEY_BYTES]>,
 }
 
 /// The write ticket gives write access to the document, so it isn't shown.
@@ -586,6 +611,7 @@ impl std::fmt::Debug for FollowedSuccessor {
             .field("epoch", &self.epoch)
             .field("doc_id", &self.doc_id)
             .field("key", &self.key)
+            .field("new_identity", &self.new_identity)
             .finish_non_exhaustive()
     }
 }
@@ -624,18 +650,23 @@ impl FleetView {
         self.successor_secrets
             .iter()
             .find_map(|(sealer, secrets)| {
-                let sealer = self
-                    .devices
-                    .iter()
-                    .find(|device| device.enrolment.device_id() == *sealer)?;
-                let (key, ticket) =
-                    secrets.open(&self.doc_id, &successor, me, &sealer.enrolment)?;
+                let sealer = match &self.replacing {
+                    Some(replacement) => replacement.remover(),
+                    None => {
+                        self.devices
+                            .iter()
+                            .find(|device| device.enrolment.device_id() == *sealer)?
+                            .enrolment
+                    }
+                };
+                let (key, ticket) = secrets.open(&self.doc_id, &successor, me, &sealer)?;
                 let doc_id = write_document(&ticket)?;
                 successor.names(&key, &doc_id).then_some(FollowedSuccessor {
                     epoch: successor.epoch(),
                     doc_id,
                     key,
                     ticket,
+                    new_identity: self.replacing.as_ref().map(AccountReplacement::identity),
                 })
             })
             .ok_or(SuccessorRefused::NothingOpens)
@@ -730,30 +761,24 @@ struct Opened {
     record: FleetRecord,
 }
 
-/// Reads the fleet document `doc_id` of the account whose identity key is
-/// `identity`, from `entries`: what was fetched and what was kept last time.
+/// The account a fleet document is read as: its identity key, which makes
+/// its records, and its recovery key, which can replace the identity key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountAnchor {
+    pub identity: [u8; PUBLIC_KEY_BYTES],
+    pub recovery: [u8; PUBLIC_KEY_BYTES],
+}
+
+/// Reads the fleet document `doc_id` of the account `account`, from
+/// `entries`: what was fetched and what was kept last time.
 #[must_use]
 pub fn read_fleet(
-    identity: &[u8; PUBLIC_KEY_BYTES],
+    account: &AccountAnchor,
     fleet_key: &FleetKey,
     doc_id: &[u8; DOC_ID_BYTES],
     entries: impl IntoIterator<Item = FleetEntry>,
 ) -> FleetRead {
-    let mut refused = Vec::new();
-    let mut opened = Vec::new();
-    // The same entry passed in twice (kept, and fetched again) is one entry.
-    let entries: BTreeSet<FleetEntry> = entries.into_iter().collect();
-    for entry in entries {
-        match open(identity, fleet_key, doc_id, &entry) {
-            Ok((statement, record)) => opened.push(Opened {
-                entry,
-                signer: statement.signer(),
-                sequence: statement.sequence(),
-                record,
-            }),
-            Err(reason) => refused.push(refusal(&entry, reason)),
-        }
-    }
+    let (opened, mut refused) = open_all(account, fleet_key, doc_id, entries);
 
     let removed: BTreeSet<DeviceId> = opened
         .iter()
@@ -789,16 +814,28 @@ pub fn read_fleet(
         })
         .collect();
 
+    // Every enrolment that doesn't clash, a removed device's included.
+    let enrolled: BTreeMap<DeviceId, DeviceEnrolment> = opened
+        .iter()
+        .filter_map(|o| match &o.record {
+            FleetRecord::Enrolment(enrolment) if !clashing.contains(enrolment) => {
+                Some((enrolment.device_id(), *enrolment))
+            }
+            _ => None,
+        })
+        .collect();
+    let replacing = replacing(&opened, doc_id);
+
     // Which opened entries count.
     let mut counting = Vec::new();
     for o in opened {
-        match counts(&o, &roster_devices, &removed, &clashing) {
+        match counts(&o, &roster_devices, &removed, &clashing, replacing.as_ref()) {
             Ok(()) => counting.push(o),
             Err(reason) => refused.push(refusal(&o.entry, reason)),
         }
     }
 
-    let moot = Moot::of(&counting, &removed);
+    let moot = Moot::of(&counting, &removed, replacing.as_ref());
     let spent_invites = moot.people.spent_invites(&counting);
     let kept_opened: Vec<Opened> = kept_entries(counting)
         .into_iter()
@@ -820,6 +857,8 @@ pub fn read_fleet(
             doc_id: *doc_id,
             own_check: fleet_key.successor_check(doc_id),
             account_records,
+            replacing,
+            enrolled: enrolled.into_values().collect(),
         },
     );
     let mut kept: Vec<FleetEntry> = kept_opened
@@ -833,6 +872,36 @@ pub fn read_fleet(
         kept,
         refused,
     }
+}
+
+/// Every entry opened, or refused and why.
+fn open_all(
+    account: &AccountAnchor,
+    fleet_key: &FleetKey,
+    doc_id: &[u8; DOC_ID_BYTES],
+    entries: impl IntoIterator<Item = FleetEntry>,
+) -> (Vec<Opened>, Vec<Refusal>) {
+    let mut refused = Vec::new();
+    let mut opened = Vec::new();
+    // The same entry passed in twice (kept, and fetched again) is one entry.
+    let entries: BTreeSet<FleetEntry> = entries.into_iter().collect();
+    for entry in entries {
+        match open(&account.identity, fleet_key, doc_id, &entry) {
+            Ok((_, FleetRecord::AccountReplacement(replacement)))
+                if !replacement.is_authorised(&account.identity, &account.recovery) =>
+            {
+                refused.push(refusal(&entry, FleetRefused::ReplacementNotAuthorised));
+            }
+            Ok((statement, record)) => opened.push(Opened {
+                entry,
+                signer: statement.signer(),
+                sequence: statement.sequence(),
+                record,
+            }),
+            Err(reason) => refused.push(refusal(&entry, reason)),
+        }
+    }
+    (opened, refused)
 }
 
 fn refusal(entry: &FleetEntry, reason: FleetRefused) -> Refusal {
@@ -913,8 +982,18 @@ fn counts(
     roster: &BTreeMap<DeviceId, DeviceEnrolment>,
     removed: &BTreeSet<DeviceId>,
     clashing: &BTreeSet<DeviceEnrolment>,
+    replacing: Option<&AccountReplacement>,
 ) -> Result<(), FleetRefused> {
     match &o.record {
+        // The replacement's remover seals the new fleet key for the devices
+        // it names, which count even if the old identity key tombstoned it.
+        FleetRecord::SuccessorSecrets(secrets)
+            if replacing.is_some_and(|r| {
+                r.reinstates(&o.signer, secrets) && r.remover().author_id() == o.entry.author
+            }) =>
+        {
+            Ok(())
+        }
         FleetRecord::Enrolment(enrolment) if removed.contains(&enrolment.device_id()) => {
             Err(FleetRefused::Removed)
         }
@@ -1034,6 +1113,37 @@ struct Successors {
     /// with.
     own_check: [u8; SUCCESSOR_CHECK_BYTES],
     account_records: Vec<FleetRecord>,
+    replacing: Option<AccountReplacement>,
+    enrolled: Vec<DeviceEnrolment>,
+}
+
+/// The account's keys replaced from document `doc_id`, if they have been:
+/// the highest of the authorised replacements leaving it, recovery-signed
+/// above signed by the old identity key, then by epoch, then check. Its
+/// remover's enrolment travels in it, so it counts for following the
+/// replacement even if the old identity key signed an enrolment clashing
+/// with it, and, under the recovery key, even if that key tombstoned the
+/// remover.
+fn replacing(opened: &[Opened], doc_id: &[u8; DOC_ID_BYTES]) -> Option<AccountReplacement> {
+    opened
+        .iter()
+        .filter_map(|o| match &o.record {
+            FleetRecord::AccountReplacement(replacement)
+                if replacement.successor().leaves(doc_id) =>
+            {
+                Some(&**replacement)
+            }
+            _ => None,
+        })
+        .max_by_key(|replacement| {
+            let successor = replacement.successor();
+            (
+                replacement.authority(),
+                successor.epoch(),
+                successor.check(),
+            )
+        })
+        .cloned()
 }
 
 /// This document's epoch, its successor and that successor's secrets from
@@ -1045,6 +1155,7 @@ fn successor_view(
     roster_devices: &BTreeMap<DeviceId, DeviceEnrolment>,
     doc_id: &[u8; DOC_ID_BYTES],
     own_check: &[u8; SUCCESSOR_CHECK_BYTES],
+    replacing: Option<&AccountReplacement>,
 ) -> (
     Option<u64>,
     Option<FleetSuccessor>,
@@ -1060,15 +1171,29 @@ fn successor_view(
         .filter(|successor| successor.check() == *own_check)
         .map(|own| own.epoch())
         .max();
-    let successor = all_successors()
-        .filter(|successor| successor.leaves(doc_id))
-        .max_by_key(|successor| (successor.epoch(), successor.check()));
+    // A replacement outranks any plain successor, and only its remover's
+    // secrets count for it: from a current remover, or under the recovery
+    // key from a remover the old identity key tombstoned.
+    let successor = replacing.map(AccountReplacement::successor).or_else(|| {
+        all_successors()
+            .filter(|successor| successor.leaves(doc_id))
+            .max_by_key(|successor| (successor.epoch(), successor.check()))
+    });
+    let counts_for =
+        |sealer: &DeviceId, secrets: &SuccessorSecrets, successor: &FleetSuccessor| match replacing
+        {
+            Some(r) => {
+                r.reinstates(sealer, secrets)
+                    || (r.sealed_by_remover(sealer, secrets) && roster_devices.contains_key(sealer))
+            }
+            None => secrets.is_for(successor) && roster_devices.contains_key(sealer),
+        };
     let mut successor_secrets: Vec<(DeviceId, SuccessorSecrets)> = successor
         .map(|successor| {
             kept.iter()
                 .filter_map(|o| match &o.record {
                     FleetRecord::SuccessorSecrets(secrets)
-                        if secrets.is_for(&successor) && roster_devices.contains_key(&o.signer) =>
+                        if counts_for(&o.signer, secrets, &successor) =>
                     {
                         Some((o.signer, secrets.clone()))
                     }
@@ -1093,6 +1218,7 @@ fn view(
         &roster_devices,
         &successors.doc_id,
         &successors.own_check,
+        successors.replacing.as_ref(),
     );
 
     let devices = roster_devices
@@ -1169,6 +1295,7 @@ fn view(
 
     let settings = settings(kept);
 
+    let sealed_account_keys = sealed_account_keys(kept, &roster_devices);
     let roster = Roster::from_checked(roster_devices.into_values().collect())
         .expect("clashing enrolments are left out of the roster");
     FleetView {
@@ -1187,7 +1314,29 @@ fn view(
             spent_invites,
         },
         roster,
+        sealed_account_keys,
+        replacing: successors.replacing,
+        enrolled: successors.enrolled,
     }
+}
+
+/// The replacement account keys current devices sealed, by sealer then
+/// member.
+fn sealed_account_keys(
+    kept: &[Opened],
+    roster_devices: &BTreeMap<DeviceId, DeviceEnrolment>,
+) -> Vec<(DeviceId, SealedAccountKeys)> {
+    let mut sealed_account_keys: Vec<(DeviceId, SealedAccountKeys)> = kept
+        .iter()
+        .filter_map(|o| match &o.record {
+            FleetRecord::SealedAccountKeys(sealed) if roster_devices.contains_key(&o.signer) => {
+                Some((o.signer, sealed.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    sealed_account_keys.sort_by_key(|(sealer, sealed)| (*sealer, sealed.member()));
+    sealed_account_keys
 }
 
 /// The settings, each the latest set, in ascending order of name.
@@ -1218,12 +1367,17 @@ fn settings(kept: &[Opened]) -> Vec<FleetSetting> {
 struct Moot {
     people: MootPeople,
     removed: BTreeSet<DeviceId>,
+    replacing: Option<AccountReplacement>,
     /// Each vault's highest epoch.
     epochs: BTreeMap<VaultId, u64>,
 }
 
 impl Moot {
-    fn of(counting: &[Opened], removed: &BTreeSet<DeviceId>) -> Self {
+    fn of(
+        counting: &[Opened],
+        removed: &BTreeSet<DeviceId>,
+        replacing: Option<&AccountReplacement>,
+    ) -> Self {
         let mut epochs: BTreeMap<VaultId, u64> = BTreeMap::new();
         for o in counting {
             if let FleetRecord::VaultEpoch(epoch) = &o.record {
@@ -1234,14 +1388,16 @@ impl Moot {
         Self {
             people: MootPeople::of(counting),
             removed: removed.clone(),
+            replacing: replacing.cloned(),
             epochs,
         }
     }
 
     /// Whether a record is moot: a settled Person's invite (see
     /// [`MootPeople::makes_moot`]), a vault's secrets below its epoch or for
-    /// a removed device, a removed device's successor secrets, or a vault's
-    /// carried members below its epoch. Secrets and carried members above
+    /// a removed device, a removed device's successor secrets (unless a recovery-signed
+    /// replacement here names it) or sealed account keys, or a vault's carried members below
+    /// its epoch. Secrets and carried members above
     /// the epoch this reader has are kept: the epoch's record may not have
     /// reached it yet.
     fn makes_moot(&self, record: &FleetRecord) -> bool {
@@ -1253,7 +1409,14 @@ impl Moot {
                         .get(&secrets.vault_id())
                         .is_some_and(|epoch| secrets.epoch() < *epoch)
             }
-            FleetRecord::SuccessorSecrets(secrets) => self.removed.contains(&secrets.member()),
+            FleetRecord::SuccessorSecrets(secrets) => {
+                self.removed.contains(&secrets.member())
+                    && !self
+                        .replacing
+                        .as_ref()
+                        .is_some_and(|r| r.reinstates_member(secrets))
+            }
+            FleetRecord::SealedAccountKeys(sealed) => self.removed.contains(&sealed.member()),
             FleetRecord::CarriedMembers(carried) => self
                 .epochs
                 .get(&carried.vault_id())

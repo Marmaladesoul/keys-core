@@ -1,7 +1,7 @@
-//! `account-removal-setup`, `account-remove`, `account-follow`,
-//! `account-removed-watch`, `account-removal-unlock` and
-//! `account-removal-read`: Remove Device end to end, one device per keyhole
-//! process.
+//! `account-removal-setup`, `account-remove`, `account-lost-or-stolen`,
+//! `account-follow`, `account-removed-watch`, `account-removal-unlock` and
+//! `account-removal-read`: Remove Device and Lost or Stolen end to end, one
+//! device per keyhole process.
 //!
 //! A directory stands in for one device, as `account-pair-*` keeps it (its
 //! stored keys, its node's identity and document store, and what it keeps
@@ -40,11 +40,13 @@ use keys_ffi::{
     generate_keyfile, generate_pairing_account,
 };
 
-use crate::account::{ACCOUNT_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, read, write_secret};
+use crate::account::{
+    ACCOUNT_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE, read, write_secret,
+};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
-    Device, FLEET_DOC_FILE, FLEET_KEPT_FILE, FLEET_KEY_FILE, FLEET_SEQUENCE_FILE, Fleet,
-    encode_kept, wait_for, wait_for_within, write_whole,
+    Device, FLEET_DOC_FILE, FLEET_IDENTITY_FILE, FLEET_KEPT_FILE, FLEET_KEY_FILE,
+    FLEET_SEQUENCE_FILE, Fleet, encode_kept, wait_for, wait_for_within, write_whole,
 };
 use crate::pairing::{hex, kebab};
 
@@ -250,6 +252,15 @@ fn print_view(who: &str, read: &FleetReadResult, names: &Names, me: &[u8]) {
     for id in &read.removed {
         println!("{who}: removed {}", names.device(id));
     }
+    if let Some(replacement) = &read.replacement {
+        println!(
+            "{who}: replacement authority={} epoch={} remover={} names-me={}",
+            kebab(&format!("{:?}", replacement.authority)),
+            replacement.epoch,
+            names.device(&replacement.remover),
+            yes(replacement.survivors.iter().any(|id| id.as_slice() == me)),
+        );
+    }
     for vault in &read.vaults {
         let mut members: Vec<&str> = vault
             .members
@@ -293,6 +304,7 @@ fn read_epoch(dir: &Path) -> Result<u64> {
 
 /// Stores `fleet`, at fleet epoch `epoch`, in place of the device's fleet.
 fn store_fleet(dir: &Path, fleet: &Fleet, epoch: u64) -> Result<()> {
+    write_whole(dir, FLEET_IDENTITY_FILE, hex(&fleet.identity).as_bytes())?;
     write_whole(dir, FLEET_KEY_FILE, &fleet.key.stored_form())?;
     write_whole(dir, FLEET_DOC_FILE, fleet.doc.as_bytes())?;
     write_whole(dir, FLEET_KEPT_FILE, &encode_kept(&fleet.kept))?;
@@ -381,17 +393,32 @@ async fn finish(device: &Device, rendezvous: &Path, serving: &str) -> Result<()>
 
 // ─── setup ──────────────────────────────────────────────────────────────────
 
+/// A device holding the account identity key that turns on the others:
+/// with it, it tombstones the devices named.
+pub struct Thief<'a> {
+    pub name: &'a str,
+    pub tombstones: &'a [String],
+}
+
 /// `account-removal-setup`: an account of four devices, each kept in a
 /// directory under `room`, and its two vaults, `shared`'s keyfile being
-/// `shared_keyfile` (its contents, any keyfile format). Every device reads
-/// the whole fleet before the run ends.
-pub async fn setup(room: &Path, shared_keyfile: &Path) -> Result<()> {
+/// `shared_keyfile` (its contents, any keyfile format), and the account's
+/// recovery code kept in `room` (the user's, on no device). Every device
+/// reads the whole fleet before the run ends. `thief`: once that is done, a
+/// device tombstones others with the account identity key, and every device
+/// reads that too.
+pub async fn setup(room: &Path, shared_keyfile: &Path, thief: Option<&Thief<'_>>) -> Result<()> {
     let mut devices = Vec::new();
     for name in DEVICES {
         devices.push(Device::create(&room.join(name), name).await?);
     }
     let names = Names::of(&devices.iter().collect::<Vec<_>>());
     let account = generate_pairing_account()?;
+    write_secret(
+        room,
+        RECOVERY_CODE_FILE,
+        account.recovery_secret.recovery_code().as_bytes(),
+    )?;
     let identity = account.keys.public_keys().identity;
     let alice = &devices[0];
     let doc = alice.node.create_doc().await?;
@@ -416,6 +443,7 @@ pub async fn setup(room: &Path, shared_keyfile: &Path) -> Result<()> {
         write_secret(&device.dir, ENROLMENT_FILE, &enrolment)?;
         let mut fleet = Fleet {
             identity: identity.clone(),
+            recovery: account.keys.public_keys().recovery,
             key: key.clone(),
             doc: doc.clone(),
             kept: Vec::new(),
@@ -474,10 +502,53 @@ pub async fn setup(room: &Path, shared_keyfile: &Path) -> Result<()> {
         store_fleet(&device.dir, fleet, FIRST_FLEET_EPOCH)?;
         print_view(device.name, &view, &names, device.device_id());
     }
+    if let Some(thief) = thief {
+        tombstone_by(thief, &devices, &mut fleets, &names, &account.keys).await?;
+    }
     for device in &devices {
         device.node.shutdown().await?;
     }
     println!("setup: done");
+    Ok(())
+}
+
+/// `thief` tombstones the devices it names with the account identity key,
+/// and every device reads that.
+async fn tombstone_by(
+    thief: &Thief<'_>,
+    devices: &[Device],
+    fleets: &mut [Fleet],
+    names: &Names,
+    account: &PairingAccountKeys,
+) -> Result<()> {
+    let at = DEVICES
+        .iter()
+        .position(|device| *device == thief.name)
+        .context("the thief isn't one of the devices")?;
+    let tombstoned = thief
+        .tombstones
+        .iter()
+        .map(|name| names.id(name))
+        .collect::<Result<Vec<_>>>()?;
+    for id in &tombstoned {
+        let tombstone = account.sign_device_tombstone(id.clone())?;
+        fleets[at]
+            .write(&devices[at], FleetRecordInput::Tombstone { tombstone })
+            .await?;
+    }
+    for (device, fleet) in devices.iter().zip(fleets.iter_mut()) {
+        let view = read_until(device, fleet, names, "the thief's tombstones", |read| {
+            tombstoned.iter().all(|id| read.removed.contains(id))
+        })
+        .await?;
+        store_fleet(&device.dir, fleet, FIRST_FLEET_EPOCH)?;
+        print_view(device.name, &view, names, device.device_id());
+    }
+    println!(
+        "setup: {} tombstoned {}",
+        thief.name,
+        thief.tombstones.join(",")
+    );
     Ok(())
 }
 
@@ -629,10 +700,7 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
     let new_doc = me.node.create_doc().await?;
     let new_ticket = me.node.share_doc(new_doc.clone(), true).await?;
     let held_before = held(dir)?;
-    let rekeyed_held: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = rekeyed
-        .iter()
-        .map(|v| (v.vault_id.clone(), v.ticket.clone(), v.keyfile.clone()))
-        .collect();
+    let rekeyed_held = RekeyedHeld::of(&rekeyed);
     let plan = match old_read.succession.plan_removal(
         read_epoch(dir)?,
         removed_id,
@@ -656,6 +724,7 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
     // document's keys, successor and tombstone.
     let mut new = Fleet {
         identity: old.identity.clone(),
+        recovery: old.recovery.clone(),
         key: new_key.clone(),
         doc: new_doc,
         kept: Vec::new(),
@@ -678,14 +747,7 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
     // doesn't drive that retry; the plan's unit tests do.
     let old_batch = plan.seal_old_doc(old.last_sequence, now_micros()?)?;
     write_batch(&me, &mut old, old_batch).await?;
-    for (vault_id, ticket, keyfile) in &rekeyed_held {
-        let vault = VAULTS
-            .iter()
-            .find(|v| v.id == vault_id.as_slice())
-            .context("a re-keyed vault this script doesn't know")?;
-        store_held(dir, vault, ticket, keyfile)?;
-        println!("{who}: re-keyed {}", vault.name);
-    }
+    rekeyed_held.store(dir, who)?;
     for name in options.written_off {
         println!("{who}: wrote off {name}");
     }
@@ -708,6 +770,250 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
         leaked,
     )
     .await
+}
+
+/// The vaults `vault_ids`, re-keyed by `me`: a new document and keyfile
+/// each, sealed to those of its members (as the setup made them) that
+/// remain, `remaining`, by name: the user's choice, which this script plays,
+/// never read from the fleet.
+async fn rekey_for(
+    me: &Device,
+    vault_ids: &BTreeSet<Vec<u8>>,
+    remaining: &[&str],
+    names: &Names,
+) -> Result<Vec<RekeyedVaultInput>> {
+    let mut rekeyed = Vec::new();
+    for vault_id in vault_ids {
+        let vault = VAULTS
+            .iter()
+            .find(|v| v.id == vault_id.as_slice())
+            .context("a vault to re-key this script doesn't know")?;
+        let doc = me.node.create_doc().await?;
+        rekeyed.push(RekeyedVaultInput {
+            vault_id: vault_id.clone(),
+            ticket: me.node.share_doc(doc, true).await?.into_bytes(),
+            keyfile: generate_keyfile()?,
+            members: vault
+                .members
+                .iter()
+                .filter(|member| remaining.contains(member))
+                .map(|member| names.id(member))
+                .collect::<Result<_>>()?,
+        });
+    }
+    Ok(rekeyed)
+}
+
+/// The re-keyed vaults' tickets and keyfiles, kept from the plan's inputs
+/// to store once the old document's entries are written.
+struct RekeyedHeld(Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>);
+
+impl RekeyedHeld {
+    fn of(rekeyed: &[RekeyedVaultInput]) -> Self {
+        Self(
+            rekeyed
+                .iter()
+                .map(|v| (v.vault_id.clone(), v.ticket.clone(), v.keyfile.clone()))
+                .collect(),
+        )
+    }
+
+    /// Stores each as the vault this device now holds, saying so.
+    fn store(&self, dir: &Path, who: &str) -> Result<()> {
+        for (vault_id, ticket, keyfile) in &self.0 {
+            let vault = VAULTS
+                .iter()
+                .find(|v| v.id == vault_id.as_slice())
+                .context("a re-keyed vault this script doesn't know")?;
+            store_held(dir, vault, ticket, keyfile)?;
+            println!("{who}: re-keyed {}", vault.name);
+        }
+        Ok(())
+    }
+}
+
+/// How `account-lost-or-stolen` runs.
+pub struct LostOptions<'a> {
+    /// The devices that remain besides the one running it, by name: the
+    /// user's choice. Every other device is removed.
+    pub keep: &'a [String],
+    /// The file holding the recovery code, as the user types it; without
+    /// one, the old identity key signs the replacement.
+    pub recovery_code: Option<&'a Path>,
+    /// Where it leaves a ticket for the old document.
+    pub rendezvous: &'a Path,
+    /// The devices whose runs it serves both documents until.
+    pub awaiting: &'a [String],
+}
+
+/// `account-lost-or-stolen`: the device kept in `dir` replaces the account's
+/// identity and encryption keys under the recovery code (or, without one,
+/// the old identity key), keeping the
+/// devices `keep` and removing every other: it re-keys every vault a
+/// removed device may hold and every vault it holds, moves the account to a
+/// new fleet document read as the new identity's, and carries its own word
+/// over; then serves both documents until each awaited device is done, as
+/// `account-remove` does. A refused replacement is reported, and nothing is
+/// written.
+#[allow(clippy::too_many_lines)] // one scripted story, told in order
+pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()> {
+    let names = Names::load(dir)?;
+    let me = names.open(dir).await?;
+    let who = me.name;
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    let recovery_code = options
+        .recovery_code
+        .map(|path| {
+            String::from_utf8(std::fs::read(path).context("reading the recovery code")?)
+                .context("the recovery code")
+        })
+        .transpose()?;
+    let mut old = Fleet::open(dir)?;
+    old.open_doc(&me).await?;
+    let old_read = old.read(&me).await?;
+    let survivors = options
+        .keep
+        .iter()
+        .map(|name| names.id(name))
+        .collect::<Result<Vec<_>>>()?;
+
+    // Every vault a removed device may hold, and every vault this device
+    // holds (the old identity key may have tombstoned it, so the read
+    // doesn't show what it holds).
+    let held_before = held(dir)?;
+    let mut to_rekey: BTreeSet<Vec<u8>> = old_read
+        .succession
+        .vaults_to_rekey_when_lost(me.sync_keys.clone(), survivors.clone())?
+        .into_iter()
+        .collect();
+    to_rekey.extend(held_before.iter().map(|vault| vault.vault_id.clone()));
+    // The read can't say what this device holds, so it re-keys only what it
+    // holds: a vault only a removed device and others hold is switched onto
+    // it first.
+    if to_rekey
+        .iter()
+        .any(|id| !held_before.iter().any(|vault| vault.vault_id == *id))
+    {
+        bail!("{who}: a vault to re-key isn't held here; switch it onto this device first");
+    }
+    let mut remaining: Vec<&str> = options.keep.iter().map(String::as_str).collect();
+    remaining.push(who);
+    let rekeyed = rekey_for(&me, &to_rekey, &remaining, &names).await?;
+    let rekeyed_held = RekeyedHeld::of(&rekeyed);
+
+    // A run stopped part way isn't resumed here (the plan's unit tests
+    // drive that): the new account keys are stored once the old document's
+    // entries are written.
+    let new_account = account.replaced()?;
+    let new_key = FleetKey::generate()?;
+    let new_doc = me.node.create_doc().await?;
+    let new_ticket = me.node.share_doc(new_doc.clone(), true).await?;
+    let plan = match old_read.succession.plan_lost_or_stolen(
+        read_epoch(dir)?,
+        me.sync_keys.clone(),
+        read(dir, ENROLMENT_FILE)?,
+        my_key.clone(),
+        account,
+        recovery_code,
+        new_account.clone(),
+        survivors,
+        new_key.clone(),
+        new_ticket.into_bytes(),
+        rekeyed,
+        Vec::new(),
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return refused(&me, &error).await,
+    };
+
+    let new_public = new_account.public_keys();
+    let mut new = Fleet {
+        identity: new_public.identity,
+        recovery: new_public.recovery,
+        key: new_key,
+        doc: new_doc,
+        kept: Vec::new(),
+        last_sequence: None,
+    };
+    write_batch(&me, &mut new, plan.seal_new_doc(None, now_micros()?)?).await?;
+    let new_read = new.read(&me).await?;
+    let carried = old_read.succession.carry_over(
+        new_read.succession.clone(),
+        me.sync_keys.clone(),
+        Some(my_key),
+        held_before,
+        new.last_sequence,
+        now_micros()?,
+    )?;
+    write_batch(&me, &mut new, carried.sealed).await?;
+    let me_id = me.device_id().to_vec();
+    if old_read.removed.contains(&me_id) {
+        // A device the old identity key tombstoned has no word of its own
+        // in the old document to carry over: it says what it is afresh.
+        new.write(&me, info_record()).await?;
+    }
+    let old_batch = plan.seal_old_doc(old.last_sequence, now_micros()?)?;
+    write_batch(&me, &mut old, old_batch).await?;
+    write_whole(dir, ACCOUNT_FILE, &new_account.stored_form())?;
+    rekeyed_held.store(dir, who)?;
+    let mut removed: Vec<&str> = old_read
+        .devices
+        .iter()
+        .map(|device| names.device(&device.enrolment.device_id))
+        .filter(|name| *name != who && !options.keep.iter().any(|kept| kept == name))
+        .collect();
+    removed.sort_unstable();
+    println!(
+        "{who}: replaced the account keys epoch={} removed={}",
+        plan.epoch(),
+        removed.join(",")
+    );
+    let view = new.read(&me).await?;
+    store_fleet(dir, &new, plan.epoch())?;
+    print_view(who, &view, &names, &me_id);
+    let serving = RemoveOptions {
+        rendezvous: options.rendezvous,
+        awaiting: options.awaiting,
+        leak: false,
+        race_with: None,
+        written_off: &[],
+    };
+    serve(
+        &me,
+        dir,
+        &old,
+        &mut new,
+        plan.epoch(),
+        &names,
+        &serving,
+        None,
+    )
+    .await
+}
+
+/// Takes up the replacement account keys sealed for this device in `view`,
+/// read as the account `fleet` names, and stores them in place of the old:
+/// whether any opened.
+fn take_up(
+    dir: &Path,
+    me: &Device,
+    view: &FleetReadResult,
+    fleet: &Fleet,
+    vault_key: &Arc<DeviceVaultKey>,
+) -> Result<bool> {
+    let Some(keys) = view.succession.take_up_account_keys(
+        me.sync_keys.clone(),
+        vault_key.clone(),
+        fleet.identity.clone(),
+        fleet.recovery.clone(),
+    )?
+    else {
+        return Ok(false);
+    };
+    write_whole(dir, ACCOUNT_FILE, &keys.stored_form())?;
+    println!("{}: took up the account keys", me.name);
+    Ok(true)
 }
 
 /// A removal refused, said so: nothing was written.
@@ -892,22 +1198,45 @@ pub async fn follow(
         bail!("{who}: the successor's ticket is for another document");
     }
     println!("{who}: followed epoch={}", followed.epoch);
+    let identity = match &followed.new_identity {
+        Some(identity) => {
+            println!("{who}: follows new account keys");
+            identity.clone()
+        }
+        None => old.identity.clone(),
+    };
     let mut new = Fleet {
-        identity: old.identity.clone(),
+        identity,
+        recovery: old.recovery.clone(),
         key: followed.key.clone(),
         doc,
         kept: Vec::new(),
         last_sequence: None,
     };
     let me_id = me.device_id().to_vec();
+    // A device the old identity key tombstoned is carried for no vault.
+    let reinstated = old_read.removed.contains(&me_id);
+    let (identity, recovery) = (new.identity.clone(), new.recovery.clone());
     let new_read = read_until(&me, &mut new, &names, "the new document", |view| {
         view.epoch == Some(followed.epoch)
             && view.devices.iter().any(|d| d.enrolment.device_id == me_id)
             && view.vaults.len() + written_off.len() == old_read.vaults.len()
-            && view
-                .vaults
-                .iter()
-                .all(|v| !v.members.is_empty() || !v.carried.is_empty())
+            && (reinstated
+                || view
+                    .vaults
+                    .iter()
+                    .all(|v| !v.members.is_empty() || !v.carried.is_empty()))
+            && (locked
+                || followed.new_identity.is_none()
+                || view
+                    .succession
+                    .take_up_account_keys(
+                        me.sync_keys.clone(),
+                        my_key.clone(),
+                        identity.clone(),
+                        recovery.clone(),
+                    )
+                    .is_ok_and(|keys| keys.is_some()))
     })
     .await?;
     let carried = old_read.succession.carry_over(
@@ -922,6 +1251,13 @@ pub async fn follow(
         println!("{who}: not resealed {}", vault_named(vault));
     }
     write_batch(&me, &mut new, carried.sealed).await?;
+    if reinstated {
+        new.write(&me, info_record()).await?;
+    }
+    if followed.new_identity.is_some() && (locked || !take_up(dir, &me, &new_read, &new, &my_key)?)
+    {
+        println!("{who}: account keys not taken up");
+    }
     let view = new.read(&me).await?;
     store_opened(dir, who, &me, &view, (!locked).then_some(&my_key))?;
     store_fleet(dir, &new, followed.epoch)?;
@@ -980,6 +1316,13 @@ pub async fn unlock(dir: &Path) -> Result<()> {
     let mut fleet = Fleet::open(dir)?;
     fleet.open_doc(&me).await?;
     let view = fleet.read(&me).await?;
+    // Followed a replacement locked: the new account keys wait for it.
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    if account.public_keys().identity != fleet.identity
+        && !take_up(dir, &me, &view, &fleet, &my_key)?
+    {
+        println!("{who}: account keys not taken up");
+    }
     for vault in &VAULTS {
         match view
             .secrets
@@ -1093,6 +1436,7 @@ async fn use_leaked(
     let doc = me.node.join_doc(ticket, nothing_downloaded()).await?;
     let mut new = Fleet {
         identity: old.identity.clone(),
+        recovery: old.recovery.clone(),
         key,
         doc,
         kept: Vec::new(),

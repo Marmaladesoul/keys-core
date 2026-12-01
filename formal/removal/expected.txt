@@ -12,7 +12,14 @@
 # document, epoch, check, sealer and member as associated data; the follower
 # checks the successor names what opened; a fresh fleet key). The weakened
 # ones: `ratchet` derives the new fleet key from the old one; `base` drops
-# the sender's key (HPKE base mode); `nocheck` drops the follower's check.
+# the sender's key (HPKE base mode); `nocheck` drops the follower's check;
+# `oldkey` is Lost or Stolen without the recovery code: the replacement
+# counts under the old account key.
+#
+# The lost-* models are Lost or Stolen's world: the attacker holds the old
+# account identity key and everything the lost device held from the start.
+# Under `current` they are the recovery-signed path; a device that reads
+# only an old-key replacement is `oldkey`'s world.
 #
 # run.sh refuses a manifest that leaves out a model in removal/ under the
 # fleet transport with the `current` binding, repeats a run, or lists a run
@@ -38,3 +45,14 @@ secrecy       fleet ratchet - false true true true true
 # document of its own.
 authenticity  fleet base    - true
 authenticity  fleet nocheck - false
+
+lost-secrecy       fleet current    - true true true true
+lost-authenticity  fleet current    - true true
+lost-witness       fleet current    - false false false
+
+# What the old-key authority can't do: against a lost device holding the
+# old account key, it signs a replacement of its own, naming a document, key
+# and identity of its own, and remaining devices follow it and take up
+# account keys it sealed. The recovery key's signature is what it can't
+# make, which is why a recovery-signed replacement outranks.
+lost-authenticity  fleet oldkey     - false false

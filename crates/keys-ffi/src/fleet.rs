@@ -28,7 +28,8 @@ use keys_account::DeviceEnrolment;
 use keys_account::fleet::record::VAULT_ID_BYTES;
 use keys_account::fleet::{
     self, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, FleetRefused, FleetVault,
-    Holding, MemberState, RecordError, SealError, Setting, Tombstone, VaultEpoch, VaultLook,
+    Holding, MemberState, RecordError, ReplacementAuthority, SealError, Setting, Tombstone,
+    VaultEpoch, VaultLook,
 };
 use keys_account::statement::FleetKind;
 use keys_pairing as kp;
@@ -582,6 +583,9 @@ pub enum FleetRefusal {
     SelfPeer,
     /// An issued invite whose address isn't its writer's own endpoint.
     ForeignInvite,
+    /// A replacement of the account's keys that neither its recovery key
+    /// nor its identity key signed.
+    ReplacementNotAuthorised,
 }
 
 impl From<FleetRefused> for FleetRefusal {
@@ -600,6 +604,7 @@ impl From<FleetRefused> for FleetRefusal {
             FleetRefused::Unbound => Self::Unbound,
             FleetRefused::SelfPeer => Self::SelfPeer,
             FleetRefused::ForeignInvite => Self::ForeignInvite,
+            FleetRefused::ReplacementNotAuthorised => Self::ReplacementNotAuthorised,
         }
     }
 }
@@ -641,28 +646,73 @@ pub struct FleetReadResult {
     /// The epoch of the document the account moved on to, if it has: follow
     /// it with [`FleetSuccession::follow`].
     pub successor_epoch: Option<u64>,
+    /// The account's keys replaced from this document (Lost or Stolen), if
+    /// they have been: the highest, the recovery key's above the old
+    /// identity key's. Under the recovery key a device it names follows it
+    /// even if [`Self::removed`] lists it; one it doesn't name was removed.
+    pub replacement: Option<FleetReplacement>,
     /// This read, for removing a device and following the account on.
     pub succession: Arc<FleetSuccession>,
 }
 
+/// What authorised a replacement of the account's keys.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetReplacementAuthority {
+    /// The recovery key: it outranks any other, and reinstates the devices
+    /// it names.
+    Recovery,
+    /// The old identity key, without the recovery code: the lost device
+    /// holds it too, so it may have raced one of its own; it reinstates
+    /// nobody.
+    AccountKey,
+}
+
+impl From<ReplacementAuthority> for FleetReplacementAuthority {
+    fn from(authority: ReplacementAuthority) -> Self {
+        match authority {
+            ReplacementAuthority::Recovery => Self::Recovery,
+            ReplacementAuthority::AccountKey => Self::AccountKey,
+        }
+    }
+}
+
+/// The account's keys replaced (Lost or Stolen).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct FleetReplacement {
+    /// What authorised it.
+    pub authority: FleetReplacementAuthority,
+    /// The new document's fleet epoch.
+    pub epoch: u64,
+    /// The account's new identity key.
+    pub new_identity: Vec<u8>,
+    /// The device that ran it.
+    pub remover: Vec<u8>,
+    /// The devices that remain, the remover among them, ascending.
+    pub survivors: Vec<Vec<u8>>,
+}
+
 /// Reads fleet document `doc_id` of the account whose identity key is
-/// `account_identity`, from `entries`: what was fetched, and what was kept
-/// from the last read.
+/// `account_identity` and recovery key `account_recovery`, from `entries`:
+/// what was fetched, and what was kept from the last read.
 ///
 /// One entry's failure is that entry's: an entry whose author isn't 32
 /// bytes is refused ([`FleetRefusal::NotAnAuthor`]) and the rest are read.
 ///
 /// # Errors
-/// [`AccountFfiError::InvalidKeyLength`] if `account_identity` or `doc_id`
-/// isn't 32 bytes.
+/// [`AccountFfiError::InvalidKeyLength`] if `account_identity`,
+/// `account_recovery` or `doc_id` isn't 32 bytes.
 #[uniffi::export]
 pub fn read_fleet(
     account_identity: Vec<u8>,
+    account_recovery: Vec<u8>,
     fleet_key: Arc<FleetKey>,
     doc_id: Vec<u8>,
     entries: Vec<FleetEntryRecord>,
 ) -> Result<FleetReadResult, AccountFfiError> {
-    let identity = key32(&account_identity)?;
+    let account = fleet::AccountAnchor {
+        identity: key32(&account_identity)?,
+        recovery: key32(&account_recovery)?,
+    };
     let doc_id = key32(&doc_id)?;
     let mut not_authors = Vec::new();
     let mut readable = Vec::with_capacity(entries.len());
@@ -680,7 +730,7 @@ pub fn read_fleet(
             }),
         }
     }
-    let read = fleet::read_fleet(&identity, &fleet_key.inner, &doc_id, readable);
+    let read = fleet::read_fleet(&account, &fleet_key.inner, &doc_id, readable);
     let mut result = FleetReadResult::from_read(read, fleet_key);
     result.refused.extend(not_authors);
     Ok(result)
@@ -739,6 +789,17 @@ impl FleetReadResult {
                 .collect(),
             epoch: view.epoch,
             successor_epoch: view.successor.map(|successor| successor.epoch()),
+            replacement: view.replacing.as_ref().map(|replacement| FleetReplacement {
+                authority: replacement.authority().into(),
+                epoch: replacement.successor().epoch(),
+                new_identity: replacement.identity().to_vec(),
+                remover: replacement.remover().device_id().to_vec(),
+                survivors: replacement
+                    .survivors()
+                    .iter()
+                    .map(|id| id.to_vec())
+                    .collect(),
+            }),
             succession,
         }
     }

@@ -249,6 +249,7 @@ async fn play(case: FleetCase, world: &World) -> Result<()> {
             let other = generate_pairing_account()?.keys;
             let theirs = Fleet {
                 identity: other.public_keys().identity,
+                recovery: other.public_keys().recovery,
                 key: FleetKey::generate()?,
                 doc: fleet.doc.clone(),
             };
@@ -415,6 +416,7 @@ pub async fn run(case: FleetCase) -> Result<()> {
     // roster entry.
     let fleet = Fleet {
         identity: account.public_keys().identity,
+        recovery: account.public_keys().recovery,
         key: FleetKey::generate()?,
         doc: alice.device.node.create_doc().await?,
     };

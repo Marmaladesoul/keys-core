@@ -36,6 +36,7 @@ reduc forall k: aeadkey, a: bitstring, m: bitstring; adec(k, a, aenc(k, a, m)) =
 const infoTicket: bitstring.
 const infoKeyfile: bitstring.
 const infoSuccessor: bitstring.
+const infoAccountKeys: bitstring.
 
 (* ─── the fleet key, and a hash for the ratchet a weakening tries ─────── *)
 
@@ -66,3 +67,13 @@ fun successorBound(bitstring, bitstring, bitstring, spkey, spkey): bitstring [da
    sealer, member. *)
 fun vaultBound(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
 const nothingBound: bitstring.
+(* Lost or Stolen's replacement, signed by the recovery key: the document
+   it leaves, the new fleet epoch, the check, the new account identity and
+   the remover's enrolment. *)
+fun replacement(bitstring, bitstring, bitstring, spkey, bitstring): bitstring [data].
+(* The new account keys as sealed: its identity key and the recovery key it
+   is under. *)
+fun accountKeys(sigkey, spkey): bitstring [data].
+(* The associated data the sealed account keys bind: the new document, the
+   new identity, the sealer and the member. *)
+fun accountBound(bitstring, spkey, spkey, spkey): bitstring [data].
