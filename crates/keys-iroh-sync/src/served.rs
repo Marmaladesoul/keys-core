@@ -170,4 +170,3 @@ pub(crate) fn listen() -> ServedListener {
         task: AbortOnDropHandle::new(task),
     }
 }
-

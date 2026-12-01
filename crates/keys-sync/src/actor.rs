@@ -19,8 +19,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
@@ -615,15 +615,13 @@ impl SealedFleetWrite {
     }
 
     /// Writes it, once its sequence is on disk.
-    fn put<T: Transport>(self, transport: Arc<T>) -> impl Future<Output = Result<(), VerbError>> {
-        async move {
-            if !self.durable.await {
-                return Err(VerbError::StateUnwritable);
-            }
-            fleet::put(transport, self.doc, self.sealed, self.timeout)
-                .await
-                .map_err(write_failed)
+    async fn put<T: Transport>(self, transport: Arc<T>) -> Result<(), VerbError> {
+        if !self.durable.await {
+            return Err(VerbError::StateUnwritable);
         }
+        fleet::put(transport, self.doc, self.sealed, self.timeout)
+            .await
+            .map_err(write_failed)
     }
 }
 
@@ -2415,7 +2413,13 @@ impl<B: TransportBinder> Actor<B> {
         self.account
             .as_ref()
             .and_then(|account| account.read.as_ref())
-            .map(|(read, _)| read.view.vaults.iter().map(|vault| DocId(vault.doc_id)).collect())
+            .map(|(read, _)| {
+                read.view
+                    .vaults
+                    .iter()
+                    .map(|vault| DocId(vault.doc_id))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -2575,13 +2579,7 @@ impl<B: TransportBinder> Actor<B> {
                     return;
                 };
                 tokio::spawn(async move {
-                    let answer =
-                        match tokio::time::timeout(timeout, transport.share_ticket(doc)).await {
-                            Ok(Ok(ticket)) => Ok(ticket),
-                            Ok(Err(e)) => Err(VerbError::Transport(e)),
-                            Err(_) => Err(VerbError::Transport(TransportError::Failed)),
-                        };
-                    let _ = reply.send(answer);
+                    let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
                 });
             }
             Request::Orphans { reply } => {
@@ -2595,14 +2593,10 @@ impl<B: TransportBinder> Actor<B> {
                     .chain(self.fleet_doc())
                     .collect();
                 tokio::spawn(async move {
-                    let answer = match tokio::time::timeout(timeout, transport.list_docs()).await {
-                        Ok(Ok(docs)) => {
-                            Ok(docs.into_iter().filter(|d| !named.contains(d)).collect())
-                        }
-                        Ok(Err(e)) => Err(VerbError::Transport(e)),
-                        Err(_) => Err(VerbError::Transport(TransportError::Failed)),
-                    };
-                    let _ = reply.send(answer);
+                    let docs = answer(timeout, transport.list_docs()).await;
+                    let _ = reply.send(
+                        docs.map(|docs| docs.into_iter().filter(|d| !named.contains(d)).collect()),
+                    );
                 });
             }
             Request::CreateFleet { reply } => {
@@ -2624,7 +2618,7 @@ impl<B: TransportBinder> Actor<B> {
                     let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
                 });
             }
-            Request::WriteFleet { record, reply } => self.write_fleet(transport, *record, reply),
+            Request::WriteFleet { record, reply } => self.write_fleet(transport, &record, reply),
             Request::Release { vault, reply } => self.release(transport, vault, reply),
         }
     }
@@ -2634,10 +2628,10 @@ impl<B: TransportBinder> Actor<B> {
     fn write_fleet(
         &mut self,
         transport: Arc<B::Transport>,
-        record: AccountRecord,
+        record: &AccountRecord,
         reply: Reply<()>,
     ) {
-        let write = match self.seal_fleet(&record) {
+        let write = match self.seal_fleet(record) {
             Ok(sealed) => sealed.put(transport),
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -2736,7 +2730,12 @@ impl<B: TransportBinder> Actor<B> {
             .unwrap_or_default()
     }
 
-    fn release_written(&mut self, vault: &VaultId, entry: ContentHash, result: Result<(), VerbError>) {
+    fn release_written(
+        &mut self,
+        vault: &VaultId,
+        entry: ContentHash,
+        result: Result<(), VerbError>,
+    ) {
         let Some(pending) = self.releases.get_mut(vault).filter(|p| p.entry == entry) else {
             return;
         };
@@ -2818,8 +2817,8 @@ impl<B: TransportBinder> Actor<B> {
             .as_mut()
             .filter(|f| f.doc == config.doc)
             .ok_or(VerbError::NoAccount)?;
-        let sequence =
-            fleet::next(fleet_record.last_sequence, now_micros).ok_or(VerbError::SequenceExhausted)?;
+        let sequence = fleet::next(fleet_record.last_sequence, now_micros)
+            .ok_or(VerbError::SequenceExhausted)?;
         fleet_record.last_sequence = Some(sequence);
         let durable = Box::pin(self.made_durable());
         let sealed = fleet::seal(&config, &device, sequence, record).map_err(write_failed)?;

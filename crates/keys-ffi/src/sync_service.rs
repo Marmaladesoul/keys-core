@@ -677,10 +677,16 @@ impl SyncService {
     /// [`SyncVerbError::ReleaseUnseen`], [`SyncVerbError::ReleaseInFlight`],
     /// [`SyncVerbError::Superseded`], or another [`SyncVerbError`].
     pub async fn release_and_remove(&self, vault_id: String) -> Result<SyncRemoval, SyncVerbError> {
-        Ok(match self.inner.release_and_remove(self::vault_id(vault_id)?).await? {
-            ks::Removal::Done => SyncRemoval::Done,
-            ks::Removal::Pending => SyncRemoval::Pending,
-        })
+        Ok(
+            match self
+                .inner
+                .release_and_remove(self::vault_id(vault_id)?)
+                .await?
+            {
+                ks::Removal::Done => SyncRemoval::Done,
+                ks::Removal::Pending => SyncRemoval::Pending,
+            },
+        )
     }
 
     /// Vouches for `doc_id` as the vault's document on the client's word,

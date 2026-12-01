@@ -15,8 +15,8 @@ use keys_account::fleet::FleetRecord;
 use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load};
 use keys_sync::{
-    AccountPhase, AccountProblem, AuthorId, DocId, MAX_FLEET_ENTRIES, NodePhase,
-    Phase, PublishStatus, VerbError, WaitReason,
+    AccountPhase, AccountProblem, AuthorId, DocId, MAX_FLEET_ENTRIES, NodePhase, Phase,
+    PublishStatus, VerbError, WaitReason,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

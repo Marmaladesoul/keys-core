@@ -21,13 +21,12 @@ use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, FleetKey};
 use keys_sync::{
-    AccountConfig,
-    AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink,
-    FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId, NodeSecret,
-    PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver,
-    SyncService, Transport, TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine,
-    VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus,
-    VaultSyncWanted, Vouched, Writers,
+    AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef,
+    EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId,
+    NodeSecret, PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore,
+    SyncObserver, SyncService, Transport, TransportBinder, TransportError, TransportEvent,
+    Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider,
+    VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;

@@ -9,13 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Peer, config, devices_seen, enrol, fleet_key, tunables, until,
-    vault, wanted,
+    Account, Device, FakeNet, Peer, config, devices_seen, enrol, fleet_key, tunables, until, vault,
+    wanted,
 };
 use keys_account::fleet::{FleetRecord, MemberState};
-use keys_sync::{
-    ContentHash, DocId, NodeId, Phase, PublishStatus, Removal, VaultId, VerbError,
-};
+use keys_sync::{ContentHash, DocId, NodeId, Phase, PublishStatus, Removal, VaultId, VerbError};
 
 /// The account's id for the test vault.
 const FLEET_VAULT: [u8; 16] = [7; 16];
@@ -93,9 +91,11 @@ async fn syncing(p: &Pair, v: &VaultId) -> DocId {
 /// devices read it.
 async fn indexed(p: &Pair, doc: DocId, epoch: u64) {
     p.a.service
-        .write_fleet(FleetRecord::VaultEpoch(
-            p.account.vault_epoch(FLEET_VAULT, doc, epoch),
-        ))
+        .write_fleet(FleetRecord::VaultEpoch(p.account.vault_epoch(
+            FLEET_VAULT,
+            doc,
+            epoch,
+        )))
         .await
         .expect("epoch written");
     for peer in [&p.a, &p.b] {
@@ -114,7 +114,11 @@ async fn indexed(p: &Pair, doc: DocId, epoch: u64) {
 /// What `peer`'s fleet read says `device` holds of the test vault.
 fn state_of(peer: &Peer, device: &Device) -> Option<MemberState> {
     let read = peer.service.account_status().read?;
-    let vault = read.view.vaults.iter().find(|v| v.vault_id == FLEET_VAULT)?;
+    let vault = read
+        .view
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == FLEET_VAULT)?;
     vault
         .holdings
         .iter()
@@ -222,10 +226,7 @@ async fn only_a_fetch_of_the_release_by_another_current_device_counts() {
         net.report_served(p.da.author, other, b_endpoint);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(
-        asking.await.expect("joined"),
-        Err(VerbError::ReleaseUnseen)
-    );
+    assert_eq!(asking.await.expect("joined"), Err(VerbError::ReleaseUnseen));
     let node = a.node().expect("node");
     assert!(net.is_open(node, doc));
 }
@@ -276,7 +277,11 @@ async fn a_vault_the_fleet_doesnt_index_or_a_lone_device_is_refused() {
         .await
         .expect("desired");
     l.service
-        .write_fleet(FleetRecord::VaultEpoch(lone.vault_epoch(FLEET_VAULT, ldoc, 1)))
+        .write_fleet(FleetRecord::VaultEpoch(lone.vault_epoch(
+            FLEET_VAULT,
+            ldoc,
+            1,
+        )))
         .await
         .expect("epoch");
     until("the fleet to index the vault", || {

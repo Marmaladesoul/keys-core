@@ -26,9 +26,17 @@
 //! from the loop's save point, as a client's file-write funnel would; one
 //! that waits for the user is left waiting.
 //!
+//! `--index-vault` signs the vault's document into the account's index as
+//! its first epoch, with the account identity key the device holds.
+//! `--release` lets the vault go once it runs and the fleet indexes it: it
+//! asks the service to release and remove it, which returns only once
+//! another device has fetched the release, and then deletes the copy (the
+//! vault file, its mirror and `sync.doc`) and ends the run.
+//!
 //! Output is one line per event, for scenarios to grep: `serve: …` for what
 //! keyhole did, `activity: …` for the core's activity log, `status: …` and
-//! `node: …`, `account: …` and `serve: roster …` whenever those change.
+//! `node: …`, `account: …`, `fleet: …` (the vault in the account's index)
+//! and `serve: roster …` whenever those change.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,14 +45,15 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::{
-    DeviceSyncKeys, SyncActivity, SyncDirs, SyncIdentityError, SyncIdentityStore, SyncNodeStatus,
-    SyncPhase, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
-    SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
-    SyncVerbError, VaultSyncStatus,
+    DeviceSyncKeys, FleetRecordInput, PairingAccountKeys, SyncActivity, SyncDirs,
+    SyncIdentityError, SyncIdentityStore, SyncNodeStatus, SyncPhase, SyncService,
+    SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
+    SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
+    VaultSyncStatus,
 };
 
 use crate::Session;
-use crate::account::ENROLMENT_FILE;
+use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
 use crate::account::{DEVICE_SYNC_FILE, SECRET_FILE_MODE, read, write_secret};
 use crate::account_net::unhex;
 use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE};
@@ -60,6 +69,10 @@ const TEMP_DIR: &str = "sync-temp";
 const DOC_FILE: &str = "sync.doc";
 /// The id keyhole gives the one vault a device syncs.
 const VAULT_ID: &str = "keyhole-vault";
+/// The account's id for that vault, in the fleet document's index.
+const FLEET_VAULT_ID: [u8; 16] = *b"keyhole-vault-id";
+/// The epoch `--index-vault` signs the vault's document at.
+const INDEXED_EPOCH: u64 = 1;
 /// How often a run looks at its sentinel files, saves what is owed and
 /// reports a changed status.
 const TICK: Duration = Duration::from_millis(100);
@@ -94,6 +107,13 @@ pub struct Serve {
     pub diagnostic_log: Option<PathBuf>,
     pub password: String,
     pub keyfile: Option<Vec<u8>>,
+    /// Sign the vault's document into the account's index, as the vault's
+    /// first epoch, once the run has it.
+    pub index_vault: bool,
+    /// Let the vault go once it runs and the fleet indexes it: release it,
+    /// and on success delete the vault file, its mirror and `sync.doc`,
+    /// then end the run.
+    pub release: bool,
 }
 
 pub async fn run(serve: Serve) -> Result<()> {
@@ -161,6 +181,9 @@ pub async fn run(serve: Serve) -> Result<()> {
         }
     }
 
+    if serve.index_vault {
+        index_vault(&service, device).await?;
+    }
     let result = serve_until_stopped(&serve, &service).await;
     service.shutdown().await;
     println!("serve: stopped");
@@ -172,11 +195,9 @@ pub async fn run(serve: Serve) -> Result<()> {
 /// changed, until the stop file appears.
 async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()> {
     let mut session: Option<Session> = None;
-    let mut last_status = String::new();
-    let mut last_node = String::new();
-    let mut last_account = String::new();
-    let mut last_roster = None;
+    let mut reported = Reported::default();
     let mut last_held = None;
+    let mut released = false;
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
         match (&session, locked) {
@@ -226,27 +247,19 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
                 last_held = Some(held);
             }
         }
-        let status = describe(&service.status(VAULT_ID.to_owned())?);
-        if status != last_status {
-            println!("status: {status}");
-            last_status = status;
-        }
-        let node = describe_node(&service.node_status());
-        if node != last_node {
-            println!("node: {node}");
-            last_node = node;
-        }
-        let account = describe_account(service);
-        if account != last_account {
-            println!("account: {account}");
-            last_account = account;
-        }
-        let roster = roster_size(service);
-        if roster != last_roster {
-            if let Some(size) = roster {
-                println!("serve: roster {size}");
+        reported.print_changes(serve, service)?;
+        if serve.release
+            && !released
+            && matches!(
+                service.status(VAULT_ID.to_owned())?.phase,
+                SyncPhase::Running { .. }
+            )
+            && reported.fleet.starts_with("indexed")
+        {
+            if release(serve, service, &mut session).await? {
+                return Ok(());
             }
-            last_roster = roster;
+            released = true;
         }
         tokio::time::sleep(TICK).await;
     }
@@ -255,6 +268,77 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
         open.finish().await?;
     }
     Ok(())
+}
+
+/// What the run last printed of each line it prints when it changes.
+#[derive(Default)]
+struct Reported {
+    status: String,
+    node: String,
+    account: String,
+    roster: Option<usize>,
+    fleet: String,
+}
+
+impl Reported {
+    /// Prints each line whose value changed since it was last printed.
+    fn print_changes(&mut self, serve: &Serve, service: &SyncService) -> Result<()> {
+        let status = describe(&service.status(VAULT_ID.to_owned())?);
+        if status != self.status {
+            println!("status: {status}");
+            self.status = status;
+        }
+        let node = describe_node(&service.node_status());
+        if node != self.node {
+            println!("node: {node}");
+            self.node = node;
+        }
+        let account = describe_account(service);
+        if account != self.account {
+            println!("account: {account}");
+            self.account = account;
+        }
+        let roster = roster_size(service);
+        if roster != self.roster {
+            if let Some(size) = roster {
+                println!("serve: roster {size}");
+            }
+            self.roster = roster;
+        }
+        let fleet = describe_fleet_vault(serve, service)?;
+        if fleet != self.fleet {
+            println!("fleet: {fleet}");
+            self.fleet = fleet;
+        }
+        Ok(())
+    }
+}
+
+/// Lets the vault go through the core's `release_and_remove`, then deletes
+/// the copy: only once the call returns, so only once another device has
+/// fetched the release. Says whether the copy is gone; a refusal is
+/// printed and deletes nothing.
+async fn release(
+    serve: &Serve,
+    service: &SyncService,
+    session: &mut Option<Session>,
+) -> Result<bool> {
+    match service.release_and_remove(VAULT_ID.to_owned()).await {
+        Ok(removal) => {
+            println!("serve: released ({removal:?})");
+            if let Some(open) = session.take() {
+                service.detach_engine(VAULT_ID.to_owned())?;
+                open.finish().await?;
+            }
+            delete_copy(serve)?;
+            println!("serve: copy deleted");
+            Ok(true)
+        }
+        Err(error) => {
+            println!("serve: release refused ({error:?})");
+            Ok(false)
+        }
+    }
 }
 
 /// Adopts each changed KDF setting the core says to adopt without asking,
@@ -284,6 +368,61 @@ async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
             Err(error) => println!("serve: unasked kdf adoption failed ({error:?})"),
         }
     }
+    Ok(())
+}
+
+/// Signs the vault's document into the account's index at
+/// [`INDEXED_EPOCH`], with the account identity key the device holds.
+async fn index_vault(service: &SyncService, device: &Path) -> Result<()> {
+    let account = PairingAccountKeys::from_stored(read(device, ACCOUNT_FILE)?)?;
+    let doc = unhex(fs::read_to_string(device.join(DOC_FILE))?.trim())?;
+    let vault_epoch = account.sign_vault_epoch(FLEET_VAULT_ID.to_vec(), doc, INDEXED_EPOCH)?;
+    service
+        .write_fleet(FleetRecordInput::VaultEpoch { vault_epoch })
+        .await?;
+    println!("serve: vault indexed");
+    Ok(())
+}
+
+/// What the account's fleet read says of the vault on this run's
+/// document: `indexed epoch=<n> released=<devices that let it go>`, or
+/// `unindexed`.
+fn describe_fleet_vault(serve: &Serve, service: &SyncService) -> Result<String> {
+    let doc_file = serve.device.join(DOC_FILE);
+    let Some(doc) = fs::read_to_string(&doc_file)
+        .ok()
+        .map(|hex| unhex(hex.trim()))
+        .transpose()?
+    else {
+        return Ok("no document".to_owned());
+    };
+    let status = service.account_status();
+    let Some(vault) = status
+        .read
+        .as_ref()
+        .and_then(|read| read.vaults.iter().find(|vault| vault.doc_id == doc))
+    else {
+        return Ok("unindexed".to_owned());
+    };
+    let released = vault
+        .holdings
+        .iter()
+        .filter(|holding| {
+            holding.released && holding.epoch == vault.epoch && holding.doc_id == vault.doc_id
+        })
+        .count();
+    Ok(format!("indexed epoch={} released={released}", vault.epoch))
+}
+
+/// Deletes the device's copy of the vault, as a client does once a release
+/// is heard: the vault file, its mirror, and the document id it kept.
+fn delete_copy(serve: &Serve) -> Result<()> {
+    fs::remove_file(&serve.vault).with_context(|| format!("delete {}", serve.vault.display()))?;
+    let mirror = crate::mirror_dir_for(&serve.vault);
+    if mirror.exists() {
+        fs::remove_dir_all(&mirror).with_context(|| format!("delete {}", mirror.display()))?;
+    }
+    fs::remove_file(serve.device.join(DOC_FILE)).context("delete the vault's document id")?;
     Ok(())
 }
 
