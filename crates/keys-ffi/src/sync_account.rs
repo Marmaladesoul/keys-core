@@ -158,8 +158,9 @@ impl SyncService {
     ///
     /// # Errors
     /// [`SyncVerbError::NoAccount`], [`SyncVerbError::NotEnrolled`],
-    /// [`SyncVerbError::Unsealable`] if the record isn't this account's, or
-    /// another [`SyncVerbError`].
+    /// [`SyncVerbError::Unsealable`] if the record isn't this account's,
+    /// [`SyncVerbError::ReleaseInFlight`] for a holding of a vault whose
+    /// release is waiting to be heard, or another [`SyncVerbError`].
     pub async fn write_fleet(&self, record: FleetRecordInput) -> Result<(), SyncVerbError> {
         let identity = self
             .inner

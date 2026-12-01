@@ -590,6 +590,9 @@ struct PendingRelease {
     /// The vault's document when the release was written: a vault moved to
     /// another since isn't removed on its word.
     doc: DocId,
+    /// The vault's id in the fleet: the slot the release holds there, which
+    /// no other holding of this device's may take while it waits.
+    fleet_vault: keys_account::fleet::VaultId,
     /// The release's content hash: only a fetch of this very entry counts.
     entry: ContentHash,
     /// When it gives up, once the write has landed (`None` until then).
@@ -606,6 +609,12 @@ struct SealedFleetWrite {
     sealed: SealedRecord,
     durable: Pin<Box<dyn Future<Output = bool> + Send>>,
     timeout: std::time::Duration,
+    /// Ends once the write sealed before this one is done: writes land in
+    /// the order they were sealed, since the document keeps only the last
+    /// write in each of this device's slots, whatever its sequence.
+    after: Option<oneshot::Receiver<()>>,
+    /// Dropped once this write is done, which lets the next one go.
+    _done: oneshot::Sender<()>,
 }
 
 impl SealedFleetWrite {
@@ -616,6 +625,10 @@ impl SealedFleetWrite {
 
     /// Writes it, once its sequence is on disk.
     async fn put<T: Transport>(self, transport: Arc<T>) -> Result<(), VerbError> {
+        if let Some(earlier) = self.after {
+            // Done or abandoned, either way it no longer writes.
+            let _ = earlier.await;
+        }
         if !self.durable.await {
             return Err(VerbError::StateUnwritable);
         }
@@ -680,6 +693,8 @@ struct Actor<B: TransportBinder> {
     /// Releases written, or being written, and waiting for another device
     /// to fetch them.
     releases: BTreeMap<VaultId, PendingRelease>,
+    /// Ends once the last fleet write sealed is done.
+    last_fleet_write: Option<oneshot::Receiver<()>>,
     node_problems: BTreeSet<NodeProblem>,
     network_due: Option<Instant>,
     next_safety_tick: Instant,
@@ -726,6 +741,7 @@ impl<B: TransportBinder> Actor<B> {
             answers: Vec::new(),
             pairings: BTreeMap::new(),
             releases: BTreeMap::new(),
+            last_fleet_write: None,
             node_problems: BTreeSet::new(),
             network_due: None,
             next_safety_tick,
@@ -1167,13 +1183,7 @@ impl<B: TransportBinder> Actor<B> {
             }
             Input::Hint(hint) => self.hint(hint),
             Input::Forget { vault, peer } => self.forget(&vault, peer),
-            Input::Release { vault, reply } => {
-                if self.releases.contains_key(&vault) {
-                    let _ = reply.send(Err(VerbError::ReleaseInFlight));
-                } else {
-                    self.request(Request::Release { vault, reply });
-                }
-            }
+            Input::Release { vault, reply } => self.request(Request::Release { vault, reply }),
             Input::ReleaseWritten {
                 vault,
                 entry,
@@ -1345,6 +1355,11 @@ impl<B: TransportBinder> Actor<B> {
             }
             self.account = None;
             self.roster = None;
+            // A release was written to the account it leaves, and is heard
+            // only by that account's devices.
+            for (_, pending) in std::mem::take(&mut self.releases) {
+                let _ = pending.reply.send(Err(VerbError::Superseded));
+            }
             self.mark_all_dirty();
             // With no account named, what was kept stays, held for the
             // document it was kept for, so a client that briefly names none
@@ -1444,6 +1459,8 @@ impl<B: TransportBinder> Actor<B> {
             {
                 record.set_doc(Some(doc));
                 self.state_dirty = true;
+                // What was merged on the old document isn't on this one.
+                self.slot(&w.vault).memo.merged_copies.clear();
             }
             self.slot(&w.vault);
         }
@@ -1705,6 +1722,11 @@ impl<B: TransportBinder> Actor<B> {
         Ok(())
     }
 
+    /// Whether `tombstone` is kept already or there is room to keep it.
+    fn has_room_for(&self, tombstone: &Tombstone) -> bool {
+        self.state.tombstones.contains(tombstone) || self.state.tombstones.len() < MAX_TOMBSTONES
+    }
+
     fn remove(&mut self, vault: &VaultId, reply: Reply<Removal>) {
         // A pairing still running for the vault lets its document go.
         self.pairings.remove(vault);
@@ -1746,7 +1768,7 @@ impl<B: TransportBinder> Actor<B> {
             doc,
         };
         if !self.state.tombstones.contains(&tombstone) {
-            if self.state.tombstones.len() >= MAX_TOMBSTONES {
+            if !self.has_room_for(&tombstone) {
                 let _ = reply.send(Err(VerbError::TooManyRemovals));
                 return;
             }
@@ -2409,18 +2431,28 @@ impl<B: TransportBinder> Actor<B> {
     /// its current epoch: each has standing, so this device may publish to
     /// it before any peer's copy has merged there. Derived from each read,
     /// never stored: a document an epoch has moved on from loses it.
+    ///
+    /// A read that missed entries (incomplete, or too many to list) gives
+    /// none: an epoch that moved the vault on may be among those missed.
     fn standing_docs(&self) -> BTreeSet<DocId> {
+        self.standing().collect()
+    }
+
+    /// Whether `doc` has standing; see [`Self::standing_docs`].
+    fn has_standing(&self, doc: DocId) -> bool {
+        self.standing().any(|standing| standing == doc)
+    }
+
+    fn standing(&self) -> impl Iterator<Item = DocId> + '_ {
         self.account
             .as_ref()
-            .and_then(|account| account.read.as_ref())
-            .map(|(read, _)| {
-                read.view
-                    .vaults
-                    .iter()
-                    .map(|vault| DocId(vault.doc_id))
-                    .collect()
+            .filter(|account| {
+                !account.problems.contains(&AccountProblem::Incomplete)
+                    && !account.problems.contains(&AccountProblem::TooManyEntries)
             })
-            .unwrap_or_default()
+            .and_then(|account| account.read.as_ref())
+            .into_iter()
+            .flat_map(|(read, _)| read.view.vaults.iter().map(|vault| DocId(vault.doc_id)))
     }
 
     fn account_status(&self) -> AccountStatus {
@@ -2631,6 +2663,15 @@ impl<B: TransportBinder> Actor<B> {
         record: &AccountRecord,
         reply: Reply<()>,
     ) {
+        if let AccountRecord::Holding(holding) = record
+            && self
+                .releases
+                .values()
+                .any(|pending| pending.fleet_vault == holding.vault_id)
+        {
+            let _ = reply.send(Err(VerbError::ReleaseInFlight));
+            return;
+        }
         let write = match self.seal_fleet(record) {
             Ok(sealed) => sealed.put(transport),
             Err(e) => {
@@ -2658,12 +2699,13 @@ impl<B: TransportBinder> Actor<B> {
                 return;
             }
         };
-        let (doc, write) = write;
+        let (doc, fleet_vault, write) = write;
         let entry = write.entry();
         self.releases.insert(
             vault.clone(),
             PendingRelease {
                 doc,
+                fleet_vault,
                 entry,
                 deadline: None,
                 seen: false,
@@ -2686,8 +2728,12 @@ impl<B: TransportBinder> Actor<B> {
 
     /// The released holding of `vault`'s current epoch, sealed: the epoch
     /// the account's latest fleet read signs on the document the client's
-    /// list syncs it on. With the document it was sealed for.
-    fn seal_release(&mut self, vault: &VaultId) -> Result<(DocId, SealedFleetWrite), VerbError> {
+    /// list syncs it on. With the document it was sealed for and the
+    /// vault's id in the fleet.
+    fn seal_release(
+        &mut self,
+        vault: &VaultId,
+    ) -> Result<(DocId, keys_account::fleet::VaultId, SealedFleetWrite), VerbError> {
         let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
         let account = self.account.as_ref().ok_or(VerbError::NoAccount)?;
         let doc = self.wanted_doc(vault).ok_or(VerbError::NoDoc)?;
@@ -2701,6 +2747,15 @@ impl<B: TransportBinder> Actor<B> {
         if self.other_endpoints(&device).is_empty() {
             return Err(VerbError::NoOtherDevice);
         }
+        // Refused now, not once the release is heard: a release no removal
+        // follows would leave the fleet saying this device let go.
+        if !self.has_room_for(&Tombstone {
+            vault: vault.clone(),
+            doc,
+        }) {
+            return Err(VerbError::TooManyRemovals);
+        }
+        let fleet_vault = epoch.vault_id;
         let release = AccountRecord::Holding(Holding {
             vault_id: epoch.vault_id,
             epoch: epoch.epoch,
@@ -2710,7 +2765,7 @@ impl<B: TransportBinder> Actor<B> {
             peer_heads: Vec::new(),
             released: true,
         });
-        Ok((doc, self.seal_fleet(&release)?))
+        Ok((doc, fleet_vault, self.seal_fleet(&release)?))
     }
 
     /// The endpoints of the account's current devices other than `me`, by
@@ -2777,6 +2832,12 @@ impl<B: TransportBinder> Actor<B> {
         let Some(pending) = self.releases.remove(vault) else {
             return;
         };
+        // A caller that stopped waiting isn't told the vault went, so it
+        // doesn't go: the client still syncs it, with the release standing
+        // until the client writes a fresh holding.
+        if pending.reply.is_closed() {
+            return;
+        }
         if self.wanted_doc(vault) == Some(pending.doc) {
             self.remove(vault, pending.reply);
         } else {
@@ -2822,11 +2883,14 @@ impl<B: TransportBinder> Actor<B> {
         fleet_record.last_sequence = Some(sequence);
         let durable = Box::pin(self.made_durable());
         let sealed = fleet::seal(&config, &device, sequence, record).map_err(write_failed)?;
+        let (done, next) = oneshot::channel();
         Ok(SealedFleetWrite {
             doc: config.doc,
             sealed,
             durable,
             timeout: self.config.tunables.transport_call_timeout,
+            after: self.last_fleet_write.replace(next),
+            _done: done,
         })
     }
 
@@ -3095,7 +3159,7 @@ impl<B: TransportBinder> Actor<B> {
             return;
         };
         let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
-        let standing = self.standing_docs().contains(&doc);
+        let standing = self.has_standing(doc);
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
         let latest_vouch = attached.map_or_else(Arc::default, |a| Arc::clone(&a.latest_vouch));
@@ -3536,10 +3600,12 @@ impl<B: TransportBinder> Actor<B> {
             last_round_ok_at_ms: slot.last_round_ok_at_ms,
             last_merged_at_ms: slot.last_merged_at_ms,
             own_copy: record.and_then(|r| r.own_head.as_ref()).map(|own| own.copy),
+            // Nothing is claimed while a merge waits for the engine's save.
             merged_copies: slot
                 .memo
                 .merged_copies
                 .iter()
+                .filter(|_| slot.hold.is_none())
                 .filter(|(device, _)| {
                     self.roster.as_deref().is_some_and(|roster| {
                         roster.devices().iter().any(|d| d.device_id() == device.0)

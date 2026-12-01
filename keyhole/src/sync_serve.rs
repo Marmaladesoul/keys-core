@@ -254,7 +254,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
                 service.status(VAULT_ID.to_owned())?.phase,
                 SyncPhase::Running { .. }
             )
-            && reported.fleet.starts_with("indexed")
+            && matches!(reported.fleet, Some(FleetVault::Indexed { .. }))
         {
             if release(serve, service, &mut session).await? {
                 return Ok(());
@@ -277,7 +277,7 @@ struct Reported {
     node: String,
     account: String,
     roster: Option<usize>,
-    fleet: String,
+    fleet: Option<FleetVault>,
 }
 
 impl Reported {
@@ -305,10 +305,10 @@ impl Reported {
             }
             self.roster = roster;
         }
-        let fleet = describe_fleet_vault(serve, service)?;
-        if fleet != self.fleet {
+        let fleet = fleet_vault(serve, service)?;
+        if Some(fleet) != self.fleet {
             println!("fleet: {fleet}");
-            self.fleet = fleet;
+            self.fleet = Some(fleet);
         }
         Ok(())
     }
@@ -384,17 +384,37 @@ async fn index_vault(service: &SyncService, device: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What the account's fleet read says of the vault on this run's
-/// document: `indexed epoch=<n> released=<devices that let it go>`, or
-/// `unindexed`.
-fn describe_fleet_vault(serve: &Serve, service: &SyncService) -> Result<String> {
+/// What the account's fleet read says of the vault on this run's document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FleetVault {
+    /// The run holds no document for the vault.
+    NoDocument,
+    /// No epoch names the document.
+    Unindexed,
+    /// An epoch names it; `released` devices let it go at that epoch.
+    Indexed { epoch: u64, released: usize },
+}
+
+impl std::fmt::Display for FleetVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDocument => write!(f, "no document"),
+            Self::Unindexed => write!(f, "unindexed"),
+            Self::Indexed { epoch, released } => {
+                write!(f, "indexed epoch={epoch} released={released}")
+            }
+        }
+    }
+}
+
+fn fleet_vault(serve: &Serve, service: &SyncService) -> Result<FleetVault> {
     let doc_file = serve.device.join(DOC_FILE);
     let Some(doc) = fs::read_to_string(&doc_file)
         .ok()
         .map(|hex| unhex(hex.trim()))
         .transpose()?
     else {
-        return Ok("no document".to_owned());
+        return Ok(FleetVault::NoDocument);
     };
     let status = service.account_status();
     let Some(vault) = status
@@ -402,7 +422,7 @@ fn describe_fleet_vault(serve: &Serve, service: &SyncService) -> Result<String> 
         .as_ref()
         .and_then(|read| read.vaults.iter().find(|vault| vault.doc_id == doc))
     else {
-        return Ok("unindexed".to_owned());
+        return Ok(FleetVault::Unindexed);
     };
     let released = vault
         .holdings
@@ -411,7 +431,10 @@ fn describe_fleet_vault(serve: &Serve, service: &SyncService) -> Result<String> 
             holding.released && holding.epoch == vault.epoch && holding.doc_id == vault.doc_id
         })
         .count();
-    Ok(format!("indexed epoch={} released={released}", vault.epoch))
+    Ok(FleetVault::Indexed {
+        epoch: vault.epoch,
+        released,
+    })
 }
 
 /// Deletes the device's copy of the vault, as a client does once a release

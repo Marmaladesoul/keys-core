@@ -234,7 +234,8 @@ pub struct VaultSyncStatus {
     /// device id. A holding's peer heads. Learned again from each device's
     /// head on the first round after a restart, so a device can be missing
     /// for a moment; that says only that this device doesn't yet claim its
-    /// copy.
+    /// copy. Empty while a merge waits for the engine to save it, so a
+    /// holding never claims a copy this device's file doesn't have yet.
     pub merged_copies: Vec<(DeviceId, ContentHash)>,
 }
 

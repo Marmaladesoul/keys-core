@@ -289,11 +289,13 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Writes `record` to the fleet document as this device's: signed with
     /// its signing key at its next sequence there, and sealed under the
-    /// fleet key.
+    /// fleet key. This device's writes land in the order they were made.
     ///
     /// # Errors
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
-    /// [`VerbError::Unsealable`], [`VerbError::SequenceExhausted`], or the
+    /// [`VerbError::Unsealable`], [`VerbError::SequenceExhausted`],
+    /// [`VerbError::ReleaseInFlight`] (a holding of a vault whose release is
+    /// waiting to be heard: it would take the release's place), or the
     /// transport's.
     pub async fn write_fleet(&self, record: FleetRecord) -> Result<(), VerbError> {
         self.ask(|reply| Input::WriteFleet {
@@ -373,13 +375,23 @@ impl<B: TransportBinder> SyncService<B> {
     /// device that has the release serves it to the others, so other
     /// devices learn it even once this one is gone.
     ///
+    /// While it waits, [`Self::write_fleet`] refuses a holding of the vault,
+    /// which would take the release's place; once it returns `Ok`, write no
+    /// holding of the vault again. A caller that stops waiting (its future
+    /// dropped) cancels the removal, not the release: the vault keeps
+    /// syncing, so write a fresh holding to say this device still has it.
+    /// The same goes after an error once the release may have been written
+    /// ([`VerbError::ReleaseUnseen`], [`VerbError::Superseded`], or a
+    /// transport timeout on the write, which may still land).
+    ///
     /// # Errors
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
     /// [`VerbError::NoDoc`], [`VerbError::NotInFleet`],
-    /// [`VerbError::NoOtherDevice`], [`VerbError::ReleaseInFlight`],
-    /// [`VerbError::ReleaseUnseen`], [`VerbError::Superseded`] (the vault
-    /// was removed or moved to another document meanwhile), or the
-    /// fleet write's.
+    /// [`VerbError::NoOtherDevice`], [`VerbError::TooManyRemovals`],
+    /// [`VerbError::ReleaseInFlight`], [`VerbError::ReleaseUnseen`],
+    /// [`VerbError::Superseded`] (the vault was removed or moved to another
+    /// document meanwhile, or another account was named), or the fleet
+    /// write's.
     pub async fn release_and_remove(&self, vault: VaultId) -> Result<Removal, VerbError> {
         self.ask(|reply| Input::Release { vault, reply }).await
     }

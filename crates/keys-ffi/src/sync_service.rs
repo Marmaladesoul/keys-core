@@ -671,11 +671,18 @@ impl SyncService {
     /// afresh, so asking again after `ReleaseUnseen` waits for a fetch of
     /// the new one.
     ///
+    /// While it waits, `write_fleet` refuses a holding of the vault
+    /// (`ReleaseInFlight`); after `Ok`, write none again. If the call is
+    /// cancelled, or fails once the release may be written (`ReleaseUnseen`,
+    /// `Superseded`, a transport timeout), the vault keeps syncing: write a
+    /// fresh holding to say this device still has it.
+    ///
     /// # Errors
     /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index
     /// (use `remove`), [`SyncVerbError::NoOtherDevice`],
-    /// [`SyncVerbError::ReleaseUnseen`], [`SyncVerbError::ReleaseInFlight`],
-    /// [`SyncVerbError::Superseded`], or another [`SyncVerbError`].
+    /// [`SyncVerbError::TooManyRemovals`], [`SyncVerbError::ReleaseUnseen`],
+    /// [`SyncVerbError::ReleaseInFlight`], [`SyncVerbError::Superseded`], or
+    /// another [`SyncVerbError`].
     pub async fn release_and_remove(&self, vault_id: String) -> Result<SyncRemoval, SyncVerbError> {
         Ok(
             match self

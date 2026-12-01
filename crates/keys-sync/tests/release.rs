@@ -12,7 +12,7 @@ use common::{
     Account, Device, FakeNet, Peer, config, devices_seen, enrol, fleet_key, tunables, until, vault,
     wanted,
 };
-use keys_account::fleet::{FleetRecord, MemberState};
+use keys_account::fleet::{FleetRecord, Holding, MemberState};
 use keys_sync::{ContentHash, DocId, NodeId, Phase, PublishStatus, Removal, VaultId, VerbError};
 
 /// The account's id for the test vault.
@@ -205,12 +205,14 @@ async fn only_a_fetch_of_the_release_by_another_current_device_counts() {
     indexed(&p, doc, 1).await;
     p.b.service.shutdown().await;
 
+    let before = net.hashes_by(p.fleet, p.da.author);
     let a = Arc::new(p.a);
     let asking = {
         let a = Arc::clone(&a);
         let v = v.clone();
         tokio::spawn(async move { a.service.release_and_remove(v).await })
     };
+    let mut saw_release = false;
     // Its own endpoint, a stranger's, and another device's fetch of other
     // content: none of them is a current device hearing the release.
     let stranger = NodeId([9; 32]);
@@ -220,6 +222,7 @@ async fn only_a_fetch_of_the_release_by_another_current_device_counts() {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
     while tokio::time::Instant::now() < deadline {
         for author_hash in net.hashes_by(p.fleet, p.da.author) {
+            saw_release |= !before.contains(&author_hash);
             net.report_served(p.da.author, author_hash, stranger);
             net.report_served(p.da.author, author_hash, own);
         }
@@ -227,8 +230,126 @@ async fn only_a_fetch_of_the_release_by_another_current_device_counts() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(asking.await.expect("joined"), Err(VerbError::ReleaseUnseen));
+    assert!(
+        saw_release,
+        "the release was fetched by others while it waited"
+    );
     let node = a.node().expect("node");
     assert!(net.is_open(node, doc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_of_an_earlier_release_doesnt_count() {
+    let net = FakeNet::default();
+    let mut tuned = tunables();
+    tuned.release_seen_deadline = Duration::from_millis(400);
+    let p = pair(&net, tuned).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v).await;
+    indexed(&p, doc, 1).await;
+    p.b.service.shutdown().await;
+    assert_eq!(
+        p.a.service.release_and_remove(v.clone()).await,
+        Err(VerbError::ReleaseUnseen)
+    );
+
+    // b fetching what a wrote up to the first release, the release among
+    // it, says nothing about the second.
+    let earlier = net.hashes_by(p.fleet, p.da.author);
+    let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
+    let a = Arc::new(p.a);
+    let asking = {
+        let a = Arc::clone(&a);
+        let v = v.clone();
+        tokio::spawn(async move { a.service.release_and_remove(v).await })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while tokio::time::Instant::now() < deadline {
+        for hash in &earlier {
+            net.report_served(p.da.author, *hash, b_endpoint);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(asking.await.expect("joined"), Err(VerbError::ReleaseUnseen));
+    assert!(net.is_open(a.node().expect("node"), doc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_release_keeps_its_place_until_its_account_goes() {
+    let net = FakeNet::default();
+    let mut tuned = tunables();
+    tuned.release_seen_deadline = Duration::from_secs(5);
+    let p = pair(&net, tuned).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v).await;
+    indexed(&p, doc, 1).await;
+    p.b.service.shutdown().await;
+
+    let before = net.entries_by(p.fleet, p.da.author);
+    let a = Arc::new(p.a);
+    let asking = {
+        let a = Arc::clone(&a);
+        let v = v.clone();
+        tokio::spawn(async move { a.service.release_and_remove(v).await })
+    };
+    until("the release to be written", || {
+        net.entries_by(p.fleet, p.da.author) > before
+    })
+    .await;
+    // A holding of the vault would take the release's place in the fleet.
+    let holding = FleetRecord::Holding(Holding {
+        vault_id: FLEET_VAULT,
+        epoch: 1,
+        doc_id: doc.0,
+        has_secrets: false,
+        own_head: None,
+        peer_heads: Vec::new(),
+        released: false,
+    });
+    assert_eq!(
+        a.service.write_fleet(holding).await,
+        Err(VerbError::ReleaseInFlight)
+    );
+    // Naming no account leaves the account the release was written to.
+    a.service.set_account(None).await.expect("no account");
+    assert_eq!(asking.await.expect("joined"), Err(VerbError::Superseded));
+    assert!(net.is_open(a.node().expect("node"), doc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_stops_waiting_keeps_the_vault() {
+    let net = FakeNet::default();
+    let mut tuned = tunables();
+    tuned.release_seen_deadline = Duration::from_secs(5);
+    let p = pair(&net, tuned).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v).await;
+    indexed(&p, doc, 1).await;
+    p.b.service.shutdown().await;
+
+    let before = net.hashes_by(p.fleet, p.da.author);
+    let a = Arc::new(p.a);
+    let asking = {
+        let a = Arc::clone(&a);
+        let v = v.clone();
+        tokio::spawn(async move { a.service.release_and_remove(v).await })
+    };
+    until("the release to be written", || {
+        net.hashes_by(p.fleet, p.da.author)
+            .iter()
+            .any(|h| !before.contains(h))
+    })
+    .await;
+    asking.abort();
+    let _ = asking.await;
+    // b fetches the release only once nobody is waiting on it.
+    let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
+    for hash in net.hashes_by(p.fleet, p.da.author) {
+        net.report_served(p.da.author, hash, b_endpoint);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(net.is_open(a.node().expect("node"), doc));
+    assert!(matches!(a.status(&v).phase, Phase::Running { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
