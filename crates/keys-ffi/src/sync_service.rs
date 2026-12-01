@@ -328,10 +328,12 @@ pub struct VaultSyncStatus {
     /// The copy this device's own head names, once it has published one:
     /// a holding's `own_head`.
     pub own_copy: Option<Vec<u8>>,
-    /// What this device has merged from each current device, ascending by
-    /// device id: a holding's `peer_heads`. A device can be missing for a
-    /// moment after a restart, until its head is read again.
-    pub merged_copies: Vec<PeerHead>,
+    /// What this device has merged from each current device since it
+    /// started, ascending by device id: a holding's `peer_heads`. A device
+    /// is missing until a head of its is merged in this run (after a
+    /// restart, until it publishes again). `None` while a merge waits for
+    /// the engine to save it: write no holding from it then.
+    pub merged_copies: Option<Vec<PeerHead>>,
 }
 
 /// Where the node is.
@@ -1194,14 +1196,15 @@ impl From<ks::VaultSyncStatus> for VaultSyncStatus {
             last_round_ok_at_ms: s.last_round_ok_at_ms,
             last_merged_at_ms: s.last_merged_at_ms,
             own_copy: s.own_copy.map(|copy| copy.0.to_vec()),
-            merged_copies: s
-                .merged_copies
-                .into_iter()
-                .map(|(device, copy)| PeerHead {
-                    device_id: device.0.to_vec(),
-                    head_hash: copy.0.to_vec(),
-                })
-                .collect(),
+            merged_copies: s.merged_copies.map(|copies| {
+                copies
+                    .into_iter()
+                    .map(|(device, copy)| PeerHead {
+                        device_id: device.0.to_vec(),
+                        head_hash: copy.0.to_vec(),
+                    })
+                    .collect()
+            }),
         }
     }
 }

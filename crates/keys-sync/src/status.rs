@@ -229,14 +229,15 @@ pub struct VaultSyncStatus {
     /// The copy this device's own head names, once it has published one
     /// on the vault's document: a holding's own head.
     pub own_copy: Option<ContentHash>,
-    /// What this device has merged from each current device: the copy
-    /// that device's last accepted head names, in ascending order of
-    /// device id. A holding's peer heads. Learned again from each device's
-    /// head on the first round after a restart, so a device can be missing
-    /// for a moment; that says only that this device doesn't yet claim its
-    /// copy. Empty while a merge waits for the engine to save it, so a
-    /// holding never claims a copy this device's file doesn't have yet.
-    pub merged_copies: Vec<(DeviceId, ContentHash)>,
+    /// What this device has merged from each current device since it
+    /// started: the copy that device's last accepted head names, in
+    /// ascending order of device id. A holding's peer heads. A device is
+    /// missing until a head of its is merged in this run (so after a
+    /// restart, until it publishes again), which says only that this device
+    /// doesn't claim its copy yet. `None` while a merge waits for the
+    /// engine to save it: nothing can be claimed then, so write no holding
+    /// from it until it says something again.
+    pub merged_copies: Option<Vec<(DeviceId, ContentHash)>>,
 }
 
 impl VaultSyncStatus {
@@ -252,7 +253,7 @@ impl VaultSyncStatus {
             last_round_ok_at_ms: None,
             last_merged_at_ms: None,
             own_copy: None,
-            merged_copies: Vec::new(),
+            merged_copies: Some(Vec::new()),
         }
     }
 }

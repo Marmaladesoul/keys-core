@@ -95,11 +95,11 @@ pub(crate) struct RoundMemo {
     /// read for it again until it is vouched again or a hint says the file
     /// may have changed.
     pub(crate) publish_mismatch: Option<ContentHash>,
-    /// The copy each device's last accepted head names: what this device
-    /// has merged from it. Learned again from each device's head on the
-    /// first round after a restart, so it needs no place in the state
-    /// file; until then a device is missing from it, which says only that
-    /// this device hasn't said it has that device's copy.
+    /// The copy each device's last accepted head names, for each head
+    /// merged since this device started: what it has merged from that
+    /// device. Kept in memory only: a head accepted before a restart may
+    /// have been merged into a file the engine never saved, so it isn't
+    /// claimed again until that device's next head is merged.
     pub(crate) merged_copies: BTreeMap<DeviceId, ContentHash>,
 }
 
@@ -765,11 +765,6 @@ async fn pull<T: Transport>(
         if last.is_none_or(|last| head.sequence >= last) {
             // The device's current copy; an older head put back isn't.
             peer_copies.insert(copy_hash);
-        }
-        if last == Some(head.sequence) && report.memo.parked.get(&device) != Some(&head.sequence) {
-            // The copy last accepted from it, met again (after a restart,
-            // say).
-            report.memo.merged_copies.insert(device, copy_hash);
         }
         if last.is_some_and(|last| head.sequence <= last)
             || report.memo.parked.get(&device) == Some(&head.sequence)

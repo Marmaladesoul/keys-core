@@ -13,7 +13,9 @@ use common::{
     wanted,
 };
 use keys_account::fleet::{FleetRecord, Holding, MemberState};
-use keys_sync::{ContentHash, DocId, NodeId, Phase, PublishStatus, Removal, VaultId, VerbError};
+use keys_sync::{
+    ContentHash, DocId, MergeStatus, NodeId, Phase, PublishStatus, Removal, VaultId, VerbError,
+};
 
 /// The account's id for the test vault.
 const FLEET_VAULT: [u8; 16] = [7; 16];
@@ -170,6 +172,31 @@ async fn a_release_is_heard_before_the_vault_goes() {
         .expect("a's holding");
     assert_eq!((release.epoch, release.doc_id), (1, doc.0));
     assert!(!release.has_secrets && release.own_head.is_none() && release.peer_heads.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_whose_sync_is_switched_off_can_still_be_let_go() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v).await;
+    indexed(&p, doc, 1).await;
+    let switched_off = keys_sync::VaultSyncWanted {
+        enabled: false,
+        ..wanted(&v, Some(doc))
+    };
+    p.a.service
+        .set_desired(vec![switched_off])
+        .await
+        .expect("desired");
+    assert_eq!(
+        p.a.service.release_and_remove(v.clone()).await,
+        Ok(Removal::Done)
+    );
+    until("b to read a's release", || {
+        state_of(&p.b, &p.da) == Some(MemberState::Released)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -502,11 +529,12 @@ async fn status_says_what_this_device_has_merged_from_each_device() {
     })
     .await;
     until("b to report a's copy", || {
-        p.b.status(&v).merged_copies == vec![(p.da.id(), copy)]
+        p.b.status(&v).merged_copies == Some(vec![(p.da.id(), copy)])
     })
     .await;
 
-    // Learned again from a's head after a relaunch.
+    // After a relaunch b claims nothing it merged before: that merge may
+    // never have reached its file. It claims a's next copy once merged.
     p.b.service.shutdown().await;
     let b = p.b.relaunch();
     b.service
@@ -517,9 +545,24 @@ async fn status_says_what_this_device_has_merged_from_each_device() {
         .set_desired(vec![wanted(&v, Some(doc))])
         .await
         .expect("desired");
-    let _engine = b.unlock(&v).await;
-    until("b to report a's copy again", || {
-        b.status(&v).merged_copies == vec![(p.da.id(), copy)]
+    let engine_b = b.unlock(&v).await;
+    until("b to run again", || {
+        matches!(b.status(&v).phase, Phase::Running { .. })
+    })
+    .await;
+    assert_eq!(b.status(&v).merged_copies, Some(Vec::new()));
+    // a's next copy is saved once a has merged what b's relaunch offered.
+    until("a to settle", || {
+        let a = p.a.status(&v);
+        a.merge == MergeStatus::UpToDate && a.merged_copies.is_some()
+    })
+    .await;
+    let engine_a = p.a.unlock(&v).await;
+    engine_a.save(b"two");
+    p.a.offers(doc, b"two").await;
+    until("b to merge a's next copy", || engine_b.ingest_count() == 1).await;
+    until("b to report a's next copy", || {
+        b.status(&v).merged_copies == Some(vec![(p.da.id(), ContentHash::of(b"two"))])
     })
     .await;
 }

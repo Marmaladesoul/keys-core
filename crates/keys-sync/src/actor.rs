@@ -604,6 +604,10 @@ struct PendingRelease {
     /// counts.
     entry: ContentHash,
     phase: ReleasePhase,
+    /// The devices that said they hold it, kept until one of them counts:
+    /// one that isn't a current device by this device's roster now may be
+    /// once a read brings the roster up to date.
+    holders: BTreeSet<NodeId>,
     reply: Reply<Removal>,
     /// The task that writes the release and then asks the other devices;
     /// dropped (so stopped) with the pending release.
@@ -1739,20 +1743,10 @@ impl<B: TransportBinder> Actor<B> {
         Ok(())
     }
 
-    /// Whether `tombstone` is kept already or there is room to keep it.
-    fn has_room_for(&self, tombstone: &Tombstone) -> bool {
-        self.state.tombstones.contains(tombstone) || self.state.tombstones.len() < MAX_TOMBSTONES
-    }
-
-    fn remove(&mut self, vault: &VaultId, reply: Reply<Removal>) {
-        // A pairing still running for the vault lets its document go.
-        self.pairings.remove(vault);
-        // So does a release still waiting to be heard.
-        if let Some(pending) = self.releases.remove(vault) {
-            let _ = pending.reply.send(Err(VerbError::Superseded));
-        }
-        let doc = self
-            .desired
+    /// The document `vault` is on, whether or not its sync is switched on:
+    /// the client's list's, else the record's, else the one its slot runs.
+    fn vault_doc(&self, vault: &VaultId) -> Option<DocId> {
+        self.desired
             .as_ref()
             .and_then(|d| d.get(vault))
             .and_then(|w| w.doc)
@@ -1767,7 +1761,29 @@ impl<B: TransportBinder> Actor<B> {
                     | SlotPhase::Removing(doc),
                 ) => Some(doc),
                 _ => None,
-            });
+            })
+    }
+
+    /// Whether `tombstone` is kept already or there is room to keep it,
+    /// with a place held for each other vault whose release waits.
+    fn has_room_for(&self, tombstone: &Tombstone) -> bool {
+        let held = self
+            .releases
+            .keys()
+            .filter(|vault| **vault != tombstone.vault)
+            .count();
+        self.state.tombstones.contains(tombstone)
+            || self.state.tombstones.len() + held < MAX_TOMBSTONES
+    }
+
+    fn remove(&mut self, vault: &VaultId, reply: Reply<Removal>) {
+        // A pairing still running for the vault lets its document go.
+        self.pairings.remove(vault);
+        // So does a release still waiting to be heard.
+        if let Some(pending) = self.releases.remove(vault) {
+            let _ = pending.reply.send(Err(VerbError::Superseded));
+        }
+        let doc = self.vault_doc(vault);
         if let Some(desired) = self.desired.as_mut() {
             desired.remove(vault);
         }
@@ -2093,6 +2109,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     fn timer(&mut self, now: Instant) {
+        self.hear_releases();
         self.expire_releases(now);
         if self.network_due.is_some_and(|at| at <= now) {
             self.network_due = None;
@@ -2457,6 +2474,11 @@ impl<B: TransportBinder> Actor<B> {
     ///
     /// A read that missed entries (incomplete, or too many to list) gives
     /// none: an epoch that moved the vault on may be among those missed.
+    ///
+    /// Standing is the document's, not the vault's: the core can't tell
+    /// which of the account's vaults a local vault is, so it trusts the
+    /// client's list to put each vault on its own document, as
+    /// `establish` does.
     fn standing_docs(&self) -> BTreeSet<DocId> {
         self.standing().collect()
     }
@@ -2764,6 +2786,7 @@ impl<B: TransportBinder> Actor<B> {
                 fleet_vault,
                 entry,
                 phase: ReleasePhase::Writing,
+                holders: BTreeSet::new(),
                 reply,
                 _task: task,
             },
@@ -2771,8 +2794,8 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The released holding of `vault`'s current epoch, sealed: the epoch
-    /// the account's latest fleet read signs on the document the client's
-    /// list syncs it on. With the document it was sealed for, the vault's id
+    /// the account's latest complete fleet read signs on the vault's
+    /// document, its sync switched on or off. With the document it was sealed for, the vault's id
     /// in the fleet, and the other current devices to ask.
     fn seal_release(
         &mut self,
@@ -2788,7 +2811,7 @@ impl<B: TransportBinder> Actor<B> {
     > {
         let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
         self.account.as_ref().ok_or(VerbError::NoAccount)?;
-        let doc = self.wanted_doc(vault).ok_or(VerbError::NoDoc)?;
+        let doc = self.vault_doc(vault).ok_or(VerbError::NoDoc)?;
         let read = self.complete_read().ok_or(VerbError::FleetUnread)?;
         let epoch = read
             .view
@@ -2859,24 +2882,42 @@ impl<B: TransportBinder> Actor<B> {
         };
     }
 
-    /// `peer` says its store holds the release `entry` of `vault` whole: if
-    /// it is still another current device, the release has been heard.
+    /// `peer` says its store holds the release `entry` of `vault` whole.
     fn release_held(&mut self, vault: &VaultId, entry: ContentHash, peer: NodeId) {
+        let Some(pending) = self
+            .releases
+            .get_mut(vault)
+            .filter(|p| p.entry == entry && matches!(p.phase, ReleasePhase::Asking { .. }))
+        else {
+            return;
+        };
+        pending.holders.insert(peer);
+        self.hear_releases();
+    }
+
+    /// Each release a current device other than this one says it holds
+    /// has been heard. Checked as answers come and on every pass, so an
+    /// answer from a device the roster names only after a later read
+    /// counts once it does.
+    fn hear_releases(&mut self) {
         let Some((_, device)) = self.enrolled() else {
             return;
         };
-        let current = self.other_endpoints(&device).contains(&peer);
-        let asking = self
+        let current = self.other_endpoints(&device);
+        let heard: Vec<VaultId> = self
             .releases
-            .get(vault)
-            .is_some_and(|p| p.entry == entry && matches!(p.phase, ReleasePhase::Asking { .. }));
-        if current && asking {
-            self.finish_release(vault);
+            .iter()
+            .filter(|(_, p)| p.holders.iter().any(|holder| current.contains(holder)))
+            .map(|(vault, _)| vault.clone())
+            .collect();
+        for vault in heard {
+            self.finish_release(&vault);
         }
     }
 
     /// The release of `vault` was heard: remove the vault, unless it has
-    /// moved to another document since.
+    /// moved to another document since (switching its sync off isn't a
+    /// move).
     fn finish_release(&mut self, vault: &VaultId) {
         let Some(pending) = self.releases.remove(vault) else {
             return;
@@ -2887,7 +2928,7 @@ impl<B: TransportBinder> Actor<B> {
         if pending.reply.is_closed() {
             return;
         }
-        if self.wanted_doc(vault) == Some(pending.doc) {
+        if self.vault_doc(vault) == Some(pending.doc) {
             self.remove(vault, pending.reply);
         } else {
             let _ = pending.reply.send(Err(VerbError::Superseded));
@@ -3659,18 +3700,18 @@ impl<B: TransportBinder> Actor<B> {
             last_merged_at_ms: slot.last_merged_at_ms,
             own_copy: record.and_then(|r| r.own_head.as_ref()).map(|own| own.copy),
             // Nothing is claimed while a merge waits for the engine's save.
-            merged_copies: slot
-                .memo
-                .merged_copies
-                .iter()
-                .filter(|_| slot.hold.is_none())
-                .filter(|(device, _)| {
-                    self.roster.as_deref().is_some_and(|roster| {
-                        roster.devices().iter().any(|d| d.device_id() == device.0)
+            merged_copies: slot.hold.is_none().then(|| {
+                slot.memo
+                    .merged_copies
+                    .iter()
+                    .filter(|(device, _)| {
+                        self.roster.as_deref().is_some_and(|roster| {
+                            roster.devices().iter().any(|d| d.device_id() == device.0)
+                        })
                     })
-                })
-                .map(|(device, copy)| (*device, *copy))
-                .collect(),
+                    .map(|(device, copy)| (*device, *copy))
+                    .collect()
+            }),
         }
     }
 }
@@ -3686,8 +3727,6 @@ fn answer_all(waiters: Vec<Reply<()>>) {
     }
 }
 
-/// A transport call's answer for a verb: its own error, or a timeout as a
-/// failure.
 /// Asks each of `peers` whether its store holds `entry` whole, asking a
 /// peer again `retry` after it couldn't be reached or stopped answering,
 /// and calls `held` with each that says it does, as it says so; whether it
