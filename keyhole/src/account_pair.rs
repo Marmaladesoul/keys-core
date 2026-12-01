@@ -43,7 +43,7 @@ use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
     PairingAccountKeys, PairingCredentials, PairingDeviceKeys, PairingDevicePublicKeys,
     PairingDisplaySheet, PairingSession, PairingTypeSheet, fleet_entry_max_bytes,
-    fleet_entry_to_fetch, generate_pairing_account, read_fleet,
+    fleet_entry_to_fetch, generate_pairing_account, pairing_policy, read_fleet,
 };
 
 use crate::account::{
@@ -99,6 +99,11 @@ const SCRIPTED_TIME: u64 = 1;
 
 /// Pairing between one account's devices.
 pub(crate) const DEVICE: PairingTransportKind = PairingTransportKind::Device;
+
+/// How output names each side of Add Device: the one handing over, and the
+/// one joining.
+pub(crate) const TRUSTED: &str = "trusted";
+pub(crate) const NEW: &str = "new";
 
 // ─── one device, kept in a directory ────────────────────────────────────────
 
@@ -708,7 +713,10 @@ pub(crate) async fn receive_bundle(
     } = verified;
     stream.allow_session_frames();
     if shows_code {
-        session.open_opening(link.peer_endpoint_id(), stream.receive(WAIT_MS).await?)?;
+        // Waited for as long as a client waits: a fresh dialler makes the
+        // account before it opens.
+        let wait = pairing_policy().run_timeout_ms;
+        session.open_opening(link.peer_endpoint_id(), stream.receive(wait).await?)?;
         println!("{who}: opened opening");
     }
     stream
@@ -729,7 +737,8 @@ pub(crate) async fn receive_bundle(
 
 /// Add Device on the side already in the account, which finds the new
 /// device: dials it and hands over. Returns the new device's enrolment and
-/// the link. `flipped`: the new device shows the code and this one types it.
+/// the pairing, for the caller to hold. `flipped`: the new device shows the
+/// code and this one types it.
 pub(crate) async fn pair_in(
     node: &impl PairingNode,
     rendezvous: &Path,
@@ -737,27 +746,27 @@ pub(crate) async fn pair_in(
     account: Arc<PairingAccountKeys>,
     fleet_key: Arc<FleetKey>,
     ticket: String,
-) -> Result<(Vec<u8>, Arc<PairingLink>)> {
+) -> Result<(Vec<u8>, Verified)> {
     let shows_code = !flipped;
-    let (_, target) = find(rendezvous, "trusted").await?;
-    let verified = dial(node, rendezvous, "trusted", target, shows_code).await?;
-    let enrolment = hand_over(&verified, "trusted", shows_code, account, fleet_key, ticket).await?;
-    Ok((enrolment, verified.link))
+    let (_, target) = find(rendezvous, TRUSTED).await?;
+    let verified = dial(node, rendezvous, TRUSTED, target, shows_code).await?;
+    let enrolment = hand_over(&verified, TRUSTED, shows_code, account, fleet_key, ticket).await?;
+    Ok((enrolment, verified))
 }
 
 /// Add Device on the new device, which advertises itself: waits to be
-/// dialled and opens the bundle. Returns it with the link. `flipped`: this
-/// device shows the code.
+/// dialled and opens the bundle. Returns it with the pairing, for the
+/// caller to hold. `flipped`: this device shows the code.
 pub(crate) async fn pair_into(
     node: &impl PairingNode,
     rendezvous: &Path,
     flipped: bool,
     public_keys: PairingDevicePublicKeys,
     author: Vec<u8>,
-) -> Result<(keys_ffi::PairingBundleReceived, Arc<PairingLink>)> {
-    let verified = await_dial(node, rendezvous, "new", flipped, false).await?;
-    let bundle = receive_bundle(&verified, node, "new", flipped, public_keys, author).await?;
-    Ok((bundle, verified.link))
+) -> Result<(keys_ffi::PairingBundleReceived, Verified)> {
+    let verified = await_dial(node, rendezvous, NEW, flipped, false).await?;
+    let bundle = receive_bundle(&verified, node, NEW, flipped, public_keys, author).await?;
+    Ok((bundle, verified))
 }
 
 fn verified(end: RunEnd, link: Arc<PairingLink>) -> Result<Verified> {

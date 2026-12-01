@@ -1386,7 +1386,7 @@ enum Command {
         fresh: Option<String>,
         /// Open the Add Device sheet, meeting the other device in this
         /// rendezvous.
-        #[arg(long, conflicts_with_all = ["join_account", "add_device"])]
+        #[arg(long, conflicts_with_all = ["join_account", "add_device", "flipped"])]
         sheet: Option<PathBuf>,
         /// With `--sheet`: the person acted on this device, so it dials the
         /// other and types the code it shows.

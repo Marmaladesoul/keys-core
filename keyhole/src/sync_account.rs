@@ -47,9 +47,9 @@ use crate::account::{
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
-    DEVICE, FLEET_DOC_FILE, FLEET_KEY_FILE, NEW_PLATFORM, PAIRED_FLEET_DEVICES, PairingNode,
-    TRUSTED_PLATFORM, Verified, await_dial, device_public_keys, dial, enrolment_record, find,
-    hand_over, info_record, name_record, receive_bundle,
+    DEVICE, FLEET_DOC_FILE, FLEET_KEY_FILE, NEW, NEW_PLATFORM, PAIRED_FLEET_DEVICES, PairingNode,
+    TRUSTED, TRUSTED_PLATFORM, Verified, await_dial, device_public_keys, dial, enrolment_record,
+    find, hand_over, info_record, name_record, pair_in, receive_bundle,
 };
 use crate::pairing::hex;
 
@@ -215,7 +215,7 @@ async fn join(
     flipped: bool,
 ) -> Result<Verified> {
     let node = service.account_node().await?;
-    let verified = await_dial(node.as_ref(), rendezvous, "new", flipped, false).await?;
+    let verified = await_dial(node.as_ref(), rendezvous, NEW, flipped, false).await?;
     join_from(service, dir, name, &verified, flipped).await?;
     Ok(verified)
 }
@@ -236,7 +236,7 @@ async fn join_from(
     let bundle = receive_bundle(
         verified,
         node.as_ref(),
-        "new",
+        NEW,
         shows_code,
         public_keys,
         node.author_id(),
@@ -277,11 +277,20 @@ async fn add_device(
     rendezvous: &Path,
     flipped: bool,
 ) -> Result<Verified> {
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
+    let ticket = service.share_fleet().await?;
     let node = service.account_node().await?;
-    let shows_code = !flipped;
-    let (_, target) = find(rendezvous, "trusted").await?;
-    let verified = dial(node.as_ref(), rendezvous, "trusted", target, shows_code).await?;
-    hand_over_into_fleet(service, dir, &verified, shows_code).await?;
+    let (enrolment, verified) = pair_in(
+        node.as_ref(),
+        rendezvous,
+        flipped,
+        account,
+        fleet_key,
+        ticket,
+    )
+    .await?;
+    write_enrolment(service, enrolment).await?;
     Ok(verified)
 }
 
@@ -298,9 +307,14 @@ async fn hand_over_into_fleet(
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
     let ticket = service.share_fleet().await?;
-    let enrolment = hand_over(verified, "trusted", shows_code, account, fleet_key, ticket).await?;
+    let enrolment = hand_over(verified, TRUSTED, shows_code, account, fleet_key, ticket).await?;
+    write_enrolment(service, enrolment).await
+}
+
+/// Writes the enrolment a pairing produced for the other device.
+async fn write_enrolment(service: &SyncService, enrolment: Vec<u8>) -> Result<()> {
     service.write_fleet(enrolment_record(enrolment)).await?;
-    println!("trusted: wrote enrolment");
+    println!("{TRUSTED}: wrote enrolment");
     Ok(())
 }
 
@@ -343,19 +357,19 @@ async fn pair_sheet(
             Ok(None)
         }
         (None, false) => {
-            let verified = dial(node.as_ref(), rendezvous, "trusted", target, false).await?;
+            let verified = dial(node.as_ref(), rendezvous, TRUSTED, target, false).await?;
             hand_over_into_fleet(service, dir, &verified, false).await?;
             Ok(Some(verified))
         }
         (Some(name), true) => {
-            let verified = dial(node.as_ref(), rendezvous, "new", target, false).await?;
+            let verified = dial(node.as_ref(), rendezvous, NEW, target, false).await?;
             join_from(service, dir, name, &verified, false).await?;
             Ok(Some(verified))
         }
         (Some(name), false) => {
             // Neither is set up: the account is made only now the code has
             // verified, while the other device waits for the opening.
-            let verified = dial(node.as_ref(), rendezvous, "trusted", target, false).await?;
+            let verified = dial(node.as_ref(), rendezvous, TRUSTED, target, false).await?;
             create(service, dir, name).await?;
             hand_over_into_fleet(service, dir, &verified, false).await?;
             Ok(Some(verified))
@@ -365,7 +379,7 @@ async fn pair_sheet(
 
 /// How a sheet's output names this device before the roles are known.
 fn side(fresh: Option<&str>) -> &'static str {
-    if fresh.is_some() { "new" } else { "trusted" }
+    if fresh.is_some() { NEW } else { TRUSTED }
 }
 
 /// Waits until the service's read of the fleet holds both paired devices,

@@ -64,8 +64,10 @@ stop b
 awk '/^trusted: verified kind=device$/ { v = 1 } /^serve: account created$/ { exit !v }' \
     "$WORK/a.out" || { echo "FAIL: A made the account before the code verified"; dump; exit 1; }
 never b "^serve: account created$"
+code="$(cat "$ROOM/code")"
+[ -n "$code" ] || { echo "FAIL: no code was shown"; exit 1; }
 for who in a b; do
-    never "$who" "$(cat "$ROOM/code")"
+    never "$who" "$code"
 done
 echo "ok: two fresh devices, the dialler made the account after the code"
 
