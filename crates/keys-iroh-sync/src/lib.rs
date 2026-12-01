@@ -62,8 +62,9 @@ pub use pairing::{
     PairingIncomingRun, PairingInvite, PairingInviteListener, PairingInviteRecord,
     PairingIssuedInvite, PairingKnockAnswer, PairingLink, PairingListener, PairingParsedLink,
     PairingRole, PairingRunStream, PairingTarget, PairingTransportError, PairingTransportKind,
-    PairingTxtEntry, SEND_TIMEOUT, pairing_advertised_device, pairing_parse_link,
-    pairing_sanitize_display_name, pairing_target_from_advertisement,
+    PairingTxtEntry, SEND_TIMEOUT, pairing_advertised_device, pairing_device_kind_from_token,
+    pairing_device_kind_token, pairing_parse_link, pairing_sanitize_display_name,
+    pairing_target_from_advertisement,
 };
 pub use policy::DownloadPolicy;
 pub use sync_transport::{IrohBinder, IrohTransport};

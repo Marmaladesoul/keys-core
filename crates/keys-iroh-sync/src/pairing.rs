@@ -270,11 +270,27 @@ pub enum PairingDeviceKind {
 }
 
 impl PairingDeviceKind {
-    /// The kind's name as an advertisement carries it, for logs and tests.
+    /// The kind's name as an advertisement carries it.
     #[must_use]
     pub fn token(self) -> &'static str {
         DeviceKind::from(self).token()
     }
+}
+
+/// The kind's name as an advertisement carries it: the stable spelling to
+/// store a device's kind under elsewhere (a fleet entry's platform, say).
+#[uniffi::export]
+#[must_use]
+pub fn pairing_device_kind_token(kind: PairingDeviceKind) -> String {
+    kind.token().to_owned()
+}
+
+/// The kind a token names, ignoring ASCII case; `Other` for one this build
+/// doesn't know.
+#[uniffi::export]
+#[must_use]
+pub fn pairing_device_kind_from_token(token: String) -> PairingDeviceKind {
+    DeviceKind::from_token(&token).into()
 }
 
 impl From<DeviceKind> for PairingDeviceKind {
@@ -2596,6 +2612,24 @@ mod tests {
 
     /// A kind for tests the claims don't matter to.
     const ANY_KIND: PairingDeviceKind = PairingDeviceKind::Other;
+
+    #[test]
+    fn a_kind_round_trips_through_its_token() {
+        for kind in DeviceKind::ALL.map(PairingDeviceKind::from) {
+            assert_eq!(
+                pairing_device_kind_from_token(pairing_device_kind_token(kind)),
+                kind
+            );
+        }
+        assert_eq!(
+            pairing_device_kind_from_token("MAC-MINI".to_owned()),
+            PairingDeviceKind::MacMini
+        );
+        assert_eq!(
+            pairing_device_kind_from_token("macos".to_owned()),
+            PairingDeviceKind::Other
+        );
+    }
 
     #[tokio::test]
     async fn an_advertisement_states_the_node_and_its_claims() {
