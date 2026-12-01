@@ -226,6 +226,16 @@ pub struct VaultSyncStatus {
     pub last_round_ok_at_ms: Option<u64>,
     /// When a peer's copy last merged.
     pub last_merged_at_ms: Option<u64>,
+    /// The copy this device's own head names, once it has published one
+    /// on the vault's document: a holding's own head.
+    pub own_copy: Option<ContentHash>,
+    /// What this device has merged from each current device: the copy
+    /// that device's last accepted head names, in ascending order of
+    /// device id. A holding's peer heads. Learned again from each device's
+    /// head on the first round after a restart, so a device can be missing
+    /// for a moment; that says only that this device doesn't yet claim its
+    /// copy.
+    pub merged_copies: Vec<(DeviceId, ContentHash)>,
 }
 
 impl VaultSyncStatus {
@@ -240,6 +250,8 @@ impl VaultSyncStatus {
             problems: Vec::new(),
             last_round_ok_at_ms: None,
             last_merged_at_ms: None,
+            own_copy: None,
+            merged_copies: Vec::new(),
         }
     }
 }

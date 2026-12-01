@@ -21,6 +21,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::broadcast;
+
 use futures_util::StreamExt;
 use iroh::{PublicKey, SecretKey};
 use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEvent};
@@ -143,16 +145,37 @@ impl TransportBinder for IrohBinder {
             })?),
             None => None,
         };
+        let served = forward_served(&node, events.clone());
         Ok(Arc::new(IrohTransport {
             node_id: NodeId(node.endpoint_id_bytes()),
             author: AuthorId(*author.as_bytes()),
             node,
             events,
             pumps: Mutex::new(HashMap::new()),
+            _served: served,
             #[cfg(feature = "test-hooks")]
             _peers: peers,
         }))
     }
+}
+
+/// Forwards each blob `node` serves in full to the core, as
+/// [`TransportEvent::ContentServed`], for as long as the handle lives. A
+/// report the forwarder fell behind on is lost; reports are hints.
+fn forward_served(node: &IrohNode, sink: EventSink) -> AbortOnDropHandle<()> {
+    let mut served = node.served();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            match served.recv().await {
+                Ok(content) => sink.send(TransportEvent::ContentServed {
+                    hash: ContentHash(*content.hash.as_bytes()),
+                    peer: NodeId(*content.peer.as_bytes()),
+                }),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }))
 }
 
 /// A bound node, driven by the core.
@@ -163,6 +186,8 @@ pub struct IrohTransport {
     events: EventSink,
     /// The task forwarding each open doc's events; dropping one stops it.
     pumps: Mutex<HashMap<NamespaceId, AbortOnDropHandle<()>>>,
+    /// The task forwarding what the node served.
+    _served: AbortOnDropHandle<()>,
     #[cfg(feature = "test-hooks")]
     _peers: Option<AbortOnDropHandle<()>>,
 }
@@ -724,6 +749,43 @@ mod tests {
             b.transport.fetch(doc, by_a, hash, copy.len() as u64).await,
             Ok(copy)
         );
+    }
+
+    /// A peer's fetch of a blob in full reaches the serving node's core,
+    /// naming the blob and the peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_blob_served_in_full_reaches_the_core_naming_the_peer() {
+        let (mut a, b, doc) = shared().await;
+        let copy = b"a record's bytes".to_vec();
+        let hash = a
+            .transport
+            .set_entry(doc, COPY.to_vec(), copy.clone())
+            .await
+            .expect("write");
+        until_listed(&b.transport, doc, a.transport.author_id(), COPY, hash).await;
+        let by_a = EntryRef {
+            author: a.transport.author_id(),
+            key: COPY.to_vec(),
+        };
+        assert_eq!(
+            b.transport.fetch(doc, by_a, hash, copy.len() as u64).await,
+            Ok(copy)
+        );
+        let peer = b.transport.node_id();
+        tokio::time::timeout(ARRIVAL, async {
+            loop {
+                if let Some(TransportEvent::ContentServed {
+                    hash: served,
+                    peer: by,
+                }) = a.events.recv().await
+                {
+                    assert_eq!((served, by), (hash, peer));
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("a's core to hear the blob was served");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

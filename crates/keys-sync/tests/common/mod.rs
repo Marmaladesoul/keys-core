@@ -16,10 +16,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use keys_account::fleet::{FleetRecord, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
-use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys};
+use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, FleetKey};
 use keys_sync::{
+    AccountConfig,
     AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink,
     FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId, NodeSecret,
     PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver,
@@ -142,6 +144,12 @@ impl Account {
         self.keys.public_keys().recovery
     }
 
+    /// The account's statement that `vault`'s epoch `epoch` syncs through
+    /// `doc`.
+    pub fn vault_epoch(&self, vault: [u8; 16], doc: DocId, epoch: u64) -> VaultEpoch {
+        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch)
+    }
+
     pub fn roster(&self, devices: &[&Arc<Device>]) -> Roster {
         let forms: Vec<[u8; keys_account::enrolment::ENROLMENT_BYTES]> =
             devices.iter().map(|d| d.enrolment.to_bytes()).collect();
@@ -205,6 +213,8 @@ struct NetState {
     /// Content a fetch waits on forever, as when its only holder never
     /// answers.
     hung: BTreeSet<ContentHash>,
+    /// The node each author writes from, as last bound.
+    writers: BTreeMap<AuthorId, NodeId>,
 }
 
 #[derive(Clone, Default)]
@@ -246,6 +256,22 @@ impl FakeNet {
             });
         }
         hash
+    }
+
+    /// Tells the node `author` writes from, if bound, that `peer` fetched
+    /// `hash` from it in full.
+    pub fn report_served(&self, author: AuthorId, hash: ContentHash, peer: NodeId) {
+        let sink = {
+            let net = lock(&self.0);
+            net.writers
+                .get(&author)
+                .and_then(|node| net.nodes.get(node))
+                .filter(|n| n.bound)
+                .and_then(|n| n.sink.clone())
+        };
+        if let Some(sink) = sink {
+            sink.send(TransportEvent::ContentServed { hash, peer });
+        }
     }
 
     /// `device` publishes `copy` as its head number `sequence`.
@@ -298,6 +324,17 @@ impl FakeNet {
                 .get(&(author, VAULT_HEAD_KEY.to_vec()))?
                 .hash,
         )
+    }
+
+    /// The content each of `author`'s entries in `doc` names.
+    pub fn hashes_by(&self, doc: DocId, author: AuthorId) -> Vec<ContentHash> {
+        let net = lock(&self.0);
+        net.docs.get(&doc).map_or_else(Vec::new, |d| {
+            d.iter()
+                .filter(|((a, _), _)| *a == author)
+                .map(|(_, e)| e.hash)
+                .collect()
+        })
     }
 
     pub fn entries_by(&self, doc: DocId, author: AuthorId) -> usize {
@@ -417,6 +454,9 @@ impl FakeNet {
 pub struct FakeBinder {
     net: FakeNet,
     author: AuthorId,
+    /// The endpoint the device is enrolled with: what a node it fetches
+    /// from sees its connection authenticate as.
+    endpoint: NodeId,
     pub binds: Arc<AtomicUsize>,
 }
 
@@ -441,6 +481,7 @@ impl TransportBinder for FakeBinder {
     ) -> impl Future<Output = Result<Arc<FakeTransport>, TransportError>> + Send {
         let net = self.net.clone();
         let author = self.author;
+        let endpoint = self.endpoint;
         let binds = Arc::clone(&self.binds);
         async move {
             let faults = net.faults(author);
@@ -454,12 +495,14 @@ impl TransportBinder for FakeBinder {
                 entry.sink = Some(events);
                 entry.bound = true;
                 entry.open.clear();
+                state.writers.insert(author, node);
             }
             binds.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(FakeTransport {
                 net,
                 node,
                 author,
+                endpoint,
                 faults,
             }))
         }
@@ -470,6 +513,7 @@ pub struct FakeTransport {
     net: FakeNet,
     node: NodeId,
     author: AuthorId,
+    endpoint: NodeId,
     faults: Arc<Faults>,
 }
 
@@ -675,6 +719,9 @@ impl Transport for FakeTransport {
         {
             *last ^= 1;
         }
+        // The writer served it: its node hears so, naming this device by
+        // the endpoint it is enrolled with.
+        self.net.report_served(entry.author, hash, self.endpoint);
         Ok(blob)
     }
 
@@ -1115,6 +1162,7 @@ impl Peer {
         let binder = FakeBinder {
             net: parts.net.clone(),
             author: parts.device.author,
+            endpoint: NodeId(parts.device.enrolment.endpoint_id()),
             binds: Arc::clone(&parts.binds),
         };
         let service = Arc::new(SyncService::start(config, host, binder));
@@ -1202,4 +1250,38 @@ impl Peer {
             tokio::time::sleep(POLL).await;
         }
     }
+}
+
+// ---- the account's fleet document ----------------------------------------
+
+pub fn config(account: &Account, key: &Arc<FleetKey>, doc: DocId) -> AccountConfig {
+    AccountConfig {
+        identity: account.identity(),
+        recovery: account.recovery(),
+        fleet_key: Arc::clone(key),
+        doc,
+    }
+}
+
+pub fn fleet_key() -> Arc<FleetKey> {
+    Arc::new(FleetKey::generate().expect("rng"))
+}
+
+/// Waits until `peer`'s fleet read lists `count` devices.
+pub async fn devices_seen(peer: &Peer, count: usize) {
+    until("the fleet to list the devices", || {
+        peer.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.devices.len() == count)
+    })
+    .await;
+}
+
+/// `peer` writes `device`'s enrolment to the fleet document.
+pub async fn enrol(peer: &Peer, device: &Device) {
+    peer.service
+        .write_fleet(FleetRecord::Enrolment(device.enrolment))
+        .await
+        .expect("enrolment written");
 }

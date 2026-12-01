@@ -8,44 +8,16 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use common::{Account, Device, FakeNet, Peer, until, vault, wanted};
+use common::{
+    Account, Device, FakeNet, Peer, config, devices_seen, enrol, fleet_key, until, vault, wanted,
+};
 use keys_account::fleet::FleetRecord;
 use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load};
 use keys_sync::{
-    AccountConfig, AccountPhase, AccountProblem, AuthorId, DocId, MAX_FLEET_ENTRIES, NodePhase,
+    AccountPhase, AccountProblem, AuthorId, DocId, MAX_FLEET_ENTRIES, NodePhase,
     Phase, PublishStatus, VerbError, WaitReason,
 };
-
-fn config(account: &Account, key: &Arc<FleetKey>, doc: DocId) -> AccountConfig {
-    AccountConfig {
-        identity: account.identity(),
-        recovery: account.recovery(),
-        fleet_key: Arc::clone(key),
-        doc,
-    }
-}
-
-fn fleet_key() -> Arc<FleetKey> {
-    Arc::new(FleetKey::generate().expect("rng"))
-}
-
-async fn devices_seen(peer: &Peer, count: usize) {
-    until("the fleet to list the devices", || {
-        peer.service
-            .account_status()
-            .read
-            .is_some_and(|r| r.view.devices.len() == count)
-    })
-    .await;
-}
-
-async fn enrol(peer: &Peer, device: &Device) {
-    peer.service
-        .write_fleet(FleetRecord::Enrolment(device.enrolment))
-        .await
-        .expect("enrolment written");
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_roster_comes_from_the_fleet_document() {

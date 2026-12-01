@@ -50,7 +50,7 @@ use std::time::Duration;
 
 use keys_account::fleet::{
     AccountAnchor, FleetEntry, FleetRead, FleetRecord, FleetRefused, MAX_SEALED_BYTES,
-    fleet_entry_to_fetch, read_fleet, seal_record,
+    SealedRecord, fleet_entry_to_fetch, read_fleet, seal_record,
 };
 use keys_account::next_sequence;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
@@ -421,20 +421,27 @@ pub(crate) fn next(previous: Option<u64>, now_micros: u64) -> Option<u64> {
     next_sequence(previous, now_micros)
 }
 
-/// Seals `record` at `sequence` and writes it under this node's author.
-pub(crate) async fn write<T: Transport>(
-    transport: Arc<T>,
-    config: AccountConfig,
-    device: Arc<DeviceSyncKeys>,
+/// Seals `record` at `sequence` as this device's, under the fleet key.
+pub(crate) fn seal(
+    config: &AccountConfig,
+    device: &DeviceSyncKeys,
     sequence: u64,
-    record: FleetRecord,
+    record: &FleetRecord,
+) -> Result<SealedRecord, WriteFailure> {
+    seal_record(&config.fleet_key, &config.doc.0, device, sequence, record)
+        .map_err(|_| WriteFailure::Unsealable)
+}
+
+/// Writes a sealed record under this node's author.
+pub(crate) async fn put<T: Transport>(
+    transport: Arc<T>,
+    doc: DocId,
+    sealed: SealedRecord,
     call_timeout: std::time::Duration,
 ) -> Result<(), WriteFailure> {
-    let sealed = seal_record(&config.fleet_key, &config.doc.0, &device, sequence, &record)
-        .map_err(|_| WriteFailure::Unsealable)?;
     tokio::time::timeout(
         call_timeout,
-        transport.set_entry(config.doc, sealed.key.to_vec(), sealed.value),
+        transport.set_entry(doc, sealed.key.to_vec(), sealed.value),
     )
     .await
     .map_err(|_| WriteFailure::Transport(TransportError::Failed))?

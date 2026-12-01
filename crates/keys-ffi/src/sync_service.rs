@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::account::DeviceSyncKeys;
 use crate::engine::Engine;
+use crate::fleet::PeerHead;
 use crate::sync_engine::SyncVaultEngine;
 
 // ---------------------------------------------------------------------------
@@ -324,6 +325,13 @@ pub struct VaultSyncStatus {
     pub problems: Vec<SyncProblem>,
     pub last_round_ok_at_ms: Option<u64>,
     pub last_merged_at_ms: Option<u64>,
+    /// The copy this device's own head names, once it has published one:
+    /// a holding's `own_head`.
+    pub own_copy: Option<Vec<u8>>,
+    /// What this device has merged from each current device, ascending by
+    /// device id: a holding's `peer_heads`. A device can be missing for a
+    /// moment after a restart, until its head is read again.
+    pub merged_copies: Vec<PeerHead>,
 }
 
 /// Where the node is.
@@ -477,6 +485,20 @@ pub enum SyncVerbError {
     Unsealable,
     #[error("this device has no fleet sequence left")]
     SequenceExhausted,
+    /// The account's latest fleet read names no vault on this vault's
+    /// document (or nothing has been read yet); use `remove`.
+    #[error("the fleet document names no vault on this document")]
+    NotInFleet,
+    /// The account has no other current device to hear a release.
+    #[error("no other device is in the account")]
+    NoOtherDevice,
+    /// No other device fetched the release in time; nothing was removed,
+    /// so keep the copy. The vault keeps syncing.
+    #[error("no other device has the release yet")]
+    ReleaseUnseen,
+    /// A release of the vault is already waiting to be heard.
+    #[error("a release of the vault is already waiting")]
+    ReleaseInFlight,
 }
 
 // ---------------------------------------------------------------------------
@@ -635,6 +657,27 @@ impl SyncService {
     /// [`SyncVerbError`].
     pub async fn remove(&self, vault_id: String) -> Result<SyncRemoval, SyncVerbError> {
         Ok(match self.inner.remove(self::vault_id(vault_id)?).await? {
+            ks::Removal::Done => SyncRemoval::Done,
+            ks::Removal::Pending => SyncRemoval::Pending,
+        })
+    }
+
+    /// Lets the vault go from this device, telling the account first. It
+    /// writes this device's released holding of the vault's current epoch
+    /// to the fleet document and waits until another current device has
+    /// fetched it from this node. Only then does it remove the vault as
+    /// `remove` does. Delete the vault's copy only once this returns `Ok`.
+    /// On any error nothing was removed. Each call writes the release
+    /// afresh, so asking again after `ReleaseUnseen` waits for a fetch of
+    /// the new one.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index
+    /// (use `remove`), [`SyncVerbError::NoOtherDevice`],
+    /// [`SyncVerbError::ReleaseUnseen`], [`SyncVerbError::ReleaseInFlight`],
+    /// [`SyncVerbError::Superseded`], or another [`SyncVerbError`].
+    pub async fn release_and_remove(&self, vault_id: String) -> Result<SyncRemoval, SyncVerbError> {
+        Ok(match self.inner.release_and_remove(self::vault_id(vault_id)?).await? {
             ks::Removal::Done => SyncRemoval::Done,
             ks::Removal::Pending => SyncRemoval::Pending,
         })
@@ -1021,6 +1064,10 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::NotEnrolled => Self::NotEnrolled,
             ks::VerbError::Unsealable => Self::Unsealable,
             ks::VerbError::SequenceExhausted => Self::SequenceExhausted,
+            ks::VerbError::NotInFleet => Self::NotInFleet,
+            ks::VerbError::NoOtherDevice => Self::NoOtherDevice,
+            ks::VerbError::ReleaseUnseen => Self::ReleaseUnseen,
+            ks::VerbError::ReleaseInFlight => Self::ReleaseInFlight,
         }
     }
 }
@@ -1125,6 +1172,15 @@ impl From<ks::VaultSyncStatus> for VaultSyncStatus {
             problems: s.problems.into_iter().map(Into::into).collect(),
             last_round_ok_at_ms: s.last_round_ok_at_ms,
             last_merged_at_ms: s.last_merged_at_ms,
+            own_copy: s.own_copy.map(|copy| copy.0.to_vec()),
+            merged_copies: s
+                .merged_copies
+                .into_iter()
+                .map(|(device, copy)| PeerHead {
+                    device_id: device.0.to_vec(),
+                    head_hash: copy.0.to_vec(),
+                })
+                .collect(),
         }
     }
 }

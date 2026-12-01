@@ -151,6 +151,10 @@ pub enum TransportEvent {
     },
     /// The node stopped working; every open document went with it.
     NodeLost,
+    /// A peer fetched content `hash` from this node in full. The peer is
+    /// the endpoint the connection authenticated; which document the
+    /// content belongs to is the hash's to say.
+    ContentServed { hash: ContentHash, peer: NodeId },
 }
 
 /// How many events can wait for the core before more are dropped. A drop

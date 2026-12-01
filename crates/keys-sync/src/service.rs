@@ -119,6 +119,22 @@ pub enum VerbError {
     /// This device has used every sequence in the fleet document.
     #[error("no sequence is left")]
     SequenceExhausted,
+    /// The account's latest fleet read signs no vault's epoch on this
+    /// vault's document (or nothing has been read yet): no device's guard
+    /// counts a holding of it, so [`SyncService::remove`] is the verb.
+    #[error("the fleet document names no vault on this document")]
+    NotInFleet,
+    /// The account has no other current device to hear a release.
+    #[error("no other device is in the account")]
+    NoOtherDevice,
+    /// No other current device fetched the release before the deadline,
+    /// so nothing was removed. The release stands; the vault keeps
+    /// syncing until it is asked again.
+    #[error("no other device has the release yet")]
+    ReleaseUnseen,
+    /// A release of the vault is already waiting to be heard.
+    #[error("a release of the vault is already waiting")]
+    ReleaseInFlight,
     /// Another engine call held the vault, so nothing was tried: the change
     /// stays as it was, and can be adopted again later.
     #[error("the vault was busy")]
@@ -342,6 +358,30 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError`].
     pub async fn remove(&self, vault: VaultId) -> Result<Removal, VerbError> {
         self.ask(|reply| Input::Remove { vault, reply }).await
+    }
+
+    /// Lets `vault` go from this device, telling the account first: writes
+    /// this device's released holding of the vault's current epoch (the one
+    /// the account's latest fleet read signs on the vault's document) to the
+    /// fleet document, waits until another current device has fetched that
+    /// very entry from this node, and only then removes the vault as
+    /// [`Self::remove`] does. Once it returns `Ok`, delete the vault's copy;
+    /// on any error nothing was removed, so keep it.
+    ///
+    /// Each call writes the release afresh, so a call after
+    /// [`VerbError::ReleaseUnseen`] waits for a fetch of its own write. A
+    /// device that has the release serves it to the others, so other
+    /// devices learn it even once this one is gone.
+    ///
+    /// # Errors
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
+    /// [`VerbError::NoDoc`], [`VerbError::NotInFleet`],
+    /// [`VerbError::NoOtherDevice`], [`VerbError::ReleaseInFlight`],
+    /// [`VerbError::ReleaseUnseen`], [`VerbError::Superseded`] (the vault
+    /// was removed or moved to another document meanwhile), or the
+    /// fleet write's.
+    pub async fn release_and_remove(&self, vault: VaultId) -> Result<Removal, VerbError> {
+        self.ask(|reply| Input::Release { vault, reply }).await
     }
 
     /// Vouches for `doc` as `vault`'s document on the client's word, as

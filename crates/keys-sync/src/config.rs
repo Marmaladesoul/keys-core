@@ -52,6 +52,10 @@ pub const FLEET_READ_DEADLINE: Duration = Duration::from_secs(120);
 /// The least time from the start of one read of the fleet document to the
 /// next, however often it changes.
 pub const FLEET_READ_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a release waits, once written, for another device to fetch it
+/// before the core gives up and removes nothing. A device online with this
+/// one fetches it within a fleet read, a few seconds.
+pub const RELEASE_SEEN_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Wall-clock time, injected so tests control it.
 pub trait Clock: Send + Sync {
@@ -96,6 +100,7 @@ pub struct Tunables {
     pub activity_ring_capacity: usize,
     pub fleet_read_deadline: Duration,
     pub fleet_read_interval: Duration,
+    pub release_seen_deadline: Duration,
 }
 
 impl Default for Tunables {
@@ -118,6 +123,7 @@ impl Default for Tunables {
             activity_ring_capacity: ACTIVITY_RING_CAPACITY,
             fleet_read_deadline: FLEET_READ_DEADLINE,
             fleet_read_interval: FLEET_READ_INTERVAL,
+            release_seen_deadline: RELEASE_SEEN_DEADLINE,
         }
     }
 }
