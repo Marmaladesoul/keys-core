@@ -17,6 +17,12 @@
 //! is for (the vault, its epoch and document, the recipient) as the
 //! associated data.
 //!
+//! A third travels the same way when an account's fleet document is
+//! replaced: the new fleet key and the new document's write ticket
+//! together, to the relay key, so a locked device can follow the account
+//! to its new document ([`DeviceVaultKey::seal_fleet_successor`],
+//! [`DeviceSyncKeys::open_fleet_successor`]).
+//!
 //! An envelope is `enc ‖ ciphertext ‖ tag`: the 32-byte encapsulated key,
 //! then AES-256-GCM's output, [`SEALED_OVERHEAD_BYTES`] longer than the
 //! plaintext.
@@ -33,6 +39,7 @@ use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use zeroize::Zeroizing;
 
+use crate::fleet_key::{FLEET_KEY_BYTES, FleetKey};
 use crate::keys::{
     DevicePublicKeys, DeviceSyncKeys, DeviceVaultKey, PUBLIC_KEY_BYTES, X25519Secret,
     x25519_public_key_is_usable,
@@ -49,6 +56,9 @@ pub const SEALED_OVERHEAD_BYTES: usize = ENCAPPED_KEY_BYTES + TAG_BYTES;
 pub const KEYFILE_KEY_BYTES: usize = 32;
 /// Length of a sealed keyfile key.
 pub const SEALED_KEYFILE_KEY_BYTES: usize = SEALED_OVERHEAD_BYTES + KEYFILE_KEY_BYTES;
+/// What a fleet successor envelope adds to its ticket: the overhead and the
+/// fleet key.
+pub const SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES: usize = SEALED_OVERHEAD_BYTES + FLEET_KEY_BYTES;
 
 /// The one suite.
 type Kem = X25519HkdfSha256;
@@ -66,6 +76,9 @@ enum SealedSecret {
     Ticket,
     /// A vault's keyfile key, to the recipient's vault key.
     KeyfileKey,
+    /// A replacement fleet key and its document's write ticket, to the
+    /// recipient's relay key.
+    FleetSuccessor,
 }
 
 impl SealedSecret {
@@ -75,13 +88,14 @@ impl SealedSecret {
         match self {
             Self::Ticket => b"keys vault ticket",
             Self::KeyfileKey => b"keys vault keyfile key",
+            Self::FleetSuccessor => b"keys fleet successor",
         }
     }
 
     /// The recipient's key this is sealed to.
     fn recipient_key(self, recipient: &DevicePublicKeys) -> &[u8; PUBLIC_KEY_BYTES] {
         match self {
-            Self::Ticket => &recipient.relay,
+            Self::Ticket | Self::FleetSuccessor => &recipient.relay,
             Self::KeyfileKey => &recipient.vault,
         }
     }
@@ -128,6 +142,25 @@ impl DeviceVaultKey {
     ) -> Result<[u8; SEALED_KEYFILE_KEY_BYTES], VaultSealError> {
         let sealed = self.seal(SealedSecret::KeyfileKey, recipient, aad, keyfile_key)?;
         Ok(fixed_length(sealed))
+    }
+
+    /// Seals a replacement fleet key and its document's write ticket to
+    /// `recipient`'s relay key, from this device, binding `aad`.
+    ///
+    /// # Errors
+    /// [`VaultSealError::UnusableKey`] if the recipient's relay key isn't
+    /// usable, [`VaultSealError::Random`] if the system random source fails.
+    pub fn seal_fleet_successor(
+        &self,
+        recipient: &DevicePublicKeys,
+        aad: &[u8],
+        fleet_key: &FleetKey,
+        ticket: &[u8],
+    ) -> Result<Vec<u8>, VaultSealError> {
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(FLEET_KEY_BYTES + ticket.len()));
+        plaintext.extend_from_slice(fleet_key.as_bytes());
+        plaintext.extend_from_slice(ticket);
+        self.seal(SealedSecret::FleetSuccessor, recipient, aad, &plaintext)
     }
 
     fn seal(
@@ -194,6 +227,34 @@ impl DeviceSyncKeys {
             aad,
             sealed,
         )
+    }
+}
+
+impl DeviceSyncKeys {
+    /// Opens a replacement fleet key and its document's ticket `sender`
+    /// sealed to this device's relay key, binding `aad`. `None` if it
+    /// doesn't open (any other sender, recipient, `aad` or purpose, any
+    /// change to the envelope, an unusable sender key), or holds no ticket
+    /// after the key.
+    #[must_use]
+    pub fn open_fleet_successor(
+        &self,
+        sender: &[u8; PUBLIC_KEY_BYTES],
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Option<(FleetKey, Zeroizing<Vec<u8>>)> {
+        let opened = open_raw(
+            SealedSecret::FleetSuccessor.info(),
+            self.relay_secret(),
+            sender,
+            aad,
+            sealed,
+        )?;
+        let (key, ticket) = opened.split_first_chunk::<FLEET_KEY_BYTES>()?;
+        if ticket.is_empty() {
+            return None;
+        }
+        Some((FleetKey::copy_of(key), Zeroizing::new(ticket.to_vec())))
     }
 }
 
@@ -604,7 +665,115 @@ mod tests {
     }
 
     #[test]
-    fn the_two_infos_differ() {
+    fn a_fleet_successor_opens_only_for_its_relay_key_as_from_its_sender() {
+        let w = World::new();
+        let new_key = FleetKey::generate().expect("random");
+        let alice = w.alice.public_keys().vault;
+        let sealed = w
+            .alice
+            .vault_key()
+            .seal_fleet_successor(&w.bob.public_keys(), CONTEXT, &new_key, TICKET)
+            .expect("seals");
+        assert_eq!(
+            sealed.len(),
+            SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES + TICKET.len()
+        );
+        let (key, ticket) = w
+            .bob
+            .sync_keys()
+            .open_fleet_successor(&alice, CONTEXT, &sealed)
+            .expect("opens");
+        assert_eq!(key.as_bytes(), new_key.as_bytes());
+        assert_eq!(ticket.as_slice(), TICKET);
+        // Another recipient, sender, context or purpose: nothing.
+        assert!(
+            w.carol
+                .sync_keys()
+                .open_fleet_successor(&alice, CONTEXT, &sealed)
+                .is_none()
+        );
+        let carol = w.carol.public_keys().vault;
+        assert!(
+            w.bob
+                .sync_keys()
+                .open_fleet_successor(&carol, CONTEXT, &sealed)
+                .is_none()
+        );
+        assert!(
+            w.bob
+                .sync_keys()
+                .open_fleet_successor(&alice, b"another context", &sealed)
+                .is_none()
+        );
+        assert!(!ticket_opens(&w.bob, &alice, CONTEXT, &sealed));
+        let as_ticket = w.ticket_to(&w.bob, &[7; FLEET_KEY_BYTES + 4]);
+        assert!(
+            w.bob
+                .sync_keys()
+                .open_fleet_successor(&alice, CONTEXT, &as_ticket)
+                .is_none()
+        );
+        // Every altered bit is refused.
+        for index in 0..sealed.len() {
+            let mut altered = sealed.clone();
+            altered[index] ^= 1;
+            assert!(
+                w.bob
+                    .sync_keys()
+                    .open_fleet_successor(&alice, CONTEXT, &altered)
+                    .is_none(),
+                "byte {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fleet_successor_with_no_ticket_after_the_key_opens_as_nothing() {
+        let w = World::new();
+        let alice = w.alice.public_keys().vault;
+        let key_only = w
+            .alice
+            .vault_key()
+            .seal_fleet_successor(
+                &w.bob.public_keys(),
+                CONTEXT,
+                &FleetKey::generate().expect("random"),
+                b"",
+            )
+            .expect("seals");
+        assert!(
+            w.bob
+                .sync_keys()
+                .open_fleet_successor(&alice, CONTEXT, &key_only)
+                .is_none()
+        );
+        let short = seal_raw(
+            SealedSecret::FleetSuccessor.info(),
+            w.alice.vault_key().secret(),
+            &w.bob.public_keys().relay,
+            CONTEXT,
+            &[1; FLEET_KEY_BYTES - 1],
+            Zeroizing::new([3; EPHEMERAL_IKM_BYTES]),
+        )
+        .expect("seals");
+        assert!(
+            w.bob
+                .sync_keys()
+                .open_fleet_successor(&alice, CONTEXT, &short)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_infos_differ() {
         assert_ne!(SealedSecret::Ticket.info(), SealedSecret::KeyfileKey.info());
+        assert_ne!(
+            SealedSecret::Ticket.info(),
+            SealedSecret::FleetSuccessor.info()
+        );
+        assert_ne!(
+            SealedSecret::KeyfileKey.info(),
+            SealedSecret::FleetSuccessor.info()
+        );
     }
 }

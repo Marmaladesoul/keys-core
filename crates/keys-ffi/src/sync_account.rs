@@ -111,9 +111,9 @@ impl SyncService {
         let status = self.inner.account_status();
         SyncAccountStatus {
             phase: status.phase.into(),
-            read: status
-                .read
-                .map(|read| FleetReadResult::from(read.as_ref().clone())),
+            read: status.read.zip(status.read_key).map(|(read, key)| {
+                FleetReadResult::from_read(read.as_ref().clone(), FleetKey::from_shared(key))
+            }),
             problems: status.problems.into_iter().map(Into::into).collect(),
             last_read_ms: status.last_read_ms,
         }

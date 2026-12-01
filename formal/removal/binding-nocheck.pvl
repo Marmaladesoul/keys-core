@@ -1,0 +1,16 @@
+(* Weakened: a follower takes whatever key and ticket open for it from a
+   current device, whether or not the account's successor names them. *)
+
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+  successorBound(old, e, c, s, m).
+
+letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
+  kdf(exp(recipient, ephemeral), exp(recipient, sender), exp(g, ephemeral), recipient,
+      exp(g, sender), info).
+
+letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
+  kdf(exp(enc, recipient), exp(sender, recipient), enc, exp(g, recipient), sender, info).
+
+letfun names(k: bitstring, doc: bitstring, c: bitstring) = true.
+
+letfun nextKey(old: bitstring, fresh: bitstring) = fresh.

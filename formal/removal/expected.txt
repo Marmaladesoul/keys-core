@@ -1,0 +1,40 @@
+# What every query of every run must print, for run.sh.
+#
+# One line per ProVerif run: a model (removal/<model>.pv), the transport
+# library and the binding library it is loaded with, extra options, then the
+# result expected of each query in file order: `true`, or `false` for a
+# query that is meant to fail (a sanity check or an attack witness).
+#
+# transport: `fleet`, the fleet document, which the attacker reads and
+# writes.
+#
+# binding: `current` is the removal as built (HPKE auth mode; the old
+# document, epoch, check, sealer and member as associated data; the follower
+# checks the successor names what opened; a fresh fleet key). The weakened
+# ones: `ratchet` derives the new fleet key from the old one; `base` drops
+# the sender's key (HPKE base mode); `nocheck` drops the follower's check.
+#
+# run.sh refuses a manifest that leaves out a model in removal/ under the
+# fleet transport with the `current` binding, repeats a run, or lists a run
+# with no expected results.
+
+secrecy       fleet current - true true true true true
+authenticity  fleet current - true
+witness       fleet current - false false false
+
+# A fleet key ratcheted from the old one is the removed device's: it held
+# the old key. The new document's id and ticket, sealed and checked, stay
+# secret.
+secrecy       fleet ratchet - false true true true true
+
+# The successor check is what keeps a follower on the removal's own
+# document, against a remaining device whose sync keys leaked. Without the
+# sender's key (base mode), the attacker can seal any member a key and
+# ticket of its own, but the account's check doesn't name them. Without the
+# check, auth mode isn't enough: HPKE's sender authentication doesn't hold
+# for a recipient whose own private key leaked (key-compromise
+# impersonation), so the attacker, holding that device's relay key, seals it
+# a key and ticket of its own as from any current device, and sends it to a
+# document of its own.
+authenticity  fleet base    - true
+authenticity  fleet nocheck - false

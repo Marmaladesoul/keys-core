@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
 use keys_account::fleet::{FleetEntry, FleetRead, FleetRecord as AccountRecord};
-use keys_pairing::DeviceSyncKeys;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::{DeviceSyncKeys, FleetKey};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -100,8 +100,10 @@ pub(crate) enum Input<T> {
         generation: u64,
         result: Result<(), TransportError>,
     },
+    /// A fleet read, made with `key`.
     FleetRead {
         generation: u64,
+        key: Arc<FleetKey>,
         result: Result<Box<ReadOutcome>, ReadFailure>,
     },
     /// This device's keys, read again (`None` if it isn't enrolled), or
@@ -476,7 +478,9 @@ struct AccountSlot {
     /// The earliest the next read starts, however often the document
     /// changes.
     read_not_before: Option<Instant>,
-    read: Option<Arc<FleetRead>>,
+    /// The newest read, with the fleet key it was made with (which a
+    /// later key given for the same document doesn't change).
+    read: Option<(Arc<FleetRead>, Arc<FleetKey>)>,
     fetched: Arc<FetchedCache>,
     /// What the last read kept, while it is more than the state file holds.
     kept_over_cap: Option<Vec<FleetEntry>>,
@@ -1029,7 +1033,11 @@ impl<B: TransportBinder> Actor<B> {
                 _ => self.node_waiters.push(reply),
             },
             Input::FleetOpened { generation, result } => self.fleet_opened(generation, result),
-            Input::FleetRead { generation, result } => self.fleet_read(generation, result),
+            Input::FleetRead {
+                generation,
+                key,
+                result,
+            } => self.fleet_read(generation, key, result),
             Input::DeviceKeys {
                 node_generation,
                 device,
@@ -2201,14 +2209,27 @@ impl<B: TransportBinder> Actor<B> {
             call_timeout,
             deadline,
         };
+        let key = Arc::clone(&input.config.fleet_key);
         let me = self.me.clone();
         tokio::spawn(async move {
             let result = fleet::read(transport, input).await.map(Box::new);
-            Self::send(&me, Input::FleetRead { generation, result });
+            Self::send(
+                &me,
+                Input::FleetRead {
+                    generation,
+                    key,
+                    result,
+                },
+            );
         });
     }
 
-    fn fleet_read(&mut self, generation: u64, result: Result<Box<ReadOutcome>, ReadFailure>) {
+    fn fleet_read(
+        &mut self,
+        generation: u64,
+        key: Arc<FleetKey>,
+        result: Result<Box<ReadOutcome>, ReadFailure>,
+    ) {
         if matches!(
             result,
             Err(ReadFailure::Transport(TransportError::NodeLost))
@@ -2264,12 +2285,12 @@ impl<B: TransportBinder> Actor<B> {
         };
         let doc = account.config.doc;
         let roster = Arc::new(read.view.roster.clone());
-        account.read = Some(Arc::new(read));
+        account.read = Some((Arc::new(read), key));
         if fits && let Some(fleet) = self.state.fleet.as_mut().filter(|f| f.doc == doc) {
             let kept = account
                 .read
                 .as_ref()
-                .map(|r| r.kept.iter().cloned().collect())
+                .map(|(r, _)| r.kept.iter().cloned().collect())
                 .unwrap_or_default();
             if fleet.kept != kept {
                 fleet.kept = kept;
@@ -2295,7 +2316,8 @@ impl<B: TransportBinder> Actor<B> {
         AccountStatus {
             identity: Some(account.config.identity),
             phase,
-            read: account.read.clone(),
+            read: account.read.as_ref().map(|(read, _)| Arc::clone(read)),
+            read_key: account.read.as_ref().map(|(_, key)| Arc::clone(key)),
             problems: account.problems.iter().copied().collect(),
             last_read_ms: account.last_read_ms,
         }

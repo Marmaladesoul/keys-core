@@ -86,11 +86,20 @@ pub enum FleetKind {
     /// A vault's secrets at one epoch, sealed for one member device by a
     /// device that holds the vault: that device's own word.
     VaultSecrets,
+    /// The account's fleet document moving on to a new one at a higher
+    /// epoch, signed by the account identity key.
+    FleetSuccessor,
+    /// A new fleet document's key and write ticket, sealed for one device
+    /// by the device that replaced the document: that device's own word.
+    SuccessorSecrets,
+    /// The devices that may hold a vault at one epoch, carried into a new
+    /// fleet document by a removal, signed by the account identity key.
+    CarriedMembers,
 }
 
 impl FleetKind {
     /// Every fleet record kind, in wire order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::Enrolment,
         Self::Tombstone,
         Self::VaultEpoch,
@@ -105,11 +114,14 @@ impl FleetKind {
         Self::IssuedInvite,
         Self::ReceivedInvite,
         Self::VaultSecrets,
+        Self::FleetSuccessor,
+        Self::SuccessorSecrets,
+        Self::CarriedMembers,
     ];
 }
 
 impl StatementKind {
-    /// The wire byte: 1 for a vault head, 2 to 15 for the fleet records in
+    /// The wire byte: 1 for a vault head, 2 to 18 for the fleet records in
     /// [`FleetKind::ALL`]'s order.
     pub(crate) const fn wire(self) -> u8 {
         match self {
@@ -129,6 +141,9 @@ impl StatementKind {
                 FleetKind::IssuedInvite => 13,
                 FleetKind::ReceivedInvite => 14,
                 FleetKind::VaultSecrets => 15,
+                FleetKind::FleetSuccessor => 16,
+                FleetKind::SuccessorSecrets => 17,
+                FleetKind::CarriedMembers => 18,
             },
         }
     }
@@ -372,7 +387,7 @@ mod tests {
             );
         }
         assert_eq!(StatementKind::from_wire(0), None);
-        assert_eq!(StatementKind::from_wire(16), None);
+        assert_eq!(StatementKind::from_wire(19), None);
     }
 
     fn place() -> Placement<'static> {

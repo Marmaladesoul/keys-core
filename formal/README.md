@@ -1,6 +1,6 @@
 # Formal models
 
-Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are two suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 1), under `pairing/`; and a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records), under `vault-secrets/`. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or the two crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
+Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are three suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 1), under `pairing/`; a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records), under `vault-secrets/`; and removing a device from an account (`keys-account`'s `fleet::removal` and `fleet::successor`), under `removal/`. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or the two crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
 
 A symbolic model treats cryptography as perfect and asks whether the protocol's logic holds against an attacker who controls the network. It finds and rules out logical attacks: relays, replays, reflections, mix-ups between runs, kinds and roles, misbound identities. It says nothing about the strength of a primitive, about side channels, or about whether the Rust code matches the model. Those need other tools.
 
@@ -12,7 +12,7 @@ formal/run.sh
 
 `run.sh` takes ProVerif from `$PROVERIF`, or `proverif` on `PATH`. It runs every model of every suite in every configuration listed in that suite's `expected.txt` and compares each query's result with the one the file declares. It exits non-zero if any query differs: one expected to hold that doesn't, an attack witness expected to fail that doesn't, a query ProVerif can't decide, a missing or extra query, or a ProVerif error. It also refuses a manifest that is missing or empty, that repeats a run, that lists a run with no expected results, or that leaves out any model of a suite under any of the suite's transports.
 
-The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 30 runs: about six minutes of CPU time, and about two minutes of wall time on a ten-core laptop. The vault secrets suite is 9 runs and takes seconds.
+The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 30 runs: about six minutes of CPU time, and about two minutes of wall time on a ten-core laptop. The vault secrets suite is 9 runs and the removal suite 6; each takes seconds.
 
 To run one model by hand, from `formal/pairing/`:
 
@@ -219,6 +219,42 @@ Each holds for unbounded devices, epochs and seals.
 - **Perfect primitives, no lengths.** Nothing here speaks to the byte encodings, nor to the ticket's length, which its envelope shows exactly.
 
 
+## Removing a device, as modelled
+
+A removed device holds everything it was ever given: the fleet key and the fleet document's write ticket, and each vault's ticket and keyfile it was a member of. Removing it moves the account on from all of it. The device running the removal tombstones it, and signs with the account key the successor: the document it leaves, the new fleet epoch and a check, an HMAC under the new fleet key of the new document's id, so the record names the new document and key without showing either. It seals the new key and the new document's write ticket to each remaining device's relay key, with HPKE in auth mode from its own vault key, under an `info` of its own, binding the old document, the epoch, the check, the sealer and the member as associated data, and writes those records, signed, into the old document. Every vault the removed device was a member of is re-keyed: a new document and keyfile, sealed to each remaining device as the vault secrets suite has it.
+
+A remaining device follows from the old document: it takes the successor only if the account signed it for that document, a sealed record only from a current device (enrolled by the account and not tombstoned) under that device's signature, for itself and for that successor; it opens the key and ticket with its relay key as from the sealer's vault key, and takes them only if the successor's check names that key and the ticket's document.
+
+The world: one account, its identity key private, and one removal, run by an honest device. Any number of remaining devices, honest, and any number whose sync keys leaked but whose vault key didn't (a device taken after its first unlock), which go on as honest devices do. The removed device is honest until it is removed (phase 0); afterwards (phase 1) the attacker holds its every key and everything it ever held. Remaining devices follow in both phases. A write ticket is its document's namespace secret, whose one-way public half is the document's id. The fleet document is the network (`transport-fleet.pvl`). HPKE and X25519 are as in the vault secrets suite; HMAC under the fleet key is a perfect MAC.
+
+### What is proven
+
+Each holds for unbounded remaining devices and follows.
+
+| File | Property | Result |
+| --- | --- | --- |
+| `secrecy.pv` | Once the removed device's every key and everything it held are the attacker's, the new fleet key, the new document's id and write ticket, and the re-keyed vault's ticket stay secret unless a remaining device's relay key leaked (they are sealed to it), and the re-keyed vault's keyfile stays secret. A removed device learns nothing later. | holds |
+| `authenticity.pv` | A remaining device follows only to the key and ticket the removal made, before and after the removed device is the attacker's, even where a remaining device's sync keys leaked. | holds |
+| `witness.pv` | Sanity: a remaining device does follow, the attacker does hold the old fleet key once the removed device is its, and the new one when it is sealed to a device whose relay key leaked. | fails, as it should |
+
+### Weakened bindings
+
+`binding-current.pvl` is the removal as built. Three weakened ones show what each part carries:
+
+- **`ratchet`, the new fleet key derived from the old.** The new key is the removed device's: it held the old one. The new document's id and ticket stay secret, as they are sealed and only checked. A fresh key per epoch is what keeps a removed device out.
+- **`base`, HPKE base mode.** Authenticity holds: anyone can seal a member a key and ticket of their own, but the account's check doesn't name them.
+- **`nocheck`, no successor check.** Authenticity fails. HPKE auth mode doesn't authenticate the sender to a recipient whose own private key leaked (key-compromise impersonation): holding a remaining device's relay key, the attacker seals it a key and ticket of its own as from any current device. The account-signed check is what keeps such a device on the removal's own document.
+
+### Assumed or argued, not proven
+
+- **One removal, from one document.** There is no accepted-epoch state here and only one old document. Two removals from one document at once each seal to the device the other removes, and split the account (`KNOWN-SECURITY-LIMITATIONS.md` §5). Removals in sequence, a successor copied into another document (a successor names the document it leaves, and counts only there), the epoch a device has accepted, and a record replayed into another document (a record opens only for the document it was sealed in) are the fleet read's rules, for `keys-account`'s tests and keyhole's scenario.
+- **Who a removal re-keys is bookkeeping.** The model re-keys the vault its removed device holds; which vaults those are is the fleet read's rule, argued here and tested in `keys-account` and keyhole, not modelled. A removal re-keys every vault the removed device may hold: a member at the vault's epoch, sealed its secrets above it, or named by the account's carried members. For every vault it doesn't re-key, it writes into the new document the account's carried members: everyone who may hold it in the old document, less the removed device. So moving to a new document never drops a device from what a later removal re-keys, even one locked since, which hasn't sealed itself the vault there. A carried-members record counts only for the vault, epoch and document it names (or an epoch above, not yet read), and only for current devices; the next re-key or removal supersedes it.
+- **Current is fixed.** The removed device is never a current device in the model, so its enrolment can't make it a sealer; in the code, a device is current as each document's read has it, and a device removed later is still current in the documents before.
+- **A ticket is its capability alone.** A real write ticket also names peers to dial, which the check doesn't bind: a current sealer, or whoever holds a remaining device's relay key, can choose the peers a follower first dials, though never the document or key it takes.
+- **The account key stays private.** Remove Device assumes the removed device won't sign as the account; it holds the account key, so a hostile one could enrol a device of its own in the old document and lead a device that hasn't yet followed elsewhere. If there is any doubt about who has the device, the verb is Lost or Stolen, which replaces the account keys.
+- **Whom to seal to.** The remover seals only to remaining devices, as the user chooses them; the rule is the client's.
+- **The group, and perfect primitives.** As for the vault secrets suite.
+
 | File | What it holds |
 | --- | --- |
 | `run.sh` | Runs every suite and checks each against its manifest |
@@ -234,3 +270,9 @@ Each holds for unbounded devices, epochs and seals.
 | `vault-secrets/binding-*.pvl` | The sealing as built (`current`) and its three weakenings; exactly one is loaded |
 | `vault-secrets/protocol.pvl` | Enrolment, epochs, sealing, opening and the world |
 | `vault-secrets/*.pv` | One group of queries each |
+| `removal/expected.txt` | The removal suite's manifest |
+| `removal/primitives.pvl` | X25519, signatures, HPKE's key schedule and AEAD, the fleet key's MAC, write tickets and the signed formats |
+| `removal/transport-fleet.pvl` | The fleet document, which the attacker reads and writes |
+| `removal/binding-*.pvl` | The removal as built (`current`) and its three weakenings; exactly one is loaded |
+| `removal/protocol.pvl` | The removal, the remaining devices, following, the removed device's two phases and the world |
+| `removal/*.pv` | One group of queries each |

@@ -155,3 +155,17 @@ path = "fuzz_targets/account_vault_secrets.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "account_successor"
+path = "fuzz_targets/account_successor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "account_carried"
+path = "fuzz_targets/account_carried.rs"
+test = false
+doc = false
+bench = false

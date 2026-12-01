@@ -1,0 +1,141 @@
+(* Removing a device, as keys-account's fleet::removal and fleet::successor
+   build it: one removal, run by an honest device.
+
+   One account, its identity key private. Before the removal every device
+   held the old fleet document's key and write ticket and the vault's
+   secrets at its epoch, the removed device among them. The removal
+   tombstones that device; signs, with the account key, the successor: the
+   document it leaves, the new fleet epoch and a check naming the new
+   document under the new key;
+   and seals the new key and the new document's write ticket to each
+   remaining device's relay key, from the remover's vault key, binding the
+   old document, the epoch, the check, the sealer and the member. It
+   re-keys the vault: a new document and keyfile, sealed to each remaining
+   device. Any number of remaining devices, honest, and any number whose
+   sync keys leaked but whose vault key didn't (a device taken after its
+   first unlock: its signing and relay keys work while it is locked, its
+   vault key is behind the app's unlock), which go on as honest devices do.
+   Such a device is still a member: what is sealed to its relay key is the
+   attacker's.
+
+   The removed device is honest until it is removed (phase 0). Afterwards
+   (phase 1) the attacker holds its every key and everything it ever held:
+   the old fleet key, the old document's write ticket, and the vault's old
+   ticket and keyfile. It never holds the account key: a removed device
+   that might sign as the account is Lost or Stolen's to answer, not this.
+
+   A remaining device follows from the old document, in either phase: it
+   checks the successor is the account's and leaves that document, that the
+   sealer is a current
+   device (enrolled and not tombstoned), the sealer's signature, that the
+   record is for it and for that successor, opens the key and ticket with
+   its relay key as from the sealer's vault key, and takes them only if the
+   successor's check names them. The network is transport-fleet.pvl's. *)
+
+free ska: sigkey [private].
+
+(* The old fleet document and the vault before the re-key, by their
+   namespace secrets: the removed device held all of it. The old document's
+   id is public: the attacker reads the old document. *)
+free oldKey: bitstring [private].
+free oldCap: bitstring [private].
+free vaultId: bitstring.
+free oldVaultCap: bitstring [private].
+free oldKeyfile: bitstring [private].
+
+(* What the removal makes. *)
+free newCap: bitstring [private].
+free freshKey: bitstring [private].
+free newVaultCap: bitstring [private].
+free newKeyfile: bitstring [private].
+const epoch1: bitstring.
+const vaultEpoch2: bitstring.
+
+table survivor(spkey, sigkey, skey, skey).
+table current(spkey).
+
+event SyncLeaked(spkey).
+event NewKey(bitstring).
+event Moved(bitstring, bitstring, bitstring).
+event Followed(spkey, bitstring, bitstring, bitstring).
+
+letfun sealed(sender: skey, recipient: G, info: bitstring, aad: bitstring, m: bitstring) =
+  new ephemeral: skey;
+  (exp(g, ephemeral), aenc(sealKey(ephemeral, sender, recipient, info), aad, m)).
+
+let Survivor =
+  new sk: sigkey; new rk: skey; new vk: skey;
+  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  out(net, (cert, sign(ska, cert)));
+  insert survivor(spk(sk), sk, rk, vk);
+  insert current(spk(sk)).
+
+let SyncLeakedSurvivor =
+  new sk: sigkey; new rk: skey; new vk: skey;
+  event SyncLeaked(spk(sk));
+  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  out(net, (cert, sign(ska, cert)));
+  insert survivor(spk(sk), sk, rk, vk);
+  insert current(spk(sk));
+  out(net, (sk, rk)).
+
+(* The remover's writes for one remaining device: its key and ticket for
+   the new document, in the old one, and the re-keyed vault's secrets. *)
+let SealFor(skS: sigkey, vkS: skey, newKey: bitstring, newTicket: bitstring, check: bitstring) =
+  get survivor(m, msk, mrk, mvk) in
+  let aad = successorAad(docOf(oldCap), epoch1, check, spk(skS), m) in
+  let (enc: G, ct: bitstring) =
+    sealed(vkS, exp(g, mrk), infoSuccessor, aad, keyAndTicket(newKey, newTicket)) in
+  let record = successorRecord(epoch1, check, m, enc, ct) in
+  out(net, (record, sign(skS, record)));
+  let vaultAad = vaultBound(vaultId, docOf(newVaultCap), vaultEpoch2, spk(skS), m) in
+  let (encT: G, ctT: bitstring) =
+    sealed(vkS, exp(g, mrk), infoTicket, vaultAad, writeTicket(newVaultCap)) in
+  let (encK: G, ctK: bitstring) = sealed(vkS, exp(g, mvk), infoKeyfile, vaultAad, newKeyfile) in
+  out(net, (encT, ctT, encK, ctK)).
+
+let Follow =
+  get survivor(me, msk, mrk, mvk) in
+  in(net, (succ: bitstring, succSig: bitstring, record: bitstring, recordSig: bitstring,
+           cert: bitstring, certSig: bitstring));
+  if verify(spk(ska), succ, succSig) then
+  let successor(=docOf(oldCap), e, check) = succ in
+  if verify(spk(ska), cert, certSig) then
+  let enrolment(sealer, sealerRelay, sealerVault) = cert in
+  get current(=sealer) in
+  if verify(sealer, record, recordSig) then
+  let successorRecord(=e, =check, =me, enc, ct) = record in
+  let keyAndTicket(k, t) =
+    adec(openKey(mrk, sealerVault, enc, infoSuccessor),
+         successorAad(docOf(oldCap), e, check, sealer, me), ct) in
+  let writeTicket(cap) = t in
+  if names(k, docOf(cap), check) then
+  event Followed(me, e, k, t).
+
+let World =
+  out(net, spk(ska));
+  out(net, docOf(oldCap));
+  new skS: sigkey; new rkS: skey; new vkS: skey;
+  new skR: sigkey; new rkR: skey; new vkR: skey;
+  let certS = enrolment(spk(skS), exp(g, rkS), exp(g, vkS)) in
+  let certR = enrolment(spk(skR), exp(g, rkR), exp(g, vkR)) in
+  out(net, (certS, sign(ska, certS)));
+  out(net, (certR, sign(ska, certR)));
+  insert current(spk(skS));
+  let gone = tombstone(spk(skR)) in
+  out(net, (gone, sign(ska, gone)));
+  let newKey = nextKey(oldKey, freshKey) in
+  let newTicket = writeTicket(newCap) in
+  let check = mac(newKey, docOf(newCap)) in
+  event NewKey(newKey);
+  event Moved(epoch1, newKey, newTicket);
+  let succ = successor(docOf(oldCap), epoch1, check) in
+  out(net, (succ, sign(ska, succ)));
+  ( (!Survivor)
+  | (!SyncLeakedSurvivor)
+  | (!SealFor(skS, vkS, newKey, newTicket, check))
+  | (!Follow)
+  | (phase 1; !Follow)
+  | (phase 1;
+     out(net, (skR, rkR, vkR, oldKey, writeTicket(oldCap), writeTicket(oldVaultCap),
+               oldKeyfile))) ).

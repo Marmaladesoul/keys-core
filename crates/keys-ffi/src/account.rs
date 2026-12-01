@@ -124,6 +124,82 @@ pub enum AccountFfiError {
     /// seals again, or it is removed.
     #[error("the vault's keyfile keys sealed for this device differ")]
     VaultSealersDisagree,
+    /// A device can't remove itself: another device runs the removal.
+    #[error("a device can't remove itself")]
+    RemovalOfItself,
+    /// The removed device is a member of a vault that isn't re-keyed:
+    /// removal would leave it open to it. Re-key every vault
+    /// `FleetSuccession::vaults_to_rekey` names.
+    #[error("a vault the removed device holds isn't re-keyed")]
+    RemovalVaultsNotRekeyed,
+    /// A fleet document ticket that isn't a write ticket, or is too long to
+    /// seal.
+    #[error("not a fleet document ticket that can be sealed")]
+    FleetTicketInvalid,
+    /// The fleet read names no successor document.
+    #[error("the fleet document has no successor")]
+    FleetSuccessorNone,
+    /// The fleet read's successor is at or below the epoch this device has
+    /// accepted: an old document can't send it back.
+    #[error("the fleet document's successor is older than this device's")]
+    FleetSuccessorStale,
+    /// Nothing sealed for the successor opens for this device: not yet, or
+    /// not for it. Whether it was removed is the read's `removed`.
+    #[error("the fleet document's successor doesn't open for this device")]
+    FleetSuccessorNotOpened,
+    /// This device's statement sequences in the document are used up.
+    #[error("this device's sequences in the document are used up")]
+    FleetSequencesUsedUp,
+    /// The device to remove isn't one of the account's current devices:
+    /// already removed, or never the account's.
+    #[error("the device to remove isn't one of the account's")]
+    RemovalTargetNotCurrent,
+    /// A re-keyed vault's chosen member isn't a remaining current device.
+    #[error("a re-keyed vault's member isn't a remaining device")]
+    RemovalMemberNotCurrent,
+    /// The account keys given didn't enrol the device running the removal.
+    #[error("the account keys didn't enrol this device")]
+    RemovalNotTheAccount,
+    /// The read already names a successor: follow it, and remove from there.
+    #[error("the account has moved on from this fleet document")]
+    RemovalMovedOn,
+    /// The read isn't at the fleet epoch this device accepted: the record
+    /// naming the document hasn't arrived. Read again.
+    #[error("the fleet read isn't at the epoch this device accepted")]
+    RemovalOutOfStep,
+    /// A new document is the one it replaces.
+    #[error("a new document is the one it replaces")]
+    RemovalSameDocument,
+    /// The new fleet document given, read with the key given, doesn't carry
+    /// the account's successor from the old one to it.
+    #[error("not the document the fleet's successor names")]
+    FleetNotTheSuccessor,
+    /// A read given to a planned removal isn't of the document it left.
+    #[error("not the document the removal left")]
+    RemovalNotTheOldDocument,
+    /// A vault to write off may be held by a remaining device, perhaps one
+    /// locked since it followed: write off only a vault no remaining device
+    /// may hold.
+    #[error("a remaining device may hold a vault to write off")]
+    RemovalAnotherDeviceMayHold,
+    /// The device running the removal may not hold a vault it re-keys, or
+    /// left itself out of the members it chose: it re-keys only a vault it
+    /// holds, and stays a member of it.
+    #[error("the device running the removal doesn't hold a vault it re-keys")]
+    RemovalNotHeldByRemover,
+    /// Seals or carried members in the read name vaults whose epoch records
+    /// haven't arrived ([`crate::FleetSuccession::unindexed_vaults`]): read
+    /// again, and if they never arrive, the user writes them off by name.
+    #[error("the fleet read names vaults whose epoch records haven't arrived")]
+    RemovalVaultsUnindexed,
+    /// A removal's new fleet key is the old document's: the removed device
+    /// holds it. Generate a fresh one.
+    #[error("the new fleet key is the old one")]
+    RemovalSameFleetKey,
+    /// A vault is given twice to a removal: re-keyed twice, written off
+    /// twice, or both.
+    #[error("a vault is given twice")]
+    RemovalVaultGivenTwice,
 }
 
 impl From<kp::StoredKeysError> for AccountFfiError {

@@ -57,8 +57,8 @@ use crate::pairing_net::{RunEnd, WAIT_MS, display_run, type_run};
 pub(crate) const NODE_IDENTITY_FILE: &str = "node.identity";
 pub(crate) const FLEET_KEY_FILE: &str = "fleet.key";
 pub(crate) const FLEET_DOC_FILE: &str = "fleet.doc";
-const FLEET_KEPT_FILE: &str = "fleet.kept";
-const FLEET_SEQUENCE_FILE: &str = "fleet.sequence";
+pub(crate) const FLEET_KEPT_FILE: &str = "fleet.kept";
+pub(crate) const FLEET_SEQUENCE_FILE: &str = "fleet.sequence";
 pub(crate) const BLOB_DIR: &str = "node-blobs";
 pub(crate) const DOC_DIR: &str = "node-docs";
 
@@ -97,19 +97,19 @@ pub(crate) const DEVICE: PairingTransportKind = PairingTransportKind::Device;
 
 /// A device opened from its directory: its keys and a node on the loopback
 /// interface over its own stores.
-struct Device {
-    dir: PathBuf,
-    name: &'static str,
-    node: Arc<IrohNode>,
-    sync_keys: Arc<DeviceSyncKeys>,
-    public_keys: PairingDevicePublicKeys,
-    author: Vec<u8>,
+pub(crate) struct Device {
+    pub(crate) dir: PathBuf,
+    pub(crate) name: &'static str,
+    pub(crate) node: Arc<IrohNode>,
+    pub(crate) sync_keys: Arc<DeviceSyncKeys>,
+    pub(crate) public_keys: PairingDevicePublicKeys,
+    pub(crate) author: Vec<u8>,
 }
 
 impl Device {
     /// A new device in a fresh directory: its keys and its node's identity,
     /// stored.
-    async fn create(dir: &Path, name: &'static str) -> Result<Self> {
+    pub(crate) async fn create(dir: &Path, name: &'static str) -> Result<Self> {
         make_secret_dir(dir)?;
         store_device(dir, &PairingDeviceKeys::generate()?)?;
         write_secret(
@@ -121,7 +121,7 @@ impl Device {
     }
 
     /// The device stored in `dir`, as a fresh process finds it.
-    async fn open(dir: &Path, name: &'static str) -> Result<Self> {
+    pub(crate) async fn open(dir: &Path, name: &'static str) -> Result<Self> {
         let sync_keys = DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?;
         let public_keys = device_public_keys(dir)?;
         let node = bind_local_node_for_testing(NodeConfig {
@@ -144,7 +144,7 @@ impl Device {
         })
     }
 
-    fn device_id(&self) -> &[u8] {
+    pub(crate) fn device_id(&self) -> &[u8] {
         &self.public_keys.signing
     }
 }
@@ -162,17 +162,17 @@ pub(crate) fn device_public_keys(dir: &Path) -> Result<PairingDevicePublicKeys> 
 
 /// The account's fleet document as a device keeps it, with what it kept
 /// from its last read and the last sequence it wrote at.
-struct Fleet {
-    identity: Vec<u8>,
-    key: Arc<FleetKey>,
-    doc: String,
-    kept: Vec<FleetEntryRecord>,
-    last_sequence: Option<u64>,
+pub(crate) struct Fleet {
+    pub(crate) identity: Vec<u8>,
+    pub(crate) key: Arc<FleetKey>,
+    pub(crate) doc: String,
+    pub(crate) kept: Vec<FleetEntryRecord>,
+    pub(crate) last_sequence: Option<u64>,
 }
 
 impl Fleet {
     /// The fleet a device directory holds, read back by a fresh process.
-    fn open(dir: &Path) -> Result<Self> {
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
         let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
         let last_sequence = String::from_utf8(read(dir, FLEET_SEQUENCE_FILE)?)?
             .trim()
@@ -188,7 +188,7 @@ impl Fleet {
     }
 
     /// Opens the fleet document from the device's own store.
-    async fn open_doc(&self, device: &Device) -> Result<()> {
+    pub(crate) async fn open_doc(&self, device: &Device) -> Result<()> {
         if !device.node.open_existing_doc(self.doc.clone()).await? {
             bail!("the fleet document isn't in this device's store");
         }
@@ -196,20 +196,20 @@ impl Fleet {
     }
 
     /// Stores the fleet key and the document's id, once.
-    fn store_new(&self, dir: &Path) -> Result<()> {
+    pub(crate) fn store_new(&self, dir: &Path) -> Result<()> {
         write_secret(dir, FLEET_KEY_FILE, &self.key.stored_form())?;
         write_secret(dir, FLEET_DOC_FILE, self.doc.as_bytes())
     }
 
     /// Stores what changes between reads.
-    fn store_progress(&self, dir: &Path) -> Result<()> {
+    pub(crate) fn store_progress(&self, dir: &Path) -> Result<()> {
         write_whole(dir, FLEET_KEPT_FILE, &encode_kept(&self.kept))?;
         let last = self.last_sequence.context("nothing was written")?;
         write_whole(dir, FLEET_SEQUENCE_FILE, last.to_string().as_bytes())
     }
 
     /// Seals `record` at this device's next sequence and writes it.
-    async fn write(&mut self, device: &Device, record: FleetRecordInput) -> Result<()> {
+    pub(crate) async fn write(&mut self, device: &Device, record: FleetRecordInput) -> Result<()> {
         let next = sequence(self.last_sequence)?;
         self.last_sequence = Some(next);
         let sealed = device.sync_keys.seal_fleet_record(
@@ -230,7 +230,7 @@ impl Fleet {
     /// record, from any author, read them with what was kept last time, and
     /// keep what the read says to keep. An entry whose fetch fails is left
     /// for the next read.
-    async fn read(&mut self, device: &Device) -> Result<FleetReadResult> {
+    pub(crate) async fn read(&mut self, device: &Device) -> Result<FleetReadResult> {
         let mut input = self.kept.clone();
         for entry in device.node.list_entries(self.doc.clone()).await? {
             if !fleet_entry_to_fetch(entry.size_bytes) {
@@ -724,9 +724,18 @@ async fn read_code(rendezvous: &Path) -> Result<String> {
 }
 
 /// Waits for the other process to leave `name`.
-async fn wait_for(rendezvous: &Path, name: &str) -> Result<Vec<u8>> {
+pub(crate) async fn wait_for(rendezvous: &Path, name: &str) -> Result<Vec<u8>> {
+    wait_for_within(rendezvous, name, SYNC_WAIT).await
+}
+
+/// Waits up to `wait` for the other process to leave `name`.
+pub(crate) async fn wait_for_within(
+    rendezvous: &Path,
+    name: &str,
+    wait: std::time::Duration,
+) -> Result<Vec<u8>> {
     let path = rendezvous.join(name);
-    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if path.exists() {
             return fs::read(&path).with_context(|| format!("reading {}", path.display()));
@@ -743,7 +752,7 @@ async fn wait_for(rendezvous: &Path, name: &str) -> Result<Vec<u8>> {
 /// Writes an owner-only file whole: the contents are written aside, then
 /// moved into place (over any older file), so a reader polling for the file
 /// (the other process, at the rendezvous) never sees it half written.
-fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let partial = format!("{name}{PARTIAL_SUFFIX}");
     let _ = fs::remove_file(dir.join(&partial));
     write_secret(dir, &partial, bytes)?;
@@ -751,7 +760,7 @@ fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// The kept entries: each field length-prefixed.
-fn encode_kept(kept: &[FleetEntryRecord]) -> Vec<u8> {
+pub(crate) fn encode_kept(kept: &[FleetEntryRecord]) -> Vec<u8> {
     let mut out = Vec::new();
     for entry in kept {
         for field in [&entry.author, &entry.key, &entry.value] {

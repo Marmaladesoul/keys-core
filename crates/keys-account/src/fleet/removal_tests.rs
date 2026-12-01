@@ -1,0 +1,1936 @@
+//! Tests of removing a device: the successor and its secrets, the removal's
+//! plan, following it, and carrying a device's own word over.
+
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::{AccountKeys, DeviceKeys, FleetKey};
+
+use super::read::FleetRefused;
+use super::*;
+use crate::enrolment::DeviceEnrolment;
+use crate::statement::FleetKind;
+use crate::test_support::usable_ed25519;
+use std::collections::BTreeSet;
+
+const OLD_DOC: [u8; 32] = [0xa1; 32];
+const NEW_DOC: [u8; 32] = [0xb2; 32];
+/// A document of someone else's choosing.
+const ROGUE_DOC: [u8; 32] = [0xe5; 32];
+const SHARED: VaultId = [0x51; 16];
+const MINE: VaultId = [0x52; 16];
+const SHARED_DOC: [u8; 32] = [0xc3; 32];
+const SHARED_NEXT_DOC: [u8; 32] = [0xc4; 32];
+const MINE_DOC: [u8; 32] = [0xc5; 32];
+const MINE_NEXT_DOC: [u8; 32] = [0xc6; 32];
+const SHARED_THIRD_DOC: [u8; 32] = [0xc7; 32];
+const THIRD_DOC: [u8; 32] = [0xb3; 32];
+
+const OLD_FLEET_TICKET: &[u8] = b"ticket-old-fleet";
+const NEW_FLEET_TICKET: &[u8] = b"ticket-new-fleet";
+const ROGUE_TICKET: &[u8] = b"ticket-rogue";
+const SHARED_TICKET: &[u8] = b"ticket-shared";
+const SHARED_NEXT_TICKET: &[u8] = b"ticket-shared-next";
+const MINE_TICKET: &[u8] = b"ticket-mine";
+const MINE_NEXT_TICKET: &[u8] = b"ticket-mine-next";
+const SHARED_THIRD_TICKET: &[u8] = b"ticket-shared-third";
+const THIRD_FLEET_TICKET: &[u8] = b"ticket-third-fleet";
+const OLD_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x0a; KEYFILE_KEY_BYTES];
+const NEW_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x0b; KEYFILE_KEY_BYTES];
+
+/// The document each stand-in ticket gives write access to.
+fn write_document(ticket: &[u8]) -> Option<[u8; 32]> {
+    match ticket {
+        OLD_FLEET_TICKET => Some(OLD_DOC),
+        NEW_FLEET_TICKET => Some(NEW_DOC),
+        ROGUE_TICKET => Some(ROGUE_DOC),
+        SHARED_TICKET => Some(SHARED_DOC),
+        SHARED_NEXT_TICKET => Some(SHARED_NEXT_DOC),
+        MINE_TICKET => Some(MINE_DOC),
+        MINE_NEXT_TICKET => Some(MINE_NEXT_DOC),
+        SHARED_THIRD_TICKET => Some(SHARED_THIRD_DOC),
+        THIRD_FLEET_TICKET => Some(THIRD_DOC),
+        CAROLS_TICKET => Some(CAROLS_DOC),
+        _ => None,
+    }
+}
+
+struct Device {
+    keys: DeviceKeys,
+    author: [u8; 32],
+    enrolment: DeviceEnrolment,
+}
+
+impl Device {
+    fn new(account: &AccountKeys) -> Self {
+        let keys = DeviceKeys::generate().expect("rng");
+        let author = usable_ed25519();
+        let enrolment =
+            DeviceEnrolment::sign(account, keys.public_keys(), usable_ed25519(), author)
+                .expect("usable keys");
+        Self {
+            keys,
+            author,
+            enrolment,
+        }
+    }
+
+    fn id(&self) -> DeviceId {
+        self.enrolment.device_id()
+    }
+}
+
+/// An account of three devices: Alice runs the removal, Bob remains, Carol
+/// is removed. Carol is a member of the shared vault, not of Alice's and
+/// Bob's own.
+struct World {
+    account: AccountKeys,
+    old_key: FleetKey,
+    new_key: FleetKey,
+    alice: Device,
+    bob: Device,
+    carol: Device,
+    sequence: std::cell::Cell<u64>,
+}
+
+impl World {
+    fn new() -> Self {
+        let (account, _) = AccountKeys::generate().expect("rng");
+        Self {
+            alice: Device::new(&account),
+            bob: Device::new(&account),
+            carol: Device::new(&account),
+            account,
+            old_key: FleetKey::generate().expect("rng"),
+            new_key: FleetKey::generate().expect("rng"),
+            sequence: std::cell::Cell::new(0),
+        }
+    }
+
+    fn identity(&self) -> [u8; 32] {
+        self.account.identity_public_key()
+    }
+
+    /// `writer`'s record in document `doc` under `key`, at its next
+    /// sequence, under its own author.
+    fn write(
+        &self,
+        key: &FleetKey,
+        doc: &[u8; 32],
+        writer: &Device,
+        record: &FleetRecord,
+    ) -> FleetEntry {
+        self.sequence.set(self.sequence.get() + 1);
+        let sealed = seal_record(
+            key,
+            doc,
+            writer.keys.sync_keys(),
+            self.sequence.get(),
+            record,
+        )
+        .expect("seals");
+        FleetEntry {
+            author: writer.author,
+            key: sealed.key.to_vec(),
+            value: sealed.value,
+        }
+    }
+
+    fn old(&self, writer: &Device, record: &FleetRecord) -> FleetEntry {
+        self.write(&self.old_key, &OLD_DOC, writer, record)
+    }
+
+    fn new_doc(&self, writer: &Device, record: &FleetRecord) -> FleetEntry {
+        self.write(&self.new_key, &NEW_DOC, writer, record)
+    }
+
+    fn read_old(&self, entries: &[FleetEntry]) -> FleetRead {
+        read_fleet(&self.identity(), &self.old_key, &OLD_DOC, entries.to_vec())
+    }
+
+    fn read_new(&self, entries: &[FleetEntry]) -> FleetRead {
+        read_fleet(&self.identity(), &self.new_key, &NEW_DOC, entries.to_vec())
+    }
+
+    fn secrets(
+        sealer: &Device,
+        member: &Device,
+        epoch: &VaultEpoch,
+        ticket: &[u8],
+        key: &[u8; KEYFILE_KEY_BYTES],
+    ) -> FleetRecord {
+        FleetRecord::VaultSecrets(
+            VaultSecrets::seal(
+                &sealer.enrolment,
+                sealer.keys.vault_key(),
+                &epoch.into(),
+                &member.enrolment,
+                ticket,
+                key,
+            )
+            .expect("seals"),
+        )
+    }
+
+    /// The old document before the removal: three devices, each named and
+    /// saying what it is; the shared vault at epoch 1 with all three as
+    /// members, and Alice's and Bob's own vault with just them; Bob holding
+    /// both.
+    fn before(&self) -> Vec<FleetEntry> {
+        let shared = VaultEpoch::sign(&self.account, &SHARED, &SHARED_DOC, 1);
+        let mine = VaultEpoch::sign(&self.account, &MINE, &MINE_DOC, 1);
+        let mut entries = Vec::new();
+        for (device, name) in [
+            (&self.alice, "Mac"),
+            (&self.bob, "Phone"),
+            (&self.carol, "iPad"),
+        ] {
+            entries.push(self.old(device, &FleetRecord::Enrolment(device.enrolment)));
+            entries.push(self.old(
+                &self.alice,
+                &FleetRecord::DeviceName(DeviceName {
+                    device_id: device.id(),
+                    name: name.to_owned(),
+                }),
+            ));
+            entries.push(self.old(
+                device,
+                &FleetRecord::DeviceInfo(DeviceInfo {
+                    platform: "macos".to_owned(),
+                    paired_at: 1,
+                    last_seen: 2,
+                }),
+            ));
+        }
+        entries.push(self.old(&self.alice, &FleetRecord::VaultEpoch(shared)));
+        entries.push(self.old(&self.alice, &FleetRecord::VaultEpoch(mine)));
+        entries.push(self.old(
+            &self.alice,
+            &FleetRecord::VaultLook(VaultLook {
+                vault_id: SHARED,
+                name: "Family".to_owned(),
+                icon: "house".to_owned(),
+                colour: [1, 2, 3],
+            }),
+        ));
+        for member in [&self.alice, &self.bob, &self.carol] {
+            entries.push(self.old(
+                &self.alice,
+                &Self::secrets(
+                    &self.alice,
+                    member,
+                    &shared,
+                    SHARED_TICKET,
+                    &OLD_KEYFILE_KEY,
+                ),
+            ));
+        }
+        for member in [&self.alice, &self.bob] {
+            entries.push(self.old(
+                &self.alice,
+                &Self::secrets(&self.alice, member, &mine, MINE_TICKET, &OLD_KEYFILE_KEY),
+            ));
+        }
+        for (vault, doc_id) in [(SHARED, SHARED_DOC), (MINE, MINE_DOC)] {
+            entries.push(self.old(
+                &self.bob,
+                &FleetRecord::Holding(Holding {
+                    vault_id: vault,
+                    epoch: 1,
+                    doc_id,
+                    has_secrets: true,
+                    own_head: None,
+                    peer_heads: Vec::new(),
+                    released: false,
+                }),
+            ));
+        }
+        entries
+    }
+
+    fn remover(&self) -> Remover<'_> {
+        Remover {
+            account: &self.account,
+            enrolment: &self.alice.enrolment,
+            vault_key: self.alice.keys.vault_key(),
+        }
+    }
+
+    fn new_fleet(&self) -> NewFleet<'_> {
+        NewFleet {
+            key: &self.new_key,
+            doc_id: NEW_DOC,
+            ticket: NEW_FLEET_TICKET,
+        }
+    }
+
+    fn rekeyed_shared(&self) -> RekeyedVault<'_> {
+        RekeyedVault {
+            vault_id: SHARED,
+            doc_id: SHARED_NEXT_DOC,
+            ticket: SHARED_NEXT_TICKET,
+            keyfile_key: &NEW_KEYFILE_KEY,
+            members: vec![self.alice.id(), self.bob.id()],
+        }
+    }
+
+    /// Alice removes Carol: the old document's entries afterwards, and the
+    /// new document's as Alice writes it.
+    fn removed(&self) -> (Vec<FleetEntry>, Vec<FleetEntry>, RemovalPlan) {
+        let mut old = self.before();
+        let read = self.read_old(&old);
+        let plan = plan_removal(
+            &read.view,
+            0,
+            &self.carol.id(),
+            &self.remover(),
+            &self.new_fleet(),
+            &[self.rekeyed_shared()],
+            &[],
+            write_document,
+        )
+        .expect("plans");
+        old.extend(plan.old_doc.iter().map(|r| self.old(&self.alice, r)));
+        let new = plan
+            .new_doc
+            .iter()
+            .map(|r| self.new_doc(&self.alice, r))
+            .collect();
+        (old, new, plan)
+    }
+}
+
+fn ids(devices: &[FleetDevice]) -> Vec<DeviceId> {
+    devices.iter().map(|d| d.enrolment.device_id()).collect()
+}
+
+fn sorted(mut ids: Vec<DeviceId>) -> Vec<DeviceId> {
+    ids.sort_unstable();
+    ids
+}
+
+fn members(view: &FleetView, vault: &VaultId) -> Vec<DeviceId> {
+    view.vaults
+        .iter()
+        .find(|v| v.vault_id == *vault)
+        .expect("the vault")
+        .members
+        .iter()
+        .map(|m| m.device_id)
+        .collect()
+}
+
+#[test]
+fn a_successor_is_the_accounts_and_names_one_document_under_one_key() {
+    let w = World::new();
+    let successor =
+        FleetSuccessor::sign(&w.account, &OLD_DOC, 1, &w.new_key, &NEW_DOC).expect("signs");
+    assert!(successor.names(&w.new_key, &NEW_DOC));
+    assert!(!successor.names(&w.new_key, &ROGUE_DOC));
+    assert!(!successor.names(&w.old_key, &NEW_DOC));
+    assert_eq!(
+        FleetSuccessor::sign(&w.account, &OLD_DOC, 0, &w.new_key, &NEW_DOC),
+        Err(RecordError::Invalid)
+    );
+    assert_eq!(
+        FleetSuccessor::sign(&w.account, &NEW_DOC, 1, &w.new_key, &NEW_DOC),
+        Err(RecordError::Invalid)
+    );
+    assert!(successor.leaves(&OLD_DOC));
+    assert!(!successor.leaves(&NEW_DOC));
+    let record = FleetRecord::FleetSuccessor(successor);
+    assert!(record.is_the_accounts());
+    let bytes = record.encode().expect("encodes");
+    assert_eq!(
+        FleetRecord::decode(FleetKind::FleetSuccessor, &bytes, &w.identity()),
+        Ok(record)
+    );
+    let (other, _) = AccountKeys::generate().expect("rng");
+    assert_eq!(
+        FleetRecord::decode(
+            FleetKind::FleetSuccessor,
+            &bytes,
+            &other.identity_public_key()
+        ),
+        Err(RecordError::NotAccountSigned)
+    );
+    for index in 0..bytes.len() {
+        let mut altered = bytes.clone();
+        altered[index] ^= 1;
+        assert!(
+            FleetRecord::decode(FleetKind::FleetSuccessor, &altered, &w.identity()).is_err(),
+            "byte {index}"
+        );
+    }
+    for length in 0..bytes.len() {
+        assert_eq!(
+            FleetRecord::decode(FleetKind::FleetSuccessor, &bytes[..length], &w.identity()),
+            Err(RecordError::Malformed),
+            "cut to {length}"
+        );
+    }
+}
+
+#[test]
+fn successor_secrets_open_only_for_their_member_as_from_their_sealer() {
+    let w = World::new();
+    let successor =
+        FleetSuccessor::sign(&w.account, &OLD_DOC, 1, &w.new_key, &NEW_DOC).expect("signs");
+    let seal = |sealer: &Device, member: &Device| {
+        SuccessorSecrets::seal(
+            &OLD_DOC,
+            &successor,
+            &sealer.enrolment,
+            sealer.keys.vault_key(),
+            &member.enrolment,
+            &w.new_key,
+            NEW_FLEET_TICKET,
+        )
+        .expect("seals")
+    };
+    let for_bob = seal(&w.alice, &w.bob);
+    let (key, ticket) = for_bob
+        .open(
+            &OLD_DOC,
+            &successor,
+            w.bob.keys.sync_keys(),
+            &w.alice.enrolment,
+        )
+        .expect("opens");
+    assert!(successor.names(&key, &NEW_DOC));
+    assert_eq!(ticket.as_slice(), NEW_FLEET_TICKET);
+
+    // Not for another member, sealer, old document or successor.
+    let opens = |secrets: &SuccessorSecrets,
+                 doc: &[u8; 32],
+                 s: &FleetSuccessor,
+                 me: &Device,
+                 sealer: &Device| {
+        secrets
+            .open(doc, s, me.keys.sync_keys(), &sealer.enrolment)
+            .is_some()
+    };
+    assert!(!opens(&for_bob, &OLD_DOC, &successor, &w.carol, &w.alice));
+    assert!(!opens(&for_bob, &OLD_DOC, &successor, &w.bob, &w.carol));
+    assert!(!opens(&for_bob, &ROGUE_DOC, &successor, &w.bob, &w.alice));
+    let later = FleetSuccessor::sign(&w.account, &OLD_DOC, 2, &w.new_key, &NEW_DOC).expect("signs");
+    assert!(!opens(&for_bob, &OLD_DOC, &later, &w.bob, &w.alice));
+    // A record rewritten to name Carol opens for nobody.
+    let bytes = FleetRecord::SuccessorSecrets(for_bob.clone())
+        .encode()
+        .expect("encodes");
+    let member_at = 8 + 32;
+    let mut renamed = bytes.clone();
+    renamed[member_at..member_at + 32].copy_from_slice(&w.carol.id());
+    let FleetRecord::SuccessorSecrets(renamed) =
+        FleetRecord::decode(FleetKind::SuccessorSecrets, &renamed, &w.identity()).expect("decodes")
+    else {
+        panic!("not successor secrets");
+    };
+    assert!(!opens(&renamed, &OLD_DOC, &successor, &w.carol, &w.alice));
+    assert!(!opens(&renamed, &OLD_DOC, &successor, &w.bob, &w.alice));
+
+    // Sealing refuses a ticket that isn't one, and a vault key not the
+    // sealer's.
+    assert_eq!(
+        SuccessorSecrets::seal(
+            &OLD_DOC,
+            &successor,
+            &w.alice.enrolment,
+            w.alice.keys.vault_key(),
+            &w.bob.enrolment,
+            &w.new_key,
+            b""
+        ),
+        Err(SealSecretsError::Ticket)
+    );
+    assert_eq!(
+        SuccessorSecrets::seal(
+            &OLD_DOC,
+            &successor,
+            &w.alice.enrolment,
+            w.bob.keys.vault_key(),
+            &w.bob.enrolment,
+            &w.new_key,
+            NEW_FLEET_TICKET
+        ),
+        Err(SealSecretsError::SealerKey)
+    );
+}
+
+#[test]
+fn successor_secrets_decode_only_in_their_one_canonical_form() {
+    let w = World::new();
+    let check = [7; 32];
+    let good = SuccessorSecrets::from_parts(1, check, w.bob.id(), vec![0; 80 + 1]);
+    let bytes = FleetRecord::SuccessorSecrets(good.clone())
+        .encode()
+        .expect("encodes");
+    assert_eq!(
+        FleetRecord::decode(FleetKind::SuccessorSecrets, &bytes, &w.identity()),
+        Ok(FleetRecord::SuccessorSecrets(good))
+    );
+    for bad in [
+        SuccessorSecrets::from_parts(0, check, w.bob.id(), vec![0; 81]),
+        SuccessorSecrets::from_parts(1, check, [0; 32], vec![0; 81]),
+    ] {
+        let mut out = Vec::new();
+        bad.encode(&mut out).expect("encodes");
+        assert_eq!(
+            FleetRecord::decode(FleetKind::SuccessorSecrets, &out, &w.identity()),
+            Err(RecordError::Malformed)
+        );
+    }
+    // A sealed field with no ticket after the key, or too long, can't be
+    // written or read.
+    for length in [80, 80 + MAX_FLEET_TICKET_BYTES + 1] {
+        let record = FleetRecord::SuccessorSecrets(SuccessorSecrets::from_parts(
+            1,
+            check,
+            w.bob.id(),
+            vec![0; length],
+        ));
+        assert_eq!(record.encode(), Err(RecordError::Invalid), "{length}");
+    }
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert_eq!(
+        FleetRecord::decode(FleetKind::SuccessorSecrets, &longer, &w.identity()),
+        Err(RecordError::Malformed)
+    );
+}
+
+#[test]
+fn a_removal_moves_the_remaining_devices_to_the_new_document() {
+    let w = World::new();
+    let (old, new, plan) = w.removed();
+    assert_eq!(plan.epoch, 1);
+
+    // Bob reads the old document: Carol removed, the account moved on.
+    let at_old = w.read_old(&old).view;
+    assert_eq!(at_old.epoch, None);
+    assert!(at_old.is_removed(&w.carol.id()));
+    assert_eq!(
+        sorted(ids(&at_old.devices)),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
+    let followed = at_old
+        .open_successor(0, w.bob.keys.sync_keys(), write_document)
+        .expect("Bob follows");
+    assert_eq!((followed.epoch, followed.doc_id), (1, NEW_DOC));
+    assert_eq!(followed.ticket.as_slice(), NEW_FLEET_TICKET);
+    assert!(
+        at_old
+            .successor
+            .expect("a successor")
+            .names(&followed.key, &NEW_DOC)
+    );
+
+    // Alice sealed herself the same, so she can follow too.
+    let alice_followed = at_old
+        .open_successor(0, w.alice.keys.sync_keys(), write_document)
+        .expect("Alice follows");
+    assert_eq!(alice_followed.doc_id, NEW_DOC);
+
+    // Carol, removed, is sealed nothing.
+    assert_eq!(
+        at_old
+            .open_successor(0, w.carol.keys.sync_keys(), write_document)
+            .unwrap_err(),
+        SuccessorRefused::NothingOpens
+    );
+
+    // The new document, read under the key Bob opened.
+    let at_new = read_fleet(&w.identity(), &followed.key, &NEW_DOC, new.clone()).view;
+    assert_eq!(at_new.epoch, Some(1));
+    assert!(at_new.successor.is_none());
+    assert!(at_new.is_removed(&w.carol.id()));
+    assert_eq!(
+        sorted(ids(&at_new.devices)),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
+    assert!(at_new.devices.iter().all(|d| d.name.is_some()));
+    let shared = at_new
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == SHARED)
+        .expect("shared");
+    assert_eq!((shared.epoch, shared.doc_id), (2, SHARED_NEXT_DOC));
+    assert_eq!(
+        sorted(members(&at_new, &SHARED)),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
+    assert_eq!(
+        shared.look.as_ref().map(|l| l.name.as_str()),
+        Some("Family")
+    );
+    let opened = shared
+        .open_keyfile_key(&at_new.devices, &w.bob.id(), w.bob.keys.vault_key())
+        .expect("opens");
+    assert_eq!(*opened, NEW_KEYFILE_KEY);
+    assert_eq!(
+        shared
+            .open_ticket(&at_new.devices, w.bob.keys.sync_keys(), write_document)
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(SHARED_NEXT_TICKET)
+    );
+    // Alice's and Bob's own vault keeps its epoch, members to come.
+    let mine = at_new
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == MINE)
+        .expect("mine");
+    assert_eq!((mine.epoch, mine.doc_id), (1, MINE_DOC));
+    assert_eq!(mine.members, []);
+    // The removed device's ids stay spent in the new document.
+    assert!(at_new.account_records.iter().any(|r| matches!(
+        r,
+        FleetRecord::Enrolment(e) if e.device_id() == w.carol.id()
+    )));
+    assert!(
+        read_fleet(&w.identity(), &followed.key, &NEW_DOC, new)
+            .refused
+            .iter()
+            .all(|r| r.reason == FleetRefused::Removed)
+    );
+}
+
+#[test]
+fn a_device_carries_its_own_word_over_and_stays_a_member_once_unlocked() {
+    let w = World::new();
+    let (old, mut new, _) = w.removed();
+    let at_old = w.read_old(&old).view;
+    let at_new = w.read_new(&new).view;
+    let held = [
+        HeldVault {
+            vault_id: MINE,
+            ticket: MINE_TICKET,
+            keyfile_key: &OLD_KEYFILE_KEY,
+        },
+        HeldVault {
+            vault_id: SHARED,
+            ticket: SHARED_TICKET,
+            keyfile_key: &OLD_KEYFILE_KEY,
+        },
+    ];
+
+    // Locked: what it says about itself and holds, no secrets.
+    let locked = carry_over(
+        &at_old,
+        &at_new,
+        &w.bob.enrolment,
+        None,
+        &held,
+        write_document,
+    )
+    .expect("carries");
+    assert_eq!(locked.not_resealed, [MINE, SHARED]);
+    assert!(
+        locked
+            .records
+            .iter()
+            .any(|r| matches!(r, FleetRecord::DeviceInfo(_)))
+    );
+    assert_eq!(
+        locked
+            .records
+            .iter()
+            .filter(|r| matches!(r, FleetRecord::Holding(_)))
+            .count(),
+        2
+    );
+    assert!(
+        !locked
+            .records
+            .iter()
+            .any(|r| matches!(r, FleetRecord::VaultSecrets(_)))
+    );
+
+    // Unlocked: its own vault's secrets, sealed to itself; the shared vault
+    // was re-keyed, so what it held there isn't the current epoch's.
+    let unlocked = carry_over(
+        &at_old,
+        &at_new,
+        &w.bob.enrolment,
+        Some(w.bob.keys.vault_key()),
+        &held,
+        write_document,
+    )
+    .expect("carries");
+    assert_eq!(unlocked.not_resealed, [SHARED]);
+    new.extend(unlocked.records.iter().map(|r| w.new_doc(&w.bob, r)));
+    let after = w.read_new(&new).view;
+    assert_eq!(members(&after, &MINE), [w.bob.id()]);
+    let mine = after
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == MINE)
+        .expect("mine");
+    assert_eq!(
+        *mine
+            .open_keyfile_key(&after.devices, &w.bob.id(), w.bob.keys.vault_key())
+            .expect("opens"),
+        OLD_KEYFILE_KEY
+    );
+    assert_eq!(
+        after
+            .vaults
+            .iter()
+            .find(|v| v.vault_id == MINE)
+            .expect("mine")
+            .holdings
+            .len(),
+        1
+    );
+    assert!(
+        after
+            .devices
+            .iter()
+            .find(|d| d.enrolment.device_id() == w.bob.id())
+            .expect("Bob")
+            .info
+            .is_some()
+    );
+}
+
+#[test]
+fn a_removal_refuses_to_leave_a_vault_the_removed_device_holds() {
+    let w = World::new();
+    let read = w.read_old(&w.before());
+    let plan = |removed: &Device, rekeyed: &[RekeyedVault<'_>]| {
+        plan_removal(
+            &read.view,
+            0,
+            &removed.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            rekeyed,
+            &[],
+            write_document,
+        )
+    };
+    assert_eq!(
+        plan(&w.carol, &[]).unwrap_err(),
+        RemovalRefused::VaultsNotRekeyed(vec![SHARED])
+    );
+    assert_eq!(plan(&w.alice, &[]).unwrap_err(), RemovalRefused::Itself);
+    let mut to_carol = w.rekeyed_shared();
+    to_carol.members.push(w.carol.id());
+    assert_eq!(
+        plan(&w.carol, &[to_carol]).unwrap_err(),
+        RemovalRefused::MemberNotCurrent(w.carol.id())
+    );
+    assert_eq!(
+        plan(&w.carol, &[w.rekeyed_shared(), w.rekeyed_shared()]).unwrap_err(),
+        RemovalRefused::GivenTwice(SHARED)
+    );
+    let mut wrong_ticket = w.rekeyed_shared();
+    wrong_ticket.ticket = SHARED_TICKET;
+    assert_eq!(
+        plan(&w.carol, &[wrong_ticket]).unwrap_err(),
+        RemovalRefused::VaultTicketNotForDocument(SHARED)
+    );
+    let mut not_rekeyed = w.rekeyed_shared();
+    not_rekeyed.doc_id = SHARED_DOC;
+    not_rekeyed.ticket = SHARED_TICKET;
+    assert_eq!(
+        plan(&w.carol, &[not_rekeyed]).unwrap_err(),
+        RemovalRefused::SameDocument
+    );
+    let rogue = NewFleet {
+        key: &w.new_key,
+        doc_id: NEW_DOC,
+        ticket: ROGUE_TICKET,
+    };
+    assert_eq!(
+        plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &rogue,
+            &[w.rekeyed_shared()],
+            &[],
+            write_document
+        )
+        .unwrap_err(),
+        RemovalRefused::FleetTicketNotForDocument
+    );
+    let same = NewFleet {
+        key: &w.new_key,
+        doc_id: OLD_DOC,
+        ticket: OLD_FLEET_TICKET,
+    };
+    assert_eq!(
+        plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &same,
+            &[w.rekeyed_shared()],
+            &[],
+            write_document
+        )
+        .unwrap_err(),
+        RemovalRefused::SameDocument
+    );
+    let stranger = Device::new(&w.account);
+    assert_eq!(
+        plan(&stranger, &[]).unwrap_err(),
+        RemovalRefused::NotCurrent
+    );
+}
+
+#[test]
+fn a_removed_device_writes_nothing_that_counts() {
+    let w = World::new();
+    let (mut old, _, _) = w.removed();
+    old.push(w.old(
+        &w.carol,
+        &FleetRecord::DeviceName(DeviceName {
+            device_id: w.bob.id(),
+            name: "Gone".to_owned(),
+        }),
+    ));
+    let read = w.read_old(&old);
+    assert!(
+        read.refused
+            .iter()
+            .any(|r| r.reason == FleetRefused::Removed)
+    );
+    let bob = read
+        .view
+        .devices
+        .iter()
+        .find(|d| d.enrolment.device_id() == w.bob.id())
+        .expect("Bob");
+    assert_eq!(bob.name.as_deref(), Some("Phone"));
+}
+
+#[test]
+fn an_older_move_shown_again_is_not_followed() {
+    let w = World::new();
+    let (old, _, _) = w.removed();
+    let at_old = w.read_old(&old).view;
+    assert_eq!(
+        at_old
+            .open_successor(1, w.bob.keys.sync_keys(), write_document)
+            .unwrap_err(),
+        SuccessorRefused::Stale {
+            epoch: 1,
+            accepted: 1
+        }
+    );
+}
+
+#[test]
+fn the_new_document_neither_goes_back_nor_points_back() {
+    let w = World::new();
+    let (old, mut new, _) = w.removed();
+    // A fleet-key holder puts the shared vault's old epoch back, and copies
+    // in the old document's successor (the one naming this document).
+    let old_epoch = VaultEpoch::sign(&w.account, &SHARED, &SHARED_DOC, 1);
+    new.push(w.new_doc(&w.bob, &FleetRecord::VaultEpoch(old_epoch)));
+    let at_old = w.read_old(&old).view;
+    let successor = at_old.successor.expect("a successor");
+    new.push(w.new_doc(&w.bob, &FleetRecord::FleetSuccessor(successor)));
+    let at_new = w.read_new(&new).view;
+    let shared = at_new
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == SHARED)
+        .expect("shared");
+    assert_eq!((shared.epoch, shared.doc_id), (2, SHARED_NEXT_DOC));
+    assert_eq!(at_new.epoch, Some(1));
+    assert!(at_new.successor.is_none());
+}
+
+#[test]
+fn a_current_device_cant_lead_another_to_a_document_of_its_own() {
+    let w = World::new();
+    let (mut old, _, _) = w.removed();
+    let at_old = w.read_old(&old).view;
+    let successor = at_old.successor.expect("a successor");
+    // Bob, a current device, seals Alice a key and ticket of his own for the
+    // account's successor: it opens, but the successor doesn't name it.
+    let rogue_key = FleetKey::generate().expect("rng");
+    let rogue = SuccessorSecrets::seal(
+        &OLD_DOC,
+        &successor,
+        &w.bob.enrolment,
+        w.bob.keys.vault_key(),
+        &w.alice.enrolment,
+        &rogue_key,
+        ROGUE_TICKET,
+    )
+    .expect("seals");
+    let rogue = w.old(&w.bob, &FleetRecord::SuccessorSecrets(rogue));
+    old.push(rogue.clone());
+    // Alice follows the account's move, from what she sealed herself.
+    let followed = w
+        .read_old(&old)
+        .view
+        .open_successor(0, w.alice.keys.sync_keys(), write_document)
+        .expect("follows");
+    assert_eq!(followed.doc_id, NEW_DOC);
+    // Without that (the same slot, under her own author), Bob's alone leads
+    // her nowhere.
+    let only_rogue: Vec<FleetEntry> = old
+        .into_iter()
+        .filter(|entry| !(entry.author == w.alice.author && entry.key == rogue.key))
+        .collect();
+    assert_eq!(
+        w.read_old(&only_rogue)
+            .view
+            .open_successor(0, w.alice.keys.sync_keys(), write_document)
+            .unwrap_err(),
+        SuccessorRefused::NothingOpens
+    );
+}
+
+#[test]
+fn a_removed_devices_successor_secrets_are_not_kept() {
+    let w = World::new();
+    let (mut old, _, _) = w.removed();
+    let successor = w.read_old(&old).view.successor.expect("a successor");
+    let for_carol = SuccessorSecrets::seal(
+        &OLD_DOC,
+        &successor,
+        &w.alice.enrolment,
+        w.alice.keys.vault_key(),
+        &w.carol.enrolment,
+        &w.new_key,
+        NEW_FLEET_TICKET,
+    )
+    .expect("seals");
+    let entry = w.old(&w.alice, &FleetRecord::SuccessorSecrets(for_carol));
+    old.push(entry.clone());
+    let read = w.read_old(&old);
+    assert!(!read.kept.contains(&entry));
+    assert!(
+        read.view
+            .successor_secrets
+            .iter()
+            .all(|(_, s)| s.member() != w.carol.id())
+    );
+}
+
+#[test]
+fn a_removal_runs_only_on_the_document_the_device_is_in_step_with() {
+    let w = World::new();
+    let before = w.before();
+    let read = w.read_old(&before);
+    let plan = |view: &FleetView, accepted: u64, by: &Remover<'_>, new_fleet: &NewFleet<'_>| {
+        plan_removal(
+            view,
+            accepted,
+            &w.carol.id(),
+            by,
+            new_fleet,
+            &[w.rekeyed_shared()],
+            &[],
+            write_document,
+        )
+    };
+    // A device that accepted epoch 1 reading a document that no record here
+    // names: its own successor record hasn't arrived.
+    assert_eq!(
+        plan(&read.view, 1, &w.remover(), &w.new_fleet()).unwrap_err(),
+        RemovalRefused::OutOfStep
+    );
+    // Account keys that didn't enrol the device running the removal.
+    let (other, _) = AccountKeys::generate().expect("rng");
+    let not_the_account = Remover {
+        account: &other,
+        ..w.remover()
+    };
+    assert_eq!(
+        plan(&read.view, 0, &not_the_account, &w.new_fleet()).unwrap_err(),
+        RemovalRefused::NotTheAccount
+    );
+
+    // Another removal's successor in the old document: the account moved on.
+    let other_key = FleetKey::generate().expect("rng");
+    let elsewhere =
+        FleetSuccessor::sign(&w.account, &OLD_DOC, 1, &other_key, &ROGUE_DOC).expect("signs");
+    let mut moved = before.clone();
+    moved.push(w.old(&w.bob, &FleetRecord::FleetSuccessor(elsewhere)));
+    assert_eq!(
+        plan(&w.read_old(&moved).view, 0, &w.remover(), &w.new_fleet()).unwrap_err(),
+        RemovalRefused::MovedOn
+    );
+}
+
+#[test]
+fn a_removal_stopped_before_its_tombstone_runs_again_and_ends_there() {
+    let w = World::new();
+    let (_, _, plan) = w.removed();
+    // The old document's records end with the successor, then the tombstone.
+    let kinds: Vec<_> = plan.old_doc.iter().map(FleetRecord::kind).collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        [FleetKind::FleetSuccessor, FleetKind::Tombstone]
+    );
+    // Written up to the successor, then stopped: planned again with the same
+    // new document, it runs, and plans the same successor.
+    let mut partial = w.before();
+    partial.extend(
+        plan.old_doc[..plan.old_doc.len() - 1]
+            .iter()
+            .map(|r| w.old(&w.alice, r)),
+    );
+    let again = plan_removal(
+        &w.read_old(&partial).view,
+        0,
+        &w.carol.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[w.rekeyed_shared()],
+        &[],
+        write_document,
+    )
+    .expect("plans again");
+    assert_eq!(again.epoch, plan.epoch);
+    assert_eq!(
+        again.old_doc[again.old_doc.len() - 2..],
+        plan.old_doc[plan.old_doc.len() - 2..]
+    );
+    // Once the tombstone is in, the removal is done.
+    let (done, _, _) = w.removed();
+    assert_eq!(
+        plan_removal(
+            &w.read_old(&done).view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[w.rekeyed_shared()],
+            &[],
+            write_document,
+        )
+        .unwrap_err(),
+        RemovalRefused::NotCurrent
+    );
+}
+
+#[test]
+fn a_later_successor_put_back_into_an_earlier_document_is_no_successor_there() {
+    let w = World::new();
+    let (mut old, _, _) = w.removed();
+    // The account moves on again from the new document, to a third; a
+    // device holding the first document's ticket copies that move into it.
+    let third_key = FleetKey::generate().expect("rng");
+    let later =
+        FleetSuccessor::sign(&w.account, &NEW_DOC, 2, &third_key, &ROGUE_DOC).expect("signs");
+    old.push(w.old(&w.carol, &FleetRecord::FleetSuccessor(later)));
+    old.push(w.old(&w.bob, &FleetRecord::FleetSuccessor(later)));
+    let at_old = w.read_old(&old).view;
+    let successor = at_old.successor.expect("a successor");
+    assert_eq!(successor.epoch(), 1);
+    assert!(successor.names(&w.new_key, &NEW_DOC));
+    let followed = at_old
+        .open_successor(0, w.bob.keys.sync_keys(), write_document)
+        .expect("Bob still follows the first move");
+    assert_eq!(followed.doc_id, NEW_DOC);
+}
+
+#[test]
+fn a_device_sealed_a_vault_above_its_epoch_has_it_re_keyed_too() {
+    let w = World::new();
+    let mut before = w.before();
+    // Carol, never a member of `mine`, holds secrets of it sealed for an
+    // epoch above the one this read has: that epoch's record may not have
+    // arrived, so she may hold it.
+    let ahead = VaultSecrets::seal(
+        &w.carol.enrolment,
+        w.carol.keys.vault_key(),
+        &EpochBinding {
+            vault_id: MINE,
+            doc_id: ROGUE_DOC,
+            epoch: 2,
+        },
+        &w.carol.enrolment,
+        MINE_TICKET,
+        &OLD_KEYFILE_KEY,
+    )
+    .expect("seals");
+    before.push(w.old(&w.carol, &FleetRecord::VaultSecrets(ahead)));
+    let read = w.read_old(&before);
+    let mine = read
+        .view
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == MINE)
+        .expect("mine");
+    assert!(mine.member_state(&w.carol.id()).is_none());
+    assert!(mine.may_hold(&w.carol.id()));
+    assert_eq!(
+        plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[w.rekeyed_shared()],
+            &[],
+            write_document,
+        )
+        .unwrap_err(),
+        RemovalRefused::VaultsNotRekeyed(vec![MINE])
+    );
+}
+
+#[test]
+fn carried_members_are_the_accounts_and_have_one_byte_form() {
+    let w = World::new();
+    let binding = EpochBinding {
+        vault_id: MINE,
+        doc_id: MINE_DOC,
+        epoch: 1,
+    };
+    let carried =
+        CarriedMembers::sign(&w.account, &binding, [w.bob.id(), w.alice.id(), w.bob.id()])
+            .expect("signs");
+    assert_eq!(
+        carried.members(),
+        sorted(vec![w.alice.id(), w.bob.id()]).as_slice()
+    );
+    assert!(carried.counts_at(&binding));
+    assert!(carried.counts_at(&EpochBinding {
+        epoch: 0,
+        ..binding
+    }));
+    assert!(!carried.counts_at(&EpochBinding {
+        epoch: 2,
+        ..binding
+    }));
+    assert!(!carried.counts_at(&EpochBinding {
+        doc_id: ROGUE_DOC,
+        ..binding
+    }));
+    assert!(!carried.counts_at(&EpochBinding {
+        vault_id: SHARED,
+        ..binding
+    }));
+    assert_eq!(
+        CarriedMembers::sign(&w.account, &binding, []),
+        Err(RecordError::Invalid)
+    );
+    assert_eq!(
+        CarriedMembers::sign(&w.account, &binding, [[0; 32]]),
+        Err(RecordError::Invalid)
+    );
+    let too_many = (0..=MAX_CARRIED_MEMBERS).map(|_| usable_ed25519());
+    assert_eq!(
+        CarriedMembers::sign(&w.account, &binding, too_many),
+        Err(RecordError::Invalid)
+    );
+
+    let record = FleetRecord::CarriedMembers(carried);
+    assert!(record.is_the_accounts());
+    let bytes = record.encode().expect("encodes");
+    assert_eq!(
+        FleetRecord::decode(FleetKind::CarriedMembers, &bytes, &w.identity()),
+        Ok(record)
+    );
+    let (other, _) = AccountKeys::generate().expect("rng");
+    assert_eq!(
+        FleetRecord::decode(
+            FleetKind::CarriedMembers,
+            &bytes,
+            &other.identity_public_key()
+        ),
+        Err(RecordError::NotAccountSigned)
+    );
+    for index in 0..bytes.len() {
+        let mut altered = bytes.clone();
+        altered[index] ^= 1;
+        assert!(
+            FleetRecord::decode(FleetKind::CarriedMembers, &altered, &w.identity()).is_err(),
+            "byte {index}"
+        );
+    }
+    for length in 0..bytes.len() {
+        assert!(
+            FleetRecord::decode(FleetKind::CarriedMembers, &bytes[..length], &w.identity())
+                .is_err(),
+            "cut to {length}"
+        );
+    }
+}
+
+#[test]
+fn a_device_that_followed_locked_has_its_vaults_re_keyed_when_removed_later() {
+    let w = World::new();
+    // Alice removes Carol; `mine` isn't re-keyed. Bob follows locked, so he
+    // seals himself nothing in the new document.
+    let (_, new, _) = w.removed();
+    let at_new = w.read_new(&new).view;
+    let mine = at_new
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == MINE)
+        .expect("mine");
+    assert!(mine.members.is_empty(), "nobody has sealed `mine` here yet");
+    assert_eq!(mine.carried, sorted(vec![w.alice.id(), w.bob.id()]));
+    assert!(mine.may_hold(&w.bob.id()));
+
+    // Alice then removes Bob from the new document: `mine` has to be
+    // re-keyed too, though Bob isn't a member of it there.
+    let third_key = FleetKey::generate().expect("rng");
+    let third = NewFleet {
+        key: &third_key,
+        doc_id: THIRD_DOC,
+        ticket: THIRD_FLEET_TICKET,
+    };
+    let remove_bob = |view: &FleetView| {
+        plan_removal(
+            view,
+            1,
+            &w.bob.id(),
+            &w.remover(),
+            &third,
+            &[],
+            &[],
+            write_document,
+        )
+    };
+    assert_eq!(
+        remove_bob(&at_new).unwrap_err(),
+        RemovalRefused::VaultsNotRekeyed(vec![SHARED, MINE])
+    );
+
+    // Once `mine` moves to its next epoch, what was carried at the last one
+    // is moot: not kept, and naming nobody.
+    let mut moved = new.clone();
+    let next = VaultEpoch::sign(&w.account, &MINE, &ROGUE_DOC, 2);
+    moved.push(w.new_doc(&w.alice, &FleetRecord::VaultEpoch(next)));
+    let read = w.read_new(&moved);
+    let mine = read
+        .view
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == MINE)
+        .expect("mine");
+    assert_eq!(mine.carried, Vec::<DeviceId>::new());
+    assert!(!mine.may_hold(&w.bob.id()));
+    assert!(
+        !read
+            .view
+            .account_records
+            .iter()
+            .any(|r| matches!(r, FleetRecord::CarriedMembers(_)))
+    );
+}
+
+#[test]
+fn a_removal_carries_no_older_carried_members_and_leaves_out_the_removed_device() {
+    let w = World::new();
+    let (_, new, plan) = w.removed();
+    let carried: Vec<&CarriedMembers> = plan
+        .new_doc
+        .iter()
+        .filter_map(|r| match r {
+            FleetRecord::CarriedMembers(carried) => Some(carried),
+            _ => None,
+        })
+        .collect();
+    // One for `mine`, the vault not re-keyed; none for `shared`.
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].vault_id(), MINE);
+    assert!(!carried[0].members().contains(&w.carol.id()));
+
+    // Removing Bob from the new document writes its own, without Bob, and
+    // copies none of the old.
+    let third_key = FleetKey::generate().expect("rng");
+    let third = NewFleet {
+        key: &third_key,
+        doc_id: THIRD_DOC,
+        ticket: THIRD_FLEET_TICKET,
+    };
+    let rekey = |vault_id, doc_id, ticket| RekeyedVault {
+        vault_id,
+        doc_id,
+        ticket,
+        keyfile_key: &NEW_KEYFILE_KEY,
+        members: vec![w.alice.id()],
+    };
+    let second = plan_removal(
+        &w.read_new(&new).view,
+        1,
+        &w.bob.id(),
+        &w.remover(),
+        &third,
+        &[
+            rekey(SHARED, SHARED_THIRD_DOC, SHARED_THIRD_TICKET),
+            rekey(MINE, MINE_NEXT_DOC, MINE_NEXT_TICKET),
+        ],
+        &[],
+        write_document,
+    )
+    .expect("plans");
+    assert!(
+        !second
+            .new_doc
+            .iter()
+            .any(|r| matches!(r, FleetRecord::CarriedMembers(_))),
+        "every vault was re-keyed, and older carried members aren't copied"
+    );
+}
+
+#[test]
+fn carried_members_take_as_many_records_as_they_need() {
+    let w = World::new();
+    let mut mine = w
+        .read_old(&w.before())
+        .view
+        .vaults
+        .into_iter()
+        .find(|vault| vault.vault_id == MINE)
+        .expect("mine");
+    let binding = mine.binding();
+    mine.sealed_ahead = (0..MAX_CARRIED_MEMBERS)
+        .map(|_| (usable_ed25519(), binding))
+        .collect();
+    let records = removal::carry_members(&w.remover(), &mine, &w.carol.id()).expect("signs");
+    assert_eq!(records.len(), 2, "Alice, Bob and the rest take two");
+    let named: BTreeSet<DeviceId> = records
+        .iter()
+        .flat_map(|record| match record {
+            FleetRecord::CarriedMembers(carried) => {
+                assert!(carried.counts_at(&mine.binding()));
+                carried.members().to_vec()
+            }
+            _ => panic!("only carried members"),
+        })
+        .collect();
+    assert_eq!(named.len(), MAX_CARRIED_MEMBERS + 2);
+    assert!(named.contains(&w.alice.id()) && named.contains(&w.bob.id()));
+}
+
+#[test]
+fn a_removal_raced_from_the_same_document_is_told_what_the_other_removed() {
+    let w = World::new();
+    let before = w.read_old(&w.before()).view;
+    let (old, new, alices) = w.removed();
+    assert_eq!(alices.raced(&w.read_old(&old).view), Ok(None));
+    assert_eq!(alices.raced(&w.read_new(&new).view), Err(NotTheOldDocument));
+
+    // Bob, before reading Alice's successor, removes Alice.
+    let bob = Remover {
+        account: &w.account,
+        enrolment: &w.bob.enrolment,
+        vault_key: w.bob.keys.vault_key(),
+    };
+    let third_key = FleetKey::generate().expect("rng");
+    let third = NewFleet {
+        key: &third_key,
+        doc_id: THIRD_DOC,
+        ticket: THIRD_FLEET_TICKET,
+    };
+    let rekey = |vault_id, doc_id, ticket| RekeyedVault {
+        vault_id,
+        doc_id,
+        ticket,
+        keyfile_key: &NEW_KEYFILE_KEY,
+        members: vec![w.bob.id()],
+    };
+    let bobs = plan_removal(
+        &before,
+        0,
+        &w.alice.id(),
+        &bob,
+        &third,
+        &[
+            rekey(SHARED, SHARED_THIRD_DOC, SHARED_THIRD_TICKET),
+            rekey(MINE, MINE_NEXT_DOC, MINE_NEXT_TICKET),
+        ],
+        &[],
+        write_document,
+    )
+    .expect("plans");
+    let bobs_entries: Vec<FleetEntry> = bobs.old_doc.iter().map(|r| w.old(&w.bob, r)).collect();
+
+    // Bob's successor without its tombstone: a race, nothing named yet.
+    let (tombstone, before_tombstone) = bobs_entries.split_last().expect("entries");
+    let mut both = old.clone();
+    both.extend_from_slice(before_tombstone);
+    assert_eq!(
+        alices.raced(&w.read_old(&both).view),
+        Ok(Some(RemovalRaced::NoOtherTombstone))
+    );
+
+    // With its tombstone: each is told the device the other removed.
+    both.push(tombstone.clone());
+    let read = w.read_old(&both).view;
+    assert_eq!(
+        alices.raced(&read),
+        Ok(Some(RemovalRaced::AlsoRemoved(vec![w.alice.id()])))
+    );
+    assert_eq!(
+        bobs.raced(&read),
+        Ok(Some(RemovalRaced::AlsoRemoved(vec![w.carol.id()])))
+    );
+
+    // Bob removing Carol too: no other device to name.
+    let bobs_too = plan_removal(
+        &before,
+        0,
+        &w.carol.id(),
+        &bob,
+        &third,
+        &[rekey(SHARED, SHARED_THIRD_DOC, SHARED_THIRD_TICKET)],
+        &[],
+        write_document,
+    )
+    .expect("plans");
+    let mut both = old;
+    both.extend(bobs_too.old_doc.iter().map(|r| w.old(&w.bob, r)));
+    assert_eq!(
+        alices.raced(&w.read_old(&both).view),
+        Ok(Some(RemovalRaced::NoOtherTombstone))
+    );
+}
+
+#[test]
+fn a_device_sealed_ahead_stays_carried_once_that_epoch_arrives() {
+    let w = World::new();
+    // Bob is sealed `mine` at epoch 2 before Alice has read that epoch's
+    // record; she removes Carol, not re-keying `mine`.
+    let mut before = w.before();
+    let next = VaultEpoch::sign(&w.account, &MINE, &MINE_NEXT_DOC, 2);
+    before.push(w.old(
+        &w.alice,
+        &World::secrets(&w.alice, &w.bob, &next, MINE_NEXT_TICKET, &NEW_KEYFILE_KEY),
+    ));
+    let read = w.read_old(&before);
+    let plan = plan_removal(
+        &read.view,
+        0,
+        &w.carol.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[w.rekeyed_shared()],
+        &[],
+        write_document,
+    )
+    .expect("plans");
+    let mut new: Vec<FleetEntry> = plan
+        .new_doc
+        .iter()
+        .map(|r| w.new_doc(&w.alice, r))
+        .collect();
+    // Epoch 2's record then reaches the new document; Bob, locked, hasn't
+    // sealed himself anything there.
+    new.push(w.new_doc(&w.alice, &FleetRecord::VaultEpoch(next)));
+    let view = w.read_new(&new).view;
+    let mine = view
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == MINE)
+        .expect("mine");
+    assert_eq!(mine.epoch, 2);
+    assert!(mine.member_state(&w.bob.id()).is_none());
+    assert!(
+        mine.may_hold(&w.bob.id()),
+        "Bob is still carried at epoch 2"
+    );
+}
+
+#[test]
+fn carried_members_above_the_index_are_copied_as_they_are() {
+    let w = World::new();
+    let mut before = w.before();
+    let ahead = CarriedMembers::sign(
+        &w.account,
+        &EpochBinding {
+            vault_id: MINE,
+            doc_id: MINE_NEXT_DOC,
+            epoch: 2,
+        },
+        [w.bob.id()],
+    )
+    .expect("signs");
+    before.push(w.old(&w.alice, &FleetRecord::CarriedMembers(ahead.clone())));
+    let read = w.read_old(&before);
+    let plan = plan_removal(
+        &read.view,
+        0,
+        &w.carol.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[w.rekeyed_shared()],
+        &[],
+        write_document,
+    )
+    .expect("plans");
+    assert!(
+        plan.new_doc.contains(&FleetRecord::CarriedMembers(ahead)),
+        "a record above the vault's epoch survives the move"
+    );
+}
+
+/// A vault Carol alone holds, at epoch 1.
+const CAROLS: VaultId = [0x53; 16];
+const CAROLS_DOC: [u8; 32] = [0xc8; 32];
+const CAROLS_TICKET: &[u8] = b"ticket-carols";
+
+#[test]
+fn a_vault_only_the_removed_device_held_is_written_off_and_leaves_the_account() {
+    let w = World::new();
+    let mut before = w.before();
+    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1);
+    before.push(w.old(&w.alice, &FleetRecord::VaultEpoch(carols)));
+    before.push(w.old(
+        &w.alice,
+        &FleetRecord::VaultLook(VaultLook {
+            vault_id: CAROLS,
+            name: "Carol's".to_owned(),
+            icon: "lock".to_owned(),
+            colour: [4, 5, 6],
+        }),
+    ));
+    before.push(w.old(
+        &w.carol,
+        &World::secrets(&w.carol, &w.carol, &carols, CAROLS_TICKET, &OLD_KEYFILE_KEY),
+    ));
+    // Bob relays Carol's vault's encrypted copies without its secrets.
+    before.push(w.old(
+        &w.bob,
+        &FleetRecord::Holding(Holding {
+            vault_id: CAROLS,
+            epoch: 1,
+            doc_id: CAROLS_DOC,
+            has_secrets: false,
+            own_head: None,
+            peer_heads: Vec::new(),
+            released: false,
+        }),
+    ));
+    let read = w.read_old(&before);
+    let plan = |written_off: &[VaultId]| {
+        plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[w.rekeyed_shared()],
+            written_off,
+            write_document,
+        )
+    };
+    assert_eq!(
+        plan(&[]).unwrap_err(),
+        RemovalRefused::VaultsNotRekeyed(vec![CAROLS])
+    );
+    // Alice and Bob may hold `mine`: it can't be written off.
+    assert_eq!(
+        plan(&[CAROLS, MINE]).unwrap_err(),
+        RemovalRefused::AnotherDeviceMayHold(MINE)
+    );
+    // Re-keyed and written off is given twice.
+    assert_eq!(
+        plan(&[SHARED]).unwrap_err(),
+        RemovalRefused::GivenTwice(SHARED)
+    );
+    assert_eq!(
+        plan(&[CAROLS, CAROLS]).unwrap_err(),
+        RemovalRefused::GivenTwice(CAROLS)
+    );
+
+    let plan = plan(&[CAROLS]).expect("plans");
+    let names_carols = |record: &FleetRecord| match record {
+        FleetRecord::VaultEpoch(epoch) => epoch.vault_id() == CAROLS,
+        FleetRecord::VaultLook(look) => look.vault_id == CAROLS,
+        FleetRecord::CarriedMembers(carried) => carried.vault_id() == CAROLS,
+        _ => false,
+    };
+    assert!(!plan.new_doc.iter().any(names_carols));
+    let new: Vec<FleetEntry> = plan
+        .new_doc
+        .iter()
+        .map(|r| w.new_doc(&w.alice, r))
+        .collect();
+    let view = w.read_new(&new).view;
+    assert!(view.vaults.iter().all(|v| v.vault_id != CAROLS));
+    assert_eq!(view.vaults.len(), 2, "shared and mine stay");
+    // Bob, following, doesn't carry his holding of it over.
+    let carried = carry_over(
+        &read.view,
+        &view,
+        &w.bob.enrolment,
+        None,
+        &[],
+        write_document,
+    )
+    .expect("carries");
+    assert!(!carried.records.iter().any(names_carols_holding));
+}
+
+fn names_carols_holding(record: &FleetRecord) -> bool {
+    matches!(record, FleetRecord::Holding(holding) if holding.vault_id == CAROLS)
+}
+
+#[test]
+fn a_locked_survivors_vault_is_not_written_off() {
+    let w = World::new();
+    // Bob followed locked: in the new document `mine` has no members, only
+    // its carried members, Alice and Bob.
+    let (_, new, _) = w.removed();
+    let view = w.read_new(&new).view;
+    let mine = view
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == MINE)
+        .expect("mine");
+    assert_eq!(mine.members, Vec::new());
+    let third_key = FleetKey::generate().expect("rng");
+    let third = NewFleet {
+        key: &third_key,
+        doc_id: THIRD_DOC,
+        ticket: THIRD_FLEET_TICKET,
+    };
+    let bob = Remover {
+        account: &w.account,
+        enrolment: &w.bob.enrolment,
+        vault_key: w.bob.keys.vault_key(),
+    };
+    // Bob, removing Alice, may not write `mine` off: Bob may hold it.
+    assert_eq!(
+        plan_removal(
+            &view,
+            1,
+            &w.alice.id(),
+            &bob,
+            &third,
+            &[RekeyedVault {
+                vault_id: SHARED,
+                doc_id: SHARED_THIRD_DOC,
+                ticket: SHARED_THIRD_TICKET,
+                keyfile_key: &NEW_KEYFILE_KEY,
+                members: vec![w.bob.id()],
+            }],
+            &[MINE],
+            write_document,
+        )
+        .unwrap_err(),
+        RemovalRefused::AnotherDeviceMayHold(MINE)
+    );
+}
+
+#[test]
+fn a_sealer_and_a_device_holding_the_secrets_may_hold_a_vault() {
+    let w = World::new();
+    let mut before = w.before();
+    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1);
+    before.push(w.old(&w.alice, &FleetRecord::VaultEpoch(carols)));
+    // Alice seals Carol's vault to Carol alone: she knows what she sealed.
+    before.push(w.old(
+        &w.alice,
+        &World::secrets(&w.alice, &w.carol, &carols, CAROLS_TICKET, &OLD_KEYFILE_KEY),
+    ));
+    // Bob, sealed nothing, says he holds its secrets.
+    before.push(w.old(
+        &w.bob,
+        &FleetRecord::Holding(Holding {
+            vault_id: CAROLS,
+            epoch: 1,
+            doc_id: CAROLS_DOC,
+            has_secrets: true,
+            own_head: None,
+            peer_heads: Vec::new(),
+            released: false,
+        }),
+    ));
+    let read = w.read_old(&before);
+    let vault = read
+        .view
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == CAROLS)
+        .expect("Carol's vault");
+    assert_eq!(
+        vault.holders(),
+        BTreeSet::from([w.alice.id(), w.bob.id(), w.carol.id()])
+    );
+    // Removing Carol, it can't be written off: Alice and Bob may hold it.
+    assert_eq!(
+        plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[w.rekeyed_shared()],
+            &[CAROLS],
+            write_document,
+        )
+        .unwrap_err(),
+        RemovalRefused::AnotherDeviceMayHold(CAROLS)
+    );
+}
+
+#[test]
+fn the_remover_re_keys_only_a_vault_it_holds_and_stays_its_member() {
+    let w = World::new();
+    let read = w.read_old(&w.before());
+    let carol = Remover {
+        account: &w.account,
+        enrolment: &w.carol.enrolment,
+        vault_key: w.carol.keys.vault_key(),
+    };
+    let shared = |members: Vec<DeviceId>| RekeyedVault {
+        members,
+        ..w.rekeyed_shared()
+    };
+    // Carol, removing Bob, holds `shared` but not Alice's and Bob's `mine`.
+    let mine = RekeyedVault {
+        vault_id: MINE,
+        doc_id: MINE_NEXT_DOC,
+        ticket: MINE_NEXT_TICKET,
+        keyfile_key: &NEW_KEYFILE_KEY,
+        members: vec![w.alice.id(), w.carol.id()],
+    };
+    assert_eq!(
+        plan_removal(
+            &read.view,
+            0,
+            &w.bob.id(),
+            &carol,
+            &w.new_fleet(),
+            &[shared(vec![w.alice.id(), w.carol.id()]), mine],
+            &[],
+            write_document,
+        )
+        .unwrap_err(),
+        RemovalRefused::NotHeldByRemover(MINE)
+    );
+    // Alice, removing Carol, leaves herself out of `shared`.
+    assert_eq!(
+        plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[shared(vec![w.bob.id()])],
+            &[],
+            write_document,
+        )
+        .unwrap_err(),
+        RemovalRefused::NotHeldByRemover(SHARED)
+    );
+}
+
+#[test]
+fn a_removal_waits_for_the_epoch_record_of_a_vault_its_read_names() {
+    let w = World::new();
+    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1);
+    let plan = |read: &FleetRead, written_off: &[VaultId]| {
+        plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[w.rekeyed_shared()],
+            written_off,
+            write_document,
+        )
+    };
+    // Alice seals Bob a vault, and Carol herself one (the device removed,
+    // perhaps naming a vault that doesn't exist): neither epoch record has
+    // arrived.
+    for (sealer, member) in [(&w.alice, &w.bob), (&w.carol, &w.carol)] {
+        let mut before = w.before();
+        before.push(w.old(
+            sealer,
+            &World::secrets(sealer, member, &carols, CAROLS_TICKET, &OLD_KEYFILE_KEY),
+        ));
+        let read = w.read_old(&before);
+        assert_eq!(
+            read.view.unindexed,
+            [UnindexedVault {
+                vault_id: CAROLS,
+                written_by: vec![sealer.id()],
+                names: BTreeSet::from([sealer.id(), member.id()])
+                    .into_iter()
+                    .collect(),
+            }]
+        );
+        assert_eq!(
+            plan(&read, &[]).unwrap_err(),
+            RemovalRefused::VaultsUnindexed(vec![CAROLS])
+        );
+        // The user leaves it behind by name.
+        let planned = plan(&read, &[CAROLS]).expect("plans");
+        assert!(!planned.new_doc.iter().any(|record| matches!(
+            record,
+            FleetRecord::CarriedMembers(carried) if carried.vault_id() == CAROLS
+        )));
+    }
+    // A holding of its secrets names it too; one let go, or only relaying
+    // its encrypted copies, doesn't.
+    let holding = |has_secrets: bool, released: bool| {
+        let mut before = w.before();
+        before.push(w.old(
+            &w.bob,
+            &FleetRecord::Holding(Holding {
+                vault_id: CAROLS,
+                epoch: 1,
+                doc_id: CAROLS_DOC,
+                has_secrets,
+                own_head: None,
+                peer_heads: Vec::new(),
+                released,
+            }),
+        ));
+        w.read_old(&before)
+    };
+    let held = holding(true, false);
+    assert_eq!(held.view.unindexed[0].names, [w.bob.id()]);
+    assert_eq!(
+        plan(&held, &[]).unwrap_err(),
+        RemovalRefused::VaultsUnindexed(vec![CAROLS])
+    );
+    for read in [holding(false, true), holding(false, false)] {
+        assert_eq!(read.view.unindexed, []);
+        plan(&read, &[]).expect("plans");
+    }
+}
+
+#[test]
+fn a_survivor_that_let_the_vault_go_doesnt_hold_its_write_off_up() {
+    let w = World::new();
+    let mut before = w.before();
+    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1);
+    before.push(w.old(&w.alice, &FleetRecord::VaultEpoch(carols)));
+    // Bob sealed it to Carol and himself, then let it go.
+    for member in [&w.bob, &w.carol] {
+        before.push(w.old(
+            &w.bob,
+            &World::secrets(&w.bob, member, &carols, CAROLS_TICKET, &OLD_KEYFILE_KEY),
+        ));
+    }
+    let holding = |released: bool| Holding {
+        vault_id: CAROLS,
+        epoch: 1,
+        doc_id: CAROLS_DOC,
+        has_secrets: !released,
+        own_head: None,
+        peer_heads: Vec::new(),
+        released,
+    };
+    let plan = |entries: &[FleetEntry]| {
+        plan_removal(
+            &w.read_old(entries).view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[w.rekeyed_shared()],
+            &[CAROLS],
+            write_document,
+        )
+    };
+    let mut holding_it = before.clone();
+    holding_it.push(w.old(&w.bob, &FleetRecord::Holding(holding(false))));
+    assert_eq!(
+        plan(&holding_it).unwrap_err(),
+        RemovalRefused::AnotherDeviceMayHold(CAROLS)
+    );
+    before.push(w.old(&w.bob, &FleetRecord::Holding(holding(true))));
+    plan(&before).expect("plans");
+}
+
+#[test]
+fn a_re_key_lands_above_every_epoch_the_vault_may_already_be_at() {
+    let w = World::new();
+    let mut before = w.before();
+    // Alice moved `shared` to epoch 2 and sealed it to Carol there; the
+    // epoch's record hasn't reached this read.
+    let second = VaultEpoch::sign(&w.account, &SHARED, &SHARED_THIRD_DOC, 2);
+    before.push(w.old(
+        &w.alice,
+        &World::secrets(
+            &w.alice,
+            &w.carol,
+            &second,
+            SHARED_THIRD_TICKET,
+            &OLD_KEYFILE_KEY,
+        ),
+    ));
+    // And the account carries Bob for it at epoch 3.
+    let third = CarriedMembers::sign(
+        &w.account,
+        &EpochBinding {
+            vault_id: SHARED,
+            doc_id: SHARED_THIRD_DOC,
+            epoch: 3,
+        },
+        [w.bob.id()],
+    )
+    .expect("signs");
+    before.push(w.old(&w.alice, &FleetRecord::CarriedMembers(third.clone())));
+    let read = w.read_old(&before);
+    let plan = plan_removal(
+        &read.view,
+        0,
+        &w.carol.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[w.rekeyed_shared()],
+        &[],
+        write_document,
+    )
+    .expect("plans");
+    let epochs: Vec<u64> = plan
+        .new_doc
+        .iter()
+        .filter_map(|record| match record {
+            FleetRecord::VaultEpoch(epoch) if epoch.vault_id() == SHARED => Some(epoch.epoch()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(epochs, [4], "above the sealed and carried epochs");
+    assert!(
+        !plan.new_doc.contains(&FleetRecord::CarriedMembers(third)),
+        "a re-keyed vault's members are the ones chosen"
+    );
+}
+
+#[test]
+fn a_far_off_seal_doesnt_choose_the_epoch_a_re_key_signs() {
+    let w = World::new();
+    for far in [u64::MAX, u64::MAX - 1, 100] {
+        let mut before = w.before();
+        let ahead = VaultEpoch::sign(&w.account, &SHARED, &SHARED_THIRD_DOC, far);
+        before.push(w.old(
+            &w.alice,
+            &World::secrets(
+                &w.alice,
+                &w.bob,
+                &ahead,
+                SHARED_THIRD_TICKET,
+                &OLD_KEYFILE_KEY,
+            ),
+        ));
+        let read = w.read_old(&before);
+        let plan = plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[w.rekeyed_shared()],
+            &[],
+            write_document,
+        )
+        .expect("plans");
+        assert!(plan.new_doc.iter().any(|record| matches!(
+            record,
+            FleetRecord::VaultEpoch(epoch) if epoch.vault_id() == SHARED && epoch.epoch() == 2
+        )));
+    }
+}

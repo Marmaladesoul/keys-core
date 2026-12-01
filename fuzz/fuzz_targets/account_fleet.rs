@@ -8,9 +8,11 @@
 //! them (one connected, whose invite is moot and whose later pin outranks
 //! an earlier one and a cancel, one awaiting verification, one who invited
 //! the account, and one retired), a vault's secrets sealed for a member,
-//! and that member's holding of Alice's present copy; the fuzzer adds
-//! one entry, under an author it picks (a current device's, the removed
-//! device's, or no device's), whose value is one of:
+//! that member's holding of Alice's present copy, the account's successor
+//! record with the next document's key and ticket sealed for Bob, and the
+//! account's carried members for the vault (Alice, Bob and the removed
+//! Carol); the fuzzer adds one entry, under an author it picks (a current
+//! device's, the removed device's, or no device's), whose value is one of:
 //! - its own bytes, raw or sealed under the real fleet key at an entry key
 //!   it picks (a genuine slot's, or one of its own naming);
 //! - its bytes as a record of a kind it picks, in a statement signed by a
@@ -32,9 +34,10 @@ use std::sync::OnceLock;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    CopyState, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, Holding, InviteKnock,
-    IssuedInvite, LastCopy, PersonId, PersonName, PersonPin, PersonRetired, PersonState,
-    ReceivedInvite, Setting, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
+    CarriedMembers, CopyState, DeviceInfo, DeviceName, EpochBinding, FleetEntry, FleetRead,
+    FleetRecord, FleetSuccessor, Holding, InviteKnock, IssuedInvite, LastCopy, PersonId,
+    PersonName, PersonPin, PersonRetired, PersonState, ReceivedInvite, Setting, SuccessorSecrets,
+    Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, Invite, PairingAddress};
@@ -44,7 +47,13 @@ use libfuzzer_sys::fuzz_target;
 /// fleet key and every sealed value are the same on every run.
 const SEED: &[u8] = b"keys-account fuzz: fleet";
 const DOC: [u8; 32] = [0xf1; 32];
+/// The document the account moves on to, at fleet epoch 1, and its ticket.
+const NEXT_DOC: [u8; 32] = [0xf2; 32];
+const NEXT_TICKET: &[u8] = b"docaaaaticketforthenextfleetdocument";
 const VAULT: [u8; 16] = [0x7a; 16];
+/// The vault's epoch, and the document it syncs through then.
+const VAULT_EPOCH: u64 = 4;
+const VAULT_DOC: [u8; 32] = [0xd2; 32];
 /// The fuzzer's choices that come before its bytes.
 const MODES: u8 = 5;
 /// The People: connected, awaiting verification, who invited the account,
@@ -103,6 +112,7 @@ fn fixture() -> &'static Fixture {
         keys_pairing::script_random_for_fuzzing(SEED);
         let (account, _) = AccountKeys::generate().expect("scripted random");
         let fleet_key = FleetKey::generate().expect("scripted random");
+        let next_key = FleetKey::generate().expect("scripted random");
         let alice = DeviceKeys::generate().expect("scripted random");
         let bob = DeviceKeys::generate().expect("scripted random");
         let carol = DeviceKeys::generate().expect("scripted random");
@@ -124,6 +134,8 @@ fn fixture() -> &'static Fixture {
             inviter_name: "Alice".to_owned(),
         };
         let (them, _) = AccountKeys::generate().expect("scripted random");
+        let successor =
+            FleetSuccessor::sign(&account, &DOC, 1, &next_key, &NEXT_DOC).expect("epoch 1");
         let account_records = vec![
             enrol(&alice, alice_endpoint, authors[0]),
             enrol(&bob, usable_key(), authors[1]),
@@ -131,7 +143,7 @@ fn fixture() -> &'static Fixture {
             FleetRecord::Tombstone(
                 Tombstone::sign(&account, &carol.public_keys().signing).expect("usable id"),
             ),
-            FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &[0xd2; 32], 4)),
+            FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, VAULT_EPOCH)),
             FleetRecord::PersonPin(
                 PersonPin::sign(
                     &account,
@@ -156,6 +168,19 @@ fn fixture() -> &'static Fixture {
                 .expect("usable keys"),
             ),
             FleetRecord::PersonRetired(PersonRetired::sign(&account, &CONNECTED)),
+            FleetRecord::FleetSuccessor(successor),
+            FleetRecord::CarriedMembers(
+                CarriedMembers::sign(
+                    &account,
+                    &EpochBinding {
+                        vault_id: VAULT,
+                        doc_id: VAULT_DOC,
+                        epoch: VAULT_EPOCH,
+                    },
+                    [&alice, &bob, &carol].map(|device| device.public_keys().signing),
+                )
+                .expect("usable ids"),
+            ),
         ];
         let issued = |person, invite_id, opened_by| {
             FleetRecord::IssuedInvite(IssuedInvite {
@@ -239,6 +264,7 @@ fn fixture() -> &'static Fixture {
             ),
             write(&alice, authors[0], 8, &account_records[7]),
             write(&alice, authors[0], 9, &account_records[8]),
+            write(&bob, authors[1], 7, &account_records[10]),
         ];
         let (
             FleetRecord::Enrolment(alice_enrolment),
@@ -282,6 +308,28 @@ fn fixture() -> &'static Fixture {
                 released: false,
             }),
         ));
+        let next_for_bob = SuccessorSecrets::seal(
+            &DOC,
+            &successor,
+            alice_enrolment,
+            alice.vault_key(),
+            bob_enrolment,
+            &next_key,
+            NEXT_TICKET,
+        )
+        .expect("seals");
+        genuine.push(write(
+            &alice,
+            authors[0],
+            11,
+            &FleetRecord::FleetSuccessor(successor),
+        ));
+        genuine.push(write(
+            &alice,
+            authors[0],
+            12,
+            &FleetRecord::SuccessorSecrets(next_for_bob),
+        ));
         let read = read_fleet(&identity, &fleet_key, &DOC, genuine.clone());
         let last_copy = guard(&read, &alice_id);
         for (report, state, what) in [
@@ -308,7 +356,20 @@ fn fixture() -> &'static Fixture {
             1,
             "Bob is the vault's member"
         );
+        let mut carried = [&alice, &bob].map(|device| device.public_keys().signing);
+        carried.sort_unstable();
+        assert_eq!(
+            read.view.vaults[0].carried, carried,
+            "the carried members, less Carol"
+        );
         assert_eq!(read.view.removed.len(), 1, "Carol is removed");
+        assert_eq!(read.view.epoch, None, "the account's first document");
+        assert_eq!(read.view.successor.map(|s| s.epoch()), Some(1));
+        assert_eq!(
+            read.view.successor_secrets.len(),
+            1,
+            "Bob's key and ticket for the next document"
+        );
         assert_eq!(
             read.view.people.people.len(),
             3,
@@ -350,14 +411,21 @@ fn guard(read: &FleetRead, me: &[u8; 32]) -> [LastCopy; 2] {
     [PRESENT, LATER].map(|head| read.view.vaults[0].last_copy(&read.view.devices, me, &head))
 }
 
-/// Everything a read shows, the roster included. Not the spent invites: an
-/// issuer learns those from the entries that still count, and a reader of
-/// what was kept no longer holds them.
+/// Everything a read shows, the roster and the account's records (what a
+/// removal copies) included. Not the spent invites: an issuer learns those
+/// from the entries that still count, and a reader of what was kept no
+/// longer holds them.
 fn same_view(a: &FleetRead, b: &FleetRead) -> bool {
     let (a, b) = (&a.view, &b.view);
-    a.devices == b.devices
+    a.doc_id == b.doc_id
+        && a.epoch == b.epoch
+        && a.account_records == b.account_records
+        && a.successor == b.successor
+        && a.successor_secrets == b.successor_secrets
+        && a.devices == b.devices
         && a.removed == b.removed
         && a.vaults == b.vaults
+        && a.unindexed == b.unindexed
         && a.settings == b.settings
         && a.roster.devices() == b.roster.devices()
         && a.people.people == b.people.people

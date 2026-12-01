@@ -26,6 +26,7 @@ mod merge;
 mod pairing;
 mod people;
 mod protector;
+mod removal;
 mod sync_account;
 mod sync_engine;
 mod sync_service;
@@ -100,6 +101,10 @@ pub use people::{
     FleetPersonRecord, FleetPersonState, FleetReceivedInvite, new_person_id,
 };
 pub use protector::{VaultFieldProtector, VaultProtectorError};
+pub use removal::{
+    FleetCarryOver, FleetRemovalPlan, FleetRemovalRace, FleetSuccession, FleetUnindexedVault,
+    FollowedFleet, HeldVaultInput, RekeyedVaultInput, SealedFleetBatch,
+};
 pub use sync_account::{
     SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,
 };

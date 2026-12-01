@@ -1,0 +1,14 @@
+(* A removed device learns nothing later. Once the attacker holds its every
+   key and everything it held (phase 1), and reads and writes the old
+   document, the new fleet key, the new document's id and write capability,
+   and the re-keyed vault's write capability stay secret unless a remaining
+   device's relay key leaked (they are sealed to it), and the re-keyed
+   vault's keyfile stays secret. *)
+
+query k: bitstring, m: spkey; event(NewKey(k)) && attacker(k) phase 1 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(docOf(newCap)) phase 1 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newCap) phase 1 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newVaultCap) phase 1 ==> event(SyncLeaked(m)).
+query attacker(newKeyfile) phase 1.
+
+process World
