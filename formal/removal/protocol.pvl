@@ -22,7 +22,8 @@
    (phase 1) the attacker holds its every key and everything it ever held:
    the old fleet key, the old document's write ticket, and the vault's old
    ticket and keyfile. It never holds the account key: a removed device
-   that might sign as the account is Lost or Stolen's to answer, not this.
+   that might sign as the account is Lost or Stolen's to answer (LostWorld,
+   below).
 
    A remaining device follows from the old document, in either phase: it
    checks the successor is the account's and leaves that document, that the
@@ -139,3 +140,97 @@ let World =
   | (phase 1;
      out(net, (skR, rkR, vkR, oldKey, writeTicket(oldCap), writeTicket(oldVaultCap),
                oldKeyfile))) ).
+
+(* ─── Lost or Stolen ───────────────────────────────────────────────────
+
+   As keys-account's fleet::lost_or_stolen builds it: one replacement, run
+   by an honest device, while the lost device and the account identity key
+   it held are the attacker's from the start (phase 0, the only phase). So
+   the attacker signs as the account: enrolments of devices of its own,
+   tombstones of the account's, successors to documents of its own.
+
+   The recovery key is private: no device holds it, the user enters its
+   code. The replacement makes new account keys under it, signs the
+   replacement with it (the old document, the new fleet epoch, the check
+   naming the new document under the new key, the new identity and the
+   remover's enrolment) and seals the new fleet key and ticket to each
+   remaining device as Remove Device does. In the new document, whose
+   records count under the new identity, it enrols itself again and seals
+   the new account keys to each remaining device's vault key, binding the
+   new document, the new identity, the sealer and the member.
+
+   A remaining device follows only a replacement under the recovery key:
+   its sealer is the remover the replacement names, whose keys come from
+   the enrolment it carries, and the key and ticket must open for the
+   device and be named by the check. Tombstones and plain successors are
+   left out of the follower altogether, which accepts more than the reader
+   does: the old account key can tombstone any device, and the replacement
+   outranks any successor. Which devices the replacement names is the
+   user's choice and left out too: it decides who may follow, not what
+   they follow to. Then, as the new identity's, it reads the sealer's
+   enrolment there and takes up the account keys sealed to it if they are
+   that identity's under the recovery key it holds. *)
+
+free skr: sigkey [private].
+free freshIdentity: sigkey [private].
+
+event NewAccount(sigkey).
+event Replaced(bitstring, bitstring, bitstring, spkey).
+event FollowedReplacement(spkey, bitstring, bitstring, bitstring, spkey).
+event TookUp(spkey, sigkey).
+
+(* The new account keys sealed for one remaining device, in the new
+   document. *)
+let SealAccountFor(vkS: skey, sealer: spkey, newDoc: bitstring, newAccount: sigkey) =
+  get survivor(m, msk, mrk, mvk) in
+  let aad = accountBound(newDoc, spk(newAccount), sealer, m) in
+  let (enc: G, ct: bitstring) =
+    sealed(vkS, exp(g, mvk), infoAccountKeys, aad, accountKeys(newAccount, spk(skr))) in
+  out(net, (m, enc, ct)).
+
+let FollowReplacement =
+  get survivor(me, msk, mrk, mvk) in
+  in(net, (repl: bitstring, replSig: bitstring, record: bitstring, recordSig: bitstring));
+  if verify(replacementAuthority(spk(skr), spk(ska)), repl, replSig) then
+  let replacement(=docOf(oldCap), e, check, newId, cert) = repl in
+  let enrolment(sealer, sealerRelay, sealerVault) = cert in
+  if verify(sealer, record, recordSig) then
+  let successorRecord(=e, =check, =me, enc, ct) = record in
+  let keyAndTicket(k, t) =
+    adec(openKey(mrk, sealerVault, enc, infoSuccessor),
+         successorAad(docOf(oldCap), e, check, sealer, me), ct) in
+  let writeTicket(cap) = t in
+  if names(k, docOf(cap), check) then
+  event FollowedReplacement(me, e, k, t, newId);
+  in(net, (newCert: bitstring, newCertSig: bitstring, encA: G, ctA: bitstring));
+  if verify(newId, newCert, newCertSig) then
+  let enrolment(newSealer, newSealerRelay, newSealerVault) = newCert in
+  let accountKeys(key, =spk(skr)) =
+    adec(openKey(mvk, newSealerVault, encA, infoAccountKeys),
+         accountBound(docOf(cap), newId, newSealer, me), ctA) in
+  if spk(key) = newId then
+  event TookUp(me, key).
+
+let LostWorld =
+  out(net, spk(skr));
+  out(net, docOf(oldCap));
+  (* Everything the lost device held, the account identity key with it. *)
+  out(net, (ska, oldKey, writeTicket(oldCap), writeTicket(oldVaultCap), oldKeyfile));
+  new skS: sigkey; new rkS: skey; new vkS: skey;
+  let certS = enrolment(spk(skS), exp(g, rkS), exp(g, vkS)) in
+  out(net, (certS, sign(ska, certS)));
+  let newAccount = freshIdentity in
+  event NewAccount(newAccount);
+  let newKey = nextKey(oldKey, freshKey) in
+  let newTicket = writeTicket(newCap) in
+  let check = mac(newKey, docOf(newCap)) in
+  event NewKey(newKey);
+  event Replaced(epoch1, newKey, newTicket, spk(newAccount));
+  let repl = replacement(docOf(oldCap), epoch1, check, spk(newAccount), certS) in
+  out(net, (repl, sign(skr, repl)));
+  out(net, (certS, sign(newAccount, certS)));
+  ( (!Survivor)
+  | (!SyncLeakedSurvivor)
+  | (!SealFor(skS, vkS, newKey, newTicket, check))
+  | (!SealAccountFor(vkS, spk(skS), docOf(newCap), newAccount))
+  | (!FollowReplacement) ).

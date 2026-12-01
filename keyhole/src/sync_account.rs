@@ -127,6 +127,7 @@ fn stored(dir: &Path) -> Result<SyncAccount> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     Ok(SyncAccount {
         identity: account.public_keys().identity,
+        recovery: account.public_keys().recovery,
         fleet_key: FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?,
         doc_id: unhex(std::str::from_utf8(&read(dir, FLEET_DOC_FILE)?)?)?,
     })
@@ -156,6 +157,7 @@ async fn create(service: &SyncService, dir: &Path, name: &str) -> Result<()> {
     service
         .set_account(Some(SyncAccount {
             identity: account.keys.public_keys().identity,
+            recovery: account.keys.public_keys().recovery,
             fleet_key,
             doc_id: doc,
         }))
@@ -202,6 +204,7 @@ async fn join(
     service
         .set_account(Some(SyncAccount {
             identity: bundle.account.public_keys().identity,
+            recovery: bundle.account.public_keys().recovery,
             fleet_key: bundle.fleet_key,
             doc_id: doc,
         }))

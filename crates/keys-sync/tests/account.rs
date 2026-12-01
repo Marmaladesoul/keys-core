@@ -20,6 +20,7 @@ use keys_sync::{
 fn config(account: &Account, key: &Arc<FleetKey>, doc: DocId) -> AccountConfig {
     AccountConfig {
         identity: account.identity(),
+        recovery: account.recovery(),
         fleet_key: Arc::clone(key),
         doc,
     }

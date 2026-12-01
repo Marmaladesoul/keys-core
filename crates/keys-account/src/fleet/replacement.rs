@@ -1,0 +1,528 @@
+//! Replacing the account's keys after a device holding them was lost or
+//! stolen.
+//!
+//! **The replacement** ([`AccountReplacement`]) is the successor of a fleet
+//! document that moves the account to new identity and encryption keys,
+//! authorised by the recovery key, which no device holds, or, where the
+//! user has no recovery code, by the identity key being replaced
+//! ([`ReplacementAuthority`]). It carries a
+//! [`FleetSuccessor`] signed by the *new* identity key (the document it
+//! leaves, the new epoch and the check naming the new document and fleet
+//! key), the new encryption key, the enrolment of the device that ran the
+//! replacement and the devices that remain, and the authority's signature
+//! over all of that and the identity key it replaces. The remover's
+//! enrolment travels in the replacement, under that signature, rather than
+//! being looked up in the document: the old identity key can sign an
+//! enrolment that clashes with any device's, which would leave a reader no
+//! remover to follow. Who remains is the user's choice, never read from the
+//! fleet: with the old identity key a thief can enrol devices of its own and
+//! tombstone yours, and nothing tells its tombstone from an honest one.
+//!
+//! **Ranking.** A recovery-signed replacement outranks any other, then one
+//! the old identity key signed, then a plain successor; within one
+//! authority the higher epoch, then check. Only a recovery-signed
+//! replacement reinstates: the device that ran it, and the remaining
+//! devices it seals the new fleet key to, count for following it even where
+//! the old identity key (which the lost device holds) has tombstoned them.
+//! One the old identity key signed counts only from a current remover, for
+//! current devices, as a plain successor does; and as the lost device holds
+//! that key too, it can race one of its own, which only the recovery code
+//! then outranks.
+//!
+//! **Sealed account keys** ([`SealedAccountKeys`]): the device that replaces
+//! the account's identity and encryption keys seals the new ones to each
+//! remaining device's vault key, in the new fleet document, in its own word,
+//! one record per member. The vault key is behind the app's unlock, so a
+//! locked device follows the account and relays, but takes the new keys up,
+//! and can sign as the account again, only once the app is next unlocked on
+//! it.
+//!
+//! **What an envelope is for is bound in** as HPKE's associated data: the
+//! fleet document it is written into, the new account identity key, the
+//! sealer and the member. So it opens only in the document and record it
+//! was sealed for, as written by the device that sealed it. The record names
+//! the new identity key too, and a member takes up what opens only if it is
+//! that identity key's account, under the recovery key the member already
+//! holds: the recovery key is the account's, and no replacement changes it.
+//!
+//! The byte form: `identity ‖ member ‖ sealed`, the member a usable Ed25519
+//! key (its device id), the sealed field an envelope of an account's stored
+//! form ([`SEALED_ACCOUNT_KEYS_BYTES`] long).
+
+use keys_pairing::fleet_key::SUCCESSOR_CHECK_BYTES;
+use keys_pairing::keys::{
+    PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable, x25519_public_key_is_usable,
+};
+use keys_pairing::vault_seal::SEALED_ACCOUNT_KEYS_BYTES;
+use keys_pairing::{
+    AccountKeys, DeviceVaultKey, FleetKey, RecoverySecret, RecoveryStatement, SignedStatement,
+};
+
+use super::carried::device_ids_are_canonical;
+use super::record::{DeviceId, EPOCH_BYTES, LENGTH_BYTES, Reader, RecordError, push_field};
+use super::secrets::SealSecretsError;
+use super::successor::{FleetSuccessor, SuccessorSecrets};
+use crate::DeviceEnrolment;
+use crate::enrolment::ENROLMENT_BYTES;
+use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
+
+/// The version of the fields a replacement's authority signs.
+const REPLACEMENT_FIELDS_VERSION: u8 = 1;
+/// The byte form of [`ReplacementAuthority::Recovery`].
+const AUTHORITY_RECOVERY: u8 = 1;
+/// The byte form of [`ReplacementAuthority::AccountKey`].
+const AUTHORITY_ACCOUNT_KEY: u8 = 2;
+/// A replacement's length besides its survivors: the new identity and
+/// encryption keys, the remover's enrolment, the authority and its
+/// signature, the
+/// survivors' length, and the successor (the document it leaves, its epoch,
+/// its check and the new identity key's signature).
+const REPLACEMENT_FIXED_BYTES: usize = 2 * PUBLIC_KEY_BYTES
+    + ENROLMENT_BYTES
+    + 1
+    + SIGNATURE_BYTES
+    + LENGTH_BYTES
+    + DOC_ID_BYTES
+    + EPOCH_BYTES
+    + SUCCESSOR_CHECK_BYTES
+    + SIGNATURE_BYTES;
+/// The most devices a replacement can name as remaining: what fits in a
+/// statement beside the rest of it.
+pub const MAX_SURVIVORS: usize = (MAX_PAYLOAD_BYTES - REPLACEMENT_FIXED_BYTES) / PUBLIC_KEY_BYTES;
+
+/// Labels the associated data, so it reads as nothing else.
+const BINDING_LABEL: &[u8] = b"keys sealed account keys binding";
+/// Length of the associated data.
+const BINDING_BYTES: usize = BINDING_LABEL.len() + DOC_ID_BYTES + 3 * PUBLIC_KEY_BYTES;
+
+/// The account's replacement keys, sealed by the device that replaced them
+/// for one member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedAccountKeys {
+    identity: [u8; PUBLIC_KEY_BYTES],
+    member: DeviceId,
+    sealed: [u8; SEALED_ACCOUNT_KEYS_BYTES],
+}
+
+impl SealedAccountKeys {
+    /// `account`, sealed by this device (enrolment `sealer`, vault key
+    /// `sealer_key`) for `member`, to be written into the fleet document
+    /// `doc_id`.
+    ///
+    /// # Errors
+    /// [`SealSecretsError::SealerKey`] if `sealer_key` isn't `sealer`'s
+    /// enrolled vault key, [`SealSecretsError::Seal`] if sealing fails.
+    pub fn seal(
+        doc_id: &[u8; DOC_ID_BYTES],
+        account: &AccountKeys,
+        sealer: &DeviceEnrolment,
+        sealer_key: &DeviceVaultKey,
+        member: &DeviceEnrolment,
+    ) -> Result<Self, SealSecretsError> {
+        if sealer_key.public_key() != sealer.device_keys().vault {
+            return Err(SealSecretsError::SealerKey);
+        }
+        let identity = account.identity_public_key();
+        let member_id = member.device_id();
+        let aad = binding(doc_id, &identity, &sealer.device_id(), &member_id);
+        let envelope = sealer_key.seal_account_keys(&member.device_keys(), &aad, account)?;
+        Ok(Self {
+            identity,
+            member: member_id,
+            sealed: envelope,
+        })
+    }
+
+    /// The replacement account keys, for this device (`me`, with vault key
+    /// `vault_key`), as sealed by `sealer` in the fleet document `doc_id`.
+    /// `None` unless the record is for `me`, opens as sealed by `sealer` for
+    /// exactly this, and holds the account its record names under the
+    /// recovery key `recovery`, the one `me` already holds.
+    #[must_use]
+    pub fn open(
+        &self,
+        doc_id: &[u8; DOC_ID_BYTES],
+        me: &DeviceId,
+        vault_key: &DeviceVaultKey,
+        sealer: &DeviceEnrolment,
+        recovery: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Option<AccountKeys> {
+        if self.member != *me {
+            return None;
+        }
+        let aad = binding(doc_id, &self.identity, &sealer.device_id(), me);
+        let account =
+            vault_key.open_account_keys(&sealer.device_keys().vault, &aad, &self.sealed)?;
+        (account.identity_public_key() == self.identity
+            && account.recovery_public_key() == *recovery)
+            .then_some(account)
+    }
+
+    /// The account identity key of the keys sealed.
+    #[must_use]
+    pub fn identity(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.identity
+    }
+
+    /// The device they are sealed to.
+    #[must_use]
+    pub fn member(&self) -> DeviceId {
+        self.member
+    }
+
+    /// The record's subject within its kind: the member.
+    pub(super) fn subject(&self) -> [&[u8]; 1] {
+        [&self.member]
+    }
+
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.identity);
+        out.extend_from_slice(&self.member);
+        out.extend_from_slice(&self.sealed);
+    }
+
+    pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
+        let sealed = Self {
+            identity: reader.array()?,
+            member: reader.array()?,
+            sealed: reader.array()?,
+        };
+        reader.finish()?;
+        // Each is a key, so one key has one spelling here.
+        if !ed25519_public_key_is_usable(&sealed.identity)
+            || !ed25519_public_key_is_usable(&sealed.member)
+        {
+            return Err(RecordError::Malformed);
+        }
+        Ok(sealed)
+    }
+}
+
+/// The associated data an envelope of the account keys `identity` names,
+/// sealed by `sealer` for `member` in the fleet document `doc_id`, binds:
+/// the label, the document, the identity key, the sealer and the member,
+/// every field fixed in length.
+fn binding(
+    doc_id: &[u8; DOC_ID_BYTES],
+    identity: &[u8; PUBLIC_KEY_BYTES],
+    sealer: &DeviceId,
+    member: &DeviceId,
+) -> [u8; BINDING_BYTES] {
+    let mut out = [0; BINDING_BYTES];
+    let mut at = 0;
+    for field in [BINDING_LABEL, doc_id, identity, sealer, member] {
+        out[at..at + field.len()].copy_from_slice(field);
+        at += field.len();
+    }
+    out
+}
+
+/// What authorised a replacement, the lower first: a recovery-signed one
+/// outranks one the old identity key signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReplacementAuthority {
+    /// The identity key being replaced, for a user without the recovery
+    /// code. A lost device holding that key can sign one too.
+    AccountKey,
+    /// The recovery key, which no device holds.
+    Recovery,
+}
+
+/// The key that signs a replacement.
+#[derive(Clone, Copy)]
+pub enum ReplacementSigner<'a> {
+    /// The recovery key, from the code the user enters.
+    Recovery(&'a RecoverySecret),
+    /// The account keys being replaced.
+    AccountKey(&'a AccountKeys),
+}
+
+impl ReplacementSigner<'_> {
+    /// The authority a replacement it signs has.
+    #[must_use]
+    pub fn authority(self) -> ReplacementAuthority {
+        match self {
+            Self::Recovery(_) => ReplacementAuthority::Recovery,
+            Self::AccountKey(_) => ReplacementAuthority::AccountKey,
+        }
+    }
+}
+
+/// The account's move to new identity and encryption keys, authorised by
+/// the recovery key or the identity key it replaces: the successor of the
+/// fleet document it is written into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountReplacement {
+    identity: [u8; PUBLIC_KEY_BYTES],
+    encryption: [u8; PUBLIC_KEY_BYTES],
+    remover: DeviceEnrolment,
+    survivors: Vec<DeviceId>,
+    successor: FleetSuccessor,
+    authority: ReplacementAuthority,
+    signature: [u8; SIGNATURE_BYTES],
+}
+
+impl AccountReplacement {
+    /// The replacement of the account whose identity key is `old_identity`
+    /// and recovery key `recovery` by `new`, signed by `signer`: the
+    /// successor to document `previous`, naming document `doc_id` under
+    /// fleet key `key` at fleet epoch `epoch`, run by the device enrolled as
+    /// `remover` (under `old_identity`), with `survivors` (`remover` among
+    /// them) remaining.
+    ///
+    /// # Errors
+    /// [`RecordError::Invalid`] if `signer` isn't the account's recovery key
+    /// or identity key, `new` isn't under `recovery` or has the identity key
+    /// it replaces, `remover` isn't enrolled under `old_identity`, the
+    /// survivors aren't one to [`MAX_SURVIVORS`] usable device ids with
+    /// `remover` among them, or the successor can't be signed
+    /// ([`FleetSuccessor::sign`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign(
+        signer: ReplacementSigner<'_>,
+        old_identity: &[u8; PUBLIC_KEY_BYTES],
+        recovery: &[u8; PUBLIC_KEY_BYTES],
+        new: &AccountKeys,
+        previous: &[u8; DOC_ID_BYTES],
+        epoch: u64,
+        key: &FleetKey,
+        doc_id: &[u8; DOC_ID_BYTES],
+        remover: &DeviceEnrolment,
+        survivors: impl IntoIterator<Item = DeviceId>,
+    ) -> Result<Self, RecordError> {
+        let mut survivors: Vec<DeviceId> = survivors.into_iter().collect();
+        survivors.sort_unstable();
+        survivors.dedup();
+        let public = new.public_keys();
+        let signer_is_the_accounts = match signer {
+            ReplacementSigner::Recovery(secret) => secret.public_key() == *recovery,
+            ReplacementSigner::AccountKey(keys) => keys.identity_public_key() == *old_identity,
+        };
+        if !signer_is_the_accounts
+            || public.recovery != *recovery
+            || public.identity == *old_identity
+            || DeviceEnrolment::open(&remover.to_bytes(), old_identity).is_err()
+            || !survivors_are_canonical(&survivors, &remover.device_id())
+        {
+            return Err(RecordError::Invalid);
+        }
+        let successor = FleetSuccessor::sign(new, previous, epoch, key, doc_id)?;
+        let mut replacement = Self {
+            identity: public.identity,
+            encryption: public.encryption,
+            remover: *remover,
+            survivors,
+            successor,
+            authority: signer.authority(),
+            signature: [0; SIGNATURE_BYTES],
+        };
+        replacement.signature =
+            replacement.with_signed_fields(old_identity, |fields| match signer {
+                ReplacementSigner::Recovery(secret) => {
+                    secret.sign_statement(RecoveryStatement::AccountReplaced, fields)
+                }
+                ReplacementSigner::AccountKey(keys) => {
+                    keys.sign_statement(SignedStatement::AccountReplaced, fields)
+                }
+            });
+        Ok(replacement)
+    }
+
+    /// Whether its authority signed this replacement of the account whose
+    /// identity key is `old_identity` and recovery key `recovery`.
+    #[must_use]
+    pub fn is_authorised(
+        &self,
+        old_identity: &[u8; PUBLIC_KEY_BYTES],
+        recovery: &[u8; PUBLIC_KEY_BYTES],
+    ) -> bool {
+        self.with_signed_fields(old_identity, |fields| match self.authority {
+            ReplacementAuthority::Recovery => {
+                RecoveryStatement::AccountReplaced.verify(recovery, fields, &self.signature)
+            }
+            ReplacementAuthority::AccountKey => {
+                SignedStatement::AccountReplaced.verify(old_identity, fields, &self.signature)
+            }
+        })
+    }
+
+    fn with_signed_fields<T>(
+        &self,
+        old_identity: &[u8; PUBLIC_KEY_BYTES],
+        with: impl FnOnce(&[&[u8]]) -> T,
+    ) -> T {
+        let epoch = self.successor.epoch().to_be_bytes();
+        let check = self.successor.check();
+        let previous = self.successor.previous();
+        let survivors = self.survivors.concat();
+        let remover = self.remover.to_bytes();
+        with(&[
+            &[REPLACEMENT_FIELDS_VERSION],
+            old_identity,
+            &self.identity,
+            &self.encryption,
+            &remover,
+            &previous,
+            &epoch,
+            &check,
+            &survivors,
+        ])
+    }
+
+    /// What authorised it.
+    #[must_use]
+    pub fn authority(&self) -> ReplacementAuthority {
+        self.authority
+    }
+
+    /// The successor it is: signed by the new identity key.
+    #[must_use]
+    pub fn successor(&self) -> FleetSuccessor {
+        self.successor
+    }
+
+    /// The new account identity key.
+    #[must_use]
+    pub fn identity(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.identity
+    }
+
+    /// The new account encryption key.
+    #[must_use]
+    pub fn encryption(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.encryption
+    }
+
+    /// The enrolment of the device that ran the replacement, under the
+    /// identity key it replaces.
+    #[must_use]
+    pub fn remover(&self) -> DeviceEnrolment {
+        self.remover
+    }
+
+    /// The devices that remain, the remover among them, in ascending order.
+    #[must_use]
+    pub fn survivors(&self) -> &[DeviceId] {
+        &self.survivors
+    }
+
+    /// Whether it names `device` as remaining.
+    #[must_use]
+    pub fn names(&self, device: &DeviceId) -> bool {
+        self.survivors.binary_search(device).is_ok()
+    }
+
+    /// Whether `secrets` are what the remover (`sealer`) sealed, for this
+    /// replacement's successor, for a device it names.
+    pub(super) fn sealed_by_remover(&self, sealer: &DeviceId, secrets: &SuccessorSecrets) -> bool {
+        *sealer == self.remover.device_id() && self.for_named(secrets)
+    }
+
+    /// Whether `secrets` are the remover's ([`Self::sealed_by_remover`]) and
+    /// count even where the old identity key has tombstoned the remover or
+    /// the member: only under the recovery key.
+    pub(super) fn reinstates(&self, sealer: &DeviceId, secrets: &SuccessorSecrets) -> bool {
+        self.authority == ReplacementAuthority::Recovery && self.sealed_by_remover(sealer, secrets)
+    }
+
+    /// Whether `secrets`, by whichever sealer, are for a device this
+    /// replacement reinstates: only under the recovery key.
+    pub(super) fn reinstates_member(&self, secrets: &SuccessorSecrets) -> bool {
+        self.authority == ReplacementAuthority::Recovery && self.for_named(secrets)
+    }
+
+    /// Whether `secrets` are for this replacement's successor and a device it
+    /// names.
+    fn for_named(&self, secrets: &SuccessorSecrets) -> bool {
+        secrets.is_for(&self.successor) && self.names(&secrets.member())
+    }
+
+    /// The record's subject within its kind: all of it but its own
+    /// signature, so each distinct replacement has a slot of its own, and
+    /// one made to copy another's successor, or any other part of it, can't
+    /// put that other out of what a reader keeps.
+    pub(super) fn subject(&self) -> Vec<u8> {
+        let mut subject = Vec::new();
+        self.encode_unsigned(&mut subject);
+        subject
+    }
+
+    pub(super) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecordError> {
+        if !survivors_are_canonical(&self.survivors, &self.remover.device_id()) {
+            return Err(RecordError::Invalid);
+        }
+        out.extend_from_slice(&self.identity);
+        out.extend_from_slice(&self.encryption);
+        out.extend_from_slice(&self.remover.to_bytes());
+        out.push(self.authority_byte());
+        out.extend_from_slice(&self.signature);
+        push_field(out, &self.survivors.concat());
+        self.successor.encode(out);
+        Ok(())
+    }
+
+    /// The record's byte form without its signature, in a fixed order.
+    fn encode_unsigned(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.identity);
+        out.extend_from_slice(&self.encryption);
+        out.extend_from_slice(&self.remover.to_bytes());
+        out.push(self.authority_byte());
+        push_field(out, &self.survivors.concat());
+        self.successor.encode(out);
+    }
+
+    fn authority_byte(&self) -> u8 {
+        match self.authority {
+            ReplacementAuthority::Recovery => AUTHORITY_RECOVERY,
+            ReplacementAuthority::AccountKey => AUTHORITY_ACCOUNT_KEY,
+        }
+    }
+
+    /// Reads a replacement of the account whose identity key is
+    /// `old_identity`, checking the remover's enrolment under it and the new
+    /// identity key's signature on the successor. The authority's is
+    /// checked by whoever knows the account ([`Self::is_authorised`]).
+    pub(super) fn decode(
+        reader: &mut Reader<'_>,
+        old_identity: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, RecordError> {
+        let identity: [u8; PUBLIC_KEY_BYTES] = reader.array()?;
+        let encryption = reader.array()?;
+        let remover: [u8; ENROLMENT_BYTES] = reader.array()?;
+        let remover = DeviceEnrolment::open(&remover, old_identity)?;
+        let authority = match reader.array::<1>()?[0] {
+            AUTHORITY_RECOVERY => ReplacementAuthority::Recovery,
+            AUTHORITY_ACCOUNT_KEY => ReplacementAuthority::AccountKey,
+            _ => return Err(RecordError::Malformed),
+        };
+        let signature = reader.array()?;
+        let (survivors, rest) = reader.field()?.as_chunks::<PUBLIC_KEY_BYTES>();
+        if !rest.is_empty() {
+            return Err(RecordError::Malformed);
+        }
+        let survivors = survivors.to_vec();
+        if identity == *old_identity
+            || !ed25519_public_key_is_usable(&identity)
+            || !x25519_public_key_is_usable(&encryption)
+            || !survivors_are_canonical(&survivors, &remover.device_id())
+        {
+            return Err(RecordError::Malformed);
+        }
+        let successor = FleetSuccessor::decode(reader, &identity)?;
+        Ok(Self {
+            identity,
+            encryption,
+            remover,
+            survivors,
+            successor,
+            authority,
+            signature,
+        })
+    }
+}
+
+/// One to [`MAX_SURVIVORS`] usable device ids in ascending order, `remover`
+/// among them.
+fn survivors_are_canonical(survivors: &[DeviceId], remover: &DeviceId) -> bool {
+    device_ids_are_canonical(survivors, MAX_SURVIVORS) && survivors.binary_search(remover).is_ok()
+}

@@ -27,6 +27,10 @@ use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError, doc_id};
 pub struct SyncAccount {
     /// The account identity public key.
     pub identity: Vec<u8>,
+    /// The account's recovery public key, which can replace the identity
+    /// key. Keep it beside the identity key, where it can be read while the
+    /// app is locked, so a locked device still follows a replacement.
+    pub recovery: Vec<u8>,
     /// The fleet key, which seals every record in the fleet document.
     pub fleet_key: Arc<FleetKey>,
     /// The fleet document.
@@ -94,6 +98,9 @@ impl SyncService {
             .map(|account| {
                 Ok::<_, SyncVerbError>(ks::AccountConfig {
                     identity: key32(&account.identity).map_err(|_| SyncVerbError::InvalidId {
+                        kind: SyncIdKind::Account,
+                    })?,
+                    recovery: key32(&account.recovery).map_err(|_| SyncVerbError::InvalidId {
                         kind: SyncIdKind::Account,
                     })?,
                     fleet_key: account.fleet_key.shared(),

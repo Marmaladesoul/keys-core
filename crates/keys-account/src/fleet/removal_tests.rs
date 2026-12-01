@@ -2,7 +2,7 @@
 //! plan, following it, and carrying a device's own word over.
 
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
-use keys_pairing::{AccountKeys, DeviceKeys, FleetKey};
+use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, RecoverySecret};
 
 use super::read::FleetRefused;
 use super::*;
@@ -83,6 +83,7 @@ impl Device {
 /// Bob's own.
 struct World {
     account: AccountKeys,
+    recovery: RecoverySecret,
     old_key: FleetKey,
     new_key: FleetKey,
     alice: Device,
@@ -93,8 +94,9 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let (account, _) = AccountKeys::generate().expect("rng");
+        let (account, recovery) = AccountKeys::generate().expect("rng");
         Self {
+            recovery,
             alice: Device::new(&account),
             bob: Device::new(&account),
             carol: Device::new(&account),
@@ -107,6 +109,13 @@ impl World {
 
     fn identity(&self) -> [u8; 32] {
         self.account.identity_public_key()
+    }
+
+    fn anchor(&self) -> AccountAnchor {
+        AccountAnchor {
+            identity: self.identity(),
+            recovery: self.account.recovery_public_key(),
+        }
     }
 
     /// `writer`'s record in document `doc` under `key`, at its next
@@ -143,11 +152,11 @@ impl World {
     }
 
     fn read_old(&self, entries: &[FleetEntry]) -> FleetRead {
-        read_fleet(&self.identity(), &self.old_key, &OLD_DOC, entries.to_vec())
+        read_fleet(&self.anchor(), &self.old_key, &OLD_DOC, entries.to_vec())
     }
 
     fn read_new(&self, entries: &[FleetEntry]) -> FleetRead {
-        read_fleet(&self.identity(), &self.new_key, &NEW_DOC, entries.to_vec())
+        read_fleet(&self.anchor(), &self.new_key, &NEW_DOC, entries.to_vec())
     }
 
     fn secrets(
@@ -539,7 +548,7 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
     );
 
     // The new document, read under the key Bob opened.
-    let at_new = read_fleet(&w.identity(), &followed.key, &NEW_DOC, new.clone()).view;
+    let at_new = read_fleet(&w.anchor(), &followed.key, &NEW_DOC, new.clone()).view;
     assert_eq!(at_new.epoch, Some(1));
     assert!(at_new.successor.is_none());
     assert!(at_new.is_removed(&w.carol.id()));
@@ -587,7 +596,7 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
         FleetRecord::Enrolment(e) if e.device_id() == w.carol.id()
     )));
     assert!(
-        read_fleet(&w.identity(), &followed.key, &NEW_DOC, new)
+        read_fleet(&w.anchor(), &followed.key, &NEW_DOC, new)
             .refused
             .iter()
             .all(|r| r.reason == FleetRefused::Removed)
@@ -1292,7 +1301,7 @@ fn carried_members_take_as_many_records_as_they_need() {
     mine.sealed_ahead = (0..MAX_CARRIED_MEMBERS)
         .map(|_| (usable_ed25519(), binding))
         .collect();
-    let records = removal::carry_members(&w.remover(), &mine, &w.carol.id()).expect("signs");
+    let records = removal::carry_members(&w.account, &mine, |d| *d != w.carol.id()).expect("signs");
     assert_eq!(records.len(), 2, "Alice, Bob and the rest take two");
     let named: BTreeSet<DeviceId> = records
         .iter()
@@ -1934,3 +1943,167 @@ fn a_far_off_seal_doesnt_choose_the_epoch_a_re_key_signs() {
         )));
     }
 }
+
+#[test]
+fn sealed_account_keys_open_only_for_their_member_from_their_sealer_under_the_recovery_key() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let recovery = w.account.recovery_public_key();
+    let seal = |sealer: &Device, member: &Device| {
+        SealedAccountKeys::seal(
+            &NEW_DOC,
+            &replaced,
+            &sealer.enrolment,
+            sealer.keys.vault_key(),
+            &member.enrolment,
+        )
+        .expect("seals")
+    };
+    let for_bob = seal(&w.alice, &w.bob);
+    assert_eq!(for_bob.identity(), replaced.identity_public_key());
+    let opens = |sealed: &SealedAccountKeys,
+                 doc: &[u8; 32],
+                 me: &Device,
+                 sealer: &Device,
+                 recovery: &[u8; 32]| {
+        sealed.open(
+            doc,
+            &me.id(),
+            me.keys.vault_key(),
+            &sealer.enrolment,
+            recovery,
+        )
+    };
+    let opened = opens(&for_bob, &NEW_DOC, &w.bob, &w.alice, &recovery).expect("opens");
+    assert_eq!(opened.public_keys(), replaced.public_keys());
+
+    // Not for another member, sealer, document, or recovery key.
+    assert!(opens(&for_bob, &NEW_DOC, &w.carol, &w.alice, &recovery).is_none());
+    assert!(opens(&for_bob, &NEW_DOC, &w.bob, &w.carol, &recovery).is_none());
+    assert!(opens(&for_bob, &OLD_DOC, &w.bob, &w.alice, &recovery).is_none());
+    assert!(opens(&for_bob, &NEW_DOC, &w.bob, &w.alice, &usable_ed25519()).is_none());
+
+    // A record rewritten to name another identity key, or another member,
+    // opens for nobody.
+    let bytes = FleetRecord::SealedAccountKeys(for_bob.clone())
+        .encode()
+        .expect("encodes");
+    let decode = |bytes: &[u8]| {
+        let FleetRecord::SealedAccountKeys(sealed) =
+            FleetRecord::decode(FleetKind::SealedAccountKeys, bytes, &w.identity())
+                .expect("decodes")
+        else {
+            panic!("not sealed account keys");
+        };
+        sealed
+    };
+    let mut other_identity = bytes.clone();
+    other_identity[..32].copy_from_slice(&usable_ed25519());
+    assert!(
+        opens(
+            &decode(&other_identity),
+            &NEW_DOC,
+            &w.bob,
+            &w.alice,
+            &recovery
+        )
+        .is_none()
+    );
+    let mut renamed = bytes.clone();
+    renamed[32..64].copy_from_slice(&w.carol.id());
+    let renamed = decode(&renamed);
+    assert!(opens(&renamed, &NEW_DOC, &w.carol, &w.alice, &recovery).is_none());
+    assert!(opens(&renamed, &NEW_DOC, &w.bob, &w.alice, &recovery).is_none());
+
+    // Keys under another recovery key don't open as this account's, even
+    // sealed for this record's identity.
+    let (stranger, _) = AccountKeys::generate().expect("rng");
+    let foreign = seal_for(&stranger, &w.alice, &w.bob);
+    assert!(opens(&foreign, &NEW_DOC, &w.bob, &w.alice, &recovery).is_none());
+
+    // Sealing refuses a vault key not the sealer's.
+    assert_eq!(
+        SealedAccountKeys::seal(
+            &NEW_DOC,
+            &replaced,
+            &w.alice.enrolment,
+            w.bob.keys.vault_key(),
+            &w.bob.enrolment,
+        ),
+        Err(SealSecretsError::SealerKey)
+    );
+}
+
+fn seal_for(account: &AccountKeys, sealer: &Device, member: &Device) -> SealedAccountKeys {
+    SealedAccountKeys::seal(
+        &NEW_DOC,
+        account,
+        &sealer.enrolment,
+        sealer.keys.vault_key(),
+        &member.enrolment,
+    )
+    .expect("seals")
+}
+
+#[test]
+fn sealed_account_keys_decode_only_in_their_one_canonical_form() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let bytes = FleetRecord::SealedAccountKeys(seal_for(&replaced, &w.alice, &w.bob))
+        .encode()
+        .expect("encodes");
+    for (at, what) in [(0, "identity"), (32, "member")] {
+        let mut bad = bytes.clone();
+        bad[at..at + 32].copy_from_slice(&[0; 32]);
+        assert_eq!(
+            FleetRecord::decode(FleetKind::SealedAccountKeys, &bad, &w.identity()),
+            Err(RecordError::Malformed),
+            "{what}"
+        );
+    }
+    for length in [bytes.len() - 1, bytes.len() + 1] {
+        let mut wrong = bytes.clone();
+        wrong.resize(length, 0);
+        assert_eq!(
+            FleetRecord::decode(FleetKind::SealedAccountKeys, &wrong, &w.identity()),
+            Err(RecordError::Malformed),
+            "{length}"
+        );
+    }
+}
+
+#[test]
+fn sealed_account_keys_count_only_from_a_current_device_and_not_for_a_removed_one() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let mut entries = w.before();
+    let from_alice = w.old(
+        &w.alice,
+        &FleetRecord::SealedAccountKeys(seal_for(&replaced, &w.alice, &w.bob)),
+    );
+    let stranger = Device::new(&AccountKeys::generate().expect("rng").0);
+    let from_stranger = w.old(
+        &stranger,
+        &FleetRecord::SealedAccountKeys(seal_for(&replaced, &stranger, &w.bob)),
+    );
+    entries.extend([from_alice, from_stranger]);
+    let read = w.read_old(&entries);
+    assert_eq!(
+        read.view
+            .sealed_account_keys
+            .iter()
+            .map(|(sealer, sealed)| (*sealer, sealed.member()))
+            .collect::<Vec<_>>(),
+        vec![(w.alice.id(), w.bob.id())]
+    );
+    // Once Bob is removed, what was sealed for him isn't kept.
+    entries.push(w.old(
+        &w.alice,
+        &FleetRecord::Tombstone(Tombstone::sign(&w.account, &w.bob.id()).expect("usable id")),
+    ));
+    let read = w.read_old(&entries);
+    assert_eq!(read.view.sealed_account_keys, vec![]);
+}
+
+#[path = "lost_or_stolen_tests.rs"]
+mod lost_or_stolen_tests;

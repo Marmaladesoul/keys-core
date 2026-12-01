@@ -1,0 +1,20 @@
+(* Lost or Stolen without the recovery code: the replacement counts under
+   the old account key. A follower that also takes the recovery key's is no
+   stronger against an attacker holding the old key, which signs whatever
+   it likes under it. *)
+
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+  successorBound(old, e, c, s, m).
+
+letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
+  kdf(exp(recipient, ephemeral), exp(recipient, sender), exp(g, ephemeral), recipient,
+      exp(g, sender), info).
+
+letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
+  kdf(exp(enc, recipient), exp(sender, recipient), enc, exp(g, recipient), sender, info).
+
+letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).
+
+letfun nextKey(old: bitstring, fresh: bitstring) = fresh.
+
+letfun replacementAuthority(recovery: spkey, oldIdentity: spkey) = oldIdentity.

@@ -1,6 +1,6 @@
 # Formal models
 
-Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are three suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 1), under `pairing/`; a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records), under `vault-secrets/`; and removing a device from an account (`keys-account`'s `fleet::removal` and `fleet::successor`), under `removal/`. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or the two crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
+Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are three suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 1), under `pairing/`; a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records), under `vault-secrets/`; and removing a device from an account (`keys-account`'s `fleet::removal` and `fleet::successor`), and Lost or Stolen, which also replaces the account's keys (`fleet::lost_or_stolen`, `fleet::replacement`), under `removal/`. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or the two crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
 
 A symbolic model treats cryptography as perfect and asks whether the protocol's logic holds against an attacker who controls the network. It finds and rules out logical attacks: relays, replays, reflections, mix-ups between runs, kinds and roles, misbound identities. It says nothing about the strength of a primitive, about side channels, or about whether the Rust code matches the model. Those need other tools.
 
@@ -12,7 +12,7 @@ formal/run.sh
 
 `run.sh` takes ProVerif from `$PROVERIF`, or `proverif` on `PATH`. It runs every model of every suite in every configuration listed in that suite's `expected.txt` and compares each query's result with the one the file declares. It exits non-zero if any query differs: one expected to hold that doesn't, an attack witness expected to fail that doesn't, a query ProVerif can't decide, a missing or extra query, or a ProVerif error. It also refuses a manifest that is missing or empty, that repeats a run, that lists a run with no expected results, or that leaves out any model of a suite under any of the suite's transports.
 
-The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 30 runs: about six minutes of CPU time, and about two minutes of wall time on a ten-core laptop. The vault secrets suite is 9 runs and the removal suite 6; each takes seconds.
+The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 30 runs: about six minutes of CPU time, and about two minutes of wall time on a ten-core laptop. The vault secrets suite is 9 runs and the removal suite 10; each takes seconds.
 
 To run one model by hand, from `formal/pairing/`:
 
@@ -239,7 +239,7 @@ Each holds for unbounded remaining devices and follows.
 
 ### Weakened bindings
 
-`binding-current.pvl` is the removal as built. Three weakened ones show what each part carries:
+`binding-current.pvl` is the removal as built. Three weakened ones show what each part carries (a fourth, `oldkey`, is Lost or Stolen's, below):
 
 - **`ratchet`, the new fleet key derived from the old.** The new key is the removed device's: it held the old one. The new document's id and ticket stay secret, as they are sealed and only checked. A fresh key per epoch is what keeps a removed device out.
 - **`base`, HPKE base mode.** Authenticity holds: anyone can seal a member a key and ticket of their own, but the account's check doesn't name them.
@@ -251,9 +251,35 @@ Each holds for unbounded remaining devices and follows.
 - **Who a removal re-keys is bookkeeping.** The model re-keys the vault its removed device holds; which vaults those are is the fleet read's rule, argued here and tested in `keys-account` and keyhole, not modelled. A removal re-keys every vault the removed device may hold: a member at the vault's epoch, sealed its secrets above it, or named by the account's carried members. For every vault it doesn't re-key, it writes into the new document the account's carried members: everyone who may hold it in the old document, less the removed device. So moving to a new document never drops a device from what a later removal re-keys, even one locked since, which hasn't sealed itself the vault there. A carried-members record counts only for the vault, epoch and document it names (or an epoch above, not yet read), and only for current devices; the next re-key or removal supersedes it.
 - **Current is fixed.** The removed device is never a current device in the model, so its enrolment can't make it a sealer; in the code, a device is current as each document's read has it, and a device removed later is still current in the documents before.
 - **A ticket is its capability alone.** A real write ticket also names peers to dial, which the check doesn't bind: a current sealer, or whoever holds a remaining device's relay key, can choose the peers a follower first dials, though never the document or key it takes.
-- **The account key stays private.** Remove Device assumes the removed device won't sign as the account; it holds the account key, so a hostile one could enrol a device of its own in the old document and lead a device that hasn't yet followed elsewhere. If there is any doubt about who has the device, the verb is Lost or Stolen, which replaces the account keys.
+- **The account key stays private.** Remove Device assumes the removed device won't sign as the account; it holds the account key, so a hostile one could enrol a device of its own in the old document and lead a device that hasn't yet followed elsewhere. If there is any doubt about who has the device, the verb is Lost or Stolen, which replaces the account keys (below).
 - **Whom to seal to.** The remover seals only to remaining devices, as the user chooses them; the rule is the client's.
 - **The group, and perfect primitives.** As for the vault secrets suite.
+
+## Lost or Stolen, as modelled
+
+Lost or Stolen is for a device that may be in someone else's hands with the account identity key on it. On top of Remove Device's writes, the device running it makes new account identity and encryption keys under the same recovery key, and the recovery key, which no device holds (the user enters its code), signs a replacement into the old document: the document it leaves, the new fleet epoch, the check, the new identity and the remover's enrolment. The new document's records count under the new identity. There the remover enrols itself again and seals the new account keys to each remaining device's vault key, with HPKE in auth mode from its own vault key, binding the new document, the new identity, the sealer and the member.
+
+A remaining device follows only a replacement under the recovery key. Its sealer is the remover the replacement names, with the keys its enrolment carries; the key and ticket must open for the device and be named by the check. Then, reading the new document as the new identity's, it takes up the account keys the sealer's enrolment there sealed to it, if they are that identity's under the recovery key it already holds.
+
+The world (`LostWorld` in `protocol.pvl`): the lost device and the account identity key it held are the attacker's from the start, so it signs as the old account: enrolments of its own devices, tombstones of the account's, successors to documents of its own. One replacement, run by an honest device. Any number of remaining devices, honest or with leaked sync keys, as in the removal world.
+
+| File | Property | Result |
+| --- | --- | --- |
+| `lost-secrecy.pv` | The new fleet key and the new document's write ticket stay secret unless a remaining device's relay key leaked; the new account identity key and the re-keyed vault's keyfile stay secret even then (they are sealed to vault keys). | holds |
+| `lost-authenticity.pv` | A remaining device follows only to the key, ticket and identity the replacement made, and takes up only that identity's account keys, against an attacker that signs as the old account. | holds |
+| `lost-witness.pv` | Sanity: a remaining device does follow and take up the new keys, and the attacker does hold the old identity key. | fails, as it should |
+
+Under `current` these hold for the recovery-signed path only: the follower takes a replacement only under the recovery key. A device that reads only an old-key replacement (a user without the code ran it) is in the `oldkey` row's world, below, whatever else the code does.
+
+`oldkey` is Lost or Stolen without the recovery code: the replacement counts under the old account key. Authenticity fails on both queries: the attacker signs a replacement of its own naming a document, key and identity of its own, and remaining devices follow it and take up account keys it sealed. That is what the old-key authority can't do against a thief holding the same key: it can race the replacement. The recovery key's signature is what the thief can't make, so a recovery-signed replacement outranks one the old key signed, and the old-key one reinstates nobody (a tombstone the thief writes stands); both ranking rules are the fleet read's, tested in `keys-account`, not modelled.
+
+Assumed or argued, not proven:
+
+- **Who follows is left out.** The follower ignores tombstones and plain successors altogether, which accepts more than the reader does: the old identity key can tombstone any device, and a replacement outranks every successor. Which devices a replacement names (the user's choice; a named device follows even if the old key tombstoned it) decides who may follow, not what they follow to, and isn't modelled.
+- **A device already led away.** A remaining device that followed a successor the old identity key signed before the replacement was written is on the thief's document, holding the thief's key; nothing the replacement writes reaches it, and it pairs again (`KNOWN-SECURITY-LIMITATIONS.md` §5).
+- **What is signed again.** The new document carries the old one's account records signed again under the new identity, as read. A forged vault epoch, carried members or a person's pin the old identity key signed for something the replacement doesn't re-key is carried over with the rest; that is argued in `KNOWN-SECURITY-LIMITATIONS.md` §5, not modelled.
+- **Fields left out.** The modelled replacement signs the document it leaves, the epoch, the check, the new identity and the remover's enrolment. The code's also signs a version, the old identity key, the new encryption key, the devices that remain and which key authorised it, and carries the successor the new identity key signed, which the model has no counterpart of; the authority is the signing key here, and the rest only narrows who follows (above) or is carried for People, so leaving it out accepts more, not less. The encryption key isn't checked when a device takes up the new keys (`KNOWN-SECURITY-LIMITATIONS.md` §5).
+- **One replacement.** Two from one document under the same authority: the highest epoch and check wins for every reader, and each seals to the devices the other removes, as two removals split the account. Under different authorities the recovery key's wins whatever its epoch, which is how the recovery code answers a thief's old-key replacement, for the devices still reading that document. Each sits in a slot of its own (all of it but its signature), so a copy of any part of one can't put that one out of what a reader keeps.
 
 | File | What it holds |
 | --- | --- |
@@ -273,6 +299,6 @@ Each holds for unbounded remaining devices and follows.
 | `removal/expected.txt` | The removal suite's manifest |
 | `removal/primitives.pvl` | X25519, signatures, HPKE's key schedule and AEAD, the fleet key's MAC, write tickets and the signed formats |
 | `removal/transport-fleet.pvl` | The fleet document, which the attacker reads and writes |
-| `removal/binding-*.pvl` | The removal as built (`current`) and its three weakenings; exactly one is loaded |
-| `removal/protocol.pvl` | The removal, the remaining devices, following, the removed device's two phases and the world |
+| `removal/binding-*.pvl` | The removal and Lost or Stolen as built (`current`) and four weakenings; exactly one is loaded |
+| `removal/protocol.pvl` | The removal, the remaining devices, following, the removed device's two phases and the world; Lost or Stolen's world |
 | `removal/*.pv` | One group of queries each |

@@ -107,6 +107,16 @@ impl CarriedMembers {
         self.epoch
     }
 
+    /// The vault, document and epoch it names.
+    #[must_use]
+    pub fn binding(&self) -> EpochBinding {
+        EpochBinding {
+            vault_id: self.vault_id,
+            doc_id: self.doc_id,
+            epoch: self.epoch,
+        }
+    }
+
     /// The devices it names, in ascending order.
     #[must_use]
     pub fn members(&self) -> &[DeviceId] {
@@ -174,7 +184,7 @@ impl CarriedMembers {
         ) {
             return Err(RecordError::NotAccountSigned);
         }
-        if !members_are_usable(&carried.members) {
+        if !device_ids_are_usable(&carried.members) {
             return Err(RecordError::Malformed);
         }
         Ok(carried)
@@ -207,20 +217,28 @@ impl CarriedMembers {
 /// At least one and at most [`MAX_CARRIED_MEMBERS`], each a usable Ed25519
 /// key (so one device has one id here), in strictly ascending order.
 fn members_are_canonical(members: &[DeviceId]) -> bool {
-    // The cheap checks first: each key check costs a scalar multiplication.
-    members_are_ordered(members) && members_are_usable(members)
+    device_ids_are_canonical(members, MAX_CARRIED_MEMBERS)
 }
 
-/// At least one and at most [`MAX_CARRIED_MEMBERS`], in strictly ascending
-/// order.
 fn members_are_ordered(members: &[DeviceId]) -> bool {
-    (1..=MAX_CARRIED_MEMBERS).contains(&members.len())
-        && members.windows(2).all(|pair| pair[0] < pair[1])
+    device_ids_are_ordered(members, MAX_CARRIED_MEMBERS)
+}
+
+/// At least one and at most `max` device ids, each a usable Ed25519 key
+/// (so one device has one id here), in strictly ascending order.
+pub(super) fn device_ids_are_canonical(ids: &[DeviceId], max: usize) -> bool {
+    // The cheap checks first: each key check costs a scalar multiplication.
+    device_ids_are_ordered(ids, max) && device_ids_are_usable(ids)
+}
+
+/// At least one and at most `max`, in strictly ascending order.
+fn device_ids_are_ordered(ids: &[DeviceId], max: usize) -> bool {
+    (1..=max).contains(&ids.len()) && ids.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 /// Each a usable Ed25519 key.
-fn members_are_usable(members: &[DeviceId]) -> bool {
-    members.iter().all(ed25519_public_key_is_usable)
+fn device_ids_are_usable(ids: &[DeviceId]) -> bool {
+    ids.iter().all(ed25519_public_key_is_usable)
 }
 
 const _: () = assert!(MAX_CARRIED_MEMBERS <= u8::MAX as usize);

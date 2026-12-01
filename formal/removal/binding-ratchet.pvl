@@ -14,3 +14,7 @@ letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
 letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).
 
 letfun nextKey(old: bitstring, fresh: bitstring) = hash(old).
+
+(* A replacement counts only under the recovery key, never the old account
+   key, which a lost device may hold. *)
+letfun replacementAuthority(recovery: spkey, oldIdentity: spkey) = recovery.

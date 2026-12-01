@@ -461,6 +461,7 @@ async fn create() -> Result<World> {
     let names = Names::of(&[&alice.device, &bob.device, &carol.device, &dave.device]);
     let fleet = Fleet {
         identity: account.public_keys().identity,
+        recovery: account.public_keys().recovery,
         key: FleetKey::generate()?,
         doc: alice.device.node.create_doc().await?,
     };

@@ -138,6 +138,10 @@ impl Account {
         self.keys.public_keys().identity
     }
 
+    pub fn recovery(&self) -> [u8; 32] {
+        self.keys.public_keys().recovery
+    }
+
     pub fn roster(&self, devices: &[&Arc<Device>]) -> Roster {
         let forms: Vec<[u8; keys_account::enrolment::ENROLMENT_BYTES]> =
             devices.iter().map(|d| d.enrolment.to_bytes()).collect();

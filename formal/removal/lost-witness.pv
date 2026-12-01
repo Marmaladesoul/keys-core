@@ -1,0 +1,11 @@
+(* Sanity: the Lost or Stolen world isn't empty. A remaining device does
+   follow the replacement and take up the new account keys, and the
+   attacker does hold the old account identity key, so the queries above
+   aren't vacuous. Every query must be false. *)
+
+query m: spkey, e: bitstring, k: bitstring, t: bitstring, i: spkey;
+  event(FollowedReplacement(m, e, k, t, i)) ==> false.
+query m: spkey, key: sigkey; event(TookUp(m, key)) ==> false.
+query attacker(ska).
+
+process LostWorld

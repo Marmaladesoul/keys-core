@@ -113,6 +113,12 @@ impl FleetSuccessor {
         self.previous == *doc_id
     }
 
+    /// The document it leaves.
+    #[must_use]
+    pub fn previous(&self) -> [u8; DOC_ID_BYTES] {
+        self.previous
+    }
+
     /// The fleet epoch of the document it names.
     #[must_use]
     pub fn epoch(&self) -> u64 {

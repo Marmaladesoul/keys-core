@@ -68,7 +68,7 @@ pub use invite::{
 };
 pub use keys::{
     AccountKeys, AccountPublicKeys, DeviceKeys, DevicePublicKeys, DeviceStatement, DeviceSyncKeys,
-    DeviceVaultKey, RecoverySecret, SignedStatement, StoredKeysError,
+    DeviceVaultKey, RecoverySecret, RecoveryStatement, SignedStatement, StoredKeysError,
 };
 pub use link::{LinkError, PairingLink};
 pub use protocol::{Credentials, PROTOCOL_VERSION, PairingKind, RefuseReason, RunFailure};

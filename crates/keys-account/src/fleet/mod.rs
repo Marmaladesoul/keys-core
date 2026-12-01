@@ -2,8 +2,9 @@
 //! devices, holding the roster, the tombstones, the vault index, each
 //! vault's secrets for its members ([`secrets`]), what each device holds,
 //! the account's settings, and its People index ([`people`]). When a
-//! device is removed the document is replaced by a new one ([`removal`]),
-//! and the old one says where the account went ([`successor`]).
+//! device is removed the document is replaced by a new one ([`removal`];
+//! [`lost_or_stolen`] replaces the account's keys too), and the old one
+//! says where the account went ([`successor`], [`replacement`]).
 //!
 //! **Every value is sealed** under the account's fleet key
 //! ([`keys_pairing::FleetKey`]), bound to its document and entry key, and
@@ -28,10 +29,12 @@
 
 pub mod carried;
 pub mod last_copy;
+pub mod lost_or_stolen;
 pub mod people;
 pub mod read;
 pub mod record;
 pub mod removal;
+pub mod replacement;
 pub mod secrets;
 pub mod successor;
 
@@ -42,14 +45,15 @@ use keys_pairing::fleet_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, StatementKind};
 pub use carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
+pub use lost_or_stolen::{LostOrStolenPlan, NewAccount, plan_lost_or_stolen};
 pub use people::{
     InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRetired,
     ReceivedInvite,
 };
 pub use read::{
-    FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting, FleetVault,
-    FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, PeopleIndex, PersonState,
-    Refusal, SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
+    AccountAnchor, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting,
+    FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, PeopleIndex,
+    PersonState, Refusal, SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, Setting,
@@ -58,6 +62,9 @@ pub use record::{
 pub use removal::{
     CarriedOver, HeldVault, NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced,
     RemovalRefused, Remover, carry_over, plan_removal,
+};
+pub use replacement::{
+    AccountReplacement, MAX_SURVIVORS, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,
 };
 pub use secrets::{EpochBinding, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
 pub use successor::{FleetSuccessor, MAX_FLEET_TICKET_BYTES, SuccessorSecrets};

@@ -1,0 +1,753 @@
+//! Tests of Lost or Stolen: the replacement, signed by the recovery key or
+//! the old identity key, its plan, and following it, a thief holding the
+//! old identity key included.
+
+use super::*;
+
+/// What a device is left with once it follows: the new document's reader
+/// and the account keys it takes up.
+struct Followed {
+    new_anchor: AccountAnchor,
+    key: FleetKey,
+}
+
+impl World {
+    fn rekeyed_mine(&self) -> RekeyedVault<'_> {
+        RekeyedVault {
+            vault_id: MINE,
+            doc_id: MINE_NEXT_DOC,
+            ticket: MINE_NEXT_TICKET,
+            keyfile_key: &NEW_KEYFILE_KEY,
+            members: vec![self.alice.id(), self.bob.id()],
+        }
+    }
+
+    fn new_account<'a>(&'a self, keys: &'a AccountKeys) -> NewAccount<'a> {
+        NewAccount {
+            keys,
+            recovery: Some(&self.recovery),
+        }
+    }
+
+    /// Alice runs Lost or Stolen on `old` (Bob remains, Carol goes) with
+    /// the recovery code, with both vaults re-keyed.
+    fn plan_lost(
+        &self,
+        old: &[FleetEntry],
+        replaced: &AccountKeys,
+    ) -> Result<LostOrStolenPlan, RemovalRefused> {
+        self.plan_lost_with(old, replaced, Some(&self.recovery))
+    }
+
+    /// As [`Self::plan_lost`], with the recovery key `recovery`, or the old
+    /// identity key without it.
+    fn plan_lost_with(
+        &self,
+        old: &[FleetEntry],
+        replaced: &AccountKeys,
+        recovery: Option<&RecoverySecret>,
+    ) -> Result<LostOrStolenPlan, RemovalRefused> {
+        plan_lost_or_stolen(
+            &self.read_old(old).view,
+            0,
+            &self.remover(),
+            &NewAccount {
+                keys: replaced,
+                recovery,
+            },
+            &[self.bob.id()],
+            &self.new_fleet(),
+            &[self.rekeyed_shared(), self.rekeyed_mine()],
+            &[],
+            write_document,
+        )
+    }
+
+    /// `old` with Alice's Lost or Stolen written into it, and the new
+    /// document as she writes it.
+    fn lost(
+        &self,
+        old: Vec<FleetEntry>,
+        replaced: &AccountKeys,
+    ) -> (Vec<FleetEntry>, Vec<FleetEntry>) {
+        self.lost_with(old, replaced, Some(&self.recovery))
+    }
+
+    /// As [`Self::lost`], with the recovery key `recovery`, or the old
+    /// identity key without it.
+    fn lost_with(
+        &self,
+        mut old: Vec<FleetEntry>,
+        replaced: &AccountKeys,
+        recovery: Option<&RecoverySecret>,
+    ) -> (Vec<FleetEntry>, Vec<FleetEntry>) {
+        let plan = self
+            .plan_lost_with(&old, replaced, recovery)
+            .expect("plans");
+        assert_eq!(plan.epoch, 1);
+        old.extend(plan.old_doc.iter().map(|r| self.old(&self.alice, r)));
+        let new = plan
+            .new_doc
+            .iter()
+            .map(|r| self.new_doc(&self.alice, r))
+            .collect();
+        (old, new)
+    }
+
+    /// `me` follows the account from the old document `old`, to the new
+    /// identity key `replaced`.
+    fn follow(&self, old: &[FleetEntry], me: &Device, replaced: &AccountKeys) -> Followed {
+        let view = self.read_old(old).view;
+        let followed = view
+            .open_successor(0, me.keys.sync_keys(), write_document)
+            .expect("follows");
+        assert_eq!((followed.epoch, followed.doc_id), (1, NEW_DOC));
+        assert_eq!(followed.new_identity, Some(replaced.identity_public_key()));
+        Followed {
+            new_anchor: AccountAnchor {
+                identity: replaced.identity_public_key(),
+                recovery: self.account.recovery_public_key(),
+            },
+            key: followed.key,
+        }
+    }
+
+    /// Carol, holding the old identity key, removes Alice and Bob and moves
+    /// the account to a document of her own, before Alice runs Lost or
+    /// Stolen: the old document's entries afterwards.
+    fn thief_first(&self) -> Vec<FleetEntry> {
+        let mut old = self.before();
+        let rogue_key = FleetKey::generate().expect("rng");
+        let rogue = FleetSuccessor::sign(&self.account, &OLD_DOC, 1, &rogue_key, &ROGUE_DOC)
+            .expect("signs");
+        old.push(
+            self.old(
+                &self.carol,
+                &FleetRecord::SuccessorSecrets(
+                    SuccessorSecrets::seal(
+                        &OLD_DOC,
+                        &rogue,
+                        &self.carol.enrolment,
+                        self.carol.keys.vault_key(),
+                        &self.carol.enrolment,
+                        &rogue_key,
+                        ROGUE_TICKET,
+                    )
+                    .expect("seals"),
+                ),
+            ),
+        );
+        old.push(self.old(&self.carol, &FleetRecord::FleetSuccessor(rogue)));
+        for device in [&self.alice, &self.bob] {
+            old.push(self.old(
+                &self.carol,
+                &FleetRecord::Tombstone(
+                    Tombstone::sign(&self.account, &device.id()).expect("signs"),
+                ),
+            ));
+        }
+        old
+    }
+}
+
+/// The new document as `followed` reads it: Alice and Bob current, Carol
+/// removed, both vaults re-keyed for Alice and Bob, and Bob's new account
+/// keys there for him to take up.
+fn assert_moved(w: &World, new: Vec<FleetEntry>, followed: &Followed, replaced: &AccountKeys) {
+    let read = read_fleet(&followed.new_anchor, &followed.key, &NEW_DOC, new);
+    let view = read.view;
+    assert_eq!(view.epoch, Some(1));
+    assert!(view.successor.is_none());
+    assert_eq!(
+        sorted(ids(&view.devices)),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
+    assert!(view.is_removed(&w.carol.id()));
+    for (vault, doc_id) in [(SHARED, SHARED_NEXT_DOC), (MINE, MINE_NEXT_DOC)] {
+        let at = view
+            .vaults
+            .iter()
+            .find(|v| v.vault_id == vault)
+            .expect("the vault");
+        assert_eq!((at.epoch, at.doc_id), (2, doc_id));
+        assert_eq!(
+            sorted(members(&view, &vault)),
+            sorted(vec![w.alice.id(), w.bob.id()])
+        );
+    }
+    let (sealer, bobs_keys) = view
+        .sealed_account_keys
+        .iter()
+        .find(|(_, sealed)| sealed.member() == w.bob.id())
+        .expect("Bob's account keys");
+    assert_eq!(*sealer, w.alice.id());
+    let taken_up = bobs_keys
+        .open(
+            &NEW_DOC,
+            &w.bob.id(),
+            w.bob.keys.vault_key(),
+            &w.alice.enrolment,
+            &w.account.recovery_public_key(),
+        )
+        .expect("Bob takes the new keys up");
+    assert_eq!(taken_up.public_keys(), replaced.public_keys());
+    // Nothing the new document holds is the old identity key's.
+    assert!(
+        read.refused
+            .iter()
+            .all(|r| r.reason == FleetRefused::Removed)
+    );
+}
+
+#[test]
+fn lost_or_stolen_moves_the_remaining_devices_to_new_account_keys() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let (old, new) = w.lost(w.before(), &replaced);
+
+    let at_old = w.read_old(&old).view;
+    let replacement = at_old.replacing.clone().expect("replaced");
+    assert_eq!(replacement.identity(), replaced.identity_public_key());
+    assert_eq!(replacement.remover(), w.alice.enrolment);
+    assert_eq!(
+        replacement.survivors(),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
+    assert!(at_old.is_removed(&w.carol.id()));
+    assert_eq!(
+        at_old
+            .open_successor(0, w.carol.keys.sync_keys(), write_document)
+            .unwrap_err(),
+        SuccessorRefused::NothingOpens
+    );
+
+    let followed = w.follow(&old, &w.bob, &replaced);
+    w.follow(&old, &w.alice, &replaced);
+    assert_moved(&w, new.clone(), &followed, &replaced);
+
+    // Read under the old identity key, the new document is nobody's.
+    let under_old_identity = read_fleet(&w.anchor(), &followed.key, &NEW_DOC, new).view;
+    assert_eq!(under_old_identity.devices, vec![]);
+}
+
+#[test]
+fn the_recovery_code_reinstates_devices_a_thief_removed_first() {
+    let w = World::new();
+    let old = w.thief_first();
+    // As the thief left it, Alice and Bob are removed and the account went
+    // to Carol's document.
+    let before = w.read_old(&old).view;
+    assert!(before.is_removed(&w.alice.id()) && before.is_removed(&w.bob.id()));
+    assert!(before.replacing.is_none());
+    assert!(before.successor.is_some_and(|s| s.leaves(&OLD_DOC)));
+
+    // Alice, removed by the thief, runs Lost or Stolen and keeps Bob.
+    let replaced = w.account.replaced().expect("rng");
+    let (old, new) = w.lost(old, &replaced);
+    let at_old = w.read_old(&old).view;
+    assert_eq!(
+        at_old.successor,
+        at_old.replacing.as_ref().map(AccountReplacement::successor)
+    );
+    let followed = w.follow(&old, &w.bob, &replaced);
+    w.follow(&old, &w.alice, &replaced);
+    assert_moved(&w, new, &followed, &replaced);
+}
+
+#[test]
+fn a_clashing_enrolment_from_the_old_key_doesnt_stop_the_replacement() {
+    let w = World::new();
+    let mut old = w.before();
+    // An enrolment the old identity key signs reusing Alice's author: both
+    // clash, so the document no longer counts Alice as enrolled.
+    let clash = DeviceEnrolment::sign(
+        &w.account,
+        DeviceKeys::generate().expect("rng").public_keys(),
+        usable_ed25519(),
+        w.alice.author,
+    )
+    .expect("usable keys");
+    old.push(w.old(&w.carol, &FleetRecord::Enrolment(clash)));
+    assert!(
+        !w.read_old(&old)
+            .view
+            .enrolled
+            .iter()
+            .any(|e| e.device_id() == w.alice.id())
+    );
+
+    let replaced = w.account.replaced().expect("rng");
+    let (old, new) = w.lost(old, &replaced);
+    let followed = w.follow(&old, &w.bob, &replaced);
+    let read = read_fleet(&followed.new_anchor, &followed.key, &NEW_DOC, new).view;
+    assert_eq!(
+        sorted(ids(&read.devices)),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
+}
+
+#[test]
+fn a_replacement_outranks_any_successor_the_old_key_signed() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let (mut old, _) = w.lost(w.before(), &replaced);
+    // A successor the old identity key signs afterwards, at a higher epoch.
+    let later =
+        FleetSuccessor::sign(&w.account, &OLD_DOC, 9, &w.new_key, &ROGUE_DOC).expect("signs");
+    old.push(w.old(&w.carol, &FleetRecord::FleetSuccessor(later)));
+    let view = w.read_old(&old).view;
+    let replacement = view.replacing.clone().expect("replaced");
+    assert_eq!(view.successor, Some(replacement.successor()));
+    w.follow(&old, &w.bob, &replaced);
+}
+
+#[test]
+fn a_replacement_the_recovery_key_didnt_sign_is_refused() {
+    let w = World::new();
+    let (stranger, stranger_recovery) = AccountKeys::generate().expect("rng");
+    let forged_keys = stranger.replaced().expect("rng");
+    let forged = AccountReplacement::sign(
+        ReplacementSigner::Recovery(&stranger_recovery),
+        &w.identity(),
+        &stranger_recovery.public_key(),
+        &forged_keys,
+        &OLD_DOC,
+        1,
+        &w.new_key,
+        &NEW_DOC,
+        &w.carol.enrolment,
+        [w.carol.id()],
+    )
+    .expect("signs");
+    let mut old = w.before();
+    old.push(w.old(&w.carol, &FleetRecord::AccountReplacement(Box::new(forged))));
+    let read = w.read_old(&old);
+    assert!(read.view.replacing.is_none());
+    assert!(read.view.successor.is_none());
+    assert!(
+        read.refused
+            .iter()
+            .any(|r| r.reason == FleetRefused::ReplacementNotAuthorised)
+    );
+}
+
+#[test]
+fn lost_or_stolen_stopped_part_way_runs_again() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let mut old = w.before();
+    let plan = w.plan_lost(&old, &replaced).expect("plans");
+    // Everything but the tombstones written.
+    let tombstones = plan
+        .old_doc
+        .iter()
+        .filter(|r| matches!(r, FleetRecord::Tombstone(_)))
+        .count();
+    assert_eq!(tombstones, 1);
+    let written = plan.old_doc.len() - tombstones;
+    old.extend(plan.old_doc[..written].iter().map(|r| w.old(&w.alice, r)));
+    let again = w.plan_lost(&old, &replaced).expect("plans again");
+    assert_eq!(again.epoch, plan.epoch);
+
+    // Another replacement from here has moved the account on.
+    let other = w.account.replaced().expect("rng");
+    let other_fleet = NewFleet {
+        key: &w.new_key,
+        doc_id: THIRD_DOC,
+        ticket: THIRD_FLEET_TICKET,
+    };
+    assert_eq!(
+        plan_lost_or_stolen(
+            &w.read_old(&old).view,
+            0,
+            &w.remover(),
+            &w.new_account(&other),
+            &[w.bob.id()],
+            &other_fleet,
+            &[w.rekeyed_shared(), w.rekeyed_mine()],
+            &[],
+            write_document,
+        )
+        .unwrap_err(),
+        RemovalRefused::MovedOn
+    );
+}
+
+#[test]
+fn lost_or_stolen_refuses_what_it_cant_stand_behind() {
+    let w = World::new();
+    let old = w.before();
+    let view = w.read_old(&old).view;
+    let replaced = w.account.replaced().expect("rng");
+    let plan =
+        |new_account: &NewAccount<'_>, survivors: &[DeviceId], rekeyed: &[RekeyedVault<'_>]| {
+            plan_lost_or_stolen(
+                &view,
+                0,
+                &w.remover(),
+                new_account,
+                survivors,
+                &w.new_fleet(),
+                rekeyed,
+                &[],
+                write_document,
+            )
+            .unwrap_err()
+        };
+    let both = [w.rekeyed_shared(), w.rekeyed_mine()];
+
+    // Another account's recovery code, or keys not under this one's.
+    let (stranger, stranger_recovery) = AccountKeys::generate().expect("rng");
+    let wrong_code = NewAccount {
+        keys: &replaced,
+        recovery: Some(&stranger_recovery),
+    };
+    assert_eq!(
+        plan(&wrong_code, &[w.bob.id()], &both),
+        RemovalRefused::NotTheRecoveryKey
+    );
+    let foreign_keys = stranger.replaced().expect("rng");
+    assert_eq!(
+        plan(&w.new_account(&foreign_keys), &[w.bob.id()], &both),
+        RemovalRefused::NotTheRecoveryKey
+    );
+    assert_eq!(
+        plan(&w.new_account(&w.account), &[w.bob.id()], &both),
+        RemovalRefused::NotTheRecoveryKey
+    );
+
+    // A survivor the document doesn't enrol.
+    let stranger_device = usable_ed25519();
+    assert_eq!(
+        plan(&w.new_account(&replaced), &[stranger_device], &both),
+        RemovalRefused::SurvivorNotEnrolled(stranger_device)
+    );
+
+    // A vault Alice holds, left as it is.
+    assert_eq!(
+        plan(
+            &w.new_account(&replaced),
+            &[w.bob.id()],
+            &[w.rekeyed_shared()]
+        ),
+        RemovalRefused::VaultsNotRekeyed(vec![MINE])
+    );
+    // A vault a removed device holds, left as it is.
+    assert_eq!(
+        plan(
+            &w.new_account(&replaced),
+            &[w.bob.id()],
+            &[w.rekeyed_mine()]
+        ),
+        RemovalRefused::VaultsNotRekeyed(vec![SHARED])
+    );
+    // Sealed to a device that doesn't remain.
+    let mut to_carol = w.rekeyed_shared();
+    to_carol.members.push(w.carol.id());
+    assert_eq!(
+        plan(
+            &w.new_account(&replaced),
+            &[w.bob.id()],
+            &[to_carol, w.rekeyed_mine()]
+        ),
+        RemovalRefused::MemberNotCurrent(w.carol.id())
+    );
+}
+
+#[test]
+fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let sign = |remover: &DeviceEnrolment, survivors: Vec<DeviceId>| {
+        AccountReplacement::sign(
+            ReplacementSigner::Recovery(&w.recovery),
+            &w.identity(),
+            &w.account.recovery_public_key(),
+            &replaced,
+            &OLD_DOC,
+            1,
+            &w.new_key,
+            &NEW_DOC,
+            remover,
+            survivors,
+        )
+    };
+    let replacement = sign(&w.alice.enrolment, vec![w.bob.id(), w.alice.id()]).expect("signs");
+    assert!(replacement.is_authorised(&w.identity(), &w.account.recovery_public_key()));
+    assert!(!replacement.is_authorised(&usable_ed25519(), &w.account.recovery_public_key()));
+    let record = FleetRecord::AccountReplacement(Box::new(replacement.clone()));
+    assert!(record.is_the_accounts());
+    assert_eq!(record.signed_again(&replaced), Ok(None));
+    let bytes = record.encode().expect("encodes");
+    assert_eq!(
+        FleetRecord::decode(FleetKind::AccountReplacement, &bytes, &w.identity()),
+        Ok(record)
+    );
+    // Under another account, its remover isn't enrolled.
+    assert_eq!(
+        FleetRecord::decode(FleetKind::AccountReplacement, &bytes, &usable_ed25519()),
+        Err(RecordError::NotAccountSigned)
+    );
+    for length in [bytes.len() - 1, bytes.len() + 1] {
+        let mut wrong = bytes.clone();
+        wrong.resize(length, 0);
+        assert!(FleetRecord::decode(FleetKind::AccountReplacement, &wrong, &w.identity()).is_err());
+    }
+
+    // The remover is among the survivors, and enrolled by the old key.
+    assert_eq!(
+        sign(&w.alice.enrolment, vec![w.bob.id()]),
+        Err(RecordError::Invalid)
+    );
+    let (stranger, _) = AccountKeys::generate().expect("rng");
+    let foreign = Device::new(&stranger);
+    assert_eq!(
+        sign(&foreign.enrolment, vec![foreign.id()]),
+        Err(RecordError::Invalid)
+    );
+}
+
+#[test]
+fn without_the_recovery_code_the_old_identity_key_replaces_the_keys() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let (old, new) = w.lost_with(w.before(), &replaced, None);
+    let replacement = w.read_old(&old).view.replacing.expect("replaced");
+    assert_eq!(replacement.authority(), ReplacementAuthority::AccountKey);
+    assert!(replacement.is_authorised(&w.identity(), &w.account.recovery_public_key()));
+    // The new keys stay under the account's recovery key, so its code can
+    // still replace them.
+    assert_eq!(
+        replaced.recovery_public_key(),
+        w.account.recovery_public_key()
+    );
+    let followed = w.follow(&old, &w.bob, &replaced);
+    assert_moved(&w, new, &followed, &replaced);
+}
+
+#[test]
+fn an_old_key_replacement_reinstates_nobody() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let tombstone = |device: &Device| {
+        w.old(
+            &w.carol,
+            &FleetRecord::Tombstone(Tombstone::sign(&w.account, &device.id()).expect("signs")),
+        )
+    };
+
+    // A thief tombstoned Alice and Bob: without the recovery code Alice
+    // can't run it, nor keep Bob.
+    assert_eq!(
+        w.plan_lost_with(&w.thief_first(), &replaced, None)
+            .unwrap_err(),
+        RemovalRefused::RemoverNotCurrent
+    );
+    let mut bob_gone = w.before();
+    bob_gone.push(tombstone(&w.bob));
+    assert_eq!(
+        w.plan_lost_with(&bob_gone, &replaced, None).unwrap_err(),
+        RemovalRefused::SurvivorRemoved(w.bob.id())
+    );
+    // The recovery code can.
+    w.plan_lost(&bob_gone, &replaced).expect("plans");
+
+    // Tombstoned after the old-key replacement is written, Bob can't follow
+    // it; after the recovery key's, he can.
+    let (mut old, _) = w.lost_with(w.before(), &replaced, None);
+    old.push(tombstone(&w.bob));
+    assert_eq!(
+        w.read_old(&old)
+            .view
+            .open_successor(0, w.bob.keys.sync_keys(), write_document)
+            .unwrap_err(),
+        SuccessorRefused::NothingOpens
+    );
+    let (mut old, _) = w.lost(w.before(), &replaced);
+    old.push(tombstone(&w.bob));
+    w.follow(&old, &w.bob, &replaced);
+}
+
+#[test]
+fn the_recovery_code_outranks_an_old_key_replacement_a_thief_races() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let (mut old, _) = w.lost_with(w.before(), &replaced, None);
+
+    // Carol, holding the old identity key too, races Alice's with one of
+    // her own at the top epoch, and hers is the one read.
+    let rogue_keys = w.account.replaced().expect("rng");
+    let rogue_key = FleetKey::generate().expect("rng");
+    let rogue = AccountReplacement::sign(
+        ReplacementSigner::AccountKey(&w.account),
+        &w.identity(),
+        &w.account.recovery_public_key(),
+        &rogue_keys,
+        &OLD_DOC,
+        u64::MAX,
+        &rogue_key,
+        &ROGUE_DOC,
+        &w.carol.enrolment,
+        [w.carol.id(), w.bob.id()],
+    )
+    .expect("signs");
+    old.push(w.old(&w.carol, &FleetRecord::AccountReplacement(Box::new(rogue))));
+    let raced = w.read_old(&old).view;
+    let read = raced.replacing.as_ref().expect("replaced");
+    assert_eq!(read.identity(), rogue_keys.identity_public_key());
+    assert_eq!(
+        raced
+            .open_successor(0, w.bob.keys.sync_keys(), write_document)
+            .unwrap_err(),
+        SuccessorRefused::NothingOpens
+    );
+
+    // Without the recovery code, Alice is too late; with it, hers outranks.
+    let again = w.account.replaced().expect("rng");
+    assert_eq!(
+        w.plan_lost_with(&old, &again, None).unwrap_err(),
+        RemovalRefused::MovedOn
+    );
+    let plan = w.plan_lost(&old, &again).expect("plans");
+    old.extend(plan.old_doc.iter().map(|r| w.old(&w.alice, r)));
+    let replacement = w.read_old(&old).view.replacing.expect("replaced");
+    assert_eq!(replacement.authority(), ReplacementAuthority::Recovery);
+    w.follow(&old, &w.bob, &again);
+}
+
+#[test]
+fn an_old_key_successor_raising_the_epoch_doesnt_stop_lost_or_stolen() {
+    let w = World::new();
+    // Carol signs a successor into this very document at a high epoch,
+    // leaving some document of her own: it names this document, so the read
+    // takes its epoch from it, and the device's accepted epoch is left
+    // behind.
+    let mut before = w.before();
+    let poison =
+        FleetSuccessor::sign(&w.account, &ROGUE_DOC, 99, &w.old_key, &OLD_DOC).expect("signs");
+    before.push(w.old(&w.carol, &FleetRecord::FleetSuccessor(poison)));
+    assert_eq!(w.read_old(&before).view.epoch, Some(99));
+
+    // Lost or Stolen still runs from the epoch the device accepted, with the
+    // recovery code or without it, and the remaining devices follow.
+    for recovery in [Some(&w.recovery), None] {
+        let replaced = w.account.replaced().expect("rng");
+        let (old, new) = w.lost_with(before.clone(), &replaced, recovery);
+        let followed = w.follow(&old, &w.bob, &replaced);
+        assert_moved(&w, new, &followed, &replaced);
+    }
+}
+
+#[test]
+fn a_replacement_copying_parts_of_another_doesnt_evict_it() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let mut old = w.before();
+    let plan = w.plan_lost(&old, &replaced).expect("plans");
+    let written: Vec<FleetEntry> = plan.old_doc.iter().map(|r| w.old(&w.alice, r)).collect();
+    let honest = plan
+        .old_doc
+        .iter()
+        .position(|r| matches!(r, FleetRecord::AccountReplacement(_)))
+        .map(|at| written[at].clone())
+        .expect("a replacement");
+    old.extend(written);
+
+    // Carol, holding the old identity key, signs replacements leaving the
+    // same document with the same check as Alice's at the same epoch: one
+    // under keys of her own, and one copying Alice's new keys and successor
+    // whole (as anyone reading the old document can) with her own remover
+    // and survivors. Each sits in a slot of its own, and all are kept.
+    let rogue_keys = w.account.replaced().expect("rng");
+    for keys in [&rogue_keys, &replaced] {
+        let rogue = AccountReplacement::sign(
+            ReplacementSigner::AccountKey(&w.account),
+            &w.identity(),
+            &w.account.recovery_public_key(),
+            keys,
+            &OLD_DOC,
+            1,
+            &w.new_key,
+            &NEW_DOC,
+            &w.carol.enrolment,
+            [w.carol.id(), w.bob.id()],
+        )
+        .expect("signs");
+        let rogue = w.old(&w.carol, &FleetRecord::AccountReplacement(Box::new(rogue)));
+        assert_ne!(rogue.key, honest.key);
+        old.push(rogue.clone());
+        let read = w.read_old(&old);
+        assert!(read.kept.contains(&honest));
+        assert!(read.kept.contains(&rogue));
+        let replacement = read.view.replacing.expect("replaced");
+        assert_eq!(replacement.authority(), ReplacementAuthority::Recovery);
+        assert_eq!(replacement.identity(), replaced.identity_public_key());
+    }
+    w.follow(&old, &w.bob, &replaced);
+}
+
+#[test]
+fn a_vault_the_old_key_put_at_the_highest_epoch_is_written_off_not_rekeyed() {
+    let w = World::new();
+    // Carol signs carried members for `mine` at the highest epoch there is,
+    // which no re-key can go above.
+    let mut old = w.before();
+    let ceiling = EpochBinding {
+        vault_id: MINE,
+        doc_id: MINE_DOC,
+        epoch: u64::MAX,
+    };
+    let carried = CarriedMembers::sign(&w.account, &ceiling, [w.carol.id()]).expect("signs");
+    old.push(w.old(&w.carol, &FleetRecord::CarriedMembers(carried)));
+    let read = w.read_old(&old).view;
+
+    for recovery in [Some(&w.recovery), None] {
+        let replaced = w.account.replaced().expect("rng");
+        let plan = |rekeyed: &[RekeyedVault<'_>], written_off: &[VaultId]| {
+            plan_lost_or_stolen(
+                &read,
+                0,
+                &w.remover(),
+                &NewAccount {
+                    keys: &replaced,
+                    recovery,
+                },
+                &[w.bob.id()],
+                &w.new_fleet(),
+                rekeyed,
+                written_off,
+                write_document,
+            )
+        };
+        // Re-keying it is refused; written off, though Alice and Bob hold
+        // it, the rest goes ahead, for the user to add it again.
+        assert_eq!(
+            plan(&[w.rekeyed_shared(), w.rekeyed_mine()], &[]).unwrap_err(),
+            RemovalRefused::VaultEpochExhausted(MINE)
+        );
+        let planned = plan(&[w.rekeyed_shared()], &[MINE]).expect("plans");
+        assert_eq!(planned.epoch, 1);
+    }
+}
+
+#[test]
+fn a_removal_is_told_when_lost_or_stolen_replaces_the_keys_from_its_document() {
+    let w = World::new();
+    let (old, _, removal) = w.removed();
+    assert_eq!(removal.raced(&w.read_old(&old).view), Ok(None));
+    // Lost or Stolen from the same document outranks the removal's
+    // successor, though it tombstones no other device.
+    let replaced = w.account.replaced().expect("rng");
+    let (old, _) = w.lost(old, &replaced);
+    let read = w.read_old(&old).view;
+    assert_eq!(
+        removal.raced(&read),
+        Ok(Some(RemovalRaced::AccountReplaced))
+    );
+    // The removal's own device has accepted that epoch already, so it can't
+    // follow: it pairs again.
+    assert!(matches!(
+        read.open_successor(1, w.alice.keys.sync_keys(), write_document),
+        Err(SuccessorRefused::Stale { .. })
+    ));
+}

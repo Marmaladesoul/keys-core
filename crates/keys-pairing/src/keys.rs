@@ -22,6 +22,11 @@
 //! another. The enum is the whole list: a new purpose is a new variant with a
 //! fresh label, and there is no way to sign under any other label.
 //!
+//! **What the recovery key signs.** Only [`RecoveryStatement`]s, over
+//! `lv_cat(label, fields...)` with labels of their own, none shared with
+//! [`SignedStatement`] or [`DeviceStatement`]. It signs one thing: the
+//! account's keys replaced after a theft.
+//!
 //! **Stored forms.** Each key set has a byte form for the platform's secure
 //! storage, one per protection class, so nothing readable on a locked device
 //! can decrypt a vault or act as the account:
@@ -125,6 +130,11 @@ pub enum SignedStatement {
     /// into a new fleet document by a removal: the vault id, its document
     /// at that epoch, the epoch and the devices.
     VaultCarriedMembers,
+    /// The account's identity and encryption keys replaced without the
+    /// recovery code, signed by the identity key being replaced: the same
+    /// fields as [`RecoveryStatement::AccountReplaced`], under a label of
+    /// its own.
+    AccountReplaced,
 }
 
 impl SignedStatement {
@@ -138,6 +148,7 @@ impl SignedStatement {
             Self::PersonRetired => b"keys account person retired",
             Self::FleetSuccessor => b"keys account fleet successor",
             Self::VaultCarriedMembers => b"keys account vault carried members",
+            Self::AccountReplaced => b"keys account replaced",
         }
     }
 
@@ -156,6 +167,38 @@ impl SignedStatement {
         signature: &[u8; SIGNATURE_BYTES],
     ) -> bool {
         verify_signature(identity, &self.message(fields), signature)
+    }
+}
+
+/// Everything the recovery key signs. Each statement is signed over
+/// `lv_cat(label, fields...)` with a label of its own, none shared with
+/// [`SignedStatement`] or [`DeviceStatement`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryStatement {
+    /// The account's identity and encryption keys replaced, after a device
+    /// was lost or stolen: the identity key replaced, the new identity and
+    /// encryption keys, and the fleet successor the replacement travels
+    /// with.
+    AccountReplaced,
+}
+
+impl RecoveryStatement {
+    const fn label(self) -> &'static [u8] {
+        match self {
+            Self::AccountReplaced => b"keys recovery account replaced",
+        }
+    }
+
+    /// Whether `signature` is the recovery key `recovery`'s signature of
+    /// this statement over `fields`, verified strictly.
+    #[must_use]
+    pub fn verify(
+        self,
+        recovery: &[u8; PUBLIC_KEY_BYTES],
+        fields: &[&[u8]],
+        signature: &[u8; SIGNATURE_BYTES],
+    ) -> bool {
+        verify_signature(recovery, &labelled_message(self.label(), fields), signature)
     }
 }
 
@@ -380,6 +423,18 @@ impl RecoverySecret {
         boxed_signing_key(&seed)
     }
 
+    /// Signs `statement` over `fields` with the recovery signing key.
+    #[must_use]
+    pub fn sign_statement(
+        &self,
+        statement: RecoveryStatement,
+        fields: &[&[u8]],
+    ) -> [u8; SIGNATURE_BYTES] {
+        self.signing_key()
+            .sign(&labelled_message(statement.label(), fields))
+            .to_bytes()
+    }
+
     /// The recovery secret's raw bytes, for the caller to render as the
     /// recovery code.
     #[must_use]
@@ -437,6 +492,20 @@ impl AccountKeys {
             recovery_public: recovery.public_key(),
         };
         Ok((keys, recovery))
+    }
+
+    /// Fresh identity and encryption keys under the same recovery key: what
+    /// replaces the account's keys after a device holding them was lost or
+    /// stolen. The recovery key, which no device holds, stays.
+    ///
+    /// # Errors
+    /// [`PairingError::Random`] if the system random source fails.
+    pub fn replaced(&self) -> Result<Self, PairingError> {
+        Ok(Self {
+            identity: random_signing_key()?,
+            encryption: X25519Secret::generate()?,
+            recovery_public: self.recovery_public,
+        })
     }
 
     /// The stored form: identity seed, encryption secret, recovery public
@@ -738,10 +807,44 @@ mod tests {
             SignedStatement::PersonRetired.label(),
             SignedStatement::FleetSuccessor.label(),
             SignedStatement::VaultCarriedMembers.label(),
+            SignedStatement::AccountReplaced.label(),
+            RecoveryStatement::AccountReplaced.label(),
         ];
         for (index, label) in labels.iter().enumerate() {
             assert!(!labels[index + 1..].contains(label), "{label:?} twice");
         }
+    }
+
+    #[test]
+    fn recovery_signatures_verify_and_stay_apart_from_the_identity_key() {
+        let (keys, recovery) = AccountKeys::generate().expect("rng");
+        let public = keys.public_keys();
+        let statement = RecoveryStatement::AccountReplaced;
+        let signature = recovery.sign_statement(statement, &[b"message"]);
+        assert!(statement.verify(&public.recovery, &[b"message"], &signature));
+        assert!(!statement.verify(&public.recovery, &[b"messagf"], &signature));
+        assert!(!statement.verify(&public.identity, &[b"message"], &signature));
+        // The identity key's signature over the same fields is no recovery
+        // signature, and the other way round.
+        let by_identity = keys.sign_statement(SignedStatement::FleetSuccessor, &[b"message"]);
+        assert!(!statement.verify(&public.identity, &[b"message"], &by_identity));
+        assert!(!SignedStatement::FleetSuccessor.verify(
+            &public.recovery,
+            &[b"message"],
+            &signature
+        ));
+    }
+
+    #[test]
+    fn replaced_account_keys_are_fresh_under_the_same_recovery_key() {
+        let (keys, recovery) = AccountKeys::generate().expect("rng");
+        let replaced = keys.replaced().expect("rng").public_keys();
+        let public = keys.public_keys();
+        assert_eq!(replaced.recovery, public.recovery);
+        assert_eq!(replaced.recovery, recovery.public_key());
+        assert_ne!(replaced.identity, public.identity);
+        assert_ne!(replaced.encryption, public.encryption);
+        assert!(replaced.are_well_formed());
     }
 
     #[test]
