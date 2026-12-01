@@ -55,7 +55,7 @@ use keys_ffi::{
 use crate::Session;
 use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
 use crate::account::{DEVICE_SYNC_FILE, SECRET_FILE_MODE, read, write_secret};
-use crate::account_net::unhex;
+use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE};
 use crate::pairing::hex;
 use crate::sync_account::{
@@ -375,6 +375,15 @@ async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
 /// [`INDEXED_EPOCH`], with the account identity key the device holds.
 async fn index_vault(service: &SyncService, device: &Path) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(device, ACCOUNT_FILE)?)?;
+    // Written once the service has the fleet document open and read, as a
+    // client writes to it only after its first read.
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    while service.account_status().read.is_none() {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the fleet document was never read");
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
     let doc = unhex(fs::read_to_string(device.join(DOC_FILE))?.trim())?;
     let vault_epoch = account.sign_vault_epoch(FLEET_VAULT_ID.to_vec(), doc, INDEXED_EPOCH)?;
     service
