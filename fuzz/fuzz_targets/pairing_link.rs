@@ -16,7 +16,7 @@
 use libfuzzer_sys::fuzz_target;
 
 use keys_pairing::link::MAX_LINK_BYTES;
-use keys_pairing::{PairingAddress, PairingLink, sanitize_display_name};
+use keys_pairing::{DeviceKind, PairingAddress, PairingLink, sanitize_display_name};
 
 /// Bytes of an invite's written form from its name's length prefix to the
 /// end: the prefix (one byte for a name under 128 bytes, two from there
@@ -46,7 +46,7 @@ fn check(text: &str) {
         "accepted an overlong link"
     );
     match &link {
-        PairingLink::Device(address) => check_address(address),
+        PairingLink::Device(device) => check_address(&device.address),
         PairingLink::Person(invite) => {
             check_address(&invite.address);
             assert_eq!(
@@ -58,6 +58,27 @@ fn check(text: &str) {
     }
     let written = link.to_text();
     assert!(written.len() <= MAX_LINK_BYTES, "wrote an overlong link");
+    // A version 1 device link (no claims), or one naming a kind this build
+    // doesn't know, is written back in this version's form: only what it
+    // stated survives, not its spelling.
+    if let PairingLink::Device(device) = &link
+        && (device.claims.set_up.is_none() || device.claims.kind == DeviceKind::Other)
+    {
+        let Ok(PairingLink::Device(again)) = PairingLink::parse(&written) else {
+            panic!("a written device link didn't parse as one");
+        };
+        assert_eq!(
+            again.address, device.address,
+            "a device link's address didn't round-trip"
+        );
+        if device.claims.set_up.is_some() {
+            assert_eq!(
+                again.claims, device.claims,
+                "stated claims didn't round-trip"
+            );
+        }
+        return;
+    }
     // Strictness: text that parses is the text this link is written as, in
     // some mix of case. The one exception is an invite whose name the
     // sanitiser changed, which only ever shortens it; and then everything

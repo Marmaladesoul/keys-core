@@ -42,6 +42,7 @@ pub mod address;
 pub mod advert;
 pub mod code;
 mod cpace;
+mod device;
 pub mod fleet_key;
 pub mod greeting;
 #[cfg(test)]
@@ -61,6 +62,7 @@ mod wire;
 pub use address::{AddressError, PairingAddress, sanitize_display_name};
 pub use code::PairingCode;
 pub use cpace::CPACE_DRAFT;
+pub use device::{DeviceClaims, DeviceKind};
 pub use fleet_key::FleetKey;
 pub use greeting::{Greeting, KnockAnswer, MeetingAnswer};
 pub use invite::{
@@ -70,7 +72,7 @@ pub use keys::{
     AccountKeys, AccountPublicKeys, DeviceKeys, DevicePublicKeys, DeviceStatement, DeviceSyncKeys,
     DeviceVaultKey, RecoverySecret, RecoveryStatement, SignedStatement, StoredKeysError,
 };
-pub use link::{LinkError, PairingLink};
+pub use link::{DeviceLink, LinkError, PairingLink};
 pub use protocol::{Credentials, PROTOCOL_VERSION, PairingKind, RefuseReason, RunFailure};
 pub use session::{FrameKind, SessionError, VerifiedSession};
 pub use sheet::{
