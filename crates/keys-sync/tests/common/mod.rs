@@ -212,8 +212,13 @@ struct NetState {
     /// Content a fetch waits on forever, as when its only holder never
     /// answers.
     hung: BTreeSet<ContentHash>,
-    /// The node each author writes from, as last bound.
-    writers: BTreeMap<AuthorId, NodeId>,
+    /// The node each enrolled endpoint runs on, as last bound.
+    endpoints: BTreeMap<NodeId, NodeId>,
+    /// What each endpoint's store holds whole: what it wrote and what it
+    /// fetched.
+    held: BTreeSet<(NodeId, ContentHash)>,
+    /// Authors whose entries' content a fetch waits on forever.
+    stalled: BTreeSet<AuthorId>,
 }
 
 #[derive(Clone, Default)]
@@ -257,20 +262,15 @@ impl FakeNet {
         hash
     }
 
-    /// Tells the node `author` writes from, if bound, that `peer` fetched
-    /// `hash` from it in full.
-    pub fn report_served(&self, author: AuthorId, hash: ContentHash, peer: NodeId) {
-        let sink = {
-            let net = lock(&self.0);
-            net.writers
-                .get(&author)
-                .and_then(|node| net.nodes.get(node))
-                .filter(|n| n.bound)
-                .and_then(|n| n.sink.clone())
-        };
-        if let Some(sink) = sink {
-            sink.send(TransportEvent::ContentServed { hash, peer });
-        }
+    /// `endpoint`'s store now holds `hash` whole, however it came by it.
+    pub fn mark_held(&self, endpoint: NodeId, hash: ContentHash) {
+        lock(&self.0).held.insert((endpoint, hash));
+    }
+
+    /// Makes every fetch of content `author` wrote wait forever, so a peer
+    /// that is up holds none of what `author` writes from now on.
+    pub fn stall_fetches_by(&self, author: AuthorId) {
+        lock(&self.0).stalled.insert(author);
     }
 
     /// `device` publishes `copy` as its head number `sequence`.
@@ -494,7 +494,7 @@ impl TransportBinder for FakeBinder {
                 entry.sink = Some(events);
                 entry.bound = true;
                 entry.open.clear();
-                state.writers.insert(author, node);
+                state.endpoints.insert(endpoint, node);
             }
             binds.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(FakeTransport {
@@ -688,7 +688,9 @@ impl Transport for FakeTransport {
         max_bytes: u64,
     ) -> Result<Vec<u8>, TransportError> {
         self.up()?;
-        if lock(&self.net.0).hung.contains(&hash) {
+        if lock(&self.net.0).hung.contains(&hash)
+            || lock(&self.net.0).stalled.contains(&entry.author)
+        {
             std::future::pending::<()>().await;
         }
         let mut blob = {
@@ -718,9 +720,7 @@ impl Transport for FakeTransport {
         {
             *last ^= 1;
         }
-        // The writer served it: its node hears so, naming this device by
-        // the endpoint it is enrolled with.
-        self.net.report_served(entry.author, hash, self.endpoint);
+        lock(&self.net.0).held.insert((self.endpoint, hash));
         Ok(blob)
     }
 
@@ -737,7 +737,30 @@ impl Transport for FakeTransport {
         if self.faults.fail_set_entry.load(Ordering::SeqCst) {
             return Err(TransportError::Offline);
         }
-        Ok(self.net.write(doc, self.author, &key, value))
+        let hash = self.net.write(doc, self.author, &key, value);
+        lock(&self.net.0).held.insert((self.endpoint, hash));
+        Ok(hash)
+    }
+
+    async fn held_by(&self, peer: NodeId, hash: ContentHash) -> Result<(), TransportError> {
+        loop {
+            self.up()?;
+            {
+                let net = lock(&self.net.0);
+                let reachable = net
+                    .endpoints
+                    .get(&peer)
+                    .and_then(|node| net.nodes.get(node))
+                    .is_some_and(|n| n.bound);
+                if !reachable {
+                    return Err(TransportError::Offline);
+                }
+                if net.held.contains(&(peer, hash)) {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     async fn forget_peer(&self, doc: DocId, peer: NodeId) -> Result<(), TransportError> {

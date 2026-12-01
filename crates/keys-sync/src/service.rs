@@ -127,8 +127,8 @@ pub enum VerbError {
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
-    /// No other current device fetched the release before the deadline,
-    /// so nothing was removed. The release stands; the vault keeps
+    /// No other current device said it holds the release before the
+    /// deadline, so nothing was removed. The release stands; the vault keeps
     /// syncing until it is asked again.
     #[error("no other device has the release yet")]
     ReleaseUnseen,
@@ -365,15 +365,16 @@ impl<B: TransportBinder> SyncService<B> {
     /// Lets `vault` go from this device, telling the account first: writes
     /// this device's released holding of the vault's current epoch (the one
     /// the account's latest fleet read signs on the vault's document) to the
-    /// fleet document, waits until another current device has fetched that
-    /// very entry from this node, and only then removes the vault as
+    /// fleet document, waits until another current device says its store
+    /// holds that very entry whole (the core asks each of them, and keeps
+    /// asking those it can't reach), and only then removes the vault as
     /// [`Self::remove`] does. Once it returns `Ok`, delete the vault's copy;
     /// on any error nothing was removed, so keep it.
     ///
     /// Each call writes the release afresh, so a call after
-    /// [`VerbError::ReleaseUnseen`] waits for a fetch of its own write. A
-    /// device that has the release serves it to the others, so other
-    /// devices learn it even once this one is gone.
+    /// [`VerbError::ReleaseUnseen`] waits for a device to hold its own
+    /// write. A device that holds the release serves it to the others, so
+    /// other devices learn it even once this one is gone.
     ///
     /// While it waits, [`Self::write_fleet`] refuses a holding of the vault,
     /// which would take the release's place; once it returns `Ok`, write no

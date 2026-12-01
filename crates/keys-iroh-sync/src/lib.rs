@@ -43,7 +43,6 @@ mod identity;
 mod node;
 mod pairing;
 mod policy;
-mod served;
 mod sync_transport;
 mod ticket;
 

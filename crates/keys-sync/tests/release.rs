@@ -146,7 +146,7 @@ async fn a_release_is_heard_before_the_vault_goes() {
         p.a.service.release_and_remove(v.clone()).await,
         Ok(Removal::Done)
     );
-    // b holds the release: it fetched it, which is what let a go on.
+    // b holds the release: it said so when asked, which is what let a go on.
     until("b to read a's release", || {
         state_of(&p.b, &p.da) == Some(MemberState::Released)
     })
@@ -173,7 +173,7 @@ async fn a_release_is_heard_before_the_vault_goes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nothing_is_removed_until_another_device_fetches_the_release() {
+async fn nothing_is_removed_until_another_device_holds_the_release() {
     let net = FakeNet::default();
     let mut tuned = tunables();
     tuned.release_seen_deadline = Duration::from_millis(400);
@@ -182,7 +182,7 @@ async fn nothing_is_removed_until_another_device_fetches_the_release() {
     let doc = syncing(&p, &v).await;
     indexed(&p, doc, 1).await;
 
-    // b is gone: nobody fetches the release.
+    // b is gone: nobody can say it holds the release.
     p.b.service.shutdown().await;
     assert_eq!(
         p.a.service.release_and_remove(v.clone()).await,
@@ -195,7 +195,7 @@ async fn nothing_is_removed_until_another_device_fetches_the_release() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_a_fetch_of_the_release_by_another_current_device_counts() {
+async fn only_another_current_device_holding_the_release_counts() {
     let net = FakeNet::default();
     let mut tuned = tunables();
     tuned.release_seen_deadline = Duration::from_millis(600);
@@ -203,7 +203,8 @@ async fn only_a_fetch_of_the_release_by_another_current_device_counts() {
     let v = vault("v");
     let doc = syncing(&p, &v).await;
     indexed(&p, doc, 1).await;
-    p.b.service.shutdown().await;
+    // b is up, so a can ask it, but fetches nothing a writes from now on.
+    net.stall_fetches_by(p.da.author);
 
     let before = net.hashes_by(p.fleet, p.da.author);
     let a = Arc::new(p.a);
@@ -213,33 +214,29 @@ async fn only_a_fetch_of_the_release_by_another_current_device_counts() {
         tokio::spawn(async move { a.service.release_and_remove(v).await })
     };
     let mut saw_release = false;
-    // Its own endpoint, a stranger's, and another device's fetch of other
-    // content: none of them is a current device hearing the release.
+    // A stranger and a itself holding it, and b holding other content: none
+    // of them is another current device holding the release.
     let stranger = NodeId([9; 32]);
     let own = NodeId(p.da.enrolment.endpoint_id());
     let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
-    let other = ContentHash::of(b"something else");
+    net.mark_held(b_endpoint, ContentHash::of(b"something else"));
     let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
     while tokio::time::Instant::now() < deadline {
         for author_hash in net.hashes_by(p.fleet, p.da.author) {
             saw_release |= !before.contains(&author_hash);
-            net.report_served(p.da.author, author_hash, stranger);
-            net.report_served(p.da.author, author_hash, own);
+            net.mark_held(stranger, author_hash);
+            net.mark_held(own, author_hash);
         }
-        net.report_served(p.da.author, other, b_endpoint);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(asking.await.expect("joined"), Err(VerbError::ReleaseUnseen));
-    assert!(
-        saw_release,
-        "the release was fetched by others while it waited"
-    );
+    assert!(saw_release, "others held the release while it waited");
     let node = a.node().expect("node");
     assert!(net.is_open(node, doc));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fetch_of_an_earlier_release_doesnt_count() {
+async fn holding_an_earlier_release_doesnt_count() {
     let net = FakeNet::default();
     let mut tuned = tunables();
     tuned.release_seen_deadline = Duration::from_millis(400);
@@ -247,31 +244,23 @@ async fn a_fetch_of_an_earlier_release_doesnt_count() {
     let v = vault("v");
     let doc = syncing(&p, &v).await;
     indexed(&p, doc, 1).await;
-    p.b.service.shutdown().await;
+    net.stall_fetches_by(p.da.author);
     assert_eq!(
         p.a.service.release_and_remove(v.clone()).await,
         Err(VerbError::ReleaseUnseen)
     );
 
-    // b fetching what a wrote up to the first release, the release among
+    // b holding what a wrote up to the first release, the release among
     // it, says nothing about the second.
-    let earlier = net.hashes_by(p.fleet, p.da.author);
     let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
-    let a = Arc::new(p.a);
-    let asking = {
-        let a = Arc::clone(&a);
-        let v = v.clone();
-        tokio::spawn(async move { a.service.release_and_remove(v).await })
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    while tokio::time::Instant::now() < deadline {
-        for hash in &earlier {
-            net.report_served(p.da.author, *hash, b_endpoint);
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    for hash in net.hashes_by(p.fleet, p.da.author) {
+        net.mark_held(b_endpoint, hash);
     }
-    assert_eq!(asking.await.expect("joined"), Err(VerbError::ReleaseUnseen));
-    assert!(net.is_open(a.node().expect("node"), doc));
+    assert_eq!(
+        p.a.service.release_and_remove(v.clone()).await,
+        Err(VerbError::ReleaseUnseen)
+    );
+    assert!(net.is_open(p.a.node().expect("node"), doc));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -325,7 +314,7 @@ async fn a_caller_that_stops_waiting_keeps_the_vault() {
     let v = vault("v");
     let doc = syncing(&p, &v).await;
     indexed(&p, doc, 1).await;
-    p.b.service.shutdown().await;
+    net.stall_fetches_by(p.da.author);
 
     let before = net.hashes_by(p.fleet, p.da.author);
     let a = Arc::new(p.a);
@@ -342,10 +331,10 @@ async fn a_caller_that_stops_waiting_keeps_the_vault() {
     .await;
     asking.abort();
     let _ = asking.await;
-    // b fetches the release only once nobody is waiting on it.
+    // b holds the release only once nobody is waiting on it.
     let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
     for hash in net.hashes_by(p.fleet, p.da.author) {
-        net.report_served(p.da.author, hash, b_endpoint);
+        net.mark_held(b_endpoint, hash);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(net.is_open(a.node().expect("node"), doc));

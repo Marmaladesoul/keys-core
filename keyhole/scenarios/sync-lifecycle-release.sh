@@ -7,13 +7,13 @@
 # and signs it into the account's index as the vault's first epoch; B joins
 # it. Then A asks the sync service to release and remove the vault, which
 # writes A's released holding to the fleet document and returns only once
-# another current device has fetched that entry from A.
+# another current device says its store holds that entry whole.
 #
-# With B down, nobody fetches it: after the service's deadline the release
+# With B down, nobody can say so: after the service's deadline the release
 # is refused as unseen, nothing is removed, and A's copy is still on disk.
-# With B up, B fetches it, the service removes the vault, and only then does
-# A delete its copy (the vault file, its mirror and the document id it
-# kept).
+# With B up, B fetches it and says so when asked, the service removes the
+# vault, and only then does A delete its copy (the vault file, its mirror
+# and the document id it kept).
 #
 # Across a close and reopen: B, in a fresh process with its mirror gone,
 # still reads A's release from what its fleet reads kept, and still holds
@@ -23,7 +23,7 @@
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
 
-# How long A waits for a release nobody fetches: the service's deadline for
+# How long A waits for a release nobody holds: the service's deadline for
 # hearing one (keys-sync's RELEASE_SEEN_DEADLINE, 60 s), with room for the
 # refusal to show.
 RELEASE_UNSEEN_WAIT_SECS=90

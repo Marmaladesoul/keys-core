@@ -492,7 +492,7 @@ pub enum SyncVerbError {
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
-    /// No other device fetched the release in time; nothing was removed,
+    /// No other device said it holds the release in time; nothing was removed,
     /// so keep the copy. The vault keeps syncing.
     #[error("no other device has the release yet")]
     ReleaseUnseen,
@@ -664,12 +664,12 @@ impl SyncService {
 
     /// Lets the vault go from this device, telling the account first. It
     /// writes this device's released holding of the vault's current epoch
-    /// to the fleet document and waits until another current device has
-    /// fetched it from this node. Only then does it remove the vault as
+    /// to the fleet document and waits until another current device says
+    /// its store holds it whole. Only then does it remove the vault as
     /// `remove` does. Delete the vault's copy only once this returns `Ok`.
     /// On any error nothing was removed. Each call writes the release
-    /// afresh, so asking again after `ReleaseUnseen` waits for a fetch of
-    /// the new one.
+    /// afresh, so asking again after `ReleaseUnseen` waits for a device to
+    /// hold the new one.
     ///
     /// While it waits, `write_fleet` refuses a holding of the vault
     /// (`ReleaseInFlight`); after `Ok`, write none again. If the call is

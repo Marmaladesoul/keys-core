@@ -30,7 +30,7 @@
 //! its first epoch, with the account identity key the device holds.
 //! `--release` lets the vault go once it runs and the fleet indexes it: it
 //! asks the service to release and remove it, which returns only once
-//! another device has fetched the release, and then deletes the copy (the
+//! another device says it holds the release, and then deletes the copy (the
 //! vault file, its mirror and `sync.doc`) and ends the run.
 //!
 //! Output is one line per event, for scenarios to grep: `serve: …` for what
@@ -315,8 +315,8 @@ impl Reported {
 }
 
 /// Lets the vault go through the core's `release_and_remove`, then deletes
-/// the copy: only once the call returns, so only once another device has
-/// fetched the release. Says whether the copy is gone; a refusal is
+/// the copy: only once the call returns, so only once another device says
+/// it holds the release. Says whether the copy is gone; a refusal is
 /// printed and deletes nothing.
 async fn release(
     serve: &Serve,

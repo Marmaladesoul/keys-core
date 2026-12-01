@@ -30,6 +30,7 @@ use keys_account::fleet::{
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -163,6 +164,12 @@ pub(crate) enum Input<T> {
         vault: VaultId,
         entry: ContentHash,
         result: Result<(), VerbError>,
+    },
+    /// `peer` says its store holds a release whole.
+    ReleaseHeld {
+        vault: VaultId,
+        entry: ContentHash,
+        peer: NodeId,
     },
     AdoptKdf {
         vault: VaultId,
@@ -585,7 +592,7 @@ impl Persister {
 }
 
 /// A released holding written to the fleet document, waiting until another
-/// current device has fetched it before the vault is removed.
+/// current device says it holds it before the vault is removed.
 struct PendingRelease {
     /// The vault's document when the release was written: a vault moved to
     /// another since isn't removed on its word.
@@ -593,13 +600,22 @@ struct PendingRelease {
     /// The vault's id in the fleet: the slot the release holds there, which
     /// no other holding of this device's may take while it waits.
     fleet_vault: keys_account::fleet::VaultId,
-    /// The release's content hash: only a fetch of this very entry counts.
+    /// The release's content hash: only a device holding this very entry
+    /// counts.
     entry: ContentHash,
-    /// When it gives up, once the write has landed (`None` until then).
-    deadline: Option<Instant>,
-    /// Another current device has fetched it.
-    seen: bool,
+    phase: ReleasePhase,
     reply: Reply<Removal>,
+    /// The task that writes the release and then asks the other devices;
+    /// dropped (so stopped) with the pending release.
+    _task: JoinSet<()>,
+}
+
+enum ReleasePhase {
+    /// The release is being written.
+    Writing,
+    /// Written: the other devices are being asked whether they hold it,
+    /// until `deadline`.
+    Asking { deadline: Instant },
 }
 
 /// A record of this device's sealed for the fleet document, to be written
@@ -1189,6 +1205,7 @@ impl<B: TransportBinder> Actor<B> {
                 entry,
                 result,
             } => self.release_written(&vault, entry, result),
+            Input::ReleaseHeld { vault, entry, peer } => self.release_held(&vault, entry, peer),
             Input::Establish { vault, doc, reply } => {
                 if let Err(e) = self.establish(&vault, doc) {
                     let _ = reply.send(Err(e));
@@ -1915,7 +1932,6 @@ impl<B: TransportBinder> Actor<B> {
     fn event(&mut self, event: TransportEvent) {
         let (doc, event) = match event {
             TransportEvent::NodeLost => return self.node_lost(),
-            TransportEvent::ContentServed { hash, peer } => return self.content_served(hash, peer),
             TransportEvent::Doc { doc, event } => (doc, event),
         };
         if let Some(account) = self.account.as_mut().filter(|a| a.config.doc == doc) {
@@ -2031,8 +2047,8 @@ impl<B: TransportBinder> Actor<B> {
             consider(at);
         }
         for pending in self.releases.values() {
-            if let Some(at) = pending.deadline {
-                consider(at);
+            if let ReleasePhase::Asking { deadline } = pending.phase {
+                consider(deadline);
             }
         }
         if let Node::Waiting { retry_at, .. } = self.node {
@@ -2685,13 +2701,14 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Writes this device's released holding of `vault` to the fleet
-    /// document and waits for another current device to fetch it; see
+    /// document and waits for another current device to hold it; see
     /// [`crate::SyncService::release_and_remove`].
     fn release(&mut self, transport: Arc<B::Transport>, vault: VaultId, reply: Reply<Removal>) {
         if self.releases.contains_key(&vault) {
             let _ = reply.send(Err(VerbError::ReleaseInFlight));
             return;
         }
+        let vault_key = vault.clone();
         let write = match self.seal_release(&vault) {
             Ok(write) => write,
             Err(e) => {
@@ -2699,41 +2716,55 @@ impl<B: TransportBinder> Actor<B> {
                 return;
             }
         };
-        let (doc, fleet_vault, write) = write;
+        let (doc, fleet_vault, peers, write) = write;
         let entry = write.entry();
-        self.releases.insert(
-            vault.clone(),
-            PendingRelease {
-                doc,
-                fleet_vault,
-                entry,
-                deadline: None,
-                seen: false,
-                reply,
-            },
-        );
         let me = self.me.clone();
-        tokio::spawn(async move {
-            let result = write.put(transport).await;
+        let retry = self.config.tunables.release_ask_retry;
+        let mut task = JoinSet::new();
+        task.spawn(async move {
+            let result = write.put(Arc::clone(&transport)).await;
+            let written = result.is_ok();
             Self::send(
                 &me,
                 Input::ReleaseWritten {
-                    vault,
+                    vault: vault.clone(),
                     entry,
                     result,
                 },
             );
+            if written && let Some(peer) = first_holder(&transport, peers, entry, retry).await {
+                Self::send(&me, Input::ReleaseHeld { vault, entry, peer });
+            }
         });
+        self.releases.insert(
+            vault_key,
+            PendingRelease {
+                doc,
+                fleet_vault,
+                entry,
+                phase: ReleasePhase::Writing,
+                reply,
+                _task: task,
+            },
+        );
     }
 
     /// The released holding of `vault`'s current epoch, sealed: the epoch
     /// the account's latest fleet read signs on the document the client's
-    /// list syncs it on. With the document it was sealed for and the
-    /// vault's id in the fleet.
+    /// list syncs it on. With the document it was sealed for, the vault's id
+    /// in the fleet, and the other current devices to ask.
     fn seal_release(
         &mut self,
         vault: &VaultId,
-    ) -> Result<(DocId, keys_account::fleet::VaultId, SealedFleetWrite), VerbError> {
+    ) -> Result<
+        (
+            DocId,
+            keys_account::fleet::VaultId,
+            Vec<NodeId>,
+            SealedFleetWrite,
+        ),
+        VerbError,
+    > {
         let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
         let account = self.account.as_ref().ok_or(VerbError::NoAccount)?;
         let doc = self.wanted_doc(vault).ok_or(VerbError::NoDoc)?;
@@ -2744,7 +2775,8 @@ impl<B: TransportBinder> Actor<B> {
             .iter()
             .find(|v| v.doc_id == doc.0)
             .ok_or(VerbError::NotInFleet)?;
-        if self.other_endpoints(&device).is_empty() {
+        let peers: Vec<NodeId> = self.other_endpoints(&device).into_iter().collect();
+        if peers.is_empty() {
             return Err(VerbError::NoOtherDevice);
         }
         // Refused now, not once the release is heard: a release no removal
@@ -2765,7 +2797,7 @@ impl<B: TransportBinder> Actor<B> {
             peer_heads: Vec::new(),
             released: true,
         });
-        Ok((doc, fleet_vault, self.seal_fleet(&release)?))
+        Ok((doc, fleet_vault, peers, self.seal_fleet(&release)?))
     }
 
     /// The endpoints of the account's current devices other than `me`, by
@@ -2800,29 +2832,24 @@ impl<B: TransportBinder> Actor<B> {
             }
             return;
         }
-        pending.deadline = Some(Instant::now() + self.config.tunables.release_seen_deadline);
-        if pending.seen {
-            self.finish_release(vault);
-        }
+        pending.phase = ReleasePhase::Asking {
+            deadline: Instant::now() + self.config.tunables.release_seen_deadline,
+        };
     }
 
-    /// `peer` fetched the content `hash` from this node: if it is a release
-    /// waiting to be heard and `peer` another current device, the release
-    /// has been heard.
-    fn content_served(&mut self, hash: ContentHash, peer: NodeId) {
+    /// `peer` says its store holds the release `entry` of `vault` whole: if
+    /// it is still another current device, the release has been heard.
+    fn release_held(&mut self, vault: &VaultId, entry: ContentHash, peer: NodeId) {
         let Some((_, device)) = self.enrolled() else {
             return;
         };
-        if !self.other_endpoints(&device).contains(&peer) {
-            return;
-        }
-        let Some((vault, pending)) = self.releases.iter_mut().find(|(_, p)| p.entry == hash) else {
-            return;
-        };
-        pending.seen = true;
-        if pending.deadline.is_some() {
-            let vault = vault.clone();
-            self.finish_release(&vault);
+        let current = self.other_endpoints(&device).contains(&peer);
+        let asking = self
+            .releases
+            .get(vault)
+            .is_some_and(|p| p.entry == entry && matches!(p.phase, ReleasePhase::Asking { .. }));
+        if current && asking {
+            self.finish_release(vault);
         }
     }
 
@@ -2845,13 +2872,15 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    /// Releases no other device fetched in time give up; nothing is
+    /// Releases no other device held in time give up; nothing is
     /// removed.
     fn expire_releases(&mut self, now: Instant) {
         let expired: Vec<VaultId> = self
             .releases
             .iter()
-            .filter(|(_, p)| p.deadline.is_some_and(|at| at <= now))
+            .filter(
+                |(_, p)| matches!(p.phase, ReleasePhase::Asking { deadline } if deadline <= now),
+            )
             .map(|(vault, _)| vault.clone())
             .collect();
         for vault in expired {
@@ -3630,6 +3659,29 @@ fn answer_all(waiters: Vec<Reply<()>>) {
 
 /// A transport call's answer for a verb: its own error, or a timeout as a
 /// failure.
+/// Asks each of `peers` whether its store holds `entry` whole, asking a
+/// peer again `retry` after it couldn't be reached or stopped answering,
+/// until one says it does: that one. Runs until then, so the caller bounds
+/// it.
+async fn first_holder<T: Transport>(
+    transport: &Arc<T>,
+    peers: Vec<NodeId>,
+    entry: ContentHash,
+    retry: std::time::Duration,
+) -> Option<NodeId> {
+    let mut asking = JoinSet::new();
+    for peer in peers {
+        let transport = Arc::clone(transport);
+        asking.spawn(async move {
+            while transport.held_by(peer, entry).await.is_err() {
+                tokio::time::sleep(retry).await;
+            }
+            peer
+        });
+    }
+    asking.join_next().await.and_then(Result::ok)
+}
+
 async fn answer<R>(
     timeout: std::time::Duration,
     call: impl Future<Output = Result<R, TransportError>>,

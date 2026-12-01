@@ -24,6 +24,9 @@ use iroh::{
 };
 use iroh_blobs::{
     ALPN as BLOBS_ALPN, BlobsProtocol,
+    provider::events::{
+        ConnectMode, EventMask, EventSender, ObserveMode, RequestMode, ThrottleMode,
+    },
     store::{
         GcConfig,
         fs::{FsStore, options::Options as BlobStoreOptions},
@@ -37,14 +40,52 @@ use iroh_docs::{
 };
 use iroh_gossip::{ALPN as GOSSIP_ALPN, net::Gossip};
 use n0_future::{Stream, task::AbortOnDropHandle};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::error::{Result, SyncError};
 use crate::events::DocEvent;
 use crate::identity::Identity;
 use crate::pairing::{PAIRING_ALPN, PairingHub};
 use crate::policy::DownloadPolicy;
-use crate::served::{self, ServedContent};
+
+/// What the mounted blobs protocol will serve to a connecting peer:
+/// reads (`get`, `get_many`, `observe`) only. Inbound `push` is
+/// refused outright.
+///
+/// A push writes into our store on the peer's initiative, and any peer
+/// that can dial us could send one — no doc membership required — to
+/// fill the disk or plant content. The node has no use for it: blobs
+/// arrive by our own fetch of content named in a doc we joined, under
+/// that doc's [`DownloadPolicy`] (what a doc *writer* may name is a
+/// separate trust boundary, governed there). Reads stay open to any
+/// dialler, as before: they are content-addressed, so a peer must
+/// already know a hash, and vault payloads are ciphertext.
+///
+/// Upstream's default mask also disables push, but we pin our own so
+/// the posture is ours rather than inherited. A pinned mask is not the
+/// whole guard: `iroh-blobs` 0.99.0, 0.100.0, 0.101.0, 0.102.0 and 0.103.0
+/// (all yanked; each line's .1 fixes it) checked every request kind against
+/// the `get` mode, so push was accepted whatever the mask said. The
+/// `blobs_protocol_serves_fetch_but_refuses_push` integration test is what
+/// catches that class on a dependency bump.
+///
+/// Written as a full struct literal (no `..` spread) on purpose: a
+/// request kind added upstream then fails to compile here until
+/// someone decides whether we serve it.
+///
+/// Every mode is `None` or `Disabled`, never an `Intercept*` variant.
+/// The tracing sink this mask rides on (see [`IrohNode::bind`]) answers
+/// every intercept with "allow", so switching a mode to intercept would
+/// silently approve everything; that change needs a real decision
+/// handler in place of the sink.
+const BLOBS_PROVIDER_MASK: EventMask = EventMask {
+    connected: ConnectMode::None,
+    get: RequestMode::None,
+    get_many: RequestMode::None,
+    push: RequestMode::Disabled,
+    observe: ObserveMode::None,
+    throttle: ThrottleMode::None,
+};
 
 /// How often the blob store deletes content that no doc refers to any
 /// more. Each save stores the vault file as a new blob and leaves the
@@ -246,19 +287,6 @@ pub struct IrohNode {
     /// code paths and every caller's `await` must observe the
     /// shutdown as truly finished before the OS suspends the process.
     shutdown_cell: tokio::sync::OnceCell<()>,
-    /// Where the blobs protocol reports each blob a peer fetched from this
-    /// node in full, and the task listening to it (see [`crate::served`]).
-    served: broadcast::Sender<ServedContent>,
-    _served_listener: AbortOnDropHandle<()>,
-}
-
-impl IrohNode {
-    /// Each blob a peer fetches from this node in full from now on, with
-    /// the endpoint that fetched it. Reports are hints: a subscriber that
-    /// falls behind loses the oldest.
-    pub(crate) fn served(&self) -> broadcast::Receiver<ServedContent> {
-        self.served.subscribe()
-    }
 }
 
 /// A doc this node has joined, with the task that re-dials its peers
@@ -894,6 +922,42 @@ impl IrohNode {
                 FetchReach::Policy { max_size_bytes },
             )
             .await?)
+    }
+
+    /// Waits until `peer`'s blob store holds the whole of `hash`, asking
+    /// the peer itself: an `observe` request over the blobs protocol, whose
+    /// answers say which parts of the blob the peer's store has verified,
+    /// and keep coming as more arrive. Resolves once one says the whole
+    /// blob is there. An error says the peer couldn't be dialled or stopped
+    /// answering first; nothing bounds the wait otherwise, so the caller
+    /// does.
+    ///
+    /// Nothing about the peer is trusted beyond its answer: it says what it
+    /// holds, as a holding does.
+    pub(crate) async fn held_by(&self, peer: PublicKey, hash: iroh_blobs::Hash) -> Result<()> {
+        let connection = self
+            .endpoint
+            .connect(peer, BLOBS_ALPN)
+            .await
+            .context("dialling a peer's blob store")
+            .map_err(SyncError::from)?;
+        let mut answers = std::pin::pin!(
+            self.blobs_store
+                .remote()
+                .observe(connection, iroh_blobs::protocol::ObserveRequest::new(hash))
+        );
+        while let Some(answer) = answers.next().await {
+            if answer
+                .context("reading a peer's blob store")
+                .map_err(SyncError::from)?
+                .is_complete()
+            {
+                return Ok(());
+            }
+        }
+        Err(SyncError::Generic(
+            "the peer's blob store stopped answering".to_owned(),
+        ))
     }
 
     /// The fetch behind [`Self::fetch_blob_with_deadline`] and
@@ -2029,11 +2093,17 @@ impl IrohNode {
             .map_err(SyncError::from)?;
 
         let pairing = PairingHub::new();
-        let served = served::listen();
         let router = Router::builder(endpoint.clone())
             .accept(
                 BLOBS_ALPN,
-                BlobsProtocol::new(&blobs_store, Some(served.events)),
+                BlobsProtocol::new(
+                    &blobs_store,
+                    // A custom mask can only ride on a sender with a sink
+                    // behind it. Every notification is off, so upstream's
+                    // tracing sink sees nothing but connection-closed
+                    // notices.
+                    Some(EventSender::DEFAULT.tracing(BLOBS_PROVIDER_MASK)),
+                ),
             )
             .accept(GOSSIP_ALPN, gossip)
             .accept(DOCS_ALPN, docs.clone())
@@ -2082,8 +2152,6 @@ impl IrohNode {
             joined: Mutex::new(HashMap::new()),
             pairing,
             shutdown_cell: tokio::sync::OnceCell::new(),
-            served: served.served,
-            _served_listener: served.task,
         }))
     }
 }

@@ -151,13 +151,6 @@ pub enum TransportEvent {
     },
     /// The node stopped working; every open document went with it.
     NodeLost,
-    /// A peer fetched content `hash` from this node in full. The peer is
-    /// the endpoint the connection authenticated; which document the
-    /// content belongs to is the hash's to say.
-    ContentServed {
-        hash: ContentHash,
-        peer: NodeId,
-    },
 }
 
 /// How many events can wait for the core before more are dropped. A drop
@@ -339,6 +332,16 @@ pub trait Transport: Send + Sync + 'static {
         hash: ContentHash,
         max_bytes: u64,
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + Send;
+
+    /// Resolves once `peer` says its store holds the whole of content
+    /// `hash`, asking the peer itself and waiting while it doesn't yet. An
+    /// error says the peer couldn't be reached or stopped answering first;
+    /// it may be asked again. Unbounded otherwise: the caller bounds it.
+    fn held_by(
+        &self,
+        peer: NodeId,
+        hash: ContentHash,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Writes `value` under `key` with this node's author, returning its
     /// content hash.
