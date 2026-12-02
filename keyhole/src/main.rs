@@ -1380,6 +1380,18 @@ enum Command {
         /// delete the copy and end the run.
         #[arg(long)]
         release: bool,
+        /// A fresh device with this name, in no account until `--sheet`
+        /// pairs it.
+        #[arg(long, requires = "sheet", conflicts_with_all = ["new_account", "join_account"])]
+        fresh: Option<String>,
+        /// Open the Add Device sheet, meeting the other device in this
+        /// rendezvous.
+        #[arg(long, conflicts_with_all = ["join_account", "add_device", "flipped"])]
+        sheet: Option<PathBuf>,
+        /// With `--sheet`: the person acted on this device, so it dials the
+        /// other and types the code it shows.
+        #[arg(long, requires = "sheet")]
+        dials: bool,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -1641,12 +1653,16 @@ async fn main() -> Result<()> {
             flipped,
             index_vault,
             release,
+            fresh,
+            sheet,
+            dials,
         } => {
-            let source = match (new_account, join_account, name) {
-                (Some(name), _, _) => sync_account::AccountSource::Create { name },
-                (None, Some(rendezvous), Some(name)) => {
+            let source = match (new_account, join_account, name, fresh) {
+                (Some(name), ..) => sync_account::AccountSource::Create { name },
+                (None, Some(rendezvous), Some(name), _) => {
                     sync_account::AccountSource::Join { rendezvous, name }
                 }
+                (None, None, _, Some(name)) => sync_account::AccountSource::Fresh { name },
                 _ => sync_account::AccountSource::Stored,
             };
             let doc = match (create, join) {
@@ -1663,6 +1679,7 @@ async fn main() -> Result<()> {
                     source,
                     add_device,
                     flipped,
+                    sheet: sheet.map(|rendezvous| sync_account::Sheet { rendezvous, dials }),
                 },
                 lock_file,
                 stop_file,

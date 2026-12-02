@@ -15,6 +15,15 @@
 //! service's node, before the device is enrolled on the joining side, and
 //! uses the same rendezvous and output as `account-pair-*`.
 //!
+//! Or a device opens the Add Device sheet a client shows on both devices
+//! (`--sheet`), set up or fresh (`--fresh`): the device the person acts on
+//! found the other's advertisement and dials it, typing the code the other
+//! shows (`--dials`); the other advertises and waits. The roles follow,
+//! once the code has verified, from which device is set up: the one in an
+//! account hands over; if neither is, the dialler makes the account first.
+//! Two set-up devices, or a device that doesn't say, never get as far as a
+//! code.
+//!
 //! The device's files are those `account-pair-*` keeps, less what the
 //! service keeps in its own state (what a read kept, the last sequence).
 
@@ -38,9 +47,9 @@ use crate::account::{
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
-    DEVICE, FLEET_DOC_FILE, FLEET_KEY_FILE, NEW_PLATFORM, PAIRED_FLEET_DEVICES, PairingNode,
-    TRUSTED_PLATFORM, device_public_keys, enrolment_record, info_record, name_record, pair_in,
-    pair_into,
+    DEVICE, FLEET_DOC_FILE, FLEET_KEY_FILE, NEW, NEW_PLATFORM, PAIRED_FLEET_DEVICES, PairingNode,
+    TRUSTED, TRUSTED_PLATFORM, Verified, await_dial, device_public_keys, dial, enrolment_record,
+    find, hand_over, info_record, name_record, pair_in, receive_bundle,
 };
 use crate::pairing::hex;
 
@@ -53,6 +62,16 @@ pub enum AccountSource {
     /// An account this fresh device, named `name`, is added to from the
     /// rendezvous.
     Join { rendezvous: PathBuf, name: String },
+    /// A fresh device named `name`, in no account until its sheet pairs.
+    Fresh { name: String },
+}
+
+/// The Add Device sheet, open on this device.
+pub struct Sheet {
+    pub rendezvous: PathBuf,
+    /// The person acted on this device: it dials the other and types the
+    /// code the other shows. Otherwise it advertises and shows the code.
+    pub dials: bool,
 }
 
 /// What a run does about its account before it syncs.
@@ -62,6 +81,8 @@ pub struct AccountSetup {
     pub add_device: Option<PathBuf>,
     /// In a pairing, the new device shows the code.
     pub flipped: bool,
+    /// Open the Add Device sheet, once in the account if there is one.
+    pub sheet: Option<Sheet>,
 }
 
 impl AccountSetup {
@@ -104,8 +125,9 @@ pub fn make_device(dir: &Path) -> Result<()> {
 /// as `setup` says, then adds a device if asked. Once a pairing has run,
 /// waits until the service's read of the fleet holds both devices.
 pub async fn set_up(service: &SyncService, dir: &Path, setup: &AccountSetup) -> Result<()> {
-    // The pairing links stay open until the fleet holds both devices, so
-    // neither side's session ends under the other.
+    // The pairings (their links, and a dialled side's listener) stay open
+    // until the fleet holds both devices, so neither side's session ends
+    // under the other.
     let mut links = Vec::new();
     match &setup.source {
         AccountSource::Stored => service.set_account(Some(stored(dir)?)).await?,
@@ -113,9 +135,17 @@ pub async fn set_up(service: &SyncService, dir: &Path, setup: &AccountSetup) -> 
         AccountSource::Join { rendezvous, name } => {
             links.push(join(service, dir, rendezvous, name, setup.flipped).await?);
         }
+        AccountSource::Fresh { .. } => {}
     }
     if let Some(rendezvous) = &setup.add_device {
         links.push(add_device(service, dir, rendezvous, setup.flipped).await?);
+    }
+    if let Some(sheet) = &setup.sheet {
+        let fresh = match &setup.source {
+            AccountSource::Fresh { name } => Some(name.as_str()),
+            _ => None,
+        };
+        links.extend(pair_sheet(service, dir, fresh, sheet).await?);
     }
     if !links.is_empty() {
         wait_for_pair(service).await?;
@@ -183,14 +213,31 @@ async fn join(
     rendezvous: &Path,
     name: &str,
     flipped: bool,
-) -> Result<Arc<PairingLink>> {
+) -> Result<Verified> {
+    let node = service.account_node().await?;
+    let verified = await_dial(node.as_ref(), rendezvous, NEW, flipped, false).await?;
+    join_from(service, dir, name, &verified, flipped).await?;
+    Ok(verified)
+}
+
+/// Joins the account over a verified pairing: opens the bundle, stores it,
+/// joins the fleet document, names the account and writes this device's
+/// first records. `shows_code`: this side showed the code.
+async fn join_from(
+    service: &SyncService,
+    dir: &Path,
+    name: &str,
+    verified: &Verified,
+    shows_code: bool,
+) -> Result<()> {
     let node = service.account_node().await?;
     let public_keys = device_public_keys(dir)?;
     let device_id = public_keys.signing.clone();
-    let (bundle, link) = pair_into(
+    let bundle = receive_bundle(
+        verified,
         node.as_ref(),
-        rendezvous,
-        flipped,
+        NEW,
+        shows_code,
         public_keys,
         node.author_id(),
     )
@@ -218,7 +265,7 @@ async fn join(
         service.write_fleet(record).await?;
     }
     println!("new: wrote enrolment");
-    Ok(link)
+    Ok(())
 }
 
 /// Add Device on the side already in the account: pairs on the service's
@@ -229,12 +276,12 @@ async fn add_device(
     dir: &Path,
     rendezvous: &Path,
     flipped: bool,
-) -> Result<Arc<PairingLink>> {
+) -> Result<Verified> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
     let ticket = service.share_fleet().await?;
     let node = service.account_node().await?;
-    let (enrolment, link) = pair_in(
+    let (enrolment, verified) = pair_in(
         node.as_ref(),
         rendezvous,
         flipped,
@@ -243,9 +290,96 @@ async fn add_device(
         ticket,
     )
     .await?;
+    write_enrolment(service, enrolment).await?;
+    Ok(verified)
+}
+
+/// Adds the other device over a verified pairing: sends the bundle with a
+/// ticket for the fleet document, read only now the code has verified as a
+/// client reads it, and writes the new device's enrolment. `shows_code`:
+/// this side showed the code.
+async fn hand_over_into_fleet(
+    service: &SyncService,
+    dir: &Path,
+    verified: &Verified,
+    shows_code: bool,
+) -> Result<()> {
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
+    let ticket = service.share_fleet().await?;
+    let enrolment = hand_over(verified, TRUSTED, shows_code, account, fleet_key, ticket).await?;
+    write_enrolment(service, enrolment).await
+}
+
+/// Writes the enrolment a pairing produced for the other device.
+async fn write_enrolment(service: &SyncService, enrolment: Vec<u8>) -> Result<()> {
     service.write_fleet(enrolment_record(enrolment)).await?;
-    println!("trusted: wrote enrolment");
-    Ok(link)
+    println!("{TRUSTED}: wrote enrolment");
+    Ok(())
+}
+
+/// The Add Device sheet on this device, `fresh` (named so) or in the
+/// account. Returns the verified pairing, or nothing when the sheet refused
+/// before any code: two devices both set up, or one that doesn't say.
+async fn pair_sheet(
+    service: &SyncService,
+    dir: &Path,
+    fresh: Option<&str>,
+    sheet: &Sheet,
+) -> Result<Option<Verified>> {
+    let node = service.account_node().await?;
+    let rendezvous = sheet.rendezvous.as_path();
+    if !sheet.dials {
+        // Showing the code: the side in the account hands over, so a fresh
+        // device here joins, whichever device dials.
+        let verified = await_dial(
+            node.as_ref(),
+            rendezvous,
+            side(fresh),
+            true,
+            fresh.is_none(),
+        )
+        .await?;
+        match fresh {
+            None => hand_over_into_fleet(service, dir, &verified, true).await?,
+            Some(name) => join_from(service, dir, name, &verified, true).await?,
+        }
+        return Ok(Some(verified));
+    }
+    let (claims, target) = find(rendezvous, "sheet").await?;
+    let Some(other_set_up) = claims.set_up else {
+        println!("sheet: refused needs-newer-keys");
+        return Ok(None);
+    };
+    match (fresh, other_set_up) {
+        (None, true) => {
+            println!("sheet: refused both-set-up");
+            Ok(None)
+        }
+        (None, false) => {
+            let verified = dial(node.as_ref(), rendezvous, TRUSTED, target, false).await?;
+            hand_over_into_fleet(service, dir, &verified, false).await?;
+            Ok(Some(verified))
+        }
+        (Some(name), true) => {
+            let verified = dial(node.as_ref(), rendezvous, NEW, target, false).await?;
+            join_from(service, dir, name, &verified, false).await?;
+            Ok(Some(verified))
+        }
+        (Some(name), false) => {
+            // Neither is set up: the account is made only now the code has
+            // verified, while the other device waits for the opening.
+            let verified = dial(node.as_ref(), rendezvous, TRUSTED, target, false).await?;
+            create(service, dir, name).await?;
+            hand_over_into_fleet(service, dir, &verified, false).await?;
+            Ok(Some(verified))
+        }
+    }
+}
+
+/// How a sheet's output names this device before the roles are known.
+fn side(fresh: Option<&str>) -> &'static str {
+    if fresh.is_some() { NEW } else { TRUSTED }
 }
 
 /// Waits until the service's read of the fleet holds both paired devices,

@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{
-    DownloadPolicy, Identity, IrohNode, NodeConfig, PairingAdvertisement, PairingDeviceKind,
-    PairingLink, PairingListener, PairingRole, PairingRunStream, PairingTarget,
+    DownloadPolicy, Identity, IrohNode, NodeConfig, PairingAdvertisement, PairingDeviceClaims,
+    PairingDeviceKind, PairingLink, PairingListener, PairingRole, PairingRunStream, PairingTarget,
     PairingTransportKind, PairingTxtEntry, bind_local_node_for_testing, pairing_advertised_device,
     pairing_target_from_advertisement,
 };
@@ -43,7 +43,7 @@ use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
     PairingAccountKeys, PairingCredentials, PairingDeviceKeys, PairingDevicePublicKeys,
     PairingDisplaySheet, PairingSession, PairingTypeSheet, fleet_entry_max_bytes,
-    fleet_entry_to_fetch, generate_pairing_account, read_fleet,
+    fleet_entry_to_fetch, generate_pairing_account, pairing_policy, read_fleet,
 };
 
 use crate::account::{
@@ -91,13 +91,19 @@ const VAULT_COLOUR: u32 = 0x002a_7ab0;
 /// What each side says about itself.
 pub(crate) const TRUSTED_PLATFORM: &str = "macos";
 pub(crate) const NEW_PLATFORM: &str = "android";
-/// The kind the new device advertises itself as.
+/// The kinds each side advertises itself as.
 pub(crate) const NEW_KIND: PairingDeviceKind = PairingDeviceKind::AndroidPhone;
+pub(crate) const TRUSTED_KIND: PairingDeviceKind = PairingDeviceKind::MacMini;
 /// A record's timestamps, which these runs don't look at.
 const SCRIPTED_TIME: u64 = 1;
 
 /// Pairing between one account's devices.
 pub(crate) const DEVICE: PairingTransportKind = PairingTransportKind::Device;
+
+/// How output names each side of Add Device: the one handing over, and the
+/// one joining.
+pub(crate) const TRUSTED: &str = "trusted";
+pub(crate) const NEW: &str = "new";
 
 // ─── one device, kept in a directory ────────────────────────────────────────
 
@@ -553,116 +559,170 @@ impl PairingNode for IrohNode {
     }
 }
 
-/// Add Device on the side already in the account: finds the new device's
-/// advertisement in `rendezvous`, pairs, takes the new device's keys and
-/// sends it the bundle (the account and fleet keys and the fleet
-/// document's `ticket`). Returns the new device's enrolment, for this side
-/// to write into the fleet document, and the link, which the caller holds
-/// until both sides are done: closing it ends the session under the other
-/// side. `flipped`: the new device shows the code and this one types it.
-pub(crate) async fn pair_in(
-    node: &impl PairingNode,
+/// A pairing whose code has verified: the session, its stream, and the
+/// link it rides on, which the caller holds until both sides are done:
+/// closing it ends the session under the other side. On the side that was
+/// dialled, the listener too: closing it closes its links.
+pub(crate) struct Verified {
+    pub(crate) session: Arc<PairingSession>,
+    pub(crate) stream: Arc<PairingRunStream>,
+    pub(crate) link: Arc<PairingLink>,
+    pub(crate) _listener: Option<Arc<PairingListener>>,
+}
+
+/// The device whose advertisement is in `rendezvous`: what it says about
+/// itself, read before dialling as a client reads it to know which way the
+/// pairing goes, and where to dial it.
+pub(crate) async fn find(
     rendezvous: &Path,
-    flipped: bool,
-    account: Arc<PairingAccountKeys>,
-    fleet_key: Arc<FleetKey>,
-    ticket: String,
-) -> Result<(Vec<u8>, Arc<PairingLink>)> {
+    who: &str,
+) -> Result<(PairingDeviceClaims, PairingTarget)> {
     let advert = read_advert(&wait_for(rendezvous, ADVERT_FILE).await?)?;
-    // What the new device says about itself, read before dialling: a client
-    // reads it to know which way the pairing goes.
     let found = pairing_advertised_device(advert.txt.clone())?;
     let target =
         pairing_target_from_advertisement(advert.txt, vec![LOOPBACK_IP.to_owned()], advert.port)?;
     println!(
-        "trusted: found set-up={} kind={}",
+        "{who}: found set-up={} kind={}",
         set_up_word(found.claims.set_up),
         found.claims.kind.token()
     );
-    // The link carries the session: it lives until this side is done.
-    let link = if flipped {
-        node.call(target).await?
+    Ok((found.claims, target))
+}
+
+/// Dials `target` and runs the code: this side shows it (`shows_code`, an
+/// approach) or types the other side's (a call).
+pub(crate) async fn dial(
+    node: &impl PairingNode,
+    rendezvous: &Path,
+    who: &str,
+    target: PairingTarget,
+    shows_code: bool,
+) -> Result<Verified> {
+    let (link, end) = if shows_code {
+        let link = node.approach(target).await?;
+        println!("{who}: approach accepted");
+        let sheet = PairingDisplaySheet::open(PairingCredentials::Device, node.endpoint_id())?;
+        show_code(rendezvous, &sheet)?;
+        let end = display_run(who, &sheet, &link).await?;
+        (link, end)
     } else {
-        node.approach(target).await?
-    };
-    let (session, stream) = if flipped {
-        println!("trusted: call accepted");
+        let link = node.call(target).await?;
+        println!("{who}: call accepted");
         let sheet = PairingTypeSheet::open(
             PairingCredentials::Device,
             node.endpoint_id(),
             link.peer_endpoint_id(),
         )?;
         let code = read_code(rendezvous).await?;
-        verified(type_run("trusted", &sheet, &link, code).await?)?
-    } else {
-        println!("trusted: approach accepted");
-        let sheet = PairingDisplaySheet::open(PairingCredentials::Device, node.endpoint_id())?;
-        show_code(rendezvous, &sheet)?;
-        verified(display_run("trusted", &sheet, &link).await?)?
+        let end = type_run(who, &sheet, &link, code).await?;
+        (link, end)
     };
-    stream.allow_session_frames();
-    let peer = stream.peer_endpoint_id();
-    if flipped {
-        stream.send(session.send_opening()?).await?;
-        println!("trusted: sent opening");
-    }
-    let new_device = session.open_device_keys(peer, stream.receive(WAIT_MS).await?)?;
-    println!("trusted: opened device-keys");
-    let sent = session.send_bundle(account, fleet_key, ticket, new_device)?;
-    stream.send(sent.frame).await?;
-    // The session's last frame from this side: finished, so it arrives
-    // whatever is closed next.
-    stream.finish(WAIT_MS).await?;
-    println!("trusted: sent bundle");
-    Ok((sent.enrolment, link))
+    verified(end, link)
 }
 
-/// Add Device on the new device: advertises it in `rendezvous`, pairs,
-/// sends its keys (`public_keys`, and the `author` its node writes under)
-/// and opens the bundle, checked against this device. Returns it with the
-/// link, which the caller holds until both sides are done. `flipped`: this
-/// device shows the code.
-pub(crate) async fn pair_into(
+/// Advertises this device in `rendezvous`, saying whether it is `set_up`,
+/// and runs the code with the first device to dial it: this side shows it
+/// (`shows_code`, the dialler calls) or types the dialler's (it approaches).
+pub(crate) async fn await_dial(
     node: &impl PairingNode,
     rendezvous: &Path,
-    flipped: bool,
-    public_keys: PairingDevicePublicKeys,
-    author: Vec<u8>,
-) -> Result<(keys_ffi::PairingBundleReceived, Arc<PairingLink>)> {
-    let role = if flipped {
+    who: &str,
+    shows_code: bool,
+    set_up: bool,
+) -> Result<Verified> {
+    let role = if shows_code {
         PairingRole::Display
     } else {
         PairingRole::Type
     };
     let listener = node.listen(role)?;
-    leave_advert(rendezvous, node)?;
-    println!("new: advertising");
+    leave_advert(rendezvous, node, set_up)?;
+    println!("{who}: advertising");
     let link = listener.next_link().await?;
-    let (session, stream) = if flipped {
-        println!("new: called");
+    let end = if shows_code {
+        println!("{who}: called");
         let sheet = PairingDisplaySheet::open(PairingCredentials::Device, node.endpoint_id())?;
         show_code(rendezvous, &sheet)?;
-        verified(display_run("new", &sheet, &link).await?)?
+        display_run(who, &sheet, &link).await?
     } else {
-        println!("new: approached");
+        println!("{who}: approached");
         let sheet = PairingTypeSheet::open(
             PairingCredentials::Device,
             node.endpoint_id(),
             link.peer_endpoint_id(),
         )?;
         let code = read_code(rendezvous).await?;
-        verified(type_run("new", &sheet, &link, code).await?)?
+        type_run(who, &sheet, &link, code).await?
     };
+    Ok(Verified {
+        _listener: Some(listener),
+        ..verified(end, link)?
+    })
+}
+
+/// Add Device's session on the side in the account: takes the new device's
+/// keys and sends it the bundle (the account and fleet keys and the fleet
+/// document's `ticket`), returning the new device's enrolment for this side
+/// to write into the fleet document. The side that typed the code speaks
+/// first, so typing it (`!shows_code`) this side opens with the opening.
+pub(crate) async fn hand_over(
+    verified: &Verified,
+    who: &str,
+    shows_code: bool,
+    account: Arc<PairingAccountKeys>,
+    fleet_key: Arc<FleetKey>,
+    ticket: String,
+) -> Result<Vec<u8>> {
+    let Verified {
+        session, stream, ..
+    } = verified;
     stream.allow_session_frames();
-    if flipped {
-        // Showing the code, this side speaks once the trusted device has.
-        session.open_opening(link.peer_endpoint_id(), stream.receive(WAIT_MS).await?)?;
-        println!("new: opened opening");
+    let peer = stream.peer_endpoint_id();
+    if !shows_code {
+        stream.send(session.send_opening()?).await?;
+        println!("{who}: sent opening");
+    }
+    let new_device = session.open_device_keys(peer, stream.receive(WAIT_MS).await?)?;
+    println!("{who}: opened device-keys");
+    let sent = session.send_bundle(account, fleet_key, ticket, new_device)?;
+    stream.send(sent.frame).await?;
+    // The session's last frame from this side: finished, so it arrives
+    // whatever is closed next.
+    stream.finish(WAIT_MS).await?;
+    println!("{who}: sent bundle");
+    Ok(sent.enrolment)
+}
+
+/// Add Device's session on the side joining: sends its keys
+/// (`public_keys`, and the `author` its node writes under) and opens the
+/// bundle, checked against this device. Showing the code
+/// (`shows_code`), this side speaks once the other has opened.
+pub(crate) async fn receive_bundle(
+    verified: &Verified,
+    node: &impl PairingNode,
+    who: &str,
+    shows_code: bool,
+    public_keys: PairingDevicePublicKeys,
+    author: Vec<u8>,
+) -> Result<keys_ffi::PairingBundleReceived> {
+    let Verified {
+        session,
+        stream,
+        link,
+        ..
+    } = verified;
+    stream.allow_session_frames();
+    if shows_code {
+        // Waited for as long as a client waits: a fresh dialler makes the
+        // account before it opens.
+        let wait = pairing_policy().run_timeout_ms;
+        session.open_opening(link.peer_endpoint_id(), stream.receive(wait).await?)?;
+        println!("{who}: opened opening");
     }
     stream
         .send(session.send_device_keys(public_keys.clone(), author.clone())?)
         .await?;
-    println!("new: sent device-keys");
+    println!("{who}: sent device-keys");
     let bundle = session.open_bundle(
         link.peer_endpoint_id(),
         stream.receive(WAIT_MS).await?,
@@ -670,14 +730,53 @@ pub(crate) async fn pair_into(
         node.endpoint_id(),
         author,
     )?;
-    println!("new: opened bundle");
+    println!("{who}: opened bundle");
     stream.finish(WAIT_MS).await?;
-    Ok((bundle, link))
+    Ok(bundle)
 }
 
-fn verified(end: RunEnd) -> Result<(Arc<PairingSession>, Arc<PairingRunStream>)> {
+/// Add Device on the side already in the account, which finds the new
+/// device: dials it and hands over. Returns the new device's enrolment and
+/// the pairing, for the caller to hold. `flipped`: the new device shows the
+/// code and this one types it.
+pub(crate) async fn pair_in(
+    node: &impl PairingNode,
+    rendezvous: &Path,
+    flipped: bool,
+    account: Arc<PairingAccountKeys>,
+    fleet_key: Arc<FleetKey>,
+    ticket: String,
+) -> Result<(Vec<u8>, Verified)> {
+    let shows_code = !flipped;
+    let (_, target) = find(rendezvous, TRUSTED).await?;
+    let verified = dial(node, rendezvous, TRUSTED, target, shows_code).await?;
+    let enrolment = hand_over(&verified, TRUSTED, shows_code, account, fleet_key, ticket).await?;
+    Ok((enrolment, verified))
+}
+
+/// Add Device on the new device, which advertises itself: waits to be
+/// dialled and opens the bundle. Returns it with the pairing, for the
+/// caller to hold. `flipped`: this device shows the code.
+pub(crate) async fn pair_into(
+    node: &impl PairingNode,
+    rendezvous: &Path,
+    flipped: bool,
+    public_keys: PairingDevicePublicKeys,
+    author: Vec<u8>,
+) -> Result<(keys_ffi::PairingBundleReceived, Verified)> {
+    let verified = await_dial(node, rendezvous, NEW, flipped, false).await?;
+    let bundle = receive_bundle(&verified, node, NEW, flipped, public_keys, author).await?;
+    Ok((bundle, verified))
+}
+
+fn verified(end: RunEnd, link: Arc<PairingLink>) -> Result<Verified> {
     match end {
-        RunEnd::Verified { session, stream } => Ok((session, stream)),
+        RunEnd::Verified { session, stream } => Ok(Verified {
+            session,
+            stream,
+            link,
+            _listener: None,
+        }),
         RunEnd::Failed | RunEnd::DeadEnd => bail!("the pairing didn't verify"),
     }
 }
@@ -701,16 +800,17 @@ pub(crate) async fn meet_done(rendezvous: &Path, mine: &str, theirs: &str) -> Re
 
 // ─── the rendezvous ─────────────────────────────────────────────────────────
 
-/// The new device's local-network advertisement, as a browser resolves it.
+/// A device's local-network advertisement, as a browser resolves it.
 struct Advert {
     port: u16,
     txt: Vec<PairingTxtEntry>,
 }
 
-/// Leaves the advertisement of a device not yet in an account: its port,
-/// then one `name value` line per TXT entry.
-fn leave_advert(rendezvous: &Path, node: &impl PairingNode) -> Result<()> {
-    let advert = node.advertisement(false, NEW_KIND)?;
+/// Leaves this device's advertisement: its port, then one `name value` line
+/// per TXT entry.
+fn leave_advert(rendezvous: &Path, node: &impl PairingNode, set_up: bool) -> Result<()> {
+    let kind = if set_up { TRUSTED_KIND } else { NEW_KIND };
+    let advert = node.advertisement(set_up, kind)?;
     let mut text = format!("{}\n", advert.port);
     for entry in &advert.txt {
         writeln!(text, "{} {}", entry.key, entry.value)?;
