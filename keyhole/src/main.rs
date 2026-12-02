@@ -36,6 +36,7 @@ mod pairing_frames;
 mod pairing_net;
 mod sync_account;
 mod sync_serve;
+mod sync_succession;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -1392,6 +1393,14 @@ enum Command {
         /// other and types the code it shows.
         #[arg(long, requires = "sheet")]
         dials: bool,
+        /// Remove the device whose directory this is from the account, once
+        /// the fleet lists it.
+        #[arg(long)]
+        remove_device: Option<PathBuf>,
+        /// Forget the account once the node runs, delete the account's keys
+        /// and the device's, and end the run.
+        #[arg(long, conflicts_with_all = ["new_account", "join_account", "fresh", "create", "join", "remove_device"])]
+        forget_account: bool,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -1656,6 +1665,8 @@ async fn main() -> Result<()> {
             fresh,
             sheet,
             dials,
+            remove_device,
+            forget_account,
         } => {
             let source = match (new_account, join_account, name, fresh) {
                 (Some(name), ..) => sync_account::AccountSource::Create { name },
@@ -1688,6 +1699,8 @@ async fn main() -> Result<()> {
                 keyfile,
                 index_vault,
                 release,
+                remove_device,
+                forget_account,
             })
             .await?;
         }

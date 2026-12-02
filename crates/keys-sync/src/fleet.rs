@@ -57,6 +57,8 @@ use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 
 use crate::ids::{AuthorId, ContentHash, DocId};
+use crate::service::VerbError;
+use crate::succession::FleetMove;
 use crate::transport::{Entry, EntryRef, Transport, TransportError, Writers};
 
 /// The most entries one listing of the whole fleet document takes; past it
@@ -163,6 +165,11 @@ pub struct AccountStatus {
     /// When the document was last read in full, in milliseconds since the
     /// Unix epoch.
     pub last_read_ms: Option<u64>,
+    /// The account moved to a new fleet document, by a removal run here or
+    /// one this device followed: name it ([`crate::SyncService::set_account`]),
+    /// then, once that returns `Ok`, store its key and document in place of
+    /// the old.
+    pub moved: Option<FleetMove>,
 }
 
 impl AccountStatus {
@@ -174,6 +181,7 @@ impl AccountStatus {
             read_key: None,
             problems: Vec::new(),
             last_read_ms: None,
+            moved: None,
         }
     }
 }
@@ -413,6 +421,15 @@ pub(crate) enum WriteFailure {
     /// this account's, say).
     Unsealable,
     Transport(TransportError),
+}
+
+impl From<WriteFailure> for VerbError {
+    fn from(failure: WriteFailure) -> Self {
+        match failure {
+            WriteFailure::Unsealable => Self::Unsealable,
+            WriteFailure::Transport(e) => Self::Transport(e),
+        }
+    }
 }
 
 /// The sequence for this device's next record in the fleet document, after

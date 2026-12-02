@@ -54,13 +54,14 @@ use keys_ffi::{
 
 use crate::Session;
 use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
-use crate::account::{DEVICE_SYNC_FILE, SECRET_FILE_MODE, read, write_secret};
+use crate::account::{DEVICE_SYNC_FILE, SECRET_FILE_MODE, read};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE};
 use crate::pairing::hex;
 use crate::sync_account::{
     AccountSetup, describe_account, make_device, roster_size, set_up as set_up_account,
 };
+use crate::sync_succession;
 
 /// The service's own directories, inside the device's.
 const STATE_DIR: &str = "sync-state";
@@ -114,6 +115,10 @@ pub struct Serve {
     /// and on success delete the vault file, its mirror and `sync.doc`,
     /// then end the run.
     pub release: bool,
+    /// Remove the device whose directory this is, once the fleet lists it.
+    pub remove_device: Option<PathBuf>,
+    /// Forget the account, delete its keys and the device's, and end.
+    pub forget_account: bool,
 }
 
 pub async fn run(serve: Serve) -> Result<()> {
@@ -143,6 +148,12 @@ pub async fn run(serve: Serve) -> Result<()> {
         Arc::new(Printer),
     );
     set_up_account(&service, device, &serve.account).await?;
+    if serve.forget_account {
+        let result = sync_succession::forget(&service, device).await;
+        service.shutdown().await;
+        println!("serve: stopped");
+        return result;
+    }
 
     let doc_file = device.join(DOC_FILE);
     let stored = if doc_file.exists() {
@@ -183,6 +194,9 @@ pub async fn run(serve: Serve) -> Result<()> {
 
     if serve.index_vault {
         index_vault(&service, device).await?;
+    }
+    if let Some(removed) = &serve.remove_device {
+        sync_succession::remove_device(&service, device, removed).await?;
     }
     let result = serve_until_stopped(&serve, &service).await;
     service.shutdown().await;
@@ -247,6 +261,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
                 last_held = Some(held);
             }
         }
+        sync_succession::take_up_move(service, &serve.device).await?;
         reported.print_changes(serve, service)?;
         if serve.release
             && !released
@@ -277,6 +292,7 @@ struct Reported {
     node: String,
     account: String,
     roster: Option<usize>,
+    epoch: Option<u64>,
     fleet: Option<FleetVault>,
 }
 
@@ -304,6 +320,13 @@ impl Reported {
                 println!("serve: roster {size}");
             }
             self.roster = roster;
+        }
+        let epoch = service.account_status().read.and_then(|read| read.epoch);
+        if epoch != self.epoch {
+            if let Some(epoch) = epoch {
+                println!("serve: fleet epoch {epoch}");
+            }
+            self.epoch = epoch;
         }
         let fleet = fleet_vault(serve, service)?;
         if Some(fleet) != self.fleet {
@@ -375,10 +398,10 @@ async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
 /// [`INDEXED_EPOCH`], with the account identity key the device holds.
 async fn index_vault(service: &SyncService, device: &Path) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(device, ACCOUNT_FILE)?)?;
-    // Written once the service has the fleet document open and read, as a
-    // client writes to it only after its first read.
+    // Written once the service has the fleet document open and read in
+    // full, as a client writes to it only after its first complete read.
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
-    while service.account_status().read.is_none() {
+    while !crate::sync_account::read_in_full(service) {
         if tokio::time::Instant::now() >= deadline {
             bail!("the fleet document was never read");
         }
@@ -623,8 +646,10 @@ impl SyncIdentityStore for Identity {
             .map_err(identity_failed)
     }
 
+    /// Replaces any secret stored before: forgetting the account gives the
+    /// node a new one.
     fn store_node_secret(&self, secret: Vec<u8>) -> Result<(), SyncIdentityError> {
-        write_secret(&self.0, NODE_IDENTITY_FILE, &secret).map_err(identity_failed)
+        write_whole(&self.0.join(NODE_IDENTITY_FILE), &secret).map_err(identity_failed)
     }
 
     fn device_keys(&self) -> Result<Option<Arc<DeviceSyncKeys>>, SyncIdentityError> {

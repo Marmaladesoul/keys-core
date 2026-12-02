@@ -21,6 +21,7 @@ use keys_sync as ks;
 use crate::account::key32;
 use crate::fleet::{FleetKey, FleetReadResult, FleetRecordInput};
 use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError, doc_id};
+use crate::sync_succession::SyncFleetMove;
 
 /// The account this device belongs to.
 #[derive(uniffi::Record)]
@@ -79,6 +80,11 @@ pub struct SyncAccountStatus {
     /// When the document was last read in full, in milliseconds since the
     /// Unix epoch.
     pub last_read_ms: Option<u64>,
+    /// The account moved to a new fleet document, by a removal run here or
+    /// one this device followed: name it ([`SyncService::set_account`]),
+    /// then, once that returns `Ok`, store its key and document in place of
+    /// the old.
+    pub moved: Option<SyncFleetMove>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -90,9 +96,16 @@ impl SyncService {
     /// it. It returns once the keys are read, or once reading them failed
     /// (they're read again on the next screen-unlock hint).
     ///
+    /// It returns only once the core has written the naming down. Naming
+    /// the move in [`SyncAccountStatus::moved`] takes it up: store the move
+    /// only once that returns `Ok`. A move's document named before `moved`
+    /// reports it is named as a new account, accepting no epoch.
+    ///
     /// # Errors
     /// [`SyncVerbError::InvalidId`], [`SyncVerbError::DocInUse`] if the
-    /// document is a vault's, [`SyncVerbError::ShutDown`].
+    /// document is a vault's, [`SyncVerbError::StateUnwritable`] if the
+    /// naming couldn't be written down (the account is named regardless:
+    /// name it again), [`SyncVerbError::ShutDown`].
     pub async fn set_account(&self, account: Option<SyncAccount>) -> Result<(), SyncVerbError> {
         let account = account
             .map(|account| {
@@ -123,6 +136,7 @@ impl SyncService {
             }),
             problems: status.problems.into_iter().map(Into::into).collect(),
             last_read_ms: status.last_read_ms,
+            moved: status.moved.map(Into::into),
         }
     }
 
@@ -160,7 +174,14 @@ impl SyncService {
     /// [`SyncVerbError::NoAccount`], [`SyncVerbError::NotEnrolled`],
     /// [`SyncVerbError::Unsealable`] if the record isn't this account's,
     /// [`SyncVerbError::ReleaseInFlight`] for a holding of a vault whose
-    /// release is waiting to be heard, or another [`SyncVerbError`].
+    /// release is waiting to be heard, [`SyncVerbError::MoveInFlight`] while
+    /// the account moves to a new fleet document or the document read names
+    /// a successor (write once the move is named; a removed device gets this
+    /// until it forgets the account), or another [`SyncVerbError`]. Of a
+    /// write that lands in a document the account has left, following the
+    /// move carries over a holding, an invite or what this device is, where
+    /// newer than its copy in the new document; any other kind reaches the new document only if the device that moved the
+    /// account had read it.
     pub async fn write_fleet(&self, record: FleetRecordInput) -> Result<(), SyncVerbError> {
         let identity = self
             .inner

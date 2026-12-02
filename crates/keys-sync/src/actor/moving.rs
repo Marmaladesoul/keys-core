@@ -1,0 +1,756 @@
+//! The actor's part in moving the account to a new fleet document
+//! ([`crate::succession`]): running a removal, following a move made
+//! elsewhere, taking a move up once the client names it, serving the old
+//! document to the devices still on it, and forgetting the account.
+
+use std::sync::Arc;
+
+use keys_account::fleet::FleetRead;
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+use super::{Actor, Input, Node, OwnWrites, Reply};
+use crate::foreign::{Called, Trait};
+use crate::ids::DocId;
+use crate::service::VerbError;
+use crate::state_file::FleetRecord;
+use crate::status::WaitReason;
+use crate::succession::{
+    self, Ctx, FleetMove, Followed, Moved, NewDocWritten, RemoveDevice, RemoveDeviceError, Removing,
+};
+use crate::transport::{NodeSecret, Transport, TransportBinder, TransportError};
+
+pub(super) type RemovalReply = oneshot::Sender<Result<FleetMove, RemoveDeviceError>>;
+
+/// Where a move to a new fleet document is.
+#[derive(Debug, Default)]
+pub(super) enum Moving {
+    #[default]
+    Idle,
+    /// A removal runs; a result for any other token is let go. `doc` is
+    /// its new document once written.
+    Removing { token: u64, doc: Option<DocId> },
+    /// A successor this device opened, naming `doc`, is being followed.
+    Following { token: u64, doc: DocId },
+    /// A removal whose new document is written but whose old document's
+    /// records didn't all land: asking again to remove the same device
+    /// writes them again.
+    Unfinished(Box<NewDocWritten>),
+    /// Made, for the client to store and name.
+    Ready(Box<Moved>),
+}
+
+impl Moving {
+    /// The move made, if one waits for the client.
+    pub(super) fn ready(&self) -> Option<&FleetMove> {
+        match self {
+            Self::Ready(moved) => Some(&moved.moved),
+            _ => None,
+        }
+    }
+
+    /// The new document of a move kept for the client, kept to finish, or
+    /// being finished.
+    pub(super) fn doc(&self) -> Option<DocId> {
+        match self {
+            Self::Ready(moved) => Some(moved.moved.doc),
+            Self::Unfinished(written) => Some(written.moved.moved.doc),
+            Self::Removing { doc, .. } => *doc,
+            Self::Following { doc, .. } => Some(*doc),
+            Self::Idle => None,
+        }
+    }
+
+    fn is(&self, token: u64) -> bool {
+        matches!(self, Self::Removing { token: t, .. } | Self::Following { token: t, .. } if *t == token)
+    }
+}
+
+/// How a document the core no longer wants is let go of.
+#[derive(Clone, Copy)]
+pub(super) enum LetGo {
+    /// Closed, its content kept: others may still need it.
+    Leave,
+    /// Deleted: nobody else was ever pointed at it.
+    Drop,
+}
+
+impl<B: TransportBinder> Actor<B> {
+    /// What a move's tasks run with: the bound node and this device's keys.
+    fn move_ctx(&self) -> Option<Ctx<B::Transport>> {
+        let (transport, device) = self.enrolled()?;
+        Some(Ctx {
+            transport,
+            device,
+            clock: Arc::clone(&self.config.clock),
+            tunables: self.config.tunables.clone(),
+        })
+    }
+
+    /// The fleet epoch this device accepted for the named account's
+    /// document.
+    pub(super) fn accepted_epoch(&self) -> Option<u64> {
+        let account = self.account.as_ref()?;
+        self.state
+            .fleet
+            .as_ref()
+            .filter(|fleet| fleet.doc == account.config.doc)
+            .and_then(|fleet| fleet.accepted_epoch)
+    }
+
+    /// The account's latest fleet read, to run, finish or follow a move
+    /// from; the only way a move gets one. It must be complete, since what
+    /// an incomplete read says of the roster may be what the missed entries
+    /// changed (a tombstone not yet fetched would leave a removed device's
+    /// successor counting), and list every fleet write this device sealed,
+    /// since its word carried over is what the read says. Otherwise
+    /// [`VerbError::FleetUnread`], with another read asked for if a write
+    /// may be what it misses.
+    fn read_to_move_from(&mut self) -> Result<Arc<FleetRead>, VerbError> {
+        let account = self.account.as_mut().ok_or(VerbError::NoAccount)?;
+        if account.own_writes != OwnWrites::Read {
+            account.dirty = true;
+            return Err(VerbError::FleetUnread);
+        }
+        self.complete_read().ok_or(VerbError::FleetUnread)?;
+        self.account
+            .as_ref()
+            .and_then(|account| account.read.as_ref())
+            .map(|(read, _)| Arc::clone(read))
+            .ok_or(VerbError::FleetUnread)
+    }
+
+    /// Removes a device from the account; see
+    /// [`crate::SyncService::remove_device`].
+    pub(super) fn remove_device(&mut self, request: RemoveDevice, reply: RemovalReply) {
+        let refuse = |reply: RemovalReply, error: VerbError| {
+            let _ = reply.send(Err(error.into()));
+        };
+        if let Some(reason) = self.node_unavailable() {
+            return refuse(reply, VerbError::NodeUnavailable(reason));
+        }
+        let token = self.next_generation();
+        let read = self.read_to_move_from();
+        let Some(account) = self.account.as_mut() else {
+            return refuse(reply, VerbError::NoAccount);
+        };
+        match std::mem::take(&mut account.moving) {
+            Moving::Idle => {}
+            // Finished only against a complete read: one naming another
+            // successor means the account moved on without this removal,
+            // which the next read's follow lets go of.
+            Moving::Unfinished(written) if written.removed == request.removed => {
+                let moved = &written.moved.moved;
+                let read = match read {
+                    Ok(read) => read,
+                    Err(refused) => {
+                        account.moving = Moving::Unfinished(written);
+                        return refuse(reply, refused);
+                    }
+                };
+                if read
+                    .view
+                    .successor
+                    .as_ref()
+                    .is_some_and(|successor| !successor.names(&moved.fleet_key, &moved.doc.0))
+                {
+                    account.moving = Moving::Unfinished(written);
+                    let _ = reply.send(Err(keys_account::fleet::RemovalRefused::MovedOn.into()));
+                    return self.follow_if_moved();
+                }
+                account.moving = Moving::Removing { token, doc: None };
+                return self.write_old_doc(token, *written, reply);
+            }
+            other => {
+                account.moving = other;
+                return refuse(reply, VerbError::MoveInFlight);
+            }
+        }
+        let Some(ctx) = self.move_ctx() else {
+            return refuse(reply, VerbError::NotEnrolled);
+        };
+        let old = match read {
+            Ok(old) => old,
+            Err(refused) => return refuse(reply, refused),
+        };
+        let me_id = ctx.device.signing_public_key();
+        let Some(me) = old
+            .view
+            .devices
+            .iter()
+            .find(|device| device.enrolment.device_id() == me_id)
+            .map(|device| device.enrolment)
+        else {
+            let _ = reply.send(Err(
+                keys_account::fleet::RemovalRefused::RemoverNotCurrent.into()
+            ));
+            return;
+        };
+        let accepted_epoch = self.accepted_epoch();
+        let Some(account) = self.account.as_mut() else {
+            return refuse(reply, VerbError::NoAccount);
+        };
+        account.moving = Moving::Removing { token, doc: None };
+        let removing = Removing {
+            old,
+            old_config: account.config.clone(),
+            accepted_epoch,
+            me,
+            request,
+        };
+        self.account_version += 1;
+        let me = self.me.clone();
+        let node_generation = self.node_generation;
+        tokio::spawn(async move {
+            let result = succession::write_new_doc(&ctx, removing).await;
+            Self::send(
+                &me,
+                Input::RemovalNewDoc {
+                    token,
+                    node_generation,
+                    result: result.map(Box::new),
+                    reply,
+                },
+            );
+        });
+    }
+
+    /// A removal's new document is written, or the removal failed.
+    pub(super) fn removal_new_doc(
+        &mut self,
+        token: u64,
+        node_generation: u64,
+        result: Result<Box<NewDocWritten>, RemoveDeviceError>,
+        reply: RemovalReply,
+    ) {
+        let Some(account) = self.account.as_mut().filter(|a| a.moving.is(token)) else {
+            // Another account was named, or none, meanwhile: no successor
+            // points at the new document, so nobody else will ever join it.
+            if let Ok(written) = result {
+                self.let_go_of(written.moved.moved.doc, LetGo::Drop);
+            }
+            let _ = reply.send(Err(VerbError::Superseded.into()));
+            return;
+        };
+        match result {
+            Ok(written) => self.write_old_doc(token, *written, reply),
+            Err(error) => {
+                account.moving = Moving::Idle;
+                self.account_version += 1;
+                let lost = error
+                    == RemoveDeviceError::Verb(VerbError::Transport(TransportError::NodeLost));
+                let _ = reply.send(Err(error));
+                self.removal_lost_node(node_generation, lost);
+            }
+        }
+    }
+
+    /// A removal's write failed as the node was lost: binds again, unless
+    /// that was a node lost long ago, not the one running now.
+    fn removal_lost_node(&mut self, node_generation: u64, lost: bool) {
+        if lost && node_generation == self.node_generation {
+            self.node_lost();
+        }
+    }
+
+    /// Writes a removal's records into the old document, each at this
+    /// device's next sequence there (recorded first), in order: each
+    /// remaining device's key and ticket, the successor, the tombstone.
+    fn write_old_doc(&mut self, token: u64, written: NewDocWritten, reply: RemovalReply) {
+        if let Some(account) = self.account.as_mut().filter(|a| a.moving.is(token)) {
+            account.moving = Moving::Removing {
+                token,
+                doc: Some(written.moved.moved.doc),
+            };
+        }
+        let Some((transport, _)) = self.bound() else {
+            return self.removal_unfinished(
+                written,
+                VerbError::NodeUnavailable(WaitReason::Suspended),
+                reply,
+            );
+        };
+        let mut writes = Vec::with_capacity(written.old_doc.len());
+        for record in &written.old_doc {
+            match self.seal_fleet(record) {
+                Ok(write) => writes.push(write),
+                Err(error) => return self.removal_unfinished(written, error, reply),
+            }
+        }
+        let me = self.me.clone();
+        let node_generation = self.node_generation;
+        tokio::spawn(async move {
+            let mut result = Ok(());
+            for write in writes {
+                result = write.put(Arc::clone(&transport)).await;
+                if result.is_err() {
+                    break;
+                }
+            }
+            Self::send(
+                &me,
+                Input::RemovalOldDoc {
+                    token,
+                    node_generation,
+                    written: Box::new(written),
+                    result,
+                    reply,
+                },
+            );
+        });
+    }
+
+    /// The old document's records are written, or some didn't land.
+    pub(super) fn removal_old_doc(
+        &mut self,
+        token: u64,
+        node_generation: u64,
+        written: NewDocWritten,
+        result: Result<(), VerbError>,
+        reply: RemovalReply,
+    ) {
+        let Some(account) = self.account.as_mut().filter(|a| a.moving.is(token)) else {
+            // Its successor may have landed: closed, not deleted.
+            self.let_go_of(written.moved.moved.doc, LetGo::Leave);
+            let _ = reply.send(Err(VerbError::Superseded.into()));
+            return;
+        };
+        match result {
+            Ok(()) => {
+                let moved = written.moved.moved.clone();
+                account.moving = Moving::Ready(Box::new(written.moved));
+                self.account_version += 1;
+                let _ = reply.send(Ok(moved));
+            }
+            Err(error) => {
+                let lost = error == VerbError::Transport(TransportError::NodeLost);
+                self.removal_unfinished(written, error, reply);
+                self.removal_lost_node(node_generation, lost);
+            }
+        }
+    }
+
+    /// Keeps a removal whose old document's records didn't all land, so
+    /// asking again writes them again, and says why.
+    fn removal_unfinished(
+        &mut self,
+        written: NewDocWritten,
+        error: VerbError,
+        reply: RemovalReply,
+    ) {
+        if let Some(account) = self.account.as_mut() {
+            account.moving = Moving::Unfinished(Box::new(written));
+            self.account_version += 1;
+        } else {
+            // No account to finish it for: the successor may not have
+            // landed, so the new document is closed, not deleted.
+            self.let_go_of(written.moved.moved.doc, LetGo::Leave);
+        }
+        let _ = reply.send(Err(error.into()));
+    }
+
+    /// After a read: follows the successor it names, if this device opens
+    /// one (above the epoch it accepted) and isn't moving already. A removal
+    /// of its own cut short follows too: to its own successor, which puts
+    /// back a tombstone that didn't land, or to another, letting its own new
+    /// document go.
+    pub(super) fn follow_if_moved(&mut self) {
+        let Some(ctx) = self.move_ctx() else {
+            return;
+        };
+        let accepted = self.accepted_epoch();
+        let token = self.next_generation();
+        let node_generation = self.node_generation;
+        // A settled account, or one already moving, asks for no read.
+        let at_rest = self
+            .account
+            .as_ref()
+            .is_some_and(|account| matches!(account.moving, Moving::Idle | Moving::Unfinished(_)));
+        if !at_rest || !self.read_names_successor() {
+            return;
+        }
+        let Ok(read) = self.read_to_move_from() else {
+            return;
+        };
+        let fleet_doc = self.fleet_doc();
+        let Some(account) = self.account.as_ref() else {
+            return;
+        };
+        let unfinished = match &account.moving {
+            Moving::Idle => None,
+            Moving::Unfinished(written) => Some(written.moved.moved.doc),
+            _ => return,
+        };
+        if read.view.successor.is_none() {
+            return;
+        }
+        let old_config = account.config.clone();
+        // A device the old identity key removed and the recovery key
+        // reinstated is no current device here, but it is enrolled.
+        let me_id = ctx.device.signing_public_key();
+        let Some(me) = read
+            .view
+            .enrolled
+            .iter()
+            .find(|enrolment| enrolment.device_id() == me_id)
+            .copied()
+        else {
+            return;
+        };
+        let Ok(followed) =
+            read.view
+                .open_successor(succession::epoch_floor(accepted), &ctx.device, |ticket| {
+                    ctx.transport.write_ticket_document(ticket).map(|doc| doc.0)
+                })
+        else {
+            return;
+        };
+        // Never to a document the core already holds as the account's, the
+        // one it serves, or a vault's.
+        let new_doc = DocId(followed.doc_id);
+        if Some(new_doc) == fleet_doc
+            || Some(new_doc) == self.serving
+            || self.holder_of(new_doc).is_some()
+        {
+            return;
+        }
+        if let Some(account) = self.account.as_mut() {
+            account.moving = Moving::Following {
+                token,
+                doc: new_doc,
+            };
+        }
+        if let Some(left) = unfinished {
+            self.let_go_of(left, LetGo::Leave);
+        }
+        let me_tx = self.me.clone();
+        tokio::spawn(async move {
+            let result = succession::follow(&ctx, &read, &old_config, followed, &me).await;
+            Self::send(
+                &me_tx,
+                Input::Followed {
+                    token,
+                    node_generation,
+                    result: result.map(Box::new),
+                },
+            );
+        });
+    }
+
+    /// A follow is done, or failed: one that failed is tried again on the
+    /// next read, which comes on back-off.
+    pub(super) fn followed(
+        &mut self,
+        token: u64,
+        node_generation: u64,
+        result: Result<Box<Followed>, VerbError>,
+    ) {
+        if result.as_ref().err() == Some(&VerbError::Transport(TransportError::NodeLost)) {
+            if let Some(account) = self.account.as_mut().filter(|a| a.moving.is(token)) {
+                account.moving = Moving::Idle;
+            }
+            // A node lost long ago, not the one running now.
+            if node_generation == self.node_generation {
+                self.node_lost();
+            }
+            return;
+        }
+        let tunables = self.config.tunables.clone();
+        let Some(account) = self.account.as_mut().filter(|a| a.moving.is(token)) else {
+            // Another account was named, or none, meanwhile: the document
+            // joined isn't this device's to sync.
+            if let Ok(followed) = result {
+                self.let_go_of(followed.moved.moved.doc, LetGo::Leave);
+            }
+            return;
+        };
+        if let Ok(followed) = result {
+            let Followed { moved, tombstones } = *followed;
+            account.moving = Moving::Ready(Box::new(moved));
+            self.copy_tombstones(&tombstones);
+        } else {
+            let joined = account.moving.doc();
+            account.moving = Moving::Idle;
+            account.read_retry_at = Some(account.back_off(&tunables));
+            // Joined again on the next try.
+            if let Some(joined) = joined {
+                self.let_go_of(joined, LetGo::Leave);
+            }
+        }
+        self.account_version += 1;
+    }
+
+    /// Copies into the account's document (the one being left) the
+    /// account's tombstones the new one has and it lacks: a removal stopped
+    /// after its successor but before its tombstone otherwise leaves the
+    /// removed device current there. Best effort, by every device that
+    /// follows; an account-signed record counts whoever writes it.
+    fn copy_tombstones(&mut self, tombstones: &[keys_account::fleet::FleetRecord]) {
+        let Some((transport, _)) = self.bound() else {
+            return;
+        };
+        let mut writes = Vec::with_capacity(tombstones.len());
+        for record in tombstones {
+            match self.seal_fleet(record) {
+                Ok(write) => writes.push(write),
+                Err(_) => return,
+            }
+        }
+        if writes.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            for write in writes {
+                if write.put(Arc::clone(&transport)).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// The move the client names with `config`, if it is the one waiting:
+    /// it is taken up, its epoch accepted, and the document it leaves served
+    /// on (see [`Self::serve_previous`]).
+    pub(super) fn take_up_move(&mut self, moved: &Moved, from: DocId) {
+        self.state.fleet = Some(FleetRecord {
+            last_sequence: moved.last_sequence,
+            accepted_epoch: Some(moved.moved.epoch),
+            ..FleetRecord::new(moved.moved.doc)
+        });
+        self.state_changed();
+        // A document served for an earlier move is let go of: the one this
+        // move leaves takes its place. Unbound, nothing is open to serve;
+        // the first read once bound opens it.
+        let left = self.serving.take();
+        if self.bound().is_some() {
+            self.serving = Some(from);
+        }
+        if let Some(left) = left {
+            self.let_go_of(left, LetGo::Leave);
+        }
+    }
+
+    /// Answers `reply` once the state file holds a move just taken up and
+    /// this device's keys have been read again: a client stores the move in
+    /// place of its old fleet key and document only then, so a crash before
+    /// either finds the old document and its successor again.
+    pub(super) fn reply_once_durable(&mut self, reply: Reply<()>) {
+        let durable = self.made_durable();
+        let (keys_tx, keys_rx) = oneshot::channel();
+        self.refresh_device_keys(vec![keys_tx]);
+        tokio::spawn(async move {
+            let keys = keys_rx.await.unwrap_or(Err(VerbError::ShutDown));
+            let answer = if durable.await {
+                keys
+            } else {
+                Err(VerbError::StateUnwritable)
+            };
+            let _ = reply.send(answer);
+        });
+    }
+
+    /// Serves the document the account moved here from (the latest complete
+    /// read's [`keys_account::fleet::FleetView::previous`]) while any
+    /// current device hasn't yet said what it is here, its own word, which
+    /// it carries over as it follows; then lets it go. Keeping it open lets
+    /// a device that was offline during the move follow from whichever
+    /// device is online.
+    pub(super) fn serve_previous(&mut self) {
+        let Some((transport, _)) = self.bound() else {
+            return;
+        };
+        let Some(read) = self.complete_read() else {
+            return;
+        };
+        let wanted = read
+            .view
+            .previous
+            .filter(|_| read.view.devices.iter().any(|device| device.info.is_none()))
+            .map(DocId)
+            // Never the account's document or a vault's: letting it go
+            // later would stop it syncing.
+            .filter(|doc| Some(*doc) != self.fleet_doc() && self.holder_of(*doc).is_none());
+        if wanted == self.serving {
+            return;
+        }
+        let left = self.serving.take();
+        self.serving = wanted;
+        if let Some(left) = left {
+            self.let_go_of(left, LetGo::Leave);
+        }
+        // Not in the store (joined by another route, or dropped): there is
+        // nothing to serve.
+        if let Some(old) = wanted {
+            let timeout = self.config.tunables.transport_call_timeout;
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(timeout, transport.open_doc(old)).await;
+            });
+        }
+    }
+
+    /// Whether the core still syncs `doc`: the account's, the one its fleet
+    /// record is for, one served or moved to, or a vault's.
+    fn still_wanted(&self, doc: DocId) -> bool {
+        Some(doc) == self.fleet_doc()
+            || self
+                .state
+                .fleet
+                .as_ref()
+                .is_some_and(|fleet| fleet.doc == doc)
+            || self.serving == Some(doc)
+            || self.account.as_ref().and_then(|a| a.moving.doc()) == Some(doc)
+            || self.holder_of(doc).is_some()
+    }
+
+    /// Lets go of `doc` in the background, unless the core still syncs it
+    /// ([`Self::still_wanted`]) or no node is bound to hold it.
+    pub(super) fn let_go_of(&self, doc: DocId, how: LetGo) {
+        if self.still_wanted(doc) {
+            return;
+        }
+        let Some((transport, _)) = self.bound() else {
+            return;
+        };
+        let timeout = self.config.tunables.transport_call_timeout;
+        tokio::spawn(async move {
+            let _ = match how {
+                LetGo::Leave => tokio::time::timeout(timeout, transport.leave_doc(doc)).await,
+                LetGo::Drop => tokio::time::timeout(timeout, transport.drop_doc(doc)).await,
+            };
+        });
+    }
+
+    /// Whether a move is under way or waits to be named.
+    pub(super) fn move_pending(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|account| !matches!(account.moving, Moving::Idle))
+    }
+
+    /// Why nothing is written to the account's document now, if so
+    /// ([`VerbError::MoveInFlight`]): a move is under way or waits, or the
+    /// latest read, complete or not, names a successor, so a write there
+    /// would land in the document being left. Of one that lands there
+    /// anyway (before any read has shown the successor), a follow carries
+    /// over what `carry_over` carries: this device's holdings, invites and
+    /// what it is, where newer than its copy in the new document.
+    pub(super) fn fleet_write_refused(&self) -> Option<VerbError> {
+        self.moving_on()
+    }
+
+    /// [`VerbError::MoveInFlight`] if a move is under way or waits, or the
+    /// latest read, complete or not, names a successor.
+    fn moving_on(&self) -> Option<VerbError> {
+        self.account.as_ref()?;
+        (self.move_pending() || self.read_names_successor()).then_some(VerbError::MoveInFlight)
+    }
+
+    /// Whether the latest read, complete or not, names a successor.
+    fn read_names_successor(&self) -> bool {
+        self.account
+            .as_ref()
+            .and_then(|account| account.read.as_ref())
+            .is_some_and(|(read, _)| read.view.successor.is_some())
+    }
+
+    /// Why the documents the account may be moving to aren't all known yet,
+    /// if so: a move under way or waiting, a read naming a successor, or no
+    /// complete read yet ([`VerbError::FleetUnread`]).
+    pub(super) fn account_unsettled(&self) -> Option<VerbError> {
+        self.account.as_ref()?;
+        self.moving_on().or_else(|| {
+            self.complete_read()
+                .is_none()
+                .then_some(VerbError::FleetUnread)
+        })
+    }
+
+    /// Forgets the account; see [`crate::SyncService::forget_account`].
+    pub(super) fn forget_account(&mut self, reply: Reply<()>) {
+        if self.account.as_ref().is_some_and(|account| {
+            matches!(
+                account.moving,
+                Moving::Removing { .. } | Moving::Following { .. }
+            )
+        }) {
+            let _ = reply.send(Err(VerbError::MoveInFlight));
+            return;
+        }
+        let Some((transport, _)) = self.bound() else {
+            let reason = self.node_unavailable().unwrap_or(WaitReason::Suspended);
+            let _ = reply.send(Err(VerbError::NodeUnavailable(reason)));
+            return;
+        };
+        // A move's new document is left, not dropped (unnaming the account
+        // below lets go of it): its successor may have landed, and this
+        // device's copy may be the only one yet.
+        let mut docs: Vec<DocId> = self
+            .fleet_doc()
+            .into_iter()
+            .chain(self.state.fleet.as_ref().map(|fleet| fleet.doc))
+            .chain(self.serving.take())
+            .collect();
+        docs.sort_unstable();
+        docs.dedup();
+        if let Err(error) = self.set_account(None) {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        if self.state.fleet.take().is_some() {
+            self.state_changed();
+        }
+        let durable = self.made_durable();
+        let secret = self.binder.new_node_secret();
+        let identity = Arc::clone(&self.host.identity);
+        let gate = self.gate.clone();
+        let tunables = self.config.tunables.clone();
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let result = async {
+                // Dropped whether or not the state file took the change: the
+                // account is gone from memory, so asking again finds nothing
+                // to drop.
+                let timeout = tunables.transport_call_timeout;
+                for doc in docs {
+                    let _ = tokio::time::timeout(timeout, transport.drop_doc(doc)).await;
+                }
+                if !durable.await {
+                    return Err(VerbError::StateUnwritable);
+                }
+                tokio::time::timeout(timeout, transport.replace_author())
+                    .await
+                    .unwrap_or(Err(TransportError::Failed))
+                    .map_err(VerbError::Transport)?;
+                let secret = secret.map_err(VerbError::Transport)?;
+                let copy = NodeSecret::new(Zeroizing::new(secret.expose().to_vec()));
+                match gate
+                    .call(
+                        None,
+                        Trait::Identity,
+                        tunables.foreign_call_timeout,
+                        move || identity.store(&copy),
+                    )
+                    .await
+                {
+                    Called::Done(Ok(())) => Ok(()),
+                    _ => Err(VerbError::NodeUnavailable(WaitReason::IdentityFailed)),
+                }
+            }
+            .await;
+            Self::send(&me, Input::Forgotten { result, reply });
+        });
+    }
+
+    /// The account is forgotten: the node binds again under its new
+    /// identity, and with the new author, so it comes back under ids no
+    /// account has seen.
+    pub(super) fn forgotten(&mut self, result: Result<(), VerbError>, reply: Reply<()>) {
+        // Bound or binding, the node may run under the old identity or a
+        // replaced author it hasn't picked up, whether or not every step
+        // succeeded: bind it again, from whatever identity is stored.
+        if matches!(self.node, Node::Bound { .. } | Node::Binding) {
+            self.unbind();
+        }
+        let _ = reply.send(result);
+    }
+}

@@ -30,6 +30,7 @@ mod removal;
 mod sync_account;
 mod sync_engine;
 mod sync_service;
+mod sync_succession;
 mod test_vault;
 mod totp;
 mod vault_create;
@@ -117,6 +118,7 @@ pub use sync_service::{
     SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
     SyncWaitReason, VaultSyncStatus,
 };
+pub use sync_succession::{SyncFleetMove, SyncRemovalRefused};
 pub use test_vault::mark_test_vault_file;
 pub use totp::{
     TotpAlgorithm, TotpFfiError, TotpParams, totp_base32_decode, totp_generate_code,

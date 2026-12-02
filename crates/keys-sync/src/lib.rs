@@ -82,6 +82,7 @@ mod round;
 pub mod service;
 pub mod state_file;
 pub mod status;
+pub mod succession;
 pub mod transport;
 
 pub use activity::{ActivityKind, SyncActivity};
@@ -99,6 +100,9 @@ pub use service::{Removal, SyncHint, SyncService, VaultSyncWanted, VerbError};
 pub use status::{
     FileProblem, MergeFailure, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerKdfChange,
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
+};
+pub use succession::{
+    FleetMove, HeldVaultInput, RekeyedVaultInput, RemoveDevice, RemoveDeviceError,
 };
 pub use transport::{
     DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, Transport,

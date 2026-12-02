@@ -517,6 +517,10 @@ pub struct FleetView {
     /// record hasn't reached this reader. Only the device knows which: it
     /// holds the epoch it accepted.
     pub epoch: Option<u64>,
+    /// The document the account moved here from, as the successor record
+    /// that gives this document its epoch names it; `None` with no epoch.
+    /// Devices that moved keep serving it to those that haven't yet.
+    pub previous: Option<[u8; DOC_ID_BYTES]>,
     /// Where the account went next, if it has moved on from this document:
     /// the successor of [`Self::replacing`] if there is one, which outranks
     /// any other; otherwise, of the identity key's successors to this
@@ -564,6 +568,10 @@ pub struct FleetView {
     /// its own only from a document whose account they are
     /// ([`SealedAccountKeys::open`]).
     pub sealed_account_keys: Vec<(DeviceId, SealedAccountKeys)>,
+    /// The sequence of each statement kept, by signer and slot: which of
+    /// two copies of a device's word is the newer, across documents too,
+    /// since a device signs from one clock ([`Self::sequence_of`]).
+    sequences: BTreeMap<(DeviceId, Vec<u8>), u64>,
 }
 
 /// The account's People, and the invites its devices hold for them.
@@ -617,6 +625,13 @@ impl std::fmt::Debug for FollowedSuccessor {
 }
 
 impl FleetView {
+    /// The sequence `signer` signed `record`'s slot at here, if this view
+    /// keeps a statement of its in that slot.
+    #[must_use]
+    pub fn sequence_of(&self, signer: &DeviceId, record: &FleetRecord) -> Option<u64> {
+        self.sequences.get(&(*signer, record.slot())).copied()
+    }
+
     /// Whether `device` has been removed from the account.
     #[must_use]
     pub fn is_removed(&self, device: &DeviceId) -> bool {
@@ -750,6 +765,9 @@ pub struct FleetRead {
     pub kept: Vec<FleetEntry>,
     /// Entries that don't count, and why.
     pub refused: Vec<Refusal>,
+    /// The highest sequence each signer signed among the entries that
+    /// opened, counting or not: the floor for its next write here.
+    pub last_sequences: BTreeMap<DeviceId, u64>,
 }
 
 /// An entry that opened: its statement and record.
@@ -779,6 +797,11 @@ pub fn read_fleet(
     entries: impl IntoIterator<Item = FleetEntry>,
 ) -> FleetRead {
     let (opened, mut refused) = open_all(account, fleet_key, doc_id, entries);
+    let mut last_sequences: BTreeMap<DeviceId, u64> = BTreeMap::new();
+    for o in &opened {
+        let last = last_sequences.entry(o.signer).or_insert(o.sequence);
+        *last = (*last).max(o.sequence);
+    }
 
     let removed: BTreeSet<DeviceId> = opened
         .iter()
@@ -871,6 +894,7 @@ pub fn read_fleet(
         view,
         kept,
         refused,
+        last_sequences,
     }
 }
 
@@ -1146,10 +1170,39 @@ fn replacing(opened: &[Opened], doc_id: &[u8; DOC_ID_BYTES]) -> Option<AccountRe
         .cloned()
 }
 
-/// This document's epoch, its successor and that successor's secrets from
-/// current devices, from what is kept. A successor counts only in the
-/// document it leaves: one copied into any other (a later document's, put
-/// back into an earlier one) is no successor there.
+/// Each vault's highest epoch statement among what was kept, the later
+/// document breaking a tie.
+fn highest_epochs(kept: &[Opened]) -> BTreeMap<VaultId, VaultEpoch> {
+    let mut epochs: BTreeMap<VaultId, VaultEpoch> = BTreeMap::new();
+    for o in kept {
+        if let FleetRecord::VaultEpoch(epoch) = &o.record {
+            let highest = epochs.entry(epoch.vault_id()).or_insert(*epoch);
+            if (epoch.epoch(), epoch.doc_id()) > (highest.epoch(), highest.doc_id()) {
+                *highest = *epoch;
+            }
+        }
+    }
+    epochs
+}
+
+/// Each signer's newest sequence in each record slot, among what was kept.
+fn newest_sequences(kept: &[Opened]) -> BTreeMap<(DeviceId, Vec<u8>), u64> {
+    let mut sequences = BTreeMap::new();
+    for o in kept {
+        let sequence = sequences
+            .entry((o.signer, o.record.slot()))
+            .or_insert(o.sequence);
+        *sequence = (*sequence).max(o.sequence);
+    }
+    sequences
+}
+
+/// This document's epoch and the document it moved here from, its
+/// successor and that successor's secrets from current devices, from what
+/// is kept. A successor counts only in the document it leaves: one copied
+/// into any other (a later document's, put back into an earlier one) is no
+/// successor there.
+#[allow(clippy::type_complexity)] // one private helper's parts, named at its call
 fn successor_view(
     kept: &[Opened],
     roster_devices: &BTreeMap<DeviceId, DeviceEnrolment>,
@@ -1158,6 +1211,7 @@ fn successor_view(
     replacing: Option<&AccountReplacement>,
 ) -> (
     Option<u64>,
+    Option<[u8; DOC_ID_BYTES]>,
     Option<FleetSuccessor>,
     Vec<(DeviceId, SuccessorSecrets)>,
 ) {
@@ -1167,10 +1221,11 @@ fn successor_view(
             _ => None,
         })
     };
-    let epoch = all_successors()
+    let own = all_successors()
         .filter(|successor| successor.check() == *own_check)
-        .map(|own| own.epoch())
-        .max();
+        .max_by_key(|own| (own.epoch(), own.previous()));
+    let epoch = own.map(|own| own.epoch());
+    let previous = own.map(|own| own.previous());
     // A replacement outranks any plain successor, and only its remover's
     // secrets count for it: from a current remover, or under the recovery
     // key from a remover the old identity key tombstoned.
@@ -1203,7 +1258,7 @@ fn successor_view(
         })
         .unwrap_or_default();
     successor_secrets.sort_by_key(|(sealer, secrets)| (*sealer, secrets.member()));
-    (epoch, successor, successor_secrets)
+    (epoch, previous, successor, successor_secrets)
 }
 
 fn view(
@@ -1213,7 +1268,7 @@ fn view(
     spent_invites: Vec<SpentInvite>,
     successors: Successors,
 ) -> FleetView {
-    let (epoch, successor, successor_secrets) = successor_view(
+    let (epoch, previous, successor, successor_secrets) = successor_view(
         kept,
         &roster_devices,
         &successors.doc_id,
@@ -1241,15 +1296,7 @@ fn view(
         })
         .collect();
 
-    let mut epochs: BTreeMap<VaultId, VaultEpoch> = BTreeMap::new();
-    for o in kept {
-        if let FleetRecord::VaultEpoch(epoch) = &o.record {
-            let highest = epochs.entry(epoch.vault_id()).or_insert(*epoch);
-            if (epoch.epoch(), epoch.doc_id()) > (highest.epoch(), highest.doc_id()) {
-                *highest = *epoch;
-            }
-        }
-    }
+    let epochs = highest_epochs(kept);
     let unindexed = unindexed(kept, &epochs, &roster_devices);
     let vaults = epochs
         .into_values()
@@ -1301,6 +1348,7 @@ fn view(
     FleetView {
         doc_id: successors.doc_id,
         epoch,
+        previous,
         successor,
         successor_secrets,
         account_records: successors.account_records,
@@ -1317,6 +1365,7 @@ fn view(
         sealed_account_keys,
         replacing: successors.replacing,
         enrolled: successors.enrolled,
+        sequences: newest_sequences(kept),
     }
 }
 

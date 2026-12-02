@@ -38,7 +38,7 @@ use keys_ffi::keys_iroh_sync::{
 };
 use keys_ffi::{
     FleetKey, FleetReadResult, PairingAccountKeys, PairingDeviceKeys, SyncAccount, SyncAccountNode,
-    SyncService, generate_pairing_account,
+    SyncAccountPhase, SyncAccountProblem, SyncService, generate_pairing_account,
 };
 
 use crate::account::{
@@ -279,6 +279,15 @@ async fn add_device(
 ) -> Result<Verified> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
+    // A client offers Add Device once the account's document is open: on a
+    // stored account the service may still be opening it.
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    while service.account_status().phase != SyncAccountPhase::Open {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the fleet document never opened");
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
     let ticket = service.share_fleet().await?;
     let node = service.account_node().await?;
     let (enrolment, verified) = pair_in(
@@ -316,6 +325,19 @@ async fn write_enrolment(service: &SyncService, enrolment: Vec<u8>) -> Result<()
     service.write_fleet(enrolment_record(enrolment)).await?;
     println!("{TRUSTED}: wrote enrolment");
     Ok(())
+}
+
+/// Whether the service has read the fleet document in full, which this
+/// driver waits for before indexing the vault.
+pub fn read_in_full(service: &SyncService) -> bool {
+    let status = service.account_status();
+    status.read.is_some()
+        && !status.problems.iter().any(|problem| {
+            matches!(
+                problem,
+                SyncAccountProblem::Incomplete | SyncAccountProblem::TooManyEntries
+            )
+        })
 }
 
 /// The Add Device sheet on this device, `fresh` (named so) or in the
@@ -403,8 +425,11 @@ async fn wait_for_pair(service: &SyncService) -> Result<()> {
     }
 }
 
+/// Every device the fleet lists has said its name and what it is, and
+/// there are at least the two a pairing makes: a device paired into a
+/// larger account sees the others too.
 fn paired(read: &FleetReadResult) -> bool {
-    read.devices.len() == PAIRED_FLEET_DEVICES
+    read.devices.len() >= PAIRED_FLEET_DEVICES
         && read
             .devices
             .iter()

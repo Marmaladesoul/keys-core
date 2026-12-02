@@ -19,7 +19,7 @@ use std::time::Duration;
 use keys_account::fleet::{FleetRecord, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
-use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, FleetKey};
+use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
 use keys_sync::{
     AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef,
     EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId,
@@ -58,6 +58,7 @@ pub fn tunables() -> Tunables {
         rounds_failing_after: Duration::from_millis(50),
         fleet_read_deadline: Duration::from_secs(1),
         fleet_read_interval: Duration::from_millis(20),
+        fleet_follow_deadline: Duration::from_secs(2),
         ..Tunables::default()
     }
 }
@@ -105,6 +106,12 @@ impl Device {
             DeviceSyncKeys::from_stored(&self.keys.sync_keys().to_stored()).expect("sync keys"),
         )
     }
+
+    pub fn vault_key(&self) -> Arc<DeviceVaultKey> {
+        Arc::new(
+            DeviceVaultKey::from_stored(&self.keys.vault_key().to_stored()).expect("vault key"),
+        )
+    }
 }
 
 fn usable_key() -> [u8; 32] {
@@ -112,14 +119,19 @@ fn usable_key() -> [u8; 32] {
 }
 
 pub struct Account {
-    keys: AccountKeys,
+    keys: Arc<AccountKeys>,
 }
 
 impl Account {
     pub fn new() -> Self {
         Self {
-            keys: AccountKeys::generate().expect("rng").0,
+            keys: Arc::new(AccountKeys::generate().expect("rng").0),
         }
+    }
+
+    /// The account's keys, as a removal is given them.
+    pub fn keys(&self) -> Arc<AccountKeys> {
+        Arc::clone(&self.keys)
     }
 
     pub fn device(&self) -> Arc<Device> {
@@ -172,11 +184,22 @@ pub struct Faults {
     pub hang_drop: AtomicBool,
     pub newer_entry_exists: AtomicBool,
     pub fail_set_entry: AtomicBool,
+    /// Writes to these documents fail.
+    pub fail_set_entry_in: Mutex<BTreeSet<DocId>>,
+    /// Writes to this document fail once this many more have landed.
+    pub fail_set_entry_in_after: Mutex<Option<(DocId, usize)>>,
     pub open_failures: AtomicUsize,
     /// Creates and joins wait while set.
     pub hang_pairing: AtomicBool,
     /// Listings wait while set.
     pub hang_list: AtomicBool,
+    /// Full listings, as a fleet read makes, wait while set.
+    pub hang_list_all: AtomicBool,
+    /// Writes wait while set.
+    pub hang_set_entry: AtomicBool,
+    /// Listings of unknown writers say there are too many while set, as a
+    /// document flooded with them does.
+    pub flooded: AtomicBool,
     /// Blobs this device fetches with their last byte changed.
     pub corrupt: Mutex<BTreeSet<ContentHash>>,
 }
@@ -219,12 +242,19 @@ struct NetState {
     held: BTreeSet<(NodeId, ContentHash)>,
     /// Authors whose entries' content a fetch waits on forever.
     stalled: BTreeSet<AuthorId>,
+    /// The authors a node was asked to replace, in order.
+    replaced_authors: Vec<AuthorId>,
 }
 
 #[derive(Clone, Default)]
 pub struct FakeNet(Arc<Mutex<NetState>>);
 
 impl FakeNet {
+    /// The authors a node was asked to replace, in order.
+    pub fn replaced_authors(&self) -> Vec<AuthorId> {
+        lock(&self.0).replaced_authors.clone()
+    }
+
     pub fn faults(&self, author: AuthorId) -> Arc<Faults> {
         Arc::clone(lock(&self.0).faults.entry(author).or_default())
     }
@@ -377,6 +407,11 @@ impl FakeNet {
         id
     }
 
+    /// How many documents have been made, by any node.
+    pub fn docs_made(&self) -> u64 {
+        lock(&self.0).next_doc
+    }
+
     pub fn network_changes(&self) -> u64 {
         lock(&self.0).network_changes
     }
@@ -517,6 +552,22 @@ pub struct FakeTransport {
 }
 
 impl FakeTransport {
+    /// Spends one write of `doc`'s budget, if it has one: whether it was
+    /// already spent.
+    fn budget_spent(faults: &Faults, doc: DocId) -> bool {
+        let mut budget = lock(&faults.fail_set_entry_in_after);
+        match budget.as_mut() {
+            Some((limited, left)) if *limited == doc => {
+                if *left == 0 {
+                    return true;
+                }
+                *left -= 1;
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn up(&self) -> Result<(), TransportError> {
         if self.faults.offline.load(Ordering::SeqCst) {
             return Err(TransportError::Offline);
@@ -626,6 +677,17 @@ impl Transport for FakeTransport {
             .unwrap_or_default())
     }
 
+    fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId> {
+        let hex = std::str::from_utf8(ticket)
+            .ok()?
+            .strip_prefix(TICKET_PREFIX)?;
+        lock(&self.net.0)
+            .docs
+            .keys()
+            .copied()
+            .find(|d| hex_of(&d.0) == hex)
+    }
+
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {
         self.up()?;
         Ok(ticket_for(doc))
@@ -662,7 +724,11 @@ impl Transport for FakeTransport {
         writers: &Writers,
         max_entries: usize,
     ) -> Result<Vec<Entry>, TransportError> {
+        hang_while(&self.faults.hang_list_all).await;
         self.up()?;
+        if self.faults.flooded.load(Ordering::SeqCst) {
+            return Err(TransportError::TooManyEntries);
+        }
         let net = lock(&self.net.0);
         let entries: Vec<Entry> = net
             .docs
@@ -732,11 +798,15 @@ impl Transport for FakeTransport {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<ContentHash, TransportError> {
+        hang_while(&self.faults.hang_set_entry).await;
         self.up()?;
         if self.faults.newer_entry_exists.load(Ordering::SeqCst) {
             return Err(TransportError::NewerEntryExists);
         }
-        if self.faults.fail_set_entry.load(Ordering::SeqCst) {
+        if self.faults.fail_set_entry.load(Ordering::SeqCst)
+            || lock(&self.faults.fail_set_entry_in).contains(&doc)
+            || Self::budget_spent(&self.faults, doc)
+        {
             return Err(TransportError::Offline);
         }
         let hash = self.net.write(doc, self.author, &key, value);
@@ -772,6 +842,12 @@ impl Transport for FakeTransport {
 
     async fn network_change(&self) {
         lock(&self.net.0).network_changes += 1;
+    }
+
+    async fn replace_author(&self) -> Result<(), TransportError> {
+        self.up()?;
+        lock(&self.net.0).replaced_authors.push(self.author);
+        Ok(())
     }
 
     async fn shutdown(&self) {

@@ -295,6 +295,10 @@ pub trait Transport: Send + Sync + 'static {
     /// Every document in the store, open or not.
     fn list_docs(&self) -> impl Future<Output = Result<Vec<DocId>, TransportError>> + Send;
 
+    /// The document a write ticket gives write access to, if it is one:
+    /// the transport's own ticket parser, with no node needed.
+    fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId>;
+
     /// A ticket that lets another device write to an open document.
     fn share_ticket(
         &self,
@@ -362,6 +366,12 @@ pub trait Transport: Send + Sync + 'static {
     /// Re-checks the network after it changed, re-dialling without tearing
     /// anything down.
     fn network_change(&self) -> impl Future<Output = ()> + Send;
+
+    /// Makes a new author the one this node writes under from its next
+    /// binding, deleting every other author it holds: a device that leaves
+    /// its account comes back under ids no account has seen. Asked again
+    /// after a failure, it deletes what an earlier call left.
+    fn replace_author(&self) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Shuts the node down.
     fn shutdown(&self) -> impl Future<Output = ()> + Send;

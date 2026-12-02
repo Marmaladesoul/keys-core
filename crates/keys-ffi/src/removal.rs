@@ -81,6 +81,7 @@ use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, key32};
 use crate::fleet::FleetReplacementAuthority;
 use crate::fleet::{FleetKey, SealedFleetEntry, vault_id};
 use crate::pairing::PairingAccountKeys;
+use crate::sync_service::{SyncIdKind, SyncVerbError};
 
 impl From<RemovalRefused> for AccountFfiError {
     fn from(refused: RemovalRefused) -> Self {
@@ -347,6 +348,33 @@ impl From<RekeyedVaultInput> for SecretRekeyedVault {
     }
 }
 
+impl RekeyedVaultInput {
+    /// As the sync service's removal takes it: the keyfile read to its key.
+    pub(crate) fn into_sync(self) -> Result<keys_sync::RekeyedVaultInput, SyncVerbError> {
+        let vault = SecretRekeyedVault::from(self);
+        let vault_id = vault_id(&vault.vault_id).map_err(|_| SyncVerbError::InvalidId {
+            kind: SyncIdKind::Vault,
+        })?;
+        let keyfile_key =
+            keyfile_key(&vault.keyfile).map_err(|_| SyncVerbError::KeyfileUnreadable)?;
+        let members = vault
+            .members
+            .iter()
+            .map(|member| {
+                key32(member).map_err(|_| SyncVerbError::InvalidId {
+                    kind: SyncIdKind::Device,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(keys_sync::RekeyedVaultInput {
+            vault_id,
+            ticket: vault.ticket,
+            keyfile_key,
+            members,
+        })
+    }
+}
+
 /// A vault this device holds, as it keeps it: the write `ticket` of the
 /// vault's current document and its `keyfile` (the file contents).
 #[derive(uniffi::Record)]
@@ -370,6 +398,23 @@ impl From<HeldVaultInput> for SecretHeldVault {
             ticket: Zeroizing::new(vault.ticket),
             keyfile: Zeroizing::new(vault.keyfile),
         }
+    }
+}
+
+impl HeldVaultInput {
+    /// As the sync service's removal takes it: the keyfile read to its key.
+    pub(crate) fn into_sync(self) -> Result<keys_sync::HeldVaultInput, SyncVerbError> {
+        let vault = SecretHeldVault::from(self);
+        let vault_id = vault_id(&vault.vault_id).map_err(|_| SyncVerbError::InvalidId {
+            kind: SyncIdKind::Vault,
+        })?;
+        let keyfile_key =
+            keyfile_key(&vault.keyfile).map_err(|_| SyncVerbError::KeyfileUnreadable)?;
+        Ok(keys_sync::HeldVaultInput {
+            vault_id,
+            ticket: vault.ticket,
+            keyfile_key,
+        })
     }
 }
 
