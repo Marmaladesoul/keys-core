@@ -41,7 +41,7 @@ use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
 use crate::fleet::{
     self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, ReadFailure,
-    ReadInput, ReadOutcome, WriteFailure,
+    ReadInput, ReadOutcome,
 };
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{IdentityError, SyncHost};
@@ -59,10 +59,15 @@ use crate::status::{
     MAX_KDF_CHANGES_PER_VAULT, MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem,
     NodeStatus, PeerPresence, Phase, PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
 };
+use crate::succession::{Followed, NewDocWritten, RemoveDevice, RemoveDeviceError};
 use crate::transport::{
     DocEvent, EventSink, EventSource, NodeSecret, Transport, TransportBinder, TransportError,
     TransportEvent,
 };
+
+mod moving;
+
+use moving::{LetGo, Moving, RemovalReply};
 
 /// How often a peer's last-seen time is written to the state file, at most.
 const LAST_SEEN_RESOLUTION_MS: u64 = 60_000;
@@ -95,6 +100,40 @@ pub(crate) enum Input<T> {
     },
     WriteFleet {
         record: Box<AccountRecord>,
+        reply: Reply<()>,
+    },
+    /// Removes a device from the account.
+    RemoveDevice {
+        request: Box<RemoveDevice>,
+        reply: RemovalReply,
+    },
+    /// A removal's new document is written, or the removal failed.
+    RemovalNewDoc {
+        token: u64,
+        node_generation: u64,
+        result: Result<Box<NewDocWritten>, RemoveDeviceError>,
+        reply: RemovalReply,
+    },
+    /// A removal's old-document records are written, or some didn't land.
+    RemovalOldDoc {
+        token: u64,
+        node_generation: u64,
+        written: Box<NewDocWritten>,
+        result: Result<(), VerbError>,
+        reply: RemovalReply,
+    },
+    /// A follow is done, or failed.
+    Followed {
+        token: u64,
+        node_generation: u64,
+        result: Result<Box<Followed>, VerbError>,
+    },
+    ForgetAccount {
+        reply: Reply<()>,
+    },
+    /// The account is forgotten, or forgetting it failed part way.
+    Forgotten {
+        result: Result<(), VerbError>,
         reply: Reply<()>,
     },
     /// The bound node, once there is one.
@@ -514,6 +553,26 @@ struct AccountSlot {
     kept_over_cap: Option<Vec<FleetEntry>>,
     problems: BTreeSet<AccountProblem>,
     last_read_ms: Option<u64>,
+    /// Where a move to a new fleet document is.
+    moving: Moving,
+    /// Whether the latest read lists every fleet write this device sealed:
+    /// a move isn't followed or run from one that may not, since this
+    /// device's word carried over is what that read says.
+    own_writes: OwnWrites,
+}
+
+/// Whether the account's reads list this device's fleet writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnWrites {
+    /// The latest read lists every one.
+    Read,
+    /// One may be missing from the latest read, and from any under way; so
+    /// too before any read since the account was named, as a write to the
+    /// same document named before may still be landing.
+    Unread,
+    /// The read under way began once every one had landed, so storing it
+    /// makes them read.
+    BeingRead,
 }
 
 impl AccountSlot {
@@ -532,6 +591,8 @@ impl AccountSlot {
             kept_over_cap: None,
             problems: BTreeSet::new(),
             last_read_ms: None,
+            moving: Moving::Idle,
+            own_writes: OwnWrites::Unread,
         }
     }
 
@@ -635,6 +696,9 @@ struct SealedFleetWrite {
     after: Option<oneshot::Receiver<()>>,
     /// Dropped once this write is done, which lets the next one go.
     _done: oneshot::Sender<()>,
+    /// Held until this write is done or dropped unwritten: while any write
+    /// holds one, a read may not list it.
+    _in_flight: Arc<()>,
 }
 
 impl SealedFleetWrite {
@@ -654,14 +718,7 @@ impl SealedFleetWrite {
         }
         fleet::put(transport, self.doc, self.sealed, self.timeout)
             .await
-            .map_err(write_failed)
-    }
-}
-
-fn write_failed(failure: WriteFailure) -> VerbError {
-    match failure {
-        WriteFailure::Unsealable => VerbError::Unsealable,
-        WriteFailure::Transport(e) => VerbError::Transport(e),
+            .map_err(VerbError::from)
     }
 }
 
@@ -715,6 +772,12 @@ struct Actor<B: TransportBinder> {
     releases: BTreeMap<VaultId, PendingRelease>,
     /// Ends once the last fleet write sealed is done.
     last_fleet_write: Option<oneshot::Receiver<()>>,
+    /// Cloned into every fleet write sealed; held by no write once each is
+    /// done or dropped.
+    fleet_writes: Arc<()>,
+    /// The fleet document the account moved here from, kept open for the
+    /// devices still on it.
+    serving: Option<DocId>,
     node_problems: BTreeSet<NodeProblem>,
     network_due: Option<Instant>,
     next_safety_tick: Instant,
@@ -762,6 +825,8 @@ impl<B: TransportBinder> Actor<B> {
             pairings: BTreeMap::new(),
             releases: BTreeMap::new(),
             last_fleet_write: None,
+            fleet_writes: Arc::default(),
+            serving: None,
             node_problems: BTreeSet::new(),
             network_due: None,
             next_safety_tick,
@@ -947,8 +1012,13 @@ impl<B: TransportBinder> Actor<B> {
             Input::Orphans { reply } => {
                 let _ = reply.send(Err(unavailable));
             }
-            Input::WriteFleet { reply, .. } | Input::Establish { reply, .. } => {
+            Input::WriteFleet { reply, .. }
+            | Input::Establish { reply, .. }
+            | Input::ForgetAccount { reply } => {
                 let _ = reply.send(Err(unavailable));
+            }
+            Input::RemoveDevice { reply, .. } => {
+                let _ = reply.send(Err(unavailable.into()));
             }
             input => return Some(input),
         }
@@ -1112,10 +1182,17 @@ impl<B: TransportBinder> Actor<B> {
                 // be new, so the reply waits until they are read again. The
                 // account's status is published first, so a caller that
                 // reads it after the reply sees the account it named.
+                // An account named is answered once the state file holds the
+                // naming: a client stores a move it took up only on Ok, and
+                // naming it again after an error waits the same way.
                 Ok(()) => {
                     self.board
                         .set_account(self.account_version, || self.account_status());
-                    self.refresh_device_keys(vec![reply]);
+                    if account.is_some() {
+                        self.reply_once_durable(reply);
+                    } else {
+                        self.refresh_device_keys(vec![reply]);
+                    }
                 }
                 Err(e) => {
                     let _ = reply.send(Err(e));
@@ -1129,6 +1206,27 @@ impl<B: TransportBinder> Actor<B> {
             Input::WriteFleet { record, reply } => {
                 self.request(Request::WriteFleet { record, reply });
             }
+            Input::RemoveDevice { request, reply } => self.remove_device(*request, reply),
+            Input::RemovalNewDoc {
+                token,
+                node_generation,
+                result,
+                reply,
+            } => self.removal_new_doc(token, node_generation, result, reply),
+            Input::RemovalOldDoc {
+                token,
+                node_generation,
+                written,
+                result,
+                reply,
+            } => self.removal_old_doc(token, node_generation, *written, result, reply),
+            Input::Followed {
+                token,
+                node_generation,
+                result,
+            } => self.followed(token, node_generation, result),
+            Input::ForgetAccount { reply } => self.forget_account(reply),
+            Input::Forgotten { result, reply } => self.forgotten(result, reply),
             Input::Node { reply } => match (&self.node, self.node_unavailable()) {
                 (Node::Bound { transport, .. }, _) => {
                     let _ = reply.send(Ok(Arc::clone(transport)));
@@ -1320,7 +1418,8 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    /// Names the account (or, with `None`, says the device has none). A new
+    /// Names the account (or, with `None`, says the device has none),
+    /// taking up the move waiting for the client if it names that. A new
     /// account's document starts with no record, and its roster with none:
     /// nothing is read from any vault document until its first read.
     fn set_account(&mut self, account: Option<&AccountConfig>) -> Result<(), VerbError> {
@@ -1340,6 +1439,18 @@ impl<B: TransportBinder> Actor<B> {
                 return Err(VerbError::DocInUse);
             }
         }
+        // The move waiting for the client, named: it is taken up.
+        let taken_up = match (&self.account, account) {
+            (Some(slot), Some(config)) if config.recovery == slot.config.recovery => {
+                match &slot.moving {
+                    Moving::Ready(moved) if moved.moved.named_by(config, slot.config.identity) => {
+                        Some(((**moved).clone(), slot.config.doc))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let same = match (&mut self.account, account) {
             (Some(slot), Some(config)) if slot.config == *config => {
                 // The same account and document: the fleet key given now
@@ -1364,8 +1475,10 @@ impl<B: TransportBinder> Actor<B> {
             }
             // Another document named: the old one isn't this device's
             // account any more, so stop syncing it. The same document, or
-            // none named, stays open.
+            // none named, stays open, and so does one a move taken up
+            // leaves, for the devices still on it.
             if let Some(old) = self.fleet_doc()
+                && taken_up.is_none()
                 && account.is_some_and(|config| config.doc != old)
                 && let Some((transport, _)) = self.bound()
             {
@@ -1374,6 +1487,21 @@ impl<B: TransportBinder> Actor<B> {
                     let _ = tokio::time::timeout(timeout, transport.leave_doc(old)).await;
                 });
             }
+            // The document served for devices still on it is the account's
+            // being left, unless the move taken up serves it on, or it is
+            // the very document named now.
+            if taken_up.is_none()
+                && let Some(served) = self.serving.take()
+                && account.is_none_or(|config| config.doc != served)
+                && let Some((transport, _)) = self.bound()
+            {
+                let timeout = self.config.tunables.transport_call_timeout;
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(timeout, transport.leave_doc(served)).await;
+                });
+            }
+            // A move the slot kept, unless it is the one taken up now.
+            let move_doc = self.account.as_ref().and_then(|a| a.moving.doc());
             self.account = None;
             self.roster = None;
             // A release was written to the account it leaves, and is heard
@@ -1386,13 +1514,18 @@ impl<B: TransportBinder> Actor<B> {
             // document it was kept for, so a client that briefly names none
             // loses nothing; naming another document replaces it.
             if let Some(config) = account {
-                if self.state.fleet.as_ref().map(|f| f.doc) != Some(config.doc) {
+                if let Some((moved, from)) = &taken_up {
+                    self.take_up_move(moved, *from);
+                } else if self.state.fleet.as_ref().map(|f| f.doc) != Some(config.doc) {
                     self.state.fleet = Some(FleetRecord::new(config.doc));
                     self.state_changed();
                 }
                 let mut slot = AccountSlot::new(config.clone());
                 slot.generation = self.next_generation();
                 self.account = Some(slot);
+            }
+            if let Some(doc) = move_doc {
+                self.let_go_of(doc, LetGo::Leave);
             }
             self.account_changed();
         }
@@ -1911,19 +2044,27 @@ impl<B: TransportBinder> Actor<B> {
             account.phase = FleetPhase::Closed;
             self.account_version += 1;
         }
+        // The next node opens nothing it isn't asked to.
+        self.serving = None;
     }
 
     fn node_lost(&mut self) {
+        self.unbind();
+        self.node_attempt += 1;
+        self.line(None, ActivityKind::NodeLost, None, None, None);
+    }
+
+    /// Shuts the node down and starts the sessions over: the next reconcile
+    /// binds it again, reading its identity afresh.
+    fn unbind(&mut self) {
         if let Some((transport, _)) = self.bound() {
             tokio::spawn(async move { transport.shutdown().await });
         }
         self.node_generation += 1;
         self.node = Node::Unbound;
         answer_all(std::mem::take(&mut self.keys_waiters));
-        self.node_attempt += 1;
         self.drop_source = true;
         self.reset_sessions();
-        self.line(None, ActivityKind::NodeLost, None, None, None);
     }
 
     /// The loop panicked: start the sessions over, keeping what the client
@@ -2326,6 +2467,10 @@ impl<B: TransportBinder> Actor<B> {
 
     fn start_fleet_read(&mut self, transport: Arc<B::Transport>, now: Instant) {
         let generation = self.next_generation();
+        // Every fleet write sealed has landed in the store, so this read
+        // lists them all.
+        // (The actor's own handle is the only one left.)
+        let written = Arc::strong_count(&self.fleet_writes) == 1;
         let kept: Vec<FleetEntry> = match (&self.account, &self.state.fleet) {
             (
                 Some(AccountSlot {
@@ -2358,6 +2503,13 @@ impl<B: TransportBinder> Actor<B> {
             return;
         };
         account.generation = generation;
+        if account.own_writes != OwnWrites::Read {
+            account.own_writes = if written {
+                OwnWrites::BeingRead
+            } else {
+                OwnWrites::Unread
+            };
+        }
         account.busy = true;
         account.dirty = false;
         account.read_retry_at = None;
@@ -2448,6 +2600,9 @@ impl<B: TransportBinder> Actor<B> {
         let doc = account.config.doc;
         let roster = Arc::new(read.view.roster.clone());
         account.read = Some((Arc::new(read), key));
+        if account.own_writes == OwnWrites::BeingRead {
+            account.own_writes = OwnWrites::Read;
+        }
         if fits && let Some(fleet) = self.state.fleet.as_mut().filter(|f| f.doc == doc) {
             let kept = account
                 .read
@@ -2465,6 +2620,8 @@ impl<B: TransportBinder> Actor<B> {
         } else if self.standing_docs() != standing_before {
             self.mark_all_dirty();
         }
+        self.follow_if_moved();
+        self.serve_previous();
     }
 
     /// The documents the account's latest fleet read signs as a vault's at
@@ -2525,6 +2682,7 @@ impl<B: TransportBinder> Actor<B> {
             read_key: account.read.as_ref().map(|(_, key)| Arc::clone(key)),
             problems: account.problems.iter().copied().collect(),
             last_read_ms: account.last_read_ms,
+            moved: account.moving.ready().cloned(),
         }
     }
 
@@ -2668,6 +2826,12 @@ impl<B: TransportBinder> Actor<B> {
                 });
             }
             Request::Orphans { reply } => {
+                // A move's new document may not be named here yet: not while
+                // one is under way, nor before a complete read says none is.
+                if let Some(unsettled) = self.account_unsettled() {
+                    let _ = reply.send(Err(unsettled));
+                    return;
+                }
                 let named: BTreeSet<DocId> = self
                     .desired
                     .iter()
@@ -2676,6 +2840,8 @@ impl<B: TransportBinder> Actor<B> {
                     .chain(self.state.vaults.values().filter_map(|r| r.doc))
                     .chain(self.state.tombstones.iter().map(|t| t.doc))
                     .chain(self.fleet_doc())
+                    .chain(self.serving)
+                    .chain(self.account.as_ref().and_then(|a| a.moving.doc()))
                     .collect();
                 tokio::spawn(async move {
                     let docs = answer(timeout, transport.list_docs()).await;
@@ -2716,6 +2882,10 @@ impl<B: TransportBinder> Actor<B> {
         record: &AccountRecord,
         reply: Reply<()>,
     ) {
+        if let Some(refused) = self.fleet_write_refused() {
+            let _ = reply.send(Err(refused));
+            return;
+        }
         self.drop_abandoned_releases();
         if let AccountRecord::Holding(holding) = record
             && self
@@ -2742,6 +2912,10 @@ impl<B: TransportBinder> Actor<B> {
     /// document and waits for another current device to hold it; see
     /// [`crate::SyncService::release_and_remove`].
     fn release(&mut self, transport: Arc<B::Transport>, vault: VaultId, reply: Reply<Removal>) {
+        if let Some(refused) = self.fleet_write_refused() {
+            let _ = reply.send(Err(refused));
+            return;
+        }
         self.drop_abandoned_releases();
         if self.releases.contains_key(&vault) {
             let _ = reply.send(Err(VerbError::ReleaseInFlight));
@@ -2981,7 +3155,10 @@ impl<B: TransportBinder> Actor<B> {
             .ok_or(VerbError::SequenceExhausted)?;
         fleet_record.last_sequence = Some(sequence);
         let durable = Box::pin(self.made_durable());
-        let sealed = fleet::seal(&config, &device, sequence, record).map_err(write_failed)?;
+        let sealed = fleet::seal(&config, &device, sequence, record).map_err(VerbError::from)?;
+        if let Some(account) = self.account.as_mut() {
+            account.own_writes = OwnWrites::Unread;
+        }
         let (done, next) = oneshot::channel();
         Ok(SealedFleetWrite {
             doc: config.doc,
@@ -2990,6 +3167,7 @@ impl<B: TransportBinder> Actor<B> {
             timeout: self.config.tunables.transport_call_timeout,
             after: self.last_fleet_write.replace(next),
             _done: done,
+            _in_flight: Arc::clone(&self.fleet_writes),
         })
     }
 

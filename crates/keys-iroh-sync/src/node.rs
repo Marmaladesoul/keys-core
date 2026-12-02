@@ -664,6 +664,45 @@ impl IrohNode {
         Ok(self.default_author().await?.to_string())
     }
 
+    /// Makes a new author this node's default, from which a node bound on
+    /// this `doc_dir` signs with it, and deletes every other author it
+    /// holds, so none it replaced can sign again. Asked again after a
+    /// failure, it still deletes the ones an earlier call left.
+    pub async fn replace_author(&self) -> Result<()> {
+        let api = self.docs.api();
+        let new = api
+            .author_create()
+            .await
+            .context("creating an author")
+            .map_err(SyncError::from)?;
+        api.author_set_default(new)
+            .await
+            .context("setting the default author")
+            .map_err(SyncError::from)?;
+        let mut replaced = Vec::new();
+        let stream = api
+            .author_list()
+            .await
+            .context("listing authors")
+            .map_err(SyncError::from)?;
+        tokio::pin!(stream);
+        while let Some(author) = stream.next().await {
+            let author = author
+                .context("author stream item")
+                .map_err(SyncError::from)?;
+            if author != new {
+                replaced.push(author);
+            }
+        }
+        for author in replaced {
+            api.author_delete(author)
+                .await
+                .context("deleting a replaced author")
+                .map_err(SyncError::from)?;
+        }
+        Ok(())
+    }
+
     /// List every entry visible in the named doc, deleted ones excepted.
     /// Reads from the local entry-log replica only — never touches the
     /// network.

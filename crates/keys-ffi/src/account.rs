@@ -472,12 +472,18 @@ impl DeviceSyncKeys {
 /// A device's vault key, read back from its stored form.
 #[derive(uniffi::Object)]
 pub struct DeviceVaultKey {
-    inner: kp::DeviceVaultKey,
+    inner: Arc<kp::DeviceVaultKey>,
 }
 
 impl DeviceVaultKey {
     pub(crate) fn inner(&self) -> &kp::DeviceVaultKey {
         &self.inner
+    }
+
+    /// The key itself, shared: for the sync service, which runs a removal
+    /// with it.
+    pub(crate) fn shared(&self) -> Arc<kp::DeviceVaultKey> {
+        Arc::clone(&self.inner)
     }
 }
 
@@ -490,7 +496,7 @@ impl DeviceVaultKey {
     pub fn from_stored(stored: Vec<u8>) -> Result<Arc<Self>, AccountFfiError> {
         let stored = Zeroizing::new(stored);
         Ok(Arc::new(Self {
-            inner: kp::DeviceVaultKey::from_stored(&stored)?,
+            inner: Arc::new(kp::DeviceVaultKey::from_stored(&stored)?),
         }))
     }
 

@@ -52,6 +52,12 @@ pub const FLEET_READ_DEADLINE: Duration = Duration::from_secs(120);
 /// The least time from the start of one read of the fleet document to the
 /// next, however often it changes.
 pub const FLEET_READ_INTERVAL: Duration = Duration::from_secs(5);
+/// How long following the account to a new fleet document reads it for
+/// the removal's records (and a removal reads back what it wrote there)
+/// before giving up until the old document's next read. The device that
+/// made the move writes the new document before the old one's records that
+/// lead here, so a device online with it finds them within a few reads.
+pub const FLEET_FOLLOW_DEADLINE: Duration = Duration::from_secs(120);
 /// How long a release waits, once written, for another device to say it
 /// holds it before the core gives up and removes nothing. A device online
 /// with this one fetches it within a fleet read, a few seconds.
@@ -103,6 +109,7 @@ pub struct Tunables {
     pub activity_ring_capacity: usize,
     pub fleet_read_deadline: Duration,
     pub fleet_read_interval: Duration,
+    pub fleet_follow_deadline: Duration,
     pub release_seen_deadline: Duration,
     pub release_ask_retry: Duration,
 }
@@ -127,6 +134,7 @@ impl Default for Tunables {
             activity_ring_capacity: ACTIVITY_RING_CAPACITY,
             fleet_read_deadline: FLEET_READ_DEADLINE,
             fleet_read_interval: FLEET_READ_INTERVAL,
+            fleet_follow_deadline: FLEET_FOLLOW_DEADLINE,
             release_seen_deadline: RELEASE_SEEN_DEADLINE,
             release_ask_retry: RELEASE_ASK_RETRY,
         }

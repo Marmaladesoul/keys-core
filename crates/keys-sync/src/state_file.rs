@@ -7,7 +7,8 @@
 //! proved itself, this device's own head, the last head accepted from each
 //! device, the peers forgotten and when each peer was last seen; the
 //! removals not yet finished; and, for the account's fleet document, this
-//! device's last sequence there and the entries its last read kept. Those
+//! device's last sequence there, the entries its last read kept and the
+//! fleet epoch it accepted (so a successor can't lead it back). Those
 //! entries are sealed under the fleet key, so the file still holds nothing
 //! readable without the account's keys.
 //!
@@ -51,6 +52,7 @@
 //!   document id (32) | has sequence (u8: 0 or 1) [| sequence (u64)]
 //!   kept count (u16), then per entry, ascending:
 //!     author (32) | key length (u8) | key | value length (u16) | value
+//!   has accepted epoch (u8: 0 or 1) [| accepted epoch (u64)]
 //! ```
 //!
 //! Integers are big-endian. Proved, own head and the four lists belong to
@@ -75,7 +77,7 @@ pub const UNREADABLE_FILE_NAME: &str = "keys-sync.state.unreadable";
 const TEMP_FILE_NAME: &str = "keys-sync.state.tmp";
 
 const MAGIC: &[u8; 16] = b"keys-sync-state\n";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// The most vaults the file records.
 pub const MAX_VAULTS: usize = 256;
@@ -114,7 +116,8 @@ const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
     + MAX_ACCEPTED * (ID + ID);
 
 const KEPT_MAX_WIRE: usize = ID + 1 + MAX_ENTRY_KEY_BYTES + 2 + MAX_SEALED_BYTES;
-const FLEET_MAX_WIRE: usize = 1 + ID + 1 + U64 + 2 + MAX_KEPT_FLEET_ENTRIES * KEPT_MAX_WIRE;
+const FLEET_MAX_WIRE: usize =
+    1 + ID + 1 + U64 + 2 + MAX_KEPT_FLEET_ENTRIES * KEPT_MAX_WIRE + 1 + U64;
 
 /// The largest file the core writes, and so the most it reads.
 pub const MAX_STATE_FILE_BYTES: usize = MAGIC.len()
@@ -191,6 +194,11 @@ pub struct FleetRecord {
     /// with a key of at most `MAX_ENTRY_KEY_BYTES` and a value of at most
     /// `MAX_SEALED_BYTES`.
     pub kept: BTreeSet<FleetEntry>,
+    /// The highest fleet epoch this device has accepted for the account:
+    /// `None` for a document just named, which accepted none, and a move's
+    /// epoch once the client names the move (never raised from a read). A
+    /// successor at or below it is refused.
+    pub accepted_epoch: Option<u64>,
 }
 
 impl FleetRecord {
@@ -201,6 +209,7 @@ impl FleetRecord {
             doc,
             last_sequence: None,
             kept: BTreeSet::new(),
+            accepted_epoch: None,
         }
     }
 
@@ -255,13 +264,7 @@ impl PersistedState {
             Some(fleet) => {
                 out.push(1);
                 out.extend_from_slice(&fleet.doc.0);
-                match fleet.last_sequence {
-                    None => out.push(0),
-                    Some(sequence) => {
-                        out.push(1);
-                        out.extend_from_slice(&sequence.to_be_bytes());
-                    }
-                }
+                put_optional_u64(&mut out, fleet.last_sequence);
                 let kept: Vec<_> = fleet
                     .kept
                     .iter()
@@ -277,6 +280,7 @@ impl PersistedState {
                     put_count16(&mut out, entry.value.len());
                     out.extend_from_slice(&entry.value);
                 }
+                put_optional_u64(&mut out, fleet.accepted_epoch);
             }
         }
         out
@@ -351,11 +355,7 @@ impl PersistedState {
 
 fn decode_fleet(r: &mut Reader<'_>) -> Result<FleetRecord, Malformed> {
     let mut fleet = FleetRecord::new(DocId(r.array()?));
-    fleet.last_sequence = match r.u8()? {
-        0 => None,
-        1 => Some(r.u64()?),
-        _ => return Err(Malformed),
-    };
+    fleet.last_sequence = optional_u64(r)?;
     let count = r.count16(MAX_KEPT_FLEET_ENTRIES)?;
     let mut previous: Option<FleetEntry> = None;
     for _ in 0..count {
@@ -372,7 +372,28 @@ fn decode_fleet(r: &mut Reader<'_>) -> Result<FleetRecord, Malformed> {
         previous = Some(entry.clone());
         fleet.kept.insert(entry);
     }
+    fleet.accepted_epoch = optional_u64(r)?;
     Ok(fleet)
+}
+
+/// Writes `value` as a presence byte (0 or 1), then the value if present.
+fn put_optional_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        None => out.push(0),
+        Some(value) => {
+            out.push(1);
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+}
+
+/// Reads what [`put_optional_u64`] wrote.
+fn optional_u64(r: &mut Reader<'_>) -> Result<Option<u64>, Malformed> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(r.u64()?)),
+        _ => Err(Malformed),
+    }
 }
 
 fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
@@ -705,6 +726,7 @@ mod tests {
         });
         let mut fleet = FleetRecord::new(DocId([10; 32]));
         fleet.last_sequence = Some(77);
+        fleet.accepted_epoch = Some(3);
         fleet.kept.insert(FleetEntry {
             author: [11; 32],
             key: vec![12; 32],
@@ -741,6 +763,13 @@ mod tests {
         bad_flag[has_sequence] = 2;
         assert_eq!(PersistedState::decode(&bad_flag), Err(Malformed));
 
+        // The fleet section ends the file, with the accepted epoch last.
+        let has_epoch = bytes.len() - 1 - 8;
+        assert_eq!(bytes[has_epoch], 1);
+        let mut bad_epoch_flag = bytes.clone();
+        bad_epoch_flag[has_epoch] = 2;
+        assert_eq!(PersistedState::decode(&bad_epoch_flag), Err(Malformed));
+
         // The two kept entries swapped.
         let mut state = sample();
         let fleet = state.fleet.as_mut().unwrap();
@@ -754,6 +783,9 @@ mod tests {
             swapped.extend_from_slice(&u16::try_from(e.value.len()).unwrap().to_be_bytes());
             swapped.extend_from_slice(&e.value);
         }
+        swapped.push(1);
+        swapped.extend_from_slice(&3u64.to_be_bytes());
+        assert_eq!(swapped.len(), bytes.len());
         assert_eq!(PersistedState::decode(&swapped), Err(Malformed));
 
         // A key past the cap.
@@ -918,6 +950,7 @@ mod tests {
         }
         let mut fleet = FleetRecord::new(doc(MAX_VAULTS + MAX_TOMBSTONES));
         fleet.last_sequence = Some(u64::MAX);
+        fleet.accepted_epoch = Some(u64::MAX);
         for k in 0..MAX_KEPT_FLEET_ENTRIES {
             let mut key = vec![0; MAX_ENTRY_KEY_BYTES];
             key[..2].copy_from_slice(&u16::try_from(k).unwrap().to_be_bytes());

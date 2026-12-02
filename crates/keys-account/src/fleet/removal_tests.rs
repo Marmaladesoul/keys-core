@@ -516,6 +516,8 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
     // Bob reads the old document: Carol removed, the account moved on.
     let at_old = w.read_old(&old).view;
     assert_eq!(at_old.epoch, None);
+    // The first document came from none.
+    assert_eq!(at_old.previous, None);
     assert!(at_old.is_removed(&w.carol.id()));
     assert_eq!(
         sorted(ids(&at_old.devices)),
@@ -550,6 +552,8 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
     // The new document, read under the key Bob opened.
     let at_new = read_fleet(&w.anchor(), &followed.key, &NEW_DOC, new.clone()).view;
     assert_eq!(at_new.epoch, Some(1));
+    // It names the document it came from, which its devices keep serving.
+    assert_eq!(at_new.previous, Some(OLD_DOC));
     assert!(at_new.successor.is_none());
     assert!(at_new.is_removed(&w.carol.id()));
     assert_eq!(

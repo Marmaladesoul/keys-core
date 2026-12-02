@@ -766,6 +766,11 @@ pub struct CarriedOver {
 }
 
 /// What this device (`me`) says again in the account's new fleet document,
+/// in the order to write it (what it says about itself last): of what it
+/// said in the old one, each statement newer than its own in the same slot
+/// of the new one, so carrying over again (a device following once more, or
+/// after writing to the old document) carries what it said since, and
+/// never buries what it has said in the new one;
 /// as read from the old one (`old`, its last read there) and the new one
 /// (`new`): what it says about itself, what it holds, the invites it issued
 /// or opened, and, with its vault key (`vault_key`, once the app is
@@ -784,15 +789,16 @@ pub fn carry_over(
     write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
 ) -> Result<CarriedOver, SealSecretsError> {
     let me_id = me.device_id();
+    // A statement of the old document's, unless the new one has a newer
+    // or the same in its slot.
+    let newer = |record: &FleetRecord| match (
+        old.sequence_of(&me_id, record),
+        new.sequence_of(&me_id, record),
+    ) {
+        (Some(there), Some(here)) => there > here,
+        _ => true,
+    };
     let mut records = Vec::new();
-    if let Some(info) = old
-        .devices
-        .iter()
-        .find(|d| d.enrolment.device_id() == me_id)
-        .and_then(|d| d.info.clone())
-    {
-        records.push(FleetRecord::DeviceInfo(info));
-    }
     // A vault written off by the removal isn't in the new document.
     let still_here = |vault: &&FleetVault| new.vaults.iter().any(|v| v.vault_id == vault.vault_id);
     for vault in old.vaults.iter().filter(still_here) {
@@ -811,6 +817,7 @@ pub fn carry_over(
             PersonState::Connected(_) => {}
         }
     }
+    records.retain(&newer);
 
     let mut not_resealed = Vec::new();
     for vault in held {
@@ -832,6 +839,18 @@ pub fn carry_over(
             }
             _ => not_resealed.push(vault.vault_id),
         }
+    }
+    // What it says about itself goes last: once that is in the new
+    // document, the rest of its word, written before it, is too.
+    if let Some(info) = old
+        .devices
+        .iter()
+        .find(|d| d.enrolment.device_id() == me_id)
+        .and_then(|d| d.info.clone())
+        .map(FleetRecord::DeviceInfo)
+        .filter(newer)
+    {
+        records.push(info);
     }
     Ok(CarriedOver {
         records,

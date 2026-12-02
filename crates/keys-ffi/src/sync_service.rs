@@ -491,10 +491,10 @@ pub enum SyncVerbError {
     /// this vault's document; use `remove`.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
-    /// The account's fleet hasn't been read in full yet, so whether it
-    /// indexes the vault can't be told: ask again later, never fall back
-    /// to `remove`.
-    #[error("the fleet document hasn't been read in full yet")]
+    /// The account's fleet hasn't been read enough yet (or not since this
+    /// device's latest fleet write), so what the verb needs from it can't be
+    /// told: ask again later, never fall back to `remove`.
+    #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
@@ -506,6 +506,23 @@ pub enum SyncVerbError {
     /// A release of the vault is already waiting to be heard.
     #[error("a release of the vault is already waiting")]
     ReleaseInFlight,
+    /// A removal runs or was cut short, a move made elsewhere is being
+    /// followed, or a move to a new fleet document waits for the client to
+    /// name it ([`crate::SyncFleetMove`]). Nothing cancels a move: a
+    /// removal cut short is finished by asking again with the same device,
+    /// or gives way once a read names another successor.
+    #[error("the account is moving to a new fleet document")]
+    MoveInFlight,
+    /// A removal can't run as asked; nothing was written to the old fleet
+    /// document.
+    #[error("the removal was refused: {reason:?}")]
+    RemovalRefused {
+        reason: crate::sync_succession::SyncRemovalRefused,
+    },
+    /// A keyfile given is empty, or not in a format a vault's keyfile may
+    /// take.
+    #[error("a keyfile given can't be read")]
+    KeyfileUnreadable,
 }
 
 // ---------------------------------------------------------------------------
@@ -690,7 +707,9 @@ impl SyncService {
     /// (use `remove`), [`SyncVerbError::FleetUnread`] before the fleet has
     /// been read in full (ask again; not `remove`), [`SyncVerbError::NoOtherDevice`],
     /// [`SyncVerbError::TooManyRemovals`], [`SyncVerbError::ReleaseUnseen`],
-    /// [`SyncVerbError::ReleaseInFlight`], [`SyncVerbError::Superseded`], or
+    /// [`SyncVerbError::ReleaseInFlight`], [`SyncVerbError::MoveInFlight`]
+    /// (ask again once the move is named; a removed device gets this until
+    /// it forgets the account), [`SyncVerbError::Superseded`], or
     /// another [`SyncVerbError`].
     pub async fn release_and_remove(&self, vault_id: String) -> Result<SyncRemoval, SyncVerbError> {
         Ok(
@@ -782,6 +801,10 @@ impl SyncService {
     /// removal names, to offer the user.
     ///
     /// # Errors
+    /// [`SyncVerbError::MoveInFlight`] while the account moves to a new fleet
+    /// document (a removed device gets this until it forgets the account),
+    /// [`SyncVerbError::FleetUnread`] while an account is named and
+    /// its fleet document hasn't been read in full (ask again), or another
     /// [`SyncVerbError`].
     pub async fn orphaned_docs(&self) -> Result<Vec<Vec<u8>>, SyncVerbError> {
         let docs = self.inner.orphaned_docs().await?;
@@ -1091,6 +1114,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::NoOtherDevice => Self::NoOtherDevice,
             ks::VerbError::ReleaseUnseen => Self::ReleaseUnseen,
             ks::VerbError::ReleaseInFlight => Self::ReleaseInFlight,
+            ks::VerbError::MoveInFlight => Self::MoveInFlight,
         }
     }
 }

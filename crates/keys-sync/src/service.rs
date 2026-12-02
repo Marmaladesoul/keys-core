@@ -21,6 +21,7 @@ use crate::fleet::{AccountConfig, AccountStatus};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
+use crate::succession::{FleetMove, RemoveDevice, RemoveDeviceError};
 use crate::transport::TransportBinder;
 
 /// What the client wants for one vault, from its registry.
@@ -124,11 +125,12 @@ pub enum VerbError {
     /// of it, so [`SyncService::remove`] is the verb.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
-    /// The account's fleet document hasn't been read in full yet (nothing
-    /// read since launch, or the latest read missed entries), so whether
-    /// it names the vault can't be told. Ask again once it has been read;
+    /// The account's fleet document hasn't been read enough yet (nothing
+    /// read since it was named, the latest read missed entries, or a fleet
+    /// write of this device's isn't in it yet), so what the verb needs from
+    /// it can't be told. Ask again once it has been read;
     /// [`SyncService::remove`] is not the answer to this.
-    #[error("the fleet document hasn't been read in full yet")]
+    #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
@@ -141,6 +143,13 @@ pub enum VerbError {
     /// A release of the vault is already waiting to be heard.
     #[error("a release of the vault is already waiting")]
     ReleaseInFlight,
+    /// The account is already moving to a new fleet document: a removal is
+    /// running or cut short, a move made elsewhere is being followed, or a
+    /// move waits for the client to name it. Nothing cancels a move: a
+    /// removal cut short is finished by asking again with the same device,
+    /// or gives way once a read names another successor.
+    #[error("the account is already moving to a new fleet document")]
+    MoveInFlight,
     /// Another engine call held the vault, so nothing was tried: the change
     /// stays as it was, and can be adopted again later.
     #[error("the vault was busy")]
@@ -246,12 +255,21 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// This device's keys are read when the node binds, on each call here
     /// and on [`SyncHint::ScreenUnlocked`], and nowhere else. A call returns
-    /// once they have been read, so a fleet write may follow at once; if the
-    /// read fails (the identity store locked, say), the keys held stay held
-    /// and the call still returns, with the account named.
+    /// once they have been read and the state file holds the naming, so a
+    /// fleet write may follow at once; if the read fails (the identity store
+    /// locked, say), the keys held stay held and the call still returns,
+    /// with the account named.
+    ///
+    /// Naming the move in [`crate::AccountStatus::moved`] (its document, key
+    /// and identity) takes it up: this device accepts its epoch. Store the
+    /// move only once that returns `Ok`. A move's document named before
+    /// `moved` reports it (while it is still being followed, say) is named
+    /// as a new account, accepting no epoch.
     ///
     /// # Errors
     /// [`VerbError::DocInUse`] if the document is a vault's;
+    /// [`VerbError::StateUnwritable`] if the naming couldn't be written down
+    /// (the account is named regardless: name it again);
     /// [`VerbError::ShutDown`].
     pub async fn set_account(&self, account: Option<AccountConfig>) -> Result<(), VerbError> {
         self.ask(|reply| Input::SetAccount { account, reply }).await
@@ -301,8 +319,15 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
     /// [`VerbError::Unsealable`], [`VerbError::SequenceExhausted`],
     /// [`VerbError::ReleaseInFlight`] (a holding of a vault whose release is
-    /// waiting to be heard: it would take the release's place), or the
-    /// transport's.
+    /// waiting to be heard: it would take the release's place),
+    /// [`VerbError::MoveInFlight`] (the account is moving to a new fleet
+    /// document, or the document read names a successor: write once the move
+    /// is named; a removed device gets this until it forgets the account),
+    /// or the transport's. Of a write that lands in a document the account
+    /// has left (before any read showed the move), following the move
+    /// carries over a holding, an invite or what this device is, where newer
+    /// than its copy in the new document; any other kind reaches the new
+    /// document only if the device that moved the account had read it.
     pub async fn write_fleet(&self, record: FleetRecord) -> Result<(), VerbError> {
         self.ask(|reply| Input::WriteFleet {
             record: Box::new(record),
@@ -398,12 +423,79 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::NotInFleet`],
     /// [`VerbError::NoOtherDevice`], [`VerbError::TooManyRemovals`],
     /// [`VerbError::ReleaseInFlight`], [`VerbError::ReleaseUnseen`],
-    /// [`VerbError::Superseded`] (the vault was removed or moved to another
+    /// [`VerbError::MoveInFlight`] as for [`Self::write_fleet`], [`VerbError::Superseded`] (the vault was removed or moved to another
     /// document meanwhile, or another account was named),
     /// [`VerbError::NodeUnavailable`] (the node was suspended meanwhile), or
     /// the fleet write's.
     pub async fn release_and_remove(&self, vault: VaultId) -> Result<Removal, VerbError> {
         self.ask(|reply| Input::Release { vault, reply }).await
+    }
+
+    /// Removes the device `request.removed` from the account: moves the
+    /// account to a new fleet document under a new key that the removed
+    /// device is never given, re-keying the vaults given and writing off
+    /// the ones the user confirmed ([`crate::succession`]). Planned from the
+    /// latest complete read of the fleet document at the epoch this device
+    /// accepted, so it is refused while the read is incomplete
+    /// ([`VerbError::FleetUnread`]) or out of step.
+    ///
+    /// On `Ok` the removal is done: the old document names the successor
+    /// and the tombstone, and every remaining device follows when it next
+    /// reads it, locked or not. Name the move ([`Self::set_account`]), and
+    /// once that returns `Ok` store its key and document in place of the old
+    /// ones; the account's status carries the same move until it is named. On an error nothing has
+    /// changed for the client; asking again to remove the same device,
+    /// after an error once the new document was written, writes the same
+    /// old document's records again rather than making another.
+    ///
+    /// # Errors
+    /// [`RemoveDeviceError::Refused`] with the plan's reason (nothing
+    /// written to the old document); [`RemoveDeviceError::Verb`] with
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
+    /// [`VerbError::FleetUnread`] (before a complete read, or one holding
+    /// this device's latest fleet write: ask again),
+    /// [`VerbError::MoveInFlight`] (a removal runs, or a move waits to be
+    /// named), [`VerbError::Superseded`]
+    /// (another account was named meanwhile),
+    /// [`VerbError::NodeUnavailable`], or a write's.
+    pub async fn remove_device(
+        &self,
+        request: RemoveDevice,
+    ) -> Result<FleetMove, RemoveDeviceError> {
+        let (reply, answer) = oneshot::channel();
+        self.inputs
+            .send(Input::RemoveDevice {
+                request: Box::new(request),
+                reply,
+            })
+            .map_err(|_| VerbError::ShutDown)?;
+        answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
+    }
+
+    /// Forgets the account on this device, which goes back to being a
+    /// fresh one: unnames it, deletes the fleet documents it holds (the
+    /// named one, the state file's and one being served; those earlier
+    /// moves left behind stay closed in the store) and the core's record of
+    /// them, and gives the node a new author and a new identity
+    /// (stored through the identity store), binding it again, so the device
+    /// can be added to an account again under ids no account has seen (a
+    /// removed device's stay spent). The client deletes the account's keys
+    /// and this device's sync keys itself; vault documents are its list's
+    /// to remove. A move's new document waiting to be named is closed, not
+    /// deleted: other devices may need this device's copy.
+    ///
+    /// Record that the device is leaving before calling, and call again at
+    /// launch until it returns `Ok`: asking again finishes what is left, and
+    /// a crash part way leaves the node under an author its enrolment
+    /// doesn't bind.
+    ///
+    /// # Errors
+    /// [`VerbError::MoveInFlight`] while a removal runs or a move is being
+    /// followed; [`VerbError::NodeUnavailable`] if the node isn't running
+    /// (or the new identity couldn't be stored),
+    /// [`VerbError::StateUnwritable`], or the author's replacement failing.
+    pub async fn forget_account(&self) -> Result<(), VerbError> {
+        self.ask(|reply| Input::ForgetAccount { reply }).await
     }
 
     /// Vouches for `doc` as `vault`'s document on the client's word, as
@@ -513,6 +605,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// loaded, and offer them to the user; nothing deletes them by itself.
     ///
     /// # Errors
+    /// [`VerbError::MoveInFlight`] while the account moves to a new fleet
+    /// document or a read names a successor (its new document may not be
+    /// named yet; a removed device gets this until it forgets the account), [`VerbError::FleetUnread`] while an account is named and
+    /// its fleet document hasn't been read in full (ask again), or another
     /// [`VerbError`].
     pub async fn orphaned_docs(&self) -> Result<Vec<DocId>, VerbError> {
         self.ask(|reply| Input::Orphans { reply }).await

@@ -336,6 +336,10 @@ impl Transport for IrohTransport {
             .collect())
     }
 
+    fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId> {
+        crate::write_ticket_document(ticket).map(DocId)
+    }
+
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {
         self.joined(doc).await?;
         self.node
@@ -488,6 +492,14 @@ impl Transport for IrohTransport {
 
     async fn network_change(&self) {
         self.node.network_change().await;
+    }
+
+    async fn replace_author(&self) -> Result<(), TransportError> {
+        self.up()?;
+        self.node
+            .replace_author()
+            .await
+            .map_err(|e| self.failed("replacing the author", &e))
     }
 
     async fn shutdown(&self) {
