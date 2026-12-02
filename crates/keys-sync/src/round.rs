@@ -95,6 +95,12 @@ pub(crate) struct RoundMemo {
     /// read for it again until it is vouched again or a hint says the file
     /// may have changed.
     pub(crate) publish_mismatch: Option<ContentHash>,
+    /// The copy each device's last accepted head names, for each head
+    /// merged since this device started: what it has merged from that
+    /// device. Kept in memory only: a head accepted before a restart may
+    /// have been merged into a file the engine never saved, so it isn't
+    /// claimed again until that device's next head is merged.
+    pub(crate) merged_copies: BTreeMap<DeviceId, ContentHash>,
 }
 
 impl RoundMemo {
@@ -204,6 +210,10 @@ pub(crate) struct RoundInput<T: Transport> {
     pub(crate) roster: Option<Arc<Roster>>,
     pub(crate) engine: Option<Arc<dyn VaultEngine>>,
     pub(crate) record: VaultRecord,
+    /// The account's latest fleet read signs this document as a vault's at
+    /// its current epoch: it may be published to, as a document this device
+    /// created may.
+    pub(crate) standing: bool,
     pub(crate) memo: RoundMemo,
     /// A merge changed the vault and the engine hasn't saved since.
     pub(crate) hold_publish: bool,
@@ -316,6 +326,7 @@ impl RoundReport {
         author: AuthorId,
         device: DeviceId,
         sequence: u64,
+        copy: ContentHash,
         outcome: IngestOutcome,
         now_ms: u64,
     ) {
@@ -332,6 +343,7 @@ impl RoundReport {
             self.memo.parked.insert(device, sequence);
         } else {
             self.accepted.insert(device, sequence);
+            self.memo.merged_copies.insert(device, copy);
         }
     }
 
@@ -596,6 +608,7 @@ async fn adopt<T: Transport>(
                 pending.author,
                 owner,
                 pending.sequence,
+                pending.change.hash,
                 outcome,
                 input.clock.now_ms(),
             );
@@ -1024,7 +1037,8 @@ fn ingested(
     } = offered;
     match outcome {
         Called::Done(Ok(outcome)) => {
-            report.merged(author, device, head.sequence, outcome, now_ms);
+            let copy_hash = ContentHash(head.head.content_hash);
+            report.merged(author, device, head.sequence, copy_hash, outcome, now_ms);
             let kind = match outcome {
                 IngestOutcome::Merged => ActivityKind::Merged,
                 IngestOutcome::NoChange => ActivityKind::MergedNoChange,
@@ -1032,7 +1046,6 @@ fn ingested(
                     ActivityKind::ConflictsParked
                 }
             };
-            let copy_hash = ContentHash(head.head.content_hash);
             report.line(kind, Some(&device.0), Some(&copy_hash));
             true
         }
@@ -1162,7 +1175,7 @@ async fn publish<T: Transport>(
     report: &mut RoundReport,
 ) {
     let t = &input.tunables;
-    if !input.record.proved && !report.proved {
+    if !input.record.proved && !report.proved && !input.standing {
         report.publish = PublishStatus::AwaitingFirstMerge;
         return;
     }

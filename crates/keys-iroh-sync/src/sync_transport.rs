@@ -478,6 +478,14 @@ impl Transport for IrohTransport {
             .map_err(|e| self.failed("forgetting a peer", &e))
     }
 
+    async fn held_by(&self, peer: NodeId, hash: ContentHash) -> Result<(), TransportError> {
+        let peer = PublicKey::from_bytes(&peer.0).map_err(|_| TransportError::Failed)?;
+        self.node
+            .held_by(peer, iroh_blobs::Hash::from_bytes(hash.0))
+            .await
+            .map_err(|e| self.failed("asking a peer what it holds", &e))
+    }
+
     async fn network_change(&self) {
         self.node.network_change().await;
     }
@@ -591,6 +599,8 @@ mod tests {
 
     /// How long a test waits for something to arrive over loopback.
     const ARRIVAL: Duration = Duration::from_secs(20);
+    /// How long a wait that should still be waiting is watched.
+    const NOTHING_ARRIVES: Duration = Duration::from_secs(2);
 
     const HEAD: &[u8] = b"keys/v1/vault/head";
     const COPY: &[u8] = b"keys/v1/vault/copy";
@@ -723,6 +733,44 @@ mod tests {
         assert_eq!(
             b.transport.fetch(doc, by_a, hash, copy.len() as u64).await,
             Ok(copy)
+        );
+    }
+
+    /// A peer says its store holds a blob only once it does: asked before
+    /// it has fetched the blob, the answer waits; once it has, it comes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_says_it_holds_a_blob_once_it_does() {
+        a_peer_says_it_holds(b"a record's bytes".to_vec()).await;
+    }
+
+    async fn a_peer_says_it_holds(copy: Vec<u8>) {
+        let (a, b, doc) = shared().await;
+        let hash = a
+            .transport
+            .set_entry(doc, COPY.to_vec(), copy.clone())
+            .await
+            .expect("write");
+        until_listed(&b.transport, doc, a.transport.author_id(), COPY, hash).await;
+        let mut asking = std::pin::pin!(a.transport.held_by(b.transport.node_id(), hash));
+        assert!(
+            tokio::time::timeout(NOTHING_ARRIVES, &mut asking)
+                .await
+                .is_err(),
+            "b doesn't hold it yet"
+        );
+        let by_a = EntryRef {
+            author: a.transport.author_id(),
+            key: COPY.to_vec(),
+        };
+        assert_eq!(
+            b.transport.fetch(doc, by_a, hash, copy.len() as u64).await,
+            Ok(copy)
+        );
+        assert_eq!(
+            tokio::time::timeout(ARRIVAL, asking)
+                .await
+                .expect("b to say it holds it"),
+            Ok(())
         );
     }
 

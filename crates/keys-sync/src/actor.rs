@@ -17,15 +17,20 @@
 //! vault sessions, keeping what the client said.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
-use keys_account::fleet::{FleetEntry, FleetRead, FleetRecord as AccountRecord};
+use keys_account::fleet::{
+    FleetEntry, FleetRead, FleetRecord as AccountRecord, Holding, SealedRecord,
+};
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -149,6 +154,22 @@ pub(crate) enum Input<T> {
         vault: VaultId,
         doc: DocId,
         reply: Reply<()>,
+    },
+    Release {
+        vault: VaultId,
+        reply: Reply<Removal>,
+    },
+    /// A release's write finished.
+    ReleaseWritten {
+        vault: VaultId,
+        entry: ContentHash,
+        result: Result<(), VerbError>,
+    },
+    /// `peer` says its store holds a release whole.
+    ReleaseHeld {
+        vault: VaultId,
+        entry: ContentHash,
+        peer: NodeId,
     },
     AdoptKdf {
         vault: VaultId,
@@ -427,6 +448,10 @@ enum Request {
         record: Box<AccountRecord>,
         reply: Reply<()>,
     },
+    Release {
+        vault: VaultId,
+        reply: Reply<Removal>,
+    },
 }
 
 impl Request {
@@ -439,6 +464,9 @@ impl Request {
                 let _ = reply.send(Err(error));
             }
             Self::WriteFleet { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Release { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
             Self::Share { reply, .. } | Self::ShareFleet { reply } => {
@@ -563,6 +591,80 @@ impl Persister {
     }
 }
 
+/// A released holding written to the fleet document, waiting until another
+/// current device says it holds it before the vault is removed.
+struct PendingRelease {
+    /// The vault's document when the release was written: a vault moved to
+    /// another since isn't removed on its word.
+    doc: DocId,
+    /// The vault's id in the fleet: the slot the release holds there, which
+    /// no other holding of this device's may take while it waits.
+    fleet_vault: keys_account::fleet::VaultId,
+    /// The release's content hash: only a device holding this very entry
+    /// counts.
+    entry: ContentHash,
+    phase: ReleasePhase,
+    /// The devices that said they hold it, kept until one of them counts:
+    /// one that isn't a current device by this device's roster now may be
+    /// once a read brings the roster up to date.
+    holders: BTreeSet<NodeId>,
+    reply: Reply<Removal>,
+    /// The task that writes the release and then asks the other devices;
+    /// dropped (so stopped) with the pending release.
+    _task: JoinSet<()>,
+}
+
+enum ReleasePhase {
+    /// The release is being written.
+    Writing,
+    /// Written: the other devices are being asked whether they hold it,
+    /// until `deadline`.
+    Asking { deadline: Instant },
+}
+
+/// A record of this device's sealed for the fleet document, to be written
+/// once its sequence is on disk.
+struct SealedFleetWrite {
+    doc: DocId,
+    sealed: SealedRecord,
+    durable: Pin<Box<dyn Future<Output = bool> + Send>>,
+    timeout: std::time::Duration,
+    /// Ends once the write sealed before this one is done: writes land in
+    /// the order they were sealed, since the document keeps only the last
+    /// write in each of this device's slots, whatever its sequence.
+    after: Option<oneshot::Receiver<()>>,
+    /// Dropped once this write is done, which lets the next one go.
+    _done: oneshot::Sender<()>,
+}
+
+impl SealedFleetWrite {
+    /// The content hash the written entry will name.
+    fn entry(&self) -> ContentHash {
+        ContentHash::of(&self.sealed.value)
+    }
+
+    /// Writes it, once its sequence is on disk.
+    async fn put<T: Transport>(self, transport: Arc<T>) -> Result<(), VerbError> {
+        if let Some(earlier) = self.after {
+            // Done or abandoned, either way it no longer writes.
+            let _ = earlier.await;
+        }
+        if !self.durable.await {
+            return Err(VerbError::StateUnwritable);
+        }
+        fleet::put(transport, self.doc, self.sealed, self.timeout)
+            .await
+            .map_err(write_failed)
+    }
+}
+
+fn write_failed(failure: WriteFailure) -> VerbError {
+    match failure {
+        WriteFailure::Unsealable => VerbError::Unsealable,
+        WriteFailure::Transport(e) => VerbError::Transport(e),
+    }
+}
+
 enum Next<T> {
     Input(Input<T>),
     Event(Option<TransportEvent>),
@@ -608,6 +710,11 @@ struct Actor<B: TransportBinder> {
     /// The pairing (create or join) running for each vault, by number: a
     /// result for any other is let go.
     pairings: BTreeMap<VaultId, u64>,
+    /// Releases written, or being written, and waiting for another device
+    /// to fetch them.
+    releases: BTreeMap<VaultId, PendingRelease>,
+    /// Ends once the last fleet write sealed is done.
+    last_fleet_write: Option<oneshot::Receiver<()>>,
     node_problems: BTreeSet<NodeProblem>,
     network_due: Option<Instant>,
     next_safety_tick: Instant,
@@ -653,6 +760,8 @@ impl<B: TransportBinder> Actor<B> {
             requests: Vec::new(),
             answers: Vec::new(),
             pairings: BTreeMap::new(),
+            releases: BTreeMap::new(),
+            last_fleet_write: None,
             node_problems: BTreeSet::new(),
             network_due: None,
             next_safety_tick,
@@ -832,7 +941,7 @@ impl<B: TransportBinder> Actor<B> {
             Input::Share { reply, .. } | Input::ShareFleet { reply } => {
                 let _ = reply.send(Err(unavailable));
             }
-            Input::Remove { reply, .. } => {
+            Input::Remove { reply, .. } | Input::Release { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             Input::Orphans { reply } => {
@@ -1094,6 +1203,13 @@ impl<B: TransportBinder> Actor<B> {
             }
             Input::Hint(hint) => self.hint(hint),
             Input::Forget { vault, peer } => self.forget(&vault, peer),
+            Input::Release { vault, reply } => self.request(Request::Release { vault, reply }),
+            Input::ReleaseWritten {
+                vault,
+                entry,
+                result,
+            } => self.release_written(&vault, entry, result),
+            Input::ReleaseHeld { vault, entry, peer } => self.release_held(&vault, entry, peer),
             Input::Establish { vault, doc, reply } => {
                 if let Err(e) = self.establish(&vault, doc) {
                     let _ = reply.send(Err(e));
@@ -1260,6 +1376,11 @@ impl<B: TransportBinder> Actor<B> {
             }
             self.account = None;
             self.roster = None;
+            // A release was written to the account it leaves, and is heard
+            // only by that account's devices.
+            for (_, pending) in std::mem::take(&mut self.releases) {
+                let _ = pending.reply.send(Err(VerbError::Superseded));
+            }
             self.mark_all_dirty();
             // With no account named, what was kept stays, held for the
             // document it was kept for, so a client that briefly names none
@@ -1359,6 +1480,8 @@ impl<B: TransportBinder> Actor<B> {
             {
                 record.set_doc(Some(doc));
                 self.state_dirty = true;
+                // What was merged on the old document isn't on this one.
+                self.slot(&w.vault).memo.merged_copies.clear();
             }
             self.slot(&w.vault);
         }
@@ -1620,11 +1743,10 @@ impl<B: TransportBinder> Actor<B> {
         Ok(())
     }
 
-    fn remove(&mut self, vault: &VaultId, reply: Reply<Removal>) {
-        // A pairing still running for the vault lets its document go.
-        self.pairings.remove(vault);
-        let doc = self
-            .desired
+    /// The document `vault` is on, whether or not its sync is switched on:
+    /// the client's list's, else the record's, else the one its slot runs.
+    fn vault_doc(&self, vault: &VaultId) -> Option<DocId> {
+        self.desired
             .as_ref()
             .and_then(|d| d.get(vault))
             .and_then(|w| w.doc)
@@ -1639,7 +1761,29 @@ impl<B: TransportBinder> Actor<B> {
                     | SlotPhase::Removing(doc),
                 ) => Some(doc),
                 _ => None,
-            });
+            })
+    }
+
+    /// Whether `tombstone` is kept already or there is room to keep it,
+    /// with a place held for each other vault whose release waits.
+    fn has_room_for(&self, tombstone: &Tombstone) -> bool {
+        let held = self
+            .releases
+            .keys()
+            .filter(|vault| **vault != tombstone.vault)
+            .count();
+        self.state.tombstones.contains(tombstone)
+            || self.state.tombstones.len() + held < MAX_TOMBSTONES
+    }
+
+    fn remove(&mut self, vault: &VaultId, reply: Reply<Removal>) {
+        // A pairing still running for the vault lets its document go.
+        self.pairings.remove(vault);
+        // So does a release still waiting to be heard.
+        if let Some(pending) = self.releases.remove(vault) {
+            let _ = pending.reply.send(Err(VerbError::Superseded));
+        }
+        let doc = self.vault_doc(vault);
         if let Some(desired) = self.desired.as_mut() {
             desired.remove(vault);
         }
@@ -1657,7 +1801,7 @@ impl<B: TransportBinder> Actor<B> {
             doc,
         };
         if !self.state.tombstones.contains(&tombstone) {
-            if self.state.tombstones.len() >= MAX_TOMBSTONES {
+            if !self.has_room_for(&tombstone) {
                 let _ = reply.send(Err(VerbError::TooManyRemovals));
                 return;
             }
@@ -1687,6 +1831,13 @@ impl<B: TransportBinder> Actor<B> {
         for waiter in self.node_waiters.drain(..) {
             let _ = waiter.send(Err(VerbError::NodeUnavailable(WaitReason::Suspended)));
         }
+        // Nobody can be asked while the node is down; asked again, a
+        // release is written afresh on the node bound next.
+        for (_, pending) in std::mem::take(&mut self.releases) {
+            let _ = pending
+                .reply
+                .send(Err(VerbError::NodeUnavailable(WaitReason::Suspended)));
+        }
         // The next bind reads this device's keys afresh.
         answer_all(std::mem::take(&mut self.keys_waiters));
         self.drop_source = true;
@@ -1709,6 +1860,9 @@ impl<B: TransportBinder> Actor<B> {
             for removal in slot.removals.drain(..) {
                 let _ = removal.send(Ok(Removal::Pending));
             }
+        }
+        for (_, pending) in std::mem::take(&mut self.releases) {
+            let _ = pending.reply.send(Err(VerbError::ShutDown));
         }
         self.snapshot();
         let dir = self.config.state_dir.clone();
@@ -1915,6 +2069,11 @@ impl<B: TransportBinder> Actor<B> {
         if let Some(at) = self.network_due {
             consider(at);
         }
+        for pending in self.releases.values() {
+            if let ReleasePhase::Asking { deadline } = pending.phase {
+                consider(deadline);
+            }
+        }
         if let Node::Waiting { retry_at, .. } = self.node {
             consider(retry_at);
         }
@@ -1950,6 +2109,8 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     fn timer(&mut self, now: Instant) {
+        self.hear_releases();
+        self.expire_releases(now);
         if self.network_due.is_some_and(|at| at <= now) {
             self.network_due = None;
             self.network_changed(now);
@@ -2238,6 +2399,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         let now_ms = self.now_ms();
         let tunables = self.config.tunables.clone();
+        let standing_before = self.standing_docs();
         let Some(account) = self.account.as_mut().filter(|a| a.generation == generation) else {
             return;
         };
@@ -2300,7 +2462,50 @@ impl<B: TransportBinder> Actor<B> {
         if self.roster.as_deref() != Some(&*roster) {
             self.roster = Some(roster);
             self.mark_all_dirty();
+        } else if self.standing_docs() != standing_before {
+            self.mark_all_dirty();
         }
+    }
+
+    /// The documents the account's latest fleet read signs as a vault's at
+    /// its current epoch: each has standing, so this device may publish to
+    /// it before any peer's copy has merged there. Derived from each read,
+    /// never stored: a document an epoch has moved on from loses it.
+    ///
+    /// A read that missed entries (incomplete, or too many to list) gives
+    /// none: an epoch that moved the vault on may be among those missed.
+    ///
+    /// Standing is the document's, not the vault's: the core can't tell
+    /// which of the account's vaults a local vault is, so it trusts the
+    /// client's list to put each vault on its own document, as
+    /// `establish` does.
+    fn standing_docs(&self) -> BTreeSet<DocId> {
+        self.standing().collect()
+    }
+
+    /// Whether `doc` has standing; see [`Self::standing_docs`].
+    fn has_standing(&self, doc: DocId) -> bool {
+        self.standing().any(|standing| standing == doc)
+    }
+
+    fn standing(&self) -> impl Iterator<Item = DocId> + '_ {
+        self.complete_read()
+            .into_iter()
+            .flat_map(|read| read.view.vaults.iter().map(|vault| DocId(vault.doc_id)))
+    }
+
+    /// The account's latest fleet read, unless it missed entries
+    /// (incomplete, or too many to list): what it says of an epoch or the
+    /// roster may be what the missed entries changed.
+    fn complete_read(&self) -> Option<&FleetRead> {
+        self.account
+            .as_ref()
+            .filter(|account| {
+                !account.problems.contains(&AccountProblem::Incomplete)
+                    && !account.problems.contains(&AccountProblem::TooManyEntries)
+            })
+            .and_then(|account| account.read.as_ref())
+            .map(|(read, _)| read.as_ref())
     }
 
     fn account_status(&self) -> AccountStatus {
@@ -2459,13 +2664,7 @@ impl<B: TransportBinder> Actor<B> {
                     return;
                 };
                 tokio::spawn(async move {
-                    let answer =
-                        match tokio::time::timeout(timeout, transport.share_ticket(doc)).await {
-                            Ok(Ok(ticket)) => Ok(ticket),
-                            Ok(Err(e)) => Err(VerbError::Transport(e)),
-                            Err(_) => Err(VerbError::Transport(TransportError::Failed)),
-                        };
-                    let _ = reply.send(answer);
+                    let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
                 });
             }
             Request::Orphans { reply } => {
@@ -2479,14 +2678,10 @@ impl<B: TransportBinder> Actor<B> {
                     .chain(self.fleet_doc())
                     .collect();
                 tokio::spawn(async move {
-                    let answer = match tokio::time::timeout(timeout, transport.list_docs()).await {
-                        Ok(Ok(docs)) => {
-                            Ok(docs.into_iter().filter(|d| !named.contains(d)).collect())
-                        }
-                        Ok(Err(e)) => Err(VerbError::Transport(e)),
-                        Err(_) => Err(VerbError::Transport(TransportError::Failed)),
-                    };
-                    let _ = reply.send(answer);
+                    let docs = answer(timeout, transport.list_docs()).await;
+                    let _ = reply.send(
+                        docs.map(|docs| docs.into_iter().filter(|d| !named.contains(d)).collect()),
+                    );
                 });
             }
             Request::CreateFleet { reply } => {
@@ -2508,7 +2703,8 @@ impl<B: TransportBinder> Actor<B> {
                     let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
                 });
             }
-            Request::WriteFleet { record, reply } => self.write_fleet(transport, *record, reply),
+            Request::WriteFleet { record, reply } => self.write_fleet(transport, &record, reply),
+            Request::Release { vault, reply } => self.release(transport, vault, reply),
         }
     }
 
@@ -2517,44 +2713,284 @@ impl<B: TransportBinder> Actor<B> {
     fn write_fleet(
         &mut self,
         transport: Arc<B::Transport>,
-        record: AccountRecord,
+        record: &AccountRecord,
         reply: Reply<()>,
     ) {
-        let Some(config) = self.account.as_ref().map(|a| a.config.clone()) else {
-            let _ = reply.send(Err(VerbError::NoAccount));
+        self.drop_abandoned_releases();
+        if let AccountRecord::Holding(holding) = record
+            && self
+                .releases
+                .values()
+                .any(|pending| pending.fleet_vault == holding.vault_id)
+        {
+            let _ = reply.send(Err(VerbError::ReleaseInFlight));
             return;
+        }
+        let write = match self.seal_fleet(record) {
+            Ok(sealed) => sealed.put(transport),
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
         };
-        let Some((_, device)) = self.enrolled() else {
-            let _ = reply.send(Err(VerbError::NotEnrolled));
-            return;
-        };
-        let now_micros = self.config.clock.now_micros();
-        let Some(fleet_record) = self.state.fleet.as_mut().filter(|f| f.doc == config.doc) else {
-            let _ = reply.send(Err(VerbError::NoAccount));
-            return;
-        };
-        let Some(sequence) = fleet::next(fleet_record.last_sequence, now_micros) else {
-            let _ = reply.send(Err(VerbError::SequenceExhausted));
-            return;
-        };
-        fleet_record.last_sequence = Some(sequence);
-        // The sequence is on disk before the write starts, so no two
-        // records of this device's ever share one.
-        let durable = self.made_durable();
-        let timeout = self.config.tunables.transport_call_timeout;
         tokio::spawn(async move {
-            let result = if durable.await {
-                fleet::write(transport, config, device, sequence, record, timeout)
-                    .await
-                    .map_err(|failure| match failure {
-                        WriteFailure::Unsealable => VerbError::Unsealable,
-                        WriteFailure::Transport(e) => VerbError::Transport(e),
-                    })
-            } else {
-                Err(VerbError::StateUnwritable)
-            };
-            let _ = reply.send(result);
+            let _ = reply.send(write.await);
         });
+    }
+
+    /// Writes this device's released holding of `vault` to the fleet
+    /// document and waits for another current device to hold it; see
+    /// [`crate::SyncService::release_and_remove`].
+    fn release(&mut self, transport: Arc<B::Transport>, vault: VaultId, reply: Reply<Removal>) {
+        self.drop_abandoned_releases();
+        if self.releases.contains_key(&vault) {
+            let _ = reply.send(Err(VerbError::ReleaseInFlight));
+            return;
+        }
+        let vault_key = vault.clone();
+        let write = match self.seal_release(&vault) {
+            Ok(write) => write,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let (doc, fleet_vault, peers, write) = write;
+        let entry = write.entry();
+        let me = self.me.clone();
+        let retry = self.config.tunables.release_ask_retry;
+        let mut task = JoinSet::new();
+        task.spawn(async move {
+            let result = write.put(Arc::clone(&transport)).await;
+            let written = result.is_ok();
+            Self::send(
+                &me,
+                Input::ReleaseWritten {
+                    vault: vault.clone(),
+                    entry,
+                    result,
+                },
+            );
+            if written {
+                ask_holders(&transport, peers, entry, retry, |peer| {
+                    let vault = vault.clone();
+                    Self::send(&me, Input::ReleaseHeld { vault, entry, peer });
+                })
+                .await;
+            }
+        });
+        self.releases.insert(
+            vault_key,
+            PendingRelease {
+                doc,
+                fleet_vault,
+                entry,
+                phase: ReleasePhase::Writing,
+                holders: BTreeSet::new(),
+                reply,
+                _task: task,
+            },
+        );
+    }
+
+    /// The released holding of `vault`'s current epoch, sealed: the epoch
+    /// the account's latest complete fleet read signs on the vault's
+    /// document, its sync switched on or off. With the document it was sealed for, the vault's id
+    /// in the fleet, and the other current devices to ask.
+    fn seal_release(
+        &mut self,
+        vault: &VaultId,
+    ) -> Result<
+        (
+            DocId,
+            keys_account::fleet::VaultId,
+            Vec<NodeId>,
+            SealedFleetWrite,
+        ),
+        VerbError,
+    > {
+        let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        self.account.as_ref().ok_or(VerbError::NoAccount)?;
+        let doc = self.vault_doc(vault).ok_or(VerbError::NoDoc)?;
+        let read = self.complete_read().ok_or(VerbError::FleetUnread)?;
+        let epoch = read
+            .view
+            .vaults
+            .iter()
+            .find(|v| v.doc_id == doc.0)
+            .ok_or(VerbError::NotInFleet)?;
+        let peers: Vec<NodeId> = self.other_endpoints(&device).into_iter().collect();
+        if peers.is_empty() {
+            return Err(VerbError::NoOtherDevice);
+        }
+        // Refused now rather than once the release is heard, where it can
+        // be: a release no removal follows leaves the fleet saying this
+        // device let go.
+        if !self.has_room_for(&Tombstone {
+            vault: vault.clone(),
+            doc,
+        }) {
+            return Err(VerbError::TooManyRemovals);
+        }
+        let fleet_vault = epoch.vault_id;
+        let release = AccountRecord::Holding(Holding {
+            vault_id: epoch.vault_id,
+            epoch: epoch.epoch,
+            doc_id: epoch.doc_id,
+            has_secrets: false,
+            own_head: None,
+            peer_heads: Vec::new(),
+            released: true,
+        });
+        Ok((doc, fleet_vault, peers, self.seal_fleet(&release)?))
+    }
+
+    /// The endpoints of the account's current devices other than `me`, by
+    /// the roster the latest fleet read gave.
+    fn other_endpoints(&self, me: &DeviceSyncKeys) -> BTreeSet<NodeId> {
+        let me = me.signing_public_key();
+        self.roster
+            .as_deref()
+            .map(|roster| {
+                roster
+                    .devices()
+                    .iter()
+                    .filter(|device| device.device_id() != me)
+                    .map(|device| NodeId(device.endpoint_id()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn release_written(
+        &mut self,
+        vault: &VaultId,
+        entry: ContentHash,
+        result: Result<(), VerbError>,
+    ) {
+        let Some(pending) = self.releases.get_mut(vault).filter(|p| p.entry == entry) else {
+            return;
+        };
+        if let Err(e) = result {
+            if let Some(pending) = self.releases.remove(vault) {
+                let _ = pending.reply.send(Err(e));
+            }
+            return;
+        }
+        pending.phase = ReleasePhase::Asking {
+            deadline: Instant::now() + self.config.tunables.release_seen_deadline,
+        };
+    }
+
+    /// `peer` says its store holds the release `entry` of `vault` whole.
+    fn release_held(&mut self, vault: &VaultId, entry: ContentHash, peer: NodeId) {
+        let Some(pending) = self
+            .releases
+            .get_mut(vault)
+            .filter(|p| p.entry == entry && matches!(p.phase, ReleasePhase::Asking { .. }))
+        else {
+            return;
+        };
+        pending.holders.insert(peer);
+        self.hear_releases();
+    }
+
+    /// Each release a current device other than this one says it holds
+    /// has been heard. Checked as answers come and on every pass, so an
+    /// answer from a device the roster names only after a later read
+    /// counts once it does.
+    fn hear_releases(&mut self) {
+        let Some((_, device)) = self.enrolled() else {
+            return;
+        };
+        let current = self.other_endpoints(&device);
+        let heard: Vec<VaultId> = self
+            .releases
+            .iter()
+            .filter(|(_, p)| p.holders.iter().any(|holder| current.contains(holder)))
+            .map(|(vault, _)| vault.clone())
+            .collect();
+        for vault in heard {
+            self.finish_release(&vault);
+        }
+    }
+
+    /// The release of `vault` was heard: remove the vault, unless it has
+    /// moved to another document since (switching its sync off isn't a
+    /// move).
+    fn finish_release(&mut self, vault: &VaultId) {
+        let Some(pending) = self.releases.remove(vault) else {
+            return;
+        };
+        // A caller that stopped waiting isn't told the vault went, so it
+        // doesn't go: the client still syncs it, with the release standing
+        // until the client writes a fresh holding.
+        if pending.reply.is_closed() {
+            return;
+        }
+        if self.vault_doc(vault) == Some(pending.doc) {
+            self.remove(vault, pending.reply);
+        } else {
+            let _ = pending.reply.send(Err(VerbError::Superseded));
+        }
+    }
+
+    /// Forgets each release whose caller stopped waiting: it removes
+    /// nothing now, and holds no place against a fresh holding or release.
+    fn drop_abandoned_releases(&mut self) {
+        self.releases
+            .retain(|_, pending| !pending.reply.is_closed());
+    }
+
+    /// Releases no other device held in time give up; nothing is
+    /// removed.
+    fn expire_releases(&mut self, now: Instant) {
+        let expired: Vec<VaultId> = self
+            .releases
+            .iter()
+            .filter(
+                |(_, p)| matches!(p.phase, ReleasePhase::Asking { deadline } if deadline <= now),
+            )
+            .map(|(vault, _)| vault.clone())
+            .collect();
+        for vault in expired {
+            if let Some(pending) = self.releases.remove(&vault) {
+                let _ = pending.reply.send(Err(VerbError::ReleaseUnseen));
+            }
+        }
+    }
+
+    /// Seals `record` as this device's at its next sequence in the fleet
+    /// document, and records that sequence. The sequence is on disk before
+    /// the write starts, so no two records of this device's ever share one.
+    fn seal_fleet(&mut self, record: &AccountRecord) -> Result<SealedFleetWrite, VerbError> {
+        let config = self
+            .account
+            .as_ref()
+            .map(|a| a.config.clone())
+            .ok_or(VerbError::NoAccount)?;
+        let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        let now_micros = self.config.clock.now_micros();
+        let fleet_record = self
+            .state
+            .fleet
+            .as_mut()
+            .filter(|f| f.doc == config.doc)
+            .ok_or(VerbError::NoAccount)?;
+        let sequence = fleet::next(fleet_record.last_sequence, now_micros)
+            .ok_or(VerbError::SequenceExhausted)?;
+        fleet_record.last_sequence = Some(sequence);
+        let durable = Box::pin(self.made_durable());
+        let sealed = fleet::seal(&config, &device, sequence, record).map_err(write_failed)?;
+        let (done, next) = oneshot::channel();
+        Ok(SealedFleetWrite {
+            doc: config.doc,
+            sealed,
+            durable,
+            timeout: self.config.tunables.transport_call_timeout,
+            after: self.last_fleet_write.replace(next),
+            _done: done,
+        })
     }
 
     /// Writes the state as it is now; resolves to whether it reached the
@@ -2822,6 +3258,7 @@ impl<B: TransportBinder> Actor<B> {
             return;
         };
         let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
+        let standing = self.has_standing(doc);
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
         let latest_vouch = attached.map_or_else(Arc::default, |a| Arc::clone(&a.latest_vouch));
@@ -2847,6 +3284,7 @@ impl<B: TransportBinder> Actor<B> {
             roster: self.roster.clone(),
             engine,
             record,
+            standing,
             memo,
             hold_publish,
             latest_vouch,
@@ -3260,6 +3698,20 @@ impl<B: TransportBinder> Actor<B> {
             problems,
             last_round_ok_at_ms: slot.last_round_ok_at_ms,
             last_merged_at_ms: slot.last_merged_at_ms,
+            own_copy: record.and_then(|r| r.own_head.as_ref()).map(|own| own.copy),
+            // Nothing is claimed while a merge waits for the engine's save.
+            merged_copies: slot.hold.is_none().then(|| {
+                slot.memo
+                    .merged_copies
+                    .iter()
+                    .filter(|(device, _)| {
+                        self.roster.as_deref().is_some_and(|roster| {
+                            roster.devices().iter().any(|d| d.device_id() == device.0)
+                        })
+                    })
+                    .map(|(device, copy)| (*device, *copy))
+                    .collect()
+            }),
         }
     }
 }
@@ -3272,6 +3724,35 @@ fn signing_key(device: Option<&DeviceSyncKeys>) -> Option<[u8; PUBLIC_KEY_BYTES]
 fn answer_all(waiters: Vec<Reply<()>>) {
     for waiter in waiters {
         let _ = waiter.send(Ok(()));
+    }
+}
+
+/// Asks each of `peers` whether its store holds `entry` whole, asking a
+/// peer again `retry` after it couldn't be reached or stopped answering,
+/// and calls `held` with each that says it does, as it says so; whether it
+/// counts is the caller's to judge. Runs until every peer has said so, so
+/// the caller bounds it.
+async fn ask_holders<T: Transport>(
+    transport: &Arc<T>,
+    peers: Vec<NodeId>,
+    entry: ContentHash,
+    retry: std::time::Duration,
+    held: impl Fn(NodeId),
+) {
+    let mut asking = JoinSet::new();
+    for peer in peers {
+        let transport = Arc::clone(transport);
+        asking.spawn(async move {
+            while transport.held_by(peer, entry).await.is_err() {
+                tokio::time::sleep(retry).await;
+            }
+            peer
+        });
+    }
+    while let Some(answer) = asking.join_next().await {
+        if let Ok(peer) = answer {
+            held(peer);
+        }
     }
 }
 

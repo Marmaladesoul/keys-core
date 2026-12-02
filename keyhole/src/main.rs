@@ -1372,6 +1372,14 @@ enum Command {
         /// In a pairing, the new device shows the code.
         #[arg(long)]
         flipped: bool,
+        /// Sign the vault's document into the account's index as its first
+        /// epoch.
+        #[arg(long)]
+        index_vault: bool,
+        /// Let the vault go once it runs and the fleet indexes it, then
+        /// delete the copy and end the run.
+        #[arg(long)]
+        release: bool,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -1631,6 +1639,8 @@ async fn main() -> Result<()> {
             name,
             add_device,
             flipped,
+            index_vault,
+            release,
         } => {
             let source = match (new_account, join_account, name) {
                 (Some(name), _, _) => sync_account::AccountSource::Create { name },
@@ -1659,6 +1669,8 @@ async fn main() -> Result<()> {
                 diagnostic_log,
                 password,
                 keyfile,
+                index_vault,
+                release,
             })
             .await?;
         }

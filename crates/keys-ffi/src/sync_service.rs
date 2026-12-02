@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::account::DeviceSyncKeys;
 use crate::engine::Engine;
+use crate::fleet::PeerHead;
 use crate::sync_engine::SyncVaultEngine;
 
 // ---------------------------------------------------------------------------
@@ -324,6 +325,15 @@ pub struct VaultSyncStatus {
     pub problems: Vec<SyncProblem>,
     pub last_round_ok_at_ms: Option<u64>,
     pub last_merged_at_ms: Option<u64>,
+    /// The copy this device's own head names, once it has published one:
+    /// a holding's `own_head`.
+    pub own_copy: Option<Vec<u8>>,
+    /// What this device has merged from each current device since it
+    /// started, ascending by device id: a holding's `peer_heads`. A device
+    /// is missing until a head of its is merged in this run (after a
+    /// restart, until it publishes again). `None` while a merge waits for
+    /// the engine to save it: write no holding from it then.
+    pub merged_copies: Option<Vec<PeerHead>>,
 }
 
 /// Where the node is.
@@ -477,6 +487,25 @@ pub enum SyncVerbError {
     Unsealable,
     #[error("this device has no fleet sequence left")]
     SequenceExhausted,
+    /// The account's latest fleet read, a complete one, names no vault on
+    /// this vault's document; use `remove`.
+    #[error("the fleet document names no vault on this document")]
+    NotInFleet,
+    /// The account's fleet hasn't been read in full yet, so whether it
+    /// indexes the vault can't be told: ask again later, never fall back
+    /// to `remove`.
+    #[error("the fleet document hasn't been read in full yet")]
+    FleetUnread,
+    /// The account has no other current device to hear a release.
+    #[error("no other device is in the account")]
+    NoOtherDevice,
+    /// No other device said it holds the release in time; nothing was removed,
+    /// so keep the copy. The vault keeps syncing.
+    #[error("no other device has the release yet")]
+    ReleaseUnseen,
+    /// A release of the vault is already waiting to be heard.
+    #[error("a release of the vault is already waiting")]
+    ReleaseInFlight,
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +667,42 @@ impl SyncService {
             ks::Removal::Done => SyncRemoval::Done,
             ks::Removal::Pending => SyncRemoval::Pending,
         })
+    }
+
+    /// Lets the vault go from this device, telling the account first. It
+    /// writes this device's released holding of the vault's current epoch
+    /// to the fleet document and waits until another current device says
+    /// its store holds it whole. Only then does it remove the vault as
+    /// `remove` does. Delete the vault's copy only once this returns `Ok`.
+    /// On any error nothing was removed. Each call writes the release
+    /// afresh, so asking again after `ReleaseUnseen` waits for a device to
+    /// hold the new one.
+    ///
+    /// While it waits, `write_fleet` refuses a holding of the vault
+    /// (`ReleaseInFlight`); after `Ok`, write none again. If the call is
+    /// cancelled (before the removal began), or fails once the release may
+    /// be written (`ReleaseUnseen`, `Superseded`, `NodeUnavailable`, a
+    /// transport timeout), the vault keeps syncing: write a fresh holding to
+    /// say this device still has it.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index
+    /// (use `remove`), [`SyncVerbError::FleetUnread`] before the fleet has
+    /// been read in full (ask again; not `remove`), [`SyncVerbError::NoOtherDevice`],
+    /// [`SyncVerbError::TooManyRemovals`], [`SyncVerbError::ReleaseUnseen`],
+    /// [`SyncVerbError::ReleaseInFlight`], [`SyncVerbError::Superseded`], or
+    /// another [`SyncVerbError`].
+    pub async fn release_and_remove(&self, vault_id: String) -> Result<SyncRemoval, SyncVerbError> {
+        Ok(
+            match self
+                .inner
+                .release_and_remove(self::vault_id(vault_id)?)
+                .await?
+            {
+                ks::Removal::Done => SyncRemoval::Done,
+                ks::Removal::Pending => SyncRemoval::Pending,
+            },
+        )
     }
 
     /// Vouches for `doc_id` as the vault's document on the client's word,
@@ -1021,6 +1086,11 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::NotEnrolled => Self::NotEnrolled,
             ks::VerbError::Unsealable => Self::Unsealable,
             ks::VerbError::SequenceExhausted => Self::SequenceExhausted,
+            ks::VerbError::NotInFleet => Self::NotInFleet,
+            ks::VerbError::FleetUnread => Self::FleetUnread,
+            ks::VerbError::NoOtherDevice => Self::NoOtherDevice,
+            ks::VerbError::ReleaseUnseen => Self::ReleaseUnseen,
+            ks::VerbError::ReleaseInFlight => Self::ReleaseInFlight,
         }
     }
 }
@@ -1125,6 +1195,16 @@ impl From<ks::VaultSyncStatus> for VaultSyncStatus {
             problems: s.problems.into_iter().map(Into::into).collect(),
             last_round_ok_at_ms: s.last_round_ok_at_ms,
             last_merged_at_ms: s.last_merged_at_ms,
+            own_copy: s.own_copy.map(|copy| copy.0.to_vec()),
+            merged_copies: s.merged_copies.map(|copies| {
+                copies
+                    .into_iter()
+                    .map(|(device, copy)| PeerHead {
+                        device_id: device.0.to_vec(),
+                        head_hash: copy.0.to_vec(),
+                    })
+                    .collect()
+            }),
         }
     }
 }

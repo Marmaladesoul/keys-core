@@ -924,6 +924,43 @@ impl IrohNode {
             .await?)
     }
 
+    /// Waits until `peer`'s blob store holds the whole of `hash`, asking
+    /// the peer itself: an `observe` request over the blobs protocol. The
+    /// first answer says which parts of the blob the peer's store has
+    /// verified, and each later one what changed since; folded together
+    /// they say what it holds now. Resolves once that is the whole blob. An error says the peer couldn't be dialled or stopped
+    /// answering first; nothing bounds the wait otherwise, so the caller
+    /// does.
+    ///
+    /// Nothing about the peer is trusted beyond its answer: it says what it
+    /// holds, as a holding does.
+    pub(crate) async fn held_by(&self, peer: PublicKey, hash: iroh_blobs::Hash) -> Result<()> {
+        let connection = self
+            .endpoint
+            .connect(peer, BLOBS_ALPN)
+            .await
+            .context("dialling a peer's blob store")
+            .map_err(SyncError::from)?;
+        let mut answers = std::pin::pin!(
+            self.blobs_store
+                .remote()
+                .observe(connection, iroh_blobs::protocol::ObserveRequest::new(hash))
+        );
+        let mut held = iroh_blobs::api::proto::Bitfield::empty();
+        while let Some(answer) = answers.next().await {
+            let change = answer
+                .context("reading a peer's blob store")
+                .map_err(SyncError::from)?;
+            held.update(&change);
+            if held.is_complete() {
+                return Ok(());
+            }
+        }
+        Err(SyncError::Generic(
+            "the peer's blob store stopped answering".to_owned(),
+        ))
+    }
+
     /// The fetch behind [`Self::fetch_blob_with_deadline`] and
     /// [`Self::fetch_checked_blob`]; `reach` says which entries may name the
     /// hash for a request to go to the doc's peers, and what caps it.

@@ -333,6 +333,16 @@ pub trait Transport: Send + Sync + 'static {
         max_bytes: u64,
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + Send;
 
+    /// Resolves once `peer` says its store holds the whole of content
+    /// `hash`, asking the peer itself and waiting while it doesn't yet. An
+    /// error says the peer couldn't be reached or stopped answering first;
+    /// it may be asked again. Unbounded otherwise: the caller bounds it.
+    fn held_by(
+        &self,
+        peer: NodeId,
+        hash: ContentHash,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send;
+
     /// Writes `value` under `key` with this node's author, returning its
     /// content hash.
     fn set_entry(
