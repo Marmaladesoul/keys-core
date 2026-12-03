@@ -14,8 +14,9 @@
 //! each vault it syncs that the account indexes, this device seals itself
 //! its secrets there and says what it holds, so a removal of it re-keys the
 //! vault. It returns each such vault's id in the account, to keep and name
-//! as above, and the vaults whose keyfile or ticket it couldn't have now,
-//! to ask again for. It seals to no other device.
+//! as above, the vaults whose keyfile or ticket it couldn't have now, to
+//! ask again for, and those whose key factors the key store can't give, for
+//! the user to see to. It seals to no other device.
 //!
 //! **A removal re-keys a vault only for a device that has taken part.** A
 //! device that syncs an indexed vault but hasn't been unlocked since it was
@@ -25,7 +26,7 @@
 //! keyfile. Before a removal, a client offers to re-key every indexed vault
 //! this device holds that the removed device may have synced, not only
 //! those `vaults_to_rekey` names. If `take_part` neither returns nor lists
-//! as `later` a vault the client keeps an id for, offer to index it again
+//! as `later` or `unusable` a vault the client keeps an id for, offer to index it again
 //! (user-present): the index may have lost it (a move carried over a read
 //! from before it was indexed). Indexing again keeps the id the list
 //! names, and is refused where the vault isn't the index's to write.
@@ -118,6 +119,11 @@ pub struct SyncTakenPart {
     /// or document ticket this device couldn't have now: nothing was
     /// written for it; ask again.
     pub later: Vec<String>,
+    /// Each vault (by the client's id) the account indexes that the key
+    /// store has no key for, or whose keyfile it can't read
+    /// ([`SyncVerbError::KeyFactorsUnusable`]): nothing was written for it,
+    /// and asking again won't help until the user sees to it.
+    pub unusable: Vec<String>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -136,7 +142,9 @@ impl SyncService {
     /// [`SyncVerbError::IndexRefused`] with the reason (nothing written);
     /// [`SyncVerbError::KeyfileRequired`] for a vault that opens without a
     /// keyfile; [`SyncVerbError::KeyUnavailable`] if the key store can't
-    /// give its keyfile now (ask again); [`SyncVerbError::NoDoc`]
+    /// give its keyfile now (ask again);
+    /// [`SyncVerbError::KeyFactorsUnusable`] if it has no key for the vault
+    /// or can't read its keyfile; [`SyncVerbError::NoDoc`]
     /// unless the list syncs the vault on a document the core holds it on;
     /// [`SyncVerbError::FleetUnread`] before a complete read holding this
     /// device's latest fleet write (ask again);
@@ -167,8 +175,10 @@ impl SyncService {
     /// with its id in the account, to keep and name in the list
     /// ([`SyncTakenPart::indexed`]), and each whose keyfile (from the key
     /// store) or document ticket it couldn't have now
-    /// ([`SyncTakenPart::later`]; ask again), the others going ahead. Left
-    /// out of both: a vault the account doesn't index there (or not by the
+    /// ([`SyncTakenPart::later`]; ask again), and each the key store has no
+    /// key for or whose keyfile it can't read ([`SyncTakenPart::unusable`];
+    /// the user's to see to), the others going ahead. Left out of all
+    /// three: a vault the account doesn't index there (or not by the
     /// id the list names), one that opens without a keyfile, one whose
     /// keyfile key differs from one sealed to this device there
     /// ([`SyncIndexRefused::KeyfileDiffers`] from `index_vault`), one this
@@ -200,11 +210,16 @@ impl SyncService {
                     fleet_vault_id: vault.fleet_vault.to_vec(),
                 })
                 .collect(),
-            later: taken
-                .later
-                .into_iter()
-                .map(|vault| vault.as_str().to_owned())
-                .collect(),
+            later: client_ids(taken.later),
+            unusable: client_ids(taken.unusable),
         })
     }
+}
+
+/// The client's ids of `vaults`.
+fn client_ids(vaults: Vec<ks::VaultId>) -> Vec<String> {
+    vaults
+        .into_iter()
+        .map(|vault| vault.as_str().to_owned())
+        .collect()
 }

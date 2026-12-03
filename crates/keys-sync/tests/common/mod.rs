@@ -199,6 +199,8 @@ pub struct Faults {
     pub hang_list_all: AtomicBool,
     /// Writes wait while set.
     pub hang_set_entry: AtomicBool,
+    /// Ticket shares wait while set.
+    pub hang_share_ticket: AtomicBool,
     /// Listings of unknown writers say there are too many while set, as a
     /// document flooded with them does.
     pub flooded: AtomicBool,
@@ -691,6 +693,7 @@ impl Transport for FakeTransport {
     }
 
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {
+        hang_while(&self.faults.hang_share_ticket).await;
         self.up()?;
         Ok(ticket_for(doc))
     }
@@ -929,8 +932,8 @@ pub struct FakeKeys {
     pub hang: AtomicBool,
     /// The vaults' keyfile key, if they open with a keyfile.
     pub keyfile_key: Mutex<Option<[u8; KEYFILE_KEY_BYTES]>>,
-    /// Vaults whose keyfile key can't be had now.
-    pub keyfile_locked: Mutex<BTreeSet<VaultId>>,
+    /// Vaults whose keyfile key the provider refuses, and how.
+    pub keyfile_refused: Mutex<BTreeMap<VaultId, KeyError>>,
 }
 
 impl Default for FakeKeys {
@@ -940,7 +943,7 @@ impl Default for FakeKeys {
             asked: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
             keyfile_key: Mutex::new(None),
-            keyfile_locked: Mutex::new(BTreeSet::new()),
+            keyfile_refused: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -963,8 +966,8 @@ impl VaultKeyProvider for FakeKeys {
         vault: &VaultId,
     ) -> Result<Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>, KeyError> {
         (*lock(&self.answer))?;
-        if lock(&self.keyfile_locked).contains(vault) {
-            return Err(KeyError::Locked);
+        if let Some(refused) = lock(&self.keyfile_refused).get(vault) {
+            return Err(*refused);
         }
         Ok((*lock(&self.keyfile_key)).map(Zeroizing::new))
     }

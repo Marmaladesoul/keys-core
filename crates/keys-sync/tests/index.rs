@@ -8,8 +8,8 @@ use common::{FakeNet, Pair, SETTLE, also_syncing, pair, syncing, tunables, until
 use keys_account::fleet::{FleetVault, IndexRefused, MemberState, VaultId as FleetVaultId};
 use keys_pairing::AccountKeys;
 use keys_sync::{
-    IndexVault, IndexVaultError, IndexedVault, TakePart, TakenPart, VaultId, VaultSyncWanted,
-    VerbError,
+    IndexVault, IndexVaultError, IndexedVault, KeyError, TakePart, TakenPart, VaultId,
+    VaultSyncWanted, VerbError,
 };
 
 const KEYFILE_KEY: [u8; 32] = [0x5a; 32];
@@ -33,6 +33,7 @@ fn taken(indexed: Vec<IndexedVault>) -> TakenPart {
     TakenPart {
         indexed,
         later: vec![],
+        unusable: vec![],
     }
 }
 
@@ -170,6 +171,23 @@ async fn indexing_is_refused_where_it_would_mislead() {
         Err(IndexVaultError::Verb(VerbError::KeyfileRequired))
     );
     with_keyfile(&p);
+    // A key store that can't give the keyfile now is asked again; one with
+    // no key for the vault needs the user.
+    for (refused, error) in [
+        (KeyError::Locked, VerbError::KeyUnavailable),
+        (KeyError::NotFound, VerbError::KeyFactorsUnusable),
+    ] {
+        p.a.keys
+            .keyfile_refused
+            .lock()
+            .expect("lock")
+            .insert(v.clone(), refused);
+        assert_eq!(
+            once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+            Err(IndexVaultError::Verb(error))
+        );
+    }
+    p.a.keys.keyfile_refused.lock().expect("lock").clear();
     // A vault the list doesn't sync has no document to index.
     assert_eq!(
         p.a.service
@@ -370,7 +388,7 @@ async fn taking_part_leaves_out_a_vault_that_opens_without_a_keyfile() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_vault_whose_keyfile_key_cant_be_had_now_waits_while_the_others_take_part() {
+async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let (v, w) = (vault("v"), vault("w"));
@@ -388,21 +406,33 @@ async fn a_vault_whose_keyfile_key_cant_be_had_now_waits_while_the_others_take_p
     })
     .await;
 
-    // b's key store can't give v's keyfile key now: w goes ahead, v waits.
-    p.b.keys
-        .keyfile_locked
-        .lock()
-        .expect("lock")
-        .insert(v.clone());
+    // b's key store can't give v's keyfile key now: w goes ahead, v waits
+    // to be asked again.
+    let refuse = |refused: KeyError| {
+        p.b.keys
+            .keyfile_refused
+            .lock()
+            .expect("lock")
+            .insert(v.clone(), refused);
+    };
+    let only_w = |later: Vec<VaultId>, unusable: Vec<VaultId>| TakenPart {
+        indexed: vec![IndexedVault {
+            vault: w.clone(),
+            fleet_vault: w_id,
+        }],
+        later,
+        unusable,
+    };
+    refuse(KeyError::Locked);
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
-        Ok(TakenPart {
-            indexed: vec![IndexedVault {
-                vault: w.clone(),
-                fleet_vault: w_id,
-            }],
-            later: vec![v.clone()],
-        })
+        Ok(only_w(vec![v.clone()], vec![]))
+    );
+    // One with no key saved for it waits for the user instead.
+    refuse(KeyError::NotFound);
+    assert_eq!(
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
+        Ok(only_w(vec![], vec![v.clone()]))
     );
     let b_id = p.db.id().0;
     until("a to read b as a member of w", || {
@@ -412,7 +442,7 @@ async fn a_vault_whose_keyfile_key_cant_be_had_now_waits_while_the_others_take_p
     assert!(!indexed(&p.a, v_id).expect("indexed").may_hold(&b_id));
 
     // Asked again with it to hand, v takes its part too.
-    p.b.keys.keyfile_locked.lock().expect("lock").clear();
+    p.b.keys.keyfile_refused.lock().expect("lock").clear();
     let mut both = once_read(|| p.b.service.take_part(take_part_request(&p)))
         .await
         .expect("took part");
@@ -435,4 +465,69 @@ async fn a_vault_whose_keyfile_key_cant_be_had_now_waits_while_the_others_take_p
         indexed(&p.a, v_id).is_some_and(|vault| vault.may_hold(&b_id))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_renamed_while_its_ticket_is_fetched_is_left_alone() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    with_keyfile(&p);
+    let own_take_part = || TakePart {
+        vault_key: p.da.vault_key(),
+    };
+    // A complete read first, so the verbs below get to their ticket.
+    assert_eq!(
+        once_read(|| p.a.service.take_part(own_take_part())).await,
+        Ok(taken(vec![]))
+    );
+    let hang = |hung: bool| {
+        p.a.faults()
+            .hang_share_ticket
+            .store(hung, std::sync::atomic::Ordering::SeqCst);
+    };
+    let other: FleetVaultId = [0xee; 16];
+
+    // Indexing: the list names the vault by another id meanwhile.
+    hang(true);
+    let indexing = p.a.service.index_vault(index_request(&p, &v));
+    let renaming = async {
+        tokio::time::sleep(SETTLE).await;
+        naming(&p.a, &v, doc, other).await;
+        hang(false);
+    };
+    let (indexed_meanwhile, ()) = tokio::join!(indexing, renaming);
+    assert_eq!(
+        indexed_meanwhile,
+        Err(IndexVaultError::Verb(VerbError::Superseded))
+    );
+    tokio::time::sleep(SETTLE).await;
+    let read = p.a.service.account_status().read.expect("read");
+    assert_eq!(read.view.vaults, Vec::new());
+
+    // Taking part: indexed under the id the list names, then renamed.
+    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
+        .await
+        .expect("indexed");
+    assert_eq!(fleet_vault, other);
+    assert_eq!(
+        once_read(|| p.a.service.take_part(own_take_part())).await,
+        Ok(taken(vec![IndexedVault {
+            vault: v.clone(),
+            fleet_vault,
+        }]))
+    );
+    let before = net.hashes_by(p.fleet, p.da.author);
+    hang(true);
+    let taking_part = p.a.service.take_part(own_take_part());
+    let renaming = async {
+        tokio::time::sleep(SETTLE).await;
+        naming(&p.a, &v, doc, [0xdd; 16]).await;
+        hang(false);
+    };
+    let (taken_meanwhile, ()) = tokio::join!(taking_part, renaming);
+    assert_eq!(taken_meanwhile, Ok(taken(vec![])));
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(net.hashes_by(p.fleet, p.da.author), before);
 }

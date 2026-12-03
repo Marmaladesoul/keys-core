@@ -474,6 +474,10 @@ pub enum SyncVerbError {
     VaultLocked,
     #[error("the vault's key isn't available")]
     KeyUnavailable,
+    /// The key store has no key saved for the vault, or can't read its
+    /// keyfile: asking again won't help until the user sees to it.
+    #[error("the vault's key factors can't be used")]
+    KeyFactorsUnusable,
     /// The vault opens without a keyfile, and only a vault with one is
     /// indexed: add a keyfile to the vault first.
     #[error("the vault has no keyfile")]
@@ -1148,6 +1152,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::NoSuchKdfChange => Self::NoSuchKdfChange,
             ks::VerbError::VaultLocked => Self::VaultLocked,
             ks::VerbError::KeyUnavailable => Self::KeyUnavailable,
+            ks::VerbError::KeyFactorsUnusable => Self::KeyFactorsUnusable,
             ks::VerbError::KeyfileRequired => Self::KeyfileRequired,
             ks::VerbError::NotRunning => Self::NotRunning,
             ks::VerbError::AdoptRefused(k) => Self::AdoptRefused { kind: k.into() },

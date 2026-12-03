@@ -457,6 +457,10 @@ async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
             for vault in &taken.indexed {
                 name(serve, service, &vault.fleet_vault_id).await?;
             }
+            if !taken.unusable.is_empty() {
+                println!("serve: taking part refused (KeyFactorsUnusable)");
+                return Ok(true);
+            }
             if !taken.later.is_empty() {
                 return Ok(false);
             }

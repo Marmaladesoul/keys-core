@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use super::{Actor, Input, Reply, SealedFleetWrite, answer};
 use crate::foreign::{Called, Gate, Trait};
-use crate::host::VaultKeyProvider;
+use crate::host::{KeyError, VaultKeyProvider};
 use crate::ids::{DocId, VaultId};
 use crate::index::{IndexVault, IndexVaultError, IndexedVault, KeyfileKey, TakePart, TakenPart};
 use crate::service::VerbError;
@@ -184,13 +184,19 @@ impl<B: TransportBinder> Actor<B> {
         tokio::spawn(async move {
             let mut held = Vec::with_capacity(indexed.len());
             // A vault whose keyfile key or ticket can't be had now waits
-            // for the next ask; the others go ahead.
+            // for the next ask, one whose key factors can't be used waits
+            // for the user; the others go ahead.
             let mut later = Vec::new();
+            let mut unusable = Vec::new();
             for (vault, doc) in indexed {
                 // A vault that opens without a keyfile can't be a member.
                 let keyfile_key = match keys.of(&vault).await {
                     Ok(Some(key)) => key,
                     Ok(None) => continue,
+                    Err(VerbError::KeyFactorsUnusable) => {
+                        unusable.push(vault);
+                        continue;
+                    }
                     Err(_) => {
                         later.push(vault);
                         continue;
@@ -212,6 +218,7 @@ impl<B: TransportBinder> Actor<B> {
                     request: Box::new(request),
                     held,
                     later,
+                    unusable,
                     reply,
                 },
             );
@@ -224,6 +231,7 @@ impl<B: TransportBinder> Actor<B> {
         request: &TakePart,
         held_vaults: &[HeldToTake],
         later: Vec<VaultId>,
+        unusable: Vec<VaultId>,
         reply: Reply<TakenPart>,
     ) {
         let planned = (|| {
@@ -279,7 +287,11 @@ impl<B: TransportBinder> Actor<B> {
             Ok((transport, writes, indexed)) => {
                 tokio::spawn(async move {
                     let written = put_all(&transport, writes).await;
-                    let _ = reply.send(written.map(|()| TakenPart { indexed, later }));
+                    let _ = reply.send(written.map(|()| TakenPart {
+                        indexed,
+                        later,
+                        unusable,
+                    }));
                 });
             }
             Err(e) => {
@@ -415,9 +427,13 @@ impl KeyfileKeys {
             .await
         {
             Called::Done(Ok(key)) => Ok(key),
-            Called::Done(Err(_)) | Called::TimedOut | Called::Busy | Called::Panicked => {
-                Err(VerbError::KeyUnavailable)
+            Called::Done(Err(KeyError::NotFound | KeyError::Failed(_))) => {
+                Err(VerbError::KeyFactorsUnusable)
             }
+            Called::Done(Err(KeyError::Locked))
+            | Called::TimedOut
+            | Called::Busy
+            | Called::Panicked => Err(VerbError::KeyUnavailable),
         }
     }
 }

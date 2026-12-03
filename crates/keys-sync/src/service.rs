@@ -104,6 +104,10 @@ pub enum VerbError {
     /// The vault's key isn't available now.
     #[error("the vault's key isn't available")]
     KeyUnavailable,
+    /// The key provider has no key saved for the vault, or can't read its
+    /// keyfile: asking again won't help until the user sees to it.
+    #[error("the vault's key factors can't be used")]
+    KeyFactorsUnusable,
     /// The vault opens without a keyfile, and only a vault with one is
     /// indexed: its members are given the keyfile's key.
     #[error("the vault has no keyfile")]
@@ -504,7 +508,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`IndexVaultError::Refused`] with the reason (nothing written);
     /// [`IndexVaultError::Verb`] with [`VerbError::KeyfileRequired`] for a
     /// vault that opens without a keyfile, [`VerbError::KeyUnavailable`] if
-    /// the key provider can't give its keyfile now, [`VerbError::NoDoc`] unless the list
+    /// the key provider can't give its keyfile now (ask again),
+    /// [`VerbError::KeyFactorsUnusable`] if it has no key for the vault or
+    /// can't read its keyfile, [`VerbError::NoDoc`] unless the list
     /// syncs the vault on a document the core holds it on,
     /// [`VerbError::FleetUnread`] before a complete read holding this
     /// device's latest fleet write (ask again), [`VerbError::MoveInFlight`],
@@ -530,10 +536,12 @@ impl<B: TransportBinder> SyncService<B> {
     /// at the current epoch, unless it already has, and writes its holding,
     /// unless it says the same already. Returns each such vault with its id
     /// in the account ([`TakenPart::indexed`]), to keep and name as for
-    /// [`Self::index_vault`], and each whose keyfile key (from the key
+    /// [`Self::index_vault`], each whose keyfile key (from the key
     /// provider) or document ticket it couldn't have now
-    /// ([`TakenPart::later`]; ask again), the others going ahead. Left
-    /// out of both: a vault the account doesn't index there (or not by
+    /// ([`TakenPart::later`]; ask again), and each whose key factors the
+    /// key provider has none of or can't read ([`TakenPart::unusable`];
+    /// the user's to see to), the others going ahead. Left out of all
+    /// three: a vault the account doesn't index there (or not by
     /// the id the list names), one that opens without a keyfile, one whose
     /// keyfile key differs from one sealed to this device there (its
     /// keyfile changed without a re-key), one this device is letting go,

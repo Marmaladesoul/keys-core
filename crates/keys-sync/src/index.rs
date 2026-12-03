@@ -77,7 +77,7 @@ pub struct IndexedVault {
 }
 
 /// What taking part did: the vaults this device took its part in, and
-/// those it couldn't now.
+/// those it couldn't.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakenPart {
     /// Each vault the account indexes that this device took its part in
@@ -87,6 +87,11 @@ pub struct TakenPart {
     /// this device couldn't have now: nothing was written for it; ask
     /// again.
     pub later: Vec<VaultId>,
+    /// Each vault the account indexes whose key factors the key provider
+    /// has none of or can't read ([`VerbError::KeyFactorsUnusable`]):
+    /// nothing was written for it, and asking again won't help until the
+    /// user sees to it.
+    pub unusable: Vec<VaultId>,
 }
 
 /// Why indexing didn't finish.
