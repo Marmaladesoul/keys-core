@@ -65,7 +65,7 @@ fn fixture() -> &'static Fixture {
         let alice = DeviceKeys::generate().expect("scripted random");
         let bob = DeviceKeys::generate().expect("scripted random");
         let carol = DeviceKeys::generate().expect("scripted random");
-        let epoch = EpochBinding::from(&VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH));
+        let epoch = EpochBinding::from(&VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH, None));
         let sealer = enrol(&alice);
         let secrets = VaultSecrets::seal(
             &sealer,

@@ -154,7 +154,13 @@ fn fixture() -> &'static Fixture {
             FleetRecord::Tombstone(
                 Tombstone::sign(&account, &carol.public_keys().signing).expect("usable id"),
             ),
-            FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, VAULT_EPOCH)),
+            FleetRecord::VaultEpoch(VaultEpoch::sign(
+                &account,
+                &VAULT,
+                &VAULT_DOC,
+                VAULT_EPOCH,
+                None,
+            )),
             FleetRecord::PersonPin(
                 PersonPin::sign(
                     &account,
