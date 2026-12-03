@@ -30,6 +30,7 @@ mod removal;
 mod sync_account;
 mod sync_engine;
 mod sync_index;
+mod sync_rekey;
 mod sync_service;
 mod sync_succession;
 mod test_vault;
@@ -111,6 +112,7 @@ pub use sync_account::{
     SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,
 };
 pub use sync_index::{SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
+pub use sync_rekey::SyncRekeyRefused;
 pub use sync_service::{
     SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,
     SyncIdentityStore, SyncIngestOutcome, SyncMergeFailure, SyncMergeStatus, SyncNodePhase,

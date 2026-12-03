@@ -548,6 +548,11 @@ pub enum SyncVerbError {
     IndexRefused {
         reason: crate::sync_index::SyncIndexRefused,
     },
+    /// A re-key can't be taken up as asked.
+    #[error("taking up the re-key was refused: {reason:?}")]
+    RekeyRefused {
+        reason: crate::sync_rekey::SyncRekeyRefused,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,6 +1177,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::ReleaseUnseen => Self::ReleaseUnseen,
             ks::VerbError::ReleaseInFlight => Self::ReleaseInFlight,
             ks::VerbError::MoveInFlight => Self::MoveInFlight,
+            ks::VerbError::Rekey(refused) => refused.into(),
         }
     }
 }

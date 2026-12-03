@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use keys_account::Roster;
 use keys_account::fleet::FleetRecord;
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
 
 use crate::actor::{self, Input};
 use crate::board::Board;
@@ -23,6 +25,7 @@ use crate::fleet::{AccountConfig, AccountStatus};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, IndexVaultError, TakePart, TakenPart};
+use crate::rekey::{RekeyRefused, RekeyedVault};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{FleetMove, RemoveDevice, RemoveDeviceError};
 use crate::transport::TransportBinder;
@@ -176,6 +179,9 @@ pub enum VerbError {
     /// The service has shut down.
     #[error("the sync service has shut down")]
     ShutDown,
+    /// A re-key can't be taken up as asked ([`crate::rekey`]).
+    #[error(transparent)]
+    Rekey(#[from] RekeyRefused),
 }
 
 /// How a removal went.
@@ -555,6 +561,55 @@ impl<B: TransportBinder> SyncService<B> {
     /// ticket), or a write's.
     pub async fn take_part(&self, request: TakePart) -> Result<TakenPart, VerbError> {
         self.ask(|reply| Input::TakePart {
+            request: Box::new(request),
+            reply,
+        })
+        .await
+    }
+
+    /// The key of the new keyfile a re-key of `request.vault` sealed to
+    /// this device ([`crate::rekey`]), from the latest complete read. The
+    /// key is itself a keyfile the vault opens with: change this device's
+    /// copy of the vault to it, keeping the password, and give it to the
+    /// key provider, then [`Self::take_up_rekey`]. Ask once
+    /// [`crate::PublishStatus::MovedOn`] says the account moved the vault.
+    ///
+    /// # Errors
+    /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
+    /// [`RekeyRefused::NotSealedHere`], [`RekeyRefused::SealersDisagree`]),
+    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
+    /// device isn't a current device).
+    pub async fn rekeyed_keyfile(
+        &self,
+        request: RekeyedVault,
+    ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, VerbError> {
+        self.ask(|reply| Input::RekeyedKeyfile {
+            request: Box::new(request),
+            reply,
+        })
+        .await
+    }
+
+    /// Takes up a re-key of `request.vault` ([`crate::rekey`]): once the
+    /// key provider gives the key [`Self::rekeyed_keyfile`] gives, joins the
+    /// vault's new document with the ticket sealed to this device there and
+    /// switches the vault to it, letting go of the old one. The client
+    /// records the document it returns, as for [`Self::join`], then calls
+    /// [`Self::take_part`]. Asked again after the vault switched, it is
+    /// refused [`RekeyRefused::NotMovedOn`]: there is nothing left to take
+    /// up.
+    ///
+    /// # Errors
+    /// [`VerbError::Rekey`] (as for [`Self::rekeyed_keyfile`], and
+    /// [`RekeyRefused::KeyfileNotRekeyed`] while the key provider gives
+    /// another key or none), [`VerbError::KeyUnavailable`] (ask again),
+    /// [`VerbError::KeyFactorsUnusable`], [`VerbError::FleetUnread`] (ask
+    /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
+    /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`],
+    /// [`VerbError::PairingInFlight`], or a join's.
+    pub async fn take_up_rekey(&self, request: RekeyedVault) -> Result<DocId, VerbError> {
+        self.ask(|reply| Input::TakeUpRekey {
             request: Box::new(request),
             reply,
         })

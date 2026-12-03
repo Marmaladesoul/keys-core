@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
 use keys_account::fleet::{
-    FleetEntry, FleetRead, FleetRecord as AccountRecord, Holding, SealedRecord,
+    FleetEntry, FleetRead, FleetRecord as AccountRecord, FleetVault, Holding, SealedRecord,
     VaultId as FleetVaultId,
 };
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
@@ -49,6 +49,7 @@ use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
 use crate::redact;
+use crate::rekey::RekeyedVault;
 use crate::round::{
     self, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport,
 };
@@ -69,6 +70,7 @@ use crate::transport::{
 
 mod indexing;
 mod moving;
+mod rekey;
 
 use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
@@ -137,6 +139,23 @@ pub(crate) enum Input<T> {
         held: Vec<HeldToTake>,
         left_out: Box<TakenPart>,
         reply: Reply<TakenPart>,
+    },
+    /// The new keyfile's key a re-key sealed to this device.
+    RekeyedKeyfile {
+        request: Box<RekeyedVault>,
+        reply: Reply<KeyfileKey>,
+    },
+    /// This device takes up a re-key of a vault.
+    TakeUpRekey {
+        request: Box<RekeyedVault>,
+        reply: Reply<DocId>,
+    },
+    /// The key provider's keyfile key for a vault whose re-key is being
+    /// taken up (`None`: it opens without one).
+    RekeyKeyfile {
+        request: Box<RekeyedVault>,
+        keyfile_key: Option<KeyfileKey>,
+        reply: Reply<DocId>,
     },
     /// A removal's new document is written, or the removal failed.
     RemovalNewDoc {
@@ -1032,6 +1051,7 @@ impl<B: TransportBinder> Actor<B> {
         match input {
             Input::Create { reply, .. }
             | Input::Join { reply, .. }
+            | Input::TakeUpRekey { reply, .. }
             | Input::CreateFleet { reply }
             | Input::JoinFleet { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
@@ -1057,6 +1077,9 @@ impl<B: TransportBinder> Actor<B> {
                 let _ = reply.send(Err(unavailable.into()));
             }
             Input::TakePart { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::RekeyedKeyfile { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             input => return Some(input),
@@ -1262,6 +1285,13 @@ impl<B: TransportBinder> Actor<B> {
                 left_out,
                 reply,
             } => self.take_part_tickets(&request, &held, *left_out, reply),
+            Input::RekeyedKeyfile { request, reply } => self.rekeyed_keyfile(&request, reply),
+            Input::TakeUpRekey { request, reply } => self.take_up_rekey(*request, reply),
+            Input::RekeyKeyfile {
+                request,
+                keyfile_key,
+                reply,
+            } => self.rekey_keyfile(&request, keyfile_key.as_ref(), reply),
             Input::RemovalNewDoc {
                 token,
                 node_generation,
@@ -2720,18 +2750,25 @@ impl<B: TransportBinder> Actor<B> {
     /// read. From the latest read, complete or not: an account-signed epoch
     /// elsewhere is enough to stop, and one a read missed only delays it.
     fn moved_on(&self, vault: &VaultId, doc: DocId) -> bool {
-        let Some(fleet_vault) = self.wanted_fleet_vault(vault) else {
-            return false;
-        };
         self.account
             .as_ref()
             .and_then(|account| account.read.as_ref())
-            .is_some_and(|(read, _)| {
-                read.view
-                    .vaults
-                    .iter()
-                    .any(|v| v.vault_id == fleet_vault && DocId(v.doc_id) != doc)
-            })
+            .is_some_and(|(read, _)| self.indexed_elsewhere(read, vault, doc).is_some())
+    }
+
+    /// The vault `read` indexes, by the id the client's list names `vault`
+    /// by, on a document other than `doc`.
+    fn indexed_elsewhere<'r>(
+        &self,
+        read: &'r FleetRead,
+        vault: &VaultId,
+        doc: DocId,
+    ) -> Option<&'r FleetVault> {
+        let named = self.wanted_fleet_vault(vault)?;
+        read.view
+            .vaults
+            .iter()
+            .find(|v| v.vault_id == named && DocId(v.doc_id) != doc)
     }
 
     fn standing(&self) -> impl Iterator<Item = (FleetVaultId, DocId)> + '_ {

@@ -79,6 +79,7 @@ pub mod host;
 pub mod ids;
 pub mod index;
 pub mod redact;
+pub mod rekey;
 mod round;
 pub mod service;
 pub mod state_file;
@@ -98,6 +99,7 @@ pub use host::{
 };
 pub use ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId, VaultIdError};
 pub use index::{IndexVault, IndexVaultError, IndexedVault, TakePart, TakenPart};
+pub use rekey::{RekeyRefused, RekeyedVault};
 pub use service::{Removal, SyncHint, SyncService, VaultSyncWanted, VerbError};
 pub use status::{
     FileProblem, MergeFailure, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerKdfChange,

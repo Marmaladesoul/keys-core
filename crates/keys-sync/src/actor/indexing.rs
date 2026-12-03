@@ -334,7 +334,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// What asks the key provider for vaults' keyfile keys, off the actor.
-    fn keyfile_keys(&self) -> KeyfileKeys {
+    pub(super) fn keyfile_keys(&self) -> KeyfileKeys {
         KeyfileKeys {
             keys: Arc::clone(&self.host.keys),
             gate: self.gate.clone(),
@@ -357,7 +357,7 @@ impl<B: TransportBinder> Actor<B> {
 
     /// The document the client's list syncs `vault` on, if the core holds
     /// it there.
-    fn synced_doc(&self, vault: &VaultId) -> Option<DocId> {
+    pub(super) fn synced_doc(&self, vault: &VaultId) -> Option<DocId> {
         self.wanted_doc(vault)
             .filter(|doc| self.state.vaults.get(vault).and_then(|r| r.doc) == Some(*doc))
     }
@@ -383,7 +383,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// This device's enrolment, as a current device in `read`.
-    fn enrolment_in(&self, read: &FleetRead) -> Option<DeviceEnrolment> {
+    pub(super) fn enrolment_in(&self, read: &FleetRead) -> Option<DeviceEnrolment> {
         let (_, device) = self.enrolled()?;
         let me = device.signing_public_key();
         read.view
@@ -432,7 +432,7 @@ fn indexed_as(read: &FleetRead, doc: DocId) -> Option<FleetVaultId> {
 
 /// Asks the key provider for vaults' keyfile keys, through the gate that
 /// bounds every call out of the core.
-struct KeyfileKeys {
+pub(super) struct KeyfileKeys {
     keys: Arc<dyn VaultKeyProvider>,
     gate: Gate,
     timeout: std::time::Duration,
@@ -440,7 +440,7 @@ struct KeyfileKeys {
 
 impl KeyfileKeys {
     /// `vault`'s keyfile key, or `None` if it opens without a keyfile.
-    async fn of(&self, vault: &VaultId) -> Result<Option<KeyfileKey>, VerbError> {
+    pub(super) async fn of(&self, vault: &VaultId) -> Result<Option<KeyfileKey>, VerbError> {
         let keys = Arc::clone(&self.keys);
         let asked = vault.clone();
         match self
