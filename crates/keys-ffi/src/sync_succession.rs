@@ -158,6 +158,9 @@ pub enum SyncRemovalRefused {
     /// This device may not hold a vault it re-keys, or isn't among the
     /// members chosen for it.
     NotHeldByRemover { vault_id: Vec<u8> },
+    /// A vault's move to its new document isn't proven by the document it
+    /// is at: this device's copy of that document doesn't sign for it.
+    MoveUnproven { vault_id: Vec<u8> },
     /// A vault's epoch can go no higher: write it off and add it again.
     VaultEpochExhausted { vault_id: Vec<u8> },
     /// A re-keyed vault's chosen member isn't a remaining device.
@@ -206,6 +209,9 @@ impl From<RemovalRefused> for SyncVerbError {
                 vault_id: id.to_vec(),
             },
             RemovalRefused::NotHeldByRemover(id) => R::NotHeldByRemover {
+                vault_id: id.to_vec(),
+            },
+            RemovalRefused::MoveUnproven(id) => R::MoveUnproven {
                 vault_id: id.to_vec(),
             },
             RemovalRefused::VaultEpochExhausted(id) => R::VaultEpochExhausted {

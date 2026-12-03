@@ -107,6 +107,6 @@ pub use status::{
 };
 pub use succession::{FleetMove, RekeyedVaultInput, RemoveDevice, RemoveDeviceError};
 pub use transport::{
-    DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, Transport,
-    TransportBinder, TransportError, TransportEvent, Writers,
+    DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, RekeyProofMessage,
+    Transport, TransportBinder, TransportError, TransportEvent, Writers,
 };

@@ -188,6 +188,11 @@ pub enum AccountFfiError {
     /// holds, and stays a member of it.
     #[error("the device running the removal doesn't hold a vault it re-keys")]
     RemovalNotHeldByRemover,
+    /// A re-keyed vault's `current_ticket` isn't the write ticket of the
+    /// document the account indexes the vault at, so it can't prove the
+    /// move to the members.
+    #[error("a re-keyed vault's current ticket isn't for the document it is at")]
+    RemovalMoveUnproven,
     /// Seals or carried members in the read name vaults whose epoch records
     /// haven't arrived ([`crate::FleetSuccession::unindexed_vaults`]): read
     /// again, and if they never arrive, the user writes them off by name.

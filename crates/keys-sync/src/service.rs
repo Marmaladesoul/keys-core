@@ -579,12 +579,11 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
-    /// [`RekeyRefused::NotSealedHere`], [`RekeyRefused::SealerNotHeld`],
+    /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`],
     /// [`RekeyRefused::SealersDisagree`]), [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] (also if this device isn't a current
-    /// device), [`VerbError::NodeUnavailable`], [`VerbError::Transport`]
-    /// (listing the old document's marks; ask again).
+    /// device), [`VerbError::NodeUnavailable`].
     pub async fn rekeyed_keyfile(
         &self,
         request: RekeyedVault,
@@ -612,8 +611,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::KeyFactorsUnusable`], [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`],
-    /// [`VerbError::Transport`], [`VerbError::PairingInFlight`], or a
-    /// join's.
+    /// [`VerbError::PairingInFlight`], or a join's.
     pub async fn take_up_rekey(&self, request: RekeyedVault) -> Result<DocId, VerbError> {
         self.ask(|reply| Input::TakeUpRekey {
             request: Box::new(request),

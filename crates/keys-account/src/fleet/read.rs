@@ -244,6 +244,16 @@ pub enum KeyfileKeyRefused {
 }
 
 impl FleetVault {
+    /// Whether the vault moved to its epoch's document from `doc` on the
+    /// word of a holder there: the epoch carries `doc`'s proof of the move,
+    /// signed with its write secret ([`RekeyProof`]).
+    #[must_use]
+    pub fn move_proven_from(&self, doc: &[u8; DOC_ID_BYTES]) -> bool {
+        self.moved_from.is_some_and(|proof| {
+            proof.from_doc == *doc && proof.proves(&self.vault_id, &self.doc_id)
+        })
+    }
+
     /// Whether `device` may hold this vault's secrets: it is one of the
     /// [`holders`](Self::holders) at the vault's epoch, or was sealed them
     /// above it. What removing it re-keys.

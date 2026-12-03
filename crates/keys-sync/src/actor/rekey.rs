@@ -98,15 +98,22 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The vault `read` indexes, by the id the client's list names `vault`
-    /// by, on a document other than the one the list syncs it on.
+    /// by, on a document other than the one the list syncs it on, moved
+    /// there on the word of a holder of that one: its epoch carries the
+    /// proof, signed with the synced document's write secret.
     fn rekey_in<'r>(
         &self,
         read: &'r FleetRead,
         vault: &VaultId,
     ) -> Result<&'r FleetVault, RekeyRefused> {
         let doc = self.synced_doc(vault).ok_or(RekeyRefused::NotMovedOn)?;
-        self.indexed_elsewhere(read, vault, doc)
-            .ok_or(RekeyRefused::NotMovedOn)
+        let moved = self
+            .indexed_elsewhere(read, vault, doc)
+            .ok_or(RekeyRefused::NotMovedOn)?;
+        if !moved.move_proven_from(&doc.0) {
+            return Err(RekeyRefused::MoveUnproven);
+        }
+        Ok(moved)
     }
 
     /// [`VerbError::NodeUnavailable`] while the node isn't running: the

@@ -52,12 +52,12 @@ pub enum SyncRekeyRefused {
     /// document its sealer hasn't carried the seal into yet (ask again once
     /// the account has changed).
     NotSealedHere,
-    /// What opens at the new epoch was sealed only by devices that haven't
-    /// marked the vault's old document for it, as the device that re-keys
-    /// does: the re-key isn't taken, and the vault stays moved on. The mark
-    /// syncs with that document, so ask again once it has synced; a re-key
-    /// sealed by hand, with no mark, is never taken.
-    SealerNotHeld,
+    /// The account's move of the vault carries no proof signed by the
+    /// document this device syncs it on, as the device that re-keys always
+    /// gives: the re-key isn't taken, and the vault stays moved on. A device
+    /// that skipped an earlier re-key of the vault is refused this way too;
+    /// the user pairs the vault there again.
+    MoveUnproven,
     /// Two of the new epoch's sealers sealed this device different keyfile
     /// keys, so neither is taken.
     SealersDisagree,
@@ -73,7 +73,7 @@ impl From<ks::RekeyRefused> for SyncVerbError {
         let reason = match refused {
             ks::RekeyRefused::NotMovedOn => R::NotMovedOn,
             ks::RekeyRefused::NotSealedHere => R::NotSealedHere,
-            ks::RekeyRefused::SealerNotHeld => R::SealerNotHeld,
+            ks::RekeyRefused::MoveUnproven => R::MoveUnproven,
             ks::RekeyRefused::SealersDisagree => R::SealersDisagree,
             ks::RekeyRefused::KeyfileNotRekeyed => R::KeyfileNotRekeyed,
         };

@@ -32,44 +32,19 @@
 //! so both verbs refuse it ([`RekeyRefused::NotSealedHere`]).
 //!
 //! Whoever holds the account identity key can sign an epoch, so the epoch
-//! alone doesn't say a holder of the vault re-keyed it. The device that
-//! re-keys marks the vault's old document under its own author with a
-//! hash of the new document ([`rekey_mark`]), and a member takes a re-key
-//! only from a sealer that is itself or that left that mark there: writing
-//! to the old document takes its ticket, which the fleet gives only the
-//! vault's holders.
+//! alone doesn't say a holder of the vault moved it. The device that
+//! re-keys signs the move (the vault and its new document) with the write
+//! secret of the document the vault is at, and the epoch carries that proof
+//! ([`keys_account::fleet::RekeyProof`]). A member takes a re-key only if the
+//! proof is the document it syncs the vault on: the fleet gives that
+//! document's write secret only to the vault's holders.
 
 use std::fmt;
 use std::sync::Arc;
 
 use keys_pairing::DeviceVaultKey;
 
-use crate::ids::{ContentHash, DocId, VaultId};
-
-/// The key a re-key's mark goes under on the vault's old document.
-pub const REKEY_MARK_KEY: &[u8] = b"keys/v1/vault/rekey-mark";
-
-/// The keys a take-up lists on the old document: only the mark's.
-pub(crate) const REKEY_MARK_KEYS: &[&[u8]] = &[REKEY_MARK_KEY];
-
-/// The domain the mark's hash is derived in.
-const REKEY_MARK_CONTEXT: &str = "keys v1 vault rekey mark";
-
-/// What a re-key marks the vault's old document with: a hash of the new
-/// document, never its id, since the removed device may still read the old
-/// one and a document's id is what it takes to ask for its entries.
-#[must_use]
-pub fn rekey_mark(new_doc: DocId) -> [u8; 32] {
-    blake3::derive_key(REKEY_MARK_CONTEXT, &new_doc.0)
-}
-
-/// The content hash an entry carrying [`rekey_mark`] for `new_doc` names,
-/// so a mark is checked without fetching it.
-pub(crate) fn rekey_mark_hash(new_doc: DocId) -> ContentHash {
-    ContentHash::of(&rekey_mark(new_doc))
-}
-
-const _: () = assert!(REKEY_MARK_KEY.len() <= keys_account::statement::MAX_ENTRY_KEY_BYTES);
+use crate::ids::VaultId;
 
 /// What taking up a re-key takes: the vault, and this device's vault key
 /// (the app is unlocked).
@@ -99,15 +74,14 @@ pub enum RekeyRefused {
     /// document its sealer hasn't carried the seal into yet.
     #[error("nothing sealed to this device at the vault's new epoch opens")]
     NotSealedHere,
-    /// What opens at the new epoch was sealed only by devices that haven't
-    /// marked the document this one syncs the vault on for this re-key, as
-    /// the device that re-keys does: anyone with the account identity key
-    /// can sign an epoch, so a re-key is taken only from a holder. The mark
-    /// syncs with that document, so one that hasn't reached this device yet
-    /// may still: ask again once the document has synced. A re-key sealed
-    /// by hand, with no mark, never is.
-    #[error("the re-key was sealed only by devices not known to hold the vault")]
-    SealerNotHeld,
+    /// The account's move of the vault carries no proof signed by the
+    /// document this device syncs it on: anyone with the account identity
+    /// key can sign an epoch, so a move is taken only on a holder's word.
+    /// The device that re-keys always proves its move; a move from a
+    /// document this device has yet to take up a re-key to (it skipped an
+    /// earlier one) is refused this way too, and the vault is paired again.
+    #[error("the vault's move isn't proven by the document it syncs on here")]
+    MoveUnproven,
     /// Two of the new epoch's sealers sealed this device different keyfile
     /// keys, so neither is taken.
     #[error("the new epoch's sealers sealed this device different keyfile keys")]

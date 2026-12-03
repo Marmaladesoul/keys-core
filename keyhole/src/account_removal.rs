@@ -625,6 +625,7 @@ async fn rekey(
     read: &FleetReadResult,
     removed: &[u8],
     written_off: &[Vec<u8>],
+    held: &[HeldVaultInput],
 ) -> Result<Vec<RekeyedVaultInput>> {
     let mut rekeyed = Vec::new();
     for vault_id in read.succession.vaults_to_rekey(removed.to_vec())? {
@@ -636,9 +637,11 @@ async fn rekey(
             .iter()
             .find(|v| v.vault_id == vault_id)
             .context("a vault to re-key that isn't in the read")?;
+        let current_ticket = current_ticket(held, &vault_id)?;
         let doc = me.node.create_doc().await?;
         rekeyed.push(RekeyedVaultInput {
             vault_id,
+            current_ticket,
             ticket: me.node.share_doc(doc, true).await?.into_bytes(),
             keyfile: generate_keyfile()?,
             members: current
@@ -694,12 +697,12 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
         .map(|name| Ok(vault_by_name(name)?.id.to_vec()))
         .collect::<Result<Vec<_>>>()?;
 
-    let rekeyed = rekey(&me, &old_read, &removed_id, &written_off).await?;
+    let held_before = held(dir)?;
+    let rekeyed = rekey(&me, &old_read, &removed_id, &written_off, &held_before).await?;
 
     let new_key = FleetKey::generate()?;
     let new_doc = me.node.create_doc().await?;
     let new_ticket = me.node.share_doc(new_doc.clone(), true).await?;
-    let held_before = held(dir)?;
     let rekeyed_held = RekeyedHeld::of(&rekeyed);
     let plan = match old_read.succession.plan_removal(
         read_epoch(dir)?,
@@ -781,6 +784,7 @@ async fn rekey_for(
     vault_ids: &BTreeSet<Vec<u8>>,
     remaining: &[&str],
     names: &Names,
+    held: &[HeldVaultInput],
 ) -> Result<Vec<RekeyedVaultInput>> {
     let mut rekeyed = Vec::new();
     for vault_id in vault_ids {
@@ -790,6 +794,7 @@ async fn rekey_for(
             .context("a vault to re-key this script doesn't know")?;
         let doc = me.node.create_doc().await?;
         rekeyed.push(RekeyedVaultInput {
+            current_ticket: current_ticket(held, vault_id)?,
             vault_id: vault_id.clone(),
             ticket: me.node.share_doc(doc, true).await?.into_bytes(),
             keyfile: generate_keyfile()?,
@@ -802,6 +807,15 @@ async fn rekey_for(
         });
     }
     Ok(rekeyed)
+}
+
+/// The write ticket of the document this device holds `vault_id` at, which
+/// signs its move.
+fn current_ticket(held: &[HeldVaultInput], vault_id: &[u8]) -> Result<Vec<u8>> {
+    held.iter()
+        .find(|vault| vault.vault_id == vault_id)
+        .map(|vault| vault.ticket.clone())
+        .context("a vault to re-key isn't held here; switch it onto this device first")
 }
 
 /// The re-keyed vaults' tickets and keyfiles, kept from the plan's inputs
@@ -899,7 +913,7 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     }
     let mut remaining: Vec<&str> = options.keep.iter().map(String::as_str).collect();
     remaining.push(who);
-    let rekeyed = rekey_for(&me, &to_rekey, &remaining, &names).await?;
+    let rekeyed = rekey_for(&me, &to_rekey, &remaining, &names, &held_before).await?;
     let rekeyed_held = RekeyedHeld::of(&rekeyed);
 
     // A run stopped part way isn't resumed here (the plan's unit tests

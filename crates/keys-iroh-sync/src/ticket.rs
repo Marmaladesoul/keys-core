@@ -1,6 +1,28 @@
 //! What a document ticket gives access to.
 
 use iroh_docs::{Capability, DocTicket};
+use keys_pairing::keys::SIGNATURE_BYTES;
+use keys_sync::RekeyProofMessage;
+
+/// `message` signed with the write secret `ticket` gives, or `None` if it
+/// isn't a document ticket or gives read access only. A re-key's proof is
+/// all it signs ([`RekeyProofMessage`]).
+#[must_use]
+pub fn prove_rekey(ticket: &[u8], message: &RekeyProofMessage) -> Option<[u8; SIGNATURE_BYTES]> {
+    let ticket: DocTicket = std::str::from_utf8(ticket).ok()?.parse().ok()?;
+    sign_rekey_proof(&ticket.capability, message)
+}
+
+/// `message` signed with `capability`'s write secret, if it has one.
+pub(crate) fn sign_rekey_proof(
+    capability: &Capability,
+    message: &RekeyProofMessage,
+) -> Option<[u8; SIGNATURE_BYTES]> {
+    match capability {
+        Capability::Write(secret) => Some(secret.sign(message.as_bytes()).to_bytes()),
+        Capability::Read(_) => None,
+    }
+}
 
 /// The id of the document `ticket` gives write access to, or `None` if it
 /// isn't a document ticket or gives read access only.

@@ -68,8 +68,8 @@ use std::sync::Arc;
 
 use keys_account::fleet::{
     self, CarriedOver, FleetRecord, FleetView, HeldVault, LostOrStolenPlan, MAX_FLEET_TICKET_BYTES,
-    NewAccount, NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced,
-    RemovalRefused, Remover, SuccessorRefused, VaultId,
+    NewAccount, NewFleet, NotTheOldDocument, RekeyProof, RekeyProofMessage, RekeyedVault,
+    RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::{DeviceEnrolment, next_sequence};
@@ -101,6 +101,7 @@ impl From<RemovalRefused> for AccountFfiError {
             RemovalRefused::GivenTwice(_) => Self::RemovalVaultGivenTwice,
             RemovalRefused::FleetTicketNotForDocument => Self::FleetTicketInvalid,
             RemovalRefused::VaultTicketNotForDocument(_) => Self::VaultTicketInvalid,
+            RemovalRefused::MoveUnproven(_) => Self::RemovalMoveUnproven,
             RemovalRefused::NotTheRecoveryKey => Self::RemovalNotTheRecoveryKey,
             RemovalRefused::SurvivorNotEnrolled(_) => Self::RemovalSurvivorNotEnrolled,
             RemovalRefused::SurvivorRemoved(_) => Self::RemovalSurvivorRemoved,
@@ -137,6 +138,25 @@ fn own_enrolment(
 /// The document a write ticket is for: a client's ticket parser.
 fn write_document(ticket: &[u8]) -> Option<[u8; DOC_ID_BYTES]> {
     keys_iroh_sync::write_ticket_document(ticket)
+}
+
+/// The proof, signed with the write secret `current_ticket` gives, that
+/// `vault_id` moves to `new_doc`. Whether that is the vault's current
+/// document is the plan's to check
+/// ([`AccountFfiError::RemovalMoveUnproven`]).
+fn prove_move(
+    current_ticket: &[u8],
+    vault_id: &VaultId,
+    new_doc: &[u8; DOC_ID_BYTES],
+) -> Result<RekeyProof, AccountFfiError> {
+    let from_doc = write_document(current_ticket).ok_or(AccountFfiError::VaultTicketInvalid)?;
+    let signature =
+        keys_iroh_sync::prove_rekey(current_ticket, &RekeyProofMessage::new(vault_id, new_doc))
+            .ok_or(AccountFfiError::VaultTicketInvalid)?;
+    Ok(RekeyProof {
+        from_doc,
+        signature,
+    })
 }
 
 /// The key of a keyfile, given as its file contents in any format a vault's
@@ -301,12 +321,14 @@ impl RemovalInputs {
             .zip(&self.keyfile_keys)
             .zip(&self.doc_ids)
             .map(|((vault, keyfile_key), doc_id)| {
+                let id = vault_id(&vault.vault_id)?;
                 Ok(RekeyedVault {
-                    vault_id: vault_id(&vault.vault_id)?,
+                    vault_id: id,
                     doc_id: *doc_id,
                     ticket: &vault.ticket,
                     keyfile_key,
                     members: ids(&vault.members)?,
+                    proof: prove_move(&vault.current_ticket, &id, doc_id)?,
                 })
             })
             .collect()
@@ -320,22 +342,27 @@ fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
 
 /// A vault re-keyed for a removal: its new document's write `ticket`, its
 /// new `keyfile` (the file contents, in any format a vault's keyfile may
-/// take; the KDBX is re-encrypted under it), and the remaining devices the
-/// user chose as its `members`, by device id.
+/// take; the KDBX is re-encrypted under it), the remaining devices the
+/// user chose as its `members`, by device id, and the write ticket of the
+/// document the account indexes it at now (`current_ticket`), whose secret
+/// signs the move so members know a holder made it.
 #[derive(uniffi::Record)]
 pub struct RekeyedVaultInput {
     pub vault_id: Vec<u8>,
     pub ticket: Vec<u8>,
     pub keyfile: Vec<u8>,
     pub members: Vec<Vec<u8>>,
+    pub current_ticket: Vec<u8>,
 }
 
-/// A [`RekeyedVaultInput`] whose ticket and keyfile are wiped when dropped.
+/// A [`RekeyedVaultInput`] whose tickets and keyfile are wiped when
+/// dropped.
 struct SecretRekeyedVault {
     vault_id: Vec<u8>,
     ticket: Zeroizing<Vec<u8>>,
     keyfile: Zeroizing<Vec<u8>>,
     members: Vec<Vec<u8>>,
+    current_ticket: Zeroizing<Vec<u8>>,
 }
 
 impl From<RekeyedVaultInput> for SecretRekeyedVault {
@@ -345,6 +372,7 @@ impl From<RekeyedVaultInput> for SecretRekeyedVault {
             ticket: Zeroizing::new(vault.ticket),
             keyfile: Zeroizing::new(vault.keyfile),
             members: vault.members,
+            current_ticket: Zeroizing::new(vault.current_ticket),
         }
     }
 }
