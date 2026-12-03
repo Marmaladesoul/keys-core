@@ -2755,12 +2755,14 @@ impl<B: TransportBinder> Actor<B> {
     /// complete or not: an account-signed epoch elsewhere is enough to
     /// stop, and every read carries the entries the last one kept, so a
     /// move seen before a relaunch is seen in the first read after it.
-    /// Until that read, a vault the list names an id for waits.
+    /// Until that read, and while no account is named at all, a vault the
+    /// list names an id for waits: there is no read to say it hasn't moved.
     fn index_says(&self, vault: &VaultId, doc: DocId) -> IndexSays {
-        let Some(account) = self.account.as_ref() else {
-            return IndexSays::Publish;
-        };
-        match account.read.as_ref() {
+        match self
+            .account
+            .as_ref()
+            .and_then(|account| account.read.as_ref())
+        {
             Some((read, _)) if self.indexed_elsewhere(read, vault, doc).is_some() => {
                 IndexSays::MovedOn
             }

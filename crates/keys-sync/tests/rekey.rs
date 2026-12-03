@@ -454,3 +454,25 @@ async fn keyfile_keys_two_sealers_of_the_new_document_disagree_on_are_refused() 
         Err(VerbError::Rekey(RekeyRefused::SealersDisagree))
     );
 }
+
+/// Nor does it reach the old document while the client names no account:
+/// with no read to say the vault hasn't moved, a vault the list names an
+/// id in the account for publishes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_held_back_from_the_old_document_stays_held_with_no_account_named() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let engine_b = p.b.unlock(&v).await;
+    rekey(&p, fleet_vault, &[&p.a, &p.b]).await;
+    until("b to see the vault moved on", || {
+        p.b.status(&v).publish == PublishStatus::MovedOn
+    })
+    .await;
+    p.b.service.set_account(None).await.expect("none named");
+    engine_b.save(b"saved with no account");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(old_doc, p.db.author, b"saved with no account"));
+    assert_eq!(p.b.status(&v).publish, PublishStatus::AwaitingFleetRead);
+}

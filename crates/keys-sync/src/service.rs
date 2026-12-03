@@ -277,6 +277,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// roster from each read. Call it at launch, again once this device's
     /// enrolment is stored, and again after joining a document reported
     /// missing ([`crate::AccountPhase::Missing`], which this reopens).
+    /// While none is named, and until the one named is first read, a vault
+    /// the list names an id in the account for publishes nothing
+    /// ([`crate::PublishStatus::AwaitingFleetRead`]).
     ///
     /// This device's keys are read when the node binds, on each call here
     /// and on [`SyncHint::ScreenUnlocked`], and nowhere else. A call returns
