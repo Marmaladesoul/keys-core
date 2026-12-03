@@ -258,11 +258,12 @@ fn check_current(view: &FleetView, me: &DeviceEnrolment) -> Result<(), IndexRefu
 
 /// This device's secrets at `binding`, sealed to itself, unless `current`
 /// (the vault as read, if it is indexed yet) has them from it already; then
-/// its holding, unless it says the same already. The holding keeps what
-/// this device's holding there already claims and adds `heads` (a peer's
-/// head as now, its own head unless it has none now), so a device that has
-/// merged less since a restart doesn't take back a copy it said it had. It
-/// lists the peers with the lowest device ids that fit in one statement
+/// its holding, unless it says the same already. While this device has a
+/// copy of its own (`heads.own`), the holding keeps what its holding there
+/// already claims and adds `heads` (a peer's head as now), so a device
+/// that has merged less since a restart doesn't take back a copy it said
+/// it had; one with no copy of its own (it joined afresh) claims only
+/// `heads`. It lists the peers with the lowest device ids that fit in one statement
 /// ([`MAX_PEER_HEADS`]), so an account of more devices than that names only
 /// those.
 #[allow(clippy::too_many_arguments)]
@@ -316,9 +317,13 @@ fn seal_and_hold(
             .find(|(device, _)| *device == me_id)
             .map(|(_, holding)| holding)
     });
-    // What this device already says it holds there, if it still holds it.
+    // What this device already says it holds there, if it still holds it
+    // and still has a copy of its own.
     let claimed = said.filter(|holding| {
-        !holding.released && holding.epoch == binding.epoch && holding.doc_id == binding.doc_id
+        heads.own.is_some()
+            && !holding.released
+            && holding.epoch == binding.epoch
+            && holding.doc_id == binding.doc_id
     });
     let mut peers: BTreeMap<DeviceId, HeadHash> = claimed
         .map(|holding| holding.peer_heads.iter().copied().collect())
@@ -331,7 +336,7 @@ fn seal_and_hold(
         epoch: binding.epoch,
         doc_id: binding.doc_id,
         has_secrets: true,
-        own_head: heads.own.or(claimed.and_then(|holding| holding.own_head)),
+        own_head: heads.own,
         peer_heads,
         released: false,
     };

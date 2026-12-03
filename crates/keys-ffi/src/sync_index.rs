@@ -27,9 +27,10 @@
 //! keyfile. Before a removal, a client offers to re-key every indexed vault
 //! this device holds that the removed device may have synced, not only
 //! those `vaults_to_rekey` names. If `take_part` neither returns nor lists
-//! a vault the client keeps an id for, offer to index it again (user-present): the index may have lost it (a move
-//! carried over a read from before it was indexed). Indexing again keeps the id the list
-//! names, and is refused where the vault isn't the index's to write.
+//! a vault the client keeps an id for, offer to index it again
+//! (user-present): the index may have lost it (a move carried over a read
+//! from before it was indexed). Indexing again keeps the id the list names,
+//! and is refused where the vault isn't the index's to write.
 //!
 //! A vault is indexed only with a keyfile: its secrets carry the keyfile's
 //! key, which is what a device the vault is switched on for opens it with.

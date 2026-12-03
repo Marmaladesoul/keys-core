@@ -3356,7 +3356,7 @@ mod index {
     }
 
     #[test]
-    fn a_holding_keeps_what_it_claimed_and_adds_what_is_new() {
+    fn a_holding_keeps_what_it_claimed_while_it_has_a_copy_and_adds_what_is_new() {
         const NEWER: HeadHash = [0x22; 32];
         let fleet = Fleet::new();
         let read = fleet.read(fleet.enrolled());
@@ -3399,23 +3399,28 @@ mod index {
                 },
             ),
         );
-        // Nothing to hand since (a restart): nothing taken back, nothing
-        // written.
-        assert_eq!(
-            take_part(&joined, Heads::default()),
-            Vec::<FleetRecord>::new()
-        );
+        // Nothing merged since (a restart), its own copy kept: nothing
+        // taken back, nothing written.
+        let own = || Heads {
+            own: Some(HEAD),
+            peers: vec![],
+        };
+        assert_eq!(take_part(&joined, own()), Vec::<FleetRecord>::new());
         // A newer head from alice: the holding has it, and still its own
         // copy.
         let records = take_part(
             &joined,
             Heads {
-                own: None,
                 peers: vec![(alice, NEWER)],
+                ..own()
             },
         );
         assert_eq!(kinds(&records), [FleetKind::Holding]);
         let moved_on = written(&fleet, &joined, &fleet.bob, 4, &records);
         assert_eq!(bobs(&moved_on), Some((Some(HEAD), vec![(alice, NEWER)])));
+        // Joined afresh, with no copy of its own: it claims nothing it had.
+        let records = take_part(&moved_on, Heads::default());
+        let afresh = written(&fleet, &moved_on, &fleet.bob, 5, &records);
+        assert_eq!(bobs(&afresh), Some((None, vec![])));
     }
 }
