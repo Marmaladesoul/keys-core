@@ -90,6 +90,7 @@ await a "^serve: removed device epoch=1$"
 for who in a b; do
     await "$who" "^serve: named move epoch=1 doc="
     await "$who" "publish=MovedOn"
+    await "$who" "^serve: share refused \\(MovedOn\\)$"
     await "$who" "^serve: vault changed to the re-key's keyfile$"
     await "$who" "^serve: took up re-key doc "
     await "$who" "^fleet: indexed epoch=2 ready=2 released=0$"
@@ -97,7 +98,7 @@ done
 stop a
 stop b
 for who in a b; do
-    never "$who" "re-key refused|taking up the re-key refused"
+    never "$who" "re-key refused|taking up the re-key refused|shared a moved-off document"
 done
 new_doc="$(cat "$A/sync.doc")"
 [ "$new_doc" != "$old_doc" ] || { echo "FAIL: A stayed on the old document"; exit 1; }

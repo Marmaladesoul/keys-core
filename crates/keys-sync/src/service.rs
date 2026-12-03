@@ -154,6 +154,11 @@ pub enum VerbError {
     /// [`SyncService::remove`] is not the answer to this.
     #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
+    /// The account has moved the vault to another document (a re-key), so
+    /// nothing more goes to the one it syncs on here: take the re-key up
+    /// ([`SyncService::rekeyed_keyfile`]) first.
+    #[error("the account has moved the vault to another document")]
+    MovedOn,
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
@@ -403,7 +408,10 @@ impl<B: TransportBinder> SyncService<B> {
         .await
     }
 
-    /// A ticket for `vault`'s document, for pairing another device.
+    /// A ticket for `vault`'s document, for pairing another device. None is
+    /// given for a document this device publishes nothing to: one the
+    /// account has moved the vault off ([`VerbError::MovedOn`]), or one it
+    /// can't yet tell it hasn't ([`VerbError::FleetUnread`]).
     ///
     /// # Errors
     /// [`VerbError`].

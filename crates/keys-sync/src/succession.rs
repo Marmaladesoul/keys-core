@@ -186,6 +186,14 @@ pub(crate) struct NewDocWritten {
     pub(crate) vault_docs: Vec<DocId>,
 }
 
+impl NewDocWritten {
+    /// The documents only this removal names: its new fleet document and
+    /// its re-keyed vaults' new documents.
+    pub(crate) fn docs(&self) -> impl Iterator<Item = DocId> + '_ {
+        std::iter::once(self.moved.moved.doc).chain(self.vault_docs.iter().copied())
+    }
+}
+
 /// What a move's writes and reads run with.
 pub(crate) struct Ctx<T> {
     pub(crate) transport: Arc<T>,

@@ -1587,7 +1587,11 @@ impl<B: TransportBinder> Actor<B> {
                 });
             }
             // A move the slot kept, unless it is the one taken up now.
-            let move_doc = self.account.as_ref().and_then(|a| a.moving.doc());
+            let move_docs = self
+                .account
+                .as_ref()
+                .map(|a| a.moving.docs())
+                .unwrap_or_default();
             self.account = None;
             self.roster = None;
             // A release was written to the account it leaves, and is heard
@@ -1610,7 +1614,7 @@ impl<B: TransportBinder> Actor<B> {
                 slot.generation = self.next_generation();
                 self.account = Some(slot);
             }
-            if let Some(doc) = move_doc {
+            for doc in move_docs {
                 self.let_go_of(doc, LetGo::Leave);
             }
             self.account_changed();
@@ -2962,6 +2966,27 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// The document a ticket for `vault` is given for: the one it syncs on,
+    /// unless this device publishes nothing to it. A ticket makes another
+    /// writer, which would publish there whatever this device holds back.
+    fn shareable_doc(&self, vault: &VaultId) -> Result<DocId, VerbError> {
+        let doc = self
+            .wanted_doc(vault)
+            .or_else(|| match self.slots.get(vault) {
+                Some(Slot {
+                    phase: SlotPhase::Running(doc),
+                    ..
+                }) => Some(*doc),
+                _ => None,
+            })
+            .ok_or(VerbError::NoDoc)?;
+        match self.index_says(vault, doc) {
+            IndexSays::Publish => Ok(doc),
+            IndexSays::MovedOn => Err(VerbError::MovedOn),
+            IndexSays::Unread => Err(VerbError::FleetUnread),
+        }
+    }
+
     fn run_request(&mut self, request: Request) {
         let Some((transport, _)) = self.bound() else {
             self.requests.push(request);
@@ -2997,24 +3022,16 @@ impl<B: TransportBinder> Actor<B> {
                 pairing,
                 reply,
             ),
-            Request::Share { vault, reply } => {
-                let doc = self
-                    .wanted_doc(&vault)
-                    .or_else(|| match self.slots.get(&vault) {
-                        Some(Slot {
-                            phase: SlotPhase::Running(doc),
-                            ..
-                        }) => Some(*doc),
-                        _ => None,
+            Request::Share { vault, reply } => match self.shareable_doc(&vault) {
+                Ok(doc) => {
+                    tokio::spawn(async move {
+                        let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
                     });
-                let Some(doc) = doc else {
-                    let _ = reply.send(Err(VerbError::NoDoc));
-                    return;
-                };
-                tokio::spawn(async move {
-                    let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
-                });
-            }
+                }
+                Err(refused) => {
+                    let _ = reply.send(Err(refused));
+                }
+            },
             Request::Orphans { reply } => {
                 // A move's new document may not be named here yet: not while
                 // one is under way, nor before a complete read says none is.

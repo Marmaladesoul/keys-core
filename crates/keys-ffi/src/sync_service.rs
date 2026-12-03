@@ -528,6 +528,10 @@ pub enum SyncVerbError {
     /// told: ask again later, never fall back to `remove`.
     #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
+    /// The account has moved the vault to another document (a re-key):
+    /// take the re-key up (`rekeyed_keyfile`, then `take_up_rekey`) first.
+    #[error("the account has moved the vault to another document")]
+    MovedOn,
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
@@ -717,7 +721,10 @@ impl SyncService {
         Ok(doc.0.to_vec())
     }
 
-    /// A ticket for the vault's document, to share with another device.
+    /// A ticket for the vault's document, to share with another device;
+    /// [`SyncVerbError::MovedOn`] once the account has moved the vault off it,
+    /// and [`SyncVerbError::FleetUnread`] while the vault holds its edits as
+    /// [`crate::SyncPublishStatus::AwaitingFleetRead`].
     ///
     /// # Errors
     /// [`SyncVerbError`].
@@ -1185,6 +1192,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::SequenceExhausted => Self::SequenceExhausted,
             ks::VerbError::NotInFleet => Self::NotInFleet,
             ks::VerbError::FleetUnread => Self::FleetUnread,
+            ks::VerbError::MovedOn => Self::MovedOn,
             ks::VerbError::NoOtherDevice => Self::NoOtherDevice,
             ks::VerbError::ReleaseUnseen => Self::ReleaseUnseen,
             ks::VerbError::ReleaseInFlight => Self::ReleaseInFlight,

@@ -323,6 +323,12 @@ async fn an_edit_is_held_back_while_the_account_moves() {
         p.b.status(&v).publish == PublishStatus::AwaitingFleetRead
     })
     .await;
+    // Nor is the document shared: a ticket makes a writer that holds
+    // nothing back.
+    assert!(matches!(
+        p.b.service.share_ticket(v.clone()).await,
+        Err(VerbError::FleetUnread)
+    ));
     engine_b.save(b"saved while moving");
     tokio::time::sleep(SETTLE).await;
     assert!(!net.offers(doc, p.db.author, b"saved while moving"));
@@ -333,6 +339,58 @@ async fn an_edit_is_held_back_while_the_account_moves() {
         .expect("named");
     p.b.offers(doc, b"saved while moving").await;
     assert_eq!(p.b.status(&v).publish, PublishStatus::Current);
+}
+
+/// A document the account moved a vault off is shared with no one: a
+/// device paired from its ticket would publish there, where a device the
+/// re-key left out still reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_a_rekey_moved_a_vault_off_isnt_shared() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    p.b.service
+        .share_ticket(v.clone())
+        .await
+        .expect("shared before the move");
+    rekey(&p, fleet_vault, &[&p.a, &p.b]).await;
+    until("b to see the vault moved on", || {
+        p.b.status(&v).publish == PublishStatus::MovedOn
+    })
+    .await;
+    assert!(matches!(
+        p.b.service.share_ticket(v.clone()).await,
+        Err(VerbError::MovedOn)
+    ));
+}
+
+/// A removal left unfinished lets go of the documents only it names, the
+/// re-keyed vault's new one as well as the new fleet document, when the
+/// client unnames the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinished_removal_lets_go_of_its_rekeyed_document_when_the_account_is_unnamed() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let made = net.docs_made();
+    // Nothing lands on the old document, so the removal stays unfinished.
+    *lock(&p.a.faults().fail_set_entry_in_after) = Some((p.fleet, 0));
+    assert!(matches!(
+        p.a.service.remove_device(removing_b(&p, fleet_vault)).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    let (fleet_doc, vault_doc) = (made_doc(made + 1), made_doc(made + 2));
+    let a_node = Transport::node_id(&*p.a.service.node().await.expect("node"));
+    assert!(net.is_open(a_node, vault_doc));
+    p.a.service.set_account(None).await.expect("unnamed");
+    for doc in [fleet_doc, vault_doc] {
+        until("a to let go of each document the removal made", || {
+            !net.is_open(a_node, doc)
+        })
+        .await;
+    }
 }
 
 /// An edit saved while a removal is under way, held back as the account

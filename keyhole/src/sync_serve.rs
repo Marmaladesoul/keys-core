@@ -563,6 +563,12 @@ async fn take_up_rekey(
             return Ok(true);
         }
     };
+    // Nothing more goes to the document the account moved the vault off, a
+    // ticket to pair another device to it included.
+    match service.share_ticket(VAULT_ID.to_owned()).await {
+        Ok(_) => println!("serve: shared a moved-off document"),
+        Err(error) => println!("serve: share refused ({error:?})"),
+    }
     if keys.keyfile().as_deref() != Some(keyfile.as_slice()) {
         let path = serve
             .keyfile_path

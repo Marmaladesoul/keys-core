@@ -61,6 +61,15 @@ impl Moving {
         }
     }
 
+    /// The documents only the move names: its new fleet document and, once
+    /// a removal has written them, its re-keyed vaults' new documents.
+    pub(super) fn docs(&self) -> Vec<DocId> {
+        match self {
+            Self::Unfinished(written) => written.docs().collect(),
+            _ => self.doc().into_iter().collect(),
+        }
+    }
+
     fn is(&self, token: u64) -> bool {
         matches!(self, Self::Removing { token: t, .. } | Self::Following { token: t, .. } if *t == token)
     }
@@ -631,9 +640,7 @@ impl<B: TransportBinder> Actor<B> {
     /// Lets go of a removal's new fleet document and its re-keyed vaults'
     /// new documents, which only it names.
     fn let_go_of_written(&self, written: &NewDocWritten, how: LetGo) {
-        for doc in
-            std::iter::once(written.moved.moved.doc).chain(written.vault_docs.iter().copied())
-        {
+        for doc in written.docs() {
             self.let_go_of(doc, how);
         }
     }
