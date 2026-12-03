@@ -67,7 +67,10 @@ pub enum IndexOutcome {
     /// this id in the list ([`crate::VaultSyncWanted::fleet_vault`]), then
     /// index it again, which writes under that id. Only a vault the list
     /// names by its id is indexed, as only that one stops publishing to a
-    /// document a re-key moves it off.
+    /// document a re-key moves it off. The id is given before the vault's
+    /// keyfile is asked for or the index planned, so if the next index is
+    /// refused, drop the name: a named vault holds its edits while the
+    /// account is unread or moving.
     ToName(FleetVaultId),
 }
 

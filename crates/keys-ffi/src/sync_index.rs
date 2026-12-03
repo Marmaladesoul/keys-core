@@ -131,7 +131,10 @@ pub enum SyncIndexOutcome {
     /// ([`crate::SyncVaultWanted::fleet_vault_id`]), then call
     /// [`SyncService::index_vault`] again, which writes under it. Only a
     /// vault the list names by its id is indexed, as only that one stops
-    /// publishing to a document a re-key moves it off.
+    /// publishing to a document a re-key moves it off. The id is given
+    /// before the vault's keyfile is asked for or the index planned, so if
+    /// the next call is refused, drop the name: a named vault holds its
+    /// edits while the account is unread or moving.
     ToName { fleet_vault_id: Vec<u8> },
 }
 

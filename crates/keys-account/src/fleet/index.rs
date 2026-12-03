@@ -192,7 +192,7 @@ pub fn plan_index(
 pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> {
     view.vaults
         .iter()
-        .find(|vault| vault.move_proven_from(doc))
+        .find(|vault| vault.doc_id != *doc && vault.move_proven_from(doc))
         .map(|vault| vault.vault_id)
 }
 
