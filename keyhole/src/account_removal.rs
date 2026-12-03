@@ -810,7 +810,7 @@ async fn rekey_for(
 }
 
 /// The write ticket of the document this device holds `vault_id` at, which
-/// signs its move.
+/// signs its move: the one it syncs the vault on.
 fn current_ticket(held: &[HeldVaultInput], vault_id: &[u8]) -> Result<Vec<u8>> {
     held.iter()
         .find(|vault| vault.vault_id == vault_id)

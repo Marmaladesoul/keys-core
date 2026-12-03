@@ -345,7 +345,12 @@ fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
 /// take; the KDBX is re-encrypted under it), the remaining devices the
 /// user chose as its `members`, by device id, and the write ticket of the
 /// document the account indexes it at now (`current_ticket`), whose secret
-/// signs the move so members know a holder made it.
+/// signs the move so members know a holder made it. That must be the
+/// document this device syncs the vault on: a vault whose latest re-key it
+/// hasn't taken up yet is taken up first. The plan can check only that the
+/// ticket is for the indexed document, so a ticket for a new document this
+/// device holds but doesn't sync the vault on would prove a move from a
+/// document no member syncs, and every member would refuse it.
 #[derive(uniffi::Record)]
 pub struct RekeyedVaultInput {
     pub vault_id: Vec<u8>,

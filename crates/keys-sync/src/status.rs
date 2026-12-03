@@ -104,9 +104,10 @@ pub enum PublishStatus {
     /// published here, and the client takes up the re-key.
     MovedOn,
     /// The client's list names this vault by its id in the account, and the
-    /// account hasn't been read since it was named (or none is named): a
-    /// re-key may have moved the vault on, so nothing is published here
-    /// until a read says otherwise. While the fleet document can't be read
+    /// account hasn't been read since it was named (or none is named), or
+    /// the account is moving to a new fleet document: a re-key may have
+    /// moved the vault on, so nothing is published here until a read of
+    /// where the account now is says otherwise. While the fleet document can't be read
     /// (missing, or its key doesn't match), such vaults wait with it.
     AwaitingFleetRead,
 }

@@ -297,6 +297,45 @@ async fn a_rekey_is_not_taken_up_while_the_account_is_moving() {
     );
 }
 
+/// While a member follows the account to a new fleet document, its edits
+/// to an indexed vault stay off the vault's document: the read it is
+/// leaving may not say where the account keeps the vault now. Once it reads
+/// the new document, and the vault wasn't re-keyed, it publishes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_is_held_back_while_the_account_moves() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = third_device(&net, &p).await;
+    let engine_b = p.b.unlock(&v).await;
+
+    // a removes c, which holds no vault: v isn't re-keyed.
+    let moved =
+        p.a.service
+            .remove_device(RemoveDevice {
+                removed: dc.id().0,
+                rekeyed: Vec::new(),
+                ..removing_b(&p, fleet_vault)
+            })
+            .await
+            .expect("removed");
+    until("b to see the account moving", || {
+        p.b.status(&v).publish == PublishStatus::AwaitingFleetRead
+    })
+    .await;
+    engine_b.save(b"saved while moving");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(doc, p.db.author, b"saved while moving"));
+
+    p.b.service
+        .set_account(Some(config(&p.account, &moved.fleet_key, moved.doc)))
+        .await
+        .expect("named");
+    p.b.offers(doc, b"saved while moving").await;
+    assert_eq!(p.b.status(&v).publish, PublishStatus::Current);
+}
+
 /// A removal refused after the service made its new documents (the fleet
 /// document, and the re-keyed vault's) lets go of both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

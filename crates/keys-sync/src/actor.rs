@@ -2766,6 +2766,11 @@ impl<B: TransportBinder> Actor<B> {
             Some((read, _)) if self.indexed_elsewhere(read, vault, doc).is_some() => {
                 IndexSays::MovedOn
             }
+            // The account is moving: the read being left may not say where it
+            // keeps the vault now, and a removal may have re-keyed it.
+            Some(_) if self.moving_on().is_some() && self.wanted_fleet_vault(vault).is_some() => {
+                IndexSays::Unread
+            }
             None if self.wanted_fleet_vault(vault).is_some() => IndexSays::Unread,
             _ => IndexSays::Publish,
         }

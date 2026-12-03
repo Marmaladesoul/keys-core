@@ -671,7 +671,7 @@ impl<B: TransportBinder> Actor<B> {
 
     /// [`VerbError::MoveInFlight`] if a move is under way or waits, or the
     /// latest read, complete or not, names a successor.
-    fn moving_on(&self) -> Option<VerbError> {
+    pub(super) fn moving_on(&self) -> Option<VerbError> {
         self.account.as_ref()?;
         (self.move_pending() || self.read_names_successor()).then_some(VerbError::MoveInFlight)
     }

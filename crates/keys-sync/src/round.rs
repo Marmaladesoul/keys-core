@@ -213,8 +213,9 @@ pub(crate) enum IndexSays {
     /// a removed device may still read, gets nothing more.
     MovedOn,
     /// The list names the vault by an id in the account, and there is no
-    /// read of the account since it was named, or no account is named: a
-    /// read may show it moved on.
+    /// read of the account since it was named, no account is named, or the
+    /// account is moving to a new fleet document: a read may show it moved
+    /// on.
     Unread,
 }
 

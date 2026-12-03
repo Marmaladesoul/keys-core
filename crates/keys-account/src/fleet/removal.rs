@@ -79,8 +79,10 @@ pub struct NewFleet<'a> {
 /// user chose as its members (never read from the fleet: KNOWN-SECURITY-
 /// LIMITATIONS.md §5, "Whom to seal to"), and the vault's current
 /// document's proof of the move, signed with that document's write secret
-/// ([`RekeyProof`]). The vault's KDBX is the caller's to re-encrypt under
-/// the new keyfile.
+/// ([`RekeyProof`]): the document the device running the removal syncs the
+/// vault on, having taken up any earlier re-key of it first (the plan
+/// checks only that it is the document the read indexes the vault at). The
+/// vault's KDBX is the caller's to re-encrypt under the new keyfile.
 pub struct RekeyedVault<'a> {
     pub vault_id: VaultId,
     pub doc_id: [u8; DOC_ID_BYTES],
