@@ -16,12 +16,14 @@ use common::{
     pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
-    EpochBinding, FleetRecord, RekeyProof, RemovalRefused, VaultId as FleetVaultId, VaultSecrets,
+    EpochBinding, FleetRecord, IndexRefused, RekeyProof, RemovalRefused, VaultId as FleetVaultId,
+    VaultSecrets,
 };
 use keys_sync::{
-    AccountProblem, AuthorId, DocId, IndexedVault, PublishStatus, RekeyProofMessage, RekeyRefused,
-    RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport,
-    TransportError, Tunables, VaultId, VaultSyncWanted, VerbError,
+    AccountProblem, AuthorId, DocId, IndexVault, IndexVaultError, IndexedVault, PublishStatus,
+    RekeyProofMessage, RekeyRefused, RekeyedVault, RekeyedVaultInput, RemoveDevice,
+    RemoveDeviceError, TakePart, Transport, TransportError, Tunables, VaultId, VaultSyncWanted,
+    VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -704,6 +706,37 @@ async fn a_vault_held_by_a_read_that_missed_entries_is_freed_by_a_later_one_inde
         .await
         .expect("indexed");
     p.b.offers(doc, b"saved before it was indexed").await;
+}
+
+/// A device still syncing a document a re-key moved the vault off, its list
+/// naming the vault by no id, is refused indexing it as a new vault: no id
+/// is minted for an abandoned document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_a_rekey_moved_a_vault_off_isnt_indexed_as_a_new_vault() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    rekey(&p, fleet_vault, &[&p.b]).await;
+    until("b to see the vault moved on", || {
+        p.b.status(&v).publish == PublishStatus::MovedOn
+    })
+    .await;
+    p.b.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("listed without its id");
+    assert_eq!(
+        once_read(|| p.b.service.index_vault(IndexVault {
+            vault: v.clone(),
+            account: p.account.keys(),
+            vault_key: p.db.vault_key(),
+        }))
+        .await,
+        Err(IndexVaultError::Refused(IndexRefused::DocMovedOff(
+            fleet_vault
+        )))
+    );
 }
 
 /// Two writers of the vault's new document seal a member different keyfile

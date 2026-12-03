@@ -71,6 +71,10 @@ pub enum SyncIndexRefused {
     /// The account indexes the vault on another document: a re-key moved it
     /// on, or the id named is another vault's.
     IndexedElsewhere,
+    /// A re-key moved the vault with this id off the vault's document: the
+    /// document is abandoned, not a new vault. Name the vault by this id and
+    /// take its re-key up, or pair it again.
+    DocMovedOff { fleet_vault_id: Vec<u8> },
     /// A keyfile key sealed to this device for the vault at its current
     /// epoch differs from the one the vault opens with here: its keyfile
     /// changed without a re-key, this device hasn't taken up the keyfile a
@@ -89,6 +93,9 @@ impl From<IndexRefused> for SyncVerbError {
                 fleet_vault_id: id.to_vec(),
             },
             IndexRefused::IndexedElsewhere => R::IndexedElsewhere,
+            IndexRefused::DocMovedOff(id) => R::DocMovedOff {
+                fleet_vault_id: id.to_vec(),
+            },
             IndexRefused::KeyfileDiffers => R::KeyfileDiffers,
             // Sealing failed: no record was made.
             IndexRefused::Seal(_) => return Self::Unsealable,
@@ -132,7 +139,7 @@ pub enum SyncIndexOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SyncTakenPart {
     /// Each vault the account indexes that this device took its part in
-    /// (or had already), to keep and name its id.
+    /// (or had already), by the id the list names it by.
     pub indexed: Vec<SyncIndexedVault>,
     /// Each vault (by the client's id) the account indexes whose keyfile
     /// or document ticket this device couldn't have now: nothing was

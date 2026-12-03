@@ -36,7 +36,11 @@
 //!   To enrol a device again, remove it and enrol it with a new signing
 //!   key, endpoint and author.
 //! - **Epochs only go up:** a vault is at the highest epoch any valid record
-//!   gives it, and the entry carrying it is always kept.
+//!   gives it, and the entry carrying it is always kept. Two records at the
+//!   same epoch and document that differ only in their move proof are told
+//!   apart by entry alone, so a proofless twin of a re-key's epoch can leave
+//!   members refusing the move as unproven; only the account identity key
+//!   signs either, and it can already stall a take-up with a higher epoch.
 //! - **The latest wins** where any device may set a record: a device's
 //!   name, a vault's look, a setting. Latest is the highest sequence, ties
 //!   going to the higher signer id, so every reader agrees.

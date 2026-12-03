@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    FleetRead, Heads, HeldVault, IndexRefused, VaultId as FleetVaultId, VaultToIndex, plan_index,
-    plan_take_part,
+    FleetRead, Heads, HeldVault, IndexRefused, VaultId as FleetVaultId, VaultToIndex, moved_off,
+    plan_index, plan_take_part,
 };
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -43,12 +43,18 @@ impl<B: TransportBinder> Actor<B> {
     pub(super) fn index_vault(&mut self, request: IndexVault, reply: IndexReply) {
         let asked = self
             .index_asked(&request.vault)
+            .map_err(IndexVaultError::from)
             .and_then(|(transport, doc)| {
                 let read = self.read_to_move_from()?;
                 // A vault the list names by no id is given one to name
                 // first, and nothing is written: only a vault named by its
                 // id stops publishing to a document a re-key moves it off.
                 // Named, the next ask writes under the id the list names.
+                // A document a re-key moved a vault off is abandoned, not a
+                // new vault to mint an id for.
+                if let Some(moved) = moved_off(&read.view, &doc.0) {
+                    return Err(IndexRefused::DocMovedOff(moved).into());
+                }
                 let fleet_vault = match self.wanted_fleet_vault(&request.vault) {
                     Some(fleet_vault) => Ok(fleet_vault),
                     None => match indexed_as(&read, doc) {
@@ -66,7 +72,7 @@ impl<B: TransportBinder> Actor<B> {
                 return;
             }
             Err(e) => {
-                let _ = reply.send(Err(e.into()));
+                let _ = reply.send(Err(e));
                 return;
             }
         };
