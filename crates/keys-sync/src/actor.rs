@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use keys_account::Roster;
 use keys_account::fleet::{
     FleetEntry, FleetRead, FleetRecord as AccountRecord, FleetVault, Holding, SealedRecord,
-    VaultId as FleetVaultId,
+    VaultId as FleetVaultId, moved_off,
 };
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
@@ -2967,8 +2967,9 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The document a ticket for `vault` is given for: the one it syncs on,
-    /// unless this device publishes nothing to it. A ticket makes another
-    /// writer, which would publish there whatever this device holds back.
+    /// unless this device publishes nothing to it or a re-key moved the
+    /// vault off it. A ticket makes another writer, which would publish
+    /// there whatever this device holds back.
     fn shareable_doc(&self, vault: &VaultId) -> Result<DocId, VerbError> {
         let doc = self
             .wanted_doc(vault)
@@ -2980,6 +2981,12 @@ impl<B: TransportBinder> Actor<B> {
                 _ => None,
             })
             .ok_or(VerbError::NoDoc)?;
+        // A document a re-key provably moved a vault off is shared with no
+        // one, whether or not the list names the vault by its id.
+        let read = self.account.as_ref().and_then(|a| a.read.as_ref());
+        if read.is_some_and(|(read, _)| moved_off(&read.view, &doc.0).is_some()) {
+            return Err(VerbError::MovedOn);
+        }
         match self.index_says(vault, doc) {
             IndexSays::Publish => Ok(doc),
             IndexSays::MovedOn => Err(VerbError::MovedOn),

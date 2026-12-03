@@ -90,7 +90,9 @@ await a "^serve: removed device epoch=1$"
 for who in a b; do
     await "$who" "^serve: named move epoch=1 doc="
     await "$who" "publish=MovedOn"
-    await "$who" "^serve: share refused \\(MovedOn\\)$"
+    # Refused as moved on, or, should a read that missed entries land between
+    # the keyfile and the ask, as unread: either way, no ticket.
+    await "$who" "^serve: share refused \\((MovedOn|FleetUnread)\\)$"
     await "$who" "^serve: vault changed to the re-key's keyfile$"
     await "$who" "^serve: took up re-key doc "
     await "$who" "^fleet: indexed epoch=2 ready=2 released=0$"

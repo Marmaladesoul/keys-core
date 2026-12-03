@@ -349,7 +349,7 @@ async fn a_document_a_rekey_moved_a_vault_off_isnt_shared() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
-    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
     p.b.service
         .share_ticket(v.clone())
         .await
@@ -359,6 +359,16 @@ async fn a_document_a_rekey_moved_a_vault_off_isnt_shared() {
         p.b.status(&v).publish == PublishStatus::MovedOn
     })
     .await;
+    assert!(matches!(
+        p.b.service.share_ticket(v.clone()).await,
+        Err(VerbError::MovedOn)
+    ));
+    // Nor by a list that names the vault by no id: the move is proven
+    // from the document all the same.
+    p.b.service
+        .set_desired(vec![wanted(&v, Some(old_doc))])
+        .await
+        .expect("desired");
     assert!(matches!(
         p.b.service.share_ticket(v.clone()).await,
         Err(VerbError::MovedOn)

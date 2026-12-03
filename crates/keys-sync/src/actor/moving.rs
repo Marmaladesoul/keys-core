@@ -61,8 +61,10 @@ impl Moving {
         }
     }
 
-    /// The documents only the move names: its new fleet document and, once
-    /// a removal has written them, its re-keyed vaults' new documents.
+    /// The documents only the move names that this device lets go of with
+    /// it: its new fleet document and, for a removal left unfinished, its
+    /// re-keyed vaults' new documents (a move kept for the client to name
+    /// keeps only the fleet document's; the orphan listing finds the rest).
     pub(super) fn docs(&self) -> Vec<DocId> {
         match self {
             Self::Unfinished(written) => written.docs().collect(),
