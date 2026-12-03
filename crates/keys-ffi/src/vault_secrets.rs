@@ -168,7 +168,10 @@ impl FleetVaultSecrets {
     /// this device (`me`, with vault key `my_key`): 32 bytes to store as the
     /// vault's keyfile. A secret: don't log it. Before storing it, check that
     /// it opens the vault, and never write it over a keyfile that does: a
-    /// current device can seal a key of its own that opens here.
+    /// current device can seal a key of its own that opens here. A re-key's
+    /// new keyfile doesn't open this device's copy until the copy is changed
+    /// to it, so it isn't taken this way: see
+    /// [`crate::SyncService::rekeyed_keyfile`].
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`], [`AccountFfiError::VaultUnknown`];
