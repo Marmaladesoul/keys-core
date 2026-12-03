@@ -7,7 +7,7 @@ mod common;
 use common::index::{
     KEYFILE_KEY, index_request, indexed, naming, once_read, take_part_request, taken, with_keyfile,
 };
-use common::{FakeNet, Pair, Peer, pair, syncing, tunables, until, vault};
+use common::{FakeNet, Pair, Peer, SETTLE, pair, syncing, tunables, until, vault};
 use keys_account::fleet::{EpochBinding, FleetRecord, VaultId as FleetVaultId, VaultSecrets};
 use keys_sync::{
     DocId, IndexedVault, PublishStatus, RekeyRefused, RekeyedVault, Transport, VaultId, VerbError,
@@ -98,6 +98,7 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     );
 
     // The re-key keeps b alone: a is left out.
+    let engine_b = p.b.unlock(&v).await;
     let new_doc = rekey(&p, fleet_vault, &[&p.b]).await;
     for peer in [&p.a, &p.b] {
         until("each to see the vault moved on", || {
@@ -128,17 +129,22 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
         *p.b.keys.keyfile_key.lock().expect("lock"),
         Some(KEYFILE_KEY)
     );
+    // An edit b saves before it takes the re-key up goes nowhere yet: not
+    // to the old document, which the left-out device can still read.
+    engine_b.save(b"saved before the take-up");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(old_doc, p.db.author, b"saved before the take-up"));
 
     // Its vault changed to the new keyfile, b takes up the new document,
     // publishes there on the account's word, and lets go of the old one.
+    // Taken up, that edit is what b publishes to the new document.
     *p.b.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
-    let _engine = p.b.unlock(&v).await;
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
         Ok(new_doc)
     );
     naming(&p.b, &v, new_doc, fleet_vault).await;
-    p.b.offers(new_doc, b"one").await;
+    p.b.offers(new_doc, b"saved before the take-up").await;
     until("b to publish to the new document", || {
         p.b.status(&v).publish == PublishStatus::Current
     })

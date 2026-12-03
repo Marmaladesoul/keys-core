@@ -105,9 +105,7 @@ pub use status::{
     FileProblem, MergeFailure, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerKdfChange,
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
-pub use succession::{
-    FleetMove, HeldVaultInput, RekeyedVaultInput, RemoveDevice, RemoveDeviceError,
-};
+pub use succession::{FleetMove, RekeyedVaultInput, RemoveDevice, RemoveDeviceError};
 pub use transport::{
     DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, Transport,
     TransportBinder, TransportError, TransportEvent, Writers,

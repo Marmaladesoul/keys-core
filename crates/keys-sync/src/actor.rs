@@ -2756,6 +2756,30 @@ impl<B: TransportBinder> Actor<B> {
             .is_some_and(|(read, _)| self.indexed_elsewhere(read, vault, doc).is_some())
     }
 
+    /// The documents the latest read indexes the list's vaults on, by the
+    /// ids it names them by: among them, a re-keyed vault's new document
+    /// before this device takes it up.
+    fn indexed_docs(&self) -> Vec<DocId> {
+        let named: BTreeSet<FleetVaultId> = self
+            .desired
+            .iter()
+            .flat_map(|desired| desired.values())
+            .filter_map(|wanted| wanted.fleet_vault)
+            .collect();
+        self.account
+            .as_ref()
+            .and_then(|account| account.read.as_ref())
+            .map(|(read, _)| {
+                read.view
+                    .vaults
+                    .iter()
+                    .filter(|v| named.contains(&v.vault_id))
+                    .map(|v| DocId(v.doc_id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The vault `read` indexes, by the id the client's list names `vault`
     /// by, on a document other than `doc`.
     fn indexed_elsewhere<'r>(
@@ -2976,6 +3000,7 @@ impl<B: TransportBinder> Actor<B> {
                     .chain(self.fleet_doc())
                     .chain(self.serving)
                     .chain(self.account.as_ref().and_then(|a| a.moving.doc()))
+                    .chain(self.indexed_docs())
                     .collect();
                 tokio::spawn(async move {
                     let docs = answer(timeout, transport.list_docs()).await;
@@ -3251,6 +3276,12 @@ impl<B: TransportBinder> Actor<B> {
     /// of it written now would stand over the released one.
     fn release_in_flight(&mut self, fleet_vault: &FleetVaultId) -> bool {
         self.drop_abandoned_releases();
+        self.releasing(fleet_vault)
+    }
+
+    /// Whether a release of `fleet_vault` waits, as of the last time
+    /// abandoned releases were dropped.
+    fn releasing(&self, fleet_vault: &FleetVaultId) -> bool {
         self.releases
             .values()
             .any(|pending| &pending.fleet_vault == fleet_vault)

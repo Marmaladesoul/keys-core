@@ -7,13 +7,22 @@
 //! **Removing.** From the account's status the client works out which
 //! vaults to re-key, as the removal planned by hand does
 //! ([`crate::removal::FleetSuccession::vaults_to_rekey`] on the status's
-//! read): a new vault document and keyfile each, the KDBX re-encrypted
-//! under it. It keeps those before calling, then calls
+//! read), and mints a new keyfile for each ([`crate::generate_keyfile`]);
+//! taking the re-key up gives the same file back, so it needn't be kept.
+//! Then it calls
 //! [`SyncService::remove_device`]; the service makes the new fleet document
-//! and key, writes it, carries this device's word over, and writes the old
-//! document's successor and tombstone. On an error, ask again with the same
-//! vaults: once the new document is written, asking again finishes the same
-//! removal rather than starting another.
+//! and key and each re-keyed vault's new document, writes the new fleet
+//! document (each re-keyed vault there at a new epoch on its new document,
+//! sealed to the members chosen; every other vault this device syncs that
+//! the account indexes sealed again to itself), carries this device's word
+//! over, and writes the old document's successor and tombstone. On an
+//! error, ask again with the same vaults: once the new document is written,
+//! asking again finishes the same removal rather than starting another.
+//! Nothing about the vaults changes on this device until the move is named:
+//! then each re-keyed vault reports [`crate::SyncPublishStatus::MovedOn`],
+//! and every member, this device included, takes the re-key up
+//! ([`crate::SyncService::rekeyed_keyfile`],
+//! [`crate::SyncService::take_up_rekey`]).
 //!
 //! **Following** needs nothing from the client: a device whose read of the
 //! fleet document names a successor sealed to it joins the new document,
@@ -45,8 +54,47 @@ use keys_sync as ks;
 use crate::account::{DeviceVaultKey, key32};
 use crate::fleet::{FleetKey, vault_id};
 use crate::pairing::PairingAccountKeys;
-use crate::removal::{HeldVaultInput, RekeyedVaultInput};
+use crate::removal::keyfile_key;
 use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError};
+use zeroize::Zeroizing;
+
+/// A vault a removal re-keys: its id in the account, its new `keyfile`
+/// (the file contents, in any format a vault's keyfile may take, as
+/// [`crate::generate_keyfile`] mints one), and the remaining devices the
+/// user chose as its `members` by device id, this one among them. The
+/// removal makes its new document.
+#[derive(uniffi::Record)]
+pub struct SyncRekeyedVault {
+    pub vault_id: Vec<u8>,
+    pub keyfile: Vec<u8>,
+    pub members: Vec<Vec<u8>>,
+}
+
+impl SyncRekeyedVault {
+    /// As the sync service's removal takes it: the keyfile read to its key,
+    /// the file wiped once read.
+    fn into_sync(self) -> Result<ks::RekeyedVaultInput, SyncVerbError> {
+        let keyfile = Zeroizing::new(self.keyfile);
+        let vault_id = vault_id(&self.vault_id).map_err(|_| SyncVerbError::InvalidId {
+            kind: SyncIdKind::Vault,
+        })?;
+        let keyfile_key = keyfile_key(&keyfile).map_err(|_| SyncVerbError::KeyfileUnreadable)?;
+        let members = self
+            .members
+            .iter()
+            .map(|member| {
+                key32(member).map_err(|_| SyncVerbError::InvalidId {
+                    kind: SyncIdKind::Device,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ks::RekeyedVaultInput {
+            vault_id,
+            keyfile_key,
+            members,
+        })
+    }
+}
 
 /// The account moved to a new fleet document: what the client names
 /// ([`SyncService::set_account`]), then stores in place of its fleet key
@@ -198,13 +246,16 @@ impl SyncService {
     /// Removes the device `removed` (its device id) from the account,
     /// moving the account to a new fleet document under a new key the
     /// removed device is never given. `rekeyed` is every vault the removed
-    /// device may hold that isn't written off, each with its new document's
-    /// write ticket, new keyfile and chosen members; `held` every other
-    /// vault this device holds, with its ticket and keyfile, sealed to
-    /// itself again in the new document; `written_off` the vaults only the
-    /// removed device held, which the user confirmed by name. A user-present
-    /// act: `account` and `my_key` are the account's keys and this device's
-    /// vault key.
+    /// device may hold that isn't written off, each with its new keyfile
+    /// and chosen members (the service makes its new document);
+    /// `written_off` the vaults only the removed device held, which the
+    /// user confirmed by name. Every other vault the list syncs that the
+    /// account indexes there is sealed to this device again in the new
+    /// document, with its keyfile from [`crate::SyncVaultKeys`] (one whose
+    /// keyfile or ticket can't be had then is left to
+    /// [`SyncService::take_part`] after the move, which says why). A
+    /// user-present act: `account` and `my_key` are the account's keys and
+    /// this device's vault key.
     ///
     /// On `Ok` the removal is done; name the move, then store it
     /// ([`SyncService::set_account`]), as for any move. On an error nothing
@@ -227,8 +278,7 @@ impl SyncService {
         removed: Vec<u8>,
         account: Arc<PairingAccountKeys>,
         my_key: Arc<DeviceVaultKey>,
-        rekeyed: Vec<RekeyedVaultInput>,
-        held: Vec<HeldVaultInput>,
+        rekeyed: Vec<SyncRekeyedVault>,
         written_off: Vec<Vec<u8>>,
     ) -> Result<SyncFleetMove, SyncVerbError> {
         let request = ks::RemoveDevice {
@@ -239,11 +289,7 @@ impl SyncService {
             vault_key: my_key.shared(),
             rekeyed: rekeyed
                 .into_iter()
-                .map(RekeyedVaultInput::into_sync)
-                .collect::<Result<_, _>>()?,
-            held: held
-                .into_iter()
-                .map(HeldVaultInput::into_sync)
+                .map(SyncRekeyedVault::into_sync)
                 .collect::<Result<_, _>>()?,
             written_off: written_off
                 .iter()

@@ -35,6 +35,12 @@
 //! takes its part in the vault once the account indexes its document (the
 //! core's `take_part`): it seals itself the vault's secrets and says what
 //! it holds, so removing it re-keys the vault, and keeps the vault's id.
+//! When the vault's status says the account moved it to another document
+//! (a removal re-keyed it), an unlocked run takes the re-key up: it opens
+//! the new keyfile sealed to this device, changes the vault to it and keeps
+//! it at `--keyfile`, joins the new document with the core's
+//! `take_up_rekey` and keeps it in `sync.doc`, then takes its part again.
+//! A device the re-key left out is told so and keeps nothing new.
 //! `--release` lets the vault go once it runs and the fleet indexes it: it
 //! asks the service to release and remove it, which returns only once
 //! another device says it holds the release, and then deletes the copy (the
@@ -47,14 +53,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetMemberState, PairingAccountKeys, SyncActivity, SyncDirs,
-    SyncIdentityError, SyncIdentityStore, SyncNodeStatus, SyncPhase, SyncService,
-    SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
+    SyncIdentityError, SyncIdentityStore, SyncNodeStatus, SyncPhase, SyncPublishStatus,
+    SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
     SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
     VaultSyncStatus,
 };
@@ -101,6 +107,14 @@ pub enum DocSource {
     Stored { establish: bool },
 }
 
+/// A device for a run to remove.
+pub struct RemoveDevice {
+    /// The removed device's directory.
+    pub device: PathBuf,
+    /// Re-key the vault the account indexes in the removal.
+    pub rekey: bool,
+}
+
 /// One `sync-serve` run.
 pub struct Serve {
     pub device: PathBuf,
@@ -114,6 +128,9 @@ pub struct Serve {
     pub diagnostic_log: Option<PathBuf>,
     pub password: String,
     pub keyfile: Option<Vec<u8>>,
+    /// Where the vault's keyfile is kept, so a re-key taken up keeps the
+    /// new one there for later runs.
+    pub keyfile_path: Option<PathBuf>,
     /// Put the vault into the account's index once the run has its
     /// document.
     pub index_vault: bool,
@@ -121,8 +138,8 @@ pub struct Serve {
     /// and on success delete the vault file, its mirror and `sync.doc`,
     /// then end the run.
     pub release: bool,
-    /// Remove the device whose directory this is, once the fleet lists it.
-    pub remove_device: Option<PathBuf>,
+    /// Remove a device, once the fleet lists it.
+    pub remove_device: Option<RemoveDevice>,
     /// Forget the account, delete its keys and the device's, and end.
     pub forget_account: bool,
 }
@@ -142,14 +159,15 @@ pub async fn run(serve: Serve) -> Result<()> {
         blob_dir: device.join(BLOB_DIR).to_string_lossy().into_owned(),
         doc_dir: device.join(DOC_DIR).to_string_lossy().into_owned(),
     };
+    let keys = Arc::new(Keys {
+        password: serve.password.as_bytes().to_vec(),
+        keyfile: Mutex::new(serve.keyfile.clone()),
+    });
     let service = SyncService::new_loopback(
         &dirs,
         serve.peers.clone(),
         Arc::new(Files(serve.vault.clone())),
-        Arc::new(Keys {
-            password: serve.password.as_bytes().to_vec(),
-            keyfile: serve.keyfile.clone(),
-        }),
+        Arc::clone(&keys) as Arc<dyn SyncVaultKeys>,
         Arc::new(Identity(device.clone())),
         Arc::new(Printer),
     );
@@ -203,10 +221,15 @@ pub async fn run(serve: Serve) -> Result<()> {
     if serve.index_vault {
         index_vault(&serve, &service).await?;
     }
-    if let Some(removed) = &serve.remove_device {
-        sync_succession::remove_device(&service, device, removed).await?;
+    if let Some(removing) = &serve.remove_device {
+        let rekeyed = if removing.rekey {
+            Some(named(device)?.context("nothing to re-key: the vault isn't indexed here")?)
+        } else {
+            None
+        };
+        sync_succession::remove_device(&service, device, &removing.device, rekeyed).await?;
     }
-    let result = serve_until_stopped(&serve, &service).await;
+    let result = serve_until_stopped(&serve, &service, &keys).await;
     service.shutdown().await;
     println!("serve: stopped");
     result
@@ -215,24 +238,20 @@ pub async fn run(serve: Serve) -> Result<()> {
 /// The run's loop: follow the lock file, save what the engine owes its
 /// file (the client's save path, which a merge relies on), and report what
 /// changed, until the stop file appears.
-async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()> {
+async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) -> Result<()> {
     let mut session: Option<Session> = None;
     let mut reported = Reported::default();
     let mut last_held = None;
     let mut released = false;
     let mut took_part = false;
+    let mut rekey_settled = false;
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
         match (&session, locked) {
             (None, false) => {
-                let opened = Session::open(
-                    &serve.vault,
-                    &serve.password,
-                    None,
-                    None,
-                    serve.keyfile.clone(),
-                )
-                .await?;
+                let opened =
+                    Session::open(&serve.vault, &serve.password, None, None, keys.keyfile())
+                        .await?;
                 service.attach_engine(
                     VAULT_ID.to_owned(),
                     Arc::clone(&opened.engine),
@@ -276,6 +295,17 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
             took_part = false;
         }
         reported.print_changes(serve, service)?;
+        // The account moved the vault: take up the re-key, as a client does.
+        let moved_on = matches!(
+            service.status(VAULT_ID.to_owned())?.publish,
+            SyncPublishStatus::MovedOn
+        );
+        if !moved_on {
+            rekey_settled = false;
+        } else if session.is_some() && !rekey_settled {
+            rekey_settled = take_up_rekey(serve, service, keys, &mut session).await?;
+            took_part = false;
+        }
         if session.is_some()
             && !took_part
             && matches!(reported.fleet, Some(FleetVault::Indexed { .. }))
@@ -482,6 +512,69 @@ async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
         ) => Ok(false),
         Err(error) => {
             println!("serve: taking part refused ({error:?})");
+            Ok(true)
+        }
+    }
+}
+
+/// Takes up a re-key of the vault, as a client does once its status says
+/// the account moved it: opens the new keyfile sealed to this device,
+/// changes the vault to it (the engine detached first, so nothing is saved
+/// under the old keyfile after) and keeps it at `--keyfile`, then joins
+/// the new document and keeps and names it. The session is closed by the
+/// re-key and reopened by the next pass under the new keyfile. Says whether
+/// it's settled: not while the core asks to be asked again.
+async fn take_up_rekey(
+    serve: &Serve,
+    service: &SyncService,
+    keys: &Keys,
+    session: &mut Option<Session>,
+) -> Result<bool> {
+    let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
+    let keyfile = match service
+        .rekeyed_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key))
+        .await
+    {
+        Ok(keyfile) => keyfile,
+        Err(SyncVerbError::FleetUnread | SyncVerbError::MoveInFlight) => return Ok(false),
+        Err(error) => {
+            println!("serve: re-key refused ({error:?})");
+            return Ok(true);
+        }
+    };
+    if keys.keyfile().as_deref() != Some(keyfile.as_slice()) {
+        let path = serve
+            .keyfile_path
+            .as_ref()
+            .context("taking up a re-key needs --keyfile, to keep the new keyfile")?;
+        service.detach_engine(VAULT_ID.to_owned())?;
+        if let Some(open) = session.take() {
+            open.finish().await?;
+            open.rekey(serve.password.clone(), Some(keyfile.clone()))
+                .await?;
+        }
+        write_whole(path, &keyfile)?;
+        keys.set_keyfile(keyfile);
+        println!("serve: vault changed to the re-key's keyfile");
+    }
+    match service.take_up_rekey(VAULT_ID.to_owned(), my_key).await {
+        Ok(doc) => {
+            write_whole(&serve.device.join(DOC_FILE), hex(&doc).as_bytes())?;
+            service
+                .set_desired(vec![wanted(Some(doc.clone()), named(&serve.device)?)])
+                .await?;
+            println!("serve: took up re-key doc {}", hex(&doc));
+            Ok(true)
+        }
+        Err(
+            SyncVerbError::FleetUnread
+            | SyncVerbError::MoveInFlight
+            | SyncVerbError::KeyUnavailable
+            | SyncVerbError::PairingInFlight
+            | SyncVerbError::NodeUnavailable { .. },
+        ) => Ok(false),
+        Err(error) => {
+            println!("serve: taking up the re-key refused ({error:?})");
             Ok(true)
         }
     }
@@ -732,14 +825,31 @@ impl SyncVaultFiles for Files {
 /// The vault's key factors, as this process was given them.
 struct Keys {
     password: Vec<u8>,
-    keyfile: Option<Vec<u8>>,
+    /// Changed when a re-key is taken up.
+    keyfile: Mutex<Option<Vec<u8>>>,
+}
+
+impl Keys {
+    fn keyfile(&self) -> Option<Vec<u8>> {
+        self.keyfile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_keyfile(&self, keyfile: Vec<u8>) {
+        *self
+            .keyfile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keyfile);
+    }
 }
 
 impl SyncVaultKeys for Keys {
     fn vault_key(&self, _vault_id: String) -> Result<SyncVaultKeyFactors, SyncVaultKeyError> {
         Ok(SyncVaultKeyFactors {
             password: self.password.clone(),
-            keyfile: self.keyfile.clone(),
+            keyfile: self.keyfile(),
         })
     }
 }

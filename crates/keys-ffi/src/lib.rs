@@ -122,7 +122,7 @@ pub use sync_service::{
     SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
     SyncWaitReason, VaultSyncStatus,
 };
-pub use sync_succession::{SyncFleetMove, SyncRemovalRefused};
+pub use sync_succession::{SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused};
 pub use test_vault::mark_test_vault_file;
 pub use totp::{
     TotpAlgorithm, TotpFfiError, TotpParams, totp_base32_decode, totp_generate_code,
