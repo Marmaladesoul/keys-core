@@ -18,7 +18,7 @@ use keys_account::fleet::{
     EpochBinding, FleetRecord, RekeyProof, RemovalRefused, VaultId as FleetVaultId, VaultSecrets,
 };
 use keys_sync::{
-    AccountProblem, DocId, IndexedVault, PublishStatus, RekeyProofMessage, RekeyRefused,
+    AccountProblem, AuthorId, DocId, IndexedVault, PublishStatus, RekeyProofMessage, RekeyRefused,
     RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport,
     TransportError, Tunables, VaultId, VaultSyncWanted, VerbError,
 };
@@ -671,6 +671,52 @@ async fn an_edit_held_back_while_the_account_moves_stays_held_through_an_incompl
     p.b.faults().flooded.store(false, Ordering::SeqCst);
     p.b.offers(doc, b"saved while moving").await;
     assert_eq!(p.b.status(&v).publish, PublishStatus::Current);
+}
+
+/// A vault held because the account's reads miss entries is freed as soon
+/// as a later read, still missing entries, indexes it on its document: the
+/// roster and standing are the same either side, so that read alone must
+/// let it publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_held_by_a_read_that_missed_entries_is_freed_by_a_later_one_indexing_it() {
+    const UNSERVED: AuthorId = AuthorId([0x5a; 32]);
+    let net = FakeNet::default();
+    let slow_tick = Tunables {
+        safety_tick: WAIT_LIMIT * 2,
+        ..tunables()
+    };
+    let p = pair(&net, slow_tick).await;
+    let v = vault("v");
+    let fleet_vault = [0x42; 16];
+    let doc = syncing(&p, &v, Some(fleet_vault)).await;
+    let engine_b = p.b.unlock(&v).await;
+
+    // An entry nobody serves: every read of the account from now misses it.
+    let hash = net.write(p.fleet, UNSERVED, b"unserved", b"unserved".repeat(4));
+    net.hang_fetch(hash);
+    until("b's reads to miss entries", || {
+        p.b.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::Incomplete)
+    })
+    .await;
+    engine_b.save(b"saved before it was indexed");
+    until("b to hold it", || {
+        p.b.status(&v).publish == PublishStatus::AwaitingFleetRead
+    })
+    .await;
+    assert!(!net.offers(doc, p.db.author, b"saved before it was indexed"));
+
+    p.a.service
+        .write_fleet(FleetRecord::VaultEpoch(p.account.vault_epoch(
+            fleet_vault,
+            doc,
+            1,
+        )))
+        .await
+        .expect("indexed");
+    p.b.offers(doc, b"saved before it was indexed").await;
 }
 
 /// Two writers of the vault's new document seal a member different keyfile

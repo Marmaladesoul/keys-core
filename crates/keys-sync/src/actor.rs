@@ -2647,6 +2647,9 @@ impl<B: TransportBinder> Actor<B> {
         let now_ms = self.now_ms();
         let tunables = self.config.tunables.clone();
         let standing_before = self.standing_entries();
+        // A vault held because the last read missed entries is freed, or
+        // moved on, only by what a later read says of it.
+        let missed_before = self.complete_read().is_none();
         let Some(account) = self.account.as_mut().filter(|a| a.generation == generation) else {
             return;
         };
@@ -2715,7 +2718,7 @@ impl<B: TransportBinder> Actor<B> {
         if self.roster.as_deref() != Some(&*roster) {
             self.roster = Some(roster);
             self.mark_all_dirty();
-        } else if first_read || self.standing_entries() != standing_before {
+        } else if first_read || missed_before || self.standing_entries() != standing_before {
             self.mark_all_dirty();
         }
         self.follow_if_moved();

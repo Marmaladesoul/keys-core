@@ -249,8 +249,9 @@ pub enum SyncPublishStatus {
     /// moved it on): nothing more is published here; take up the re-key.
     MovedOn,
     /// The list names this vault by its id in the account, and the account
-    /// hasn't been read since it was named (or none is named), or it is
-    /// moving to a new fleet document: nothing is published until a read
+    /// hasn't been read since it was named (or none is named), it is
+    /// moving to a new fleet document, or its latest read missed entries
+    /// and doesn't index the vault here: nothing is published until a read
     /// of where the account now is shows the vault hasn't moved on. The
     /// hold lasts as long as the reason does: while the fleet document
     /// can't be read, while a move waits for the client to name it
