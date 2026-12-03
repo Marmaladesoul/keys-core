@@ -929,6 +929,8 @@ pub struct FakeKeys {
     pub hang: AtomicBool,
     /// The vaults' keyfile key, if they open with a keyfile.
     pub keyfile_key: Mutex<Option<[u8; KEYFILE_KEY_BYTES]>>,
+    /// Vaults whose keyfile key can't be had now.
+    pub keyfile_locked: Mutex<BTreeSet<VaultId>>,
 }
 
 impl Default for FakeKeys {
@@ -938,6 +940,7 @@ impl Default for FakeKeys {
             asked: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
             keyfile_key: Mutex::new(None),
+            keyfile_locked: Mutex::new(BTreeSet::new()),
         }
     }
 }
@@ -957,9 +960,12 @@ impl VaultKeyProvider for FakeKeys {
 
     fn keyfile_key(
         &self,
-        _vault: &VaultId,
+        vault: &VaultId,
     ) -> Result<Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>, KeyError> {
         (*lock(&self.answer))?;
+        if lock(&self.keyfile_locked).contains(vault) {
+            return Err(KeyError::Locked);
+        }
         Ok((*lock(&self.keyfile_key)).map(Zeroizing::new))
     }
 }
@@ -1448,26 +1454,38 @@ pub async fn pair(net: &FakeNet, tuned: Tunables) -> Pair {
 /// `v` syncing between both devices on a document a created, each told so
 /// by its client, which names it in the account as `fleet_vault`.
 pub async fn syncing(p: &Pair, v: &VaultId, fleet_vault: Option<[u8; 16]>) -> DocId {
-    let named = |doc| VaultSyncWanted {
-        fleet_vault,
-        ..wanted(v, Some(doc))
+    syncing_beside(p, v, fleet_vault, &[]).await
+}
+
+/// As [`syncing`], with both lists also syncing `beside`.
+pub async fn also_syncing(p: &Pair, v: &VaultId, beside: &[VaultSyncWanted]) -> DocId {
+    syncing_beside(p, v, None, beside).await
+}
+
+async fn syncing_beside(
+    p: &Pair,
+    v: &VaultId,
+    fleet_vault: Option<[u8; 16]>,
+    beside: &[VaultSyncWanted],
+) -> DocId {
+    let named = |doc| {
+        let mut list = beside.to_vec();
+        list.push(VaultSyncWanted {
+            fleet_vault,
+            ..wanted(v, Some(doc))
+        });
+        list
     };
     p.a.files.set(v, b"one");
     let _engine = p.a.unlock(v).await;
     let doc = p.a.service.create_doc(v.clone()).await.expect("create");
-    p.a.service
-        .set_desired(vec![named(doc)])
-        .await
-        .expect("desired");
+    p.a.service.set_desired(named(doc)).await.expect("desired");
     p.a.offers(doc, b"one").await;
     let ticket = p.a.service.share_ticket(v.clone()).await.expect("ticket");
     p.b.files.set(v, b"one");
     let engine_b = p.b.unlock(v).await;
     p.b.service.join(v.clone(), ticket).await.expect("join");
-    p.b.service
-        .set_desired(vec![named(doc)])
-        .await
-        .expect("desired");
+    p.b.service.set_desired(named(doc)).await.expect("desired");
     until("b to merge a's copy", || engine_b.ingest_count() == 1).await;
     doc
 }

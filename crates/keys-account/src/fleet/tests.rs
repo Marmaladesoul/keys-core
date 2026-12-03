@@ -3304,4 +3304,53 @@ mod index {
         assert_eq!(skipped.records, Vec::<FleetRecord>::new());
         assert_eq!(skipped.skipped, [VAULT]);
     }
+    #[test]
+    fn a_keyfile_key_another_device_sealed_to_a_holder_is_checked_before_it_takes_part() {
+        const OTHER_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0xa5; KEYFILE_KEY_BYTES];
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let planned = plan(&fleet, &read).expect("plans");
+        let indexed = written(&fleet, &read, &fleet.alice, 2, &planned);
+        let epoch = VaultEpoch::sign(&fleet.account, &VAULT, &VAULT_DOC, 1);
+        // Alice, the indexer, seals bob `keyfile_key` at the vault's epoch.
+        let sealed_to_bob = |keyfile_key: &[u8; KEYFILE_KEY_BYTES]| {
+            let secrets = VaultSecrets::seal(
+                &fleet.alice.enrolment,
+                fleet.alice.keys.vault_key(),
+                &(&epoch).into(),
+                &fleet.bob.enrolment,
+                TICKET,
+                keyfile_key,
+            )
+            .expect("seals");
+            written(
+                &fleet,
+                &indexed,
+                &fleet.alice,
+                2 + planned.len() as u64,
+                &[FleetRecord::VaultSecrets(secrets)],
+            )
+        };
+        let take_part = |read: &FleetRead| {
+            plan_take_part(
+                &read.view,
+                &fleet.bob.enrolment,
+                fleet.bob.keys.vault_key(),
+                &[(held(TICKET), Heads::default())],
+                write_document,
+            )
+            .expect("plans")
+        };
+        // A key that differs from the one bob's vault opens with: skipped.
+        let differs = take_part(&sealed_to_bob(&OTHER_KEYFILE_KEY));
+        assert_eq!(differs.records, Vec::<FleetRecord>::new());
+        assert_eq!(differs.skipped, [VAULT]);
+        // The same key: bob still seals its own and says what it holds.
+        let agrees = take_part(&sealed_to_bob(&KEYFILE_KEY));
+        assert_eq!(
+            kinds(&agrees.records),
+            [FleetKind::VaultSecrets, FleetKind::Holding]
+        );
+        assert_eq!(agrees.skipped, Vec::<VaultId>::new());
+    }
 }

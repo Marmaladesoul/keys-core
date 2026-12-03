@@ -97,7 +97,7 @@ pub use host::{
     VaultFileSnapshot, VaultFiles, VaultKey, VaultKeyProvider,
 };
 pub use ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId, VaultIdError};
-pub use index::{IndexVault, IndexVaultError, IndexedVault, TakePart};
+pub use index::{IndexVault, IndexVaultError, IndexedVault, TakePart, TakenPart};
 pub use service::{Removal, SyncHint, SyncService, VaultSyncWanted, VerbError};
 pub use status::{
     FileProblem, MergeFailure, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerKdfChange,

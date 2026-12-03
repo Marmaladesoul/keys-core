@@ -27,8 +27,9 @@
 
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceVaultKey};
+use zeroize::Zeroizing;
 
-use super::read::{FleetVault, FleetView};
+use super::read::{FleetDevice, FleetVault, FleetView};
 use super::record::{
     DeviceId, FleetRecord, HeadHash, Holding, MAX_PEER_HEADS, VaultEpoch, VaultId,
 };
@@ -36,6 +37,9 @@ use super::removal::HeldVault;
 use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
 use crate::DeviceEnrolment;
 use crate::statement::DOC_ID_BYTES;
+
+/// A keyfile key as opened.
+type KeyfileKey = Zeroizing<[u8; KEYFILE_KEY_BYTES]>;
 
 /// The epoch a vault is indexed at: the first. A re-key moves it on from
 /// here, one at a time.
@@ -79,10 +83,12 @@ pub enum IndexRefused {
     /// another vault's.
     #[error("the vault is indexed on another document")]
     IndexedElsewhere,
-    /// This device sealed itself another keyfile key for the vault at its
-    /// current epoch: the vault's keyfile changed without a re-key, which
-    /// is how a vault's keyfile changes for its members.
-    #[error("the keyfile key this device sealed itself differs")]
+    /// A keyfile key sealed to this device for the vault at its current
+    /// epoch differs from the one the vault opens with here: the vault's
+    /// keyfile changed without a re-key (which is how a vault's keyfile
+    /// changes for its members), or this device hasn't taken up the
+    /// keyfile a re-key sealed it, or a seal is wrong.
+    #[error("a keyfile key sealed to this device differs")]
     KeyfileDiffers,
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
@@ -137,6 +143,7 @@ pub fn plan_index(
         Some(current) => {
             records.extend(seal_and_hold(
                 Some(current),
+                &view.devices,
                 &current.binding(),
                 me,
                 vault_key,
@@ -149,7 +156,15 @@ pub fn plan_index(
                 VaultEpoch::sign(account, &vault.vault_id, &vault.doc_id, FIRST_VAULT_EPOCH);
             let binding = EpochBinding::from(&epoch);
             records.push(FleetRecord::VaultEpoch(epoch));
-            records.extend(seal_and_hold(None, &binding, me, vault_key, &held, heads)?);
+            records.extend(seal_and_hold(
+                None,
+                &view.devices,
+                &binding,
+                me,
+                vault_key,
+                &held,
+                heads,
+            )?);
         }
     }
     Ok(records)
@@ -162,7 +177,7 @@ pub fn plan_index(
 /// sealed itself them there, and its holding, unless it already says the
 /// same. A held vault the read doesn't index, or indexes on a document its
 /// ticket isn't for (a re-key this device hasn't taken up), or one whose
-/// keyfile key differs from what this device sealed itself there
+/// keyfile key differs from one sealed to this device there
 /// ([`IndexRefused::KeyfileDiffers`]), is skipped and listed.
 /// `write_document` reads a ticket.
 ///
@@ -190,6 +205,7 @@ pub fn plan_take_part(
         };
         match seal_and_hold(
             Some(current),
+            &view.devices,
             &current.binding(),
             me,
             vault_key,
@@ -210,8 +226,8 @@ pub struct TakenPart {
     /// This device's own word, to write in order under its own author.
     pub records: Vec<FleetRecord>,
     /// Held vaults skipped: the read doesn't index them on the document
-    /// their ticket is for, or their keyfile key differs from this
-    /// device's seal there; as given.
+    /// their ticket is for, or their keyfile key differs from one sealed to
+    /// this device there; as given.
     pub skipped: Vec<VaultId>,
 }
 
@@ -235,8 +251,10 @@ fn check_current(view: &FleetView, me: &DeviceEnrolment) -> Result<(), IndexRefu
 /// peers with the lowest device ids that fit in one statement
 /// ([`MAX_PEER_HEADS`]), so an account of more devices than that names only
 /// those.
+#[allow(clippy::too_many_arguments)]
 fn seal_and_hold(
     current: Option<&FleetVault>,
+    devices: &[FleetDevice],
     binding: &EpochBinding,
     me: &DeviceEnrolment,
     vault_key: &DeviceVaultKey,
@@ -245,22 +263,29 @@ fn seal_and_hold(
 ) -> Result<Vec<FleetRecord>, IndexRefused> {
     let me_id = me.device_id();
     let mut records = Vec::new();
-    // What this device sealed itself already, if it opens: the same key
-    // stands; another is refused; a record that doesn't open is sealed
+    // Every keyfile key sealed to this device here that opens, by its
+    // sealer: any other than the one the vault opens with is refused, so
+    // this device never seals itself a key that disagrees with one it was
+    // given; its own seal, if it opens, stands; one that doesn't is sealed
     // over.
-    let sealed_by_me = current
+    let opened: Vec<(DeviceId, KeyfileKey)> = current
         .into_iter()
         .flat_map(|vault| &vault.members)
         .filter(|member| member.device_id == me_id)
         .flat_map(|member| &member.sealed)
-        .filter(|(sealer, _)| *sealer == me_id)
-        .find_map(|(_, secrets)| secrets.open_keyfile_key(&me_id, vault_key, me, binding));
-    if let Some(sealed) = &sealed_by_me
-        && **sealed != *held.keyfile_key
-    {
+        .filter_map(|(sealer, secrets)| {
+            let enrolment = &devices
+                .iter()
+                .find(|device| device.enrolment.device_id() == *sealer)?
+                .enrolment;
+            let key = secrets.open_keyfile_key(&me_id, vault_key, enrolment, binding)?;
+            Some((*sealer, key))
+        })
+        .collect();
+    if opened.iter().any(|(_, key)| **key != *held.keyfile_key) {
         return Err(IndexRefused::KeyfileDiffers);
     }
-    if sealed_by_me.is_none() {
+    if !opened.iter().any(|(sealer, _)| *sealer == me_id) {
         records.push(FleetRecord::VaultSecrets(VaultSecrets::seal(
             me,
             vault_key,

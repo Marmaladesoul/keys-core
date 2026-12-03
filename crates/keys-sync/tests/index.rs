@@ -4,11 +4,12 @@
 
 mod common;
 
-use common::{FakeNet, Pair, SETTLE, pair, syncing, tunables, until, vault, wanted};
+use common::{FakeNet, Pair, SETTLE, also_syncing, pair, syncing, tunables, until, vault, wanted};
 use keys_account::fleet::{FleetVault, IndexRefused, MemberState, VaultId as FleetVaultId};
 use keys_pairing::AccountKeys;
 use keys_sync::{
-    IndexVault, IndexVaultError, IndexedVault, TakePart, VaultId, VaultSyncWanted, VerbError,
+    IndexVault, IndexVaultError, IndexedVault, TakePart, TakenPart, VaultId, VaultSyncWanted,
+    VerbError,
 };
 
 const KEYFILE_KEY: [u8; 32] = [0x5a; 32];
@@ -24,6 +25,14 @@ fn index_request(p: &Pair, v: &VaultId) -> IndexVault {
 fn take_part_request(p: &Pair) -> TakePart {
     TakePart {
         vault_key: p.db.vault_key(),
+    }
+}
+
+/// What taking part answers with every vault's keys to hand.
+fn taken(indexed: Vec<IndexedVault>) -> TakenPart {
+    TakenPart {
+        indexed,
+        later: vec![],
     }
 }
 
@@ -120,10 +129,10 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
     // removal of it re-keys the vault.
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
-        Ok(vec![IndexedVault {
+        Ok(taken(vec![IndexedVault {
             vault: v.clone(),
             fleet_vault,
-        }])
+        }]))
     );
     until("a to read b as a member", || {
         indexed(&p.a, fleet_vault).is_some_and(|vault| {
@@ -131,20 +140,21 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
         })
     })
     .await;
-    let opened = indexed(&p.b, fleet_vault)
-        .expect("indexed")
-        .open_keyfile_key(
-            &p.b.service
-                .account_status()
-                .read
-                .expect("read")
-                .view
-                .devices,
-            &b_id,
-            &p.db.vault_key(),
-        )
-        .expect("b's keyfile key opens");
-    assert_eq!(*opened, KEYFILE_KEY);
+    // b's own read holds its seal once it has read its own write back.
+    let b_opens = || {
+        let read = p.b.service.account_status().read?;
+        let vault = read
+            .view
+            .vaults
+            .iter()
+            .find(|v| v.vault_id == fleet_vault)?;
+        vault
+            .open_keyfile_key(&read.view.devices, &b_id, &p.db.vault_key())
+            .ok()
+            .map(|key| *key)
+    };
+    until("b to open its keyfile key", || b_opens().is_some()).await;
+    assert_eq!(b_opens(), Some(KEYFILE_KEY));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -208,7 +218,7 @@ async fn taking_part_skips_a_vault_the_account_doesnt_index() {
     with_keyfile(&p);
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
-        Ok(vec![])
+        Ok(taken(vec![]))
     );
     tokio::time::sleep(SETTLE).await;
     let read = p.a.service.account_status().read.expect("read");
@@ -271,7 +281,7 @@ async fn a_vault_being_let_go_keeps_its_released_holding() {
             vault_key: p.da.vault_key(),
         }))
         .await,
-        Ok(vec![])
+        Ok(taken(vec![]))
     );
     assert_eq!(
         once_read(|| a.service.index_vault(IndexVault {
@@ -319,10 +329,10 @@ async fn a_vault_named_by_its_id_is_found_by_it_beside_another_on_its_document()
     naming(&p.b, &v, doc, named).await;
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
-        Ok(vec![IndexedVault {
+        Ok(taken(vec![IndexedVault {
             vault: v.clone(),
             fleet_vault: named,
-        }])
+        }]))
     );
     let b_id = p.db.id().0;
     until("a to read b as a member of the named vault", || {
@@ -349,7 +359,7 @@ async fn taking_part_leaves_out_a_vault_that_opens_without_a_keyfile() {
     .await;
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
-        Ok(vec![])
+        Ok(taken(vec![]))
     );
     tokio::time::sleep(SETTLE).await;
     assert!(
@@ -357,4 +367,72 @@ async fn taking_part_leaves_out_a_vault_that_opens_without_a_keyfile() {
             .expect("indexed")
             .may_hold(&p.db.id().0)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_whose_keyfile_key_cant_be_had_now_waits_while_the_others_take_part() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let (v, w) = (vault("v"), vault("w"));
+    let v_doc = syncing(&p, &v, None).await;
+    also_syncing(&p, &w, &[wanted(&v, Some(v_doc))]).await;
+    with_keyfile(&p);
+    let v_id = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
+        .await
+        .expect("v indexed");
+    let w_id = once_read(|| p.a.service.index_vault(index_request(&p, &w)))
+        .await
+        .expect("w indexed");
+    until("b to read both vaults indexed", || {
+        indexed(&p.b, v_id).is_some() && indexed(&p.b, w_id).is_some()
+    })
+    .await;
+
+    // b's key store can't give v's keyfile key now: w goes ahead, v waits.
+    p.b.keys
+        .keyfile_locked
+        .lock()
+        .expect("lock")
+        .insert(v.clone());
+    assert_eq!(
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
+        Ok(TakenPart {
+            indexed: vec![IndexedVault {
+                vault: w.clone(),
+                fleet_vault: w_id,
+            }],
+            later: vec![v.clone()],
+        })
+    );
+    let b_id = p.db.id().0;
+    until("a to read b as a member of w", || {
+        indexed(&p.a, w_id).is_some_and(|vault| vault.may_hold(&b_id))
+    })
+    .await;
+    assert!(!indexed(&p.a, v_id).expect("indexed").may_hold(&b_id));
+
+    // Asked again with it to hand, v takes its part too.
+    p.b.keys.keyfile_locked.lock().expect("lock").clear();
+    let mut both = once_read(|| p.b.service.take_part(take_part_request(&p)))
+        .await
+        .expect("took part");
+    both.indexed
+        .sort_by(|x, y| x.vault.as_str().cmp(y.vault.as_str()));
+    assert_eq!(
+        both,
+        taken(vec![
+            IndexedVault {
+                vault: v.clone(),
+                fleet_vault: v_id,
+            },
+            IndexedVault {
+                vault: w.clone(),
+                fleet_vault: w_id,
+            },
+        ])
+    );
+    until("a to read b as a member of v", || {
+        indexed(&p.a, v_id).is_some_and(|vault| vault.may_hold(&b_id))
+    })
+    .await;
 }

@@ -14,7 +14,8 @@
 //! each vault it syncs that the account indexes, this device seals itself
 //! its secrets there and says what it holds, so a removal of it re-keys the
 //! vault. It returns each such vault's id in the account, to keep and name
-//! as above. It seals to no other device.
+//! as above, and the vaults whose keyfile or ticket it couldn't have now,
+//! to ask again for. It seals to no other device.
 //!
 //! **A removal re-keys a vault only for a device that has taken part.** A
 //! device that syncs an indexed vault but hasn't been unlocked since it was
@@ -23,9 +24,11 @@
 //! refuses for it, though it still holds the document's ticket and the
 //! keyfile. Before a removal, a client offers to re-key every indexed vault
 //! this device holds that the removed device may have synced, not only
-//! those `vaults_to_rekey` names. If `take_part` leaves out a vault the
-//! client keeps an id for, the index lost it (a move carried over a read
-//! from before it was indexed): index it again.
+//! those `vaults_to_rekey` names. If `take_part` neither returns nor lists
+//! as `later` a vault the client keeps an id for, offer to index it again
+//! (user-present): the index may have lost it (a move carried over a read
+//! from before it was indexed). Indexing again keeps the id the list
+//! names, and is refused where the vault isn't the index's to write.
 //!
 //! A vault is indexed only with a keyfile: its secrets carry the keyfile's
 //! key, which is what a device the vault is switched on for opens it with.
@@ -62,8 +65,10 @@ pub enum SyncIndexRefused {
     /// The account indexes the vault on another document: a re-key moved it
     /// on, or the id named is another vault's.
     IndexedElsewhere,
-    /// This device sealed itself another key for the vault's keyfile: the
-    /// vault's keyfile changed without a re-key.
+    /// A keyfile key sealed to this device for the vault at its current
+    /// epoch differs from the one the vault opens with here: its keyfile
+    /// changed without a re-key, this device hasn't taken up the keyfile a
+    /// re-key sealed it, or a seal is wrong.
     KeyfileDiffers,
 }
 
@@ -101,6 +106,18 @@ impl From<ks::IndexVaultError> for SyncVerbError {
 pub struct SyncIndexedVault {
     pub vault_id: String,
     pub fleet_vault_id: Vec<u8>,
+}
+
+/// What taking part did ([`SyncService::take_part`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncTakenPart {
+    /// Each vault the account indexes that this device took its part in
+    /// (or had already), to keep and name its id.
+    pub indexed: Vec<SyncIndexedVault>,
+    /// Each vault (by the client's id) the account indexes whose keyfile
+    /// or document ticket this device couldn't have now: nothing was
+    /// written for it; ask again.
+    pub later: Vec<String>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -147,16 +164,18 @@ impl SyncService {
     /// vault opens with), unless it already has, and writes its holding,
     /// unless it says the same already. Call it once the app is unlocked:
     /// at each unlock, and after naming a move. Returns each such vault
-    /// with its id in the account, to keep and name in the list. Left out:
-    /// a vault the account doesn't index there (or not by the id the list
-    /// names), one that opens without a keyfile, one whose keyfile changed
-    /// without a re-key ([`SyncIndexRefused::KeyfileDiffers`] from
-    /// `index_vault`), one this device is letting go, and one that moved
-    /// meanwhile.
+    /// with its id in the account, to keep and name in the list
+    /// ([`SyncTakenPart::indexed`]), and each whose keyfile (from the key
+    /// store) or document ticket it couldn't have now
+    /// ([`SyncTakenPart::later`]; ask again), the others going ahead. Left
+    /// out of both: a vault the account doesn't index there (or not by the
+    /// id the list names), one that opens without a keyfile, one whose
+    /// keyfile key differs from one sealed to this device there
+    /// ([`SyncIndexRefused::KeyfileDiffers`] from `index_vault`), one this
+    /// device is letting go, and one that moved meanwhile.
     ///
     /// # Errors
-    /// [`SyncVerbError::KeyUnavailable`] if the key store can't give a
-    /// vault's keyfile now (ask again); [`SyncVerbError::FleetUnread`]
+    /// [`SyncVerbError::FleetUnread`]
     /// (ask again); [`SyncVerbError::MoveInFlight`],
     /// [`SyncVerbError::NoAccount`], [`SyncVerbError::NotEnrolled`] (also
     /// if this device isn't a current device),
@@ -165,19 +184,27 @@ impl SyncService {
     pub async fn take_part(
         &self,
         my_key: Arc<DeviceVaultKey>,
-    ) -> Result<Vec<SyncIndexedVault>, SyncVerbError> {
-        let indexed = self
+    ) -> Result<SyncTakenPart, SyncVerbError> {
+        let taken = self
             .inner
             .take_part(ks::TakePart {
                 vault_key: my_key.shared(),
             })
             .await?;
-        Ok(indexed
-            .into_iter()
-            .map(|vault| SyncIndexedVault {
-                vault_id: vault.vault.as_str().to_owned(),
-                fleet_vault_id: vault.fleet_vault.to_vec(),
-            })
-            .collect())
+        Ok(SyncTakenPart {
+            indexed: taken
+                .indexed
+                .into_iter()
+                .map(|vault| SyncIndexedVault {
+                    vault_id: vault.vault.as_str().to_owned(),
+                    fleet_vault_id: vault.fleet_vault.to_vec(),
+                })
+                .collect(),
+            later: taken
+                .later
+                .into_iter()
+                .map(|vault| vault.as_str().to_owned())
+                .collect(),
+        })
     }
 }

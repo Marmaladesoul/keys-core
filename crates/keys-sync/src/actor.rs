@@ -47,7 +47,7 @@ use crate::fleet::{
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
-use crate::index::{IndexVault, IndexedVault, KeyfileKey, TakePart};
+use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
 use crate::redact;
 use crate::round::{
     self, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport,
@@ -128,13 +128,15 @@ pub(crate) enum Input<T> {
     /// This device takes its part in the indexed vaults it holds.
     TakePart {
         request: Box<TakePart>,
-        reply: Reply<Vec<IndexedVault>>,
+        reply: Reply<TakenPart>,
     },
-    /// The tickets for the held vaults' documents, or why there are none.
+    /// The tickets and keyfile keys for the held vaults, and the vaults
+    /// whose ones couldn't be had now.
     TakePartTickets {
         request: Box<TakePart>,
         held: Vec<HeldToTake>,
-        reply: Reply<Vec<IndexedVault>>,
+        later: Vec<VaultId>,
+        reply: Reply<TakenPart>,
     },
     /// A removal's new document is written, or the removal failed.
     RemovalNewDoc {
@@ -1257,8 +1259,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::TakePartTickets {
                 request,
                 held,
+                later,
                 reply,
-            } => self.take_part_tickets(&request, &held, reply),
+            } => self.take_part_tickets(&request, &held, later, reply),
             Input::RemovalNewDoc {
                 token,
                 node_generation,

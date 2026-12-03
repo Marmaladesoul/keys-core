@@ -22,7 +22,7 @@ use keys_account::fleet::VaultId as FleetVaultId;
 use crate::fleet::{AccountConfig, AccountStatus};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
-use crate::index::{IndexVault, IndexVaultError, IndexedVault, TakePart};
+use crate::index::{IndexVault, IndexVaultError, TakePart, TakenPart};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{FleetMove, RemoveDevice, RemoveDeviceError};
 use crate::transport::TransportBinder;
@@ -529,22 +529,24 @@ impl<B: TransportBinder> SyncService<B> {
     /// fleet id, where it names one), it seals itself the vault's secrets
     /// at the current epoch, unless it already has, and writes its holding,
     /// unless it says the same already. Returns each such vault with its id
-    /// in the account, to keep and name as for [`Self::index_vault`]. Left
-    /// out, silently: a vault the account doesn't index there (or not by
+    /// in the account ([`TakenPart::indexed`]), to keep and name as for
+    /// [`Self::index_vault`], and each whose keyfile key (from the key
+    /// provider) or document ticket it couldn't have now
+    /// ([`TakenPart::later`]; ask again), the others going ahead. Left
+    /// out of both: a vault the account doesn't index there (or not by
     /// the id the list names), one that opens without a keyfile, one whose
-    /// keyfile key differs from what this device sealed itself there (its
+    /// keyfile key differs from one sealed to this device there (its
     /// keyfile changed without a re-key), one this device is letting go,
     /// and one that moved meanwhile. Call it once the app is unlocked: at
     /// each unlock, and after naming a move.
     ///
     /// # Errors
-    /// [`VerbError::KeyUnavailable`] if the key provider can't give a
-    /// vault's keyfile now (ask again), [`VerbError::FleetUnread`] (ask
+    /// [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] (also if this device isn't a current device),
     /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`], or a
     /// write's.
-    pub async fn take_part(&self, request: TakePart) -> Result<Vec<IndexedVault>, VerbError> {
+    pub async fn take_part(&self, request: TakePart) -> Result<TakenPart, VerbError> {
         self.ask(|reply| Input::TakePart {
             request: Box::new(request),
             reply,

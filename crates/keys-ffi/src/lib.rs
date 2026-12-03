@@ -110,7 +110,7 @@ pub use removal::{
 pub use sync_account::{
     SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,
 };
-pub use sync_index::{SyncIndexRefused, SyncIndexedVault};
+pub use sync_index::{SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
 pub use sync_service::{
     SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,
     SyncIdentityStore, SyncIngestOutcome, SyncMergeFailure, SyncMergeStatus, SyncNodePhase,

@@ -448,13 +448,17 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
 
 /// Takes this device's part in the vault, which the fleet indexes, and
 /// keeps and names its id. Says whether it's done for this unlock: not
-/// while the fleet hasn't been read enough (the next pass asks again).
+/// while the fleet hasn't been read enough, or the vault's keyfile or
+/// ticket couldn't be had (the next pass asks again).
 async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
     match service.take_part(my_key).await {
-        Ok(indexed) => {
-            for vault in indexed {
+        Ok(taken) => {
+            for vault in &taken.indexed {
                 name(serve, service, &vault.fleet_vault_id).await?;
+            }
+            if !taken.later.is_empty() {
+                return Ok(false);
             }
             println!("serve: took part");
             Ok(true)

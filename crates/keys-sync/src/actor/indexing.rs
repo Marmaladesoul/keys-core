@@ -20,7 +20,7 @@ use super::{Actor, Input, Reply, SealedFleetWrite, answer};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::VaultKeyProvider;
 use crate::ids::{DocId, VaultId};
-use crate::index::{IndexVault, IndexVaultError, IndexedVault, KeyfileKey, TakePart};
+use crate::index::{IndexVault, IndexVaultError, IndexedVault, KeyfileKey, TakePart, TakenPart};
 use crate::service::VerbError;
 use crate::transport::{Transport, TransportBinder};
 
@@ -155,7 +155,7 @@ impl<B: TransportBinder> Actor<B> {
     /// Takes this device's part in the indexed vaults it holds; see
     /// [`crate::SyncService::take_part`]. First the vaults' keyfile keys,
     /// from the key provider, and their documents' tickets, from the node.
-    pub(super) fn take_part(&mut self, request: TakePart, reply: Reply<Vec<IndexedVault>>) {
+    pub(super) fn take_part(&mut self, request: TakePart, reply: Reply<TakenPart>) {
         let asked = (|| {
             let transport = self.fleet_writer()?;
             let read = self.read_to_move_from()?;
@@ -183,14 +183,17 @@ impl<B: TransportBinder> Actor<B> {
         let timeout = self.config.tunables.transport_call_timeout;
         tokio::spawn(async move {
             let mut held = Vec::with_capacity(indexed.len());
+            // A vault whose keyfile key or ticket can't be had now waits
+            // for the next ask; the others go ahead.
+            let mut later = Vec::new();
             for (vault, doc) in indexed {
                 // A vault that opens without a keyfile can't be a member.
                 let keyfile_key = match keys.of(&vault).await {
                     Ok(Some(key)) => key,
                     Ok(None) => continue,
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                        return;
+                    Err(_) => {
+                        later.push(vault);
+                        continue;
                     }
                 };
                 match answer(timeout, transport.share_ticket(doc)).await {
@@ -200,10 +203,7 @@ impl<B: TransportBinder> Actor<B> {
                         ticket: Zeroizing::new(ticket),
                         keyfile_key,
                     }),
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                        return;
-                    }
+                    Err(_) => later.push(vault),
                 }
             }
             Self::send(
@@ -211,6 +211,7 @@ impl<B: TransportBinder> Actor<B> {
                 Input::TakePartTickets {
                     request: Box::new(request),
                     held,
+                    later,
                     reply,
                 },
             );
@@ -222,7 +223,8 @@ impl<B: TransportBinder> Actor<B> {
         &mut self,
         request: &TakePart,
         held_vaults: &[HeldToTake],
-        reply: Reply<Vec<IndexedVault>>,
+        later: Vec<VaultId>,
+        reply: Reply<TakenPart>,
     ) {
         let planned = (|| {
             let transport = self.fleet_writer()?;
@@ -277,7 +279,7 @@ impl<B: TransportBinder> Actor<B> {
             Ok((transport, writes, indexed)) => {
                 tokio::spawn(async move {
                     let written = put_all(&transport, writes).await;
-                    let _ = reply.send(written.map(|()| indexed));
+                    let _ = reply.send(written.map(|()| TakenPart { indexed, later }));
                 });
             }
             Err(e) => {

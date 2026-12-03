@@ -76,6 +76,19 @@ pub struct IndexedVault {
     pub fleet_vault: FleetVaultId,
 }
 
+/// What taking part did: the vaults this device took its part in, and
+/// those it couldn't now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenPart {
+    /// Each vault the account indexes that this device took its part in
+    /// (or had already), by its id in the account.
+    pub indexed: Vec<IndexedVault>,
+    /// Each vault the account indexes whose keyfile key or document ticket
+    /// this device couldn't have now: nothing was written for it; ask
+    /// again.
+    pub later: Vec<VaultId>,
+}
+
 /// Why indexing didn't finish.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IndexVaultError {
