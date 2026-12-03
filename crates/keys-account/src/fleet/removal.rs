@@ -50,7 +50,8 @@ use super::carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 use super::people::PersonName;
 use super::read::{FleetVault, FleetView, PersonState};
 use super::record::{
-    DeviceId, DeviceName, FleetRecord, RecordError, Setting, Tombstone, VaultEpoch, VaultId,
+    DeviceId, DeviceName, FleetRecord, RecordError, RekeyProof, Setting, Tombstone, VaultEpoch,
+    VaultId,
 };
 use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
@@ -74,16 +75,19 @@ pub struct NewFleet<'a> {
 }
 
 /// A vault re-keyed by the device running the removal: its new document's
-/// id and write ticket, its new keyfile's key, and the remaining devices the
+/// id and write ticket, its new keyfile's key, the remaining devices the
 /// user chose as its members (never read from the fleet: KNOWN-SECURITY-
-/// LIMITATIONS.md §5, "Whom to seal to"). The vault's KDBX is the caller's
-/// to re-encrypt under the new keyfile.
+/// LIMITATIONS.md §5, "Whom to seal to"), and the vault's current
+/// document's proof of the move, signed with that document's write secret
+/// ([`RekeyProof`]). The vault's KDBX is the caller's to re-encrypt under
+/// the new keyfile.
 pub struct RekeyedVault<'a> {
     pub vault_id: VaultId,
     pub doc_id: [u8; DOC_ID_BYTES],
     pub ticket: &'a [u8],
     pub keyfile_key: &'a [u8; KEYFILE_KEY_BYTES],
     pub members: Vec<DeviceId>,
+    pub proof: RekeyProof,
 }
 
 /// What a removal writes: into the old document, and into the new one, each
@@ -268,6 +272,10 @@ pub enum RemovalRefused {
     /// document.
     #[error("a re-keyed vault's ticket isn't the write ticket of its new document")]
     VaultTicketNotForDocument(VaultId),
+    /// A re-keyed vault's proof isn't its current document's signature over
+    /// the move to its new one.
+    #[error("a re-keyed vault's move isn't proven by its current document")]
+    MoveUnproven(VaultId),
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
     #[error(transparent)]
@@ -667,9 +675,19 @@ pub(super) fn rekey(
     if !vault.members.contains(&by.enrolment.device_id()) {
         return Err(RemovalRefused::NotHeldByRemover(vault.vault_id));
     }
+    if vault.proof.from_doc != current.doc_id || !vault.proof.proves(&vault.vault_id, &vault.doc_id)
+    {
+        return Err(RemovalRefused::MoveUnproven(vault.vault_id));
+    }
     let next =
         next_epoch(old, current).ok_or(RemovalRefused::VaultEpochExhausted(vault.vault_id))?;
-    let epoch = VaultEpoch::sign(account, &vault.vault_id, &vault.doc_id, next);
+    let epoch = VaultEpoch::sign(
+        account,
+        &vault.vault_id,
+        &vault.doc_id,
+        next,
+        Some(&vault.proof),
+    );
     let binding = EpochBinding::from(&epoch);
     let mut records = vec![FleetRecord::VaultEpoch(epoch)];
     for member in &vault.members {

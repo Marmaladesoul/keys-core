@@ -379,14 +379,6 @@ impl FakeNet {
             .map_or(0, |d| d.keys().filter(|(a, _)| *a == author).count())
     }
 
-    /// The value `author`'s newest entry under `key` in `doc` names, if
-    /// its content is on the network.
-    pub fn value(&self, doc: DocId, author: AuthorId, key: &[u8]) -> Option<Vec<u8>> {
-        let net = lock(&self.0);
-        let entry = net.docs.get(&doc)?.get(&(author, key.to_vec()))?;
-        net.blobs.get(&entry.hash).cloned()
-    }
-
     /// Whether `node` has `doc` open (and is up).
     pub fn is_open(&self, node: NodeId, doc: DocId) -> bool {
         lock(&self.0)

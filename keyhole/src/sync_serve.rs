@@ -386,7 +386,8 @@ impl Reported {
     }
 }
 
-/// Lets the vault go through the core's `release_and_remove`, then deletes
+/// Lets the vault go through the core's `release_and_remove`, asking again
+/// while the fleet hasn't been read enough, as a client does, then deletes
 /// the copy: only once the call returns, so only once another device says
 /// it holds the release. Says whether the copy is gone; a refusal is
 /// printed and deletes nothing.
@@ -395,7 +396,16 @@ async fn release(
     service: &SyncService,
     session: &mut Option<Session>,
 ) -> Result<bool> {
-    match service.release_and_remove(VAULT_ID.to_owned()).await {
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    let released = loop {
+        match service.release_and_remove(VAULT_ID.to_owned()).await {
+            Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(SYNC_POLL).await;
+            }
+            released => break released,
+        }
+    };
+    match released {
         Ok(removal) => {
             println!("serve: released ({removal:?})");
             if let Some(open) = session.take() {

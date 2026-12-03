@@ -141,9 +141,13 @@ async fn rekey_by(
 async fn mark_old_doc(sealer: &Peer, fleet_vault: FleetVaultId, new_doc: DocId) {
     let old_doc = DocId(indexed(sealer, fleet_vault).expect("indexed").doc_id);
     let node = sealer.service.node().await.expect("node");
-    node.set_entry(old_doc, REKEY_MARK_KEY.to_vec(), rekey_mark(new_doc).to_vec())
-        .await
-        .expect("marked");
+    node.set_entry(
+        old_doc,
+        REKEY_MARK_KEY.to_vec(),
+        rekey_mark(new_doc).to_vec(),
+    )
+    .await
+    .expect("marked");
 }
 
 /// A device the account keeps in a re-keyed vault opens the new keyfile's

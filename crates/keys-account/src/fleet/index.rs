@@ -154,8 +154,13 @@ pub fn plan_index(
             )?);
         }
         None => {
-            let epoch =
-                VaultEpoch::sign(account, &vault.vault_id, &vault.doc_id, FIRST_VAULT_EPOCH);
+            let epoch = VaultEpoch::sign(
+                account,
+                &vault.vault_id,
+                &vault.doc_id,
+                FIRST_VAULT_EPOCH,
+                None,
+            );
             let binding = EpochBinding::from(&epoch);
             records.push(FleetRecord::VaultEpoch(epoch));
             records.extend(seal_and_hold(

@@ -57,12 +57,12 @@ pub use people::{
 pub use read::{
     AccountAnchor, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting,
     FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, OpenedSecrets,
-    PeopleIndex, PersonState, Refusal, SecretsRefused, SpentInvite, SuccessorRefused,
-    UnindexedVault, VaultMember, read_fleet,
+    PeopleIndex, PersonState, Refusal, SpentInvite, SuccessorRefused, UnindexedVault, VaultMember,
+    read_fleet,
 };
 pub use record::{
-    DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, Setting,
-    Tombstone, VaultEpoch, VaultId, VaultLook,
+    DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, RekeyProof,
+    RekeyProofMessage, Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
 };
 pub use removal::{
     CarriedOver, HeldVault, NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced,

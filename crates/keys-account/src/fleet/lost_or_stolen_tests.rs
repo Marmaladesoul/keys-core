@@ -19,6 +19,7 @@ impl World {
             ticket: MINE_NEXT_TICKET,
             keyfile_key: &NEW_KEYFILE_KEY,
             members: vec![self.alice.id(), self.bob.id()],
+            proof: moved(MINE, MINE_DOC, MINE_NEXT_DOC),
         }
     }
 
