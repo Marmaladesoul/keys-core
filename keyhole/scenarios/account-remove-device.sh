@@ -231,8 +231,12 @@ echo "ok: honest"
 
 # ─── locked and leaked ──────────────────────────────────────────────────────
 
-# locked_bob <label>: Bob followed locked; he isn't a member of `mine` in the
-# new document, and the carried members still name him.
+# locked_bob <label>: Bob followed locked. He can't seal anything without
+# his vault key, but a device carries over, as written, the secrets it
+# sealed for a vault the new document keeps at the same epoch and document
+# (never one the removal re-keyed). Bob sealed himself `bobs`, so he is
+# still its member there. Alice sealed `mine` for both, so who is its
+# member in Bob's read depends on how far Alice has followed.
 locked_bob() {
     out "$1" bob
     expect "bob: locked"
@@ -240,8 +244,8 @@ locked_bob() {
     expect "bob: not resealed mine"
     expect "bob: not resealed bobs"
     expect "bob: opened shared ticket=yes keyfile-key=no"
-    expect_re "^bob: vault mine epoch=1 members=(alice)?$"
-    expect "bob: vault bobs epoch=1 members="
+    expect_re "^bob: vault mine epoch=1 members=(alice|bob|alice,bob)?$"
+    expect "bob: vault bobs epoch=1 members=bob"
 }
 
 remove_carol locked-leaked "--locked" "--leak" "--leaked"
@@ -265,11 +269,12 @@ run account-removal-read "$ROOM/dave" --forget-kept
 moved_on reopened
 expect "reopened: refused author=carol reason=removed"
 
-# Unlocked: Bob opens shared's new keyfile key and seals himself mine.
+# Unlocked: Bob opens shared's new keyfile key. The secrets he carried over
+# for bobs open for him, so he doesn't seal it again; he seals himself mine
+# only if Alice's carried seal hasn't reached him yet.
 run account-removal-unlock "$ROOM/bob"
 expect "bob: opened shared keyfile-key=yes"
-expect "bob: resealed mine"
-expect "bob: resealed bobs"
+refute_re "resealed (shared|bobs)"
 moved_on bob
 expect "bob: vault bobs epoch=1 members=bob"
 expect_re "^bob: vault mine epoch=1 members=(alice,)?bob$"
@@ -285,14 +290,14 @@ echo "ok: locked and leaked"
 # ─── locked, then removed ───────────────────────────────────────────────────
 
 # Bob follows locked; before he unlocks, Alice removes him from the new
-# document. He isn't a member of `mine` there, but the carried members name
-# him, so Alice re-keys `mine` as well as `shared`, each for those who may
+# document. He may hold `mine` (Alice's carried seal, and the carried
+# members, name him), so Alice re-keys `mine` as well as `shared`, each for those who may
 # hold it less Bob; Dave follows to the third fleet document, and Bob reads
 # that he was removed.
 remove_carol locked-removed "--locked" "" ""
 locked_bob locked-removed
 out locked-removed alice
-expect "alice: vault mine epoch=1 members=alice"
+expect_re "^alice: vault mine epoch=1 members=alice(,bob)?$"
 
 # Writing `bobs` off while removing Dave is refused: Bob may still hold it.
 mkdir -m 700 "$WORK/locked-removed-refused"
