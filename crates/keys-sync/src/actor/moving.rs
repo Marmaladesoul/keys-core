@@ -196,7 +196,9 @@ impl<B: TransportBinder> Actor<B> {
                 .vaults
                 .iter()
                 .find(|vault| vault.vault_id == rekeyed.vault_id)
-                .filter(|vault| !self.syncs_vault_on(DocId(vault.doc_id)))
+                .filter(|vault| {
+                    !self.syncs_fleet_vault_on(&old, vault.vault_id, DocId(vault.doc_id))
+                })
         }) {
             let _ = reply.send(Err(keys_account::fleet::RemovalRefused::NotHeldByRemover(
                 vault.vault_id,
@@ -255,6 +257,9 @@ impl<B: TransportBinder> Actor<B> {
             Err(error) => {
                 account.moving = Moving::Idle;
                 self.account_version += 1;
+                // Rounds held vaults the account indexes while it moved; with
+                // no move after all, they publish what they held now.
+                self.mark_all_dirty();
                 let lost = error
                     == RemoveDeviceError::Verb(VerbError::Transport(TransportError::NodeLost));
                 let _ = reply.send(Err(error));

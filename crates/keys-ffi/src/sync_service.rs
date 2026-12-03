@@ -248,10 +248,15 @@ pub enum SyncPublishStatus {
     /// The account indexes this vault on another document now (a re-key
     /// moved it on): nothing more is published here; take up the re-key.
     MovedOn,
-    /// The list names this vault by its id in the account, which hasn't
-    /// been read since it was named (or none is named): nothing is
-    /// published until a read shows the vault hasn't moved on. While the
-    /// fleet document can't be read, such vaults wait with it.
+    /// The list names this vault by its id in the account, and the account
+    /// hasn't been read since it was named (or none is named), or it is
+    /// moving to a new fleet document: nothing is published until a read
+    /// of where the account now is shows the vault hasn't moved on. The
+    /// hold lasts as long as the reason does: while the fleet document
+    /// can't be read, while a move waits for the client to name it
+    /// ([`SyncService::set_account`]), while an unfinished removal waits to
+    /// be asked again, and for good on a successor this device can't open
+    /// (it pairs with the account again).
     AwaitingFleetRead,
 }
 

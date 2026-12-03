@@ -4,9 +4,10 @@
 //! a new keyfile (a removal that re-keys it, to leave the removed device
 //! out), the vault's status says [`crate::SyncPublishStatus::MovedOn`]:
 //! nothing more is published to the old document. (Until the account is
-//! first read at each launch, a vault the list names an id for says
-//! [`crate::SyncPublishStatus::AwaitingFleetRead`] and publishes nothing.) Each member, the device
-//! that re-keyed included, then takes it up:
+//! first read at each launch, and while it moves to a new fleet document,
+//! a vault the list names an id for says
+//! [`crate::SyncPublishStatus::AwaitingFleetRead`] and publishes nothing.)
+//! Each member, the device that re-keyed included, then takes it up:
 //!
 //! 1. [`SyncService::rekeyed_keyfile`] gives the new keyfile (a `KeePass`
 //!    `.keyx`), from its key sealed to this device. Store it beside the old

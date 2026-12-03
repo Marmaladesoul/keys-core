@@ -666,11 +666,23 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
 /// The secrets a device sealed for a vault the removal keeps at the same
 /// epoch and document are carried over as they are, locked or not, so a
 /// member that hasn't opened them yet finds them in the new document; those
-/// of a vault the removal re-keyed aren't.
+/// of a vault the removal re-keyed aren't, nor those for the removed device.
 #[test]
 fn a_device_carries_the_secrets_it_sealed_for_a_vault_kept_as_it_was() {
     let w = World::new();
-    let (old, mut new, _) = w.removed();
+    let (mut old, mut new, _) = w.removed();
+    // Alice had also sealed her and Bob's vault for Carol, now removed.
+    let mine_epoch = VaultEpoch::sign(&w.account, &MINE, &MINE_DOC, 1, None);
+    old.push(w.old(
+        &w.alice,
+        &World::secrets(
+            &w.alice,
+            &w.carol,
+            &mine_epoch,
+            MINE_TICKET,
+            &OLD_KEYFILE_KEY,
+        ),
+    ));
     let at_old = w.read_old(&old).view;
     let at_new = w.read_new(&new).view;
     let carried = carry_over(
@@ -686,11 +698,21 @@ fn a_device_carries_the_secrets_it_sealed_for_a_vault_kept_as_it_was() {
         .records
         .iter()
         .filter_map(|r| match r {
-            FleetRecord::VaultSecrets(secrets) => Some(secrets.vault_id()),
+            FleetRecord::VaultSecrets(secrets) => Some(secrets),
             _ => None,
         })
         .collect();
-    assert_eq!(sealed, [MINE, MINE]);
+    // Only her own vault's, at the binding it kept, for the members left:
+    // none for the re-keyed vault's superseded binding, none for Carol.
+    assert!(
+        sealed
+            .iter()
+            .all(|s| (s.vault_id(), s.doc_id(), s.epoch()) == (MINE, MINE_DOC, 1))
+    );
+    assert_eq!(
+        sorted(sealed.iter().map(|s| s.member()).collect()),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
     new.extend(carried.records.iter().map(|r| w.new_doc(&w.alice, r)));
     let after = w.read_new(&new).view;
     assert_eq!(

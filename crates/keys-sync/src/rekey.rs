@@ -8,9 +8,11 @@
 //! document, which the removed device may still read, and says so
 //! ([`crate::PublishStatus::MovedOn`]). Nothing about the move is stored:
 //! each read says it again, and until the account is first read after it
-//! is named (at each launch), a vault the list names an id for publishes
-//! nothing ([`crate::PublishStatus::AwaitingFleetRead`]), so a move seen
-//! before a relaunch still holds after it.
+//! is named (at each launch), and while the account is moving to a new
+//! fleet document, a vault the list names an id for publishes nothing
+//! ([`crate::PublishStatus::AwaitingFleetRead`]), so a move seen before a
+//! relaunch still holds after it, and nothing goes to a document the next
+//! read may show the vault has left.
 //!
 //! The device takes it up in three steps, the device that re-keyed
 //! included:

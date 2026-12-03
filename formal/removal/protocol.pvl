@@ -247,8 +247,8 @@ let LostWorld =
    The attacker holds the account identity key from the start, as a current
    device that never held the vault does, and can have any entry it likes
    signed into the old document by a holder (an entry-signing oracle
-   stronger than iroh-docs gives anyone), but not the old document's
-   namespace secret. The epoch is the attacker's to choose: the proof
+   stronger than iroh-docs gives anyone) and any other vault id's move
+   proven under it, but not the old document's namespace secret. The epoch is the attacker's to choose: the proof
    doesn't name it, as each re-key makes a fresh document. In phase 1 a
    current device that the re-key left out, which still holds the old
    document's ticket, is the attacker's. *)
@@ -270,6 +270,14 @@ let Rekey =
 let SignEntry =
   in(net, x: bitstring);
   out(net, nsSign(oldVaultCap, docEntry(docOf(oldVaultCap), x))).
+
+(* The same document's holder proving a move of any other vault id it is
+   asked to, onto any document: the proof names its vault, so it proves
+   nothing for this one. *)
+let SignOtherMove =
+  in(net, (v: bitstring, d: bitstring));
+  if v <> vaultId then
+  out(net, nsSign(oldVaultCap, moveStatement(v, d))).
 
 let TakeUp =
   in(net, (ep: bitstring, epSig: bitstring));
@@ -300,6 +308,7 @@ let RekeyWorld =
   out(net, docOf(oldVaultCap));
   ( (!Rekey)
   | (!SignEntry)
+  | (!SignOtherMove)
   | (!TakeUp)
   | (!TakeUpUnproven)
   | (phase 1; !TakeUpLate)

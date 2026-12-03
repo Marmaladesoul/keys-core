@@ -11,8 +11,8 @@ use common::index::{
     KEYFILE_KEY, index_request, indexed, naming, once_read, take_part_request, taken, with_keyfile,
 };
 use common::{
-    Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, lock, made_doc, pair,
-    syncing, tunables, until, vault, wanted,
+    Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol, lock, made_doc,
+    pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
     EpochBinding, FleetRecord, RekeyProof, RemovalRefused, VaultId as FleetVaultId, VaultSecrets,
@@ -20,7 +20,7 @@ use keys_account::fleet::{
 use keys_sync::{
     DocId, IndexedVault, PublishStatus, RekeyProofMessage, RekeyRefused, RekeyedVault,
     RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, TransportError,
-    VaultId, VaultSyncWanted, VerbError,
+    Tunables, VaultId, VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -334,6 +334,45 @@ async fn an_edit_is_held_back_while_the_account_moves() {
         .expect("named");
     p.b.offers(doc, b"saved while moving").await;
     assert_eq!(p.b.status(&v).publish, PublishStatus::Current);
+}
+
+/// An edit saved while a removal is under way, held back as the account
+/// moves, is published as soon as the removal is refused: not on the next
+/// safety tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_held_back_by_a_refused_removal_is_published_at_once() {
+    let net = FakeNet::default();
+    let slow_tick = Tunables {
+        safety_tick: WAIT_LIMIT * 2,
+        ..tunables()
+    };
+    let p = pair(&net, slow_tick).await;
+    let v = vault("v");
+    let (doc, _) = indexed_on_both(&p, &v).await;
+    let engine_a = p.a.unlock(&v).await;
+    let unindexed = [0x77; 16];
+
+    p.a.faults().hang_pairing.store(true, Ordering::SeqCst);
+    let (refused, ()) = tokio::join!(
+        once_read(|| p.a.service.remove_device(removing_b(&p, unindexed))),
+        async {
+            // Probe edits until a round shows the removal under way, then
+            // save the one under test.
+            let mut probes = 0u32;
+            until("a to hold edits as the account moves", || {
+                probes += 1;
+                engine_a.save(format!("probe {probes}").as_bytes());
+                p.a.status(&v).publish == PublishStatus::AwaitingFleetRead
+            })
+            .await;
+            engine_a.save(b"saved while removing");
+            tokio::time::sleep(SETTLE).await;
+            assert!(!net.offers(doc, p.da.author, b"saved while removing"));
+            p.a.faults().hang_pairing.store(false, Ordering::SeqCst);
+        }
+    );
+    assert!(matches!(refused, Err(RemoveDeviceError::Refused(_))));
+    p.a.offers(doc, b"saved while removing").await;
 }
 
 /// A removal refused after the service made its new documents (the fleet
