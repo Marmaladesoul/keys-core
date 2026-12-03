@@ -77,3 +77,18 @@ fun accountKeys(sigkey, spkey): bitstring [data].
 (* The associated data the sealed account keys bind: the new document, the
    new identity, the sealer and the member. *)
 fun accountBound(bitstring, spkey, spkey, spkey): bitstring [data].
+
+(* ─── a document's namespace secret, signing (the move proof) ─────────── *)
+
+(* What a document's namespace secret signs, checked against the document's
+   id: iroh-docs entries, and a re-key's proof of a vault's move. *)
+fun nsSign(bitstring, bitstring): bitstring.
+reduc forall cap: bitstring, m: bitstring; nsVerify(docOf(cap), m, nsSign(cap, m)) = true.
+(* The two things it signs, never one for the other: an entry's signed
+   bytes begin with the document's id, the proof's with a context of its
+   own (keys-account fleet::RekeyProofMessage). *)
+fun docEntry(bitstring, bitstring): bitstring [data].
+fun moveStatement(bitstring, bitstring): bitstring [data].
+(* A vault epoch carrying its move's proof: vault, new document, epoch,
+   the document it moved from and the proof. *)
+fun movedEpoch(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].

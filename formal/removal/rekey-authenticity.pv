@@ -1,0 +1,8 @@
+(* A member takes up only a move a holder of the vault's old document made,
+   though the attacker signs as the account and has entries of its choosing
+   signed into that document: the epoch's proof can't be made without the
+   document's namespace secret, nor taken from an entry's signature. *)
+
+query d: bitstring; event(TookUpMove(d)) ==> event(Rekeyed(vaultId, d)).
+
+process RekeyWorld

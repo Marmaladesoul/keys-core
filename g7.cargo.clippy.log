@@ -1,0 +1,7 @@
+    Checking keys-pairing v0.0.0 (/Users/jeffh/Projects—apps/Keys/KeysCore-wt-rekey/crates/keys-pairing)
+    Checking keys-account v0.0.0 (/Users/jeffh/Projects—apps/Keys/KeysCore-wt-rekey/crates/keys-account)
+    Checking keys-sync v0.0.0 (/Users/jeffh/Projects—apps/Keys/KeysCore-wt-rekey/crates/keys-sync)
+    Checking keys-iroh-sync v0.0.0 (/Users/jeffh/Projects—apps/Keys/KeysCore-wt-rekey/crates/keys-iroh-sync)
+    Checking keys-ffi v0.0.0 (/Users/jeffh/Projects—apps/Keys/KeysCore-wt-rekey/crates/keys-ffi)
+    Checking keyhole v0.0.0 (/Users/jeffh/Projects—apps/Keys/KeysCore-wt-rekey/keyhole)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 16.13s

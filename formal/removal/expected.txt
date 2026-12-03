@@ -56,3 +56,13 @@ lost-witness       fleet current    - false false false
 # account keys it sealed. The recovery key's signature is what it can't
 # make, which is why a recovery-signed replacement outranks.
 lost-authenticity  fleet oldkey     - false false
+
+# Taking up a re-key (RekeyWorld): the attacker signs as the account, as a
+# current device that never held the vault does. The epoch's proof, signed
+# with the vault's old document's namespace secret, is what it can't make.
+# Without the proof check a member takes up the attacker's move; once a
+# current device the re-key left out (still holding the old document's
+# ticket) is the attacker's, it proves a move of its own to a member still
+# on the old document.
+rekey-authenticity  fleet current - true
+rekey-witness       fleet current - false false false

@@ -18,18 +18,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use keys_account::fleet::{FleetRecord, VaultEpoch};
+use ed25519_dalek::{Signer, SigningKey};
+
+use keys_account::fleet::{FleetRecord, RekeyProof, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
+use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
 use keys_sync::{
     AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef,
     EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId,
-    NodeSecret, PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore,
-    SyncObserver, SyncService, Transport, TransportBinder, TransportError, TransportEvent,
-    Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider,
-    VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
+    NodeSecret, PersistenceTap, RekeyProofMessage, SyncActivity, SyncConfig, SyncHost,
+    SyncIdentityStore, SyncObserver, SyncService, Transport, TransportBinder, TransportError,
+    TransportEvent, Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey,
+    VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -162,7 +165,19 @@ impl Account {
     /// The account's statement that `vault`'s epoch `epoch` syncs through
     /// `doc`.
     pub fn vault_epoch(&self, vault: [u8; 16], doc: DocId, epoch: u64) -> VaultEpoch {
-        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch)
+        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch, None)
+    }
+
+    /// As [`Account::vault_epoch`], carrying `moved_from`, the old
+    /// document's proof of the vault's move to `doc`.
+    pub fn moved_epoch(
+        &self,
+        vault: [u8; 16],
+        doc: DocId,
+        epoch: u64,
+        moved_from: Option<&RekeyProof>,
+    ) -> VaultEpoch {
+        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch, moved_from)
     }
 
     pub fn roster(&self, devices: &[&Arc<Device>]) -> Roster {
@@ -408,7 +423,7 @@ impl FakeNet {
     pub fn new_doc(&self) -> DocId {
         let mut net = lock(&self.0);
         net.next_doc += 1;
-        let id = DocId(*blake3::hash(&net.next_doc.to_be_bytes()).as_bytes());
+        let id = made_doc(net.next_doc);
         net.docs.entry(id).or_default();
         id
     }
@@ -594,6 +609,17 @@ impl FakeTransport {
     }
 }
 
+/// The `n`th document made on the network: its id is the public key of
+/// the namespace secret [`doc_secret`] derives, as a real document's is.
+pub fn made_doc(n: u64) -> DocId {
+    DocId(doc_secret(n).verifying_key().to_bytes())
+}
+
+/// The namespace secret of the `n`th document made.
+fn doc_secret(n: u64) -> SigningKey {
+    SigningKey::from_bytes(blake3::hash(&n.to_be_bytes()).as_bytes())
+}
+
 async fn hang_while(flag: &AtomicBool) {
     while flag.load(Ordering::SeqCst) {
         tokio::time::sleep(POLL).await;
@@ -692,6 +718,26 @@ impl Transport for FakeTransport {
             .keys()
             .copied()
             .find(|d| hex_of(&d.0) == hex)
+    }
+
+    async fn prove_rekey(
+        &self,
+        doc: DocId,
+        message: RekeyProofMessage,
+    ) -> Result<[u8; SIGNATURE_BYTES], TransportError> {
+        self.up()?;
+        let net = lock(&self.net.0);
+        if !net
+            .nodes
+            .get(&self.node)
+            .is_some_and(|n| n.store.contains(&doc))
+        {
+            return Err(TransportError::DocMissing);
+        }
+        let n = (1..=net.next_doc)
+            .find(|n| made_doc(*n) == doc)
+            .expect("a stored document the network made");
+        Ok(doc_secret(n).sign(message.as_bytes()).to_bytes())
     }
 
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {
