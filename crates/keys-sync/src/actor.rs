@@ -75,6 +75,7 @@ mod rekey;
 
 use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
+use rekey::RekeyMarked;
 
 /// How often a peer's last-seen time is written to the state file, at most.
 const LAST_SEEN_RESOLUTION_MS: u64 = 60_000;
@@ -146,15 +147,24 @@ pub(crate) enum Input<T> {
         request: Box<RekeyedVault>,
         reply: Reply<KeyfileKey>,
     },
+    /// The marks on a re-keyed vault's old document, for the new keyfile's
+    /// key sealed to this device.
+    RekeyedKeyfileMarked {
+        request: Box<RekeyedVault>,
+        marked: RekeyMarked,
+        reply: Reply<KeyfileKey>,
+    },
     /// This device takes up a re-key of a vault.
     TakeUpRekey {
         request: Box<RekeyedVault>,
         reply: Reply<DocId>,
     },
-    /// The key provider's keyfile key for a vault whose re-key is being
-    /// taken up (`None`: it opens without one).
+    /// The marks on the old document and the key provider's keyfile key
+    /// (`None`: it opens without one) for a vault whose re-key is being
+    /// taken up.
     RekeyKeyfile {
         request: Box<RekeyedVault>,
+        marked: RekeyMarked,
         keyfile_key: Option<KeyfileKey>,
         reply: Reply<DocId>,
     },
@@ -1286,13 +1296,19 @@ impl<B: TransportBinder> Actor<B> {
                 left_out,
                 reply,
             } => self.take_part_tickets(&request, &held, *left_out, reply),
-            Input::RekeyedKeyfile { request, reply } => self.rekeyed_keyfile(&request, reply),
+            Input::RekeyedKeyfile { request, reply } => self.rekeyed_keyfile(*request, reply),
+            Input::RekeyedKeyfileMarked {
+                request,
+                marked,
+                reply,
+            } => self.rekeyed_keyfile_marked(&request, &marked, reply),
             Input::TakeUpRekey { request, reply } => self.take_up_rekey(*request, reply),
             Input::RekeyKeyfile {
                 request,
+                marked,
                 keyfile_key,
                 reply,
-            } => self.rekey_keyfile(&request, keyfile_key.as_ref(), reply),
+            } => self.rekey_keyfile(&request, &marked, keyfile_key.as_ref(), reply),
             Input::RemovalNewDoc {
                 token,
                 node_generation,

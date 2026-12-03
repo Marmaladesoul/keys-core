@@ -652,6 +652,7 @@ fn a_device_carries_the_secrets_it_sealed_for_a_vault_kept_as_it_was() {
             w.bob.keys.sync_keys(),
             w.bob.keys.vault_key(),
             write_document,
+            |_| true,
         )
         .expect("opens");
     assert_eq!(opened.ticket.as_slice(), MINE_TICKET);

@@ -23,9 +23,11 @@
 //! 3. [`SyncService::take_part`] says this device holds the vault at the new
 //!    epoch.
 //!
-//! A device the re-key left out is refused
+//! A device nothing is sealed to at the new epoch is refused
 //! [`SyncRekeyRefused::NotSealedHere`], and its vault stays moved on,
-//! publishing nothing, until the user stops syncing it there.
+//! publishing nothing: ask again once the account changes (a later fleet
+//! document may not have the seal carried into it yet), and if the re-key
+//! left this device out, the user stops syncing the vault there.
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
@@ -50,6 +52,12 @@ pub enum SyncRekeyRefused {
     /// document its sealer hasn't carried the seal into yet (ask again once
     /// the account has changed).
     NotSealedHere,
+    /// What opens at the new epoch was sealed only by devices that haven't
+    /// marked the vault's old document for it, as the device that re-keys
+    /// does: the re-key isn't taken, and the vault stays moved on. The mark
+    /// syncs with that document, so ask again once it has synced; a re-key
+    /// sealed by hand, with no mark, is never taken.
+    SealerNotHeld,
     /// Two of the new epoch's sealers sealed this device different keyfile
     /// keys, so neither is taken.
     SealersDisagree,
@@ -65,6 +73,7 @@ impl From<ks::RekeyRefused> for SyncVerbError {
         let reason = match refused {
             ks::RekeyRefused::NotMovedOn => R::NotMovedOn,
             ks::RekeyRefused::NotSealedHere => R::NotSealedHere,
+            ks::RekeyRefused::SealerNotHeld => R::SealerNotHeld,
             ks::RekeyRefused::SealersDisagree => R::SealersDisagree,
             ks::RekeyRefused::KeyfileNotRekeyed => R::KeyfileNotRekeyed,
         };

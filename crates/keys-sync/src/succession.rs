@@ -57,6 +57,7 @@ use zeroize::Zeroizing;
 use crate::config::{Clock, Tunables};
 use crate::fleet::{self, AccountConfig, FetchedCache, ReadFailure, ReadInput};
 use crate::ids::{AuthorId, DocId};
+use crate::rekey::{REKEY_MARK_KEY, rekey_mark};
 use crate::service::VerbError;
 use crate::transport::{Transport, TransportError};
 
@@ -311,6 +312,8 @@ struct Planned {
     plan: RemovalPlan,
     key: FleetKey,
     vault_docs: Vec<DocId>,
+    /// Each re-keyed vault's old document and the new one it marks there.
+    marks: Vec<(DocId, DocId)>,
 }
 
 /// Makes the new fleet document and each re-keyed vault's, and plans the
@@ -377,15 +380,29 @@ async fn plan<T: Transport>(
             &request.written_off,
             |ticket| ctx.write_document(ticket),
         )?;
-        Ok::<_, RemoveDeviceError>((plan, new_key))
+        let marks = request
+            .rekeyed
+            .iter()
+            .zip(&vault_docs)
+            .map(|(vault, new)| {
+                old.view
+                    .vaults
+                    .iter()
+                    .find(|v| v.vault_id == vault.vault_id)
+                    .map(|v| (DocId(v.doc_id), *new))
+                    .ok_or(RemovalRefused::NotHeldByRemover(vault.vault_id))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, RemoveDeviceError>((plan, new_key, marks))
     }
     .await;
     match planned {
-        Ok((plan, key)) => Ok(Planned {
+        Ok((plan, key, marks)) => Ok(Planned {
             doc: new_doc,
             plan,
             key,
             vault_docs,
+            marks,
         }),
         Err(error) => {
             // Nobody has their tickets: they can go.
@@ -404,21 +421,46 @@ async fn drop_all<T: Transport>(ctx: &Ctx<T>, doc: DocId, vault_docs: &[DocId]) 
     }
 }
 
-/// Plans the removal, makes the new document and writes it whole, with
-/// this device's own word in it: what remains is the old document's
-/// records. A refused plan writes nothing; a removal that fails before
-/// returning lets the new document go (nobody else holds its ticket).
+/// Plans the removal, marks each re-keyed vault's old document, makes the
+/// new document and writes it whole, with this device's own word in it:
+/// what remains is the old document's records. A refused plan writes
+/// nothing; a removal that fails before returning lets the new documents
+/// go (nobody else holds their tickets), and a mark it left names one of
+/// them, which no epoch then names.
 pub(crate) async fn write_new_doc<T: Transport>(
     ctx: &Ctx<T>,
     removing: Removing,
 ) -> Result<NewDocWritten, RemoveDeviceError> {
     let planned = plan(ctx, &removing).await?;
     let (doc, vault_docs) = (planned.doc, planned.vault_docs.clone());
-    let written = fill_new_doc(ctx, removing, planned).await;
+    let written = match mark_old_docs(ctx, &planned.marks).await {
+        Ok(()) => fill_new_doc(ctx, removing, planned).await,
+        Err(e) => Err(e.into()),
+    };
     if written.is_err() {
         drop_all(ctx, doc, &vault_docs).await;
     }
     written
+}
+
+/// Marks each re-keyed vault's old document, under this device's author,
+/// with the new document it moves to ([`crate::rekey::rekey_mark`]), before
+/// any epoch names it: a member takes a re-key only from a sealer that
+/// marked the document it syncs the vault on.
+async fn mark_old_docs<T: Transport>(
+    ctx: &Ctx<T>,
+    marks: &[(DocId, DocId)],
+) -> Result<(), VerbError> {
+    let timeout = ctx.tunables.transport_call_timeout;
+    for (old, new) in marks {
+        let mark = rekey_mark(*new).to_vec();
+        within(
+            timeout,
+            ctx.transport.set_entry(*old, REKEY_MARK_KEY.to_vec(), mark),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Writes the planned removal's new document, then this device's own word
@@ -440,6 +482,7 @@ async fn fill_new_doc<T: Transport>(
         plan,
         key: new_key,
         vault_docs,
+        marks: _,
     } = planned;
     let config = AccountConfig {
         identity: old_config.identity,

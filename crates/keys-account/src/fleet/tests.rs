@@ -2207,7 +2207,7 @@ mod vault_secrets {
             DOC_ID_AT, EPOCH_AT, MEMBER_AT, SEALED_KEYFILE_KEY_AT as KEYFILE_AT,
             SEALED_TICKET_AT as TICKET_AT,
         };
-        use crate::fleet::{EpochBinding, KeyfileKeyRefused, SealSecretsError};
+        use crate::fleet::{EpochBinding, KeyfileKeyRefused, SealSecretsError, SecretsRefused};
 
         const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
         /// A ticket that opens as well, but for another document.
@@ -2677,17 +2677,19 @@ mod vault_secrets {
         }
 
         /// What Bob opens of the vault in `read` as one record's ticket and
-        /// keyfile key.
+        /// keyfile key, from the sealers `held` vouches for.
         fn opened_secrets(
             fleet: &Fleet,
             read: &FleetRead,
-        ) -> Result<(Vec<u8>, [u8; KEYFILE_KEY_BYTES]), KeyfileKeyRefused> {
+            held: impl Fn(&DeviceEnrolment) -> bool,
+        ) -> Result<(Vec<u8>, [u8; KEYFILE_KEY_BYTES]), SecretsRefused> {
             read.view.vaults[0]
                 .open_secrets(
                     &read.view.devices,
                     fleet.bob.keys.sync_keys(),
                     fleet.bob.keys.vault_key(),
                     write_document,
+                    held,
                 )
                 .map(|opened| (opened.ticket.to_vec(), *opened.keyfile_key))
         }
@@ -2695,6 +2697,7 @@ mod vault_secrets {
         #[test]
         fn secrets_open_together_and_only_a_sealer_of_the_epochs_document_chooses_the_key() {
             const OTHER_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
+            let anyone = |_: &DeviceEnrolment| true;
             // Carol seals Bob a key of her own beside a ticket for another
             // document: whichever record sorts first, Bob takes Alice's
             // ticket and key, and never Carol's key.
@@ -2710,7 +2713,7 @@ mod vault_secrets {
                 );
                 let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
                 assert_eq!(
-                    opened_secrets(&fleet, &read),
+                    opened_secrets(&fleet, &read, anyone),
                     Ok((TICKET.to_vec(), KEYFILE_KEY))
                 );
             }
@@ -2721,8 +2724,8 @@ mod vault_secrets {
             let carols = sealed_by(&fleet, &carol, &fleet.bob, TICKET, &OTHER_KEY);
             let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
             assert_eq!(
-                opened_secrets(&fleet, &read),
-                Err(KeyfileKeyRefused::SealersDisagree)
+                opened_secrets(&fleet, &read, anyone),
+                Err(SecretsRefused::SealersDisagree)
             );
             // Carol's alone, with no ticket for the epoch's document, gives
             // nothing.
@@ -2739,8 +2742,35 @@ mod vault_secrets {
             entries.push(fleet.own(&carol, 3, &FleetRecord::VaultSecrets(carols)));
             let read = fleet.read(entries);
             assert_eq!(
-                opened_secrets(&fleet, &read),
-                Err(KeyfileKeyRefused::NothingOpens)
+                opened_secrets(&fleet, &read, anyone),
+                Err(SecretsRefused::NothingOpens)
+            );
+        }
+
+        #[test]
+        fn secrets_are_taken_only_from_a_sealer_the_caller_knows_held_the_vault() {
+            const OTHER_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
+            // Carol can write the epoch's document too, and seals Bob a key
+            // of her own: with only Alice vouched for, Bob takes Alice's and
+            // Carol's neither counts nor contests it.
+            let fleet = Fleet::new();
+            let carol = Fleet::device(&fleet.account);
+            let carols = sealed_by(&fleet, &carol, &fleet.bob, TICKET, &OTHER_KEY);
+            let read = sealed_by_alice_and_carol(&fleet, &carol, carols.clone());
+            let alice = fleet.alice.enrolment.device_id();
+            assert_eq!(
+                opened_secrets(&fleet, &read, |sealer| sealer.device_id() == alice),
+                Ok((TICKET.to_vec(), KEYFILE_KEY))
+            );
+            // Carol's alone: it opens, but from a sealer not vouched for.
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            entries.push(fleet.own(&carol, 3, &FleetRecord::VaultSecrets(carols)));
+            let read = fleet.read(entries);
+            assert_eq!(
+                opened_secrets(&fleet, &read, |sealer| sealer.device_id() == alice),
+                Err(SecretsRefused::SealerNotHeld)
             );
         }
 

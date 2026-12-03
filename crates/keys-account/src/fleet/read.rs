@@ -227,6 +227,24 @@ pub struct OpenedSecrets {
     pub keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
 }
 
+/// Why a vault's secrets aren't taken for a device
+/// ([`FleetVault::open_secrets`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SecretsRefused {
+    /// Nothing sealed for the device at the vault's current epoch opens
+    /// with a ticket for the epoch's document.
+    #[error("no secrets sealed for this device open")]
+    NothingOpens,
+    /// Some open, but only from sealers the caller doesn't know held the
+    /// vault.
+    #[error("the secrets that open were sealed by devices not known to hold the vault")]
+    SealerNotHeld,
+    /// Two that open, from sealers the caller knows held the vault, differ
+    /// in their keyfile keys.
+    #[error("the keyfile keys sealed for this device differ")]
+    SealersDisagree,
+}
+
 /// Why a vault's keyfile key isn't taken for a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyfileKeyRefused {
@@ -350,44 +368,67 @@ impl FleetVault {
 
     /// The vault document's ticket and the vault's keyfile key for this
     /// device, `me` with vault key `my_key`, at the vault's current epoch,
-    /// both opened from one record. Only a record whose ticket gives write
-    /// access to the epoch's document (as `write_document` reads a ticket)
-    /// counts: any current device can seal a key of its own that opens, but
-    /// only one that can write the document the account signed for this
-    /// epoch can seal a ticket for it, so no other device chooses the key.
+    /// both opened from one record, from a sealer `held` vouches for (given
+    /// each sealer's enrolment, whose author says what it wrote where). Only a record whose ticket gives write access to
+    /// the epoch's document (as `write_document` reads a ticket) counts: any
+    /// current device can seal a key of its own that opens, but only one
+    /// that can write the document the account signed for this epoch can
+    /// seal a ticket for it. Whoever signs the epoch chooses that document,
+    /// so the caller says which sealers it knows held the vault before.
     /// Where two such records' keys differ, none is taken.
     ///
     /// # Errors
     ///
-    /// [`KeyfileKeyRefused::NothingOpens`] if this device isn't a member or
-    /// no record's ticket and key both open; [`KeyfileKeyRefused::SealersDisagree`]
-    /// if two that open differ in their keys.
+    /// [`SecretsRefused::NothingOpens`] if this device isn't a member or no
+    /// record's ticket and key both open; [`SecretsRefused::SealerNotHeld`]
+    /// if some open, but only from sealers `held` doesn't vouch for;
+    /// [`SecretsRefused::SealersDisagree`] if two that open from sealers it
+    /// vouches for differ in their keys.
     pub fn open_secrets(
         &self,
         devices: &[FleetDevice],
         me: &DeviceSyncKeys,
         my_key: &DeviceVaultKey,
         write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
-    ) -> Result<OpenedSecrets, KeyfileKeyRefused> {
+        held: impl Fn(&DeviceEnrolment) -> bool,
+    ) -> Result<OpenedSecrets, SecretsRefused> {
         let binding = self.binding();
         let me_id = me.signing_public_key();
-        let mut opened = self
-            .sealed_for(devices, &me_id)
-            .filter_map(|(sealer, secrets)| {
-                let ticket = secrets
-                    .open_ticket(me, sealer, &binding)
-                    .filter(|ticket| write_document(ticket) == Some(self.doc_id))?;
-                let keyfile_key = secrets.open_keyfile_key(&me_id, my_key, sealer, &binding)?;
-                Some(OpenedSecrets {
-                    ticket,
-                    keyfile_key,
-                })
-            });
-        let first = opened.next().ok_or(KeyfileKeyRefused::NothingOpens)?;
-        if opened.any(|other| *other.keyfile_key != *first.keyfile_key) {
-            return Err(KeyfileKeyRefused::SealersDisagree);
+        let mut taken: Option<OpenedSecrets> = None;
+        let mut not_held = false;
+        for (sealer, secrets) in self.sealed_for(devices, &me_id) {
+            let Some(ticket) = secrets
+                .open_ticket(me, sealer, &binding)
+                .filter(|ticket| write_document(ticket) == Some(self.doc_id))
+            else {
+                continue;
+            };
+            let Some(keyfile_key) = secrets.open_keyfile_key(&me_id, my_key, sealer, &binding)
+            else {
+                continue;
+            };
+            if !held(sealer) {
+                not_held = true;
+                continue;
+            }
+            match &taken {
+                None => {
+                    taken = Some(OpenedSecrets {
+                        ticket,
+                        keyfile_key,
+                    });
+                }
+                Some(first) if *first.keyfile_key != *keyfile_key => {
+                    return Err(SecretsRefused::SealersDisagree);
+                }
+                Some(_) => {}
+            }
         }
-        Ok(first)
+        taken.ok_or(if not_held {
+            SecretsRefused::SealerNotHeld
+        } else {
+            SecretsRefused::NothingOpens
+        })
     }
 
     /// Each current sealer's enrolment and its record for `member`.

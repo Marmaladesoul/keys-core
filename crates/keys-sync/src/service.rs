@@ -579,10 +579,12 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
-    /// [`RekeyRefused::NotSealedHere`], [`RekeyRefused::SealersDisagree`]),
-    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
-    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
-    /// device isn't a current device), [`VerbError::NodeUnavailable`].
+    /// [`RekeyRefused::NotSealedHere`], [`RekeyRefused::SealerNotHeld`],
+    /// [`RekeyRefused::SealersDisagree`]), [`VerbError::FleetUnread`] (ask
+    /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
+    /// [`VerbError::NotEnrolled`] (also if this device isn't a current
+    /// device), [`VerbError::NodeUnavailable`], [`VerbError::Transport`]
+    /// (listing the old document's marks; ask again).
     pub async fn rekeyed_keyfile(
         &self,
         request: RekeyedVault,
@@ -610,7 +612,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::KeyFactorsUnusable`], [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`],
-    /// [`VerbError::PairingInFlight`], or a join's.
+    /// [`VerbError::Transport`], [`VerbError::PairingInFlight`], or a
+    /// join's.
     pub async fn take_up_rekey(&self, request: RekeyedVault) -> Result<DocId, VerbError> {
         self.ask(|reply| Input::TakeUpRekey {
             request: Box::new(request),
@@ -635,6 +638,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// launch until it returns `Ok`: asking again finishes what is left, and
     /// a crash part way leaves the node under an author its enrolment
     /// doesn't bind.
+    ///
+    /// Drop the account's vault ids from the list too: a vault the list
+    /// still names an id in the account for publishes nothing with no
+    /// account named ([`crate::PublishStatus::AwaitingFleetRead`]).
     ///
     /// # Errors
     /// [`VerbError::MoveInFlight`] while a removal runs or a move is being

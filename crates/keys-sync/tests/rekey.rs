@@ -10,9 +10,12 @@ use common::index::{
     KEYFILE_KEY, index_request, indexed, naming, once_read, take_part_request, taken, with_keyfile,
 };
 use common::{
-    FakeNet, Pair, Peer, SETTLE, config, lock, pair, syncing, tunables, until, vault, wanted,
+    FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, lock, pair, syncing, tunables, until,
+    vault, wanted,
 };
 use keys_account::fleet::{EpochBinding, FleetRecord, VaultId as FleetVaultId, VaultSecrets};
+use keys_account::vault_head::VAULT_COPY_KEY;
+use keys_sync::rekey::{REKEY_MARK_KEY, rekey_mark};
 use keys_sync::{
     DocId, IndexedVault, PublishStatus, RekeyRefused, RekeyedVault, RekeyedVaultInput,
     RemoveDevice, RemoveDeviceError, TakePart, Transport, VaultId, VaultSyncWanted, VerbError,
@@ -76,35 +79,71 @@ async fn indexed_on_both(p: &Pair, v: &VaultId) -> (DocId, FleetVaultId) {
 }
 
 /// The account moves `fleet_vault` to a new document at epoch 2, and a
-/// seals its ticket and the new keyfile's key to each of `members`, as a
-/// removal that re-keys the vault writes it.
+/// marks the old document and seals the new one's ticket and the new
+/// keyfile's key to each of `members`, as a removal that re-keys the vault
+/// writes them.
 async fn rekey(p: &Pair, fleet_vault: FleetVaultId, members: &[&Peer]) -> DocId {
-    let doc = p.a.net.new_doc();
-    let node = p.a.service.node().await.expect("node");
-    p.a.net.store(Transport::node_id(&*node), doc);
+    rekey_by(&p.a, p, fleet_vault, members, Mark::Left).await
+}
+
+/// Whether a re-key sealed by hand marks the vault's old document, as a
+/// removal that re-keys the vault does.
+#[derive(Clone, Copy)]
+enum Mark {
+    Left,
+    NotLeft,
+}
+
+/// As [`rekey`], with `sealer` making the new document, marking the old
+/// one as `mark` says, and sealing it.
+async fn rekey_by(
+    sealer: &Peer,
+    p: &Pair,
+    fleet_vault: FleetVaultId,
+    members: &[&Peer],
+    mark: Mark,
+) -> DocId {
+    let doc = sealer.net.new_doc();
+    let node = sealer.service.node().await.expect("node");
+    sealer.net.store(Transport::node_id(&*node), doc);
+    if let Mark::Left = mark {
+        mark_old_doc(sealer, fleet_vault, doc).await;
+    }
     let ticket = node.share_ticket(doc).await.expect("ticket");
     let epoch = p.account.vault_epoch(fleet_vault, doc, 2);
     let binding = EpochBinding::from(&epoch);
-    p.a.service
+    sealer
+        .service
         .write_fleet(FleetRecord::VaultEpoch(epoch))
         .await
         .expect("epoch");
     for member in members {
         let secrets = VaultSecrets::seal(
-            &p.da.enrolment,
-            &p.da.vault_key(),
+            &sealer.device.enrolment,
+            &sealer.device.vault_key(),
             &binding,
             &member.device.enrolment,
             ticket.as_bytes(),
             &NEW_KEYFILE_KEY,
         )
         .expect("sealed");
-        p.a.service
+        sealer
+            .service
             .write_fleet(FleetRecord::VaultSecrets(secrets))
             .await
             .expect("secrets");
     }
     doc
+}
+
+/// `sealer` marks the document the account indexes `fleet_vault` at with
+/// `new_doc`.
+async fn mark_old_doc(sealer: &Peer, fleet_vault: FleetVaultId, new_doc: DocId) {
+    let old_doc = DocId(indexed(sealer, fleet_vault).expect("indexed").doc_id);
+    let node = sealer.service.node().await.expect("node");
+    node.set_entry(old_doc, REKEY_MARK_KEY.to_vec(), rekey_mark(new_doc).to_vec())
+        .await
+        .expect("marked");
 }
 
 /// A device the account keeps in a re-keyed vault opens the new keyfile's
@@ -399,6 +438,12 @@ async fn the_remover_takes_up_its_rekey_and_takes_part_again_in_what_it_kept() {
         .await
         .expect("taken up");
     assert_ne!(new_doc, rekeyed_doc);
+    // The removal marked the old document, under a's author, with a hash of
+    // the new one, never its id.
+    assert_eq!(
+        net.value(rekeyed_doc, p.da.author, REKEY_MARK_KEY),
+        Some(rekey_mark(new_doc).to_vec())
+    );
     p.a.service
         .set_desired(list(new_doc, Some(kept_vault)))
         .await
@@ -475,4 +520,95 @@ async fn an_edit_held_back_from_the_old_document_stays_held_with_no_account_name
     tokio::time::sleep(SETTLE).await;
     assert!(!net.offers(old_doc, p.db.author, b"saved with no account"));
     assert_eq!(p.b.status(&v).publish, PublishStatus::AwaitingFleetRead);
+}
+
+/// A re-key is taken up only from a device that marked the vault's old
+/// document for it, which takes that document's ticket: a current device
+/// that never held the vault, signing an epoch with the account identity
+/// key, can't move a member's vault onto a document and keyfile of its
+/// choosing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekey_is_taken_up_only_from_a_device_that_held_the_vault() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+
+    // c, a current device of the account that never synced the vault.
+    let dc = p.account.device();
+    let c = Peer::start_tuned(&net, &dc, tunables());
+    c.service.set_desired(Vec::new()).await.expect("desired");
+    let ticket = p.a.service.share_fleet().await.expect("ticket");
+    assert_eq!(c.service.join_fleet(ticket).await, Ok(p.fleet));
+    c.service
+        .set_account(Some(config(&p.account, &p.key, p.fleet)))
+        .await
+        .expect("account");
+    enrol(&c, &dc).await;
+    devices_seen(&p.b, 3).await;
+
+    rekey_by(&c, &p, fleet_vault, &[&p.b], Mark::NotLeft).await;
+    until("b to read c's seal", || sealed_to(&p.b, fleet_vault, 1)).await;
+    assert_eq!(p.b.status(&v).publish, PublishStatus::MovedOn);
+    assert_eq!(
+        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
+        Err(VerbError::Rekey(RekeyRefused::SealerNotHeld))
+    );
+    assert_eq!(
+        once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
+        Err(VerbError::Rekey(RekeyRefused::SealerNotHeld))
+    );
+}
+
+/// A holder's re-key is taken from its mark whichever holder made it: the
+/// device that joined the vault's document and never wrote a copy there
+/// re-keys it, and the device that created the document takes it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekey_by_a_holder_that_never_wrote_a_copy_is_taken_up() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    assert_eq!(net.value(old_doc, p.db.author, VAULT_COPY_KEY), None);
+    rekey_by(&p.b, &p, fleet_vault, &[&p.a, &p.b], Mark::Left).await;
+    until("a to read b's seal", || sealed_to(&p.a, fleet_vault, 1)).await;
+    assert_eq!(p.a.status(&v).publish, PublishStatus::MovedOn);
+    let opened = once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)))
+        .await
+        .expect("opened");
+    assert_eq!(*opened, NEW_KEYFILE_KEY);
+}
+
+/// A holder's re-key sealed with no mark for its document is refused: one
+/// for another document vouches for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekey_with_no_mark_for_its_document_is_refused() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    mark_old_doc(&p.a, fleet_vault, DocId([0x5a; 32])).await;
+    rekey_by(&p.a, &p, fleet_vault, &[&p.b], Mark::NotLeft).await;
+    until("b to read a's seal", || sealed_to(&p.b, fleet_vault, 1)).await;
+    assert_eq!(p.b.status(&v).publish, PublishStatus::MovedOn);
+    assert_eq!(
+        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
+        Err(VerbError::Rekey(RekeyRefused::SealerNotHeld))
+    );
+    assert_eq!(
+        once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
+        Err(VerbError::Rekey(RekeyRefused::SealerNotHeld))
+    );
+}
+
+/// Whether `peer` reads `count` seals for itself at `fleet_vault`'s
+/// current epoch.
+fn sealed_to(peer: &Peer, fleet_vault: FleetVaultId, count: usize) -> bool {
+    indexed(peer, fleet_vault).is_some_and(|vault| {
+        vault
+            .members
+            .iter()
+            .find(|member| member.device_id == peer.device.id().0)
+            .is_some_and(|member| member.sealed.len() == count)
+    })
 }
