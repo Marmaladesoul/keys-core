@@ -704,13 +704,13 @@ mod tests {
             },
         ];
         let identity = account.public_keys().identity;
-        let mut forgeries: Vec<EnrolmentRequest> = substitutions
-            .into_iter()
-            .map(|keys| EnrolmentRequest {
+        let mut forgeries = Vec::new();
+        for keys in substitutions {
+            forgeries.push(EnrolmentRequest {
                 device: keys,
                 ..honest
-            })
-            .collect();
+            });
+        }
         let (other_endpoint, other_author) = transport_ids();
         forgeries.push(EnrolmentRequest {
             endpoint_id: other_endpoint,
