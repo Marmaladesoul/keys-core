@@ -142,7 +142,9 @@ fn write_document(ticket: &[u8]) -> Option<[u8; DOC_ID_BYTES]> {
 
 /// The key of a keyfile, given as its file contents in any format a vault's
 /// keyfile may take.
-fn keyfile_key(keyfile: &[u8]) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, AccountFfiError> {
+pub(crate) fn keyfile_key(
+    keyfile: &[u8],
+) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, AccountFfiError> {
     if keyfile.is_empty() {
         return Err(AccountFfiError::KeyfileEmpty);
     }

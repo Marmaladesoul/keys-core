@@ -9,6 +9,9 @@
 source "$(dirname "$0")/account-common.inc"
 
 export KEYHOLE_PASSWORD="keyhole-sync-lifecycle-pw"
+# A scenario whose vault takes a keyfile sets KEYFILE to its path and
+# passes $(keyfile) to keyhole's own verbs; `serve` and `on_disk` pass it
+# themselves.
 # How long a run gets to show a line before the scenario gives up.
 SYNC_WAIT_SECS=60
 
@@ -39,6 +42,13 @@ pair_devices() {
 # How many of a run's transport log lines a failure's report shows.
 DIAG_TAIL_LINES=400
 
+# keyfile: the `--keyfile` flag for the scenario's KEYFILE, if it sets one.
+# Unquoted at its uses, so it splits into the flag and the path ($WORK has
+# no spaces).
+keyfile() {
+    [ -z "${KEYFILE:-}" ] || echo "--keyfile $KEYFILE"
+}
+
 # serve <name> <device dir> <vault> [sync-serve flags...]: start a run in the
 # background. Its output goes to $WORK/<name>.out and the transport's own
 # log to $WORK/<name>.diag (fresh files per run), its pid to
@@ -48,7 +58,7 @@ serve() {
     rm -f "$WORK/$name.stop" "$WORK/$name.out" "$WORK/$name.diag"
     "$KEYHOLE" sync-serve "$dir" --vault "$vault" --peers "$PEERS" \
         --stop-file "$WORK/$name.stop" --diagnostic-log "$WORK/$name.diag" \
-        "$@" >"$WORK/$name.out" 2>&1 &
+        $(keyfile) "$@" >"$WORK/$name.out" 2>&1 &
     echo $! >"$WORK/$name.pid"
 }
 
@@ -155,7 +165,7 @@ never() {
 on_disk() {
     rm -rf "$1.mirror"
     local listed
-    listed="$("$KEYHOLE" list "$1")"
+    listed="$("$KEYHOLE" list "$1" $(keyfile))"
     grep -qF -- "$2" <<<"$listed" \
         || { echo "FAIL: '$2' isn't in $1 on disk:"; echo "$listed"; exit 1; }
 }

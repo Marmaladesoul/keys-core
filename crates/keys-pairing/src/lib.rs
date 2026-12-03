@@ -74,6 +74,7 @@ pub use keys::{
 };
 pub use link::{DeviceLink, LinkError, PairingLink};
 pub use protocol::{Credentials, PROTOCOL_VERSION, PairingKind, RefuseReason, RunFailure};
+pub use random::random_id;
 pub use session::{FrameKind, SessionError, VerifiedSession};
 pub use sheet::{
     Clock, CodeReason, DisplaySheet, DisplayStatus, Failure, ManualClock, Outcome, Response,

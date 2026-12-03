@@ -4,8 +4,9 @@
 //! `--remove-device <dir>` removes the device whose directory that is, once
 //! the service's read of the fleet lists it: the service makes the new fleet
 //! document and key, writes it, and writes the old document's successor and
-//! tombstone. The run's vault isn't in the account's index, so there is no
-//! vault to re-key or write off.
+//! tombstone. It re-keys and writes off no vault: if the removed device
+//! may hold one the account indexes, the removal is refused (naming the
+//! vaults it would leave open to the device) and the run ends.
 //!
 //! Every run takes up a move the service reports, as a client does: a
 //! removal run here, or one another device ran that the service followed
@@ -88,10 +89,11 @@ pub async fn remove_device(service: &SyncService, dir: &Path, removed_dir: &Path
 }
 
 /// Takes up the move the service reports, if one waits: names its fleet
-/// key and document, then stores them in place of the old.
-pub async fn take_up_move(service: &SyncService, dir: &Path) -> Result<()> {
+/// key and document, then stores them in place of the old. Says whether
+/// it named one.
+pub async fn take_up_move(service: &SyncService, dir: &Path) -> Result<bool> {
     let Some(moved) = service.account_status().moved else {
-        return Ok(());
+        return Ok(false);
     };
     if moved.new_identity.is_some() {
         bail!("a move that replaces the account's keys isn't taken up by sync-serve");
@@ -112,7 +114,7 @@ pub async fn take_up_move(service: &SyncService, dir: &Path) -> Result<()> {
         moved.epoch,
         hex(&moved.doc_id)
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Forgets the account, then deletes the account's keys and the device's.

@@ -19,6 +19,7 @@ use std::time::Duration;
 use keys_account::fleet::{FleetRecord, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
 use keys_sync::{
     AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef,
@@ -84,6 +85,7 @@ pub fn wanted(vault: &VaultId, doc: Option<DocId>) -> VaultSyncWanted {
         vault: vault.clone(),
         doc,
         enabled: true,
+        fleet_vault: None,
     }
 }
 
@@ -197,6 +199,8 @@ pub struct Faults {
     pub hang_list_all: AtomicBool,
     /// Writes wait while set.
     pub hang_set_entry: AtomicBool,
+    /// Ticket shares wait while set.
+    pub hang_share_ticket: AtomicBool,
     /// Listings of unknown writers say there are too many while set, as a
     /// document flooded with them does.
     pub flooded: AtomicBool,
@@ -689,6 +693,7 @@ impl Transport for FakeTransport {
     }
 
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {
+        hang_while(&self.faults.hang_share_ticket).await;
         self.up()?;
         Ok(ticket_for(doc))
     }
@@ -925,6 +930,10 @@ pub struct FakeKeys {
     pub asked: AtomicUsize,
     /// Asks wait while set.
     pub hang: AtomicBool,
+    /// The vaults' keyfile key, if they open with a keyfile.
+    pub keyfile_key: Mutex<Option<[u8; KEYFILE_KEY_BYTES]>>,
+    /// Vaults whose keyfile key the provider refuses, and how.
+    pub keyfile_refused: Mutex<BTreeMap<VaultId, KeyError>>,
 }
 
 impl Default for FakeKeys {
@@ -933,6 +942,8 @@ impl Default for FakeKeys {
             answer: Mutex::new(Ok(())),
             asked: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
+            keyfile_key: Mutex::new(None),
+            keyfile_refused: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -948,6 +959,17 @@ impl VaultKeyProvider for FakeKeys {
             password: Zeroizing::new(b"test-only".to_vec()),
             keyfile: None,
         })
+    }
+
+    fn keyfile_key(
+        &self,
+        vault: &VaultId,
+    ) -> Result<Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>, KeyError> {
+        (*lock(&self.answer))?;
+        if let Some(refused) = lock(&self.keyfile_refused).get(vault) {
+            return Err(*refused);
+        }
+        Ok((*lock(&self.keyfile_key)).map(Zeroizing::new))
     }
 }
 
@@ -1384,4 +1406,89 @@ pub async fn enrol(peer: &Peer, device: &Device) {
         .write_fleet(FleetRecord::Enrolment(device.enrolment))
         .await
         .expect("enrolment written");
+}
+
+/// Two devices of one account, both reading its fleet document.
+pub struct Pair {
+    pub account: Account,
+    pub key: Arc<FleetKey>,
+    pub fleet: DocId,
+    pub da: Arc<Device>,
+    pub db: Arc<Device>,
+    pub a: Peer,
+    pub b: Peer,
+}
+
+pub async fn pair(net: &FakeNet, tuned: Tunables) -> Pair {
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let a = Peer::start_tuned(net, &da, tuned.clone());
+    let b = Peer::start_tuned(net, &db, tuned);
+    for p in [&a, &b] {
+        p.service.set_desired(Vec::new()).await.expect("desired");
+    }
+    let key = fleet_key();
+    let fleet = a.service.create_fleet().await.expect("fleet");
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&a, &da).await;
+    let ticket = a.service.share_fleet().await.expect("ticket");
+    assert_eq!(b.service.join_fleet(ticket).await, Ok(fleet));
+    b.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&b, &db).await;
+    devices_seen(&a, 2).await;
+    devices_seen(&b, 2).await;
+    Pair {
+        account,
+        key,
+        fleet,
+        da,
+        db,
+        a,
+        b,
+    }
+}
+
+/// `v` syncing between both devices on a document a created, each told so
+/// by its client, which names it in the account as `fleet_vault`.
+pub async fn syncing(p: &Pair, v: &VaultId, fleet_vault: Option<[u8; 16]>) -> DocId {
+    syncing_beside(p, v, fleet_vault, &[]).await
+}
+
+/// As [`syncing`], with both lists also syncing `beside`.
+pub async fn also_syncing(p: &Pair, v: &VaultId, beside: &[VaultSyncWanted]) -> DocId {
+    syncing_beside(p, v, None, beside).await
+}
+
+async fn syncing_beside(
+    p: &Pair,
+    v: &VaultId,
+    fleet_vault: Option<[u8; 16]>,
+    beside: &[VaultSyncWanted],
+) -> DocId {
+    let named = |doc| {
+        let mut list = beside.to_vec();
+        list.push(VaultSyncWanted {
+            fleet_vault,
+            ..wanted(v, Some(doc))
+        });
+        list
+    };
+    p.a.files.set(v, b"one");
+    let _engine = p.a.unlock(v).await;
+    let doc = p.a.service.create_doc(v.clone()).await.expect("create");
+    p.a.service.set_desired(named(doc)).await.expect("desired");
+    p.a.offers(doc, b"one").await;
+    let ticket = p.a.service.share_ticket(v.clone()).await.expect("ticket");
+    p.b.files.set(v, b"one");
+    let engine_b = p.b.unlock(v).await;
+    p.b.service.join(v.clone(), ticket).await.expect("join");
+    p.b.service.set_desired(named(doc)).await.expect("desired");
+    until("b to merge a's copy", || engine_b.ingest_count() == 1).await;
+    doc
 }

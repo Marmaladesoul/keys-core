@@ -1,0 +1,230 @@
+//! The account's vault index across the FFI ([`keys_sync::index`]).
+//!
+//! **Indexing** ([`SyncService::index_vault`]) is a user-present act on one
+//! device, for a vault this device syncs: the account signs the vault's
+//! first epoch on its document, and this device seals itself the vault's
+//! secrets and says what it holds. It returns the vault's id in the
+//! account: keep it beside the vault (it is the same on every device), then
+//! name it in the list ([`crate::SyncVaultWanted::fleet_vault_id`]). From
+//! then on the vault is the account's: removing this device re-keys it, and
+//! a device letting it go says so ([`SyncService::release_and_remove`]).
+//!
+//! **Taking part** ([`SyncService::take_part`]) is every holder's half,
+//! once the app is unlocked (at each unlock, and after naming a move): for
+//! each vault it syncs that the account indexes, this device seals itself
+//! its secrets there and says what it holds, so a removal of it re-keys the
+//! vault. It returns each such vault's id in the account, to keep and name
+//! as above, and the rest by why: those whose keyfile or ticket it couldn't
+//! have now, to ask again for, and those whose key factors the key store
+//! can't give or whose keyfile isn't the one sealed for them, for the user
+//! to see to. It seals to no other device.
+//!
+//! **A removal re-keys a vault only for a device that has taken part.** A
+//! device that syncs an indexed vault but hasn't been unlocked since it was
+//! indexed (or runs a client that doesn't take part) is tied to it by
+//! nothing in the fleet, so removing it neither re-keys the vault nor
+//! refuses for it, though it still holds the document's ticket and the
+//! keyfile. Before a removal, a client offers to re-key every indexed vault
+//! this device holds that the removed device may have synced, not only
+//! those `vaults_to_rekey` names. If `take_part` neither returns nor lists
+//! a vault the client keeps an id for, offer to index it again
+//! (user-present): the index may have lost it (a move carried over a read
+//! from before it was indexed). Indexing again keeps the id the list names,
+//! and is refused where the vault isn't the index's to write.
+//!
+//! A vault is indexed only with a keyfile: its secrets carry the keyfile's
+//! key, which is what a device the vault is switched on for opens it with.
+//! Both verbs take the keyfile from [`crate::SyncVaultKeys`], the factors
+//! the vault opens with, so what is sealed is what opens it; a vault that
+//! opens without a keyfile is refused [`SyncVerbError::KeyfileRequired`]
+//! by indexing and listed `keyfile_changed` by taking part. The core never makes a
+//! keyfile: adding one to a vault is the client's, a user-present re-key.
+
+// uniffi exports take owned arguments.
+#![allow(clippy::needless_pass_by_value)]
+
+use std::sync::Arc;
+
+use keys_account::fleet::IndexRefused;
+use keys_sync as ks;
+
+use crate::account::DeviceVaultKey;
+use crate::pairing::PairingAccountKeys;
+use crate::sync_service::{SyncService, SyncVerbError, vault_id};
+
+/// Why a vault can't be indexed as asked; nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncIndexRefused {
+    /// The account keys given aren't the ones that enrolled this device.
+    NotTheAccount,
+    /// This device isn't a current device of the account.
+    NotCurrent,
+    /// The vault document's ticket isn't its write ticket.
+    TicketNotForDocument,
+    /// The account indexes the vault's document as another vault: name the
+    /// vault by that id, or by none.
+    DocIndexedAsAnother { fleet_vault_id: Vec<u8> },
+    /// The account indexes the vault on another document: a re-key moved it
+    /// on, or the id named is another vault's.
+    IndexedElsewhere,
+    /// A keyfile key sealed to this device for the vault at its current
+    /// epoch differs from the one the vault opens with here: its keyfile
+    /// changed without a re-key, this device hasn't taken up the keyfile a
+    /// re-key sealed it, or a seal is wrong.
+    KeyfileDiffers,
+}
+
+impl From<IndexRefused> for SyncVerbError {
+    fn from(refused: IndexRefused) -> Self {
+        use SyncIndexRefused as R;
+        let reason = match refused {
+            IndexRefused::NotTheAccount => R::NotTheAccount,
+            IndexRefused::NotCurrent => R::NotCurrent,
+            IndexRefused::TicketNotForDocument => R::TicketNotForDocument,
+            IndexRefused::DocIndexedAsAnother(id) => R::DocIndexedAsAnother {
+                fleet_vault_id: id.to_vec(),
+            },
+            IndexRefused::IndexedElsewhere => R::IndexedElsewhere,
+            IndexRefused::KeyfileDiffers => R::KeyfileDiffers,
+            // Sealing failed: no record was made.
+            IndexRefused::Seal(_) => return Self::Unsealable,
+        };
+        Self::IndexRefused { reason }
+    }
+}
+
+impl From<ks::IndexVaultError> for SyncVerbError {
+    fn from(error: ks::IndexVaultError) -> Self {
+        match error {
+            ks::IndexVaultError::Refused(refused) => refused.into(),
+            ks::IndexVaultError::Verb(verb) => verb.into(),
+        }
+    }
+}
+
+/// A vault the account indexes, by the client's id and its id in the
+/// account.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncIndexedVault {
+    pub vault_id: String,
+    pub fleet_vault_id: Vec<u8>,
+}
+
+/// What taking part did ([`SyncService::take_part`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncTakenPart {
+    /// Each vault the account indexes that this device took its part in
+    /// (or had already), to keep and name its id.
+    pub indexed: Vec<SyncIndexedVault>,
+    /// Each vault (by the client's id) the account indexes whose keyfile
+    /// or document ticket this device couldn't have now: nothing was
+    /// written for it; ask again.
+    pub later: Vec<String>,
+    /// Each vault (by the client's id) the account indexes that the key
+    /// store has no key for, or whose keyfile it can't read
+    /// ([`SyncVerbError::KeyFactorsUnusable`]): nothing was written for it,
+    /// and asking again won't help until the user sees to it.
+    pub unusable: Vec<String>,
+    /// Each vault (by the client's id) the account indexes whose keyfile
+    /// here isn't the one sealed for it in the account: it opens without
+    /// one, or a key sealed to this device there differs
+    /// ([`SyncIndexRefused::KeyfileDiffers`]). Nothing was written for it,
+    /// and indexing it again is refused the same way: the user's to see to.
+    pub keyfile_changed: Vec<String>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SyncService {
+    /// Puts the vault `vault_id`, which the list syncs on a document, into
+    /// the account's vault index, with the key of the keyfile it opens with
+    /// sealed to this device. A user-present act: `account`
+    /// and `my_key` are the account's keys and this device's vault key.
+    /// Returns the vault's id in the account: the one the list names, else
+    /// the index's for the vault's document, else a new one. Keep it beside
+    /// the vault, then name it in the list.
+    ///
+    /// On an error, ask again: indexing again finishes what was written.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::IndexRefused`] with the reason (nothing written);
+    /// [`SyncVerbError::KeyfileRequired`] for a vault that opens without a
+    /// keyfile; [`SyncVerbError::KeyUnavailable`] if the key store can't
+    /// give its keyfile now (ask again);
+    /// [`SyncVerbError::KeyFactorsUnusable`] if it has no key for the vault
+    /// or can't read its keyfile; [`SyncVerbError::NoDoc`]
+    /// unless the list syncs the vault on a document the core holds it on;
+    /// [`SyncVerbError::FleetUnread`] before a complete read holding this
+    /// device's latest fleet write (ask again);
+    /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
+    /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::Superseded`] (the
+    /// vault moved meanwhile), [`SyncVerbError::NodeUnavailable`],
+    /// [`SyncVerbError::Unsealable`], or a write's.
+    pub async fn index_vault(
+        &self,
+        vault_id: String,
+        account: Arc<PairingAccountKeys>,
+        my_key: Arc<DeviceVaultKey>,
+    ) -> Result<Vec<u8>, SyncVerbError> {
+        let request = ks::IndexVault {
+            vault: self::vault_id(vault_id)?,
+            account: Arc::clone(&account.inner),
+            vault_key: my_key.shared(),
+        };
+        Ok(self.inner.index_vault(request).await?.to_vec())
+    }
+
+    /// This device takes its part in each vault the list syncs that the
+    /// account indexes on the document the list syncs it on: it seals
+    /// itself the vault's secrets there (with the key of the keyfile the
+    /// vault opens with), unless it already has, and writes its holding
+    /// (what its holding there already claims, with what it has now
+    /// added), unless that says the same already. Each vault goes on its
+    /// own. Call it once the app is unlocked: at each unlock, and after
+    /// naming a move. Returns each such vault with its id in the account,
+    /// to keep and name in the list ([`SyncTakenPart::indexed`]), and the
+    /// rest by why ([`SyncTakenPart::later`]: ask again;
+    /// [`SyncTakenPart::unusable`] and [`SyncTakenPart::keyfile_changed`]:
+    /// the user's to see to). Left out of every list: a vault the account
+    /// doesn't index there (or not by the id the list names), one this
+    /// device is letting go, and one that moved meanwhile.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::FleetUnread`] (ask again);
+    /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
+    /// [`SyncVerbError::NotEnrolled`] (also if this device isn't a current
+    /// device), [`SyncVerbError::NodeUnavailable`],
+    /// [`SyncVerbError::Unsealable`] (sealing failed other than for one
+    /// vault's ticket), or a write's.
+    pub async fn take_part(
+        &self,
+        my_key: Arc<DeviceVaultKey>,
+    ) -> Result<SyncTakenPart, SyncVerbError> {
+        let taken = self
+            .inner
+            .take_part(ks::TakePart {
+                vault_key: my_key.shared(),
+            })
+            .await?;
+        Ok(SyncTakenPart {
+            indexed: taken
+                .indexed
+                .into_iter()
+                .map(|vault| SyncIndexedVault {
+                    vault_id: vault.vault.as_str().to_owned(),
+                    fleet_vault_id: vault.fleet_vault.to_vec(),
+                })
+                .collect(),
+            later: client_ids(taken.later),
+            unusable: client_ids(taken.unusable),
+            keyfile_changed: client_ids(taken.keyfile_changed),
+        })
+    }
+}
+
+/// The client's ids of `vaults`.
+fn client_ids(vaults: Vec<ks::VaultId>) -> Vec<String> {
+    vaults
+        .into_iter()
+        .map(|vault| vault.as_str().to_owned())
+        .collect()
+}

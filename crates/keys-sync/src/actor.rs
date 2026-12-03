@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use keys_account::Roster;
 use keys_account::fleet::{
     FleetEntry, FleetRead, FleetRecord as AccountRecord, Holding, SealedRecord,
+    VaultId as FleetVaultId,
 };
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
@@ -46,6 +47,7 @@ use crate::fleet::{
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
+use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
 use crate::redact;
 use crate::round::{
     self, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport,
@@ -65,8 +67,10 @@ use crate::transport::{
     TransportEvent,
 };
 
+mod indexing;
 mod moving;
 
+use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
 
 /// How often a peer's last-seen time is written to the state file, at most.
@@ -106,6 +110,33 @@ pub(crate) enum Input<T> {
     RemoveDevice {
         request: Box<RemoveDevice>,
         reply: RemovalReply,
+    },
+    /// Puts a vault into the account's vault index.
+    IndexVault {
+        request: Box<IndexVault>,
+        reply: IndexReply,
+    },
+    /// An index's ticket for the vault's document, or why there is none.
+    IndexTicket {
+        request: Box<IndexVault>,
+        doc: DocId,
+        fleet_vault: FleetVaultId,
+        ticket: Zeroizing<String>,
+        keyfile_key: KeyfileKey,
+        reply: IndexReply,
+    },
+    /// This device takes its part in the indexed vaults it holds.
+    TakePart {
+        request: Box<TakePart>,
+        reply: Reply<TakenPart>,
+    },
+    /// The tickets and keyfile keys for the held vaults, and the vaults
+    /// left out for want of them.
+    TakePartTickets {
+        request: Box<TakePart>,
+        held: Vec<HeldToTake>,
+        left_out: Box<TakenPart>,
+        reply: Reply<TakenPart>,
     },
     /// A removal's new document is written, or the removal failed.
     RemovalNewDoc {
@@ -452,6 +483,8 @@ impl Slot {
 struct Wanted {
     doc: Option<DocId>,
     enabled: bool,
+    /// The vault's id in the account's vault index, as the client names it.
+    fleet_vault: Option<FleetVaultId>,
 }
 
 enum Request {
@@ -1020,6 +1053,12 @@ impl<B: TransportBinder> Actor<B> {
             Input::RemoveDevice { reply, .. } => {
                 let _ = reply.send(Err(unavailable.into()));
             }
+            Input::IndexVault { reply, .. } => {
+                let _ = reply.send(Err(unavailable.into()));
+            }
+            Input::TakePart { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
             input => return Some(input),
         }
         None
@@ -1207,6 +1246,22 @@ impl<B: TransportBinder> Actor<B> {
                 self.request(Request::WriteFleet { record, reply });
             }
             Input::RemoveDevice { request, reply } => self.remove_device(*request, reply),
+            Input::IndexVault { request, reply } => self.index_vault(*request, reply),
+            Input::IndexTicket {
+                request,
+                doc,
+                fleet_vault,
+                ticket,
+                keyfile_key,
+                reply,
+            } => self.index_ticket(&request, doc, fleet_vault, &ticket, &keyfile_key, reply),
+            Input::TakePart { request, reply } => self.take_part(*request, reply),
+            Input::TakePartTickets {
+                request,
+                held,
+                left_out,
+                reply,
+            } => self.take_part_tickets(&request, &held, *left_out, reply),
             Input::RemovalNewDoc {
                 token,
                 node_generation,
@@ -1588,6 +1643,12 @@ impl<B: TransportBinder> Actor<B> {
             // A removal outranks a stale registry entry.
             .filter(|w| !self.state.tombstones.iter().any(|t| t.vault == w.vault))
             .collect();
+        let fleet_vault_before: BTreeMap<VaultId, Option<FleetVaultId>> = self
+            .desired
+            .iter()
+            .flatten()
+            .map(|(vault, w)| (vault.clone(), w.fleet_vault))
+            .collect();
         self.desired = Some(
             wanted
                 .iter()
@@ -1597,6 +1658,7 @@ impl<B: TransportBinder> Actor<B> {
                         Wanted {
                             doc: w.doc,
                             enabled: w.enabled,
+                            fleet_vault: w.fleet_vault,
                         },
                     )
                 })
@@ -1616,7 +1678,9 @@ impl<B: TransportBinder> Actor<B> {
                 // What was merged on the old document isn't on this one.
                 self.slot(&w.vault).memo.merged_copies.clear();
             }
-            self.slot(&w.vault);
+            // Standing follows the vault's id in the account.
+            let renamed = fleet_vault_before.get(&w.vault).copied().flatten() != w.fleet_vault;
+            self.slot(&w.vault).dirty |= renamed;
         }
         Ok(())
     }
@@ -2551,7 +2615,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         let now_ms = self.now_ms();
         let tunables = self.config.tunables.clone();
-        let standing_before = self.standing_docs();
+        let standing_before = self.standing_entries();
         let Some(account) = self.account.as_mut().filter(|a| a.generation == generation) else {
             return;
         };
@@ -2617,38 +2681,51 @@ impl<B: TransportBinder> Actor<B> {
         if self.roster.as_deref() != Some(&*roster) {
             self.roster = Some(roster);
             self.mark_all_dirty();
-        } else if self.standing_docs() != standing_before {
+        } else if self.standing_entries() != standing_before {
             self.mark_all_dirty();
         }
         self.follow_if_moved();
         self.serve_previous();
     }
 
-    /// The documents the account's latest fleet read signs as a vault's at
-    /// its current epoch: each has standing, so this device may publish to
-    /// it before any peer's copy has merged there. Derived from each read,
-    /// never stored: a document an epoch has moved on from loses it.
+    /// The vault index's entries the account's latest fleet read signs at
+    /// their vault's current epoch, as (vault id in the account, document).
+    /// A local vault's document has standing, so this device may publish
+    /// to it before any peer's copy has merged there, when one of these
+    /// names it as the vault the client's list names by that id
+    /// ([`Self::has_standing`]). Derived from each read, never stored: a
+    /// document an epoch has moved on from loses it.
     ///
     /// A read that missed entries (incomplete, or too many to list) gives
     /// none: an epoch that moved the vault on may be among those missed.
-    ///
-    /// Standing is the document's, not the vault's: the core can't tell
-    /// which of the account's vaults a local vault is, so it trusts the
-    /// client's list to put each vault on its own document, as
-    /// `establish` does.
-    fn standing_docs(&self) -> BTreeSet<DocId> {
+    fn standing_entries(&self) -> BTreeSet<(FleetVaultId, DocId)> {
         self.standing().collect()
     }
 
-    /// Whether `doc` has standing; see [`Self::standing_docs`].
-    fn has_standing(&self, doc: DocId) -> bool {
-        self.standing().any(|standing| standing == doc)
+    /// Whether `vault`'s document `doc` has standing: the latest complete
+    /// read signs it at the current epoch of the vault the client's list
+    /// names for `vault` by its id in the account. A vault the list names
+    /// no id for has none, so a client that maps a vault onto another
+    /// vault's document can't publish there unproved.
+    fn has_standing(&self, vault: &VaultId, doc: DocId) -> bool {
+        self.wanted_fleet_vault(vault).is_some_and(|fleet_vault| {
+            self.standing()
+                .any(|standing| standing == (fleet_vault, doc))
+        })
     }
 
-    fn standing(&self) -> impl Iterator<Item = DocId> + '_ {
-        self.complete_read()
-            .into_iter()
-            .flat_map(|read| read.view.vaults.iter().map(|vault| DocId(vault.doc_id)))
+    fn standing(&self) -> impl Iterator<Item = (FleetVaultId, DocId)> + '_ {
+        self.complete_read().into_iter().flat_map(|read| {
+            read.view
+                .vaults
+                .iter()
+                .map(|vault| (vault.vault_id, DocId(vault.doc_id)))
+        })
+    }
+
+    /// The vault's id in the account, as the client's list names it.
+    fn wanted_fleet_vault(&self, vault: &VaultId) -> Option<FleetVaultId> {
+        self.desired.as_ref()?.get(vault)?.fleet_vault
     }
 
     /// The account's latest fleet read, unless it missed entries
@@ -2886,12 +2963,8 @@ impl<B: TransportBinder> Actor<B> {
             let _ = reply.send(Err(refused));
             return;
         }
-        self.drop_abandoned_releases();
         if let AccountRecord::Holding(holding) = record
-            && self
-                .releases
-                .values()
-                .any(|pending| pending.fleet_vault == holding.vault_id)
+            && self.release_in_flight(&holding.vault_id)
         {
             let _ = reply.send(Err(VerbError::ReleaseInFlight));
             return;
@@ -2987,11 +3060,12 @@ impl<B: TransportBinder> Actor<B> {
         self.account.as_ref().ok_or(VerbError::NoAccount)?;
         let doc = self.vault_doc(vault).ok_or(VerbError::NoDoc)?;
         let read = self.complete_read().ok_or(VerbError::FleetUnread)?;
+        let fleet_vault = self.wanted_fleet_vault(vault);
         let epoch = read
             .view
             .vaults
             .iter()
-            .find(|v| v.doc_id == doc.0)
+            .find(|v| v.doc_id == doc.0 && Some(v.vault_id) == fleet_vault)
             .ok_or(VerbError::NotInFleet)?;
         let peers: Vec<NodeId> = self.other_endpoints(&device).into_iter().collect();
         if peers.is_empty() {
@@ -3114,6 +3188,15 @@ impl<B: TransportBinder> Actor<B> {
     fn drop_abandoned_releases(&mut self) {
         self.releases
             .retain(|_, pending| !pending.reply.is_closed());
+    }
+
+    /// Whether this device is letting the vault `fleet_vault` go: a holding
+    /// of it written now would stand over the released one.
+    fn release_in_flight(&mut self, fleet_vault: &FleetVaultId) -> bool {
+        self.drop_abandoned_releases();
+        self.releases
+            .values()
+            .any(|pending| &pending.fleet_vault == fleet_vault)
     }
 
     /// Releases no other device held in time give up; nothing is
@@ -3283,11 +3366,15 @@ impl<B: TransportBinder> Actor<B> {
             record.proved = true;
         }
         self.state_changed();
+        // The vault keeps the id the list names it by: what uses the id
+        // checks it against the document.
+        let fleet_vault = self.wanted_fleet_vault(vault);
         self.desired.get_or_insert_with(BTreeMap::new).insert(
             vault.clone(),
             Wanted {
                 doc: Some(doc),
                 enabled: true,
+                fleet_vault,
             },
         );
         let open = match self.slots.get(vault).map(|s| s.phase) {
@@ -3436,7 +3523,7 @@ impl<B: TransportBinder> Actor<B> {
             return;
         };
         let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
-        let standing = self.has_standing(doc);
+        let standing = self.has_standing(vault, doc);
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
         let latest_vouch = attached.map_or_else(Arc::default, |a| Arc::clone(&a.latest_vouch));

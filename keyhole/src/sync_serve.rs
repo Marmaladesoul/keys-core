@@ -11,7 +11,9 @@
 //!
 //! The service keeps its own state beside the device's (`sync-state/`,
 //! `sync-temp/`), and keyhole keeps what a client's registry would: the
-//! vault's document id (`sync.doc`). The first run creates the document
+//! vault's document id (`sync.doc`) and, once the account indexes it, its
+//! id in the account (`sync.fleet-vault`), which the run names in its list.
+//! The first run creates the document
 //! (`--create`, writing a ticket for the other device) or joins one
 //! (`--join`, waiting for that ticket); later runs reopen it.
 //!
@@ -26,8 +28,13 @@
 //! from the loop's save point, as a client's file-write funnel would; one
 //! that waits for the user is left waiting.
 //!
-//! `--index-vault` signs the vault's document into the account's index as
-//! its first epoch, with the account identity key the device holds.
+//! `--index-vault` puts the vault into the account's index through the
+//! core's `index_vault`, with the account's keys (the core takes the
+//! vault's keyfile from the run's key factors, `--keyfile`, and refuses a
+//! vault without one), and keeps the id it returns. At each unlock, a run
+//! takes its part in the vault once the account indexes its document (the
+//! core's `take_part`): it seals itself the vault's secrets and says what
+//! it holds, so removing it re-keys the vault, and keeps the vault's id.
 //! `--release` lets the vault go once it runs and the fleet indexes it: it
 //! asks the service to release and remove it, which returns only once
 //! another device says it holds the release, and then deletes the copy (the
@@ -45,7 +52,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::{
-    DeviceSyncKeys, FleetRecordInput, PairingAccountKeys, SyncActivity, SyncDirs,
+    DeviceSyncKeys, DeviceVaultKey, FleetMemberState, PairingAccountKeys, SyncActivity, SyncDirs,
     SyncIdentityError, SyncIdentityStore, SyncNodeStatus, SyncPhase, SyncService,
     SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
     SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
@@ -54,7 +61,7 @@ use keys_ffi::{
 
 use crate::Session;
 use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
-use crate::account::{DEVICE_SYNC_FILE, SECRET_FILE_MODE, read};
+use crate::account::{DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, SECRET_FILE_MODE, read};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE};
 use crate::pairing::hex;
@@ -70,10 +77,9 @@ const TEMP_DIR: &str = "sync-temp";
 const DOC_FILE: &str = "sync.doc";
 /// The id keyhole gives the one vault a device syncs.
 const VAULT_ID: &str = "keyhole-vault";
-/// The account's id for that vault, in the fleet document's index.
-const FLEET_VAULT_ID: [u8; 16] = *b"keyhole-vault-id";
-/// The epoch `--index-vault` signs the vault's document at.
-const INDEXED_EPOCH: u64 = 1;
+/// The vault's id in the account's index, as the client's registry keeps
+/// it beside the vault.
+const FLEET_VAULT_FILE: &str = "sync.fleet-vault";
 /// How often a run looks at its sentinel files, saves what is owed and
 /// reports a changed status.
 const TICK: Duration = Duration::from_millis(100);
@@ -108,8 +114,8 @@ pub struct Serve {
     pub diagnostic_log: Option<PathBuf>,
     pub password: String,
     pub keyfile: Option<Vec<u8>>,
-    /// Sign the vault's document into the account's index, as the vault's
-    /// first epoch, once the run has it.
+    /// Put the vault into the account's index once the run has its
+    /// document.
     pub index_vault: bool,
     /// Let the vault go once it runs and the fleet indexes it: release it,
     /// and on success delete the vault file, its mirror and `sync.doc`,
@@ -163,7 +169,9 @@ pub async fn run(serve: Serve) -> Result<()> {
     };
     match (&serve.doc, stored) {
         (DocSource::Stored { establish }, Some(doc)) => {
-            service.set_desired(vec![wanted(Some(doc.clone()))]).await?;
+            service
+                .set_desired(vec![wanted(Some(doc.clone()), named(device)?)])
+                .await?;
             println!("serve: doc {}", hex(&doc));
             if *establish {
                 service.establish(VAULT_ID.to_owned(), doc.clone()).await?;
@@ -193,7 +201,7 @@ pub async fn run(serve: Serve) -> Result<()> {
     }
 
     if serve.index_vault {
-        index_vault(&service, device).await?;
+        index_vault(&serve, &service).await?;
     }
     if let Some(removed) = &serve.remove_device {
         sync_succession::remove_device(&service, device, removed).await?;
@@ -212,6 +220,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
     let mut reported = Reported::default();
     let mut last_held = None;
     let mut released = false;
+    let mut took_part = false;
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
         match (&session, locked) {
@@ -230,6 +239,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
                     serve.vault.to_string_lossy().into_owned(),
                 )?;
                 session = Some(opened);
+                took_part = false;
                 println!("serve: unlocked");
             }
             (Some(_), true) => {
@@ -261,8 +271,17 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
                 last_held = Some(held);
             }
         }
-        sync_succession::take_up_move(service, &serve.device).await?;
+        // A device takes its part again after naming a move.
+        if sync_succession::take_up_move(service, &serve.device).await? {
+            took_part = false;
+        }
         reported.print_changes(serve, service)?;
+        if session.is_some()
+            && !took_part
+            && matches!(reported.fleet, Some(FleetVault::Indexed { .. }))
+        {
+            took_part = take_part(serve, service).await?;
+        }
         if serve.release
             && !released
             && matches!(
@@ -394,12 +413,14 @@ async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
     Ok(())
 }
 
-/// Signs the vault's document into the account's index at
-/// [`INDEXED_EPOCH`], with the account identity key the device holds.
-async fn index_vault(service: &SyncService, device: &Path) -> Result<()> {
-    let account = PairingAccountKeys::from_stored(read(device, ACCOUNT_FILE)?)?;
-    // Written once the service has the fleet document open and read in
-    // full, as a client writes to it only after its first complete read.
+/// Puts the vault into the account's index, asking again while the fleet
+/// hasn't been read enough, as a client does, then keeps the vault's id and
+/// names it. A refusal ends the run.
+async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
+    let account = PairingAccountKeys::from_stored(read(&serve.device, ACCOUNT_FILE)?)?;
+    let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
+    // Asked once the service has read the fleet document in full, as a
+    // client offers the act only once its first complete read shows.
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     while !crate::sync_account::read_in_full(service) {
         if tokio::time::Instant::now() >= deadline {
@@ -407,13 +428,89 @@ async fn index_vault(service: &SyncService, device: &Path) -> Result<()> {
         }
         tokio::time::sleep(SYNC_POLL).await;
     }
-    let doc = unhex(fs::read_to_string(device.join(DOC_FILE))?.trim())?;
-    let vault_epoch = account.sign_vault_epoch(FLEET_VAULT_ID.to_vec(), doc, INDEXED_EPOCH)?;
-    service
-        .write_fleet(FleetRecordInput::VaultEpoch { vault_epoch })
-        .await?;
+    let fleet_vault = loop {
+        match service
+            .index_vault(
+                VAULT_ID.to_owned(),
+                Arc::clone(&account),
+                Arc::clone(&my_key),
+            )
+            .await
+        {
+            Ok(fleet_vault) => break fleet_vault,
+            Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(SYNC_POLL).await;
+            }
+            Err(error) => bail!("indexing refused ({error:?})"),
+        }
+    };
+    name(serve, service, &fleet_vault).await?;
     println!("serve: vault indexed");
     Ok(())
+}
+
+/// Takes this device's part in the vault, which the fleet indexes, and
+/// keeps and names its id. Says whether it's done until the next unlock
+/// or move: not while the core asks to be asked again (the next pass
+/// does).
+async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
+    let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
+    match service.take_part(my_key).await {
+        Ok(taken) => {
+            for vault in &taken.indexed {
+                name(serve, service, &vault.fleet_vault_id).await?;
+            }
+            let listed = |vaults: &[String]| vaults.iter().any(|v| v == VAULT_ID);
+            if listed(&taken.later) {
+                return Ok(false);
+            }
+            if taken.indexed.iter().any(|v| v.vault_id == VAULT_ID) {
+                println!("serve: took part");
+            } else if listed(&taken.unusable) {
+                println!("serve: taking part left the vault out (unusable)");
+            } else if listed(&taken.keyfile_changed) {
+                println!("serve: taking part left the vault out (keyfile changed)");
+            } else {
+                println!("serve: taking part left the vault out");
+            }
+            Ok(true)
+        }
+        Err(
+            SyncVerbError::FleetUnread
+            | SyncVerbError::MoveInFlight
+            | SyncVerbError::NodeUnavailable { .. },
+        ) => Ok(false),
+        Err(error) => {
+            println!("serve: taking part refused ({error:?})");
+            Ok(true)
+        }
+    }
+}
+
+/// Keeps `fleet_vault` as the vault's id in the account and names it in the
+/// list, unless it's the one kept already.
+async fn name(serve: &Serve, service: &SyncService, fleet_vault: &[u8]) -> Result<()> {
+    if named(&serve.device)?.as_deref() == Some(fleet_vault) {
+        return Ok(());
+    }
+    write_whole(
+        &serve.device.join(FLEET_VAULT_FILE),
+        hex(fleet_vault).as_bytes(),
+    )?;
+    let doc = unhex(fs::read_to_string(serve.device.join(DOC_FILE))?.trim())?;
+    service
+        .set_desired(vec![wanted(Some(doc), Some(fleet_vault.to_vec()))])
+        .await?;
+    Ok(())
+}
+
+/// The vault's id in the account, if the device keeps one.
+fn named(device: &Path) -> Result<Option<Vec<u8>>> {
+    let file = device.join(FLEET_VAULT_FILE);
+    if !file.exists() {
+        return Ok(None);
+    }
+    Ok(Some(unhex(fs::read_to_string(file)?.trim())?))
 }
 
 /// What the account's fleet read says of the vault on this run's document.
@@ -423,8 +520,13 @@ enum FleetVault {
     NoDocument,
     /// No epoch names the document.
     Unindexed,
-    /// An epoch names it; `released` devices let it go at that epoch.
-    Indexed { epoch: u64, released: usize },
+    /// An epoch names it; `ready` members can open it, and `released`
+    /// devices let it go at that epoch.
+    Indexed {
+        epoch: u64,
+        ready: usize,
+        released: usize,
+    },
 }
 
 impl std::fmt::Display for FleetVault {
@@ -432,9 +534,11 @@ impl std::fmt::Display for FleetVault {
         match self {
             Self::NoDocument => write!(f, "no document"),
             Self::Unindexed => write!(f, "unindexed"),
-            Self::Indexed { epoch, released } => {
-                write!(f, "indexed epoch={epoch} released={released}")
-            }
+            Self::Indexed {
+                epoch,
+                ready,
+                released,
+            } => write!(f, "indexed epoch={epoch} ready={ready} released={released}"),
         }
     }
 }
@@ -463,14 +567,20 @@ fn fleet_vault(serve: &Serve, service: &SyncService) -> Result<FleetVault> {
             holding.released && holding.epoch == vault.epoch && holding.doc_id == vault.doc_id
         })
         .count();
+    let ready = vault
+        .members
+        .iter()
+        .filter(|member| member.state == FleetMemberState::Ready)
+        .count();
     Ok(FleetVault::Indexed {
         epoch: vault.epoch,
+        ready,
         released,
     })
 }
 
 /// Deletes the device's copy of the vault, as a client does once a release
-/// is heard: the vault file, its mirror, and the document id it kept.
+/// is heard: the vault file, its mirror, and the ids it kept.
 fn delete_copy(serve: &Serve) -> Result<()> {
     fs::remove_file(&serve.vault).with_context(|| format!("delete {}", serve.vault.display()))?;
     let mirror = crate::mirror_dir_for(&serve.vault);
@@ -478,14 +588,19 @@ fn delete_copy(serve: &Serve) -> Result<()> {
         fs::remove_dir_all(&mirror).with_context(|| format!("delete {}", mirror.display()))?;
     }
     fs::remove_file(serve.device.join(DOC_FILE)).context("delete the vault's document id")?;
+    let fleet_vault = serve.device.join(FLEET_VAULT_FILE);
+    if fleet_vault.exists() {
+        fs::remove_file(fleet_vault).context("delete the vault's id in the account")?;
+    }
     Ok(())
 }
 
-fn wanted(doc: Option<Vec<u8>>) -> SyncVaultWanted {
+fn wanted(doc: Option<Vec<u8>>, fleet_vault: Option<Vec<u8>>) -> SyncVaultWanted {
     SyncVaultWanted {
         vault_id: VAULT_ID.to_owned(),
         doc_id: doc,
         enabled: true,
+        fleet_vault_id: fleet_vault,
     }
 }
 

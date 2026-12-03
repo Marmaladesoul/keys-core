@@ -106,7 +106,7 @@ impl<B: TransportBinder> Actor<B> {
     /// since its word carried over is what the read says. Otherwise
     /// [`VerbError::FleetUnread`], with another read asked for if a write
     /// may be what it misses.
-    fn read_to_move_from(&mut self) -> Result<Arc<FleetRead>, VerbError> {
+    pub(super) fn read_to_move_from(&mut self) -> Result<Arc<FleetRead>, VerbError> {
         let account = self.account.as_mut().ok_or(VerbError::NoAccount)?;
         if account.own_writes != OwnWrites::Read {
             account.dirty = true;

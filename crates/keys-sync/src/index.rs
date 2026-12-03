@@ -1,0 +1,113 @@
+//! The account's vault index, run by the sync service: indexing a vault
+//! this device syncs ([`crate::SyncService::index_vault`]), and this device
+//! taking its part in each indexed vault it holds
+//! ([`crate::SyncService::take_part`]).
+//!
+//! **Indexing** is a user-present act on one device: the account identity
+//! key signs the vault's first epoch on the document the vault already
+//! syncs through, and this device seals itself the vault's secrets and says
+//! it holds them ([`keys_account::fleet::plan_index`]). The vault's id in
+//! the account is minted here unless the client already names one, and the
+//! client keeps it beside the vault and names it in its list
+//! ([`crate::VaultSyncWanted::fleet_vault`]): what the core does with a
+//! vault's index entry (standing, a release) it does only for a vault the
+//! client names by that id.
+//!
+//! **Taking part** is every other holder's half, done once the app is
+//! unlocked: each device seals itself the secrets of each indexed vault it
+//! holds, so it is a member, and a removal of it re-keys the vault
+//! ([`keys_account::fleet::plan_take_part`]). It seals to nobody else. A
+//! device that syncs an indexed vault but hasn't taken part is tied to it
+//! by nothing in the fleet: removing it doesn't re-key the vault.
+//!
+//! Both seal the key of the keyfile the vault opens with, which the core
+//! asks the client's key provider for
+//! ([`crate::VaultKeyProvider::keyfile_key`]), so what a member is given is
+//! what opens the vault. A vault that opens without a keyfile isn't
+//! indexed ([`VerbError::KeyfileRequired`]): the client adds one first.
+
+use std::fmt;
+use std::sync::Arc;
+
+use keys_account::fleet::{IndexRefused, VaultId as FleetVaultId};
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::{AccountKeys, DeviceVaultKey};
+use zeroize::Zeroizing;
+
+use crate::ids::VaultId;
+use crate::service::VerbError;
+
+/// What indexing a vault takes: the vault, the account's keys and this
+/// device's vault key (indexing is user-present, so the app is unlocked).
+pub struct IndexVault {
+    pub vault: VaultId,
+    pub account: Arc<AccountKeys>,
+    pub vault_key: Arc<DeviceVaultKey>,
+}
+
+impl fmt::Debug for IndexVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexVault")
+            .field("vault", &self.vault)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What taking part takes: this device's vault key (the app is
+/// unlocked).
+pub struct TakePart {
+    pub vault_key: Arc<DeviceVaultKey>,
+}
+
+impl fmt::Debug for TakePart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TakePart").finish_non_exhaustive()
+    }
+}
+
+/// A held vault's keyfile key, as the key provider gave it.
+pub(crate) type KeyfileKey = Zeroizing<[u8; KEYFILE_KEY_BYTES]>;
+
+/// A vault of the client's that the account indexes, by its id in the
+/// account: the client keeps it beside the vault and names it in its list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedVault {
+    pub vault: VaultId,
+    pub fleet_vault: FleetVaultId,
+}
+
+/// What taking part did: the vaults this device took its part in, and
+/// those it couldn't, by why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TakenPart {
+    /// Each vault the account indexes that this device took its part in
+    /// (or had already), by its id in the account.
+    pub indexed: Vec<IndexedVault>,
+    /// Each vault the account indexes whose keyfile key or document ticket
+    /// this device couldn't have (or seal) now: nothing was written for it;
+    /// ask again.
+    pub later: Vec<VaultId>,
+    /// Each vault the account indexes whose key factors the key provider
+    /// has none of or can't read ([`VerbError::KeyFactorsUnusable`]):
+    /// nothing was written for it, and asking again won't help until the
+    /// user sees to it.
+    pub unusable: Vec<VaultId>,
+    /// Each vault the account indexes whose keyfile here isn't the one
+    /// sealed for it in the account: it opens without one, or a key sealed
+    /// to this device there differs
+    /// ([`IndexRefused::KeyfileDiffers`]). Nothing was written for it;
+    /// indexing it again is refused the same way. The user's to see to.
+    pub keyfile_changed: Vec<VaultId>,
+}
+
+/// Why indexing didn't finish.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IndexVaultError {
+    /// The vault can't be indexed as asked; nothing was written.
+    #[error(transparent)]
+    Refused(#[from] IndexRefused),
+    /// The verb failed; ask again. Indexing again with the same vault
+    /// finishes what was written.
+    #[error(transparent)]
+    Verb(#[from] VerbError),
+}
