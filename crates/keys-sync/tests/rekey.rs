@@ -4,17 +4,18 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common::index::{
     KEYFILE_KEY, index_request, indexed, naming, once_read, take_part_request, taken, with_keyfile,
 };
 use common::{
-    FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, lock, made_doc, pair, syncing,
-    tunables, until, vault, wanted,
+    Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, lock, made_doc, pair,
+    syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
-    EpochBinding, FleetRecord, RekeyProof, VaultId as FleetVaultId, VaultSecrets,
+    EpochBinding, FleetRecord, RekeyProof, RemovalRefused, VaultId as FleetVaultId, VaultSecrets,
 };
 use keys_sync::{
     DocId, IndexedVault, PublishStatus, RekeyProofMessage, RekeyRefused, RekeyedVault,
@@ -150,6 +151,25 @@ async fn rekey_by(
     doc
 }
 
+/// c, a third current device of the account that syncs no vault, joined
+/// and enrolled, and seen by a and b.
+async fn third_device(net: &FakeNet, p: &Pair) -> (Arc<Device>, Peer) {
+    let dc = p.account.device();
+    let c = Peer::start_tuned(net, &dc, tunables());
+    c.service.set_desired(Vec::new()).await.expect("desired");
+    let ticket = p.a.service.share_fleet().await.expect("ticket");
+    assert_eq!(c.service.join_fleet(ticket).await, Ok(p.fleet));
+    c.service
+        .set_account(Some(config(&p.account, &p.key, p.fleet)))
+        .await
+        .expect("account");
+    enrol(&c, &dc).await;
+    for peer in [&p.a, &p.b] {
+        devices_seen(peer, 3).await;
+    }
+    (dc, c)
+}
+
 /// A device the account keeps in a re-keyed vault opens the new keyfile's
 /// key, and once its key store gives that key, takes up the vault's new
 /// document and publishes there; a device the re-key left out is refused.
@@ -248,6 +268,7 @@ async fn a_rekey_is_not_taken_up_while_the_account_is_moving() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = third_device(&net, &p).await;
     rekey(&p, fleet_vault, &[&p.a, &p.b]).await;
     until("a to see the vault moved on", || {
         p.a.status(&v).publish == PublishStatus::MovedOn
@@ -257,8 +278,13 @@ async fn a_rekey_is_not_taken_up_while_the_account_is_moving() {
         .await
         .expect("opened before the move");
 
+    // a removes c, which holds no vault, so the removal re-keys none.
     p.a.service
-        .remove_device(removing_b(&p, fleet_vault))
+        .remove_device(RemoveDevice {
+            removed: dc.id().0,
+            rekeyed: Vec::new(),
+            ..removing_b(&p, fleet_vault)
+        })
         .await
         .expect("removed");
     assert_eq!(
@@ -463,6 +489,40 @@ async fn the_remover_takes_up_its_rekey_and_takes_part_again_in_what_it_kept() {
     );
 }
 
+/// A remover that hasn't taken a vault's re-key up yet doesn't re-key it
+/// again: it would prove the move from a document nobody syncs the vault
+/// on, stranding every member. It takes the first re-key up first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_refuses_a_vault_whose_last_rekey_the_remover_hasnt_taken_up() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+
+    // c, a current device of the account, to remove second.
+    let (dc, _c) = third_device(&net, &p).await;
+
+    let moved = once_read(|| p.a.service.remove_device(removing_b(&p, fleet_vault)))
+        .await
+        .expect("removed");
+    p.a.service
+        .set_account(Some(config(&p.account, &moved.fleet_key, moved.doc)))
+        .await
+        .expect("named");
+    until("a to see the vault moved on", || {
+        p.a.status(&v).publish == PublishStatus::MovedOn
+    })
+    .await;
+    let removing_c = || RemoveDevice {
+        removed: dc.id().0,
+        ..removing_b(&p, fleet_vault)
+    };
+    assert!(matches!(
+        once_read(|| p.a.service.remove_device(removing_c())).await,
+        Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fleet_vault
+    ));
+}
+
 /// Two writers of the vault's new document seal a member different keyfile
 /// keys: the member takes neither, and says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -539,17 +599,7 @@ async fn a_rekey_its_old_document_doesnt_prove_is_refused() {
     let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
 
     // c, a current device of the account that never synced the vault.
-    let dc = p.account.device();
-    let c = Peer::start_tuned(&net, &dc, tunables());
-    c.service.set_desired(Vec::new()).await.expect("desired");
-    let ticket = p.a.service.share_fleet().await.expect("ticket");
-    assert_eq!(c.service.join_fleet(ticket).await, Ok(p.fleet));
-    c.service
-        .set_account(Some(config(&p.account, &p.key, p.fleet)))
-        .await
-        .expect("account");
-    enrol(&c, &dc).await;
-    devices_seen(&p.b, 3).await;
+    let (_, c) = third_device(&net, &p).await;
 
     let c_node = c.service.node().await.expect("node");
     assert_eq!(

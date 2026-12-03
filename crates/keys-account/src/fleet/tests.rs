@@ -954,6 +954,32 @@ fn account_records_known_answer() {
     );
 }
 
+/// A vault epoch's byte form is exact: an unknown form, a moved epoch cut
+/// short or padded, and the form from before epochs carried a flag (no
+/// flag byte) are each refused unread.
+#[test]
+fn a_vault_epoch_not_in_either_form_is_malformed() {
+    let identity = kat_account().public_keys().identity;
+    let first = unhex(KAT_VAULT_EPOCH);
+    let moved = unhex(KAT_MOVED_VAULT_EPOCH);
+    let mut unknown = first.clone();
+    unknown[VAULT_EPOCH_FLAG] = 2;
+    let mut padded = moved.clone();
+    padded.push(0);
+    let mut flagless = first.clone();
+    flagless.remove(VAULT_EPOCH_FLAG);
+    for bytes in [unknown, moved[..moved.len() - 1].to_vec(), padded, flagless] {
+        assert_eq!(
+            VaultEpoch::open(&bytes, &identity),
+            Err(RecordError::Malformed)
+        );
+    }
+}
+
+/// Where a vault epoch's form flag sits: after the vault id, document and
+/// epoch.
+const VAULT_EPOCH_FLAG: usize = 16 + 32 + 8;
+
 /// The write secret of the document [`KAT_MOVED_VAULT_EPOCH`] moves from.
 const KAT_FROM_DOC_SECRET: [u8; 32] = [0x99; 32];
 const KAT_MOVED_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000301332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e53c7899e4fd5caa8f5e1c682100e7d69594adeb248ae82d791313e322dda3c41b10003d29bcbfe49b6c493265d117088789a8a800c29365ba6cb66d9df226ef07568d6d8703ede5a13b5fe7050bb5df260d1ef98df1836ceabf2c9151825163150f18ea1e0d6d0848bf7d7583ea72befcd57b57d67fe72fded7fee8f92ed7c605";

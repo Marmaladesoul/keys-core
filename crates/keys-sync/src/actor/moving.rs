@@ -186,6 +186,24 @@ impl<B: TransportBinder> Actor<B> {
             ));
             return;
         };
+        // The move's proof is signed with the document the read indexes each
+        // re-keyed vault at, so this device must sync the vault there: one it
+        // hasn't taken the latest re-key of up yet would otherwise prove a
+        // move from a document nobody syncs the vault on, and strand every
+        // member. It takes that re-key up first.
+        if let Some(vault) = request.rekeyed.iter().find_map(|rekeyed| {
+            old.view
+                .vaults
+                .iter()
+                .find(|vault| vault.vault_id == rekeyed.vault_id)
+                .filter(|vault| !self.syncs_vault_on(DocId(vault.doc_id)))
+        }) {
+            let _ = reply.send(Err(keys_account::fleet::RemovalRefused::NotHeldByRemover(
+                vault.vault_id,
+            )
+            .into()));
+            return;
+        }
         let accepted_epoch = self.accepted_epoch();
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);

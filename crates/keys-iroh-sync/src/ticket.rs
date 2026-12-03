@@ -69,4 +69,33 @@ mod tests {
         assert_eq!(write_ticket_document(b"docaaaa"), None);
         assert_eq!(write_ticket_document(&[0xff, 0xfe]), None);
     }
+
+    /// The vault and new document a test move names.
+    const VAULT: [u8; 16] = [0x7a; 16];
+    const NEW_DOC: [u8; 32] = [0xd2; 32];
+
+    #[test]
+    fn a_write_ticket_proves_a_move_under_its_document() {
+        let secret = NamespaceSecret::from_bytes(&[7; 32]);
+        let id = secret.id().to_bytes();
+        let message = RekeyProofMessage::new(&VAULT, &NEW_DOC);
+        let signature = prove_rekey(&ticket(Capability::Write(secret)), &message).expect("proved");
+        assert!(keys_pairing::keys::verify_signature(
+            &id,
+            message.as_bytes(),
+            &signature
+        ));
+    }
+
+    #[test]
+    fn a_read_ticket_or_anything_else_proves_nothing() {
+        let secret = NamespaceSecret::from_bytes(&[7; 32]);
+        let message = RekeyProofMessage::new(&VAULT, &NEW_DOC);
+        assert_eq!(
+            prove_rekey(&ticket(Capability::Read(secret.id())), &message),
+            None
+        );
+        assert_eq!(prove_rekey(b"docaaaa", &message), None);
+        assert_eq!(prove_rekey(&[0xff, 0xfe], &message), None);
+    }
 }

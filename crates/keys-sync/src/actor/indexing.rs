@@ -362,6 +362,15 @@ impl<B: TransportBinder> Actor<B> {
             .filter(|doc| self.state.vaults.get(vault).and_then(|r| r.doc) == Some(*doc))
     }
 
+    /// Whether this device syncs some vault on `doc`, as its client's list
+    /// names it and its state confirms.
+    pub(super) fn syncs_vault_on(&self, doc: DocId) -> bool {
+        self.state
+            .vaults
+            .keys()
+            .any(|vault| self.synced_doc(vault) == Some(doc))
+    }
+
     /// The id in the account of the vault `read` indexes on `doc` as the
     /// client's list names `vault`, or, where it names none, as the read
     /// first lists it there.
