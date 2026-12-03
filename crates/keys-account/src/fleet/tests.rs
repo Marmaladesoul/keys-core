@@ -3302,7 +3302,8 @@ mod index {
         );
         let skipped = take_part(&joined, &OTHER_KEYFILE_KEY);
         assert_eq!(skipped.records, Vec::<FleetRecord>::new());
-        assert_eq!(skipped.skipped, [VAULT]);
+        assert_eq!(skipped.keyfile_differs, [VAULT]);
+        assert_eq!(skipped.skipped, Vec::<VaultId>::new());
     }
     #[test]
     fn a_keyfile_key_another_device_sealed_to_a_holder_is_checked_before_it_takes_part() {
@@ -3344,7 +3345,7 @@ mod index {
         // A key that differs from the one bob's vault opens with: skipped.
         let differs = take_part(&sealed_to_bob(&OTHER_KEYFILE_KEY));
         assert_eq!(differs.records, Vec::<FleetRecord>::new());
-        assert_eq!(differs.skipped, [VAULT]);
+        assert_eq!(differs.keyfile_differs, [VAULT]);
         // The same key: bob still seals its own and says what it holds.
         let agrees = take_part(&sealed_to_bob(&KEYFILE_KEY));
         assert_eq!(
@@ -3352,5 +3353,69 @@ mod index {
             [FleetKind::VaultSecrets, FleetKind::Holding]
         );
         assert_eq!(agrees.skipped, Vec::<VaultId>::new());
+    }
+
+    #[test]
+    fn a_holding_keeps_what_it_claimed_and_adds_what_is_new() {
+        const NEWER: HeadHash = [0x22; 32];
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let indexed = written(
+            &fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &plan(&fleet, &read).expect("plans"),
+        );
+        let alice = fleet.alice.enrolment.device_id();
+        let take_part = |read: &FleetRead, heads: Heads| {
+            plan_take_part(
+                &read.view,
+                &fleet.bob.enrolment,
+                fleet.bob.keys.vault_key(),
+                &[(held(TICKET), heads)],
+                write_document,
+            )
+            .expect("plans")
+            .records
+        };
+        let bobs = |read: &FleetRead| {
+            read.view.vaults[0]
+                .holdings
+                .iter()
+                .find(|(device, _)| *device == fleet.bob.enrolment.device_id())
+                .map(|(_, holding)| (holding.own_head, holding.peer_heads.clone()))
+        };
+        let joined = written(
+            &fleet,
+            &indexed,
+            &fleet.bob,
+            2,
+            &take_part(
+                &indexed,
+                Heads {
+                    own: Some(HEAD),
+                    peers: vec![(alice, HEAD)],
+                },
+            ),
+        );
+        // Nothing to hand since (a restart): nothing taken back, nothing
+        // written.
+        assert_eq!(
+            take_part(&joined, Heads::default()),
+            Vec::<FleetRecord>::new()
+        );
+        // A newer head from alice: the holding has it, and still its own
+        // copy.
+        let records = take_part(
+            &joined,
+            Heads {
+                own: None,
+                peers: vec![(alice, NEWER)],
+            },
+        );
+        assert_eq!(kinds(&records), [FleetKind::Holding]);
+        let moved_on = written(&fleet, &joined, &fleet.bob, 4, &records);
+        assert_eq!(bobs(&moved_on), Some((Some(HEAD), vec![(alice, NEWER)])));
     }
 }

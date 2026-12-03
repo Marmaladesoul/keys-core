@@ -184,21 +184,24 @@ impl<B: TransportBinder> Actor<B> {
         tokio::spawn(async move {
             let mut held = Vec::with_capacity(indexed.len());
             // A vault whose keyfile key or ticket can't be had now waits
-            // for the next ask, one whose key factors can't be used waits
-            // for the user; the others go ahead.
-            let mut later = Vec::new();
-            let mut unusable = Vec::new();
+            // for the next ask, one whose key factors can't be used or that
+            // opens without a keyfile waits for the user; the others go
+            // ahead.
+            let mut left_out = TakenPart::default();
             for (vault, doc) in indexed {
-                // A vault that opens without a keyfile can't be a member.
                 let keyfile_key = match keys.of(&vault).await {
                     Ok(Some(key)) => key,
-                    Ok(None) => continue,
+                    // Indexed, so the keyfile sealed for it is gone here.
+                    Ok(None) => {
+                        left_out.keyfile_changed.push(vault);
+                        continue;
+                    }
                     Err(VerbError::KeyFactorsUnusable) => {
-                        unusable.push(vault);
+                        left_out.unusable.push(vault);
                         continue;
                     }
                     Err(_) => {
-                        later.push(vault);
+                        left_out.later.push(vault);
                         continue;
                     }
                 };
@@ -209,7 +212,7 @@ impl<B: TransportBinder> Actor<B> {
                         ticket: Zeroizing::new(ticket),
                         keyfile_key,
                     }),
-                    Err(_) => later.push(vault),
+                    Err(_) => left_out.later.push(vault),
                 }
             }
             Self::send(
@@ -217,21 +220,21 @@ impl<B: TransportBinder> Actor<B> {
                 Input::TakePartTickets {
                     request: Box::new(request),
                     held,
-                    later,
-                    unusable,
+                    left_out: Box::new(left_out),
                     reply,
                 },
             );
         });
     }
 
-    /// Plans this device's part in the `held` vaults and writes it.
+    /// Plans this device's part in the `held` vaults and writes it,
+    /// answering with the vaults it took part in beside those `left_out`
+    /// lists already.
     pub(super) fn take_part_tickets(
         &mut self,
         request: &TakePart,
         held_vaults: &[HeldToTake],
-        later: Vec<VaultId>,
-        unusable: Vec<VaultId>,
+        mut left_out: TakenPart,
         reply: Reply<TakenPart>,
     ) {
         let planned = (|| {
@@ -269,29 +272,50 @@ impl<B: TransportBinder> Actor<B> {
                 IndexRefused::NotCurrent => VerbError::NotEnrolled,
                 _ => VerbError::Unsealable,
             })?;
+            let local_of = |vaults: &[FleetVaultId]| -> Vec<VaultId> {
+                vaults
+                    .iter()
+                    .filter_map(|fleet_vault| local.get(fleet_vault).cloned())
+                    .collect()
+            };
+            left_out
+                .keyfile_changed
+                .extend(local_of(&taken.keyfile_differs));
+            left_out.later.extend(local_of(&taken.ticket_unsealable));
             let indexed: Vec<IndexedVault> = held
                 .iter()
-                .map(|(vault, _)| vault)
-                .filter(|vault| !taken.skipped.contains(&vault.vault_id))
-                .filter_map(|vault| {
-                    local.get(&vault.vault_id).map(|local| IndexedVault {
+                .map(|(vault, _)| vault.vault_id)
+                .filter(|fleet_vault| {
+                    ![
+                        &taken.skipped,
+                        &taken.keyfile_differs,
+                        &taken.ticket_unsealable,
+                    ]
+                    .iter()
+                    .any(|left| left.contains(fleet_vault))
+                })
+                .filter_map(|fleet_vault| {
+                    local.get(&fleet_vault).map(|local| IndexedVault {
                         vault: local.clone(),
-                        fleet_vault: vault.vault_id,
+                        fleet_vault,
                     })
                 })
                 .collect();
             let writes = self.seal_all(&taken.records)?;
-            Ok::<_, VerbError>((transport, writes, indexed))
+            Ok::<_, VerbError>((
+                transport,
+                writes,
+                TakenPart {
+                    indexed,
+                    ..left_out
+                },
+            ))
         })();
         match planned {
-            Ok((transport, writes, indexed)) => {
+            Ok((transport, writes, taken)) => {
                 tokio::spawn(async move {
                     let written = put_all(&transport, writes).await;
-                    let _ = reply.send(written.map(|()| TakenPart {
-                        indexed,
-                        later,
-                        unusable,
-                    }));
+                    let _ = reply.send(written.map(|()| taken));
                 });
             }
             Err(e) => {

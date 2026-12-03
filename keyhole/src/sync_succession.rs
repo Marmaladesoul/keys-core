@@ -89,10 +89,11 @@ pub async fn remove_device(service: &SyncService, dir: &Path, removed_dir: &Path
 }
 
 /// Takes up the move the service reports, if one waits: names its fleet
-/// key and document, then stores them in place of the old.
-pub async fn take_up_move(service: &SyncService, dir: &Path) -> Result<()> {
+/// key and document, then stores them in place of the old. Says whether
+/// it named one.
+pub async fn take_up_move(service: &SyncService, dir: &Path) -> Result<bool> {
     let Some(moved) = service.account_status().moved else {
-        return Ok(());
+        return Ok(false);
     };
     if moved.new_identity.is_some() {
         bail!("a move that replaces the account's keys isn't taken up by sync-serve");
@@ -113,7 +114,7 @@ pub async fn take_up_move(service: &SyncService, dir: &Path) -> Result<()> {
         moved.epoch,
         hex(&moved.doc_id)
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Forgets the account, then deletes the account's keys and the device's.

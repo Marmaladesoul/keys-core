@@ -533,27 +533,26 @@ impl<B: TransportBinder> SyncService<B> {
     /// ([`crate::index`]): for each vault the client's list syncs that the
     /// account indexes on the document the list syncs it on (as the list's
     /// fleet id, where it names one), it seals itself the vault's secrets
-    /// at the current epoch, unless it already has, and writes its holding,
-    /// unless it says the same already. Returns each such vault with its id
-    /// in the account ([`TakenPart::indexed`]), to keep and name as for
-    /// [`Self::index_vault`], each whose keyfile key (from the key
-    /// provider) or document ticket it couldn't have now
-    /// ([`TakenPart::later`]; ask again), and each whose key factors the
-    /// key provider has none of or can't read ([`TakenPart::unusable`];
-    /// the user's to see to), the others going ahead. Left out of all
-    /// three: a vault the account doesn't index there (or not by
-    /// the id the list names), one that opens without a keyfile, one whose
-    /// keyfile key differs from one sealed to this device there (its
-    /// keyfile changed without a re-key), one this device is letting go,
-    /// and one that moved meanwhile. Call it once the app is unlocked: at
-    /// each unlock, and after naming a move.
+    /// at the current epoch, unless it already has, and writes its holding
+    /// (what its holding there already claims, with what it has now
+    /// added), unless that says the same already. Each vault goes on its
+    /// own. Returns each such vault with its id in the account
+    /// ([`TakenPart::indexed`]), to keep and name as for
+    /// [`Self::index_vault`], and the rest by why
+    /// ([`TakenPart::later`]: ask again; [`TakenPart::unusable`] and
+    /// [`TakenPart::keyfile_changed`]: the user's to see to). Left out of
+    /// every list: a vault the account doesn't index there (or not by the
+    /// id the list names), one this device is letting go, and one that
+    /// moved meanwhile; a client keeping an id for such a vault offers to
+    /// index it again. Call it once the app is unlocked: at each unlock,
+    /// and after naming a move.
     ///
     /// # Errors
-    /// [`VerbError::FleetUnread`] (ask
-    /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
-    /// [`VerbError::NotEnrolled`] (also if this device isn't a current device),
-    /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`], or a
-    /// write's.
+    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
+    /// device isn't a current device), [`VerbError::NodeUnavailable`],
+    /// [`VerbError::Unsealable`] (sealing failed other than for one vault's
+    /// ticket), or a write's.
     pub async fn take_part(&self, request: TakePart) -> Result<TakenPart, VerbError> {
         self.ask(|reply| Input::TakePart {
             request: Box::new(request),

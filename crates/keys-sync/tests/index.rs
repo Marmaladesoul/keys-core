@@ -32,8 +32,7 @@ fn take_part_request(p: &Pair) -> TakePart {
 fn taken(indexed: Vec<IndexedVault>) -> TakenPart {
     TakenPart {
         indexed,
-        later: vec![],
-        unusable: vec![],
+        ..TakenPart::default()
     }
 }
 
@@ -361,7 +360,7 @@ async fn a_vault_named_by_its_id_is_found_by_it_beside_another_on_its_document()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn taking_part_leaves_out_a_vault_that_opens_without_a_keyfile() {
+async fn taking_part_lists_an_indexed_vault_that_opens_without_a_keyfile_here() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
@@ -377,7 +376,10 @@ async fn taking_part_leaves_out_a_vault_that_opens_without_a_keyfile() {
     .await;
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
-        Ok(taken(vec![]))
+        Ok(TakenPart {
+            keyfile_changed: vec![v.clone()],
+            ..TakenPart::default()
+        })
     );
     tokio::time::sleep(SETTLE).await;
     assert!(
@@ -422,6 +424,7 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
         }],
         later,
         unusable,
+        keyfile_changed: vec![],
     };
     refuse(KeyError::Locked);
     assert_eq!(

@@ -271,7 +271,10 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService) -> Result<()>
                 last_held = Some(held);
             }
         }
-        sync_succession::take_up_move(service, &serve.device).await?;
+        // A device takes its part again after naming a move.
+        if sync_succession::take_up_move(service, &serve.device).await? {
+            took_part = false;
+        }
         reported.print_changes(serve, service)?;
         if session.is_some()
             && !took_part
@@ -447,9 +450,9 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
 }
 
 /// Takes this device's part in the vault, which the fleet indexes, and
-/// keeps and names its id. Says whether it's done for this unlock: not
-/// while the fleet hasn't been read enough, or the vault's keyfile or
-/// ticket couldn't be had (the next pass asks again).
+/// keeps and names its id. Says whether it's done until the next unlock
+/// or move: not while the core asks to be asked again (the next pass
+/// does).
 async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
     match service.take_part(my_key).await {
@@ -457,17 +460,26 @@ async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
             for vault in &taken.indexed {
                 name(serve, service, &vault.fleet_vault_id).await?;
             }
-            if !taken.unusable.is_empty() {
-                println!("serve: took part, the vault left out (KeyFactorsUnusable)");
-                return Ok(true);
-            }
-            if !taken.later.is_empty() {
+            let listed = |vaults: &[String]| vaults.iter().any(|v| v == VAULT_ID);
+            if listed(&taken.later) {
                 return Ok(false);
             }
-            println!("serve: took part");
+            if taken.indexed.iter().any(|v| v.vault_id == VAULT_ID) {
+                println!("serve: took part");
+            } else if listed(&taken.unusable) {
+                println!("serve: taking part left the vault out (unusable)");
+            } else if listed(&taken.keyfile_changed) {
+                println!("serve: taking part left the vault out (keyfile changed)");
+            } else {
+                println!("serve: taking part left the vault out");
+            }
             Ok(true)
         }
-        Err(SyncVerbError::FleetUnread) => Ok(false),
+        Err(
+            SyncVerbError::FleetUnread
+            | SyncVerbError::MoveInFlight
+            | SyncVerbError::NodeUnavailable { .. },
+        ) => Ok(false),
         Err(error) => {
             println!("serve: taking part refused ({error:?})");
             Ok(true)

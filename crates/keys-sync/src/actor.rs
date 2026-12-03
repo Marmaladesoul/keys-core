@@ -131,12 +131,11 @@ pub(crate) enum Input<T> {
         reply: Reply<TakenPart>,
     },
     /// The tickets and keyfile keys for the held vaults, and the vaults
-    /// whose ones couldn't be had.
+    /// left out for want of them.
     TakePartTickets {
         request: Box<TakePart>,
         held: Vec<HeldToTake>,
-        later: Vec<VaultId>,
-        unusable: Vec<VaultId>,
+        left_out: Box<TakenPart>,
         reply: Reply<TakenPart>,
     },
     /// A removal's new document is written, or the removal failed.
@@ -1260,10 +1259,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::TakePartTickets {
                 request,
                 held,
-                later,
-                unusable,
+                left_out,
                 reply,
-            } => self.take_part_tickets(&request, &held, later, unusable, reply),
+            } => self.take_part_tickets(&request, &held, *left_out, reply),
             Input::RemovalNewDoc {
                 token,
                 node_generation,

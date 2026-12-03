@@ -77,21 +77,27 @@ pub struct IndexedVault {
 }
 
 /// What taking part did: the vaults this device took its part in, and
-/// those it couldn't.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// those it couldn't, by why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TakenPart {
     /// Each vault the account indexes that this device took its part in
     /// (or had already), by its id in the account.
     pub indexed: Vec<IndexedVault>,
     /// Each vault the account indexes whose keyfile key or document ticket
-    /// this device couldn't have now: nothing was written for it; ask
-    /// again.
+    /// this device couldn't have (or seal) now: nothing was written for it;
+    /// ask again.
     pub later: Vec<VaultId>,
     /// Each vault the account indexes whose key factors the key provider
     /// has none of or can't read ([`VerbError::KeyFactorsUnusable`]):
     /// nothing was written for it, and asking again won't help until the
     /// user sees to it.
     pub unusable: Vec<VaultId>,
+    /// Each vault the account indexes whose keyfile here isn't the one
+    /// sealed for it in the account: it opens without one, or a key sealed
+    /// to this device there differs
+    /// ([`IndexRefused::KeyfileDiffers`]). Nothing was written for it;
+    /// indexing it again is refused the same way. The user's to see to.
+    pub keyfile_changed: Vec<VaultId>,
 }
 
 /// Why indexing didn't finish.

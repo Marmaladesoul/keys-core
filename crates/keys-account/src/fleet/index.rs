@@ -25,6 +25,8 @@
 //! the read it is given, and never read the member list or another device's
 //! word as a reason to seal to anyone.
 
+use std::collections::BTreeMap;
+
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
@@ -175,15 +177,16 @@ pub fn plan_index(
 /// in `view`, in the order to write them: its secrets for the vault at the
 /// current epoch, sealed to itself with its vault key, unless it already
 /// sealed itself them there, and its holding, unless it already says the
-/// same. A held vault the read doesn't index, or indexes on a document its
-/// ticket isn't for (a re-key this device hasn't taken up), or one whose
-/// keyfile key differs from one sealed to this device there
-/// ([`IndexRefused::KeyfileDiffers`]), is skipped and listed.
+/// same. Each held vault is planned on its own, and one left out is
+/// listed by why: the read doesn't index it, or indexes it on a document
+/// its ticket isn't for (a re-key this device hasn't taken up); its keyfile
+/// key differs from one sealed to this device there
+/// ([`IndexRefused::KeyfileDiffers`]); or its ticket can't be sealed.
 /// `write_document` reads a ticket.
 ///
 /// # Errors
 /// [`IndexRefused::NotCurrent`], or [`IndexRefused::Seal`] if sealing
-/// fails.
+/// fails other than for one vault's ticket.
 pub fn plan_take_part(
     view: &FleetView,
     me: &DeviceEnrolment,
@@ -213,7 +216,10 @@ pub fn plan_take_part(
             heads.clone(),
         ) {
             Ok(records) => taken.records.extend(records),
-            Err(IndexRefused::KeyfileDiffers) => taken.skipped.push(vault.vault_id),
+            Err(IndexRefused::KeyfileDiffers) => taken.keyfile_differs.push(vault.vault_id),
+            Err(IndexRefused::Seal(SealSecretsError::Ticket)) => {
+                taken.ticket_unsealable.push(vault.vault_id);
+            }
             Err(refused) => return Err(refused),
         }
     }
@@ -225,10 +231,15 @@ pub fn plan_take_part(
 pub struct TakenPart {
     /// This device's own word, to write in order under its own author.
     pub records: Vec<FleetRecord>,
-    /// Held vaults skipped: the read doesn't index them on the document
-    /// their ticket is for, or their keyfile key differs from one sealed to
-    /// this device there; as given.
+    /// Held vaults the read doesn't index on the document their ticket is
+    /// for; as given.
     pub skipped: Vec<VaultId>,
+    /// Held vaults whose keyfile key differs from one sealed to this device
+    /// there ([`IndexRefused::KeyfileDiffers`]); as given.
+    pub keyfile_differs: Vec<VaultId>,
+    /// Held vaults whose ticket can't be sealed
+    /// ([`SealSecretsError::Ticket`]); as given.
+    pub ticket_unsealable: Vec<VaultId>,
 }
 
 /// Refused unless `me` is a current device, as enrolled.
@@ -247,8 +258,11 @@ fn check_current(view: &FleetView, me: &DeviceEnrolment) -> Result<(), IndexRefu
 
 /// This device's secrets at `binding`, sealed to itself, unless `current`
 /// (the vault as read, if it is indexed yet) has them from it already; then
-/// its holding, unless it says the same already. The holding lists the
-/// peers with the lowest device ids that fit in one statement
+/// its holding, unless it says the same already. The holding keeps what
+/// this device's holding there already claims and adds `heads` (a peer's
+/// head as now, its own head unless it has none now), so a device that has
+/// merged less since a restart doesn't take back a copy it said it had. It
+/// lists the peers with the lowest device ids that fit in one statement
 /// ([`MAX_PEER_HEADS`]), so an account of more devices than that names only
 /// those.
 #[allow(clippy::too_many_arguments)]
@@ -295,23 +309,6 @@ fn seal_and_hold(
             held.keyfile_key,
         )?));
     }
-    let mut peer_heads: Vec<(DeviceId, HeadHash)> = heads
-        .peers
-        .into_iter()
-        .filter(|(peer, _)| *peer != me_id)
-        .collect();
-    peer_heads.sort_unstable();
-    peer_heads.dedup_by_key(|(peer, _)| *peer);
-    peer_heads.truncate(MAX_PEER_HEADS);
-    let holding = Holding {
-        vault_id: binding.vault_id,
-        epoch: binding.epoch,
-        doc_id: binding.doc_id,
-        has_secrets: true,
-        own_head: heads.own,
-        peer_heads,
-        released: false,
-    };
     let said = current.and_then(|vault| {
         vault
             .holdings
@@ -319,6 +316,25 @@ fn seal_and_hold(
             .find(|(device, _)| *device == me_id)
             .map(|(_, holding)| holding)
     });
+    // What this device already says it holds there, if it still holds it.
+    let claimed = said.filter(|holding| {
+        !holding.released && holding.epoch == binding.epoch && holding.doc_id == binding.doc_id
+    });
+    let mut peers: BTreeMap<DeviceId, HeadHash> = claimed
+        .map(|holding| holding.peer_heads.iter().copied().collect())
+        .unwrap_or_default();
+    peers.extend(heads.peers);
+    peers.remove(&me_id);
+    let peer_heads: Vec<(DeviceId, HeadHash)> = peers.into_iter().take(MAX_PEER_HEADS).collect();
+    let holding = Holding {
+        vault_id: binding.vault_id,
+        epoch: binding.epoch,
+        doc_id: binding.doc_id,
+        has_secrets: true,
+        own_head: heads.own.or(claimed.and_then(|holding| holding.own_head)),
+        peer_heads,
+        released: false,
+    };
     if said != Some(&holding) {
         records.push(FleetRecord::Holding(holding));
     }
