@@ -12,7 +12,7 @@ formal/run.sh
 
 `run.sh` takes ProVerif from `$PROVERIF`, or `proverif` on `PATH`. It runs every model of every suite in every configuration listed in that suite's `expected.txt` and compares each query's result with the one the file declares. It exits non-zero if any query differs: one expected to hold that doesn't, an attack witness expected to fail that doesn't, a query ProVerif can't decide, a missing or extra query, or a ProVerif error. It also refuses a manifest that is missing or empty, that repeats a run, that lists a run with no expected results, or that leaves out any model of a suite under any of the suite's transports.
 
-The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 30 runs: about six minutes of CPU time, and about two minutes of wall time on a ten-core laptop. The vault secrets suite is 9 runs and the removal suite 12; each takes seconds.
+The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 30 runs: about six minutes of CPU time, and about two minutes of wall time on a ten-core laptop. The vault secrets suite is 9 runs and the removal suite 13; each takes seconds.
 
 To run one model by hand, from `formal/pairing/`:
 
@@ -177,7 +177,7 @@ See "Frames are typed" above: this is a contract on the payload layer, proven su
 - **Frames.** Sent on the open network in both transport variants, protected only by the AEAD, with sequence numbers checked. Stronger for the attacker than the real session, which also listens only to its peer's endpoint.
 - **The after-use leak is global.** It hands over every code at once, after every run and every session has ended. A code that leaks while anything is still live, its own run or another, counts as the lucky guess.
 - **Device pairings have no adversary counterparty.** A person who types an attacker's code into a device, or shows a trusted device's code to an attacker, has paired with the attacker; for a trusted device that is the lucky guess. The worst case is the flipped direction: a trusted device that has a code typed into it sends the bundle to whoever displayed that code. The Person flows model the adversary counterparty because there it is the ordinary case.
-- **Add Device's checks beyond the signature.** The trusted device's model publishes the enrolment before it sends the bundle (the code writes it after, which gives the attacker less). It has no counterpart to the implementation's checks that the new device's keys are usable and distinct, nor to the ticket's shape check, and does not model a session spoilt by a frame of the wrong kind: those are the implementation's, for its tests and fuzz targets.
+- **Add Device's checks beyond the signature.** The trusted device's model publishes the enrolment before it sends the bundle (the code writes it after, which gives the attacker less). It has no counterpart to the implementation's checks that the new device's keys are usable and distinct, nor to the ticket's shape check, nor to the new device's own signature over its keys, endpoint and author (its enrolment request): the session already authenticates the frame, and what the signature is for, an enrolment the account identity key alone can't make, is the removal suite's to prove (Lost or Stolen, below), and does not model a session spoilt by a frame of the wrong kind: those are the implementation's, for its tests and fuzz targets.
 - **Person ceremonies are over-approximated.** Any honest device may type any Person code, any number of times, including the device displaying it.
 - **Name arguments.** `protocol.pvl` tells ProVerif which earlier values distinguish two instances of a fresh name, to keep terms small enough to verify quickly. ProVerif's abstraction stays sound whatever is chosen; a poor choice can only make a proof fail.
 
@@ -221,7 +221,7 @@ Each holds for unbounded devices, epochs and seals.
 
 ## Removing a device, as modelled
 
-A removed device holds everything it was ever given: the fleet key and the fleet document's write ticket, and each vault's ticket and keyfile it was a member of. Removing it moves the account on from all of it. The device running the removal tombstones it, and signs with the account key the successor: the document it leaves, the new fleet epoch and a check, an HMAC under the new fleet key of the new document's id, so the record names the new document and key without showing either. It seals the new key and the new document's write ticket to each remaining device's relay key, with HPKE in auth mode from its own vault key, under an `info` of its own, binding the old document, the epoch, the check, the sealer and the member as associated data, and writes those records, signed, into the old document. Every vault the removed device was a member of is re-keyed: a new document and keyfile, sealed to each remaining device as the vault secrets suite has it.
+A removed device holds everything it was ever given: the fleet key and the fleet document's write ticket, and each vault's ticket and keyfile it was a member of. Removing it moves the account on from all of it. The device running the removal tombstones it, and signs with the account key the successor: the document it leaves, the new fleet epoch and a check, an HMAC under the new fleet key of the new document's id, so the record names the new document and key without showing either. It chooses the remaining devices by id and takes each one's keys from an enrolment of that id it reads, which must be signed by the account and carry the device's own signature over the same fields (its enrolment request). It seals the new key and the new document's write ticket to each remaining device's relay key, with HPKE in auth mode from its own vault key, under an `info` of its own, binding the old document, the epoch, the check, the sealer and the member as associated data, and writes those records, signed, into the old document. Every vault the removed device was a member of is re-keyed: a new document and keyfile, sealed to each remaining device as the vault secrets suite has it.
 
 A remaining device follows from the old document: it takes the successor only if the account signed it for that document, a sealed record only from a current device (enrolled by the account and not tombstoned) under that device's signature, for itself and for that successor; it opens the key and ticket with its relay key as from the sealer's vault key, and takes them only if the successor's check names that key and the ticket's document.
 
@@ -241,7 +241,7 @@ Each holds for unbounded remaining devices and follows.
 
 ### Weakened bindings
 
-`binding-current.pvl` is the removal as built. Three weakened ones show what each part carries (a fourth, `oldkey`, is Lost or Stolen's, below):
+`binding-current.pvl` is the removal as built. Three weakened ones show what each part carries (two more, `oldkey` and `noself`, are Lost or Stolen's, below):
 
 - **`ratchet`, the new fleet key derived from the old.** The new key is the removed device's: it held the old one. The new document's id and ticket stay secret, as they are sealed and only checked. A fresh key per epoch is what keeps a removed device out.
 - **`base`, HPKE base mode.** Authenticity holds: anyone can seal a member a key and ticket of their own, but the account's check doesn't name them.
@@ -268,13 +268,15 @@ The world (`LostWorld` in `protocol.pvl`): the lost device and the account ident
 
 | File | Property | Result |
 | --- | --- | --- |
-| `lost-secrecy.pv` | The new fleet key and the new document's write ticket stay secret unless a remaining device's relay key leaked; the new account identity key and the re-keyed vault's keyfile stay secret even then (they are sealed to vault keys). | holds |
+| `lost-secrecy.pv` | The new fleet key, the new document's write ticket, the new account identity key and the re-keyed vault's keyfile stay secret unless a remaining device's sync keys leaked, though the attacker signs enrolments as the old account. The first two are sealed to that device's relay key. The other two are sealed to a vault key, but the enrolment says which: with that device's signing key as well as the old account key, the attacker enrols its id with a vault key of its own. | holds |
 | `lost-authenticity.pv` | A remaining device follows only to the key, ticket and identity the replacement made, and takes up only that identity's account keys, against an attacker that signs as the old account. | holds |
-| `lost-witness.pv` | Sanity: a remaining device does follow and take up the new keys, and the attacker does hold the old identity key. | fails, as it should |
+| `lost-witness.pv` | Sanity: a remaining device does follow and take up the new keys, and the attacker does hold the old identity key. And the residual `lost-secrecy` excuses is real: the attacker can reach the re-keyed keyfile, through a remaining device whose sync keys leaked. | fails, as it should |
 
 Under `current` these hold for the recovery-signed path only: the follower takes a replacement only under the recovery key. A device that reads only an old-key replacement (a user without the code ran it) is in the `oldkey` row's world, below, whatever else the code does.
 
 `oldkey` is Lost or Stolen without the recovery code: the replacement counts under the old account key. Authenticity fails on both queries: the attacker signs a replacement of its own naming a document, key and identity of its own, and remaining devices follow it and take up account keys it sealed. That is what the old-key authority can't do against a thief holding the same key: it can race the replacement. The recovery key's signature is what the thief can't make, so a recovery-signed replacement outranks one the old key signed, and the old-key one reinstates nobody (a tombstone the thief writes stands); both ranking rules are the fleet read's, tested in `keys-account`, not modelled.
+
+`noself` counts an enrolment on the account's signature alone, as the enrolment format did before it carried the device's. Secrecy fails on all four queries: the old account key enrols a remaining device's id with keys of the attacker's, and the remover, which chooses devices by id and seals to the keys their enrolment names, seals the new fleet key, the new document's capability, the new account identity and the re-keyed keyfile to the attacker. The device's own signature over its keys is what the old account key can't make; the new identity signs the same request again, so it carries over.
 
 Assumed or argued, not proven:
 
@@ -302,6 +304,6 @@ Assumed or argued, not proven:
 | `removal/expected.txt` | The removal suite's manifest |
 | `removal/primitives.pvl` | X25519, signatures, HPKE's key schedule and AEAD, the fleet key's MAC, write tickets, a document's namespace-secret signatures and the signed formats |
 | `removal/transport-fleet.pvl` | The fleet document, which the attacker reads and writes |
-| `removal/binding-*.pvl` | The removal and Lost or Stolen as built (`current`) and four weakenings; exactly one is loaded |
+| `removal/binding-*.pvl` | The removal and Lost or Stolen as built (`current`) and five weakenings; exactly one is loaded |
 | `removal/protocol.pvl` | The removal, the remaining devices, following, the removed device's two phases and the world; Lost or Stolen's world; taking up a re-key, with its move proof |
 | `removal/*.pv` | One group of queries each |

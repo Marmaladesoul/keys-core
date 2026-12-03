@@ -18,7 +18,8 @@ use std::sync::OnceLock;
 use keys_account::statement::MAX_STATEMENT_BYTES;
 use keys_account::vault_head::VAULT_HEAD_KEY;
 use keys_account::{
-    DeviceEnrolment, Roster, VaultHead, accept_vault_head, head_to_fetch, sign_vault_head,
+    DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, accept_vault_head, head_to_fetch,
+    sign_vault_head,
 };
 use keys_pairing::{AccountKeys, DeviceKeys};
 use libfuzzer_sys::fuzz_target;
@@ -60,9 +61,12 @@ fn fixture() -> &'static Fixture {
         let alice = DeviceKeys::generate().expect("scripted random");
         let bob = DeviceKeys::generate().expect("scripted random");
         let enrol = |device: &DeviceKeys, author| {
-            DeviceEnrolment::sign(&account, device.public_keys(), usable_key(), author)
-                .expect("usable keys")
-                .to_bytes()
+            DeviceEnrolment::sign(
+                &account,
+                &EnrolmentRequest::sign(&device, usable_key(), author),
+            )
+            .expect("usable keys")
+            .to_bytes()
         };
         let authors = [usable_key(), usable_key(), usable_key()];
         let roster = Roster::open(

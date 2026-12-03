@@ -15,7 +15,8 @@
 //! ```text
 //!   trusted device                              new device
 //!   (Opening)                              ──▶            only when the trusted device types
-//!                                          ◀──  DeviceKeys { signing, relay, vault, author }
+//!                                          ◀──  DeviceKeys { signing, relay, vault, author,
+//!                                                            device signature }
 //!   Bundle { account, fleet key,           ──▶
 //!            enrolment, fleet ticket }
 //! ```
@@ -25,19 +26,22 @@
 //! its session may not send until it has heard from the typing side, so the
 //! trusted device opens with an empty [`FrameKind::Opening`] frame.
 //!
-//! - **The new device's keys** are its signing, relay and vault public keys
-//!   and the author id it writes the account's documents under: `version ‖
-//!   signing ‖ relay ‖ vault ‖ author`, 129 bytes. Its endpoint id doesn't
-//!   travel: the trusted device enrols the endpoint the exchange ran with
-//!   ([`VerifiedSession::peer_endpoint_id`]), which the transport
-//!   authenticated and the transcript binds.
+//! - **The new device's keys** are its signing, relay and vault public keys,
+//!   the author id it writes the account's documents under, and its
+//!   [`EnrolmentRequest`] signature over them and its endpoint id: `version
+//!   ‖ signing ‖ relay ‖ vault ‖ author ‖ signature`, 193 bytes. Its
+//!   endpoint id doesn't travel: the trusted device takes the endpoint the
+//!   exchange ran with ([`VerifiedSession::peer_endpoint_id`]), which the
+//!   transport authenticated and the transcript binds, and the signature
+//!   must be over that one.
 //! - **The bundle** is what makes the new device one of the account's:
 //!   `version ‖ account ‖ fleet key ‖ enrolment ‖ fleet ticket`. The account
 //!   keys (identity and encryption private keys, recovery public key) and
 //!   the fleet key are in their stored forms, versioned and tagged with
 //!   their kinds, so the new device can keep them as they come. The
 //!   enrolment is the trusted device's signature, with the account identity
-//!   key, over the new device's keys, its endpoint id and its author id. The
+//!   key, over the new device's request: its keys, its endpoint id, its
+//!   author id and its own signature over them. The
 //!   ticket is the fleet document's write ticket, as the document layer
 //!   writes it, and is the rest of the frame. No vault keyfile travels: a
 //!   new device is a member of nothing. Nothing that can act as the recovery
@@ -56,21 +60,25 @@
 //! reader ([`crate::fleet::read`]).
 
 use keys_pairing::fleet_key::FLEET_KEY_STORED_BYTES;
+use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::keys::{ACCOUNT_STORED_BYTES, PUBLIC_KEY_BYTES};
 use keys_pairing::{
-    AccountKeys, DevicePublicKeys, EndpointId, FleetKey, FrameKind, SessionError, VerifiedSession,
+    AccountKeys, DeviceKeys, DevicePublicKeys, EndpointId, FleetKey, FrameKind, SessionError,
+    VerifiedSession,
 };
 use zeroize::Zeroizing;
 
-use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError};
+use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError, EnrolmentRequest};
 
-/// The version of both payload formats. There is one.
-pub const PAYLOAD_VERSION: u8 = 1;
+/// The version of both payload formats. Version 1 carried no enrolment
+/// request; it isn't read.
+pub const PAYLOAD_VERSION: u8 = 2;
 /// The public keys a device-keys frame carries: signing, relay, vault,
 /// author.
 const DEVICE_KEYS_FIELDS: usize = 4;
-/// Length of a device-keys frame's payload.
-pub const DEVICE_KEYS_BYTES: usize = 1 + DEVICE_KEYS_FIELDS * PUBLIC_KEY_BYTES;
+/// Length of a device-keys frame's payload: the keys, then the request's
+/// signature.
+pub const DEVICE_KEYS_BYTES: usize = 1 + DEVICE_KEYS_FIELDS * PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
 /// Length of a bundle's payload before the fleet ticket.
 const BUNDLE_FIXED_BYTES: usize =
     1 + ACCOUNT_STORED_BYTES + FLEET_KEY_STORED_BYTES + ENROLMENT_BYTES;
@@ -99,6 +107,11 @@ pub enum AddDeviceError {
     /// The bundle's enrolment isn't signed by the bundle's account.
     #[error("the bundle's enrolment isn't signed by its account")]
     NotSignedByAccount,
+    /// The new device's keys aren't signed by it, over the endpoint the
+    /// exchange ran with; or the bundle's enrolment carries no request of
+    /// the device it names.
+    #[error("the device's keys aren't signed by that device")]
+    NotSignedByDevice,
     /// The bundle's enrolment is of some other device: other keys, another
     /// endpoint id or another author id than this one's.
     #[error("the bundle's enrolment is not of this device")]
@@ -109,31 +122,29 @@ pub enum AddDeviceError {
     InvalidTicket,
 }
 
-/// A new device's keys, as the trusted device opened them from its frame,
+/// A new device's request, as the trusted device opened it from its frame,
 /// with the endpoint id the exchange ran with. There is no other way to
 /// make one, so a trusted device enrols only what a new device sent it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewDevice {
-    keys: DevicePublicKeys,
-    author_id: [u8; PUBLIC_KEY_BYTES],
-    endpoint_id: EndpointId,
+    request: EnrolmentRequest,
 }
 
 impl NewDevice {
     #[must_use]
     pub fn keys(&self) -> DevicePublicKeys {
-        self.keys
+        self.request.device_keys()
     }
 
     #[must_use]
     pub fn author_id(&self) -> [u8; PUBLIC_KEY_BYTES] {
-        self.author_id
+        self.request.author_id()
     }
 
     /// The endpoint the pairing ran with.
     #[must_use]
     pub fn endpoint_id(&self) -> EndpointId {
-        self.endpoint_id
+        self.request.endpoint_id()
     }
 }
 
@@ -193,34 +204,42 @@ pub fn open_opening(
     }
 }
 
-/// The new device: seals its public keys and the author id it writes the
-/// account's documents under.
+/// The new device: seals its public keys, the author id it writes the
+/// account's documents under, and its enrolment request over them and
+/// `endpoint_id`, the endpoint it is pairing from.
 ///
 /// # Errors
 /// [`AddDeviceError::Session`] if the session can't send it.
 pub fn send_device_keys(
     session: &mut VerifiedSession,
-    keys: &DevicePublicKeys,
+    device: &DeviceKeys,
+    endpoint_id: &EndpointId,
     author_id: &[u8; PUBLIC_KEY_BYTES],
 ) -> Result<Vec<u8>, AddDeviceError> {
+    let request = EnrolmentRequest::sign(device, *endpoint_id, *author_id);
+    let keys = request.device_keys();
     let mut payload = Vec::with_capacity(DEVICE_KEYS_BYTES);
     payload.push(PAYLOAD_VERSION);
     for field in [&keys.signing, &keys.relay, &keys.vault, author_id] {
         payload.extend_from_slice(field);
     }
+    payload.extend_from_slice(&request.signature());
     Ok(session.seal(FrameKind::DeviceKeys, &payload)?)
 }
 
-/// The trusted device: opens the new device's keys. The endpoint id is the
-/// session's peer, not anything in the frame.
+/// The trusted device: opens the new device's keys and checks its request.
+/// The endpoint id is the session's peer, not anything in the frame, and the
+/// request must be signed over it.
 ///
 /// # Errors
 /// [`AddDeviceError::Session`] if the session refuses the frame (a frame of
 /// another kind included), [`AddDeviceError::Malformed`] if its payload
-/// isn't a device's keys. The keys themselves are checked when they are
-/// enrolled ([`send_bundle`]). A frame of the right kind with a malformed
-/// payload leaves the session open: the peer still proved it holds the
-/// session's key, and a client that won't hear it again drops the session.
+/// isn't a device's keys, [`AddDeviceError::NotSignedByDevice`] if the
+/// request isn't the named device's over these keys, this author and the
+/// session's peer. The keys themselves are checked when they are enrolled
+/// ([`send_bundle`]). A frame refused for its payload leaves the session
+/// open: the peer still proved it holds the session's key, and a client
+/// that won't hear it again drops the session.
 pub fn open_device_keys(
     session: &mut VerifiedSession,
     sender: EndpointId,
@@ -231,21 +250,23 @@ pub fn open_device_keys(
     if version != PAYLOAD_VERSION {
         return Err(AddDeviceError::Malformed);
     }
+    let (fields, &signature) = fields
+        .split_last_chunk::<SIGNATURE_BYTES>()
+        .ok_or(AddDeviceError::Malformed)?;
     let (fields, []) = fields.as_chunks::<PUBLIC_KEY_BYTES>() else {
         return Err(AddDeviceError::Malformed);
     };
     let &[signing, relay, vault, author_id] = fields else {
         return Err(AddDeviceError::Malformed);
     };
-    Ok(NewDevice {
-        keys: DevicePublicKeys {
-            signing,
-            relay,
-            vault,
-        },
-        author_id,
-        endpoint_id: session.peer_endpoint_id(),
-    })
+    let keys = DevicePublicKeys {
+        signing,
+        relay,
+        vault,
+    };
+    let request = EnrolmentRequest::open(keys, session.peer_endpoint_id(), author_id, signature)
+        .map_err(|_| AddDeviceError::NotSignedByDevice)?;
+    Ok(NewDevice { request })
 }
 
 /// The trusted device: enrols `new_device` into `account` and seals the
@@ -268,19 +289,14 @@ pub fn send_bundle(
     fleet_ticket: &[u8],
     new_device: NewDevice,
 ) -> Result<(DeviceEnrolment, Vec<u8>), AddDeviceError> {
-    if new_device.endpoint_id != session.peer_endpoint_id() {
+    if new_device.endpoint_id() != session.peer_endpoint_id() {
         return Err(AddDeviceError::Session(SessionError::WrongSender));
     }
     if !is_ticket(fleet_ticket) {
         return Err(AddDeviceError::InvalidTicket);
     }
-    let enrolment = DeviceEnrolment::sign(
-        account,
-        new_device.keys,
-        new_device.endpoint_id,
-        new_device.author_id,
-    )
-    .map_err(|_| AddDeviceError::UnusableKeys)?;
+    let enrolment = DeviceEnrolment::sign(account, &new_device.request)
+        .map_err(|_| AddDeviceError::UnusableKeys)?;
     let account_stored = account.to_stored();
     let fleet_stored = fleet_key.to_stored();
     let mut payload = Zeroizing::new(Vec::with_capacity(BUNDLE_FIXED_BYTES + fleet_ticket.len()));
@@ -300,7 +316,8 @@ pub fn send_bundle(
 /// [`AddDeviceError::Session`] if the session refuses the frame (a frame of
 /// another kind included); [`AddDeviceError::Malformed`] if its payload
 /// isn't a bundle; [`AddDeviceError::NotSignedByAccount`] if the enrolment
-/// isn't the bundle account's; [`AddDeviceError::UnusableKeys`] if it names
+/// isn't the bundle account's; [`AddDeviceError::NotSignedByDevice`] if it
+/// carries no request of the device it names; [`AddDeviceError::UnusableKeys`] if it names
 /// a key that can't be used; [`AddDeviceError::NotThisDevice`] if it is of
 /// some other device. As with [`open_device_keys`], a bundle refused for
 /// what it carries leaves the session open, for the client to drop.
@@ -350,6 +367,7 @@ pub fn read_bundle(
             match error {
                 EnrolmentError::Malformed => AddDeviceError::Malformed,
                 EnrolmentError::NotSignedByAccount => AddDeviceError::NotSignedByAccount,
+                EnrolmentError::NotSignedByDevice => AddDeviceError::NotSignedByDevice,
                 EnrolmentError::UnusableKey => AddDeviceError::UnusableKeys,
             }
         })?;

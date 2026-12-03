@@ -1108,6 +1108,7 @@ pub enum FleetRemovalRace {
 
 #[cfg(test)]
 mod tests {
+    use keys_account::EnrolmentRequest;
     use keys_pairing::{AccountKeys, DeviceKeys};
 
     use super::*;
@@ -1123,7 +1124,7 @@ mod tests {
                     .sync_keys()
                     .signing_public_key()
             };
-            DeviceEnrolment::sign(account, keys.public_keys(), id(), id())
+            DeviceEnrolment::sign(account, &EnrolmentRequest::sign(keys, id(), id()))
                 .expect("usable keys")
                 .to_bytes()
                 .to_vec()

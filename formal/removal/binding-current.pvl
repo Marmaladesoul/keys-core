@@ -1,6 +1,7 @@
 (* As built: HPKE auth mode, the old document, epoch, check, sealer and
    member as associated data; a follower takes a key and ticket only if the
-   account's successor names them; the new fleet key is fresh. *)
+   account's successor names them; the new fleet key is fresh; an enrolment
+   counts only with its device's signature. *)
 
 letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
   successorBound(old, e, c, s, m).
@@ -19,3 +20,8 @@ letfun nextKey(old: bitstring, fresh: bitstring) = fresh.
 (* A replacement counts only under the recovery key, never the old account
    key, which a lost device may hold. *)
 letfun replacementAuthority(recovery: spkey, oldIdentity: spkey) = recovery.
+
+(* An enrolment counts only with the device's own signature over its
+   fields (its enrolment request). *)
+letfun deviceSigned(device: spkey, cert: bitstring, deviceSig: bitstring) =
+  verify(device, cert, deviceSig).

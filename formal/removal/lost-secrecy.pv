@@ -1,13 +1,18 @@
 (* Lost or Stolen keeps what it makes from an attacker holding the old
    account identity key and everything the lost device held: the new fleet
-   key and the new document's write capability, unless a remaining
-   device's relay key leaked (they are sealed to it), and, even then, the
-   new account identity key and the re-keyed vault's keyfile (sealed to a
-   vault key, behind the app's unlock). *)
+   key and the new document's write capability, the new account identity
+   key and the re-keyed vault's keyfile, unless a remaining device's sync
+   keys leaked. The fleet key and capability are sealed to that device's
+   relay key. The account key and keyfile are sealed to a vault key, behind
+   the app's unlock, but which vault key is the enrolment's: with that
+   device's signing key and the old account key, the attacker enrols the
+   device's id with a vault key of its own. Without the leak, it can't: an
+   enrolment of a remaining device's id needs the device's own signature
+   (under the `noself` binding, which drops it, all four fall). *)
 
 query k: bitstring, m: spkey; event(NewKey(k)) && attacker(k) ==> event(SyncLeaked(m)).
 query m: spkey; attacker(newCap) ==> event(SyncLeaked(m)).
-query key: sigkey; event(NewAccount(key)) && attacker(key) ==> false.
-query attacker(newKeyfile).
+query key: sigkey, m: spkey; event(NewAccount(key)) && attacker(key) ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newKeyfile) ==> event(SyncLeaked(m)).
 
 process LostWorld

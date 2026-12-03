@@ -116,6 +116,11 @@ pub enum RecordError {
     /// A record the account identity key makes, not signed by it.
     #[error("not signed by the account")]
     NotAccountSigned,
+    /// An enrolment signed by the account that carries no request of the
+    /// device it names ([`EnrolmentError::NotSignedByDevice`]): the account
+    /// identity key alone naming a device's id.
+    #[error("the enrolment isn't signed by the device it enrols")]
+    NotDeviceSigned,
     /// An enrolment signed by the account that names a key it can't use
     /// ([`EnrolmentError::UnusableKey`]).
     #[error("the enrolment names a key that can't be used")]
@@ -131,6 +136,7 @@ impl From<EnrolmentError> for RecordError {
         match error {
             EnrolmentError::Malformed => Self::Malformed,
             EnrolmentError::NotSignedByAccount => Self::NotAccountSigned,
+            EnrolmentError::NotSignedByDevice => Self::NotDeviceSigned,
             EnrolmentError::UnusableKey => Self::UnusableKey,
         }
     }
@@ -543,13 +549,8 @@ impl FleetRecord {
     pub fn signed_again(&self, account: &AccountKeys) -> Result<Option<Self>, RecordError> {
         Ok(Some(match self {
             Self::Enrolment(enrolment) => Self::Enrolment(
-                DeviceEnrolment::sign(
-                    account,
-                    enrolment.device_keys(),
-                    enrolment.endpoint_id(),
-                    enrolment.author_id(),
-                )
-                .map_err(|_| RecordError::Invalid)?,
+                DeviceEnrolment::sign(account, &enrolment.request())
+                    .map_err(|_| RecordError::Invalid)?,
             ),
             Self::Tombstone(tombstone) => {
                 Self::Tombstone(Tombstone::sign(account, &tombstone.device_id())?)

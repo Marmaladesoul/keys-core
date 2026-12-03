@@ -263,9 +263,11 @@ fn a_clashing_enrolment_from_the_old_key_doesnt_stop_the_replacement() {
     // clash, so the document no longer counts Alice as enrolled.
     let clash = DeviceEnrolment::sign(
         &w.account,
-        DeviceKeys::generate().expect("rng").public_keys(),
-        usable_ed25519(),
-        w.alice.author,
+        &EnrolmentRequest::sign(
+            &DeviceKeys::generate().expect("rng"),
+            usable_ed25519(),
+            w.alice.author,
+        ),
     )
     .expect("usable keys");
     old.push(w.old(&w.carol, &FleetRecord::Enrolment(clash)));

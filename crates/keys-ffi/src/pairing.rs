@@ -96,6 +96,11 @@ pub enum PairingFfiError {
     /// The bundle's enrolment isn't signed by the bundle's account.
     #[error("the bundle's enrolment isn't signed by its account")]
     AddDeviceNotSignedByAccount,
+    /// The new device's keys aren't signed by it over this pairing's
+    /// endpoint, or the bundle's enrolment carries no request of the device
+    /// it names.
+    #[error("the device's keys aren't signed by that device")]
+    AddDeviceNotSignedByDevice,
     /// The bundle's enrolment is of some other device.
     #[error("the bundle's enrolment is not of this device")]
     AddDeviceNotThisDevice,

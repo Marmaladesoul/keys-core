@@ -18,3 +18,8 @@ letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).
 letfun nextKey(old: bitstring, fresh: bitstring) = fresh.
 
 letfun replacementAuthority(recovery: spkey, oldIdentity: spkey) = oldIdentity.
+
+(* An enrolment counts only with the device's own signature over its
+   fields (its enrolment request). *)
+letfun deviceSigned(device: spkey, cert: bitstring, deviceSig: bitstring) =
+  verify(device, cert, deviceSig).

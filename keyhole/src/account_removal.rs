@@ -46,7 +46,7 @@ use crate::account::{
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
     Device, FLEET_DOC_FILE, FLEET_IDENTITY_FILE, FLEET_KEPT_FILE, FLEET_KEY_FILE,
-    FLEET_SEQUENCE_FILE, Fleet, encode_kept, wait_for, wait_for_within, write_whole,
+    FLEET_SEQUENCE_FILE, Fleet, device_keys, encode_kept, wait_for, wait_for_within, write_whole,
 };
 use crate::pairing::{hex, kebab};
 
@@ -436,7 +436,7 @@ pub async fn setup(room: &Path, shared_keyfile: &Path, thief: Option<&Thief<'_>>
         write_secret(&device.dir, ACCOUNT_FILE, &account.keys.stored_form())?;
         names.store(&device.dir)?;
         let enrolment = account.keys.enrol_device(
-            device.public_keys.clone(),
+            device_keys(&device.dir)?,
             device.node.pairing_endpoint_id(),
             device.author.clone(),
         )?;

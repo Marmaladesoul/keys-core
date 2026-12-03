@@ -13,28 +13,45 @@
 //! writes a given document under) it signs with that key, and the enrolment
 //! is what certifies the key.
 //!
+//! The device signs first: an [`EnrolmentRequest`] is its signing key's
+//! [`DeviceStatement::Enrolment`] over the same fields the account signs,
+//! and the enrolment carries it. So the account identity key alone can't
+//! enrol a device's id with keys or ids the device didn't choose: whoever
+//! holds it (a thief with a lost device's copy, say) can enrol devices of
+//! their own, but can't name an existing device's id with their keys. The
+//! request leaves the account out, so when the account's keys are replaced
+//! the new identity key signs the same request again
+//! ([`DeviceEnrolment::request`]), and the devices kept need nothing new.
+//!
 //! The byte form is fixed-length: `version ‖ signing ‖ relay ‖ vault ‖
-//! endpoint ‖ author ‖ signature`, 225 bytes. The signature is the account
-//! identity key's [`SignedStatement::DeviceEnrolment`] over the version and
-//! the five keys, each a field of its own. There is no way to hold an
-//! enrolment that hasn't been checked: [`DeviceEnrolment::open`] parses and
-//! verifies in one step, and an enrolment of unusable keys (not canonically
-//! encoded, off the curve, not in the prime-order subgroup, or one key in
-//! two roles, the account's identity key among them) is neither signed nor
-//! accepted.
+//! endpoint ‖ author ‖ device signature ‖ account signature`, 289 bytes.
+//! The device signature is the request's, over the version and the five
+//! keys, each a field of its own; the account signature is the account
+//! identity key's [`SignedStatement::DeviceEnrolment`] over the same fields
+//! and the device signature, so it covers every byte after the version.
+//! There is no way to hold an enrolment that hasn't been checked:
+//! [`DeviceEnrolment::open`] parses and verifies in one step, and an
+//! enrolment of unusable keys (not canonically encoded, off the curve, not
+//! in the prime-order subgroup, or one key in two roles, the account's
+//! identity key among them) is neither signed nor accepted.
 
 use keys_pairing::keys::{
     PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable, x25519_public_key_is_usable,
 };
-use keys_pairing::{AccountKeys, DevicePublicKeys, SignedStatement};
+use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, DeviceStatement, SignedStatement};
 
-/// The version of the enrolment format. There is one.
-const ENROLMENT_VERSION: u8 = 1;
+/// The version of the enrolment format. Version 1 had no device signature;
+/// it isn't read.
+const ENROLMENT_VERSION: u8 = 2;
 /// The public keys an enrolment carries: signing, relay, vault, endpoint,
 /// author.
 const ENROLMENT_KEYS: usize = 5;
+/// Where the device signature starts in the byte form.
+const DEVICE_SIGNATURE_AT: usize = 1 + ENROLMENT_KEYS * PUBLIC_KEY_BYTES;
+/// Where the account signature starts in the byte form.
+const ACCOUNT_SIGNATURE_AT: usize = DEVICE_SIGNATURE_AT + SIGNATURE_BYTES;
 /// Length of an enrolment's byte form.
-pub const ENROLMENT_BYTES: usize = 1 + ENROLMENT_KEYS * PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
+pub const ENROLMENT_BYTES: usize = ACCOUNT_SIGNATURE_AT + SIGNATURE_BYTES;
 
 /// Why an enrolment was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -42,9 +59,13 @@ pub enum EnrolmentError {
     /// Not an enrolment's byte form: the wrong length or version.
     #[error("not a device enrolment")]
     Malformed,
-    /// The signature isn't this account's over these keys.
+    /// The account signature isn't this account's over these keys.
     #[error("the enrolment isn't signed by this account")]
     NotSignedByAccount,
+    /// The device signature isn't the request of the device it names: its
+    /// signing key's, over these keys and ids.
+    #[error("the enrolment isn't signed by the device it enrols")]
+    NotSignedByDevice,
     /// One of the device's keys isn't usable: not canonically encoded, off
     /// the curve, not in the prime-order subgroup, or the same key in two
     /// roles (the account's identity key among them).
@@ -52,123 +73,72 @@ pub enum EnrolmentError {
     UnusableKey,
 }
 
-/// A device enrolment that has been checked: signed by the account it was
-/// opened against, with usable keys.
+/// A device asking to be enrolled: its public keys, transport endpoint id
+/// and document author id, signed by its own signing key. Made by the
+/// device ([`EnrolmentRequest::sign`]) or checked against the device it
+/// names ([`EnrolmentRequest::open`]); there is no other way to hold one.
+/// Its keys are checked when the account signs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceEnrolment {
+pub struct EnrolmentRequest {
     device: DevicePublicKeys,
     endpoint_id: [u8; PUBLIC_KEY_BYTES],
     author_id: [u8; PUBLIC_KEY_BYTES],
     signature: [u8; SIGNATURE_BYTES],
 }
 
-/// Ordered by byte form, so sets of enrolments have one order everywhere.
-impl Ord for DeviceEnrolment {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.to_bytes().cmp(&other.to_bytes())
+impl EnrolmentRequest {
+    /// The device with keys `device` asks to be enrolled with transport
+    /// endpoint id `endpoint_id` and document author id `author_id`.
+    #[must_use]
+    pub fn sign(
+        device: &DeviceKeys,
+        endpoint_id: [u8; PUBLIC_KEY_BYTES],
+        author_id: [u8; PUBLIC_KEY_BYTES],
+    ) -> Self {
+        let keys = device.public_keys();
+        let signature = device.sync_keys().sign_statement(
+            DeviceStatement::Enrolment,
+            &signed_fields(&keys, &endpoint_id, &author_id),
+        );
+        Self {
+            device: keys,
+            endpoint_id,
+            author_id,
+            signature,
+        }
     }
-}
 
-impl PartialOrd for DeviceEnrolment {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl DeviceEnrolment {
-    /// Enrols the device with public keys `device`, transport endpoint id
-    /// `endpoint_id` and document author id `author_id` into `account`.
+    /// Checks that `signature` is the request of the device with keys
+    /// `device`, with these ids.
     ///
     /// # Errors
-    /// [`EnrolmentError::UnusableKey`] if the device's keys or ids aren't
-    /// usable; nothing is signed.
-    pub fn sign(
-        account: &AccountKeys,
+    /// [`EnrolmentError::NotSignedByDevice`] if it isn't.
+    pub fn open(
         device: DevicePublicKeys,
         endpoint_id: [u8; PUBLIC_KEY_BYTES],
         author_id: [u8; PUBLIC_KEY_BYTES],
+        signature: [u8; SIGNATURE_BYTES],
     ) -> Result<Self, EnrolmentError> {
-        check_device_keys(
-            &device,
-            &endpoint_id,
-            &author_id,
-            &account.identity_public_key(),
-        )?;
-        let signature = account.sign_statement(
-            SignedStatement::DeviceEnrolment,
-            &signed_fields(&device, &endpoint_id, &author_id),
-        );
-        Ok(Self {
+        let request = Self {
             device,
             endpoint_id,
             author_id,
             signature,
-        })
+        };
+        if request.is_the_devices() {
+            Ok(request)
+        } else {
+            Err(EnrolmentError::NotSignedByDevice)
+        }
     }
 
-    /// Reads an enrolment's byte form and checks it against the account
-    /// whose identity key is `account_identity`.
-    ///
-    /// # Errors
-    /// [`EnrolmentError`] if it is malformed, isn't signed by that account,
-    /// or names a key that can't be used.
-    pub fn open(
-        bytes: &[u8],
-        account_identity: &[u8; PUBLIC_KEY_BYTES],
-    ) -> Result<Self, EnrolmentError> {
-        let (&version, rest) = bytes.split_first().ok_or(EnrolmentError::Malformed)?;
-        if version != ENROLMENT_VERSION {
-            return Err(EnrolmentError::Malformed);
-        }
-        let (keys, &signature) = rest
-            .split_last_chunk::<SIGNATURE_BYTES>()
-            .ok_or(EnrolmentError::Malformed)?;
-        let (keys, []) = keys.as_chunks::<PUBLIC_KEY_BYTES>() else {
-            return Err(EnrolmentError::Malformed);
-        };
-        let &[signing, relay, vault, endpoint_id, author_id] = keys else {
-            return Err(EnrolmentError::Malformed);
-        };
-        let device = DevicePublicKeys {
-            signing,
-            relay,
-            vault,
-        };
-
-        if !SignedStatement::DeviceEnrolment.verify(
-            account_identity,
-            &signed_fields(&device, &endpoint_id, &author_id),
-            &signature,
-        ) {
-            return Err(EnrolmentError::NotSignedByAccount);
-        }
-        check_device_keys(&device, &endpoint_id, &author_id, account_identity)?;
-        Ok(Self {
-            device,
-            endpoint_id,
-            author_id,
-            signature,
-        })
-    }
-
-    /// The byte form, for a roster entry.
-    #[must_use]
-    pub fn to_bytes(&self) -> [u8; ENROLMENT_BYTES] {
-        let mut out = [0u8; ENROLMENT_BYTES];
-        out[0] = ENROLMENT_VERSION;
-        let keys = [
+    /// Whether the signature is the named device's over the rest.
+    fn is_the_devices(&self) -> bool {
+        DeviceStatement::Enrolment.verify(
             &self.device.signing,
-            &self.device.relay,
-            &self.device.vault,
-            &self.endpoint_id,
-            &self.author_id,
-        ];
-        let (slots, _) = out[1..].as_chunks_mut::<PUBLIC_KEY_BYTES>();
-        for (slot, key) in slots.iter_mut().zip(keys) {
-            *slot = *key;
-        }
-        out[1 + ENROLMENT_KEYS * PUBLIC_KEY_BYTES..].copy_from_slice(&self.signature);
-        out
+            &signed_fields(&self.device, &self.endpoint_id, &self.author_id),
+            &self.signature,
+        )
     }
 
     /// The device's id in the account: its signing public key.
@@ -193,9 +163,169 @@ impl DeviceEnrolment {
     pub fn author_id(&self) -> [u8; PUBLIC_KEY_BYTES] {
         self.author_id
     }
+
+    /// The device's signature.
+    #[must_use]
+    pub fn signature(&self) -> [u8; SIGNATURE_BYTES] {
+        self.signature
+    }
 }
 
-/// What the account signs: the format version and each key, as fields of
+/// A device enrolment that has been checked: signed by the account it was
+/// opened against and by the device it enrols, with usable keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceEnrolment {
+    request: EnrolmentRequest,
+    signature: [u8; SIGNATURE_BYTES],
+}
+
+/// Ordered by byte form, so sets of enrolments have one order everywhere.
+impl Ord for DeviceEnrolment {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.to_bytes().cmp(&other.to_bytes())
+    }
+}
+
+impl PartialOrd for DeviceEnrolment {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl DeviceEnrolment {
+    /// Enrols the device that made `request` into `account`.
+    ///
+    /// # Errors
+    /// [`EnrolmentError::UnusableKey`] if the device's keys or ids aren't
+    /// usable; nothing is signed.
+    pub fn sign(account: &AccountKeys, request: &EnrolmentRequest) -> Result<Self, EnrolmentError> {
+        check_device_keys(
+            &request.device,
+            &request.endpoint_id,
+            &request.author_id,
+            &account.identity_public_key(),
+        )?;
+        let signature = account.sign_statement(
+            SignedStatement::DeviceEnrolment,
+            &account_signed_fields(request),
+        );
+        Ok(Self {
+            request: *request,
+            signature,
+        })
+    }
+
+    /// Reads an enrolment's byte form and checks it against the account
+    /// whose identity key is `account_identity`.
+    ///
+    /// # Errors
+    /// [`EnrolmentError`] if it is malformed, isn't signed by that account
+    /// or by the device it enrols, or names a key that can't be used.
+    pub fn open(
+        bytes: &[u8],
+        account_identity: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, EnrolmentError> {
+        let (&version, rest) = bytes.split_first().ok_or(EnrolmentError::Malformed)?;
+        if version != ENROLMENT_VERSION {
+            return Err(EnrolmentError::Malformed);
+        }
+        let (rest, &signature) = rest
+            .split_last_chunk::<SIGNATURE_BYTES>()
+            .ok_or(EnrolmentError::Malformed)?;
+        let (keys, &device_signature) = rest
+            .split_last_chunk::<SIGNATURE_BYTES>()
+            .ok_or(EnrolmentError::Malformed)?;
+        let (keys, []) = keys.as_chunks::<PUBLIC_KEY_BYTES>() else {
+            return Err(EnrolmentError::Malformed);
+        };
+        let &[signing, relay, vault, endpoint_id, author_id] = keys else {
+            return Err(EnrolmentError::Malformed);
+        };
+        let request = EnrolmentRequest {
+            device: DevicePublicKeys {
+                signing,
+                relay,
+                vault,
+            },
+            endpoint_id,
+            author_id,
+            signature: device_signature,
+        };
+
+        if !SignedStatement::DeviceEnrolment.verify(
+            account_identity,
+            &account_signed_fields(&request),
+            &signature,
+        ) {
+            return Err(EnrolmentError::NotSignedByAccount);
+        }
+        check_device_keys(
+            &request.device,
+            &request.endpoint_id,
+            &request.author_id,
+            account_identity,
+        )?;
+        if !request.is_the_devices() {
+            return Err(EnrolmentError::NotSignedByDevice);
+        }
+        Ok(Self { request, signature })
+    }
+
+    /// The byte form, for a roster entry.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; ENROLMENT_BYTES] {
+        let mut out = [0u8; ENROLMENT_BYTES];
+        out[0] = ENROLMENT_VERSION;
+        let request = &self.request;
+        let keys = [
+            &request.device.signing,
+            &request.device.relay,
+            &request.device.vault,
+            &request.endpoint_id,
+            &request.author_id,
+        ];
+        let (slots, _) = out[1..DEVICE_SIGNATURE_AT].as_chunks_mut::<PUBLIC_KEY_BYTES>();
+        for (slot, key) in slots.iter_mut().zip(keys) {
+            *slot = *key;
+        }
+        out[DEVICE_SIGNATURE_AT..ACCOUNT_SIGNATURE_AT].copy_from_slice(&request.signature);
+        out[ACCOUNT_SIGNATURE_AT..].copy_from_slice(&self.signature);
+        out
+    }
+
+    /// The device's own request, which the enrolment carries: what another
+    /// account identity key signs to enrol the same device
+    /// ([`DeviceEnrolment::sign`]).
+    #[must_use]
+    pub fn request(&self) -> EnrolmentRequest {
+        self.request
+    }
+
+    /// The device's id in the account: its signing public key.
+    #[must_use]
+    pub fn device_id(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.request.device_id()
+    }
+
+    #[must_use]
+    pub fn device_keys(&self) -> DevicePublicKeys {
+        self.request.device_keys()
+    }
+
+    /// The device's transport endpoint id.
+    #[must_use]
+    pub fn endpoint_id(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.request.endpoint_id()
+    }
+
+    /// The author id the device writes the account's documents under.
+    #[must_use]
+    pub fn author_id(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.request.author_id()
+    }
+}
+
+/// What the device signs: the format version and each key, as fields of
 /// their own.
 fn signed_fields<'a>(
     device: &'a DevicePublicKeys,
@@ -209,6 +339,22 @@ fn signed_fields<'a>(
         &device.vault,
         endpoint_id,
         author_id,
+    ]
+}
+
+/// What the account signs: what the device signs, and the device's
+/// signature.
+fn account_signed_fields(request: &EnrolmentRequest) -> [&[u8]; 2 + ENROLMENT_KEYS] {
+    let [version, signing, relay, vault, endpoint, author] =
+        signed_fields(&request.device, &request.endpoint_id, &request.author_id);
+    [
+        version,
+        signing,
+        relay,
+        vault,
+        endpoint,
+        author,
+        &request.signature,
     ]
 }
 
@@ -245,11 +391,34 @@ fn check_device_keys(
     }
 }
 
+/// A request signed by `signer` over whatever keys and ids it is given:
+/// how a test makes a device claim another's relay or vault key, or a
+/// forger sign for a device id it doesn't hold.
+#[cfg(test)]
+impl EnrolmentRequest {
+    pub(crate) fn signed_by(
+        signer: &keys_pairing::DeviceSyncKeys,
+        device: DevicePublicKeys,
+        endpoint_id: [u8; PUBLIC_KEY_BYTES],
+        author_id: [u8; PUBLIC_KEY_BYTES],
+    ) -> Self {
+        let signature = signer.sign_statement(
+            DeviceStatement::Enrolment,
+            &signed_fields(&device, &endpoint_id, &author_id),
+        );
+        Self {
+            device,
+            endpoint_id,
+            author_id,
+            signature,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{kat_account, kat_device_sync, stored, unhex, usable_ed25519};
-    use keys_pairing::DeviceKeys;
 
     /// Stand-ins for the transport's endpoint and author ids: any usable
     /// Ed25519 keys, here other devices' signing keys.
@@ -279,10 +448,21 @@ mod tests {
 
     fn enrolled() -> (AccountKeys, DevicePublicKeys, DeviceEnrolment) {
         let (account, _) = AccountKeys::generate().expect("rng");
-        let device = DeviceKeys::generate().expect("rng").public_keys();
+        let device = DeviceKeys::generate().expect("rng");
         let (endpoint, author) = transport_ids();
-        let enrolment = DeviceEnrolment::sign(&account, device, endpoint, author).expect("signs");
-        (account, device, enrolment)
+        let request = EnrolmentRequest::sign(&device, endpoint, author);
+        let enrolment = DeviceEnrolment::sign(&account, &request).expect("signs");
+        (account, device.public_keys(), enrolment)
+    }
+
+    /// An enrolment the account signed over a request its device didn't
+    /// make: what a holder of the account identity key alone can produce.
+    fn account_signed(account: &AccountKeys, request: EnrolmentRequest) -> DeviceEnrolment {
+        let signature = account.sign_statement(
+            SignedStatement::DeviceEnrolment,
+            &account_signed_fields(&request),
+        );
+        DeviceEnrolment { request, signature }
     }
 
     #[test]
@@ -309,7 +489,8 @@ mod tests {
     }
 
     /// Changing any one bit anywhere after the version byte leaves a
-    /// statement the account didn't sign.
+    /// statement the account didn't sign: its signature covers the device's
+    /// too.
     #[test]
     fn every_altered_bit_is_refused() {
         let (account, _, enrolment) = enrolled();
@@ -405,23 +586,28 @@ mod tests {
             (good, with_torsion_ed25519(good.signing), author),
         ];
         for (index, (device, endpoint, author)) in cases.into_iter().enumerate() {
+            let request = EnrolmentRequest {
+                device,
+                endpoint_id: endpoint,
+                author_id: author,
+                signature: [0; SIGNATURE_BYTES],
+            };
             assert_eq!(
-                DeviceEnrolment::sign(&account, device, endpoint, author),
+                DeviceEnrolment::sign(&account, &request),
                 Err(EnrolmentError::UnusableKey),
                 "case {index}"
             );
             // Even signed by the account, an enrolment of such keys is
-            // refused when opened.
-            let signature = account.sign_statement(
-                SignedStatement::DeviceEnrolment,
-                &signed_fields(&device, &endpoint, &author),
+            // refused when opened, whatever the device signature.
+            let forged = account_signed(
+                &account,
+                EnrolmentRequest {
+                    device,
+                    endpoint_id: endpoint,
+                    author_id: author,
+                    signature: [0; SIGNATURE_BYTES],
+                },
             );
-            let forged = DeviceEnrolment {
-                device,
-                endpoint_id: endpoint,
-                author_id: author,
-                signature,
-            };
             assert_eq!(
                 DeviceEnrolment::open(&forged.to_bytes(), &account.public_keys().identity),
                 Err(EnrolmentError::UnusableKey),
@@ -432,7 +618,7 @@ mod tests {
 
     /// An enrolment's byte form, pinned: the account and device are read
     /// from literal stored forms, the transport ids are fixed keys, and
-    /// Ed25519 signing is deterministic, so the whole 225 bytes are fixed.
+    /// Ed25519 signing is deterministic, so the whole 289 bytes are fixed.
     /// Computed independently of this crate.
     #[test]
     fn enrolment_known_answer() {
@@ -445,13 +631,13 @@ mod tests {
             relay: sync.relay_public_key(),
             vault: vault.public_key(),
         };
-        let enrolment = DeviceEnrolment::sign(
-            &account,
+        let request = EnrolmentRequest::signed_by(
+            &sync,
             device,
             unhex(KAT_ENDPOINT).try_into().expect("32 bytes"),
             unhex(KAT_AUTHOR).try_into().expect("32 bytes"),
-        )
-        .expect("signs");
+        );
+        let enrolment = DeviceEnrolment::sign(&account, &request).expect("signs");
         assert_eq!(enrolment.to_bytes().as_slice(), unhex(KAT_ENROLMENT));
         assert_eq!(
             DeviceEnrolment::open(&unhex(KAT_ENROLMENT), &account.public_keys().identity),
@@ -463,14 +649,16 @@ mod tests {
     const KAT_ENDPOINT: &str = "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7";
     const KAT_AUTHOR: &str = "b2491d9502ae28630a2bacb2e0c74510ffcdd328c334ff3e1393e75b2d31e7dc";
     const KAT_ENROLMENT: &str = concat!(
-        "01",
+        "02",
         "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
         "38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67",
         "219e4d800da968d2a5fcb009c784f4746c7138edb9ee4844b739e830b05cf424",
         "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7",
         "b2491d9502ae28630a2bacb2e0c74510ffcdd328c334ff3e1393e75b2d31e7dc",
-        "00c3fa0447ed04ab5887c793456cc29f8df52c4bb71a2e15150e577b4bd4be37",
-        "bf21398e204f0c620cd29bb0ddce2433d378f154f1ec58d3543ee13ea1a83504",
+        "6750939a0d087e924264e798d0e12429efe7435e231ae70040de42a84fe9a0b4",
+        "846f8234283d947e1f5ca2e0b14f29ba60a81e5f2d0240a39388c406f6d30f09",
+        "e4d9d5f95db9b4ff4a059759f7d78542326148e6904baa1d181b97358a73056d",
+        "391b413bdd1cf8f92e5d5a1ea325315aef33016adf6a9acd6ef8578915047603",
     );
 
     /// The account's signature over an enrolment is no other statement's.
@@ -479,11 +667,114 @@ mod tests {
         let (account, device, enrolment) = enrolled();
         let identity = account.public_keys().identity;
         let (endpoint, author) = (enrolment.endpoint_id(), enrolment.author_id());
-        let fields = signed_fields(&device, &endpoint, &author);
-        let signature = enrolment.to_bytes()[1 + ENROLMENT_KEYS * PUBLIC_KEY_BYTES..]
+        let request = enrolment.request();
+        let fields = account_signed_fields(&request);
+        let signature = enrolment.to_bytes()[ACCOUNT_SIGNATURE_AT..]
             .try_into()
             .expect("64 bytes");
         assert!(SignedStatement::DeviceEnrolment.verify(&identity, &fields, &signature));
         assert!(!SignedStatement::PersonKeys.verify(&identity, &fields, &signature));
+        // And the device's is only its enrolment request.
+        let fields = signed_fields(&device, &endpoint, &author);
+        let signature = request.signature();
+        assert!(DeviceStatement::Enrolment.verify(&device.signing, &fields, &signature));
+        assert!(!DeviceStatement::FleetRecord.verify(&device.signing, &fields, &signature));
+    }
+
+    /// The account identity key alone can't enrol a device's id with keys
+    /// or ids the device didn't sign: not another relay or vault key, not
+    /// another endpoint or author, and not a request some other key signed.
+    #[test]
+    fn the_account_key_alone_cant_name_a_device_s_id() {
+        let (account, _) = AccountKeys::generate().expect("rng");
+        let device = DeviceKeys::generate().expect("rng");
+        let thief = DeviceKeys::generate().expect("rng");
+        let (endpoint, author) = transport_ids();
+        let honest = EnrolmentRequest::sign(&device, endpoint, author);
+        let theirs = thief.public_keys();
+        let substitutions = [
+            DevicePublicKeys {
+                relay: theirs.relay,
+                vault: theirs.vault,
+                ..device.public_keys()
+            },
+            DevicePublicKeys {
+                relay: theirs.relay,
+                ..device.public_keys()
+            },
+        ];
+        let identity = account.public_keys().identity;
+        let mut forgeries: Vec<EnrolmentRequest> = substitutions
+            .into_iter()
+            .map(|keys| EnrolmentRequest {
+                device: keys,
+                ..honest
+            })
+            .collect();
+        let (other_endpoint, other_author) = transport_ids();
+        forgeries.push(EnrolmentRequest {
+            endpoint_id: other_endpoint,
+            ..honest
+        });
+        forgeries.push(EnrolmentRequest {
+            author_id: other_author,
+            ..honest
+        });
+        // Signed, but by the thief's key over the device's id.
+        forgeries.push(EnrolmentRequest::signed_by(
+            thief.sync_keys(),
+            DevicePublicKeys {
+                relay: theirs.relay,
+                vault: theirs.vault,
+                ..device.public_keys()
+            },
+            other_endpoint,
+            other_author,
+        ));
+        for (index, forged) in forgeries.into_iter().enumerate() {
+            assert_eq!(
+                EnrolmentRequest::open(
+                    forged.device,
+                    forged.endpoint_id,
+                    forged.author_id,
+                    forged.signature
+                ),
+                Err(EnrolmentError::NotSignedByDevice),
+                "case {index}"
+            );
+            assert_eq!(
+                DeviceEnrolment::open(&account_signed(&account, forged).to_bytes(), &identity),
+                Err(EnrolmentError::NotSignedByDevice),
+                "case {index}"
+            );
+        }
+        assert_eq!(
+            EnrolmentRequest::open(
+                honest.device,
+                honest.endpoint_id,
+                honest.author_id,
+                honest.signature
+            ),
+            Ok(honest)
+        );
+    }
+
+    /// Another account identity key enrols the same request: the device's
+    /// signature carries over, so a device kept when the account's keys are
+    /// replaced needs nothing new from it.
+    #[test]
+    fn another_account_signs_the_same_request() {
+        let (account, _, enrolment) = enrolled();
+        let (successor, _) = AccountKeys::generate().expect("rng");
+        let again = DeviceEnrolment::sign(&successor, &enrolment.request()).expect("signs");
+        assert_eq!(again.request(), enrolment.request());
+        assert_eq!(
+            DeviceEnrolment::open(&again.to_bytes(), &successor.public_keys().identity),
+            Ok(again)
+        );
+        assert_eq!(
+            DeviceEnrolment::open(&again.to_bytes(), &account.public_keys().identity),
+            Err(EnrolmentError::NotSignedByAccount)
+        );
     }
 }

@@ -14,12 +14,16 @@
 # ones: `ratchet` derives the new fleet key from the old one; `base` drops
 # the sender's key (HPKE base mode); `nocheck` drops the follower's check;
 # `oldkey` is Lost or Stolen without the recovery code: the replacement
-# counts under the old account key.
+# counts under the old account key; `noself` counts an enrolment on the
+# account's signature alone, without the device's.
 #
 # The lost-* models are Lost or Stolen's world: the attacker holds the old
 # account identity key and everything the lost device held from the start.
 # Under `current` they are the recovery-signed path; a device that reads
-# only an old-key replacement is `oldkey`'s world.
+# only an old-key replacement is `oldkey`'s world. The remover chooses the
+# devices it keeps by id and seals to the keys of an enrolment of that id it
+# reads, which the old account key can sign: the device's own signature on
+# it is what keeps those keys the device's.
 #
 # run.sh refuses a manifest that leaves out a model in removal/ under the
 # fleet transport with the `current` binding, repeats a run, or lists a run
@@ -48,7 +52,13 @@ authenticity  fleet nocheck - false
 
 lost-secrecy       fleet current    - true true true true
 lost-authenticity  fleet current    - true true
-lost-witness       fleet current    - false false false
+lost-witness       fleet current    - false false false false
+
+# Without the device's signature on an enrolment, the old account key alone
+# enrols a remaining device's id with keys of the attacker's, and the
+# remover seals the new fleet key, the new document's capability, the new
+# account identity and the re-keyed keyfile to them.
+lost-secrecy       fleet noself     - false false false false
 
 # What the old-key authority can't do: against a lost device holding the
 # old account key, it signs a replacement of its own, naming a document, key

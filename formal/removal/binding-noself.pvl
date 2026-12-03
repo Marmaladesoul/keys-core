@@ -1,0 +1,23 @@
+(* Weakened: an enrolment counts on the account's signature alone, with no
+   device signature: what the account identity key signs is a device's
+   keys, whoever holds that key. *)
+
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+  successorBound(old, e, c, s, m).
+
+letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
+  kdf(exp(recipient, ephemeral), exp(recipient, sender), exp(g, ephemeral), recipient,
+      exp(g, sender), info).
+
+letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
+  kdf(exp(enc, recipient), exp(sender, recipient), enc, exp(g, recipient), sender, info).
+
+letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).
+
+letfun nextKey(old: bitstring, fresh: bitstring) = fresh.
+
+(* A replacement counts only under the recovery key, never the old account
+   key, which a lost device may hold. *)
+letfun replacementAuthority(recovery: spkey, oldIdentity: spkey) = recovery.
+
+letfun deviceSigned(device: spkey, cert: bitstring, deviceSig: bitstring) = true.

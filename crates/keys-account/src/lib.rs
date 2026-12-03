@@ -34,7 +34,7 @@ pub mod vault_head;
 mod test_support;
 
 pub use add_device::{AddDeviceError, NewDevice, PairingBundle, ThisDevice};
-pub use enrolment::{DeviceEnrolment, EnrolmentError};
+pub use enrolment::{DeviceEnrolment, EnrolmentError, EnrolmentRequest};
 pub use recovery_code::{
     RecoveryCodeError, check_recovery_code, parse_recovery_code, recovery_code,
 };

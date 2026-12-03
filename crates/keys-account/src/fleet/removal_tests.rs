@@ -7,7 +7,7 @@ use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, RecoverySecret};
 
 use super::read::FleetRefused;
 use super::*;
-use crate::enrolment::DeviceEnrolment;
+use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::FleetKind;
 use crate::test_support::usable_ed25519;
 use std::collections::BTreeSet;
@@ -118,9 +118,11 @@ impl Device {
     fn new(account: &AccountKeys) -> Self {
         let keys = DeviceKeys::generate().expect("rng");
         let author = usable_ed25519();
-        let enrolment =
-            DeviceEnrolment::sign(account, keys.public_keys(), usable_ed25519(), author)
-                .expect("usable keys");
+        let enrolment = DeviceEnrolment::sign(
+            account,
+            &EnrolmentRequest::sign(&keys, usable_ed25519(), author),
+        )
+        .expect("usable keys");
         Self {
             keys,
             author,

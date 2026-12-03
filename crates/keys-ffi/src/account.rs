@@ -30,8 +30,8 @@ use std::sync::Arc;
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::vault_head::{CONTENT_HASH_BYTES, VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{
-    DeviceEnrolment, EnrolmentError, HeadIgnored, HeadRefused, RecoveryCodeError, Roster,
-    RosterError, StatementError, VaultHead,
+    DeviceEnrolment, EnrolmentError, EnrolmentRequest, HeadIgnored, HeadRefused, RecoveryCodeError,
+    Roster, RosterError, StatementError, VaultHead,
 };
 use keys_pairing as kp;
 use zeroize::Zeroizing;
@@ -60,6 +60,10 @@ pub enum AccountFfiError {
     /// The enrolment isn't signed by the account it was checked against.
     #[error("the enrolment isn't signed by this account")]
     EnrolmentNotSignedByAccount,
+    /// The enrolment carries no request of the device it enrols: the
+    /// account identity key alone naming a device's id.
+    #[error("the enrolment isn't signed by the device it enrols")]
+    EnrolmentNotSignedByDevice,
     /// The enrolment names a key that can't be used.
     #[error("the enrolment names a key that can't be used")]
     EnrolmentUnusableKey,
@@ -240,6 +244,7 @@ impl From<EnrolmentError> for AccountFfiError {
         match error {
             EnrolmentError::Malformed => Self::EnrolmentMalformed,
             EnrolmentError::NotSignedByAccount => Self::EnrolmentNotSignedByAccount,
+            EnrolmentError::NotSignedByDevice => Self::EnrolmentNotSignedByDevice,
             EnrolmentError::UnusableKey => Self::EnrolmentUnusableKey,
         }
     }
@@ -309,9 +314,13 @@ impl PairingAccountKeys {
         keys_account::check_recovery_code(&typed, &self.inner.recovery_public_key()).into()
     }
 
-    /// Enrols a device into this account: the signed statement for its
+    /// Enrols `device` into this account: the signed statement for its
     /// roster entry, over its public keys, its transport endpoint id and its
-    /// document author id.
+    /// document author id. The device signs them first (its enrolment
+    /// request), so this takes its private keys: an account enrols only a
+    /// device whose keys are at hand, such as this one when it makes the
+    /// account. Another device joins by pairing
+    /// ([`PairingSession::send_bundle`](crate::PairingSession::send_bundle)).
     ///
     /// Enrol a device's keys once. Enrolments carry no sequence, so a second
     /// enrolment sharing the device's signing key, endpoint id or author id
@@ -322,22 +331,18 @@ impl PairingAccountKeys {
     /// enrol it with a new signing key, endpoint and author.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidKeyLength`] for a key or id that isn't 32
-    /// bytes; [`AccountFfiError::EnrolmentUnusableKey`] if the device's keys
-    /// can't be used.
+    /// [`AccountFfiError::InvalidKeyLength`] for an id that isn't 32 bytes;
+    /// [`AccountFfiError::EnrolmentUnusableKey`] if the device's keys can't
+    /// be used.
     pub fn enrol_device(
         &self,
-        device: PairingDevicePublicKeys,
+        device: Arc<PairingDeviceKeys>,
         endpoint_id: Vec<u8>,
         author_id: Vec<u8>,
     ) -> Result<Vec<u8>, AccountFfiError> {
-        let device = device.to_core(|| AccountFfiError::InvalidKeyLength)?;
-        let enrolment = DeviceEnrolment::sign(
-            &self.inner,
-            device,
-            key32(&endpoint_id)?,
-            key32(&author_id)?,
-        )?;
+        let request =
+            EnrolmentRequest::sign(&device.inner, key32(&endpoint_id)?, key32(&author_id)?);
+        let enrolment = DeviceEnrolment::sign(&self.inner, &request)?;
         Ok(enrolment.to_bytes().to_vec())
     }
 }
@@ -400,6 +405,25 @@ pub fn read_recovery_code(typed: String) -> RecoveryCodeCheck {
 
 #[uniffi::export]
 impl PairingDeviceKeys {
+    /// Reads a device's key set back from the stored forms of its two
+    /// halves ([`PairingDeviceKeys::sync_stored_form`],
+    /// [`PairingDeviceKeys::vault_stored_form`]). The caller still owns, and
+    /// should wipe, both.
+    ///
+    /// # Errors
+    /// [`AccountFfiError`] if either isn't the stored form it should be.
+    #[uniffi::constructor]
+    pub fn from_stored(sync: Vec<u8>, vault: Vec<u8>) -> Result<Arc<Self>, AccountFfiError> {
+        let sync = Zeroizing::new(sync);
+        let vault = Zeroizing::new(vault);
+        Ok(Arc::new(Self {
+            inner: kp::DeviceKeys::from_parts(
+                kp::DeviceSyncKeys::from_stored(&sync)?,
+                kp::DeviceVaultKey::from_stored(&vault)?,
+            ),
+        }))
+    }
+
     /// The stored form of the signing and relay keys, for secure storage
     /// readable after the device's first unlock, device-only. A secret:
     /// don't log it.

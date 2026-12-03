@@ -51,6 +51,9 @@ fun hash(bitstring): bitstring.
    gives no ticket. *)
 fun writeTicket(bitstring): bitstring [data].
 fun docOf(bitstring): bitstring.
+(* An enrolment's fields: the device's id (its signing key), relay key and
+   vault key. The device signs them (its enrolment request), and the
+   account identity key signs them with the device's signature. *)
 fun enrolment(spkey, G, G): bitstring [data].
 fun tombstone(spkey): bitstring [data].
 (* The account's successor: the document it leaves, the new fleet epoch

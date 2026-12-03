@@ -4,12 +4,14 @@
 # device one of the account's.
 #
 # Holding an account document's secret is not enough to add a device: a
-# roster entry counts only with the account identity key's signature over
-# the device's public keys, its endpoint id and its author id. So the
-# enrolment checks out against its own account and no other, a changed bit
-# in any key or in the signature is refused (a changed version byte is
-# refused as malformed instead), it can't be cut short or padded, and the
-# account won't sign for keys that can't be used.
+# roster entry counts only with the device's own signature over its public
+# keys, its endpoint id and its author id (its enrolment request), and the
+# account identity key's over all of it. So the enrolment checks out against
+# its own account and no other, a changed bit in any key or either
+# signature is refused (a changed version byte is refused as malformed
+# instead), it can't be cut short or padded, an enrolment of the format
+# from before devices signed is refused, and the account won't sign for
+# keys that can't be used.
 
 set -euo pipefail
 source "$(dirname "$0")/account-common.inc"
@@ -36,7 +38,7 @@ AUTHOR="$(field "device id")"
 run account-enrol "$WORK/account" --device "$WORK/new" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/enrolment"
 expect "enrolment: signed"
-[ "$(wc -c <"$WORK/enrolment" | tr -d ' ')" = 225 ] || { echo "FAIL: enrolment is not 225 bytes"; exit 1; }
+[ "$(wc -c <"$WORK/enrolment" | tr -d ' ')" = 289 ] || { echo "FAIL: enrolment is not 289 bytes"; exit 1; }
 
 # It checks out against its account and says what it certifies.
 run account-open-enrolment "$WORK/enrolment" --identity "$IDENTITY"
@@ -52,9 +54,10 @@ expect "device author $AUTHOR"
 run account-open-enrolment "$WORK/enrolment" --identity "$STRANGER"
 expect "refused: enrolment enrolment-not-signed-by-account"
 
-# The signature covers each key and is itself checked: a flipped byte at
-# the start and end of each field is refused.
-for offset in 1 32 33 65 97 129 161 192 193 224; do
+# The account's signature covers each key and the device's signature, and
+# is itself checked: a flipped byte at the start and end of each field is
+# refused.
+for offset in 1 32 33 64 65 96 97 128 129 160 161 224 225 288; do
     cp "$WORK/enrolment" "$WORK/altered"
     flip "$WORK/altered" "$offset"
     run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
@@ -64,10 +67,16 @@ done
 cp "$WORK/enrolment" "$WORK/altered"; flip "$WORK/altered" 0
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
-cp "$WORK/enrolment" "$WORK/altered"; truncate_to "$WORK/altered" 224
+cp "$WORK/enrolment" "$WORK/altered"; truncate_to "$WORK/altered" 288
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
 { cat "$WORK/enrolment"; printf '\0'; } >"$WORK/altered"
+run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
+expect "refused: enrolment enrolment-malformed"
+# The format from before devices signed: version 1, the keys and the
+# account's signature, 225 bytes. A device enrolled that way pairs again.
+{ printf '\001'; tail -c +2 "$WORK/enrolment" | head -c 160; tail -c 64 "$WORK/enrolment"; } >"$WORK/altered"
+[ "$(wc -c <"$WORK/altered" | tr -d ' ')" = 225 ] || { echo "FAIL: the old form is not 225 bytes"; exit 1; }
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
 
@@ -93,6 +102,6 @@ rm -rf "$WORK/swapped" && cp -R "$WORK/new" "$WORK/swapped"
 cp "$WORK/new/device-vault.keys" "$WORK/swapped/device-sync.keys"
 run account-enrol "$WORK/account" --device "$WORK/swapped" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/unusable"
-expect "refused: device-sync.keys stored-keys-wrong-kind"
+expect "refused: device-keys stored-keys-wrong-kind"
 
-echo "PASS: an enrolment checks out only against its own account, every key and the signature are covered, other shapes and unusable keys are refused"
+echo "PASS: an enrolment checks out only against its own account, every key and both signatures are covered, other shapes, the unsigned-by-device format and unusable keys are refused"

@@ -62,7 +62,7 @@ pub fn create(dir: &Path, endpoint: &str, author: &str) -> Result<()> {
     let enrolment =
         account
             .keys
-            .enrol_device(device.public_keys(), endpoint.to_vec(), author.to_vec())?;
+            .enrol_device(device.clone(), endpoint.to_vec(), author.to_vec())?;
     write_secret(dir, ENROLMENT_FILE, &enrolment)?;
     print_account(&account.keys);
     let public = device.public_keys();
@@ -153,24 +153,15 @@ pub fn enrol(
             return Ok(());
         }
     };
-    let sync = match DeviceSyncKeys::from_stored(read(device_dir, DEVICE_SYNC_FILE)?) {
-        Ok(sync) => sync,
+    let device = match PairingDeviceKeys::from_stored(
+        read(device_dir, DEVICE_SYNC_FILE)?,
+        read(device_dir, DEVICE_VAULT_FILE)?,
+    ) {
+        Ok(device) => device,
         Err(error) => {
-            refused(DEVICE_SYNC_FILE, &error);
+            refused("device-keys", &error);
             return Ok(());
         }
-    };
-    let vault = match DeviceVaultKey::from_stored(read(device_dir, DEVICE_VAULT_FILE)?) {
-        Ok(vault) => vault,
-        Err(error) => {
-            refused(DEVICE_VAULT_FILE, &error);
-            return Ok(());
-        }
-    };
-    let device = keys_ffi::PairingDevicePublicKeys {
-        signing: sync.signing_public_key(),
-        relay: sync.relay_public_key(),
-        vault: vault.public_key(),
     };
     match account.enrol_device(device, endpoint.to_vec(), author.to_vec()) {
         Ok(enrolment) => {
