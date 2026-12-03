@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common::index::{
-    KEYFILE_KEY, index_request, indexed, naming, once_read, take_part_request, taken, with_keyfile,
+    KEYFILE_KEY, index_alone, index_named, indexed, naming, once_read, take_part_request, taken,
+    with_keyfile,
 };
 use common::{
     Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol, lock, made_doc,
@@ -55,12 +56,8 @@ fn removing_b(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
 async fn indexed_on_both(p: &Pair, v: &VaultId) -> (DocId, FleetVaultId) {
     let doc = syncing(p, v, None).await;
     with_keyfile(p);
-    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(p, v)))
-        .await
-        .expect("indexed");
-    for peer in [&p.a, &p.b] {
-        naming(peer, v, doc, fleet_vault).await;
-    }
+    let fleet_vault = index_alone(p, v, doc).await;
+    naming(&p.b, v, doc, fleet_vault).await;
     until("b to read the vault indexed", || {
         indexed(&p.b, fleet_vault).is_some()
     })
@@ -500,17 +497,7 @@ async fn the_remover_takes_up_its_rekey_and_takes_part_again_in_what_it_kept() {
             },
         ]
     };
-    p.a.service
-        .set_desired(list(rekeyed_doc, None))
-        .await
-        .expect("desired");
-    let kept_vault = once_read(|| p.a.service.index_vault(index_request(&p, &kept)))
-        .await
-        .expect("indexed");
-    p.a.service
-        .set_desired(list(rekeyed_doc, Some(kept_vault)))
-        .await
-        .expect("desired");
+    let kept_vault = index_named(&p, &kept, list(rekeyed_doc, None)).await;
     let a_takes_part = || {
         p.a.service.take_part(TakePart {
             vault_key: p.da.vault_key(),

@@ -5,14 +5,15 @@
 mod common;
 
 use common::index::{
-    KEYFILE_KEY, index_request, indexed, naming, once_read, take_part_request, taken, with_keyfile,
+    KEYFILE_KEY, index_alone, index_named, index_request, indexed, naming, once_read,
+    take_part_request, taken, with_keyfile,
 };
 use common::{FakeNet, SETTLE, also_syncing, pair, syncing, tunables, until, vault, wanted};
 use keys_account::fleet::{IndexRefused, MemberState, VaultId as FleetVaultId};
 use keys_pairing::AccountKeys;
 use keys_sync::{
-    IndexVault, IndexVaultError, IndexedVault, KeyError, TakePart, TakenPart, VaultId,
-    VaultSyncWanted, VerbError,
+    IndexOutcome, IndexVault, IndexVaultError, IndexedVault, KeyError, TakePart, TakenPart,
+    VaultId, VaultSyncWanted, VerbError,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -23,9 +24,24 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
     let doc = syncing(&p, &v, None).await;
     with_keyfile(&p);
 
-    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
-        .await
-        .expect("indexed");
+    // Nothing is written until a's list names the vault by the id the
+    // first ask gives; the second writes under it.
+    let written = net.hashes_by(p.fleet, p.da.author);
+    let Ok(IndexOutcome::ToName(given)) =
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
+    else {
+        panic!("an id to name");
+    };
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(net.hashes_by(p.fleet, p.da.author), written);
+    // Named by the id it minted, the vault is indexed under that id: the
+    // second ask takes it from the list, never minting another.
+    naming(&p.a, &v, doc, given).await;
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Ok(IndexOutcome::Indexed(given))
+    );
+    let fleet_vault = given;
     let (a_id, b_id) = (p.da.id().0, p.db.id().0);
     until("both to read the vault indexed, a ready", || {
         [&p.a, &p.b].iter().all(|peer| {
@@ -45,11 +61,21 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
         .expect("a's holding");
     assert!(holding.own_head.is_some());
 
-    // Indexing again, with the id kept or not, is the same vault.
+    // Indexing again is the same vault, and so is the id given to a list
+    // that doesn't name it.
     assert_eq!(
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
-        Ok(fleet_vault)
+        Ok(IndexOutcome::Indexed(fleet_vault))
     );
+    p.a.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("unnamed");
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Ok(IndexOutcome::ToName(fleet_vault))
+    );
+    naming(&p.a, &v, doc, fleet_vault).await;
 
     // b, holding it too, is first given its id to name: nothing is
     // written for a vault its list names by no id.
@@ -105,6 +131,8 @@ async fn indexing_is_refused_where_it_would_mislead() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
+    let fleet_vault: FleetVaultId = [0x33; 16];
+    naming(&p.a, &v, doc, fleet_vault).await;
 
     // A vault that opens without a keyfile isn't indexed.
     assert_eq!(
@@ -149,9 +177,10 @@ async fn indexing_is_refused_where_it_would_mislead() {
 
     // Once indexed, the document is that vault's: a list naming the vault
     // by another id is refused.
-    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
-        .await
-        .expect("indexed");
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Ok(IndexOutcome::Indexed(fleet_vault))
+    );
     let other: FleetVaultId = [0xee; 16];
     p.a.service
         .set_desired(vec![VaultSyncWanted {
@@ -191,10 +220,7 @@ async fn a_vault_being_let_go_keeps_its_released_holding() {
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
     with_keyfile(&p);
-    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
-        .await
-        .expect("indexed");
-    naming(&p.a, &v, doc, fleet_vault).await;
+    let fleet_vault = index_alone(&p, &v, doc).await;
     until("b to read the vault indexed", || {
         indexed(&p.b, fleet_vault).is_some()
     })
@@ -253,7 +279,7 @@ async fn a_vault_named_by_its_id_is_found_by_it_beside_another_on_its_document()
     naming(&p.a, &v, doc, named).await;
     assert_eq!(
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
-        Ok(named)
+        Ok(IndexOutcome::Indexed(named))
     );
     // Another vault the account indexes on the same document, listed first.
     let first: FleetVaultId = [0x01; 16];
@@ -293,9 +319,7 @@ async fn taking_part_lists_an_indexed_vault_that_opens_without_a_keyfile_here() 
     let doc = syncing(&p, &v, None).await;
     // Only a's key provider gives the vault a keyfile.
     *p.a.keys.keyfile_key.lock().expect("lock") = Some(KEYFILE_KEY);
-    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
-        .await
-        .expect("indexed");
+    let fleet_vault = index_alone(&p, &v, doc).await;
     until("b to read the vault indexed", || {
         indexed(&p.b, fleet_vault).is_some()
     })
@@ -324,12 +348,17 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
     let v_doc = syncing(&p, &v, None).await;
     let w_doc = also_syncing(&p, &w, &[wanted(&v, Some(v_doc))]).await;
     with_keyfile(&p);
-    let v_id = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
-        .await
-        .expect("v indexed");
-    let w_id = once_read(|| p.a.service.index_vault(index_request(&p, &w)))
-        .await
-        .expect("w indexed");
+    let v_id = index_named(
+        &p,
+        &v,
+        vec![wanted(&v, Some(v_doc)), wanted(&w, Some(w_doc))],
+    )
+    .await;
+    let v_named = VaultSyncWanted {
+        fleet_vault: Some(v_id),
+        ..wanted(&v, Some(v_doc))
+    };
+    let w_id = index_named(&p, &w, vec![v_named, wanted(&w, Some(w_doc))]).await;
     until("b to read both vaults indexed", || {
         indexed(&p.b, v_id).is_some() && indexed(&p.b, w_id).is_some()
     })
@@ -434,6 +463,7 @@ async fn a_vault_renamed_while_its_ticket_is_fetched_is_left_alone() {
     let other: FleetVaultId = [0xee; 16];
 
     // Indexing: the list names the vault by another id meanwhile.
+    naming(&p.a, &v, doc, [0xcc; 16]).await;
     hang(true);
     let indexing = p.a.service.index_vault(index_request(&p, &v));
     let renaming = async {
@@ -451,10 +481,11 @@ async fn a_vault_renamed_while_its_ticket_is_fetched_is_left_alone() {
     assert_eq!(read.view.vaults, Vec::new());
 
     // Taking part: indexed under the id the list names, then renamed.
-    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
-        .await
-        .expect("indexed");
-    assert_eq!(fleet_vault, other);
+    let fleet_vault = other;
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Ok(IndexOutcome::Indexed(fleet_vault))
+    );
     assert_eq!(
         once_read(|| p.a.service.take_part(own_take_part())).await,
         Ok(taken(vec![IndexedVault {

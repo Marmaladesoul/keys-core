@@ -60,10 +60,10 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetMemberState, PairingAccountKeys, SyncActivity, SyncDirs,
-    SyncIdentityError, SyncIdentityStore, SyncNodeStatus, SyncPhase, SyncPublishStatus,
-    SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
-    SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
-    VaultSyncStatus,
+    SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncNodeStatus, SyncPhase,
+    SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
+    SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
+    SyncVerbError, VaultSyncStatus,
 };
 
 use crate::Session;
@@ -469,7 +469,9 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
         }
         tokio::time::sleep(SYNC_POLL).await;
     }
-    let fleet_vault = loop {
+    // The vault is named by the id the first ask gives, and the next ask
+    // indexes it under that id.
+    loop {
         match service
             .index_vault(
                 VAULT_ID.to_owned(),
@@ -478,14 +480,22 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
             )
             .await
         {
-            Ok(fleet_vault) => break fleet_vault,
+            Ok(SyncIndexOutcome::Indexed { fleet_vault_id }) => {
+                name(serve, service, &fleet_vault_id).await?;
+                break;
+            }
+            Ok(SyncIndexOutcome::ToName { fleet_vault_id }) => {
+                if tokio::time::Instant::now() >= deadline {
+                    bail!("the vault was never indexed under the id it was given");
+                }
+                name(serve, service, &fleet_vault_id).await?;
+            }
             Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(SYNC_POLL).await;
             }
             Err(error) => bail!("indexing refused ({error:?})"),
         }
-    };
-    name(serve, service, &fleet_vault).await?;
+    }
     println!("serve: vault indexed");
     Ok(())
 }

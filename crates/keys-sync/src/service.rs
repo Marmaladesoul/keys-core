@@ -24,7 +24,7 @@ use keys_account::fleet::VaultId as FleetVaultId;
 use crate::fleet::{AccountConfig, AccountStatus};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
-use crate::index::{IndexVault, IndexVaultError, TakePart, TakenPart};
+use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
 use crate::rekey::{RekeyRefused, RekeyedVault};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{FleetMove, RemoveDevice, RemoveDeviceError};
@@ -506,11 +506,12 @@ impl<B: TransportBinder> SyncService<B> {
     /// syncs it on, and this device seals itself the vault's secrets (the
     /// document's write ticket, and the key of the keyfile the vault opens
     /// with, from [`crate::VaultKeyProvider::keyfile_key`]) and writes its
-    /// holding. Returns the vault's id in the account: keep it
-    /// beside the vault, then name it in the list
-    /// ([`VaultSyncWanted::fleet_vault`]). The id is the list's if it names
-    /// one, else the index's for the vault's document if it has one, else
-    /// a new one.
+    /// holding, under the id in the account the list names the vault by
+    /// ([`IndexOutcome::Indexed`]). Where the list names none, nothing is
+    /// written: it returns the id to name ([`IndexOutcome::ToName`]), the
+    /// index's for the vault's document if it has one, else a new one. Keep
+    /// it beside the vault, name it in the list
+    /// ([`VaultSyncWanted::fleet_vault`]), and index again.
     ///
     /// On an error, ask again: indexing again finishes what was written.
     ///
@@ -528,7 +529,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::Superseded`] (the vault moved meanwhile),
     /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`], or a
     /// write's.
-    pub async fn index_vault(&self, request: IndexVault) -> Result<FleetVaultId, IndexVaultError> {
+    pub async fn index_vault(&self, request: IndexVault) -> Result<IndexOutcome, IndexVaultError> {
         let (reply, answer) = oneshot::channel();
         self.inputs
             .send(Input::IndexVault {

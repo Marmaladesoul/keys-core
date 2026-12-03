@@ -3,9 +3,11 @@
 //! **Indexing** ([`SyncService::index_vault`]) is a user-present act on one
 //! device, for a vault this device syncs: the account signs the vault's
 //! first epoch on its document, and this device seals itself the vault's
-//! secrets and says what it holds. It returns the vault's id in the
-//! account: keep it beside the vault (it is the same on every device), then
-//! name it in the list ([`crate::SyncVaultWanted::fleet_vault_id`]). From
+//! secrets and says what it holds. It does so only for a vault the list
+//! names by its id in the account: for one it names by none it writes
+//! nothing and gives the id (the same on every device) to keep beside the
+//! vault and name in the list ([`crate::SyncVaultWanted::fleet_vault_id`])
+//! before indexing again. From
 //! then on the vault is the account's: removing this device re-keys it, and
 //! a device letting it go says so ([`SyncService::release_and_remove`]).
 //!
@@ -112,6 +114,20 @@ pub struct SyncIndexedVault {
     pub fleet_vault_id: Vec<u8>,
 }
 
+/// What indexing a vault did ([`SyncService::index_vault`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncIndexOutcome {
+    /// The vault is indexed by this id, the one the list names it by.
+    Indexed { fleet_vault_id: Vec<u8> },
+    /// The list names the vault by no id: nothing was written. Keep this id
+    /// beside the vault, name it in the list
+    /// ([`crate::SyncVaultWanted::fleet_vault_id`]), then call
+    /// [`SyncService::index_vault`] again, which writes under it. Only a
+    /// vault the list names by its id is indexed, as only that one stops
+    /// publishing to a document a re-key moves it off.
+    ToName { fleet_vault_id: Vec<u8> },
+}
+
 /// What taking part did ([`SyncService::take_part`]).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SyncTakenPart {
@@ -149,9 +165,12 @@ impl SyncService {
     /// the account's vault index, with the key of the keyfile it opens with
     /// sealed to this device. A user-present act: `account`
     /// and `my_key` are the account's keys and this device's vault key.
-    /// Returns the vault's id in the account: the one the list names, else
-    /// the index's for the vault's document, else a new one. Keep it beside
-    /// the vault, then name it in the list.
+    /// It writes under the id in the account the list names the vault by
+    /// ([`SyncIndexOutcome::Indexed`]). Where the list names none, nothing
+    /// is written: it returns the id to name
+    /// ([`SyncIndexOutcome::ToName`]), the index's for the vault's document
+    /// if it has one, else a new one. Keep it beside the vault, name it in
+    /// the list, and call this again.
     ///
     /// On an error, ask again: indexing again finishes what was written.
     ///
@@ -174,13 +193,20 @@ impl SyncService {
         vault_id: String,
         account: Arc<PairingAccountKeys>,
         my_key: Arc<DeviceVaultKey>,
-    ) -> Result<Vec<u8>, SyncVerbError> {
+    ) -> Result<SyncIndexOutcome, SyncVerbError> {
         let request = ks::IndexVault {
             vault: self::vault_id(vault_id)?,
             account: Arc::clone(&account.inner),
             vault_key: my_key.shared(),
         };
-        Ok(self.inner.index_vault(request).await?.to_vec())
+        Ok(match self.inner.index_vault(request).await? {
+            ks::IndexOutcome::Indexed(id) => SyncIndexOutcome::Indexed {
+                fleet_vault_id: id.to_vec(),
+            },
+            ks::IndexOutcome::ToName(id) => SyncIndexOutcome::ToName {
+                fleet_vault_id: id.to_vec(),
+            },
+        })
     }
 
     /// This device takes its part in each vault the list syncs that the

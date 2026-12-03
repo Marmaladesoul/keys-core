@@ -111,7 +111,7 @@ pub use removal::{
 pub use sync_account::{
     SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,
 };
-pub use sync_index::{SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
+pub use sync_index::{SyncIndexOutcome, SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
 pub use sync_rekey::SyncRekeyRefused;
 pub use sync_service::{
     SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,

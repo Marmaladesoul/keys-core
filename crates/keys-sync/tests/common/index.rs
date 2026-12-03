@@ -3,8 +3,8 @@
 
 use keys_account::fleet::{FleetVault, VaultId as FleetVaultId};
 use keys_sync::{
-    IndexVault, IndexVaultError, IndexedVault, RemoveDeviceError, TakePart, TakenPart, VaultId,
-    VaultSyncWanted, VerbError,
+    DocId, IndexOutcome, IndexVault, IndexVaultError, IndexedVault, RemoveDeviceError, TakePart,
+    TakenPart, VaultId, VaultSyncWanted, VerbError,
 };
 
 use super::{Pair, Peer, SETTLE, WAIT_LIMIT, wanted};
@@ -16,6 +16,41 @@ pub fn index_request(p: &Pair, v: &VaultId) -> IndexVault {
         account: p.account.keys(),
         vault_key: p.da.vault_key(),
     }
+}
+
+/// Indexes `v` on a as a client does: the first ask writes nothing and
+/// gives the id to name; a names `v` by it in `list` (its whole list, `v`'s
+/// entry among it), and the second ask indexes under that same id.
+pub async fn index_named(p: &Pair, v: &VaultId, list: Vec<VaultSyncWanted>) -> FleetVaultId {
+    let Ok(IndexOutcome::ToName(id)) =
+        once_read(|| p.a.service.index_vault(index_request(p, v))).await
+    else {
+        panic!("indexing a vault the list names by no id gives an id to name");
+    };
+    let named = list
+        .into_iter()
+        .map(|wanted| {
+            if wanted.vault == *v {
+                VaultSyncWanted {
+                    fleet_vault: Some(id),
+                    ..wanted
+                }
+            } else {
+                wanted
+            }
+        })
+        .collect();
+    p.a.service.set_desired(named).await.expect("named");
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(p, v))).await,
+        Ok(IndexOutcome::Indexed(id))
+    );
+    id
+}
+
+/// [`index_named`] for a list syncing only `v`, on `doc`.
+pub async fn index_alone(p: &Pair, v: &VaultId, doc: DocId) -> FleetVaultId {
+    index_named(p, v, vec![wanted(v, Some(doc))]).await
 }
 
 pub fn take_part_request(p: &Pair) -> TakePart {

@@ -20,11 +20,13 @@ use super::{Actor, Input, Reply, SealedFleetWrite, answer};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{KeyError, VaultKeyProvider};
 use crate::ids::{DocId, VaultId};
-use crate::index::{IndexVault, IndexVaultError, IndexedVault, KeyfileKey, TakePart, TakenPart};
+use crate::index::{
+    IndexOutcome, IndexVault, IndexVaultError, IndexedVault, KeyfileKey, TakePart, TakenPart,
+};
 use crate::service::VerbError;
 use crate::transport::{Transport, TransportBinder};
 
-pub(super) type IndexReply = oneshot::Sender<Result<FleetVaultId, IndexVaultError>>;
+pub(super) type IndexReply = oneshot::Sender<Result<IndexOutcome, IndexVaultError>>;
 
 /// A held vault to take part in: the document the list syncs it on, that
 /// document's ticket, and the vault's keyfile key.
@@ -43,18 +45,26 @@ impl<B: TransportBinder> Actor<B> {
             .index_asked(&request.vault)
             .and_then(|(transport, doc)| {
                 let read = self.read_to_move_from()?;
+                // A vault the list names by no id is given one to name
+                // first, and nothing is written: only a vault named by its
+                // id stops publishing to a document a re-key moves it off.
+                // Named, the next ask writes under the id the list names.
                 let fleet_vault = match self.wanted_fleet_vault(&request.vault) {
-                    Some(fleet_vault) => fleet_vault,
+                    Some(fleet_vault) => Ok(fleet_vault),
                     None => match indexed_as(&read, doc) {
-                        Some(fleet_vault) => fleet_vault,
+                        Some(fleet_vault) => Err(fleet_vault),
                         // The RNG failing is also what fails a seal.
-                        None => keys_pairing::random_id().map_err(|_| VerbError::Unsealable)?,
+                        None => Err(keys_pairing::random_id().map_err(|_| VerbError::Unsealable)?),
                     },
                 };
                 Ok((transport, doc, fleet_vault))
             });
         let (transport, doc, fleet_vault) = match asked {
-            Ok(asked) => asked,
+            Ok((transport, doc, Ok(fleet_vault))) => (transport, doc, fleet_vault),
+            Ok((_, _, Err(to_name))) => {
+                let _ = reply.send(Ok(IndexOutcome::ToName(to_name)));
+                return;
+            }
             Err(e) => {
                 let _ = reply.send(Err(e.into()));
                 return;
@@ -109,12 +119,9 @@ impl<B: TransportBinder> Actor<B> {
     ) {
         let planned = (|| {
             let (transport, now_on) = self.index_asked(&request.vault)?;
-            // The vault moved, or the list now names it by another id.
-            if now_on != doc
-                || self
-                    .wanted_fleet_vault(&request.vault)
-                    .is_some_and(|named| named != fleet_vault)
-            {
+            // The vault moved, or the list now names it by another id, or
+            // by none.
+            if now_on != doc || self.wanted_fleet_vault(&request.vault) != Some(fleet_vault) {
                 return Err(VerbError::Superseded.into());
             }
             if self.release_in_flight(&fleet_vault) {
@@ -143,7 +150,11 @@ impl<B: TransportBinder> Actor<B> {
             Ok((transport, writes)) => {
                 tokio::spawn(async move {
                     let written = put_all(&transport, writes).await;
-                    let _ = reply.send(written.map(|()| fleet_vault).map_err(Into::into));
+                    let _ = reply.send(
+                        written
+                            .map(|()| IndexOutcome::Indexed(fleet_vault))
+                            .map_err(Into::into),
+                    );
                 });
             }
             Err(e) => {
