@@ -83,6 +83,7 @@ async fn off_leaves_the_doc_and_on_reopens_it() {
     a.service
         .set_desired(vec![VaultSyncWanted {
             enabled: false,
+            fleet_vault: None,
             ..wanted(&v, Some(doc))
         }])
         .await
@@ -560,6 +561,7 @@ async fn at_the_cap_a_new_list_keeps_the_records_it_wants() {
     for n in 0..MAX_VAULTS - 1 {
         list.push(VaultSyncWanted {
             enabled: false,
+            fleet_vault: None,
             ..wanted(&name(n), Some(doc(n)))
         });
     }

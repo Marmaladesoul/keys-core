@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Peer, config, devices_seen, enrol, fleet_key, tunables, until, vault,
-    wanted,
+    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, pair,
+    syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{FleetRecord, Holding, MemberState};
 use keys_sync::{
@@ -19,74 +19,16 @@ use keys_sync::{
 
 /// The account's id for the test vault.
 const FLEET_VAULT: [u8; 16] = [7; 16];
+/// Another vault's id in the account.
+const OTHER_FLEET_VAULT: [u8; 16] = [8; 16];
 
-/// Two devices of one account, both reading its fleet document.
-struct Pair {
-    account: Account,
-    key: Arc<keys_pairing::FleetKey>,
-    fleet: DocId,
-    da: Arc<Device>,
-    db: Arc<Device>,
-    a: Peer,
-    b: Peer,
-}
-
-async fn pair(net: &FakeNet, tuned: keys_sync::Tunables) -> Pair {
-    let account = Account::new();
-    let (da, db) = (account.device(), account.device());
-    let a = Peer::start_tuned(net, &da, tuned.clone());
-    let b = Peer::start_tuned(net, &db, tuned);
-    for p in [&a, &b] {
-        p.service.set_desired(Vec::new()).await.expect("desired");
+/// What the client wants for `v`: synced on `doc`, named as the test
+/// vault in the account.
+fn named(v: &VaultId, doc: Option<DocId>) -> keys_sync::VaultSyncWanted {
+    keys_sync::VaultSyncWanted {
+        fleet_vault: Some(FLEET_VAULT),
+        ..wanted(v, doc)
     }
-    let key = fleet_key();
-    let fleet = a.service.create_fleet().await.expect("fleet");
-    a.service
-        .set_account(Some(config(&account, &key, fleet)))
-        .await
-        .expect("account");
-    enrol(&a, &da).await;
-    let ticket = a.service.share_fleet().await.expect("ticket");
-    assert_eq!(b.service.join_fleet(ticket).await, Ok(fleet));
-    b.service
-        .set_account(Some(config(&account, &key, fleet)))
-        .await
-        .expect("account");
-    enrol(&b, &db).await;
-    devices_seen(&a, 2).await;
-    devices_seen(&b, 2).await;
-    Pair {
-        account,
-        key,
-        fleet,
-        da,
-        db,
-        a,
-        b,
-    }
-}
-
-/// `v` syncing between both devices on a document a created, each told so
-/// by its client.
-async fn syncing(p: &Pair, v: &VaultId) -> DocId {
-    p.a.files.set(v, b"one");
-    let _engine = p.a.unlock(v).await;
-    let doc = p.a.service.create_doc(v.clone()).await.expect("create");
-    p.a.service
-        .set_desired(vec![wanted(v, Some(doc))])
-        .await
-        .expect("desired");
-    p.a.offers(doc, b"one").await;
-    let ticket = p.a.service.share_ticket(v.clone()).await.expect("ticket");
-    p.b.files.set(v, b"one");
-    let engine_b = p.b.unlock(v).await;
-    p.b.service.join(v.clone(), ticket).await.expect("join");
-    p.b.service
-        .set_desired(vec![wanted(v, Some(doc))])
-        .await
-        .expect("desired");
-    until("b to merge a's copy", || engine_b.ingest_count() == 1).await;
-    doc
 }
 
 /// The account signs `doc` as the test vault's at `epoch`, and both
@@ -141,7 +83,7 @@ async fn a_release_is_heard_before_the_vault_goes() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
 
     assert_eq!(
@@ -179,11 +121,11 @@ async fn a_vault_whose_sync_is_switched_off_can_still_be_let_go() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
     let switched_off = keys_sync::VaultSyncWanted {
         enabled: false,
-        ..wanted(&v, Some(doc))
+        ..named(&v, Some(doc))
     };
     p.a.service
         .set_desired(vec![switched_off])
@@ -206,7 +148,7 @@ async fn nothing_is_removed_until_another_device_holds_the_release() {
     tuned.release_seen_deadline = Duration::from_millis(400);
     let p = pair(&net, tuned).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
 
     // b is gone: nobody can say it holds the release.
@@ -228,7 +170,7 @@ async fn only_another_current_device_holding_the_release_counts() {
     tuned.release_seen_deadline = Duration::from_millis(600);
     let p = pair(&net, tuned).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
     // b is up, so a can ask it, but fetches nothing a writes from now on.
     net.stall_fetches_by(p.da.author);
@@ -269,7 +211,7 @@ async fn holding_an_earlier_release_doesnt_count() {
     tuned.release_seen_deadline = Duration::from_millis(400);
     let p = pair(&net, tuned).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
     net.stall_fetches_by(p.da.author);
     assert_eq!(
@@ -297,7 +239,7 @@ async fn a_waiting_release_keeps_its_place_until_its_account_goes() {
     tuned.release_seen_deadline = Duration::from_secs(5);
     let p = pair(&net, tuned).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
     p.b.service.shutdown().await;
 
@@ -339,7 +281,7 @@ async fn a_caller_that_stops_waiting_keeps_the_vault() {
     tuned.release_seen_deadline = Duration::from_secs(5);
     let p = pair(&net, tuned).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
     net.stall_fetches_by(p.da.author);
 
@@ -385,8 +327,31 @@ async fn a_vault_the_fleet_doesnt_index_or_a_lone_device_is_refused() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     // No epoch names its document: remove is the verb.
+    assert_eq!(
+        p.a.service.release_and_remove(v.clone()).await,
+        Err(VerbError::NotInFleet)
+    );
+    // Nor does one on this document when the client names the vault by
+    // another id in the account.
+    p.a.service
+        .write_fleet(FleetRecord::VaultEpoch(p.account.vault_epoch(
+            OTHER_FLEET_VAULT,
+            doc,
+            1,
+        )))
+        .await
+        .expect("epoch written");
+    until("a to read the other vault's epoch", || {
+        p.a.service.account_status().read.is_some_and(|r| {
+            r.view
+                .vaults
+                .iter()
+                .any(|v| v.vault_id == OTHER_FLEET_VAULT)
+        })
+    })
+    .await;
     assert_eq!(
         p.a.service.release_and_remove(v.clone()).await,
         Err(VerbError::NotInFleet)
@@ -422,7 +387,7 @@ async fn a_vault_the_fleet_doesnt_index_or_a_lone_device_is_refused() {
     let _engine = l.unlock(&lv).await;
     let ldoc = l.service.create_doc(lv.clone()).await.expect("create");
     l.service
-        .set_desired(vec![wanted(&lv, Some(ldoc))])
+        .set_desired(vec![named(&lv, Some(ldoc))])
         .await
         .expect("desired");
     l.service
@@ -453,7 +418,7 @@ async fn a_removal_meanwhile_supersedes_a_release() {
     tuned.release_seen_deadline = Duration::from_secs(5);
     let p = pair(&net, tuned).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     indexed(&p, doc, 1).await;
     p.b.service.shutdown().await;
 
@@ -491,8 +456,12 @@ async fn a_document_the_account_signs_may_be_published_to() {
     net.store(keys_sync::Transport::node_id(&*node), doc);
     p.a.files.set(&v, b"a's");
     let _engine = p.a.unlock(&v).await;
+    let unnamed = keys_sync::VaultSyncWanted {
+        fleet_vault: None,
+        ..named(&v, Some(doc))
+    };
     p.a.service
-        .set_desired(vec![wanted(&v, Some(doc))])
+        .set_desired(vec![unnamed])
         .await
         .expect("desired");
     until("the vault to wait for a merge", || {
@@ -500,8 +469,27 @@ async fn a_document_the_account_signs_may_be_published_to() {
     })
     .await;
 
-    // On the account's word, a publishes.
+    // The account's word counts only for the vault the client names by
+    // its id in the account: not for a vault it names by none, nor by
+    // another vault's.
     indexed(&p, doc, 1).await;
+    for misnamed in [None, Some(OTHER_FLEET_VAULT)] {
+        p.a.service
+            .set_desired(vec![keys_sync::VaultSyncWanted {
+                fleet_vault: misnamed,
+                ..named(&v, Some(doc))
+            }])
+            .await
+            .expect("desired");
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(p.a.status(&v).publish, PublishStatus::AwaitingFirstMerge);
+    }
+
+    // Named as the account's vault, a publishes on the account's word.
+    p.a.service
+        .set_desired(vec![named(&v, Some(doc))])
+        .await
+        .expect("desired");
     p.a.offers(doc, b"a's").await;
     until("a to be current", || {
         p.a.status(&v).publish == PublishStatus::Current
@@ -522,7 +510,7 @@ async fn status_says_what_this_device_has_merged_from_each_device() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
-    let doc = syncing(&p, &v).await;
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     let copy = ContentHash::of(b"one");
     until("a to report its own copy", || {
         p.a.status(&v).own_copy == Some(copy)
@@ -542,7 +530,7 @@ async fn status_says_what_this_device_has_merged_from_each_device() {
         .await
         .expect("account");
     b.service
-        .set_desired(vec![wanted(&v, Some(doc))])
+        .set_desired(vec![named(&v, Some(doc))])
         .await
         .expect("desired");
     let engine_b = b.unlock(&v).await;

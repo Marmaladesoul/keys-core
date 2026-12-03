@@ -28,6 +28,7 @@
 //! setting), the latest sequence wins.
 
 pub mod carried;
+pub mod index;
 pub mod last_copy;
 pub mod lost_or_stolen;
 pub mod people;
@@ -44,6 +45,9 @@ use keys_pairing::fleet_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 
 use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, StatementKind};
 pub use carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
+pub use index::{
+    FIRST_VAULT_EPOCH, Heads, IndexRefused, TakenPart, VaultToIndex, plan_index, plan_take_part,
+};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
 pub use lost_or_stolen::{LostOrStolenPlan, NewAccount, plan_lost_or_stolen};
 pub use people::{

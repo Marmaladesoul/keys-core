@@ -1,0 +1,349 @@
+//! The actor's part in the account's vault index ([`crate::index`]):
+//! indexing a vault this device syncs, and taking its part in the indexed
+//! vaults it holds. Each asks the node for the vault documents' tickets,
+//! then plans from the latest read that holds this device's own fleet
+//! writes, and writes what it planned in order.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use keys_account::DeviceEnrolment;
+use keys_account::fleet::{
+    FleetRead, Heads, HeldVault, IndexRefused, VaultId as FleetVaultId, VaultToIndex, plan_index,
+    plan_take_part,
+};
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+use super::{Actor, Input, Reply, SealedFleetWrite, answer};
+use crate::ids::{DocId, VaultId};
+use crate::index::{IndexVault, IndexVaultError, IndexedVault, TakePart};
+use crate::service::VerbError;
+use crate::transport::{Transport, TransportBinder};
+
+pub(super) type IndexReply = oneshot::Sender<Result<FleetVaultId, IndexVaultError>>;
+
+impl<B: TransportBinder> Actor<B> {
+    /// Indexes a vault; see [`crate::SyncService::index_vault`]. First the
+    /// vault document's ticket, from the node.
+    pub(super) fn index_vault(&mut self, request: IndexVault, reply: IndexReply) {
+        let asked = self
+            .index_asked(&request.vault)
+            .and_then(|(transport, doc)| {
+                let read = self.read_to_move_from()?;
+                let fleet_vault = match self.wanted_fleet_vault(&request.vault) {
+                    Some(fleet_vault) => fleet_vault,
+                    None => match indexed_as(&read, doc) {
+                        Some(fleet_vault) => fleet_vault,
+                        None => keys_pairing::random_id().map_err(|_| VerbError::Unsealable)?,
+                    },
+                };
+                Ok((transport, doc, fleet_vault))
+            });
+        let (transport, doc, fleet_vault) = match asked {
+            Ok(asked) => asked,
+            Err(e) => {
+                let _ = reply.send(Err(e.into()));
+                return;
+            }
+        };
+        let me = self.me.clone();
+        let timeout = self.config.tunables.transport_call_timeout;
+        tokio::spawn(async move {
+            let ticket = match answer(timeout, transport.share_ticket(doc)).await {
+                Ok(ticket) => Zeroizing::new(ticket),
+                Err(e) => {
+                    let _ = reply.send(Err(e.into()));
+                    return;
+                }
+            };
+            Self::send(
+                &me,
+                Input::IndexTicket {
+                    request: Box::new(request),
+                    doc,
+                    fleet_vault,
+                    ticket,
+                    reply,
+                },
+            );
+        });
+    }
+
+    /// Plans the index from the vault document's `ticket` and writes it.
+    pub(super) fn index_ticket(
+        &mut self,
+        request: IndexVault,
+        doc: DocId,
+        fleet_vault: FleetVaultId,
+        ticket: Zeroizing<String>,
+        reply: IndexReply,
+    ) {
+        let planned = (|| {
+            let (transport, now_on) = self.index_asked(&request.vault)?;
+            if now_on != doc {
+                return Err(VerbError::Superseded.into());
+            }
+            let read = self.read_to_move_from()?;
+            let me = self.enrolment_in(&read).ok_or(IndexRefused::NotCurrent)?;
+            let records = plan_index(
+                &read.view,
+                &request.account,
+                &me,
+                &request.vault_key,
+                &VaultToIndex {
+                    vault_id: fleet_vault,
+                    doc_id: doc.0,
+                    ticket: ticket.as_bytes(),
+                    keyfile_key: &request.keyfile_key,
+                },
+                self.heads(&request.vault),
+                |ticket| transport.write_ticket_document(ticket).map(|doc| doc.0),
+            )?;
+            let writes = self.seal_all(&records)?;
+            Ok::<_, IndexVaultError>((transport, writes))
+        })();
+        match planned {
+            Ok((transport, writes)) => {
+                tokio::spawn(async move {
+                    let written = put_all(&transport, writes).await;
+                    let _ = reply.send(written.map(|()| fleet_vault).map_err(Into::into));
+                });
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
+    /// Takes this device's part in the indexed vaults it holds; see
+    /// [`crate::SyncService::take_part`]. First the vault documents'
+    /// tickets, from the node.
+    pub(super) fn take_part(&mut self, request: TakePart, reply: Reply<Vec<IndexedVault>>) {
+        let asked = (|| {
+            let transport = self.fleet_writer()?;
+            let read = self.read_to_move_from()?;
+            let indexed: Vec<(VaultId, DocId)> = request
+                .held
+                .iter()
+                .filter_map(|held| {
+                    let doc = self.synced_doc(&held.vault)?;
+                    self.fleet_vault_of(&read, &held.vault, doc)?;
+                    Some((held.vault.clone(), doc))
+                })
+                .collect();
+            Ok((transport, indexed))
+        })();
+        let (transport, indexed) = match asked {
+            Ok(asked) => asked,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let me = self.me.clone();
+        let timeout = self.config.tunables.transport_call_timeout;
+        tokio::spawn(async move {
+            let mut tickets = Vec::with_capacity(indexed.len());
+            for (vault, doc) in indexed {
+                match answer(timeout, transport.share_ticket(doc)).await {
+                    Ok(ticket) => tickets.push((vault, doc, Zeroizing::new(ticket))),
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                }
+            }
+            Self::send(
+                &me,
+                Input::TakePartTickets {
+                    request: Box::new(request),
+                    tickets,
+                    reply,
+                },
+            );
+        });
+    }
+
+    /// Plans this device's part from the held vaults' `tickets` and writes
+    /// it.
+    pub(super) fn take_part_tickets(
+        &mut self,
+        request: TakePart,
+        tickets: Vec<(VaultId, DocId, Zeroizing<String>)>,
+        reply: Reply<Vec<IndexedVault>>,
+    ) {
+        let planned = (|| {
+            let transport = self.fleet_writer()?;
+            let read = self.read_to_move_from()?;
+            let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
+            // Each held vault still synced on the document its ticket is
+            // for, and indexed there as the list names it.
+            let mut local: BTreeMap<FleetVaultId, VaultId> = BTreeMap::new();
+            let mut held = Vec::new();
+            for (vault, doc, ticket) in &tickets {
+                let Some(keyfile_key) = request
+                    .held
+                    .iter()
+                    .find(|h| &h.vault == vault)
+                    .map(|h| &h.keyfile_key)
+                else {
+                    continue;
+                };
+                let Some(fleet_vault) = self
+                    .fleet_vault_of(&read, vault, *doc)
+                    .filter(|_| self.synced_doc(vault) == Some(*doc))
+                else {
+                    continue;
+                };
+                local.insert(fleet_vault, vault.clone());
+                held.push(HeldVault {
+                    vault_id: fleet_vault,
+                    ticket: ticket.as_bytes(),
+                    keyfile_key,
+                });
+            }
+            let taken = plan_take_part(
+                &read.view,
+                &me,
+                &request.vault_key,
+                &held,
+                |fleet_vault| {
+                    local
+                        .get(fleet_vault)
+                        .map(|vault| self.heads(vault))
+                        .unwrap_or_default()
+                },
+                |ticket| transport.write_ticket_document(ticket).map(|doc| doc.0),
+            )
+            .map_err(|refused| match refused {
+                IndexRefused::NotCurrent => VerbError::NotEnrolled,
+                _ => VerbError::Unsealable,
+            })?;
+            let indexed: Vec<IndexedVault> = held
+                .iter()
+                .filter(|vault| !taken.skipped.contains(&vault.vault_id))
+                .filter_map(|vault| {
+                    local.get(&vault.vault_id).map(|local| IndexedVault {
+                        vault: local.clone(),
+                        fleet_vault: vault.vault_id,
+                    })
+                })
+                .collect();
+            let writes = self.seal_all(&taken.records)?;
+            Ok::<_, VerbError>((transport, writes, indexed))
+        })();
+        match planned {
+            Ok((transport, writes, indexed)) => {
+                tokio::spawn(async move {
+                    let written = put_all(&transport, writes).await;
+                    let _ = reply.send(written.map(|()| indexed));
+                });
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
+    /// The node and the vault's document, if this device can write the
+    /// fleet document now and the client's list syncs `vault` on a
+    /// document the core holds it on.
+    fn index_asked(&self, vault: &VaultId) -> Result<(Arc<B::Transport>, DocId), VerbError> {
+        let transport = self.fleet_writer()?;
+        let doc = self.synced_doc(vault).ok_or(VerbError::NoDoc)?;
+        Ok((transport, doc))
+    }
+
+    /// The node, if this device can write to the fleet document now.
+    fn fleet_writer(&self) -> Result<Arc<B::Transport>, VerbError> {
+        if let Some(reason) = self.node_unavailable() {
+            return Err(VerbError::NodeUnavailable(reason));
+        }
+        if let Some(refused) = self.fleet_write_refused() {
+            return Err(refused);
+        }
+        self.account.as_ref().ok_or(VerbError::NoAccount)?;
+        let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        Ok(transport)
+    }
+
+    /// The document the client's list syncs `vault` on, if the core holds
+    /// it there.
+    fn synced_doc(&self, vault: &VaultId) -> Option<DocId> {
+        self.wanted_doc(vault)
+            .filter(|doc| self.state.vaults.get(vault).and_then(|r| r.doc) == Some(*doc))
+    }
+
+    /// The id in the account of the vault `read` indexes on `doc`, if the
+    /// client's list names `vault` by it or names it by none.
+    fn fleet_vault_of(
+        &self,
+        read: &FleetRead,
+        vault: &VaultId,
+        doc: DocId,
+    ) -> Option<FleetVaultId> {
+        let indexed = indexed_as(read, doc)?;
+        self.wanted_fleet_vault(vault)
+            .is_none_or(|named| named == indexed)
+            .then_some(indexed)
+    }
+
+    /// This device's enrolment, as a current device in `read`.
+    fn enrolment_in(&self, read: &FleetRead) -> Option<DeviceEnrolment> {
+        let (_, device) = self.enrolled()?;
+        let me = device.signing_public_key();
+        read.view
+            .devices
+            .iter()
+            .find(|d| d.enrolment.device_id() == me)
+            .map(|d| d.enrolment)
+    }
+
+    /// What this device has of `vault`'s copies, for its holding: its own
+    /// copy, and what it has merged from each current device in this run
+    /// (nothing claimed while a merge waits for the engine's save).
+    fn heads(&self, vault: &VaultId) -> Heads {
+        let status = self.vault_status(vault);
+        Heads {
+            own: status.own_copy.map(|copy| copy.0),
+            peers: status
+                .merged_copies
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(device, copy)| (device.0, copy.0))
+                .collect(),
+        }
+    }
+
+    /// Seals `records` in order at this device's next sequences.
+    fn seal_all(
+        &mut self,
+        records: &[keys_account::fleet::FleetRecord],
+    ) -> Result<Vec<SealedFleetWrite>, VerbError> {
+        records
+            .iter()
+            .map(|record| self.seal_fleet(record))
+            .collect()
+    }
+}
+
+/// The id in the account of the vault `read` indexes on `doc`, if any.
+fn indexed_as(read: &FleetRead, doc: DocId) -> Option<FleetVaultId> {
+    read.view
+        .vaults
+        .iter()
+        .find(|v| v.doc_id == doc.0)
+        .map(|v| v.vault_id)
+}
+
+/// Writes `writes` in the order they were sealed.
+async fn put_all<T: Transport>(
+    transport: &Arc<T>,
+    writes: Vec<SealedFleetWrite>,
+) -> Result<(), VerbError> {
+    for write in writes {
+        write.put(Arc::clone(transport)).await?;
+    }
+    Ok(())
+}

@@ -224,6 +224,7 @@ async fn s2_a_handed_in_doc_publishes_once_established() {
     me.service
         .set_desired(vec![keys_sync::VaultSyncWanted {
             enabled: false,
+            fleet_vault: None,
             ..wanted(&v, Some(doc))
         }])
         .await

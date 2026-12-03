@@ -84,6 +84,7 @@ pub fn wanted(vault: &VaultId, doc: Option<DocId>) -> VaultSyncWanted {
         vault: vault.clone(),
         doc,
         enabled: true,
+        fleet_vault: None,
     }
 }
 
@@ -1384,4 +1385,77 @@ pub async fn enrol(peer: &Peer, device: &Device) {
         .write_fleet(FleetRecord::Enrolment(device.enrolment))
         .await
         .expect("enrolment written");
+}
+
+/// Two devices of one account, both reading its fleet document.
+pub struct Pair {
+    pub account: Account,
+    pub key: Arc<FleetKey>,
+    pub fleet: DocId,
+    pub da: Arc<Device>,
+    pub db: Arc<Device>,
+    pub a: Peer,
+    pub b: Peer,
+}
+
+pub async fn pair(net: &FakeNet, tuned: Tunables) -> Pair {
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let a = Peer::start_tuned(net, &da, tuned.clone());
+    let b = Peer::start_tuned(net, &db, tuned);
+    for p in [&a, &b] {
+        p.service.set_desired(Vec::new()).await.expect("desired");
+    }
+    let key = fleet_key();
+    let fleet = a.service.create_fleet().await.expect("fleet");
+    a.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&a, &da).await;
+    let ticket = a.service.share_fleet().await.expect("ticket");
+    assert_eq!(b.service.join_fleet(ticket).await, Ok(fleet));
+    b.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    enrol(&b, &db).await;
+    devices_seen(&a, 2).await;
+    devices_seen(&b, 2).await;
+    Pair {
+        account,
+        key,
+        fleet,
+        da,
+        db,
+        a,
+        b,
+    }
+}
+
+/// `v` syncing between both devices on a document a created, each told so
+/// by its client, which names it in the account as `fleet_vault`.
+pub async fn syncing(p: &Pair, v: &VaultId, fleet_vault: Option<[u8; 16]>) -> DocId {
+    let named = |doc| VaultSyncWanted {
+        fleet_vault,
+        ..wanted(v, Some(doc))
+    };
+    p.a.files.set(v, b"one");
+    let _engine = p.a.unlock(v).await;
+    let doc = p.a.service.create_doc(v.clone()).await.expect("create");
+    p.a.service
+        .set_desired(vec![named(doc)])
+        .await
+        .expect("desired");
+    p.a.offers(doc, b"one").await;
+    let ticket = p.a.service.share_ticket(v.clone()).await.expect("ticket");
+    p.b.files.set(v, b"one");
+    let engine_b = p.b.unlock(v).await;
+    p.b.service.join(v.clone(), ticket).await.expect("join");
+    p.b.service
+        .set_desired(vec![named(doc)])
+        .await
+        .expect("desired");
+    until("b to merge a's copy", || engine_b.ingest_count() == 1).await;
+    doc
 }

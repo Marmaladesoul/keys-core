@@ -2949,3 +2949,300 @@ mod vault_secrets {
         }
     }
 }
+
+mod index {
+    use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+
+    use super::*;
+
+    const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
+    /// A ticket that opens as well, but for another document.
+    const OTHER_DOCUMENT_TICKET: &[u8] = b"docaaaaticketforanotherdocument";
+    const OTHER_DOC: [u8; 32] = [0xd9; 32];
+    const KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x5a; KEYFILE_KEY_BYTES];
+    const OTHER_VAULT: VaultId = [0x7b; 16];
+    const HEAD: HeadHash = [0x11; 32];
+
+    /// The document a ticket gives write access to, as the document layer
+    /// would read these stand-ins.
+    fn write_document(ticket: &[u8]) -> Option<[u8; 32]> {
+        match ticket {
+            TICKET => Some(VAULT_DOC),
+            OTHER_DOCUMENT_TICKET => Some(OTHER_DOC),
+            _ => None,
+        }
+    }
+
+    fn to_index(vault_id: VaultId, ticket: &'static [u8]) -> VaultToIndex<'static> {
+        VaultToIndex {
+            vault_id,
+            doc_id: VAULT_DOC,
+            ticket,
+            keyfile_key: &KEYFILE_KEY,
+        }
+    }
+
+    fn held(ticket: &[u8]) -> HeldVault<'_> {
+        HeldVault {
+            vault_id: VAULT,
+            ticket,
+            keyfile_key: &KEYFILE_KEY,
+        }
+    }
+
+    fn plan(fleet: &Fleet, read: &FleetRead) -> Result<Vec<FleetRecord>, IndexRefused> {
+        plan_index(
+            &read.view,
+            &fleet.account,
+            &fleet.alice.enrolment,
+            fleet.alice.keys.vault_key(),
+            &to_index(VAULT, TICKET),
+            Heads::default(),
+            write_document,
+        )
+    }
+
+    /// `records`, written in order by `writer` from `sequence` on, after
+    /// what `read` kept.
+    fn written(
+        fleet: &Fleet,
+        read: &FleetRead,
+        writer: &Device,
+        sequence: u64,
+        records: &[FleetRecord],
+    ) -> FleetRead {
+        let mut entries = read.kept.clone();
+        entries.extend(
+            records
+                .iter()
+                .zip(sequence..)
+                .map(|(record, at)| fleet.own(writer, at, record)),
+        );
+        fleet.read(entries)
+    }
+
+    fn kinds(records: &[FleetRecord]) -> Vec<FleetKind> {
+        records.iter().map(FleetRecord::kind).collect()
+    }
+
+    #[test]
+    fn indexing_signs_the_first_epoch_and_makes_the_indexer_a_member_holding_it() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let records = plan(&fleet, &read).expect("plans");
+        assert_eq!(
+            kinds(&records),
+            [
+                FleetKind::VaultEpoch,
+                FleetKind::VaultSecrets,
+                FleetKind::Holding
+            ]
+        );
+        let read = written(&fleet, &read, &fleet.alice, 2, &records);
+        let vault = &read.view.vaults[0];
+        assert_eq!(
+            (vault.vault_id, vault.doc_id, vault.epoch),
+            (VAULT, VAULT_DOC, FIRST_VAULT_EPOCH)
+        );
+        let alice = fleet.alice.enrolment.device_id();
+        assert_eq!(vault.member_state(&alice), Some(MemberState::Ready));
+        let opened = vault
+            .open_keyfile_key(&read.view.devices, &alice, fleet.alice.keys.vault_key())
+            .expect("opens");
+        assert_eq!(*opened, KEYFILE_KEY);
+        assert_eq!(
+            vault.open_ticket(
+                &read.view.devices,
+                fleet.alice.keys.sync_keys(),
+                write_document
+            ),
+            Some(zeroize::Zeroizing::new(TICKET.to_vec()))
+        );
+        assert!(vault.may_hold(&alice));
+        assert!(!vault.may_hold(&fleet.bob.enrolment.device_id()));
+    }
+
+    #[test]
+    fn indexing_again_plans_only_what_the_read_lacks() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let records = plan(&fleet, &read).expect("plans");
+        let epoch_only = written(&fleet, &read, &fleet.alice, 2, &records[..1]);
+        assert_eq!(
+            kinds(&plan(&fleet, &epoch_only).expect("plans")),
+            [FleetKind::VaultSecrets, FleetKind::Holding]
+        );
+        let whole = written(&fleet, &read, &fleet.alice, 2, &records);
+        assert_eq!(plan(&fleet, &whole), Ok(vec![]));
+    }
+
+    #[test]
+    fn indexing_is_refused_where_it_would_mislead() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let (stranger, _) = AccountKeys::generate().expect("rng");
+        let refused =
+            |account: &AccountKeys, me: &Device, read: &FleetRead, vault: &VaultToIndex<'_>| {
+                plan_index(
+                    &read.view,
+                    account,
+                    &me.enrolment,
+                    me.keys.vault_key(),
+                    vault,
+                    Heads::default(),
+                    write_document,
+                )
+                .expect_err("refused")
+            };
+        let alice = &fleet.alice;
+        assert_eq!(
+            refused(&stranger, alice, &read, &to_index(VAULT, TICKET)),
+            IndexRefused::NotTheAccount
+        );
+        assert_eq!(
+            refused(
+                &fleet.account,
+                alice,
+                &read,
+                &to_index(VAULT, OTHER_DOCUMENT_TICKET)
+            ),
+            IndexRefused::TicketNotForDocument
+        );
+        let outsider = Fleet::device(&fleet.account);
+        assert_eq!(
+            refused(&fleet.account, &outsider, &read, &to_index(VAULT, TICKET)),
+            IndexRefused::NotCurrent
+        );
+        let indexed = written(
+            &fleet,
+            &read,
+            alice,
+            2,
+            &[fleet.epoch(FIRST_VAULT_EPOCH, VAULT_DOC)],
+        );
+        assert_eq!(
+            refused(
+                &fleet.account,
+                alice,
+                &indexed,
+                &to_index(OTHER_VAULT, TICKET)
+            ),
+            IndexRefused::DocIndexedAsAnother(VAULT)
+        );
+        let elsewhere = written(
+            &fleet,
+            &read,
+            alice,
+            2,
+            &[fleet.epoch(FIRST_VAULT_EPOCH, OTHER_DOC)],
+        );
+        assert_eq!(
+            refused(&fleet.account, alice, &elsewhere, &to_index(VAULT, TICKET)),
+            IndexRefused::IndexedElsewhere
+        );
+    }
+
+    #[test]
+    fn a_holder_takes_its_part_once_and_a_removal_of_it_then_rekeys_the_vault() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let indexed = written(
+            &fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &plan(&fleet, &read).expect("plans"),
+        );
+        let bob = fleet.bob.enrolment.device_id();
+        assert!(!indexed.view.vaults[0].may_hold(&bob));
+        let take_part = |read: &FleetRead| {
+            plan_take_part(
+                &read.view,
+                &fleet.bob.enrolment,
+                fleet.bob.keys.vault_key(),
+                &[held(TICKET)],
+                |_| Heads {
+                    own: Some(HEAD),
+                    peers: vec![],
+                },
+                write_document,
+            )
+            .expect("plans")
+        };
+        let taken = take_part(&indexed);
+        assert_eq!(
+            kinds(&taken.records),
+            [FleetKind::VaultSecrets, FleetKind::Holding]
+        );
+        assert_eq!(taken.skipped, Vec::<VaultId>::new());
+        let joined = written(&fleet, &indexed, &fleet.bob, 2, &taken.records);
+        let vault = &joined.view.vaults[0];
+        assert!(vault.may_hold(&bob));
+        let opened = vault
+            .open_keyfile_key(&joined.view.devices, &bob, fleet.bob.keys.vault_key())
+            .expect("opens");
+        assert_eq!(*opened, KEYFILE_KEY);
+        assert_eq!(take_part(&joined).records, Vec::<FleetRecord>::new());
+    }
+
+    #[test]
+    fn a_held_vault_not_indexed_on_its_tickets_document_is_skipped() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let skipped = |read: &FleetRead, ticket: &[u8]| {
+            plan_take_part(
+                &read.view,
+                &fleet.bob.enrolment,
+                fleet.bob.keys.vault_key(),
+                &[held(ticket)],
+                |_| Heads::default(),
+                write_document,
+            )
+            .expect("plans")
+        };
+        let unindexed = skipped(&read, TICKET);
+        assert_eq!(unindexed.records, Vec::<FleetRecord>::new());
+        assert_eq!(unindexed.skipped, [VAULT]);
+        let indexed = written(
+            &fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &plan(&fleet, &read).expect("plans"),
+        );
+        let moved_on = skipped(&indexed, OTHER_DOCUMENT_TICKET);
+        assert_eq!(moved_on.records, Vec::<FleetRecord>::new());
+        assert_eq!(moved_on.skipped, [VAULT]);
+    }
+
+    #[test]
+    fn a_holding_names_peers_other_than_itself_as_many_as_fit() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let alice = fleet.alice.enrolment.device_id();
+        let mut peers: Vec<(DeviceId, HeadHash)> = (0..=MAX_PEER_HEADS)
+            .map(|_| (usable_ed25519(), HEAD))
+            .collect();
+        peers.push((alice, HEAD));
+        let records = plan_index(
+            &read.view,
+            &fleet.account,
+            &fleet.alice.enrolment,
+            fleet.alice.keys.vault_key(),
+            &to_index(VAULT, TICKET),
+            Heads {
+                own: Some(HEAD),
+                peers: peers.clone(),
+            },
+            write_document,
+        )
+        .expect("plans");
+        let Some(FleetRecord::Holding(holding)) = records.last() else {
+            panic!("no holding planned");
+        };
+        assert_eq!(holding.peer_heads.len(), MAX_PEER_HEADS);
+        assert!(holding.peer_heads.iter().all(|(peer, _)| *peer != alice));
+        assert!(holding.peer_heads.is_sorted());
+        assert!(records.last().expect("holding").encode().is_ok());
+    }
+}

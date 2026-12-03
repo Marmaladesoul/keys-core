@@ -17,6 +17,17 @@ pub(crate) fn fill(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
     getrandom::getrandom(bytes)
 }
 
+/// An identifier of `N` bytes from the system random source, unique
+/// without anyone coordinating: a vault's id in its account, say.
+///
+/// # Errors
+/// [`crate::PairingError::Random`] if the system random source fails.
+pub fn random_id<const N: usize>() -> Result<[u8; N], crate::PairingError> {
+    let mut id = [0; N];
+    fill(&mut id).map_err(|_| crate::PairingError::Random)?;
+    Ok(id)
+}
+
 #[cfg(any(test, fuzzing))]
 pub(crate) mod scripted {
     //! A deterministic byte stream for known-answer tests: block `i` is

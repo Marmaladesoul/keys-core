@@ -17,9 +17,12 @@ use crate::actor::{self, Input};
 use crate::board::Board;
 use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, VaultEngine};
+use keys_account::fleet::VaultId as FleetVaultId;
+
 use crate::fleet::{AccountConfig, AccountStatus};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
+use crate::index::{IndexVault, IndexVaultError, IndexedVault, TakePart};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{FleetMove, RemoveDevice, RemoveDeviceError};
 use crate::transport::TransportBinder;
@@ -32,6 +35,11 @@ pub struct VaultSyncWanted {
     pub doc: Option<DocId>,
     /// Whether sync is on.
     pub enabled: bool,
+    /// The vault's id in the account's vault index, once the client has
+    /// one ([`SyncService::index_vault`], [`SyncService::take_part`]). The
+    /// core acts on the index's entry for the vault's document (its
+    /// standing, a release) only when it is this vault's.
+    pub fleet_vault: Option<FleetVaultId>,
 }
 
 /// Something on the platform changed that may let sync make progress.
@@ -470,6 +478,62 @@ impl<B: TransportBinder> SyncService<B> {
             })
             .map_err(|_| VerbError::ShutDown)?;
         answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
+    }
+
+    /// Puts the vault into the account's vault index ([`crate::index`]):
+    /// the account signs its first epoch on the document the client's list
+    /// syncs it on, and this device seals itself the vault's secrets and
+    /// writes its holding. Returns the vault's id in the account: keep it
+    /// beside the vault, then name it in the list
+    /// ([`VaultSyncWanted::fleet_vault`]). The id is the list's if it names
+    /// one, else the index's for the vault's document if it has one, else
+    /// a new one.
+    ///
+    /// On an error, ask again: indexing again finishes what was written.
+    ///
+    /// # Errors
+    /// [`IndexVaultError::Refused`] with the reason (nothing written);
+    /// [`IndexVaultError::Verb`] with [`VerbError::NoDoc`] unless the list
+    /// syncs the vault on a document the core holds it on,
+    /// [`VerbError::FleetUnread`] before a complete read holding this
+    /// device's latest fleet write (ask again), [`VerbError::MoveInFlight`],
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
+    /// [`VerbError::Superseded`] (the vault moved meanwhile),
+    /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`], or a
+    /// write's.
+    pub async fn index_vault(&self, request: IndexVault) -> Result<FleetVaultId, IndexVaultError> {
+        let (reply, answer) = oneshot::channel();
+        self.inputs
+            .send(Input::IndexVault {
+                request: Box::new(request),
+                reply,
+            })
+            .map_err(|_| VerbError::ShutDown)?;
+        answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
+    }
+
+    /// This device takes its part in each indexed vault it holds
+    /// ([`crate::index`]): for each vault in `request.held` that the
+    /// account indexes on the document the client's list syncs it on (as
+    /// the list's fleet id, where it names one), it seals itself the
+    /// vault's secrets at the current epoch, unless it already has, and
+    /// writes its holding, unless it says the same already. Returns each
+    /// such vault with its id in the account, to keep and name as for
+    /// [`Self::index_vault`]; a held vault the account doesn't index there
+    /// is left out. Call it once the app is unlocked.
+    ///
+    /// # Errors
+    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
+    /// [`VerbError::NotEnrolled`] (also if this device isn't a current device),
+    /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`], or a
+    /// write's.
+    pub async fn take_part(&self, request: TakePart) -> Result<Vec<IndexedVault>, VerbError> {
+        self.ask(|reply| Input::TakePart {
+            request: Box::new(request),
+            reply,
+        })
+        .await
     }
 
     /// Forgets the account on this device, which goes back to being a

@@ -296,6 +296,7 @@ async fn n5_to_n8_a_wanted_vault_without_a_session_is_retried() {
             wanted(&v, Some(doc)),
             VaultSyncWanted {
                 enabled: false,
+                fleet_vault: None,
                 ..wanted(&off, Some(off_doc))
             },
         ];
@@ -363,6 +364,7 @@ async fn off_during_a_resume() {
         .service
         .set_desired(vec![VaultSyncWanted {
             enabled: false,
+            fleet_vault: None,
             ..wanted(&rig.v, Some(rig.doc))
         }])
         .await
