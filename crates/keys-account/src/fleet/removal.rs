@@ -241,7 +241,9 @@ pub enum RemovalRefused {
     AnotherDeviceMayHold(VaultId),
     /// The device running the removal may not hold a vault it re-keys, or
     /// isn't among the members it chose for it: it re-keys only a vault it
-    /// holds, and stays a member of it.
+    /// holds, and stays a member of it. A sync service also refuses it for a
+    /// vault it doesn't sync, by the vault's id, on the document the account
+    /// indexes the vault at.
     #[error("the device running the removal doesn't hold a vault it re-keys")]
     NotHeldByRemover(VaultId),
     /// A vault's epoch is already the highest there is (only the account

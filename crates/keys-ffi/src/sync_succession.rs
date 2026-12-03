@@ -156,10 +156,11 @@ pub enum SyncRemovalRefused {
     /// A remaining device may hold a vault to write off.
     AnotherDeviceMayHold { vault_id: Vec<u8> },
     /// This device may not hold a vault it re-keys, isn't among the
-    /// members chosen for it, or doesn't sync it on the document the
-    /// account indexes it at: it hasn't taken the vault's latest re-key up
-    /// yet (take it up first), its sync for the vault is off, or the client
-    /// hasn't given its list of vaults since launch.
+    /// members chosen for it, or doesn't sync it, by its id in the account,
+    /// on the document the account indexes it at: it hasn't taken the
+    /// vault's latest re-key up yet (take it up first), its list doesn't
+    /// name the vault by that id (name it first), its sync for the vault is
+    /// off, or the client hasn't given its list of vaults since launch.
     NotHeldByRemover { vault_id: Vec<u8> },
     /// A vault's move to its new document isn't proven by the document it
     /// is at: this device's copy of that document doesn't sign for it.

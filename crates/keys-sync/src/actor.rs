@@ -2753,10 +2753,12 @@ impl<B: TransportBinder> Actor<B> {
     /// on another document (a re-key moved it on, and `doc` a removed
     /// device may still read gets nothing more). From the latest read,
     /// complete or not: an account-signed epoch elsewhere is enough to
-    /// stop, and every read carries the entries the last one kept, so a
-    /// move seen before a relaunch is seen in the first read after it.
-    /// Until that read, and while no account is named at all, a vault the
-    /// list names an id for waits: there is no read to say it hasn't moved.
+    /// stop. A read that missed entries (the first of a document just
+    /// moved to, before its writers are known, or one over the listing
+    /// cap) may have missed that epoch, so a vault the list names an id for
+    /// publishes on one only where it indexes the vault on `doc`. Until the
+    /// first read, and while no account is named at all, such a vault
+    /// waits: there is no read to say it hasn't moved.
     fn index_says(&self, vault: &VaultId, doc: DocId) -> IndexSays {
         match self
             .account
@@ -2769,6 +2771,13 @@ impl<B: TransportBinder> Actor<B> {
             // The account is moving: the read being left may not say where it
             // keeps the vault now, and a removal may have re-keyed it.
             Some(_) if self.moving_on().is_some() && self.wanted_fleet_vault(vault).is_some() => {
+                IndexSays::Unread
+            }
+            Some((read, _))
+                if self.wanted_fleet_vault(vault).is_some()
+                    && self.complete_read().is_none()
+                    && self.fleet_vault_of(read, vault, doc).is_none() =>
+            {
                 IndexSays::Unread
             }
             None if self.wanted_fleet_vault(vault).is_some() => IndexSays::Unread,

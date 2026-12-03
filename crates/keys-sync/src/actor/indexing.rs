@@ -363,24 +363,21 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Whether this device syncs the account's vault `fleet_vault` on `doc`:
-    /// a vault its client's list names, synced there as its state confirms,
-    /// that `read` indexes as `fleet_vault`.
-    pub(super) fn syncs_fleet_vault_on(
-        &self,
-        read: &FleetRead,
-        fleet_vault: FleetVaultId,
-        doc: DocId,
-    ) -> bool {
+    /// a vault its client's list names by that id, synced there as its
+    /// state confirms. Only a vault named by its id stops publishing to a
+    /// document it moved off and can take a re-key up, so one named by none
+    /// doesn't count.
+    pub(super) fn syncs_fleet_vault_on(&self, fleet_vault: FleetVaultId, doc: DocId) -> bool {
         self.state.vaults.keys().any(|vault| {
-            self.synced_doc(vault) == Some(doc)
-                && self.fleet_vault_of(read, vault, doc) == Some(fleet_vault)
+            self.wanted_fleet_vault(vault) == Some(fleet_vault)
+                && self.synced_doc(vault) == Some(doc)
         })
     }
 
     /// The id in the account of the vault `read` indexes on `doc` as the
     /// client's list names `vault`, or, where it names none, as the read
     /// first lists it there.
-    fn fleet_vault_of(
+    pub(super) fn fleet_vault_of(
         &self,
         read: &FleetRead,
         vault: &VaultId,

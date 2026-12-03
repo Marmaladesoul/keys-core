@@ -18,9 +18,9 @@ use keys_account::fleet::{
     EpochBinding, FleetRecord, RekeyProof, RemovalRefused, VaultId as FleetVaultId, VaultSecrets,
 };
 use keys_sync::{
-    DocId, IndexedVault, PublishStatus, RekeyProofMessage, RekeyRefused, RekeyedVault,
-    RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, TransportError,
-    Tunables, VaultId, VaultSyncWanted, VerbError,
+    AccountProblem, DocId, IndexedVault, PublishStatus, RekeyProofMessage, RekeyRefused,
+    RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport,
+    TransportError, Tunables, VaultId, VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -599,6 +599,78 @@ async fn a_removal_refuses_a_vault_whose_last_rekey_the_remover_hasnt_taken_up()
         once_read(|| p.a.service.remove_device(removing_c())).await,
         Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fleet_vault
     ));
+}
+
+/// A removal refuses to re-key a vault the remover's list doesn't name by
+/// its id in the account: without the id, the remover would neither stop
+/// publishing to the old document nor be able to take its own re-key up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_refuses_a_vault_the_removers_list_doesnt_name_by_its_id() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    p.a.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("listed without its id");
+    assert!(matches!(
+        once_read(|| p.a.service.remove_device(removing_b(&p, fleet_vault))).await,
+        Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fleet_vault
+    ));
+}
+
+/// An edit held back while the account moves stays held through a first
+/// read of the new account document that missed entries (its writers not
+/// known yet, here a listing over the cap), as that read may have missed
+/// where the account keeps the vault now; it is published once a read
+/// shows the vault is still kept on its document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_held_back_while_the_account_moves_stays_held_through_an_incomplete_read() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = third_device(&net, &p).await;
+    let engine_b = p.b.unlock(&v).await;
+
+    // a removes c, which holds no vault: v isn't re-keyed.
+    let moved =
+        p.a.service
+            .remove_device(RemoveDevice {
+                removed: dc.id().0,
+                rekeyed: Vec::new(),
+                ..removing_b(&p, fleet_vault)
+            })
+            .await
+            .expect("removed");
+    until("b to follow", || {
+        p.b.service.account_status().moved.is_some()
+    })
+    .await;
+    engine_b.save(b"saved while moving");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(doc, p.db.author, b"saved while moving"));
+
+    p.b.faults().flooded.store(true, Ordering::SeqCst);
+    p.b.service
+        .set_account(Some(config(&p.account, &moved.fleet_key, moved.doc)))
+        .await
+        .expect("named");
+    until("b's read to miss entries", || {
+        p.b.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(doc, p.db.author, b"saved while moving"));
+    assert_eq!(p.b.status(&v).publish, PublishStatus::AwaitingFleetRead);
+
+    p.b.faults().flooded.store(false, Ordering::SeqCst);
+    p.b.offers(doc, b"saved while moving").await;
+    assert_eq!(p.b.status(&v).publish, PublishStatus::Current);
 }
 
 /// Two writers of the vault's new document seal a member different keyfile

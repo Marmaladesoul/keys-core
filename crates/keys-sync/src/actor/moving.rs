@@ -190,15 +190,15 @@ impl<B: TransportBinder> Actor<B> {
         // re-keyed vault at, so this device must sync the vault there: one it
         // hasn't taken the latest re-key of up yet would otherwise prove a
         // move from a document nobody syncs the vault on, and strand every
-        // member. It takes that re-key up first.
+        // member. It takes that re-key up first. And its list must name the
+        // vault by its id: only then does it stop publishing to the
+        // document the vault moves off, and take its own re-key up.
         if let Some(vault) = request.rekeyed.iter().find_map(|rekeyed| {
             old.view
                 .vaults
                 .iter()
                 .find(|vault| vault.vault_id == rekeyed.vault_id)
-                .filter(|vault| {
-                    !self.syncs_fleet_vault_on(&old, vault.vault_id, DocId(vault.doc_id))
-                })
+                .filter(|vault| !self.syncs_fleet_vault_on(vault.vault_id, DocId(vault.doc_id)))
         }) {
             let _ = reply.send(Err(keys_account::fleet::RemovalRefused::NotHeldByRemover(
                 vault.vault_id,
