@@ -2766,9 +2766,8 @@ impl<B: TransportBinder> Actor<B> {
             Some((read, _)) if self.indexed_elsewhere(read, vault, doc).is_some() => {
                 IndexSays::MovedOn
             }
-            Some(_) => IndexSays::Publish,
             None if self.wanted_fleet_vault(vault).is_some() => IndexSays::Unread,
-            None => IndexSays::Publish,
+            _ => IndexSays::Publish,
         }
     }
 
