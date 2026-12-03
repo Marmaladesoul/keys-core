@@ -19,6 +19,7 @@ use std::time::Duration;
 use keys_account::fleet::{FleetRecord, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
 use keys_sync::{
     AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef,
@@ -926,6 +927,8 @@ pub struct FakeKeys {
     pub asked: AtomicUsize,
     /// Asks wait while set.
     pub hang: AtomicBool,
+    /// The vaults' keyfile key, if they open with a keyfile.
+    pub keyfile_key: Mutex<Option<[u8; KEYFILE_KEY_BYTES]>>,
 }
 
 impl Default for FakeKeys {
@@ -934,6 +937,7 @@ impl Default for FakeKeys {
             answer: Mutex::new(Ok(())),
             asked: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
+            keyfile_key: Mutex::new(None),
         }
     }
 }
@@ -949,6 +953,14 @@ impl VaultKeyProvider for FakeKeys {
             password: Zeroizing::new(b"test-only".to_vec()),
             keyfile: None,
         })
+    }
+
+    fn keyfile_key(
+        &self,
+        _vault: &VaultId,
+    ) -> Result<Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>, KeyError> {
+        (*lock(&self.answer))?;
+        Ok((*lock(&self.keyfile_key)).map(Zeroizing::new))
     }
 }
 

@@ -17,6 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use keys_pairing::DeviceSyncKeys;
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use zeroize::Zeroizing;
 
 use crate::activity::SyncActivity;
@@ -105,6 +106,18 @@ pub trait VaultKeyProvider: Send + Sync {
     /// # Errors
     /// [`KeyError`].
     fn vault_key(&self, vault: &VaultId) -> Result<VaultKey, KeyError>;
+
+    /// The key the vault's keyfile gives (the 32 bytes a KDBX composite key
+    /// takes from it), or `None` if the vault opens without a keyfile. The
+    /// same factors as [`Self::vault_key`], under the same rule: never UI.
+    ///
+    /// # Errors
+    /// [`KeyError`]: [`KeyError::Failed`] for a keyfile that can't be read
+    /// as one.
+    fn keyfile_key(
+        &self,
+        vault: &VaultId,
+    ) -> Result<Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>, KeyError>;
 }
 
 /// Why an identity couldn't be read or stored.

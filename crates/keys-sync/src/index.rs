@@ -16,7 +16,15 @@
 //! **Taking part** is every other holder's half, done once the app is
 //! unlocked: each device seals itself the secrets of each indexed vault it
 //! holds, so it is a member, and a removal of it re-keys the vault
-//! ([`keys_account::fleet::plan_take_part`]). It seals to nobody else.
+//! ([`keys_account::fleet::plan_take_part`]). It seals to nobody else. A
+//! device that syncs an indexed vault but hasn't taken part is tied to it
+//! by nothing in the fleet: removing it doesn't re-key the vault.
+//!
+//! Both seal the key of the keyfile the vault opens with, which the core
+//! asks the client's key provider for
+//! ([`crate::VaultKeyProvider::keyfile_key`]), so what a member is given is
+//! what opens the vault. A vault that opens without a keyfile isn't
+//! indexed ([`VerbError::KeyfileRequired`]): the client adds one first.
 
 use std::fmt;
 use std::sync::Arc;
@@ -30,13 +38,11 @@ use crate::ids::VaultId;
 use crate::service::VerbError;
 
 /// What indexing a vault takes: the vault, the account's keys and this
-/// device's vault key (indexing is user-present, so the app is unlocked),
-/// and the vault's keyfile key.
+/// device's vault key (indexing is user-present, so the app is unlocked).
 pub struct IndexVault {
     pub vault: VaultId,
     pub account: Arc<AccountKeys>,
     pub vault_key: Arc<DeviceVaultKey>,
-    pub keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
 }
 
 impl fmt::Debug for IndexVault {
@@ -47,26 +53,20 @@ impl fmt::Debug for IndexVault {
     }
 }
 
-/// A vault this device holds, by the client's id, with its keyfile key.
-pub struct HeldKeyfile {
-    pub vault: VaultId,
-    pub keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
-}
-
-/// What taking part takes: this device's vault key (the app is unlocked)
-/// and the vaults it holds.
+/// What taking part takes: this device's vault key (the app is
+/// unlocked).
 pub struct TakePart {
     pub vault_key: Arc<DeviceVaultKey>,
-    pub held: Vec<HeldKeyfile>,
 }
 
 impl fmt::Debug for TakePart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TakePart")
-            .field("held", &self.held.len())
-            .finish_non_exhaustive()
+        f.debug_struct("TakePart").finish_non_exhaustive()
     }
 }
+
+/// A held vault's keyfile key, as the key provider gave it.
+pub(crate) type KeyfileKey = Zeroizing<[u8; KEYFILE_KEY_BYTES]>;
 
 /// A vault of the client's that the account indexes, by its id in the
 /// account: the client keeps it beside the vault and names it in its list.

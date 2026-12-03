@@ -104,6 +104,10 @@ pub enum VerbError {
     /// The vault's key isn't available now.
     #[error("the vault's key isn't available")]
     KeyUnavailable,
+    /// The vault opens without a keyfile, and only a vault with one is
+    /// indexed: its members are given the keyfile's key.
+    #[error("the vault has no keyfile")]
+    KeyfileRequired,
     /// The vault isn't syncing (its document isn't open), so nothing can be
     /// decided about its peers' copies now.
     #[error("the vault isn't syncing")]
@@ -128,9 +132,12 @@ pub enum VerbError {
     /// This device has used every sequence in the fleet document.
     #[error("no sequence is left")]
     SequenceExhausted,
-    /// The account's latest fleet read, a complete one, signs no vault's
-    /// epoch on this vault's document: no device's guard counts a holding
-    /// of it, so [`SyncService::remove`] is the verb.
+    /// The account's latest fleet read, a complete one, signs no epoch on
+    /// this vault's document for the vault the client's list names it as
+    /// ([`VaultSyncWanted::fleet_vault`]). If the account indexes it, name
+    /// it by the id [`SyncService::take_part`] returns first; if not, no
+    /// device's guard counts a holding of it, so [`SyncService::remove`] is
+    /// the verb.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
     /// The account's fleet document hasn't been read enough yet (nothing
@@ -482,8 +489,10 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Puts the vault into the account's vault index ([`crate::index`]):
     /// the account signs its first epoch on the document the client's list
-    /// syncs it on, and this device seals itself the vault's secrets and
-    /// writes its holding. Returns the vault's id in the account: keep it
+    /// syncs it on, and this device seals itself the vault's secrets (the
+    /// document's write ticket, and the key of the keyfile the vault opens
+    /// with, from [`crate::VaultKeyProvider::keyfile_key`]) and writes its
+    /// holding. Returns the vault's id in the account: keep it
     /// beside the vault, then name it in the list
     /// ([`VaultSyncWanted::fleet_vault`]). The id is the list's if it names
     /// one, else the index's for the vault's document if it has one, else
@@ -493,7 +502,9 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`IndexVaultError::Refused`] with the reason (nothing written);
-    /// [`IndexVaultError::Verb`] with [`VerbError::NoDoc`] unless the list
+    /// [`IndexVaultError::Verb`] with [`VerbError::KeyfileRequired`] for a
+    /// vault that opens without a keyfile, [`VerbError::KeyUnavailable`] if
+    /// the key provider can't give its keyfile now, [`VerbError::NoDoc`] unless the list
     /// syncs the vault on a document the core holds it on,
     /// [`VerbError::FleetUnread`] before a complete read holding this
     /// device's latest fleet write (ask again), [`VerbError::MoveInFlight`],
@@ -513,18 +524,23 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// This device takes its part in each indexed vault it holds
-    /// ([`crate::index`]): for each vault in `request.held` that the
-    /// account indexes on the document the client's list syncs it on (as
-    /// the list's fleet id, where it names one), it seals itself the
-    /// vault's secrets at the current epoch, unless it already has, and
-    /// writes its holding, unless it says the same already. Returns each
-    /// such vault with its id in the account, to keep and name as for
-    /// [`Self::index_vault`]; a held vault the account doesn't index there
-    /// is left out. Call it once the app is unlocked.
+    /// ([`crate::index`]): for each vault the client's list syncs that the
+    /// account indexes on the document the list syncs it on (as the list's
+    /// fleet id, where it names one), it seals itself the vault's secrets
+    /// at the current epoch, unless it already has, and writes its holding,
+    /// unless it says the same already. Returns each such vault with its id
+    /// in the account, to keep and name as for [`Self::index_vault`]. Left
+    /// out, silently: a vault the account doesn't index there (or not by
+    /// the id the list names), one that opens without a keyfile, one whose
+    /// keyfile key differs from what this device sealed itself there (its
+    /// keyfile changed without a re-key), one this device is letting go,
+    /// and one that moved meanwhile. Call it once the app is unlocked: at
+    /// each unlock, and after naming a move.
     ///
     /// # Errors
-    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
-    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
+    /// [`VerbError::KeyUnavailable`] if the key provider can't give a
+    /// vault's keyfile now (ask again), [`VerbError::FleetUnread`] (ask
+    /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] (also if this device isn't a current device),
     /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`], or a
     /// write's.

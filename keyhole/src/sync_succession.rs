@@ -4,8 +4,9 @@
 //! `--remove-device <dir>` removes the device whose directory that is, once
 //! the service's read of the fleet lists it: the service makes the new fleet
 //! document and key, writes it, and writes the old document's successor and
-//! tombstone. The run's vault isn't in the account's index, so there is no
-//! vault to re-key or write off.
+//! tombstone. It re-keys and writes off no vault: if the removed device
+//! may hold one the account indexes, the removal is refused (naming the
+//! vaults it would leave open to the device) and the run ends.
 //!
 //! Every run takes up a move the service reports, as a client does: a
 //! removal run here, or one another device ran that the service followed

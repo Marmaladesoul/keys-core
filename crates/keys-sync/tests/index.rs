@@ -8,10 +8,8 @@ use common::{FakeNet, Pair, SETTLE, pair, syncing, tunables, until, vault, wante
 use keys_account::fleet::{FleetVault, IndexRefused, MemberState, VaultId as FleetVaultId};
 use keys_pairing::AccountKeys;
 use keys_sync::{
-    HeldKeyfile, IndexVault, IndexVaultError, IndexedVault, TakePart, VaultId, VaultSyncWanted,
-    VerbError,
+    IndexVault, IndexVaultError, IndexedVault, TakePart, VaultId, VaultSyncWanted, VerbError,
 };
-use zeroize::Zeroizing;
 
 const KEYFILE_KEY: [u8; 32] = [0x5a; 32];
 
@@ -20,17 +18,19 @@ fn index_request(p: &Pair, v: &VaultId) -> IndexVault {
         vault: v.clone(),
         account: p.account.keys(),
         vault_key: p.da.vault_key(),
-        keyfile_key: Zeroizing::new(KEYFILE_KEY),
     }
 }
 
-fn take_part_request(p: &Pair, v: &VaultId) -> TakePart {
+fn take_part_request(p: &Pair) -> TakePart {
     TakePart {
         vault_key: p.db.vault_key(),
-        held: vec![HeldKeyfile {
-            vault: v.clone(),
-            keyfile_key: Zeroizing::new(KEYFILE_KEY),
-        }],
+    }
+}
+
+/// Both devices' vaults open with the keyfile whose key is [`KEYFILE_KEY`].
+fn with_keyfile(p: &Pair) {
+    for peer in [&p.a, &p.b] {
+        *peer.keys.keyfile_key.lock().expect("lock") = Some(KEYFILE_KEY);
     }
 }
 
@@ -86,6 +86,7 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
+    with_keyfile(&p);
 
     let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
         .await
@@ -118,7 +119,7 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
     // b, holding it too, takes its part: it seals itself the secrets, so a
     // removal of it re-keys the vault.
     assert_eq!(
-        once_read(|| p.b.service.take_part(take_part_request(&p, &v))).await,
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(vec![IndexedVault {
             vault: v.clone(),
             fleet_vault,
@@ -153,6 +154,12 @@ async fn indexing_is_refused_where_it_would_mislead() {
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
 
+    // A vault that opens without a keyfile isn't indexed.
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Err(IndexVaultError::Verb(VerbError::KeyfileRequired))
+    );
+    with_keyfile(&p);
     // A vault the list doesn't sync has no document to index.
     assert_eq!(
         p.a.service
@@ -198,11 +205,156 @@ async fn taking_part_skips_a_vault_the_account_doesnt_index() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     syncing(&p, &v, None).await;
+    with_keyfile(&p);
     assert_eq!(
-        once_read(|| p.b.service.take_part(take_part_request(&p, &v))).await,
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(vec![])
     );
     tokio::time::sleep(SETTLE).await;
     let read = p.a.service.account_status().read.expect("read");
-    assert!(read.view.vaults.is_empty());
+    assert_eq!(read.view.vaults, Vec::new());
+}
+
+/// `peer`'s list syncs `v` on `doc`, naming it by `fleet_vault`.
+async fn naming(
+    peer: &common::Peer,
+    v: &VaultId,
+    doc: keys_sync::DocId,
+    fleet_vault: FleetVaultId,
+) {
+    peer.service
+        .set_desired(vec![VaultSyncWanted {
+            fleet_vault: Some(fleet_vault),
+            ..wanted(v, Some(doc))
+        }])
+        .await
+        .expect("desired");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_being_let_go_keeps_its_released_holding() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    with_keyfile(&p);
+    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
+        .await
+        .expect("indexed");
+    naming(&p.a, &v, doc, fleet_vault).await;
+    until("b to read the vault indexed", || {
+        indexed(&p.b, fleet_vault).is_some()
+    })
+    .await;
+    // With b down, nobody says it holds a's release, which stays in flight.
+    p.b.service.shutdown().await;
+    let before = net.hashes_by(p.fleet, p.da.author);
+    let a = std::sync::Arc::new(p.a);
+    let releasing = {
+        let a = std::sync::Arc::clone(&a);
+        let v = v.clone();
+        tokio::spawn(async move { once_read(|| a.service.release_and_remove(v.clone())).await })
+    };
+    // It goes over a's holding, in the same slot.
+    until("the release to be written", || {
+        net.hashes_by(p.fleet, p.da.author)
+            .iter()
+            .any(|h| !before.contains(h))
+    })
+    .await;
+    let released = net.hashes_by(p.fleet, p.da.author);
+
+    // Taking part leaves the vault out rather than write a holding over
+    // the release, and indexing it again is refused.
+    assert_eq!(
+        once_read(|| a.service.take_part(TakePart {
+            vault_key: p.da.vault_key(),
+        }))
+        .await,
+        Ok(vec![])
+    );
+    assert_eq!(
+        once_read(|| a.service.index_vault(IndexVault {
+            vault: v.clone(),
+            account: p.account.keys(),
+            vault_key: p.da.vault_key(),
+        }))
+        .await,
+        Err(IndexVaultError::Verb(VerbError::ReleaseInFlight))
+    );
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(net.hashes_by(p.fleet, p.da.author), released);
+    a.service.set_account(None).await.expect("no account");
+    assert_eq!(releasing.await.expect("joined"), Err(VerbError::Superseded));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_named_by_its_id_is_found_by_it_beside_another_on_its_document() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    with_keyfile(&p);
+    // a names the vault before indexing it: the index keeps that id.
+    let named: FleetVaultId = [0xff; 16];
+    naming(&p.a, &v, doc, named).await;
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Ok(named)
+    );
+    // Another vault the account indexes on the same document, listed first.
+    let first: FleetVaultId = [0x01; 16];
+    p.a.service
+        .write_fleet(keys_account::fleet::FleetRecord::VaultEpoch(
+            p.account.vault_epoch(first, doc, 1),
+        ))
+        .await
+        .expect("epoch written");
+    until("b to read both vaults on the document", || {
+        indexed(&p.b, named).is_some() && indexed(&p.b, first).is_some()
+    })
+    .await;
+
+    // b, naming the vault by its id, takes its part in that one.
+    naming(&p.b, &v, doc, named).await;
+    assert_eq!(
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
+        Ok(vec![IndexedVault {
+            vault: v.clone(),
+            fleet_vault: named,
+        }])
+    );
+    let b_id = p.db.id().0;
+    until("a to read b as a member of the named vault", || {
+        indexed(&p.a, named).is_some_and(|vault| vault.may_hold(&b_id))
+    })
+    .await;
+    assert!(!indexed(&p.a, first).expect("indexed").may_hold(&b_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taking_part_leaves_out_a_vault_that_opens_without_a_keyfile() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    syncing(&p, &v, None).await;
+    // Only a's key provider gives the vault a keyfile.
+    *p.a.keys.keyfile_key.lock().expect("lock") = Some(KEYFILE_KEY);
+    let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
+        .await
+        .expect("indexed");
+    until("b to read the vault indexed", || {
+        indexed(&p.b, fleet_vault).is_some()
+    })
+    .await;
+    assert_eq!(
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
+        Ok(vec![])
+    );
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        !indexed(&p.a, fleet_vault)
+            .expect("indexed")
+            .may_hold(&p.db.id().0)
+    );
 }

@@ -4,16 +4,17 @@
 # release.
 #
 # Device A makes the account, adds device B, creates the vault's document
-# and signs it into the account's index as the vault's first epoch; B joins
-# it. Then A asks the sync service to release and remove the vault, which
-# writes A's released holding to the fleet document and returns only once
-# another current device says its store holds that entry whole.
+# and puts the vault into the account's index (the account signs its first
+# epoch), keeping its id there; B joins it and takes its part. Then A asks
+# the sync service to release and remove the vault, which writes A's
+# released holding to the fleet document and returns only once another
+# current device says its store holds that entry whole.
 #
 # With B down, nobody can say so: after the service's deadline the release
 # is refused as unseen, nothing is removed, and A's copy is still on disk.
 # With B up, B fetches it and says so when asked, the service removes the
 # vault, and only then does A delete its copy (the vault file, its mirror
-# and the document id it kept).
+# and the ids it kept).
 #
 # Across a close and reopen: B, in a fresh process with its mirror gone,
 # still reads A's release from what its fleet reads kept, and still holds
@@ -34,8 +35,9 @@ ROOM="$WORK/room"
 mkdir -m 700 "$ROOM"
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" "Made before sync" $(keyfile) >/dev/null
 cp "$VA" "$VB"
 
 # ── one run each: account, Add Device, the vault, and its epoch ─────────────
@@ -45,8 +47,9 @@ serve b "$B" "$VB" --join-account "$ROOM" --name Device-B --join "$WORK/ticket"
 await a "^serve: account paired$"
 await b "^serve: account paired$"
 await a "^serve: vault indexed$"
-await a "^fleet: indexed epoch=1 released=0$"
-await b "^fleet: indexed epoch=1 released=0$"
+await b "^serve: took part$"
+await a "^fleet: indexed epoch=1 ready=2 released=0$"
+await b "^fleet: indexed epoch=1 ready=2 released=0$"
 await a "^activity: Published( |$)"
 await b "^activity: MergedNoChange( |$)"
 stop a
@@ -68,10 +71,10 @@ await b "^fleet: indexed epoch=1"
 serve a "$A" "$VA" --release
 await a "^serve: released \(Done\)$"
 await a "^serve: copy deleted$"
-await b "^fleet: indexed epoch=1 released=1$"
+await b "^fleet: indexed epoch=1 ready=1 released=1$"
 stop a
 stop b
-for gone in "$VA" "$VA.mirror" "$A/sync.doc"; do
+for gone in "$VA" "$VA.mirror" "$A/sync.doc" "$A/sync.fleet-vault"; do
     [ ! -e "$gone" ] || { echo "FAIL: $gone is still there"; exit 1; }
 done
 echo "ok: once B had the release, A removed the vault and deleted its copy"
@@ -79,14 +82,14 @@ echo "ok: once B had the release, A removed the vault and deleted its copy"
 # ── across a close and reopen ───────────────────────────────────────────────
 rm -rf "$VB.mirror"
 serve b "$B" "$VB"
-await b "^fleet: indexed epoch=1 released=1$"
+await b "^fleet: indexed epoch=1 ready=1 released=1$"
 stop b
 on_disk "$VB" "Made before sync"
 echo "ok: B, fresh, still reads A's release and holds the vault"
 
 a_out="$WORK/a-fresh.out"
 if "$KEYHOLE" sync-serve "$A" --vault "$VA" --peers "$PEERS" \
-    --stop-file "$WORK/a-fresh.stop" >"$a_out" 2>&1; then
+    --stop-file "$WORK/a-fresh.stop" $(keyfile) >"$a_out" 2>&1; then
     echo "FAIL: A resumed a vault it let go:"; cat "$a_out"; exit 1
 fi
 grep -qF "no document yet" "$a_out" \

@@ -25,7 +25,8 @@ use zeroize::Zeroizing;
 use crate::account::DeviceSyncKeys;
 use crate::engine::Engine;
 use crate::fleet::PeerHead;
-use crate::sync_engine::SyncVaultEngine;
+use crate::sync_engine::{SyncVaultEngine, failure};
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 
 // ---------------------------------------------------------------------------
 // Host traits the client implements
@@ -147,6 +148,12 @@ pub struct SyncVaultWanted {
     /// The vault's document, once it has one.
     pub doc_id: Option<Vec<u8>>,
     pub enabled: bool,
+    /// The vault's id in the account's vault index, once the vault has one
+    /// ([`SyncService::index_vault`], [`SyncService::take_part`]): the core
+    /// acts on the index's entry for the vault's document (its standing, a
+    /// release) only when it is this vault's.
+    #[uniffi(default = None)]
+    pub fleet_vault_id: Option<Vec<u8>>,
 }
 
 /// Something the client noticed that may make a round worth running now.
@@ -467,6 +474,10 @@ pub enum SyncVerbError {
     VaultLocked,
     #[error("the vault's key isn't available")]
     KeyUnavailable,
+    /// The vault opens without a keyfile, and only a vault with one is
+    /// indexed: add a keyfile to the vault first.
+    #[error("the vault has no keyfile")]
+    KeyfileRequired,
     #[error("the vault isn't syncing")]
     NotRunning,
     #[error("the copy was refused ({kind:?})")]
@@ -488,7 +499,9 @@ pub enum SyncVerbError {
     #[error("this device has no fleet sequence left")]
     SequenceExhausted,
     /// The account's latest fleet read, a complete one, names no vault on
-    /// this vault's document; use `remove`.
+    /// this vault's document as the list names it
+    /// ([`SyncVaultWanted::fleet_vault_id`]): name it by the id `take_part`
+    /// returns, or, if the account doesn't index it, use `remove`.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
     /// The account's fleet hasn't been read enough yet (or not since this
@@ -523,6 +536,11 @@ pub enum SyncVerbError {
     /// take.
     #[error("a keyfile given can't be read")]
     KeyfileUnreadable,
+    /// A vault can't be indexed as asked; nothing was written.
+    #[error("indexing the vault was refused: {reason:?}")]
+    IndexRefused {
+        reason: crate::sync_index::SyncIndexRefused,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +660,14 @@ impl SyncService {
                     vault: vault_id(w.vault_id)?,
                     doc: w.doc_id.map(doc_id).transpose()?,
                     enabled: w.enabled,
+                    fleet_vault: w
+                        .fleet_vault_id
+                        .map(|id| {
+                            crate::fleet::vault_id(&id).map_err(|_| SyncVerbError::InvalidId {
+                                kind: SyncIdKind::Vault,
+                            })
+                        })
+                        .transpose()?,
                 })
             })
             .collect::<Result<Vec<_>, SyncVerbError>>()?;
@@ -703,8 +729,8 @@ impl SyncService {
     /// say this device still has it.
     ///
     /// # Errors
-    /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index
-    /// (use `remove`), [`SyncVerbError::FleetUnread`] before the fleet has
+    /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index as
+    /// the list names it (name it by its id, or use `remove`), [`SyncVerbError::FleetUnread`] before the fleet has
     /// been read in full (ask again; not `remove`), [`SyncVerbError::NoOtherDevice`],
     /// [`SyncVerbError::TooManyRemovals`], [`SyncVerbError::ReleaseUnseen`],
     /// [`SyncVerbError::ReleaseInFlight`], [`SyncVerbError::MoveInFlight`]
@@ -899,7 +925,7 @@ fn id_bytes<const N: usize>(bytes: Vec<u8>, kind: SyncIdKind) -> Result<[u8; N],
         .map_err(|_| SyncVerbError::InvalidId { kind })
 }
 
-fn vault_id(id: String) -> Result<ks::VaultId, SyncVerbError> {
+pub(crate) fn vault_id(id: String) -> Result<ks::VaultId, SyncVerbError> {
     ks::VaultId::new(id).map_err(|_| SyncVerbError::InvalidId {
         kind: SyncIdKind::Vault,
     })
@@ -945,18 +971,40 @@ struct Keys(Arc<dyn SyncVaultKeys>);
 
 impl ks::VaultKeyProvider for Keys {
     fn vault_key(&self, vault: &ks::VaultId) -> Result<ks::VaultKey, ks::KeyError> {
-        let factors = self
-            .0
+        let factors = self.factors(vault)?;
+        Ok(ks::VaultKey {
+            password: Zeroizing::new(factors.password),
+            keyfile: factors.keyfile.map(Zeroizing::new),
+        })
+    }
+
+    /// The keyfile's key as a KDBX composite key takes it, from the same
+    /// factors the vault opens with.
+    fn keyfile_key(
+        &self,
+        vault: &ks::VaultId,
+    ) -> Result<Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>, ks::KeyError> {
+        let factors = self.factors(vault)?;
+        let _password = Zeroizing::new(factors.password);
+        factors
+            .keyfile
+            .map(|keyfile| {
+                crate::removal::keyfile_key(&Zeroizing::new(keyfile))
+                    .map_err(|_| ks::KeyError::Failed(failure::KEY_UNUSABLE))
+            })
+            .transpose()
+    }
+}
+
+impl Keys {
+    fn factors(&self, vault: &ks::VaultId) -> Result<SyncVaultKeyFactors, ks::KeyError> {
+        self.0
             .vault_key(vault.as_str().to_owned())
             .map_err(|e| match e {
                 SyncVaultKeyError::Locked => ks::KeyError::Locked,
                 SyncVaultKeyError::NotFound => ks::KeyError::NotFound,
                 SyncVaultKeyError::Failed { code } => ks::KeyError::Failed(ks::FailureCode(code)),
-            })?;
-        Ok(ks::VaultKey {
-            password: Zeroizing::new(factors.password),
-            keyfile: factors.keyfile.map(Zeroizing::new),
-        })
+            })
     }
 }
 
@@ -1100,6 +1148,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::NoSuchKdfChange => Self::NoSuchKdfChange,
             ks::VerbError::VaultLocked => Self::VaultLocked,
             ks::VerbError::KeyUnavailable => Self::KeyUnavailable,
+            ks::VerbError::KeyfileRequired => Self::KeyfileRequired,
             ks::VerbError::NotRunning => Self::NotRunning,
             ks::VerbError::AdoptRefused(k) => Self::AdoptRefused { kind: k.into() },
             ks::VerbError::AdoptFailed(f) => Self::AdoptFailed { failure: f.into() },

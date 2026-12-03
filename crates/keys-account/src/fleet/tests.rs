@@ -3160,11 +3160,13 @@ mod index {
                 &read.view,
                 &fleet.bob.enrolment,
                 fleet.bob.keys.vault_key(),
-                &[held(TICKET)],
-                |_| Heads {
-                    own: Some(HEAD),
-                    peers: vec![],
-                },
+                &[(
+                    held(TICKET),
+                    Heads {
+                        own: Some(HEAD),
+                        peers: vec![],
+                    },
+                )],
                 write_document,
             )
             .expect("plans")
@@ -3194,8 +3196,7 @@ mod index {
                 &read.view,
                 &fleet.bob.enrolment,
                 fleet.bob.keys.vault_key(),
-                &[held(ticket)],
-                |_| Heads::default(),
+                &[(held(ticket), Heads::default())],
                 write_document,
             )
             .expect("plans")
@@ -3244,5 +3245,63 @@ mod index {
         assert!(holding.peer_heads.iter().all(|(peer, _)| *peer != alice));
         assert!(holding.peer_heads.is_sorted());
         assert!(records.last().expect("holding").encode().is_ok());
+    }
+
+    #[test]
+    fn a_keyfile_key_other_than_the_one_sealed_is_refused_and_taking_part_skips_it() {
+        const OTHER_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0xa5; KEYFILE_KEY_BYTES];
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let indexed = written(
+            &fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &plan(&fleet, &read).expect("plans"),
+        );
+        // The indexer, asked again with another keyfile key, is refused.
+        assert_eq!(
+            plan_index(
+                &indexed.view,
+                &fleet.account,
+                &fleet.alice.enrolment,
+                fleet.alice.keys.vault_key(),
+                &VaultToIndex {
+                    keyfile_key: &OTHER_KEYFILE_KEY,
+                    ..to_index(VAULT, TICKET)
+                },
+                Heads::default(),
+                write_document,
+            ),
+            Err(IndexRefused::KeyfileDiffers)
+        );
+        // A holder that took its part, asked again with another key, is
+        // skipped.
+        let take_part = |read: &FleetRead, keyfile_key: &[u8; KEYFILE_KEY_BYTES]| {
+            plan_take_part(
+                &read.view,
+                &fleet.bob.enrolment,
+                fleet.bob.keys.vault_key(),
+                &[(
+                    HeldVault {
+                        keyfile_key,
+                        ..held(TICKET)
+                    },
+                    Heads::default(),
+                )],
+                write_document,
+            )
+            .expect("plans")
+        };
+        let joined = written(
+            &fleet,
+            &indexed,
+            &fleet.bob,
+            2,
+            &take_part(&indexed, &KEYFILE_KEY).records,
+        );
+        let skipped = take_part(&joined, &OTHER_KEYFILE_KEY);
+        assert_eq!(skipped.records, Vec::<FleetRecord>::new());
+        assert_eq!(skipped.skipped, [VAULT]);
     }
 }

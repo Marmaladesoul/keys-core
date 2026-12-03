@@ -6,9 +6,12 @@
 //! epoch ([`VaultEpoch`]) naming the document the vault already syncs
 //! through, and the device indexing it, which holds the vault, seals itself
 //! the vault's secrets there and says what it holds. From then on the vault
-//! is the account's: a removal re-keys it, a device switching it off says
-//! so with a released holding, and the document has standing (a device may
-//! publish to it before merging another's copy).
+//! is the account's: a removal of the indexing device re-keys it, a device
+//! switching it off says so with a released holding, and the document has
+//! standing (a device may publish to it before merging another's copy).
+//! Removing another device that syncs the vault re-keys it only once that
+//! device has taken its part: until then nothing in the fleet ties it to
+//! the vault, so a removal neither re-keys the vault nor refuses for it.
 //!
 //! **Taking part** ([`plan_take_part`]) is what every other device that
 //! holds an indexed vault does for itself: it seals itself the vault's
@@ -76,6 +79,11 @@ pub enum IndexRefused {
     /// another vault's.
     #[error("the vault is indexed on another document")]
     IndexedElsewhere,
+    /// This device sealed itself another keyfile key for the vault at its
+    /// current epoch: the vault's keyfile changed without a re-key, which
+    /// is how a vault's keyfile changes for its members.
+    #[error("the keyfile key this device sealed itself differs")]
+    KeyfileDiffers,
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
 }
@@ -148,13 +156,15 @@ pub fn plan_index(
 }
 
 /// The records by which this device (`me`) takes its part in each indexed
-/// vault it holds (`held`, with the heads `heads_of` gives for it), as read
+/// vault it holds (`held`, each with the heads this device has of it), as read
 /// in `view`, in the order to write them: its secrets for the vault at the
 /// current epoch, sealed to itself with its vault key, unless it already
 /// sealed itself them there, and its holding, unless it already says the
 /// same. A held vault the read doesn't index, or indexes on a document its
-/// ticket isn't for (a re-key this device hasn't taken up), is skipped and
-/// listed. `write_document` reads a ticket.
+/// ticket isn't for (a re-key this device hasn't taken up), or one whose
+/// keyfile key differs from what this device sealed itself there
+/// ([`IndexRefused::KeyfileDiffers`]), is skipped and listed.
+/// `write_document` reads a ticket.
 ///
 /// # Errors
 /// [`IndexRefused::NotCurrent`], or [`IndexRefused::Seal`] if sealing
@@ -163,28 +173,32 @@ pub fn plan_take_part(
     view: &FleetView,
     me: &DeviceEnrolment,
     vault_key: &DeviceVaultKey,
-    held: &[HeldVault<'_>],
-    heads_of: impl Fn(&VaultId) -> Heads,
+    held: &[(HeldVault<'_>, Heads)],
     write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
 ) -> Result<TakenPart, IndexRefused> {
     check_current(view, me)?;
     let mut taken = TakenPart::default();
-    for vault in held {
+    for (vault, heads) in held {
         let current = view
             .vaults
             .iter()
             .find(|v| v.vault_id == vault.vault_id)
             .filter(|v| write_document(vault.ticket) == Some(v.doc_id));
-        match current {
-            Some(current) => taken.records.extend(seal_and_hold(
-                Some(current),
-                &current.binding(),
-                me,
-                vault_key,
-                vault,
-                heads_of(&vault.vault_id),
-            )?),
-            None => taken.skipped.push(vault.vault_id),
+        let Some(current) = current else {
+            taken.skipped.push(vault.vault_id);
+            continue;
+        };
+        match seal_and_hold(
+            Some(current),
+            &current.binding(),
+            me,
+            vault_key,
+            vault,
+            heads.clone(),
+        ) {
+            Ok(records) => taken.records.extend(records),
+            Err(IndexRefused::KeyfileDiffers) => taken.skipped.push(vault.vault_id),
+            Err(refused) => return Err(refused),
         }
     }
     Ok(taken)
@@ -195,8 +209,9 @@ pub fn plan_take_part(
 pub struct TakenPart {
     /// This device's own word, to write in order under its own author.
     pub records: Vec<FleetRecord>,
-    /// Held vaults the read doesn't index on the document their ticket is
-    /// for, ascending as given.
+    /// Held vaults skipped: the read doesn't index them on the document
+    /// their ticket is for, or their keyfile key differs from this
+    /// device's seal there; as given.
     pub skipped: Vec<VaultId>,
 }
 
@@ -230,12 +245,22 @@ fn seal_and_hold(
 ) -> Result<Vec<FleetRecord>, IndexRefused> {
     let me_id = me.device_id();
     let mut records = Vec::new();
-    let sealed_by_me = current.is_some_and(|vault| {
-        vault.members.iter().any(|member| {
-            member.device_id == me_id && member.sealed.iter().any(|(sealer, _)| *sealer == me_id)
-        })
-    });
-    if !sealed_by_me {
+    // What this device sealed itself already, if it opens: the same key
+    // stands; another is refused; a record that doesn't open is sealed
+    // over.
+    let sealed_by_me = current
+        .into_iter()
+        .flat_map(|vault| &vault.members)
+        .filter(|member| member.device_id == me_id)
+        .flat_map(|member| &member.sealed)
+        .filter(|(sealer, _)| *sealer == me_id)
+        .find_map(|(_, secrets)| secrets.open_keyfile_key(&me_id, vault_key, me, binding));
+    if let Some(sealed) = &sealed_by_me
+        && **sealed != *held.keyfile_key
+    {
+        return Err(IndexRefused::KeyfileDiffers);
+    }
+    if sealed_by_me.is_none() {
         records.push(FleetRecord::VaultSecrets(VaultSecrets::seal(
             me,
             vault_key,

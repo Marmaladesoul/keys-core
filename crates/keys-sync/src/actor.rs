@@ -47,7 +47,7 @@ use crate::fleet::{
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
-use crate::index::{IndexVault, IndexedVault, TakePart};
+use crate::index::{IndexVault, IndexedVault, KeyfileKey, TakePart};
 use crate::redact;
 use crate::round::{
     self, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport,
@@ -70,7 +70,7 @@ use crate::transport::{
 mod indexing;
 mod moving;
 
-use indexing::IndexReply;
+use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
 
 /// How often a peer's last-seen time is written to the state file, at most.
@@ -122,6 +122,7 @@ pub(crate) enum Input<T> {
         doc: DocId,
         fleet_vault: FleetVaultId,
         ticket: Zeroizing<String>,
+        keyfile_key: KeyfileKey,
         reply: IndexReply,
     },
     /// This device takes its part in the indexed vaults it holds.
@@ -132,7 +133,7 @@ pub(crate) enum Input<T> {
     /// The tickets for the held vaults' documents, or why there are none.
     TakePartTickets {
         request: Box<TakePart>,
-        tickets: Vec<(VaultId, DocId, Zeroizing<String>)>,
+        held: Vec<HeldToTake>,
         reply: Reply<Vec<IndexedVault>>,
     },
     /// A removal's new document is written, or the removal failed.
@@ -1249,14 +1250,15 @@ impl<B: TransportBinder> Actor<B> {
                 doc,
                 fleet_vault,
                 ticket,
+                keyfile_key,
                 reply,
-            } => self.index_ticket(*request, doc, fleet_vault, ticket, reply),
+            } => self.index_ticket(&request, doc, fleet_vault, &ticket, &keyfile_key, reply),
             Input::TakePart { request, reply } => self.take_part(*request, reply),
             Input::TakePartTickets {
                 request,
-                tickets,
+                held,
                 reply,
-            } => self.take_part_tickets(*request, tickets, reply),
+            } => self.take_part_tickets(&request, &held, reply),
             Input::RemovalNewDoc {
                 token,
                 node_generation,
@@ -2958,12 +2960,8 @@ impl<B: TransportBinder> Actor<B> {
             let _ = reply.send(Err(refused));
             return;
         }
-        self.drop_abandoned_releases();
         if let AccountRecord::Holding(holding) = record
-            && self
-                .releases
-                .values()
-                .any(|pending| pending.fleet_vault == holding.vault_id)
+            && self.release_in_flight(&holding.vault_id)
         {
             let _ = reply.send(Err(VerbError::ReleaseInFlight));
             return;
@@ -3189,6 +3187,15 @@ impl<B: TransportBinder> Actor<B> {
             .retain(|_, pending| !pending.reply.is_closed());
     }
 
+    /// Whether this device is letting the vault `fleet_vault` go: a holding
+    /// of it written now would stand over the released one.
+    fn release_in_flight(&mut self, fleet_vault: &FleetVaultId) -> bool {
+        self.drop_abandoned_releases();
+        self.releases
+            .values()
+            .any(|pending| &pending.fleet_vault == fleet_vault)
+    }
+
     /// Releases no other device held in time give up; nothing is
     /// removed.
     fn expire_releases(&mut self, now: Instant) {
@@ -3356,12 +3363,15 @@ impl<B: TransportBinder> Actor<B> {
             record.proved = true;
         }
         self.state_changed();
+        // The vault keeps the id the list names it by: what uses the id
+        // checks it against the document.
+        let fleet_vault = self.wanted_fleet_vault(vault);
         self.desired.get_or_insert_with(BTreeMap::new).insert(
             vault.clone(),
             Wanted {
                 doc: Some(doc),
                 enabled: true,
-                fleet_vault: None,
+                fleet_vault,
             },
         );
         let open = match self.slots.get(vault).map(|s| s.phase) {
