@@ -46,8 +46,8 @@ use std::sync::Arc;
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord, FollowedSuccessor,
-    HeldVault, NewFleet, RekeyedVault, RemovalPlan, RemovalRefused, Remover,
-    VaultId as FleetVaultId, carry_over, plan_removal,
+    NewFleet, RekeyedVault, RemovalPlan, RemovalRefused, Remover, VaultId as FleetVaultId,
+    carry_over, plan_removal,
 };
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
@@ -115,23 +115,12 @@ pub struct RekeyedVaultInput {
     pub members: Vec<FleetDeviceId>,
 }
 
-/// A vault this device holds and keeps through the removal: its document's
-/// write ticket and its keyfile's key, sealed again to itself in the new
-/// document.
-pub(crate) struct HeldVaultInput {
-    pub vault_id: FleetVaultId,
-    pub ticket: Zeroizing<Vec<u8>>,
-    pub keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
-}
-
 /// What removing a device takes: the device, the account's keys and this
 /// device's vault key (removal is a user-present act, so the app is
 /// unlocked), and the vaults it re-keys or writes off. Every other vault
-/// the list syncs that the account indexes there, this device keeps: the
-/// removal seals it again to itself in the new document, with its ticket
-/// from the node and its keyfile's key from the key provider (one whose
-/// key or ticket can't be had then is left to
-/// [`crate::SyncService::take_part`] after the move, which says why).
+/// this device keeps as a device that follows the move does: the new
+/// document carries its members over, and once the move is named,
+/// [`crate::SyncService::take_part`] seals it again to this device there.
 pub struct RemoveDevice {
     /// The device to remove.
     pub removed: FleetDeviceId,
@@ -313,9 +302,6 @@ pub(crate) struct Removing {
     /// This device's enrolment in that read.
     pub(crate) me: DeviceEnrolment,
     pub(crate) request: RemoveDevice,
-    /// The vaults this device keeps, sealed again to itself in the new
-    /// document.
-    pub(crate) held: Vec<HeldVaultInput>,
 }
 
 /// A removal planned: the new fleet document, the plan, the new key and the
@@ -447,7 +433,6 @@ async fn fill_new_doc<T: Transport>(
         old_config,
         me,
         request,
-        held,
         ..
     } = removing;
     let Planned {
@@ -467,22 +452,11 @@ async fn fill_new_doc<T: Transport>(
     let new = ctx
         .read_until(&config, &known, |read| read.view.epoch == Some(plan.epoch))
         .await?;
-    let held: Vec<HeldVault<'_>> = held
-        .iter()
-        .map(|vault| HeldVault {
-            vault_id: vault.vault_id,
-            ticket: &vault.ticket,
-            keyfile_key: &vault.keyfile_key,
-        })
-        .collect();
-    let carried = carry_over(
-        &old.view,
-        &new.view,
-        &me,
-        Some(&request.vault_key),
-        &held,
-        |ticket| ctx.write_document(ticket),
-    )
+    // What it holds of the vaults it keeps it seals itself again by taking
+    // part once the move is named, as a device that follows does.
+    let carried = carry_over(&old.view, &new.view, &me, None, &[], |ticket| {
+        ctx.write_document(ticket)
+    })
     .map_err(RemovalRefused::Seal)?;
     let last = ctx.write(&config, &carried.records, last).await?;
     Ok(NewDocWritten {

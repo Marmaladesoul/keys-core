@@ -103,6 +103,11 @@ pub enum PublishStatus {
     /// moved it on, perhaps to leave a removed device out): nothing more is
     /// published here, and the client takes up the re-key.
     MovedOn,
+    /// The client's list names this vault by its id in the account, and the
+    /// account hasn't been read since it was named: a re-key may have moved
+    /// the vault on, so nothing is published here until a read says
+    /// otherwise.
+    AwaitingFleetRead,
 }
 
 /// A peer's changed KDF settings waiting for the user.

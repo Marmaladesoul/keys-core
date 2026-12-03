@@ -547,13 +547,19 @@ async fn take_up_rekey(
             .keyfile_path
             .as_ref()
             .context("taking up a re-key needs --keyfile, to keep the new keyfile")?;
+        // The new keyfile is kept beside the old before the vault changes,
+        // and takes the old one's place only after: a stop part-way leaves
+        // a vault that opens with one of the two.
+        let staged = PathBuf::from(format!("{}.new", path.display()));
+        write_whole(&staged, &keyfile)?;
         service.detach_engine(VAULT_ID.to_owned())?;
         if let Some(open) = session.take() {
             open.finish().await?;
             open.rekey(serve.password.clone(), Some(keyfile.clone()))
                 .await?;
         }
-        write_whole(path, &keyfile)?;
+        fs::rename(&staged, path)
+            .with_context(|| format!("putting {} in place", staged.display()))?;
         keys.set_keyfile(keyfile);
         println!("serve: vault changed to the re-key's keyfile");
     }

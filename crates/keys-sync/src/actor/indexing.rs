@@ -365,7 +365,7 @@ impl<B: TransportBinder> Actor<B> {
     /// The id in the account of the vault `read` indexes on `doc` as the
     /// client's list names `vault`, or, where it names none, as the read
     /// first lists it there.
-    pub(super) fn fleet_vault_of(
+    fn fleet_vault_of(
         &self,
         read: &FleetRead,
         vault: &VaultId,

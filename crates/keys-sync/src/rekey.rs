@@ -7,7 +7,10 @@
 //! the list syncs it on. From then on it publishes nothing more to the old
 //! document, which the removed device may still read, and says so
 //! ([`crate::PublishStatus::MovedOn`]). Nothing about the move is stored:
-//! each read says it again.
+//! each read says it again, and until the account is first read after it
+//! is named (at each launch), a vault the list names an id for publishes
+//! nothing ([`crate::PublishStatus::AwaitingFleetRead`]), so a move seen
+//! before a relaunch still holds after it.
 //!
 //! The device takes it up in three steps, the device that re-keyed
 //! included:

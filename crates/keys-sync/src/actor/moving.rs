@@ -3,52 +3,22 @@
 //! elsewhere, taking a move up once the client names it, serving the old
 //! document to the devices still on it, and forgetting the account.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use keys_account::fleet::{FleetRead, VaultId as FleetVaultId};
+use keys_account::fleet::FleetRead;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::indexing::KeyfileKeys;
-use super::{Actor, Input, Node, OwnWrites, Reply, answer};
+use super::{Actor, Input, Node, OwnWrites, Reply};
 use crate::foreign::{Called, Trait};
-use crate::ids::{DocId, VaultId};
+use crate::ids::DocId;
 use crate::service::VerbError;
 use crate::state_file::FleetRecord;
 use crate::status::WaitReason;
 use crate::succession::{
-    self, Ctx, FleetMove, Followed, HeldVaultInput, Moved, NewDocWritten, RemoveDevice,
-    RemoveDeviceError, Removing,
+    self, Ctx, FleetMove, Followed, Moved, NewDocWritten, RemoveDevice, RemoveDeviceError, Removing,
 };
 use crate::transport::{NodeSecret, Transport, TransportBinder, TransportError};
-
-/// The `kept` vaults with their documents' tickets, from the node, and
-/// their keyfile keys, from the key provider, to seal again to this device
-/// in a removal's new document. One whose key or ticket can't be had now
-/// is left out: taking part after the move seals it, or says why it can't.
-async fn held_vaults<T: Transport>(
-    ctx: &Ctx<T>,
-    keys: &KeyfileKeys,
-    kept: Vec<(VaultId, DocId, FleetVaultId)>,
-) -> Vec<HeldVaultInput> {
-    let timeout = ctx.tunables.transport_call_timeout;
-    let mut held = Vec::with_capacity(kept.len());
-    for (vault, doc, vault_id) in kept {
-        let Ok(Some(keyfile_key)) = keys.of(&vault).await else {
-            continue;
-        };
-        let Ok(ticket) = answer(timeout, ctx.transport.share_ticket(doc)).await else {
-            continue;
-        };
-        held.push(HeldVaultInput {
-            vault_id,
-            ticket: Zeroizing::new(ticket.into_bytes()),
-            keyfile_key,
-        });
-    }
-    held
-}
 
 pub(super) type RemovalReply = oneshot::Sender<Result<FleetMove, RemoveDeviceError>>;
 
@@ -217,25 +187,21 @@ impl<B: TransportBinder> Actor<B> {
             return;
         };
         let accepted_epoch = self.accepted_epoch();
-        let kept = self.kept_through_removal(&old, &request);
-        let keys = self.keyfile_keys();
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);
         };
         account.moving = Moving::Removing { token, doc: None };
-        let mut removing = Removing {
+        let removing = Removing {
             old,
             old_config: account.config.clone(),
             accepted_epoch,
             me,
             request,
-            held: Vec::new(),
         };
         self.account_version += 1;
         let me = self.me.clone();
         let node_generation = self.node_generation;
         tokio::spawn(async move {
-            removing.held = held_vaults(&ctx, &keys, kept).await;
             let result = succession::write_new_doc(&ctx, removing).await;
             Self::send(
                 &me,
@@ -247,34 +213,6 @@ impl<B: TransportBinder> Actor<B> {
                 },
             );
         });
-    }
-
-    /// The vaults a removal keeps for this device: each the client's list
-    /// syncs that `old` indexes on the document it syncs it on (as the list
-    /// names it), unless the removal re-keys or writes it off or this device
-    /// is letting it go.
-    fn kept_through_removal(
-        &mut self,
-        old: &FleetRead,
-        request: &RemoveDevice,
-    ) -> Vec<(VaultId, DocId, FleetVaultId)> {
-        self.drop_abandoned_releases();
-        let moved: BTreeSet<FleetVaultId> = request
-            .rekeyed
-            .iter()
-            .map(|vault| vault.vault_id)
-            .chain(request.written_off.iter().copied())
-            .collect();
-        self.desired
-            .iter()
-            .flat_map(|desired| desired.keys())
-            .filter_map(|vault| {
-                let doc = self.synced_doc(vault)?;
-                let fleet_vault = self.fleet_vault_of(old, vault, doc)?;
-                (!moved.contains(&fleet_vault) && !self.releasing(&fleet_vault))
-                    .then(|| (vault.clone(), doc, fleet_vault))
-            })
-            .collect()
     }
 
     /// A removal's new document is written, or the removal failed.
@@ -482,7 +420,10 @@ impl<B: TransportBinder> Actor<B> {
                 doc: new_doc,
             };
         }
-        if let Some(left) = unfinished {
+        // An unfinished removal followed to another's document is let go
+        // of; followed to its own, it is taken up as any move is, and its
+        // re-keyed vaults' new documents stay for the members to take up.
+        if let Some(left) = unfinished.filter(|left| left.moved.moved.doc != new_doc) {
             self.let_go_of_written(&left, LetGo::Leave);
         }
         let me_tx = self.me.clone();

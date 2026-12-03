@@ -3,8 +3,8 @@
 
 use keys_account::fleet::{FleetVault, VaultId as FleetVaultId};
 use keys_sync::{
-    IndexVault, IndexVaultError, IndexedVault, TakePart, TakenPart, VaultId, VaultSyncWanted,
-    VerbError,
+    IndexVault, IndexVaultError, IndexedVault, RemoveDeviceError, TakePart, TakenPart, VaultId,
+    VaultSyncWanted, VerbError,
 };
 
 use super::{Pair, Peer, SETTLE, WAIT_LIMIT, wanted};
@@ -64,6 +64,12 @@ pub trait Unread {
 impl Unread for VerbError {
     fn unread(&self) -> bool {
         *self == VerbError::FleetUnread
+    }
+}
+
+impl Unread for RemoveDeviceError {
+    fn unread(&self) -> bool {
+        *self == RemoveDeviceError::Verb(VerbError::FleetUnread)
     }
 }
 

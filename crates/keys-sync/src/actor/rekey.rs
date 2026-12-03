@@ -1,9 +1,11 @@
 //! The actor's part in taking up a re-key ([`crate::rekey`]): opening the
 //! new keyfile's key sealed to this device, and, once the key provider
 //! gives that key, joining the vault's new document with the ticket sealed
-//! beside it.
+//! beside it in the same record.
 
-use keys_account::fleet::{FleetRead, FleetVault, KeyfileKeyRefused};
+use std::sync::Arc;
+
+use keys_account::fleet::{FleetRead, FleetVault, KeyfileKeyRefused, OpenedSecrets};
 
 use super::{Actor, Input, Reply, Request};
 use crate::ids::{DocId, VaultId};
@@ -16,9 +18,9 @@ impl<B: TransportBinder> Actor<B> {
     /// The new keyfile's key sealed to this device; see
     /// [`crate::SyncService::rekeyed_keyfile`].
     pub(super) fn rekeyed_keyfile(&mut self, request: &RekeyedVault, reply: Reply<KeyfileKey>) {
-        let opened = self.read_to_move_from().and_then(|read| {
+        let opened = self.read_to_take_up().and_then(|read| {
             let vault = self.rekey_in(&read, &request.vault)?;
-            self.sealed_keyfile_key(&read, vault, request)
+            Ok(self.sealed_secrets(&read, vault, request)?.keyfile_key)
         });
         let _ = reply.send(opened);
     }
@@ -30,9 +32,9 @@ impl<B: TransportBinder> Actor<B> {
             if let Some(reason) = self.node_unavailable() {
                 return Err(VerbError::NodeUnavailable(reason));
             }
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_take_up()?;
             let vault = self.rekey_in(&read, &request.vault)?;
-            self.sealed_keyfile_key(&read, vault, &request)?;
+            self.sealed_secrets(&read, vault, &request)?;
             Ok(())
         })();
         if let Err(e) = asked {
@@ -67,20 +69,14 @@ impl<B: TransportBinder> Actor<B> {
         reply: Reply<DocId>,
     ) {
         let planned = (|| {
-            let (transport, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_take_up()?;
             let vault = self.rekey_in(&read, &request.vault)?;
-            let sealed = self.sealed_keyfile_key(&read, vault, request)?;
-            if keyfile_key.is_none_or(|key| **key != *sealed) {
+            let sealed = self.sealed_secrets(&read, vault, request)?;
+            if keyfile_key.is_none_or(|key| **key != *sealed.keyfile_key) {
                 return Err(RekeyRefused::KeyfileNotRekeyed.into());
             }
-            let ticket = vault
-                .open_ticket(&read.view.devices, &device, |ticket| {
-                    transport.write_ticket_document(ticket).map(|doc| doc.0)
-                })
-                .ok_or(RekeyRefused::NotSealedHere)?;
             // A document ticket is printable ASCII.
-            let ticket = String::from_utf8(ticket.to_vec())
+            let ticket = String::from_utf8(sealed.ticket.to_vec())
                 .map_err(|_| VerbError::from(RekeyRefused::NotSealedHere))?;
             let pairing = self
                 .begin_pairing(&request.vault)
@@ -112,17 +108,33 @@ impl<B: TransportBinder> Actor<B> {
             .ok_or(RekeyRefused::NotMovedOn)
     }
 
-    /// The keyfile key sealed to this device for `vault` at its current
-    /// epoch in `read`.
-    fn sealed_keyfile_key(
+    /// The latest complete read, with this device's own writes in it, to
+    /// take up a re-key from; refused, as fleet writes are, while the
+    /// account may be moving to a new fleet document, since a read of the
+    /// old one then may not say what the account keeps the vault at.
+    fn read_to_take_up(&mut self) -> Result<Arc<FleetRead>, VerbError> {
+        if let Some(refused) = self.fleet_write_refused() {
+            return Err(refused);
+        }
+        self.read_to_move_from()
+    }
+
+    /// The new document's ticket and the new keyfile's key sealed to this
+    /// device for `vault` at its current epoch in `read`, opened together
+    /// from one record whose ticket gives write access to the epoch's
+    /// document.
+    fn sealed_secrets(
         &self,
         read: &FleetRead,
         vault: &FleetVault,
         request: &RekeyedVault,
-    ) -> Result<KeyfileKey, VerbError> {
-        let me = self.enrolment_in(read).ok_or(VerbError::NotEnrolled)?;
+    ) -> Result<OpenedSecrets, VerbError> {
+        let (transport, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        self.enrolment_in(read).ok_or(VerbError::NotEnrolled)?;
         vault
-            .open_keyfile_key(&read.view.devices, &me.device_id(), &request.vault_key)
+            .open_secrets(&read.view.devices, &device, &request.vault_key, |ticket| {
+                transport.write_ticket_document(ticket).map(|doc| doc.0)
+            })
             .map_err(|refused| {
                 match refused {
                     KeyfileKeyRefused::NothingOpens => RekeyRefused::NotSealedHere,

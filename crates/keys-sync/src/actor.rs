@@ -51,7 +51,8 @@ use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
 use crate::redact;
 use crate::rekey::RekeyedVault;
 use crate::round::{
-    self, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport,
+    self, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo,
+    RoundReport,
 };
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
@@ -2693,6 +2694,9 @@ impl<B: TransportBinder> Actor<B> {
         };
         let doc = account.config.doc;
         let roster = Arc::new(read.view.roster.clone());
+        // The first read since the account was named may free, or move on,
+        // vaults that waited for it.
+        let first_read = account.read.is_none();
         account.read = Some((Arc::new(read), key));
         if account.own_writes == OwnWrites::BeingRead {
             account.own_writes = OwnWrites::Read;
@@ -2711,7 +2715,7 @@ impl<B: TransportBinder> Actor<B> {
         if self.roster.as_deref() != Some(&*roster) {
             self.roster = Some(roster);
             self.mark_all_dirty();
-        } else if self.standing_entries() != standing_before {
+        } else if first_read || self.standing_entries() != standing_before {
             self.mark_all_dirty();
         }
         self.follow_if_moved();
@@ -2744,16 +2748,26 @@ impl<B: TransportBinder> Actor<B> {
         })
     }
 
-    /// Whether the account indexes `vault`, by the id the client's list
-    /// names, on a document other than `doc`: a re-key moved it on, so
-    /// nothing more is published to `doc`, which a removed device may still
-    /// read. From the latest read, complete or not: an account-signed epoch
-    /// elsewhere is enough to stop, and one a read missed only delays it.
-    fn moved_on(&self, vault: &VaultId, doc: DocId) -> bool {
-        self.account
-            .as_ref()
-            .and_then(|account| account.read.as_ref())
-            .is_some_and(|(read, _)| self.indexed_elsewhere(read, vault, doc).is_some())
+    /// What the account's latest read says of publishing `vault` to `doc`:
+    /// moved on if it indexes the vault, by the id the client's list names,
+    /// on another document (a re-key moved it on, and `doc` a removed
+    /// device may still read gets nothing more). From the latest read,
+    /// complete or not: an account-signed epoch elsewhere is enough to
+    /// stop, and every read carries the entries the last one kept, so a
+    /// move seen before a relaunch is seen in the first read after it.
+    /// Until that read, a vault the list names an id for waits.
+    fn index_says(&self, vault: &VaultId, doc: DocId) -> IndexSays {
+        let Some(account) = self.account.as_ref() else {
+            return IndexSays::Publish;
+        };
+        match account.read.as_ref() {
+            Some((read, _)) if self.indexed_elsewhere(read, vault, doc).is_some() => {
+                IndexSays::MovedOn
+            }
+            Some(_) => IndexSays::Publish,
+            None if self.wanted_fleet_vault(vault).is_some() => IndexSays::Unread,
+            None => IndexSays::Publish,
+        }
     }
 
     /// The documents the latest read indexes the list's vaults on, by the
@@ -3276,12 +3290,6 @@ impl<B: TransportBinder> Actor<B> {
     /// of it written now would stand over the released one.
     fn release_in_flight(&mut self, fleet_vault: &FleetVaultId) -> bool {
         self.drop_abandoned_releases();
-        self.releasing(fleet_vault)
-    }
-
-    /// Whether a release of `fleet_vault` waits, as of the last time
-    /// abandoned releases were dropped.
-    fn releasing(&self, fleet_vault: &FleetVaultId) -> bool {
         self.releases
             .values()
             .any(|pending| &pending.fleet_vault == fleet_vault)
@@ -3612,7 +3620,7 @@ impl<B: TransportBinder> Actor<B> {
         };
         let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
         let standing = self.has_standing(vault, doc);
-        let moved_on = self.moved_on(vault, doc);
+        let index = self.index_says(vault, doc);
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
         let latest_vouch = attached.map_or_else(Arc::default, |a| Arc::clone(&a.latest_vouch));
@@ -3639,7 +3647,7 @@ impl<B: TransportBinder> Actor<B> {
             engine,
             record,
             standing,
-            moved_on,
+            index,
             memo,
             hold_publish,
             latest_vouch,

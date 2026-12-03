@@ -3,13 +3,19 @@
 //! When the account moves a vault this device syncs to a new document under
 //! a new keyfile (a removal that re-keys it, to leave the removed device
 //! out), the vault's status says [`crate::SyncPublishStatus::MovedOn`]:
-//! nothing more is published to the old document. Each member, the device
+//! nothing more is published to the old document. (Until the account is
+//! first read at each launch, a vault the list names an id for says
+//! [`crate::SyncPublishStatus::AwaitingFleetRead`] and publishes nothing.) Each member, the device
 //! that re-keyed included, then takes it up:
 //!
-//! 1. [`SyncService::rekeyed_keyfile`] gives the new keyfile (a
-//!    `KeePass` `.keyx`), from its key sealed to this device. Change this device's copy
-//!    of the vault to it, keeping the password, and store it as the vault's
-//!    keyfile, so [`crate::SyncVaultKeys`] gives it.
+//! 1. [`SyncService::rekeyed_keyfile`] gives the new keyfile (a `KeePass`
+//!    `.keyx`), from its key sealed to this device. Store it beside the old
+//!    one first, then change this device's copy of the vault to it, keeping
+//!    the password, and only then make it the vault's keyfile, so
+//!    [`crate::SyncVaultKeys`] gives it, and let the old one go. A crash
+//!    part-way leaves a vault that opens with one of the two kept; if
+//!    neither opens it, ask [`SyncService::rekeyed_keyfile`] again while
+//!    the status still says moved on: it gives the same keyfile back.
 //! 2. [`SyncService::take_up_rekey`] joins the new document (the ticket
 //!    never leaves the core) once the key store gives that keyfile, and
 //!    switches the vault to it. Record the document it returns in the list,

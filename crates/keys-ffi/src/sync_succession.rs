@@ -13,8 +13,8 @@
 //! [`SyncService::remove_device`]; the service makes the new fleet document
 //! and key and each re-keyed vault's new document, writes the new fleet
 //! document (each re-keyed vault there at a new epoch on its new document,
-//! sealed to the members chosen; every other vault this device syncs that
-//! the account indexes sealed again to itself), carries this device's word
+//! sealed to the members chosen; every other vault carried over with its
+//! members, as for a device that follows), carries this device's word
 //! over, and writes the old document's successor and tombstone. On an
 //! error, ask again with the same vaults: once the new document is written,
 //! asking again finishes the same removal rather than starting another.
@@ -249,12 +249,10 @@ impl SyncService {
     /// device may hold that isn't written off, each with its new keyfile
     /// and chosen members (the service makes its new document);
     /// `written_off` the vaults only the removed device held, which the
-    /// user confirmed by name. Every other vault the list syncs that the
-    /// account indexes there is sealed to this device again in the new
-    /// document, with its keyfile from [`crate::SyncVaultKeys`] (one whose
-    /// keyfile or ticket can't be had then is left to
-    /// [`SyncService::take_part`] after the move, which says why). A
-    /// user-present act: `account` and `my_key` are the account's keys and
+    /// user confirmed by name. Every other vault is carried over with its
+    /// members, as for a device that follows the move: once the move is
+    /// named, [`SyncService::take_part`] seals it again to this device in
+    /// the new document. A user-present act: `account` and `my_key` are the account's keys and
     /// this device's vault key.
     ///
     /// On `Ok` the removal is done; name the move, then store it
