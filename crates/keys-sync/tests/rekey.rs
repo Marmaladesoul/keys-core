@@ -387,10 +387,14 @@ async fn an_unfinished_removal_lets_go_of_its_rekeyed_document_when_the_account_
     let made = net.docs_made();
     // Nothing lands on the old document, so the removal stays unfinished.
     *lock(&p.a.faults().fail_set_entry_in_after) = Some((p.fleet, 0));
-    assert!(matches!(
-        p.a.service.remove_device(removing_b(&p, fleet_vault)).await,
-        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
-    ));
+    let cut_short = once_read(|| p.a.service.remove_device(removing_b(&p, fleet_vault))).await;
+    assert!(
+        matches!(
+            cut_short,
+            Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+        ),
+        "{cut_short:?}"
+    );
     let (fleet_doc, vault_doc) = (made_doc(made + 1), made_doc(made + 2));
     let a_node = Transport::node_id(&*p.a.service.node().await.expect("node"));
     assert!(net.is_open(a_node, vault_doc));
@@ -477,10 +481,14 @@ async fn a_removal_following_its_own_successor_keeps_the_rekeyed_document() {
     // The old document takes a's key and ticket and the successor, but not
     // the tombstone.
     *lock(&p.a.faults().fail_set_entry_in_after) = Some((p.fleet, 2));
-    assert!(matches!(
-        p.a.service.remove_device(removing_b(&p, fleet_vault)).await,
-        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
-    ));
+    let cut_short = once_read(|| p.a.service.remove_device(removing_b(&p, fleet_vault))).await;
+    assert!(
+        matches!(
+            cut_short,
+            Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+        ),
+        "{cut_short:?}"
+    );
     let (fleet_doc, vault_doc) = (made_doc(made + 1), made_doc(made + 2));
     until("a to follow its own successor", || {
         p.a.service
@@ -915,7 +923,10 @@ async fn a_rekey_another_document_proves_is_refused() {
 /// takes nothing up: the move isn't proven.
 async fn refused_unproven(p: &Pair, v: &VaultId, fleet_vault: FleetVaultId) {
     until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
-    assert_eq!(p.b.status(v).publish, PublishStatus::MovedOn);
+    until("b to see the vault moved on", || {
+        p.b.status(v).publish == PublishStatus::MovedOn
+    })
+    .await;
     assert_eq!(
         once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, v))).await,
         Err(VerbError::Rekey(RekeyRefused::MoveUnproven))
@@ -937,7 +948,10 @@ async fn a_rekey_by_the_device_that_joined_the_document_is_taken_up() {
     let (_, fleet_vault) = indexed_on_both(&p, &v).await;
     rekey_by(&p.b, &p, fleet_vault, &[&p.a, &p.b], Proof::FromIndexed).await;
     until("a to read b's seal", || sealed_to(&p.a, fleet_vault, 1)).await;
-    assert_eq!(p.a.status(&v).publish, PublishStatus::MovedOn);
+    until("a to see the vault moved on", || {
+        p.a.status(&v).publish == PublishStatus::MovedOn
+    })
+    .await;
     let opened = once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)))
         .await
         .expect("opened");
