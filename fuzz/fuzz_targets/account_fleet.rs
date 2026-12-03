@@ -35,7 +35,6 @@
 
 use std::sync::OnceLock;
 
-use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     AccountAnchor, AccountReplacement, CarriedMembers, CopyState, DeviceInfo, DeviceName,
     EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetSuccessor, Holding, InviteKnock,
@@ -44,6 +43,7 @@ use keys_account::fleet::{
     SuccessorSecrets, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
+use keys_account::{DeviceEnrolment, EnrolmentRequest};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, Invite, PairingAddress};
 use libfuzzer_sys::fuzz_target;
 
@@ -132,7 +132,7 @@ fn fixture() -> &'static Fixture {
         let alice_endpoint = usable_key();
         let enrol = |device: &DeviceKeys, endpoint, author| {
             FleetRecord::Enrolment(
-                DeviceEnrolment::sign(&account, device.public_keys(), endpoint, author)
+                DeviceEnrolment::sign(&account, &EnrolmentRequest::sign(&device, endpoint, author))
                     .expect("usable keys"),
             )
         };

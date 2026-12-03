@@ -62,7 +62,7 @@ pub fn create(dir: &Path, endpoint: &str, author: &str) -> Result<()> {
     let enrolment =
         account
             .keys
-            .enrol_device(device.public_keys(), endpoint.to_vec(), author.to_vec())?;
+            .enrol_device(device.clone(), endpoint.to_vec(), author.to_vec())?;
     write_secret(dir, ENROLMENT_FILE, &enrolment)?;
     print_account(&account.keys);
     let public = device.public_keys();
@@ -153,25 +153,18 @@ pub fn enrol(
             return Ok(());
         }
     };
-    let sync = match DeviceSyncKeys::from_stored(read(device_dir, DEVICE_SYNC_FILE)?) {
-        Ok(sync) => sync,
-        Err(error) => {
-            refused(DEVICE_SYNC_FILE, &error);
-            return Ok(());
-        }
-    };
-    let vault = match DeviceVaultKey::from_stored(read(device_dir, DEVICE_VAULT_FILE)?) {
-        Ok(vault) => vault,
-        Err(error) => {
-            refused(DEVICE_VAULT_FILE, &error);
-            return Ok(());
-        }
-    };
-    let device = keys_ffi::PairingDevicePublicKeys {
-        signing: sync.signing_public_key(),
-        relay: sync.relay_public_key(),
-        vault: vault.public_key(),
-    };
+    let sync = read(device_dir, DEVICE_SYNC_FILE)?;
+    let vault = read(device_dir, DEVICE_VAULT_FILE)?;
+    // Each half on its own first, so a refusal names the file that's wrong.
+    if let Err(error) = DeviceSyncKeys::from_stored(sync.clone()) {
+        refused(DEVICE_SYNC_FILE, &error);
+        return Ok(());
+    }
+    if let Err(error) = DeviceVaultKey::from_stored(vault.clone()) {
+        refused(DEVICE_VAULT_FILE, &error);
+        return Ok(());
+    }
+    let device = PairingDeviceKeys::from_stored(sync, vault)?;
     match account.enrol_device(device, endpoint.to_vec(), author.to_vec()) {
         Ok(enrolment) => {
             fs::write(out, enrolment).with_context(|| format!("writing {}", out.display()))?;

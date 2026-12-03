@@ -31,7 +31,14 @@
    device (enrolled and not tombstoned), the sealer's signature, that the
    record is for it and for that successor, opens the key and ticket with
    its relay key as from the sealer's vault key, and takes them only if the
-   successor's check names them. The network is transport-fleet.pvl's. *)
+   successor's check names them. The network is transport-fleet.pvl's.
+
+   Every enrolment travels as its fields, the device's own signature over
+   them (its enrolment request) and the account identity key's over both.
+   The remover chooses the devices it seals to by id, and takes each one's
+   keys from an enrolment it reads off the network: one the account signed
+   for that id and, with the binding's device check, the device signed
+   too. *)
 
 free ska: sigkey [private].
 
@@ -60,6 +67,12 @@ event NewKey(bitstring).
 event Moved(bitstring, bitstring, bitstring).
 event Followed(spkey, bitstring, bitstring, bitstring).
 
+(* An enrolment as it travels: its fields, the device's signature over
+   them and the account's over both. *)
+letfun enrolled(account: sigkey, device: sigkey, cert: bitstring) =
+  let deviceSig = sign(device, cert) in
+  (cert, deviceSig, sign(account, (cert, deviceSig))).
+
 letfun sealed(sender: skey, recipient: G, info: bitstring, aad: bitstring, m: bitstring) =
   new ephemeral: skey;
   (exp(g, ephemeral), aenc(sealKey(ephemeral, sender, recipient, info), aad, m)).
@@ -67,7 +80,7 @@ letfun sealed(sender: skey, recipient: G, info: bitstring, aad: bitstring, m: bi
 let Survivor =
   new sk: sigkey; new rk: skey; new vk: skey;
   let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
-  out(net, (cert, sign(ska, cert)));
+  out(net, enrolled(ska, sk, cert));
   insert survivor(spk(sk), sk, rk, vk);
   insert current(spk(sk)).
 
@@ -75,34 +88,41 @@ let SyncLeakedSurvivor =
   new sk: sigkey; new rk: skey; new vk: skey;
   event SyncLeaked(spk(sk));
   let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
-  out(net, (cert, sign(ska, cert)));
+  out(net, enrolled(ska, sk, cert));
   insert survivor(spk(sk), sk, rk, vk);
   insert current(spk(sk));
   out(net, (sk, rk)).
 
-(* The remover's writes for one remaining device: its key and ticket for
-   the new document, in the old one, and the re-keyed vault's secrets. *)
+(* The remover's writes for one remaining device, chosen by its id `m`:
+   its key and ticket for the new document, in the old one, and the
+   re-keyed vault's secrets, sealed to the keys of an enrolment of `m` read
+   off the network. *)
 let SealFor(skS: sigkey, vkS: skey, newKey: bitstring, newTicket: bitstring, check: bitstring) =
   get survivor(m, msk, mrk, mvk) in
+  in(net, (cert: bitstring, deviceSig: bitstring, accountSig: bitstring));
+  if verify(spk(ska), (cert, deviceSig), accountSig) then
+  let enrolment(=m, relay, vault) = cert in
+  if deviceSigned(m, cert, deviceSig) then
   let aad = successorAad(docOf(oldCap), epoch1, check, spk(skS), m) in
   let (enc: G, ct: bitstring) =
-    sealed(vkS, exp(g, mrk), infoSuccessor, aad, keyAndTicket(newKey, newTicket)) in
+    sealed(vkS, relay, infoSuccessor, aad, keyAndTicket(newKey, newTicket)) in
   let record = successorRecord(epoch1, check, m, enc, ct) in
   out(net, (record, sign(skS, record)));
   let vaultAad = vaultBound(vaultId, docOf(newVaultCap), vaultEpoch2, spk(skS), m) in
   let (encT: G, ctT: bitstring) =
-    sealed(vkS, exp(g, mrk), infoTicket, vaultAad, writeTicket(newVaultCap)) in
-  let (encK: G, ctK: bitstring) = sealed(vkS, exp(g, mvk), infoKeyfile, vaultAad, newKeyfile) in
+    sealed(vkS, relay, infoTicket, vaultAad, writeTicket(newVaultCap)) in
+  let (encK: G, ctK: bitstring) = sealed(vkS, vault, infoKeyfile, vaultAad, newKeyfile) in
   out(net, (encT, ctT, encK, ctK)).
 
 let Follow =
   get survivor(me, msk, mrk, mvk) in
   in(net, (succ: bitstring, succSig: bitstring, record: bitstring, recordSig: bitstring,
-           cert: bitstring, certSig: bitstring));
+           cert: bitstring, certDeviceSig: bitstring, certSig: bitstring));
   if verify(spk(ska), succ, succSig) then
   let successor(=docOf(oldCap), e, check) = succ in
-  if verify(spk(ska), cert, certSig) then
+  if verify(spk(ska), (cert, certDeviceSig), certSig) then
   let enrolment(sealer, sealerRelay, sealerVault) = cert in
+  if deviceSigned(sealer, cert, certDeviceSig) then
   get current(=sealer) in
   if verify(sealer, record, recordSig) then
   let successorRecord(=e, =check, =me, enc, ct) = record in
@@ -116,12 +136,15 @@ let Follow =
 let World =
   out(net, spk(ska));
   out(net, docOf(oldCap));
+  (* The re-keyed vault's new document is named in the fleet document (its
+     vault epoch), so its id is public too. *)
+  out(net, docOf(newVaultCap));
   new skS: sigkey; new rkS: skey; new vkS: skey;
   new skR: sigkey; new rkR: skey; new vkR: skey;
   let certS = enrolment(spk(skS), exp(g, rkS), exp(g, vkS)) in
   let certR = enrolment(spk(skR), exp(g, rkR), exp(g, vkR)) in
-  out(net, (certS, sign(ska, certS)));
-  out(net, (certR, sign(ska, certR)));
+  out(net, enrolled(ska, skS, certS));
+  out(net, enrolled(ska, skR, certR));
   insert current(spk(skS));
   let gone = tombstone(spk(skR)) in
   out(net, (gone, sign(ska, gone)));
@@ -147,7 +170,10 @@ let World =
    by an honest device, while the lost device and the account identity key
    it held are the attacker's from the start (phase 0, the only phase). So
    the attacker signs as the account: enrolments of devices of its own,
-   tombstones of the account's, successors to documents of its own.
+   tombstones of the account's, successors to documents of its own. An
+   enrolment of a remaining device's id with keys of the attacker's own
+   needs that device's signature too, which the attacker has only for a
+   device whose sync keys leaked.
 
    The recovery key is private: no device holds it, the user enters its
    code. The replacement makes new account keys under it, signs the
@@ -179,13 +205,18 @@ event Replaced(bitstring, bitstring, bitstring, spkey).
 event FollowedReplacement(spkey, bitstring, bitstring, bitstring, spkey).
 event TookUp(spkey, sigkey).
 
-(* The new account keys sealed for one remaining device, in the new
-   document. *)
+(* The new account keys sealed for one remaining device, chosen by its id
+   `m`, in the new document: to the vault key of an enrolment of `m` read
+   off the old document, as SealFor reads it. *)
 let SealAccountFor(vkS: skey, sealer: spkey, newDoc: bitstring, newAccount: sigkey) =
   get survivor(m, msk, mrk, mvk) in
+  in(net, (cert: bitstring, deviceSig: bitstring, accountSig: bitstring));
+  if verify(spk(ska), (cert, deviceSig), accountSig) then
+  let enrolment(=m, relay, vault) = cert in
+  if deviceSigned(m, cert, deviceSig) then
   let aad = accountBound(newDoc, spk(newAccount), sealer, m) in
   let (enc: G, ct: bitstring) =
-    sealed(vkS, exp(g, mvk), infoAccountKeys, aad, accountKeys(newAccount, spk(skr))) in
+    sealed(vkS, vault, infoAccountKeys, aad, accountKeys(newAccount, spk(skr))) in
   out(net, (m, enc, ct)).
 
 let FollowReplacement =
@@ -202,9 +233,11 @@ let FollowReplacement =
   let writeTicket(cap) = t in
   if names(k, docOf(cap), check) then
   event FollowedReplacement(me, e, k, t, newId);
-  in(net, (newCert: bitstring, newCertSig: bitstring, encA: G, ctA: bitstring));
-  if verify(newId, newCert, newCertSig) then
+  in(net, (newCert: bitstring, newCertDeviceSig: bitstring, newCertSig: bitstring, encA: G,
+           ctA: bitstring));
+  if verify(newId, (newCert, newCertDeviceSig), newCertSig) then
   let enrolment(newSealer, newSealerRelay, newSealerVault) = newCert in
+  if deviceSigned(newSealer, newCert, newCertDeviceSig) then
   let accountKeys(key, =spk(skr)) =
     adec(openKey(mvk, newSealerVault, encA, infoAccountKeys),
          accountBound(docOf(cap), newId, newSealer, me), ctA) in
@@ -214,11 +247,13 @@ let FollowReplacement =
 let LostWorld =
   out(net, spk(skr));
   out(net, docOf(oldCap));
+  out(net, docOf(newVaultCap));
   (* Everything the lost device held, the account identity key with it. *)
   out(net, (ska, oldKey, writeTicket(oldCap), writeTicket(oldVaultCap), oldKeyfile));
   new skS: sigkey; new rkS: skey; new vkS: skey;
   let certS = enrolment(spk(skS), exp(g, rkS), exp(g, vkS)) in
-  out(net, (certS, sign(ska, certS)));
+  let (=certS, deviceSigS: bitstring, accountSigS: bitstring) = enrolled(ska, skS, certS) in
+  out(net, (certS, deviceSigS, accountSigS));
   let newAccount = freshIdentity in
   event NewAccount(newAccount);
   let newKey = nextKey(oldKey, freshKey) in
@@ -228,7 +263,9 @@ let LostWorld =
   event Replaced(epoch1, newKey, newTicket, spk(newAccount));
   let repl = replacement(docOf(oldCap), epoch1, check, spk(newAccount), certS) in
   out(net, (repl, sign(skr, repl)));
-  out(net, (certS, sign(newAccount, certS)));
+  (* Signed again by the new identity: the device's signature carries
+     over. *)
+  out(net, (certS, deviceSigS, sign(newAccount, (certS, deviceSigS))));
   ( (!Survivor)
   | (!SyncLeakedSurvivor)
   | (!SealFor(skS, vkS, newKey, newTicket, check))

@@ -7,5 +7,10 @@ query m: spkey, e: bitstring, k: bitstring, t: bitstring, i: spkey;
   event(FollowedReplacement(m, e, k, t, i)) ==> false.
 query m: spkey, key: sigkey; event(TookUp(m, key)) ==> false.
 query attacker(ska).
+(* And what the device signature leaves: a remaining device whose sync keys
+   leaked can be enrolled again, under the old account key, with a vault key
+   of the attacker's, so the re-keyed keyfile is sealed to it (lost-secrecy
+   excuses exactly that). *)
+query attacker(newKeyfile).
 
 process LostWorld

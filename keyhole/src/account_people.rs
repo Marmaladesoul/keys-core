@@ -144,7 +144,7 @@ impl Member {
     fn enrol(&self, account: &PairingAccountKeys) -> Result<FleetRecordInput> {
         Ok(FleetRecordInput::Enrolment {
             enrolment: account.enrol_device(
-                self.keys.public_keys(),
+                self.keys.clone(),
                 self.party.id(),
                 self.author.clone(),
             )?,

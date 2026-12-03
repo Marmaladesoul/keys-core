@@ -15,9 +15,9 @@
 
 use std::sync::OnceLock;
 
-use keys_account::DeviceEnrolment;
 use keys_account::fleet::{FleetRecord, FleetSuccessor, SuccessorSecrets};
 use keys_account::statement::FleetKind;
+use keys_account::{DeviceEnrolment, EnrolmentRequest};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey};
 use libfuzzer_sys::fuzz_target;
 
@@ -54,8 +54,11 @@ fn fixture() -> &'static Fixture {
         let (account, _) = AccountKeys::generate().expect("scripted random");
         let next_key = FleetKey::generate().expect("scripted random");
         let enrol = |device: &DeviceKeys| {
-            DeviceEnrolment::sign(&account, device.public_keys(), usable_key(), usable_key())
-                .expect("usable keys")
+            DeviceEnrolment::sign(
+                &account,
+                &EnrolmentRequest::sign(&device, usable_key(), usable_key()),
+            )
+            .expect("usable keys")
         };
         let alice = DeviceKeys::generate().expect("scripted random");
         let bob = DeviceKeys::generate().expect("scripted random");

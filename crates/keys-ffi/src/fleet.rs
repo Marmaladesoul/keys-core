@@ -48,6 +48,7 @@ impl From<RecordError> for AccountFfiError {
     fn from(error: RecordError) -> Self {
         match error {
             RecordError::NotAccountSigned => Self::FleetRecordNotSignedByAccount,
+            RecordError::NotDeviceSigned => Self::EnrolmentNotSignedByDevice,
             RecordError::UnusableKey => Self::EnrolmentUnusableKey,
             RecordError::Malformed | RecordError::Invalid => Self::FleetRecordInvalid,
         }
@@ -572,6 +573,9 @@ pub enum FleetRefusal {
     Malformed,
     /// An account record not signed by the account.
     NotSignedByAccount,
+    /// An enrolment signed by the account that carries no request of the
+    /// device it names.
+    NotSignedByDevice,
     /// An enrolment signed by the account that names a key it can't use.
     UnusableKey,
     /// An entry whose author isn't 32 bytes.
@@ -603,6 +607,7 @@ impl From<FleetRefused> for FleetRefusal {
             FleetRefused::NotAFleetRecord => Self::NotAFleetRecord,
             FleetRefused::Record(RecordError::Malformed | RecordError::Invalid) => Self::Malformed,
             FleetRefused::Record(RecordError::NotAccountSigned) => Self::NotSignedByAccount,
+            FleetRefused::Record(RecordError::NotDeviceSigned) => Self::NotSignedByDevice,
             FleetRefused::Record(RecordError::UnusableKey) => Self::UnusableKey,
             FleetRefused::Misplaced => Self::Misplaced,
             FleetRefused::Clashing => Self::Clashing,

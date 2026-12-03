@@ -37,7 +37,8 @@ use zeroize::Zeroizing;
 
 use crate::fleet::FleetKey;
 use crate::pairing::{
-    PairingAccountKeys, PairingDevicePublicKeys, PairingFfiError, PairingSession, key32,
+    PairingAccountKeys, PairingDeviceKeys, PairingDevicePublicKeys, PairingFfiError,
+    PairingSession, key32,
 };
 
 impl From<ad::AddDeviceError> for PairingFfiError {
@@ -47,6 +48,7 @@ impl From<ad::AddDeviceError> for PairingFfiError {
             ad::AddDeviceError::Malformed => Self::AddDeviceMalformed,
             ad::AddDeviceError::UnusableKeys => Self::AddDeviceUnusableKeys,
             ad::AddDeviceError::NotSignedByAccount => Self::AddDeviceNotSignedByAccount,
+            ad::AddDeviceError::NotSignedByDevice => Self::AddDeviceNotSignedByDevice,
             ad::AddDeviceError::NotThisDevice => Self::AddDeviceNotThisDevice,
             ad::AddDeviceError::InvalidTicket => Self::AddDeviceInvalidTicket,
         }
@@ -128,29 +130,42 @@ impl PairingSession {
         Ok(ad::open_opening(&mut self.lock(), key32(&sender)?, &frame)?)
     }
 
-    /// New device: its public keys and the author id it writes the account's
-    /// documents under.
+    /// New device: its public keys, the author id it writes the account's
+    /// documents under, and its own signature over them and `endpoint_id`,
+    /// the endpoint it is pairing from (the same one it later checks the
+    /// bundle against). It must be the endpoint this session runs on: the
+    /// trusted device checks the signature against the endpoint it sees, and
+    /// refuses any other with [`PairingFfiError::AddDeviceNotSignedByDevice`].
     ///
     /// # Errors
-    /// [`PairingFfiError::InvalidKeyLength`] for a key or id that isn't 32
-    /// bytes; the session's refusal to send.
+    /// [`PairingFfiError::InvalidKeyLength`] for an id that isn't 32 bytes;
+    /// the session's refusal to send.
     pub fn send_device_keys(
         &self,
-        keys: PairingDevicePublicKeys,
+        device: Arc<PairingDeviceKeys>,
+        endpoint_id: Vec<u8>,
         author_id: Vec<u8>,
     ) -> Result<Vec<u8>, PairingFfiError> {
-        let keys = device_keys(&keys)?;
+        let endpoint_id = key32(&endpoint_id)?;
         let author_id = key32(&author_id)?;
-        Ok(ad::send_device_keys(&mut self.lock(), &keys, &author_id)?)
+        Ok(ad::send_device_keys(
+            &mut self.lock(),
+            &device.inner,
+            &endpoint_id,
+            &author_id,
+        )?)
     }
 
-    /// Trusted device: opens the new device's keys.
+    /// Trusted device: opens the new device's keys and checks they are
+    /// signed by it, over the endpoint this pairing ran with.
     ///
     /// # Errors
     /// [`PairingFfiError::InvalidKeyLength`] for a malformed `sender`; the
     /// session's refusal of the frame ([`PairingFfiError::SessionUnexpectedFrame`]
     /// if the other side sent something else: it is not a new device);
-    /// [`PairingFfiError::AddDeviceMalformed`] if it isn't a device's keys.
+    /// [`PairingFfiError::AddDeviceMalformed`] if it isn't a device's keys;
+    /// [`PairingFfiError::AddDeviceNotSignedByDevice`] if they aren't signed
+    /// by the device they name, over this pairing's endpoint.
     pub fn open_device_keys(
         &self,
         sender: Vec<u8>,
@@ -200,6 +215,7 @@ impl PairingSession {
     /// something else: it is not the device already in the account);
     /// [`PairingFfiError::AddDeviceMalformed`],
     /// [`PairingFfiError::AddDeviceNotSignedByAccount`],
+    /// [`PairingFfiError::AddDeviceNotSignedByDevice`],
     /// [`PairingFfiError::AddDeviceUnusableKeys`] or
     /// [`PairingFfiError::AddDeviceNotThisDevice`] for a bundle that doesn't
     /// check out.

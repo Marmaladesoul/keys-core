@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use keys_account::DeviceEnrolment;
+use keys_account::{DeviceEnrolment, EnrolmentRequest};
 use keys_pairing::{AccountKeys, DeviceKeys};
 use libfuzzer_sys::fuzz_target;
 
@@ -28,9 +28,7 @@ fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         keys_pairing::script_random_for_fuzzing(SEED);
         let (account, _) = AccountKeys::generate().expect("scripted random");
-        let device = DeviceKeys::generate()
-            .expect("scripted random")
-            .public_keys();
+        let device = DeviceKeys::generate().expect("scripted random");
         // The transport's endpoint and author ids are Ed25519 keys; other
         // devices' signing keys stand in for them.
         let endpoint = DeviceKeys::generate()
@@ -41,7 +39,8 @@ fn fixture() -> &'static Fixture {
             .expect("scripted random")
             .public_keys()
             .signing;
-        let genuine = DeviceEnrolment::sign(&account, device, endpoint, author)
+        let request = EnrolmentRequest::sign(&device, endpoint, author);
+        let genuine = DeviceEnrolment::sign(&account, &request)
             .expect("usable keys")
             .to_bytes()
             .to_vec();

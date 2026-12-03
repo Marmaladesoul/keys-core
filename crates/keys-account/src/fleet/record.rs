@@ -1,9 +1,11 @@
 //! The fleet document's records and their byte forms.
 //!
 //! Each record is a statement's payload ([`crate::statement`]). Six are
-//! made by the account identity key and count on that signature alone,
-//! whoever writes them: an enrolment, a tombstone, a vault epoch, a
-//! Person's pin, a Person's retirement and a fleet successor. The rest are a device's word and
+//! made by the account identity key and count on that signature, whoever
+//! writes them: an enrolment, a tombstone, a vault epoch, a Person's pin,
+//! a Person's retirement and a fleet successor. An enrolment also needs
+//! its device's own signature over its keys ([`crate::EnrolmentRequest`]).
+//! The rest are a device's word and
 //! count only from a current device under its own author ([`super::read`]).
 //! The People index's records are in [`super::people`], a vault's secrets
 //! for a member in [`super::secrets`], the fleet document's successor and
@@ -116,6 +118,11 @@ pub enum RecordError {
     /// A record the account identity key makes, not signed by it.
     #[error("not signed by the account")]
     NotAccountSigned,
+    /// An enrolment signed by the account that carries no request of the
+    /// device it names ([`EnrolmentError::NotSignedByDevice`]): the account
+    /// identity key alone naming a device's id.
+    #[error("the enrolment isn't signed by the device it enrols")]
+    NotDeviceSigned,
     /// An enrolment signed by the account that names a key it can't use
     /// ([`EnrolmentError::UnusableKey`]).
     #[error("the enrolment names a key that can't be used")]
@@ -131,6 +138,7 @@ impl From<EnrolmentError> for RecordError {
         match error {
             EnrolmentError::Malformed => Self::Malformed,
             EnrolmentError::NotSignedByAccount => Self::NotAccountSigned,
+            EnrolmentError::NotSignedByDevice => Self::NotDeviceSigned,
             EnrolmentError::UnusableKey => Self::UnusableKey,
         }
     }
@@ -513,9 +521,10 @@ impl FleetRecord {
     }
 
     /// Whether the account makes this record, so it counts on its
-    /// signature alone, whoever writes it: the identity key's, or for a
+    /// signature whoever writes it: the identity key's, or for a
     /// replacement the recovery key's (which a reader checks, knowing the
-    /// account).
+    /// account). An enrolment also carries its device's signature, which
+    /// [`DeviceEnrolment::open`] checks.
     #[must_use]
     pub fn is_the_accounts(&self) -> bool {
         matches!(
@@ -543,13 +552,8 @@ impl FleetRecord {
     pub fn signed_again(&self, account: &AccountKeys) -> Result<Option<Self>, RecordError> {
         Ok(Some(match self {
             Self::Enrolment(enrolment) => Self::Enrolment(
-                DeviceEnrolment::sign(
-                    account,
-                    enrolment.device_keys(),
-                    enrolment.endpoint_id(),
-                    enrolment.author_id(),
-                )
-                .map_err(|_| RecordError::Invalid)?,
+                DeviceEnrolment::sign(account, &enrolment.request())
+                    .map_err(|_| RecordError::Invalid)?,
             ),
             Self::Tombstone(tombstone) => {
                 Self::Tombstone(Tombstone::sign(account, &tombstone.device_id())?)

@@ -297,6 +297,7 @@ const _: () = assert!(VAULT_HEAD_KEY.len() <= crate::statement::MAX_ENTRY_KEY_BY
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enrolment::EnrolmentRequest;
     use crate::test_support::{kat_device_sync, unhex, usable_ed25519};
     use keys_pairing::{AccountKeys, DeviceKeys};
 
@@ -318,9 +319,7 @@ mod tests {
             let keys = DeviceKeys::generate().expect("rng");
             let enrolment = DeviceEnrolment::sign(
                 account,
-                keys.public_keys(),
-                usable_ed25519(),
-                usable_ed25519(),
+                &EnrolmentRequest::sign(&keys, usable_ed25519(), usable_ed25519()),
             )
             .expect("enrols");
             Self { keys, enrolment }
@@ -397,9 +396,7 @@ mod tests {
         let enrol = |endpoint, author| {
             DeviceEnrolment::sign(
                 &account,
-                DeviceKeys::generate().expect("rng").public_keys(),
-                endpoint,
-                author,
+                &EnrolmentRequest::sign(&DeviceKeys::generate().expect("rng"), endpoint, author),
             )
             .expect("enrols")
             .to_bytes()
@@ -430,9 +427,7 @@ mod tests {
         let a = Enrolled::new(&account);
         let again = DeviceEnrolment::sign(
             &account,
-            a.keys.public_keys(),
-            usable_ed25519(),
-            usable_ed25519(),
+            &EnrolmentRequest::sign(&a.keys, usable_ed25519(), usable_ed25519()),
         )
         .expect("enrols")
         .to_bytes();

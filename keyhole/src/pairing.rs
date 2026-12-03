@@ -848,7 +848,7 @@ fn exchange_payload(
             payload
         ))
     );
-    let to_display = frames.to_display(typing, payload)?;
+    let to_display = frames.to_display(typing, TYPING_ENDPOINT.to_vec(), payload)?;
     let received = frames.open_at_display(
         display,
         TYPING_ENDPOINT.to_vec(),
@@ -878,7 +878,7 @@ fn exchange_payload(
     );
     // A rejected frame spoils the session: the next genuine frame is
     // refused too, and so is sending.
-    let next = frames.to_display(typing, payload)?;
+    let next = frames.to_display(typing, TYPING_ENDPOINT.to_vec(), payload)?;
     let refuses_all = frames
         .open_at_display(display, TYPING_ENDPOINT.to_vec(), next, payload)
         .is_err()

@@ -48,8 +48,8 @@ use crate::account::{
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
     DEVICE, FLEET_DOC_FILE, FLEET_KEY_FILE, NEW, NEW_PLATFORM, PAIRED_FLEET_DEVICES, PairingNode,
-    TRUSTED, TRUSTED_PLATFORM, Verified, await_dial, device_public_keys, dial, enrolment_record,
-    find, hand_over, info_record, name_record, pair_in, receive_bundle,
+    TRUSTED, TRUSTED_PLATFORM, Verified, await_dial, device_keys, dial, enrolment_record, find,
+    hand_over, info_record, name_record, pair_in, receive_bundle,
 };
 use crate::pairing::hex;
 
@@ -179,11 +179,11 @@ async fn create(service: &SyncService, dir: &Path, name: &str) -> Result<()> {
     write_secret(dir, FLEET_KEY_FILE, &fleet_key.stored_form())?;
     write_secret(dir, FLEET_DOC_FILE, hex(&doc).as_bytes())?;
     let node = service.account_node().await?;
-    let public_keys = device_public_keys(dir)?;
-    let device_id = public_keys.signing.clone();
+    let device = device_keys(dir)?;
+    let device_id = device.public_keys().signing;
     let enrolment = account
         .keys
-        .enrol_device(public_keys, node.endpoint_id(), node.author_id())?;
+        .enrol_device(device, node.endpoint_id(), node.author_id())?;
     write_secret(dir, ENROLMENT_FILE, &enrolment)?;
     service
         .set_account(Some(SyncAccount {
@@ -231,14 +231,14 @@ async fn join_from(
     shows_code: bool,
 ) -> Result<()> {
     let node = service.account_node().await?;
-    let public_keys = device_public_keys(dir)?;
-    let device_id = public_keys.signing.clone();
+    let device = device_keys(dir)?;
+    let device_id = device.public_keys().signing;
     let bundle = receive_bundle(
         verified,
         node.as_ref(),
         NEW,
         shows_code,
-        public_keys,
+        device,
         node.author_id(),
     )
     .await?;

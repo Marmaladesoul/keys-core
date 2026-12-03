@@ -61,16 +61,20 @@ impl Frames {
         }))
     }
 
-    /// The typing side's frame.
+    /// The typing side's frame; `own_endpoint` is the endpoint it paired
+    /// from.
     pub(crate) fn to_display(
         &self,
         typing: &PairingSession,
+        own_endpoint: Vec<u8>,
         payload: &str,
     ) -> Result<Vec<u8>, PairingFfiError> {
         match &self.0 {
-            Some(parts) => {
-                typing.send_device_keys(parts.new_device.public_keys(), parts.author.clone())
-            }
+            Some(parts) => typing.send_device_keys(
+                parts.new_device.clone(),
+                own_endpoint,
+                parts.author.clone(),
+            ),
             None => typing.seal(PairingPayloadKind::Friendship, payload.as_bytes().to_vec()),
         }
     }

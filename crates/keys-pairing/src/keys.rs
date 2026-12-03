@@ -214,6 +214,11 @@ pub enum DeviceStatement {
     /// A record in the account's fleet document. Which record it is, is
     /// part of what the signature covers.
     FleetRecord,
+    /// A device asking to be enrolled: its own keys, its transport endpoint
+    /// id and its document author id. The account's enrolment carries it,
+    /// so no enrolment can name a device's id with keys or ids the device
+    /// didn't choose, whoever holds the account identity key.
+    Enrolment,
 }
 
 impl DeviceStatement {
@@ -221,6 +226,7 @@ impl DeviceStatement {
         match self {
             Self::VaultHead => b"keys device vault head",
             Self::FleetRecord => b"keys device fleet record",
+            Self::Enrolment => b"keys device enrolment request",
         }
     }
 
@@ -630,6 +636,12 @@ impl DeviceKeys {
         })
     }
 
+    /// The key set from its two halves, as they are stored apart.
+    #[must_use]
+    pub fn from_parts(sync: DeviceSyncKeys, vault: DeviceVaultKey) -> Self {
+        Self { sync, vault }
+    }
+
     #[must_use]
     pub fn public_keys(&self) -> DevicePublicKeys {
         DevicePublicKeys {
@@ -800,6 +812,7 @@ mod tests {
         let labels = [
             DeviceStatement::VaultHead.label(),
             DeviceStatement::FleetRecord.label(),
+            DeviceStatement::Enrolment.label(),
             SignedStatement::PersonKeys.label(),
             SignedStatement::DeviceEnrolment.label(),
             SignedStatement::DeviceTombstone.label(),

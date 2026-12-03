@@ -40,7 +40,7 @@ use keys_ffi::keys_iroh_sync::{
     pairing_target_from_advertisement,
 };
 use keys_ffi::{
-    DeviceSyncKeys, DeviceVaultKey, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
+    DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
     PairingAccountKeys, PairingCredentials, PairingDeviceKeys, PairingDevicePublicKeys,
     PairingDisplaySheet, PairingSession, PairingTypeSheet, fleet_entry_max_bytes,
     fleet_entry_to_fetch, generate_pairing_account, pairing_policy, read_fleet,
@@ -161,15 +161,17 @@ impl Device {
     }
 }
 
+/// The keys of the device stored in `dir`.
+pub(crate) fn device_keys(dir: &Path) -> Result<Arc<PairingDeviceKeys>> {
+    Ok(PairingDeviceKeys::from_stored(
+        read(dir, DEVICE_SYNC_FILE)?,
+        read(dir, DEVICE_VAULT_FILE)?,
+    )?)
+}
+
 /// The public keys of the device stored in `dir`.
 pub(crate) fn device_public_keys(dir: &Path) -> Result<PairingDevicePublicKeys> {
-    let sync_keys = DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?;
-    let vault = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
-    Ok(PairingDevicePublicKeys {
-        signing: sync_keys.signing_public_key(),
-        relay: sync_keys.relay_public_key(),
-        vault: vault.public_key(),
-    })
+    Ok(device_keys(dir)?.public_keys())
 }
 
 /// The account's fleet document as a device keeps it, with what it kept
@@ -397,7 +399,7 @@ pub async fn fleet_create(dir: &Path, name: &str) -> Result<()> {
     };
     fleet.store_new(dir)?;
     let enrolment = account.keys.enrol_device(
-        device.public_keys.clone(),
+        device_keys(dir)?,
         device.node.pairing_endpoint_id(),
         device.author.clone(),
     )?;
@@ -485,7 +487,7 @@ pub async fn pair_new(dir: &Path, rendezvous: &Path, name: &str, flipped: bool) 
         device.node.as_ref(),
         rendezvous,
         flipped,
-        device.public_keys.clone(),
+        device_keys(dir)?,
         device.author.clone(),
     )
     .await?;
@@ -693,8 +695,9 @@ pub(crate) async fn hand_over(
     Ok(sent.enrolment)
 }
 
-/// Add Device's session on the side joining: sends its keys
-/// (`public_keys`, and the `author` its node writes under) and opens the
+/// Add Device's session on the side joining: sends its keys (`device`'s,
+/// signed over its node's endpoint and the `author` it writes under) and
+/// opens the
 /// bundle, checked against this device. Showing the code
 /// (`shows_code`), this side speaks once the other has opened.
 pub(crate) async fn receive_bundle(
@@ -702,7 +705,7 @@ pub(crate) async fn receive_bundle(
     node: &impl PairingNode,
     who: &str,
     shows_code: bool,
-    public_keys: PairingDevicePublicKeys,
+    device: Arc<PairingDeviceKeys>,
     author: Vec<u8>,
 ) -> Result<keys_ffi::PairingBundleReceived> {
     let Verified {
@@ -720,13 +723,13 @@ pub(crate) async fn receive_bundle(
         println!("{who}: opened opening");
     }
     stream
-        .send(session.send_device_keys(public_keys.clone(), author.clone())?)
+        .send(session.send_device_keys(device.clone(), node.endpoint_id(), author.clone())?)
         .await?;
     println!("{who}: sent device-keys");
     let bundle = session.open_bundle(
         link.peer_endpoint_id(),
         stream.receive(WAIT_MS).await?,
-        public_keys,
+        device.public_keys(),
         node.endpoint_id(),
         author,
     )?;
@@ -761,11 +764,11 @@ pub(crate) async fn pair_into(
     node: &impl PairingNode,
     rendezvous: &Path,
     flipped: bool,
-    public_keys: PairingDevicePublicKeys,
+    device: Arc<PairingDeviceKeys>,
     author: Vec<u8>,
 ) -> Result<(keys_ffi::PairingBundleReceived, Verified)> {
     let verified = await_dial(node, rendezvous, NEW, flipped, false).await?;
-    let bundle = receive_bundle(&verified, node, NEW, flipped, public_keys, author).await?;
+    let bundle = receive_bundle(&verified, node, NEW, flipped, device, author).await?;
     Ok((bundle, verified))
 }
 

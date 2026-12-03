@@ -22,7 +22,7 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use keys_account::fleet::{FleetRecord, RekeyProof, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
-use keys_account::{DeviceEnrolment, Roster, VaultHead, sign_vault_head};
+use keys_account::{DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, sign_vault_head};
 use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
@@ -144,8 +144,11 @@ impl Account {
     pub fn device(&self) -> Arc<Device> {
         let keys = DeviceKeys::generate().expect("rng");
         let author = usable_key();
-        let enrolment = DeviceEnrolment::sign(&self.keys, keys.public_keys(), usable_key(), author)
-            .expect("enrols");
+        let enrolment = DeviceEnrolment::sign(
+            &self.keys,
+            &EnrolmentRequest::sign(&keys, usable_key(), author),
+        )
+        .expect("enrols");
         Arc::new(Device {
             keys,
             author: AuthorId(author),

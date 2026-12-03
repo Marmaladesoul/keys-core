@@ -8,7 +8,7 @@ use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey};
 use super::read::FleetRefused;
 use super::record::MAX_PEER_HEADS;
 use super::*;
-use crate::enrolment::DeviceEnrolment;
+use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::{FleetKind, Placement, Statement, StatementKind};
 use crate::test_support::{kat_account, kat_device_sync, unhex, usable_ed25519};
 
@@ -55,9 +55,11 @@ impl Fleet {
     fn device(account: &AccountKeys) -> Device {
         let keys = DeviceKeys::generate().expect("rng");
         let author = usable_ed25519();
-        let enrolment =
-            DeviceEnrolment::sign(account, keys.public_keys(), usable_ed25519(), author)
-                .expect("usable keys");
+        let enrolment = DeviceEnrolment::sign(
+            account,
+            &EnrolmentRequest::sign(&keys, usable_ed25519(), author),
+        )
+        .expect("usable keys");
         Device {
             keys,
             author,
@@ -439,24 +441,60 @@ fn a_tombstone_outranks_every_enrolment_and_word_of_its_device() {
     assert_eq!(reasons(&read), [FleetRefused::Removed; 3]);
 }
 
+/// The old account identity key alone can't name a device's id with keys
+/// of its own: an enrolment of Alice's id with a thief's relay and vault
+/// keys, the account's signature on it and all, carries no request Alice
+/// signed. It is refused for that, so it doesn't even clash with hers, and
+/// she stays enrolled with her own keys.
+#[test]
+fn an_enrolment_its_device_didnt_sign_is_refused_and_clashes_with_nothing() {
+    let fleet = Fleet::new();
+    let thief = DeviceKeys::generate().expect("rng");
+    let theirs = thief.public_keys();
+    let forged = DeviceEnrolment::sign(
+        &fleet.account,
+        &EnrolmentRequest::signed_by(
+            thief.sync_keys(),
+            DevicePublicKeys {
+                relay: theirs.relay,
+                vault: theirs.vault,
+                ..fleet.alice.keys.public_keys()
+            },
+            usable_ed25519(),
+            usable_ed25519(),
+        ),
+    )
+    .expect("usable keys");
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(&fleet.bob, 2, &FleetRecord::Enrolment(forged)));
+    let read = fleet.read(entries);
+    assert_eq!(
+        reasons(&read),
+        [FleetRefused::Record(RecordError::NotDeviceSigned)]
+    );
+    let alice = read
+        .view
+        .devices
+        .iter()
+        .find(|d| d.enrolment.device_id() == fleet.alice.enrolment.device_id())
+        .expect("Alice stays enrolled");
+    assert_eq!(alice.enrolment, fleet.alice.enrolment);
+}
+
 #[test]
 fn clashing_enrolments_are_both_refused() {
     let fleet = Fleet::new();
     // Another enrolment of Bob's keys, binding a different author.
     let again = DeviceEnrolment::sign(
         &fleet.account,
-        fleet.bob.keys.public_keys(),
-        usable_ed25519(),
-        usable_ed25519(),
+        &EnrolmentRequest::sign(&fleet.bob.keys, usable_ed25519(), usable_ed25519()),
     )
     .expect("usable keys");
     // And a third device claiming Alice's author.
     let carol = DeviceKeys::generate().expect("rng");
     let squatter = DeviceEnrolment::sign(
         &fleet.account,
-        carol.public_keys(),
-        usable_ed25519(),
-        fleet.alice.author,
+        &EnrolmentRequest::sign(&carol, usable_ed25519(), fleet.alice.author),
     )
     .expect("usable keys");
     let mut entries = fleet.enrolled();
@@ -621,9 +659,11 @@ fn every_record_round_trips_through_its_byte_form() {
         FleetRecord::Enrolment(
             DeviceEnrolment::sign(
                 &account,
-                DeviceKeys::generate().expect("rng").public_keys(),
-                usable_ed25519(),
-                usable_ed25519(),
+                &EnrolmentRequest::sign(
+                    &DeviceKeys::generate().expect("rng"),
+                    usable_ed25519(),
+                    usable_ed25519(),
+                ),
             )
             .expect("usable keys"),
         ),
@@ -709,9 +749,11 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
         FleetRecord::Enrolment(
             DeviceEnrolment::sign(
                 &account,
-                DeviceKeys::generate().expect("rng").public_keys(),
-                usable_ed25519(),
-                usable_ed25519(),
+                &EnrolmentRequest::sign(
+                    &DeviceKeys::generate().expect("rng"),
+                    usable_ed25519(),
+                    usable_ed25519(),
+                ),
             )
             .expect("usable keys"),
         ),
@@ -1050,9 +1092,11 @@ fn an_enrolment_sharing_an_endpoint_clashes() {
     let carol = DeviceKeys::generate().expect("rng");
     let squatter = DeviceEnrolment::sign(
         &fleet.account,
-        carol.public_keys(),
-        fleet.alice.enrolment.endpoint_id(),
-        usable_ed25519(),
+        &EnrolmentRequest::sign(
+            &carol,
+            fleet.alice.enrolment.endpoint_id(),
+            usable_ed25519(),
+        ),
     )
     .expect("usable keys");
     let mut entries = fleet.enrolled();
@@ -1073,9 +1117,7 @@ fn a_removed_devices_ids_are_never_enrolled_again() {
     let carol = DeviceKeys::generate().expect("rng");
     let on_bobs_author = DeviceEnrolment::sign(
         &fleet.account,
-        carol.public_keys(),
-        usable_ed25519(),
-        fleet.bob.author,
+        &EnrolmentRequest::sign(&carol, usable_ed25519(), fleet.bob.author),
     )
     .expect("usable keys");
     let mut entries = fleet.enrolled();
@@ -1090,9 +1132,7 @@ fn a_removed_devices_ids_are_never_enrolled_again() {
     // Enrolled with ids of her own, she counts.
     let fresh = DeviceEnrolment::sign(
         &fleet.account,
-        carol.public_keys(),
-        usable_ed25519(),
-        usable_ed25519(),
+        &EnrolmentRequest::sign(&carol, usable_ed25519(), usable_ed25519()),
     )
     .expect("usable keys");
     let mut entries = fleet.enrolled();
@@ -1124,9 +1164,7 @@ fn a_removed_devices_ids_stay_spent_once_its_enrolment_is_gone() {
     let carol = DeviceKeys::generate().expect("rng");
     let on_bobs_author = DeviceEnrolment::sign(
         &fleet.account,
-        carol.public_keys(),
-        usable_ed25519(),
-        fleet.bob.author,
+        &EnrolmentRequest::sign(&carol, usable_ed25519(), fleet.bob.author),
     )
     .expect("usable keys");
     let mut later = first.kept.clone();
@@ -2356,15 +2394,19 @@ mod vault_secrets {
             // signing key of its own: it can write Alice's envelopes into a
             // record of its own, but they don't open as from it.
             let alice = fleet.alice.keys.public_keys();
+            let copier_keys = DeviceKeys::generate().expect("rng");
             let copier = DeviceEnrolment::sign(
                 &fleet.account,
-                DevicePublicKeys {
-                    signing: DeviceKeys::generate().expect("rng").public_keys().signing,
-                    relay: alice.relay,
-                    vault: alice.vault,
-                },
-                usable_ed25519(),
-                usable_ed25519(),
+                &EnrolmentRequest::signed_by(
+                    copier_keys.sync_keys(),
+                    DevicePublicKeys {
+                        signing: copier_keys.public_keys().signing,
+                        relay: alice.relay,
+                        vault: alice.vault,
+                    },
+                    usable_ed25519(),
+                    usable_ed25519(),
+                ),
             )
             .expect("usable keys");
             let binding = EpochBinding::from(&at);
@@ -2581,13 +2623,16 @@ mod vault_secrets {
             let author = usable_ed25519();
             let enrolment = DeviceEnrolment::sign(
                 &fleet.account,
-                DevicePublicKeys {
-                    signing: keys.public_keys().signing,
-                    relay: alice.relay,
-                    vault: alice.vault,
-                },
-                usable_ed25519(),
-                author,
+                &EnrolmentRequest::signed_by(
+                    keys.sync_keys(),
+                    DevicePublicKeys {
+                        signing: keys.public_keys().signing,
+                        relay: alice.relay,
+                        vault: alice.vault,
+                    },
+                    usable_ed25519(),
+                    author,
+                ),
             )
             .expect("usable keys");
             let copier = Device {

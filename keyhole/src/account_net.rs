@@ -89,7 +89,7 @@ impl Device {
     /// This device's enrolment in `account`, with its node's real ids.
     pub(crate) fn enrol(&self, account: &PairingAccountKeys) -> Result<Vec<u8>> {
         Ok(account.enrol_device(
-            self.keys.public_keys(),
+            self.keys.clone(),
             self.node.pairing_endpoint_id(),
             self.author.clone(),
         )?)

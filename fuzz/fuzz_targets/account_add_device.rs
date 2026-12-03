@@ -2,11 +2,14 @@
 //! bundle, which a verified session carries from a peer that knew the code.
 //!
 //! The first byte picks the payload:
-//! - The new device's keys, sealed by the typing side of a real device
-//!   pairing and opened by the trusted device: it opens exactly when it is
-//!   the format, and then names the bytes sent and the session's peer. The
-//!   trusted device then enrols what it opened; if the keys can be enrolled,
-//!   the bundle it sends opens on the new device as that device's.
+//! - The new device's keys, as bytes of the fuzzer's own or a genuine
+//!   payload altered, sealed by the typing side of a real device pairing and
+//!   opened by the trusted device: anything not of the format is refused as
+//!   malformed, and of what is, only the genuine payload opens (any other
+//!   carries no request its device signed over the session's peer), naming
+//!   the bytes sent and that peer. The trusted device then enrols what it
+//!   opened, and the bundle it sends opens on the new device as that
+//!   device's.
 //! - The bundle, as bytes of the fuzzer's own or a genuine bundle altered:
 //!   whatever opens carries the identity of the account that signed the
 //!   enrolment, and the enrolment of this device, byte for byte.
@@ -20,6 +23,7 @@ mod common;
 
 use std::sync::OnceLock;
 
+use keys_account::EnrolmentRequest;
 use keys_account::add_device::{
     self, AddDeviceError, DEVICE_KEYS_BYTES, NewDevice, PAYLOAD_VERSION, ThisDevice,
 };
@@ -41,6 +45,8 @@ struct Fixture {
     account: AccountKeys,
     fleet_key: FleetKey,
     this_device: ThisDevice,
+    /// The genuine device-keys payload `this_device` sends.
+    genuine_keys: Vec<u8>,
     /// A genuine bundle's payload for `this_device`, and its enrolment.
     genuine: Vec<u8>,
     enrolment: Vec<u8>,
@@ -68,9 +74,8 @@ fn fixture() -> &'static Fixture {
         keys_pairing::script_random_for_fuzzing(SEED);
         let (account, _) = AccountKeys::generate().expect("scripted random");
         let fleet_key = FleetKey::generate().expect("scripted random");
-        let keys = DeviceKeys::generate()
-            .expect("scripted random")
-            .public_keys();
+        let device = DeviceKeys::generate().expect("scripted random");
+        let keys = device.public_keys();
         // The author id is an Ed25519 key; another device's signing key
         // stands in for it.
         let author_id = DeviceKeys::generate()
@@ -82,8 +87,16 @@ fn fixture() -> &'static Fixture {
             endpoint_id: TYPE_ENDPOINT,
             author_id,
         };
+        let mut genuine_keys = vec![PAYLOAD_VERSION];
+        for key in [keys.signing, keys.relay, keys.vault, author_id] {
+            genuine_keys.extend_from_slice(&key);
+        }
+        genuine_keys.extend_from_slice(
+            &EnrolmentRequest::sign(&device, TYPE_ENDPOINT, author_id).signature(),
+        );
         let (mut trusted, mut new) = device_sessions();
-        let frame = add_device::send_device_keys(&mut new, &keys, &author_id).expect("send");
+        let frame = add_device::send_device_keys(&mut new, &device, &TYPE_ENDPOINT, &author_id)
+            .expect("send");
         let new_device =
             add_device::open_device_keys(&mut trusted, TYPE_ENDPOINT, &frame).expect("open");
         let (enrolment, frame) =
@@ -97,6 +110,7 @@ fn fixture() -> &'static Fixture {
             account,
             fleet_key,
             this_device,
+            genuine_keys,
             genuine,
             enrolment: enrolment.to_bytes().to_vec(),
         }
@@ -120,13 +134,27 @@ fn device_keys_payload(fixture: &Fixture, payload: &[u8]) {
     let well_formed = payload.len() == DEVICE_KEYS_BYTES && payload[0] == PAYLOAD_VERSION;
     let new_device: NewDevice = match opened {
         Ok(new_device) => new_device,
-        Err(error) => {
-            assert!(!well_formed, "a device's keys didn't open: {error:?}");
-            assert!(matches!(error, AddDeviceError::Malformed));
+        Err(AddDeviceError::Malformed) => {
+            assert!(
+                !well_formed,
+                "a payload of the format was refused as malformed"
+            );
             return;
         }
+        Err(AddDeviceError::NotSignedByDevice) => {
+            assert!(well_formed, "a payload not of the format was read");
+            assert_ne!(
+                payload, fixture.genuine_keys,
+                "the genuine payload didn't open"
+            );
+            return;
+        }
+        Err(error) => panic!("unexpected refusal: {error:?}"),
     };
-    assert!(well_formed, "something not a device's keys opened");
+    assert_eq!(
+        payload, fixture.genuine_keys,
+        "a device's keys opened without its signature"
+    );
     let keys = new_device.keys();
     assert_eq!(keys.signing, key_at(payload, 0));
     assert_eq!(keys.relay, key_at(payload, 1));
@@ -145,13 +173,7 @@ fn device_keys_payload(fixture: &Fixture, payload: &[u8]) {
         TICKET,
         new_device,
     );
-    let (enrolment, frame) = match sent {
-        Ok(sent) => sent,
-        Err(error) => {
-            assert!(matches!(error, AddDeviceError::UnusableKeys), "{error:?}");
-            return;
-        }
-    };
+    let (enrolment, frame) = sent.expect("the genuine device's keys enrol");
     let bundle = add_device::open_bundle(&mut new, DISPLAY_ENDPOINT, &frame, &this_device)
         .expect("an enrolled device's bundle opens on it");
     assert_eq!(bundle.enrolment.to_bytes(), enrolment.to_bytes());
@@ -180,18 +202,21 @@ fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
-    match mode % 3 {
+    match mode % 4 {
         0 => device_keys_payload(fixture, rest),
-        1 => bundle_payload(fixture, rest),
-        _ => {
-            // XOR the input over the genuine bundle, then cut or pad it to
-            // the input's length if that differs.
-            let mut altered = fixture.genuine.clone();
-            for (byte, mask) in altered.iter_mut().zip(rest) {
-                *byte ^= mask;
-            }
-            altered.resize(rest.len().max(1).min(2 * fixture.genuine.len()), 0);
-            bundle_payload(fixture, &altered);
-        }
+        1 => device_keys_payload(fixture, &altered(&fixture.genuine_keys, rest)),
+        2 => bundle_payload(fixture, rest),
+        _ => bundle_payload(fixture, &altered(&fixture.genuine, rest)),
     }
 });
+
+/// `mask` XORed over `genuine`, then cut or padded to the mask's length if
+/// that differs.
+fn altered(genuine: &[u8], mask: &[u8]) -> Vec<u8> {
+    let mut altered = genuine.to_vec();
+    for (byte, mask) in altered.iter_mut().zip(mask) {
+        *byte ^= mask;
+    }
+    altered.resize(mask.len().max(1).min(2 * genuine.len()), 0);
+    altered
+}

@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{
-    AccountKeys, Clock, Credentials, DeviceKeys, DisplaySheet, DisplayStatus, ManualClock, Outcome,
-    TypeSheet,
+    AccountKeys, Clock, Credentials, DeviceKeys, DeviceSyncKeys, DisplaySheet, DisplayStatus,
+    ManualClock, Outcome, TypeSheet,
 };
 
 use super::*;
-use crate::test_support::usable_ed25519;
+use crate::test_support::{kat_account, stored, usable_ed25519};
 
 const TICKET: &[u8] = b"docaaacb3ticketforthefleetdocument";
 
@@ -78,13 +78,16 @@ fn trusted() -> Trusted {
 }
 
 struct New {
+    device: DeviceKeys,
     keys: DevicePublicKeys,
     author: [u8; PUBLIC_KEY_BYTES],
 }
 
 fn new_device() -> New {
+    let device = DeviceKeys::generate().unwrap();
     New {
-        keys: DeviceKeys::generate().unwrap().public_keys(),
+        keys: device.public_keys(),
+        device,
         author: usable_ed25519(),
     }
 }
@@ -123,7 +126,8 @@ fn a_new_device_that_types_is_enrolled_and_installs_the_bundle() {
     let trusted = trusted();
     let new = new_device();
 
-    let keys_frame = send_device_keys(&mut new_session, &new.keys, &new.author).unwrap();
+    let keys_frame =
+        send_device_keys(&mut new_session, &new.device, &new_endpoint, &new.author).unwrap();
     let opened = open_device_keys(&mut trusted_session, new_endpoint, &keys_frame).unwrap();
     assert_eq!(opened.keys(), new.keys);
     assert_eq!(opened.author_id(), new.author);
@@ -165,12 +169,13 @@ fn with_the_direction_flipped_the_trusted_device_opens_and_the_flow_is_the_same(
 
     // The new device, displaying, can't speak first.
     assert_eq!(
-        send_device_keys(&mut new_session, &new.keys, &new.author).err(),
+        send_device_keys(&mut new_session, &new.device, &new_endpoint, &new.author).err(),
         Some(AddDeviceError::Session(SessionError::AwaitingPeer))
     );
     let opening = send_opening(&mut trusted_session).unwrap();
     open_opening(&mut new_session, trusted_endpoint, &opening).unwrap();
-    let keys_frame = send_device_keys(&mut new_session, &new.keys, &new.author).unwrap();
+    let keys_frame =
+        send_device_keys(&mut new_session, &new.device, &new_endpoint, &new.author).unwrap();
     let opened = open_device_keys(&mut trusted_session, new_endpoint, &keys_frame).unwrap();
     let (_, bundle_frame) = send_bundle(
         &mut trusted_session,
@@ -198,9 +203,7 @@ fn two_devices_playing_the_same_part_get_a_frame_of_the_wrong_kind() {
     // And its session is spoilt: no bundle goes anywhere.
     let other = trusted();
     let stranger = NewDevice {
-        keys: new_device().keys,
-        author_id: usable_ed25519(),
-        endpoint_id: p.typing_endpoint,
+        request: EnrolmentRequest::sign(&new_device().device, p.typing_endpoint, usable_ed25519()),
     };
     assert_eq!(
         send_bundle(
@@ -218,7 +221,8 @@ fn two_devices_playing_the_same_part_get_a_frame_of_the_wrong_kind() {
     // device keys.
     let mut p = paired();
     let new = new_device();
-    let keys_frame = send_device_keys(&mut p.typing, &new.keys, &new.author).unwrap();
+    let keys_frame =
+        send_device_keys(&mut p.typing, &new.device, &p.typing_endpoint, &new.author).unwrap();
     assert_eq!(
         open_opening(&mut p.display, p.typing_endpoint, &keys_frame).err(),
         Some(AddDeviceError::Session(SessionError::UnexpectedFrame))
@@ -235,10 +239,11 @@ fn two_devices_playing_the_same_part_get_a_frame_of_the_wrong_kind() {
 }
 
 #[test]
-fn the_device_keys_frame_is_its_version_and_four_keys_exactly() {
+fn the_device_keys_frame_is_its_version_four_keys_and_its_request_exactly() {
     let new = new_device();
     let mut p = paired();
-    let frame = send_device_keys(&mut p.typing, &new.keys, &new.author).unwrap();
+    let frame =
+        send_device_keys(&mut p.typing, &new.device, &p.typing_endpoint, &new.author).unwrap();
     let payload = p
         .display
         .open(p.typing_endpoint, FrameKind::DeviceKeys, &frame)
@@ -247,6 +252,8 @@ fn the_device_keys_frame_is_its_version_and_four_keys_exactly() {
     for key in [new.keys.signing, new.keys.relay, new.keys.vault, new.author] {
         expected.extend_from_slice(&key);
     }
+    let request = EnrolmentRequest::sign(&new.device, p.typing_endpoint, new.author);
+    expected.extend_from_slice(&request.signature());
     assert_eq!(payload.as_slice(), expected.as_slice());
     assert_eq!(payload.len(), DEVICE_KEYS_BYTES);
 
@@ -284,7 +291,13 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
     let new = new_device();
     // The author id is the device's own signing key: one key in two roles.
     let mut p = paired();
-    let frame = send_device_keys(&mut p.typing, &new.keys, &new.keys.signing).unwrap();
+    let frame = send_device_keys(
+        &mut p.typing,
+        &new.device,
+        &p.typing_endpoint,
+        &new.keys.signing,
+    )
+    .unwrap();
     let opened = open_device_keys(&mut p.display, p.typing_endpoint, &frame).unwrap();
     assert_eq!(
         send_bundle(
@@ -308,11 +321,26 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
         b"next"
     );
 
-    // The account's own identity key as the device's signing key.
+    // The account's own identity key as the device's signing key: a device
+    // whose signing seed is the account's identity seed signs its request.
+    let trusted = Trusted {
+        account: kat_account(),
+        fleet_key: FleetKey::generate().unwrap(),
+    };
+    let twin = DeviceSyncKeys::from_stored(&stored(b'S', &[[0x11; 32], [0x55; 32]])).unwrap();
+    let keys = DevicePublicKeys {
+        signing: twin.signing_public_key(),
+        ..new.keys
+    };
+    assert_eq!(keys.signing, trusted.account.identity_public_key());
     let mut p = paired();
-    let mut keys = new.keys;
-    keys.signing = trusted.account.identity_public_key();
-    let frame = send_device_keys(&mut p.typing, &keys, &new.author).unwrap();
+    let request = EnrolmentRequest::signed_by(&twin, keys, p.typing_endpoint, new.author);
+    let mut payload = vec![PAYLOAD_VERSION];
+    for key in [keys.signing, keys.relay, keys.vault, new.author] {
+        payload.extend_from_slice(&key);
+    }
+    payload.extend_from_slice(&request.signature());
+    let frame = p.typing.seal(FrameKind::DeviceKeys, &payload).unwrap();
     let opened = open_device_keys(&mut p.display, p.typing_endpoint, &frame).unwrap();
     assert_eq!(
         send_bundle(
@@ -327,13 +355,78 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
     );
 }
 
+/// The trusted device enrols only keys the new device signed, over the
+/// endpoint the exchange ran with: not keys swapped in the frame, not a
+/// request over another endpoint, not another device's signature.
+#[test]
+fn keys_their_device_didnt_sign_over_this_pairing_are_refused() {
+    let new = new_device();
+    let other = new_device();
+    let mut p = paired();
+    let genuine =
+        send_device_keys(&mut p.typing, &new.device, &p.typing_endpoint, &new.author).unwrap();
+    let payload = p
+        .display
+        .open(p.typing_endpoint, FrameKind::DeviceKeys, &genuine)
+        .unwrap();
+    let relay_at = 1 + PUBLIC_KEY_BYTES;
+    let vault_at = relay_at + PUBLIC_KEY_BYTES;
+    let author_at = vault_at + PUBLIC_KEY_BYTES;
+    let signature_at = author_at + PUBLIC_KEY_BYTES;
+    let mut cases = Vec::new();
+    // Another device's relay key, vault key or author in place of its own.
+    for (at, key) in [
+        (relay_at, other.keys.relay),
+        (vault_at, other.keys.vault),
+        (author_at, other.author),
+    ] {
+        let mut swapped = payload.to_vec();
+        swapped[at..at + PUBLIC_KEY_BYTES].copy_from_slice(&key);
+        cases.push(swapped);
+    }
+    // A flipped bit in the signature.
+    let mut flipped = payload.to_vec();
+    flipped[signature_at] ^= 1;
+    cases.push(flipped);
+    // Signed over another endpoint than the one the pairing ran with.
+    let elsewhere = EnrolmentRequest::sign(&new.device, usable_ed25519(), new.author);
+    let mut moved = payload.to_vec();
+    moved[signature_at..].copy_from_slice(&elsewhere.signature());
+    cases.push(moved);
+    // The device's keys, signed by another device.
+    let theirs = EnrolmentRequest::signed_by(
+        other.device.sync_keys(),
+        new.keys,
+        p.typing_endpoint,
+        new.author,
+    );
+    let mut borrowed = payload.to_vec();
+    borrowed[signature_at..].copy_from_slice(&theirs.signature());
+    cases.push(borrowed);
+    for (index, payload) in cases.into_iter().enumerate() {
+        let mut p = paired();
+        let frame = p.typing.seal(FrameKind::DeviceKeys, &payload).unwrap();
+        assert_eq!(
+            open_device_keys(&mut p.display, p.typing_endpoint, &frame).err(),
+            Some(AddDeviceError::NotSignedByDevice),
+            "case {index}"
+        );
+    }
+}
+
 #[test]
 fn a_bundle_goes_only_down_the_session_the_keys_came_from() {
     let trusted = trusted();
     let new = new_device();
     let mut first = paired();
     let mut second = paired();
-    let frame = send_device_keys(&mut first.typing, &new.keys, &new.author).unwrap();
+    let frame = send_device_keys(
+        &mut first.typing,
+        &new.device,
+        &first.typing_endpoint,
+        &new.author,
+    )
+    .unwrap();
     let opened = open_device_keys(&mut first.display, first.typing_endpoint, &frame).unwrap();
     assert_eq!(
         send_bundle(
@@ -362,7 +455,8 @@ fn a_ticket_a_bundle_cant_carry_is_refused_before_anything_is_signed() {
         (&longest, true),
     ] {
         let mut p = paired();
-        let frame = send_device_keys(&mut p.typing, &new.keys, &new.author).unwrap();
+        let frame =
+            send_device_keys(&mut p.typing, &new.device, &p.typing_endpoint, &new.author).unwrap();
         let opened = open_device_keys(&mut p.display, p.typing_endpoint, &frame).unwrap();
         let sent = send_bundle(
             &mut p.display,
@@ -402,10 +496,14 @@ fn a_new_device_installs_only_its_own_enrolment() {
     let trusted = trusted();
     let new = new_device();
     let this = new.this_device(usable_ed25519());
-    let enrol = |keys, endpoint, author| {
-        DeviceEnrolment::sign(&trusted.account, keys, endpoint, author).unwrap()
+    let enrol = |device: &DeviceKeys, endpoint, author| {
+        DeviceEnrolment::sign(
+            &trusted.account,
+            &EnrolmentRequest::sign(device, endpoint, author),
+        )
+        .unwrap()
     };
-    let genuine = enrol(this.keys, this.endpoint_id, this.author_id);
+    let genuine = enrol(&new.device, this.endpoint_id, this.author_id);
     let payload = bundle_payload(&trusted.account, &trusted.fleet_key, &genuine, TICKET);
     let bundle = read_bundle(&payload, &this).unwrap();
     assert_bundle_is(&bundle, &trusted, &this);
@@ -413,9 +511,9 @@ fn a_new_device_installs_only_its_own_enrolment() {
     // Another device's keys, another endpoint, another author.
     let other = new_device();
     for wrong in [
-        enrol(other.keys, this.endpoint_id, this.author_id),
-        enrol(this.keys, usable_ed25519(), this.author_id),
-        enrol(this.keys, this.endpoint_id, usable_ed25519()),
+        enrol(&other.device, this.endpoint_id, this.author_id),
+        enrol(&new.device, usable_ed25519(), this.author_id),
+        enrol(&new.device, this.endpoint_id, usable_ed25519()),
     ] {
         let payload = bundle_payload(&trusted.account, &trusted.fleet_key, &wrong, TICKET);
         assert_eq!(
@@ -424,10 +522,31 @@ fn a_new_device_installs_only_its_own_enrolment() {
         );
     }
 
+    // This device's keys and ids, signed by the account but with another
+    // device's signature in place of this one's request.
+    let unasked = DeviceEnrolment::sign(
+        &trusted.account,
+        &EnrolmentRequest::signed_by(
+            other.device.sync_keys(),
+            this.keys,
+            this.endpoint_id,
+            this.author_id,
+        ),
+    )
+    .unwrap();
+    let payload = bundle_payload(&trusted.account, &trusted.fleet_key, &unasked, TICKET);
+    assert_eq!(
+        read_bundle(&payload, &this).err(),
+        Some(AddDeviceError::NotSignedByDevice)
+    );
+
     // This device's enrolment, but by another account than the bundle's.
     let stranger = AccountKeys::generate().unwrap().0;
-    let theirs =
-        DeviceEnrolment::sign(&stranger, this.keys, this.endpoint_id, this.author_id).unwrap();
+    let theirs = DeviceEnrolment::sign(
+        &stranger,
+        &EnrolmentRequest::sign(&new.device, this.endpoint_id, this.author_id),
+    )
+    .unwrap();
     let payload = bundle_payload(&trusted.account, &trusted.fleet_key, &theirs, TICKET);
     assert_eq!(
         read_bundle(&payload, &this).err(),
@@ -442,9 +561,7 @@ fn anything_but_a_bundle_in_its_exact_form_is_refused() {
     let this = new.this_device(usable_ed25519());
     let enrolment = DeviceEnrolment::sign(
         &trusted.account,
-        this.keys,
-        this.endpoint_id,
-        this.author_id,
+        &EnrolmentRequest::sign(&new.device, this.endpoint_id, this.author_id),
     )
     .unwrap();
     let genuine = bundle_payload(&trusted.account, &trusted.fleet_key, &enrolment, TICKET);
