@@ -607,6 +607,57 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
     );
 }
 
+/// The secrets a device sealed for a vault the removal keeps at the same
+/// epoch and document are carried over as they are, locked or not, so a
+/// member that hasn't opened them yet finds them in the new document; those
+/// of a vault the removal re-keyed aren't.
+#[test]
+fn a_device_carries_the_secrets_it_sealed_for_a_vault_kept_as_it_was() {
+    let w = World::new();
+    let (old, mut new, _) = w.removed();
+    let at_old = w.read_old(&old).view;
+    let at_new = w.read_new(&new).view;
+    let carried = carry_over(
+        &at_old,
+        &at_new,
+        &w.alice.enrolment,
+        None,
+        &[],
+        write_document,
+    )
+    .expect("carries");
+    let sealed: Vec<_> = carried
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            FleetRecord::VaultSecrets(secrets) => Some(secrets.vault_id()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sealed, [MINE, MINE]);
+    new.extend(carried.records.iter().map(|r| w.new_doc(&w.alice, r)));
+    let after = w.read_new(&new).view;
+    assert_eq!(
+        sorted(members(&after, &MINE)),
+        sorted(vec![w.alice.id(), w.bob.id()])
+    );
+    let mine = after
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == MINE)
+        .expect("mine");
+    let opened = mine
+        .open_secrets(
+            &after.devices,
+            w.bob.keys.sync_keys(),
+            w.bob.keys.vault_key(),
+            write_document,
+        )
+        .expect("opens");
+    assert_eq!(opened.ticket.as_slice(), MINE_TICKET);
+    assert_eq!(*opened.keyfile_key, OLD_KEYFILE_KEY);
+}
+
 #[test]
 fn a_device_carries_its_own_word_over_and_stays_a_member_once_unlocked() {
     let w = World::new();

@@ -24,7 +24,8 @@
 //!    epoch.
 //!
 //! A device the re-key left out is refused
-//! [`SyncRekeyRefused::NotSealedHere`]: stop syncing the vault there.
+//! [`SyncRekeyRefused::NotSealedHere`], and its vault stays moved on,
+//! publishing nothing, until the user stops syncing it there.
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
@@ -44,8 +45,10 @@ pub enum SyncRekeyRefused {
     /// on a document other than the one the list syncs it on: there's no
     /// re-key to take up (or it has been taken up).
     NotMovedOn,
-    /// Nothing sealed to this device at the vault's new epoch opens: the
-    /// re-key left it out.
+    /// Nothing sealed to this device at the vault's new epoch opens here:
+    /// the re-key left it out, or the account has moved to a later fleet
+    /// document its sealer hasn't carried the seal into yet (ask again once
+    /// the account has changed).
     NotSealedHere,
     /// Two of the new epoch's sealers sealed this device different keyfile
     /// keys, so neither is taken.
@@ -84,7 +87,7 @@ impl SyncService {
     /// [`SyncVerbError::FleetUnread`] (ask again);
     /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`] (also if this device isn't a current
-    /// device).
+    /// device), [`SyncVerbError::NodeUnavailable`].
     pub async fn rekeyed_keyfile(
         &self,
         vault_id: String,

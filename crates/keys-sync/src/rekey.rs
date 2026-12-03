@@ -61,8 +61,9 @@ pub enum RekeyRefused {
     /// there is no re-key to take up.
     #[error("the account hasn't moved the vault to another document")]
     NotMovedOn,
-    /// Nothing sealed to this device at the vault's new epoch opens: the
-    /// re-key left it out.
+    /// Nothing sealed to this device at the vault's new epoch opens here:
+    /// the re-key left it out, or the account has moved to a later fleet
+    /// document its sealer hasn't carried the seal into yet.
     #[error("nothing sealed to this device at the vault's new epoch opens")]
     NotSealedHere,
     /// Two of the new epoch's sealers sealed this device different keyfile

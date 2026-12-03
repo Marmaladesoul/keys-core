@@ -582,7 +582,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`RekeyRefused::NotSealedHere`], [`RekeyRefused::SealersDisagree`]),
     /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
-    /// device isn't a current device).
+    /// device isn't a current device), [`VerbError::NodeUnavailable`].
     pub async fn rekeyed_keyfile(
         &self,
         request: RekeyedVault,

@@ -772,8 +772,9 @@ pub struct CarriedOver {
 /// after writing to the old document) carries what it said since, and
 /// never buries what it has said in the new one;
 /// as read from the old one (`old`, its last read there) and the new one
-/// (`new`): what it says about itself, what it holds, the invites it issued
-/// or opened, and, with its vault key (`vault_key`, once the app is
+/// (`new`): what it says about itself, what it holds, the secrets it sealed
+/// each current member of a vault the new one keeps at the same epoch and
+/// document, the invites it issued or opened, and, with its vault key (`vault_key`, once the app is
 /// unlocked), the secrets of each vault it holds (`held`) at the vault's
 /// current epoch in the new document, sealed to itself. `write_document`
 /// reads a ticket: the document it gives write access to, if any.
@@ -799,11 +800,31 @@ pub fn carry_over(
         _ => true,
     };
     let mut records = Vec::new();
+    let current = |device: &DeviceId| {
+        new.devices
+            .iter()
+            .any(|d| d.enrolment.device_id() == *device)
+    };
     // A vault written off by the removal isn't in the new document.
-    let still_here = |vault: &&FleetVault| new.vaults.iter().any(|v| v.vault_id == vault.vault_id);
-    for vault in old.vaults.iter().filter(still_here) {
+    for vault in &old.vaults {
+        let Some(here) = new.vaults.iter().find(|v| v.vault_id == vault.vault_id) else {
+            continue;
+        };
         if let Some((_, holding)) = vault.holdings.iter().find(|(id, _)| *id == me_id) {
             records.push(FleetRecord::Holding(holding.clone()));
+        }
+        // The secrets it sealed each current member, where the vault is at
+        // the same epoch and document there: they bind no fleet document,
+        // so they open there as they are, and a member that hasn't opened
+        // them yet still finds them.
+        if here.binding() == vault.binding() {
+            let sealed = vault
+                .members
+                .iter()
+                .filter(|member| current(&member.device_id))
+                .flat_map(|member| &member.sealed)
+                .filter(|(sealer, _)| *sealer == me_id);
+            records.extend(sealed.map(|(_, secrets)| FleetRecord::VaultSecrets(secrets.clone())));
         }
     }
     for person in &old.people.people {

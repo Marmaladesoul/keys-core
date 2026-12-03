@@ -18,10 +18,13 @@ impl<B: TransportBinder> Actor<B> {
     /// The new keyfile's key sealed to this device; see
     /// [`crate::SyncService::rekeyed_keyfile`].
     pub(super) fn rekeyed_keyfile(&mut self, request: &RekeyedVault, reply: Reply<KeyfileKey>) {
-        let opened = self.read_to_take_up().and_then(|read| {
-            let vault = self.rekey_in(&read, &request.vault)?;
-            Ok(self.sealed_secrets(&read, vault, request)?.keyfile_key)
-        });
+        let opened = self
+            .node_ready()
+            .and_then(|()| self.read_to_take_up())
+            .and_then(|read| {
+                let vault = self.rekey_in(&read, &request.vault)?;
+                Ok(self.sealed_secrets(&read, vault, request)?.keyfile_key)
+            });
         let _ = reply.send(opened);
     }
 
@@ -29,9 +32,7 @@ impl<B: TransportBinder> Actor<B> {
     /// the vault's keyfile key, from the key provider.
     pub(super) fn take_up_rekey(&mut self, request: RekeyedVault, reply: Reply<DocId>) {
         let asked = (|| {
-            if let Some(reason) = self.node_unavailable() {
-                return Err(VerbError::NodeUnavailable(reason));
-            }
+            self.node_ready()?;
             let read = self.read_to_take_up()?;
             let vault = self.rekey_in(&read, &request.vault)?;
             self.sealed_secrets(&read, vault, &request)?;
@@ -106,6 +107,13 @@ impl<B: TransportBinder> Actor<B> {
         let doc = self.synced_doc(vault).ok_or(RekeyRefused::NotMovedOn)?;
         self.indexed_elsewhere(read, vault, doc)
             .ok_or(RekeyRefused::NotMovedOn)
+    }
+
+    /// [`VerbError::NodeUnavailable`] while the node isn't running: the
+    /// ticket a re-key seals is read through it.
+    fn node_ready(&self) -> Result<(), VerbError> {
+        self.node_unavailable()
+            .map_or(Ok(()), |reason| Err(VerbError::NodeUnavailable(reason)))
     }
 
     /// The latest complete read, with this device's own writes in it, to
