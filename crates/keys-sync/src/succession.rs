@@ -46,7 +46,7 @@ use std::sync::Arc;
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord, FollowedSuccessor,
-    HeldVault, NewFleet, RekeyedVault, RemovalPlan, RemovalRefused, Remover,
+    NewFleet, RekeyProof, RekeyProofMessage, RekeyedVault, RemovalPlan, RemovalRefused, Remover,
     VaultId as FleetVaultId, carry_over, plan_removal,
 };
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
@@ -103,28 +103,24 @@ impl FleetMove {
     }
 }
 
-/// A vault the device removing another re-keys: its new document's write
-/// ticket, its new keyfile's key (the KDBX re-encrypted under it is the
-/// client's), and the remaining devices the user chose as its members.
+/// A vault the device removing another re-keys: its id in the account, its
+/// new keyfile's key, and the remaining devices the user chose as its
+/// members (this device among them). The removal makes the vault's new
+/// document; each member, this device included, then takes the re-key up
+/// ([`crate::rekey`]), changing its own copy of the vault to the new
+/// keyfile.
 pub struct RekeyedVaultInput {
     pub vault_id: FleetVaultId,
-    pub ticket: Zeroizing<Vec<u8>>,
     pub keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
     pub members: Vec<FleetDeviceId>,
 }
 
-/// A vault this device holds and keeps through the removal: its document's
-/// write ticket and its keyfile's key, sealed again to itself in the new
-/// document.
-pub struct HeldVaultInput {
-    pub vault_id: FleetVaultId,
-    pub ticket: Zeroizing<Vec<u8>>,
-    pub keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
-}
-
 /// What removing a device takes: the device, the account's keys and this
 /// device's vault key (removal is a user-present act, so the app is
-/// unlocked), and the vaults as the client has them.
+/// unlocked), and the vaults it re-keys or writes off. Every other vault
+/// this device keeps as a device that follows the move does: the new
+/// document carries its members over, and once the move is named,
+/// [`crate::SyncService::take_part`] seals it again to this device there.
 pub struct RemoveDevice {
     /// The device to remove.
     pub removed: FleetDeviceId,
@@ -132,8 +128,6 @@ pub struct RemoveDevice {
     pub vault_key: Arc<DeviceVaultKey>,
     /// Every vault the removed device may hold that isn't written off.
     pub rekeyed: Vec<RekeyedVaultInput>,
-    /// Every other vault this device holds.
-    pub held: Vec<HeldVaultInput>,
     /// Vaults only the removed device held, which leave the account: the
     /// user's confirmation of each by name.
     pub written_off: Vec<FleetVaultId>,
@@ -143,7 +137,6 @@ impl fmt::Debug for RemoveDevice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoveDevice")
             .field("rekeyed", &self.rekeyed.len())
-            .field("held", &self.held.len())
             .field("written_off", &self.written_off.len())
             .finish_non_exhaustive()
     }
@@ -188,6 +181,17 @@ pub(crate) struct NewDocWritten {
     pub(crate) removed: FleetDeviceId,
     pub(crate) old_doc: Vec<AccountRecord>,
     pub(crate) moved: Moved,
+    /// The re-keyed vaults' new documents, which go where the new fleet
+    /// document goes: only it names them.
+    pub(crate) vault_docs: Vec<DocId>,
+}
+
+impl NewDocWritten {
+    /// The documents only this removal names: its new fleet document and
+    /// its re-keyed vaults' new documents.
+    pub(crate) fn docs(&self) -> impl Iterator<Item = DocId> + '_ {
+        std::iter::once(self.moved.moved.doc).chain(self.vault_docs.iter().copied())
+    }
 }
 
 /// What a move's writes and reads run with.
@@ -308,13 +312,22 @@ pub(crate) struct Removing {
     pub(crate) request: RemoveDevice,
 }
 
-/// Makes the new document and plans the removal into it: the document,
-/// the plan and the new key. A refused plan leaves nothing behind: the new
-/// document goes.
+/// A removal planned: the new fleet document, the plan, the new key and the
+/// re-keyed vaults' new documents.
+struct Planned {
+    doc: DocId,
+    plan: RemovalPlan,
+    key: FleetKey,
+    vault_docs: Vec<DocId>,
+}
+
+/// Makes the new fleet document and each re-keyed vault's, and plans the
+/// removal into them. A refused plan leaves nothing behind: the new
+/// documents go.
 async fn plan<T: Transport>(
     ctx: &Ctx<T>,
     removing: &Removing,
-) -> Result<(DocId, RemovalPlan, FleetKey), RemoveDeviceError> {
+) -> Result<Planned, RemoveDeviceError> {
     let Removing {
         old,
         accepted_epoch,
@@ -324,6 +337,7 @@ async fn plan<T: Transport>(
     } = removing;
     let timeout = ctx.tunables.transport_call_timeout;
     let new_doc = within(timeout, ctx.transport.create_doc()).await?;
+    let mut vault_docs = Vec::with_capacity(request.rekeyed.len());
     let planned = async {
         let ticket = Zeroizing::new(
             within(timeout, ctx.transport.share_ticket(new_doc))
@@ -333,19 +347,32 @@ async fn plan<T: Transport>(
         // Never the old key, which the removed device holds: it is made
         // here, fresh.
         let new_key = FleetKey::generate().map_err(|_| VerbError::Unsealable)?;
-        let mut rekeyed = Vec::with_capacity(request.rekeyed.len());
-        for vault in &request.rekeyed {
-            let doc_id = ctx
-                .write_document(&vault.ticket)
-                .ok_or(RemovalRefused::VaultTicketNotForDocument(vault.vault_id))?;
-            rekeyed.push(RekeyedVault {
+        let mut tickets = Vec::with_capacity(request.rekeyed.len());
+        for _ in &request.rekeyed {
+            let doc = within(timeout, ctx.transport.create_doc()).await?;
+            vault_docs.push(doc);
+            let ticket = within(timeout, ctx.transport.share_ticket(doc)).await?;
+            tickets.push(Zeroizing::new(ticket.into_bytes()));
+        }
+        let mut proofs = Vec::with_capacity(request.rekeyed.len());
+        for (vault, doc) in request.rekeyed.iter().zip(&vault_docs) {
+            proofs.push(prove_move(ctx, old, vault.vault_id, *doc).await?);
+        }
+        let rekeyed: Vec<RekeyedVault<'_>> = request
+            .rekeyed
+            .iter()
+            .zip(&vault_docs)
+            .zip(&tickets)
+            .zip(proofs)
+            .map(|(((vault, doc), ticket), proof)| RekeyedVault {
                 vault_id: vault.vault_id,
-                doc_id,
-                ticket: &vault.ticket,
+                doc_id: doc.0,
+                ticket,
                 keyfile_key: &vault.keyfile_key,
                 members: vault.members.clone(),
-            });
-        }
+                proof,
+            })
+            .collect();
         let plan = plan_removal(
             &old.view,
             epoch_floor(*accepted_epoch),
@@ -368,12 +395,61 @@ async fn plan<T: Transport>(
     }
     .await;
     match planned {
-        Ok((plan, new_key)) => Ok((new_doc, plan, new_key)),
+        Ok((plan, key)) => Ok(Planned {
+            doc: new_doc,
+            plan,
+            key,
+            vault_docs,
+        }),
         Err(error) => {
-            // Nobody has its ticket: it can go.
-            let _ = within(timeout, ctx.transport.drop_doc(new_doc)).await;
+            // Nobody has their tickets: they can go.
+            drop_all(ctx, new_doc, &vault_docs).await;
             Err(error)
         }
+    }
+}
+
+/// The proof, signed with the write secret of the document `old` indexes
+/// `vault_id` at, that the vault moves to `new_doc`. A document this device
+/// doesn't have is one it doesn't hold the vault at:
+/// [`RemovalRefused::NotHeldByRemover`].
+async fn prove_move<T: Transport>(
+    ctx: &Ctx<T>,
+    old: &FleetRead,
+    vault_id: FleetVaultId,
+    new_doc: DocId,
+) -> Result<RekeyProof, RemoveDeviceError> {
+    let from_doc = old
+        .view
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == vault_id)
+        .ok_or(RemovalRefused::UnknownVault(vault_id))?
+        .doc_id;
+    let message = RekeyProofMessage::new(&vault_id, &new_doc.0);
+    let proved = within(
+        ctx.tunables.transport_call_timeout,
+        ctx.transport.prove_rekey(DocId(from_doc), message),
+    )
+    .await;
+    match proved {
+        Ok(signature) => Ok(RekeyProof {
+            from_doc,
+            signature,
+        }),
+        Err(VerbError::Transport(TransportError::DocMissing)) => {
+            Err(RemovalRefused::NotHeldByRemover(vault_id).into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Drops a removal's new fleet document and its re-keyed vaults' new
+/// documents, which nobody else holds the tickets of.
+async fn drop_all<T: Transport>(ctx: &Ctx<T>, doc: DocId, vault_docs: &[DocId]) {
+    let timeout = ctx.tunables.transport_call_timeout;
+    for doc in std::iter::once(&doc).chain(vault_docs) {
+        let _ = within(timeout, ctx.transport.drop_doc(*doc)).await;
     }
 }
 
@@ -385,11 +461,11 @@ pub(crate) async fn write_new_doc<T: Transport>(
     ctx: &Ctx<T>,
     removing: Removing,
 ) -> Result<NewDocWritten, RemoveDeviceError> {
-    let (new_doc, plan, new_key) = plan(ctx, &removing).await?;
-    let written = fill_new_doc(ctx, removing, new_doc, plan, new_key).await;
+    let planned = plan(ctx, &removing).await?;
+    let (doc, vault_docs) = (planned.doc, planned.vault_docs.clone());
+    let written = fill_new_doc(ctx, removing, planned).await;
     if written.is_err() {
-        let timeout = ctx.tunables.transport_call_timeout;
-        let _ = within(timeout, ctx.transport.drop_doc(new_doc)).await;
+        drop_all(ctx, doc, &vault_docs).await;
     }
     written
 }
@@ -399,9 +475,7 @@ pub(crate) async fn write_new_doc<T: Transport>(
 async fn fill_new_doc<T: Transport>(
     ctx: &Ctx<T>,
     removing: Removing,
-    new_doc: DocId,
-    plan: RemovalPlan,
-    new_key: FleetKey,
+    planned: Planned,
 ) -> Result<NewDocWritten, RemoveDeviceError> {
     let Removing {
         old,
@@ -410,6 +484,12 @@ async fn fill_new_doc<T: Transport>(
         request,
         ..
     } = removing;
+    let Planned {
+        doc: new_doc,
+        plan,
+        key: new_key,
+        vault_docs,
+    } = planned;
     let config = AccountConfig {
         identity: old_config.identity,
         recovery: old_config.recovery,
@@ -421,23 +501,11 @@ async fn fill_new_doc<T: Transport>(
     let new = ctx
         .read_until(&config, &known, |read| read.view.epoch == Some(plan.epoch))
         .await?;
-    let held: Vec<HeldVault<'_>> = request
-        .held
-        .iter()
-        .map(|vault| HeldVault {
-            vault_id: vault.vault_id,
-            ticket: &vault.ticket,
-            keyfile_key: &vault.keyfile_key,
-        })
-        .collect();
-    let carried = carry_over(
-        &old.view,
-        &new.view,
-        &me,
-        Some(&request.vault_key),
-        &held,
-        |ticket| ctx.write_document(ticket),
-    )
+    // What it holds of the vaults it keeps it seals itself again by taking
+    // part once the move is named, as a device that follows does.
+    let carried = carry_over(&old.view, &new.view, &me, None, &[], |ticket| {
+        ctx.write_document(ticket)
+    })
     .map_err(RemovalRefused::Seal)?;
     let last = ctx.write(&config, &carried.records, last).await?;
     Ok(NewDocWritten {
@@ -452,6 +520,7 @@ async fn fill_new_doc<T: Transport>(
             },
             last_sequence: last,
         },
+        vault_docs,
     })
 }
 

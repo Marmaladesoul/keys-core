@@ -2577,6 +2577,7 @@ name = "keys-account"
 version = "0.0.0"
 dependencies = [
  "curve25519-dalek",
+ "ed25519-dalek",
  "keys-pairing",
  "thiserror 2.0.21",
  "zeroize",
@@ -2679,6 +2680,7 @@ name = "keys-sync"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "ed25519-dalek",
  "keys-account",
  "keys-pairing",
  "tempfile",

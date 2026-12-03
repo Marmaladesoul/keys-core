@@ -50,7 +50,8 @@ use super::carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 use super::people::PersonName;
 use super::read::{FleetVault, FleetView, PersonState};
 use super::record::{
-    DeviceId, DeviceName, FleetRecord, RecordError, Setting, Tombstone, VaultEpoch, VaultId,
+    DeviceId, DeviceName, FleetRecord, RecordError, RekeyProof, Setting, Tombstone, VaultEpoch,
+    VaultId,
 };
 use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
@@ -74,16 +75,21 @@ pub struct NewFleet<'a> {
 }
 
 /// A vault re-keyed by the device running the removal: its new document's
-/// id and write ticket, its new keyfile's key, and the remaining devices the
+/// id and write ticket, its new keyfile's key, the remaining devices the
 /// user chose as its members (never read from the fleet: KNOWN-SECURITY-
-/// LIMITATIONS.md §5, "Whom to seal to"). The vault's KDBX is the caller's
-/// to re-encrypt under the new keyfile.
+/// LIMITATIONS.md §5, "Whom to seal to"), and the vault's current
+/// document's proof of the move, signed with that document's write secret
+/// ([`RekeyProof`]): the document the device running the removal syncs the
+/// vault on, having taken up any earlier re-key of it first (the plan
+/// checks only that it is the document the read indexes the vault at). The
+/// vault's KDBX is the caller's to re-encrypt under the new keyfile.
 pub struct RekeyedVault<'a> {
     pub vault_id: VaultId,
     pub doc_id: [u8; DOC_ID_BYTES],
     pub ticket: &'a [u8],
     pub keyfile_key: &'a [u8; KEYFILE_KEY_BYTES],
     pub members: Vec<DeviceId>,
+    pub proof: RekeyProof,
 }
 
 /// What a removal writes: into the old document, and into the new one, each
@@ -235,7 +241,9 @@ pub enum RemovalRefused {
     AnotherDeviceMayHold(VaultId),
     /// The device running the removal may not hold a vault it re-keys, or
     /// isn't among the members it chose for it: it re-keys only a vault it
-    /// holds, and stays a member of it.
+    /// holds, and stays a member of it. A sync service also refuses it for a
+    /// vault it doesn't sync, by the vault's id, on the document the account
+    /// indexes the vault at.
     #[error("the device running the removal doesn't hold a vault it re-keys")]
     NotHeldByRemover(VaultId),
     /// A vault's epoch is already the highest there is (only the account
@@ -268,6 +276,10 @@ pub enum RemovalRefused {
     /// document.
     #[error("a re-keyed vault's ticket isn't the write ticket of its new document")]
     VaultTicketNotForDocument(VaultId),
+    /// A re-keyed vault's proof isn't its current document's signature over
+    /// the move to its new one.
+    #[error("a re-keyed vault's move isn't proven by its current document")]
+    MoveUnproven(VaultId),
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
     #[error(transparent)]
@@ -667,9 +679,19 @@ pub(super) fn rekey(
     if !vault.members.contains(&by.enrolment.device_id()) {
         return Err(RemovalRefused::NotHeldByRemover(vault.vault_id));
     }
+    if vault.proof.from_doc != current.doc_id || !vault.proof.proves(&vault.vault_id, &vault.doc_id)
+    {
+        return Err(RemovalRefused::MoveUnproven(vault.vault_id));
+    }
     let next =
         next_epoch(old, current).ok_or(RemovalRefused::VaultEpochExhausted(vault.vault_id))?;
-    let epoch = VaultEpoch::sign(account, &vault.vault_id, &vault.doc_id, next);
+    let epoch = VaultEpoch::sign(
+        account,
+        &vault.vault_id,
+        &vault.doc_id,
+        next,
+        Some(&vault.proof),
+    );
     let binding = EpochBinding::from(&epoch);
     let mut records = vec![FleetRecord::VaultEpoch(epoch)];
     for member in &vault.members {
@@ -772,8 +794,9 @@ pub struct CarriedOver {
 /// after writing to the old document) carries what it said since, and
 /// never buries what it has said in the new one;
 /// as read from the old one (`old`, its last read there) and the new one
-/// (`new`): what it says about itself, what it holds, the invites it issued
-/// or opened, and, with its vault key (`vault_key`, once the app is
+/// (`new`): what it says about itself, what it holds, the secrets it sealed
+/// each current member of a vault the new one keeps at the same epoch and
+/// document, the invites it issued or opened, and, with its vault key (`vault_key`, once the app is
 /// unlocked), the secrets of each vault it holds (`held`) at the vault's
 /// current epoch in the new document, sealed to itself. `write_document`
 /// reads a ticket: the document it gives write access to, if any.
@@ -799,11 +822,31 @@ pub fn carry_over(
         _ => true,
     };
     let mut records = Vec::new();
+    let current = |device: &DeviceId| {
+        new.devices
+            .iter()
+            .any(|d| d.enrolment.device_id() == *device)
+    };
     // A vault written off by the removal isn't in the new document.
-    let still_here = |vault: &&FleetVault| new.vaults.iter().any(|v| v.vault_id == vault.vault_id);
-    for vault in old.vaults.iter().filter(still_here) {
+    for vault in &old.vaults {
+        let Some(here) = new.vaults.iter().find(|v| v.vault_id == vault.vault_id) else {
+            continue;
+        };
         if let Some((_, holding)) = vault.holdings.iter().find(|(id, _)| *id == me_id) {
             records.push(FleetRecord::Holding(holding.clone()));
+        }
+        // The secrets it sealed each current member, where the vault is at
+        // the same epoch and document there: they bind no fleet document,
+        // so they open there as they are, and a member that hasn't opened
+        // them yet still finds them.
+        if here.binding() == vault.binding() {
+            let sealed = vault
+                .members
+                .iter()
+                .filter(|member| current(&member.device_id))
+                .flat_map(|member| &member.sealed)
+                .filter(|(sealer, _)| *sealer == me_id);
+            records.extend(sealed.map(|(_, secrets)| FleetRecord::VaultSecrets(secrets.clone())));
         }
     }
     for person in &old.people.people {

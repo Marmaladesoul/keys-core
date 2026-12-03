@@ -61,6 +61,17 @@ impl Moving {
         }
     }
 
+    /// The documents only the move names that this device lets go of with
+    /// it: its new fleet document and, for a removal left unfinished, its
+    /// re-keyed vaults' new documents (a move kept for the client to name
+    /// keeps only the fleet document's; the orphan listing finds the rest).
+    pub(super) fn docs(&self) -> Vec<DocId> {
+        match self {
+            Self::Unfinished(written) => written.docs().collect(),
+            _ => self.doc().into_iter().collect(),
+        }
+    }
+
     fn is(&self, token: u64) -> bool {
         matches!(self, Self::Removing { token: t, .. } | Self::Following { token: t, .. } if *t == token)
     }
@@ -186,6 +197,26 @@ impl<B: TransportBinder> Actor<B> {
             ));
             return;
         };
+        // The move's proof is signed with the document the read indexes each
+        // re-keyed vault at, so this device must sync the vault there: one it
+        // hasn't taken the latest re-key of up yet would otherwise prove a
+        // move from a document nobody syncs the vault on, and strand every
+        // member. It takes that re-key up first. And its list must name the
+        // vault by its id: only then does it stop publishing to the
+        // document the vault moves off, and take its own re-key up.
+        if let Some(vault) = request.rekeyed.iter().find_map(|rekeyed| {
+            old.view
+                .vaults
+                .iter()
+                .find(|vault| vault.vault_id == rekeyed.vault_id)
+                .filter(|vault| !self.syncs_fleet_vault_on(vault.vault_id, DocId(vault.doc_id)))
+        }) {
+            let _ = reply.send(Err(keys_account::fleet::RemovalRefused::NotHeldByRemover(
+                vault.vault_id,
+            )
+            .into()));
+            return;
+        }
         let accepted_epoch = self.accepted_epoch();
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);
@@ -227,7 +258,7 @@ impl<B: TransportBinder> Actor<B> {
             // Another account was named, or none, meanwhile: no successor
             // points at the new document, so nobody else will ever join it.
             if let Ok(written) = result {
-                self.let_go_of(written.moved.moved.doc, LetGo::Drop);
+                self.let_go_of_written(&written, LetGo::Drop);
             }
             let _ = reply.send(Err(VerbError::Superseded.into()));
             return;
@@ -237,6 +268,9 @@ impl<B: TransportBinder> Actor<B> {
             Err(error) => {
                 account.moving = Moving::Idle;
                 self.account_version += 1;
+                // Rounds held vaults the account indexes while it moved; with
+                // no move after all, they publish what they held now.
+                self.mark_all_dirty();
                 let lost = error
                     == RemoveDeviceError::Verb(VerbError::Transport(TransportError::NodeLost));
                 let _ = reply.send(Err(error));
@@ -311,7 +345,7 @@ impl<B: TransportBinder> Actor<B> {
     ) {
         let Some(account) = self.account.as_mut().filter(|a| a.moving.is(token)) else {
             // Its successor may have landed: closed, not deleted.
-            self.let_go_of(written.moved.moved.doc, LetGo::Leave);
+            self.let_go_of_written(&written, LetGo::Leave);
             let _ = reply.send(Err(VerbError::Superseded.into()));
             return;
         };
@@ -344,7 +378,7 @@ impl<B: TransportBinder> Actor<B> {
         } else {
             // No account to finish it for: the successor may not have
             // landed, so the new document is closed, not deleted.
-            self.let_go_of(written.moved.moved.doc, LetGo::Leave);
+            self.let_go_of_written(&written, LetGo::Leave);
         }
         let _ = reply.send(Err(error.into()));
     }
@@ -378,7 +412,7 @@ impl<B: TransportBinder> Actor<B> {
         };
         let unfinished = match &account.moving {
             Moving::Idle => None,
-            Moving::Unfinished(written) => Some(written.moved.moved.doc),
+            Moving::Unfinished(written) => Some(written.clone()),
             _ => return,
         };
         if read.view.successor.is_none() {
@@ -420,8 +454,11 @@ impl<B: TransportBinder> Actor<B> {
                 doc: new_doc,
             };
         }
-        if let Some(left) = unfinished {
-            self.let_go_of(left, LetGo::Leave);
+        // An unfinished removal followed to another's document is let go
+        // of; followed to its own, it is taken up as any move is, and its
+        // re-keyed vaults' new documents stay for the members to take up.
+        if let Some(left) = unfinished.filter(|left| left.moved.moved.doc != new_doc) {
+            self.let_go_of_written(&left, LetGo::Leave);
         }
         let me_tx = self.me.clone();
         tokio::spawn(async move {
@@ -602,6 +639,14 @@ impl<B: TransportBinder> Actor<B> {
             || self.holder_of(doc).is_some()
     }
 
+    /// Lets go of a removal's new fleet document and its re-keyed vaults'
+    /// new documents, which only it names.
+    fn let_go_of_written(&self, written: &NewDocWritten, how: LetGo) {
+        for doc in written.docs() {
+            self.let_go_of(doc, how);
+        }
+    }
+
     /// Lets go of `doc` in the background, unless the core still syncs it
     /// ([`Self::still_wanted`]) or no node is bound to hold it.
     pub(super) fn let_go_of(&self, doc: DocId, how: LetGo) {
@@ -640,7 +685,7 @@ impl<B: TransportBinder> Actor<B> {
 
     /// [`VerbError::MoveInFlight`] if a move is under way or waits, or the
     /// latest read, complete or not, names a successor.
-    fn moving_on(&self) -> Option<VerbError> {
+    pub(super) fn moving_on(&self) -> Option<VerbError> {
         self.account.as_ref()?;
         (self.move_pending() || self.read_names_successor()).then_some(VerbError::MoveInFlight)
     }

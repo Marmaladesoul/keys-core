@@ -46,7 +46,8 @@ use keys_pairing::fleet_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, StatementKind};
 pub use carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 pub use index::{
-    FIRST_VAULT_EPOCH, Heads, IndexRefused, TakenPart, VaultToIndex, plan_index, plan_take_part,
+    FIRST_VAULT_EPOCH, Heads, IndexRefused, TakenPart, VaultToIndex, moved_off, plan_index,
+    plan_take_part,
 };
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
 pub use lost_or_stolen::{LostOrStolenPlan, NewAccount, plan_lost_or_stolen};
@@ -56,12 +57,13 @@ pub use people::{
 };
 pub use read::{
     AccountAnchor, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting,
-    FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, PeopleIndex,
-    PersonState, Refusal, SpentInvite, SuccessorRefused, UnindexedVault, VaultMember, read_fleet,
+    FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, OpenedSecrets,
+    PeopleIndex, PersonState, Refusal, SpentInvite, SuccessorRefused, UnindexedVault, VaultMember,
+    read_fleet,
 };
 pub use record::{
-    DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, Setting,
-    Tombstone, VaultEpoch, VaultId, VaultLook,
+    DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, RekeyProof,
+    RekeyProofMessage, Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
 };
 pub use removal::{
     CarriedOver, HeldVault, NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced,

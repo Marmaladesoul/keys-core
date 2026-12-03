@@ -1,6 +1,8 @@
 //! Tests of the fleet document: the records' byte forms, sealing, and the
 //! reader's rules.
 
+use ed25519_dalek::{Signer, SigningKey};
+use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey};
 
 use super::read::FleetRefused;
@@ -113,7 +115,7 @@ impl Fleet {
     }
 
     fn epoch(&self, epoch: u64, doc: [u8; 32]) -> FleetRecord {
-        FleetRecord::VaultEpoch(VaultEpoch::sign(&self.account, &VAULT, &doc, epoch))
+        FleetRecord::VaultEpoch(VaultEpoch::sign(&self.account, &VAULT, &doc, epoch, None))
     }
 }
 
@@ -387,7 +389,13 @@ fn account_records_not_signed_by_this_account_are_refused() {
         fleet.own(
             &fleet.alice,
             3,
-            &FleetRecord::VaultEpoch(VaultEpoch::sign(&other.account, &VAULT, &VAULT_DOC, 1)),
+            &FleetRecord::VaultEpoch(VaultEpoch::sign(
+                &other.account,
+                &VAULT,
+                &VAULT_DOC,
+                1,
+                None,
+            )),
         ),
     ];
     let read = fleet.read(entries);
@@ -620,7 +628,7 @@ fn every_record_round_trips_through_its_byte_form() {
             .expect("usable keys"),
         ),
         FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id")),
-        FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3)),
+        FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, None)),
         info(5),
         FleetRecord::DeviceName(DeviceName {
             device_id: device,
@@ -708,7 +716,7 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
             .expect("usable keys"),
         ),
         FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id")),
-        FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3)),
+        FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, None)),
         FleetRecord::PersonPin(
             PersonPin::sign(&account, &person, &other, &device, 7).expect("usable keys"),
         ),
@@ -917,14 +925,67 @@ fn account_records_known_answer() {
         .encode()
         .expect("encodes");
     assert_eq!(tombstone, unhex(KAT_TOMBSTONE));
-    let epoch = FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3))
+    let epoch = FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, None))
         .encode()
         .expect("encodes");
     assert_eq!(epoch, unhex(KAT_VAULT_EPOCH));
+    let from = SigningKey::from_bytes(&KAT_FROM_DOC_SECRET);
+    let proof = RekeyProof {
+        from_doc: from.verifying_key().to_bytes(),
+        signature: from
+            .sign(RekeyProofMessage::new(&VAULT, &VAULT_DOC).as_bytes())
+            .to_bytes(),
+    };
+    let moved = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, Some(&proof));
+    let bytes = FleetRecord::VaultEpoch(moved).encode().expect("encodes");
+    assert_eq!(bytes, unhex(KAT_MOVED_VAULT_EPOCH));
+    let identity = account.public_keys().identity;
+    let opened = VaultEpoch::open(&bytes, &identity).expect("opens");
+    assert_eq!(opened.moved_from(), Some(&proof));
+    assert!(proof.proves(&VAULT, &VAULT_DOC));
+    assert!(!proof.proves(&VAULT, &[0xd3; 32]));
+    // The account signs the proof with the rest: a different one fails it.
+    let mut forged = bytes.clone();
+    let last_proof_byte = forged.len() - SIGNATURE_BYTES - 1;
+    forged[last_proof_byte] ^= 1;
+    assert_eq!(
+        VaultEpoch::open(&forged, &identity),
+        Err(RecordError::NotAccountSigned)
+    );
 }
 
+/// A vault epoch's byte form is exact: an unknown form, a moved epoch cut
+/// short or padded, and the form from before epochs carried a flag (no
+/// flag byte) are each refused unread.
+#[test]
+fn a_vault_epoch_not_in_either_form_is_malformed() {
+    let identity = kat_account().public_keys().identity;
+    let first = unhex(KAT_VAULT_EPOCH);
+    let moved = unhex(KAT_MOVED_VAULT_EPOCH);
+    let mut unknown = first.clone();
+    unknown[VAULT_EPOCH_FLAG] = 2;
+    let mut padded = moved.clone();
+    padded.push(0);
+    let mut flagless = first.clone();
+    flagless.remove(VAULT_EPOCH_FLAG);
+    for bytes in [unknown, moved[..moved.len() - 1].to_vec(), padded, flagless] {
+        assert_eq!(
+            VaultEpoch::open(&bytes, &identity),
+            Err(RecordError::Malformed)
+        );
+    }
+}
+
+/// Where a vault epoch's form flag sits: after the vault id, document and
+/// epoch.
+const VAULT_EPOCH_FLAG: usize = 16 + 32 + 8;
+
+/// The write secret of the document [`KAT_MOVED_VAULT_EPOCH`] moves from.
+const KAT_FROM_DOC_SECRET: [u8; 32] = [0x99; 32];
+const KAT_MOVED_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000301332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e53c7899e4fd5caa8f5e1c682100e7d69594adeb248ae82d791313e322dda3c41b10003d29bcbfe49b6c493265d117088789a8a800c29365ba6cb66d9df226ef07568d6d8703ede5a13b5fe7050bb5df260d1ef98df1836ceabf2c9151825163150f18ea1e0d6d0848bf7d7583ea72befcd57b57d67fe72fded7fee8f92ed7c605";
+
 const KAT_TOMBSTONE: &str = "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48bb2c196262a58e767280f73aca41a1de81fc9513265eaacf47aede3b0e8b49511093086508b34ae49cb2f527c5ee154005056d42abe262ccc01b074a0031640b";
-const KAT_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d200000000000000035405d824395365f6393543a7ae7a66a0435a96906f857bf4978a327b7917157aec16c8f5bf8a1af3f3102090094a5b7e4ff68ab14530157ab718f70dfee8ae03";
+const KAT_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d20000000000000003003e57432e00890d9f0d0b7a040378127cb1acf00c8ad721e85209a995bc297f05887875b05aaf58e3a03ab0c7306d3043fb89faee0a48a7bdf069ea5400004d0d";
 
 #[test]
 fn copies_of_the_accounts_records_are_kept_once_whoever_copies_them() {
@@ -2215,7 +2276,7 @@ mod vault_secrets {
         const KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x5a; KEYFILE_KEY_BYTES];
 
         fn epoch(fleet: &Fleet, vault: &VaultId, doc: &[u8; 32], number: u64) -> VaultEpoch {
-            VaultEpoch::sign(&fleet.account, vault, doc, number)
+            VaultEpoch::sign(&fleet.account, vault, doc, number, None)
         }
 
         fn sealed_for(fleet: &Fleet, member: &Device, ticket: &[u8]) -> VaultSecrets {
@@ -2674,6 +2735,74 @@ mod vault_secrets {
                 .open_keyfile_key(&read.view.devices, &bob, fleet.bob.keys.vault_key())
                 .map(|key| *key);
             assert_eq!(key, Ok(KEYFILE_KEY));
+        }
+
+        /// What Bob opens of the vault in `read` as one record's ticket and
+        /// keyfile key.
+        fn opened_secrets(
+            fleet: &Fleet,
+            read: &FleetRead,
+        ) -> Result<(Vec<u8>, [u8; KEYFILE_KEY_BYTES]), KeyfileKeyRefused> {
+            read.view.vaults[0]
+                .open_secrets(
+                    &read.view.devices,
+                    fleet.bob.keys.sync_keys(),
+                    fleet.bob.keys.vault_key(),
+                    write_document,
+                )
+                .map(|opened| (opened.ticket.to_vec(), *opened.keyfile_key))
+        }
+
+        #[test]
+        fn secrets_open_together_and_only_a_sealer_of_the_epochs_document_chooses_the_key() {
+            const OTHER_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
+            // Carol seals Bob a key of her own beside a ticket for another
+            // document: whichever record sorts first, Bob takes Alice's
+            // ticket and key, and never Carol's key.
+            for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
+                let fleet = Fleet::new();
+                let carol = Fleet::device(&fleet.account);
+                let carols = sealed_by(
+                    &fleet,
+                    &carol,
+                    &fleet.bob,
+                    OTHER_DOCUMENT_TICKET,
+                    &OTHER_KEY,
+                );
+                let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
+                assert_eq!(
+                    opened_secrets(&fleet, &read),
+                    Ok((TICKET.to_vec(), KEYFILE_KEY))
+                );
+            }
+            // Two sealers of the epoch's document that seal different keys:
+            // neither is taken.
+            let fleet = Fleet::new();
+            let carol = Fleet::device(&fleet.account);
+            let carols = sealed_by(&fleet, &carol, &fleet.bob, TICKET, &OTHER_KEY);
+            let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
+            assert_eq!(
+                opened_secrets(&fleet, &read),
+                Err(KeyfileKeyRefused::SealersDisagree)
+            );
+            // Carol's alone, with no ticket for the epoch's document, gives
+            // nothing.
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            let carols = sealed_by(
+                &fleet,
+                &carol,
+                &fleet.bob,
+                OTHER_DOCUMENT_TICKET,
+                &OTHER_KEY,
+            );
+            entries.push(fleet.own(&carol, 3, &FleetRecord::VaultSecrets(carols)));
+            let read = fleet.read(entries);
+            assert_eq!(
+                opened_secrets(&fleet, &read),
+                Err(KeyfileKeyRefused::NothingOpens)
+            );
         }
 
         #[test]
@@ -3312,7 +3441,7 @@ mod index {
         let read = fleet.read(fleet.enrolled());
         let planned = plan(&fleet, &read).expect("plans");
         let indexed = written(&fleet, &read, &fleet.alice, 2, &planned);
-        let epoch = VaultEpoch::sign(&fleet.account, &VAULT, &VAULT_DOC, 1);
+        let epoch = VaultEpoch::sign(&fleet.account, &VAULT, &VAULT_DOC, 1, None);
         // Alice, the indexer, seals bob `keyfile_key` at the vault's epoch.
         let sealed_to_bob = |keyfile_key: &[u8; KEYFILE_KEY_BYTES]| {
             let secrets = VaultSecrets::seal(

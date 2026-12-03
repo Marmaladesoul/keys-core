@@ -114,7 +114,6 @@ impl Fleet {
                 account: self.account.keys(),
                 vault_key: self.devices[by].vault_key(),
                 rekeyed: Vec::new(),
-                held: Vec::new(),
                 written_off: Vec::new(),
             })
             .await

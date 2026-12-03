@@ -585,7 +585,8 @@ impl AccountKeys {
 
 /// Verifies an Ed25519 signature by `public_key` over `message`, strictly
 /// (no small-order keys, no malleable signatures).
-fn verify_signature(
+#[must_use]
+pub fn verify_signature(
     public_key: &[u8; PUBLIC_KEY_BYTES],
     message: &[u8],
     signature: &[u8; SIGNATURE_BYTES],

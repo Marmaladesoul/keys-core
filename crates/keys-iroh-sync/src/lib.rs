@@ -68,4 +68,4 @@ pub use pairing::{
 };
 pub use policy::DownloadPolicy;
 pub use sync_transport::{IrohBinder, IrohTransport};
-pub use ticket::write_ticket_document;
+pub use ticket::{prove_rekey, write_ticket_document};

@@ -154,7 +154,9 @@ impl PairingAccountKeys {
     }
 
     /// The account's statement that epoch `epoch` of the vault `vault_id`
-    /// syncs through document `doc_id`. Seal it as
+    /// syncs through document `doc_id`, with no proof of a move to it: a
+    /// vault's first epoch (a member takes no re-key to an epoch without
+    /// one; a removal signs those). Seal it as
     /// [`FleetRecordInput::VaultEpoch`].
     ///
     /// # Errors
@@ -167,10 +169,14 @@ impl PairingAccountKeys {
         epoch: u64,
     ) -> Result<Vec<u8>, AccountFfiError> {
         let id = self::vault_id(&vault_id)?;
-        Ok(
-            FleetRecord::VaultEpoch(VaultEpoch::sign(&self.inner, &id, &key32(&doc_id)?, epoch))
-                .encode()?,
-        )
+        Ok(FleetRecord::VaultEpoch(VaultEpoch::sign(
+            &self.inner,
+            &id,
+            &key32(&doc_id)?,
+            epoch,
+            None,
+        ))
+        .encode()?)
     }
 }
 

@@ -245,6 +245,20 @@ pub enum SyncPublishStatus {
     Owed,
     WaitingForUnlock,
     AwaitingFirstMerge,
+    /// The account indexes this vault on another document now (a re-key
+    /// moved it on): nothing more is published here; take up the re-key.
+    MovedOn,
+    /// The list names this vault by its id in the account, and the account
+    /// hasn't been read since it was named (or none is named), it is
+    /// moving to a new fleet document, or its latest read missed entries
+    /// and doesn't index the vault here: nothing is published until a read
+    /// of where the account now is shows the vault hasn't moved on. The
+    /// hold lasts as long as the reason does: while the fleet document
+    /// can't be read, while a move waits for the client to name it
+    /// ([`SyncService::set_account`]), while an unfinished removal waits to
+    /// be asked again, and for good on a successor this device can't open
+    /// (it pairs with the account again).
+    AwaitingFleetRead,
 }
 
 /// A peer's copy whose KDF settings wait for the user to adopt or decline.
@@ -505,7 +519,8 @@ pub enum SyncVerbError {
     /// The account's latest fleet read, a complete one, names no vault on
     /// this vault's document as the list names it
     /// ([`SyncVaultWanted::fleet_vault_id`]): name it by the id `take_part`
-    /// returns, or, if the account doesn't index it, use `remove`.
+    /// gives ([`crate::SyncTakenPart::to_name`]), or, if the account doesn't index
+    /// it, use `remove`.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
     /// The account's fleet hasn't been read enough yet (or not since this
@@ -513,6 +528,10 @@ pub enum SyncVerbError {
     /// told: ask again later, never fall back to `remove`.
     #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
+    /// The account has moved the vault to another document (a re-key):
+    /// take the re-key up (`rekeyed_keyfile`, then `take_up_rekey`) first.
+    #[error("the account has moved the vault to another document")]
+    MovedOn,
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
@@ -544,6 +563,11 @@ pub enum SyncVerbError {
     #[error("indexing the vault was refused: {reason:?}")]
     IndexRefused {
         reason: crate::sync_index::SyncIndexRefused,
+    },
+    /// A re-key can't be taken up as asked.
+    #[error("taking up the re-key was refused: {reason:?}")]
+    RekeyRefused {
+        reason: crate::sync_rekey::SyncRekeyRefused,
     },
 }
 
@@ -697,7 +721,10 @@ impl SyncService {
         Ok(doc.0.to_vec())
     }
 
-    /// A ticket for the vault's document, to share with another device.
+    /// A ticket for the vault's document, to share with another device;
+    /// [`SyncVerbError::MovedOn`] once the account has moved the vault off it,
+    /// and [`SyncVerbError::FleetUnread`] while the vault holds its edits as
+    /// [`crate::SyncPublishStatus::AwaitingFleetRead`].
     ///
     /// # Errors
     /// [`SyncVerbError`].
@@ -1165,10 +1192,12 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::SequenceExhausted => Self::SequenceExhausted,
             ks::VerbError::NotInFleet => Self::NotInFleet,
             ks::VerbError::FleetUnread => Self::FleetUnread,
+            ks::VerbError::MovedOn => Self::MovedOn,
             ks::VerbError::NoOtherDevice => Self::NoOtherDevice,
             ks::VerbError::ReleaseUnseen => Self::ReleaseUnseen,
             ks::VerbError::ReleaseInFlight => Self::ReleaseInFlight,
             ks::VerbError::MoveInFlight => Self::MoveInFlight,
+            ks::VerbError::Rekey(refused) => refused.into(),
         }
     }
 }
@@ -1222,6 +1251,8 @@ impl From<ks::PublishStatus> for SyncPublishStatus {
             ks::PublishStatus::Owed => Self::Owed,
             ks::PublishStatus::WaitingForUnlock => Self::WaitingForUnlock,
             ks::PublishStatus::AwaitingFirstMerge => Self::AwaitingFirstMerge,
+            ks::PublishStatus::MovedOn => Self::MovedOn,
+            ks::PublishStatus::AwaitingFleetRead => Self::AwaitingFleetRead,
         }
     }
 }

@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use keys_account::Roster;
 use keys_account::fleet::FleetRecord;
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
 
 use crate::actor::{self, Input};
 use crate::board::Board;
@@ -22,7 +24,8 @@ use keys_account::fleet::VaultId as FleetVaultId;
 use crate::fleet::{AccountConfig, AccountStatus};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
-use crate::index::{IndexVault, IndexVaultError, TakePart, TakenPart};
+use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
+use crate::rekey::{RekeyRefused, RekeyedVault};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{FleetMove, RemoveDevice, RemoveDeviceError};
 use crate::transport::TransportBinder;
@@ -151,6 +154,11 @@ pub enum VerbError {
     /// [`SyncService::remove`] is not the answer to this.
     #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
+    /// The account has moved the vault to another document (a re-key), so
+    /// nothing more goes to the one it syncs on here: take the re-key up
+    /// ([`SyncService::rekeyed_keyfile`]) first.
+    #[error("the account has moved the vault to another document")]
+    MovedOn,
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
@@ -176,6 +184,9 @@ pub enum VerbError {
     /// The service has shut down.
     #[error("the sync service has shut down")]
     ShutDown,
+    /// A re-key can't be taken up as asked ([`crate::rekey`]).
+    #[error(transparent)]
+    Rekey(#[from] RekeyRefused),
 }
 
 /// How a removal went.
@@ -271,6 +282,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// roster from each read. Call it at launch, again once this device's
     /// enrolment is stored, and again after joining a document reported
     /// missing ([`crate::AccountPhase::Missing`], which this reopens).
+    /// While none is named, until the one named is first read, and while
+    /// the account moves to a new fleet document, a vault the list names an
+    /// id in the account for publishes nothing
+    /// ([`crate::PublishStatus::AwaitingFleetRead`]).
     ///
     /// This device's keys are read when the node binds, on each call here
     /// and on [`SyncHint::ScreenUnlocked`], and nowhere else. A call returns
@@ -393,7 +408,10 @@ impl<B: TransportBinder> SyncService<B> {
         .await
     }
 
-    /// A ticket for `vault`'s document, for pairing another device.
+    /// A ticket for `vault`'s document, for pairing another device. None is
+    /// given for a document this device publishes nothing to: one the
+    /// account has moved the vault off ([`VerbError::MovedOn`]), or one it
+    /// can't yet tell it hasn't ([`VerbError::FleetUnread`]).
     ///
     /// # Errors
     /// [`VerbError`].
@@ -496,11 +514,12 @@ impl<B: TransportBinder> SyncService<B> {
     /// syncs it on, and this device seals itself the vault's secrets (the
     /// document's write ticket, and the key of the keyfile the vault opens
     /// with, from [`crate::VaultKeyProvider::keyfile_key`]) and writes its
-    /// holding. Returns the vault's id in the account: keep it
-    /// beside the vault, then name it in the list
-    /// ([`VaultSyncWanted::fleet_vault`]). The id is the list's if it names
-    /// one, else the index's for the vault's document if it has one, else
-    /// a new one.
+    /// holding, under the id in the account the list names the vault by
+    /// ([`IndexOutcome::Indexed`]). Where the list names none, nothing is
+    /// written: it returns the id to name ([`IndexOutcome::ToName`]), the
+    /// index's for the vault's document if it has one, else a new one. Keep
+    /// it beside the vault, name it in the list
+    /// ([`VaultSyncWanted::fleet_vault`]), and index again.
     ///
     /// On an error, ask again: indexing again finishes what was written.
     ///
@@ -518,7 +537,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::Superseded`] (the vault moved meanwhile),
     /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`], or a
     /// write's.
-    pub async fn index_vault(&self, request: IndexVault) -> Result<FleetVaultId, IndexVaultError> {
+    pub async fn index_vault(&self, request: IndexVault) -> Result<IndexOutcome, IndexVaultError> {
         let (reply, answer) = oneshot::channel();
         self.inputs
             .send(Input::IndexVault {
@@ -530,15 +549,16 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// This device takes its part in each indexed vault it holds
-    /// ([`crate::index`]): for each vault the client's list syncs that the
-    /// account indexes on the document the list syncs it on (as the list's
-    /// fleet id, where it names one), it seals itself the vault's secrets
+    /// ([`crate::index`]): for each vault the client's list syncs, by its
+    /// id in the account, that the account indexes on the document the list
+    /// syncs it on, it seals itself the vault's secrets
     /// at the current epoch, unless it already has, and writes its holding
     /// (what its holding there already claims, with what it has now
     /// added), unless that says the same already. Each vault goes on its
-    /// own. Returns each such vault with its id in the account
-    /// ([`TakenPart::indexed`]), to keep and name as for
-    /// [`Self::index_vault`], and the rest by why
+    /// own. A vault the list names by no id takes no part: it comes back
+    /// with the id the account indexes it by ([`TakenPart::to_name`]), to
+    /// name in the list before calling this again. Returns each vault that
+    /// took part with its id ([`TakenPart::indexed`]), and the rest by why
     /// ([`TakenPart::later`]: ask again; [`TakenPart::unusable`] and
     /// [`TakenPart::keyfile_changed`]: the user's to see to). Left out of
     /// every list: a vault the account doesn't index there (or not by the
@@ -561,6 +581,56 @@ impl<B: TransportBinder> SyncService<B> {
         .await
     }
 
+    /// The key of the new keyfile a re-key of `request.vault` sealed to
+    /// this device ([`crate::rekey`]), from the latest complete read. The
+    /// key is itself a keyfile the vault opens with: change this device's
+    /// copy of the vault to it, keeping the password, and give it to the
+    /// key provider, then [`Self::take_up_rekey`]. Ask once
+    /// [`crate::PublishStatus::MovedOn`] says the account moved the vault.
+    ///
+    /// # Errors
+    /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
+    /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`],
+    /// [`RekeyRefused::SealersDisagree`]), [`VerbError::FleetUnread`] (ask
+    /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
+    /// [`VerbError::NotEnrolled`] (also if this device isn't a current
+    /// device), [`VerbError::NodeUnavailable`].
+    pub async fn rekeyed_keyfile(
+        &self,
+        request: RekeyedVault,
+    ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, VerbError> {
+        self.ask(|reply| Input::RekeyedKeyfile {
+            request: Box::new(request),
+            reply,
+        })
+        .await
+    }
+
+    /// Takes up a re-key of `request.vault` ([`crate::rekey`]): once the
+    /// key provider gives the key [`Self::rekeyed_keyfile`] gives, joins the
+    /// vault's new document with the ticket sealed to this device there and
+    /// switches the vault to it, letting go of the old one. The client
+    /// records the document it returns, as for [`Self::join`], then calls
+    /// [`Self::take_part`]. Asked again after the vault switched, it is
+    /// refused [`RekeyRefused::NotMovedOn`]: there is nothing left to take
+    /// up.
+    ///
+    /// # Errors
+    /// [`VerbError::Rekey`] (as for [`Self::rekeyed_keyfile`], and
+    /// [`RekeyRefused::KeyfileNotRekeyed`] while the key provider gives
+    /// another key or none), [`VerbError::KeyUnavailable`] (ask again),
+    /// [`VerbError::KeyFactorsUnusable`], [`VerbError::FleetUnread`] (ask
+    /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
+    /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`],
+    /// [`VerbError::PairingInFlight`], or a join's.
+    pub async fn take_up_rekey(&self, request: RekeyedVault) -> Result<DocId, VerbError> {
+        self.ask(|reply| Input::TakeUpRekey {
+            request: Box::new(request),
+            reply,
+        })
+        .await
+    }
+
     /// Forgets the account on this device, which goes back to being a
     /// fresh one: unnames it, deletes the fleet documents it holds (the
     /// named one, the state file's and one being served; those earlier
@@ -577,6 +647,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// launch until it returns `Ok`: asking again finishes what is left, and
     /// a crash part way leaves the node under an author its enrolment
     /// doesn't bind.
+    ///
+    /// Drop the account's vault ids from the list too: a vault the list
+    /// still names an id in the account for publishes nothing with no
+    /// account named ([`crate::PublishStatus::AwaitingFleetRead`]).
     ///
     /// # Errors
     /// [`VerbError::MoveInFlight`] while a removal runs or a move is being

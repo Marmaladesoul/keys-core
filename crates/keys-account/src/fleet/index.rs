@@ -85,6 +85,11 @@ pub enum IndexRefused {
     /// another vault's.
     #[error("the vault is indexed on another document")]
     IndexedElsewhere,
+    /// A re-key moved the vault with this id off the document, as its
+    /// current epoch proves: the document is abandoned, not a new vault.
+    /// Name the vault by this id and take its re-key up, or pair it again.
+    #[error("a re-key moved a vault off the document")]
+    DocMovedOff(VaultId),
     /// A keyfile key sealed to this device for the vault at its current
     /// epoch differs from the one the vault opens with here: the vault's
     /// keyfile changed without a re-key (which is how a vault's keyfile
@@ -132,6 +137,9 @@ pub fn plan_index(
     {
         return Err(IndexRefused::DocIndexedAsAnother(other.vault_id));
     }
+    if let Some(moved) = moved_off(view, &vault.doc_id) {
+        return Err(IndexRefused::DocMovedOff(moved));
+    }
     let mut records = Vec::new();
     let held = HeldVault {
         vault_id: vault.vault_id,
@@ -154,8 +162,13 @@ pub fn plan_index(
             )?);
         }
         None => {
-            let epoch =
-                VaultEpoch::sign(account, &vault.vault_id, &vault.doc_id, FIRST_VAULT_EPOCH);
+            let epoch = VaultEpoch::sign(
+                account,
+                &vault.vault_id,
+                &vault.doc_id,
+                FIRST_VAULT_EPOCH,
+                None,
+            );
             let binding = EpochBinding::from(&epoch);
             records.push(FleetRecord::VaultEpoch(epoch));
             records.extend(seal_and_hold(
@@ -170,6 +183,17 @@ pub fn plan_index(
         }
     }
     Ok(records)
+}
+
+/// The vault a re-key provably moved off `doc`, if one did: its current
+/// epoch's move proof is from `doc`. Only the latest hop is known, as only
+/// the current epoch's proof is kept.
+#[must_use]
+pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> {
+    view.vaults
+        .iter()
+        .find(|vault| vault.doc_id != *doc && vault.move_proven_from(doc))
+        .map(|vault| vault.vault_id)
 }
 
 /// The records by which this device (`me`) takes its part in each indexed

@@ -6,17 +6,22 @@
 //! **Indexing** is a user-present act on one device: the account identity
 //! key signs the vault's first epoch on the document the vault already
 //! syncs through, and this device seals itself the vault's secrets and says
-//! it holds them ([`keys_account::fleet::plan_index`]). The vault's id in
-//! the account is minted here unless the client already names one, and the
-//! client keeps it beside the vault and names it in its list
-//! ([`crate::VaultSyncWanted::fleet_vault`]): what the core does with a
-//! vault's index entry (standing, a release) it does only for a vault the
-//! client names by that id.
+//! it holds them ([`keys_account::fleet::plan_index`]), under the id in the
+//! account the client's list names the vault by
+//! ([`crate::VaultSyncWanted::fleet_vault`]). For a vault it names by none,
+//! nothing is written: the id (the index's for the document, else one
+//! minted here) comes back for the client to keep beside the vault and name
+//! before indexing again ([`IndexOutcome::ToName`]). What the core does
+//! with a vault's index entry (standing, a release, a re-key) it does only
+//! for a vault the client names by that id.
 //!
 //! **Taking part** is every other holder's half, done once the app is
 //! unlocked: each device seals itself the secrets of each indexed vault it
 //! holds, so it is a member, and a removal of it re-keys the vault
-//! ([`keys_account::fleet::plan_take_part`]). It seals to nobody else. A
+//! ([`keys_account::fleet::plan_take_part`]). Only a vault the client names
+//! by its id takes part (one it names by none is given its id to name
+//! first), as only that one stops publishing to a document a re-key moves
+//! it off. It seals to nobody else. A
 //! device that syncs an indexed vault but hasn't taken part is tied to it
 //! by nothing in the fleet: removing it doesn't re-key the vault.
 //!
@@ -51,6 +56,22 @@ impl fmt::Debug for IndexVault {
             .field("vault", &self.vault)
             .finish_non_exhaustive()
     }
+}
+
+/// What indexing a vault did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexOutcome {
+    /// The vault is indexed by this id, the one the list names it by.
+    Indexed(FleetVaultId),
+    /// The list names the vault by no id: nothing was written. Name it by
+    /// this id in the list ([`crate::VaultSyncWanted::fleet_vault`]), then
+    /// index it again, which writes under that id. Only a vault the list
+    /// names by its id is indexed, as only that one stops publishing to a
+    /// document a re-key moves it off. The id is given before the vault's
+    /// keyfile is asked for or the index planned, so if the next index is
+    /// refused, drop the name: a named vault holds its edits while the
+    /// account is unread or moving.
+    ToName(FleetVaultId),
 }
 
 /// What taking part takes: this device's vault key (the app is
@@ -98,6 +119,12 @@ pub struct TakenPart {
     /// ([`IndexRefused::KeyfileDiffers`]). Nothing was written for it;
     /// indexing it again is refused the same way. The user's to see to.
     pub keyfile_changed: Vec<VaultId>,
+    /// Each vault the account indexes on the document the list syncs it on
+    /// that the list names by no id in the account, with that id. Nothing
+    /// was written for it: name it by that id in the list, then take part
+    /// again. Only a vault the list names by its id takes part, as only
+    /// that one stops publishing to a document a re-key moves it off.
+    pub to_name: Vec<IndexedVault>,
 }
 
 /// Why indexing didn't finish.

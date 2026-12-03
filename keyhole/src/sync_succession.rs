@@ -4,9 +4,13 @@
 //! `--remove-device <dir>` removes the device whose directory that is, once
 //! the service's read of the fleet lists it: the service makes the new fleet
 //! document and key, writes it, and writes the old document's successor and
-//! tombstone. It re-keys and writes off no vault: if the removed device
-//! may hold one the account indexes, the removal is refused (naming the
-//! vaults it would leave open to the device) and the run ends.
+//! tombstone. It writes off no vault. With `--rekey` it re-keys the vault
+//! the account indexes (by the id the device keeps) under a keyfile minted
+//! for it, for every remaining device; the service makes its new document,
+//! and each remaining device takes the re-key up once it names the move.
+//! Without it, a removed device that may hold a vault the account indexes
+//! gets the removal refused (naming the vaults it would leave open to the
+//! device) and the run ends.
 //!
 //! Every run takes up a move the service reports, as a client does: a
 //! removal run here, or one another device ran that the service followed
@@ -25,7 +29,9 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 
-use keys_ffi::{DeviceVaultKey, PairingAccountKeys, SyncAccount, SyncService, SyncVerbError};
+use keys_ffi::{
+    DeviceVaultKey, PairingAccountKeys, SyncAccount, SyncRekeyedVault, SyncService, SyncVerbError,
+};
 
 use crate::account::{
     ACCOUNT_FILE, DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE, read,
@@ -49,7 +55,12 @@ const ACCOUNT_FILES: [&str; 7] = [
 /// Removes the device whose directory is `removed_dir` from the account,
 /// once the service's read lists it, asking again while the fleet hasn't
 /// been read enough, as a client does. Any other refusal ends the run.
-pub async fn remove_device(service: &SyncService, dir: &Path, removed_dir: &Path) -> Result<()> {
+pub async fn remove_device(
+    service: &SyncService,
+    dir: &Path,
+    removed_dir: &Path,
+    rekeyed: Option<Vec<u8>>,
+) -> Result<()> {
     let removed = device_public_keys(removed_dir)?.signing;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     while !service.account_status().read.is_some_and(|read| {
@@ -64,14 +75,34 @@ pub async fn remove_device(service: &SyncService, dir: &Path, removed_dir: &Path
     }
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    // Minted once, so asking again finishes the same removal.
+    let keyfile = keys_ffi::generate_keyfile().map_err(|e| anyhow::anyhow!("keyfile: {e:?}"))?;
+    let members: Vec<Vec<u8>> = service
+        .account_status()
+        .read
+        .map(|read| {
+            read.devices
+                .into_iter()
+                .map(|device| device.enrolment.device_id)
+                .filter(|device| *device != removed)
+                .collect()
+        })
+        .unwrap_or_default();
     loop {
+        let rekeyed = rekeyed
+            .iter()
+            .map(|vault_id| SyncRekeyedVault {
+                vault_id: vault_id.clone(),
+                keyfile: keyfile.clone(),
+                members: members.clone(),
+            })
+            .collect();
         match service
             .remove_device(
                 removed.clone(),
                 Arc::clone(&account),
                 Arc::clone(&my_key),
-                Vec::new(),
-                Vec::new(),
+                rekeyed,
                 Vec::new(),
             )
             .await

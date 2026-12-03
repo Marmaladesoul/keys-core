@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
 use keys_account::fleet::{
-    FleetEntry, FleetRead, FleetRecord as AccountRecord, Holding, SealedRecord,
-    VaultId as FleetVaultId,
+    FleetEntry, FleetRead, FleetRecord as AccountRecord, FleetVault, Holding, SealedRecord,
+    VaultId as FleetVaultId, moved_off,
 };
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
@@ -49,8 +49,10 @@ use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
 use crate::redact;
+use crate::rekey::RekeyedVault;
 use crate::round::{
-    self, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo, RoundReport,
+    self, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo,
+    RoundReport,
 };
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
@@ -69,6 +71,7 @@ use crate::transport::{
 
 mod indexing;
 mod moving;
+mod rekey;
 
 use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
@@ -137,6 +140,23 @@ pub(crate) enum Input<T> {
         held: Vec<HeldToTake>,
         left_out: Box<TakenPart>,
         reply: Reply<TakenPart>,
+    },
+    /// The new keyfile's key a re-key sealed to this device.
+    RekeyedKeyfile {
+        request: Box<RekeyedVault>,
+        reply: Reply<KeyfileKey>,
+    },
+    /// This device takes up a re-key of a vault.
+    TakeUpRekey {
+        request: Box<RekeyedVault>,
+        reply: Reply<DocId>,
+    },
+    /// The key provider's keyfile key for a vault whose re-key is being
+    /// taken up (`None`: it opens without one).
+    RekeyKeyfile {
+        request: Box<RekeyedVault>,
+        keyfile_key: Option<KeyfileKey>,
+        reply: Reply<DocId>,
     },
     /// A removal's new document is written, or the removal failed.
     RemovalNewDoc {
@@ -1032,6 +1052,7 @@ impl<B: TransportBinder> Actor<B> {
         match input {
             Input::Create { reply, .. }
             | Input::Join { reply, .. }
+            | Input::TakeUpRekey { reply, .. }
             | Input::CreateFleet { reply }
             | Input::JoinFleet { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
@@ -1057,6 +1078,9 @@ impl<B: TransportBinder> Actor<B> {
                 let _ = reply.send(Err(unavailable.into()));
             }
             Input::TakePart { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::RekeyedKeyfile { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             input => return Some(input),
@@ -1262,6 +1286,13 @@ impl<B: TransportBinder> Actor<B> {
                 left_out,
                 reply,
             } => self.take_part_tickets(&request, &held, *left_out, reply),
+            Input::RekeyedKeyfile { request, reply } => self.rekeyed_keyfile(&request, reply),
+            Input::TakeUpRekey { request, reply } => self.take_up_rekey(*request, reply),
+            Input::RekeyKeyfile {
+                request,
+                keyfile_key,
+                reply,
+            } => self.rekey_keyfile(&request, keyfile_key.as_ref(), reply),
             Input::RemovalNewDoc {
                 token,
                 node_generation,
@@ -1556,7 +1587,11 @@ impl<B: TransportBinder> Actor<B> {
                 });
             }
             // A move the slot kept, unless it is the one taken up now.
-            let move_doc = self.account.as_ref().and_then(|a| a.moving.doc());
+            let move_docs = self
+                .account
+                .as_ref()
+                .map(|a| a.moving.docs())
+                .unwrap_or_default();
             self.account = None;
             self.roster = None;
             // A release was written to the account it leaves, and is heard
@@ -1579,7 +1614,7 @@ impl<B: TransportBinder> Actor<B> {
                 slot.generation = self.next_generation();
                 self.account = Some(slot);
             }
-            if let Some(doc) = move_doc {
+            for doc in move_docs {
                 self.let_go_of(doc, LetGo::Leave);
             }
             self.account_changed();
@@ -2616,6 +2651,9 @@ impl<B: TransportBinder> Actor<B> {
         let now_ms = self.now_ms();
         let tunables = self.config.tunables.clone();
         let standing_before = self.standing_entries();
+        // A vault held because the last read missed entries is freed, or
+        // moved on, only by what a later read says of it.
+        let missed_before = self.complete_read().is_none();
         let Some(account) = self.account.as_mut().filter(|a| a.generation == generation) else {
             return;
         };
@@ -2663,6 +2701,9 @@ impl<B: TransportBinder> Actor<B> {
         };
         let doc = account.config.doc;
         let roster = Arc::new(read.view.roster.clone());
+        // The first read since the account was named may free, or move on,
+        // vaults that waited for it.
+        let first_read = account.read.is_none();
         account.read = Some((Arc::new(read), key));
         if account.own_writes == OwnWrites::BeingRead {
             account.own_writes = OwnWrites::Read;
@@ -2681,7 +2722,7 @@ impl<B: TransportBinder> Actor<B> {
         if self.roster.as_deref() != Some(&*roster) {
             self.roster = Some(roster);
             self.mark_all_dirty();
-        } else if self.standing_entries() != standing_before {
+        } else if first_read || missed_before || self.standing_entries() != standing_before {
             self.mark_all_dirty();
         }
         self.follow_if_moved();
@@ -2712,6 +2753,82 @@ impl<B: TransportBinder> Actor<B> {
             self.standing()
                 .any(|standing| standing == (fleet_vault, doc))
         })
+    }
+
+    /// What the account's latest read says of publishing `vault` to `doc`:
+    /// moved on if it indexes the vault, by the id the client's list names,
+    /// on another document (a re-key moved it on, and `doc` a removed
+    /// device may still read gets nothing more). From the latest read,
+    /// complete or not: an account-signed epoch elsewhere is enough to
+    /// stop. A read that missed entries (the first of a document just
+    /// moved to, before its writers are known, or one over the listing
+    /// cap) may have missed that epoch, so a vault the list names an id for
+    /// publishes on one only where it indexes the vault on `doc`. Until the
+    /// first read, and while no account is named at all, such a vault
+    /// waits: there is no read to say it hasn't moved.
+    fn index_says(&self, vault: &VaultId, doc: DocId) -> IndexSays {
+        match self
+            .account
+            .as_ref()
+            .and_then(|account| account.read.as_ref())
+        {
+            Some((read, _)) if self.indexed_elsewhere(read, vault, doc).is_some() => {
+                IndexSays::MovedOn
+            }
+            // The account is moving: the read being left may not say where it
+            // keeps the vault now, and a removal may have re-keyed it.
+            Some(_) if self.moving_on().is_some() && self.wanted_fleet_vault(vault).is_some() => {
+                IndexSays::Unread
+            }
+            Some((read, _))
+                if self.wanted_fleet_vault(vault).is_some()
+                    && self.complete_read().is_none()
+                    && self.named_fleet_vault_on(read, vault, doc).is_none() =>
+            {
+                IndexSays::Unread
+            }
+            None if self.wanted_fleet_vault(vault).is_some() => IndexSays::Unread,
+            _ => IndexSays::Publish,
+        }
+    }
+
+    /// The documents the latest read indexes the list's vaults on, by the
+    /// ids it names them by: among them, a re-keyed vault's new document
+    /// before this device takes it up.
+    fn indexed_docs(&self) -> Vec<DocId> {
+        let named: BTreeSet<FleetVaultId> = self
+            .desired
+            .iter()
+            .flat_map(|desired| desired.values())
+            .filter_map(|wanted| wanted.fleet_vault)
+            .collect();
+        self.account
+            .as_ref()
+            .and_then(|account| account.read.as_ref())
+            .map(|(read, _)| {
+                read.view
+                    .vaults
+                    .iter()
+                    .filter(|v| named.contains(&v.vault_id))
+                    .map(|v| DocId(v.doc_id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The vault `read` indexes, by the id the client's list names `vault`
+    /// by, on a document other than `doc`.
+    fn indexed_elsewhere<'r>(
+        &self,
+        read: &'r FleetRead,
+        vault: &VaultId,
+        doc: DocId,
+    ) -> Option<&'r FleetVault> {
+        let named = self.wanted_fleet_vault(vault)?;
+        read.view
+            .vaults
+            .iter()
+            .find(|v| v.vault_id == named && DocId(v.doc_id) != doc)
     }
 
     fn standing(&self) -> impl Iterator<Item = (FleetVaultId, DocId)> + '_ {
@@ -2849,6 +2966,34 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// The document a ticket for `vault` is given for: the one it syncs on,
+    /// unless this device publishes nothing to it or a re-key moved the
+    /// vault off it. A ticket makes another writer, which would publish
+    /// there whatever this device holds back.
+    fn shareable_doc(&self, vault: &VaultId) -> Result<DocId, VerbError> {
+        let doc = self
+            .wanted_doc(vault)
+            .or_else(|| match self.slots.get(vault) {
+                Some(Slot {
+                    phase: SlotPhase::Running(doc),
+                    ..
+                }) => Some(*doc),
+                _ => None,
+            })
+            .ok_or(VerbError::NoDoc)?;
+        // A document a re-key provably moved a vault off is shared with no
+        // one, whether or not the list names the vault by its id.
+        let read = self.account.as_ref().and_then(|a| a.read.as_ref());
+        if read.is_some_and(|(read, _)| moved_off(&read.view, &doc.0).is_some()) {
+            return Err(VerbError::MovedOn);
+        }
+        match self.index_says(vault, doc) {
+            IndexSays::Publish => Ok(doc),
+            IndexSays::MovedOn => Err(VerbError::MovedOn),
+            IndexSays::Unread => Err(VerbError::FleetUnread),
+        }
+    }
+
     fn run_request(&mut self, request: Request) {
         let Some((transport, _)) = self.bound() else {
             self.requests.push(request);
@@ -2884,24 +3029,16 @@ impl<B: TransportBinder> Actor<B> {
                 pairing,
                 reply,
             ),
-            Request::Share { vault, reply } => {
-                let doc = self
-                    .wanted_doc(&vault)
-                    .or_else(|| match self.slots.get(&vault) {
-                        Some(Slot {
-                            phase: SlotPhase::Running(doc),
-                            ..
-                        }) => Some(*doc),
-                        _ => None,
+            Request::Share { vault, reply } => match self.shareable_doc(&vault) {
+                Ok(doc) => {
+                    tokio::spawn(async move {
+                        let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
                     });
-                let Some(doc) = doc else {
-                    let _ = reply.send(Err(VerbError::NoDoc));
-                    return;
-                };
-                tokio::spawn(async move {
-                    let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
-                });
-            }
+                }
+                Err(refused) => {
+                    let _ = reply.send(Err(refused));
+                }
+            },
             Request::Orphans { reply } => {
                 // A move's new document may not be named here yet: not while
                 // one is under way, nor before a complete read says none is.
@@ -2919,6 +3056,7 @@ impl<B: TransportBinder> Actor<B> {
                     .chain(self.fleet_doc())
                     .chain(self.serving)
                     .chain(self.account.as_ref().and_then(|a| a.moving.doc()))
+                    .chain(self.indexed_docs())
                     .collect();
                 tokio::spawn(async move {
                     let docs = answer(timeout, transport.list_docs()).await;
@@ -3524,6 +3662,7 @@ impl<B: TransportBinder> Actor<B> {
         };
         let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
         let standing = self.has_standing(vault, doc);
+        let index = self.index_says(vault, doc);
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
         let latest_vouch = attached.map_or_else(Arc::default, |a| Arc::clone(&a.latest_vouch));
@@ -3550,6 +3689,7 @@ impl<B: TransportBinder> Actor<B> {
             engine,
             record,
             standing,
+            index,
             memo,
             hold_publish,
             latest_vouch,

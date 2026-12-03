@@ -30,6 +30,7 @@ mod removal;
 mod sync_account;
 mod sync_engine;
 mod sync_index;
+mod sync_rekey;
 mod sync_service;
 mod sync_succession;
 mod test_vault;
@@ -110,7 +111,8 @@ pub use removal::{
 pub use sync_account::{
     SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,
 };
-pub use sync_index::{SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
+pub use sync_index::{SyncIndexOutcome, SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
+pub use sync_rekey::SyncRekeyRefused;
 pub use sync_service::{
     SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,
     SyncIdentityStore, SyncIngestOutcome, SyncMergeFailure, SyncMergeStatus, SyncNodePhase,
@@ -120,7 +122,7 @@ pub use sync_service::{
     SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
     SyncWaitReason, VaultSyncStatus,
 };
-pub use sync_succession::{SyncFleetMove, SyncRemovalRefused};
+pub use sync_succession::{SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused};
 pub use test_vault::mark_test_vault_file;
 pub use totp::{
     TotpAlgorithm, TotpFfiError, TotpParams, totp_base32_decode, totp_generate_code,

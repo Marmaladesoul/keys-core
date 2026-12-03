@@ -1397,6 +1397,11 @@ enum Command {
         /// the fleet lists it.
         #[arg(long)]
         remove_device: Option<PathBuf>,
+        /// With `--remove-device`: re-key the vault the account indexes, by
+        /// its id kept here, under a newly minted keyfile, for every
+        /// remaining device.
+        #[arg(long, requires = "remove_device")]
+        rekey: bool,
         /// Forget the account once the node runs, delete the account's keys
         /// and the device's, and end the run.
         #[arg(long, conflicts_with_all = ["new_account", "join_account", "fresh", "create", "join", "remove_device"])]
@@ -1666,6 +1671,7 @@ async fn main() -> Result<()> {
             sheet,
             dials,
             remove_device,
+            rekey,
             forget_account,
         } => {
             let source = match (new_account, join_account, name, fresh) {
@@ -1697,9 +1703,11 @@ async fn main() -> Result<()> {
                 diagnostic_log,
                 password,
                 keyfile,
+                keyfile_path: keyfile_path.clone(),
                 index_vault,
                 release,
-                remove_device,
+                remove_device: remove_device
+                    .map(|device| sync_serve::RemoveDevice { device, rekey }),
                 forget_account,
             })
             .await?;

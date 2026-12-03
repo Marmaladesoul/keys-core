@@ -201,6 +201,25 @@ pub(crate) struct KdfDecision {
     pub(crate) verdict: KdfVerdict,
 }
 
+/// What the account's latest fleet read says of the document a round
+/// would publish to. Derived each round, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexSays {
+    /// Nothing against it: the read indexes the vault there, or the list
+    /// names it by no id the read indexes elsewhere.
+    Publish,
+    /// The read indexes the vault, by the id the list names it by, on
+    /// another document: a re-key moved it on, and the old document, which
+    /// a removed device may still read, gets nothing more.
+    MovedOn,
+    /// The list names the vault by an id in the account, and there is no
+    /// read of the account since it was named, no account is named, the
+    /// account is moving to a new fleet document, or the latest read missed
+    /// entries and doesn't index the vault on this document: a read may
+    /// show it moved on.
+    Unread,
+}
+
 /// What a round needs, taken from the actor when it starts.
 pub(crate) struct RoundInput<T: Transport> {
     pub(crate) vault: VaultId,
@@ -214,6 +233,8 @@ pub(crate) struct RoundInput<T: Transport> {
     /// its current epoch: it may be published to, as a document this device
     /// created may.
     pub(crate) standing: bool,
+    /// What the account's latest fleet read says of publishing to `doc`.
+    pub(crate) index: IndexSays,
     pub(crate) memo: RoundMemo,
     /// A merge changed the vault and the engine hasn't saved since.
     pub(crate) hold_publish: bool,
@@ -1175,6 +1196,17 @@ async fn publish<T: Transport>(
     report: &mut RoundReport,
 ) {
     let t = &input.tunables;
+    match input.index {
+        IndexSays::Publish => {}
+        IndexSays::MovedOn => {
+            report.publish = PublishStatus::MovedOn;
+            return;
+        }
+        IndexSays::Unread => {
+            report.publish = PublishStatus::AwaitingFleetRead;
+            return;
+        }
+    }
     if !input.record.proved && !report.proved && !input.standing {
         report.publish = PublishStatus::AwaitingFirstMerge;
         return;
