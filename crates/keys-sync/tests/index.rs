@@ -4,90 +4,16 @@
 
 mod common;
 
-use common::{FakeNet, Pair, SETTLE, also_syncing, pair, syncing, tunables, until, vault, wanted};
-use keys_account::fleet::{FleetVault, IndexRefused, MemberState, VaultId as FleetVaultId};
+use common::index::{
+    KEYFILE_KEY, index_request, indexed, naming, once_read, take_part_request, taken, with_keyfile,
+};
+use common::{FakeNet, SETTLE, also_syncing, pair, syncing, tunables, until, vault, wanted};
+use keys_account::fleet::{IndexRefused, MemberState, VaultId as FleetVaultId};
 use keys_pairing::AccountKeys;
 use keys_sync::{
     IndexVault, IndexVaultError, IndexedVault, KeyError, TakePart, TakenPart, VaultId,
     VaultSyncWanted, VerbError,
 };
-
-const KEYFILE_KEY: [u8; 32] = [0x5a; 32];
-
-fn index_request(p: &Pair, v: &VaultId) -> IndexVault {
-    IndexVault {
-        vault: v.clone(),
-        account: p.account.keys(),
-        vault_key: p.da.vault_key(),
-    }
-}
-
-fn take_part_request(p: &Pair) -> TakePart {
-    TakePart {
-        vault_key: p.db.vault_key(),
-    }
-}
-
-/// What taking part answers with every vault's keys to hand.
-fn taken(indexed: Vec<IndexedVault>) -> TakenPart {
-    TakenPart {
-        indexed,
-        ..TakenPart::default()
-    }
-}
-
-/// Both devices' vaults open with the keyfile whose key is [`KEYFILE_KEY`].
-fn with_keyfile(p: &Pair) {
-    for peer in [&p.a, &p.b] {
-        *peer.keys.keyfile_key.lock().expect("lock") = Some(KEYFILE_KEY);
-    }
-}
-
-/// `ask`'s answer once the fleet has been read since this device's latest
-/// write, as a client asks again on [`VerbError::FleetUnread`].
-async fn once_read<T, E, F>(mut ask: impl FnMut() -> F) -> Result<T, E>
-where
-    F: std::future::Future<Output = Result<T, E>>,
-    E: Unread,
-{
-    let deadline = tokio::time::Instant::now() + common::WAIT_LIMIT;
-    loop {
-        match ask().await {
-            Err(e) if e.unread() && tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(SETTLE / 10).await;
-            }
-            answer => return answer,
-        }
-    }
-}
-
-trait Unread {
-    fn unread(&self) -> bool;
-}
-
-impl Unread for VerbError {
-    fn unread(&self) -> bool {
-        *self == VerbError::FleetUnread
-    }
-}
-
-impl Unread for IndexVaultError {
-    fn unread(&self) -> bool {
-        *self == IndexVaultError::Verb(VerbError::FleetUnread)
-    }
-}
-
-/// The vault `peer`'s latest read indexes as `fleet_vault`.
-fn indexed(peer: &common::Peer, fleet_vault: FleetVaultId) -> Option<FleetVault> {
-    peer.service
-        .account_status()
-        .read?
-        .view
-        .vaults
-        .iter()
-        .find(|v| v.vault_id == fleet_vault)
-        .cloned()
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
@@ -240,22 +166,6 @@ async fn taking_part_skips_a_vault_the_account_doesnt_index() {
     tokio::time::sleep(SETTLE).await;
     let read = p.a.service.account_status().read.expect("read");
     assert_eq!(read.view.vaults, Vec::new());
-}
-
-/// `peer`'s list syncs `v` on `doc`, naming it by `fleet_vault`.
-async fn naming(
-    peer: &common::Peer,
-    v: &VaultId,
-    doc: keys_sync::DocId,
-    fleet_vault: FleetVaultId,
-) {
-    peer.service
-        .set_desired(vec![VaultSyncWanted {
-            fleet_vault: Some(fleet_vault),
-            ..wanted(v, Some(doc))
-        }])
-        .await
-        .expect("desired");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10,6 +10,8 @@
 // The trait is async; most of an in-memory fake's answers aren't.
 #![allow(clippy::unused_async_trait_impl)]
 
+pub mod index;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

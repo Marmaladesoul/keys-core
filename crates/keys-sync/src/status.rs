@@ -99,6 +99,10 @@ pub enum PublishStatus {
     /// from another device has merged, which proves the other side holds
     /// this vault.
     AwaitingFirstMerge,
+    /// The account indexes this vault on another document now (a re-key
+    /// moved it on, perhaps to leave a removed device out): nothing more is
+    /// published here, and the client takes up the re-key.
+    MovedOn,
 }
 
 /// A peer's changed KDF settings waiting for the user.

@@ -496,13 +496,39 @@ async fn a_document_the_account_signs_may_be_published_to() {
     })
     .await;
 
-    // The epoch moves on to another document: this one loses its standing,
-    // and a, with no merge to prove it, waits again.
+    // The epoch moves on to another document: a publishes here no more.
     indexed(&p, net.new_doc(), 2).await;
-    until("the vault to wait for a merge again", || {
-        p.a.status(&v).publish == PublishStatus::AwaitingFirstMerge
+    until("a to see the vault moved on", || {
+        p.a.status(&v).publish == PublishStatus::MovedOn
     })
     .await;
+}
+
+/// Once the account indexes a vault on another document, as a re-key that
+/// leaves a removed device out does, a device publishes nothing more to the
+/// old one, though it merged there: the removed device may still read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_indexed_on_another_document_publishes_no_more_to_the_old_one() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
+    indexed(&p, doc, 1).await;
+    let (engine_a, _engine_b) = (p.a.unlock(&v).await, p.b.unlock(&v).await);
+    engine_a.save(b"before");
+    p.a.offers(doc, b"before").await;
+
+    indexed(&p, net.new_doc(), 2).await;
+    for peer in [&p.a, &p.b] {
+        until("each to see the vault moved on", || {
+            peer.status(&v).publish == PublishStatus::MovedOn
+        })
+        .await;
+    }
+    engine_a.save(b"after");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(doc, p.da.author, b"after"));
+    assert_eq!(p.a.status(&v).publish, PublishStatus::MovedOn);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

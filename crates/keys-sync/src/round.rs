@@ -214,6 +214,10 @@ pub(crate) struct RoundInput<T: Transport> {
     /// its current epoch: it may be published to, as a document this device
     /// created may.
     pub(crate) standing: bool,
+    /// The account indexes this vault, as the client's list names it, on
+    /// another document now (a re-key moved it on): nothing is published
+    /// here.
+    pub(crate) moved_on: bool,
     pub(crate) memo: RoundMemo,
     /// A merge changed the vault and the engine hasn't saved since.
     pub(crate) hold_publish: bool,
@@ -1175,6 +1179,10 @@ async fn publish<T: Transport>(
     report: &mut RoundReport,
 ) {
     let t = &input.tunables;
+    if input.moved_on {
+        report.publish = PublishStatus::MovedOn;
+        return;
+    }
     if !input.record.proved && !report.proved && !input.standing {
         report.publish = PublishStatus::AwaitingFirstMerge;
         return;

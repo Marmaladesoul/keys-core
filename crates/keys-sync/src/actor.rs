@@ -2714,6 +2714,26 @@ impl<B: TransportBinder> Actor<B> {
         })
     }
 
+    /// Whether the account indexes `vault`, by the id the client's list
+    /// names, on a document other than `doc`: a re-key moved it on, so
+    /// nothing more is published to `doc`, which a removed device may still
+    /// read. From the latest read, complete or not: an account-signed epoch
+    /// elsewhere is enough to stop, and one a read missed only delays it.
+    fn moved_on(&self, vault: &VaultId, doc: DocId) -> bool {
+        let Some(fleet_vault) = self.wanted_fleet_vault(vault) else {
+            return false;
+        };
+        self.account
+            .as_ref()
+            .and_then(|account| account.read.as_ref())
+            .is_some_and(|(read, _)| {
+                read.view
+                    .vaults
+                    .iter()
+                    .any(|v| v.vault_id == fleet_vault && DocId(v.doc_id) != doc)
+            })
+    }
+
     fn standing(&self) -> impl Iterator<Item = (FleetVaultId, DocId)> + '_ {
         self.complete_read().into_iter().flat_map(|read| {
             read.view
@@ -3524,6 +3544,7 @@ impl<B: TransportBinder> Actor<B> {
         };
         let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
         let standing = self.has_standing(vault, doc);
+        let moved_on = self.moved_on(vault, doc);
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
         let latest_vouch = attached.map_or_else(Arc::default, |a| Arc::clone(&a.latest_vouch));
@@ -3550,6 +3571,7 @@ impl<B: TransportBinder> Actor<B> {
             engine,
             record,
             standing,
+            moved_on,
             memo,
             hold_publish,
             latest_vouch,

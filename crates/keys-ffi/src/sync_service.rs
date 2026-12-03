@@ -245,6 +245,9 @@ pub enum SyncPublishStatus {
     Owed,
     WaitingForUnlock,
     AwaitingFirstMerge,
+    /// The account indexes this vault on another document now (a re-key
+    /// moved it on): nothing more is published here; take up the re-key.
+    MovedOn,
 }
 
 /// A peer's copy whose KDF settings wait for the user to adopt or decline.
@@ -1222,6 +1225,7 @@ impl From<ks::PublishStatus> for SyncPublishStatus {
             ks::PublishStatus::Owed => Self::Owed,
             ks::PublishStatus::WaitingForUnlock => Self::WaitingForUnlock,
             ks::PublishStatus::AwaitingFirstMerge => Self::AwaitingFirstMerge,
+            ks::PublishStatus::MovedOn => Self::MovedOn,
         }
     }
 }
