@@ -3,6 +3,7 @@
 //! old identity key included.
 
 use super::*;
+use keys_pairing::DevicePublicKeys;
 
 /// What a device is left with once it follows: the new document's reader
 /// and the account keys it takes up.
@@ -286,6 +287,75 @@ fn a_clashing_enrolment_from_the_old_key_doesnt_stop_the_replacement() {
     assert_eq!(
         sorted(ids(&read.devices)),
         sorted(vec![w.alice.id(), w.bob.id()])
+    );
+}
+
+/// An enrolment the old identity key signs naming `device`'s id with the
+/// thief's relay, vault, endpoint and author keys, signed by the thief's
+/// own device key rather than `device`'s.
+fn forged_enrolment(w: &World, device: DevicePublicKeys) -> DeviceEnrolment {
+    let thief = DeviceKeys::generate().expect("rng");
+    let theirs = thief.public_keys();
+    DeviceEnrolment::sign(
+        &w.account,
+        &EnrolmentRequest::signed_by(
+            thief.sync_keys(),
+            DevicePublicKeys {
+                relay: theirs.relay,
+                vault: theirs.vault,
+                ..device
+            },
+            usable_ed25519(),
+            usable_ed25519(),
+        ),
+    )
+    .expect("usable keys")
+}
+
+#[test]
+fn lost_or_stolen_seals_only_to_keys_the_survivor_signed() {
+    let w = World::new();
+    // The thief, holding the old identity key, names Bob's id with keys of
+    // their own: the plan still seals to Bob's, so he follows.
+    let mut old = w.before();
+    old.push(w.old(
+        &w.carol,
+        &FleetRecord::Enrolment(forged_enrolment(&w, w.bob.keys.public_keys())),
+    ));
+    let view = w.read_old(&old).view;
+    let bobs: Vec<_> = view
+        .enrolled
+        .iter()
+        .filter(|e| e.device_id() == w.bob.id())
+        .collect();
+    assert_eq!(bobs, [&w.bob.enrolment]);
+    let replaced = w.account.replaced().expect("rng");
+    let (old, new) = w.lost(old, &replaced);
+    let followed = w.follow(&old, &w.bob, &replaced);
+    assert_moved(&w, new, &followed, &replaced);
+
+    // A device only the thief's enrolment names isn't one to keep.
+    let stranger = DeviceKeys::generate().expect("rng").public_keys();
+    let mut old = w.before();
+    old.push(w.old(
+        &w.carol,
+        &FleetRecord::Enrolment(forged_enrolment(&w, stranger)),
+    ));
+    let stranger_id: DeviceId = stranger.signing;
+    assert_eq!(
+        plan_lost_or_stolen(
+            &w.read_old(&old).view,
+            0,
+            &w.remover(),
+            &w.new_account(&replaced),
+            &[stranger_id],
+            &w.new_fleet(),
+            &[w.rekeyed_shared(), w.rekeyed_mine()],
+            &[],
+            write_document,
+        )
+        .unwrap_err(),
+        RemovalRefused::SurvivorNotEnrolled(stranger_id)
     );
 }
 

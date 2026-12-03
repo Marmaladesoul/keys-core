@@ -1,9 +1,11 @@
 //! The fleet document's records and their byte forms.
 //!
 //! Each record is a statement's payload ([`crate::statement`]). Six are
-//! made by the account identity key and count on that signature alone,
-//! whoever writes them: an enrolment, a tombstone, a vault epoch, a
-//! Person's pin, a Person's retirement and a fleet successor. The rest are a device's word and
+//! made by the account identity key and count on that signature, whoever
+//! writes them: an enrolment, a tombstone, a vault epoch, a Person's pin,
+//! a Person's retirement and a fleet successor. An enrolment also needs
+//! its device's own signature over its keys ([`crate::EnrolmentRequest`]).
+//! The rest are a device's word and
 //! count only from a current device under its own author ([`super::read`]).
 //! The People index's records are in [`super::people`], a vault's secrets
 //! for a member in [`super::secrets`], the fleet document's successor and
@@ -519,9 +521,10 @@ impl FleetRecord {
     }
 
     /// Whether the account makes this record, so it counts on its
-    /// signature alone, whoever writes it: the identity key's, or for a
+    /// signature whoever writes it: the identity key's, or for a
     /// replacement the recovery key's (which a reader checks, knowing the
-    /// account).
+    /// account). An enrolment also carries its device's signature, which
+    /// [`DeviceEnrolment::open`] checks.
     #[must_use]
     pub fn is_the_accounts(&self) -> bool {
         matches!(
