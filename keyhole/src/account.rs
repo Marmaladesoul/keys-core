@@ -153,16 +153,18 @@ pub fn enrol(
             return Ok(());
         }
     };
-    let device = match PairingDeviceKeys::from_stored(
-        read(device_dir, DEVICE_SYNC_FILE)?,
-        read(device_dir, DEVICE_VAULT_FILE)?,
-    ) {
-        Ok(device) => device,
-        Err(error) => {
-            refused("device-keys", &error);
-            return Ok(());
-        }
-    };
+    let sync = read(device_dir, DEVICE_SYNC_FILE)?;
+    let vault = read(device_dir, DEVICE_VAULT_FILE)?;
+    // Each half on its own first, so a refusal names the file that's wrong.
+    if let Err(error) = DeviceSyncKeys::from_stored(sync.clone()) {
+        refused(DEVICE_SYNC_FILE, &error);
+        return Ok(());
+    }
+    if let Err(error) = DeviceVaultKey::from_stored(vault.clone()) {
+        refused(DEVICE_VAULT_FILE, &error);
+        return Ok(());
+    }
+    let device = PairingDeviceKeys::from_stored(sync, vault)?;
     match account.enrol_device(device, endpoint.to_vec(), author.to_vec()) {
         Ok(enrolment) => {
             fs::write(out, enrolment).with_context(|| format!("writing {}", out.display()))?;

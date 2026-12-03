@@ -133,7 +133,9 @@ impl PairingSession {
     /// New device: its public keys, the author id it writes the account's
     /// documents under, and its own signature over them and `endpoint_id`,
     /// the endpoint it is pairing from (the same one it later checks the
-    /// bundle against).
+    /// bundle against). It must be the endpoint this session runs on: the
+    /// trusted device checks the signature against the endpoint it sees, and
+    /// refuses any other with [`PairingFfiError::AddDeviceNotSignedByDevice`].
     ///
     /// # Errors
     /// [`PairingFfiError::InvalidKeyLength`] for an id that isn't 32 bytes;

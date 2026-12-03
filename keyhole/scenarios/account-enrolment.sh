@@ -102,6 +102,6 @@ rm -rf "$WORK/swapped" && cp -R "$WORK/new" "$WORK/swapped"
 cp "$WORK/new/device-vault.keys" "$WORK/swapped/device-sync.keys"
 run account-enrol "$WORK/account" --device "$WORK/swapped" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/unusable"
-expect "refused: device-keys stored-keys-wrong-kind"
+expect "refused: device-sync.keys stored-keys-wrong-kind"
 
 echo "PASS: an enrolment checks out only against its own account, every key and both signatures are covered, other shapes, the unsigned-by-device format and unusable keys are refused"

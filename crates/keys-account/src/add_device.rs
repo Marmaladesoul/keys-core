@@ -110,7 +110,7 @@ pub enum AddDeviceError {
     /// The new device's keys aren't signed by it, over the endpoint the
     /// exchange ran with; or the bundle's enrolment carries no request of
     /// the device it names.
-    #[error("the device's keys aren't signed by that device")]
+    #[error("the device's keys aren't signed by that device over this pairing")]
     NotSignedByDevice,
     /// The bundle's enrolment is of some other device: other keys, another
     /// endpoint id or another author id than this one's.
