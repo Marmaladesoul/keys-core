@@ -16,7 +16,10 @@
 //! **Taking part** is every other holder's half, done once the app is
 //! unlocked: each device seals itself the secrets of each indexed vault it
 //! holds, so it is a member, and a removal of it re-keys the vault
-//! ([`keys_account::fleet::plan_take_part`]). It seals to nobody else. A
+//! ([`keys_account::fleet::plan_take_part`]). Only a vault the client names
+//! by its id takes part (one it names by none is given its id to name
+//! first), as only that one stops publishing to a document a re-key moves
+//! it off. It seals to nobody else. A
 //! device that syncs an indexed vault but hasn't taken part is tied to it
 //! by nothing in the fleet: removing it doesn't re-key the vault.
 //!
@@ -98,6 +101,12 @@ pub struct TakenPart {
     /// ([`IndexRefused::KeyfileDiffers`]). Nothing was written for it;
     /// indexing it again is refused the same way. The user's to see to.
     pub keyfile_changed: Vec<VaultId>,
+    /// Each vault the account indexes on the document the list syncs it on
+    /// that the list names by no id in the account, with that id. Nothing
+    /// was written for it: name it by that id in the list, then take part
+    /// again. Only a vault the list names by its id takes part, as only
+    /// that one stops publishing to a document a re-key moves it off.
+    pub to_name: Vec<IndexedVault>,
 }
 
 /// Why indexing didn't finish.

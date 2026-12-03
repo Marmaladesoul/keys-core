@@ -11,10 +11,12 @@
 //!
 //! **Taking part** ([`SyncService::take_part`]) is every holder's half,
 //! once the app is unlocked (at each unlock, and after naming a move): for
-//! each vault it syncs that the account indexes, this device seals itself
-//! its secrets there and says what it holds, so a removal of it re-keys the
-//! vault. It returns each such vault's id in the account, to keep and name
-//! as above, and the rest by why: those whose keyfile or ticket it couldn't
+//! each vault it syncs, by its id in the account, that the account indexes,
+//! this device seals itself its secrets there and says what it holds, so a
+//! removal of it re-keys the vault. A vault the account indexes that the
+//! list names by no id yet takes no part: it comes back with its id, to
+//! keep and name as above before taking part again. It returns the rest by
+//! why: those whose keyfile or ticket it couldn't
 //! have now, to ask again for, and those whose key factors the key store
 //! can't give or whose keyfile isn't the one sealed for them, for the user
 //! to see to. It seals to no other device.
@@ -131,6 +133,14 @@ pub struct SyncTakenPart {
     /// ([`SyncIndexRefused::KeyfileDiffers`]). Nothing was written for it,
     /// and indexing it again is refused the same way: the user's to see to.
     pub keyfile_changed: Vec<String>,
+    /// Each vault the account indexes on the document the list syncs it on
+    /// that the list names by no id in the account, with that id. Nothing
+    /// was written for it: name it by that id in the list
+    /// ([`crate::SyncVaultWanted::fleet_vault_id`]), then call
+    /// [`SyncService::take_part`] again. Only a vault the list names by
+    /// its id takes part, as only that one stops publishing to a document
+    /// a re-key moves it off.
+    pub to_name: Vec<SyncIndexedVault>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -180,9 +190,11 @@ impl SyncService {
     /// (what its holding there already claims, with what it has now
     /// added), unless that says the same already. Each vault goes on its
     /// own. Call it once the app is unlocked: at each unlock, and after
-    /// naming a move. Returns each such vault with its id in the account,
-    /// to keep and name in the list ([`SyncTakenPart::indexed`]), and the
-    /// rest by why ([`SyncTakenPart::later`]: ask again;
+    /// naming a move. Only a vault the list names by its id in the account
+    /// takes part; one it names by none comes back with that id
+    /// ([`SyncTakenPart::to_name`]): name it, then call this again. Returns
+    /// each vault that took part with its id ([`SyncTakenPart::indexed`]),
+    /// and the rest by why ([`SyncTakenPart::later`]: ask again;
     /// [`SyncTakenPart::unusable`] and [`SyncTakenPart::keyfile_changed`]:
     /// the user's to see to). Left out of every list: a vault the account
     /// doesn't index there (or not by the id the list names), one this
@@ -206,19 +218,24 @@ impl SyncService {
             })
             .await?;
         Ok(SyncTakenPart {
-            indexed: taken
-                .indexed
-                .into_iter()
-                .map(|vault| SyncIndexedVault {
-                    vault_id: vault.vault.as_str().to_owned(),
-                    fleet_vault_id: vault.fleet_vault.to_vec(),
-                })
-                .collect(),
+            indexed: indexed_vaults(taken.indexed),
             later: client_ids(taken.later),
             unusable: client_ids(taken.unusable),
             keyfile_changed: client_ids(taken.keyfile_changed),
+            to_name: indexed_vaults(taken.to_name),
         })
     }
+}
+
+/// `vaults` across the FFI.
+fn indexed_vaults(vaults: Vec<ks::IndexedVault>) -> Vec<SyncIndexedVault> {
+    vaults
+        .into_iter()
+        .map(|vault| SyncIndexedVault {
+            vault_id: vault.vault.as_str().to_owned(),
+            fleet_vault_id: vault.fleet_vault.to_vec(),
+        })
+        .collect()
 }
 
 /// The client's ids of `vaults`.

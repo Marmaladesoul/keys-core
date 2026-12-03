@@ -2779,7 +2779,7 @@ impl<B: TransportBinder> Actor<B> {
             Some((read, _))
                 if self.wanted_fleet_vault(vault).is_some()
                     && self.complete_read().is_none()
-                    && self.fleet_vault_of(read, vault, doc).is_none() =>
+                    && self.named_fleet_vault_on(read, vault, doc).is_none() =>
             {
                 IndexSays::Unread
             }

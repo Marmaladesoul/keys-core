@@ -519,7 +519,8 @@ pub enum SyncVerbError {
     /// The account's latest fleet read, a complete one, names no vault on
     /// this vault's document as the list names it
     /// ([`SyncVaultWanted::fleet_vault_id`]): name it by the id `take_part`
-    /// returns, or, if the account doesn't index it, use `remove`.
+    /// gives ([`crate::SyncTakenPart::to_name`]), or, if the account doesn't index
+    /// it, use `remove`.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
     /// The account's fleet hasn't been read enough yet (or not since this

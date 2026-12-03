@@ -540,15 +540,16 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// This device takes its part in each indexed vault it holds
-    /// ([`crate::index`]): for each vault the client's list syncs that the
-    /// account indexes on the document the list syncs it on (as the list's
-    /// fleet id, where it names one), it seals itself the vault's secrets
+    /// ([`crate::index`]): for each vault the client's list syncs, by its
+    /// id in the account, that the account indexes on the document the list
+    /// syncs it on, it seals itself the vault's secrets
     /// at the current epoch, unless it already has, and writes its holding
     /// (what its holding there already claims, with what it has now
     /// added), unless that says the same already. Each vault goes on its
-    /// own. Returns each such vault with its id in the account
-    /// ([`TakenPart::indexed`]), to keep and name as for
-    /// [`Self::index_vault`], and the rest by why
+    /// own. A vault the list names by no id takes no part: it comes back
+    /// with the id the account indexes it by ([`TakenPart::to_name`]), to
+    /// name in the list before calling this again. Returns each vault that
+    /// took part with its id ([`TakenPart::indexed`]), and the rest by why
     /// ([`TakenPart::later`]: ask again; [`TakenPart::unusable`] and
     /// [`TakenPart::keyfile_changed`]: the user's to see to). Left out of
     /// every list: a vault the account doesn't index there (or not by the

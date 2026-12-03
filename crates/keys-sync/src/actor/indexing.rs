@@ -159,19 +159,29 @@ impl<B: TransportBinder> Actor<B> {
         let asked = (|| {
             let transport = self.fleet_writer()?;
             let read = self.read_to_move_from()?;
-            let indexed: Vec<(VaultId, DocId)> = self
-                .desired
-                .iter()
-                .flat_map(|desired| desired.keys())
-                .filter_map(|vault| {
-                    let doc = self.synced_doc(vault)?;
-                    self.fleet_vault_of(&read, vault, doc)?;
-                    Some((vault.clone(), doc))
-                })
-                .collect();
-            Ok((transport, indexed))
+            // A vault the list names by no id takes no part yet: only one
+            // named by its id stops publishing to a document a re-key moves
+            // it off, so it is given its id to name first.
+            let mut indexed: Vec<(VaultId, DocId)> = Vec::new();
+            let mut to_name = Vec::new();
+            for vault in self.desired.iter().flat_map(|desired| desired.keys()) {
+                let Some(doc) = self.synced_doc(vault) else {
+                    continue;
+                };
+                if self.wanted_fleet_vault(vault).is_some() {
+                    if self.named_fleet_vault_on(&read, vault, doc).is_some() {
+                        indexed.push((vault.clone(), doc));
+                    }
+                } else if let Some(fleet_vault) = indexed_as(&read, doc) {
+                    to_name.push(IndexedVault {
+                        vault: vault.clone(),
+                        fleet_vault,
+                    });
+                }
+            }
+            Ok((transport, indexed, to_name))
         })();
-        let (transport, indexed) = match asked {
+        let (transport, indexed, to_name) = match asked {
             Ok(asked) => asked,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -187,7 +197,10 @@ impl<B: TransportBinder> Actor<B> {
             // for the next ask, one whose key factors can't be used or that
             // opens without a keyfile waits for the user; the others go
             // ahead.
-            let mut left_out = TakenPart::default();
+            let mut left_out = TakenPart {
+                to_name,
+                ..TakenPart::default()
+            };
             for (vault, doc) in indexed {
                 let keyfile_key = match keys.of(&vault).await {
                     Ok(Some(key)) => key,
@@ -249,7 +262,7 @@ impl<B: TransportBinder> Actor<B> {
                 // A vault this device is letting go keeps its released
                 // holding.
                 let Some(fleet_vault) = self
-                    .fleet_vault_of(&read, &vault.vault, vault.doc)
+                    .named_fleet_vault_on(&read, &vault.vault, vault.doc)
                     .filter(|_| self.synced_doc(&vault.vault) == Some(vault.doc))
                     .filter(|fleet_vault| !self.release_in_flight(fleet_vault))
                 else {
@@ -374,24 +387,20 @@ impl<B: TransportBinder> Actor<B> {
         })
     }
 
-    /// The id in the account of the vault `read` indexes on `doc` as the
-    /// client's list names `vault`, or, where it names none, as the read
-    /// first lists it there.
-    pub(super) fn fleet_vault_of(
+    /// The id the client's list names `vault` by, where `read` indexes
+    /// that id on `doc`.
+    pub(super) fn named_fleet_vault_on(
         &self,
         read: &FleetRead,
         vault: &VaultId,
         doc: DocId,
     ) -> Option<FleetVaultId> {
-        match self.wanted_fleet_vault(vault) {
-            Some(named) => read
-                .view
+        self.wanted_fleet_vault(vault).filter(|named| {
+            read.view
                 .vaults
                 .iter()
-                .any(|v| v.vault_id == named && v.doc_id == doc.0)
-                .then_some(named),
-            None => indexed_as(read, doc),
-        }
+                .any(|v| v.vault_id == *named && v.doc_id == doc.0)
+        })
     }
 
     /// This device's enrolment, as a current device in `read`.

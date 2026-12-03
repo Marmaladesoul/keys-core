@@ -33,8 +33,9 @@
 //! vault's keyfile from the run's key factors, `--keyfile`, and refuses a
 //! vault without one), and keeps the id it returns. At each unlock, a run
 //! takes its part in the vault once the account indexes its document (the
-//! core's `take_part`): it seals itself the vault's secrets and says what
-//! it holds, so removing it re-keys the vault, and keeps the vault's id.
+//! core's `take_part`): a vault it doesn't name by its id yet is given the
+//! id, which it keeps and names, and the next pass seals itself the vault's
+//! secrets and says what it holds, so removing it re-keys the vault.
 //! When the vault's status says the account moved it to another document
 //! (a removal re-keyed it), an unlocked run takes the re-key up: it opens
 //! the new keyfile sealed to this device, changes the vault to it and keeps
@@ -491,17 +492,17 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
 
 /// Takes this device's part in the vault, which the fleet indexes, and
 /// keeps and names its id. Says whether it's done until the next unlock
-/// or move: not while the core asks to be asked again (the next pass
-/// does).
+/// or move: not while the core asks to be asked again, nor once it gave
+/// the vault's id to name first (the next pass takes part, named).
 async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
     match service.take_part(my_key).await {
         Ok(taken) => {
-            for vault in &taken.indexed {
+            for vault in taken.indexed.iter().chain(&taken.to_name) {
                 name(serve, service, &vault.fleet_vault_id).await?;
             }
             let listed = |vaults: &[String]| vaults.iter().any(|v| v == VAULT_ID);
-            if listed(&taken.later) {
+            if listed(&taken.later) || taken.to_name.iter().any(|v| v.vault_id == VAULT_ID) {
                 return Ok(false);
             }
             if taken.indexed.iter().any(|v| v.vault_id == VAULT_ID) {

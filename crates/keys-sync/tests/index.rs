@@ -51,8 +51,24 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
         Ok(fleet_vault)
     );
 
-    // b, holding it too, takes its part: it seals itself the secrets, so a
-    // removal of it re-keys the vault.
+    // b, holding it too, is first given its id to name: nothing is
+    // written for a vault its list names by no id.
+    assert_eq!(
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
+        Ok(TakenPart {
+            to_name: vec![IndexedVault {
+                vault: v.clone(),
+                fleet_vault,
+            }],
+            ..TakenPart::default()
+        })
+    );
+    tokio::time::sleep(SETTLE).await;
+    assert!(!indexed(&p.a, fleet_vault).expect("indexed").may_hold(&b_id));
+
+    // Named, b takes its part: it seals itself the secrets, so a removal of
+    // it re-keys the vault.
+    naming(&p.b, &v, doc, fleet_vault).await;
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(taken(vec![IndexedVault {
@@ -274,7 +290,7 @@ async fn taking_part_lists_an_indexed_vault_that_opens_without_a_keyfile_here() 
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
-    syncing(&p, &v, None).await;
+    let doc = syncing(&p, &v, None).await;
     // Only a's key provider gives the vault a keyfile.
     *p.a.keys.keyfile_key.lock().expect("lock") = Some(KEYFILE_KEY);
     let fleet_vault = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
@@ -284,6 +300,7 @@ async fn taking_part_lists_an_indexed_vault_that_opens_without_a_keyfile_here() 
         indexed(&p.b, fleet_vault).is_some()
     })
     .await;
+    naming(&p.b, &v, doc, fleet_vault).await;
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(TakenPart {
@@ -305,7 +322,7 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
     let p = pair(&net, tunables()).await;
     let (v, w) = (vault("v"), vault("w"));
     let v_doc = syncing(&p, &v, None).await;
-    also_syncing(&p, &w, &[wanted(&v, Some(v_doc))]).await;
+    let w_doc = also_syncing(&p, &w, &[wanted(&v, Some(v_doc))]).await;
     with_keyfile(&p);
     let v_id = once_read(|| p.a.service.index_vault(index_request(&p, &v)))
         .await
@@ -317,6 +334,19 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
         indexed(&p.b, v_id).is_some() && indexed(&p.b, w_id).is_some()
     })
     .await;
+    p.b.service
+        .set_desired(vec![
+            VaultSyncWanted {
+                fleet_vault: Some(v_id),
+                ..wanted(&v, Some(v_doc))
+            },
+            VaultSyncWanted {
+                fleet_vault: Some(w_id),
+                ..wanted(&w, Some(w_doc))
+            },
+        ])
+        .await
+        .expect("both named");
 
     // b's key store can't give v's keyfile key now: w goes ahead, v waits
     // to be asked again.
@@ -335,6 +365,7 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
         later,
         unusable,
         keyfile_changed: vec![],
+        to_name: vec![],
     };
     refuse(KeyError::Locked);
     assert_eq!(
