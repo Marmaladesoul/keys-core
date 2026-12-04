@@ -807,9 +807,9 @@ impl SyncService {
     /// cancelled (before the removal began), or fails once the release may
     /// be written (`ReleaseUnseen`, `Superseded`, `NodeUnavailable`, a
     /// transport timeout), the vault keeps syncing: write a fresh holding to
-    /// say this device still has it. The switch-off stands then, so
-    /// `switched_off` lists the vault; to keep syncing it, switch it on here
-    /// again (`write_switch`).
+    /// say this device still has it. The switch-off stands then until this
+    /// device next takes its part, which switches it on again; nothing acts
+    /// on it meanwhile.
     ///
     /// # Errors
     /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index as

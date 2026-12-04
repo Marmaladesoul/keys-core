@@ -478,10 +478,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// The same goes after an error once the release may have been written
     /// ([`VerbError::ReleaseUnseen`], [`VerbError::Superseded`], or a
     /// transport timeout on the write, which may still land). The
-    /// switch-off stands in every such case: [`Self::switched_off`] then
-    /// lists the vault, to let go once another device vouches for this
-    /// device's copy; to keep syncing it instead, switch it on again here
-    /// ([`Self::write_switch`]).
+    /// switch-off stands in every such case until this device next takes
+    /// its part ([`Self::take_part`]), which switches it on again here;
+    /// nothing acts on it meanwhile ([`Self::switched_off`] lists only
+    /// switch-offs another device wrote).
     ///
     /// # Errors
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
@@ -508,7 +508,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// writing no intent of its own, and only once a current device other
     /// than the intent's writer, and not switched off itself, says it holds
     /// `present_head` (the content hash of this device's present copy) by
-    /// the account's latest complete fleet read. Once it returns `Ok`, keep
+    /// the account's latest complete fleet read; only such a device is
+    /// asked to hold the release. Once it returns `Ok`, keep
     /// the vault's copy out of sync; the core asks no more of it.
     ///
     /// # Errors
@@ -529,8 +530,9 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// The vaults the client's list syncs that are switched off for this
-    /// device by the latest switch intent for it, from the latest complete
-    /// read, and not yet let go ([`crate::switch`]). Ask at each unlock
+    /// device by the latest switch intent for it, written by another
+    /// device, from the latest complete read, and not yet let go
+    /// ([`crate::switch`]). Ask at each unlock
     /// and after each read; give each to [`Self::release_switched_off`].
     ///
     /// # Errors
@@ -721,7 +723,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// syncs it on, it seals itself the vault's secrets
     /// at the current epoch, unless it already has, and writes its holding
     /// (what its holding there already claims, with what it has now
-    /// added), unless that says the same already. Each vault goes on its
+    /// added), unless that says the same already; and where the latest
+    /// switch intent for this device is its own switch-off, its switch-on
+    /// of itself ([`crate::switch`]). Each vault goes on its
     /// own. A vault the list names by no id takes no part: it comes back
     /// with the id the account indexes it by ([`TakenPart::to_name`]), to
     /// name in the list before calling this again. Returns each vault that

@@ -494,7 +494,9 @@ pub(super) fn settable(
             .flat_map(|v| {
                 v.switches
                     .iter()
-                    .filter(|switch| remains(&switch.device_id))
+                    // A removed device's word goes with it, as does an
+                    // intent about it.
+                    .filter(|switch| remains(&switch.device_id) && remains(&switch.by))
                     .map(|switch| {
                         FleetRecord::SwitchIntent(SwitchIntent {
                             vault_id: v.vault_id,

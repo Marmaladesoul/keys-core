@@ -96,7 +96,8 @@ impl FleetVault {
 
     /// Where the vault's copies are for this device (`me`) to act on a
     /// switch-off another device wrote for it, if the latest switch intent
-    /// for it says off; else `None`. As [`Self::last_copy`], but not
+    /// for it says off and another device wrote it; else `None` (this
+    /// device's own switch-off is its release's to act on, there and then). As [`Self::last_copy`], but not
     /// counting the intent's writer, whose word alone can't vouch for the
     /// copy it asks this device to let go, nor any device switched off
     /// itself, which may be letting go at the same time. Act only if
@@ -108,7 +109,7 @@ impl FleetVault {
         me: &DeviceId,
         present_head: &HeadHash,
     ) -> Option<LastCopy> {
-        let switch = self.switch_of(me).filter(|switch| !switch.on)?;
+        let switch = self.switched_off_by_another(me)?;
         Some(self.copies_except(devices, me, present_head, |device| {
             device == me || *device == switch.by || self.switched_off_for(device)
         }))

@@ -250,8 +250,8 @@ impl World {
 
     /// The old document before the removal: three devices, each named and
     /// saying what it is; the shared vault at epoch 1 with all three as
-    /// members, switched off for Bob from Alice and on for Carol from Bob,
-    /// and Alice's and Bob's own vault with just them; Bob holding both.
+    /// members, switched off for Bob from Alice, on for Carol from Bob and
+    /// off for Alice from Carol, and Alice's and Bob's own vault with just them; Bob holding both.
     fn before(&self) -> Vec<FleetEntry> {
         let shared = VaultEpoch::sign(&self.account, &SHARED, &SHARED_DOC, 1, None);
         let mine = VaultEpoch::sign(&self.account, &MINE, &MINE_DOC, 1, None);
@@ -292,6 +292,7 @@ impl World {
         for (writer, device, on) in [
             (&self.alice, &self.bob, false),
             (&self.bob, &self.carol, true),
+            (&self.carol, &self.alice, false),
         ] {
             entries.push(self.old(
                 writer,
@@ -712,7 +713,9 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
         shared.look.as_ref().map(|l| l.name.as_str()),
         Some("Family")
     );
-    // Bob's switch-off stands at the new epoch; Carol's, removed, goes.
+    // Bob's switch-off stands at the new epoch; Carol's switch-on, about a
+    // removed device, goes, as does Alice's switch-off, a removed device's
+    // word.
     assert_eq!(
         shared
             .switches

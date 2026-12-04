@@ -3252,6 +3252,10 @@ mod vault_secrets {
 
             // Switched on again for alice: nothing to act on.
             entries.push(fleet.own(&carol, 24, &switch(&fleet.alice, true)));
+            assert_eq!(switched_off(&fleet, entries.clone()), None);
+
+            // Alice's own switch-off is her release's to act on, not this.
+            entries.push(fleet.own(&fleet.alice, 25, &switch(&fleet.alice, false)));
             assert_eq!(switched_off(&fleet, entries), None);
         }
 
@@ -3707,6 +3711,58 @@ mod index {
             [FleetKind::VaultSecrets, FleetKind::Holding]
         );
         assert_eq!(agrees.skipped, Vec::<VaultId>::new());
+    }
+
+    #[test]
+    fn taking_part_switches_a_device_on_over_its_own_switch_off_only() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let indexed = written(
+            &fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &plan(&fleet, &read).expect("plans"),
+        );
+        let take_part = |read: &FleetRead| {
+            plan_take_part(
+                &read.view,
+                &fleet.bob.enrolment,
+                fleet.bob.keys.vault_key(),
+                &[(held(TICKET), Heads::default())],
+                write_document,
+            )
+            .expect("plans")
+            .records
+        };
+        let intents = |records: &[FleetRecord]| {
+            records
+                .iter()
+                .filter(|record| record.kind() == FleetKind::SwitchIntent)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(intents(&take_part(&indexed)), []);
+        // Bob's own switch-off stands (a release that failed, or the vault
+        // added back there): taking part switches him on again.
+        let own_off = written(
+            &fleet,
+            &indexed,
+            &fleet.bob,
+            5,
+            &[switch(&fleet.bob, false)],
+        );
+        assert_eq!(intents(&take_part(&own_off)), [switch(&fleet.bob, true)]);
+        // Alice's switch-off for him stands: his guard acts on it, so taking
+        // part leaves it.
+        let alices_off = written(
+            &fleet,
+            &own_off,
+            &fleet.alice,
+            6,
+            &[switch(&fleet.bob, false)],
+        );
+        assert_eq!(intents(&take_part(&alices_off)), []);
     }
 
     #[test]

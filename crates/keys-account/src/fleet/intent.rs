@@ -88,4 +88,13 @@ impl FleetVault {
     pub fn switched_off_for(&self, device: &DeviceId) -> bool {
         self.switch_of(device).is_some_and(|s| !s.on)
     }
+
+    /// The latest switch intent for `device`, if it says off and another
+    /// device wrote it: a switch-off for `device` to act on. Its own is its
+    /// release's, acted on there and then.
+    #[must_use]
+    pub fn switched_off_by_another(&self, device: &DeviceId) -> Option<&DeviceSwitch> {
+        self.switch_of(device)
+            .filter(|switch| !switch.on && switch.by != *device)
+    }
 }

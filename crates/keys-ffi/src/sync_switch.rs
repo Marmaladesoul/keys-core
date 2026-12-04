@@ -305,8 +305,8 @@ impl SyncService {
         Ok(self.inner.write_switch(switch).await?)
     }
 
-    /// The vaults the list syncs, by the list's ids, that are switched off
-    /// for this device and not yet let go. Ask at each unlock and after
+    /// The vaults the list syncs, by the list's ids, that another device
+    /// switched off for this one and that aren't let go yet. Ask at each unlock and after
     /// each fleet read; give each to [`Self::release_switched_off`].
     ///
     /// # Errors

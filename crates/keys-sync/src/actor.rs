@@ -25,8 +25,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
 use keys_account::fleet::{
-    FleetEntry, FleetRead, FleetRecord as AccountRecord, FleetVault, HeadHash, Holding,
-    SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
+    CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
+    FleetVault, HeadHash, Holding, LastCopy, SealedRecord, SwitchIntent, VaultId as FleetVaultId,
+    moved_off,
 };
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
@@ -3394,18 +3395,34 @@ impl<B: TransportBinder> Actor<B> {
         }) {
             return Err(VerbError::TooManyRemovals);
         }
-        if let ReleaseAsked::SwitchedOff { present_head } = asked {
-            let copies = epoch
-                .switched_off_copies(
-                    &read.view.devices,
-                    &device.signing_public_key(),
-                    &present_head,
-                )
-                .ok_or(SwitchOffRefused::NotSwitchedOff)?;
-            if !copies.up_to_date_elsewhere() {
-                return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
+        // Asked by another device, only a device that vouches for this
+        // device's copy may hear the release: neither the writer nor a
+        // device switched off itself can stand in for it.
+        let peers = match asked {
+            ReleaseAsked::Here => peers,
+            ReleaseAsked::SwitchedOff { present_head } => {
+                let copies = epoch
+                    .switched_off_copies(
+                        &read.view.devices,
+                        &device.signing_public_key(),
+                        &present_head,
+                    )
+                    .ok_or(SwitchOffRefused::NotSwitchedOff)?;
+                let LastCopy::Elsewhere(copies) = copies else {
+                    return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
+                };
+                let vouching: BTreeSet<FleetDeviceId> = copies
+                    .iter()
+                    .filter(|copy| copy.state == CopyState::UpToDate)
+                    .map(|copy| copy.device_id)
+                    .collect();
+                let peers = self.endpoints_of(&vouching);
+                if peers.is_empty() {
+                    return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
+                }
+                peers
             }
-        }
+        };
         let fleet_vault = epoch.vault_id;
         let switch_off = (asked == ReleaseAsked::Here).then(|| {
             AccountRecord::SwitchIntent(SwitchIntent {
@@ -3434,6 +3451,22 @@ impl<B: TransportBinder> Actor<B> {
             intent,
             release: self.seal_fleet(&release)?,
         })
+    }
+
+    /// The endpoints of `devices` that the roster the latest fleet read
+    /// gave names as current.
+    fn endpoints_of(&self, devices: &BTreeSet<FleetDeviceId>) -> Vec<NodeId> {
+        self.roster
+            .as_deref()
+            .map(|roster| {
+                roster
+                    .devices()
+                    .iter()
+                    .filter(|device| devices.contains(&device.device_id()))
+                    .map(|device| NodeId(device.endpoint_id()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The endpoints of the account's current devices other than `me`, by

@@ -197,7 +197,7 @@ impl<B: TransportBinder> Actor<B> {
                 .filter(|(_, fleet_vault)| {
                     read.view.vaults.iter().any(|v| {
                         v.vault_id == *fleet_vault
-                            && v.switched_off_for(&me)
+                            && v.switched_off_by_another(&me).is_some()
                             && v.member_state(&me) != Some(MemberState::Released)
                     })
                 })
