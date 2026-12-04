@@ -97,8 +97,18 @@ pub enum PublishStatus {
     WaitingForUnlock,
     /// The document was joined, and nothing is published to it until a copy
     /// from another device has merged, which proves the other side holds
-    /// this vault.
+    /// this vault. A document the account's index signs for the vault the
+    /// list names may be published to without one (standing).
     AwaitingFirstMerge,
+    /// The document was joined to take up a switch-on (or a re-key moved
+    /// such a vault on before any copy merged), and nothing is published to
+    /// it until a copy from another device has merged, standing or not:
+    /// the account's index names it on the word of whoever signs as the
+    /// account, so only a merge shows it holds the vault this device's copy
+    /// is. Establishing the document ([`crate::SyncService::establish`])
+    /// publishes without that, so a client doesn't offer it here as it does
+    /// for [`Self::AwaitingFirstMerge`].
+    AwaitingSwitchOnCopy,
     /// The account indexes this vault on another document now (a re-key
     /// moved it on, perhaps to leave a removed device out): nothing more is
     /// published here, and the client takes up the re-key.

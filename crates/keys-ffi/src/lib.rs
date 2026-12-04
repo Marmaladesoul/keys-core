@@ -33,6 +33,7 @@ mod sync_index;
 mod sync_rekey;
 mod sync_service;
 mod sync_succession;
+mod sync_switch;
 mod test_vault;
 mod totp;
 mod vault_create;
@@ -123,6 +124,7 @@ pub use sync_service::{
     SyncWaitReason, VaultSyncStatus,
 };
 pub use sync_succession::{SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused};
+pub use sync_switch::{SyncSwitchRefused, SyncSwitchedOn, SyncTakeUpRefused};
 pub use test_vault::mark_test_vault_file;
 pub use totp::{
     TotpAlgorithm, TotpFfiError, TotpParams, totp_base32_decode, totp_generate_code,

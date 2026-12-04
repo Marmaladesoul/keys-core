@@ -41,7 +41,7 @@ use crate::DeviceEnrolment;
 use crate::statement::DOC_ID_BYTES;
 
 /// A keyfile key as opened.
-type KeyfileKey = Zeroizing<[u8; KEYFILE_KEY_BYTES]>;
+pub(super) type KeyfileKey = Zeroizing<[u8; KEYFILE_KEY_BYTES]>;
 
 /// The epoch a vault is indexed at: the first. A re-key moves it on from
 /// here, one at a time.
@@ -268,16 +268,46 @@ pub struct TakenPart {
 
 /// Refused unless `me` is a current device, as enrolled.
 fn check_current(view: &FleetView, me: &DeviceEnrolment) -> Result<(), IndexRefused> {
+    if is_current(view, me) {
+        Ok(())
+    } else {
+        Err(IndexRefused::NotCurrent)
+    }
+}
+
+/// Whether `me` is a current device in `view`, as enrolled.
+pub(super) fn is_current(view: &FleetView, me: &DeviceEnrolment) -> bool {
     let me_id = me.device_id();
-    if view
-        .devices
+    view.devices
         .iter()
         .find(|d| d.enrolment.device_id() == me_id)
-        .is_none_or(|d| d.enrolment != *me)
-    {
-        return Err(IndexRefused::NotCurrent);
-    }
-    Ok(())
+        .is_some_and(|d| d.enrolment == *me)
+}
+
+/// Every keyfile key sealed to this device (`me`, vault key `vault_key`)
+/// at `binding` in `current` (the vault as read, if it is indexed yet)
+/// that opens, by its sealer (among `devices`, the current devices).
+pub(super) fn keys_sealed_to(
+    current: Option<&FleetVault>,
+    devices: &[FleetDevice],
+    binding: &EpochBinding,
+    me: &DeviceId,
+    vault_key: &DeviceVaultKey,
+) -> Vec<(DeviceId, KeyfileKey)> {
+    current
+        .into_iter()
+        .flat_map(|vault| &vault.members)
+        .filter(|member| member.device_id == *me)
+        .flat_map(|member| &member.sealed)
+        .filter_map(|(sealer, secrets)| {
+            let enrolment = &devices
+                .iter()
+                .find(|device| device.enrolment.device_id() == *sealer)?
+                .enrolment;
+            let key = secrets.open_keyfile_key(me, vault_key, enrolment, binding)?;
+            Some((*sealer, key))
+        })
+        .collect()
 }
 
 /// This device's secrets at `binding`, sealed to itself, unless `current`
@@ -307,20 +337,7 @@ fn seal_and_hold(
     // this device never seals itself a key that disagrees with one it was
     // given; its own seal, if it opens, stands; one that doesn't is sealed
     // over.
-    let opened: Vec<(DeviceId, KeyfileKey)> = current
-        .into_iter()
-        .flat_map(|vault| &vault.members)
-        .filter(|member| member.device_id == me_id)
-        .flat_map(|member| &member.sealed)
-        .filter_map(|(sealer, secrets)| {
-            let enrolment = &devices
-                .iter()
-                .find(|device| device.enrolment.device_id() == *sealer)?
-                .enrolment;
-            let key = secrets.open_keyfile_key(&me_id, vault_key, enrolment, binding)?;
-            Some((*sealer, key))
-        })
-        .collect();
+    let opened = keys_sealed_to(current, devices, binding, &me_id, vault_key);
     if opened.iter().any(|(_, key)| **key != *held.keyfile_key) {
         return Err(IndexRefused::KeyfileDiffers);
     }

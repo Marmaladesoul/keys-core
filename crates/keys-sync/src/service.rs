@@ -28,6 +28,7 @@ use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPar
 use crate::rekey::{RekeyRefused, RekeyedVault};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{FleetMove, RemoveDevice, RemoveDeviceError};
+use crate::switch::{SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused};
 use crate::transport::TransportBinder;
 
 /// What the client wants for one vault, from its registry.
@@ -187,6 +188,10 @@ pub enum VerbError {
     /// A re-key can't be taken up as asked ([`crate::rekey`]).
     #[error(transparent)]
     Rekey(#[from] RekeyRefused),
+    /// A vault switched on for this device can't be taken up as asked
+    /// ([`crate::switch`]).
+    #[error(transparent)]
+    TakeUp(#[from] TakeUpRefused),
 }
 
 /// How a removal went.
@@ -599,8 +604,8 @@ impl<B: TransportBinder> SyncService<B> {
         &self,
         request: RekeyedVault,
     ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, VerbError> {
-        self.ask(|reply| Input::RekeyedKeyfile {
-            request: Box::new(request),
+        self.ask(|reply| Input::SealedKeyfile {
+            request: Box::new(request.into()),
             reply,
         })
         .await
@@ -624,8 +629,111 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`],
     /// [`VerbError::PairingInFlight`], or a join's.
     pub async fn take_up_rekey(&self, request: RekeyedVault) -> Result<DocId, VerbError> {
-        self.ask(|reply| Input::TakeUpRekey {
-            request: Box::new(request),
+        self.ask(|reply| Input::TakeUp {
+            request: Box::new(request.into()),
+            reply,
+        })
+        .await
+    }
+
+    /// Switches `request.vault` on for `request.member`, another of the
+    /// account's devices ([`crate::switch`]): this device seals it the
+    /// vault's secrets at the vault's current epoch, the ticket of the
+    /// document the list syncs the vault on (from the node) and the key of
+    /// the keyfile the vault opens with (from the key provider), unless it
+    /// sealed it them there already ([`SwitchedOn::AlreadySealed`]). The
+    /// vault is one the client's list syncs by its id in the account, on the
+    /// document the account indexes it on, and this device has taken its
+    /// part in. Name the member by its device id as the client knows it from
+    /// outside the fleet, never from anything the fleet says: the rule,
+    /// "Whom to seal to", is in KNOWN-SECURITY-LIMITATIONS.md §5.
+    ///
+    /// # Errors
+    /// [`SwitchOnError::Refused`] ([`keys_account::fleet::SwitchRefused`]:
+    /// `NotCurrent`, `ThisDevice`, `MemberNotCurrent`, `MemberReleased`,
+    /// `NotIndexedHere` also where the list doesn't name the vault by its id
+    /// on the document the account indexes it on, `NotMemberHere` until this
+    /// device takes its part, `KeyfileDiffers` also where the vault opens
+    /// without a keyfile here, `Seal`); else [`SwitchOnError::Verb`]:
+    /// [`VerbError::KeyUnavailable`] (ask again),
+    /// [`VerbError::KeyFactorsUnusable`], [`VerbError::NoDoc`] unless the
+    /// list syncs the vault on a document the core holds it on,
+    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
+    /// [`VerbError::ReleaseInFlight`], [`VerbError::NoAccount`],
+    /// [`VerbError::NotEnrolled`], [`VerbError::Superseded`] (the vault
+    /// moved meanwhile), [`VerbError::NodeUnavailable`],
+    /// [`VerbError::Unsealable`], or a write's.
+    pub async fn switch_on(&self, request: SwitchOn) -> Result<SwitchedOn, SwitchOnError> {
+        let (reply, answer) = oneshot::channel();
+        self.inputs
+            .send(Input::SwitchOn {
+                request: Box::new(request),
+                reply,
+            })
+            .map_err(|_| VerbError::ShutDown)?;
+        answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
+    }
+
+    /// The vaults switched on for this device that the client's list
+    /// doesn't name by their id in the account, by that id, from the latest
+    /// complete read ([`crate::switch`]): each whose current epoch has
+    /// secrets some current device sealed to this device, unless this
+    /// device let it go there. Ask at each unlock, as for
+    /// [`Self::take_part`]; listing one opens nothing.
+    ///
+    /// # Errors
+    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
+    /// device isn't a current device), [`VerbError::NodeUnavailable`] (ask
+    /// again).
+    pub async fn switched_on(&self) -> Result<Vec<FleetVaultId>, VerbError> {
+        self.ask(|reply| Input::SwitchedOn { reply }).await
+    }
+
+    /// The key of the keyfile sealed to this device for `request.vault`, a
+    /// vault switched on for it that the list names by its id in the
+    /// account with no document yet ([`crate::switch`]), from the latest
+    /// complete read. The key is itself a keyfile the vault opens with:
+    /// change this device's copy of the vault to it, keeping the password,
+    /// and give it to the key provider, then [`Self::take_up_switch_on`].
+    ///
+    /// # Errors
+    /// [`VerbError::TakeUp`] ([`TakeUpRefused::NotNamed`],
+    /// [`TakeUpRefused::AlreadySynced`], [`TakeUpRefused::NotSwitchedOn`],
+    /// [`TakeUpRefused::NotSealedHere`], [`TakeUpRefused::SealersDisagree`]),
+    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
+    /// device isn't a current device), [`VerbError::NodeUnavailable`].
+    pub async fn switched_on_keyfile(
+        &self,
+        request: SwitchedOnVault,
+    ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, VerbError> {
+        self.ask(|reply| Input::SealedKeyfile {
+            request: Box::new(request.into()),
+            reply,
+        })
+        .await
+    }
+
+    /// Takes up `request.vault`, switched on for this device
+    /// ([`crate::switch`]): once the key provider gives the key
+    /// [`Self::switched_on_keyfile`] gives, joins the vault's document with
+    /// the ticket sealed to this device beside it. The client records the
+    /// document it returns, as for [`Self::join`], then calls
+    /// [`Self::take_part`]. Asked again once the vault syncs, it is refused
+    /// [`TakeUpRefused::AlreadySynced`]: there is nothing left to take up.
+    ///
+    /// # Errors
+    /// [`VerbError::TakeUp`] (as for [`Self::switched_on_keyfile`], and
+    /// [`TakeUpRefused::KeyfileNotTaken`] while the key provider gives
+    /// another key or none), [`VerbError::KeyUnavailable`] (ask again),
+    /// [`VerbError::KeyFactorsUnusable`], [`VerbError::FleetUnread`] (ask
+    /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
+    /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`],
+    /// [`VerbError::PairingInFlight`], or a join's.
+    pub async fn take_up_switch_on(&self, request: SwitchedOnVault) -> Result<DocId, VerbError> {
+        self.ask(|reply| Input::TakeUp {
+            request: Box::new(request.into()),
             reply,
         })
         .await
@@ -669,7 +777,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// others prove it by merging that device's copy. `doc` is the document
     /// the user was shown, so the word can't land on another the vault has
     /// moved to since. It returns once the proof is in the state file, and
-    /// lasts until the vault is removed or moves to another document.
+    /// lasts until the vault is removed or moves to another document. A
+    /// vault that waits on [`crate::PublishStatus::AwaitingSwitchOnCopy`] is
+    /// established too, though nothing has shown its document holds the
+    /// vault: a client offers it there only as a last resort, saying so.
     ///
     /// # Errors
     /// [`VerbError::NoDoc`] unless the client's list syncs `vault` on `doc`

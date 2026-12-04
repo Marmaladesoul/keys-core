@@ -357,7 +357,10 @@ impl<B: TransportBinder> Actor<B> {
     /// The node and the vault's document, if this device can write the
     /// fleet document now and the client's list syncs `vault` on a
     /// document the core holds it on.
-    fn index_asked(&self, vault: &VaultId) -> Result<(Arc<B::Transport>, DocId), VerbError> {
+    pub(super) fn index_asked(
+        &self,
+        vault: &VaultId,
+    ) -> Result<(Arc<B::Transport>, DocId), VerbError> {
         let transport = self.fleet_writer()?;
         let doc = self.synced_doc(vault).ok_or(VerbError::NoDoc)?;
         Ok((transport, doc))
@@ -501,7 +504,7 @@ impl KeyfileKeys {
 }
 
 /// Writes `writes` in the order they were sealed.
-async fn put_all<T: Transport>(
+pub(super) async fn put_all<T: Transport>(
     transport: &Arc<T>,
     writes: Vec<SealedFleetWrite>,
 ) -> Result<(), VerbError> {

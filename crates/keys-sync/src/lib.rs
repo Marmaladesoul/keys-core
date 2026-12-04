@@ -85,6 +85,7 @@ pub mod service;
 pub mod state_file;
 pub mod status;
 pub mod succession;
+pub mod switch;
 pub mod transport;
 
 pub use activity::{ActivityKind, SyncActivity};
@@ -106,6 +107,7 @@ pub use status::{
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
 pub use succession::{FleetMove, RekeyedVaultInput, RemoveDevice, RemoveDeviceError};
+pub use switch::{SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused};
 pub use transport::{
     DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, RekeyProofMessage,
     Transport, TransportBinder, TransportError, TransportEvent, Writers,
