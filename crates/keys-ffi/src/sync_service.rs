@@ -245,6 +245,11 @@ pub enum SyncPublishStatus {
     Owed,
     WaitingForUnlock,
     AwaitingFirstMerge,
+    /// Joined to take up a switch-on: nothing is published until a copy
+    /// from another device merges, standing or not. Don't offer
+    /// `establish` here as for `AwaitingFirstMerge`: nothing has shown the
+    /// document holds this vault.
+    AwaitingSwitchOnCopy,
     /// The account indexes this vault on another document now (a re-key
     /// moved it on): nothing more is published here; take up the re-key.
     MovedOn,
@@ -568,6 +573,17 @@ pub enum SyncVerbError {
     #[error("taking up the re-key was refused: {reason:?}")]
     RekeyRefused {
         reason: crate::sync_rekey::SyncRekeyRefused,
+    },
+    /// A vault can't be switched on for a device as asked; nothing was
+    /// written.
+    #[error("switching the vault on was refused: {reason:?}")]
+    SwitchRefused {
+        reason: crate::sync_switch::SyncSwitchRefused,
+    },
+    /// A vault switched on for this device can't be taken up as asked.
+    #[error("taking up the vault switched on here was refused: {reason:?}")]
+    TakeUpRefused {
+        reason: crate::sync_switch::SyncTakeUpRefused,
     },
 }
 
@@ -1198,6 +1214,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::ReleaseInFlight => Self::ReleaseInFlight,
             ks::VerbError::MoveInFlight => Self::MoveInFlight,
             ks::VerbError::Rekey(refused) => refused.into(),
+            ks::VerbError::TakeUp(refused) => refused.into(),
         }
     }
 }
@@ -1251,6 +1268,7 @@ impl From<ks::PublishStatus> for SyncPublishStatus {
             ks::PublishStatus::Owed => Self::Owed,
             ks::PublishStatus::WaitingForUnlock => Self::WaitingForUnlock,
             ks::PublishStatus::AwaitingFirstMerge => Self::AwaitingFirstMerge,
+            ks::PublishStatus::AwaitingSwitchOnCopy => Self::AwaitingSwitchOnCopy,
             ks::PublishStatus::MovedOn => Self::MovedOn,
             ks::PublishStatus::AwaitingFleetRead => Self::AwaitingFleetRead,
         }

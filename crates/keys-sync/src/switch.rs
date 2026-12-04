@@ -1,0 +1,142 @@
+//! Switching an indexed vault on for another of the account's devices, run
+//! by the sync service: the device that holds it seals the other its
+//! secrets ([`crate::SyncService::switch_on`]), and the other takes it up
+//! ([`crate::SyncService::switched_on`],
+//! [`crate::SyncService::switched_on_keyfile`],
+//! [`crate::SyncService::take_up_switch_on`]).
+//!
+//! **Switching on** is the user's choice of a device, on a device that
+//! holds the vault: the core seals the chosen device the vault's secrets at
+//! its current epoch ([`keys_account::fleet::plan_switch_on`]), the
+//! document's ticket from the node and the keyfile's key from the client's
+//! key provider, so what the member is given is what the account's members
+//! hold. The client names the member by its device id as it knows it from
+//! outside the fleet (the rule, "Whom to seal to", is in
+//! KNOWN-SECURITY-LIMITATIONS.md §5); the core checks it is a current
+//! device other than this one. A device that let the vault go at its
+//! current epoch is refused: the seal it let go of still stands there.
+//!
+//! **Taking it up** is the member's half, done once the app is unlocked,
+//! in the steps a re-key is taken up in ([`crate::rekey`]):
+//!
+//! 1. [`crate::SyncService::switched_on`] lists, from the latest read, the
+//!    vaults sealed to this device that its list doesn't name.
+//! 2. The client names one by its id in the account with no document yet
+//!    ([`crate::VaultSyncWanted::fleet_vault`]): no device syncs a vault its
+//!    list doesn't name by its id, as only a named vault stops publishing
+//!    to a document a re-key moves it off.
+//! 3. [`crate::SyncService::switched_on_keyfile`] opens the keyfile's key
+//!    sealed to it. The key is itself a keyfile the vault opens with: the
+//!    client changes its copy of the vault to it (the password stays as it
+//!    is) and gives it to its key provider.
+//! 4. [`crate::SyncService::take_up_switch_on`] checks the key provider now
+//!    gives that key, then joins the epoch's document with the ticket
+//!    sealed beside it (which never leaves the core). The client records
+//!    the document it returns, as for [`crate::SyncService::join`], then
+//!    takes its part ([`crate::SyncService::take_part`]).
+//!
+//! The device's own copy and the copies on the document are merged as any
+//! sync round merges them: switching on combines, it doesn't choose. But the
+//! document is joined awaiting a copy
+//! ([`crate::state_file::Proof::AwaitingCopy`]): nothing is published there
+//! until a peer's copy from it merges, whatever standing the account's
+//! index gives it. The index names a vault's document on the word of
+//! whoever signs as the account, so only a merge shows the document holds
+//! the vault this device's copy is.
+
+use std::fmt;
+use std::sync::Arc;
+
+use keys_account::fleet::{DeviceId as FleetDeviceId, SwitchRefused};
+use keys_pairing::DeviceVaultKey;
+
+use crate::ids::VaultId;
+use crate::service::VerbError;
+
+/// What switching a vault on for a device takes: the vault, as this
+/// device's list syncs it; the device the user chose, by its device id; and
+/// this device's vault key (the app is unlocked).
+pub struct SwitchOn {
+    pub vault: VaultId,
+    pub member: FleetDeviceId,
+    pub vault_key: Arc<DeviceVaultKey>,
+}
+
+impl fmt::Debug for SwitchOn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwitchOn")
+            .field("vault", &self.vault)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What switching a vault on for a device did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchedOn {
+    /// This device sealed the device the vault's secrets.
+    Sealed,
+    /// A record of this device's sealing the device the vault's secrets at
+    /// its current epoch is there already (whether it opens is the
+    /// member's to find): nothing was written.
+    AlreadySealed,
+}
+
+/// Why switching a vault on didn't finish.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SwitchOnError {
+    /// The vault can't be switched on for the device as asked; nothing was
+    /// written.
+    #[error(transparent)]
+    Refused(#[from] SwitchRefused),
+    /// The verb failed; ask again.
+    #[error(transparent)]
+    Verb(#[from] VerbError),
+}
+
+/// What taking up a vault switched on for this device takes: the vault, as
+/// the client's list names it, and this device's vault key (the app is
+/// unlocked).
+pub struct SwitchedOnVault {
+    pub vault: VaultId,
+    pub vault_key: Arc<DeviceVaultKey>,
+}
+
+impl fmt::Debug for SwitchedOnVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwitchedOnVault")
+            .field("vault", &self.vault)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a vault switched on for this device can't be taken up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TakeUpRefused {
+    /// The client's list doesn't name the vault by an id in the account:
+    /// name it by the id [`crate::SyncService::switched_on`] gives first.
+    #[error("the list names the vault by no id in the account")]
+    NotNamed,
+    /// The list, or the core, already syncs the vault on a document: it is
+    /// this device's to take its part in, or to take a re-key up for.
+    #[error("the vault already syncs on a document here")]
+    AlreadySynced,
+    /// The account doesn't have the vault, by the id the list names it by,
+    /// switched on for this device: no current device sealed it the
+    /// vault's secrets at its current epoch, or it let the vault go there.
+    #[error("the vault isn't switched on for this device")]
+    NotSwitchedOn,
+    /// Nothing sealed to this device at the vault's current epoch opens as
+    /// a ticket for the epoch's document with a keyfile key beside it.
+    #[error("nothing sealed to this device at the vault's epoch opens")]
+    NotSealedHere,
+    /// Two of the epoch's sealers sealed this device different keyfile
+    /// keys, so neither is taken.
+    #[error("the epoch's sealers sealed this device different keyfile keys")]
+    SealersDisagree,
+    /// The key provider doesn't give the sealed keyfile's key for the vault
+    /// yet: change the vault to the keyfile
+    /// [`crate::SyncService::switched_on_keyfile`] gives, and give that to
+    /// the key provider, first.
+    #[error("the vault doesn't open with the sealed keyfile here yet")]
+    KeyfileNotTaken,
+}

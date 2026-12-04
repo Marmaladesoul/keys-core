@@ -1406,6 +1406,14 @@ enum Command {
         /// and the device's, and end the run.
         #[arg(long, conflicts_with_all = ["new_account", "join_account", "fresh", "create", "join", "remove_device"])]
         forget_account: bool,
+        /// Switch the vault on for the device whose directory this is, once
+        /// the fleet lists it and this device has taken its part.
+        #[arg(long)]
+        switch_on: Option<PathBuf>,
+        /// Take up the vault the account switches on for this device, which
+        /// syncs no document for it yet, combining the copy at `--vault`.
+        #[arg(long, conflicts_with_all = ["create", "join", "establish", "index_vault"])]
+        switched_on: bool,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -1673,6 +1681,8 @@ async fn main() -> Result<()> {
             remove_device,
             rekey,
             forget_account,
+            switch_on,
+            switched_on,
         } => {
             let source = match (new_account, join_account, name, fresh) {
                 (Some(name), ..) => sync_account::AccountSource::Create { name },
@@ -1685,6 +1695,7 @@ async fn main() -> Result<()> {
             let doc = match (create, join) {
                 (Some(ticket), _) => sync_serve::DocSource::Create(ticket),
                 (None, Some(ticket)) => sync_serve::DocSource::Join(ticket),
+                (None, None) if switched_on => sync_serve::DocSource::SwitchedOn,
                 (None, None) => sync_serve::DocSource::Stored { establish },
             };
             sync_serve::run(sync_serve::Serve {
@@ -1709,6 +1720,7 @@ async fn main() -> Result<()> {
                 remove_device: remove_device
                     .map(|device| sync_serve::RemoveDevice { device, rekey }),
                 forget_account,
+                switch_on,
             })
             .await?;
         }

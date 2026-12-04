@@ -4,7 +4,8 @@
 //! the account's settings, and its People index ([`people`]). When a
 //! device is removed the document is replaced by a new one ([`removal`];
 //! [`lost_or_stolen`] replaces the account's keys too), and the old one
-//! says where the account went ([`successor`], [`replacement`]).
+//! says where the account went ([`successor`], [`replacement`]). A device
+//! that holds a vault switches it on for another ([`switch`]).
 //!
 //! **Every value is sealed** under the account's fleet key
 //! ([`keys_pairing::FleetKey`]), bound to its document and entry key, and
@@ -38,6 +39,7 @@ pub mod removal;
 pub mod replacement;
 pub mod secrets;
 pub mod successor;
+pub mod switch;
 
 use keys_pairing::DeviceSyncKeys;
 use keys_pairing::FleetKey;
@@ -74,6 +76,7 @@ pub use replacement::{
 };
 pub use secrets::{EpochBinding, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
 pub use successor::{FleetSuccessor, MAX_FLEET_TICKET_BYTES, SuccessorSecrets};
+pub use switch::{SwitchOn, SwitchRefused, plan_switch_on, switched_on};
 
 /// The longest fleet value: a sealed statement. A reader fetches nothing
 /// longer.

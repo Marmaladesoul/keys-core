@@ -11,6 +11,7 @@
 #![allow(clippy::unused_async_trait_impl)]
 
 pub mod index;
+pub mod rekey;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

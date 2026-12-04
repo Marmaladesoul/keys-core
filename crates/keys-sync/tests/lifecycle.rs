@@ -11,8 +11,8 @@ use common::{Account, FakeNet, Peer, SETTLE, until, vault, wanted};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{VaultHead, sign_vault_head};
 use keys_sync::state_file::{
-    Loaded, MAX_VAULTS, PersistedState, STATE_FILE_NAME, UNREADABLE_FILE_NAME, VaultRecord, load,
-    store,
+    Loaded, MAX_VAULTS, PersistedState, Proof, STATE_FILE_NAME, UNREADABLE_FILE_NAME, VaultRecord,
+    load, store,
 };
 use keys_sync::{
     ContentHash, MergeStatus, NodePhase, NodeProblem, Phase, PublishStatus, Removal, SyncHint,
@@ -548,7 +548,7 @@ async fn at_the_cap_a_new_list_keeps_the_records_it_wants() {
             name(n),
             VaultRecord {
                 doc: Some(doc(n)),
-                proved: true,
+                proof: Proof::Proved,
                 ..VaultRecord::default()
             },
         );
@@ -571,7 +571,13 @@ async fn at_the_cap_a_new_list_keeps_the_records_it_wants() {
         panic!("the state file");
     };
     for n in 0..MAX_VAULTS - 1 {
-        assert!(after.vaults.get(&name(n)).is_some_and(|r| r.proved), "{n}");
+        assert!(
+            after
+                .vaults
+                .get(&name(n))
+                .is_some_and(|r| r.proof == Proof::Proved),
+            "{n}"
+        );
     }
     assert!(!after.vaults.contains_key(&name(MAX_VAULTS - 1)));
     assert!(after.vaults.contains_key(&fresh));

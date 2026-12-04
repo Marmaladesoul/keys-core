@@ -52,7 +52,7 @@ use crate::host::{FileError, KeyError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, VaultId};
 use crate::redact;
 use crate::service::VerbError;
-use crate::state_file::{OwnHead, VaultRecord};
+use crate::state_file::{OwnHead, Proof, VaultRecord};
 use crate::status::{
     FileProblem, MAX_KDF_CHANGES_PER_VAULT, MergeFailure, PeerKdfChange, PublishStatus,
     RefusalKind, SyncProblem,
@@ -1188,6 +1188,21 @@ fn kdf_changed(
     );
 }
 
+/// What this device waits for before it may publish to the document, if
+/// anything: nothing once it created it, the client established it or a
+/// peer's copy from it merged (this round's merge included), or, unless it
+/// was joined for a switch-on, where the account's index gives it standing.
+fn publish_wait(proof: Proof, standing: bool, merged_this_round: bool) -> Option<PublishStatus> {
+    if merged_this_round {
+        return None;
+    }
+    match proof {
+        Proof::Proved => None,
+        Proof::Unproved => (!standing).then_some(PublishStatus::AwaitingFirstMerge),
+        Proof::AwaitingCopy => Some(PublishStatus::AwaitingSwitchOnCopy),
+    }
+}
+
 async fn publish<T: Transport>(
     input: &RoundInput<T>,
     entries: &[Entry],
@@ -1207,8 +1222,8 @@ async fn publish<T: Transport>(
             return;
         }
     }
-    if !input.record.proved && !report.proved && !input.standing {
-        report.publish = PublishStatus::AwaitingFirstMerge;
+    if let Some(wait) = publish_wait(input.record.proof, input.standing, report.proved) {
+        report.publish = wait;
         return;
     }
     if input.hold_publish || report.changed_by_merge {
