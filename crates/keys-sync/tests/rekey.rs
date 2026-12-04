@@ -21,10 +21,10 @@ use keys_account::fleet::{
     VaultSecrets,
 };
 use keys_sync::{
-    AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexVault, IndexVaultError,
-    IndexedVault, LostOrStolen, PublishStatus, RekeyProofMessage, RekeyRefused, RekeyedVault,
-    RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, TransportError,
-    Tunables, VaultId, VaultSyncWanted, VerbError,
+    AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexOutcome, IndexVault,
+    IndexVaultError, IndexedVault, LostOrStolen, PublishStatus, RekeyProofMessage, RekeyRefused,
+    RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport,
+    TransportError, Tunables, VaultId, VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -785,6 +785,48 @@ async fn a_named_vault_on_a_document_a_rekey_moved_off_is_given_no_id() {
     let other: FleetVaultId = [0xee; 16];
     naming(&p.b, &v, doc, other).await;
     assert_eq!(once_read(index).await, Err(IndexVaultError::NotHandedOut));
+}
+
+/// A vault the list names by the id this device handed out, on a document
+/// another device indexed and a re-key then moved off, is refused naming
+/// the moved vault's id: a pending vault may still be renamed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handed_out_vault_on_a_document_a_rekey_moved_off_is_given_the_moved_id() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    with_keyfile(&p);
+    let index = || {
+        p.b.service.index_vault(IndexVault {
+            vault: v.clone(),
+            account: p.account.keys(),
+            vault_key: p.db.vault_key(),
+        })
+    };
+    let Ok(IndexOutcome::ToName(handed_out)) = once_read(index).await else {
+        panic!("an id to name");
+    };
+    naming(&p.b, &v, doc, handed_out).await;
+    let fleet_vault = index_alone(&p, &v, doc).await;
+    assert_ne!(fleet_vault, handed_out);
+    for peer in [&p.a, &p.b] {
+        until("the vault to be read indexed", || {
+            indexed(peer, fleet_vault).is_some()
+        })
+        .await;
+    }
+    let moved_to = rekey(&p, fleet_vault, &[&p.a]).await;
+    until("b to read the vault moved", || {
+        indexed(&p.b, fleet_vault).is_some_and(|vault| vault.doc_id == moved_to.0)
+    })
+    .await;
+    assert_eq!(
+        once_read(index).await,
+        Err(IndexVaultError::Refused(IndexRefused::DocMovedOff(
+            fleet_vault
+        )))
+    );
 }
 
 /// Two writers of the vault's new document seal a member different keyfile
