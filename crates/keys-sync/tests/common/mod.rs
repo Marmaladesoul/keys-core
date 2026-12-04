@@ -521,6 +521,11 @@ impl FakeNet {
         lock(&self.0).hung.insert(hash);
     }
 
+    /// Lets fetches of `hash` through again.
+    pub fn unhang_fetch(&self, hash: ContentHash) {
+        lock(&self.0).hung.remove(&hash);
+    }
+
     /// Each listing's query and how many entries it returned.
     pub fn listed(&self) -> Vec<(EntryQuery, usize)> {
         lock(&self.0).listed.clone()

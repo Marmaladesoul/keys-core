@@ -585,6 +585,11 @@ pub enum SyncVerbError {
     TakeUpRefused {
         reason: crate::sync_switch::SyncTakeUpRefused,
     },
+    /// No first copy of a vault was kept ([`SyncService::take_first_copy`]).
+    #[error("no first copy of the vault was kept: {reason:?}")]
+    FirstCopyRefused {
+        reason: crate::sync_first_copy::SyncFirstCopyRefused,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,6 +1256,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::MoveInFlight => Self::MoveInFlight,
             ks::VerbError::Rekey(refused) => refused.into(),
             ks::VerbError::TakeUp(refused) => refused.into(),
+            ks::VerbError::FirstCopy(refused) => refused.into(),
         }
     }
 }

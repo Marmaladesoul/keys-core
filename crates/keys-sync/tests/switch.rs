@@ -6,12 +6,17 @@ mod common;
 
 use common::index::{KEYFILE_KEY, index_alone, indexed, naming, once_read, taken, with_keyfile};
 use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
-use common::{FakeNet, Pair, SETTLE, config, pair, tunables, until, vault, wanted};
+use std::sync::Arc;
+
+use common::{FakeNet, Pair, SETTLE, config, enrol, pair, tunables, until, vault, wanted};
 use keys_account::fleet::{MemberState, SwitchRefused, VaultId as FleetVaultId};
+use keys_sync::Tunables;
+use keys_sync::host::{KeyError, VaultKey};
 use keys_sync::state_file::{Loaded, Proof, load};
 use keys_sync::{
-    DocId, IndexedVault, PublishStatus, RekeyedVault, SwitchOn, SwitchOnError, SwitchedOn,
-    SwitchedOnVault, TakePart, TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
+    ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused, IndexedVault,
+    MergeStatus, PublishStatus, RekeyedVault, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault,
+    TakePart, TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
 };
 
 /// a syncs `v` alone, on a document of its own.
@@ -366,4 +371,280 @@ async fn a_rekey_taken_up_before_a_copy_merged_still_waits_for_one() {
     tokio::time::sleep(SETTLE).await;
     assert_eq!(p.b.status(&v).publish, PublishStatus::AwaitingSwitchOnCopy);
     assert!(!net.offers(moved, p.db.author, b"b's"));
+}
+
+/// Opens the copies it is told to, as a client's opener reads a vault file.
+struct Opener(fn(&[u8]) -> CopyOpens);
+
+impl CopyOpener for Opener {
+    fn open(&self, copy: &[u8], key: &VaultKey) -> CopyOpens {
+        assert_eq!(*key.password, *b"test-only", "opened with the vault's key");
+        (self.0)(copy)
+    }
+}
+
+fn opener(opens: fn(&[u8]) -> CopyOpens) -> Arc<dyn CopyOpener> {
+    Arc::new(Opener(opens))
+}
+
+/// c's copy, which no key b has opens.
+const C_COPY: &[u8] = b"c's";
+
+/// Opens any copy but c's.
+fn all_but_c(copy: &[u8]) -> CopyOpens {
+    if copy == C_COPY {
+        CopyOpens::KeyRefused
+    } else {
+        CopyOpens::Opens
+    }
+}
+
+/// What b's rounds make of the heads a and c offer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Heads {
+    /// Both accepted, so both copies are due.
+    Accepted,
+    /// Both arrive damaged and are refused.
+    Damaged,
+}
+
+/// a syncs `v` on a document it indexes and switches on for b, c (another
+/// of the account's devices) offers a newer copy there that no key of b's
+/// opens, and b, with no copy, has taken the vault up with no engine
+/// attached and its rounds have read both heads.
+async fn b_with_no_copy(net: &FakeNet, tuned: Tunables, heads: Heads) -> (Pair, VaultId, DocId) {
+    let p = pair(net, tuned).await;
+    let v = vault("v");
+    let doc = syncing_on_a(&p, &v).await;
+    p.a.offers(doc, b"one").await;
+    with_keyfile(&p);
+    let fleet_vault = index_alone(&p, &v, doc).await;
+    let b_id = p.db.id().0;
+    assert_eq!(
+        once_read(|| p.a.service.switch_on(switch_on_for(&p, &v, b_id))).await,
+        Ok(SwitchedOn::Sealed)
+    );
+    let dc = p.account.device();
+    enrol(&p.a, &dc).await;
+    net.publish_as(&dc, doc, u64::MAX / 2, C_COPY);
+    until("b to find the vault switched on", || {
+        indexed(&p.b, fleet_vault).is_some_and(|vault| vault.member_state(&b_id).is_some())
+    })
+    .await;
+
+    if heads == Heads::Damaged {
+        let mut corrupt = net
+            .faults(p.db.author)
+            .corrupt
+            .lock()
+            .expect("lock")
+            .clone();
+        for author in [p.da.author, dc.author] {
+            corrupt.insert(net.head_of(doc, author).expect("a head"));
+        }
+        *net.faults(p.db.author).corrupt.lock().expect("lock") = corrupt;
+    }
+    b_names(&p, &v, fleet_vault).await;
+    assert_eq!(
+        once_read(|| p.b.service.take_up_switch_on(b_takes_up(&p, &v))).await,
+        Ok(doc)
+    );
+    p.b.service
+        .set_desired(vec![VaultSyncWanted {
+            fleet_vault: Some(fleet_vault),
+            ..wanted(&v, Some(doc))
+        }])
+        .await
+        .expect("desired");
+    match heads {
+        Heads::Accepted => {
+            until("b to find a's and c's copies due", || {
+                p.b.status(&v).merge == MergeStatus::PendingUnlock { heads: 2 }
+            })
+            .await;
+        }
+        Heads::Damaged => {
+            until("b to refuse a's and c's heads", || {
+                p.b.status(&v).problems.len() == 2
+            })
+            .await;
+        }
+    }
+    (p, v, doc)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_switched_on_with_no_copy_takes_the_newest_copy_that_opens() {
+    let net = FakeNet::default();
+    let (p, v, doc) = b_with_no_copy(&net, tunables(), Heads::Accepted).await;
+    let a_copy = net.copy_of(doc, p.da.author).expect("a's copy");
+
+    // Each skip is counted, and none taken is refused by why.
+    let take = |opens| p.b.service.first_copy(v.clone(), opener(opens));
+    assert_eq!(
+        take(|_| CopyOpens::KeyRefused).await.map(|c| c.copy),
+        Err(FirstCopyRefused::NoneTaken(CopiesSkipped {
+            key_refused: 2,
+            ..CopiesSkipped::default()
+        })
+        .into())
+    );
+    net.faults(p.db.author)
+        .corrupt
+        .lock()
+        .expect("lock")
+        .insert(ContentHash::of(&a_copy));
+    assert_eq!(
+        take(all_but_c).await.map(|c| c.copy),
+        Err(FirstCopyRefused::NoneTaken(CopiesSkipped {
+            mismatched: 1,
+            key_refused: 1,
+            ..CopiesSkipped::default()
+        })
+        .into())
+    );
+    net.faults(p.db.author)
+        .corrupt
+        .lock()
+        .expect("lock")
+        .clear();
+    net.withhold(&a_copy, true);
+    assert_eq!(
+        take(|copy| match copy {
+            C_COPY => CopyOpens::KdfPastCeiling,
+            _ => CopyOpens::Opens,
+        })
+        .await
+        .map(|c| c.copy),
+        Err(FirstCopyRefused::NoneTaken(CopiesSkipped {
+            unreachable: 1,
+            kdf_past_ceiling: 1,
+            ..CopiesSkipped::default()
+        })
+        .into())
+    );
+    net.withhold(&a_copy, false);
+    // Key factors that can't be used open no copy: nothing more is tried.
+    assert_eq!(
+        take(|_| CopyOpens::KeyFactorsUnusable)
+            .await
+            .map(|c| c.copy),
+        Err(VerbError::KeyFactorsUnusable)
+    );
+    *p.b.keys.answer.lock().expect("lock") = Err(KeyError::Locked);
+    assert_eq!(
+        take(all_but_c).await.map(|c| c.copy),
+        Err(VerbError::KeyUnavailable)
+    );
+    *p.b.keys.answer.lock().expect("lock") = Ok(());
+
+    // The newest copy that opens is taken, with the newer one skipped.
+    let first = take(all_but_c).await.expect("a first copy");
+    assert_eq!(first.copy, a_copy);
+    assert_eq!(
+        first.skipped,
+        CopiesSkipped {
+            key_refused: 1,
+            ..CopiesSkipped::default()
+        }
+    );
+    assert_eq!(p.b.status(&v).publish, PublishStatus::AwaitingSwitchOnCopy);
+
+    // Kept as the vault's file, with the engine attached: nothing more to
+    // take, and the next round's merge of a's copy lets b publish.
+    p.b.files.set(&v, &first.copy);
+    let _engine = p.b.unlock(&v).await;
+    assert_eq!(
+        take(all_but_c).await.map(|c| c.copy),
+        Err(FirstCopyRefused::HasCopy.into())
+    );
+    until("b to merge a's copy and publish", || {
+        p.b.status(&v).publish == PublishStatus::Current
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_copy_is_refused_for_a_vault_that_does_not_sync() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    assert_eq!(
+        p.b.service
+            .first_copy(vault("v"), opener(|_| CopyOpens::Opens))
+            .await
+            .map(|c| c.copy),
+        Err(VerbError::NotRunning)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_copy_is_refused_until_a_copy_is_offered() {
+    let net = FakeNet::default();
+    let (p, v, _) = b_with_no_copy(&net, tunables(), Heads::Damaged).await;
+    assert_eq!(p.b.status(&v).merge, MergeStatus::UpToDate);
+    assert_eq!(
+        p.b.service
+            .first_copy(v.clone(), opener(|_| CopyOpens::Opens))
+            .await
+            .map(|c| c.copy),
+        Err(FirstCopyRefused::NoneOffered.into())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_copy_tries_a_bounded_number_of_copies_one_call_at_a_time_moving_on() {
+    let net = FakeNet::default();
+    let tuned = Tunables {
+        max_copies_per_round: 1,
+        ..tunables()
+    };
+    let (p, v, doc) = b_with_no_copy(&net, tuned, Heads::Accepted).await;
+    let take = |opens| p.b.service.first_copy(v.clone(), opener(opens));
+
+    // c's newer copy is tried first, and its fetch hangs: the rest is left
+    // untried, and while it waits another call is refused.
+    net.hang_fetch(ContentHash::of(C_COPY));
+    let (first, second) = tokio::join!(take(all_but_c), async {
+        tokio::time::sleep(SETTLE).await;
+        take(all_but_c).await
+    });
+    assert_eq!(
+        second.map(|c| c.copy),
+        Err(FirstCopyRefused::InFlight.into())
+    );
+    assert_eq!(
+        first.map(|c| c.copy),
+        Err(FirstCopyRefused::NoneTaken(CopiesSkipped {
+            unreachable: 1,
+            untried: 1,
+            ..CopiesSkipped::default()
+        })
+        .into())
+    );
+
+    // The next call tries first the copy no call has tried yet.
+    let first = take(all_but_c).await.expect("a first copy");
+    assert_eq!(Some(first.copy), net.copy_of(doc, p.da.author));
+    assert_eq!(first.skipped, CopiesSkipped::default());
+
+    // With the password mistyped (and c reachable again), a's copy is
+    // refused, then, every device having had its turn, a new pass starts
+    // with c's, the newest...
+    let refuse_all = |_: &[u8]| CopyOpens::KeyRefused;
+    net.unhang_fetch(ContentHash::of(C_COPY));
+    for _ in 0..2 {
+        assert_eq!(
+            take(refuse_all).await.map(|c| c.copy),
+            Err(FirstCopyRefused::NoneTaken(CopiesSkipped {
+                key_refused: 1,
+                untried: 1,
+                ..CopiesSkipped::default()
+            })
+            .into())
+        );
+    }
+    // ...and the next reaches a's again, which opens now the password is
+    // right, rather than retrying c's for good.
+    let first = take(all_but_c).await.expect("a first copy");
+    assert_eq!(Some(first.copy), net.copy_of(doc, p.da.author));
 }

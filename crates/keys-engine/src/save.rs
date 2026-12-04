@@ -411,6 +411,40 @@ pub fn write_atomically(
     bytes: &[u8],
     temp_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
+    write_durably(path, bytes, temp_dir, Existing::Replace)
+}
+
+/// [`write_atomically`], never over a file already at `path`: the rename
+/// refuses one atomically, so a file put there meanwhile is never replaced.
+/// Where the volume offers no such rename and no hard link either (some
+/// network and non-APFS volumes), the write fails rather than risk
+/// replacing a file.
+///
+/// # Errors
+///
+/// [`EngineError::Io`] if any step up to the rename fails, with
+/// [`std::io::ErrorKind::AlreadyExists`] where a file is at `path`.
+pub fn write_new_atomically(
+    path: &Path,
+    bytes: &[u8],
+    temp_dir: Option<&Path>,
+) -> Result<(), EngineError> {
+    write_durably(path, bytes, temp_dir, Existing::Refuse)
+}
+
+/// What a durable write does with a file already at its path.
+#[derive(Clone, Copy)]
+enum Existing {
+    Replace,
+    Refuse,
+}
+
+fn write_durably(
+    path: &Path,
+    bytes: &[u8],
+    temp_dir: Option<&Path>,
+    existing: Existing,
+) -> Result<(), EngineError> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -427,9 +461,14 @@ pub fn write_atomically(
     tmp.as_file_mut().flush()?;
     tmp.as_file_mut().sync_all()?;
 
-    // `persist` does an `fs::rename` under the hood and returns the
-    // PersistError on failure (which derefs to io::Error).
-    tmp.persist(path).map_err(|e| e.error)?;
+    // `persist` does an `fs::rename` under the hood, `persist_noclobber` a
+    // rename that refuses an existing name; each returns the PersistError
+    // on failure (which derefs to io::Error).
+    match existing {
+        Existing::Replace => tmp.persist(path),
+        Existing::Refuse => tmp.persist_noclobber(path),
+    }
+    .map_err(|e| e.error)?;
 
     // Fsync the parent directory so the rename is durable. On
     // platforms where opening a directory for read isn't permitted
@@ -444,4 +483,28 @@ pub fn write_atomically(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_write_never_replaces_a_file_already_there() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("vault.kdbx");
+        write_new_atomically(&path, b"first", None).expect("first write");
+        assert_eq!(std::fs::read(&path).expect("read"), b"first");
+
+        let Err(EngineError::Io(e)) = write_new_atomically(&path, b"second", None) else {
+            panic!("a second new write replaced the file");
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).expect("read"), b"first");
+        // Nothing is left beside it.
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 1);
+
+        write_atomically(&path, b"replaced", None).expect("replacing write");
+        assert_eq!(std::fs::read(&path).expect("read"), b"replaced");
+    }
 }

@@ -1438,7 +1438,8 @@ enum Command {
         #[arg(long)]
         switch_on: Option<PathBuf>,
         /// Take up the vault the account switches on for this device, which
-        /// syncs no document for it yet, combining the copy at `--vault`.
+        /// syncs no document for it yet, combining the copy at `--vault`,
+        /// or, with no file there, taking a peer's copy as the first.
         #[arg(long, conflicts_with_all = ["create", "join", "establish", "index_vault"])]
         switched_on: bool,
         /// Act as a client killed after `--join`, `--switched-on` or a

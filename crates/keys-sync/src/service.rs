@@ -19,6 +19,7 @@ use crate::actor::{self, Input};
 use crate::board::Board;
 use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, VaultEngine};
+use crate::first_copy::{CopyOpener, FirstCopy, FirstCopyRefused};
 use keys_account::fleet::VaultId as FleetVaultId;
 
 use crate::fleet::{AccountConfig, AccountStatus};
@@ -193,6 +194,9 @@ pub enum VerbError {
     /// ([`crate::switch`]).
     #[error(transparent)]
     TakeUp(#[from] TakeUpRefused),
+    /// No first copy of the vault was taken ([`crate::first_copy`]).
+    #[error(transparent)]
+    FirstCopy(#[from] FirstCopyRefused),
 }
 
 /// How a removal went.
@@ -1003,6 +1007,61 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::ShutDown`].
     pub async fn doc_of(&self, vault: VaultId) -> Result<Option<DocId>, VerbError> {
         self.ask(|reply| Input::DocOf { vault, reply }).await
+    }
+
+    /// A first copy of `vault`, for a device that syncs its document with
+    /// no copy of its own: a vault switched on for it
+    /// ([`Self::take_up_switch_on`]) where it had none. Ask once the
+    /// vault's status counts peers' copies waiting
+    /// ([`crate::MergeStatus::PendingUnlock`]) while no engine is attached,
+    /// and the key provider gives the vault's key factors (the password the
+    /// user gave and the keyfile sealed to this device). The core fetches
+    /// the copies a round found due from devices the roster still names,
+    /// newest head first, checks each against
+    /// the size and hash its signed head names, and hands back the first
+    /// that `opener` says opens with those factors, with a count of the
+    /// ones skipped before it and why ([`crate::first_copy`]). One call tries
+    /// at most [`crate::Tunables::max_copies_per_round`] copies (each may
+    /// cost a fetch and a key derivation), copies from devices whose copies
+    /// an earlier call skipped coming last (whatever they publish since),
+    /// so each call moves on through the devices offering one, and a new
+    /// pass starts once every one has been skipped (so the copy kept may not
+    /// be the newest: the rounds that follow merge any newer one); one runs
+    /// at a time per vault. Ask again after
+    /// [`FirstCopyRefused::NoneTaken`] only when the user does (the
+    /// password typed again, say), never in a loop.
+    ///
+    /// The core writes no file: keep the copy as the vault's file, never
+    /// over a file already there, then attach the engine as usual. That
+    /// proves nothing yet: the next round merges the head the copy came
+    /// from, which lets this device publish. Until it is kept, the copy is
+    /// the vault's file as a peer wrote it: hold it as the vault file is
+    /// held.
+    ///
+    /// # Errors
+    /// [`VerbError::FirstCopy`]: [`FirstCopyRefused::HasCopy`] while an
+    /// engine is attached, [`FirstCopyRefused::InFlight`] while another
+    /// call runs, [`FirstCopyRefused::NoneOffered`] until a round
+    /// finds a copy due (ask again after one),
+    /// [`FirstCopyRefused::NoneTaken`] with what was skipped and why (a
+    /// key the copies refuse is most likely a password typed wrong);
+    /// [`VerbError::NotRunning`] unless the vault syncs;
+    /// [`VerbError::KeyUnavailable`] (ask again);
+    /// [`VerbError::KeyFactorsUnusable`] (the opener can't use them, so no
+    /// copy is tried after the first);
+    /// [`VerbError::NodeUnavailable`]; [`VerbError::Transport`]
+    /// ([`crate::TransportError::NodeLost`]).
+    pub async fn first_copy(
+        &self,
+        vault: VaultId,
+        opener: Arc<dyn CopyOpener>,
+    ) -> Result<FirstCopy, VerbError> {
+        self.ask(|reply| Input::FirstCopy {
+            vault,
+            opener,
+            reply,
+        })
+        .await
     }
 
     /// `vault`'s status. Cheap; never waits on the core.

@@ -52,6 +52,11 @@
 //! sealed to it (`switched_on_keyfile`), changes its copy to that keyfile
 //! and keeps it at `--keyfile`, joins the document with
 //! `take_up_switch_on`, keeps it in `sync.doc` and then takes its part.
+//! A device with no copy (no file at `--vault`) keeps the keyfile sealed to
+//! it at `--keyfile` instead, and before it can open the vault takes a
+//! first copy (the core's `take_first_copy`), asked again each time the
+//! count of peers' copies waiting changes: it prints what that skipped, or
+//! each new refusal.
 //! `--move-vault-unproven` signs the vault the account indexes, by the id
 //! kept here, its next epoch on a document nobody syncs, with the account
 //! identity key alone and no proof of the move, as whoever holds that key
@@ -81,10 +86,11 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetMemberState, FleetRecordInput, PairingAccountKeys,
-    SyncActivity, SyncDirs, SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncNodeStatus,
-    SyncPhase, SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError,
-    SyncVaultFileSnapshot, SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys,
-    SyncVaultWanted, SyncVerbError, VaultSyncStatus, open_device_enrolment,
+    SyncActivity, SyncCopiesSkipped, SyncDirs, SyncFirstCopyRefused, SyncIdentityError,
+    SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus, SyncNodeStatus, SyncPhase,
+    SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
+    SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
+    SyncVerbError, VaultSyncStatus, open_device_enrolment,
 };
 
 use crate::Session;
@@ -353,9 +359,13 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut rekey_settled = false;
     let mut switched = false;
     let mut awaited_keys = None;
+    let mut first_copy = FirstCopy::default();
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
         match (&session, locked) {
+            (None, false) if !serve.vault.exists() => {
+                first_copy.take(serve, service).await?;
+            }
             (None, false) => {
                 let opened =
                     Session::open(&serve.vault, &serve.password, None, None, keys.keyfile())
@@ -442,6 +452,78 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         open.finish().await?;
     }
     Ok(())
+}
+
+/// Taking a first copy, for a device with no copy of the vault.
+#[derive(Default)]
+struct FirstCopy {
+    /// The count of peers' copies waiting when every one was last skipped:
+    /// asked again only once it changes, standing in for a user who asks
+    /// again once more copies are offered (a client never asks in a loop).
+    /// Not on every new head: a peer publishing would then set this device
+    /// deriving keys at will. A run started again asks afresh.
+    skipped_at: Option<u32>,
+    /// The last refusal printed.
+    refused: Option<String>,
+}
+
+impl FirstCopy {
+    /// Asks the core for a first copy at `--vault`, as a client does while
+    /// the vault has no file, and prints what came of it.
+    async fn take(&mut self, serve: &Serve, service: &SyncService) -> Result<()> {
+        let waiting = match service.status(VAULT_ID.to_owned())?.merge {
+            SyncMergeStatus::PendingUnlock { heads } => heads,
+            _ => 0,
+        };
+        if self.skipped_at == Some(waiting) {
+            return Ok(());
+        }
+        let path = serve.vault.to_string_lossy().into_owned();
+        let refused = match service
+            .take_first_copy(VAULT_ID.to_owned(), path, None)
+            .await
+        {
+            Ok(skipped) => {
+                println!("serve: first copy taken {}", skips(&skipped));
+                return Ok(());
+            }
+            Err(SyncVerbError::FirstCopyRefused {
+                reason: SyncFirstCopyRefused::NoneTaken { skipped },
+            }) => {
+                self.skipped_at = Some(waiting);
+                format!("NoneTaken {}", skips(&skipped))
+            }
+            Err(SyncVerbError::FirstCopyRefused { reason }) => format!("{reason:?}"),
+            // Not yet: the vault is still starting, or its key is locked.
+            Err(
+                SyncVerbError::NotRunning
+                | SyncVerbError::KeyUnavailable
+                | SyncVerbError::NodeUnavailable { .. },
+            ) => return Ok(()),
+            Err(error) => bail!("taking a first copy failed ({error:?})"),
+        };
+        if self.refused.as_ref() != Some(&refused) {
+            println!("serve: first copy refused {refused}");
+            self.refused = Some(refused);
+        }
+        Ok(())
+    }
+}
+
+/// The copies a first copy skipped, by why.
+fn skips(skipped: &SyncCopiesSkipped) -> String {
+    let SyncCopiesSkipped {
+        unreachable,
+        mismatched,
+        key_refused,
+        kdf_past_ceiling,
+        unreadable,
+        untried,
+    } = skipped;
+    format!(
+        "unreachable={unreachable} mismatched={mismatched} key_refused={key_refused} \
+         kdf_past_ceiling={kdf_past_ceiling} unreadable={unreadable} untried={untried}"
+    )
 }
 
 /// Prints how many entries hold a parked conflict, when it changed since
@@ -798,10 +880,7 @@ async fn take_up_rekey(
 /// before the vault changes, and takes the old one's place only after: a
 /// stop part-way leaves a vault that opens with one of the two.
 async fn change_keyfile(serve: &Serve, keys: &Keys, open: Session, keyfile: Vec<u8>) -> Result<()> {
-    let path = serve
-        .keyfile_path
-        .as_ref()
-        .context("changing the vault's keyfile needs --keyfile, to keep the new one")?;
+    let path = kept_keyfile(serve)?;
     let staged = PathBuf::from(format!("{}.new", path.display()));
     write_whole(&staged, &keyfile)?;
     open.finish().await?;
@@ -810,6 +889,14 @@ async fn change_keyfile(serve: &Serve, keys: &Keys, open: Session, keyfile: Vec<
     fs::rename(&staged, path).with_context(|| format!("putting {} in place", staged.display()))?;
     keys.set_keyfile(keyfile);
     Ok(())
+}
+
+/// Where the vault's keyfile is kept: `--keyfile`.
+fn kept_keyfile(serve: &Serve) -> Result<&Path> {
+    serve
+        .keyfile_path
+        .as_deref()
+        .context("keeping the vault's keyfile needs --keyfile")
 }
 
 /// Switches the vault on for the device whose directory `--switch-on`
@@ -898,10 +985,18 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
             Err(error) => bail!("the switched-on keyfile refused ({error:?})"),
         }
     };
-    if keys.keyfile().as_deref() != Some(keyfile.as_slice()) {
+    if keys.keyfile().as_deref() == Some(keyfile.as_slice()) {
+        // Taken already.
+    } else if serve.vault.exists() {
         let open = Session::open(&serve.vault, &serve.password, None, None, keys.keyfile()).await?;
         change_keyfile(serve, keys, open, keyfile).await?;
         println!("serve: vault changed to the switch-on's keyfile");
+    } else if keys.keyfile().is_some() {
+        bail!("--keyfile holds another keyfile, and no vault at --vault opens with it");
+    } else {
+        write_whole(kept_keyfile(serve)?, &keyfile)?;
+        keys.set_keyfile(keyfile);
+        println!("serve: kept the switch-on's keyfile");
     }
     let doc = loop {
         match service

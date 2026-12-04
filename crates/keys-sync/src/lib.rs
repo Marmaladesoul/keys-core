@@ -73,6 +73,7 @@ mod board;
 mod budget;
 pub mod config;
 pub mod engine;
+pub mod first_copy;
 pub mod fleet;
 mod foreign;
 pub mod host;
@@ -93,6 +94,7 @@ pub use config::{Clock, SyncConfig, SystemClock, Tunables};
 pub use engine::{
     IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, PersistenceTap, VaultEngine, Vouched,
 };
+pub use first_copy::{CopiesSkipped, CopyOpener, CopyOpens, FirstCopy, FirstCopyRefused};
 pub use fleet::{
     AccountConfig, AccountPhase, AccountProblem, AccountStatus, MAX_ENTRIES_PER_KNOWN_WRITER,
     MAX_FLEET_ENTRIES,
