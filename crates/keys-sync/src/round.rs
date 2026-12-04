@@ -226,7 +226,7 @@ pub(crate) struct KdfDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndexSays {
     /// Nothing against it: the read indexes the vault there, or the list
-    /// names it by no id the read indexes elsewhere.
+    /// names it by no id.
     Publish,
     /// The read indexes the vault, by the id the list names it by, on
     /// another document: a re-key moved it on, and the old document, which
@@ -243,6 +243,18 @@ pub(crate) enum IndexSays {
     /// off, say): the document, which a removed device may still read, gets
     /// nothing more.
     NotIndexed,
+}
+
+impl IndexSays {
+    /// What a round reports instead of publishing, or `None` to go on.
+    fn holds(self) -> Option<PublishStatus> {
+        match self {
+            Self::Publish => None,
+            Self::MovedOn => Some(PublishStatus::MovedOn),
+            Self::Unread => Some(PublishStatus::AwaitingFleetRead),
+            Self::NotIndexed => Some(PublishStatus::NotIndexed),
+        }
+    }
 }
 
 /// What a round needs, taken from the actor when it starts.
@@ -1251,20 +1263,9 @@ async fn publish<T: Transport>(
     report: &mut RoundReport,
 ) {
     let t = &input.tunables;
-    match input.index {
-        IndexSays::Publish => {}
-        IndexSays::MovedOn => {
-            report.publish = PublishStatus::MovedOn;
-            return;
-        }
-        IndexSays::Unread => {
-            report.publish = PublishStatus::AwaitingFleetRead;
-            return;
-        }
-        IndexSays::NotIndexed => {
-            report.publish = PublishStatus::NotIndexed;
-            return;
-        }
+    if let Some(held) = input.index.holds() {
+        report.publish = held;
+        return;
     }
     if let Some(wait) = publish_wait(input.record.proof, input.standing, report.proved) {
         report.publish = wait;
