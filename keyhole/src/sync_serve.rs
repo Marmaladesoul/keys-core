@@ -68,6 +68,7 @@
 //! `node: …`, `account: …`, `fleet: …` (the vault in the account's index)
 //! and `serve: roster …` whenever those change.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -79,7 +80,7 @@ use keys_ffi::{
     SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncNodeStatus, SyncPhase,
     SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
     SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
-    SyncVerbError, VaultSyncStatus,
+    SyncVerbError, VaultSyncStatus, open_device_enrolment,
 };
 
 use crate::Session;
@@ -159,6 +160,10 @@ pub struct Serve {
     pub release: bool,
     /// Remove a device, once the fleet lists it.
     pub remove_device: Option<RemoveDevice>,
+    /// Run Lost or Stolen, once the fleet lists the devices to keep.
+    pub lost_or_stolen: Option<sync_succession::LostOrStolenArgs>,
+    /// Devices whose content the node never fetches.
+    pub never_fetch_from: Vec<PathBuf>,
     /// Forget the account, delete its keys and the device's, and end.
     pub forget_account: bool,
     /// Switch the vault on for the device whose directory this is, once
@@ -202,6 +207,7 @@ pub async fn run(serve: Serve) -> Result<()> {
     let service = SyncService::new_loopback(
         &dirs,
         serve.peers.clone(),
+        authors_of(device, &serve.never_fetch_from)?,
         Arc::new(Files(serve.vault.clone())),
         Arc::clone(&keys) as Arc<dyn SyncVaultKeys>,
         Arc::new(Identity(device.clone())),
@@ -262,12 +268,12 @@ pub async fn run(serve: Serve) -> Result<()> {
         index_vault(&serve, &service).await?;
     }
     if let Some(removing) = &serve.remove_device {
-        let rekeyed = if removing.rekey {
-            Some(named(device)?.context("nothing to re-key: the vault isn't indexed here")?)
-        } else {
-            None
-        };
+        let rekeyed = rekeyed_vault(device, removing.rekey)?;
         sync_succession::remove_device(&service, device, &removing.device, rekeyed).await?;
+    }
+    if let Some(args) = &serve.lost_or_stolen {
+        let rekeyed = rekeyed_vault(device, args.rekey)?;
+        sync_succession::lost_or_stolen(&service, device, args, rekeyed).await?;
     }
     let result = serve_until_stopped(&serve, &service, &keys).await;
     service.shutdown().await;
@@ -305,6 +311,25 @@ async fn end_unrecorded(service: &SyncService) -> Result<()> {
     Ok(())
 }
 
+/// The document authors of the devices whose directories are `devices`, as
+/// their enrolments (read under `device`'s account) bind them.
+fn authors_of(device: &Path, devices: &[PathBuf]) -> Result<BTreeSet<[u8; 32]>> {
+    if devices.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let identity = PairingAccountKeys::from_stored(read(device, ACCOUNT_FILE)?)?
+        .public_keys()
+        .identity;
+    devices
+        .iter()
+        .map(|dir| {
+            let enrolment = open_device_enrolment(read(dir, ENROLMENT_FILE)?, identity.clone())?;
+            <[u8; 32]>::try_from(enrolment.author_id.as_slice())
+                .context("an author id that isn't 32 bytes")
+        })
+        .collect()
+}
+
 /// The run's loop: follow the lock file, save what the engine owes its
 /// file (the client's save path, which a merge relies on), and report what
 /// changed, until the stop file appears.
@@ -316,6 +341,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut took_part = false;
     let mut rekey_settled = false;
     let mut switched = false;
+    let mut awaited_keys = None;
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
         match (&session, locked) {
@@ -354,7 +380,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
             report_held(open, &mut last_held)?;
         }
         // A device takes its part again after naming a move.
-        if sync_succession::take_up_move(service, &serve.device).await? {
+        if sync_succession::take_up_move(service, &serve.device, &mut awaited_keys).await? {
             took_part = false;
         }
         reported.print_changes(serve, service)?;
@@ -633,6 +659,17 @@ enum RekeyStep {
     /// Taken up and, with `--unrecorded`, its document kept nowhere: the
     /// run ends.
     Unrecorded,
+}
+
+/// The id of the vault the account indexes, kept here, when a move re-keys
+/// it.
+fn rekeyed_vault(device: &Path, rekey: bool) -> Result<Option<Vec<u8>>> {
+    if !rekey {
+        return Ok(None);
+    }
+    named(device)?
+        .context("nothing to re-key: the vault isn't indexed here")
+        .map(Some)
 }
 
 /// Takes up a re-key of the vault, as a client does once its status says

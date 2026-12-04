@@ -27,7 +27,7 @@ use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
 use crate::rekey::{RekeyRefused, RekeyedVault};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
-use crate::succession::{FleetMove, RemoveDevice, RemoveDeviceError};
+use crate::succession::{Asked, FleetMove, LostOrStolen, RemoveDevice, RemoveDeviceError};
 use crate::switch::{SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused};
 use crate::transport::TransportBinder;
 
@@ -173,9 +173,10 @@ pub enum VerbError {
     ReleaseInFlight,
     /// The account is already moving to a new fleet document: a removal is
     /// running or cut short, a move made elsewhere is being followed, or a
-    /// move waits for the client to name it. Nothing cancels a move: a
-    /// removal cut short is finished by asking again with the same device,
-    /// or gives way once a read names another successor.
+    /// move waits for the client to name it. Nothing cancels a move: one
+    /// cut short is finished by asking again for the very same move (the
+    /// same devices, authority and vaults), or gives way once a read names
+    /// another successor.
     #[error("the account is already moving to a new fleet document")]
     MoveInFlight,
     /// Another engine call held the vault, so nothing was tried: the change
@@ -482,25 +483,31 @@ impl<B: TransportBinder> SyncService<B> {
     /// account to a new fleet document under a new key that the removed
     /// device is never given, re-keying the vaults given and writing off
     /// the ones the user confirmed ([`crate::succession`]). Planned from the
-    /// latest complete read of the fleet document at the epoch this device
-    /// accepted, so it is refused while the read is incomplete
-    /// ([`VerbError::FleetUnread`]) or out of step.
+    /// latest read of the fleet document at the epoch this device accepted
+    /// that missed nothing but the removed device's own entries, so it is
+    /// refused while the read missed any other ([`VerbError::FleetUnread`])
+    /// or is out of step.
     ///
     /// On `Ok` the removal is done: the old document names the successor
     /// and the tombstone, and every remaining device follows when it next
     /// reads it, locked or not. Name the move ([`Self::set_account`]), and
     /// once that returns `Ok` store its key and document in place of the old
-    /// ones; the account's status carries the same move until it is named. On an error nothing has
-    /// changed for the client; asking again to remove the same device,
-    /// after an error once the new document was written, writes the same
-    /// old document's records again rather than making another.
+    /// ones; the account's status carries the same move until it is named.
+    /// On an error nothing has changed for the client; asking again to
+    /// remove the same device with the same vaults, after an error once the
+    /// new document was written, writes the same old document's records
+    /// again rather than making another. A removal cut short is held in
+    /// memory only: after a restart, asking again plans another new
+    /// document (the first stays closed in the store), unless the old
+    /// document already names the first, which this device then follows.
     ///
     /// # Errors
     /// [`RemoveDeviceError::Refused`] with the plan's reason (nothing
     /// written to the old document); [`RemoveDeviceError::Verb`] with
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
-    /// [`VerbError::FleetUnread`] (before a complete read, or one holding
-    /// this device's latest fleet write: ask again),
+    /// [`VerbError::FleetUnread`] (before a complete read, though it may
+    /// miss the removed device's entries, or one holding this device's
+    /// latest fleet write: ask again),
     /// [`VerbError::MoveInFlight`] (a removal runs, or a move waits to be
     /// named), [`VerbError::Superseded`]
     /// (another account was named meanwhile),
@@ -509,9 +516,73 @@ impl<B: TransportBinder> SyncService<B> {
         &self,
         request: RemoveDevice,
     ) -> Result<FleetMove, RemoveDeviceError> {
+        self.run_move(Asked::Remove(request)).await
+    }
+
+    /// Lost or Stolen: removes every device but the ones the user chose to
+    /// remain (this one remains whether named or not) and replaces the
+    /// account's identity and encryption keys with `request.new_account`,
+    /// under the recovery key from the code the user typed or, without it,
+    /// under the identity key being replaced, moving the account to a new
+    /// fleet document the new identity anchors. Run as
+    /// [`Self::remove_device`] is, but from a read that need only have
+    /// missed nothing of the devices that remain (anything else may go
+    /// unfetched or unlisted), and this device names itself by the
+    /// enrolment it stored when it paired. When that read missed anything,
+    /// every indexed vault must be among `request.rekeyed` or
+    /// `request.written_off`, since any may be one the removed devices
+    /// hold; see
+    /// `keys_account::fleet::plan_lost_or_stolen` for who may remain and
+    /// what each authority reaches.
+    ///
+    /// This device re-keys only vaults it syncs, by their id in the
+    /// account, on the document the account indexes them at, since it
+    /// proves each move with that document's write secret; and a vault a
+    /// device that remains may hold can't be written off. So a vault the
+    /// removed devices may hold that this device doesn't sync, but another
+    /// device that remains does, is refused either way: switch its sync on
+    /// here and ask again once this device holds it, or run Lost or Stolen
+    /// from that other device.
+    ///
+    /// On `Ok` the move carries the new identity: name it
+    /// ([`Self::set_account`] with the new identity, the move's key and
+    /// document), then store it and the new account keys in place of the
+    /// old. On an error nothing has changed for the client: within this
+    /// run, asking again for the same replacement (the same new keys,
+    /// devices kept, authority and vaults) finishes it once its new
+    /// document was written, and asking for any other is refused
+    /// ([`VerbError::MoveInFlight`]). A replacement cut short is held in
+    /// memory only: after a restart, asking again plans another new
+    /// document (the first stays closed in the store), unless the old
+    /// document already names the first, which this device then follows;
+    /// the old identity key's tombstones are then never written to the old
+    /// document.
+    ///
+    /// # Errors
+    /// As [`Self::remove_device`] (with [`VerbError::FleetUnread`] until
+    /// the read missed nothing of the devices that remain); also
+    /// [`keys_account::fleet::RemovalRefused::VaultsNotRekeyed`] naming every
+    /// indexed vault not handled when the read missed anything;
+    /// [`keys_account::fleet::RemovalRefused::NotHeldByRemover`] for a
+    /// re-keyed vault this device doesn't sync there, and
+    /// [`keys_account::fleet::RemovalRefused::AnotherDeviceMayHold`] for a
+    /// written-off one a device that remains may hold (see above);
+    /// [`VerbError::NotEnrolled`] if
+    /// `request.my_enrolment` isn't this device's, and
+    /// [`keys_account::fleet::RemovalRefused::NotTheAccount`] if
+    /// `request.account` isn't the account as named (a device that followed
+    /// a replacement but hasn't stored the new keys yet).
+    pub async fn lost_or_stolen(
+        &self,
+        request: LostOrStolen,
+    ) -> Result<FleetMove, RemoveDeviceError> {
+        self.run_move(Asked::LostOrStolen(Box::new(request))).await
+    }
+
+    async fn run_move(&self, request: Asked) -> Result<FleetMove, RemoveDeviceError> {
         let (reply, answer) = oneshot::channel();
         self.inputs
-            .send(Input::RemoveDevice {
+            .send(Input::Move {
                 request: Box::new(request),
                 reply,
             })

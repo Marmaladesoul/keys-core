@@ -152,6 +152,9 @@ const OTPAUTH_SCHEME: &str = "otpauth://";
 const KEEPASSXC_SEED_FIELD: &str = "TOTP Seed";
 const KEEPASSXC_SETTINGS_FIELD: &str = "TOTP Settings";
 
+// Parsed once per run, so `sync-serve`'s many flags cost nothing worth
+// boxing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Create a fresh, empty test vault. Drives the same
@@ -1340,6 +1343,7 @@ enum Command {
     /// `--peers`, a directory the devices share. `--diagnostic-log` writes
     /// the transport's own log there, as a client's diagnostic log does.
     /// Throwaway vaults only.
+    #[command(group(clap::ArgGroup::new("moving").args(["remove_device", "lost_or_stolen"])))]
     SyncServe {
         dir: PathBuf,
         #[arg(long)]
@@ -1397,14 +1401,31 @@ enum Command {
         /// the fleet lists it.
         #[arg(long)]
         remove_device: Option<PathBuf>,
-        /// With `--remove-device`: re-key the vault the account indexes, by
-        /// its id kept here, under a newly minted keyfile, for every
-        /// remaining device.
-        #[arg(long, requires = "remove_device")]
+        /// With `--remove-device` or `--lost-or-stolen`: re-key the vault
+        /// the account indexes, by its id kept here, under a newly minted
+        /// keyfile, for every remaining device.
+        #[arg(long, requires = "moving")]
         rekey: bool,
+        /// Run Lost or Stolen: keep the devices `--keep` names (and this
+        /// one), remove every other and replace the account's keys, once
+        /// the fleet lists them.
+        #[arg(long, conflicts_with = "remove_device")]
+        lost_or_stolen: bool,
+        /// With `--lost-or-stolen`: the directory of a device to keep.
+        #[arg(long, requires = "lost_or_stolen")]
+        keep: Vec<PathBuf>,
+        /// With `--lost-or-stolen`: the file holding the account's recovery
+        /// code (a throwaway account's own). Without it, the keys being
+        /// replaced authorise the replacement.
+        #[arg(long, requires = "lost_or_stolen")]
+        recovery_code: Option<PathBuf>,
+        /// Never fetch content the device whose directory this is wrote,
+        /// as when only it served what it wrote and it is gone.
+        #[arg(long)]
+        never_fetch_from: Vec<PathBuf>,
         /// Forget the account once the node runs, delete the account's keys
         /// and the device's, and end the run.
-        #[arg(long, conflicts_with_all = ["new_account", "join_account", "fresh", "create", "join", "remove_device"])]
+        #[arg(long, conflicts_with_all = ["new_account", "join_account", "fresh", "create", "join", "remove_device", "lost_or_stolen"])]
         forget_account: bool,
         /// Switch the vault on for the device whose directory this is, once
         /// the fleet lists it and this device has taken its part.
@@ -1686,6 +1707,10 @@ async fn main() -> Result<()> {
             dials,
             remove_device,
             rekey,
+            lost_or_stolen,
+            keep,
+            recovery_code,
+            never_fetch_from,
             forget_account,
             switch_on,
             switched_on,
@@ -1726,6 +1751,12 @@ async fn main() -> Result<()> {
                 release,
                 remove_device: remove_device
                     .map(|device| sync_serve::RemoveDevice { device, rekey }),
+                lost_or_stolen: lost_or_stolen.then_some(sync_succession::LostOrStolenArgs {
+                    keep,
+                    recovery_code,
+                    rekey,
+                }),
+                never_fetch_from,
                 forget_account,
                 switch_on,
                 recording: if unrecorded {

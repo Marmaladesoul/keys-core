@@ -12,11 +12,25 @@
 //! gets the removal refused (naming the vaults it would leave open to the
 //! device) and the run ends.
 //!
+//! `--lost-or-stolen` keeps the devices whose directories `--keep` names
+//! (this device always remains) and removes every other, replacing the
+//! account's keys under the recovery code in `--recovery-code` (a throwaway
+//! account's own), or without it under the keys being replaced. It makes
+//! the new account keys and keeps them (`account.keys.new`) before calling,
+//! as a client does, so a run asked again carries on with the same keys.
+//!
 //! Every run takes up a move the service reports, as a client does: a
-//! removal run here, or one another device ran that the service followed
-//! on its own. It names the new fleet key and document, which is what the
-//! service takes as accepting the move, then stores them in place of the
-//! old.
+//! move run here, or one another device ran that the service followed on
+//! its own. It names the new fleet key and document (and, after Lost or
+//! Stolen, the new identity), which is what the service takes as accepting
+//! the move, then stores them in place of the old. After Lost or Stolen it
+//! waits until the new document's read holds this device's enrolment signed
+//! by the new identity key and (unless this device ran it and kept them)
+//! the new account keys sealed to it, then stores those, and only then the
+//! move, so a run stopped before then still names the old document and
+//! finds its successor again. keyhole keeps these in separate files, so a
+//! run stopped between them leaves a device that can't name its account;
+//! a client keeps them in one record.
 //!
 //! `--forget-account` forgets the account once the service has its node:
 //! the service deletes the fleet documents and gives the node a new author
@@ -24,26 +38,33 @@
 //! as a client does to leave an account, and ends.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 
 use keys_ffi::{
-    DeviceVaultKey, PairingAccountKeys, SyncAccount, SyncRekeyedVault, SyncService, SyncVerbError,
+    DeviceSyncKeys, DeviceVaultKey, FleetKey, PairingAccountKeys, SyncAccount, SyncFleetMove,
+    SyncRekeyedVault, SyncService, SyncVerbError,
 };
 
 use crate::account::{
     ACCOUNT_FILE, DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE, read,
+    write_secret,
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT};
 use crate::account_pair::{FLEET_DOC_FILE, FLEET_KEY_FILE, device_public_keys, write_whole};
 use crate::pairing::hex;
 
+/// The account keys Lost or Stolen replaces the account's with, kept from
+/// before the call until the move is named.
+const NEW_ACCOUNT_FILE: &str = "account.keys.new";
+
 /// What a client deletes to leave an account: the account's keys and this
 /// device's.
-const ACCOUNT_FILES: [&str; 7] = [
+const ACCOUNT_FILES: [&str; 8] = [
     ACCOUNT_FILE,
+    NEW_ACCOUNT_FILE,
     RECOVERY_CODE_FILE,
     ENROLMENT_FILE,
     FLEET_KEY_FILE,
@@ -51,6 +72,28 @@ const ACCOUNT_FILES: [&str; 7] = [
     DEVICE_SYNC_FILE,
     DEVICE_VAULT_FILE,
 ];
+
+/// Waits until the service's read lists every device in `devices`, or
+/// `deadline` passes.
+async fn wait_until_listed(
+    service: &SyncService,
+    devices: &[Vec<u8>],
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    while !service.account_status().read.is_some_and(|read| {
+        devices.iter().all(|wanted| {
+            read.devices
+                .iter()
+                .any(|device| device.enrolment.device_id == *wanted)
+        })
+    }) {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the fleet never listed the devices asked about");
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
+    Ok(())
+}
 
 /// Removes the device whose directory is `removed_dir` from the account,
 /// once the service's read lists it, asking again while the fleet hasn't
@@ -63,20 +106,11 @@ pub async fn remove_device(
 ) -> Result<()> {
     let removed = device_public_keys(removed_dir)?.signing;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
-    while !service.account_status().read.is_some_and(|read| {
-        read.devices
-            .iter()
-            .any(|device| device.enrolment.device_id == removed)
-    }) {
-        if tokio::time::Instant::now() >= deadline {
-            bail!("the fleet never listed the device to remove");
-        }
-        tokio::time::sleep(SYNC_POLL).await;
-    }
+    wait_until_listed(service, std::slice::from_ref(&removed), deadline).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
     // Minted once, so asking again finishes the same removal.
-    let keyfile = keys_ffi::generate_keyfile().map_err(|e| anyhow::anyhow!("keyfile: {e:?}"))?;
+    let keyfile = new_keyfile()?;
     let members: Vec<Vec<u8>> = service
         .account_status()
         .read
@@ -89,20 +123,12 @@ pub async fn remove_device(
         })
         .unwrap_or_default();
     loop {
-        let rekeyed = rekeyed
-            .iter()
-            .map(|vault_id| SyncRekeyedVault {
-                vault_id: vault_id.clone(),
-                keyfile: keyfile.clone(),
-                members: members.clone(),
-            })
-            .collect();
         match service
             .remove_device(
                 removed.clone(),
                 Arc::clone(&account),
                 Arc::clone(&my_key),
-                rekeyed,
+                rekeyed_vaults(rekeyed.as_ref(), &keyfile, &members),
                 Vec::new(),
             )
             .await
@@ -119,33 +145,222 @@ pub async fn remove_device(
     }
 }
 
+/// A keyfile for the vaults a move re-keys.
+fn new_keyfile() -> Result<Vec<u8>> {
+    keys_ffi::generate_keyfile().map_err(|e| anyhow::anyhow!("keyfile: {e:?}"))
+}
+
+/// The vault `vault_id` names, if any, re-keyed under `keyfile` for
+/// `members`.
+fn rekeyed_vaults(
+    vault_id: Option<&Vec<u8>>,
+    keyfile: &[u8],
+    members: &[Vec<u8>],
+) -> Vec<SyncRekeyedVault> {
+    vault_id
+        .map(|vault_id| SyncRekeyedVault {
+            vault_id: vault_id.clone(),
+            keyfile: keyfile.to_vec(),
+            members: members.to_vec(),
+        })
+        .into_iter()
+        .collect()
+}
+
+/// What `--lost-or-stolen` was asked.
+pub struct LostOrStolenArgs {
+    /// The directories of the devices to keep.
+    pub keep: Vec<PathBuf>,
+    /// The file holding the account's recovery code, if the user has it.
+    pub recovery_code: Option<PathBuf>,
+    /// Re-key the vault the account indexes, for this device and those kept.
+    pub rekey: bool,
+}
+
+/// Runs Lost or Stolen once the service's read lists this device and every
+/// device to keep, asking again while the fleet hasn't been read enough.
+/// Any other refusal ends the run.
+pub async fn lost_or_stolen(
+    service: &SyncService,
+    dir: &Path,
+    args: &LostOrStolenArgs,
+    rekeyed: Option<Vec<u8>>,
+) -> Result<()> {
+    let survivors = args
+        .keep
+        .iter()
+        .map(|kept| Ok(device_public_keys(kept)?.signing))
+        .collect::<Result<Vec<_>>>()?;
+    let me = device_public_keys(dir)?.signing;
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    let listed: Vec<Vec<u8>> = survivors.iter().cloned().chain([me]).collect();
+    wait_until_listed(service, &listed, deadline).await?;
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let new_account = if dir.join(NEW_ACCOUNT_FILE).exists() {
+        PairingAccountKeys::from_stored(read(dir, NEW_ACCOUNT_FILE)?)?
+    } else {
+        let replaced = account.replaced()?;
+        write_secret(dir, NEW_ACCOUNT_FILE, &replaced.stored_form())?;
+        replaced
+    };
+    let recovery_code = args
+        .recovery_code
+        .as_deref()
+        .map(|path| {
+            String::from_utf8(fs::read(path).context("reading the recovery code")?)
+                .context("the recovery code")
+        })
+        .transpose()?;
+    let my_enrolment = read(dir, ENROLMENT_FILE)?;
+    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    // Minted once, so asking again finishes the same replacement.
+    let keyfile = new_keyfile()?;
+    loop {
+        match service
+            .lost_or_stolen(
+                survivors.clone(),
+                Arc::clone(&account),
+                Arc::clone(&new_account),
+                recovery_code.clone(),
+                my_enrolment.clone(),
+                Arc::clone(&my_key),
+                rekeyed_vaults(rekeyed.as_ref(), &keyfile, &listed),
+                Vec::new(),
+            )
+            .await
+        {
+            Ok(moved) => {
+                println!(
+                    "serve: lost or stolen epoch={} with-code={}",
+                    moved.epoch,
+                    recovery_code.is_some()
+                );
+                return Ok(());
+            }
+            Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(SYNC_POLL).await;
+            }
+            Err(error) => bail!("lost or stolen refused ({error:?})"),
+        }
+    }
+}
+
+/// A move that replaced the account's keys, named, whose account keys this
+/// device hasn't taken up yet.
+pub struct AwaitedKeys {
+    identity: Vec<u8>,
+    recovery: Vec<u8>,
+    moved: SyncFleetMove,
+}
+
 /// Takes up the move the service reports, if one waits: names its fleet
-/// key and document, then stores them in place of the old. Says whether
-/// it named one.
-pub async fn take_up_move(service: &SyncService, dir: &Path) -> Result<bool> {
+/// key and document (and new identity), then stores them in place of the
+/// old. A move that replaced the account's keys that this device didn't
+/// run is stored once its account keys are taken up: `awaited` holds it
+/// until then. Says whether it named one.
+pub async fn take_up_move(
+    service: &SyncService,
+    dir: &Path,
+    awaited: &mut Option<AwaitedKeys>,
+) -> Result<bool> {
+    if let Some(waiting) = awaited {
+        if take_up_account_keys(service, dir, waiting)? {
+            *awaited = None;
+        }
+        return Ok(false);
+    }
     let Some(moved) = service.account_status().moved else {
         return Ok(false);
     };
-    if moved.new_identity.is_some() {
-        bail!("a move that replaces the account's keys isn't taken up by sync-serve");
-    }
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let recovery = account.public_keys().recovery;
+    let identity = moved
+        .new_identity
+        .clone()
+        .unwrap_or(account.public_keys().identity);
     service
         .set_account(Some(SyncAccount {
-            identity: account.public_keys().identity,
-            recovery: account.public_keys().recovery,
+            identity: identity.clone(),
+            recovery: recovery.clone(),
             fleet_key: Arc::clone(&moved.fleet_key),
             doc_id: moved.doc_id.clone(),
         }))
         .await?;
-    write_whole(dir, FLEET_KEY_FILE, &moved.fleet_key.stored_form())?;
-    write_whole(dir, FLEET_DOC_FILE, hex(&moved.doc_id).as_bytes())?;
     println!(
         "serve: named move epoch={} doc={}",
         moved.epoch,
         hex(&moved.doc_id)
     );
+    if moved.new_identity.is_none() {
+        store_move(dir, &moved.fleet_key, &moved.doc_id)?;
+        return Ok(true);
+    }
+    *awaited = Some(AwaitedKeys {
+        identity,
+        recovery,
+        moved,
+    });
     Ok(true)
+}
+
+/// The account keys this device kept for Lost or Stolen, if it ran the
+/// replacement whose identity is `identity`.
+fn kept_new_account(dir: &Path, identity: &[u8]) -> Result<Option<Arc<PairingAccountKeys>>> {
+    if !dir.join(NEW_ACCOUNT_FILE).exists() {
+        return Ok(None);
+    }
+    let kept = PairingAccountKeys::from_stored(read(dir, NEW_ACCOUNT_FILE)?)?;
+    Ok((kept.public_keys().identity == identity).then_some(kept))
+}
+
+/// Once the new document's read holds this device's enrolment signed by the
+/// new identity key, and the new account keys (those this device kept, if
+/// it ran the replacement, else those sealed to it), stores them, then the
+/// move: whether it did.
+fn take_up_account_keys(service: &SyncService, dir: &Path, waiting: &AwaitedKeys) -> Result<bool> {
+    let Some(view) = service
+        .account_status()
+        .read
+        .filter(|view| view.epoch == Some(waiting.moved.epoch))
+    else {
+        return Ok(false);
+    };
+    let me = DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?;
+    let Some(enrolment) = view.succession.enrolment(Arc::clone(&me)) else {
+        return Ok(false);
+    };
+    let (keys, from) = match kept_new_account(dir, &waiting.identity)? {
+        Some(kept) => (kept, "kept"),
+        None => match view.succession.take_up_account_keys(
+            me,
+            DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?,
+            waiting.identity.clone(),
+            waiting.recovery.clone(),
+        )? {
+            Some(sealed) => (sealed, "sealed"),
+            None => return Ok(false),
+        },
+    };
+    write_whole(dir, ENROLMENT_FILE, &enrolment)?;
+    write_whole(dir, ACCOUNT_FILE, &keys.stored_form())?;
+    match fs::remove_file(dir.join(NEW_ACCOUNT_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("delete the kept account keys");
+        }
+        _ => {}
+    }
+    store_move(dir, &waiting.moved.fleet_key, &waiting.moved.doc_id)?;
+    println!(
+        "serve: took up the account keys epoch={} from={from}",
+        waiting.moved.epoch
+    );
+    Ok(true)
+}
+
+/// Stores a named move's fleet key and document in place of the old.
+fn store_move(dir: &Path, fleet_key: &FleetKey, doc_id: &[u8]) -> Result<()> {
+    write_whole(dir, FLEET_KEY_FILE, &fleet_key.stored_form())?;
+    write_whole(dir, FLEET_DOC_FILE, hex(doc_id).as_bytes())
 }
 
 /// Forgets the account, then deletes the account's keys and the device's.

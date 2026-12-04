@@ -5,18 +5,20 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::FleetRead;
+use keys_account::fleet::{FleetRead, ReadCompleteness, RemovalRefused};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use super::{Actor, Input, Node, OwnWrites, Reply};
+use crate::fleet::Missed;
 use crate::foreign::{Called, Trait};
 use crate::ids::DocId;
 use crate::service::VerbError;
 use crate::state_file::FleetRecord;
 use crate::status::WaitReason;
 use crate::succession::{
-    self, Ctx, FleetMove, Followed, Moved, NewDocWritten, RemoveDevice, RemoveDeviceError, Removing,
+    self, Asked, Ctx, FleetMove, Followed, MayMiss, Moved, NewDocWritten, RemovalSet,
+    RemoveDeviceError, Removing,
 };
 use crate::transport::{NodeSecret, Transport, TransportBinder, TransportError};
 
@@ -32,9 +34,9 @@ pub(super) enum Moving {
     Removing { token: u64, doc: Option<DocId> },
     /// A successor this device opened, naming `doc`, is being followed.
     Following { token: u64, doc: DocId },
-    /// A removal whose new document is written but whose old document's
-    /// records didn't all land: asking again to remove the same device
-    /// writes them again.
+    /// A removal (or Lost or Stolen) whose new document is written but
+    /// whose old document's records didn't all land: asking again for the
+    /// same move writes them again.
     Unfinished(Box<NewDocWritten>),
     /// Made, for the client to store and name.
     Ready(Box<Moved>),
@@ -110,47 +112,109 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The account's latest fleet read, to run, finish or follow a move
-    /// from; the only way a move gets one. It must be complete, since what
-    /// an incomplete read says of the roster may be what the missed entries
-    /// changed (a tombstone not yet fetched would leave a removed device's
-    /// successor counting), and list every fleet write this device sealed,
-    /// since its word carried over is what the read says. Otherwise
-    /// [`VerbError::FleetUnread`], with another read asked for if a write
-    /// may be what it misses.
-    pub(super) fn read_to_move_from(&mut self) -> Result<Arc<FleetRead>, VerbError> {
+    /// removing the devices `removing` names from; the only way a move gets
+    /// one. It must have listed and fetched every entry but those
+    /// [`RemovalSet::may_miss`] lets go of, since what a read missing
+    /// others says of the roster may be what they changed (a tombstone not
+    /// yet fetched would leave a removed device's successor counting), and
+    /// list every fleet write this device sealed, since its word carried
+    /// over is what the read says. Otherwise [`VerbError::FleetUnread`],
+    /// with another read asked for if a write may be what it misses.
+    pub(super) fn read_to_move_from(
+        &mut self,
+        removing: RemovalSet<'_>,
+    ) -> Result<Arc<FleetRead>, VerbError> {
         let account = self.account.as_mut().ok_or(VerbError::NoAccount)?;
         if account.own_writes != OwnWrites::Read {
             account.dirty = true;
             return Err(VerbError::FleetUnread);
         }
-        self.complete_read().ok_or(VerbError::FleetUnread)?;
-        self.account
+        let read = account
+            .read
             .as_ref()
-            .and_then(|account| account.read.as_ref())
             .map(|(read, _)| Arc::clone(read))
-            .ok_or(VerbError::FleetUnread)
+            .ok_or(VerbError::FleetUnread)?;
+        let enough = match removing.may_miss(&read) {
+            MayMiss::Nothing => account.missed == Missed::Nothing && !account.overflowed.any(),
+            MayMiss::Only(writers) => {
+                account.missed.only_by(&writers) && account.overflowed.only_by(&writers)
+            }
+            MayMiss::AllBut(writers) => {
+                account.missed.spares(&writers) && account.overflowed.spares(&writers)
+            }
+            MayMiss::Anything => true,
+        };
+        if !enough {
+            return Err(VerbError::FleetUnread);
+        }
+        Ok(read)
     }
 
-    /// Removes a device from the account; see
-    /// [`crate::SyncService::remove_device`].
-    pub(super) fn remove_device(&mut self, request: RemoveDevice, reply: RemovalReply) {
+    /// Whether the account keys a move was given aren't the account as
+    /// named: a device that followed a replacement but hasn't stored the
+    /// new keys yet still holds the old ones, and an enrolment they signed,
+    /// which would plan a move nobody else follows.
+    fn not_the_named_account(&self, request: &Asked) -> bool {
+        self.account.as_ref().is_some_and(|account| {
+            let keys = request.account();
+            keys.identity_public_key() != account.config.identity
+                || keys.recovery_public_key() != account.config.recovery
+        })
+    }
+
+    /// A vault `request` re-keys that this device doesn't sync on the
+    /// document `old` indexes it at. The move's proof is signed with that
+    /// document, so this device must sync the vault there: one it hasn't
+    /// taken the latest re-key of up yet would otherwise prove a move from a
+    /// document nobody syncs the vault on, and strand every member. It takes
+    /// that re-key up first. And its list must name the vault by its id:
+    /// only then does it stop publishing to the document the vault moves
+    /// off, and take its own re-key up.
+    fn rekeyed_not_synced_here(
+        &self,
+        old: &FleetRead,
+        request: &Asked,
+    ) -> Option<keys_account::fleet::VaultId> {
+        request.rekeyed().iter().find_map(|rekeyed| {
+            old.view
+                .vaults
+                .iter()
+                .find(|vault| vault.vault_id == rekeyed.vault_id)
+                .filter(|vault| !self.syncs_fleet_vault_on(vault.vault_id, DocId(vault.doc_id)))
+                .map(|vault| vault.vault_id)
+        })
+    }
+
+    /// Runs a move this device was asked to make: removing a device (see
+    /// [`crate::SyncService::remove_device`]) or Lost or Stolen (see
+    /// [`crate::SyncService::lost_or_stolen`]).
+    pub(super) fn run_move(&mut self, request: Asked, reply: RemovalReply) {
         let refuse = |reply: RemovalReply, error: VerbError| {
             let _ = reply.send(Err(error.into()));
+        };
+        let answer = |reply: RemovalReply, error: RemoveDeviceError| {
+            let _ = reply.send(Err(error));
         };
         if let Some(reason) = self.node_unavailable() {
             return refuse(reply, VerbError::NodeUnavailable(reason));
         }
+        if self.not_the_named_account(&request) {
+            return answer(reply, RemovalRefused::NotTheAccount.into());
+        }
         let token = self.next_generation();
-        let read = self.read_to_move_from();
+        let read = match self.enrolled() {
+            Some(_) => self.read_to_move_from(request.removal_set()),
+            None => Err(VerbError::NotEnrolled),
+        };
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);
         };
         match std::mem::take(&mut account.moving) {
             Moving::Idle => {}
-            // Finished only against a complete read: one naming another
+            // Finished only against a read past the move's gate: one naming another
             // successor means the account moved on without this removal,
             // which the next read's follow lets go of.
-            Moving::Unfinished(written) if written.removed == request.removed => {
+            Moving::Unfinished(written) if written.asked == request.key() => {
                 let moved = &written.moved.moved;
                 let read = match read {
                     Ok(read) => read,
@@ -184,50 +248,30 @@ impl<B: TransportBinder> Actor<B> {
             Ok(old) => old,
             Err(refused) => return refuse(reply, refused),
         };
-        let me_id = ctx.device.signing_public_key();
-        let Some(me) = old
-            .view
-            .devices
-            .iter()
-            .find(|device| device.enrolment.device_id() == me_id)
-            .map(|device| device.enrolment)
-        else {
-            let _ = reply.send(Err(
-                keys_account::fleet::RemovalRefused::RemoverNotCurrent.into()
-            ));
-            return;
+        let me = match request.mover(&old, ctx.device.signing_public_key()) {
+            Ok(me) => me,
+            Err(error) => return answer(reply, error),
         };
-        // The move's proof is signed with the document the read indexes each
-        // re-keyed vault at, so this device must sync the vault there: one it
-        // hasn't taken the latest re-key of up yet would otherwise prove a
-        // move from a document nobody syncs the vault on, and strand every
-        // member. It takes that re-key up first. And its list must name the
-        // vault by its id: only then does it stop publishing to the
-        // document the vault moves off, and take its own re-key up.
-        if let Some(vault) = request.rekeyed.iter().find_map(|rekeyed| {
-            old.view
-                .vaults
-                .iter()
-                .find(|vault| vault.vault_id == rekeyed.vault_id)
-                .filter(|vault| !self.syncs_fleet_vault_on(vault.vault_id, DocId(vault.doc_id)))
-        }) {
-            let _ = reply.send(Err(keys_account::fleet::RemovalRefused::NotHeldByRemover(
-                vault.vault_id,
-            )
-            .into()));
-            return;
+        if let Some(vault_id) = self.rekeyed_not_synced_here(&old, &request) {
+            return answer(reply, RemovalRefused::NotHeldByRemover(vault_id).into());
         }
         let accepted_epoch = self.accepted_epoch();
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);
         };
         account.moving = Moving::Removing { token, doc: None };
+        let read = if account.missed == Missed::Nothing && !account.overflowed.any() {
+            ReadCompleteness::Whole
+        } else {
+            ReadCompleteness::MissedEntries
+        };
         let removing = Removing {
             old,
             old_config: account.config.clone(),
             accepted_epoch,
             me,
             request,
+            read,
         };
         self.account_version += 1;
         let me = self.me.clone();
@@ -403,7 +447,7 @@ impl<B: TransportBinder> Actor<B> {
         if !at_rest || !self.read_names_successor() {
             return;
         }
-        let Ok(read) = self.read_to_move_from() else {
+        let Ok(read) = self.read_to_move_from(RemovalSet::Removed) else {
             return;
         };
         let fleet_doc = self.fleet_doc();

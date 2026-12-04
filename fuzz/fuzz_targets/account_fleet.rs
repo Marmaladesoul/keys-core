@@ -411,7 +411,7 @@ fn fixture() -> &'static Fixture {
             identity,
             recovery: recovery.public_key(),
         };
-        let read = read_fleet(&anchor, &fleet_key, &DOC, genuine.clone());
+        let read = read_fleet(&anchor, &fleet_key, &DOC, Vec::new(), genuine.clone());
         let last_copy = guard(&read, &alice_id);
         for (report, state, what) in [
             (
@@ -634,7 +634,13 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut entries = fixture.genuine.clone();
     entries.push(FleetEntry { author, key, value });
-    let read = read_fleet(&fixture.account, &fixture.fleet_key, &DOC, entries);
+    let read = read_fleet(
+        &fixture.account,
+        &fixture.fleet_key,
+        &DOC,
+        Vec::new(),
+        entries,
+    );
     assert!(
         same_view(&read, &fixture.read),
         "an entry no current device or the account signed changed the account"
@@ -658,6 +664,7 @@ fuzz_target!(|data: &[u8]| {
         &fixture.fleet_key,
         &DOC,
         read.kept.clone(),
+        Vec::new(),
     );
     assert!(
         same_view(&again, &read),

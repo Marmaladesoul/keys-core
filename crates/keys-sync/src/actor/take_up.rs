@@ -18,6 +18,7 @@ use crate::ids::{DocId, VaultId};
 use crate::index::KeyfileKey;
 use crate::rekey::{RekeyRefused, RekeyedVault};
 use crate::service::VerbError;
+use crate::succession::RemovalSet;
 use crate::switch::{SwitchedOnVault, TakeUpRefused};
 use crate::transport::{Transport, TransportBinder};
 
@@ -209,7 +210,7 @@ impl<B: TransportBinder> Actor<B> {
         if let Some(refused) = self.fleet_write_refused() {
             return Err(refused);
         }
-        self.read_to_move_from()
+        self.read_to_move_from(RemovalSet::Nobody)
     }
 
     /// The ticket of the epoch's document and the keyfile's key sealed to

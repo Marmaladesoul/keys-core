@@ -106,8 +106,8 @@ pub use people::{
 };
 pub use protector::{VaultFieldProtector, VaultProtectorError};
 pub use removal::{
-    FleetCarryOver, FleetRemovalPlan, FleetRemovalRace, FleetSuccession, FleetUnindexedVault,
-    FollowedFleet, HeldVaultInput, RekeyedVaultInput, SealedFleetBatch,
+    FleetCarryOver, FleetReadCompleteness, FleetRemovalPlan, FleetRemovalRace, FleetSuccession,
+    FleetUnindexedVault, FollowedFleet, HeldVaultInput, RekeyedVaultInput, SealedFleetBatch,
 };
 pub use sync_account::{
     SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,

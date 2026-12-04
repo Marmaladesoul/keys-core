@@ -703,8 +703,11 @@ pub struct FleetReplacement {
 }
 
 /// Reads fleet document `doc_id` of the account whose identity key is
-/// `account_identity` and recovery key `account_recovery`, from `entries`:
-/// what was fetched, and what was kept from the last read.
+/// `account_identity` and recovery key `account_recovery`, from what was
+/// kept from the last read (`kept`, its [`FleetReadResult::kept`]) and what
+/// was fetched this time (`fetched`). Pass them apart: an enrolment that was
+/// kept pins its ids, so one fetched later that clashes with it is refused
+/// and the kept one still counts.
 ///
 /// One entry's failure is that entry's: an entry whose author isn't 32
 /// bytes is refused ([`FleetRefusal::NotAnAuthor`]) and the rest are read.
@@ -718,7 +721,8 @@ pub fn read_fleet(
     account_recovery: Vec<u8>,
     fleet_key: Arc<FleetKey>,
     doc_id: Vec<u8>,
-    entries: Vec<FleetEntryRecord>,
+    kept: Vec<FleetEntryRecord>,
+    fetched: Vec<FleetEntryRecord>,
 ) -> Result<FleetReadResult, AccountFfiError> {
     let account = fleet::AccountAnchor {
         identity: key32(&account_identity)?,
@@ -726,22 +730,26 @@ pub fn read_fleet(
     };
     let doc_id = key32(&doc_id)?;
     let mut not_authors = Vec::new();
-    let mut readable = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match <[u8; 32]>::try_from(entry.author.as_slice()) {
-            Ok(author) => readable.push(FleetEntry {
-                author,
-                key: entry.key,
-                value: entry.value,
-            }),
-            Err(_) => not_authors.push(FleetRefusalRecord {
-                author: entry.author,
-                key: entry.key,
-                reason: FleetRefusal::NotAnAuthor,
-            }),
+    let mut readable = |entries: Vec<FleetEntryRecord>| -> Vec<FleetEntry> {
+        let mut readable = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match <[u8; 32]>::try_from(entry.author.as_slice()) {
+                Ok(author) => readable.push(FleetEntry {
+                    author,
+                    key: entry.key,
+                    value: entry.value,
+                }),
+                Err(_) => not_authors.push(FleetRefusalRecord {
+                    author: entry.author,
+                    key: entry.key,
+                    reason: FleetRefusal::NotAnAuthor,
+                }),
+            }
         }
-    }
-    let read = fleet::read_fleet(&account, &fleet_key.inner, &doc_id, readable);
+        readable
+    };
+    let (kept, fetched) = (readable(kept), readable(fetched));
+    let read = fleet::read_fleet(&account, &fleet_key.inner, &doc_id, kept, fetched);
     let mut result = FleetReadResult::from_read(read, fleet_key);
     result.refused.extend(not_authors);
     Ok(result)

@@ -68,8 +68,8 @@ pub use record::{
     RekeyProofMessage, Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
 };
 pub use removal::{
-    CarriedOver, HeldVault, NewFleet, NotTheOldDocument, RekeyedVault, RemovalPlan, RemovalRaced,
-    RemovalRefused, Remover, carry_over, plan_removal,
+    CarriedOver, HeldVault, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
+    RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,
 };
 pub use replacement::{
     AccountReplacement, MAX_SURVIVORS, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,

@@ -57,8 +57,8 @@ use keys_pairing::{AccountKeys, RecoverySecret};
 use super::read::FleetView;
 use super::record::{DeviceId, FleetRecord, RecordError, Tombstone, VaultId};
 use super::removal::{
-    NewFleet, RekeyedVault, RemovalRefused, Remover, ahead_of_index, carry_members,
-    check_new_document, check_vaults, rekey, settable,
+    Counted, NewFleet, ReadCompleteness, RekeyedVault, RemovalRefused, Remover, ahead_of_index,
+    carry_members, check_new_document, check_vaults, rekey, settable,
 };
 use super::replacement::{
     AccountReplacement, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,
@@ -93,6 +93,21 @@ pub struct LostOrStolenPlan {
 /// read by `by`), with the new keys `new_account`, the devices the user
 /// chose to remain `survivors` (`by` remains whether named or not), the new
 /// fleet document `new_fleet` and the vaults re-keyed for it, `rekeyed`.
+/// `read` says whether `old` listed and fetched every entry: when it
+/// missed any, every indexed vault must be re-keyed or written off, since
+/// the missing entries may be the evidence of which vaults a removed device
+/// holds (another removed device's seals to it, which it couldn't have
+/// overwritten). A vault a remaining device holds still can't be written
+/// off, so one only another survivor holds waits until `by` holds it and
+/// can re-key it. What counts as a remaining device holding a vault is only
+/// what the remaining devices signed themselves (a seal one made, a holding
+/// of its own), and only what they wrote names a vault the index doesn't
+/// have: the carried members the old account identity key signs and what
+/// the removed devices sealed or named are whoever has them's to forge, so
+/// they would otherwise let it make up vaults that can't be written off, or
+/// names the user must write off one by one. So a vault a survivor holds
+/// with nothing of its own or another survivor's to show for it (only
+/// carried members) can be written off, and is then not re-keyed.
 /// `write_document` reads a ticket: the document it gives write access to,
 /// if any.
 ///
@@ -127,6 +142,7 @@ pub fn plan_lost_or_stolen(
     new_fleet: &NewFleet<'_>,
     rekeyed: &[RekeyedVault<'_>],
     written_off: &[VaultId],
+    read: ReadCompleteness,
     write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
 ) -> Result<LostOrStolenPlan, RemovalRefused> {
     let old_identity = by.account.identity_public_key();
@@ -151,7 +167,14 @@ pub fn plan_lost_or_stolen(
         .map(|d| d.enrolment.device_id())
         .filter(|device| !remains(device))
         .collect();
-    let (rekeyed_ids, written_off) = check_vaults(old, &removed, rekeyed, written_off)?;
+    let (rekeyed_ids, written_off) = check_vaults(
+        old,
+        &removed,
+        rekeyed,
+        written_off,
+        read,
+        Counted::OnlyRemaining(&survivor_ids),
+    )?;
     // Which vaults this device holds is the caller's to say, not the
     // read's: the old identity key can make the read show it holding
     // nothing (a tombstone of it, or a vault epoch of its own above the one

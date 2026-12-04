@@ -21,6 +21,10 @@
 # and document, their vault files open with the new keyfile and not the
 # old, and an edit on B reaches A. C, back online on the old document with
 # A and B running, gets nothing of it.
+#
+# With MOVE=lost-or-stolen, A runs Lost or Stolen with the account's
+# recovery code instead, keeping B, and the move also replaces the
+# account's keys; the vault's re-key and its take-up are the same.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -83,10 +87,21 @@ stop c
 echo "ok: the vault is indexed with three members"
 
 # ── C offline, A removes C re-keying the vault; A and B take it up ──────────
+case "${MOVE:-remove}" in
+    remove)
+        moving=(--remove-device "$C")
+        moved="^serve: removed device epoch=1$"
+        ;;
+    lost-or-stolen)
+        moving=(--lost-or-stolen --keep "$B" --recovery-code "$A/recovery-code")
+        moved="^serve: lost or stolen epoch=1 with-code=true$"
+        ;;
+    *) echo "FAIL: unknown MOVE=$MOVE"; exit 1 ;;
+esac
 old_doc="$(cat "$A/sync.doc")"
-as a; serve a "$A" "$VA" --remove-device "$C" --rekey
+as a; serve a "$A" "$VA" "${moving[@]}" --rekey
 as b; serve b "$B" "$VB"
-await a "^serve: removed device epoch=1$"
+await a "$moved"
 for who in a b; do
     await "$who" "^serve: named move epoch=1 doc="
     await "$who" "publish=MovedOn"
@@ -110,7 +125,7 @@ cmp -s "$WORK/a.keyfile" "$WORK/b.keyfile" \
     || { echo "FAIL: A and B keep different keyfiles"; exit 1; }
 ! cmp -s "$WORK/a.keyfile" "$WORK/old.keyfile" \
     || { echo "FAIL: A kept the old keyfile"; exit 1; }
-echo "ok: A removed C, and A and B took up the re-keyed vault"
+echo "ok: A moved the account without C, and A and B took up the re-keyed vault"
 
 # ── fresh: the files open with the new keyfile only ─────────────────────────
 for who in a b; do
@@ -150,4 +165,4 @@ fi
 [ "$(cat "$C/sync.doc")" = "$old_doc" ] || { echo "FAIL: C moved off the old document"; exit 1; }
 echo "ok: B's edit reaches A across a restart, and C gets nothing new"
 
-echo "PASS: sync-lifecycle-rekey"
+echo "PASS: $(basename "$0" .sh)"

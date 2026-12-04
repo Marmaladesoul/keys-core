@@ -48,7 +48,7 @@ use keys_pairing::{AccountKeys, DeviceVaultKey, FleetKey};
 
 use super::carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 use super::people::PersonName;
-use super::read::{FleetVault, FleetView, PersonState};
+use super::read::{FleetVault, FleetView, PersonState, UnindexedVault};
 use super::record::{
     DeviceId, DeviceName, FleetRecord, RecordError, RekeyProof, Setting, Tombstone, VaultEpoch,
     VaultId,
@@ -286,6 +286,23 @@ pub enum RemovalRefused {
     Record(#[from] RecordError),
 }
 
+/// Whether `enrolment` is a removed device's that shares an id with a
+/// current device's. A reader that kept the current device's enrolment
+/// reads it in spite of the clash ([`super::read_fleet`]), but nobody has
+/// anything kept for a new document, so carried there the removed
+/// device's would knock the current one out for everyone. Its tombstone
+/// still goes over.
+fn spent_on_a_current_device(old: &FleetView, enrolment: &DeviceEnrolment) -> bool {
+    old.is_removed(&enrolment.device_id())
+        && old.devices.iter().any(|current| {
+            let current = &current.enrolment;
+            current != enrolment
+                && (current.device_id() == enrolment.device_id()
+                    || current.endpoint_id() == enrolment.endpoint_id()
+                    || current.author_id() == enrolment.author_id())
+        })
+}
+
 /// What removing `removed` from the account writes, run by the device `by`,
 /// which has accepted fleet epochs up to `accepted_epoch`, as read from the
 /// old document (`old`, a fresh read by the device running the removal),
@@ -334,7 +351,16 @@ pub fn plan_removal(
 ) -> Result<RemovalPlan, RemovalRefused> {
     check_in_step(old, accepted_epoch, removed, by, new_fleet, &write_document)?;
     let removed_set = BTreeSet::from([*removed]);
-    let (rekeyed_ids, written_off) = check_vaults(old, &removed_set, rekeyed, written_off)?;
+    // The removed device's own entries are all a removal's read may miss,
+    // and what they say of its holdings it could already overwrite.
+    let (rekeyed_ids, written_off) = check_vaults(
+        old,
+        &removed_set,
+        rekeyed,
+        written_off,
+        ReadCompleteness::Whole,
+        Counted::Every,
+    )?;
     check_held_by_remover(old, &by.enrolment.device_id(), rekeyed)?;
     let remains = |device: &DeviceId| device != removed;
     // What the new document carries nothing of the old epoch for.
@@ -395,6 +421,7 @@ pub fn plan_removal(
                     !replaced(&carried.vault_id()) && ahead_of_index(old, carried)
                 }
                 FleetRecord::VaultEpoch(epoch) => !replaced(&epoch.vault_id()),
+                FleetRecord::Enrolment(enrolment) => !spent_on_a_current_device(old, enrolment),
                 _ => true,
             })
             .cloned(),
@@ -462,15 +489,45 @@ pub(super) fn settable(
     records
 }
 
-/// Every vault a removed device may hold is re-keyed or written off, each
-/// once, and only a vault no remaining device may hold, or one that can't
-/// be re-keyed ([`RemovalRefused::VaultEpochExhausted`]), is written off:
-/// the vaults re-keyed and the vaults written off.
+/// Whether the read a plan runs from listed and fetched every entry of its
+/// document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadCompleteness {
+    /// Every entry.
+    Whole,
+    /// Some entries went unfetched or unlisted, so which vaults the removed
+    /// devices may hold isn't known: any of them may.
+    MissedEntries,
+}
+
+/// Which records count as a sign that a device the plan leaves in place may
+/// hold a vault, or as naming a vault the index doesn't have.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Counted<'a> {
+    /// Every record, as a removal reads them.
+    Every,
+    /// Lost or Stolen, run against whoever has the lost devices: only what
+    /// the devices it leaves in place (`remaining`) signed themselves. Their
+    /// carried members (which the old account identity key can sign), what
+    /// the removed devices sealed, and seals above the vault's epoch (whose
+    /// sealer the read doesn't keep) are left out, so the old key and the
+    /// lost devices' keys can't make a vault one no remaining device may
+    /// write off, or name vaults the user must write off one by one.
+    OnlyRemaining(&'a BTreeSet<DeviceId>),
+}
+
+/// Every vault a removed device may hold (every indexed vault, from a read
+/// that `read` says missed entries) is re-keyed or written off, each once,
+/// and only a vault no remaining device may hold, or one that can't be
+/// re-keyed ([`RemovalRefused::VaultEpochExhausted`]), is written off: the
+/// vaults re-keyed and the vaults written off.
 pub(super) fn check_vaults(
     old: &FleetView,
     removed: &BTreeSet<DeviceId>,
     rekeyed: &[RekeyedVault<'_>],
     written_off: &[VaultId],
+    read: ReadCompleteness,
+    counted: Counted<'_>,
 ) -> Result<(BTreeSet<VaultId>, BTreeSet<VaultId>), RemovalRefused> {
     let mut given = BTreeSet::new();
     let known = |vault_id: &VaultId| old.vaults.iter().find(|v| v.vault_id == *vault_id);
@@ -503,22 +560,53 @@ pub(super) fn check_vaults(
         }
         // A device that says it has let the vault go holds no copy of this
         // epoch to re-key; one sealed it above this epoch may yet.
-        let holders = vault.holders();
-        let remaining_may_hold = old.devices.iter().any(|device| {
-            let id = device.enrolment.device_id();
-            let released = vault.current_holding(&id).is_some_and(|h| h.released);
-            !removed.contains(&id)
-                && ((holders.contains(&id) && !released)
-                    || vault.sealed_ahead.iter().any(|(ahead, _)| *ahead == id))
-        });
+        let remaining_may_hold = match counted {
+            Counted::Every => {
+                let holders = vault.holders();
+                old.devices.iter().any(|device| {
+                    let id = device.enrolment.device_id();
+                    let released = vault.current_holding(&id).is_some_and(|h| h.released);
+                    !removed.contains(&id)
+                        && ((holders.contains(&id) && !released)
+                            || vault.sealed_ahead.iter().any(|(ahead, _)| *ahead == id))
+                })
+            }
+            // A remaining device that says it holds the vault's secrets at
+            // any epoch counts too: the old identity key can sign an epoch
+            // no remaining device holds, and writing the vault off then
+            // would leave them publishing where the lost device reads.
+            Counted::OnlyRemaining(remaining) => {
+                vault
+                    .held_by(|sealer| remaining.contains(sealer))
+                    .iter()
+                    .any(|id| {
+                        remaining.contains(id)
+                            && !vault.current_holding(id).is_some_and(|h| h.released)
+                    })
+                    || vault.holdings.iter().any(|(holder, holding)| {
+                        remaining.contains(holder) && holding.has_secrets && !holding.released
+                    })
+            }
+        };
         if remaining_may_hold {
             return Err(RemovalRefused::AnotherDeviceMayHold(*vault_id));
         }
     }
-    let left_behind: Vec<VaultId> = unindexed
+    // Under Lost or Stolen, a vault only the removed devices (or devices no
+    // longer current) name drops out of the index unasked.
+    let named_by_counted = |vault: &UnindexedVault| match counted {
+        Counted::Every => true,
+        Counted::OnlyRemaining(remaining) => vault
+            .written_by
+            .iter()
+            .any(|writer| remaining.contains(writer)),
+    };
+    let left_behind: Vec<VaultId> = old
+        .unindexed
         .iter()
-        .filter(|vault| !given.contains(*vault))
-        .copied()
+        .filter(|vault| named_by_counted(vault))
+        .map(|vault| vault.vault_id)
+        .filter(|vault| !given.contains(vault))
         .collect();
     if !left_behind.is_empty() {
         return Err(RemovalRefused::VaultsUnindexed(left_behind));
@@ -526,7 +614,10 @@ pub(super) fn check_vaults(
     let not_handled: Vec<VaultId> = old
         .vaults
         .iter()
-        .filter(|v| removed.iter().any(|r| v.may_hold(r)) && !given.contains(&v.vault_id))
+        .filter(|v| {
+            (read == ReadCompleteness::MissedEntries || removed.iter().any(|r| v.may_hold(r)))
+                && !given.contains(&v.vault_id)
+        })
         .map(|v| v.vault_id)
         .collect();
     if !not_handled.is_empty() {

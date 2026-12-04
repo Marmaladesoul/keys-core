@@ -885,7 +885,7 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
         .transpose()?;
     let mut old = Fleet::open(dir)?;
     old.open_doc(&me).await?;
-    let old_read = old.read(&me).await?;
+    let (old_read, completeness) = old.read_noting_misses(&me).await?;
     let survivors = options
         .keep
         .iter()
@@ -898,7 +898,7 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     let held_before = held(dir)?;
     let mut to_rekey: BTreeSet<Vec<u8>> = old_read
         .succession
-        .vaults_to_rekey_when_lost(me.sync_keys.clone(), survivors.clone())?
+        .vaults_to_rekey_when_lost(me.sync_keys.clone(), survivors.clone(), completeness)?
         .into_iter()
         .collect();
     to_rekey.extend(held_before.iter().map(|vault| vault.vault_id.clone()));
@@ -936,6 +936,7 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
         new_ticket.into_bytes(),
         rekeyed,
         Vec::new(),
+        completeness,
     ) {
         Ok(plan) => plan,
         Err(error) => return refused(&me, &error).await,

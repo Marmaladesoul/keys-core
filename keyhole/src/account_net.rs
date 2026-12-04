@@ -261,14 +261,14 @@ impl FleetState {
                 ),
             }
         }
-        let mut input = self.kept.borrow().clone();
-        input.extend(found);
+        let kept = self.kept.borrow().clone();
         let read = read_fleet(
             fleet.identity.clone(),
             fleet.recovery.clone(),
             fleet.key.clone(),
             unhex(&fleet.doc)?,
-            input,
+            kept,
+            found,
         )?;
         self.kept.replace(read.kept.clone());
         Ok(read)

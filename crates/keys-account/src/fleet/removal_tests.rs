@@ -209,11 +209,23 @@ impl World {
     }
 
     fn read_old(&self, entries: &[FleetEntry]) -> FleetRead {
-        read_fleet(&self.anchor(), &self.old_key, &OLD_DOC, entries.to_vec())
+        read_fleet(
+            &self.anchor(),
+            &self.old_key,
+            &OLD_DOC,
+            Vec::new(),
+            entries.to_vec(),
+        )
     }
 
     fn read_new(&self, entries: &[FleetEntry]) -> FleetRead {
-        read_fleet(&self.anchor(), &self.new_key, &NEW_DOC, entries.to_vec())
+        read_fleet(
+            &self.anchor(),
+            &self.new_key,
+            &NEW_DOC,
+            Vec::new(),
+            entries.to_vec(),
+        )
     }
 
     fn secrets(
@@ -310,6 +322,53 @@ impl World {
             ));
         }
         entries
+    }
+
+    /// The old document with Bob's only enrolment copy under Carol's
+    /// author (as where Carol ran the last move), read once; then the
+    /// document once whoever has Carol replaced that copy and enrolled, with
+    /// the account identity key, a device of its own on Bob's endpoint and
+    /// author ids (it can't name Bob's device id with other keys: that needs
+    /// Bob's own signature): the first read, the document after, and the
+    /// squatting enrolment, which clashes with Bob's.
+    fn bob_squatted(&self) -> (FleetRead, Vec<FleetEntry>, DeviceEnrolment) {
+        let mut old = self.before();
+        let carols_copy = self.old(&self.carol, &FleetRecord::Enrolment(self.bob.enrolment));
+        old.retain(|e| !(e.author == self.bob.author && e.key == carols_copy.key));
+        old.push(carols_copy.clone());
+        let first = self.read_old(&old);
+        assert!(
+            first
+                .view
+                .devices
+                .iter()
+                .any(|d| d.enrolment == self.bob.enrolment)
+        );
+
+        let thief = DeviceKeys::generate().expect("rng");
+        let squatter = DeviceEnrolment::sign(
+            &self.account,
+            &EnrolmentRequest::sign(
+                &thief,
+                self.bob.enrolment.endpoint_id(),
+                self.bob.enrolment.author_id(),
+            ),
+        )
+        .expect("signs");
+        let mut after: Vec<FleetEntry> = old.into_iter().filter(|e| *e != carols_copy).collect();
+        after.push(self.old(&self.carol, &FleetRecord::Enrolment(squatter)));
+        (first, after, squatter)
+    }
+
+    /// `entries` read as a reader that kept `last`'s entries reads them.
+    fn read_old_after(&self, last: &FleetRead, entries: &[FleetEntry]) -> FleetRead {
+        read_fleet(
+            &self.anchor(),
+            &self.old_key,
+            &OLD_DOC,
+            last.kept.clone(),
+            entries.to_vec(),
+        )
     }
 
     fn remover(&self) -> Remover<'_> {
@@ -608,7 +667,14 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
     );
 
     // The new document, read under the key Bob opened.
-    let at_new = read_fleet(&w.anchor(), &followed.key, &NEW_DOC, new.clone()).view;
+    let at_new = read_fleet(
+        &w.anchor(),
+        &followed.key,
+        &NEW_DOC,
+        Vec::new(),
+        new.clone(),
+    )
+    .view;
     assert_eq!(at_new.epoch, Some(1));
     // It names the document it came from, which its devices keep serving.
     assert_eq!(at_new.previous, Some(OLD_DOC));
@@ -658,7 +724,7 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
         FleetRecord::Enrolment(e) if e.device_id() == w.carol.id()
     )));
     assert!(
-        read_fleet(&w.anchor(), &followed.key, &NEW_DOC, new)
+        read_fleet(&w.anchor(), &followed.key, &NEW_DOC, Vec::new(), new)
             .refused
             .iter()
             .all(|r| r.reason == FleetRefused::Removed)
@@ -1958,6 +2024,113 @@ fn the_remover_re_keys_only_a_vault_it_holds_and_stays_its_member() {
 }
 
 #[test]
+fn a_reader_keeps_the_enrolment_it_read_first_over_a_squatter() {
+    let w = World::new();
+    let (first, after, squatter) = w.bob_squatted();
+    // Read again and again, Bob is the device it first read, and the squatting
+    // enrolment is refused.
+    let mut last = first;
+    for _ in 0..2 {
+        let read = w.read_old_after(&last, &after);
+        assert!(
+            read.view
+                .devices
+                .iter()
+                .any(|d| d.enrolment == w.bob.enrolment)
+        );
+        assert!(!read.view.enrolled.contains(&squatter));
+        assert!(
+            read.refused
+                .iter()
+                .any(|r| r.reason == FleetRefused::Clashing)
+        );
+        last = read;
+    }
+    // A reader that never read the honest enrolment takes the squatter:
+    // nothing is left in the document to tell them apart.
+    let fresh = w.read_old(&after);
+    assert!(fresh.view.devices.iter().any(|d| d.enrolment == squatter));
+    // One that reads both at once, having kept neither, refuses both.
+    let mut both = after.clone();
+    both.push(w.old(&w.bob, &FleetRecord::Enrolment(w.bob.enrolment)));
+    let both = w.read_old(&both);
+    assert!(
+        !both
+            .view
+            .enrolled
+            .iter()
+            .any(|e| e.device_id() == w.bob.id())
+    );
+}
+
+#[test]
+fn a_tombstoned_throwaway_on_a_current_devices_ids_doesnt_unpin_it() {
+    let w = World::new();
+    let (first, after, squatter) = w.bob_squatted();
+    // The same key also enrols a throwaway device on Bob's author and
+    // endpoint, and tombstones it: a removed device's enrolment is kept
+    // to keep its ids spent, beside Bob's.
+    let throwaway = DeviceKeys::generate().expect("rng");
+    let spent = DeviceEnrolment::sign(
+        &w.account,
+        &EnrolmentRequest::sign(
+            &throwaway,
+            w.bob.enrolment.endpoint_id(),
+            w.bob.enrolment.author_id(),
+        ),
+    )
+    .expect("signs");
+    let mut document = after;
+    document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent)));
+    document.push(w.old(
+        &w.carol,
+        &FleetRecord::Tombstone(Tombstone::sign(&w.account, &spent.device_id()).expect("signs")),
+    ));
+    let mut last = first;
+    for _ in 0..3 {
+        let read = w.read_old_after(&last, &document);
+        assert!(
+            read.view
+                .devices
+                .iter()
+                .any(|d| d.enrolment == w.bob.enrolment)
+        );
+        assert!(!read.view.enrolled.contains(&squatter));
+        last = read;
+    }
+}
+
+#[test]
+fn a_removal_keeps_a_remaining_devices_enrolment_over_a_squatter() {
+    let w = World::new();
+    let (first, after, squatter) = w.bob_squatted();
+    // Two reads on: without the first kept, the clash would be gone and
+    // the squatting enrolment the only one.
+    let read = w.read_old_after(&w.read_old_after(&first, &after), &after);
+    let planned = plan_removal(
+        &read.view,
+        0,
+        &w.carol.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[w.rekeyed_shared()],
+        &[],
+        write_document,
+    )
+    .expect("plans");
+    let enrolments: Vec<&DeviceEnrolment> = planned
+        .new_doc
+        .iter()
+        .filter_map(|r| match r {
+            FleetRecord::Enrolment(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    assert!(enrolments.contains(&&w.bob.enrolment));
+    assert!(!enrolments.contains(&&squatter));
+}
+
+#[test]
 fn a_removal_waits_for_the_epoch_record_of_a_vault_its_read_names() {
     let w = World::new();
     let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, None);
@@ -2332,3 +2505,59 @@ fn sealed_account_keys_count_only_from_a_current_device_and_not_for_a_removed_on
 
 #[path = "lost_or_stolen_tests.rs"]
 mod lost_or_stolen_tests;
+
+#[test]
+fn a_removal_doesnt_carry_a_spent_enrolment_that_clashes_with_a_current_device() {
+    let w = World::new();
+    let (first, after, _) = w.bob_squatted();
+    // A throwaway on Bob's endpoint and author, tombstoned: its enrolment is
+    // spent, and a reader that kept Bob's still reads Bob.
+    let throwaway = DeviceKeys::generate().expect("rng");
+    let spent = DeviceEnrolment::sign(
+        &w.account,
+        &EnrolmentRequest::sign(
+            &throwaway,
+            w.bob.enrolment.endpoint_id(),
+            w.bob.enrolment.author_id(),
+        ),
+    )
+    .expect("signs");
+    let tombstone = Tombstone::sign(&w.account, &spent.device_id()).expect("signs");
+    let mut document = after;
+    document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent)));
+    document.push(w.old(&w.carol, &FleetRecord::Tombstone(tombstone)));
+    let read = w.read_old_after(&w.read_old_after(&first, &document), &document);
+    assert!(
+        read.view
+            .devices
+            .iter()
+            .any(|d| d.enrolment == w.bob.enrolment)
+    );
+    let planned = plan_removal(
+        &read.view,
+        0,
+        &w.carol.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[w.rekeyed_shared()],
+        &[],
+        write_document,
+    )
+    .expect("plans");
+    // The spent enrolment stays behind; its tombstone goes over.
+    assert!(!planned.new_doc.contains(&FleetRecord::Enrolment(spent)));
+    assert!(planned.new_doc.contains(&FleetRecord::Tombstone(tombstone)));
+    // Read with nothing kept, the new document has Bob current.
+    let entries: Vec<FleetEntry> = planned
+        .new_doc
+        .iter()
+        .map(|r| w.new_doc(&w.alice, r))
+        .collect();
+    let new = w.read_new(&entries);
+    assert!(
+        new.view
+            .devices
+            .iter()
+            .any(|d| d.enrolment == w.bob.enrolment)
+    );
+}

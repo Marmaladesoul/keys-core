@@ -1,7 +1,7 @@
 //! The account moving to a new fleet document over the fake network: a
-//! removal run by the core, the remaining devices following it, the client
-//! naming the move, the old document served while a device is still on it,
-//! and forgetting the account.
+//! removal or Lost or Stolen run by the core, the remaining devices
+//! following it, the client naming the move, the old document served while
+//! a device is still on it, and forgetting the account.
 
 mod common;
 
@@ -9,11 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common::{Account, Device, FakeNet, Peer, SETTLE, WAIT_LIMIT, config, fleet_key, lock, until};
-use keys_account::fleet::{DeviceInfo, FleetRecord};
+use keys_account::fleet::{DeviceInfo, FleetRecord, FleetRefused, RemovalRefused, Tombstone};
+use keys_pairing::AccountKeys;
 use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load};
 use keys_sync::{
-    AccountConfig, AccountPhase, DocId, FleetMove, RemoveDevice, RemoveDeviceError, VerbError,
+    AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, LostOrStolen,
+    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, RemoveDevice, RemoveDeviceError, VerbError,
 };
 
 /// Every device of an account running the core on one fleet document, each
@@ -112,6 +114,31 @@ impl Fleet {
             .remove_device(RemoveDevice {
                 removed: self.devices[target].id().0,
                 account: self.account.keys(),
+                vault_key: self.devices[by].vault_key(),
+                rekeyed: Vec::new(),
+                written_off: Vec::new(),
+            })
+            .await
+    }
+
+    /// Device `by` runs Lost or Stolen keeping `survivors`, replacing the
+    /// account's keys with `new_account`, with the recovery key or without,
+    /// and no vaults to re-key or write off.
+    async fn lost_or_stolen(
+        &self,
+        by: usize,
+        survivors: &[usize],
+        new_account: &Arc<AccountKeys>,
+        with_recovery: bool,
+    ) -> Result<FleetMove, RemoveDeviceError> {
+        self.peers[by]
+            .service
+            .lost_or_stolen(LostOrStolen {
+                survivors: survivors.iter().map(|&i| self.devices[i].id().0).collect(),
+                account: self.account.keys(),
+                new_account: Arc::clone(new_account),
+                recovery: with_recovery.then(|| self.account.recovery_secret()),
+                my_enrolment: self.devices[by].enrolment,
                 vault_key: self.devices[by].vault_key(),
                 rekeyed: Vec::new(),
                 written_off: Vec::new(),
@@ -709,4 +736,919 @@ async fn forgetting_the_account_brings_the_node_back_under_new_ids() {
         panic!("no state file");
     };
     assert!(state.fleet.is_none());
+}
+
+/// New keys for the test account, as a client makes and keeps them before
+/// Lost or Stolen.
+fn replaced(fleet: &Fleet) -> Arc<AccountKeys> {
+    Arc::new(fleet.account.keys().replaced().expect("rng"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
+    for with_recovery in [true, false] {
+        let net = FakeNet::default();
+        let fleet = Fleet::of(&net, 3).await;
+        let (a, b, c) = (&fleet.peers[0], &fleet.peers[1], &fleet.peers[2]);
+        let new_account = replaced(&fleet);
+        let new_identity = new_account.public_keys().identity;
+
+        let moved = fleet
+            .lost_or_stolen(0, &[1], &new_account, with_recovery)
+            .await
+            .expect("replaced");
+        assert_eq!(moved.epoch, 1);
+        assert_ne!(moved.doc, fleet.doc);
+        assert_eq!(moved.new_identity, Some(new_identity));
+        until("the move to wait in a's status", || {
+            waiting_move(a).is_some_and(|m| same_move(&m, &moved))
+        })
+        .await;
+        // The kept device follows to the same document and new identity.
+        until("b to follow", || {
+            waiting_move(b)
+                .is_some_and(|m| same_move(&m, &moved) && m.new_identity == moved.new_identity)
+        })
+        .await;
+        tokio::time::sleep(SETTLE).await;
+        assert!(waiting_move(c).is_none());
+
+        // Named with the new identity, the new document reads as its: two
+        // devices, the third removed, and the new account keys sealed to b.
+        let b_id = fleet.devices[1].id().0;
+        for peer in [a, b] {
+            peer.service
+                .set_account(Some(fleet.config_of(&moved)))
+                .await
+                .expect("named");
+            until("the new document to be read as the new identity's", || {
+                waiting_move(peer).is_none()
+                    && peer.service.account_status().read.is_some_and(|r| {
+                        r.view.doc_id == moved.doc.0
+                            && r.view.epoch == Some(1)
+                            && r.view.devices.len() == 2
+                            && r.view.is_removed(&fleet.devices[2].id().0)
+                            && r.view.sealed_account_keys.iter().any(|(_, sealed)| {
+                                sealed.member() == b_id && sealed.identity() == new_identity
+                            })
+                    })
+            })
+            .await;
+        }
+        for peer in [a, b] {
+            let record = fleet_record(peer).await;
+            assert_eq!((record.doc, record.accepted_epoch), (moved.doc, Some(1)));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_cut_short_finishes_on_the_same_new_document_when_asked_again() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, b) = (&fleet.peers[0], &fleet.peers[1]);
+    let new_account = replaced(&fleet);
+    let made = net.docs_made();
+    lock(&a.faults().fail_set_entry_in).insert(fleet.doc);
+    assert!(matches!(
+        fleet.lost_or_stolen(0, &[1], &new_account, true).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    assert!(waiting_move(a).is_none());
+    // A removal isn't the unfinished move, so it is refused meanwhile, and
+    // so is Lost or Stolen with other new keys.
+    assert!(matches!(
+        fleet.remove(0, 2).await,
+        Err(RemoveDeviceError::Verb(VerbError::MoveInFlight))
+    ));
+    assert!(matches!(
+        fleet.lost_or_stolen(0, &[1], &replaced(&fleet), true).await,
+        Err(RemoveDeviceError::Verb(VerbError::MoveInFlight))
+    ));
+
+    lock(&a.faults().fail_set_entry_in).clear();
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    let moved = loop {
+        match fleet.lost_or_stolen(0, &[1], &new_account, true).await {
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(SETTLE).await;
+            }
+            result => break result.expect("replaced"),
+        }
+    };
+    assert_eq!(net.docs_made(), made + 1);
+    assert_eq!(moved.new_identity, Some(new_account.public_keys().identity));
+    until("b to follow", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_under_another_devices_enrolment_is_refused() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    let made = net.docs_made();
+    let result = fleet.peers[0]
+        .service
+        .lost_or_stolen(LostOrStolen {
+            survivors: Vec::new(),
+            account: fleet.account.keys(),
+            new_account: replaced(&fleet),
+            recovery: Some(fleet.account.recovery_secret()),
+            my_enrolment: fleet.devices[1].enrolment,
+            vault_key: fleet.devices[0].vault_key(),
+            rekeyed: Vec::new(),
+            written_off: Vec::new(),
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(RemoveDeviceError::Verb(VerbError::NotEnrolled))
+    ));
+    assert_eq!(net.docs_made(), made);
+    assert!(waiting_move(&fleet.peers[0]).is_none());
+}
+
+/// Waits until `peer`'s latest read missed entries it couldn't fetch.
+async fn read_incomplete(peer: &Peer) {
+    until("a read that missed entries", || {
+        peer.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::Incomplete)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_survivor_removes_a_device_whose_last_write_it_never_fetched() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    let (a, c) = (&fleet.peers[0], &fleet.peers[1]);
+    // The device to remove writes once more, and nobody but it serves
+    // what it wrote.
+    net.stall_fetches_by(fleet.devices[1].author);
+    c.service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    read_incomplete(a).await;
+    let moved = fleet.remove_once_read(0, 1).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+/// Device `by` runs Lost or Stolen as [`Fleet::lost_or_stolen`] does, asking
+/// again while its reads aren't enough yet, as a client does.
+async fn lost_or_stolen_once_read(
+    fleet: &Fleet,
+    by: usize,
+    survivors: &[usize],
+    new_account: &Arc<AccountKeys>,
+) -> FleetMove {
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    loop {
+        match fleet.lost_or_stolen(by, survivors, new_account, true).await {
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(SETTLE).await;
+            }
+            result => return result.expect("replaced"),
+        }
+    }
+}
+
+/// Device `index` writes once more, and nobody but it serves what it wrote.
+async fn write_unserved(net: &FakeNet, fleet: &Fleet, index: usize) {
+    net.stall_fetches_by(fleet.devices[index].author);
+    fleet.peers[index]
+        .service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_runs_past_the_write_of_the_one_device_it_removes() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    write_unserved(&net, &fleet, 2).await;
+    read_incomplete(&fleet.peers[0]).await;
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_runs_past_the_writes_of_every_device_it_removes() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    write_unserved(&net, &fleet, 1).await;
+    write_unserved(&net, &fleet, 2).await;
+    read_incomplete(&fleet.peers[0]).await;
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[], &new_account).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_waits_for_a_survivors_unfetched_write() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    write_unserved(&net, &fleet, 1).await;
+    read_incomplete(&fleet.peers[0]).await;
+    let new_account = replaced(&fleet);
+    // Keeping the device whose write it never fetched, it waits.
+    for _ in 0..3 {
+        assert!(matches!(
+            fleet.lost_or_stolen(0, &[1], &new_account, true).await,
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+        ));
+        tokio::time::sleep(SETTLE).await;
+    }
+    net.unstall_fetches_by(fleet.devices[1].author);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_keeps_a_survivor_the_old_identity_key_squatted_the_endpoint_of() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let a = &fleet.peers[0];
+    // Whoever has the lost device enrols a device of its own on a
+    // survivor's endpoint id; the reader kept the honest one.
+    let squatter = fleet.account.squatting_enrolment(&fleet.devices[1]);
+    fleet.peers[2]
+        .service
+        .write_fleet(FleetRecord::Enrolment(squatter))
+        .await
+        .expect("enrolment");
+    until("a to refuse the squatting enrolment", || {
+        a.service.account_status().read.is_some_and(|r| {
+            r.refused
+                .iter()
+                .any(|refusal| refusal.reason == FleetRefused::Clashing)
+        })
+    })
+    .await;
+    let read = a.service.account_status().read.expect("read");
+    assert!(
+        read.view
+            .devices
+            .iter()
+            .any(|d| d.enrolment == fleet.devices[1].enrolment)
+    );
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_keeping_a_tombstoned_survivor_runs_past_a_flood() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    let (a, lost) = (&fleet.peers[0], &fleet.peers[1]);
+    // A survivor that has written nothing under its own author: the lost
+    // device enrolled it. Whoever has the lost device then tombstones it
+    // with the old identity key, which leaves it no listing of its own, and
+    // floods the listing of every other writer.
+    let survivor = fleet.account.device();
+    lost.service
+        .write_fleet(FleetRecord::Enrolment(survivor.enrolment))
+        .await
+        .expect("enrolment");
+    until("a to read the survivor", || {
+        a.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.devices.len() == 3)
+    })
+    .await;
+    lost.service
+        .write_fleet(FleetRecord::Tombstone(
+            Tombstone::sign(&fleet.account.keys(), &survivor.id().0).expect("signs"),
+        ))
+        .await
+        .expect("tombstone");
+    until("a to read the survivor removed", || {
+        a.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.devices.len() == 2)
+    })
+    .await;
+    net.flood(
+        fleet.doc,
+        keys_sync::AuthorId([9; 32]),
+        MAX_FLEET_ENTRIES + 1,
+    );
+    until("a read past the cap", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    })
+    .await;
+    let new_account = replaced(&fleet);
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    let moved = loop {
+        let asked = a
+            .service
+            .lost_or_stolen(LostOrStolen {
+                survivors: vec![survivor.id().0],
+                account: fleet.account.keys(),
+                new_account: Arc::clone(&new_account),
+                recovery: Some(fleet.account.recovery_secret()),
+                my_enrolment: fleet.devices[0].enrolment,
+                vault_key: fleet.devices[0].vault_key(),
+                rekeyed: Vec::new(),
+                written_off: Vec::new(),
+            })
+            .await;
+        match asked {
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(SETTLE).await;
+            }
+            result => break result.expect("replaced"),
+        }
+    };
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_from_a_read_missing_entries_rekeys_every_vault() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    // A vault in the account's index that no device holds.
+    let vault: keys_account::fleet::VaultId = std::array::from_fn(|_| 7);
+    fleet.peers[0]
+        .service
+        .write_fleet(FleetRecord::VaultEpoch(fleet.account.vault_epoch(
+            vault,
+            DocId([8; 32]),
+            1,
+        )))
+        .await
+        .expect("indexed");
+    until("the vault to be indexed", || {
+        fleet.peers[0]
+            .service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.vaults.iter().any(|v| v.vault_id == vault))
+    })
+    .await;
+    write_unserved(&net, &fleet, 2).await;
+    read_incomplete(&fleet.peers[0]).await;
+    let new_account = replaced(&fleet);
+    // The missed entries may say a removed device holds it.
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    let refused = loop {
+        match fleet.lost_or_stolen(0, &[1], &new_account, true).await {
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(SETTLE).await;
+            }
+            result => break result.expect_err("refused"),
+        }
+    };
+    assert!(
+        matches!(
+            &refused,
+            RemoveDeviceError::Refused(RemovalRefused::VaultsNotRekeyed(vaults)) if vaults == &[vault]
+        ),
+        "{refused:?}"
+    );
+    // Written off by name, nobody remaining holding it, it goes ahead.
+    let moved = fleet.peers[0]
+        .service
+        .lost_or_stolen(LostOrStolen {
+            survivors: vec![fleet.devices[1].id().0],
+            account: fleet.account.keys(),
+            new_account: Arc::clone(&new_account),
+            recovery: Some(fleet.account.recovery_secret()),
+            my_enrolment: fleet.devices[0].enrolment,
+            vault_key: fleet.devices[0].vault_key(),
+            rekeyed: Vec::new(),
+            written_off: vec![vault],
+        })
+        .await
+        .expect("replaced");
+    assert_eq!(moved.epoch, 1);
+}
+
+/// Waits until `peer` has read a successor with device `removed` removed,
+/// so whether it follows is decided.
+async fn read_successor_removing(peer: &Peer, removed: &Device) {
+    let removed = removed.id().0;
+    until("a read naming a successor", || {
+        peer.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.successor.is_some() && r.view.is_removed(&removed))
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_waits_for_a_removed_devices_write_under_a_plain_removal() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let b = &fleet.peers[1];
+    write_unserved(&net, &fleet, 2).await;
+    read_incomplete(b).await;
+    let moved = fleet.remove_once_read(0, 2).await;
+    read_successor_removing(b, &fleet.devices[2]).await;
+    assert!(
+        waiting_move(b).is_none(),
+        "b followed a read missing c's write"
+    );
+    net.unstall_fetches_by(fleet.devices[2].author);
+    until("b to follow", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_follows_a_recovery_signed_replacement_past_a_removed_devices_write() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let b = &fleet.peers[1];
+    write_unserved(&net, &fleet, 2).await;
+    read_incomplete(b).await;
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
+    until("b to follow", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_is_not_taken_past_an_unfetched_replacement_by_an_old_key_successor() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (b, x) = (&fleet.peers[1], &fleet.peers[2]);
+    // b and x read nothing while a runs Lost or Stolen with the recovery key.
+    b.faults().hang_list_all.store(true, Ordering::SeqCst);
+    x.faults().hang_list_all.store(true, Ordering::SeqCst);
+    tokio::time::sleep(SETTLE).await;
+    let new_account = replaced(&fleet);
+    let honest = fleet
+        .lost_or_stolen(0, &[1], &new_account, true)
+        .await
+        .expect("replaced");
+    // a's writes are listed, but nobody serves their content.
+    net.stall_fetches_by(fleet.devices[0].author);
+    b.faults().hang_list_all.store(false, Ordering::SeqCst);
+    x.faults().hang_list_all.store(false, Ordering::SeqCst);
+    read_incomplete(b).await;
+    // x, holding the old identity key, removes a, tombstoning it.
+    let thief = fleet.remove_once_read(2, 0).await;
+    assert!(!same_move(&thief, &honest));
+    read_successor_removing(b, &fleet.devices[0]).await;
+    assert!(
+        waiting_move(b).is_none(),
+        "b followed the old key's successor past a's unfetched replacement"
+    );
+    // Once a's replacement reaches b, it outranks the old key's successor.
+    net.unstall_fetches_by(fleet.devices[0].author);
+    until("b to follow the replacement", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &honest))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_waits_for_a_remaining_devices_write_it_never_fetched() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, b) = (&fleet.peers[0], &fleet.peers[1]);
+    // A device that remains writes, and its write can't be fetched.
+    net.stall_fetches_by(fleet.devices[1].author);
+    b.service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    read_incomplete(a).await;
+    assert!(matches!(
+        fleet.remove(0, 2).await,
+        Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+    ));
+    // Nor does Lost or Stolen keeping that device run past it.
+    assert!(matches!(
+        fleet.lost_or_stolen(0, &[1], &replaced(&fleet), true).await,
+        Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_under_account_keys_already_replaced_is_refused() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let b = &fleet.peers[1];
+    let moved = fleet
+        .lost_or_stolen(0, &[1], &replaced(&fleet), true)
+        .await
+        .expect("replaced");
+    until("b to follow", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved))
+    })
+    .await;
+    b.service
+        .set_account(Some(fleet.config_of(&moved)))
+        .await
+        .expect("named");
+    let made = net.docs_made();
+    // b names the new identity but still holds the old account keys and
+    // the enrolment they signed.
+    for with_recovery in [true, false] {
+        let result = b
+            .service
+            .lost_or_stolen(LostOrStolen {
+                survivors: vec![fleet.devices[0].id().0],
+                account: fleet.account.keys(),
+                new_account: replaced(&fleet),
+                recovery: with_recovery.then(|| fleet.account.recovery_secret()),
+                my_enrolment: fleet.devices[1].enrolment,
+                vault_key: fleet.devices[1].vault_key(),
+                rekeyed: Vec::new(),
+                written_off: Vec::new(),
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(RemoveDeviceError::Refused(
+                keys_account::fleet::RemovalRefused::NotTheAccount
+            ))
+        ));
+    }
+    assert_eq!(net.docs_made(), made);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_short_replacement_finishes_only_as_planned() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let a = &fleet.peers[0];
+    let new_account = replaced(&fleet);
+    lock(&a.faults().fail_set_entry_in).insert(fleet.doc);
+    assert!(matches!(
+        fleet.lost_or_stolen(0, &[1, 2], &new_account, true).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    lock(&a.faults().fail_set_entry_in).clear();
+    // The same new keys keeping other devices, or under the other
+    // authority, are another move.
+    for (survivors, with_recovery) in [(&[][..], true), (&[1, 2][..], false)] {
+        assert!(matches!(
+            fleet
+                .lost_or_stolen(0, survivors, &new_account, with_recovery)
+                .await,
+            Err(RemoveDeviceError::Verb(VerbError::MoveInFlight))
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    let moved = loop {
+        match fleet.lost_or_stolen(0, &[1, 2], &new_account, true).await {
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(SETTLE).await;
+            }
+            result => break result.expect("replaced"),
+        }
+    };
+    a.service
+        .set_account(Some(fleet.config_of(&moved)))
+        .await
+        .expect("named");
+    until("the new document to keep both devices asked for", || {
+        a.service.account_status().read.is_some_and(|r| {
+            r.view.doc_id == moved.doc.0 && r.view.epoch == Some(1) && r.view.devices.len() == 3
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_short_removal_writing_off_other_vaults_is_another_move() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let a = &fleet.peers[0];
+    lock(&a.faults().fail_set_entry_in).insert(fleet.doc);
+    assert!(matches!(
+        fleet.remove(0, 2).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    lock(&a.faults().fail_set_entry_in).clear();
+    let written_off: keys_account::fleet::VaultId = std::array::from_fn(|_| 7);
+    let result = a
+        .service
+        .remove_device(RemoveDevice {
+            removed: fleet.devices[2].id().0,
+            account: fleet.account.keys(),
+            vault_key: fleet.devices[0].vault_key(),
+            rekeyed: Vec::new(),
+            written_off: vec![written_off],
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(RemoveDeviceError::Verb(VerbError::MoveInFlight))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_short_removal_finishes_past_the_removed_devices_unfetched_write() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, c) = (&fleet.peers[0], &fleet.peers[2]);
+    let made = net.docs_made();
+    lock(&a.faults().fail_set_entry_in).insert(fleet.doc);
+    assert!(matches!(
+        fleet.remove(0, 2).await,
+        Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+    ));
+    lock(&a.faults().fail_set_entry_in).clear();
+    // The device being removed writes once more, and nobody but it serves
+    // what it wrote.
+    net.stall_fetches_by(fleet.devices[2].author);
+    c.service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    read_incomplete(a).await;
+    let moved = fleet.remove_once_read(0, 2).await;
+    assert_eq!(moved.epoch, 1);
+    assert_eq!(net.docs_made(), made + 1);
+}
+
+/// A writer no enrolment names, whose content nobody serves.
+fn unbound_writer(net: &FakeNet, fleet: &Fleet) -> keys_sync::AuthorId {
+    let unbound = keys_sync::AuthorId([9; 32]);
+    net.stall_fetches_by(unbound);
+    net.write(fleet.doc, unbound, &[7; 32], vec![1, 2, 3]);
+    unbound
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unserved_entry_under_an_unbound_writer_holds_no_move_off() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    // A write-ticket holder (whoever has the device to remove among them)
+    // writes under an author no enrolment names, and never serves it.
+    unbound_writer(&net, &fleet);
+    read_incomplete(&fleet.peers[0]).await;
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[], &new_account).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_runs_past_an_unbound_writers_flood_and_a_removal_waits() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    let a = &fleet.peers[0];
+    net.flood(
+        fleet.doc,
+        keys_sync::AuthorId([9; 32]),
+        MAX_FLEET_ENTRIES + 1,
+    );
+    until("a read past the cap", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    })
+    .await;
+    // A removal doesn't stand against whoever can write: it waits.
+    for _ in 0..3 {
+        assert!(matches!(
+            fleet.remove(0, 1).await,
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+        ));
+        tokio::time::sleep(SETTLE).await;
+    }
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[], &new_account).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_runs_past_the_removed_devices_flood_of_its_own() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    let a = &fleet.peers[0];
+    net.flood(
+        fleet.doc,
+        fleet.devices[1].author,
+        MAX_ENTRIES_PER_KNOWN_WRITER + 1,
+    );
+    until("a read past the cap", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    })
+    .await;
+    let moved = fleet.remove_once_read(0, 1).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remaining_devices_flood_of_its_own_holds_a_removal_off() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let a = &fleet.peers[0];
+    net.flood(
+        fleet.doc,
+        fleet.devices[1].author,
+        MAX_ENTRIES_PER_KNOWN_WRITER + 1,
+    );
+    until("a read past the cap", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    })
+    .await;
+    let made = net.docs_made();
+    for _ in 0..3 {
+        assert!(matches!(
+            fleet.remove(0, 2).await,
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+        ));
+        tokio::time::sleep(SETTLE).await;
+    }
+    assert_eq!(net.docs_made(), made);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unserved_entry_under_an_unbound_writer_holds_a_removal_off() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    unbound_writer(&net, &fleet);
+    read_incomplete(&fleet.peers[0]).await;
+    let made = net.docs_made();
+    for _ in 0..3 {
+        assert!(matches!(
+            fleet.remove(0, 1).await,
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+        ));
+        tokio::time::sleep(SETTLE).await;
+    }
+    assert_eq!(net.docs_made(), made);
+}
+
+/// A device that joins the account's fleet document and writes its own
+/// enrolment, which nobody but it serves: the others never read it.
+async fn join_unread(net: &FakeNet, fleet: &Fleet) -> Arc<Device> {
+    let device = fleet.account.device();
+    let peer = Peer::start(net, &device);
+    peer.service.set_desired(Vec::new()).await.expect("desired");
+    let ticket = fleet.peers[0].service.share_fleet().await.expect("ticket");
+    assert_eq!(peer.service.join_fleet(ticket).await, Ok(fleet.doc));
+    peer.service
+        .set_account(Some(config(&fleet.account, &fleet.key, fleet.doc)))
+        .await
+        .expect("account");
+    net.stall_fetches_by(device.author);
+    peer.service
+        .write_fleet(FleetRecord::Enrolment(device.enrolment))
+        .await
+        .expect("enrolment");
+    device
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_waits_for_a_device_whose_enrolment_it_never_read() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    join_unread(&net, &fleet).await;
+    read_incomplete(&fleet.peers[0]).await;
+    let made = net.docs_made();
+    for _ in 0..3 {
+        assert!(matches!(
+            fleet.remove(0, 2).await,
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+        ));
+        tokio::time::sleep(SETTLE).await;
+    }
+    assert_eq!(net.docs_made(), made);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_keeping_a_device_whose_enrolment_it_never_read_is_refused() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    let unread = join_unread(&net, &fleet).await;
+    read_incomplete(&fleet.peers[0]).await;
+    let new_account = replaced(&fleet);
+    let result = fleet.peers[0]
+        .service
+        .lost_or_stolen(LostOrStolen {
+            survivors: vec![unread.id().0],
+            account: fleet.account.keys(),
+            new_account,
+            recovery: Some(fleet.account.recovery_secret()),
+            my_enrolment: fleet.devices[0].enrolment,
+            vault_key: fleet.devices[0].vault_key(),
+            rekeyed: Vec::new(),
+            written_off: Vec::new(),
+        })
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(RemoveDeviceError::Refused(
+                RemovalRefused::SurvivorNotEnrolled(_)
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_runs_past_a_device_the_old_identity_key_enrolled() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 2).await;
+    // Whoever has the lost device enrols one of its own with the account
+    // key it holds, and never serves what it writes.
+    let extra = fleet.account.device();
+    fleet.peers[1]
+        .service
+        .write_fleet(FleetRecord::Enrolment(extra.enrolment))
+        .await
+        .expect("enrolment");
+    until("a to read the extra device", || {
+        fleet.peers[0]
+            .service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.devices.len() == 3)
+    })
+    .await;
+    net.stall_fetches_by(extra.author);
+    net.write(fleet.doc, extra.author, &[7; 32], vec![1, 2, 3]);
+    read_incomplete(&fleet.peers[0]).await;
+    // A removal of the lost device waits for the extra one, which it
+    // leaves in place; Lost or Stolen keeping nobody doesn't.
+    assert!(matches!(
+        fleet.remove(0, 1).await,
+        Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+    ));
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[], &new_account).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_of_a_recovery_signed_replacement_isnt_held_by_a_device_enrolled_after_it() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (b, c) = (&fleet.peers[1], &fleet.peers[2]);
+    // c, the lost device, reads nothing of the move until it has written,
+    // and b reads nothing until then either.
+    c.faults().hang_list_all.store(true, Ordering::SeqCst);
+    b.faults().hang_list_all.store(true, Ordering::SeqCst);
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
+    // With the old identity key it enrols another device in the old
+    // document, which nothing tombstones, and writes under that device's
+    // author what nobody serves.
+    let extra = fleet.account.device();
+    c.service
+        .write_fleet(FleetRecord::Enrolment(extra.enrolment))
+        .await
+        .expect("enrolment");
+    net.stall_fetches_by(extra.author);
+    net.write(fleet.doc, extra.author, &[7; 32], vec![1, 2, 3]);
+    b.faults().hang_list_all.store(false, Ordering::SeqCst);
+    until(
+        "b to read the replacement with the extra device current",
+        || {
+            b.service.account_status().read.is_some_and(|r| {
+                r.view.replacing.is_some()
+                    && r.view
+                        .devices
+                        .iter()
+                        .any(|d| d.enrolment.device_id() == extra.id().0)
+            })
+        },
+    )
+    .await;
+    until("b to follow the replacement", || {
+        waiting_move(b).is_some_and(|m| same_move(&m, &moved))
+    })
+    .await;
 }

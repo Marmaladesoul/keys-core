@@ -20,10 +20,10 @@ use keys_account::fleet::{
     EpochBinding, FleetRecord, IndexRefused, RemovalRefused, VaultId as FleetVaultId, VaultSecrets,
 };
 use keys_sync::{
-    AccountProblem, AuthorId, DocId, IndexVault, IndexVaultError, IndexedVault, PublishStatus,
-    RekeyProofMessage, RekeyRefused, RekeyedVault, RekeyedVaultInput, RemoveDevice,
-    RemoveDeviceError, TakePart, Transport, TransportError, Tunables, VaultId, VaultSyncWanted,
-    VerbError,
+    AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexVault, IndexVaultError,
+    IndexedVault, LostOrStolen, PublishStatus, RekeyProofMessage, RekeyRefused, RekeyedVault,
+    RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, TransportError,
+    Tunables, VaultId, VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -946,4 +946,224 @@ fn sealed_to(peer: &Peer, fleet_vault: FleetVaultId, count: usize) -> bool {
             .find(|member| member.device_id == peer.device.id().0)
             .is_some_and(|member| member.sealed.len() == count)
     })
+}
+
+/// Lost or Stolen run by `by` on the pair's account, keeping `survivors`,
+/// re-keying `rekeyed` (each with its members) under the new keyfile key and
+/// writing off `written_off`, with the recovery code.
+fn lost_or_stolen(
+    p: &Pair,
+    by: &Peer,
+    survivors: Vec<[u8; 32]>,
+    new_account: &Arc<keys_pairing::AccountKeys>,
+    rekeyed: Vec<(FleetVaultId, Vec<[u8; 32]>)>,
+    written_off: Vec<FleetVaultId>,
+) -> LostOrStolen {
+    LostOrStolen {
+        survivors,
+        account: p.account.keys(),
+        new_account: Arc::clone(new_account),
+        recovery: Some(p.account.recovery_secret()),
+        my_enrolment: by.device.enrolment,
+        vault_key: by.device.vault_key(),
+        rekeyed: rekeyed
+            .into_iter()
+            .map(|(vault_id, members)| RekeyedVaultInput {
+                vault_id,
+                keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+                members,
+            })
+            .collect(),
+        written_off,
+    }
+}
+
+/// The account as a client names it after `moved`, a Lost or Stolen move.
+fn named_after(p: &Pair, moved: &FleetMove) -> AccountConfig {
+    AccountConfig {
+        identity: moved.new_identity.expect("new identity"),
+        ..config(&p.account, &moved.fleet_key, moved.doc)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_rekeys_a_vault_the_runner_and_a_survivor_take_up() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
+    // The lost device holds nothing of the vault.
+    let (_lost, c) = third_device(&net, &p).await;
+    let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
+    let (a_id, b_id) = (p.da.id().0, p.db.id().0);
+    let moved = once_read(|| {
+        p.a.service.lost_or_stolen(lost_or_stolen(
+            &p,
+            &p.a,
+            vec![b_id],
+            &new_account,
+            vec![(fv, vec![a_id, b_id])],
+            vec![],
+        ))
+    })
+    .await
+    .expect("replaced");
+    until("b to follow", || {
+        p.b.service.account_status().moved.is_some()
+    })
+    .await;
+    for peer in [&p.a, &p.b] {
+        peer.service
+            .set_account(Some(named_after(&p, &moved)))
+            .await
+            .expect("named");
+    }
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        c.service.account_status().moved.is_none(),
+        "c follows nothing"
+    );
+    // Each takes the re-key up and takes part under the new identity, before
+    // its client has stored the new account keys.
+    for peer in [&p.a, &p.b] {
+        until("moved on", || {
+            peer.status(&v).publish == PublishStatus::MovedOn
+        })
+        .await;
+        let opened = once_read(|| peer.service.rekeyed_keyfile(rekeyed(peer, &v)))
+            .await
+            .expect("opened");
+        assert_eq!(*opened, NEW_KEYFILE_KEY);
+        *peer.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+        let new_doc = once_read(|| peer.service.take_up_rekey(rekeyed(peer, &v)))
+            .await
+            .expect("taken up");
+        assert_ne!(new_doc, old_doc);
+        naming(peer, &v, new_doc, fv).await;
+        let taken = once_read(|| {
+            peer.service.take_part(TakePart {
+                vault_key: peer.device.vault_key(),
+            })
+        })
+        .await
+        .expect("taken");
+        assert!(taken.indexed.contains(&IndexedVault {
+            vault: v.clone(),
+            fleet_vault: fv,
+        }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_is_run_from_a_survivor_that_holds_a_vault_the_runner_doesnt() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_old_doc, fv) = indexed_on_both(&p, &v).await;
+    // A is the lost device, B the survivor holding the vault with it, and C
+    // a survivor that holds no vault.
+    let (dc, c) = third_device(&net, &p).await;
+    let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
+    let (b_id, c_id) = (p.db.id().0, dc.id().0);
+    until("c to read the vault with both members", || {
+        indexed(&c, fv).is_some_and(|vault| vault.holders().len() == 2)
+    })
+    .await;
+    // From C the vault can't be re-keyed (C can't prove the move), written
+    // off (B may hold it) or left out.
+    let rekeying = once_read(|| {
+        c.service.lost_or_stolen(lost_or_stolen(
+            &p,
+            &c,
+            vec![b_id],
+            &new_account,
+            vec![(fv, vec![c_id, b_id])],
+            vec![],
+        ))
+    })
+    .await;
+    assert!(matches!(
+        rekeying,
+        Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fv
+    ));
+    let writing_off = once_read(|| {
+        c.service.lost_or_stolen(lost_or_stolen(
+            &p,
+            &c,
+            vec![b_id],
+            &new_account,
+            vec![],
+            vec![fv],
+        ))
+    })
+    .await;
+    assert!(matches!(
+        writing_off,
+        Err(RemoveDeviceError::Refused(RemovalRefused::AnotherDeviceMayHold(id))) if id == fv
+    ));
+    let neither = once_read(|| {
+        c.service.lost_or_stolen(lost_or_stolen(
+            &p,
+            &c,
+            vec![b_id],
+            &new_account,
+            vec![],
+            vec![],
+        ))
+    })
+    .await;
+    assert!(matches!(
+        neither,
+        Err(RemoveDeviceError::Refused(
+            RemovalRefused::VaultsNotRekeyed(_)
+        ))
+    ));
+    // B, which holds it, runs it instead.
+    once_read(|| {
+        p.b.service.lost_or_stolen(lost_or_stolen(
+            &p,
+            &p.b,
+            vec![c_id],
+            &new_account,
+            vec![(fv, vec![b_id])],
+            vec![],
+        ))
+    })
+    .await
+    .expect("replaced from b");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_wont_write_off_a_vault_survivors_hold_below_an_epoch_the_old_key_signed() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_old_doc, fv) = indexed_on_both(&p, &v).await;
+    // The lost device, which never synced the vault, moves it with the old
+    // identity key alone to a document nobody syncs it on.
+    let (_lost, c) = third_device(&net, &p).await;
+    rekey_by(&c, &p, fv, &[], MoveProof::Unproven).await;
+    until("a to read the epoch the old key signed", || {
+        indexed(&p.a, fv).is_some_and(|vault| vault.epoch == 2)
+    })
+    .await;
+    let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
+    let b_id = p.db.id().0;
+    // A and B still sync it on the document before: written off, they'd go
+    // on publishing where the lost device reads.
+    let written_off = once_read(|| {
+        p.a.service.lost_or_stolen(lost_or_stolen(
+            &p,
+            &p.a,
+            vec![b_id],
+            &new_account,
+            vec![],
+            vec![fv],
+        ))
+    })
+    .await;
+    assert!(matches!(
+        written_off,
+        Err(RemoveDeviceError::Refused(RemovalRefused::AnotherDeviceMayHold(id))) if id == fv
+    ));
 }

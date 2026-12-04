@@ -39,6 +39,22 @@
 //! each vault this device holds that it isn't yet a member of in the new
 //! document, as after any move.
 //!
+//! **Lost or Stolen** ([`SyncService::lost_or_stolen`]) runs the same way:
+//! the vaults to re-key come from
+//! [`crate::removal::FleetSuccession::vaults_to_rekey_when_lost`], and the
+//! client makes the new account keys
+//! ([`crate::account::PairingAccountKeys::replaced`]) and keeps them before
+//! calling. The move carries the new identity: name the account with it,
+//! then store it and the new account keys in place of the old ones.
+//!
+//! **Following a key replacement** works as any follow, locked or not; the
+//! move names the new identity. Once the app is unlocked, the replacement
+//! account keys sealed to this device are in the new document's read
+//! ([`crate::removal::FleetSuccession::take_up_account_keys`] on the
+//! account status's read, once it is of the new document): store them in
+//! place of the old account keys. Until then this device syncs but can't
+//! act as the account (add a device, remove one).
+//!
 //! **Forgetting.** [`SyncService::forget_account`] gives the node new ids, as
 //! a removed device's stay spent: the client then deletes the account's keys
 //! and this device's sync keys, as it does to leave an account.
@@ -267,8 +283,10 @@ impl SyncService {
     ///
     /// On `Ok` the removal is done; name the move, then store it
     /// ([`SyncService::set_account`]), as for any move. On an error nothing
-    /// has changed for the client: asking again to remove the same device
-    /// finishes the same removal once its new document was written.
+    /// has changed for the client: within this run, asking again to remove
+    /// the same device with the same vaults finishes the same removal once
+    /// its new document was written (see
+    /// [`keys_sync::SyncService::remove_device`] for a restart).
     ///
     /// # Errors
     /// [`SyncVerbError::RemovalRefused`] with the reason (nothing written
@@ -276,7 +294,8 @@ impl SyncService {
     /// [`SyncVerbError::KeyfileUnreadable`];
     /// [`SyncVerbError::MoveInFlight`] while a removal runs or a move
     /// waits to be named; [`SyncVerbError::FleetUnread`] before the fleet
-    /// has been read in full, or since this device's latest fleet write
+    /// has been read in full (a move removing exactly one device may miss
+    /// that device's entries), or since this device's latest fleet write
     /// (ask again); [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::Superseded`],
     /// [`SyncVerbError::NodeUnavailable`], [`SyncVerbError::Unsealable`],
@@ -309,6 +328,109 @@ impl SyncService {
                 .collect::<Result<_, _>>()?,
         };
         Ok(self.inner.remove_device(request).await?.into())
+    }
+
+    /// Lost or Stolen: removes every device but `survivors` (device ids the
+    /// user chose; this device remains whether named or not) and replaces
+    /// the account's keys (`account`) with `new_account` (from
+    /// [`PairingAccountKeys::replaced`], kept by the client before calling),
+    /// under the recovery key from `recovery_code`, which the user typed, or
+    /// for a user without it (`None`) under the key being replaced. This
+    /// device names itself by `my_enrolment`, the enrolment it stored when
+    /// it paired. `rekeyed` and `written_off` as for
+    /// [`Self::remove_device`], from
+    /// [`crate::removal::FleetSuccession::vaults_to_rekey_when_lost`]. The
+    /// service may run from a read that missed entries of devices it
+    /// removes; it then needs every indexed vault re-keyed or written off,
+    /// and refuses with [`SyncRemovalRefused::VaultsNotRekeyed`] naming the
+    /// ones not given: re-key (or write off) those as well and ask again.
+    /// A user-present act: `my_key` is this device's vault key.
+    ///
+    /// This device re-keys only vaults it syncs on the document the account
+    /// indexes them at, and can't write off one a device that remains may
+    /// hold. So a vault the removed devices may hold that this device
+    /// doesn't sync, but another device that remains does, is refused
+    /// either way: offer to switch its sync on here and ask again once this
+    /// device holds it, or to run Lost or Stolen from that other device.
+    ///
+    /// On `Ok` the move carries the new identity: name it
+    /// ([`SyncService::set_account`] with the new identity, the move's key
+    /// and document), then store it and `new_account` in place of the old.
+    /// On an error nothing has changed for the client: within this run,
+    /// asking again with the same `new_account`, `survivors`, authority and
+    /// vaults finishes the same replacement once its new document was
+    /// written (see [`keys_sync::SyncService::lost_or_stolen`] for a
+    /// restart).
+    ///
+    /// # Errors
+    /// As [`Self::remove_device`];
+    /// [`SyncVerbError::RemovalRefused`] with
+    /// [`SyncRemovalRefused::NotTheRecoveryKey`] if `recovery_code` doesn't
+    /// read as a recovery code or isn't this account's (check it first with
+    /// [`PairingAccountKeys::check_recovery_code`] to tell the two apart);
+    /// [`SyncRemovalRefused::NotTheAccount`] if `account` isn't the account
+    /// as named; [`SyncRemovalRefused::NotHeldByRemover`] for a re-keyed
+    /// vault this device doesn't sync there, and
+    /// [`SyncRemovalRefused::AnotherDeviceMayHold`] for a written-off one a
+    /// device that remains may hold (see above);
+    /// [`SyncVerbError::NotEnrolled`] if `my_enrolment` isn't this device's
+    /// under `account`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lost_or_stolen(
+        &self,
+        survivors: Vec<Vec<u8>>,
+        account: Arc<PairingAccountKeys>,
+        new_account: Arc<PairingAccountKeys>,
+        recovery_code: Option<String>,
+        my_enrolment: Vec<u8>,
+        my_key: Arc<DeviceVaultKey>,
+        rekeyed: Vec<SyncRekeyedVault>,
+        written_off: Vec<Vec<u8>>,
+    ) -> Result<SyncFleetMove, SyncVerbError> {
+        let recovery = recovery_code
+            .map(|code| {
+                let code = zeroize::Zeroizing::new(code);
+                keys_account::check_recovery_code(&code, &account.inner.recovery_public_key())
+                    .map(Arc::new)
+                    .map_err(|_| SyncVerbError::RemovalRefused {
+                        reason: SyncRemovalRefused::NotTheRecoveryKey,
+                    })
+            })
+            .transpose()?;
+        // Whether it is this device's is the service's to check.
+        let my_enrolment = keys_account::DeviceEnrolment::open(
+            &my_enrolment,
+            &account.inner.identity_public_key(),
+        )
+        .map_err(|_| SyncVerbError::NotEnrolled)?;
+        let request = ks::LostOrStolen {
+            survivors: survivors
+                .iter()
+                .map(|id| {
+                    key32(id).map_err(|_| SyncVerbError::InvalidId {
+                        kind: SyncIdKind::Device,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            account: Arc::clone(&account.inner),
+            new_account: Arc::clone(&new_account.inner),
+            recovery,
+            my_enrolment,
+            vault_key: my_key.shared(),
+            rekeyed: rekeyed
+                .into_iter()
+                .map(SyncRekeyedVault::into_sync)
+                .collect::<Result<_, _>>()?,
+            written_off: written_off
+                .iter()
+                .map(|id| {
+                    vault_id(id).map_err(|_| SyncVerbError::InvalidId {
+                        kind: SyncIdKind::Vault,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(self.inner.lost_or_stolen(request).await?.into())
     }
 
     /// Forgets the account on this device: unnames it, deletes the fleet

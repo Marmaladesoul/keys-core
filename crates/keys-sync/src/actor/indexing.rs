@@ -24,6 +24,7 @@ use crate::index::{
     IndexOutcome, IndexVault, IndexVaultError, IndexedVault, KeyfileKey, TakePart, TakenPart,
 };
 use crate::service::VerbError;
+use crate::succession::RemovalSet;
 use crate::transport::{Transport, TransportBinder};
 
 pub(super) type IndexReply = oneshot::Sender<Result<IndexOutcome, IndexVaultError>>;
@@ -45,7 +46,7 @@ impl<B: TransportBinder> Actor<B> {
             .index_asked(&request.vault)
             .map_err(IndexVaultError::from)
             .and_then(|(transport, doc)| {
-                let read = self.read_to_move_from()?;
+                let read = self.read_to_move_from(RemovalSet::Nobody)?;
                 // A vault the list names by no id is given one to name
                 // first, and nothing is written: only a vault named by its
                 // id stops publishing to a document a re-key moves it off.
@@ -133,7 +134,7 @@ impl<B: TransportBinder> Actor<B> {
             if self.release_in_flight(&fleet_vault) {
                 return Err(VerbError::ReleaseInFlight.into());
             }
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_move_from(RemovalSet::Nobody)?;
             let me = self.enrolment_in(&read).ok_or(IndexRefused::NotCurrent)?;
             let records = plan_index(
                 &read.view,
@@ -175,7 +176,7 @@ impl<B: TransportBinder> Actor<B> {
     pub(super) fn take_part(&mut self, request: TakePart, reply: Reply<TakenPart>) {
         let asked = (|| {
             let transport = self.fleet_writer()?;
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_move_from(RemovalSet::Nobody)?;
             // A vault the list names by no id takes no part yet: only one
             // named by its id stops publishing to a document a re-key moves
             // it off, so it is given its id to name first.
@@ -269,7 +270,7 @@ impl<B: TransportBinder> Actor<B> {
     ) {
         let planned = (|| {
             let transport = self.fleet_writer()?;
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_move_from(RemovalSet::Nobody)?;
             let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
             // Each held vault still synced on the document its ticket is
             // for, and indexed there as the list names it.
