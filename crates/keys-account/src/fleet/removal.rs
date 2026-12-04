@@ -26,7 +26,8 @@
 //!    retirements, and the successor that names it), the re-keyed vaults'
 //!    new epochs and secrets, for each vault not re-keyed the devices that
 //!    may hold it ([`super::carried`]), and what any device may set (the
-//!    devices' names, the vaults' looks, the settings, the People's names),
+//!    devices' names, the vaults' looks, which devices should sync which
+//!    vaults, the settings, the People's names),
 //!    which the device running the removal writes as its own word.
 //!
 //! What a device says about itself only that device can write, so each
@@ -47,6 +48,7 @@ use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceVaultKey, FleetKey};
 
 use super::carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
+use super::intent::SwitchIntent;
 use super::people::PersonName;
 use super::read::{FleetVault, FleetView, PersonState, UnindexedVault};
 use super::record::{
@@ -466,8 +468,8 @@ pub fn plan_removal(
 
 /// What any device may set, as `old` has it, for the device running the
 /// removal to write as its own word in the new document: the names of the
-/// devices that `remains`, the vaults' looks, the settings and the People's
-/// names.
+/// devices that `remains`, the vaults' looks, whether each device that
+/// remains should sync each vault, the settings and the People's names.
 pub(super) fn settable(
     old: &FleetView,
     remains: impl Fn(&DeviceId) -> bool,
@@ -484,6 +486,23 @@ pub(super) fn settable(
             .iter()
             .filter(|v| !written_off.contains(&v.vault_id))
             .filter_map(|v| v.look.clone().map(FleetRecord::VaultLook)),
+    );
+    records.extend(
+        old.vaults
+            .iter()
+            .filter(|v| !written_off.contains(&v.vault_id))
+            .flat_map(|v| {
+                v.switches
+                    .iter()
+                    .filter(|(device_id, _)| remains(device_id))
+                    .map(|&(device_id, on)| {
+                        FleetRecord::SwitchIntent(SwitchIntent {
+                            vault_id: v.vault_id,
+                            device_id,
+                            on,
+                        })
+                    })
+            }),
     );
     records.extend(old.settings.iter().map(|setting| {
         FleetRecord::Setting(Setting {

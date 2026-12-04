@@ -250,8 +250,8 @@ impl World {
 
     /// The old document before the removal: three devices, each named and
     /// saying what it is; the shared vault at epoch 1 with all three as
-    /// members, and Alice's and Bob's own vault with just them; Bob holding
-    /// both.
+    /// members, switched off for Bob from Alice and on for Carol from Bob,
+    /// and Alice's and Bob's own vault with just them; Bob holding both.
     fn before(&self) -> Vec<FleetEntry> {
         let shared = VaultEpoch::sign(&self.account, &SHARED, &SHARED_DOC, 1, None);
         let mine = VaultEpoch::sign(&self.account, &MINE, &MINE_DOC, 1, None);
@@ -289,6 +289,19 @@ impl World {
                 colour: [1, 2, 3],
             }),
         ));
+        for (writer, device, on) in [
+            (&self.alice, &self.bob, false),
+            (&self.bob, &self.carol, true),
+        ] {
+            entries.push(self.old(
+                writer,
+                &FleetRecord::SwitchIntent(SwitchIntent {
+                    vault_id: SHARED,
+                    device_id: device.id(),
+                    on,
+                }),
+            ));
+        }
         for member in [&self.alice, &self.bob, &self.carol] {
             entries.push(self.old(
                 &self.alice,
@@ -699,6 +712,8 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
         shared.look.as_ref().map(|l| l.name.as_str()),
         Some("Family")
     );
+    // Bob's switch-off stands at the new epoch; Carol's, removed, goes.
+    assert_eq!(shared.switches, [(w.bob.id(), false)]);
     let opened = shared
         .open_keyfile_key(&at_new.devices, &w.bob.id(), w.bob.keys.vault_key())
         .expect("opens");

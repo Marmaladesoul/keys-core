@@ -28,8 +28,8 @@ use keys_account::DeviceEnrolment;
 use keys_account::fleet::record::VAULT_ID_BYTES;
 use keys_account::fleet::{
     self, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, FleetRefused, FleetVault,
-    Holding, MemberState, RecordError, ReplacementAuthority, SealError, Setting, Tombstone,
-    VaultEpoch, VaultLook,
+    Holding, MemberState, RecordError, ReplacementAuthority, SealError, Setting, SwitchIntent,
+    Tombstone, VaultEpoch, VaultLook,
 };
 use keys_account::statement::FleetKind;
 use keys_pairing as kp;
@@ -263,6 +263,16 @@ pub enum FleetRecordInput {
         link: String,
         knock: FleetInviteKnock,
     },
+    /// Whether the device `device_id` should sync the vault `vault_id`, as
+    /// the user said here, for this device or another: any device may set
+    /// it, the latest wins, and it stands across a re-key. It gives the
+    /// device nothing: a device gets a vault only from a seal of its
+    /// secrets, which an intent never prompts.
+    SwitchIntent {
+        vault_id: Vec<u8>,
+        device_id: Vec<u8>,
+        on: bool,
+    },
 }
 
 /// A sealed record: write `value` under `key`, with this device's author.
@@ -306,18 +316,7 @@ impl FleetRecordInput {
                 name,
                 icon,
                 colour_rgb,
-            } => {
-                if colour_rgb > MAX_COLOUR_RGB {
-                    return Err(AccountFfiError::FleetRecordInvalid);
-                }
-                let [_, red, green, blue] = colour_rgb.to_be_bytes();
-                FleetRecord::VaultLook(VaultLook {
-                    vault_id: self::vault_id(&vault_id)?,
-                    name: kp::sanitize_display_name(&name),
-                    icon,
-                    colour: [red, green, blue],
-                })
-            }
+            } => vault_look(&vault_id, &name, icon, colour_rgb)?,
             Self::Holding {
                 vault_id,
                 epoch,
@@ -370,9 +369,37 @@ impl FleetRecordInput {
                 knock,
             }
             .into_record(identity)?,
+            Self::SwitchIntent {
+                vault_id,
+                device_id,
+                on,
+            } => FleetRecord::SwitchIntent(SwitchIntent {
+                vault_id: self::vault_id(&vault_id)?,
+                device_id: key32(&device_id)?,
+                on,
+            }),
         };
         Ok(record)
     }
+}
+
+/// A vault's look from its input: `colour_rgb` `0xRRGGBB`, `name` sanitised.
+fn vault_look(
+    vault_id: &[u8],
+    name: &str,
+    icon: String,
+    colour_rgb: u32,
+) -> Result<FleetRecord, AccountFfiError> {
+    if colour_rgb > MAX_COLOUR_RGB {
+        return Err(AccountFfiError::FleetRecordInvalid);
+    }
+    let [_, red, green, blue] = colour_rgb.to_be_bytes();
+    Ok(FleetRecord::VaultLook(VaultLook {
+        vault_id: self::vault_id(vault_id)?,
+        name: kp::sanitize_display_name(name),
+        icon,
+        colour: [red, green, blue],
+    }))
 }
 
 #[uniffi::export]
@@ -548,6 +575,18 @@ pub struct FleetVaultRecord {
     /// whom a re-key seals the vault to stays the user's choice, made from
     /// outside the fleet, never this list.
     pub carried: Vec<Vec<u8>>,
+    /// Whether each current device should sync the vault, for the devices
+    /// any device has said, in ascending order of device id: the user's
+    /// latest word, which the device's holding may not match yet (one
+    /// offline, say).
+    pub switches: Vec<FleetSwitch>,
+}
+
+/// Whether a device should sync a vault, as the user last said.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct FleetSwitch {
+    pub device_id: Vec<u8>,
+    pub on: bool,
 }
 
 /// One of the account's settings.
@@ -872,6 +911,14 @@ impl From<&FleetVault> for FleetVaultRecord {
                 })
                 .collect(),
             carried: vault.carried.iter().map(|device| device.to_vec()).collect(),
+            switches: vault
+                .switches
+                .iter()
+                .map(|&(device, on)| FleetSwitch {
+                    device_id: device.to_vec(),
+                    on,
+                })
+                .collect(),
         }
     }
 }

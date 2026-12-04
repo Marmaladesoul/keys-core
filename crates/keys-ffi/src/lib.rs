@@ -72,7 +72,7 @@ pub use error::VaultError;
 pub use fleet::{
     FleetDeviceInfo, FleetDeviceRecord, FleetEntryRecord, FleetHoldingRecord, FleetKey,
     FleetMemberState, FleetReadResult, FleetRecordInput, FleetRefusal, FleetRefusalRecord,
-    FleetSettingRecord, FleetVaultLook, FleetVaultMember, FleetVaultRecord, PeerHead,
+    FleetSettingRecord, FleetSwitch, FleetVaultLook, FleetVaultMember, FleetVaultRecord, PeerHead,
     SealedFleetEntry, fleet_entry_max_bytes, fleet_entry_to_fetch, fleet_last_seen_due, read_fleet,
 };
 pub use identity::{VaultIdentityVerdict, verify_vault_identity};

@@ -595,6 +595,76 @@ fn latest_name_wins_in(fleet: &Fleet) {
     assert_eq!(alice(&backwards).as_deref(), Some(higher));
 }
 
+fn switch(device: &Device, on: bool) -> FleetRecord {
+    FleetRecord::SwitchIntent(SwitchIntent {
+        vault_id: VAULT,
+        device_id: device.enrolment.device_id(),
+        on,
+    })
+}
+
+#[test]
+fn a_devices_switch_for_a_vault_is_the_latest_any_device_set() {
+    let fleet = Fleet::new();
+    let (alice, bob) = (
+        fleet.alice.enrolment.device_id(),
+        fleet.bob.enrolment.device_id(),
+    );
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+    // Alice switches it off for Bob; later, at Bob, it's switched on again.
+    entries.push(fleet.own(&fleet.alice, 5, &switch(&fleet.bob, false)));
+    entries.push(fleet.own(&fleet.bob, 8, &switch(&fleet.bob, true)));
+    // Alice's own switch is a slot of its own.
+    entries.push(fleet.own(&fleet.alice, 6, &switch(&fleet.alice, false)));
+    // Neither a device the roster doesn't name nor a vault the account
+    // doesn't index is listed.
+    entries.push(fleet.own(
+        &fleet.alice,
+        7,
+        &FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: VAULT,
+            device_id: usable_ed25519(),
+            on: true,
+        }),
+    ));
+    entries.push(fleet.own(
+        &fleet.alice,
+        9,
+        &FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: [0x7b; 16],
+            device_id: bob,
+            on: false,
+        }),
+    ));
+    let read = fleet.read(entries.clone());
+    assert_eq!(reasons(&read), []);
+    assert_eq!(read.view.vaults.len(), 1);
+    assert_eq!(
+        read.view.vaults[0].switches,
+        sorted(vec![alice, bob])
+            .into_iter()
+            .map(|device| (device, device == bob))
+            .collect::<Vec<_>>()
+    );
+    // Switched off from Alice after it was switched on at Bob: off.
+    entries.push(fleet.own(&fleet.alice, 10, &switch(&fleet.bob, false)));
+    let read = fleet.read(entries);
+    assert!(read.view.vaults[0].switches.contains(&(bob, false)));
+}
+
+#[test]
+fn a_switch_with_an_unknown_flag_is_malformed() {
+    let identity = kat_account().identity_public_key();
+    let fleet = Fleet::new();
+    let mut bytes = switch(&fleet.bob, true).encode().expect("encodes");
+    *bytes.last_mut().expect("a flag") |= 0x80;
+    assert_eq!(
+        FleetRecord::decode(FleetKind::SwitchIntent, &bytes, &identity),
+        Err(RecordError::Malformed)
+    );
+}
+
 #[test]
 fn a_holding_counts_only_from_its_device_and_never_lists_itself() {
     let fleet = Fleet::new();
@@ -710,6 +780,16 @@ fn every_record_round_trips_through_its_byte_form() {
         FleetRecord::Setting(Setting {
             name: "retention".to_owned(),
             value: vec![0; record::MAX_SETTING_VALUE_BYTES],
+        }),
+        FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: VAULT,
+            device_id: device,
+            on: true,
+        }),
+        FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: VAULT,
+            device_id: device,
+            on: false,
         }),
     ];
     for record in records {

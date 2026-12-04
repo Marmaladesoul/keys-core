@@ -101,11 +101,14 @@ pub enum FleetKind {
     /// The account's fleet document moving on to a new one under new
     /// account keys, authorised by the recovery key.
     AccountReplacement,
+    /// Whether a device should sync a vault, which any device of the
+    /// account may set.
+    SwitchIntent,
 }
 
 impl FleetKind {
     /// Every fleet record kind, in wire order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Enrolment,
         Self::Tombstone,
         Self::VaultEpoch,
@@ -125,11 +128,12 @@ impl FleetKind {
         Self::CarriedMembers,
         Self::SealedAccountKeys,
         Self::AccountReplacement,
+        Self::SwitchIntent,
     ];
 }
 
 impl StatementKind {
-    /// The wire byte: 1 for a vault head, 2 to 20 for the fleet records in
+    /// The wire byte: 1 for a vault head, 2 to 21 for the fleet records in
     /// [`FleetKind::ALL`]'s order.
     pub(crate) const fn wire(self) -> u8 {
         match self {
@@ -154,6 +158,7 @@ impl StatementKind {
                 FleetKind::CarriedMembers => 18,
                 FleetKind::SealedAccountKeys => 19,
                 FleetKind::AccountReplacement => 20,
+                FleetKind::SwitchIntent => 21,
             },
         }
     }
@@ -397,7 +402,7 @@ mod tests {
             );
         }
         assert_eq!(StatementKind::from_wire(0), None);
-        assert_eq!(StatementKind::from_wire(21), None);
+        assert_eq!(StatementKind::from_wire(22), None);
     }
 
     fn place() -> Placement<'static> {

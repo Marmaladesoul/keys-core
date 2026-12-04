@@ -42,6 +42,10 @@
 //! it at `--keyfile`, joins the new document with the core's
 //! `take_up_rekey` and keeps it in `sync.doc`, then takes its part again.
 //! A device the re-key left out is told so and keeps nothing new.
+//! `--switch-off <device dir>` writes a switch intent to the fleet document
+//! saying that device should no longer sync the vault, once this one has
+//! taken its part; each run prints the vault's intents as they change
+//! (`fleet: switches off=<n> here=<on|off|unset>`) once there are any.
 //! `--switch-on <device dir>` switches the vault on for that device once
 //! this one has taken its part: the core's `switch_on` seals it the
 //! vault's secrets at its current epoch, the device named by its id as
@@ -183,6 +187,9 @@ pub struct Serve {
     /// Switch the vault on for the device whose directory this is, once
     /// the fleet lists it and this device has taken its part.
     pub switch_on: Option<PathBuf>,
+    /// Switch the vault off for the device whose directory this is, once
+    /// the fleet lists it and this device has taken its part.
+    pub switch_off: Option<PathBuf>,
     /// What the run does with a document a verb put the vault on.
     pub recording: Recording,
 }
@@ -357,7 +364,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut released = false;
     let mut took_part = false;
     let mut rekey_settled = false;
-    let mut switched = false;
+    let mut switching = Switching::default();
     let mut awaited_keys = None;
     let mut first_copy = FirstCopy::default();
     while !serve.stop_file.exists() {
@@ -427,10 +434,10 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
             && matches!(reported.fleet, Some(FleetVault::Indexed { .. }))
         {
             took_part = take_part(serve, service).await?;
-            switched = false; // taking part again may be at a new epoch
+            switching = Switching::default(); // taking part again may be at a new epoch
         }
-        if took_part && !switched {
-            switched = switch_on(serve, service).await?;
+        if took_part {
+            switching.settle(serve, service).await?;
         }
         if serve.release
             && !released
@@ -550,6 +557,7 @@ struct Reported {
     roster: Option<usize>,
     epoch: Option<u64>,
     fleet: Option<FleetVault>,
+    switches: Option<String>,
 }
 
 impl Reported {
@@ -588,6 +596,14 @@ impl Reported {
         if Some(fleet) != self.fleet {
             println!("fleet: {fleet}");
             self.fleet = Some(fleet);
+        }
+        let switches = switches(serve, service)?;
+        if switches.is_some() && switches != self.switches {
+            println!(
+                "fleet: switches {}",
+                switches.as_deref().unwrap_or_default()
+            );
+            self.switches = switches;
         }
         Ok(())
     }
@@ -935,6 +951,69 @@ async fn switch_on(serve: &Serve, service: &SyncService) -> Result<bool> {
     }
 }
 
+/// Whether `--switch-on` and `--switch-off` are settled since this device
+/// last took its part.
+#[derive(Default)]
+struct Switching {
+    on: bool,
+    off: bool,
+}
+
+impl Switching {
+    /// Asks again for each not yet settled.
+    async fn settle(&mut self, serve: &Serve, service: &SyncService) -> Result<()> {
+        if !self.on {
+            self.on = switch_on(serve, service).await?;
+        }
+        if !self.off {
+            self.off = switch_off(serve, service).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Switches the vault off for the device whose directory `--switch-off`
+/// names, if any, by writing a switch intent for it to the fleet document,
+/// once the fleet lists it. Says whether it's settled: not while the fleet
+/// asks to be written again.
+async fn switch_off(serve: &Serve, service: &SyncService) -> Result<bool> {
+    let Some(member) = &serve.switch_off else {
+        return Ok(true);
+    };
+    let member = device_public_keys(member)?.signing;
+    let listed = service.account_status().read.is_some_and(|read| {
+        read.devices
+            .iter()
+            .any(|device| device.enrolment.device_id == member)
+    });
+    let Some(vault_id) = named(&serve.device)? else {
+        return Ok(false);
+    };
+    if !listed {
+        return Ok(false);
+    }
+    let intent = FleetRecordInput::SwitchIntent {
+        vault_id,
+        device_id: member,
+        on: false,
+    };
+    match service.write_fleet(intent).await {
+        Ok(()) => {
+            println!("serve: switch-off written");
+            Ok(true)
+        }
+        Err(
+            SyncVerbError::FleetUnread
+            | SyncVerbError::MoveInFlight
+            | SyncVerbError::NodeUnavailable { .. },
+        ) => Ok(false),
+        Err(error) => {
+            println!("serve: switch-off refused ({error:?})");
+            Ok(true)
+        }
+    }
+}
+
 /// Takes up the vault the account switches on for this device, as a client
 /// does once the app is unlocked: names it by its id in the account with no
 /// document yet, opens the keyfile sealed to this device, changes this
@@ -1034,6 +1113,38 @@ async fn name(serve: &Serve, service: &SyncService, fleet_vault: &[u8]) -> Resul
         .set_desired(vec![wanted(Some(doc), Some(fleet_vault.to_vec()))])
         .await?;
     Ok(())
+}
+
+/// The switch intents the account's fleet read holds for the vault on this
+/// run's document: how many say off, and what the one for this device says.
+/// None while there are none.
+fn switches(serve: &Serve, service: &SyncService) -> Result<Option<String>> {
+    let Some(doc) = fs::read_to_string(serve.device.join(DOC_FILE))
+        .ok()
+        .map(|hex| unhex(hex.trim()))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let status = service.account_status();
+    let Some(vault) = status
+        .read
+        .as_ref()
+        .and_then(|read| read.vaults.iter().find(|vault| vault.doc_id == doc))
+    else {
+        return Ok(None);
+    };
+    if vault.switches.is_empty() {
+        return Ok(None);
+    }
+    let me = device_public_keys(&serve.device)?.signing;
+    let off = vault.switches.iter().filter(|switch| !switch.on).count();
+    let here = match vault.switches.iter().find(|switch| switch.device_id == me) {
+        Some(switch) if switch.on => "on",
+        Some(_) => "off",
+        None => "unset",
+    };
+    Ok(Some(format!("off={off} here={here}")))
 }
 
 /// The vault's id in the account, if the device keeps one.

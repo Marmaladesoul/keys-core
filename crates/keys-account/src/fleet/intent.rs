@@ -1,0 +1,63 @@
+//! Which of the account's devices should sync a vault: the user's word,
+//! from any of them.
+//!
+//! A **switch intent** ([`SwitchIntent`]) says whether one device should
+//! sync one vault. Any current device may set it, for itself or for another
+//! device, and the latest wins ([`super::read`]): a device the user isn't
+//! at (a custodian with no screen, one asleep) is switched from another,
+//! and acts on it when it next reads the fleet document. An intent is what
+//! the user wants; what a device has is its holding, so the two can
+//! differ until the device acts.
+//!
+//! An intent gives nothing: a device gets a vault only from a seal of its
+//! secrets ([`super::secrets`]), which is a user-authorised act for that
+//! named device ([`super::plan_switch_on`]), never a response to an
+//! intent.
+//!
+//! It is keyed by vault and device alone, not by epoch or document, so it
+//! stands across a re-key or a move, and a removal carries it into the new
+//! fleet document with the other records any device may set.
+
+use super::record::{DeviceId, Reader, RecordError, VaultId};
+
+/// Switch intent flags.
+const ON: u8 = 1;
+
+/// Whether `device_id` should sync `vault_id`, as the user last said on any
+/// of the account's devices. Any current device may set it; the latest
+/// wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchIntent {
+    pub vault_id: VaultId,
+    pub device_id: DeviceId,
+    /// Whether the device should sync the vault.
+    pub on: bool,
+}
+
+impl SwitchIntent {
+    /// What it is about: one slot per (vault, device) for each writer.
+    pub(super) fn subject(&self) -> [&[u8]; 2] {
+        [&self.vault_id, &self.device_id]
+    }
+
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.vault_id);
+        out.extend_from_slice(&self.device_id);
+        out.push(if self.on { ON } else { 0 });
+    }
+
+    pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
+        let vault_id = reader.array()?;
+        let device_id = reader.array()?;
+        let [flags] = reader.array()?;
+        if flags & !ON != 0 {
+            return Err(RecordError::Malformed);
+        }
+        reader.finish()?;
+        Ok(Self {
+            vault_id,
+            device_id,
+            on: flags & ON != 0,
+        })
+    }
+}

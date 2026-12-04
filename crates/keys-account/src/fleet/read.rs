@@ -46,7 +46,7 @@
 //!   members refusing the move as unproven; only the account identity key
 //!   signs either, and it can already stall a take-up with a higher epoch.
 //! - **The latest wins** where any device may set a record: a device's
-//!   name, a vault's look, a setting. Latest is the highest sequence, ties
+//!   name, a vault's look, a setting, whether a device should sync a vault. Latest is the highest sequence, ties
 //!   going to the higher signer id, so every reader agrees.
 //! - What a device says about itself (when it was last seen, what it holds,
 //!   the invites it issued or opened) counts only from that device. An
@@ -216,6 +216,10 @@ pub struct FleetVault {
     /// before the account last moved to a new fleet document, and may not
     /// have sealed themselves the vault here yet.
     pub carried: Vec<DeviceId>,
+    /// Whether each current device should sync the vault, for those any
+    /// current device has said ([`super::SwitchIntent`]): the latest intent for
+    /// it, in ascending order of device id.
+    pub switches: Vec<(DeviceId, bool)>,
 }
 
 /// A vault a read's entries name without its epoch record.
@@ -1284,6 +1288,29 @@ fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
     kept
 }
 
+/// Whether each current device should sync `vault`, as the latest switch
+/// intent for it says, in ascending order of device id.
+fn switches(
+    kept: &[Opened],
+    roster_devices: &BTreeMap<DeviceId, DeviceEnrolment>,
+    vault: &VaultId,
+) -> Vec<(DeviceId, bool)> {
+    roster_devices
+        .keys()
+        .filter_map(|device| {
+            latest(kept.iter().filter_map(|o| match &o.record {
+                FleetRecord::SwitchIntent(intent)
+                    if intent.vault_id == *vault && intent.device_id == *device =>
+                {
+                    Some((o, intent.on))
+                }
+                _ => None,
+            }))
+            .map(|on| (*device, on))
+        })
+        .collect()
+}
+
 /// The latest of several records any device may set: highest sequence, then
 /// higher signer.
 fn latest<'a, T>(candidates: impl Iterator<Item = (&'a Opened, T)>) -> Option<T> {
@@ -1499,6 +1526,7 @@ fn view(
                 members,
                 sealed_ahead: sealed_ahead(kept, &roster_devices, &id, epoch.epoch()),
                 carried: carried(kept, &roster_devices, &EpochBinding::from(&epoch)),
+                switches: switches(kept, &roster_devices, &id),
             }
         })
         .collect();

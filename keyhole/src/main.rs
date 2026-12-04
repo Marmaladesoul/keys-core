@@ -1437,6 +1437,11 @@ enum Command {
         /// the fleet lists it and this device has taken its part.
         #[arg(long)]
         switch_on: Option<PathBuf>,
+        /// Switch the vault off for the device whose directory this is (a
+        /// switch intent in the fleet document), once the fleet lists it and
+        /// this device has taken its part.
+        #[arg(long)]
+        switch_off: Option<PathBuf>,
         /// Take up the vault the account switches on for this device, which
         /// syncs no document for it yet, combining the copy at `--vault`,
         /// or, with no file there, taking a peer's copy as the first.
@@ -1721,6 +1726,7 @@ async fn main() -> Result<()> {
             never_fetch_from,
             forget_account,
             switch_on,
+            switch_off,
             switched_on,
             unrecorded,
         } => {
@@ -1768,6 +1774,7 @@ async fn main() -> Result<()> {
                 never_fetch_from,
                 forget_account,
                 switch_on,
+                switch_off,
                 recording: if unrecorded {
                     sync_serve::Recording::Lose
                 } else {
