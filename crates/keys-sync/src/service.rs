@@ -425,8 +425,10 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// A ticket for `vault`'s document, for pairing another device. None is
     /// given for a document this device publishes nothing to: one the
-    /// account has moved the vault off ([`VerbError::MovedOn`]), or one it
-    /// can't yet tell it hasn't ([`VerbError::FleetUnread`]).
+    /// account has moved the vault off ([`VerbError::MovedOn`]), one whose
+    /// id in the account a complete read doesn't index at all
+    /// ([`VerbError::NotInFleet`]: a move wrote it off), or one it can't
+    /// yet tell it hasn't ([`VerbError::FleetUnread`]).
     ///
     /// # Errors
     /// [`VerbError`].

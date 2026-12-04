@@ -1391,6 +1391,10 @@ enum Command {
         /// holds that key, a lost device's finder included, can write.
         #[arg(long, conflicts_with_all = ["remove_device", "lost_or_stolen"])]
         move_vault_unproven: bool,
+        /// As `--move-vault-unproven`, at the highest epoch there is, which
+        /// no re-key can go above: the vault can then only be written off.
+        #[arg(long, conflicts_with_all = ["remove_device", "lost_or_stolen", "move_vault_unproven"])]
+        exhaust_vault_epoch: bool,
         /// A fresh device with this name, in no account until `--sheet`
         /// pairs it.
         #[arg(long, requires = "sheet", conflicts_with_all = ["new_account", "join_account"])]
@@ -1412,6 +1416,10 @@ enum Command {
         /// keyfile, for every remaining device.
         #[arg(long, requires = "moving")]
         rekey: bool,
+        /// With `--remove-device`: write off the vault the account indexes,
+        /// by its id kept here.
+        #[arg(long, requires = "remove_device", conflicts_with = "rekey")]
+        write_off: bool,
         /// Run Lost or Stolen: keep the devices `--keep` names (and this
         /// one), remove every other and replace the account's keys, once
         /// the fleet lists them.
@@ -1710,11 +1718,13 @@ async fn main() -> Result<()> {
             index_vault,
             release,
             move_vault_unproven,
+            exhaust_vault_epoch,
             fresh,
             sheet,
             dials,
             remove_device,
             rekey,
+            write_off,
             lost_or_stolen,
             keep,
             recovery_code,
@@ -1757,9 +1767,16 @@ async fn main() -> Result<()> {
                 keyfile_path: keyfile_path.clone(),
                 index_vault,
                 release,
-                move_vault_unproven,
-                remove_device: remove_device
-                    .map(|device| sync_serve::RemoveDevice { device, rekey }),
+                move_vault_unproven: match (move_vault_unproven, exhaust_vault_epoch) {
+                    (true, _) => Some(sync_serve::UnprovenEpoch::Next),
+                    (_, true) => Some(sync_serve::UnprovenEpoch::Highest),
+                    _ => None,
+                },
+                remove_device: remove_device.map(|device| sync_serve::RemoveDevice {
+                    device,
+                    rekey,
+                    write_off,
+                }),
                 lost_or_stolen: lost_or_stolen.then_some(sync_succession::LostOrStolenArgs {
                     keep,
                     recovery_code,

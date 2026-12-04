@@ -264,6 +264,20 @@ pub enum SyncPublishStatus {
     /// be asked again, and for good on a successor this device can't open
     /// (it pairs with the account again).
     AwaitingFleetRead,
+    /// The list names this vault by its id in the account, and the
+    /// account's latest read, complete, doesn't index that id at all: a
+    /// move wrote the vault off (Remove Device or Lost or Stolen, by the
+    /// user's choice or forced by whoever holds the old account identity
+    /// key), or the id was never indexed. The document may be one a removed
+    /// device still reads, so nothing more is published to it, and no
+    /// ticket for it is given (`share_ticket` refuses `NotInFleet`). Tell
+    /// the user the vault left the account, offer to add it again as a new
+    /// vault (a new document and keyfile, indexed afresh), and stop syncing
+    /// this one. Never clear the vault's id to keep syncing it as it is:
+    /// a vault the list names by no id is outside the account's checks, so
+    /// it would publish to this document again. Derived from each read and
+    /// the list, never stored: a read that indexes the id again lifts it.
+    NotIndexed,
 }
 
 /// A peer's copy whose KDF settings wait for the user to adopt or decline.
@@ -1313,6 +1327,7 @@ impl From<ks::PublishStatus> for SyncPublishStatus {
             ks::PublishStatus::AwaitingSwitchOnCopy => Self::AwaitingSwitchOnCopy,
             ks::PublishStatus::MovedOn => Self::MovedOn,
             ks::PublishStatus::AwaitingFleetRead => Self::AwaitingFleetRead,
+            ks::PublishStatus::NotIndexed => Self::NotIndexed,
         }
     }
 }

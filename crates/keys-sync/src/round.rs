@@ -238,6 +238,11 @@ pub(crate) enum IndexSays {
     /// entries and doesn't index the vault on this document: a read may
     /// show it moved on.
     Unread,
+    /// The list names the vault by an id in the account, and the latest
+    /// read, complete, doesn't index that id at all (a move wrote the vault
+    /// off, say): the document, which a removed device may still read, gets
+    /// nothing more.
+    NotIndexed,
 }
 
 /// What a round needs, taken from the actor when it starts.
@@ -1254,6 +1259,10 @@ async fn publish<T: Transport>(
         }
         IndexSays::Unread => {
             report.publish = PublishStatus::AwaitingFleetRead;
+            return;
+        }
+        IndexSays::NotIndexed => {
+            report.publish = PublishStatus::NotIndexed;
             return;
         }
     }

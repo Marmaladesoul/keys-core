@@ -4,7 +4,8 @@
 //! `--remove-device <dir>` removes the device whose directory that is, once
 //! the service's read of the fleet lists it: the service makes the new fleet
 //! document and key, writes it, and writes the old document's successor and
-//! tombstone. It writes off no vault. With `--rekey` it re-keys the vault
+//! tombstone. With `--write-off` it writes off the vault the account
+//! indexes (by the id the device keeps); otherwise none. With `--rekey` it re-keys the vault
 //! the account indexes (by the id the device keeps) under a keyfile minted
 //! for it, for every remaining device; the service makes its new document,
 //! and each remaining device takes the re-key up once it names the move.
@@ -103,6 +104,7 @@ pub async fn remove_device(
     dir: &Path,
     removed_dir: &Path,
     rekeyed: Option<Vec<u8>>,
+    written_off: Option<Vec<u8>>,
 ) -> Result<()> {
     let removed = device_public_keys(removed_dir)?.signing;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
@@ -129,7 +131,7 @@ pub async fn remove_device(
                 Arc::clone(&account),
                 Arc::clone(&my_key),
                 rekeyed_vaults(rekeyed.as_ref(), &keyfile, &members),
-                Vec::new(),
+                written_off.iter().cloned().collect(),
             )
             .await
         {

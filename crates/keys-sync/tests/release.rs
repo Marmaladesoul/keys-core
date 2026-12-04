@@ -471,9 +471,12 @@ async fn a_document_the_account_signs_may_be_published_to() {
 
     // The account's word counts only for the vault the client names by
     // its id in the account: not for a vault it names by none, nor by
-    // another vault's.
+    // another vault's, which the account doesn't index.
     indexed(&p, doc, 1).await;
-    for misnamed in [None, Some(OTHER_FLEET_VAULT)] {
+    for (misnamed, publish) in [
+        (None, PublishStatus::AwaitingFirstMerge),
+        (Some(OTHER_FLEET_VAULT), PublishStatus::NotIndexed),
+    ] {
         p.a.service
             .set_desired(vec![keys_sync::VaultSyncWanted {
                 fleet_vault: misnamed,
@@ -482,7 +485,7 @@ async fn a_document_the_account_signs_may_be_published_to() {
             .await
             .expect("desired");
         tokio::time::sleep(SETTLE).await;
-        assert_eq!(p.a.status(&v).publish, PublishStatus::AwaitingFirstMerge);
+        assert_eq!(p.a.status(&v).publish, publish);
     }
 
     // Named as the account's vault, a publishes on the account's word.
@@ -531,12 +534,42 @@ async fn a_vault_indexed_on_another_document_publishes_no_more_to_the_old_one() 
     assert_eq!(p.a.status(&v).publish, PublishStatus::MovedOn);
 }
 
+/// A vault the client names by an id the account's complete read doesn't
+/// index publishes nothing and shares no ticket; once the account indexes
+/// the id, it publishes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_named_by_an_id_the_account_doesnt_index_publishes_nothing() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
+    for peer in [&p.a, &p.b] {
+        until("the vault not indexed", || {
+            peer.status(&v).publish == PublishStatus::NotIndexed
+        })
+        .await;
+        assert_eq!(
+            peer.service.share_ticket(v.clone()).await.map(|_| ()),
+            Err(VerbError::NotInFleet)
+        );
+    }
+    let engine_a = p.a.unlock(&v).await;
+    engine_a.save(b"before it was indexed");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(doc, p.da.author, b"before it was indexed"));
+
+    indexed(&p, doc, 1).await;
+    p.a.offers(doc, b"before it was indexed").await;
+    assert!(p.a.service.share_ticket(v.clone()).await.is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_says_what_this_device_has_merged_from_each_device() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
+    indexed(&p, doc, 1).await;
     let copy = ContentHash::of(b"one");
     until("a to report its own copy", || {
         p.a.status(&v).own_copy == Some(copy)

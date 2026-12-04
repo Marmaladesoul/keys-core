@@ -2865,7 +2865,10 @@ impl<B: TransportBinder> Actor<B> {
     /// cap) may have missed that epoch, so a vault the list names an id for
     /// publishes on one only where it indexes the vault on `doc`. Until the
     /// first read, and while no account is named at all, such a vault
-    /// waits: there is no read to say it hasn't moved.
+    /// waits: there is no read to say it hasn't moved. A complete read that
+    /// doesn't index the id the list names at all stops it for good, until
+    /// a read indexes the id again: a move wrote the vault off, and `doc`
+    /// may be one a removed device still reads.
     fn index_says(&self, vault: &VaultId, doc: DocId) -> IndexSays {
         match self
             .account
@@ -2888,6 +2891,16 @@ impl<B: TransportBinder> Actor<B> {
                 IndexSays::Unread
             }
             None if self.wanted_fleet_vault(vault).is_some() => IndexSays::Unread,
+            // A complete read that doesn't index the vault's id at all: a
+            // move wrote it off, and the document may be one a removed
+            // device still reads.
+            Some((read, _))
+                if self
+                    .wanted_fleet_vault(vault)
+                    .is_some_and(|named| !read.view.vaults.iter().any(|v| v.vault_id == named)) =>
+            {
+                IndexSays::NotIndexed
+            }
             _ => IndexSays::Publish,
         }
     }
@@ -3091,6 +3104,7 @@ impl<B: TransportBinder> Actor<B> {
             IndexSays::Publish => Ok(doc),
             IndexSays::MovedOn => Err(VerbError::MovedOn),
             IndexSays::Unread => Err(VerbError::FleetUnread),
+            IndexSays::NotIndexed => Err(VerbError::NotInFleet),
         }
     }
 

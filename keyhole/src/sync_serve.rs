@@ -143,6 +143,17 @@ pub struct RemoveDevice {
     pub device: PathBuf,
     /// Re-key the vault the account indexes in the removal.
     pub rekey: bool,
+    /// Write off the vault the account indexes in the removal.
+    pub write_off: bool,
+}
+
+/// The epoch [`Serve::move_vault_unproven`] signs the indexed vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnprovenEpoch {
+    /// The one above the vault's.
+    Next,
+    /// The highest there is, which no re-key can go above.
+    Highest,
 }
 
 /// One `sync-serve` run.
@@ -169,9 +180,9 @@ pub struct Serve {
     /// and on success delete the vault file, its mirror and `sync.doc`,
     /// then end the run.
     pub release: bool,
-    /// Sign the indexed vault a next epoch on a document nobody syncs it
-    /// on, with the account identity key alone (no move proof).
-    pub move_vault_unproven: bool,
+    /// Sign the indexed vault an epoch on a document nobody syncs it on,
+    /// with the account identity key alone (no move proof).
+    pub move_vault_unproven: Option<UnprovenEpoch>,
     /// Remove a device, once the fleet lists it.
     pub remove_device: Option<RemoveDevice>,
     /// Run Lost or Stolen, once the fleet lists the devices to keep.
@@ -281,12 +292,14 @@ pub async fn run(serve: Serve) -> Result<()> {
     if serve.index_vault {
         index_vault(&serve, &service).await?;
     }
-    if serve.move_vault_unproven {
-        move_vault_unproven(&serve, &service).await?;
+    if let Some(epoch) = serve.move_vault_unproven {
+        move_vault_unproven(&serve, &service, epoch).await?;
     }
     if let Some(removing) = &serve.remove_device {
         let rekeyed = rekeyed_vault(device, removing.rekey)?;
-        sync_succession::remove_device(&service, device, &removing.device, rekeyed).await?;
+        let written_off = rekeyed_vault(device, removing.write_off)?;
+        sync_succession::remove_device(&service, device, &removing.device, rekeyed, written_off)
+            .await?;
     }
     if let Some(args) = &serve.lost_or_stolen {
         let rekeyed = rekeyed_vault(device, args.rekey)?;
@@ -710,16 +723,20 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
 /// the account identity key alone moves the vault.
 const DOC_NOBODY_SYNCS: [u8; 32] = [0xd0; 32];
 
-/// Signs the vault the account indexes, by the id kept here, its next epoch
-/// on [`DOC_NOBODY_SYNCS`] with the account identity key alone, carrying no
+/// Signs the vault the account indexes, by the id kept here, `epoch` on
+/// [`DOC_NOBODY_SYNCS`] with the account identity key alone, carrying no
 /// proof of the move, and writes it into the fleet document, once the
 /// fleet has been read in full. A device reading it sees the vault moved
 /// on and stops publishing, with nothing to take up.
-async fn move_vault_unproven(serve: &Serve, service: &SyncService) -> Result<()> {
+async fn move_vault_unproven(
+    serve: &Serve,
+    service: &SyncService,
+    epoch: UnprovenEpoch,
+) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(&serve.device, ACCOUNT_FILE)?)?;
     let fleet_vault = named(&serve.device)?.context("the vault isn't indexed here")?;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
-    let epoch = loop {
+    let indexed_epoch = loop {
         let indexed = crate::sync_account::read_in_full(service)
             .then(|| service.account_status().read)
             .flatten()
@@ -737,7 +754,12 @@ async fn move_vault_unproven(serve: &Serve, service: &SyncService) -> Result<()>
         }
         tokio::time::sleep(SYNC_POLL).await;
     };
-    let next = epoch.checked_add(1).context("no epoch above the vault's")?;
+    let next = match epoch {
+        UnprovenEpoch::Next => indexed_epoch
+            .checked_add(1)
+            .context("no epoch above the vault's")?,
+        UnprovenEpoch::Highest => u64::MAX,
+    };
     let vault_epoch = account.sign_vault_epoch(fleet_vault, DOC_NOBODY_SYNCS.to_vec(), next)?;
     service
         .write_fleet(FleetRecordInput::VaultEpoch { vault_epoch })

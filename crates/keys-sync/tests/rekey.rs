@@ -1432,3 +1432,68 @@ async fn a_removal_proves_from_the_document_the_remover_holds_a_vault_on() {
     takes_up(&p.b, &v, fv, old_doc).await;
     assert_eq!(indexed(&p.b, fv).expect("indexed").epoch, 3);
 }
+
+/// A vault the old identity key alone moved past any re-key can only be
+/// written off. Once the survivors name the move, whose fleet doesn't index
+/// the vault, each reports it not indexed: it publishes nothing more to the
+/// document the lost device reads, and shares no ticket to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_written_off_vault_publishes_nothing_more_to_its_document() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
+    let (_dc, c) = third_device(&net, &p).await;
+    c.service
+        .write_fleet(FleetRecord::VaultEpoch(p.account.vault_epoch(
+            fv,
+            net.new_doc(),
+            u64::MAX,
+        )))
+        .await
+        .expect("epoch");
+    for peer in [&p.a, &p.b] {
+        until("the highest epoch there is", || {
+            indexed(peer, fv).is_some_and(|vault| vault.epoch == u64::MAX)
+        })
+        .await;
+    }
+    let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
+    let moved = once_read(|| {
+        p.a.service.lost_or_stolen(lost_or_stolen(
+            &p,
+            &p.a,
+            vec![p.db.id().0],
+            &new_account,
+            vec![],
+            vec![fv],
+        ))
+    })
+    .await
+    .expect("written off");
+    until("b to follow", || {
+        p.b.service.account_status().moved.is_some()
+    })
+    .await;
+    for peer in [&p.a, &p.b] {
+        peer.service
+            .set_account(Some(named_after(&p, &moved)))
+            .await
+            .expect("named");
+    }
+    for peer in [&p.a, &p.b] {
+        until("the vault not indexed", || {
+            peer.status(&v).publish == PublishStatus::NotIndexed
+        })
+        .await;
+        assert_eq!(
+            peer.service.share_ticket(v.clone()).await.map(|_| ()),
+            Err(VerbError::NotInFleet)
+        );
+    }
+    let engine_a = p.a.unlock(&v).await;
+    engine_a.save(b"after the write-off");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.offers(old_doc, p.da.author, b"after the write-off"));
+    assert_eq!(p.a.status(&v).publish, PublishStatus::NotIndexed);
+}
