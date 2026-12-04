@@ -17,7 +17,8 @@ use common::{
     pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
-    EpochBinding, FleetRecord, IndexRefused, RemovalRefused, VaultId as FleetVaultId, VaultSecrets,
+    EpochBinding, FleetRecord, IndexRefused, RemovalRefused, Tombstone, VaultId as FleetVaultId,
+    VaultSecrets,
 };
 use keys_sync::{
     AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexVault, IndexVaultError,
@@ -1230,6 +1231,103 @@ async fn lost_or_stolen_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it()
         takes_up(peer, &v, fv, old_doc).await;
         assert_eq!(indexed(peer, fv).expect("indexed").epoch, 3);
     }
+}
+
+/// As above, where the lost device also tombstoned a with the old identity
+/// key, so the read shows a holding nothing: a proves the move from the
+/// one document it syncs the vault on, on its own word, and b takes it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_by_a_tombstoned_device_proves_from_the_document_it_syncs() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
+    let (_dc, c) = moved_where_nobody_syncs(&net, &p, fv).await;
+    c.service
+        .write_fleet(FleetRecord::Tombstone(
+            Tombstone::sign(&p.account.keys(), &p.da.id().0).expect("signs"),
+        ))
+        .await
+        .expect("tombstone");
+    until("a to read itself tombstoned", || {
+        indexed(&p.a, fv).is_some_and(|vault| {
+            !vault
+                .holdings
+                .iter()
+                .any(|(holder, _)| *holder == p.da.id().0)
+        })
+    })
+    .await;
+    let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
+    let (a_id, b_id) = (p.da.id().0, p.db.id().0);
+    let moved = once_read(|| {
+        p.a.service.lost_or_stolen(lost_or_stolen(
+            &p,
+            &p.a,
+            vec![a_id, b_id],
+            &new_account,
+            vec![(fv, vec![a_id, b_id])],
+            vec![],
+        ))
+    })
+    .await
+    .expect("replaced");
+    until("b to follow", || {
+        p.b.service.account_status().moved.is_some()
+    })
+    .await;
+    for peer in [&p.a, &p.b] {
+        peer.service
+            .set_account(Some(named_after(&p, &moved)))
+            .await
+            .expect("named");
+    }
+    takes_up(&p.b, &v, fv, old_doc).await;
+    assert_eq!(indexed(&p.b, fv).expect("indexed").epoch, 3);
+}
+
+/// A removal whose device syncs the vault under two of its client's
+/// vaults, on documents neither the account indexes it at nor its holding
+/// names, can't tell which it holds: refused before any document is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_refuses_a_vault_synced_on_two_documents_it_cant_choose_between() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = moved_where_nobody_syncs(&net, &p, fv).await;
+    let mut copies = Vec::new();
+    for name in ["one", "two"] {
+        let copy = vault(name);
+        p.a.files.set(&copy, name.as_bytes());
+        let engine = p.a.unlock(&copy).await;
+        let doc = p.a.service.create_doc(copy.clone()).await.expect("create");
+        copies.push((copy, doc, engine));
+    }
+    // v stays synced where it was, named by no id.
+    let mut list = vec![wanted(&v, Some(old_doc))];
+    for (copy, doc, _) in &copies {
+        list.push(VaultSyncWanted {
+            fleet_vault: Some(fv),
+            ..wanted(copy, Some(*doc))
+        });
+    }
+    p.a.service.set_desired(list).await.expect("desired");
+    let made = net.docs_made();
+    assert!(matches!(
+        once_read(|| p.a.service.remove_device(RemoveDevice {
+            removed: dc.id().0,
+            rekeyed: vec![RekeyedVaultInput {
+                vault_id: fv,
+                keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+                members: vec![p.da.id().0, p.db.id().0],
+            }],
+            ..removing_b(&p, fv)
+        }))
+        .await,
+        Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fv
+    ));
+    assert_eq!(net.docs_made(), made);
 }
 
 /// Remove Device after the old identity key alone moved a vault to a

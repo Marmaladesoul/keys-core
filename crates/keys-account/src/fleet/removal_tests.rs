@@ -2673,9 +2673,50 @@ fn a_removal_rekeys_from_below_an_epoch_no_remaining_device_may_hold() {
         );
     }
     // The remover doesn't say it holds the vault on the document it proves
-    // the move from.
+    // the move from, or holds it there at or above the vault's epoch (by
+    // epoch, then document, as readers order them).
+    let lower = VaultEpoch::sign(&w.account, &SHARED, &[0; 32], 2, None);
+    for (moved_off, held_at) in [(&next, None), (&lower, Some(2)), (&lower, Some(3))] {
+        assert_eq!(
+            plan(w.moved_off(moved_off, || {
+                held_at
+                    .map(|epoch| w.holds_shared(&w.alice, epoch, SHARED_DOC))
+                    .into_iter()
+                    .collect()
+            }))
+            .map(|_| ()),
+            Err(RemovalRefused::MoveUnproven(SHARED))
+        );
+    }
+}
+
+/// A removal can't write off a vault a remaining device says it holds at
+/// an epoch below its current one: the account identity key, which the
+/// removed device holds, can sign the vault an epoch nobody remaining
+/// holds, and writing it off would leave them publishing where the removed
+/// device reads.
+#[test]
+fn a_removal_doesnt_write_off_a_vault_held_below_its_epoch() {
+    let w = World::new();
+    let next = VaultEpoch::sign(&w.account, &SHARED, &NOBODY_SYNCS_DOC, 2, None);
+    let entries = w.moved_off(&next, || {
+        vec![
+            w.holds_shared(&w.bob, 1, SHARED_DOC),
+            w.holds_shared(&w.carol, 2, NOBODY_SYNCS_DOC),
+        ]
+    });
     assert_eq!(
-        plan(w.moved_off(&next, Vec::new)).map(|_| ()),
-        Err(RemovalRefused::MoveUnproven(SHARED))
+        plan_removal(
+            &w.read_old(&entries).view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[],
+            &[SHARED],
+            write_document,
+        )
+        .map(|_| ()),
+        Err(RemovalRefused::AnotherDeviceMayHold(SHARED))
     );
 }

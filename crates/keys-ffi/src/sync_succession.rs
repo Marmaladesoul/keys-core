@@ -174,13 +174,15 @@ pub enum SyncRemovalRefused {
     /// This device may not hold a vault it re-keys, isn't among the
     /// members chosen for it, or doesn't sync it, by its id in the account,
     /// on a document the move can be proven from: the one the account
-    /// indexes it at, or one below the vault's epoch it says it holds the
-    /// vault on, where no remaining device may hold the vault at that epoch
-    /// (an epoch the account identity key alone moved it to). It hasn't
-    /// taken the vault's latest re-key up yet (take it up first), its list
-    /// doesn't name the vault by that id (name it first), its sync for the
-    /// vault is off, or the client hasn't given its list of vaults since
-    /// launch.
+    /// indexes it at, or one below the vault's epoch (removing a device,
+    /// one its holding names; Lost or Stolen, on its word), where no
+    /// remaining device may hold the vault at that epoch (an epoch the
+    /// account identity key alone moved it to). It hasn't taken the vault's
+    /// latest re-key up yet (take it up first), its list doesn't name the
+    /// vault by that id (name it first), its list names the vault by that
+    /// id under two vaults on different documents, neither the indexed one
+    /// nor the one its holding names (keep one), its sync for the vault is
+    /// off, or the client hasn't given its list of vaults since launch.
     NotHeldByRemover { vault_id: Vec<u8> },
     /// A vault's move to its new document isn't proven by the document it
     /// is at, nor by one below its epoch this device holds it on (removing

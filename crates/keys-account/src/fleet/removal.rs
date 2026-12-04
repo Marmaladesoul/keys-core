@@ -234,7 +234,8 @@ pub enum RemovalRefused {
     GivenTwice(VaultId),
     /// A vault to write off may be held by a remaining device (one of its
     /// holders at its epoch, or sealed it above that; a device locked since
-    /// among them) that hasn't said it let the vault go: write off only a
+    /// among them; or one that says it holds the vault's secrets at any
+    /// epoch) that hasn't said it let the vault go: write off only a
     /// vault no remaining device may hold, or one that can't be re-keyed
     /// ([`Self::VaultEpochExhausted`]).
     #[error("a remaining device may hold a vault to write off")]
@@ -577,15 +578,14 @@ pub(super) fn check_vaults(
             Counted::OnlyRemaining(remaining) => remaining.contains(id),
         };
         let remaining_may_hold = may_hold_at_epoch(vault, counted, remains)
-            // Under Lost or Stolen a remaining device that says it holds the
-            // vault's secrets at any epoch counts too: the old identity key
-            // can sign an epoch no remaining device holds, and writing the
-            // vault off then would leave them publishing where the lost
-            // device reads.
-            || matches!(counted, Counted::OnlyRemaining(_))
-                && vault.holdings.iter().any(|(holder, holding)| {
-                    remains(holder) && holding.has_secrets && !holding.released
-                });
+            // A remaining device that says it holds the vault's secrets at
+            // any epoch counts too: the account identity key (which a
+            // removed device holds) can sign an epoch no remaining device
+            // holds, and writing the vault off then would leave them
+            // publishing where the removed device reads.
+            || vault.holdings.iter().any(|(holder, holding)| {
+                remains(holder) && holding.has_secrets && !holding.released
+            });
         if remaining_may_hold {
             return Err(RemovalRefused::AnotherDeviceMayHold(*vault_id));
         }
