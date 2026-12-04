@@ -713,16 +713,17 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
         shared.look.as_ref().map(|l| l.name.as_str()),
         Some("Family")
     );
-    // Bob's switch-off stands at the new epoch; Carol's switch-on, about a
+    // Bob's switch-off stands at the new epoch, signed by Alice, who ran
+    // the removal and so is its writer there; Carol's switch-on, about a
     // removed device, goes, as does Alice's switch-off, a removed device's
     // word.
     assert_eq!(
         shared
             .switches
             .iter()
-            .map(|s| (s.device_id, s.on))
+            .map(|s| (s.device_id, s.on, s.by))
             .collect::<Vec<_>>(),
-        [(w.bob.id(), false)]
+        [(w.bob.id(), false, w.alice.id())]
     );
     let opened = shared
         .open_keyfile_key(&at_new.devices, &w.bob.id(), w.bob.keys.vault_key())

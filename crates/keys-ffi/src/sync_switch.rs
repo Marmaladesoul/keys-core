@@ -140,6 +140,9 @@ pub enum SyncSwitchIntentRefused {
     /// Off, where no device would be left holding the vault, counting
     /// switch-offs already written as carried out.
     WouldLeaveNoHolder,
+    /// Off, for this device itself: let the vault go here with
+    /// `release_and_remove` instead.
+    ThisDevice,
 }
 
 impl From<SwitchIntentRefused> for SyncVerbError {
@@ -151,6 +154,7 @@ impl From<SwitchIntentRefused> for SyncVerbError {
             SwitchIntentRefused::NotIndexed => R::NotIndexed,
             SwitchIntentRefused::NotMember => R::NotMember,
             SwitchIntentRefused::WouldLeaveNoHolder => R::WouldLeaveNoHolder,
+            SwitchIntentRefused::ThisDevice => R::ThisDevice,
         };
         Self::SwitchIntentRefused { reason }
     }
@@ -292,8 +296,10 @@ impl SyncService {
     ///
     /// # Errors
     /// [`SyncVerbError::SwitchIntentRefused`] with the reason;
-    /// [`SyncVerbError::InvalidId`]; [`SyncVerbError::FleetUnread`] (ask
-    /// again); [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
+    /// [`SyncVerbError::InvalidId`]; [`SyncVerbError::ReleaseInFlight`] (on,
+    /// for this device while it lets the vault go);
+    /// [`SyncVerbError::FleetUnread`] (ask again);
+    /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::NodeUnavailable`], or
     /// a write's.
     pub async fn write_switch(

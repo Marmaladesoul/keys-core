@@ -207,6 +207,16 @@ async fn switching_on_and_taking_up_are_refused_where_they_would_mislead() {
         once_read(|| p.a.service.write_switch(intent(b_id, [0x7b; 16]))).await,
         Err(SwitchIntentRefused::NotIndexed.into())
     );
+    // a switches itself off by letting the vault go, never by an intent.
+    let off_for_a = SwitchIntent {
+        vault_id: fleet_vault,
+        device_id: p.da.id().0,
+        on: false,
+    };
+    assert_eq!(
+        once_read(|| p.a.service.write_switch(off_for_a)).await,
+        Err(SwitchIntentRefused::ThisDevice.into())
+    );
     // Nothing switched a off: there is no switch-off to act on.
     assert_eq!(
         once_read(|| p.a.service.release_switched_off(v.clone(), [0x51; 32])).await,

@@ -144,8 +144,16 @@ impl<B: TransportBinder> Actor<B> {
         reply: Reply<()>,
     ) {
         let write = (|| {
+            if let Some(refused) = self.fleet_write_refused() {
+                return Err(refused);
+            }
             let read = self.read_to_move_from(RemovalSet::Nobody)?;
             let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
+            // Switching this device on while it lets the vault go would
+            // list it switched on again the moment the release lands.
+            if switch.device_id == me.device_id() && self.release_in_flight(&switch.vault_id) {
+                return Err(VerbError::ReleaseInFlight);
+            }
             let record = plan_switch_intent(
                 &read.view,
                 &me,

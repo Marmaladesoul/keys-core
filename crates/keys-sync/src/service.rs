@@ -574,7 +574,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::SwitchIntent`] with the reason
     /// ([`SwitchIntentRefused::NotMember`]: switch it on with
     /// [`Self::switch_on`] from a device holding it;
-    /// [`SwitchIntentRefused::WouldLeaveNoHolder`]), [`VerbError::FleetUnread`]
+    /// [`SwitchIntentRefused::WouldLeaveNoHolder`];
+    /// [`SwitchIntentRefused::ThisDevice`]: let the vault go here with
+    /// [`Self::release_and_remove`]), [`VerbError::ReleaseInFlight`] (on, for
+    /// this device while it lets the vault go), [`VerbError::FleetUnread`]
     /// (ask again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`], or the
     /// write's.

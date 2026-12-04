@@ -8,15 +8,17 @@
 # and indexes it; B joins it with a copy of its own and takes its part.
 #
 # With B stopped, A switches the vault off for B: a switch intent in the
-# fleet document, which any device may set. A then tries to switch the
-# vault off for itself too: its own check refuses it, as it would leave no
-# device holding the vault (B's switch-off counts as carried out).
+# fleet document, which any device may set. B, given a new entry
+# meanwhile, starts, reads the switch-off and acts on it as a client does,
+# with no one asked, but waits: A's holding doesn't vouch for B's newer
+# copy yet. B then tries to switch the vault off for A: B's own check
+# refuses it, as it would leave no device holding the vault (B's
+# switch-off counts as carried out).
 #
-# B, given a new entry meanwhile, starts, reads the switch-off and acts on it as a client does, with no
-# one asked. Once A, the intent's writer and the one other holder (a lone
-# custodian), says it holds B's copy up to date (its holding, written
-# again at its next unlock), B lets the vault go, keeping
-# its copy aside rather than deleting it, and A reads B released.
+# Once A, the intent's writer and the one other holder (a lone custodian),
+# says it holds B's copy up to date (its holding, written again at its
+# next unlock), B lets the vault go, keeping its copy aside with the
+# keyfile it opens with rather than deleting it, and A reads B released.
 #
 # The user then adds the vault back on B, from the copy kept aside. As a
 # client does, B first writes its own switch-on over A's switch-off, then
@@ -75,26 +77,29 @@ never b "^fleet: switches"
 on_disk "$VA" "Made on B"
 echo "ok: account made, vault synced and indexed, nothing switched"
 
-# ── A switches B off; switching itself off too is refused ───────────────────
-serve a "$A" "$VA" --switch-off "$B"
+# ── A switches B off; B, holding a newer copy, waits ────────────────────────
+serve a "$A" "$VA" --switch-off "$B" --lock-file "$LOCK_A"
 await a "^serve: switch-off written$"
 await a "^fleet: switches off=1 here=unset$"
-stop a
-serve a "$A" "$VA" --switch-off "$A" --lock-file "$LOCK_A"
-await a "^serve: switch-off refused \(SwitchIntentRefused \{ reason: WouldLeaveNoHolder \}\)$"
-never a "^fleet: switches off=2"
-echo "ok: A switched the vault off for B, and switching itself off too was refused"
-
-# ── B acts on A's word alone: A holds its copy, so B lets it go, kept aside ──
 # A new entry on B, made while it's stopped: B publishes a copy A hasn't
-# merged yet.
+# merged yet, so A's holding doesn't vouch for it until A next unlocks.
 "$KEYHOLE" create-entry "$VB" "Made on B later" $(keyfile) >/dev/null
 serve b "$B" "$VB"
 await b "^fleet: switches off=1 here=off$"
 await b "^serve: switch-off waits \(NotUpToDateElsewhere\)$"
+stop b
+echo "ok: A switched the vault off for B, and B waits for A to vouch for its newer copy"
+
+# ── B can't switch A off: no device would be left holding the vault ─────────
+serve b "$B" "$VB" --switch-off "$A"
+await b "^serve: switch-off refused \(SwitchIntentRefused \{ reason: WouldLeaveNoHolder \}\)$"
+await b "^serve: switch-off waits \(NotUpToDateElsewhere\)$"
+never b "^fleet: switches off=2"
+echo "ok: B's switch-off of A was refused, B's own counting as carried out"
+
+# ── B acts on A's word alone once A vouches; its copy kept aside ────────────
 # A's holding names the copies it merged in its current run, written at
-# each unlock: B's copy among them now.
-await a "^activity: PeerUp"
+# each unlock: B's newer copy among them now.
 await a "$SETTLED"
 touch "$LOCK_A"
 await a "^serve: locked$"
@@ -103,14 +108,18 @@ await_count a "^serve: took part$" 2
 await b "^serve: switched off here \(Done\)$"
 await b "^serve: copy kept aside$"
 [ ! -e "$VB" ] || { echo "FAIL: B's copy is still in sync"; exit 1; }
+cmp -s "$VB.switched-off.keyfile" "$KEYFILE" \
+    || { echo "FAIL: B didn't keep its copy's keyfile"; exit 1; }
 on_disk "$VB.switched-off" "Made on B later"
 on_disk "$VA" "Made on B later"
 await a "^fleet: indexed epoch=1 ready=1 released=1$"
+stop b
 stop a
-echo "ok: A, the one other holder, vouched for B's copy, and B let the vault go and kept it aside"
+echo "ok: A, the one other holder, vouched for B's copy, and B let the vault go, keeping it aside with its keyfile"
 
 # ── B adds the vault back over A's switch-off, and keeps it ─────────────────
 mv "$VB.switched-off" "$VB"
+rm "$VB.switched-off.keyfile"
 serve a "$A" "$VA"
 serve b "$B" "$VB" --switched-on --add-back
 await b "^serve: added back$"

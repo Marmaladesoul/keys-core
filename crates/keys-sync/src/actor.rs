@@ -801,8 +801,6 @@ impl Persister {
     }
 }
 
-/// A released holding written to the fleet document, waiting until another
-/// current device says it holds it before the vault is removed.
 /// A release sealed to write: the document it was sealed for, the vault's
 /// id in the fleet, the other current devices to ask, and this device's
 /// switch-off of itself to write before it, if asked here.
@@ -814,6 +812,8 @@ struct SealedRelease {
     release: SealedFleetWrite,
 }
 
+/// A released holding written to the fleet document, waiting until another
+/// current device says it holds it before the vault is removed.
 struct PendingRelease {
     /// The vault's document when the release was written: a vault moved to
     /// another since isn't removed on its word.
@@ -3416,7 +3416,7 @@ impl<B: TransportBinder> Actor<B> {
                     .filter(|copy| copy.state == CopyState::UpToDate)
                     .map(|copy| copy.device_id)
                     .collect();
-                let peers = self.endpoints_of(&vouching);
+                let peers = self.endpoints_of(&vouching)?;
                 if peers.is_empty() {
                     return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
                 }
@@ -3454,19 +3454,15 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The endpoints of `devices` that the roster the latest fleet read
-    /// gave names as current.
-    fn endpoints_of(&self, devices: &BTreeSet<FleetDeviceId>) -> Vec<NodeId> {
-        self.roster
-            .as_deref()
-            .map(|roster| {
-                roster
-                    .devices()
-                    .iter()
-                    .filter(|device| devices.contains(&device.device_id()))
-                    .map(|device| NodeId(device.endpoint_id()))
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// gave names as current; [`VerbError::FleetUnread`] before it gave one.
+    fn endpoints_of(&self, devices: &BTreeSet<FleetDeviceId>) -> Result<Vec<NodeId>, VerbError> {
+        let roster = self.roster.as_deref().ok_or(VerbError::FleetUnread)?;
+        Ok(roster
+            .devices()
+            .iter()
+            .filter(|device| devices.contains(&device.device_id()))
+            .map(|device| NodeId(device.endpoint_id()))
+            .collect())
     }
 
     /// The endpoints of the account's current devices other than `me`, by

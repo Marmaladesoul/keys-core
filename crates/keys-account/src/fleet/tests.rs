@@ -4135,8 +4135,13 @@ mod index {
         );
         // Off for bob, who holds nothing: alice still holds it.
         assert_eq!(
-            plan(&held, &fleet.bob, &bob, false),
+            plan(&held, &fleet.alice, &bob, false),
             Ok(switch(&fleet.bob, false))
+        );
+        // Off for this device itself: it lets the vault go instead.
+        assert_eq!(
+            plan(&held, &fleet.bob, &bob, false),
+            Err(SwitchIntentRefused::ThisDevice)
         );
         // On for bob, sealed it, from any current device, himself included.
         let sealed = sealed_to_bob(&fleet);

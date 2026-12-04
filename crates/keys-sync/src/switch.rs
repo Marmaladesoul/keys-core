@@ -36,7 +36,8 @@
 //!
 //! **Switching off** another device writes an intent alone; the writer
 //! refuses one that would leave no device holding the vault, counting
-//! switch-offs already written as carried out. The device switched off
+//! switch-offs already written as carried out, and one for itself (a
+//! device switches itself off by letting the vault go). The device switched off
 //! lists the vault ([`crate::SyncService::switched_off`]) and lets it go
 //! ([`crate::SyncService::release_switched_off`]) once another device, not
 //! itself switched off, says it holds this device's present copy (the

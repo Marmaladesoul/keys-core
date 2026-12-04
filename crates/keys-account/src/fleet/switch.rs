@@ -181,6 +181,11 @@ pub enum SwitchIntentRefused {
     /// copy, counting switch-offs already written as carried out.
     #[error("switching the vault off there would leave no device holding it")]
     WouldLeaveNoHolder,
+    /// Off, for this device itself: a device switches a vault off for
+    /// itself by letting it go, which writes its switch-off with its
+    /// release.
+    #[error("this device switches a vault off for itself by letting it go")]
+    ThisDevice,
 }
 
 /// The switch intent saying whether `device` (this one or another) should
@@ -212,6 +217,9 @@ pub fn plan_switch_intent(
         .ok_or(SwitchIntentRefused::NotIndexed)?;
     if on && !vault.members.iter().any(|m| m.device_id == *device) {
         return Err(SwitchIntentRefused::NotMember);
+    }
+    if !on && *device == me.device_id() {
+        return Err(SwitchIntentRefused::ThisDevice);
     }
     if !on && !vault.leaves_a_holder(device) {
         return Err(SwitchIntentRefused::WouldLeaveNoHolder);
