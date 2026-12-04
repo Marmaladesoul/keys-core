@@ -3597,4 +3597,181 @@ mod index {
         let afresh = written(&fleet, &moved_on, &fleet.bob, 5, &records);
         assert_eq!(bobs(&afresh), Some((None, vec![])));
     }
+
+    /// The read once alice has indexed the vault.
+    fn indexed_by_alice(fleet: &Fleet) -> FleetRead {
+        let read = fleet.read(fleet.enrolled());
+        written(
+            fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &plan(fleet, &read).expect("plans"),
+        )
+    }
+
+    /// `me` switching the vault (held with `ticket` and `keyfile_key`) on
+    /// for `member`, as read in `read`.
+    fn switch_on(
+        read: &FleetRead,
+        me: &Device,
+        ticket: &[u8],
+        keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+        member: &DeviceId,
+    ) -> Result<SwitchOn, SwitchRefused> {
+        plan_switch_on(
+            &read.view,
+            &me.enrolment,
+            me.keys.vault_key(),
+            &HeldVault {
+                vault_id: VAULT,
+                ticket,
+                keyfile_key,
+            },
+            member,
+            write_document,
+        )
+    }
+
+    fn released() -> FleetRecord {
+        FleetRecord::Holding(Holding {
+            vault_id: VAULT,
+            epoch: FIRST_VAULT_EPOCH,
+            doc_id: VAULT_DOC,
+            has_secrets: false,
+            own_head: None,
+            peer_heads: vec![],
+            released: true,
+        })
+    }
+
+    #[test]
+    fn switching_a_vault_on_seals_the_member_what_opens_it_once() {
+        let fleet = Fleet::new();
+        let indexed = indexed_by_alice(&fleet);
+        let bob = fleet.bob.enrolment.device_id();
+        assert_eq!(switched_on(&indexed.view, &bob), Vec::<VaultId>::new());
+        let SwitchOn::Seal(record) =
+            switch_on(&indexed, &fleet.alice, TICKET, &KEYFILE_KEY, &bob).expect("plans")
+        else {
+            panic!("nothing sealed");
+        };
+        assert_eq!(record.kind(), FleetKind::VaultSecrets);
+        let switched = written(&fleet, &indexed, &fleet.alice, 5, &[*record]);
+        let vault = &switched.view.vaults[0];
+        assert_eq!(vault.member_state(&bob), Some(MemberState::WaitingToSync));
+        assert!(vault.may_hold(&bob));
+        assert_eq!(switched_on(&switched.view, &bob), [VAULT]);
+        let opened = vault
+            .open_secrets(
+                &switched.view.devices,
+                fleet.bob.keys.sync_keys(),
+                fleet.bob.keys.vault_key(),
+                write_document,
+            )
+            .expect("opens");
+        assert_eq!(*opened.ticket, TICKET);
+        assert_eq!(*opened.keyfile_key, KEYFILE_KEY);
+        assert_eq!(
+            switch_on(&switched, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),
+            Ok(SwitchOn::AlreadySealed)
+        );
+    }
+
+    #[test]
+    fn switching_a_vault_on_is_refused_where_it_would_mislead() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let indexed = indexed_by_alice(&fleet);
+        let alice = fleet.alice.enrolment.device_id();
+        let bob = fleet.bob.enrolment.device_id();
+        let outsider = Fleet::device(&fleet.account);
+        let refused = |read: &FleetRead, me: &Device, ticket: &[u8], key, member: &DeviceId| {
+            switch_on(read, me, ticket, key, member).expect_err("refused")
+        };
+        assert_eq!(
+            refused(&indexed, &outsider, TICKET, &KEYFILE_KEY, &bob),
+            SwitchRefused::NotCurrent
+        );
+        assert_eq!(
+            refused(&indexed, &fleet.alice, TICKET, &KEYFILE_KEY, &alice),
+            SwitchRefused::ThisDevice
+        );
+        assert_eq!(
+            refused(
+                &indexed,
+                &fleet.alice,
+                TICKET,
+                &KEYFILE_KEY,
+                &outsider.enrolment.device_id()
+            ),
+            SwitchRefused::MemberNotCurrent
+        );
+        let tombstoned = written(
+            &fleet,
+            &indexed,
+            &fleet.alice,
+            5,
+            &[FleetRecord::Tombstone(
+                Tombstone::sign(&fleet.account, &bob).expect("usable id"),
+            )],
+        );
+        assert_eq!(
+            refused(&tombstoned, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),
+            SwitchRefused::MemberNotCurrent
+        );
+        assert_eq!(
+            refused(&read, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),
+            SwitchRefused::NotIndexedHere
+        );
+        assert_eq!(
+            refused(
+                &indexed,
+                &fleet.alice,
+                OTHER_DOCUMENT_TICKET,
+                &KEYFILE_KEY,
+                &bob
+            ),
+            SwitchRefused::NotIndexedHere
+        );
+        // Bob syncs the vault but hasn't taken his part.
+        assert_eq!(
+            refused(&indexed, &fleet.bob, TICKET, &KEYFILE_KEY, &alice),
+            SwitchRefused::NotMemberHere
+        );
+        assert_eq!(
+            refused(
+                &indexed,
+                &fleet.alice,
+                TICKET,
+                &[0xa5; KEYFILE_KEY_BYTES],
+                &bob
+            ),
+            SwitchRefused::KeyfileDiffers
+        );
+        let let_go = written(&fleet, &indexed, &fleet.bob, 5, &[released()]);
+        assert_eq!(
+            refused(&let_go, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),
+            SwitchRefused::MemberReleased
+        );
+    }
+
+    #[test]
+    fn a_device_that_let_a_vault_go_isnt_listed_as_switched_on_by_an_earlier_seal() {
+        let fleet = Fleet::new();
+        let indexed = indexed_by_alice(&fleet);
+        let bob = fleet.bob.enrolment.device_id();
+        let SwitchOn::Seal(record) =
+            switch_on(&indexed, &fleet.alice, TICKET, &KEYFILE_KEY, &bob).expect("plans")
+        else {
+            panic!("nothing sealed");
+        };
+        let switched = written(&fleet, &indexed, &fleet.alice, 5, &[*record]);
+        let let_go = written(&fleet, &switched, &fleet.bob, 5, &[released()]);
+        assert_eq!(switched_on(&let_go.view, &bob), Vec::<VaultId>::new());
+        assert_eq!(
+            let_go.view.vaults[0].member_state(&bob),
+            Some(MemberState::Released)
+        );
+    }
 }

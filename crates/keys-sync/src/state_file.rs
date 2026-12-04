@@ -3,7 +3,7 @@
 //! isn't the engine's (the mirror holds which copies it merged).
 //!
 //! It holds no secrets, only ids, hashes, sequences and times: per vault,
-//! the file the engine last vouched for, whether a joined document has
+//! the file the engine last vouched for, how far a joined document has
 //! proved itself, this device's own head, the last head accepted from each
 //! device, the peers forgotten and when each peer was last seen; the
 //! removals not yet finished; and, for the account's fleet document, this
@@ -39,7 +39,8 @@
 //! magic (16) | version (1)
 //! vault count (u32), then per vault, ascending by id:
 //!   id length (u8, 1..=128) | id (UTF-8)
-//!   flags (u8): 1 document, 2 vouched, 4 proved, 8 own head
+//!   flags (u8): 1 document, 2 vouched, 4 proved, 8 own head,
+//!     16 awaiting a copy (never with proved)
 //!   [document id (32)]                         if document
 //!   [hash (32) | mtime ms (i64) | size (u64)]  if vouched
 //!   [sequence (u64) | head entry (32) | copy (32)]  if own head
@@ -55,7 +56,7 @@
 //!   has accepted epoch (u8: 0 or 1) [| accepted epoch (u64)]
 //! ```
 //!
-//! Integers are big-endian. Proved, own head and the four lists belong to
+//! Integers are big-endian. The proof, own head and the four lists belong to
 //! the vault's document, so they are empty when it has none. The fleet
 //! document is never a vault's.
 
@@ -96,7 +97,9 @@ const FLAG_DOC: u8 = 1;
 const FLAG_VOUCHED: u8 = 2;
 const FLAG_PROVED: u8 = 4;
 const FLAG_OWN_HEAD: u8 = 8;
-const FLAGS_DEFINED: u8 = FLAG_DOC | FLAG_VOUCHED | FLAG_PROVED | FLAG_OWN_HEAD;
+const FLAG_AWAITING_COPY: u8 = 16;
+const FLAGS_DEFINED: u8 =
+    FLAG_DOC | FLAG_VOUCHED | FLAG_PROVED | FLAG_OWN_HEAD | FLAG_AWAITING_COPY;
 
 const ID: usize = 32;
 const U64: usize = 8;
@@ -140,6 +143,26 @@ pub struct OwnHead {
     pub copy: ContentHash,
 }
 
+/// How far a vault's document has proved, to this device, that it holds
+/// the vault: whether this device may publish its copy there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Proof {
+    /// Nothing has proved it yet: this device publishes once a peer's copy
+    /// from it merges, or where the account's index gives the document
+    /// standing.
+    #[default]
+    Unproved,
+    /// Joined to take up a vault switched on for this device: it publishes
+    /// once a peer's copy from the document merges, standing or not. The
+    /// index says which vault a document is for only on the word of
+    /// whoever signs as the account, so only a merge shows the document
+    /// holds the vault this device's copy is.
+    AwaitingCopy,
+    /// This device created the document, the client established it, or a
+    /// peer's copy from it merged: it may publish there.
+    Proved,
+}
+
 /// What the core remembers about one vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VaultRecord {
@@ -147,9 +170,8 @@ pub struct VaultRecord {
     pub doc: Option<DocId>,
     /// The file the engine last vouched for.
     pub vouched: Option<Vouched>,
-    /// This device created the document, or has merged a peer's copy from
-    /// it: it may publish there.
-    pub proved: bool,
+    /// How far the document has proved itself.
+    pub proof: Proof,
     pub own_head: Option<OwnHead>,
     /// The sequence of the last head accepted, copy merged, per device.
     pub accepted: BTreeMap<DeviceId, u64>,
@@ -163,12 +185,19 @@ pub struct VaultRecord {
 
 impl VaultRecord {
     /// Moves the record to document `doc`, forgetting what belonged to the
-    /// one before.
+    /// one before, except that a record awaiting a copy still awaits one on
+    /// another document: a move (a re-key, which whoever made the document
+    /// can sign) shows no more than the document it left did.
     pub fn set_doc(&mut self, doc: Option<DocId>) {
         if self.doc != doc {
+            let proof = match self.proof {
+                Proof::AwaitingCopy if doc.is_some() => Proof::AwaitingCopy,
+                _ => Proof::default(),
+            };
             *self = Self {
                 doc,
                 vouched: self.vouched,
+                proof,
                 ..Self::default()
             };
         }
@@ -405,8 +434,12 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
     if record.vouched.is_some() {
         flags |= FLAG_VOUCHED;
     }
-    if has_doc && record.proved {
-        flags |= FLAG_PROVED;
+    if has_doc {
+        flags |= match record.proof {
+            Proof::Unproved => 0,
+            Proof::AwaitingCopy => FLAG_AWAITING_COPY,
+            Proof::Proved => FLAG_PROVED,
+        };
     }
     let own_head = record.own_head.filter(|_| has_doc);
     if own_head.is_some() {
@@ -459,7 +492,7 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
         return Err(Malformed);
     }
     let has_doc = flags & FLAG_DOC != 0;
-    if !has_doc && flags & (FLAG_PROVED | FLAG_OWN_HEAD) != 0 {
+    if !has_doc && flags & (FLAG_PROVED | FLAG_AWAITING_COPY | FLAG_OWN_HEAD) != 0 {
         return Err(Malformed);
     }
     let mut record = VaultRecord::default();
@@ -473,7 +506,12 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
             size: r.u64()?,
         });
     }
-    record.proved = flags & FLAG_PROVED != 0;
+    record.proof = match (flags & FLAG_PROVED != 0, flags & FLAG_AWAITING_COPY != 0) {
+        (false, false) => Proof::Unproved,
+        (false, true) => Proof::AwaitingCopy,
+        (true, false) => Proof::Proved,
+        (true, true) => return Err(Malformed),
+    };
     if flags & FLAG_OWN_HEAD != 0 {
         record.own_head = Some(OwnHead {
             sequence: r.u64()?,
@@ -693,7 +731,7 @@ mod tests {
                 mtime_ms: -5,
                 size: 4096,
             }),
-            proved: true,
+            proof: Proof::Proved,
             own_head: Some(OwnHead {
                 sequence: 7,
                 head_entry: ContentHash([3; 32]),
@@ -832,6 +870,56 @@ mod tests {
     }
 
     #[test]
+    fn each_proof_round_trips_and_proved_and_awaiting_a_copy_never_meet() {
+        let only = |proof| {
+            let mut state = PersistedState::default();
+            state.vaults.insert(
+                vault("a"),
+                VaultRecord {
+                    doc: Some(DocId([1; 32])),
+                    proof,
+                    ..VaultRecord::default()
+                },
+            );
+            state
+        };
+        for proof in [Proof::Unproved, Proof::AwaitingCopy, Proof::Proved] {
+            let state = only(proof);
+            assert_eq!(
+                PersistedState::decode(&state.encode()),
+                Ok(state),
+                "{proof:?}"
+            );
+        }
+        let mut both = only(Proof::Proved).encode();
+        let a_flags = MAGIC.len() + 1 + 4 + 2;
+        assert_eq!(both[a_flags], FLAG_DOC | FLAG_PROVED);
+        both[a_flags] |= FLAG_AWAITING_COPY;
+        assert_eq!(PersistedState::decode(&both), Err(Malformed));
+    }
+
+    #[test]
+    fn only_awaiting_a_copy_survives_a_move_to_another_document() {
+        for (before, after) in [
+            (Proof::AwaitingCopy, Proof::AwaitingCopy),
+            (Proof::Proved, Proof::Unproved),
+            (Proof::Unproved, Proof::Unproved),
+        ] {
+            let mut record = VaultRecord {
+                doc: Some(DocId([1; 32])),
+                proof: before,
+                ..VaultRecord::default()
+            };
+            record.set_doc(Some(DocId([1; 32])));
+            assert_eq!(record.proof, before, "same document, {before:?}");
+            record.set_doc(Some(DocId([2; 32])));
+            assert_eq!(record.proof, after, "{before:?}");
+            record.set_doc(None);
+            assert_eq!(record.proof, Proof::Unproved, "no document, {before:?}");
+        }
+    }
+
+    #[test]
     fn every_truncation_and_extension_is_refused() {
         let bytes = sample().encode();
         for len in 0..bytes.len() {
@@ -861,6 +949,13 @@ mod tests {
         let mut proved_without_doc = bytes.clone();
         proved_without_doc[a_flags] |= FLAG_PROVED;
         assert_eq!(PersistedState::decode(&proved_without_doc), Err(Malformed));
+
+        let mut awaiting_without_doc = bytes.clone();
+        awaiting_without_doc[a_flags] |= FLAG_AWAITING_COPY;
+        assert_eq!(
+            PersistedState::decode(&awaiting_without_doc),
+            Err(Malformed)
+        );
 
         // The same two vaults in the wrong order.
         let mut out_of_order = Vec::new();
@@ -920,7 +1015,7 @@ mod tests {
                     mtime_ms: 0,
                     size: 0,
                 }),
-                proved: true,
+                proof: Proof::Proved,
                 own_head: Some(OwnHead {
                     sequence: 0,
                     head_entry: ContentHash([0; 32]),

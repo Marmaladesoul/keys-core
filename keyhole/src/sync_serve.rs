@@ -42,6 +42,16 @@
 //! it at `--keyfile`, joins the new document with the core's
 //! `take_up_rekey` and keeps it in `sync.doc`, then takes its part again.
 //! A device the re-key left out is told so and keeps nothing new.
+//! `--switch-on <device dir>` switches the vault on for that device once
+//! this one has taken its part: the core's `switch_on` seals it the
+//! vault's secrets at its current epoch, the device named by its id as
+//! read from its own directory (a client's pairing record). `--switched-on`,
+//! on a device with a copy of its own and no document yet, takes up a vault
+//! switched on for it, as a client does: it waits for the core's
+//! `switched_on` to list one, names the vault by that id, opens the keyfile
+//! sealed to it (`switched_on_keyfile`), changes its copy to that keyfile
+//! and keeps it at `--keyfile`, joins the document with
+//! `take_up_switch_on`, keeps it in `sync.doc` and then takes its part.
 //! `--release` lets the vault go once it runs and the fleet indexes it: it
 //! asks the service to release and remove it, which returns only once
 //! another device says it holds the release, and then deletes the copy (the
@@ -70,7 +80,7 @@ use crate::Session;
 use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
 use crate::account::{DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, SECRET_FILE_MODE, read};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
-use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE};
+use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE, device_public_keys};
 use crate::pairing::hex;
 use crate::sync_account::{
     AccountSetup, describe_account, make_device, roster_size, set_up as set_up_account,
@@ -106,6 +116,8 @@ pub enum DocSource {
     /// Reopen the one `sync.doc` names, vouching for it on the run's word
     /// if `establish`.
     Stored { establish: bool },
+    /// Take up the vault the account switches on for this device.
+    SwitchedOn,
 }
 
 /// A device for a run to remove.
@@ -143,6 +155,9 @@ pub struct Serve {
     pub remove_device: Option<RemoveDevice>,
     /// Forget the account, delete its keys and the device's, and end.
     pub forget_account: bool,
+    /// Switch the vault on for the device whose directory this is, once
+    /// the fleet lists it and this device has taken its part.
+    pub switch_on: Option<PathBuf>,
 }
 
 pub async fn run(serve: Serve) -> Result<()> {
@@ -198,7 +213,8 @@ pub async fn run(serve: Serve) -> Result<()> {
             }
         }
         (DocSource::Stored { .. }, None) => bail!("no document yet: pass --create or --join"),
-        (DocSource::Create(_) | DocSource::Join(_), Some(_)) => {
+        (DocSource::SwitchedOn, None) => take_up_switch_on(&serve, &service, &keys).await?,
+        (DocSource::Create(_) | DocSource::Join(_) | DocSource::SwitchedOn, Some(_)) => {
             bail!("the device already has a document for the vault")
         }
         (DocSource::Create(ticket_file), None) => {
@@ -246,6 +262,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut released = false;
     let mut took_part = false;
     let mut rekey_settled = false;
+    let mut switched = false;
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
         match (&session, locked) {
@@ -312,6 +329,10 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
             && matches!(reported.fleet, Some(FleetVault::Indexed { .. }))
         {
             took_part = take_part(serve, service).await?;
+            switched = false; // taking part again may be at a new epoch
+        }
+        if took_part && !switched {
+            switched = switch_on(serve, service).await?;
         }
         if serve.release
             && !released
@@ -570,24 +591,11 @@ async fn take_up_rekey(
         Err(error) => println!("serve: share refused ({error:?})"),
     }
     if keys.keyfile().as_deref() != Some(keyfile.as_slice()) {
-        let path = serve
-            .keyfile_path
-            .as_ref()
-            .context("taking up a re-key needs --keyfile, to keep the new keyfile")?;
-        // The new keyfile is kept beside the old before the vault changes,
-        // and takes the old one's place only after: a stop part-way leaves
-        // a vault that opens with one of the two.
-        let staged = PathBuf::from(format!("{}.new", path.display()));
-        write_whole(&staged, &keyfile)?;
         service.detach_engine(VAULT_ID.to_owned())?;
-        if let Some(open) = session.take() {
-            open.finish().await?;
-            open.rekey(serve.password.clone(), Some(keyfile.clone()))
-                .await?;
-        }
-        fs::rename(&staged, path)
-            .with_context(|| format!("putting {} in place", staged.display()))?;
-        keys.set_keyfile(keyfile);
+        let open = session
+            .take()
+            .context("a re-key is taken up only while the vault is unlocked")?;
+        change_keyfile(serve, keys, open, keyfile).await?;
         println!("serve: vault changed to the re-key's keyfile");
     }
     match service.take_up_rekey(VAULT_ID.to_owned(), my_key).await {
@@ -611,6 +619,133 @@ async fn take_up_rekey(
             Ok(true)
         }
     }
+}
+
+/// Changes the vault `open` holds to `keyfile`, keeping the password, and
+/// keeps the keyfile at `--keyfile`. The new keyfile is kept beside the old
+/// before the vault changes, and takes the old one's place only after: a
+/// stop part-way leaves a vault that opens with one of the two.
+async fn change_keyfile(serve: &Serve, keys: &Keys, open: Session, keyfile: Vec<u8>) -> Result<()> {
+    let path = serve
+        .keyfile_path
+        .as_ref()
+        .context("changing the vault's keyfile needs --keyfile, to keep the new one")?;
+    let staged = PathBuf::from(format!("{}.new", path.display()));
+    write_whole(&staged, &keyfile)?;
+    open.finish().await?;
+    open.rekey(serve.password.clone(), Some(keyfile.clone()))
+        .await?;
+    fs::rename(&staged, path).with_context(|| format!("putting {} in place", staged.display()))?;
+    keys.set_keyfile(keyfile);
+    Ok(())
+}
+
+/// Switches the vault on for the device whose directory `--switch-on`
+/// names, if any, by the device id this device knows it by from pairing,
+/// once the fleet lists it. Says whether it's settled: not while the core
+/// asks to be asked again.
+async fn switch_on(serve: &Serve, service: &SyncService) -> Result<bool> {
+    let Some(member) = &serve.switch_on else {
+        return Ok(true);
+    };
+    let member = device_public_keys(member)?.signing;
+    let listed = service.account_status().read.is_some_and(|read| {
+        read.devices
+            .iter()
+            .any(|device| device.enrolment.device_id == member)
+    });
+    if !listed {
+        return Ok(false);
+    }
+    let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
+    match service.switch_on(VAULT_ID.to_owned(), member, my_key).await {
+        Ok(switched) => {
+            println!("serve: switched on {switched:?}");
+            Ok(true)
+        }
+        Err(
+            SyncVerbError::FleetUnread
+            | SyncVerbError::MoveInFlight
+            | SyncVerbError::KeyUnavailable
+            | SyncVerbError::NodeUnavailable { .. },
+        ) => Ok(false),
+        Err(error) => {
+            println!("serve: switch on refused ({error:?})");
+            Ok(true)
+        }
+    }
+}
+
+/// Takes up the vault the account switches on for this device, as a client
+/// does once the app is unlocked: names it by its id in the account with no
+/// document yet, opens the keyfile sealed to this device, changes this
+/// device's own copy to it and keeps it at `--keyfile`, then joins the
+/// vault's document and keeps and names it. A refusal ends the run.
+async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) -> Result<()> {
+    let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    let retry = |error: &SyncVerbError| {
+        matches!(
+            error,
+            SyncVerbError::FleetUnread
+                | SyncVerbError::MoveInFlight
+                | SyncVerbError::KeyUnavailable
+                | SyncVerbError::PairingInFlight
+                | SyncVerbError::NodeUnavailable { .. }
+        ) && tokio::time::Instant::now() < deadline
+    };
+    service.set_desired(Vec::new()).await?;
+    let fleet_vault = loop {
+        match service.switched_on().await {
+            Ok(vaults) if !vaults.is_empty() => {
+                println!("serve: switched on here {}", vaults.len());
+                break vaults[0].clone();
+            }
+            Ok(_) if tokio::time::Instant::now() < deadline => {}
+            Ok(_) => bail!("no vault was switched on for this device"),
+            Err(error) if retry(&error) => {}
+            Err(error) => bail!("listing the vaults switched on here refused ({error:?})"),
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    };
+    write_whole(
+        &serve.device.join(FLEET_VAULT_FILE),
+        hex(&fleet_vault).as_bytes(),
+    )?;
+    service
+        .set_desired(vec![wanted(None, Some(fleet_vault.clone()))])
+        .await?;
+    let keyfile = loop {
+        match service
+            .switched_on_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key))
+            .await
+        {
+            Ok(keyfile) => break keyfile,
+            Err(error) if retry(&error) => tokio::time::sleep(SYNC_POLL).await,
+            Err(error) => bail!("the switched-on keyfile refused ({error:?})"),
+        }
+    };
+    if keys.keyfile().as_deref() != Some(keyfile.as_slice()) {
+        let open = Session::open(&serve.vault, &serve.password, None, None, keys.keyfile()).await?;
+        change_keyfile(serve, keys, open, keyfile).await?;
+        println!("serve: vault changed to the switch-on's keyfile");
+    }
+    let doc = loop {
+        match service
+            .take_up_switch_on(VAULT_ID.to_owned(), Arc::clone(&my_key))
+            .await
+        {
+            Ok(doc) => break doc,
+            Err(error) if retry(&error) => tokio::time::sleep(SYNC_POLL).await,
+            Err(error) => bail!("taking up the switch-on refused ({error:?})"),
+        }
+    };
+    write_whole(&serve.device.join(DOC_FILE), hex(&doc).as_bytes())?;
+    service
+        .set_desired(vec![wanted(Some(doc.clone()), Some(fleet_vault))])
+        .await?;
+    println!("serve: took up switch-on doc {}", hex(&doc));
+    Ok(())
 }
 
 /// Keeps `fleet_vault` as the vault's id in the account and names it in the

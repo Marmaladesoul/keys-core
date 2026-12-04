@@ -11,13 +11,13 @@ use common::index::{
     KEYFILE_KEY, index_alone, index_named, indexed, naming, once_read, take_part_request, taken,
     with_keyfile,
 };
+use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
 use common::{
     Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol, lock, made_doc,
     pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
-    EpochBinding, FleetRecord, IndexRefused, RekeyProof, RemovalRefused, VaultId as FleetVaultId,
-    VaultSecrets,
+    EpochBinding, FleetRecord, IndexRefused, RemovalRefused, VaultId as FleetVaultId, VaultSecrets,
 };
 use keys_sync::{
     AccountProblem, AuthorId, DocId, IndexVault, IndexVaultError, IndexedVault, PublishStatus,
@@ -26,9 +26,6 @@ use keys_sync::{
     VerbError,
 };
 use zeroize::Zeroizing;
-
-/// The new keyfile's key the re-key seals.
-const NEW_KEYFILE_KEY: [u8; 32] = [0x6b; 32];
 
 /// What taking up `v`'s re-key on `peer` takes.
 fn rekeyed(peer: &Peer, v: &VaultId) -> RekeyedVault {
@@ -79,75 +76,7 @@ async fn indexed_on_both(p: &Pair, v: &VaultId) -> (DocId, FleetVaultId) {
 /// keyfile's key to each of `members`, as a removal that re-keys the vault
 /// writes them.
 async fn rekey(p: &Pair, fleet_vault: FleetVaultId, members: &[&Peer]) -> DocId {
-    rekey_by(&p.a, p, fleet_vault, members, Proof::FromIndexed).await
-}
-
-/// Which document, if any, proves the move a re-key sealed by hand writes.
-#[derive(Clone, Copy)]
-enum Proof {
-    /// The document the account indexes the vault at, as a removal that
-    /// re-keys the vault proves it.
-    FromIndexed,
-    /// Another document the sealer holds.
-    From(DocId),
-    /// None: the epoch carries no proof.
-    Unproven,
-}
-
-/// As [`rekey`], with `sealer` making the new document, proving the move
-/// as `proof` says, and sealing it.
-async fn rekey_by(
-    sealer: &Peer,
-    p: &Pair,
-    fleet_vault: FleetVaultId,
-    members: &[&Peer],
-    proof: Proof,
-) -> DocId {
-    let doc = sealer.net.new_doc();
-    let node = sealer.service.node().await.expect("node");
-    sealer.net.store(Transport::node_id(&*node), doc);
-    let from = match proof {
-        Proof::FromIndexed => Some(DocId(indexed(sealer, fleet_vault).expect("indexed").doc_id)),
-        Proof::From(from) => Some(from),
-        Proof::Unproven => None,
-    };
-    let moved_from = match from {
-        Some(from) => Some(RekeyProof {
-            from_doc: from.0,
-            signature: node
-                .prove_rekey(from, RekeyProofMessage::new(&fleet_vault, &doc.0))
-                .await
-                .expect("proved"),
-        }),
-        None => None,
-    };
-    let ticket = node.share_ticket(doc).await.expect("ticket");
-    let epoch = p
-        .account
-        .moved_epoch(fleet_vault, doc, 2, moved_from.as_ref());
-    let binding = EpochBinding::from(&epoch);
-    sealer
-        .service
-        .write_fleet(FleetRecord::VaultEpoch(epoch))
-        .await
-        .expect("epoch");
-    for member in members {
-        let secrets = VaultSecrets::seal(
-            &sealer.device.enrolment,
-            &sealer.device.vault_key(),
-            &binding,
-            &member.device.enrolment,
-            ticket.as_bytes(),
-            &NEW_KEYFILE_KEY,
-        )
-        .expect("sealed");
-        sealer
-            .service
-            .write_fleet(FleetRecord::VaultSecrets(secrets))
-            .await
-            .expect("secrets");
-    }
-    doc
+    rekey_by(&p.a, p, fleet_vault, members, MoveProof::FromIndexed).await
 }
 
 /// c, a third current device of the account that syncs no vault, joined
@@ -900,7 +829,7 @@ async fn a_rekey_its_old_document_doesnt_prove_is_refused() {
             .await,
         Err(TransportError::DocMissing)
     );
-    rekey_by(&c, &p, fleet_vault, &[&p.b], Proof::Unproven).await;
+    rekey_by(&c, &p, fleet_vault, &[&p.b], MoveProof::Unproven).await;
     refused_unproven(&p, &v, fleet_vault).await;
 }
 
@@ -915,7 +844,7 @@ async fn a_rekey_another_document_proves_is_refused() {
     let other = net.new_doc();
     let a_node = Transport::node_id(&*p.a.service.node().await.expect("node"));
     net.store(a_node, other);
-    rekey_by(&p.a, &p, fleet_vault, &[&p.b], Proof::From(other)).await;
+    rekey_by(&p.a, &p, fleet_vault, &[&p.b], MoveProof::From(other)).await;
     refused_unproven(&p, &v, fleet_vault).await;
 }
 
@@ -946,7 +875,7 @@ async fn a_rekey_by_the_device_that_joined_the_document_is_taken_up() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let (_, fleet_vault) = indexed_on_both(&p, &v).await;
-    rekey_by(&p.b, &p, fleet_vault, &[&p.a, &p.b], Proof::FromIndexed).await;
+    rekey_by(&p.b, &p, fleet_vault, &[&p.a, &p.b], MoveProof::FromIndexed).await;
     until("a to read b's seal", || sealed_to(&p.a, fleet_vault, 1)).await;
     until("a to see the vault moved on", || {
         p.a.status(&v).publish == PublishStatus::MovedOn

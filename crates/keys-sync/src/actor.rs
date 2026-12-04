@@ -49,7 +49,6 @@ use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
 use crate::redact;
-use crate::rekey::RekeyedVault;
 use crate::round::{
     self, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo,
     RoundReport,
@@ -57,13 +56,14 @@ use crate::round::{
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
     self, FleetRecord, Loaded, MAX_ACCEPTED, MAX_PEERS, MAX_TOMBSTONES, MAX_VAULTS, PersistedState,
-    Tombstone, VaultRecord,
+    Proof, Tombstone, VaultRecord,
 };
 use crate::status::{
     MAX_KDF_CHANGES_PER_VAULT, MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem,
     NodeStatus, PeerPresence, Phase, PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
 };
 use crate::succession::{Followed, NewDocWritten, RemoveDevice, RemoveDeviceError};
+use crate::switch::SwitchOn;
 use crate::transport::{
     DocEvent, EventSink, EventSource, NodeSecret, Transport, TransportBinder, TransportError,
     TransportEvent,
@@ -72,9 +72,13 @@ use crate::transport::{
 mod indexing;
 mod moving;
 mod rekey;
+mod switch;
+mod take_up;
 
 use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
+use switch::SwitchReply;
+pub(crate) use take_up::TakeUpRequest;
 
 /// How often a peer's last-seen time is written to the state file, at most.
 const LAST_SEEN_RESOLUTION_MS: u64 = 60_000;
@@ -141,22 +145,41 @@ pub(crate) enum Input<T> {
         left_out: Box<TakenPart>,
         reply: Reply<TakenPart>,
     },
-    /// The new keyfile's key a re-key sealed to this device.
-    RekeyedKeyfile {
-        request: Box<RekeyedVault>,
+    /// The keyfile's key sealed to this device for a re-key or a vault
+    /// switched on for it.
+    SealedKeyfile {
+        request: Box<TakeUpRequest>,
         reply: Reply<KeyfileKey>,
     },
-    /// This device takes up a re-key of a vault.
-    TakeUpRekey {
-        request: Box<RekeyedVault>,
+    /// This device takes up a re-key, or a vault switched on for it.
+    TakeUp {
+        request: Box<TakeUpRequest>,
         reply: Reply<DocId>,
     },
-    /// The key provider's keyfile key for a vault whose re-key is being
-    /// taken up (`None`: it opens without one).
-    RekeyKeyfile {
-        request: Box<RekeyedVault>,
+    /// The key provider's keyfile key for a vault being taken up (`None`:
+    /// it opens without one).
+    TakeUpKeyfile {
+        request: Box<TakeUpRequest>,
         keyfile_key: Option<KeyfileKey>,
         reply: Reply<DocId>,
+    },
+    /// Switches a vault on for another of the account's devices.
+    SwitchOn {
+        request: Box<SwitchOn>,
+        reply: SwitchReply,
+    },
+    /// A switch-on's ticket for the vault's document, and the vault's
+    /// keyfile key.
+    SwitchOnTicket {
+        request: Box<SwitchOn>,
+        doc: DocId,
+        ticket: Zeroizing<String>,
+        keyfile_key: KeyfileKey,
+        reply: SwitchReply,
+    },
+    /// The vaults switched on for this device that the list doesn't name.
+    SwitchedOn {
+        reply: Reply<Vec<FleetVaultId>>,
     },
     /// A removal's new document is written, or the removal failed.
     RemovalNewDoc {
@@ -289,7 +312,7 @@ pub(crate) enum Input<T> {
     Paired {
         vault: VaultId,
         result: Result<DocId, VerbError>,
-        created: bool,
+        arrival: Arrival,
         pairing: u64,
         reply: Reply<DocId>,
     },
@@ -507,6 +530,25 @@ struct Wanted {
     fleet_vault: Option<FleetVaultId>,
 }
 
+/// What a vault joins its document for, which says what its record
+/// starts as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinedFor {
+    /// To sync it, with a ticket the client was given, or to take up a
+    /// re-key: the document may give standing.
+    Sync,
+    /// To take up a vault switched on for this device: nothing is published
+    /// until a peer's copy from the document merges ([`Proof::AwaitingCopy`]).
+    SwitchOn,
+}
+
+/// How a pairing brought a vault to its document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    Created,
+    Joined(JoinedFor),
+}
+
 enum Request {
     Create {
         vault: VaultId,
@@ -516,6 +558,7 @@ enum Request {
     Join {
         vault: VaultId,
         ticket: String,
+        joined_for: JoinedFor,
         pairing: u64,
         reply: Reply<DocId>,
     },
@@ -1052,7 +1095,7 @@ impl<B: TransportBinder> Actor<B> {
         match input {
             Input::Create { reply, .. }
             | Input::Join { reply, .. }
-            | Input::TakeUpRekey { reply, .. }
+            | Input::TakeUp { reply, .. }
             | Input::CreateFleet { reply }
             | Input::JoinFleet { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
@@ -1080,8 +1123,14 @@ impl<B: TransportBinder> Actor<B> {
             Input::TakePart { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
-            Input::RekeyedKeyfile { reply, .. } => {
+            Input::SealedKeyfile { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
+            }
+            Input::SwitchedOn { reply } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::SwitchOn { reply, .. } => {
+                let _ = reply.send(Err(unavailable.into()));
             }
             input => return Some(input),
         }
@@ -1286,13 +1335,22 @@ impl<B: TransportBinder> Actor<B> {
                 left_out,
                 reply,
             } => self.take_part_tickets(&request, &held, *left_out, reply),
-            Input::RekeyedKeyfile { request, reply } => self.rekeyed_keyfile(&request, reply),
-            Input::TakeUpRekey { request, reply } => self.take_up_rekey(*request, reply),
-            Input::RekeyKeyfile {
+            Input::SealedKeyfile { request, reply } => self.sealed_keyfile(&request, reply),
+            Input::TakeUp { request, reply } => self.take_up(*request, reply),
+            Input::TakeUpKeyfile {
                 request,
                 keyfile_key,
                 reply,
-            } => self.rekey_keyfile(&request, keyfile_key.as_ref(), reply),
+            } => self.take_up_keyfile(&request, keyfile_key.as_ref(), reply),
+            Input::SwitchOn { request, reply } => self.switch_on(*request, reply),
+            Input::SwitchOnTicket {
+                request,
+                doc,
+                ticket,
+                keyfile_key,
+                reply,
+            } => self.switch_on_ticket(&request, doc, &ticket, &keyfile_key, reply),
+            Input::SwitchedOn { reply } => self.switched_on(reply),
             Input::RemovalNewDoc {
                 token,
                 node_generation,
@@ -1371,6 +1429,7 @@ impl<B: TransportBinder> Actor<B> {
                 self.request(Request::Join {
                     vault,
                     ticket,
+                    joined_for: JoinedFor::Sync,
                     pairing,
                     reply,
                 });
@@ -1467,10 +1526,10 @@ impl<B: TransportBinder> Actor<B> {
             Input::Paired {
                 vault,
                 result,
-                created,
+                arrival,
                 pairing,
                 reply,
-            } => self.paired(&vault, result, created, pairing, reply),
+            } => self.paired(&vault, result, arrival, pairing, reply),
             Input::Retap { vault, attachment } => {
                 if self
                     .engines
@@ -1967,8 +2026,8 @@ impl<B: TransportBinder> Actor<B> {
             .get_mut(vault)
             .filter(|r| r.doc == Some(doc))
             .ok_or(VerbError::NoDoc)?;
-        if !record.proved {
-            record.proved = true;
+        if record.proof != Proof::Proved {
+            record.proof = Proof::Proved;
             self.state_changed();
             self.slot(vault).dirty = true;
         }
@@ -3011,13 +3070,14 @@ impl<B: TransportBinder> Actor<B> {
                 timeout,
                 async move { transport.create_doc().await },
                 vault,
-                true,
+                Arrival::Created,
                 pairing,
                 reply,
             ),
             Request::Join {
                 vault,
                 ticket,
+                joined_for,
                 pairing,
                 reply,
             } => Self::spawn_pairing(
@@ -3025,7 +3085,7 @@ impl<B: TransportBinder> Actor<B> {
                 timeout,
                 async move { transport.join_doc(ticket).await },
                 vault,
-                false,
+                Arrival::Joined(joined_for),
                 pairing,
                 reply,
             ),
@@ -3412,7 +3472,7 @@ impl<B: TransportBinder> Actor<B> {
         timeout: std::time::Duration,
         call: impl Future<Output = Result<DocId, TransportError>> + Send + 'static,
         vault: VaultId,
-        created: bool,
+        arrival: Arrival,
         pairing: u64,
         reply: Reply<DocId>,
     ) {
@@ -3426,7 +3486,7 @@ impl<B: TransportBinder> Actor<B> {
                 Input::Paired {
                     vault,
                     result,
-                    created,
+                    arrival,
                     pairing,
                     reply,
                 },
@@ -3438,10 +3498,11 @@ impl<B: TransportBinder> Actor<B> {
         &mut self,
         vault: &VaultId,
         result: Result<DocId, VerbError>,
-        created: bool,
+        arrival: Arrival,
         pairing: u64,
         reply: Reply<DocId>,
     ) {
+        let created = arrival == Arrival::Created;
         let current = self.pairings.get(vault) == Some(&pairing);
         self.end_pairing(vault, pairing);
         let doc = match result {
@@ -3500,8 +3561,14 @@ impl<B: TransportBinder> Actor<B> {
             return;
         };
         record.set_doc(Some(doc));
-        if created {
-            record.proved = true;
+        match arrival {
+            Arrival::Created => record.proof = Proof::Proved,
+            // A document joined for a switch-on waits for a peer's copy
+            // even where it has standing, unless it proved itself already.
+            Arrival::Joined(JoinedFor::SwitchOn) if record.proof == Proof::Unproved => {
+                record.proof = Proof::AwaitingCopy;
+            }
+            Arrival::Joined(_) => {}
         }
         self.state_changed();
         // The vault keeps the id the list names it by: what uses the id
@@ -3881,8 +3948,8 @@ impl<B: TransportBinder> Actor<B> {
                     changed = true;
                 }
             }
-            if report.proved && !record.proved {
-                record.proved = true;
+            if report.proved && record.proof != Proof::Proved {
+                record.proof = Proof::Proved;
                 changed = true;
             }
             if let Some(own) = report.own_head {
