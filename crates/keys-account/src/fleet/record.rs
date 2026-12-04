@@ -36,6 +36,7 @@ use crate::statement::{DOC_ID_BYTES, FleetKind, MAX_PAYLOAD_BYTES, StatementKind
 use crate::vault_head::CONTENT_HASH_BYTES;
 
 use super::carried::CarriedMembers;
+use super::intent::SwitchIntent;
 use super::people::{
     IssuedInvite, PERSON_ID_BYTES, PersonName, PersonPin, PersonRetired, ReceivedInvite,
 };
@@ -492,6 +493,7 @@ pub enum FleetRecord {
     CarriedMembers(CarriedMembers),
     SealedAccountKeys(SealedAccountKeys),
     AccountReplacement(Box<AccountReplacement>),
+    SwitchIntent(SwitchIntent),
 }
 
 impl FleetRecord {
@@ -517,6 +519,7 @@ impl FleetRecord {
             Self::CarriedMembers(_) => FleetKind::CarriedMembers,
             Self::SealedAccountKeys(_) => FleetKind::SealedAccountKeys,
             Self::AccountReplacement(_) => FleetKind::AccountReplacement,
+            Self::SwitchIntent(_) => FleetKind::SwitchIntent,
         }
     }
 
@@ -592,7 +595,8 @@ impl FleetRecord {
             | Self::ReceivedInvite(_)
             | Self::VaultSecrets(_)
             | Self::SuccessorSecrets(_)
-            | Self::SealedAccountKeys(_) => return Ok(None),
+            | Self::SealedAccountKeys(_)
+            | Self::SwitchIntent(_) => return Ok(None),
         }))
     }
 
@@ -647,6 +651,12 @@ impl FleetRecord {
             // One slot per member for each writer.
             Self::SealedAccountKeys(sealed) => {
                 for part in sealed.subject() {
+                    slot.extend_from_slice(part);
+                }
+            }
+            // One slot per (vault, device) for each writer.
+            Self::SwitchIntent(intent) => {
+                for part in intent.subject() {
                     slot.extend_from_slice(part);
                 }
             }
@@ -709,6 +719,7 @@ impl FleetRecord {
             Self::CarriedMembers(carried) => carried.encode(&mut out)?,
             Self::SealedAccountKeys(sealed) => sealed.encode(&mut out),
             Self::AccountReplacement(replacement) => replacement.encode(&mut out)?,
+            Self::SwitchIntent(intent) => intent.encode(&mut out),
         }
         debug_assert!(out.len() <= MAX_PAYLOAD_BYTES);
         Ok(out)
@@ -819,6 +830,7 @@ impl FleetRecord {
             FleetKind::AccountReplacement => Self::AccountReplacement(Box::new(
                 AccountReplacement::decode(&mut reader, identity)?,
             )),
+            FleetKind::SwitchIntent => Self::SwitchIntent(SwitchIntent::decode(&mut reader)?),
         };
         Ok(record)
     }

@@ -112,7 +112,9 @@ pub use status::{
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
 pub use succession::{FleetMove, LostOrStolen, RekeyedVaultInput, RemoveDevice, RemoveDeviceError};
-pub use switch::{SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused};
+pub use switch::{
+    SwitchOffRefused, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused,
+};
 pub use transport::{
     DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, RekeyProofMessage,
     Transport, TransportBinder, TransportError, TransportEvent, Writers,

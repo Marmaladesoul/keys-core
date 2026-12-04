@@ -8,7 +8,8 @@
 //! switching off can go ahead without asking; otherwise the client shows
 //! the facts and the user decides (Check now · Switch Off Anyway · Cancel).
 //! A vault no other device holds is [`FleetLastCopy::OnlyHere`]: the switch
-//! stays off-limits, and deleting the vault is a different act.
+//! stays off-limits, and deleting the vault is a different act. A device
+//! switched off isn't counted, as it may be letting the vault go too.
 //!
 //! Every fact is the other device's own word, from its holding statement:
 //! an honest device's word is true, but a current device can claim to be up
@@ -25,6 +26,18 @@ use keys_account::fleet::{CopyState, FleetDevice, FleetVault, LastCopy};
 
 use crate::account::{AccountFfiError, key32};
 use crate::fleet::vault_id;
+
+/// The content hash a copy of a vault is named by, from the vault file's
+/// bytes as they are now: this device's present head, as
+/// [`FleetCopies::last_copy`] and `SyncService::release_switched_off` take
+/// it. Hash the file once the engine has saved, so it is the copy this
+/// device would publish now; a copy published and unchanged since hashes to
+/// the head its status names (`own_copy`).
+#[uniffi::export]
+#[must_use]
+pub fn copy_head(copy: Vec<u8>) -> Vec<u8> {
+    keys_sync::ContentHash::of(&copy).0.to_vec()
+}
 
 /// Where another device stands with this device's latest changes to a
 /// vault, as it says.
@@ -64,7 +77,9 @@ pub struct FleetOtherCopy {
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
 pub enum FleetLastCopy {
     /// No other device holds the vault's current copy: switching sync off
-    /// here would lose the vault.
+    /// here would lose the vault. A device switched off isn't counted
+    /// though it may still hold a copy; switching it on again counts it
+    /// once more.
     OnlyHere,
     /// Each other device that holds it, in ascending order of device id;
     /// `up_to_date_elsewhere` if one of them is up to date, so switching
@@ -113,9 +128,10 @@ impl FleetCopies {
     /// Where vault `vault_id`'s copies are, apart from this device's (`me`,
     /// its device id), judged against `present_head`: the content hash of
     /// this device's present copy of the vault, the vault file's bytes as
-    /// its own head names them (or would, published now). Read it fresh
-    /// when sync is about to be switched off here, and again after Check
-    /// now.
+    /// its own head names them (or would, published now). A member whose
+    /// latest switch intent says off isn't counted, as it may be letting
+    /// the vault go too. Read it fresh when sync is about to be switched off
+    /// here, and again after Check now.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`];

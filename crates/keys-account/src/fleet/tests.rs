@@ -595,6 +595,89 @@ fn latest_name_wins_in(fleet: &Fleet) {
     assert_eq!(alice(&backwards).as_deref(), Some(higher));
 }
 
+fn switch(device: &Device, on: bool) -> FleetRecord {
+    FleetRecord::SwitchIntent(SwitchIntent {
+        vault_id: VAULT,
+        device_id: device.enrolment.device_id(),
+        on,
+    })
+}
+
+#[test]
+fn a_devices_switch_for_a_vault_is_the_latest_any_device_set() {
+    let fleet = Fleet::new();
+    let (alice, bob) = (
+        fleet.alice.enrolment.device_id(),
+        fleet.bob.enrolment.device_id(),
+    );
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+    // Alice switches it off for Bob; later, at Bob, it's switched on again.
+    entries.push(fleet.own(&fleet.alice, 5, &switch(&fleet.bob, false)));
+    entries.push(fleet.own(&fleet.bob, 8, &switch(&fleet.bob, true)));
+    // Alice's own switch is a slot of its own.
+    entries.push(fleet.own(&fleet.alice, 6, &switch(&fleet.alice, false)));
+    // Neither a device the roster doesn't name nor a vault the account
+    // doesn't index is listed.
+    entries.push(fleet.own(
+        &fleet.alice,
+        7,
+        &FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: VAULT,
+            device_id: usable_ed25519(),
+            on: true,
+        }),
+    ));
+    entries.push(fleet.own(
+        &fleet.alice,
+        9,
+        &FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: [0x7b; 16],
+            device_id: bob,
+            on: false,
+        }),
+    ));
+    let read = fleet.read(entries.clone());
+    assert_eq!(reasons(&read), []);
+    assert_eq!(read.view.vaults.len(), 1);
+    assert_eq!(
+        read.view.vaults[0]
+            .switches
+            .iter()
+            .map(|s| (s.device_id, s.on, s.by))
+            .collect::<Vec<_>>(),
+        sorted(vec![alice, bob])
+            .into_iter()
+            .map(|device| (device, device == bob, device))
+            .collect::<Vec<_>>()
+    );
+    // Switched off from Alice after it was switched on at Bob: off, by
+    // Alice.
+    entries.push(fleet.own(&fleet.alice, 10, &switch(&fleet.bob, false)));
+    let read = fleet.read(entries);
+    assert_eq!(
+        read.view.vaults[0].switch_of(&bob),
+        Some(&DeviceSwitch {
+            device_id: bob,
+            on: false,
+            by: alice
+        })
+    );
+    assert!(read.view.vaults[0].switched_off_for(&bob));
+}
+
+#[test]
+fn a_switch_with_an_unknown_flag_is_malformed() {
+    let identity = kat_account().identity_public_key();
+    let fleet = Fleet::new();
+    let mut bytes = switch(&fleet.bob, true).encode().expect("encodes");
+    *bytes.last_mut().expect("a flag") |= 0x80;
+    assert_eq!(
+        FleetRecord::decode(FleetKind::SwitchIntent, &bytes, &identity),
+        Err(RecordError::Malformed)
+    );
+}
+
 #[test]
 fn a_holding_counts_only_from_its_device_and_never_lists_itself() {
     let fleet = Fleet::new();
@@ -710,6 +793,16 @@ fn every_record_round_trips_through_its_byte_form() {
         FleetRecord::Setting(Setting {
             name: "retention".to_owned(),
             value: vec![0; record::MAX_SETTING_VALUE_BYTES],
+        }),
+        FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: VAULT,
+            device_id: device,
+            on: true,
+        }),
+        FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: VAULT,
+            device_id: device,
+            on: false,
         }),
     ];
     for record in records {
@@ -3107,6 +3200,96 @@ mod vault_secrets {
             }
         }
 
+        /// Alice's copies for acting on a switch-off, as read from `entries`.
+        fn switched_off(fleet: &Fleet, entries: Vec<FleetEntry>) -> Option<LastCopy> {
+            let read = fleet.read(entries);
+            assert!(read.refused.is_empty(), "{:?}", read.refused);
+            read.view.vaults[0].switched_off_copies(
+                &read.view.devices,
+                &fleet.alice.enrolment.device_id(),
+                &PRESENT,
+            )
+        }
+
+        #[test]
+        fn a_switch_off_counts_its_writer_but_not_a_device_switched_off_itself() {
+            let fleet = Fleet::new();
+            let alice = fleet.alice.enrolment.device_id();
+            let bob = fleet.bob.enrolment.device_id();
+            let carol = Fleet::device(&fleet.account);
+            let mut entries = vault_with(&fleet, &[&carol], &[&fleet.alice, &fleet.bob, &carol]);
+            let up_to_date = holds(true, None, vec![(alice, PRESENT)]);
+            entries.push(fleet.own(&fleet.bob, 20, &up_to_date));
+            // Not switched off: nothing to act on.
+            assert_eq!(switched_off(&fleet, entries.clone()), None);
+            let vouchers = |report: LastCopy| {
+                let LastCopy::Elsewhere(copies) = report else {
+                    panic!("held elsewhere");
+                };
+                copies.iter().map(|c| c.device_id).collect::<Vec<_>>()
+            };
+
+            // Bob, up to date, switches alice off: as the one other holder
+            // (a lone custodian), his own copy vouches for hers.
+            entries.push(fleet.own(&fleet.bob, 21, &switch(&fleet.alice, false)));
+            let report = switched_off(&fleet, entries.clone()).expect("switched off");
+            assert!(report.up_to_date_elsewhere());
+            assert_eq!(vouchers(report), [bob]);
+
+            // Bob is switched off too (the race of two switch-offs): he may
+            // be letting go at the same time, so he doesn't count.
+            let mut racing = entries.clone();
+            racing.push(fleet.own(&carol, 22, &switch(&fleet.bob, false)));
+            assert_eq!(
+                switched_off(&fleet, racing.clone()),
+                Some(LastCopy::OnlyHere)
+            );
+            // Nor does he count where alice's user decides to let it go.
+            let read = fleet.read(racing.clone());
+            assert_eq!(
+                read.view.vaults[0].last_copy(&read.view.devices, &alice, &PRESENT),
+                LastCopy::OnlyHere
+            );
+            // Carol holds it up to date: she vouches in his place.
+            racing.push(fleet.own(&carol, 23, &up_to_date));
+            let report = switched_off(&fleet, racing).expect("switched off");
+            assert_eq!(vouchers(report), [carol.enrolment.device_id()]);
+
+            // Switched on again for alice: nothing to act on.
+            entries.push(fleet.own(&carol, 24, &switch(&fleet.alice, true)));
+            assert_eq!(switched_off(&fleet, entries.clone()), None);
+
+            // Alice's own switch-off is her release's to act on, not this.
+            entries.push(fleet.own(&fleet.alice, 25, &switch(&fleet.alice, false)));
+            assert_eq!(switched_off(&fleet, entries), None);
+        }
+
+        #[test]
+        fn a_switch_off_leaves_a_holder_only_counting_devices_not_switched_off() {
+            let fleet = Fleet::new();
+            let alice = fleet.alice.enrolment.device_id();
+            let bob = fleet.bob.enrolment.device_id();
+            let carol = Fleet::device(&fleet.account);
+            let mut entries = vault_with(&fleet, &[&carol], &[&fleet.alice, &fleet.bob, &carol]);
+            entries.push(fleet.own(&fleet.alice, 20, &holds(true, Some(PRESENT), vec![])));
+            entries.push(fleet.own(&fleet.bob, 21, &holds(true, None, vec![(alice, PRESENT)])));
+            let leaves = |entries: &[FleetEntry], device: &DeviceId| {
+                fleet.read(entries.to_vec()).view.vaults[0].leaves_a_holder(device)
+            };
+            assert!(leaves(&entries, &alice));
+            assert!(leaves(&entries, &bob));
+            // Carol holds nothing: switching her off strands nothing.
+            assert!(leaves(&entries, &carol.enrolment.device_id()));
+            // Bob is switched off already, carried out or not: alice is
+            // then the last holder.
+            entries.push(fleet.own(&carol, 22, &switch(&fleet.bob, false)));
+            assert!(!leaves(&entries, &alice));
+            // Bob let it go, then was switched on again: he counts once he
+            // holds it again, not before.
+            entries.push(fleet.own(&carol, 23, &switch(&fleet.bob, true)));
+            assert!(leaves(&entries, &alice));
+        }
+
         #[test]
         fn a_removed_devices_copy_is_no_copy() {
             let fleet = Fleet::new();
@@ -3579,6 +3762,58 @@ mod index {
     }
 
     #[test]
+    fn taking_part_switches_a_device_on_over_its_own_switch_off_only() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let indexed = written(
+            &fleet,
+            &read,
+            &fleet.alice,
+            2,
+            &plan(&fleet, &read).expect("plans"),
+        );
+        let take_part = |read: &FleetRead| {
+            plan_take_part(
+                &read.view,
+                &fleet.bob.enrolment,
+                fleet.bob.keys.vault_key(),
+                &[(held(TICKET), Heads::default())],
+                write_document,
+            )
+            .expect("plans")
+            .records
+        };
+        let intents = |records: &[FleetRecord]| {
+            records
+                .iter()
+                .filter(|record| record.kind() == FleetKind::SwitchIntent)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(intents(&take_part(&indexed)), []);
+        // Bob's own switch-off stands (a release that failed, or the vault
+        // added back there): taking part switches him on again.
+        let own_off = written(
+            &fleet,
+            &indexed,
+            &fleet.bob,
+            5,
+            &[switch(&fleet.bob, false)],
+        );
+        assert_eq!(intents(&take_part(&own_off)), [switch(&fleet.bob, true)]);
+        // Alice's switch-off for him stands: his guard acts on it, so taking
+        // part leaves it.
+        let alices_off = written(
+            &fleet,
+            &own_off,
+            &fleet.alice,
+            6,
+            &[switch(&fleet.bob, false)],
+        );
+        assert_eq!(intents(&take_part(&alices_off)), []);
+    }
+
+    #[test]
     fn a_holding_keeps_what_it_claimed_while_it_has_a_copy_and_adds_what_is_new() {
         const NEWER: HeadHash = [0x22; 32];
         let fleet = Fleet::new();
@@ -3700,13 +3935,22 @@ mod index {
         let indexed = indexed_by_alice(&fleet);
         let bob = fleet.bob.enrolment.device_id();
         assert_eq!(switched_on(&indexed.view, &bob), Vec::<VaultId>::new());
-        let SwitchOn::Seal(record) =
-            switch_on(&indexed, &fleet.alice, TICKET, &KEYFILE_KEY, &bob).expect("plans")
+        let SwitchOn {
+            seal: Some(record),
+            intent,
+        } = switch_on(&indexed, &fleet.alice, TICKET, &KEYFILE_KEY, &bob).expect("plans")
         else {
             panic!("nothing sealed");
         };
         assert_eq!(record.kind(), FleetKind::VaultSecrets);
-        let switched = written(&fleet, &indexed, &fleet.alice, 5, &[*record]);
+        assert_eq!(intent, switch(&fleet.bob, true));
+        let switched = written(
+            &fleet,
+            &indexed,
+            &fleet.alice,
+            5,
+            &[*record, intent.clone()],
+        );
         let vault = &switched.view.vaults[0];
         assert_eq!(vault.member_state(&bob), Some(MemberState::WaitingToSync));
         assert!(vault.may_hold(&bob));
@@ -3723,7 +3967,7 @@ mod index {
         assert_eq!(*opened.keyfile_key, KEYFILE_KEY);
         assert_eq!(
             switch_on(&switched, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),
-            Ok(SwitchOn::AlreadySealed)
+            Ok(SwitchOn { seal: None, intent })
         );
     }
 
@@ -3798,29 +4042,165 @@ mod index {
             ),
             SwitchRefused::KeyfileDiffers
         );
-        let let_go = written(&fleet, &indexed, &fleet.bob, 5, &[released()]);
-        assert_eq!(
-            refused(&let_go, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),
-            SwitchRefused::MemberReleased
-        );
+    }
+
+    /// The read once alice has indexed the vault and sealed it to bob, with
+    /// no switch intent written.
+    fn sealed_to_bob(fleet: &Fleet) -> FleetRead {
+        let indexed = indexed_by_alice(fleet);
+        let bob = fleet.bob.enrolment.device_id();
+        let planned = switch_on(&indexed, &fleet.alice, TICKET, &KEYFILE_KEY, &bob).expect("plans");
+        written(
+            fleet,
+            &indexed,
+            &fleet.alice,
+            5,
+            &[*planned.seal.expect("seals")],
+        )
     }
 
     #[test]
     fn a_device_that_let_a_vault_go_isnt_listed_as_switched_on_by_an_earlier_seal() {
         let fleet = Fleet::new();
-        let indexed = indexed_by_alice(&fleet);
         let bob = fleet.bob.enrolment.device_id();
-        let SwitchOn::Seal(record) =
-            switch_on(&indexed, &fleet.alice, TICKET, &KEYFILE_KEY, &bob).expect("plans")
-        else {
-            panic!("nothing sealed");
-        };
-        let switched = written(&fleet, &indexed, &fleet.alice, 5, &[*record]);
-        let let_go = written(&fleet, &switched, &fleet.bob, 5, &[released()]);
+        let switched = sealed_to_bob(&fleet);
+        assert_eq!(switched_on(&switched.view, &bob), [VAULT]);
+        let let_go = written(&fleet, &switched, &fleet.bob, 6, &[released()]);
         assert_eq!(switched_on(&let_go.view, &bob), Vec::<VaultId>::new());
         assert_eq!(
             let_go.view.vaults[0].member_state(&bob),
             Some(MemberState::Released)
+        );
+    }
+
+    #[test]
+    fn the_latest_switch_intent_decides_whether_a_vault_is_switched_on() {
+        let fleet = Fleet::new();
+        let bob = fleet.bob.enrolment.device_id();
+        let switched = sealed_to_bob(&fleet);
+        // Switched off from alice: not listed, though the seal stands.
+        let off = written(
+            &fleet,
+            &switched,
+            &fleet.alice,
+            6,
+            &[switch(&fleet.bob, false)],
+        );
+        assert_eq!(switched_on(&off.view, &bob), Vec::<VaultId>::new());
+        // Bob let it go, then alice switched it on again: the seal that
+        // stands brings it back, with nothing sealed afresh.
+        let let_go = written(&fleet, &off, &fleet.bob, 7, &[released()]);
+        assert_eq!(
+            switch_on(&let_go, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),
+            Ok(SwitchOn {
+                seal: None,
+                intent: switch(&fleet.bob, true)
+            })
+        );
+        let on_again = written(
+            &fleet,
+            &let_go,
+            &fleet.alice,
+            8,
+            &[switch(&fleet.bob, true)],
+        );
+        assert_eq!(switched_on(&on_again.view, &bob), [VAULT]);
+        assert_eq!(
+            on_again.view.vaults[0].member_state(&bob),
+            Some(MemberState::Released)
+        );
+        // An intent written before the release still decides: the
+        // release is what bob has, the intent what the user wants.
+        let on_first = written(
+            &fleet,
+            &switched,
+            &fleet.alice,
+            6,
+            &[switch(&fleet.bob, true)],
+        );
+        let then_let_go = written(&fleet, &on_first, &fleet.bob, 7, &[released()]);
+        assert_eq!(switched_on(&then_let_go.view, &bob), [VAULT]);
+    }
+
+    #[test]
+    fn a_switch_intent_is_refused_where_it_would_mislead_or_strand_the_vault() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let indexed = indexed_by_alice(&fleet);
+        let alice = fleet.alice.enrolment.device_id();
+        let bob = fleet.bob.enrolment.device_id();
+        let outsider = Fleet::device(&fleet.account);
+        let plan = |read: &FleetRead, me: &Device, device: &DeviceId, on| {
+            plan_switch_intent(&read.view, &me.enrolment, &VAULT, device, on)
+        };
+        assert_eq!(
+            plan(&indexed, &outsider, &bob, false),
+            Err(SwitchIntentRefused::NotCurrent)
+        );
+        assert_eq!(
+            plan(
+                &indexed,
+                &fleet.alice,
+                &outsider.enrolment.device_id(),
+                false
+            ),
+            Err(SwitchIntentRefused::DeviceNotCurrent)
+        );
+        assert_eq!(
+            plan(&read, &fleet.alice, &bob, false),
+            Err(SwitchIntentRefused::NotIndexed)
+        );
+        // On for a device never sealed the vault: a holder switches it on.
+        assert_eq!(
+            plan(&indexed, &fleet.bob, &bob, true),
+            Err(SwitchIntentRefused::NotMember)
+        );
+        // Alice holds a copy; bob holds nothing.
+        let held = written(
+            &fleet,
+            &indexed,
+            &fleet.alice,
+            5,
+            &[FleetRecord::Holding(Holding {
+                vault_id: VAULT,
+                epoch: FIRST_VAULT_EPOCH,
+                doc_id: VAULT_DOC,
+                has_secrets: true,
+                own_head: Some([0x51; 32]),
+                peer_heads: vec![],
+                released: false,
+            })],
+        );
+        // Off for alice, the only device holding it, from bob, who doesn't.
+        assert_eq!(
+            plan(&held, &fleet.bob, &alice, false),
+            Err(SwitchIntentRefused::WouldLeaveNoHolder)
+        );
+        // Off for bob, who holds nothing: alice still holds it.
+        assert_eq!(
+            plan(&held, &fleet.alice, &bob, false),
+            Ok(switch(&fleet.bob, false))
+        );
+        // Off for this device itself while it syncs the vault: it lets the
+        // vault go instead. Syncing none of it, it may decline the vault,
+        // even with no other device holding it.
+        assert_eq!(
+            plan(&held, &fleet.alice, &alice, false),
+            Err(SwitchIntentRefused::ThisDevice)
+        );
+        assert_eq!(
+            plan(&held, &fleet.bob, &bob, false),
+            Ok(switch(&fleet.bob, false))
+        );
+        assert_eq!(
+            plan(&indexed, &fleet.bob, &bob, false),
+            Ok(switch(&fleet.bob, false))
+        );
+        // On for bob, sealed it, from any current device, himself included.
+        let sealed = sealed_to_bob(&fleet);
+        assert_eq!(
+            plan(&sealed, &fleet.bob, &bob, true),
+            Ok(switch(&fleet.bob, true))
         );
     }
 }

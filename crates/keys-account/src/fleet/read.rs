@@ -46,7 +46,7 @@
 //!   members refusing the move as unproven; only the account identity key
 //!   signs either, and it can already stall a take-up with a higher epoch.
 //! - **The latest wins** where any device may set a record: a device's
-//!   name, a vault's look, a setting. Latest is the highest sequence, ties
+//!   name, a vault's look, a setting, whether a device should sync a vault. Latest is the highest sequence, ties
 //!   going to the higher signer id, so every reader agrees.
 //! - What a device says about itself (when it was last seen, what it holds,
 //!   the invites it issued or opened) counts only from that device. An
@@ -97,6 +97,7 @@ use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::invite::{InviteId, InviteRecord};
 
 use super::MAX_SEALED_BYTES;
+use super::intent::DeviceSwitch;
 use super::people::{IssuedInvite, PersonId, PersonPin, ReceivedInvite};
 use super::record::{
     DeviceId, DeviceInfo, FleetRecord, Holding, RecordError, RekeyProof, VaultEpoch, VaultId,
@@ -216,6 +217,10 @@ pub struct FleetVault {
     /// before the account last moved to a new fleet document, and may not
     /// have sealed themselves the vault here yet.
     pub carried: Vec<DeviceId>,
+    /// Whether each current device should sync the vault, for those any
+    /// current device has said ([`super::SwitchIntent`]): the latest intent for
+    /// it, with its writer, in ascending order of device id.
+    pub switches: Vec<DeviceSwitch>,
 }
 
 /// A vault a read's entries name without its epoch record.
@@ -477,6 +482,15 @@ impl FleetVault {
                 holder == device && holding.epoch == self.epoch && holding.doc_id == self.doc_id
             })
             .map(|(_, holding)| holding)
+    }
+
+    /// Whether `device` syncs the vault: a holding of it at any epoch that
+    /// isn't released, with a copy or still awaiting one.
+    #[must_use]
+    pub fn syncs(&self, device: &DeviceId) -> bool {
+        self.holdings
+            .iter()
+            .any(|(holder, holding)| holder == device && !holding.released)
     }
 }
 
@@ -1284,6 +1298,33 @@ fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
     kept
 }
 
+/// Whether each current device should sync `vault`, as the latest switch
+/// intent for it says, with its writer, in ascending order of device id.
+fn switches(
+    kept: &[Opened],
+    roster_devices: &BTreeMap<DeviceId, DeviceEnrolment>,
+    vault: &VaultId,
+) -> Vec<DeviceSwitch> {
+    roster_devices
+        .keys()
+        .filter_map(|device| {
+            latest(kept.iter().filter_map(|o| match &o.record {
+                FleetRecord::SwitchIntent(intent)
+                    if intent.vault_id == *vault && intent.device_id == *device =>
+                {
+                    Some((o, (intent.on, o.signer)))
+                }
+                _ => None,
+            }))
+            .map(|(on, by)| DeviceSwitch {
+                device_id: *device,
+                on,
+                by,
+            })
+        })
+        .collect()
+}
+
 /// The latest of several records any device may set: highest sequence, then
 /// higher signer.
 fn latest<'a, T>(candidates: impl Iterator<Item = (&'a Opened, T)>) -> Option<T> {
@@ -1499,6 +1540,7 @@ fn view(
                 members,
                 sealed_ahead: sealed_ahead(kept, &roster_devices, &id, epoch.epoch()),
                 carried: carried(kept, &roster_devices, &EpochBinding::from(&epoch)),
+                switches: switches(kept, &roster_devices, &id),
             }
         })
         .collect();

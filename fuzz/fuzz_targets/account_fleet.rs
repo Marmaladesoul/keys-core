@@ -40,7 +40,7 @@ use keys_account::fleet::{
     EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetSuccessor, Holding, InviteKnock,
     IssuedInvite, LastCopy, PersonId, PersonName, PersonPin, PersonRetired, PersonState,
     ReceivedInvite, ReplacementAuthority, ReplacementSigner, SealedAccountKeys, Setting,
-    SuccessorSecrets, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
+    SuccessorSecrets, SwitchIntent, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_account::{DeviceEnrolment, EnrolmentRequest};
@@ -323,6 +323,16 @@ fn fixture() -> &'static Fixture {
                 own_head: None,
                 peer_heads: vec![(alice_id, PRESENT)],
                 released: false,
+            }),
+        ));
+        genuine.push(write(
+            &alice,
+            authors[0],
+            11,
+            &FleetRecord::SwitchIntent(SwitchIntent {
+                vault_id: VAULT,
+                device_id: bob_enrolment.device_id(),
+                on: false,
             }),
         ));
         let next_for_bob = SuccessorSecrets::seal(

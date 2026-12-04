@@ -31,6 +31,7 @@ use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
+use super::intent::SwitchIntent;
 use super::read::{FleetDevice, FleetVault, FleetView};
 use super::record::{
     DeviceId, FleetRecord, HeadHash, Holding, MAX_PEER_HEADS, VaultEpoch, VaultId,
@@ -208,7 +209,13 @@ pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> 
 /// in `view`, in the order to write them: its secrets for the vault at the
 /// current epoch, sealed to itself with its vault key, unless it already
 /// sealed itself them there, and its holding, unless it already says the
-/// same. Each held vault is planned on its own, and one left out is
+/// same; and, where the latest switch intent for this device is its own
+/// switch-off (a release that failed, or a vault the user added back
+/// here), its switch-on of itself, as it holds the vault again. A
+/// switch-off another device wrote stands: acting on it is
+/// [`FleetVault::switched_off_copies`]'s, and a client adding the vault
+/// back writes this device's switch-on first. Each held vault is planned
+/// on its own, and one left out is
 /// listed by why: the read doesn't index it, or indexes it on a document
 /// its ticket isn't for (a re-key this device hasn't taken up); its keyfile
 /// key differs from one sealed to this device there
@@ -246,7 +253,20 @@ pub fn plan_take_part(
             vault,
             heads.clone(),
         ) {
-            Ok(records) => taken.records.extend(records),
+            Ok(records) => {
+                taken.records.extend(records);
+                let me_id = me.device_id();
+                if current
+                    .switch_of(&me_id)
+                    .is_some_and(|switch| !switch.on && switch.by == me_id)
+                {
+                    taken.records.push(FleetRecord::SwitchIntent(SwitchIntent {
+                        vault_id: current.vault_id,
+                        device_id: me_id,
+                        on: true,
+                    }));
+                }
+            }
             Err(IndexRefused::KeyfileDiffers) => taken.keyfile_differs.push(vault.vault_id),
             Err(IndexRefused::Seal(SealSecretsError::Ticket)) => {
                 taken.ticket_unsealable.push(vault.vault_id);

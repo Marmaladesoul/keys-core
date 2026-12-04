@@ -267,8 +267,11 @@ impl SyncService {
     /// itself the vault's secrets there (with the key of the keyfile the
     /// vault opens with), unless it already has, and writes its holding
     /// (what its holding there already claims, with what it has now
-    /// added), unless that says the same already. Each vault goes on its
-    /// own. Call it once the app is unlocked: at each unlock, and after
+    /// added), unless that says the same already; and where the latest
+    /// switch intent for this device is its own switch-off, its switch-on of
+    /// itself. A switch-off another device wrote it leaves standing: when
+    /// the user adds a vault back here, call `write_switch` for this device
+    /// first. Each vault goes on its own. Call it once the app is unlocked: at each unlock, and after
     /// naming a move. Only a vault the list names by its id in the account
     /// takes part; one it names by none comes back with that id
     /// ([`SyncTakenPart::to_name`]): name it, then call this again. Returns

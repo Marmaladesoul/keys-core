@@ -48,12 +48,12 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::SwitchRefused;
+use keys_account::fleet::{SwitchIntent, SwitchIntentRefused, SwitchRefused};
 use keys_sync as ks;
 use zeroize::Zeroizing;
 
 use crate::account::{DeviceVaultKey, key32};
-use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError, vault_id};
+use crate::sync_service::{SyncIdKind, SyncRemoval, SyncService, SyncVerbError, vault_id};
 
 /// Why a vault can't be switched on for a device as asked; nothing was
 /// written.
@@ -66,9 +66,6 @@ pub enum SyncSwitchRefused {
     ThisDevice,
     /// The device named isn't a current device of the account.
     MemberNotCurrent,
-    /// The device named let the vault go at its current epoch: switch it on
-    /// from that device.
-    MemberReleased,
     /// The account doesn't index the vault, by the id the list names it by,
     /// on the document this device syncs it on: index it, take its re-key
     /// up, or name it by its id first.
@@ -88,7 +85,6 @@ impl From<SwitchRefused> for SyncVerbError {
             SwitchRefused::NotCurrent => R::NotCurrent,
             SwitchRefused::ThisDevice => R::ThisDevice,
             SwitchRefused::MemberNotCurrent => R::MemberNotCurrent,
-            SwitchRefused::MemberReleased => R::MemberReleased,
             SwitchRefused::NotIndexedHere => R::NotIndexedHere,
             SwitchRefused::NotMemberHere => R::NotMemberHere,
             SwitchRefused::KeyfileDiffers => R::KeyfileDiffers,
@@ -125,6 +121,68 @@ impl From<ks::SwitchedOn> for SyncSwitchedOn {
             ks::SwitchedOn::Sealed => Self::Sealed,
             ks::SwitchedOn::AlreadySealed => Self::AlreadySealed,
         }
+    }
+}
+
+/// Why a switch intent can't be written as asked
+/// ([`SyncService::write_switch`]); nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncSwitchIntentRefused {
+    /// This device isn't a current device of the account.
+    NotCurrent,
+    /// The device named isn't a current device of the account.
+    DeviceNotCurrent,
+    /// The account doesn't index the vault.
+    NotIndexed,
+    /// On, for a device never sealed the vault at its current epoch: switch
+    /// it on with [`SyncService::switch_on`] from a device holding it.
+    NotMember,
+    /// Off, where no device would be left holding the vault, counting
+    /// switch-offs already written as carried out.
+    WouldLeaveNoHolder,
+    /// Off, for this device itself while it syncs the vault: let the vault
+    /// go here with `release_and_remove` instead. Syncing none of it (a
+    /// switch-on it never took up), it may write one, declining the vault;
+    /// with a holding it never released still standing, decline it from
+    /// another device.
+    ThisDevice,
+}
+
+impl From<SwitchIntentRefused> for SyncVerbError {
+    fn from(refused: SwitchIntentRefused) -> Self {
+        use SyncSwitchIntentRefused as R;
+        let reason = match refused {
+            SwitchIntentRefused::NotCurrent => R::NotCurrent,
+            SwitchIntentRefused::DeviceNotCurrent => R::DeviceNotCurrent,
+            SwitchIntentRefused::NotIndexed => R::NotIndexed,
+            SwitchIntentRefused::NotMember => R::NotMember,
+            SwitchIntentRefused::WouldLeaveNoHolder => R::WouldLeaveNoHolder,
+            SwitchIntentRefused::ThisDevice => R::ThisDevice,
+        };
+        Self::SwitchIntentRefused { reason }
+    }
+}
+
+/// Why a vault switched off for this device isn't let go yet
+/// ([`SyncService::release_switched_off`]); nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncSwitchOffRefused {
+    /// The latest switch intent for this device doesn't say off.
+    NotSwitchedOff,
+    /// No other device, not switched off itself, says it holds this
+    /// device's present copy: keep syncing, and ask again after a later
+    /// read.
+    NotUpToDateElsewhere,
+}
+
+impl From<ks::SwitchOffRefused> for SyncVerbError {
+    fn from(refused: ks::SwitchOffRefused) -> Self {
+        use SyncSwitchOffRefused as R;
+        let reason = match refused {
+            ks::SwitchOffRefused::NotSwitchedOff => R::NotSwitchedOff,
+            ks::SwitchOffRefused::NotUpToDateElsewhere => R::NotUpToDateElsewhere,
+        };
+        Self::SwitchOffRefused { reason }
     }
 }
 
@@ -218,6 +276,108 @@ impl SyncService {
     pub async fn switched_on(&self) -> Result<Vec<Vec<u8>>, SyncVerbError> {
         let vaults = self.inner.switched_on().await?;
         Ok(vaults.into_iter().map(|vault| vault.to_vec()).collect())
+    }
+
+    /// Says whether the current device `device_id` (this one or another)
+    /// should sync the vault the account indexes as `fleet_vault_id`. Any
+    /// current device may say it, holding the vault or not; the latest
+    /// wins. On, it seals nothing: it brings back a seal already standing
+    /// for that device at the vault's current epoch (a device that let the
+    /// vault go). Off, the device lets the vault go when it next reads the
+    /// fleet, once another device vouches for its copy. On is refused
+    /// (`NotMember`) where no seal stands (a re-key since the device let the
+    /// vault go): a device holding the vault then calls `switch_on`, which
+    /// writes the switch-on itself.
+    ///
+    /// When the user adds a vault back on this device, or switches it on
+    /// here, write it on for this device first. That matters where a
+    /// switch-off another device wrote is the latest (written after this
+    /// device let the vault go, ahead of it by clock, or this device's own
+    /// carried by a removal another device ran, which makes that device its
+    /// writer): `take_part` can't
+    /// tell an add-back from a routine unlock and leaves it standing, so the
+    /// vault would be let go again. The switch-on is latest only by its
+    /// writer's clock (KNOWN-SECURITY-LIMITATIONS.md §5).
+    ///
+    /// # Errors
+    /// [`SyncVerbError::SwitchIntentRefused`] with the reason;
+    /// [`SyncVerbError::InvalidId`]; [`SyncVerbError::ReleaseInFlight`] (on,
+    /// for this device while it lets the vault go);
+    /// [`SyncVerbError::FleetUnread`] (ask again);
+    /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
+    /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::NodeUnavailable`], or
+    /// a write's.
+    pub async fn write_switch(
+        &self,
+        fleet_vault_id: Vec<u8>,
+        device_id: Vec<u8>,
+        on: bool,
+    ) -> Result<(), SyncVerbError> {
+        let switch = SwitchIntent {
+            vault_id: crate::fleet::vault_id(&fleet_vault_id).map_err(|_| {
+                SyncVerbError::InvalidId {
+                    kind: SyncIdKind::Vault,
+                }
+            })?,
+            device_id: key32(&device_id).map_err(|_| SyncVerbError::InvalidId {
+                kind: SyncIdKind::Device,
+            })?,
+            on,
+        };
+        Ok(self.inner.write_switch(switch).await?)
+    }
+
+    /// The vaults the list syncs, by the list's ids, that another device
+    /// switched off for this one and that aren't let go yet. Ask at each unlock and after
+    /// each fleet read; give each to [`Self::release_switched_off`].
+    ///
+    /// # Errors
+    /// [`SyncVerbError::FleetUnread`] (ask again);
+    /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
+    /// [`SyncVerbError::NotEnrolled`] (also if this device isn't a current
+    /// device), [`SyncVerbError::NodeUnavailable`] (ask again).
+    pub async fn switched_off(&self) -> Result<Vec<String>, SyncVerbError> {
+        let vaults = self.inner.switched_off().await?;
+        Ok(vaults
+            .into_iter()
+            .map(|vault| vault.as_str().to_owned())
+            .collect())
+    }
+
+    /// Lets the vault `vault_id` go as another device asked, once another
+    /// device (the one that asked or not), not switched off itself, holds
+    /// `present_head` (the content hash of this device's present copy, as
+    /// for `last_copy`). As [`SyncService::release_and_remove`] otherwise.
+    ///
+    /// Once it returns `Done`, keep the vault's copy out of sync but
+    /// recoverable as a file until the user discards it, never deleted: on
+    /// a desktop with a system Trash (macOS, Windows' Recycle Bin, the
+    /// freedesktop Trash), move it to the Trash; on a mobile client with no
+    /// Trash it can reach, keep it in app-private storage on a list of
+    /// vaults removed from sync, with no expiry. Handle its keyfile as for
+    /// any vault the user removes: never put it beside the file, and never
+    /// re-key the copy to open with the password alone. Until the vault is
+    /// re-keyed or written off, switching this device on again gives the
+    /// keyfile back (`switched_on_keyfile`); after, only a backup that
+    /// carries it opens the copy.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::SwitchOffRefused`] with the reason (keep syncing);
+    /// [`SyncVerbError::InvalidId`] if `present_head` isn't 32 bytes; else
+    /// as for [`SyncService::release_and_remove`].
+    pub async fn release_switched_off(
+        &self,
+        vault_id: String,
+        present_head: Vec<u8>,
+    ) -> Result<SyncRemoval, SyncVerbError> {
+        let present_head = key32(&present_head).map_err(|_| SyncVerbError::InvalidId {
+            kind: SyncIdKind::ContentHash,
+        })?;
+        Ok(self
+            .inner
+            .release_switched_off(self::vault_id(vault_id)?, present_head)
+            .await?
+            .into())
     }
 
     /// The keyfile sealed to this device for the vault `vault_id`, switched
