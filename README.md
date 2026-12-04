@@ -40,7 +40,7 @@ crate.
 
 ### Checking a change
 
-`scripts/gates.sh` runs every gate CI runs on a pull request, in CI's order, and stops at the first failure; CI calls the same script for each of its steps, so a branch that passes locally passes CI. `scripts/gates.sh GATE...` runs single gates (`--list` names them), and `--quick` runs a faster subset that is not CI-equivalent. The script's header lists the local tools it needs.
+`scripts/gates.sh` runs every gate CI runs on a pull request, in CI's order, and stops at the first failure; CI calls the same script for each of its steps, so a branch that passes locally, with the tool versions CI pins, passes CI. `scripts/gates.sh GATE...` runs single gates (`--list` names them), and `--quick` runs a faster subset that is not CI-equivalent. The script's header lists the local tools it needs.
 
 ## keyhole
 

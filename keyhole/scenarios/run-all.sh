@@ -31,13 +31,27 @@ ROOT="$(cd "$DIR/.." && pwd)"
 # derive keys or fuzz; leaving half the CPUs free keeps those from starving.
 CPUS_PER_DEFAULT_JOB=2
 
-cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
-default_jobs=$((cpus / CPUS_PER_DEFAULT_JOB))
-[ "$default_jobs" -ge 1 ] || default_jobs=1
-JOBS="${KEYHOLE_JOBS:-$default_jobs}"
-case "$JOBS" in
-    '' | *[!0-9]* | 0) echo "KEYHOLE_JOBS must be a positive whole number, not '$JOBS'"; exit 2 ;;
-esac
+if [ -n "${KEYHOLE_JOBS:-}" ]; then
+    case "$KEYHOLE_JOBS" in
+        *[!0-9]*) echo "KEYHOLE_JOBS must be a positive whole number, not '$KEYHOLE_JOBS'"; exit 2 ;;
+    esac
+    JOBS=$((10#$KEYHOLE_JOBS))
+    [ "$JOBS" -ge 1 ] || { echo "KEYHOLE_JOBS must be a positive whole number, not '$KEYHOLE_JOBS'"; exit 2; }
+else
+    cpus="$(getconf _NPROCESSORS_ONLN)" ||
+        { echo "can't count the CPUs: set KEYHOLE_JOBS"; exit 2; }
+    JOBS=$((cpus / CPUS_PER_DEFAULT_JOB))
+    [ "$JOBS" -ge 1 ] || JOBS=1
+fi
+
+# The scenarios find keyhole at $CARGO_TARGET_DIR/debug/keyhole, else under
+# the workspace's target/. Pin CARGO_TARGET_DIR to the absolute directory
+# cargo itself builds into, so a relative value or a target-dir set in cargo
+# config can't send them to a different (missing or stale) binary.
+CARGO_TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 |
+    sed -nE 's/.*"target_directory":"([^"]*)".*/\1/p')"
+[ -n "$CARGO_TARGET_DIR" ] || { echo "can't find cargo's target directory"; exit 2; }
+export CARGO_TARGET_DIR
 
 echo "building keyhole…"
 ( cd "$ROOT" && cargo build ) || { echo "BUILD FAILED"; exit 2; }
@@ -84,6 +98,13 @@ for s in "${scenarios[@]}"; do
         printf '\n── %s (FAILED) ─────────────────────────\n' "$name"
         cat "$LOGS/$name.log" 2>/dev/null
     fi
+done
+
+# Passing scenarios' logs aren't printed, but their warnings still matter:
+# some scenarios warn about a known condition they tolerate.
+for s in "${scenarios[@]}"; do
+    name="$(basename "$s")"
+    grep -E '^warn:' "$LOGS/$name.log" 2>/dev/null | sed "s/^/$name: /"
 done
 
 printf '\n=========================================\n'

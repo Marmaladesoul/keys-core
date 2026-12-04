@@ -25,6 +25,11 @@
 # keepass-core checkout; a missing corpus fails the test gate rather than
 # letting the tests that need it skip.
 #
+# Not checked here, so match CI by hand: gitleaks and ProVerif at the
+# versions secret-scan.yml and formal.yml pin (only their presence is
+# checked), and a keepass-core checkout carrying the fixtures commit ci.yml
+# pins.
+#
 # Adding a gate: write a gate_<name> function (dashes become underscores),
 # add the name to GATES, and add a step that runs it to a workflow. The
 # workflow-sync gate fails while the two lists disagree.
@@ -156,14 +161,15 @@ gate_workflow_sync() {
     local expected called stray
     expected="$(printf '%s\n' "${GATES[@]}" | sort -u)"
     called="$(grep -hvE '^[[:space:]]*#' "${GATING_WORKFLOWS[@]}" |
-        grep -oE 'scripts/gates\.sh [a-z][a-z0-9-]*' | awk '{print $2}' | sort -u)"
+        grep -oE 'scripts/gates\.sh( +[a-z][a-z0-9-]*)+' | tr -s ' ' '\n' |
+        grep -v '^scripts/gates\.sh$' | sort -u)"
     if [ "$expected" != "$called" ]; then
         echo "The gate list here and the gating workflows disagree:"
         diff <(echo "$expected") <(echo "$called") |
             sed -nE 's/^< (.*)/  not run by any workflow: \1/p; s/^> (.*)/  run by a workflow but not a gate here: \1/p'
         return 1
     fi
-    stray="$(grep -nE '(cargo +(fmt|clippy|test|check|build|doc|audit|deny|vet)|run-all\.sh|formal/run\.sh|gitleaks +detect|git +grep)' \
+    stray="$(grep -nE '(cargo +(\+[^ ]+ +)?(fmt|clippy|test|nextest|check|build|doc|audit|deny|vet)|run-all\.sh|formal/run\.sh|gitleaks +detect|git +grep)' \
         "${GATING_WORKFLOWS[@]}" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|- name:|name:)' || true)"
     if [ -n "$stray" ]; then
         echo "A gating workflow runs a gate command directly; run it through scripts/gates.sh:"
@@ -186,6 +192,8 @@ gate_test() {
     fi
     [ -d "$KEYS_TEST_FIXTURES_DIR" ] ||
         die "no KDBX fixture corpus at $KEYS_TEST_FIXTURES_DIR: set KEYS_TEST_FIXTURES_DIR to a keepass-core checkout's tests/fixtures"
+    # Absolute: each test binary runs from its own crate's directory.
+    KEYS_TEST_FIXTURES_DIR="$(cd "$KEYS_TEST_FIXTURES_DIR" && pwd)"
     cargo test --workspace --all-features --no-fail-fast
 }
 
@@ -292,10 +300,15 @@ gate_gitleaks() {
 gate_pii_markers() {
     local exempt=() file
     for file in "${PII_EXEMPT_FILES[@]}"; do exempt+=(":!$file"); done
-    if git grep -nIE "$PII_PATTERNS" -- . "${exempt[@]}"; then
-        echo "A banned PII / private-marker pattern is above; it must not be committed to this public repo."
-        return 1
-    fi
+    local status=0
+    git grep -nIE "$PII_PATTERNS" -- . "${exempt[@]}" || status=$?
+    case "$status" in
+        0) echo "A banned PII / private-marker pattern is above; it must not be committed to this public repo."
+           return 1 ;;
+        1) ;; # no match
+        *) echo "git grep failed (exit $status)"
+           return 1 ;;
+    esac
 }
 
 # --- the runner --------------------------------------------------------------
