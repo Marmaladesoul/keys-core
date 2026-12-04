@@ -142,7 +142,9 @@ pub enum SyncSwitchIntentRefused {
     WouldLeaveNoHolder,
     /// Off, for this device itself while it syncs the vault: let the vault
     /// go here with `release_and_remove` instead. Syncing none of it (a
-    /// switch-on it never took up), it may write one, declining the vault.
+    /// switch-on it never took up), it may write one, declining the vault;
+    /// with a holding it never released still standing, decline it from
+    /// another device.
     ThisDevice,
 }
 

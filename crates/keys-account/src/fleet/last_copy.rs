@@ -25,8 +25,9 @@
 //! intent's writer counts: a lone custodian holding the vault besides the
 //! device it switches off must be able to vouch, and a compromised device
 //! could enrol another to vouch for it anyway (one stolen current device
-//! can drive switch-offs; the copy the client keeps recoverable is the
-//! backstop, KNOWN-SECURITY-LIMITATIONS.md §5). The
+//! can drive switch-offs; the copy the client keeps recovers a raced
+//! switch-off, not a forged one followed by a re-key or write-off,
+//! KNOWN-SECURITY-LIMITATIONS.md §5). The
 //! writer checks first that its switch-off leaves some device holding the vault
 //! ([`FleetVault::leaves_a_holder`]), counting switch-offs already written
 //! as carried out. Neither keeps state: both read the fleet as it stands.

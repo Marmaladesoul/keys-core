@@ -184,7 +184,10 @@ pub enum SwitchIntentRefused {
     /// Off, for this device itself while it syncs the vault: it switches
     /// the vault off for itself by letting it go, which writes its
     /// switch-off with its release. Syncing none of it (a switch-on it never
-    /// took up), it may write one, declining the vault.
+    /// took up), it may write one, declining the vault. A holding it never
+    /// released (a vault dropped without a release, or one a re-key left
+    /// it out of) still counts as syncing, so such an offer is declined
+    /// from another device.
     #[error("this device switches a vault off for itself by letting it go")]
     ThisDevice,
 }
