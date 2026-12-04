@@ -75,7 +75,11 @@ pub enum IndexOutcome {
     /// keyfile is asked for or the index planned, so the next index can
     /// still be refused ([`VerbError::KeyfileRequired`], say): keep the
     /// name and ask again once that's seen to, or drop it. Asking with no
-    /// name again gives the same id. A vault named by an id the account
+    /// name again gives the same id. Drop it too if the vault's document
+    /// changes before it is indexed (it is paired again): the id was handed
+    /// out for the document before. Refused
+    /// [`IndexRefused::DocIndexedAsAnother`] (another device indexed the
+    /// document first), take part: it gives the index's id to name instead. A vault named by an id the account
     /// doesn't index and this device didn't hand out is a vault that left
     /// the account ([`IndexVaultError::NotHandedOut`]): its name is never
     /// dropped.
@@ -128,8 +132,10 @@ pub struct TakenPart {
     /// indexing it again is refused the same way. The user's to see to.
     pub keyfile_changed: Vec<VaultId>,
     /// Each vault the account indexes on the document the list syncs it on
-    /// that the list names by no id in the account, with that id. Nothing
-    /// was written for it: name it by that id in the list, then take part
+    /// that the list names by no id in the account, or by the id this device
+    /// handed out for it ([`IndexOutcome::ToName`]) where another device
+    /// indexed the document first, with the index's id. Nothing was written
+    /// for it: name it by that id in the list, then take part
     /// again. Only a vault the list names by its id takes part, as only
     /// that one stops publishing to a document a re-key moves it off.
     pub to_name: Vec<IndexedVault>,

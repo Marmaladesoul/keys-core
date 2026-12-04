@@ -135,8 +135,10 @@ pub enum PublishStatus {
     /// document and keyfile, indexed afresh) and stops syncing this one; it
     /// never clears the vault's id to go on syncing it, since a vault the
     /// list names by no id is outside the account's checks and would
-    /// publish here again. Derived from each read and the client's list,
-    /// never stored: a read that indexes the id again lifts it, so a read
+    /// publish here again. Derived from each read, the client's list and
+    /// the id this device handed out (kept in the state file until a read
+    /// shows it indexed), never stored itself: a read that indexes the id
+    /// again lifts it, so a read
     /// of a fleet document that hasn't all arrived yet can show it for a
     /// while.
     NotIndexed,

@@ -205,12 +205,53 @@ async fn indexing_is_refused_where_it_would_mislead() {
         Err(IndexVaultError::Refused(IndexRefused::NotTheAccount))
     );
 
-    // Once indexed, the document is that vault's: a list naming the vault
-    // by another id is refused.
+    // b is handed an id of its own for the vault and names it, before a
+    // indexes the document under a's.
+    let b_request = || IndexVault {
+        vault: v.clone(),
+        account: p.account.keys(),
+        vault_key: p.db.vault_key(),
+    };
+    let Ok(IndexOutcome::ToName(b_handed_out)) =
+        once_read(|| p.b.service.index_vault(b_request())).await
+    else {
+        panic!("an id to name");
+    };
+    assert_ne!(b_handed_out, fleet_vault);
+    naming(&p.b, &v, doc, b_handed_out).await;
     assert_eq!(
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
         Ok(IndexOutcome::Indexed(fleet_vault))
     );
+    until("b to read the vault indexed", || {
+        indexed(&p.b, fleet_vault).is_some()
+    })
+    .await;
+
+    // Once indexed, the document is that vault's: indexing it under the id
+    // b was handed out is refused naming the index's, and taking part
+    // gives b that id to name.
+    assert_eq!(
+        once_read(|| p.b.service.index_vault(b_request())).await,
+        Err(IndexVaultError::Refused(IndexRefused::DocIndexedAsAnother(
+            fleet_vault
+        )))
+    );
+    assert_eq!(
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
+        Ok(TakenPart {
+            to_name: vec![IndexedVault {
+                vault: v.clone(),
+                fleet_vault,
+            }],
+            ..TakenPart::default()
+        })
+    );
+
+    // A list naming the vault by an id neither indexed nor handed out is
+    // refused as one that left the account, not told the index's id: the
+    // old identity key can sign a written-off vault's document into the
+    // index under another id, and renaming to it would publish there.
     let other: FleetVaultId = [0xee; 16];
     p.a.service
         .set_desired(vec![VaultSyncWanted {
@@ -221,9 +262,7 @@ async fn indexing_is_refused_where_it_would_mislead() {
         .expect("desired");
     assert_eq!(
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
-        Err(IndexVaultError::Refused(IndexRefused::DocIndexedAsAnother(
-            fleet_vault
-        )))
+        Err(IndexVaultError::NotHandedOut)
     );
 }
 

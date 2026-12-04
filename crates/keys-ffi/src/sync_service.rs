@@ -280,8 +280,9 @@ pub enum SyncPublishStatus {
     /// syncing this one. Never clear the vault's id to keep syncing it as
     /// it is: a vault the list names by no id is outside the account's
     /// checks, so it would publish to this document again. Derived from
-    /// each read and the list, never stored: a read that indexes the id
-    /// again lifts it, so a read of a fleet document that hasn't all
+    /// each read, the list and the id this device handed out (kept in the
+    /// core's state file until a read shows it indexed), never stored
+    /// itself: a read that indexes the id again lifts it, so a read of a fleet document that hasn't all
     /// arrived yet (just after naming a move, say) can show it for a while.
     NotIndexed,
 }

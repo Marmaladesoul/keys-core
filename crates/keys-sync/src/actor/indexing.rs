@@ -176,13 +176,15 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Whether `vault`, synced on `doc` and named by `named`, may be indexed
-    /// under that id: the account indexes it, or indexes `doc` as some
-    /// vault (asking again finishes what was written, or the plan refuses
-    /// it, naming the vault's id), or this device handed it out for the
-    /// vault on that document. Any other id names a vault that left the
-    /// account (a move wrote it off), or isn't the account's: writing a
+    /// under that id: the account indexes it (asking again finishes what
+    /// was written, or the plan refuses it), or this device handed it out
+    /// for the vault on that document. Any other id names a vault that left
+    /// the account (a move wrote it off), or isn't the account's: writing a
     /// first epoch under it would send every device still syncing the vault
-    /// back to publishing on a document a removed device may read.
+    /// back to publishing on a document a removed device may read. That
+    /// holds even where the account indexes `doc` as another vault (the
+    /// old identity key can sign one there): the plan's refusal would name
+    /// that vault's id, and a client renaming to it would publish there.
     fn may_index_under(
         &self,
         read: &FleetRead,
@@ -191,7 +193,6 @@ impl<B: TransportBinder> Actor<B> {
         named: FleetVaultId,
     ) -> bool {
         read.view.vaults.iter().any(|v| v.vault_id == named)
-            || indexed_as(read, doc).is_some()
             || self.to_index(vault, doc) == Some(named)
     }
 
@@ -264,18 +265,22 @@ impl<B: TransportBinder> Actor<B> {
             let read = self.read_to_move_from(RemovalSet::Nobody)?;
             // A vault the list names by no id takes no part yet: only one
             // named by its id stops publishing to a document a re-key moves
-            // it off, so it is given its id to name first.
+            // it off, so it is given its id to name first. So is one named
+            // by the id this device handed out, where another device
+            // indexed the document first, under its own.
             let mut indexed: Vec<(VaultId, DocId)> = Vec::new();
             let mut to_name = Vec::new();
             for vault in self.desired.iter().flat_map(|desired| desired.keys()) {
                 let Some(doc) = self.synced_doc(vault) else {
                     continue;
                 };
-                if self.wanted_fleet_vault(vault).is_some() {
-                    if self.named_fleet_vault_on(&read, vault, doc).is_some() {
-                        indexed.push((vault.clone(), doc));
-                    }
-                } else if let Some(fleet_vault) = indexed_as(&read, doc) {
+                let named = self.wanted_fleet_vault(vault);
+                let handed_out = named.is_some() && named == self.to_index(vault, doc);
+                if named.is_some() && self.named_fleet_vault_on(&read, vault, doc).is_some() {
+                    indexed.push((vault.clone(), doc));
+                } else if (named.is_none() || handed_out)
+                    && let Some(fleet_vault) = indexed_as(&read, doc)
+                {
                     to_name.push(IndexedVault {
                         vault: vault.clone(),
                         fleet_vault,
