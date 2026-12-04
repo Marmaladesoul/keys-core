@@ -10,7 +10,6 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use super::{Actor, Input, Node, OwnWrites, Reply};
-use crate::fleet::Missed;
 use crate::foreign::{Called, Trait};
 use crate::ids::DocId;
 use crate::service::VerbError;
@@ -135,7 +134,7 @@ impl<B: TransportBinder> Actor<B> {
             .map(|(read, _)| Arc::clone(read))
             .ok_or(VerbError::FleetUnread)?;
         let enough = match removing.may_miss(&read) {
-            MayMiss::Nothing => account.missed == Missed::Nothing && !account.overflowed.any(),
+            MayMiss::Nothing => account.missed_nothing(),
             MayMiss::Only(writers) => {
                 account.missed.only_by(&writers) && account.overflowed.only_by(&writers)
             }
@@ -289,7 +288,7 @@ impl<B: TransportBinder> Actor<B> {
             return refuse(reply, VerbError::NoAccount);
         };
         account.moving = Moving::Removing { token, doc: None };
-        let read = if account.missed == Missed::Nothing && !account.overflowed.any() {
+        let read = if account.missed_nothing() {
             ReadCompleteness::Whole
         } else {
             ReadCompleteness::MissedEntries

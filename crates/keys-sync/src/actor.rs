@@ -704,6 +704,11 @@ impl AccountSlot {
         }
     }
 
+    /// Whether the latest read fetched and listed every entry in full.
+    fn missed_nothing(&self) -> bool {
+        self.missed == Missed::Nothing && !self.overflowed.any()
+    }
+
     /// When to try again after a failed open or read, backing off further
     /// with each failure in a row.
     fn back_off(&mut self, tunables: &crate::config::Tunables) -> Instant {
