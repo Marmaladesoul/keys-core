@@ -15,6 +15,7 @@ use super::{Actor, Input, Reply, answer};
 use crate::ids::{DocId, VaultId};
 use crate::index::KeyfileKey;
 use crate::service::VerbError;
+use crate::succession::RemovalSet;
 use crate::switch::{SwitchOn, SwitchOnError, SwitchedOn, TakeUpRefused};
 use crate::transport::{Transport, TransportBinder};
 
@@ -86,7 +87,7 @@ impl<B: TransportBinder> Actor<B> {
             if now_on != doc {
                 return Err(VerbError::Superseded.into());
             }
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_move_from(RemovalSet::Nobody)?;
             let me = self.enrolment_in(&read).ok_or(SwitchRefused::NotCurrent)?;
             let fleet_vault = self
                 .named_fleet_vault_on(&read, &request.vault, doc)

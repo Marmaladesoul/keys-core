@@ -1,8 +1,8 @@
 //! Reading the fleet document: from its entries to what the account looks
 //! like.
 //!
-//! A reader passes [`read_fleet`] every entry it fetched, together with the
-//! entries it kept from its last read ([`FleetRead::kept`]), and stores what
+//! A reader passes [`read_fleet`] every entry it fetched, and apart from
+//! them the entries it kept from its last read ([`FleetRead::kept`]), and stores what
 //! comes back as kept for next time. Keeping them is what stops the document
 //! going back: an entry overwritten with an older one, or a vault's epoch
 //! record overwritten with an older epoch's, changes nothing for a reader
@@ -25,14 +25,18 @@
 //! - **Enrolments that clash** (two different ones sharing a device,
 //!   endpoint or author id, a removed device's among them, so a removed
 //!   device's ids are never anyone's again) are both refused, so an author
-//!   always names one device and the roster never has to guess.
+//!   always names one device and the roster never has to guess; unless the
+//!   reader kept one of them from its last read, which then stays and only
+//!   the other is refused, so the first enrolment of an id a reader accepted
+//!   is the one it keeps, however the copies it read are overwritten.
 //! - **Per signer and slot, the newest statement** (highest sequence) is the
 //!   one that counts. The account's own records are the exception: any copy
 //!   of one carries the same record, so a reader keeps one per slot,
 //!   however many signers have copied it.
 //! - **An enrolment is never re-made.** Enrolments carry no sequence, so a
 //!   second enrolment of a device, endpoint or author id clashes with the
-//!   first for good, and anyone with the fleet key can put the first back.
+//!   first for good: a reader that kept the first refuses the second, and
+//!   anyone with the fleet key can put the first back for one that didn't.
 //!   To enrol a device again, remove it and enrol it with a new signing
 //!   key, endpoint and author.
 //! - **Epochs only go up:** a vault is at the highest epoch any valid record
@@ -139,7 +143,8 @@ pub enum FleetRefused {
     /// A record under an entry key that isn't its slot's.
     #[error("not in its own slot")]
     Misplaced,
-    /// An enrolment that clashes with another: both are refused.
+    /// An enrolment that clashes with another: both are refused, unless the
+    /// reader kept the other, which then stays.
     #[error("clashes with another enrolment")]
     Clashing,
     /// An enrolment of a removed device, or a statement a removed device
@@ -277,10 +282,30 @@ impl FleetVault {
     /// is removed; see the crate's known security limitations.
     #[must_use]
     pub fn holders(&self) -> BTreeSet<DeviceId> {
+        let mut holders = self.held_by(|_| true);
+        holders.extend(self.carried.iter().copied());
+        holders
+    }
+
+    /// The current devices that may hold this vault's secrets at its epoch
+    /// by devices' own records alone: its members sealed them by a device
+    /// `counts`, those sealers, and the devices that say they hold the
+    /// secrets. The account's carried members, which only the account
+    /// identity key signs, aren't among them.
+    #[must_use]
+    pub fn held_by(&self, counts: impl Fn(&DeviceId) -> bool) -> BTreeSet<DeviceId> {
         let mut holders = BTreeSet::new();
         for member in &self.members {
-            holders.insert(member.device_id);
-            holders.extend(member.sealed.iter().map(|(sealer, _)| *sealer));
+            let sealers: Vec<DeviceId> = member
+                .sealed
+                .iter()
+                .map(|(sealer, _)| *sealer)
+                .filter(|sealer| counts(sealer))
+                .collect();
+            if !sealers.is_empty() {
+                holders.insert(member.device_id);
+            }
+            holders.extend(sealers);
         }
         holders.extend(
             self.holdings
@@ -292,7 +317,6 @@ impl FleetVault {
                 })
                 .map(|(holder, _)| *holder),
         );
-        holders.extend(self.carried.iter().copied());
         holders
     }
 
@@ -432,6 +456,16 @@ impl FleetVault {
     pub fn state_of(&self, member: &VaultMember) -> MemberState {
         self.current_holding(&member.device_id)
             .map_or(MemberState::WaitingToSync, held_state)
+    }
+
+    /// Whether a device that `remains` may hold this vault at its epoch:
+    /// counted by its own holding there or by a seal from a device that
+    /// remains (a removed device's seal says nothing of what a remaining
+    /// one took up), and not one that says it has let the vault go.
+    pub(super) fn held_at_epoch_by(&self, remains: impl Fn(&DeviceId) -> bool) -> bool {
+        self.held_by(&remains)
+            .iter()
+            .any(|id| remains(id) && !self.current_holding(id).is_some_and(|h| h.released))
     }
 
     /// What `device` says it holds of the vault at its current epoch (number
@@ -857,16 +891,26 @@ pub struct AccountAnchor {
     pub recovery: [u8; PUBLIC_KEY_BYTES],
 }
 
-/// Reads the fleet document `doc_id` of the account `account`, from
-/// `entries`: what was fetched and what was kept last time.
+/// Reads the fleet document `doc_id` of the account `account`, from what
+/// was kept last time (`kept`, the last read's [`FleetRead::kept`]) and
+/// what was fetched this time (`fetched`). An enrolment that was kept pins
+/// its ids: one fetched later that clashes with it is refused, and the kept
+/// one still counts.
 #[must_use]
 pub fn read_fleet(
     account: &AccountAnchor,
     fleet_key: &FleetKey,
     doc_id: &[u8; DOC_ID_BYTES],
-    entries: impl IntoIterator<Item = FleetEntry>,
+    kept: impl IntoIterator<Item = FleetEntry>,
+    fetched: impl IntoIterator<Item = FleetEntry>,
 ) -> FleetRead {
-    let (opened, mut refused) = open_all(account, fleet_key, doc_id, entries);
+    let kept: BTreeSet<FleetEntry> = kept.into_iter().collect();
+    let (opened, mut refused) = open_all(
+        account,
+        fleet_key,
+        doc_id,
+        kept.iter().cloned().chain(fetched),
+    );
     let mut last_sequences: BTreeMap<DeviceId, u64> = BTreeMap::new();
     for o in &opened {
         let last = last_sequences.entry(o.signer).or_insert(o.sequence);
@@ -880,7 +924,7 @@ pub fn read_fleet(
             _ => None,
         })
         .collect();
-    let clashing = clashing_enrolments(&opened);
+    let clashing = clashing_enrolments(&opened, &pinned(&opened, &kept), &removed);
     // A removed device's enrolment counts for nothing, but is kept (one per
     // slot, the least entry) so its ids stay spent even once the document's
     // copy is gone: the removed device could delete that itself.
@@ -1040,12 +1084,42 @@ fn open(
     Ok((statement, record))
 }
 
+/// The enrolments among `opened` that the last read kept.
+fn pinned(opened: &[Opened], kept: &BTreeSet<FleetEntry>) -> BTreeSet<DeviceEnrolment> {
+    opened
+        .iter()
+        .filter(|o| kept.contains(&o.entry))
+        .filter_map(|o| match &o.record {
+            FleetRecord::Enrolment(enrolment) => Some(*enrolment),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Enrolments that share a device, endpoint or author id with a different
 /// one. A removed device's enrolment takes part: its ids are spent, since
 /// the removed device still holds the keys behind them (it could write
 /// under its author, or answer as its endpoint), so an enrolment reusing
 /// one is refused rather than handed to them.
-fn clashing_enrolments(opened: &[Opened]) -> BTreeSet<DeviceEnrolment> {
+///
+/// Of enrolments sharing an id, one the last read kept (`pinned`) is the
+/// first this reader accepted, so only the others clash: an enrolment's
+/// device signs only its own keys, so whoever holds the account identity
+/// key could otherwise enrol a device of its own on a current device's
+/// endpoint or author id, overwrite the copies of the honest one it can
+/// reach, and once the clash had dropped both, have the current device
+/// read as gone (or its own read in its place). Of several kept, the one of a current device (not
+/// in `removed`) wins: a removed device's enrolment is kept whether or not
+/// it clashed, to keep its ids spent, so one the same key signs for a
+/// throwaway device on a current device's author or endpoint, then
+/// tombstones, would otherwise be kept beside the current device's and
+/// knock it out. Where no single one wins, all of them clash, as where
+/// none was kept.
+fn clashing_enrolments(
+    opened: &[Opened],
+    pinned: &BTreeSet<DeviceEnrolment>,
+    removed: &BTreeSet<DeviceId>,
+) -> BTreeSet<DeviceEnrolment> {
     let enrolments: BTreeSet<DeviceEnrolment> = opened
         .iter()
         .filter_map(|o| match &o.record {
@@ -1066,7 +1140,25 @@ fn clashing_enrolments(opened: &[Opened]) -> BTreeSet<DeviceEnrolment> {
     by_key
         .into_values()
         .filter(|sharing| sharing.len() > 1)
-        .flatten()
+        .flat_map(|sharing| {
+            let kept: Vec<DeviceEnrolment> = sharing
+                .iter()
+                .filter(|e| pinned.contains(*e))
+                .copied()
+                .collect();
+            let current: Vec<DeviceEnrolment> = kept
+                .iter()
+                .filter(|e| !removed.contains(&e.device_id()))
+                .copied()
+                .collect();
+            match (current.as_slice(), kept.as_slice()) {
+                ([first], _) | ([], [first]) => {
+                    let first = *first;
+                    sharing.into_iter().filter(|e| *e != first).collect()
+                }
+                _ => sharing,
+            }
+        })
         .collect()
 }
 

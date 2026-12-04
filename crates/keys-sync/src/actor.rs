@@ -41,8 +41,8 @@ use crate::budget::backoff;
 use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
 use crate::fleet::{
-    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, ReadFailure,
-    ReadInput, ReadOutcome,
+    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, Missed,
+    Overflowed, ReadFailure, ReadInput, ReadOutcome,
 };
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{IdentityError, SyncHost};
@@ -62,7 +62,7 @@ use crate::status::{
     MAX_KDF_CHANGES_PER_VAULT, MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem,
     NodeStatus, PeerPresence, Phase, PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
 };
-use crate::succession::{Followed, NewDocWritten, RemoveDevice, RemoveDeviceError};
+use crate::succession::{Asked, Followed, NewDocWritten, RemoveDeviceError};
 use crate::switch::SwitchOn;
 use crate::transport::{
     DocEvent, EventSink, EventSource, NodeSecret, Transport, TransportBinder, TransportError,
@@ -113,9 +113,10 @@ pub(crate) enum Input<T> {
         record: Box<AccountRecord>,
         reply: Reply<()>,
     },
-    /// Removes a device from the account.
-    RemoveDevice {
-        request: Box<RemoveDevice>,
+    /// Moves the account to a new fleet document: removing a device, or
+    /// Lost or Stolen.
+    Move {
+        request: Box<Asked>,
         reply: RemovalReply,
     },
     /// Puts a vault into the account's vault index.
@@ -648,6 +649,11 @@ struct AccountSlot {
     /// The newest read, with the fleet key it was made with (which a
     /// later key given for the same document doesn't change).
     read: Option<(Arc<FleetRead>, Arc<FleetKey>)>,
+    /// Which entries that read couldn't fetch. Held with it, never stored.
+    missed: Missed,
+    /// Which of that read's listings were past their cap. Held with it,
+    /// never stored.
+    overflowed: Overflowed,
     fetched: Arc<FetchedCache>,
     /// What the last read kept, while it is more than the state file holds.
     kept_over_cap: Option<Vec<FleetEntry>>,
@@ -687,6 +693,8 @@ impl AccountSlot {
             read_retry_at: None,
             read_not_before: None,
             read: None,
+            missed: Missed::Nothing,
+            overflowed: Overflowed::default(),
             fetched: Arc::default(),
             kept_over_cap: None,
             problems: BTreeSet::new(),
@@ -694,6 +702,11 @@ impl AccountSlot {
             moving: Moving::Idle,
             own_writes: OwnWrites::Unread,
         }
+    }
+
+    /// Whether the latest read fetched and listed every entry in full.
+    fn missed_nothing(&self) -> bool {
+        self.missed == Missed::Nothing && !self.overflowed.any()
     }
 
     /// When to try again after a failed open or read, backing off further
@@ -1118,7 +1131,7 @@ impl<B: TransportBinder> Actor<B> {
             | Input::ForgetAccount { reply } => {
                 let _ = reply.send(Err(unavailable));
             }
-            Input::RemoveDevice { reply, .. } => {
+            Input::Move { reply, .. } => {
                 let _ = reply.send(Err(unavailable.into()));
             }
             Input::IndexVault { reply, .. } => {
@@ -1322,7 +1335,7 @@ impl<B: TransportBinder> Actor<B> {
             Input::WriteFleet { record, reply } => {
                 self.request(Request::WriteFleet { record, reply });
             }
-            Input::RemoveDevice { request, reply } => self.remove_device(*request, reply),
+            Input::Move { request, reply } => self.run_move(*request, reply),
             Input::IndexVault { request, reply } => self.index_vault(*request, reply),
             Input::IndexTicket {
                 request,
@@ -2742,12 +2755,12 @@ impl<B: TransportBinder> Actor<B> {
             }
         };
         account.problems.remove(&AccountProblem::Mismatch);
-        if outcome.too_many {
+        if outcome.overflowed.any() {
             account.problems.insert(AccountProblem::TooManyEntries);
         } else {
             account.problems.remove(&AccountProblem::TooManyEntries);
         }
-        if outcome.incomplete {
+        if outcome.incomplete() {
             account.problems.insert(AccountProblem::Incomplete);
             account.read_retry_at = Some(account.back_off(&tunables));
         } else {
@@ -2755,6 +2768,8 @@ impl<B: TransportBinder> Actor<B> {
             account.attempt = 0;
         }
         account.fetched = Arc::new(outcome.fetched);
+        account.missed = outcome.missed;
+        account.overflowed = outcome.overflowed;
         account.last_read_ms = Some(now_ms);
         let read = outcome.read;
         let fits = FleetRecord::fits(&read.kept);

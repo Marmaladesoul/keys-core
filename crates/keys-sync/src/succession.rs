@@ -8,7 +8,8 @@
 //! # Removing
 //!
 //! [`crate::SyncService::remove_device`] plans the removal from the latest
-//! complete read of the fleet document at the epoch this device accepted,
+//! read of the fleet document at the epoch this device accepted that missed
+//! nothing the move waits for (`RemovalSet::may_miss`),
 //! then writes in the order a stopped removal is safe in: the new document
 //! whole (made here, under a fresh key), then this device's own word there
 //! ([`carry_over`]), then the old document's records (each remaining
@@ -16,6 +17,18 @@
 //! then the tombstone). Until the tombstone is in, nothing has changed for
 //! the client: the call failed, and asking again writes the same old
 //! document's records again.
+//!
+//! # Lost or Stolen
+//!
+//! [`crate::SyncService::lost_or_stolen`] runs the same way, from the same
+//! read, but plans with [`keys_account::fleet::plan_lost_or_stolen`]: the
+//! user chooses the devices that remain and every other is removed, the
+//! account's identity and encryption keys are replaced (under the recovery
+//! key from the code the user typed, or without it under the identity key
+//! being replaced), and the new document is the new identity's. This
+//! device names itself by the enrolment it stored when it paired, not by
+//! the read's, which the old identity key can make clash. The move it
+//! returns carries the new identity.
 //!
 //! # Following
 //!
@@ -39,19 +52,21 @@
 //! names the old document after a crash, whose next read finds the
 //! successor again; so a crash at any point costs nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord, FollowedSuccessor,
-    NewFleet, RekeyProof, RekeyProofMessage, RekeyedVault, RemovalPlan, RemovalRefused, Remover,
-    VaultId as FleetVaultId, carry_over, plan_removal,
+    NewAccount, NewFleet, ReadCompleteness, RekeyProof, RekeyProofMessage, RekeyedVault,
+    RemovalRefused, Remover, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
+    plan_lost_or_stolen, plan_removal,
 };
+use keys_account::statement::DOC_ID_BYTES;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
-use keys_pairing::{AccountKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
+use keys_pairing::{AccountKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey, RecoverySecret};
 use zeroize::Zeroizing;
 
 use crate::config::{Clock, Tunables};
@@ -142,6 +157,274 @@ impl fmt::Debug for RemoveDevice {
     }
 }
 
+/// What Lost or Stolen takes: the devices the user chose to remain (this
+/// one remains whether named or not), the account's keys and their
+/// replacement, the recovery key from the code the user typed (`None` for a
+/// user without it), this device's own enrolment as it stored it when it
+/// paired, its vault key (a user-present act, so the app is unlocked), and
+/// the vaults it re-keys or writes off. Every other vault this device keeps
+/// as a device that follows the move does: once the move is named,
+/// [`crate::SyncService::take_part`] seals it again to this device there.
+pub struct LostOrStolen {
+    pub survivors: Vec<FleetDeviceId>,
+    pub account: Arc<AccountKeys>,
+    /// The account's new keys (`AccountKeys::replaced`), stored by the
+    /// client before calling: asking again with the same keys finishes the
+    /// same replacement.
+    pub new_account: Arc<AccountKeys>,
+    pub recovery: Option<Arc<RecoverySecret>>,
+    pub my_enrolment: DeviceEnrolment,
+    pub vault_key: Arc<DeviceVaultKey>,
+    /// Every vault a removed device may hold and every vault this device
+    /// holds, that isn't written off
+    /// (`FleetSuccession::vaults_to_rekey_when_lost`).
+    pub rekeyed: Vec<RekeyedVaultInput>,
+    /// Vaults no remaining device may hold, which leave the account: the
+    /// user's confirmation of each by name.
+    pub written_off: Vec<FleetVaultId>,
+}
+
+impl fmt::Debug for LostOrStolen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LostOrStolen")
+            .field("survivors", &self.survivors.len())
+            .field("recovery", &self.recovery.is_some())
+            .field("rekeyed", &self.rekeyed.len())
+            .field("written_off", &self.written_off.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A move this device was asked to make.
+#[derive(Debug)]
+pub(crate) enum Asked {
+    Remove(RemoveDevice),
+    LostOrStolen(Box<LostOrStolen>),
+}
+
+/// The move a read is for, which decides the entries it may miss
+/// ([`Self::may_miss`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RemovalSet<'a> {
+    /// Removing the device a removal names.
+    Device(FleetDeviceId),
+    /// Lost or Stolen keeping these devices (the survivors the user
+    /// chose), run by the device writing as this author.
+    Keeping(&'a [FleetDeviceId], AuthorId),
+    /// Following a move run elsewhere.
+    Removed,
+    /// Nobody: a fleet write that must act on a read missing nothing
+    /// (indexing a vault, taking part).
+    Nobody,
+}
+
+/// Which entries a read to move from may have left unfetched or unlisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MayMiss {
+    /// None: it listed and fetched every entry.
+    Nothing,
+    /// Only those these document authors wrote.
+    Only(BTreeSet<AuthorId>),
+    /// Any but those these document authors wrote.
+    AllBut(BTreeSet<AuthorId>),
+    /// Any: what it read is enough whatever it missed.
+    Anything,
+}
+
+impl RemovalSet<'_> {
+    /// Which entries a read to move from may miss.
+    ///
+    /// A removal may miss the removed device's own entries and nobody
+    /// else's: what they say, that device could already replace with newer
+    /// records of its own (an enrolment, a holding or a seal it made), and
+    /// the removal removes it either way, so waiting for them would leave
+    /// a lost device holding the account up. It still waits for every
+    /// other writer, since the old identity key that whoever has the lost
+    /// device holds can enrol a device of its own, which a removal leaves
+    /// in place, and a removal doesn't stand against that key (Lost or
+    /// Stolen does).
+    ///
+    /// Lost or Stolen waits only for the survivors the user chose and this
+    /// device, which neither a missed entry nor the old identity key can
+    /// change: every other entry may go unfetched or unlisted, the lost
+    /// device's, any device the old identity key enrolled, and any writer
+    /// no enrolment names. What it missed may be which vaults the removed
+    /// devices hold (one removed device's seals to another, which that
+    /// other couldn't overwrite), so a plan from such a read re-keys or
+    /// writes off every indexed vault
+    /// (`keys_account::fleet::ReadCompleteness::MissedEntries`). A
+    /// survivor the read shows removed (the old identity key tombstoned it)
+    /// isn't waited for: nothing it signs counts in the read.
+    ///
+    /// A device following a move misses nothing, unless the successor it
+    /// follows is a replacement the recovery key signed: then it may miss
+    /// anything. Whoever has a lost device can tombstone an honest one with
+    /// the old identity key, or knock its enrolment out with a clashing
+    /// one, so missing any entry could otherwise lose a recovery-signed
+    /// replacement that outranks the successor being followed; nothing
+    /// outranks a recovery-signed one but another that the recovery key
+    /// signed, and which devices are current is the old identity key's to
+    /// change, so waiting for them would only let it hold the follower.
+    pub(crate) fn may_miss(&self, read: &FleetRead) -> MayMiss {
+        let authors = |devices: &[FleetDeviceId]| -> BTreeSet<AuthorId> {
+            read.view
+                .enrolled
+                .iter()
+                .filter(|enrolment| devices.contains(&enrolment.device_id()))
+                .map(|enrolment| AuthorId(enrolment.author_id()))
+                .collect()
+        };
+        match self {
+            Self::Device(removed) => MayMiss::Only(authors(&[*removed])),
+            Self::Keeping(survivors, me) => {
+                // A survivor the old identity key tombstoned has no word in
+                // the read to wait for, and no listing of its own either.
+                let current: Vec<FleetDeviceId> = survivors
+                    .iter()
+                    .copied()
+                    .filter(|survivor| {
+                        read.view
+                            .devices
+                            .iter()
+                            .any(|d| d.enrolment.device_id() == *survivor)
+                    })
+                    .collect();
+                let mut waited_for = authors(&current);
+                waited_for.insert(*me);
+                MayMiss::AllBut(waited_for)
+            }
+            Self::Removed if follows_recovery_replacement(read) => MayMiss::Anything,
+            Self::Removed | Self::Nobody => MayMiss::Nothing,
+        }
+    }
+}
+
+/// Whether the successor `read` names is a replacement the recovery key
+/// signed, which outranks any successor the old identity key can sign.
+fn follows_recovery_replacement(read: &FleetRead) -> bool {
+    read.view
+        .replacing
+        .as_ref()
+        .is_some_and(|replacement| replacement.authority() == ReplacementAuthority::Recovery)
+}
+
+/// What a cut-short move was planned with, so only asking again for the
+/// very same move finishes it: the same devices removed under the same
+/// authority, and the same vaults re-keyed (with the same members), kept
+/// and written off. Ids and public keys only: the account keys are checked
+/// against the account as named before anything is made, and a call that
+/// finishes a move writes the records its first call planned, so the
+/// secrets it was asked with again (the new account keys, the vault key,
+/// the vaults' tickets and keyfile keys) aren't used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MoveKey {
+    kind: MoveKind,
+    rekeyed: BTreeMap<FleetVaultId, BTreeSet<FleetDeviceId>>,
+    written_off: BTreeSet<FleetVaultId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MoveKind {
+    /// Removing this device.
+    Remove(FleetDeviceId),
+    /// Replacing the account's keys with ones of this identity, keeping
+    /// these devices, with the recovery key or without.
+    LostOrStolen {
+        identity: [u8; PUBLIC_KEY_BYTES],
+        survivors: BTreeSet<FleetDeviceId>,
+        with_recovery: bool,
+    },
+}
+
+impl Asked {
+    pub(crate) fn key(&self) -> MoveKey {
+        let kind = match self {
+            Self::Remove(request) => MoveKind::Remove(request.removed),
+            Self::LostOrStolen(request) => MoveKind::LostOrStolen {
+                identity: request.new_account.identity_public_key(),
+                survivors: request.survivors.iter().copied().collect(),
+                with_recovery: request.recovery.is_some(),
+            },
+        };
+        MoveKey {
+            kind,
+            rekeyed: self
+                .rekeyed()
+                .iter()
+                .map(|vault| (vault.vault_id, vault.members.iter().copied().collect()))
+                .collect(),
+            written_off: self.written_off().iter().copied().collect(),
+        }
+    }
+
+    /// The enrolment this device (`me`) runs the move as. A removal takes
+    /// it from the read, so the device must be current there. Lost or
+    /// Stolen takes it as this device stored it, never from the read: the
+    /// old identity key can make the read's clash. It must be this
+    /// device's.
+    pub(crate) fn mover(
+        &self,
+        old: &FleetRead,
+        me: FleetDeviceId,
+    ) -> Result<DeviceEnrolment, RemoveDeviceError> {
+        match self {
+            Self::Remove(_) => old
+                .view
+                .devices
+                .iter()
+                .find(|device| device.enrolment.device_id() == me)
+                .map(|device| device.enrolment)
+                .ok_or(RemovalRefused::RemoverNotCurrent.into()),
+            Self::LostOrStolen(request) if request.my_enrolment.device_id() == me => {
+                Ok(request.my_enrolment)
+            }
+            Self::LostOrStolen(_) => Err(VerbError::NotEnrolled.into()),
+        }
+    }
+
+    /// The account keys the client gave: the account's as it stands.
+    pub(crate) fn account(&self) -> &AccountKeys {
+        match self {
+            Self::Remove(request) => &request.account,
+            Self::LostOrStolen(request) => &request.account,
+        }
+    }
+
+    fn written_off(&self) -> &[FleetVaultId] {
+        match self {
+            Self::Remove(request) => &request.written_off,
+            Self::LostOrStolen(request) => &request.written_off,
+        }
+    }
+
+    /// The move a read to run this one from is for.
+    pub(crate) fn removal_set(&self) -> RemovalSet<'_> {
+        match self {
+            Self::Remove(request) => RemovalSet::Device(request.removed),
+            Self::LostOrStolen(request) => RemovalSet::Keeping(
+                &request.survivors,
+                AuthorId(request.my_enrolment.author_id()),
+            ),
+        }
+    }
+
+    pub(crate) fn rekeyed(&self) -> &[RekeyedVaultInput] {
+        match self {
+            Self::Remove(request) => &request.rekeyed,
+            Self::LostOrStolen(request) => &request.rekeyed,
+        }
+    }
+
+    /// The identity the new document is read as: the new one under Lost or
+    /// Stolen.
+    fn new_identity(&self) -> Option<[u8; PUBLIC_KEY_BYTES]> {
+        match self {
+            Self::Remove(_) => None,
+            Self::LostOrStolen(request) => Some(request.new_account.identity_public_key()),
+        }
+    }
+}
+
 /// Why a removal didn't finish.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoveDeviceError {
@@ -178,7 +461,7 @@ pub(crate) struct Followed {
 /// old document's records.
 #[derive(Debug, Clone)]
 pub(crate) struct NewDocWritten {
-    pub(crate) removed: FleetDeviceId,
+    pub(crate) asked: MoveKey,
     pub(crate) old_doc: Vec<AccountRecord>,
     pub(crate) moved: Moved,
     /// The re-keyed vaults' new documents, which go where the new fleet
@@ -260,7 +543,7 @@ impl<T: Transport> Ctx<T> {
             };
             match fleet::read(Arc::clone(&self.transport), input).await {
                 Ok(outcome) => {
-                    if !outcome.incomplete && !outcome.too_many && ready(&outcome.read) {
+                    if !outcome.incomplete() && !outcome.overflowed.any() && ready(&outcome.read) {
                         return Ok(outcome.read);
                     }
                     previous = Arc::new(outcome.fetched);
@@ -302,21 +585,35 @@ pub(crate) fn epoch_floor(accepted: Option<u64>) -> u64 {
 
 /// A removal from the old document, as read.
 pub(crate) struct Removing {
-    /// The latest complete read of the old document, and the account as
-    /// named for it.
+    /// The latest read of the old document that missed nothing the move
+    /// waits for, and the account as named for it.
     pub(crate) old: Arc<FleetRead>,
     pub(crate) old_config: AccountConfig,
     pub(crate) accepted_epoch: Option<u64>,
-    /// This device's enrolment in that read.
+    /// This device's enrolment: in that read for a removal, as it stored
+    /// it under Lost or Stolen.
     pub(crate) me: DeviceEnrolment,
-    pub(crate) request: RemoveDevice,
+    pub(crate) request: Asked,
+    /// The document this device syncs each re-keyed vault on, in
+    /// `request`'s order: what it proves each move from.
+    pub(crate) rekey_from: Vec<DocId>,
+    /// Whether that read listed and fetched every entry.
+    pub(crate) read: ReadCompleteness,
 }
 
-/// A removal planned: the new fleet document, the plan, the new key and the
+/// What a planned move writes: the new document's epoch, and the records
+/// for each document.
+struct MovePlan {
+    epoch: u64,
+    old_doc: Vec<AccountRecord>,
+    new_doc: Vec<AccountRecord>,
+}
+
+/// A move planned: the new fleet document, the plan, the new key and the
 /// re-keyed vaults' new documents.
 struct Planned {
     doc: DocId,
-    plan: RemovalPlan,
+    plan: MovePlan,
     key: FleetKey,
     vault_docs: Vec<DocId>,
 }
@@ -329,15 +626,13 @@ async fn plan<T: Transport>(
     removing: &Removing,
 ) -> Result<Planned, RemoveDeviceError> {
     let Removing {
-        old,
-        accepted_epoch,
-        me,
         request,
+        rekey_from,
         ..
     } = removing;
     let timeout = ctx.tunables.transport_call_timeout;
     let new_doc = within(timeout, ctx.transport.create_doc()).await?;
-    let mut vault_docs = Vec::with_capacity(request.rekeyed.len());
+    let mut vault_docs = Vec::with_capacity(request.rekeyed().len());
     let planned = async {
         let ticket = Zeroizing::new(
             within(timeout, ctx.transport.share_ticket(new_doc))
@@ -347,19 +642,19 @@ async fn plan<T: Transport>(
         // Never the old key, which the removed device holds: it is made
         // here, fresh.
         let new_key = FleetKey::generate().map_err(|_| VerbError::Unsealable)?;
-        let mut tickets = Vec::with_capacity(request.rekeyed.len());
-        for _ in &request.rekeyed {
+        let mut tickets = Vec::with_capacity(request.rekeyed().len());
+        for _ in request.rekeyed() {
             let doc = within(timeout, ctx.transport.create_doc()).await?;
             vault_docs.push(doc);
             let ticket = within(timeout, ctx.transport.share_ticket(doc)).await?;
             tickets.push(Zeroizing::new(ticket.into_bytes()));
         }
-        let mut proofs = Vec::with_capacity(request.rekeyed.len());
-        for (vault, doc) in request.rekeyed.iter().zip(&vault_docs) {
-            proofs.push(prove_move(ctx, old, vault.vault_id, *doc).await?);
+        let mut proofs = Vec::with_capacity(request.rekeyed().len());
+        for ((vault, doc), from_doc) in request.rekeyed().iter().zip(&vault_docs).zip(rekey_from) {
+            proofs.push(prove_move(ctx, vault.vault_id, *from_doc, *doc).await?);
         }
         let rekeyed: Vec<RekeyedVault<'_>> = request
-            .rekeyed
+            .rekeyed()
             .iter()
             .zip(&vault_docs)
             .zip(&tickets)
@@ -373,24 +668,13 @@ async fn plan<T: Transport>(
                 proof,
             })
             .collect();
-        let plan = plan_removal(
-            &old.view,
-            epoch_floor(*accepted_epoch),
-            &request.removed,
-            &Remover {
-                account: &request.account,
-                enrolment: me,
-                vault_key: &request.vault_key,
-            },
-            &NewFleet {
-                key: &new_key,
-                doc_id: new_doc.0,
-                ticket: &ticket,
-            },
-            &rekeyed,
-            &request.written_off,
-            |ticket| ctx.write_document(ticket),
-        )?;
+        let new_fleet = NewFleet {
+            key: &new_key,
+            doc_id: new_doc.0,
+            ticket: &ticket,
+        };
+        let write_document = |ticket: &[u8]| ctx.write_document(ticket);
+        let plan = plan_asked(removing, &new_fleet, &rekeyed, write_document)?;
         Ok::<_, RemoveDeviceError>((plan, new_key))
     }
     .await;
@@ -409,32 +693,92 @@ async fn plan<T: Transport>(
     }
 }
 
-/// The proof, signed with the write secret of the document `old` indexes
-/// `vault_id` at, that the vault moves to `new_doc`. A document this device
-/// doesn't have is one it doesn't hold the vault at:
+/// Plans the move `removing` asks for into the new fleet document
+/// `new_fleet`, re-keying `rekeyed`.
+fn plan_asked(
+    removing: &Removing,
+    new_fleet: &NewFleet<'_>,
+    rekeyed: &[RekeyedVault<'_>],
+    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+) -> Result<MovePlan, RemovalRefused> {
+    let Removing {
+        old,
+        accepted_epoch,
+        me,
+        request,
+        read,
+        ..
+    } = removing;
+    Ok(match request {
+        Asked::Remove(request) => {
+            let plan = plan_removal(
+                &old.view,
+                epoch_floor(*accepted_epoch),
+                &request.removed,
+                &Remover {
+                    account: &request.account,
+                    enrolment: me,
+                    vault_key: &request.vault_key,
+                },
+                new_fleet,
+                rekeyed,
+                &request.written_off,
+                write_document,
+            )?;
+            MovePlan {
+                epoch: plan.epoch,
+                old_doc: plan.old_doc,
+                new_doc: plan.new_doc,
+            }
+        }
+        Asked::LostOrStolen(request) => {
+            let plan = plan_lost_or_stolen(
+                &old.view,
+                epoch_floor(*accepted_epoch),
+                &Remover {
+                    account: &request.account,
+                    enrolment: me,
+                    vault_key: &request.vault_key,
+                },
+                &NewAccount {
+                    keys: &request.new_account,
+                    recovery: request.recovery.as_deref(),
+                },
+                &request.survivors,
+                new_fleet,
+                rekeyed,
+                &request.written_off,
+                *read,
+                write_document,
+            )?;
+            MovePlan {
+                epoch: plan.epoch,
+                old_doc: plan.old_doc,
+                new_doc: plan.new_doc,
+            }
+        }
+    })
+}
+
+/// The proof, signed with the write secret of `from_doc`, the document
+/// this device syncs `vault_id` on, that the vault moves to `new_doc`. A
+/// document this device doesn't have is one it doesn't hold the vault at:
 /// [`RemovalRefused::NotHeldByRemover`].
 async fn prove_move<T: Transport>(
     ctx: &Ctx<T>,
-    old: &FleetRead,
     vault_id: FleetVaultId,
+    from_doc: DocId,
     new_doc: DocId,
 ) -> Result<RekeyProof, RemoveDeviceError> {
-    let from_doc = old
-        .view
-        .vaults
-        .iter()
-        .find(|v| v.vault_id == vault_id)
-        .ok_or(RemovalRefused::UnknownVault(vault_id))?
-        .doc_id;
     let message = RekeyProofMessage::new(&vault_id, &new_doc.0);
     let proved = within(
         ctx.tunables.transport_call_timeout,
-        ctx.transport.prove_rekey(DocId(from_doc), message),
+        ctx.transport.prove_rekey(from_doc, message),
     )
     .await;
     match proved {
         Ok(signature) => Ok(RekeyProof {
-            from_doc,
+            from_doc: from_doc.0,
             signature,
         }),
         Err(VerbError::Transport(TransportError::DocMissing)) => {
@@ -490,8 +834,9 @@ async fn fill_new_doc<T: Transport>(
         key: new_key,
         vault_docs,
     } = planned;
+    let new_identity = request.new_identity();
     let config = AccountConfig {
-        identity: old_config.identity,
+        identity: new_identity.unwrap_or(old_config.identity),
         recovery: old_config.recovery,
         fleet_key: Arc::new(new_key),
         doc: new_doc,
@@ -509,14 +854,14 @@ async fn fill_new_doc<T: Transport>(
     .map_err(RemovalRefused::Seal)?;
     let last = ctx.write(&config, &carried.records, last).await?;
     Ok(NewDocWritten {
-        removed: request.removed,
+        asked: request.key(),
         old_doc: plan.old_doc,
         moved: Moved {
             moved: FleetMove {
                 doc: new_doc,
                 fleet_key: config.fleet_key,
                 epoch: plan.epoch,
-                new_identity: None,
+                new_identity,
             },
             last_sequence: last,
         },

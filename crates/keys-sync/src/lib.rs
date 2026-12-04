@@ -93,7 +93,10 @@ pub use config::{Clock, SyncConfig, SystemClock, Tunables};
 pub use engine::{
     IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, PersistenceTap, VaultEngine, Vouched,
 };
-pub use fleet::{AccountConfig, AccountPhase, AccountProblem, AccountStatus, MAX_FLEET_ENTRIES};
+pub use fleet::{
+    AccountConfig, AccountPhase, AccountProblem, AccountStatus, MAX_ENTRIES_PER_KNOWN_WRITER,
+    MAX_FLEET_ENTRIES,
+};
 pub use host::{
     FailureCode, FileError, IdentityError, KeyError, SyncHost, SyncIdentityStore, SyncObserver,
     VaultFileSnapshot, VaultFiles, VaultKey, VaultKeyProvider,
@@ -106,7 +109,7 @@ pub use status::{
     FileProblem, MergeFailure, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerKdfChange,
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
-pub use succession::{FleetMove, RekeyedVaultInput, RemoveDevice, RemoveDeviceError};
+pub use succession::{FleetMove, LostOrStolen, RekeyedVaultInput, RemoveDevice, RemoveDeviceError};
 pub use switch::{SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused};
 pub use transport::{
     DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, RekeyProofMessage,

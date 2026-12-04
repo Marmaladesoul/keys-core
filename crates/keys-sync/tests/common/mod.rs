@@ -26,7 +26,9 @@ use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, sign_vault_head};
 use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
-use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
+use keys_pairing::{
+    AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey, RecoverySecret,
+};
 use keys_sync::{
     AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef,
     EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId,
@@ -128,18 +130,39 @@ fn usable_key() -> [u8; 32] {
 
 pub struct Account {
     keys: Arc<AccountKeys>,
+    recovery: Arc<RecoverySecret>,
 }
 
 impl Account {
     pub fn new() -> Self {
+        let (keys, recovery) = AccountKeys::generate().expect("rng");
         Self {
-            keys: Arc::new(AccountKeys::generate().expect("rng").0),
+            keys: Arc::new(keys),
+            recovery: Arc::new(recovery),
         }
+    }
+
+    /// The account's recovery key, as the user's recovery code gives it.
+    pub fn recovery_secret(&self) -> Arc<RecoverySecret> {
+        Arc::clone(&self.recovery)
     }
 
     /// The account's keys, as a removal is given them.
     pub fn keys(&self) -> Arc<AccountKeys> {
         Arc::clone(&self.keys)
+    }
+
+    /// An enrolment of a device of someone else's that reuses `of`'s
+    /// endpoint id, as whoever holds the account identity key can sign: it
+    /// clashes with `of`'s. (Naming `of`'s device id with other keys needs
+    /// `of`'s own signature, which nobody else has.)
+    pub fn squatting_enrolment(&self, of: &Device) -> DeviceEnrolment {
+        let other = DeviceKeys::generate().expect("rng");
+        DeviceEnrolment::sign(
+            &self.keys,
+            &EnrolmentRequest::sign(&other, of.enrolment.endpoint_id(), usable_key()),
+        )
+        .expect("signs")
     }
 
     pub fn device(&self) -> Arc<Device> {
@@ -317,6 +340,15 @@ impl FakeNet {
         hash
     }
 
+    /// Writes `count` small entries under `author`, each under its own key,
+    /// as a writer flooding the document does.
+    pub fn flood(&self, doc: DocId, author: AuthorId, count: usize) {
+        for index in 0..count {
+            let key = format!("flood-{index}");
+            self.write(doc, author, key.as_bytes(), index.to_le_bytes().to_vec());
+        }
+    }
+
     /// `endpoint`'s store now holds `hash` whole, however it came by it.
     pub fn mark_held(&self, endpoint: NodeId, hash: ContentHash) {
         lock(&self.0).held.insert((endpoint, hash));
@@ -326,6 +358,11 @@ impl FakeNet {
     /// that is up holds none of what `author` writes from now on.
     pub fn stall_fetches_by(&self, author: AuthorId) {
         lock(&self.0).stalled.insert(author);
+    }
+
+    /// Lets fetches of what `author` wrote through again, from the next read.
+    pub fn unstall_fetches_by(&self, author: AuthorId) {
+        lock(&self.0).stalled.remove(&author);
     }
 
     /// `device` publishes `copy` as its head number `sequence`.

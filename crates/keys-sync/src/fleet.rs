@@ -10,8 +10,8 @@
 //! # Reading
 //!
 //! A read lists the document's entries, fetches each one small enough to be
-//! a record ([`fleet_entry_to_fetch`]), and hands them, together with the
-//! entries the last read kept, to [`read_fleet`]. What that keeps is written
+//! a record ([`fleet_entry_to_fetch`]), and hands them, and apart from them
+//! the entries the last read kept, to [`read_fleet`]. What that keeps is written
 //! to the state file, so the document can't go back across a restart.
 //!
 //! The writers the account already knows (the roster's authors, the
@@ -24,7 +24,11 @@
 //! cap, only its own new ones. Fetches run a few at a time, and a read ends
 //! at its deadline: what isn't fetched by then waits for the next read,
 //! which is then tried again on back-off ([`AccountProblem::Incomplete`]).
-//! The roster is taken from whatever a read did fetch.
+//! The roster is taken from whatever a read did fetch. A read notes whose
+//! entries it missed (`Missed`) and which listings were past their cap
+//! (`Overflowed`), held with the read and never stored: a move needs a
+//! read that missed and left unlisted nothing of the devices it waits for
+//! (`RemovalSet::may_miss`).
 //!
 //! Before any of that, what was kept is read on its own: a kept entry that
 //! no longer opens means the account was named with the wrong fleet key or
@@ -195,10 +199,84 @@ pub(crate) struct ReadOutcome {
     pub(crate) read: FleetRead,
     /// Values of the entries fetched this time, for the next read.
     pub(crate) fetched: FetchedCache,
+    /// What couldn't be fetched now.
+    pub(crate) missed: Missed,
+    /// Which listings were past their cap, leaving entries unlisted.
+    pub(crate) overflowed: Overflowed,
+}
+
+impl ReadOutcome {
     /// Some entries couldn't be fetched now.
-    pub(crate) incomplete: bool,
-    /// Some entries were skipped for being past a cap.
-    pub(crate) too_many: bool,
+    pub(crate) fn incomplete(&self) -> bool {
+        self.missed != Missed::Nothing
+    }
+}
+
+/// Which entries a read couldn't fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum Missed {
+    /// Every entry listed was fetched (or skipped for being over the cap,
+    /// which no record is).
+    #[default]
+    Nothing,
+    /// Some of these writers' entries, and only theirs.
+    Writers(BTreeSet<AuthorId>),
+    /// A listing failed, or a fetch was lost without its entry: whose
+    /// entries are missing isn't known.
+    Unknown,
+}
+
+impl Missed {
+    /// Whether every entry missed was written by one of `writers`.
+    pub(crate) fn only_by(&self, writers: &BTreeSet<AuthorId>) -> bool {
+        match self {
+            Self::Nothing => true,
+            Self::Writers(missed) => missed.is_subset(writers),
+            Self::Unknown => false,
+        }
+    }
+
+    /// Whether no entry missed was written by one of `writers`.
+    pub(crate) fn spares(&self, writers: &BTreeSet<AuthorId>) -> bool {
+        match self {
+            Self::Nothing => true,
+            Self::Writers(missed) => missed.is_disjoint(writers),
+            Self::Unknown => false,
+        }
+    }
+}
+
+/// Which listings a read found past their cap, so some entries went
+/// unlisted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Overflowed {
+    /// Known writers past their own cap.
+    writers: BTreeSet<AuthorId>,
+    /// The listing of every other writer was past its cap: the known
+    /// writers it left out, so any writer but these may have entries
+    /// unlisted.
+    others: Option<BTreeSet<AuthorId>>,
+}
+
+impl Overflowed {
+    /// Whether any listing was past its cap.
+    pub(crate) fn any(&self) -> bool {
+        !self.writers.is_empty() || self.others.is_some()
+    }
+
+    /// Whether every entry left unlisted was written by one of `writers`.
+    pub(crate) fn only_by(&self, writers: &BTreeSet<AuthorId>) -> bool {
+        self.writers.is_subset(writers) && self.others.is_none()
+    }
+
+    /// Whether every entry `writers` wrote was listed.
+    pub(crate) fn spares(&self, writers: &BTreeSet<AuthorId>) -> bool {
+        self.writers.is_disjoint(writers)
+            && self
+                .others
+                .as_ref()
+                .is_none_or(|known| writers.is_subset(known))
+    }
 }
 
 /// Why a read took nothing.
@@ -238,20 +316,24 @@ pub(crate) async fn read<T: Transport>(
         return Err(ReadFailure::Mismatch);
     }
     let listed = list(&transport, config.doc, &known, call_timeout).await?;
-    let mut entries = kept;
+    let mut entries = Vec::new();
     let mut fetched = FetchedCache::new();
-    let mut incomplete = listed.incomplete;
+    let mut outstanding = Outstanding {
+        unknown: listed.incomplete,
+        ..Outstanding::default()
+    };
     let mut to_fetch = Vec::new();
-    for entry in listed.entries {
-        if !fleet_entry_to_fetch(entry.size) {
-            continue;
-        }
-        match previous.get(&entry.hash) {
-            Some(value) => {
-                fetched.insert(entry.hash, value.clone());
-                entries.push(fleet_entry(entry, value.clone()));
-            }
-            None => to_fetch.push(entry),
+    for entry in listed
+        .entries
+        .into_iter()
+        .filter(|e| fleet_entry_to_fetch(e.size))
+    {
+        if let Some(value) = previous.get(&entry.hash) {
+            fetched.insert(entry.hash, value.clone());
+            entries.push(fleet_entry(entry, value.clone()));
+        } else {
+            outstanding.add(entry.author);
+            to_fetch.push(entry);
         }
     }
     let max = u64::try_from(MAX_SEALED_BYTES).unwrap_or(u64::MAX);
@@ -280,41 +362,96 @@ pub(crate) async fn read<T: Transport>(
         let Ok(next) = tokio::time::timeout_at(deadline, running.join_next()).await else {
             // Out of time: the rest waits for the next read.
             running.abort_all();
-            incomplete = true;
             break;
         };
         let Some(joined) = next else {
             break;
         };
         let Ok((entry, result)) = joined else {
-            incomplete = true;
+            outstanding.unknown = true;
             continue;
         };
-        match result {
+        let author = entry.author;
+        let fetched_or_skipped = match result {
             Ok(value) => {
                 fetched.insert(entry.hash, value.clone());
                 entries.push(fleet_entry(entry, value));
+                true
             }
             Err(TransportError::NodeLost) => {
                 running.abort_all();
                 return Err(ReadFailure::Transport(TransportError::NodeLost));
             }
             // Over the cap: never a record, so skipped.
-            Err(TransportError::ContentTooLarge) => {}
-            Err(_) => incomplete = true,
+            Err(TransportError::ContentTooLarge) => true,
+            Err(_) => false,
+        };
+        if fetched_or_skipped {
+            outstanding.done(author);
         }
     }
-    let read = tokio::task::spawn_blocking(move || {
-        read_fleet(&config.anchor(), &config.fleet_key, &config.doc.0, entries)
-    })
-    .await
-    .map_err(|_| ReadFailure::Transport(TransportError::Failed))?;
+    let missed = outstanding.missed();
+    let read = read_off_thread(config, kept, entries).await?;
     Ok(ReadOutcome {
         read,
         fetched,
-        incomplete,
-        too_many: listed.too_many,
+        missed,
+        overflowed: listed.overflowed,
     })
+}
+
+/// What a read hasn't fetched yet: each writer's entries, or that whose
+/// entries are missing isn't known.
+#[derive(Default)]
+struct Outstanding {
+    by_writer: BTreeMap<AuthorId, usize>,
+    /// A listing failed, or a fetch was lost without its entry.
+    unknown: bool,
+}
+
+impl Outstanding {
+    fn add(&mut self, author: AuthorId) {
+        *self.by_writer.entry(author).or_default() += 1;
+    }
+
+    fn done(&mut self, author: AuthorId) {
+        if let Some(count) = self.by_writer.get_mut(&author) {
+            *count -= 1;
+            if *count == 0 {
+                self.by_writer.remove(&author);
+            }
+        }
+    }
+
+    fn missed(self) -> Missed {
+        if self.unknown {
+            Missed::Unknown
+        } else if self.by_writer.is_empty() {
+            Missed::Nothing
+        } else {
+            Missed::Writers(self.by_writer.into_keys().collect())
+        }
+    }
+}
+
+/// [`read_fleet`] of `kept` and `fetched` under `config`, off the async
+/// threads.
+async fn read_off_thread(
+    config: AccountConfig,
+    kept: Vec<FleetEntry>,
+    fetched: Vec<FleetEntry>,
+) -> Result<FleetRead, ReadFailure> {
+    tokio::task::spawn_blocking(move || {
+        read_fleet(
+            &config.anchor(),
+            &config.fleet_key,
+            &config.doc.0,
+            kept,
+            fetched,
+        )
+    })
+    .await
+    .map_err(|_| ReadFailure::Transport(TransportError::Failed))
 }
 
 /// Whether every kept entry still opens under `config`. Each opened once,
@@ -325,12 +462,7 @@ async fn kept_still_opens(
     config: &AccountConfig,
     kept: Vec<FleetEntry>,
 ) -> Result<bool, ReadFailure> {
-    let config = config.clone();
-    let read = tokio::task::spawn_blocking(move || {
-        read_fleet(&config.anchor(), &config.fleet_key, &config.doc.0, kept)
-    })
-    .await
-    .map_err(|_| ReadFailure::Transport(TransportError::Failed))?;
+    let read = read_off_thread(config.clone(), kept, Vec::new()).await?;
     Ok(read
         .refused
         .iter()
@@ -341,7 +473,7 @@ async fn kept_still_opens(
 struct Listed {
     entries: Vec<Entry>,
     incomplete: bool,
-    too_many: bool,
+    overflowed: Overflowed,
 }
 
 /// Lists each known writer's entries, then every other writer's.
@@ -354,7 +486,7 @@ async fn list<T: Transport>(
     let mut listed = Listed {
         entries: Vec::new(),
         incomplete: false,
-        too_many: false,
+        overflowed: Overflowed::default(),
     };
     for author in known {
         listing(
@@ -397,7 +529,12 @@ async fn listing<T: Transport>(
     .unwrap_or(Err(TransportError::Failed));
     match result {
         Ok(entries) => listed.entries.extend(entries),
-        Err(TransportError::TooManyEntries) => listed.too_many = true,
+        Err(TransportError::TooManyEntries) => match writers {
+            Writers::Only(author) => {
+                listed.overflowed.writers.insert(*author);
+            }
+            Writers::Except(known) => listed.overflowed.others = Some(known.clone()),
+        },
         Err(e @ (TransportError::NodeLost | TransportError::DocMissing)) => {
             return Err(ReadFailure::Transport(e));
         }
@@ -464,4 +601,101 @@ pub(crate) async fn put<T: Transport>(
     .map_err(|_| WriteFailure::Transport(TransportError::Failed))?
     .map(|_| ())
     .map_err(WriteFailure::Transport)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn author(byte: u8) -> AuthorId {
+        AuthorId([byte; 32])
+    }
+
+    #[test]
+    fn a_writer_is_missed_until_every_entry_of_theirs_is_fetched() {
+        let mut outstanding = Outstanding::default();
+        outstanding.add(author(1));
+        outstanding.add(author(1));
+        outstanding.add(author(2));
+        outstanding.done(author(1));
+        outstanding.done(author(2));
+        assert_eq!(
+            outstanding.missed(),
+            Missed::Writers(BTreeSet::from([author(1)]))
+        );
+    }
+
+    #[test]
+    fn a_read_that_fetched_everything_missed_nothing() {
+        let mut outstanding = Outstanding::default();
+        outstanding.add(author(1));
+        outstanding.done(author(1));
+        // A fetch finishing for a writer nothing was listed under changes nothing.
+        outstanding.done(author(2));
+        assert_eq!(outstanding.missed(), Missed::Nothing);
+    }
+
+    #[test]
+    fn a_lost_fetch_or_listing_leaves_whose_entries_are_missed_unknown() {
+        let mut outstanding = Outstanding::default();
+        outstanding.add(author(1));
+        outstanding.unknown = true;
+        assert_eq!(outstanding.missed(), Missed::Unknown);
+    }
+
+    #[test]
+    fn a_miss_spares_the_writers_it_missed_nothing_of() {
+        let remaining = BTreeSet::from([author(2)]);
+        assert!(Missed::Nothing.spares(&remaining));
+        assert!(Missed::Writers(BTreeSet::from([author(1)])).spares(&remaining));
+        assert!(!Missed::Writers(BTreeSet::from([author(1), author(2)])).spares(&remaining));
+        assert!(!Missed::Unknown.spares(&remaining));
+        assert!(!Missed::Unknown.spares(&BTreeSet::new()));
+    }
+
+    #[test]
+    fn only_the_named_writers_misses_and_overflow_count_as_theirs() {
+        let removed = BTreeSet::from([author(1)]);
+        assert!(Missed::Nothing.only_by(&removed));
+        assert!(Missed::Writers(BTreeSet::from([author(1)])).only_by(&removed));
+        assert!(!Missed::Writers(BTreeSet::from([author(1), author(2)])).only_by(&removed));
+        assert!(!Missed::Unknown.only_by(&removed));
+
+        let mut overflowed = Overflowed::default();
+        assert!(overflowed.only_by(&removed));
+        overflowed.writers.insert(author(1));
+        assert!(overflowed.only_by(&removed));
+        overflowed.writers.insert(author(2));
+        assert!(!overflowed.only_by(&removed));
+        // The listing of every other writer may leave out anyone's.
+        let others = Overflowed {
+            others: Some(BTreeSet::from([author(1)])),
+            ..Overflowed::default()
+        };
+        assert!(!others.only_by(&removed));
+    }
+
+    #[test]
+    fn an_overflowed_listing_spares_only_the_writers_it_left_out() {
+        let remaining = BTreeSet::from([author(2)]);
+        let mut overflowed = Overflowed::default();
+        assert!(!overflowed.any());
+        assert!(overflowed.spares(&remaining));
+        overflowed.writers.insert(author(1));
+        assert!(overflowed.any());
+        assert!(overflowed.spares(&remaining));
+        overflowed.writers.insert(author(2));
+        assert!(!overflowed.spares(&remaining));
+
+        let mut others = Overflowed {
+            others: Some(BTreeSet::from([author(2), author(3)])),
+            ..Overflowed::default()
+        };
+        assert!(others.any());
+        // The remaining writer was listed on its own.
+        assert!(others.spares(&remaining));
+        // A writer that wasn't known may have entries unlisted.
+        others.others = Some(BTreeSet::from([author(3)]));
+        assert!(!others.spares(&remaining));
+    }
 }

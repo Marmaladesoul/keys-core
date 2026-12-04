@@ -631,13 +631,16 @@ fn host(
 impl SyncService {
     /// [`Self::new`] reaching peers only over loopback, each node finding
     /// the others through files in `peers_dir`: for tests across processes
-    /// on one machine. Rust-only, for in-process test drivers; not exported
+    /// on one machine. The node never fetches content `never_fetch` (document
+    /// author ids) wrote, as when only the device that wrote it served it
+    /// and it is gone. Rust-only, for in-process test drivers; not exported
     /// to the foreign bindings. Call it on a tokio runtime.
     #[cfg(feature = "pairing-test-transport")]
     #[must_use]
     pub fn new_loopback(
         dirs: &SyncDirs,
         peers_dir: PathBuf,
+        never_fetch: std::collections::BTreeSet<[u8; 32]>,
         files: Arc<dyn SyncVaultFiles>,
         keys: Arc<dyn SyncVaultKeys>,
         identity: Arc<dyn SyncIdentityStore>,
@@ -647,7 +650,8 @@ impl SyncService {
             PathBuf::from(&dirs.blob_dir),
             PathBuf::from(&dirs.doc_dir),
             peers_dir,
-        );
+        )
+        .never_fetching(never_fetch);
         Self::start(dirs, host(files, keys, identity, observer), binder)
     }
 

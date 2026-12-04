@@ -21,6 +21,17 @@
 # and document, their vault files open with the new keyfile and not the
 # old, and an edit on B reaches A. C, back online on the old document with
 # A and B running, gets nothing of it.
+#
+# With MOVE=lost-or-stolen, A runs Lost or Stolen with the account's
+# recovery code instead, keeping B, and the move also replaces the
+# account's keys; the vault's re-key and its take-up are the same.
+#
+# With UNPROVEN=1, before the move C signs the vault a next epoch with the
+# account identity key alone, on a document nobody syncs it on and with no
+# proof of the move (what whoever holds that key can write): A and B see
+# the vault moved on and publish nothing. The move then re-keys the vault
+# again, proving the move from the document A and B still sync it on, at
+# an epoch above C's, and they take it up as before.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -82,11 +93,42 @@ stop b
 stop c
 echo "ok: the vault is indexed with three members"
 
+# ── UNPROVEN=1: C moves the vault with the account identity key alone ───────
+rekeyed_epoch=2
+if [ "${UNPROVEN:-}" = 1 ]; then
+    as a; serve a "$A" "$VA"
+    as b; serve b "$B" "$VB"
+    as c; serve c "$C" "$VC" --move-vault-unproven
+    await c "^serve: moved the vault unproven epoch=2$"
+    for who in a b; do
+        await "$who" "publish=MovedOn"
+    done
+    stop a
+    stop b
+    stop c
+    for who in a b; do
+        never "$who" "^serve: took up re-key"
+    done
+    rekeyed_epoch=3
+    echo "ok: C moved the vault where nobody syncs it, and A and B publish nothing"
+fi
+
 # ── C offline, A removes C re-keying the vault; A and B take it up ──────────
+case "${MOVE:-remove}" in
+    remove)
+        moving=(--remove-device "$C")
+        moved="^serve: removed device epoch=1$"
+        ;;
+    lost-or-stolen)
+        moving=(--lost-or-stolen --keep "$B" --recovery-code "$A/recovery-code")
+        moved="^serve: lost or stolen epoch=1 with-code=true$"
+        ;;
+    *) echo "FAIL: unknown MOVE=$MOVE"; exit 1 ;;
+esac
 old_doc="$(cat "$A/sync.doc")"
-as a; serve a "$A" "$VA" --remove-device "$C" --rekey
+as a; serve a "$A" "$VA" "${moving[@]}" --rekey
 as b; serve b "$B" "$VB"
-await a "^serve: removed device epoch=1$"
+await a "$moved"
 for who in a b; do
     await "$who" "^serve: named move epoch=1 doc="
     await "$who" "publish=MovedOn"
@@ -95,12 +137,21 @@ for who in a b; do
     await "$who" "^serve: share refused \\((MovedOn|FleetUnread)\\)$"
     await "$who" "^serve: vault changed to the re-key's keyfile$"
     await "$who" "^serve: took up re-key doc "
-    await "$who" "^fleet: indexed epoch=2 ready=2 released=0$"
+    await "$who" "^fleet: indexed epoch=$rekeyed_epoch ready=2 released=0$"
 done
 stop a
 stop b
+# With UNPROVEN=1, a read of the old document before the move shows C's
+# epoch, whose move nothing proves: that refusal, and no other.
+expected_refusal=""
+[ "${UNPROVEN:-}" = 1 ] \
+    && expected_refusal="serve: re-key refused (RekeyRefused { reason: MoveUnproven })"
 for who in a b; do
-    never "$who" "re-key refused|taking up the re-key refused|shared a moved-off document"
+    if grep -E "re-key refused|taking up the re-key refused|shared a moved-off document" \
+        "$WORK/$who.out" | grep -vxF "$expected_refusal" | grep -q .; then
+        echo "FAIL: $who was refused the re-key or shared a moved-off document:"
+        cat "$WORK/$who.out"; exit 1
+    fi
 done
 new_doc="$(cat "$A/sync.doc")"
 [ "$new_doc" != "$old_doc" ] || { echo "FAIL: A stayed on the old document"; exit 1; }
@@ -110,7 +161,7 @@ cmp -s "$WORK/a.keyfile" "$WORK/b.keyfile" \
     || { echo "FAIL: A and B keep different keyfiles"; exit 1; }
 ! cmp -s "$WORK/a.keyfile" "$WORK/old.keyfile" \
     || { echo "FAIL: A kept the old keyfile"; exit 1; }
-echo "ok: A removed C, and A and B took up the re-keyed vault"
+echo "ok: A moved the account without C, and A and B took up the re-keyed vault"
 
 # ── fresh: the files open with the new keyfile only ─────────────────────────
 for who in a b; do
@@ -132,7 +183,7 @@ as c; serve c "$C" "$VC"
 await a "^activity: Merged( |$)"
 await a "^serve: saved$"
 for who in a b; do
-    await "$who" "^fleet: indexed epoch=2 ready=2 released=0$"
+    await "$who" "^fleet: indexed epoch=$rekeyed_epoch ready=2 released=0$"
     await "$who" "$SETTLED"
 done
 # C's run has had as long as A's merge took, and the settle after it.
@@ -150,4 +201,4 @@ fi
 [ "$(cat "$C/sync.doc")" = "$old_doc" ] || { echo "FAIL: C moved off the old document"; exit 1; }
 echo "ok: B's edit reaches A across a restart, and C gets nothing new"
 
-echo "PASS: sync-lifecycle-rekey"
+echo "PASS: $(basename "$0" .sh)"

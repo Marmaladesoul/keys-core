@@ -24,6 +24,7 @@ use crate::index::{
     IndexOutcome, IndexVault, IndexVaultError, IndexedVault, KeyfileKey, TakePart, TakenPart,
 };
 use crate::service::VerbError;
+use crate::succession::RemovalSet;
 use crate::transport::{Transport, TransportBinder};
 
 pub(super) type IndexReply = oneshot::Sender<Result<IndexOutcome, IndexVaultError>>;
@@ -45,7 +46,7 @@ impl<B: TransportBinder> Actor<B> {
             .index_asked(&request.vault)
             .map_err(IndexVaultError::from)
             .and_then(|(transport, doc)| {
-                let read = self.read_to_move_from()?;
+                let read = self.read_to_move_from(RemovalSet::Nobody)?;
                 // A vault the list names by no id is given one to name
                 // first, and nothing is written: only a vault named by its
                 // id stops publishing to a document a re-key moves it off.
@@ -133,7 +134,7 @@ impl<B: TransportBinder> Actor<B> {
             if self.release_in_flight(&fleet_vault) {
                 return Err(VerbError::ReleaseInFlight.into());
             }
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_move_from(RemovalSet::Nobody)?;
             let me = self.enrolment_in(&read).ok_or(IndexRefused::NotCurrent)?;
             let records = plan_index(
                 &read.view,
@@ -175,7 +176,7 @@ impl<B: TransportBinder> Actor<B> {
     pub(super) fn take_part(&mut self, request: TakePart, reply: Reply<TakenPart>) {
         let asked = (|| {
             let transport = self.fleet_writer()?;
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_move_from(RemovalSet::Nobody)?;
             // A vault the list names by no id takes no part yet: only one
             // named by its id stops publishing to a document a re-key moves
             // it off, so it is given its id to name first.
@@ -269,7 +270,7 @@ impl<B: TransportBinder> Actor<B> {
     ) {
         let planned = (|| {
             let transport = self.fleet_writer()?;
-            let read = self.read_to_move_from()?;
+            let read = self.read_to_move_from(RemovalSet::Nobody)?;
             let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
             // Each held vault still synced on the document its ticket is
             // for, and indexed there as the list names it.
@@ -395,16 +396,22 @@ impl<B: TransportBinder> Actor<B> {
             .filter(|doc| self.state.vaults.get(vault).and_then(|r| r.doc) == Some(*doc))
     }
 
-    /// Whether this device syncs the account's vault `fleet_vault` on `doc`:
-    /// a vault its client's list names by that id, synced there as its
-    /// state confirms. Only a vault named by its id stops publishing to a
-    /// document it moved off and can take a re-key up, so one named by none
-    /// doesn't count.
-    pub(super) fn syncs_fleet_vault_on(&self, fleet_vault: FleetVaultId, doc: DocId) -> bool {
-        self.state.vaults.keys().any(|vault| {
-            self.wanted_fleet_vault(vault) == Some(fleet_vault)
-                && self.synced_doc(vault) == Some(doc)
-        })
+    /// The documents this device syncs the account's vault `fleet_vault`
+    /// on: each under a vault its client's list names by that id, synced
+    /// there as its state confirms. Only a vault named by its id stops
+    /// publishing to a document it moved off and can take a re-key up, so
+    /// one named by none doesn't count.
+    pub(super) fn docs_syncing_fleet_vault(&self, fleet_vault: FleetVaultId) -> Vec<DocId> {
+        let mut docs: Vec<DocId> = self
+            .state
+            .vaults
+            .keys()
+            .filter(|vault| self.wanted_fleet_vault(vault) == Some(fleet_vault))
+            .filter_map(|vault| self.synced_doc(vault))
+            .collect();
+        docs.sort_unstable();
+        docs.dedup();
+        docs
     }
 
     /// The id the client's list names `vault` by, where `read` indexes

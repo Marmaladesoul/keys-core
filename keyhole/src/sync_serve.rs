@@ -52,6 +52,10 @@
 //! sealed to it (`switched_on_keyfile`), changes its copy to that keyfile
 //! and keeps it at `--keyfile`, joins the document with
 //! `take_up_switch_on`, keeps it in `sync.doc` and then takes its part.
+//! `--move-vault-unproven` signs the vault the account indexes, by the id
+//! kept here, its next epoch on a document nobody syncs, with the account
+//! identity key alone and no proof of the move, as whoever holds that key
+//! can: every member then sees the vault moved on.
 //! `--release` lets the vault go once it runs and the fleet indexes it: it
 //! asks the service to release and remove it, which returns only once
 //! another device says it holds the release, and then deletes the copy (the
@@ -68,6 +72,7 @@
 //! `node: …`, `account: …`, `fleet: …` (the vault in the account's index)
 //! and `serve: roster …` whenever those change.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -75,11 +80,11 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::{
-    DeviceSyncKeys, DeviceVaultKey, FleetMemberState, PairingAccountKeys, SyncActivity, SyncDirs,
-    SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncNodeStatus, SyncPhase,
-    SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
-    SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
-    SyncVerbError, VaultSyncStatus,
+    DeviceSyncKeys, DeviceVaultKey, FleetMemberState, FleetRecordInput, PairingAccountKeys,
+    SyncActivity, SyncDirs, SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncNodeStatus,
+    SyncPhase, SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError,
+    SyncVaultFileSnapshot, SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys,
+    SyncVaultWanted, SyncVerbError, VaultSyncStatus, open_device_enrolment,
 };
 
 use crate::Session;
@@ -135,6 +140,7 @@ pub struct RemoveDevice {
 }
 
 /// One `sync-serve` run.
+#[allow(clippy::struct_excessive_bools)] // independent scenario switches
 pub struct Serve {
     pub device: PathBuf,
     pub vault: PathBuf,
@@ -157,8 +163,15 @@ pub struct Serve {
     /// and on success delete the vault file, its mirror and `sync.doc`,
     /// then end the run.
     pub release: bool,
+    /// Sign the indexed vault a next epoch on a document nobody syncs it
+    /// on, with the account identity key alone (no move proof).
+    pub move_vault_unproven: bool,
     /// Remove a device, once the fleet lists it.
     pub remove_device: Option<RemoveDevice>,
+    /// Run Lost or Stolen, once the fleet lists the devices to keep.
+    pub lost_or_stolen: Option<sync_succession::LostOrStolenArgs>,
+    /// Devices whose content the node never fetches.
+    pub never_fetch_from: Vec<PathBuf>,
     /// Forget the account, delete its keys and the device's, and end.
     pub forget_account: bool,
     /// Switch the vault on for the device whose directory this is, once
@@ -202,6 +215,7 @@ pub async fn run(serve: Serve) -> Result<()> {
     let service = SyncService::new_loopback(
         &dirs,
         serve.peers.clone(),
+        authors_of(device, &serve.never_fetch_from)?,
         Arc::new(Files(serve.vault.clone())),
         Arc::clone(&keys) as Arc<dyn SyncVaultKeys>,
         Arc::new(Identity(device.clone())),
@@ -261,13 +275,16 @@ pub async fn run(serve: Serve) -> Result<()> {
     if serve.index_vault {
         index_vault(&serve, &service).await?;
     }
+    if serve.move_vault_unproven {
+        move_vault_unproven(&serve, &service).await?;
+    }
     if let Some(removing) = &serve.remove_device {
-        let rekeyed = if removing.rekey {
-            Some(named(device)?.context("nothing to re-key: the vault isn't indexed here")?)
-        } else {
-            None
-        };
+        let rekeyed = rekeyed_vault(device, removing.rekey)?;
         sync_succession::remove_device(&service, device, &removing.device, rekeyed).await?;
+    }
+    if let Some(args) = &serve.lost_or_stolen {
+        let rekeyed = rekeyed_vault(device, args.rekey)?;
+        sync_succession::lost_or_stolen(&service, device, args, rekeyed).await?;
     }
     let result = serve_until_stopped(&serve, &service, &keys).await;
     service.shutdown().await;
@@ -305,6 +322,25 @@ async fn end_unrecorded(service: &SyncService) -> Result<()> {
     Ok(())
 }
 
+/// The document authors of the devices whose directories are `devices`, as
+/// their enrolments (read under `device`'s account) bind them.
+fn authors_of(device: &Path, devices: &[PathBuf]) -> Result<BTreeSet<[u8; 32]>> {
+    if devices.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let identity = PairingAccountKeys::from_stored(read(device, ACCOUNT_FILE)?)?
+        .public_keys()
+        .identity;
+    devices
+        .iter()
+        .map(|dir| {
+            let enrolment = open_device_enrolment(read(dir, ENROLMENT_FILE)?, identity.clone())?;
+            <[u8; 32]>::try_from(enrolment.author_id.as_slice())
+                .context("an author id that isn't 32 bytes")
+        })
+        .collect()
+}
+
 /// The run's loop: follow the lock file, save what the engine owes its
 /// file (the client's save path, which a merge relies on), and report what
 /// changed, until the stop file appears.
@@ -316,6 +352,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut took_part = false;
     let mut rekey_settled = false;
     let mut switched = false;
+    let mut awaited_keys = None;
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
         match (&session, locked) {
@@ -353,9 +390,12 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         if let Some(open) = &session {
             report_held(open, &mut last_held)?;
         }
-        // A device takes its part again after naming a move.
-        if sync_succession::take_up_move(service, &serve.device).await? {
+        // A device takes its part again after naming a move, and asks again
+        // for a re-key a read of the old document refused: the new one may
+        // index the vault at an epoch it can take up.
+        if sync_succession::take_up_move(service, &serve.device, &mut awaited_keys).await? {
             took_part = false;
+            rekey_settled = false;
         }
         reported.print_changes(serve, service)?;
         // The account moved the vault: take up the re-key, as a client does.
@@ -584,6 +624,46 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
     Ok(())
 }
 
+/// A document id no device syncs anything on: where an epoch signed with
+/// the account identity key alone moves the vault.
+const DOC_NOBODY_SYNCS: [u8; 32] = [0xd0; 32];
+
+/// Signs the vault the account indexes, by the id kept here, its next epoch
+/// on [`DOC_NOBODY_SYNCS`] with the account identity key alone, carrying no
+/// proof of the move, and writes it into the fleet document, once the
+/// fleet has been read in full. A device reading it sees the vault moved
+/// on and stops publishing, with nothing to take up.
+async fn move_vault_unproven(serve: &Serve, service: &SyncService) -> Result<()> {
+    let account = PairingAccountKeys::from_stored(read(&serve.device, ACCOUNT_FILE)?)?;
+    let fleet_vault = named(&serve.device)?.context("the vault isn't indexed here")?;
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    let epoch = loop {
+        let indexed = crate::sync_account::read_in_full(service)
+            .then(|| service.account_status().read)
+            .flatten()
+            .and_then(|read| {
+                read.vaults
+                    .iter()
+                    .find(|vault| vault.vault_id == fleet_vault)
+                    .map(|vault| vault.epoch)
+            });
+        if let Some(epoch) = indexed {
+            break epoch;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the fleet never showed the vault indexed");
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    };
+    let next = epoch.checked_add(1).context("no epoch above the vault's")?;
+    let vault_epoch = account.sign_vault_epoch(fleet_vault, DOC_NOBODY_SYNCS.to_vec(), next)?;
+    service
+        .write_fleet(FleetRecordInput::VaultEpoch { vault_epoch })
+        .await?;
+    println!("serve: moved the vault unproven epoch={next}");
+    Ok(())
+}
+
 /// Takes this device's part in the vault, which the fleet indexes, and
 /// keeps and names its id. Says whether it's done until the next unlock
 /// or move: not while the core asks to be asked again, nor once it gave
@@ -633,6 +713,17 @@ enum RekeyStep {
     /// Taken up and, with `--unrecorded`, its document kept nowhere: the
     /// run ends.
     Unrecorded,
+}
+
+/// The id of the vault the account indexes, kept here, when a move re-keys
+/// it.
+fn rekeyed_vault(device: &Path, rekey: bool) -> Result<Option<Vec<u8>>> {
+    if !rekey {
+        return Ok(None);
+    }
+    named(device)?
+        .context("nothing to re-key: the vault isn't indexed here")
+        .map(Some)
 }
 
 /// Takes up a re-key of the vault, as a client does once its status says

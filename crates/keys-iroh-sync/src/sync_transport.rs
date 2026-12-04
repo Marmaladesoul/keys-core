@@ -17,6 +17,8 @@
 //!
 //! Errors are typed codes only: a node's messages stay in its log.
 
+#[cfg(feature = "test-hooks")]
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -57,6 +59,9 @@ pub struct IrohBinder {
     /// Where loopback nodes in other processes leave their addresses.
     #[cfg(feature = "test-hooks")]
     peers_dir: Option<PathBuf>,
+    /// Authors whose content this node never fetches.
+    #[cfg(feature = "test-hooks")]
+    unfetchable: BTreeSet<[u8; 32]>,
 }
 
 impl IrohBinder {
@@ -72,6 +77,8 @@ impl IrohBinder {
             network: Network::Public,
             #[cfg(feature = "test-hooks")]
             peers_dir: None,
+            #[cfg(feature = "test-hooks")]
+            unfetchable: BTreeSet::new(),
         }
     }
 
@@ -87,7 +94,18 @@ impl IrohBinder {
             relay_urls: Vec::new(),
             network: Network::Loopback,
             peers_dir: Some(peers_dir),
+            unfetchable: BTreeSet::new(),
         }
+    }
+
+    /// Test scaffolding for the headless driver: the node fails every fetch
+    /// of content these authors wrote, as when only the device that wrote
+    /// it served it and it is gone.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn never_fetching(mut self, authors: BTreeSet<[u8; 32]>) -> Self {
+        self.unfetchable = authors;
+        self
     }
 }
 
@@ -154,6 +172,8 @@ impl TransportBinder for IrohBinder {
             pumps: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-hooks")]
             _peers: peers,
+            #[cfg(feature = "test-hooks")]
+            unfetchable: self.unfetchable.clone(),
         }))
     }
 }
@@ -168,6 +188,8 @@ pub struct IrohTransport {
     pumps: Mutex<HashMap<NamespaceId, AbortOnDropHandle<()>>>,
     #[cfg(feature = "test-hooks")]
     _peers: Option<AbortOnDropHandle<()>>,
+    #[cfg(feature = "test-hooks")]
+    unfetchable: BTreeSet<[u8; 32]>,
 }
 
 impl IrohTransport {
@@ -442,6 +464,10 @@ impl Transport for IrohTransport {
         hash: ContentHash,
         max_bytes: u64,
     ) -> Result<Vec<u8>, TransportError> {
+        #[cfg(feature = "test-hooks")]
+        if self.unfetchable.contains(&entry.author.0) {
+            return Err(TransportError::ContentUnavailable);
+        }
         let handle = self.joined(doc).await?;
         let author = IrohAuthorId::from(&entry.author.0);
         let named = handle
@@ -654,6 +680,8 @@ mod tests {
             network: Network::Loopback,
             #[cfg(feature = "test-hooks")]
             peers_dir: None,
+            #[cfg(feature = "test-hooks")]
+            unfetchable: BTreeSet::new(),
         }
     }
 

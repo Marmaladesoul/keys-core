@@ -182,19 +182,24 @@ pub enum AccountFfiError {
     #[error("not the document the removal left")]
     RemovalNotTheOldDocument,
     /// A vault to write off may be held by a remaining device, perhaps one
-    /// locked since it followed: write off only a vault no remaining device
+    /// locked since it followed, or one that says it holds the vault's
+    /// secrets at any epoch: write off only a vault no remaining device
     /// may hold, or one that can't be re-keyed
     /// ([`Self::RemovalVaultEpochExhausted`]).
     #[error("a remaining device may hold a vault to write off")]
     RemovalAnotherDeviceMayHold,
     /// The device running the removal may not hold a vault it re-keys, or
     /// left itself out of the members it chose: it re-keys only a vault it
-    /// holds, and stays a member of it.
+    /// holds, and stays a member of it. Also a move proven from a document
+    /// below the vault's epoch where a remaining device may hold the vault
+    /// at that epoch: this device takes that epoch up first.
     #[error("the device running the removal doesn't hold a vault it re-keys")]
     RemovalNotHeldByRemover,
     /// A re-keyed vault's `current_ticket` isn't the write ticket of the
-    /// document the account indexes the vault at, so it can't prove the
-    /// move to the members.
+    /// document the account indexes the vault at, nor (removing a device)
+    /// of one below its epoch this device's holding names, so it can't
+    /// prove the move to the members. Lost or Stolen takes any other
+    /// document's ticket on this device's word.
     #[error("a re-keyed vault's current ticket isn't for the document it is at")]
     RemovalMoveUnproven,
     /// Seals or carried members in the read name vaults whose epoch records

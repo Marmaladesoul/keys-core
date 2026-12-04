@@ -113,7 +113,7 @@ impl Fleet {
     }
 
     fn read(&self, entries: impl IntoIterator<Item = FleetEntry>) -> FleetRead {
-        read_fleet(&self.anchor(), &self.key, &DOC, entries)
+        read_fleet(&self.anchor(), &self.key, &DOC, Vec::new(), entries)
     }
 
     fn epoch(&self, epoch: u64, doc: [u8; 32]) -> FleetRecord {
@@ -284,7 +284,13 @@ fn entries_not_sealed_for_their_place_under_this_fleet_key_are_refused() {
     assert_eq!(reasons(&read), [FleetRefused::NotSealed; 3]);
     assert!(read.view.devices.is_empty() && read.kept.is_empty());
     // The same entry read in another document doesn't open either.
-    let other_doc = read_fleet(&fleet.anchor(), &fleet.key, &[0x0d; 32], [genuine]);
+    let other_doc = read_fleet(
+        &fleet.anchor(),
+        &fleet.key,
+        &[0x0d; 32],
+        Vec::new(),
+        [genuine],
+    );
     assert_eq!(reasons(&other_doc), [FleetRefused::NotSealed]);
 }
 

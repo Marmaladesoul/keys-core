@@ -68,8 +68,8 @@ use std::sync::Arc;
 
 use keys_account::fleet::{
     self, CarriedOver, FleetRecord, FleetView, HeldVault, LostOrStolenPlan, MAX_FLEET_TICKET_BYTES,
-    NewAccount, NewFleet, NotTheOldDocument, RekeyProof, RekeyProofMessage, RekeyedVault,
-    RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
+    NewAccount, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyProof, RekeyProofMessage,
+    RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::{DeviceEnrolment, next_sequence};
@@ -347,10 +347,16 @@ fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
 /// document the account indexes it at now (`current_ticket`), whose secret
 /// signs the move so members know a holder made it. That must be the
 /// document this device syncs the vault on: a vault whose latest re-key it
-/// hasn't taken up yet is taken up first. The plan can check only that the
-/// ticket is for the indexed document, so a ticket for a new document this
-/// device holds but doesn't sync the vault on would prove a move from a
-/// document no member syncs, and every member would refuse it.
+/// hasn't taken up yet is taken up first. Past an epoch no remaining device
+/// may hold (the account identity key alone can sign one, moving the vault
+/// to a document nobody syncs), it is instead the document below it that
+/// this device still syncs the vault on and says it holds it on. The plan
+/// checks only the fleet's records: that the ticket is for the indexed
+/// document, or (removing a device) for one this device's holding names
+/// below the vault's epoch, or (Lost or Stolen) any other document, on
+/// this device's word. It can't tell whether this device or any member
+/// still syncs the vault there, so a ticket for another document would
+/// prove a move no member takes up.
 #[derive(uniffi::Record)]
 pub struct RekeyedVaultInput {
     pub vault_id: Vec<u8>,
@@ -587,8 +593,10 @@ impl FleetSuccession {
     /// The vaults, by id, that Lost or Stolen keeping the devices
     /// `survivors` re-keys, run by the device `me`: each a removed device
     /// may hold (every current device not among `survivors`), and each `me`
-    /// may hold, as this read has it. Pass every vault `me` holds as well:
-    /// one the old identity key tombstoned it from doesn't show here.
+    /// may hold, as this read has it; every indexed vault if the read
+    /// missed entries (`read`), since what it missed may be which vaults
+    /// the removed devices hold. Pass every vault `me` holds as well: one
+    /// the old identity key tombstoned it from doesn't show here.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidKeyLength`].
@@ -596,6 +604,7 @@ impl FleetSuccession {
         &self,
         me: Arc<DeviceSyncKeys>,
         survivors: Vec<Vec<u8>>,
+        read: FleetReadCompleteness,
     ) -> Result<Vec<Vec<u8>>, AccountFfiError> {
         let me = me.inner.signing_public_key();
         let survivors = ids(&survivors)?;
@@ -610,7 +619,11 @@ impl FleetSuccession {
             .view
             .vaults
             .iter()
-            .filter(|vault| vault.may_hold(&me) || removed.iter().any(|d| vault.may_hold(d)))
+            .filter(|vault| {
+                read == FleetReadCompleteness::MissedEntries
+                    || vault.may_hold(&me)
+                    || removed.iter().any(|d| vault.may_hold(d))
+            })
             .map(|vault| vault.vault_id.to_vec())
             .collect())
     }
@@ -625,7 +638,11 @@ impl FleetSuccession {
     /// `accepted_epoch` (the read may show a higher one: see below). The new
     /// fleet document, its key, and the vaults re-keyed or written off are
     /// as for [`Self::plan_removal`], every vault in
-    /// [`Self::vaults_to_rekey_when_lost`] among them.
+    /// [`Self::vaults_to_rekey_when_lost`] among them. `read` says whether
+    /// the entries this read was made from were every entry of the document:
+    /// if not, every indexed vault must be re-keyed or written off (a vault
+    /// another survivor holds can't be written off, so it waits until this
+    /// device holds it).
     ///
     /// **Who remains is the user's choice**, by device as the client knows
     /// them from outside the fleet: with the old identity key a thief can
@@ -685,6 +702,7 @@ impl FleetSuccession {
         new_ticket: Vec<u8>,
         rekeyed: Vec<RekeyedVaultInput>,
         written_off: Vec<Vec<u8>>,
+        read: FleetReadCompleteness,
     ) -> Result<Arc<FleetLostOrStolenPlan>, AccountFfiError> {
         let recovery = recovery_code
             .map(|code| {
@@ -716,6 +734,7 @@ impl FleetSuccession {
             &inputs.new_fleet(&new_key),
             &inputs.rekeyed()?,
             &inputs.written_off,
+            read.into(),
             write_document,
         )?;
         let writes = self.writes(me, new_key, inputs.new_doc_id);
@@ -766,6 +785,23 @@ impl FleetSuccession {
                     inner: Arc::new(keys),
                 })
             }))
+    }
+
+    /// This device's enrolment (`me`) as this read holds it, signed by the
+    /// identity key the document is read as. After taking up replacement
+    /// account keys, store it in place of the enrolment stored at pairing,
+    /// which the replaced identity key signed: a later Lost or Stolen asks
+    /// for this device's enrolment under the account's current keys.
+    /// `None`: the read holds none for this device, or one clashing with
+    /// another.
+    #[must_use]
+    pub fn enrolment(&self, me: Arc<DeviceSyncKeys>) -> Option<Vec<u8>> {
+        let me = me.inner.signing_public_key();
+        self.view
+            .enrolled
+            .iter()
+            .find(|enrolment| enrolment.device_id() == me)
+            .map(|enrolment| enrolment.to_bytes().to_vec())
     }
 
     /// The account's next fleet document, for this device `me`, which has
@@ -1078,6 +1114,25 @@ pub struct FleetUnindexedVault {
     /// sealed it, are carried for it, or say they hold its secrets),
     /// ascending: what a client tells the user before writing it off.
     pub names: Vec<Vec<u8>>,
+}
+
+/// Whether the entries a read was made from were every entry of the fleet
+/// document: every entry listed (none past a listing's cap) and fetched.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetReadCompleteness {
+    /// Every entry.
+    Whole,
+    /// Some entries weren't listed or fetched.
+    MissedEntries,
+}
+
+impl From<FleetReadCompleteness> for ReadCompleteness {
+    fn from(read: FleetReadCompleteness) -> Self {
+        match read {
+            FleetReadCompleteness::Whole => Self::Whole,
+            FleetReadCompleteness::MissedEntries => Self::MissedEntries,
+        }
+    }
 }
 
 /// Another removal from the same old fleet document, which moved the
