@@ -13,10 +13,23 @@
 //! read the fleet afresh right before asking.
 //!
 //! Every fact is the other device's own word: a compromised current device
-//! can claim to be up to date. That is accepted.
+//! can claim to be up to date. That is accepted where the user decides, at
+//! the device letting go.
+//!
+//! A device told by another to switch a vault off ([`super::SwitchIntent`])
+//! acts with no one there to decide, so its guard
+//! ([`FleetVault::switched_off_copies`]) is stricter: the intent's writer
+//! doesn't count, so one compromised device can't both ask for a copy to go
+//! and vouch that it is safe elsewhere; nor does a device switched off
+//! itself, which may be letting go at the same moment. The writer checks
+//! first that its switch-off leaves some device holding the vault
+//! ([`FleetVault::leaves_a_holder`]), counting switch-offs already written
+//! as carried out. Neither keeps state: both read the fleet as it stands.
+//! A removal carries an intent into the new fleet document signed by the
+//! device that removed, which is then its writer.
 
 use super::read::{FleetDevice, FleetVault, MemberState, held_state};
-use super::record::{DeviceId, HeadHash};
+use super::record::{DeviceId, HeadHash, Holding};
 
 /// Where another device stands with this device's latest changes to a
 /// vault, as it says.
@@ -78,44 +91,76 @@ impl FleetVault {
         me: &DeviceId,
         present_head: &HeadHash,
     ) -> LastCopy {
+        self.copies_except(devices, me, present_head, |device| device == me)
+    }
+
+    /// Where the vault's copies are for this device (`me`) to act on a
+    /// switch-off another device wrote for it, if the latest switch intent
+    /// for it says off; else `None`. As [`Self::last_copy`], but not
+    /// counting the intent's writer, whose word alone can't vouch for the
+    /// copy it asks this device to let go, nor any device switched off
+    /// itself, which may be letting go at the same time. Act only if
+    /// [`LastCopy::up_to_date_elsewhere`].
+    #[must_use]
+    pub fn switched_off_copies(
+        &self,
+        devices: &[FleetDevice],
+        me: &DeviceId,
+        present_head: &HeadHash,
+    ) -> Option<LastCopy> {
+        let switch = self.switch_of(me).filter(|switch| !switch.on)?;
+        Some(self.copies_except(devices, me, present_head, |device| {
+            device == me || *device == switch.by || self.switched_off_for(device)
+        }))
+    }
+
+    /// Whether switching the vault off for `device` leaves a member that
+    /// holds its current epoch's copy: one other than `device`, not
+    /// switched off itself (an intent already written counts, carried out
+    /// or not).
+    #[must_use]
+    pub fn leaves_a_holder(&self, device: &DeviceId) -> bool {
+        self.copies_held(|other| other == device || self.switched_off_for(other))
+            .next()
+            .is_some()
+    }
+
+    /// Each other member's copy, as [`Self::last_copy`] reports it, for the
+    /// members `skip` doesn't name.
+    fn copies_except(
+        &self,
+        devices: &[FleetDevice],
+        me: &DeviceId,
+        present_head: &HeadHash,
+        skip: impl Fn(&DeviceId) -> bool,
+    ) -> LastCopy {
         let copies: Vec<OtherCopy> = self
-            .members
-            .iter()
-            .filter(|member| member.device_id != *me)
-            .filter_map(|member| {
-                // A holding that names no copy, its own or a peer's, holds
-                // none.
-                let holding = self.current_holding(&member.device_id).filter(|holding| {
-                    holding.own_head.is_some() || !holding.peer_heads.is_empty()
-                })?;
-                let state = match held_state(holding) {
-                    // Never here: a holding is in hand, and a release names
-                    // no copy.
-                    MemberState::WaitingToSync | MemberState::Released => return None,
-                    MemberState::NeedsUnlock => CopyState::StillSettingUp,
-                    MemberState::Ready => {
-                        let has_present = holding.own_head.as_ref() == Some(present_head)
-                            || holding
-                                .peer_heads
-                                .iter()
-                                .any(|(peer, head)| peer == me && head == present_head);
-                        if has_present {
-                            CopyState::UpToDate
-                        } else {
-                            CopyState::Behind
-                        }
+            .copies_held(skip)
+            .map(|(device_id, holding, ready)| {
+                let state = if ready {
+                    let has_present = holding.own_head.as_ref() == Some(present_head)
+                        || holding
+                            .peer_heads
+                            .iter()
+                            .any(|(peer, head)| peer == me && head == present_head);
+                    if has_present {
+                        CopyState::UpToDate
+                    } else {
+                        CopyState::Behind
                     }
+                } else {
+                    CopyState::StillSettingUp
                 };
                 let last_seen = devices
                     .iter()
-                    .find(|device| device.enrolment.device_id() == member.device_id)
+                    .find(|device| device.enrolment.device_id() == device_id)
                     .and_then(|device| device.info.as_ref())
                     .map(|info| info.last_seen);
-                Some(OtherCopy {
-                    device_id: member.device_id,
+                OtherCopy {
+                    device_id,
                     state,
                     last_seen,
-                })
+                }
             })
             .collect();
         if copies.is_empty() {
@@ -123,5 +168,32 @@ impl FleetVault {
         } else {
             LastCopy::Elsewhere(copies)
         }
+    }
+
+    /// Each member `skip` doesn't name that holds the current epoch's copy,
+    /// in ascending order of device id, with its holding and whether it can
+    /// open the vault (else it lacks the keyfile until next unlocked).
+    fn copies_held(
+        &self,
+        skip: impl Fn(&DeviceId) -> bool,
+    ) -> impl Iterator<Item = (DeviceId, &Holding, bool)> {
+        self.members
+            .iter()
+            .map(|member| member.device_id)
+            .filter(move |device| !skip(device))
+            .filter_map(|device| {
+                // A holding that names no copy, its own or a peer's, holds
+                // none.
+                let holding = self.current_holding(&device).filter(|holding| {
+                    holding.own_head.is_some() || !holding.peer_heads.is_empty()
+                })?;
+                match held_state(holding) {
+                    // Never here: a holding is in hand, and a release names
+                    // no copy.
+                    MemberState::WaitingToSync | MemberState::Released => None,
+                    MemberState::NeedsUnlock => Some((device, holding, false)),
+                    MemberState::Ready => Some((device, holding, true)),
+                }
+            })
     }
 }

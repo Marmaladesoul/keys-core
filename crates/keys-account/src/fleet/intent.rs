@@ -18,6 +18,7 @@
 //! stands across a re-key or a move, and a removal carries it into the new
 //! fleet document with the other records any device may set.
 
+use super::read::FleetVault;
 use super::record::{DeviceId, Reader, RecordError, VaultId};
 
 /// Switch intent flags.
@@ -59,5 +60,32 @@ impl SwitchIntent {
             device_id,
             on: flags & ON != 0,
         })
+    }
+}
+
+/// The latest switch intent for one device, as read: whether it should
+/// sync the vault, and which device said so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceSwitch {
+    pub device_id: DeviceId,
+    /// Whether the device should sync the vault.
+    pub on: bool,
+    /// The device that wrote the intent.
+    pub by: DeviceId,
+}
+
+impl FleetVault {
+    /// The latest switch intent for `device`, if any current device has
+    /// written one.
+    #[must_use]
+    pub fn switch_of(&self, device: &DeviceId) -> Option<&DeviceSwitch> {
+        self.switches.iter().find(|s| s.device_id == *device)
+    }
+
+    /// Whether the latest switch intent for `device` says it should not
+    /// sync the vault.
+    #[must_use]
+    pub fn switched_off_for(&self, device: &DeviceId) -> bool {
+        self.switch_of(device).is_some_and(|s| !s.on)
     }
 }

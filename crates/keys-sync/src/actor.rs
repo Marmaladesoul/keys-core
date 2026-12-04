@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::Roster;
 use keys_account::fleet::{
-    FleetEntry, FleetRead, FleetRecord as AccountRecord, FleetVault, Holding, SealedRecord,
-    VaultId as FleetVaultId, moved_off,
+    FleetEntry, FleetRead, FleetRecord as AccountRecord, FleetVault, HeadHash, Holding,
+    SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
 };
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
@@ -64,7 +64,7 @@ use crate::status::{
     NodeStatus, PeerPresence, Phase, PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
 };
 use crate::succession::{Asked, Followed, NewDocWritten, RemoveDeviceError};
-use crate::switch::SwitchOn;
+use crate::switch::{SwitchOffRefused, SwitchOn};
 use crate::transport::{
     DocEvent, EventSink, EventSource, NodeSecret, Transport, TransportBinder, TransportError,
     TransportEvent,
@@ -183,6 +183,15 @@ pub(crate) enum Input<T> {
     SwitchedOn {
         reply: Reply<Vec<FleetVaultId>>,
     },
+    /// Writes a switch intent for a vault and a device.
+    WriteSwitch {
+        switch: SwitchIntent,
+        reply: Reply<()>,
+    },
+    /// The vaults the list syncs that are switched off for this device.
+    SwitchedOff {
+        reply: Reply<Vec<VaultId>>,
+    },
     /// A removal's new document is written, or the removal failed.
     RemovalNewDoc {
         token: u64,
@@ -281,6 +290,7 @@ pub(crate) enum Input<T> {
     },
     Release {
         vault: VaultId,
+        asked: ReleaseAsked,
         reply: Reply<Removal>,
     },
     /// A release's write finished.
@@ -597,10 +607,26 @@ enum Request {
         record: Box<AccountRecord>,
         reply: Reply<()>,
     },
+    WriteSwitch {
+        switch: SwitchIntent,
+        reply: Reply<()>,
+    },
     Release {
         vault: VaultId,
+        asked: ReleaseAsked,
         reply: Reply<Removal>,
     },
+}
+
+/// Who asked for a vault to be let go from this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseAsked {
+    /// The user, here: the release says this device is switched off.
+    Here,
+    /// A switch intent another device wrote, carried out once the stricter
+    /// guard allows, judged against the content hash of this device's
+    /// present copy.
+    SwitchedOff { present_head: HeadHash },
 }
 
 impl Request {
@@ -612,7 +638,7 @@ impl Request {
             | Self::JoinFleet { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
-            Self::WriteFleet { reply, .. } => {
+            Self::WriteFleet { reply, .. } | Self::WriteSwitch { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
             Self::Release { reply, .. } => {
@@ -776,6 +802,17 @@ impl Persister {
 
 /// A released holding written to the fleet document, waiting until another
 /// current device says it holds it before the vault is removed.
+/// A release sealed to write: the document it was sealed for, the vault's
+/// id in the fleet, the other current devices to ask, and this device's
+/// switch-off of itself to write before it, if asked here.
+struct SealedRelease {
+    doc: DocId,
+    fleet_vault: FleetVaultId,
+    peers: Vec<NodeId>,
+    intent: Option<SealedFleetWrite>,
+    release: SealedFleetWrite,
+}
+
 struct PendingRelease {
     /// The vault's document when the release was written: a vault moved to
     /// another since isn't removed on its word.
@@ -1158,6 +1195,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::SwitchedOn { reply } => {
                 let _ = reply.send(Err(unavailable));
             }
+            Input::SwitchedOff { reply } => {
+                let _ = reply.send(Err(unavailable));
+            }
             Input::SwitchOn { reply, .. } => {
                 let _ = reply.send(Err(unavailable.into()));
             }
@@ -1380,6 +1420,10 @@ impl<B: TransportBinder> Actor<B> {
                 reply,
             } => self.switch_on_ticket(&request, doc, &ticket, &keyfile_key, reply),
             Input::SwitchedOn { reply } => self.switched_on(reply),
+            Input::SwitchedOff { reply } => self.switched_off(reply),
+            Input::WriteSwitch { switch, reply } => {
+                self.request(Request::WriteSwitch { switch, reply });
+            }
             Input::RemovalNewDoc {
                 token,
                 node_generation,
@@ -1483,7 +1527,15 @@ impl<B: TransportBinder> Actor<B> {
             }
             Input::Hint(hint) => self.hint(hint),
             Input::Forget { vault, peer } => self.forget(&vault, peer),
-            Input::Release { vault, reply } => self.request(Request::Release { vault, reply }),
+            Input::Release {
+                vault,
+                asked,
+                reply,
+            } => self.request(Request::Release {
+                vault,
+                asked,
+                reply,
+            }),
             Input::ReleaseWritten {
                 vault,
                 entry,
@@ -3186,7 +3238,14 @@ impl<B: TransportBinder> Actor<B> {
                 });
             }
             Request::WriteFleet { record, reply } => self.write_fleet(transport, &record, reply),
-            Request::Release { vault, reply } => self.release(transport, vault, reply),
+            Request::WriteSwitch { switch, reply } => {
+                self.write_switch(transport, switch, reply);
+            }
+            Request::Release {
+                vault,
+                asked,
+                reply,
+            } => self.release(transport, vault, asked, reply),
         }
     }
 
@@ -3223,7 +3282,13 @@ impl<B: TransportBinder> Actor<B> {
     /// Writes this device's released holding of `vault` to the fleet
     /// document and waits for another current device to hold it; see
     /// [`crate::SyncService::release_and_remove`].
-    fn release(&mut self, transport: Arc<B::Transport>, vault: VaultId, reply: Reply<Removal>) {
+    fn release(
+        &mut self,
+        transport: Arc<B::Transport>,
+        vault: VaultId,
+        asked: ReleaseAsked,
+        reply: Reply<Removal>,
+    ) {
         if let Some(refused) = self.fleet_write_refused() {
             let _ = reply.send(Err(refused));
             return;
@@ -3234,20 +3299,35 @@ impl<B: TransportBinder> Actor<B> {
             return;
         }
         let vault_key = vault.clone();
-        let write = match self.seal_release(&vault) {
+        let write = match self.seal_release(&vault, asked) {
             Ok(write) => write,
             Err(e) => {
                 let _ = reply.send(Err(e));
                 return;
             }
         };
-        let (doc, fleet_vault, peers, write) = write;
+        let SealedRelease {
+            doc,
+            fleet_vault,
+            peers,
+            intent,
+            release: write,
+        } = write;
         let entry = write.entry();
         let me = self.me.clone();
         let retry = self.config.tunables.release_ask_retry;
         let mut task = JoinSet::new();
         task.spawn(async move {
-            let result = write.put(Arc::clone(&transport)).await;
+            // The switch-off first, so no device reads the release without
+            // the intent that says why.
+            let result = match intent {
+                Some(intent) => intent.put(Arc::clone(&transport)).await,
+                None => Ok(()),
+            };
+            let result = match result {
+                Ok(()) => write.put(Arc::clone(&transport)).await,
+                Err(e) => Err(e),
+            };
             let written = result.is_ok();
             Self::send(
                 &me,
@@ -3281,20 +3361,15 @@ impl<B: TransportBinder> Actor<B> {
 
     /// The released holding of `vault`'s current epoch, sealed: the epoch
     /// the account's latest complete fleet read signs on the vault's
-    /// document, its sync switched on or off. With the document it was sealed for, the vault's id
-    /// in the fleet, and the other current devices to ask.
+    /// document, its sync switched on or off. Asked here, this device's
+    /// switch-off of itself is sealed before it; asked by another device's
+    /// switch-off, the stricter guard must allow it first
+    /// ([`FleetVault::switched_off_copies`]).
     fn seal_release(
         &mut self,
         vault: &VaultId,
-    ) -> Result<
-        (
-            DocId,
-            keys_account::fleet::VaultId,
-            Vec<NodeId>,
-            SealedFleetWrite,
-        ),
-        VerbError,
-    > {
+        asked: ReleaseAsked,
+    ) -> Result<SealedRelease, VerbError> {
         let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
         self.account.as_ref().ok_or(VerbError::NoAccount)?;
         let doc = self.vault_doc(vault).ok_or(VerbError::NoDoc)?;
@@ -3319,7 +3394,26 @@ impl<B: TransportBinder> Actor<B> {
         }) {
             return Err(VerbError::TooManyRemovals);
         }
+        if let ReleaseAsked::SwitchedOff { present_head } = asked {
+            let copies = epoch
+                .switched_off_copies(
+                    &read.view.devices,
+                    &device.signing_public_key(),
+                    &present_head,
+                )
+                .ok_or(SwitchOffRefused::NotSwitchedOff)?;
+            if !copies.up_to_date_elsewhere() {
+                return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
+            }
+        }
         let fleet_vault = epoch.vault_id;
+        let switch_off = (asked == ReleaseAsked::Here).then(|| {
+            AccountRecord::SwitchIntent(SwitchIntent {
+                vault_id: fleet_vault,
+                device_id: device.signing_public_key(),
+                on: false,
+            })
+        });
         let release = AccountRecord::Holding(Holding {
             vault_id: epoch.vault_id,
             epoch: epoch.epoch,
@@ -3329,7 +3423,17 @@ impl<B: TransportBinder> Actor<B> {
             peer_heads: Vec::new(),
             released: true,
         });
-        Ok((doc, fleet_vault, peers, self.seal_fleet(&release)?))
+        // Sealed in the order they are to land.
+        let intent = switch_off
+            .map(|record| self.seal_fleet(&record))
+            .transpose()?;
+        Ok(SealedRelease {
+            doc,
+            fleet_vault,
+            peers,
+            intent,
+            release: self.seal_fleet(&release)?,
+        })
     }
 
     /// The endpoints of the account's current devices other than `me`, by

@@ -26,6 +26,18 @@ use keys_account::fleet::{CopyState, FleetDevice, FleetVault, LastCopy};
 use crate::account::{AccountFfiError, key32};
 use crate::fleet::vault_id;
 
+/// The content hash a copy of a vault is named by, from the vault file's
+/// bytes as they are now: this device's present head, as
+/// [`FleetCopies::last_copy`] and `SyncService::release_switched_off` take
+/// it. Hash the file once the engine has saved, so it is the copy this
+/// device would publish now; a copy published and unchanged since hashes to
+/// the head its status names (`own_copy`).
+#[uniffi::export]
+#[must_use]
+pub fn copy_head(copy: Vec<u8>) -> Vec<u8> {
+    keys_sync::ContentHash::of(&copy).0.to_vec()
+}
+
 /// Where another device stands with this device's latest changes to a
 /// vault, as it says.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]

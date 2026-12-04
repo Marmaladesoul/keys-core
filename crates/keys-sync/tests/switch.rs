@@ -9,14 +9,16 @@ use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
 use std::sync::Arc;
 
 use common::{FakeNet, Pair, SETTLE, config, enrol, pair, tunables, until, vault, wanted};
-use keys_account::fleet::{MemberState, SwitchRefused, VaultId as FleetVaultId};
+use keys_account::fleet::{
+    MemberState, SwitchIntent, SwitchIntentRefused, SwitchRefused, VaultId as FleetVaultId,
+};
 use keys_sync::Tunables;
 use keys_sync::host::{KeyError, VaultKey};
 use keys_sync::state_file::{Loaded, Proof, load};
 use keys_sync::{
     ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused, IndexedVault,
-    MergeStatus, PublishStatus, RekeyedVault, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault,
-    TakePart, TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
+    MergeStatus, PublishStatus, RekeyedVault, SwitchOffRefused, SwitchOn, SwitchOnError,
+    SwitchedOn, SwitchedOnVault, TakePart, TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
 };
 
 /// a syncs `v` alone, on a document of its own.
@@ -185,6 +187,30 @@ async fn switching_on_and_taking_up_are_refused_where_they_would_mislead() {
     assert_eq!(
         once_read(|| p.a.service.switch_on(switch_on_for(&p, &vault("w"), b_id))).await,
         Err(VerbError::NoDoc.into())
+    );
+    // An intent alone: never for a device sealed nothing, a device that
+    // isn't current, or a vault the account doesn't index.
+    let intent = |device_id, vault_id| SwitchIntent {
+        vault_id,
+        device_id,
+        on: true,
+    };
+    assert_eq!(
+        once_read(|| p.a.service.write_switch(intent(b_id, fleet_vault))).await,
+        Err(SwitchIntentRefused::NotMember.into())
+    );
+    assert_eq!(
+        once_read(|| p.a.service.write_switch(intent(stranger, fleet_vault))).await,
+        Err(SwitchIntentRefused::DeviceNotCurrent.into())
+    );
+    assert_eq!(
+        once_read(|| p.a.service.write_switch(intent(b_id, [0x7b; 16]))).await,
+        Err(SwitchIntentRefused::NotIndexed.into())
+    );
+    // Nothing switched a off: there is no switch-off to act on.
+    assert_eq!(
+        once_read(|| p.a.service.release_switched_off(v.clone(), [0x51; 32])).await,
+        Err(SwitchOffRefused::NotSwitchedOff.into())
     );
 
     // b, sealed nothing, has nothing switched on to take up.

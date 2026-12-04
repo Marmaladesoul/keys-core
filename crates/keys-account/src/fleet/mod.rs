@@ -52,7 +52,7 @@ pub use index::{
     FIRST_VAULT_EPOCH, Heads, IndexRefused, TakenPart, VaultToIndex, moved_off, plan_index,
     plan_take_part,
 };
-pub use intent::SwitchIntent;
+pub use intent::{DeviceSwitch, SwitchIntent};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
 pub use lost_or_stolen::{LostOrStolenPlan, NewAccount, plan_lost_or_stolen};
 pub use people::{
@@ -78,7 +78,9 @@ pub use replacement::{
 };
 pub use secrets::{EpochBinding, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
 pub use successor::{FleetSuccessor, MAX_FLEET_TICKET_BYTES, SuccessorSecrets};
-pub use switch::{SwitchOn, SwitchRefused, plan_switch_on, switched_on};
+pub use switch::{
+    SwitchIntentRefused, SwitchOn, SwitchRefused, plan_switch_intent, plan_switch_on, switched_on,
+};
 
 /// The longest fleet value: a sealed statement. A reader fetches nothing
 /// longer.

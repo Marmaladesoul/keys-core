@@ -10,12 +10,12 @@
 use std::sync::Arc;
 
 use keys_account::Roster;
-use keys_account::fleet::FleetRecord;
+use keys_account::fleet::{FleetRecord, HeadHash, SwitchIntent, SwitchIntentRefused};
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
-use crate::actor::{self, Input};
+use crate::actor::{self, Input, ReleaseAsked};
 use crate::board::Board;
 use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, VaultEngine};
@@ -29,7 +29,9 @@ use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPar
 use crate::rekey::{RekeyRefused, RekeyedVault};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{Asked, FleetMove, LostOrStolen, RemoveDevice, RemoveDeviceError};
-use crate::switch::{SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused};
+use crate::switch::{
+    SwitchOffRefused, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused,
+};
 use crate::transport::TransportBinder;
 
 /// What the client wants for one vault, from its registry.
@@ -197,6 +199,13 @@ pub enum VerbError {
     /// No first copy of the vault was taken ([`crate::first_copy`]).
     #[error(transparent)]
     FirstCopy(#[from] FirstCopyRefused),
+    /// A switch intent can't be written as asked ([`crate::switch`]).
+    #[error(transparent)]
+    SwitchIntent(#[from] SwitchIntentRefused),
+    /// A vault switched off for this device isn't let go yet
+    /// ([`crate::switch`]).
+    #[error(transparent)]
+    SwitchOff(#[from] SwitchOffRefused),
 }
 
 /// How a removal went.
@@ -446,9 +455,10 @@ impl<B: TransportBinder> SyncService<B> {
     }
 
     /// Lets `vault` go from this device, telling the account first: writes
-    /// this device's released holding of the vault's current epoch (the one
-    /// the account's latest fleet read signs on the vault's document) to the
-    /// fleet document, waits until another current device says its store
+    /// this device's switch-off of itself (a switch intent,
+    /// [`crate::switch`]) and then its released holding of the vault's
+    /// current epoch (the one the account's latest fleet read signs on the
+    /// vault's document) to the fleet document, waits until another current device says its store
     /// holds that very entry whole (the core asks each of them, and keeps
     /// asking those it can't reach), and only then removes the vault as
     /// [`Self::remove`] does. Once it returns `Ok`, delete the vault's copy;
@@ -467,7 +477,11 @@ impl<B: TransportBinder> SyncService<B> {
     /// and write a fresh holding to say this device still has it.
     /// The same goes after an error once the release may have been written
     /// ([`VerbError::ReleaseUnseen`], [`VerbError::Superseded`], or a
-    /// transport timeout on the write, which may still land).
+    /// transport timeout on the write, which may still land). The
+    /// switch-off stands in every such case: [`Self::switched_off`] then
+    /// lists the vault, to let go once another device vouches for this
+    /// device's copy; to keep syncing it instead, switch it on again here
+    /// ([`Self::write_switch`]).
     ///
     /// # Errors
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
@@ -480,7 +494,72 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::NodeUnavailable`] (the node was suspended meanwhile), or
     /// the fleet write's.
     pub async fn release_and_remove(&self, vault: VaultId) -> Result<Removal, VerbError> {
-        self.ask(|reply| Input::Release { vault, reply }).await
+        self.ask(|reply| Input::Release {
+            vault,
+            asked: ReleaseAsked::Here,
+            reply,
+        })
+        .await
+    }
+
+    /// Lets `vault` go from this device as another device asked, by the
+    /// switch intent for this device that [`Self::switched_off`] listed it
+    /// for ([`crate::switch`]): as [`Self::release_and_remove`], but
+    /// writing no intent of its own, and only once a current device other
+    /// than the intent's writer, and not switched off itself, says it holds
+    /// `present_head` (the content hash of this device's present copy) by
+    /// the account's latest complete fleet read. Once it returns `Ok`, keep
+    /// the vault's copy out of sync; the core asks no more of it.
+    ///
+    /// # Errors
+    /// [`VerbError::SwitchOff`] ([`SwitchOffRefused::NotSwitchedOff`],
+    /// [`SwitchOffRefused::NotUpToDateElsewhere`]: keep syncing and ask
+    /// again after a later read), else as for [`Self::release_and_remove`].
+    pub async fn release_switched_off(
+        &self,
+        vault: VaultId,
+        present_head: HeadHash,
+    ) -> Result<Removal, VerbError> {
+        self.ask(|reply| Input::Release {
+            vault,
+            asked: ReleaseAsked::SwitchedOff { present_head },
+            reply,
+        })
+        .await
+    }
+
+    /// The vaults the client's list syncs that are switched off for this
+    /// device by the latest switch intent for it, from the latest complete
+    /// read, and not yet let go ([`crate::switch`]). Ask at each unlock
+    /// and after each read; give each to [`Self::release_switched_off`].
+    ///
+    /// # Errors
+    /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
+    /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
+    /// device isn't a current device), [`VerbError::NodeUnavailable`] (ask
+    /// again).
+    pub async fn switched_off(&self) -> Result<Vec<VaultId>, VerbError> {
+        self.ask(|reply| Input::SwitchedOff { reply }).await
+    }
+
+    /// Writes `switch`: whether a current device (this one or another)
+    /// should sync a vault the account indexes, by its id in the account
+    /// ([`crate::switch`]). Any current device may write it, holding the
+    /// vault or not; the latest wins. On, it seals nothing: it brings back
+    /// a seal already standing at the vault's current epoch. Off, it is
+    /// refused where it would leave no device holding the vault, counting
+    /// switch-offs already written as carried out.
+    ///
+    /// # Errors
+    /// [`VerbError::SwitchIntent`] with the reason
+    /// ([`SwitchIntentRefused::NotMember`]: switch it on with
+    /// [`Self::switch_on`] from a device holding it;
+    /// [`SwitchIntentRefused::WouldLeaveNoHolder`]), [`VerbError::FleetUnread`]
+    /// (ask again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
+    /// [`VerbError::NotEnrolled`], [`VerbError::NodeUnavailable`], or the
+    /// write's.
+    pub async fn write_switch(&self, switch: SwitchIntent) -> Result<(), VerbError> {
+        self.ask(|reply| Input::WriteSwitch { switch, reply }).await
     }
 
     /// Removes the device `request.removed` from the account: moves the
@@ -734,7 +813,7 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`SwitchOnError::Refused`] ([`keys_account::fleet::SwitchRefused`]:
-    /// `NotCurrent`, `ThisDevice`, `MemberNotCurrent`, `MemberReleased`,
+    /// `NotCurrent`, `ThisDevice`, `MemberNotCurrent`,
     /// `NotIndexedHere` also where the list doesn't name the vault by its id
     /// on the document the account indexes it on, `NotMemberHere` until this
     /// device takes its part, `KeyfileDiffers` also where the vault opens

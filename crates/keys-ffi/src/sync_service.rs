@@ -188,6 +188,15 @@ pub enum SyncRemoval {
     Pending,
 }
 
+impl From<ks::Removal> for SyncRemoval {
+    fn from(removal: ks::Removal) -> Self {
+        match removal {
+            ks::Removal::Done => Self::Done,
+            ks::Removal::Pending => Self::Pending,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
@@ -590,6 +599,17 @@ pub enum SyncVerbError {
     FirstCopyRefused {
         reason: crate::sync_first_copy::SyncFirstCopyRefused,
     },
+    /// A switch intent can't be written as asked; nothing was written.
+    #[error("the switch was refused: {reason:?}")]
+    SwitchIntentRefused {
+        reason: crate::sync_switch::SyncSwitchIntentRefused,
+    },
+    /// A vault switched off for this device isn't let go yet; nothing was
+    /// written.
+    #[error("letting the switched-off vault go was refused: {reason:?}")]
+    SwitchOffRefused {
+        reason: crate::sync_switch::SyncSwitchOffRefused,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -774,8 +794,8 @@ impl SyncService {
     }
 
     /// Lets the vault go from this device, telling the account first. It
-    /// writes this device's released holding of the vault's current epoch
-    /// to the fleet document and waits until another current device says
+    /// writes this device's switch-off of itself, then its released holding
+    /// of the vault's current epoch, to the fleet document and waits until another current device says
     /// its store holds it whole. Only then does it remove the vault as
     /// `remove` does. Delete the vault's copy only once this returns `Ok`.
     /// On any error nothing was removed. Each call writes the release
@@ -787,7 +807,9 @@ impl SyncService {
     /// cancelled (before the removal began), or fails once the release may
     /// be written (`ReleaseUnseen`, `Superseded`, `NodeUnavailable`, a
     /// transport timeout), the vault keeps syncing: write a fresh holding to
-    /// say this device still has it.
+    /// say this device still has it. The switch-off stands then, so
+    /// `switched_off` lists the vault; to keep syncing it, switch it on here
+    /// again (`write_switch`).
     ///
     /// # Errors
     /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index as
@@ -799,16 +821,11 @@ impl SyncService {
     /// it forgets the account), [`SyncVerbError::Superseded`], or
     /// another [`SyncVerbError`].
     pub async fn release_and_remove(&self, vault_id: String) -> Result<SyncRemoval, SyncVerbError> {
-        Ok(
-            match self
-                .inner
-                .release_and_remove(self::vault_id(vault_id)?)
-                .await?
-            {
-                ks::Removal::Done => SyncRemoval::Done,
-                ks::Removal::Pending => SyncRemoval::Pending,
-            },
-        )
+        Ok(self
+            .inner
+            .release_and_remove(self::vault_id(vault_id)?)
+            .await?
+            .into())
     }
 
     /// Vouches for `doc_id` as the vault's document on the client's word,
@@ -1257,6 +1274,8 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::Rekey(refused) => refused.into(),
             ks::VerbError::TakeUp(refused) => refused.into(),
             ks::VerbError::FirstCopy(refused) => refused.into(),
+            ks::VerbError::SwitchIntent(refused) => refused.into(),
+            ks::VerbError::SwitchOff(refused) => refused.into(),
         }
     }
 }

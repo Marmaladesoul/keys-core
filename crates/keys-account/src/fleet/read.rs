@@ -97,6 +97,7 @@ use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::invite::{InviteId, InviteRecord};
 
 use super::MAX_SEALED_BYTES;
+use super::intent::DeviceSwitch;
 use super::people::{IssuedInvite, PersonId, PersonPin, ReceivedInvite};
 use super::record::{
     DeviceId, DeviceInfo, FleetRecord, Holding, RecordError, RekeyProof, VaultEpoch, VaultId,
@@ -218,8 +219,8 @@ pub struct FleetVault {
     pub carried: Vec<DeviceId>,
     /// Whether each current device should sync the vault, for those any
     /// current device has said ([`super::SwitchIntent`]): the latest intent for
-    /// it, in ascending order of device id.
-    pub switches: Vec<(DeviceId, bool)>,
+    /// it, with its writer, in ascending order of device id.
+    pub switches: Vec<DeviceSwitch>,
 }
 
 /// A vault a read's entries name without its epoch record.
@@ -1289,12 +1290,12 @@ fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
 }
 
 /// Whether each current device should sync `vault`, as the latest switch
-/// intent for it says, in ascending order of device id.
+/// intent for it says, with its writer, in ascending order of device id.
 fn switches(
     kept: &[Opened],
     roster_devices: &BTreeMap<DeviceId, DeviceEnrolment>,
     vault: &VaultId,
-) -> Vec<(DeviceId, bool)> {
+) -> Vec<DeviceSwitch> {
     roster_devices
         .keys()
         .filter_map(|device| {
@@ -1302,11 +1303,15 @@ fn switches(
                 FleetRecord::SwitchIntent(intent)
                     if intent.vault_id == *vault && intent.device_id == *device =>
                 {
-                    Some((o, intent.on))
+                    Some((o, (intent.on, o.signer)))
                 }
                 _ => None,
             }))
-            .map(|on| (*device, on))
+            .map(|(on, by)| DeviceSwitch {
+                device_id: *device,
+                on,
+                by,
+            })
         })
         .collect()
 }

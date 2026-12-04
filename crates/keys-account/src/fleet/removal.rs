@@ -494,12 +494,12 @@ pub(super) fn settable(
             .flat_map(|v| {
                 v.switches
                     .iter()
-                    .filter(|(device_id, _)| remains(device_id))
-                    .map(|&(device_id, on)| {
+                    .filter(|switch| remains(&switch.device_id))
+                    .map(|switch| {
                         FleetRecord::SwitchIntent(SwitchIntent {
                             vault_id: v.vault_id,
-                            device_id,
-                            on,
+                            device_id: switch.device_id,
+                            on: switch.on,
                         })
                     })
             }),

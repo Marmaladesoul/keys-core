@@ -713,7 +713,14 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
         Some("Family")
     );
     // Bob's switch-off stands at the new epoch; Carol's, removed, goes.
-    assert_eq!(shared.switches, [(w.bob.id(), false)]);
+    assert_eq!(
+        shared
+            .switches
+            .iter()
+            .map(|s| (s.device_id, s.on))
+            .collect::<Vec<_>>(),
+        [(w.bob.id(), false)]
+    );
     let opened = shared
         .open_keyfile_key(&at_new.devices, &w.bob.id(), w.bob.keys.vault_key())
         .expect("opens");

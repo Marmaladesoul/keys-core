@@ -582,11 +582,14 @@ pub struct FleetVaultRecord {
     pub switches: Vec<FleetSwitch>,
 }
 
-/// Whether a device should sync a vault, as the user last said.
+/// Whether a device should sync a vault, as the user last said, and on
+/// which device.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct FleetSwitch {
     pub device_id: Vec<u8>,
     pub on: bool,
+    /// The device that wrote it.
+    pub by: Vec<u8>,
 }
 
 /// One of the account's settings.
@@ -914,9 +917,10 @@ impl From<&FleetVault> for FleetVaultRecord {
             switches: vault
                 .switches
                 .iter()
-                .map(|&(device, on)| FleetSwitch {
-                    device_id: device.to_vec(),
-                    on,
+                .map(|switch| FleetSwitch {
+                    device_id: switch.device_id.to_vec(),
+                    on: switch.on,
+                    by: switch.by.to_vec(),
                 })
                 .collect(),
         }

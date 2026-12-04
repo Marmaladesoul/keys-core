@@ -1,9 +1,20 @@
-//! Switching an indexed vault on for another of the account's devices, run
-//! by the sync service: the device that holds it seals the other its
+//! Switching an indexed vault on or off for one of the account's devices,
+//! run by the sync service: the device that holds it seals the other its
 //! secrets ([`crate::SyncService::switch_on`]), and the other takes it up
 //! ([`crate::SyncService::switched_on`],
 //! [`crate::SyncService::switched_on_keyfile`],
-//! [`crate::SyncService::take_up_switch_on`]).
+//! [`crate::SyncService::take_up_switch_on`]); any device says a device
+//! should or shouldn't sync it ([`crate::SyncService::write_switch`]), and
+//! a device switched off lets it go ([`crate::SyncService::switched_off`],
+//! [`crate::SyncService::release_switched_off`]).
+//!
+//! **What the user wants** is a switch intent per vault and device
+//! ([`keys_account::fleet::SwitchIntent`]), the latest from any current
+//! device winning; **what a device has** is its holding. Every switch
+//! writes the intent: switching on, switching off from another device, and
+//! a device letting a vault go itself ([`crate::SyncService::release_and_remove`]).
+//! A device converges on what its intent says when it next reads the
+//! fleet document, whether its user is there or not.
 //!
 //! **Switching on** is the user's choice of a device, on a device that
 //! holds the vault: the core seals the chosen device the vault's secrets at
@@ -14,7 +25,21 @@
 //! outside the fleet (the rule, "Whom to seal to", is in
 //! KNOWN-SECURITY-LIMITATIONS.md §5); the core checks it is a current
 //! device other than this one. A device that let the vault go at its
-//! current epoch is refused: the seal it let go of still stands there.
+//! current epoch is sealed nothing afresh: the seal it let go of still
+//! stands there, and the intent, later than its release, brings it back.
+//! An intent alone does the same from any current device, but never seals:
+//! a device never sealed the vault is switched on only from one holding
+//! it.
+//!
+//! **Switching off** another device writes an intent alone; the writer
+//! refuses one that would leave no device holding the vault, counting
+//! switch-offs already written as carried out. The device switched off
+//! lists the vault ([`crate::SyncService::switched_off`]) and lets it go
+//! ([`crate::SyncService::release_switched_off`]) once a device other than
+//! the intent's writer, and not itself switched off, says it holds this
+//! device's present copy: one compromised device can't both ask a copy to
+//! go and vouch for it. The client then keeps its copy out of sync; the
+//! core asks no more of it.
 //!
 //! **Taking it up** is the member's half, done once the app is unlocked,
 //! in the steps a re-key is taken up in ([`crate::rekey`]):
@@ -109,6 +134,19 @@ impl fmt::Debug for SwitchedOnVault {
             .field("vault", &self.vault)
             .finish_non_exhaustive()
     }
+}
+
+/// Why a vault switched off for this device isn't let go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SwitchOffRefused {
+    /// The latest switch intent for this device doesn't say off.
+    #[error("the vault isn't switched off for this device")]
+    NotSwitchedOff,
+    /// No device other than the intent's writer, and not switched off
+    /// itself, says it holds this device's present copy: keep syncing, and
+    /// ask again once one does.
+    #[error("no other device vouches for this device's present copy")]
+    NotUpToDateElsewhere,
 }
 
 /// Why a vault switched on for this device can't be taken up.
