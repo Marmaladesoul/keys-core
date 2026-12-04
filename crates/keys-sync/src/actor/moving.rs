@@ -817,6 +817,12 @@ impl<B: TransportBinder> Actor<B> {
         if self.state.fleet.take().is_some() {
             self.state_changed();
         }
+        // The ids handed out to index vaults under were this account's.
+        for record in self.state.vaults.values_mut() {
+            if record.to_index.take().is_some() {
+                self.state_dirty = true;
+            }
+        }
         let durable = self.made_durable();
         let secret = self.binder.new_node_secret();
         let identity = Arc::clone(&self.host.identity);

@@ -78,7 +78,8 @@ pub enum IndexRefused {
     /// The ticket isn't the write ticket of the vault's document.
     #[error("the ticket isn't the write ticket of the vault's document")]
     TicketNotForDocument,
-    /// The account already indexes the document as another vault.
+    /// The account already indexes the document as another vault, and
+    /// doesn't index this vault id at all.
     #[error("the document is already another vault's")]
     DocIndexedAsAnother(VaultId),
     /// The account indexes the vault on another document: a re-key moved it
@@ -88,7 +89,10 @@ pub enum IndexRefused {
     IndexedElsewhere,
     /// A re-key moved the vault with this id off the document, as its
     /// current epoch proves: the document is abandoned, not a new vault.
-    /// Name the vault by this id and take its re-key up, or pair it again.
+    /// Given only for a vault id the index doesn't hold: name the vault by
+    /// this id and take its re-key up, or pair it again. The caller asks
+    /// only for a vault named by no id or by an id it handed out, never by
+    /// one that left the account.
     #[error("a re-key moved a vault off the document")]
     DocMovedOff(VaultId),
     /// A keyfile key sealed to this device for the vault at its current
@@ -131,22 +135,19 @@ pub fn plan_index(
     if write_document(vault.ticket) != Some(vault.doc_id) {
         return Err(IndexRefused::TicketNotForDocument);
     }
-    if let Some(other) = view
-        .vaults
-        .iter()
-        .find(|v| v.doc_id == vault.doc_id && v.vault_id != vault.vault_id)
-    {
-        return Err(IndexRefused::DocIndexedAsAnother(other.vault_id));
-    }
-    if let Some(moved) = moved_off(view, &vault.doc_id) {
-        return Err(IndexRefused::DocMovedOff(moved));
-    }
     let mut records = Vec::new();
     let held = HeldVault {
         vault_id: vault.vault_id,
         ticket: vault.ticket,
         keyfile_key: vault.keyfile_key,
     };
+    // The vault's own entry first: a vault the index holds is finished
+    // where it is indexed, or refused naming nothing, whatever other vault
+    // the index puts on its document. Only a vault the index doesn't hold
+    // is told another vault's id there (the caller gates out an id that
+    // left the account); the old identity key can sign any vault onto any
+    // document, and a client renaming an indexed vault to that id would
+    // publish under it.
     match view.vaults.iter().find(|v| v.vault_id == vault.vault_id) {
         Some(current) if current.doc_id != vault.doc_id => {
             return Err(IndexRefused::IndexedElsewhere);
@@ -163,6 +164,12 @@ pub fn plan_index(
             )?);
         }
         None => {
+            if let Some(other) = view.vaults.iter().find(|v| v.doc_id == vault.doc_id) {
+                return Err(IndexRefused::DocIndexedAsAnother(other.vault_id));
+            }
+            if let Some(moved) = moved_off(view, &vault.doc_id) {
+                return Err(IndexRefused::DocMovedOff(moved));
+            }
             let epoch = VaultEpoch::sign(
                 account,
                 &vault.vault_id,

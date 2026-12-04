@@ -145,10 +145,13 @@ pub enum VerbError {
     SequenceExhausted,
     /// The account's latest fleet read, a complete one, signs no epoch on
     /// this vault's document for the vault the client's list names it as
-    /// ([`VaultSyncWanted::fleet_vault`]). If the account indexes it, name
-    /// it by the id [`SyncService::take_part`] returns first; if not, no
-    /// device's guard counts a holding of it, so [`SyncService::remove`] is
-    /// the verb.
+    /// ([`VaultSyncWanted::fleet_vault`]). From a release: if the account
+    /// indexes it, name it by the id [`SyncService::take_part`] returns
+    /// first; if not, no device's guard counts a holding of it, so
+    /// [`SyncService::remove`] is the verb. From
+    /// [`SyncService::share_ticket`]: the vault left the account
+    /// ([`crate::PublishStatus::NotIndexed`]), so its document is shared
+    /// with no one.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
     /// The account's fleet document hasn't been read enough yet (nothing
@@ -434,8 +437,10 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// A ticket for `vault`'s document, for pairing another device. None is
     /// given for a document this device publishes nothing to: one the
-    /// account has moved the vault off ([`VerbError::MovedOn`]), or one it
-    /// can't yet tell it hasn't ([`VerbError::FleetUnread`]).
+    /// account has moved the vault off ([`VerbError::MovedOn`]), one whose
+    /// id in the account a complete read doesn't index at all
+    /// ([`VerbError::NotInFleet`]: a move wrote it off), or one it can't
+    /// yet tell it hasn't ([`VerbError::FleetUnread`]).
     ///
     /// # Errors
     /// [`VerbError`].
@@ -708,14 +713,19 @@ impl<B: TransportBinder> SyncService<B> {
     /// holding, under the id in the account the list names the vault by
     /// ([`IndexOutcome::Indexed`]). Where the list names none, nothing is
     /// written: it returns the id to name ([`IndexOutcome::ToName`]), the
-    /// index's for the vault's document if it has one, else a new one. Keep
-    /// it beside the vault, name it in the list
+    /// index's for the vault's document if it has one, else one this device
+    /// hands out and remembers as the id the vault may be indexed under.
+    /// Keep it beside the vault, name it in the list
     /// ([`VaultSyncWanted::fleet_vault`]), and index again.
     ///
-    /// On an error, ask again: indexing again finishes what was written.
+    /// On an error other than a refusal, ask again: indexing again finishes
+    /// what was written.
     ///
     /// # Errors
     /// [`IndexVaultError::Refused`] with the reason (nothing written);
+    /// [`IndexVaultError::NotHandedOut`] for a vault named by an id the
+    /// account doesn't index and this device didn't hand out (it left the
+    /// account: nothing written, and asking again is refused the same way);
     /// [`IndexVaultError::Verb`] with [`VerbError::KeyfileRequired`] for a
     /// vault that opens without a keyfile, [`VerbError::KeyUnavailable`] if
     /// the key provider can't give its keyfile now (ask again),
@@ -726,8 +736,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// device's latest fleet write (ask again), [`VerbError::MoveInFlight`],
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
     /// [`VerbError::Superseded`] (the vault moved meanwhile),
-    /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`], or a
-    /// write's.
+    /// [`VerbError::NodeUnavailable`], [`VerbError::Unsealable`],
+    /// [`VerbError::StateUnwritable`] if the state file can't hold an id
+    /// handed out (nothing is given), or a write's.
     pub async fn index_vault(&self, request: IndexVault) -> Result<IndexOutcome, IndexVaultError> {
         let (reply, answer) = oneshot::channel();
         self.inputs

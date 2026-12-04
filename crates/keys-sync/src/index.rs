@@ -67,10 +67,22 @@ pub enum IndexOutcome {
     /// this id in the list ([`crate::VaultSyncWanted::fleet_vault`]), then
     /// index it again, which writes under that id. Only a vault the list
     /// names by its id is indexed, as only that one stops publishing to a
-    /// document a re-key moves it off. The id is given before the vault's
-    /// keyfile is asked for or the index planned, so if the next index is
-    /// refused, drop the name: a named vault holds its edits while the
-    /// account is unread or moving.
+    /// document a re-key moves it off. A new id is remembered (in the
+    /// state file, for the vault on its document) as the one it may be
+    /// indexed under, and until a read shows it indexed the vault
+    /// publishes as it did unnamed, though it holds its edits while the
+    /// account is unread or moving. The id is given before the vault's
+    /// keyfile is asked for or the index planned, so the next index can
+    /// still be refused ([`VerbError::KeyfileRequired`], say): keep the
+    /// name and ask again once that's seen to, or drop it. Asking with no
+    /// name again gives the same id. Drop it too if the vault's document
+    /// changes before it is indexed (it is paired again): the id was handed
+    /// out for the document before. Refused
+    /// [`IndexRefused::DocIndexedAsAnother`] (another device indexed the
+    /// document first), take part: it gives the index's id to name instead. A vault named by an id the account
+    /// doesn't index and this device didn't hand out is a vault that left
+    /// the account ([`IndexVaultError::NotHandedOut`]): its name is never
+    /// dropped.
     ToName(FleetVaultId),
 }
 
@@ -120,8 +132,10 @@ pub struct TakenPart {
     /// indexing it again is refused the same way. The user's to see to.
     pub keyfile_changed: Vec<VaultId>,
     /// Each vault the account indexes on the document the list syncs it on
-    /// that the list names by no id in the account, with that id. Nothing
-    /// was written for it: name it by that id in the list, then take part
+    /// that the list names by no id in the account, or by the id this device
+    /// handed out for it ([`IndexOutcome::ToName`]) where another device
+    /// indexed the document first, with the index's id. Nothing was written
+    /// for it: name it by that id in the list, then take part
     /// again. Only a vault the list names by its id takes part, as only
     /// that one stops publishing to a document a re-key moves it off.
     pub to_name: Vec<IndexedVault>,
@@ -137,4 +151,14 @@ pub enum IndexVaultError {
     /// finishes what was written.
     #[error(transparent)]
     Verb(#[from] VerbError),
+    /// The list names the vault by an id the account doesn't index and
+    /// this device didn't hand out for it on its document
+    /// ([`IndexOutcome::ToName`]): the vault left the account (a move wrote
+    /// it off, or the index dropped it), or the id isn't this account's.
+    /// Nothing was written, and asking again is refused the same way:
+    /// indexing it there would send every device still syncing it back to
+    /// publishing on a document a removed device may read. Its status is
+    /// [`crate::PublishStatus::NotIndexed`]; re-add it as a new vault.
+    #[error("the vault is named by an id this device didn't hand out")]
+    NotHandedOut,
 }

@@ -122,6 +122,26 @@ pub enum PublishStatus {
     /// says otherwise. While the fleet document can't be read (missing, or
     /// its key doesn't match), such vaults wait with it.
     AwaitingFleetRead,
+    /// The client's list names this vault by its id in the account, the
+    /// account's latest read, complete, doesn't index that id at all, and
+    /// it isn't the id this device handed out to index the vault under
+    /// ([`crate::IndexOutcome::ToName`]): a move wrote the vault off (or
+    /// the index dropped it, or the id isn't this account's), so the
+    /// document may be one a removed device still reads, and nothing more
+    /// is published to it or shared ([`crate::VerbError::NotInFleet`]).
+    /// Indexing it again under that id is refused
+    /// ([`crate::IndexVaultError::NotHandedOut`]). The client tells the
+    /// user, and once they confirm, re-adds the vault as a new one (a new
+    /// document and keyfile, indexed afresh) and stops syncing this one; it
+    /// never clears the vault's id to go on syncing it, since a vault the
+    /// list names by no id is outside the account's checks and would
+    /// publish here again. Derived from each read, the client's list and
+    /// the id this device handed out (kept in the state file until a read
+    /// shows it indexed), never stored itself: a read that indexes the id
+    /// again lifts it, so a read
+    /// of a fleet document that hasn't all arrived yet can show it for a
+    /// while.
+    NotIndexed,
 }
 
 /// A peer's changed KDF settings waiting for the user.

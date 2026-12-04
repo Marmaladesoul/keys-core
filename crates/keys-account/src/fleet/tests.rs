@@ -3503,6 +3503,49 @@ mod index {
             refused(&fleet.account, alice, &elsewhere, &to_index(VAULT, TICKET)),
             IndexRefused::IndexedElsewhere
         );
+
+        // Another vault the account identity key signs onto the document
+        // changes neither: an indexed vault is finished where it is, or
+        // refused naming nothing, and never told the other vault's id to
+        // be renamed to.
+        let other_on_doc = FleetRecord::VaultEpoch(VaultEpoch::sign(
+            &fleet.account,
+            &OTHER_VAULT,
+            &VAULT_DOC,
+            FIRST_VAULT_EPOCH,
+            None,
+        ));
+        let beside = written(
+            &fleet,
+            &read,
+            alice,
+            2,
+            &[
+                fleet.epoch(FIRST_VAULT_EPOCH, VAULT_DOC),
+                other_on_doc.clone(),
+            ],
+        );
+        assert_eq!(beside.view.vaults.len(), 2);
+        assert_eq!(
+            kinds(&plan(&fleet, &beside).expect("plans")),
+            [FleetKind::VaultSecrets, FleetKind::Holding]
+        );
+        let elsewhere_beside = written(
+            &fleet,
+            &read,
+            alice,
+            2,
+            &[fleet.epoch(FIRST_VAULT_EPOCH, OTHER_DOC), other_on_doc],
+        );
+        assert_eq!(
+            refused(
+                &fleet.account,
+                alice,
+                &elsewhere_beside,
+                &to_index(VAULT, TICKET)
+            ),
+            IndexRefused::IndexedElsewhere
+        );
     }
 
     #[test]

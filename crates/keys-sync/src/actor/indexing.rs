@@ -29,6 +29,14 @@ use crate::transport::{Transport, TransportBinder};
 
 pub(super) type IndexReply = oneshot::Sender<Result<IndexOutcome, IndexVaultError>>;
 
+/// The id a vault the list names by none is given to name.
+enum ToName {
+    /// The account already indexes the vault's document by it.
+    Indexed(FleetVaultId),
+    /// This device hands it out: the vault isn't indexed yet.
+    HandedOut(FleetVaultId),
+}
+
 /// A held vault to take part in: the document the list syncs it on, that
 /// document's ticket, and the vault's keyfile key.
 pub(crate) struct HeldToTake {
@@ -51,25 +59,44 @@ impl<B: TransportBinder> Actor<B> {
                 // first, and nothing is written: only a vault named by its
                 // id stops publishing to a document a re-key moves it off.
                 // Named, the next ask writes under the id the list names.
-                // A document a re-key moved a vault off is abandoned, not a
-                // new vault to mint an id for.
-                if let Some(moved) = moved_off(&read.view, &doc.0) {
-                    return Err(IndexRefused::DocMovedOff(moved).into());
-                }
+                // Here only an unnamed vault is refused with an id to name:
+                // one the list names by an indexed id is never handed
+                // another, and one named by its handed-out id only by the
+                // account's plan, which may rename it.
                 let fleet_vault = match self.wanted_fleet_vault(&request.vault) {
-                    Some(fleet_vault) => Ok(fleet_vault),
-                    None => match indexed_as(&read, doc) {
-                        Some(fleet_vault) => Err(fleet_vault),
-                        // The RNG failing is also what fails a seal.
-                        None => Err(keys_pairing::random_id().map_err(|_| VerbError::Unsealable)?),
-                    },
+                    Some(named) if self.may_index_under(&read, &request.vault, doc, named) => {
+                        Ok(named)
+                    }
+                    Some(_) => return Err(IndexVaultError::NotHandedOut),
+                    None => {
+                        // A document a re-key moved a vault off is
+                        // abandoned, not a new vault to mint an id for.
+                        if let Some(moved) = moved_off(&read.view, &doc.0) {
+                            return Err(IndexRefused::DocMovedOff(moved).into());
+                        }
+                        match indexed_as(&read, doc) {
+                            Some(fleet_vault) => Err(ToName::Indexed(fleet_vault)),
+                            None => Err(ToName::HandedOut(
+                                match self.to_index(&request.vault, doc) {
+                                    Some(handed_out) => handed_out,
+                                    // The RNG failing is also what fails a seal.
+                                    None => keys_pairing::random_id()
+                                        .map_err(|_| VerbError::Unsealable)?,
+                                },
+                            )),
+                        }
+                    }
                 };
                 Ok((transport, doc, fleet_vault))
             });
         let (transport, doc, fleet_vault) = match asked {
             Ok((transport, doc, Ok(fleet_vault))) => (transport, doc, fleet_vault),
-            Ok((_, _, Err(to_name))) => {
-                let _ = reply.send(Ok(IndexOutcome::ToName(to_name)));
+            Ok((_, _, Err(ToName::Indexed(fleet_vault)))) => {
+                let _ = reply.send(Ok(IndexOutcome::ToName(fleet_vault)));
+                return;
+            }
+            Ok((_, doc, Err(ToName::HandedOut(fleet_vault)))) => {
+                self.hand_out(&request.vault, doc, fleet_vault, reply);
                 return;
             }
             Err(e) => {
@@ -113,6 +140,68 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
+    /// Gives `fleet_vault` as the id to name `vault` by on `doc`, once the
+    /// state file holds it as the id the vault may be indexed under: an id
+    /// handed out and lost would leave the vault named by an id the core
+    /// counts as having left the account.
+    fn hand_out(
+        &mut self,
+        vault: &VaultId,
+        doc: DocId,
+        fleet_vault: FleetVaultId,
+        reply: IndexReply,
+    ) {
+        if let Some(record) = self
+            .state
+            .vaults
+            .get_mut(vault)
+            .filter(|r| r.doc == Some(doc))
+            && record.to_index != Some(fleet_vault)
+        {
+            record.to_index = Some(fleet_vault);
+            self.state_changed();
+        }
+        let durable = self.made_durable();
+        tokio::spawn(async move {
+            let _ = reply.send(if durable.await {
+                Ok(IndexOutcome::ToName(fleet_vault))
+            } else {
+                Err(VerbError::StateUnwritable.into())
+            });
+        });
+    }
+
+    /// The id this device handed out for `vault` to be named by on `doc`,
+    /// not yet indexed as far as its reads have shown.
+    pub(super) fn to_index(&self, vault: &VaultId, doc: DocId) -> Option<FleetVaultId> {
+        self.state
+            .vaults
+            .get(vault)
+            .filter(|record| record.doc == Some(doc))
+            .and_then(|record| record.to_index)
+    }
+
+    /// Whether `vault`, synced on `doc` and named by `named`, may be indexed
+    /// under that id: the account indexes it (asking again finishes what
+    /// was written, or the plan refuses it), or this device handed it out
+    /// for the vault on that document. Any other id names a vault that left
+    /// the account (a move wrote it off), or isn't the account's: writing a
+    /// first epoch under it would send every device still syncing the vault
+    /// back to publishing on a document a removed device may read. That
+    /// holds even where the account indexes `doc` as another vault (the
+    /// old identity key can sign one there): the plan's refusal would name
+    /// that vault's id, and a client renaming to it would publish there.
+    fn may_index_under(
+        &self,
+        read: &FleetRead,
+        vault: &VaultId,
+        doc: DocId,
+        named: FleetVaultId,
+    ) -> bool {
+        read.view.vaults.iter().any(|v| v.vault_id == named)
+            || self.to_index(vault, doc) == Some(named)
+    }
+
     /// Plans the index from the vault document's `ticket` and the vault's
     /// `keyfile_key`, and writes it.
     pub(super) fn index_ticket(
@@ -135,6 +224,9 @@ impl<B: TransportBinder> Actor<B> {
                 return Err(VerbError::ReleaseInFlight.into());
             }
             let read = self.read_to_move_from(RemovalSet::Nobody)?;
+            if !self.may_index_under(&read, &request.vault, doc, fleet_vault) {
+                return Err(IndexVaultError::NotHandedOut);
+            }
             let me = self.enrolment_in(&read).ok_or(IndexRefused::NotCurrent)?;
             let records = plan_index(
                 &read.view,
@@ -179,18 +271,22 @@ impl<B: TransportBinder> Actor<B> {
             let read = self.read_to_move_from(RemovalSet::Nobody)?;
             // A vault the list names by no id takes no part yet: only one
             // named by its id stops publishing to a document a re-key moves
-            // it off, so it is given its id to name first.
+            // it off, so it is given its id to name first. So is one named
+            // by the id this device handed out, where another device
+            // indexed the document first, under its own.
             let mut indexed: Vec<(VaultId, DocId)> = Vec::new();
             let mut to_name = Vec::new();
             for vault in self.desired.iter().flat_map(|desired| desired.keys()) {
                 let Some(doc) = self.synced_doc(vault) else {
                     continue;
                 };
-                if self.wanted_fleet_vault(vault).is_some() {
-                    if self.named_fleet_vault_on(&read, vault, doc).is_some() {
-                        indexed.push((vault.clone(), doc));
-                    }
-                } else if let Some(fleet_vault) = indexed_as(&read, doc) {
+                let named = self.wanted_fleet_vault(vault);
+                let handed_out = named.is_some() && named == self.to_index(vault, doc);
+                if named.is_some() && self.named_fleet_vault_on(&read, vault, doc).is_some() {
+                    indexed.push((vault.clone(), doc));
+                } else if (named.is_none() || handed_out)
+                    && let Some(fleet_vault) = indexed_as(&read, doc)
+                {
                     to_name.push(IndexedVault {
                         vault: vault.clone(),
                         fleet_vault,

@@ -273,6 +273,27 @@ pub enum SyncPublishStatus {
     /// be asked again, and for good on a successor this device can't open
     /// (it pairs with the account again).
     AwaitingFleetRead,
+    /// The list names this vault by its id in the account, the account's
+    /// latest read, complete, doesn't index that id at all, and it isn't
+    /// the id this device handed out to index the vault under
+    /// (`SyncIndexOutcome::ToName`, until a read shows it indexed): a move
+    /// wrote the vault off (Remove Device or Lost or Stolen, by the user's
+    /// choice or forced by whoever holds the old account identity key), the
+    /// index dropped it, or the id isn't this account's. The document may
+    /// be one a removed device still reads, so nothing more is published
+    /// to it, no ticket for it is given (`share_ticket` refuses
+    /// `NotInFleet`), and indexing it again under that id is refused
+    /// (`SyncIndexRefused::NotHandedOut`). Merging goes on. Tell the user
+    /// the vault left the account, and once they confirm, add it again as
+    /// a new vault (a new document and keyfile, indexed afresh) and stop
+    /// syncing this one. Never clear the vault's id to keep syncing it as
+    /// it is: a vault the list names by no id is outside the account's
+    /// checks, so it would publish to this document again. Derived from
+    /// each read, the list and the id this device handed out (kept in the
+    /// core's state file until a read shows it indexed), never stored
+    /// itself: a read that indexes the id again lifts it, so a read of a fleet document that hasn't all
+    /// arrived yet (just after naming a move, say) can show it for a while.
+    NotIndexed,
 }
 
 /// A peer's copy whose KDF settings wait for the user to adopt or decline.
@@ -532,9 +553,11 @@ pub enum SyncVerbError {
     SequenceExhausted,
     /// The account's latest fleet read, a complete one, names no vault on
     /// this vault's document as the list names it
-    /// ([`SyncVaultWanted::fleet_vault_id`]): name it by the id `take_part`
-    /// gives ([`crate::SyncTakenPart::to_name`]), or, if the account doesn't index
-    /// it, use `remove`.
+    /// ([`SyncVaultWanted::fleet_vault_id`]). From a release: name it by
+    /// the id `take_part` gives ([`crate::SyncTakenPart::to_name`]), or, if
+    /// the account doesn't index it, use `remove`. From `share_ticket`: the
+    /// vault left the account ([`SyncPublishStatus::NotIndexed`]), so its
+    /// document is shared with no one.
     #[error("the fleet document names no vault on this document")]
     NotInFleet,
     /// The account's fleet hasn't been read enough yet (or not since this
@@ -1333,6 +1356,7 @@ impl From<ks::PublishStatus> for SyncPublishStatus {
             ks::PublishStatus::AwaitingSwitchOnCopy => Self::AwaitingSwitchOnCopy,
             ks::PublishStatus::MovedOn => Self::MovedOn,
             ks::PublishStatus::AwaitingFleetRead => Self::AwaitingFleetRead,
+            ks::PublishStatus::NotIndexed => Self::NotIndexed,
         }
     }
 }

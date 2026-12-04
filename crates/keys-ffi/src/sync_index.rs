@@ -5,8 +5,8 @@
 //! first epoch on its document, and this device seals itself the vault's
 //! secrets and says what it holds. It does so only for a vault the list
 //! names by its id in the account: for one it names by none it writes
-//! nothing and gives the id (the same on every device) to keep beside the
-//! vault and name in the list ([`crate::SyncVaultWanted::fleet_vault_id`])
+//! nothing and gives the id (the index's for the vault's document where it
+//! has one, else one this device hands out) to keep beside the vault and name in the list ([`crate::SyncVaultWanted::fleet_vault_id`])
 //! before indexing again. From
 //! then on the vault is the account's: removing this device re-keys it, and
 //! a device letting it go says so ([`SyncService::release_and_remove`]).
@@ -31,10 +31,14 @@
 //! keyfile. Before a removal, a client offers to re-key every indexed vault
 //! this device holds that the removed device may have synced, not only
 //! those `vaults_to_rekey` names. If `take_part` neither returns nor lists
-//! a vault the client keeps an id for, offer to index it again
-//! (user-present): the index may have lost it (a move carried over a read
-//! from before it was indexed). Indexing again keeps the id the list names,
-//! and is refused where the vault isn't the index's to write.
+//! a vault the client keeps an id for, its status says why: a vault the
+//! account no longer indexes reports [`crate::SyncPublishStatus::NotIndexed`]
+//! (a move wrote it off, or carried over a read from before it was
+//! indexed), and indexing it again under that id is refused
+//! ([`SyncIndexRefused::NotHandedOut`]), since a removed device may still
+//! read its document: once the user confirms, re-add it as a new vault.
+//! Indexing again keeps the id the list names where the account still
+//! indexes it, and is refused where the vault isn't the index's to write.
 //!
 //! A vault is indexed only with a keyfile: its secrets carry the keyfile's
 //! key, which is what a device the vault is switched on for opens it with.
@@ -65,21 +69,43 @@ pub enum SyncIndexRefused {
     NotCurrent,
     /// The vault document's ticket isn't its write ticket.
     TicketNotForDocument,
-    /// The account indexes the vault's document as another vault: name the
-    /// vault by that id, or by none.
+    /// The account indexes the vault's document as another vault, and
+    /// doesn't index the id the vault is named by at all: only a vault named
+    /// by the id this device handed out is told this (another device
+    /// indexed the document first). Take part
+    /// ([`SyncService::take_part`]): it gives the index's id to name. Never
+    /// rename a vault to an id from anywhere else, and never one whose
+    /// status is [`crate::SyncPublishStatus::NotIndexed`]: it left the
+    /// account, and renaming it to an id the index holds would publish it
+    /// again where a removed device may read.
     DocIndexedAsAnother { fleet_vault_id: Vec<u8> },
     /// The account indexes the vault on another document: a re-key moved it
     /// on, or the id named is another vault's.
     IndexedElsewhere,
     /// A re-key moved the vault with this id off the vault's document: the
-    /// document is abandoned, not a new vault. Name the vault by this id and
-    /// take its re-key up, or pair it again.
+    /// document is abandoned, not a new vault. Given only for a vault the
+    /// list names by no id, or by the id this device handed out for it
+    /// ([`SyncIndexOutcome::ToName`]): name the vault by this id and take its
+    /// re-key up, or pair it again. A vault named by any other id is never
+    /// told to rename.
     DocMovedOff { fleet_vault_id: Vec<u8> },
     /// A keyfile key sealed to this device for the vault at its current
     /// epoch differs from the one the vault opens with here: its keyfile
     /// changed without a re-key, this device hasn't taken up the keyfile a
     /// re-key sealed it, or a seal is wrong.
     KeyfileDiffers,
+    /// The list names the vault by an id the account doesn't index, and
+    /// this device didn't hand it out for the vault on its document
+    /// ([`SyncIndexOutcome::ToName`]): the vault left the account (a move
+    /// wrote it off, or the index dropped it), or the id isn't this
+    /// account's. Indexing it there would send every device still syncing
+    /// it back to publishing on a document a removed device may read, so
+    /// asking again is refused the same way. Its status is
+    /// [`crate::SyncPublishStatus::NotIndexed`]: tell the user, and once
+    /// they confirm, re-add it as a new vault (a new document and keyfile,
+    /// indexed afresh) and stop syncing this one. Don't clear the id to
+    /// index it again.
+    NotHandedOut,
 }
 
 impl From<IndexRefused> for SyncVerbError {
@@ -109,6 +135,9 @@ impl From<ks::IndexVaultError> for SyncVerbError {
         match error {
             ks::IndexVaultError::Refused(refused) => refused.into(),
             ks::IndexVaultError::Verb(verb) => verb.into(),
+            ks::IndexVaultError::NotHandedOut => Self::IndexRefused {
+                reason: SyncIndexRefused::NotHandedOut,
+            },
         }
     }
 }
@@ -131,10 +160,22 @@ pub enum SyncIndexOutcome {
     /// ([`crate::SyncVaultWanted::fleet_vault_id`]), then call
     /// [`SyncService::index_vault`] again, which writes under it. Only a
     /// vault the list names by its id is indexed, as only that one stops
-    /// publishing to a document a re-key moves it off. The id is given
-    /// before the vault's keyfile is asked for or the index planned, so if
-    /// the next call is refused, drop the name: a named vault holds its
-    /// edits while the account is unread or moving.
+    /// publishing to a document a re-key moves it off. A new id is
+    /// remembered (in the core's state file, for the vault on its document)
+    /// as the one it may be indexed under, and until a read shows it
+    /// indexed the vault publishes as it did unnamed, though it holds its
+    /// edits while the account is unread or moving. The id is given before
+    /// the vault's keyfile is asked for or the index planned, so the next
+    /// call can still be refused ([`SyncVerbError::KeyfileRequired`], say):
+    /// keep the name and ask again once that's seen to, or drop it. Asking
+    /// with no name again gives the same id. Drop it too if the vault's
+    /// document changes before it is indexed (it is paired again): the id
+    /// was handed out for the document before. Refused
+    /// `DocIndexedAsAnother` (another device indexed the document first),
+    /// take part: it gives the index's id to name instead. A vault named by an id the
+    /// account doesn't index and this device didn't hand out is a vault
+    /// that left the account ([`SyncIndexRefused::NotHandedOut`]): its name
+    /// is never dropped.
     ToName { fleet_vault_id: Vec<u8> },
 }
 
@@ -160,8 +201,10 @@ pub struct SyncTakenPart {
     /// and indexing it again is refused the same way: the user's to see to.
     pub keyfile_changed: Vec<String>,
     /// Each vault the account indexes on the document the list syncs it on
-    /// that the list names by no id in the account, with that id. Nothing
-    /// was written for it: name it by that id in the list
+    /// that the list names by no id in the account, or by the id this device
+    /// handed out for it (`SyncIndexOutcome::ToName`) where another device
+    /// indexed the document first, with the index's id. Nothing was written
+    /// for it: name it by that id in the list
     /// ([`crate::SyncVaultWanted::fleet_vault_id`]), then call
     /// [`SyncService::take_part`] again. Only a vault the list names by
     /// its id takes part, as only that one stops publishing to a document
