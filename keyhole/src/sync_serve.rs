@@ -57,6 +57,12 @@
 //! another device says it holds the release, and then deletes the copy (the
 //! vault file, its mirror and `sync.doc`) and ends the run.
 //!
+//! `--unrecorded` acts as a client killed after `--join`, `--switched-on`
+//! or a re-key taken up put the vault on a document, and before it kept
+//! what the verb returned: the run keeps nothing and ends. Every run asks
+//! the core's `doc_of` before its first list, as a client does at launch,
+//! and keeps the document it names where that differs from `sync.doc`.
+//!
 //! Output is one line per event, for scenarios to grep: `serve: …` for what
 //! keyhole did, `activity: …` for the core's activity log, `status: …` and
 //! `node: …`, `account: …`, `fleet: …` (the vault in the account's index)
@@ -158,6 +164,20 @@ pub struct Serve {
     /// Switch the vault on for the device whose directory this is, once
     /// the fleet lists it and this device has taken its part.
     pub switch_on: Option<PathBuf>,
+    /// What the run does with a document a verb put the vault on.
+    pub recording: Recording,
+}
+
+/// What a run does with the document a verb (`--join`, `--switched-on`, a
+/// re-key taken up) put the vault on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recording {
+    /// Keep it in `sync.doc` and name it in the list, as a client does.
+    Keep,
+    /// Keep nothing and end the run, as a client killed after the verb and
+    /// before it recorded what the verb returned. The next run finds the
+    /// document with the core's `doc_of`.
+    Lose,
 }
 
 pub async fn run(serve: Serve) -> Result<()> {
@@ -196,11 +216,7 @@ pub async fn run(serve: Serve) -> Result<()> {
     }
 
     let doc_file = device.join(DOC_FILE);
-    let stored = if doc_file.exists() {
-        Some(unhex(fs::read_to_string(&doc_file)?.trim())?)
-    } else {
-        None
-    };
+    let stored = stored_doc(&service, &doc_file).await?;
     match (&serve.doc, stored) {
         (DocSource::Stored { establish }, Some(doc)) => {
             service
@@ -213,7 +229,11 @@ pub async fn run(serve: Serve) -> Result<()> {
             }
         }
         (DocSource::Stored { .. }, None) => bail!("no document yet: pass --create or --join"),
-        (DocSource::SwitchedOn, None) => take_up_switch_on(&serve, &service, &keys).await?,
+        (DocSource::SwitchedOn, None) => {
+            if !take_up_switch_on(&serve, &service, &keys).await? {
+                return end_unrecorded(&service).await;
+            }
+        }
         (DocSource::Create(_) | DocSource::Join(_) | DocSource::SwitchedOn, Some(_)) => {
             bail!("the device already has a document for the vault")
         }
@@ -230,6 +250,9 @@ pub async fn run(serve: Serve) -> Result<()> {
             service.set_desired(Vec::new()).await?;
             let ticket = wait_for_file(ticket_file).await?;
             let doc = service.join(VAULT_ID.to_owned(), ticket).await?;
+            if serve.recording == Recording::Lose {
+                return end_unrecorded(&service).await;
+            }
             write_whole(&doc_file, hex(&doc).as_bytes())?;
             println!("serve: doc {}", hex(&doc));
         }
@@ -250,6 +273,36 @@ pub async fn run(serve: Serve) -> Result<()> {
     service.shutdown().await;
     println!("serve: stopped");
     result
+}
+
+/// The vault's document as `doc_file` keeps it, or as the core's `doc_of`
+/// names it where that differs, kept now: asked before any list, as a
+/// client asks at launch, so a run that ended before keeping what a verb
+/// returned keeps it.
+async fn stored_doc(service: &SyncService, doc_file: &Path) -> Result<Option<Vec<u8>>> {
+    let kept = if doc_file.exists() {
+        Some(unhex(fs::read_to_string(doc_file)?.trim())?)
+    } else {
+        None
+    };
+    Ok(match service.doc_of(VAULT_ID.to_owned()).await? {
+        Some(doc) if kept.as_ref() != Some(&doc) => {
+            write_whole(doc_file, hex(&doc).as_bytes())?;
+            println!("serve: doc recovered {}", hex(&doc));
+            Some(doc)
+        }
+        _ => kept,
+    })
+}
+
+/// Ends the run as a client killed before it recorded the document a verb
+/// returned; the core had its own record of it on disk before the verb
+/// returned.
+async fn end_unrecorded(service: &SyncService) -> Result<()> {
+    println!("serve: doc not recorded");
+    service.shutdown().await;
+    println!("serve: stopped");
+    Ok(())
 }
 
 /// The run's loop: follow the lock file, save what the engine owes its
@@ -298,15 +351,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
             adopt_unasked(serve, service).await?;
         }
         if let Some(open) = &session {
-            let held = open
-                .engine
-                .entries_with_parked_conflict()
-                .map_err(|e| anyhow::anyhow!("entries_with_parked_conflict: {e:?}"))?
-                .len();
-            if last_held != Some(held) {
-                println!("serve: held {held}");
-                last_held = Some(held);
-            }
+            report_held(open, &mut last_held)?;
         }
         // A device takes its part again after naming a move.
         if sync_succession::take_up_move(service, &serve.device).await? {
@@ -321,7 +366,10 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         if !moved_on {
             rekey_settled = false;
         } else if session.is_some() && !rekey_settled {
-            rekey_settled = take_up_rekey(serve, service, keys, &mut session).await?;
+            match take_up_rekey(serve, service, keys, &mut session).await? {
+                RekeyStep::Unrecorded => break,
+                step => rekey_settled = step == RekeyStep::Settled,
+            }
             took_part = false;
         }
         if session.is_some()
@@ -352,6 +400,21 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     if let Some(open) = session {
         service.detach_engine(VAULT_ID.to_owned())?;
         open.finish().await?;
+    }
+    Ok(())
+}
+
+/// Prints how many entries hold a parked conflict, when it changed since
+/// `last`.
+fn report_held(open: &Session, last: &mut Option<usize>) -> Result<()> {
+    let held = open
+        .engine
+        .entries_with_parked_conflict()
+        .map_err(|e| anyhow::anyhow!("entries_with_parked_conflict: {e:?}"))?
+        .len();
+    if *last != Some(held) {
+        println!("serve: held {held}");
+        *last = Some(held);
     }
     Ok(())
 }
@@ -559,29 +622,43 @@ async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
     }
 }
 
+/// Where taking up a re-key left the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RekeyStep {
+    /// Taken up or refused: nothing more to do until the account moves the
+    /// vault again.
+    Settled,
+    /// The core asks to be asked again.
+    AskAgain,
+    /// Taken up and, with `--unrecorded`, its document kept nowhere: the
+    /// run ends.
+    Unrecorded,
+}
+
 /// Takes up a re-key of the vault, as a client does once its status says
 /// the account moved it: opens the new keyfile sealed to this device,
 /// changes the vault to it (the engine detached first, so nothing is saved
 /// under the old keyfile after) and keeps it at `--keyfile`, then joins
 /// the new document and keeps and names it. The session is closed by the
-/// re-key and reopened by the next pass under the new keyfile. Says whether
-/// it's settled: not while the core asks to be asked again.
+/// re-key and reopened by the next pass under the new keyfile.
 async fn take_up_rekey(
     serve: &Serve,
     service: &SyncService,
     keys: &Keys,
     session: &mut Option<Session>,
-) -> Result<bool> {
+) -> Result<RekeyStep> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
     let keyfile = match service
         .rekeyed_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key))
         .await
     {
         Ok(keyfile) => keyfile,
-        Err(SyncVerbError::FleetUnread | SyncVerbError::MoveInFlight) => return Ok(false),
+        Err(SyncVerbError::FleetUnread | SyncVerbError::MoveInFlight) => {
+            return Ok(RekeyStep::AskAgain);
+        }
         Err(error) => {
             println!("serve: re-key refused ({error:?})");
-            return Ok(true);
+            return Ok(RekeyStep::Settled);
         }
     };
     // Nothing more goes to the document the account moved the vault off, a
@@ -599,13 +676,17 @@ async fn take_up_rekey(
         println!("serve: vault changed to the re-key's keyfile");
     }
     match service.take_up_rekey(VAULT_ID.to_owned(), my_key).await {
+        Ok(_) if serve.recording == Recording::Lose => {
+            println!("serve: doc not recorded");
+            Ok(RekeyStep::Unrecorded)
+        }
         Ok(doc) => {
             write_whole(&serve.device.join(DOC_FILE), hex(&doc).as_bytes())?;
             service
                 .set_desired(vec![wanted(Some(doc.clone()), named(&serve.device)?)])
                 .await?;
             println!("serve: took up re-key doc {}", hex(&doc));
-            Ok(true)
+            Ok(RekeyStep::Settled)
         }
         Err(
             SyncVerbError::FleetUnread
@@ -613,10 +694,10 @@ async fn take_up_rekey(
             | SyncVerbError::KeyUnavailable
             | SyncVerbError::PairingInFlight
             | SyncVerbError::NodeUnavailable { .. },
-        ) => Ok(false),
+        ) => Ok(RekeyStep::AskAgain),
         Err(error) => {
             println!("serve: taking up the re-key refused ({error:?})");
-            Ok(true)
+            Ok(RekeyStep::Settled)
         }
     }
 }
@@ -680,8 +761,9 @@ async fn switch_on(serve: &Serve, service: &SyncService) -> Result<bool> {
 /// does once the app is unlocked: names it by its id in the account with no
 /// document yet, opens the keyfile sealed to this device, changes this
 /// device's own copy to it and keeps it at `--keyfile`, then joins the
-/// vault's document and keeps and names it. A refusal ends the run.
-async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) -> Result<()> {
+/// vault's document and keeps and names it. A refusal ends the run. Says
+/// whether it kept the document: not with `--unrecorded`.
+async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) -> Result<bool> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let retry = |error: &SyncVerbError| {
@@ -740,12 +822,15 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
             Err(error) => bail!("taking up the switch-on refused ({error:?})"),
         }
     };
+    if serve.recording == Recording::Lose {
+        return Ok(false);
+    }
     write_whole(&serve.device.join(DOC_FILE), hex(&doc).as_bytes())?;
     service
         .set_desired(vec![wanted(Some(doc.clone()), Some(fleet_vault))])
         .await?;
     println!("serve: took up switch-on doc {}", hex(&doc));
-    Ok(())
+    Ok(true)
 }
 
 /// Keeps `fleet_vault` as the vault's id in the account and names it in the

@@ -120,6 +120,9 @@ async fn a_vault_switched_on_for_another_device_is_taken_up_there() {
         once_read(|| p.b.service.take_up_switch_on(b_takes_up(&p, &v))).await,
         Ok(doc)
     );
+    // Until the client records it, the core names the document the
+    // take-up put the vault on (b's list names none).
+    assert_eq!(p.b.service.doc_of(v.clone()).await, Ok(Some(doc)));
     // Taken up, there's nothing more to take up.
     assert_eq!(
         once_read(|| p.b.service.take_up_switch_on(b_takes_up(&p, &v))).await,
@@ -348,6 +351,9 @@ async fn a_rekey_taken_up_before_a_copy_merged_still_waits_for_one() {
         once_read(|| p.b.service.take_up_rekey(rekeyed())).await,
         Ok(moved)
     );
+    // b's list still names the document the vault moved off; the core
+    // names the one the take-up put it on.
+    assert_eq!(p.b.service.doc_of(v.clone()).await, Ok(Some(moved)));
     naming(&p.b, &v, moved, fleet_vault).await;
     until("b to read the new document indexed", || {
         indexed(&p.b, fleet_vault).is_some_and(|vault| DocId(vault.doc_id) == moved)

@@ -390,7 +390,8 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Creates a document for `vault` and starts syncing it; the client
     /// records the id it returns in its registry. A document this device
-    /// created publishes at once.
+    /// created publishes at once. It returns once the core has written its
+    /// own record of the document, as [`Self::join`] does.
     ///
     /// # Errors
     /// [`VerbError`].
@@ -400,7 +401,11 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Joins the document a ticket describes for `vault`; the client records
     /// the id it returns. Nothing is published to a joined document until a
-    /// copy from another device has merged.
+    /// copy from another device has merged. It returns once the core has
+    /// written its own record of the document, so a client killed before it
+    /// recorded the id finds it with [`Self::doc_of`]; should that write
+    /// fail, it still returns the id, and the node's status says so
+    /// ([`crate::NodeProblem::StateFileUnwritable`]) until a retry lands.
     ///
     /// # Errors
     /// [`VerbError`].
@@ -618,7 +623,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// records the document it returns, as for [`Self::join`], then calls
     /// [`Self::take_part`]. Asked again after the vault switched, it is
     /// refused [`RekeyRefused::NotMovedOn`]: there is nothing left to take
-    /// up.
+    /// up. As for [`Self::join`], a client that lost the document it
+    /// returns finds it with [`Self::doc_of`].
     ///
     /// # Errors
     /// [`VerbError::Rekey`] (as for [`Self::rekeyed_keyfile`], and
@@ -719,7 +725,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// ([`crate::switch`]): once the key provider gives the key
     /// [`Self::switched_on_keyfile`] gives, joins the vault's document with
     /// the ticket sealed to this device beside it. The client records the
-    /// document it returns, as for [`Self::join`], then calls
+    /// document it returns, as for [`Self::join`] (one it lost, it finds
+    /// with [`Self::doc_of`]), then calls
     /// [`Self::take_part`]. Asked again once the vault syncs, it is refused
     /// [`TakeUpRefused::AlreadySynced`]: there is nothing left to take up.
     ///
@@ -886,6 +893,42 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError`].
     pub async fn orphaned_docs(&self) -> Result<Vec<DocId>, VerbError> {
         self.ask(|reply| Input::Orphans { reply }).await
+    }
+
+    /// The document the core keeps `vault` on, from its own record: where
+    /// [`Self::create_doc`], [`Self::join`], [`Self::take_up_rekey`] or
+    /// [`Self::take_up_switch_on`] put it, on disk before the verb returned
+    /// (unless the state file couldn't be written, which the node's status
+    /// says: [`crate::NodeProblem::StateFileUnwritable`]). `None` where the
+    /// core keeps the vault on no document: it has no record of one (none
+    /// yet, or its state file was missing or set aside as malformed), or
+    /// it is letting the vault go.
+    ///
+    /// It waits until the core's state file is read, as the client's list
+    /// does, then answers from the record as it stands once everything
+    /// asked before it is handled; a create, join or take-up still in
+    /// flight is in it only once its pairing has landed. A client asks at
+    /// launch, before its first [`Self::set_desired`], for each vault it
+    /// keeps: where the answer names a document other than the one the
+    /// client recorded (it was killed before recording what such a verb
+    /// returned), it records this one; `None` changes nothing. Asked only
+    /// after a list naming another document, it would name that one, since
+    /// a list that names a document moves the vault to it; so no list is
+    /// sent while one of those verbs is in flight, and the next names what
+    /// it returned. A client asks it too when a repeat of such a verb is
+    /// refused as already done ([`crate::RekeyRefused::NotMovedOn`],
+    /// [`crate::TakeUpRefused::AlreadySynced`]). Where the state file
+    /// couldn't be written, the record on disk can be older than what the
+    /// client recorded: a relaunch then answers the document a re-key moved
+    /// the vault off, and the client takes the re-key up again.
+    ///
+    /// A document's full id is enough to ask a peer for the document: keep
+    /// it out of logs.
+    ///
+    /// # Errors
+    /// [`VerbError::ShutDown`].
+    pub async fn doc_of(&self, vault: VaultId) -> Result<Option<DocId>, VerbError> {
+        self.ask(|reply| Input::DocOf { vault, reply }).await
     }
 
     /// `vault`'s status. Cheap; never waits on the core.

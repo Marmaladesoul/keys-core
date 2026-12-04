@@ -63,6 +63,53 @@ async fn two_devices_pair_and_converge() {
     assert!(b.status(&v).problems.is_empty(), "{:?}", b.status(&v));
 }
 
+/// A client killed between `join` and recording the document it returned
+/// finds the document with `doc_of` once relaunched: `join` returns only
+/// once the core's record of it is on disk, and `doc_of` answers before
+/// any list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joined_document_the_client_never_recorded_is_found_after_a_relaunch() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let (a, b) = (Peer::start(&net, &da), Peer::start(&net, &db));
+    for p in [&a, &b] {
+        p.service.set_roster(account.roster(&[&da, &db]));
+        p.service.set_desired(Vec::new()).await.expect("desired");
+    }
+    let v = vault("v");
+    let doc = a.service.create_doc(v.clone()).await.expect("create");
+    let ticket = a.service.share_ticket(v.clone()).await.expect("ticket");
+    assert_eq!(b.service.join(v.clone(), ticket).await, Ok(doc));
+    // On disk as it returns, with nothing more asked of the core.
+    let Loaded::Read(state) = load(&b.state_dir()) else {
+        panic!("b's state file");
+    };
+    assert_eq!(state.vaults.get(&v).and_then(|r| r.doc), Some(doc));
+    assert_eq!(b.service.doc_of(v.clone()).await, Ok(Some(doc)));
+
+    // Relaunched without recording it: asked before any list.
+    b.service.shutdown().await;
+    let b = b.relaunch();
+    b.service.set_roster(account.roster(&[&da, &db]));
+    assert_eq!(b.service.doc_of(v.clone()).await, Ok(Some(doc)));
+    b.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    b.running(&v).await;
+
+    // A vault being let go of is kept on no document, though its record
+    // stays until the document goes (the node is down, so it can't yet).
+    b.service.hint(SyncHint::AppBackground);
+    until("the vault to wait", || {
+        matches!(b.status(&v).phase, Phase::Waiting { .. })
+    })
+    .await;
+    assert_eq!(b.service.remove(v.clone()).await, Ok(Removal::Pending));
+    assert_eq!(b.service.doc_of(v.clone()).await, Ok(None));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn off_leaves_the_doc_and_on_reopens_it() {
     let net = FakeNet::default();
