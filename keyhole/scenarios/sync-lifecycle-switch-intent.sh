@@ -20,8 +20,8 @@
 #
 # The user then adds the vault back on B, from the copy kept aside. As a
 # client does, B first writes its own switch-on over A's switch-off, then
-# takes the vault up again and takes its part, and keeps the vault though
-# A's switch-off still stands: the latest switch for B is its own on.
+# takes the vault up again and takes its part, and keeps the vault: its
+# own switch-on outranks A's switch-off, as the latest switch for B.
 #
 # Across a close and reopen: A, in a fresh process with its mirror gone,
 # reads B's switch-on and both devices holding the vault from the fleet

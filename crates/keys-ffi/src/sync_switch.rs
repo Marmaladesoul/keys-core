@@ -333,12 +333,21 @@ impl SyncService {
             .collect())
     }
 
-    /// Lets the vault `vault_id` go as another device asked, once a device
-    /// other than the one that asked, and not switched off itself, holds
+    /// Lets the vault `vault_id` go as another device asked, once another
+    /// device (the one that asked or not), not switched off itself, holds
     /// `present_head` (the content hash of this device's present copy, as
     /// for `last_copy`). As [`SyncService::release_and_remove`] otherwise.
-    /// Once it returns `Done`, keep the vault's copy out of sync: move it
-    /// to the Trash, never delete it.
+    ///
+    /// Once it returns `Done`, keep the vault's copy out of sync but
+    /// recoverable, together with the keyfile it opens with, until the user
+    /// discards it: never delete it, never put the keyfile beside it, and
+    /// never re-key it to open with the password alone (a later re-key or
+    /// write-off leaves nothing else that opens it). On a desktop with a
+    /// system Trash (macOS, Windows' Recycle Bin, the freedesktop Trash),
+    /// move the file to the Trash and keep the keyfile until the file is
+    /// gone from it; on a mobile client with no Trash it can reach, keep
+    /// both in app-private storage on a list of vaults removed from sync
+    /// until the user discards them, with no expiry.
     ///
     /// # Errors
     /// [`SyncVerbError::SwitchOffRefused`] with the reason (keep syncing);

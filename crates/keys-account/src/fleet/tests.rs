@@ -3244,6 +3244,12 @@ mod vault_secrets {
                 switched_off(&fleet, racing.clone()),
                 Some(LastCopy::OnlyHere)
             );
+            // Nor does he count where alice's user decides to let it go.
+            let read = fleet.read(racing.clone());
+            assert_eq!(
+                read.view.vaults[0].last_copy(&read.view.devices, &alice, &PRESENT),
+                LastCopy::OnlyHere
+            );
             // Carol holds it up to date: she vouches in his place.
             racing.push(fleet.own(&carol, 23, &up_to_date));
             let report = switched_off(&fleet, racing).expect("switched off");

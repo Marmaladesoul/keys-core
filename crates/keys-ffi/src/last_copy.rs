@@ -125,9 +125,10 @@ impl FleetCopies {
     /// Where vault `vault_id`'s copies are, apart from this device's (`me`,
     /// its device id), judged against `present_head`: the content hash of
     /// this device's present copy of the vault, the vault file's bytes as
-    /// its own head names them (or would, published now). Read it fresh
-    /// when sync is about to be switched off here, and again after Check
-    /// now.
+    /// its own head names them (or would, published now). A member whose
+    /// latest switch intent says off isn't counted, as it may be letting
+    /// the vault go too. Read it fresh when sync is about to be switched off
+    /// here, and again after Check now.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`];

@@ -12,20 +12,22 @@
 //! only once its released holding reaches this device's fleet document, so
 //! read the fleet afresh right before asking.
 //!
+//! A member whose latest switch intent says off ([`super::SwitchIntent`])
+//! isn't counted: it may be letting the vault go at the same moment, so two
+//! devices letting go together can't each count the other.
+//!
 //! Every fact is the other device's own word: a compromised current device
 //! can claim to be up to date. That is accepted where the user decides, at
 //! the device letting go.
 //!
-//! A device told by another to switch a vault off ([`super::SwitchIntent`])
-//! acts with no one there to decide, so its guard
-//! ([`FleetVault::switched_off_copies`]) is stricter: a device switched off
-//! itself doesn't count, as it may be letting go at the same moment. The
-//! intent's writer does: a lone custodian holding the vault besides the
+//! A device told by another to switch a vault off acts with no one there to
+//! decide, on the same facts ([`FleetVault::switched_off_copies`]). The
+//! intent's writer counts: a lone custodian holding the vault besides the
 //! device it switches off must be able to vouch, and a compromised device
 //! could enrol another to vouch for it anyway (one stolen current device
-//! can drive switch-offs; the copy the client keeps out of sync is the
-//! backstop, KNOWN-SECURITY-LIMITATIONS.md §5). The writer checks
-//! first that its switch-off leaves some device holding the vault
+//! can drive switch-offs; the copy the client keeps recoverable, with its
+//! keyfile, is the backstop, KNOWN-SECURITY-LIMITATIONS.md §5). The
+//! writer checks first that its switch-off leaves some device holding the vault
 //! ([`FleetVault::leaves_a_holder`]), counting switch-offs already written
 //! as carried out. Neither keeps state: both read the fleet as it stands.
 //! A removal carries an intent into the new fleet document signed by the
@@ -86,7 +88,8 @@ impl FleetVault {
     /// state, judged against `present_head`, the content hash of this
     /// device's present copy (the copy its own head names, or would name
     /// now), with when it was last seen from `devices`, the current
-    /// devices.
+    /// devices. A member whose latest switch intent says off isn't
+    /// counted: it may be letting the vault go at the same time.
     #[must_use]
     pub fn last_copy(
         &self,
@@ -94,51 +97,8 @@ impl FleetVault {
         me: &DeviceId,
         present_head: &HeadHash,
     ) -> LastCopy {
-        self.copies_except(devices, me, present_head, |device| device == me)
-    }
-
-    /// Where the vault's copies are for this device (`me`) to act on a
-    /// switch-off another device wrote for it, if the latest switch intent
-    /// for it says off and another device wrote it; else `None` (this
-    /// device's own switch-off is its release's to act on, there and then).
-    /// As [`Self::last_copy`], but not counting any device switched off
-    /// itself, which may be letting go at the same time. Act only if
-    /// [`LastCopy::up_to_date_elsewhere`].
-    #[must_use]
-    pub fn switched_off_copies(
-        &self,
-        devices: &[FleetDevice],
-        me: &DeviceId,
-        present_head: &HeadHash,
-    ) -> Option<LastCopy> {
-        self.switched_off_by_another(me)?;
-        Some(self.copies_except(devices, me, present_head, |device| {
-            device == me || self.switched_off_for(device)
-        }))
-    }
-
-    /// Whether switching the vault off for `device` leaves a member that
-    /// holds its current epoch's copy: one other than `device`, not
-    /// switched off itself (an intent already written counts, carried out
-    /// or not).
-    #[must_use]
-    pub fn leaves_a_holder(&self, device: &DeviceId) -> bool {
-        self.copies_held(|other| other == device || self.switched_off_for(other))
-            .next()
-            .is_some()
-    }
-
-    /// Each other member's copy, as [`Self::last_copy`] reports it, for the
-    /// members `skip` doesn't name.
-    fn copies_except(
-        &self,
-        devices: &[FleetDevice],
-        me: &DeviceId,
-        present_head: &HeadHash,
-        skip: impl Fn(&DeviceId) -> bool,
-    ) -> LastCopy {
         let copies: Vec<OtherCopy> = self
-            .copies_held(skip)
+            .copies_held(|device| device == me || self.switched_off_for(device))
             .map(|(device_id, holding, ready)| {
                 let state = if ready {
                     let has_present = holding.own_head.as_ref() == Some(present_head)
@@ -171,6 +131,34 @@ impl FleetVault {
         } else {
             LastCopy::Elsewhere(copies)
         }
+    }
+
+    /// Where the vault's copies are for this device (`me`) to act on a
+    /// switch-off another device wrote for it, if the latest switch intent
+    /// for it says off and another device wrote it; else `None` (this
+    /// device's own switch-off is its release's to act on, there and then).
+    /// As [`Self::last_copy`]. Act only if
+    /// [`LastCopy::up_to_date_elsewhere`].
+    #[must_use]
+    pub fn switched_off_copies(
+        &self,
+        devices: &[FleetDevice],
+        me: &DeviceId,
+        present_head: &HeadHash,
+    ) -> Option<LastCopy> {
+        self.switched_off_by_another(me)?;
+        Some(self.last_copy(devices, me, present_head))
+    }
+
+    /// Whether switching the vault off for `device` leaves a member that
+    /// holds its current epoch's copy: one other than `device`, not
+    /// switched off itself (an intent already written counts, carried out
+    /// or not).
+    #[must_use]
+    pub fn leaves_a_holder(&self, device: &DeviceId) -> bool {
+        self.copies_held(|other| other == device || self.switched_off_for(other))
+            .next()
+            .is_some()
     }
 
     /// Each member `skip` doesn't name that holds the current epoch's copy,

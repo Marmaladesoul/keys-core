@@ -41,8 +41,17 @@
 //! ([`crate::SyncService::release_switched_off`]) once another device, not
 //! itself switched off, says it holds this device's present copy (the
 //! intent's writer among them, so a lone custodian can switch off the one
-//! other holder). The client then keeps its copy out of sync; the core asks
-//! no more of it.
+//! other holder). The core asks no more of it, and the client then keeps
+//! the copy **out of sync but recoverable**, together with the key material
+//! it needs to open (its keyfile), until the user discards it: never with
+//! the keyfile beside the file, and never re-keyed to open with the
+//! password alone. The vault may later be re-keyed or written off, after
+//! which nothing in the account can open that copy again. On a desktop
+//! with a system Trash (macOS, Windows' Recycle Bin, the freedesktop
+//! Trash) the file goes to the Trash and the keyfile is kept until the
+//! file is gone from it; on a mobile client with no Trash it can reach, a
+//! list of vaults removed from sync in app-private storage keeps both until
+//! the user discards them, with no expiry.
 //!
 //! **Taking it up** is the member's half, done once the app is unlocked,
 //! in the steps a re-key is taken up in ([`crate::rekey`]):

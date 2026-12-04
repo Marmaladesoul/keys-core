@@ -79,7 +79,7 @@
 //! own copy's head, printing each new refusal (`serve: switch-off waits
 //! (…)`) and asking again on later ticks. Once it's let go, it keeps the
 //! copy out of sync, moved aside to `<vault>.switched-off` (where a client
-//! moves it to the Trash), drops the mirror and the ids it kept, and ends
+//! keeps it recoverable, with its keyfile, until the user discards it), drops the mirror and the ids it kept, and ends
 //! the run.
 //!
 //! `--unrecorded` acts as a client killed after `--join`, `--switched-on`
@@ -1356,7 +1356,8 @@ enum CopyFate {
     /// Deleted, as the user here asked.
     Deleted,
     /// Kept out of sync, as another device asked: moved aside to
-    /// `<vault>.switched-off`, where a client moves it to the Trash.
+    /// `<vault>.switched-off`, where a client keeps it recoverable, with
+    /// its keyfile, until the user discards it.
     KeptAside,
 }
 

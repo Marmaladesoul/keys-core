@@ -515,7 +515,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// such device answered in time) the released holding stands and
     /// [`Self::switched_off`] leaves the vault out until this device takes
     /// its part again; don't ask again on every read meanwhile. Once it returns `Ok`, keep
-    /// the vault's copy out of sync; the core asks no more of it.
+    /// the vault's copy out of sync but recoverable, with its keyfile, until
+    /// the user discards it ([`crate::switch`]); the core asks no more of
+    /// it.
     ///
     /// # Errors
     /// [`VerbError::SwitchOff`] ([`SwitchOffRefused::NotSwitchedOff`],
