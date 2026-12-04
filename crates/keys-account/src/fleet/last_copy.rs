@@ -66,7 +66,8 @@ pub struct OtherCopy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LastCopy {
     /// No other device holds the vault's current copy: stopping here would
-    /// lose the vault.
+    /// lose the vault. A device switched off isn't counted though it may
+    /// still hold a copy; switching it on again counts it once more.
     OnlyHere,
     /// Each other device that holds it, in ascending order of device id.
     Elsewhere(Vec<OtherCopy>),

@@ -51,7 +51,11 @@
 //! Trash) the file goes to the Trash and the keyfile is kept until the
 //! file is gone from it; on a mobile client with no Trash it can reach, a
 //! list of vaults removed from sync in app-private storage keeps both until
-//! the user discards them, with no expiry.
+//! the user discards them, with no expiry. The keyfile is kept for that
+//! copy, not for the vault: taking the vault up again later (a switch-on
+//! after a re-key gives a new keyfile) mustn't replace it. Until the user
+//! discards it, the device keeps an openable copy of the vault as it was,
+//! though it no longer syncs it.
 //!
 //! **Taking it up** is the member's half, done once the app is unlocked,
 //! in the steps a re-key is taken up in ([`crate::rekey`]):

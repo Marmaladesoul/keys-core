@@ -8,7 +8,8 @@
 //! switching off can go ahead without asking; otherwise the client shows
 //! the facts and the user decides (Check now · Switch Off Anyway · Cancel).
 //! A vault no other device holds is [`FleetLastCopy::OnlyHere`]: the switch
-//! stays off-limits, and deleting the vault is a different act.
+//! stays off-limits, and deleting the vault is a different act. A device
+//! switched off isn't counted, as it may be letting the vault go too.
 //!
 //! Every fact is the other device's own word, from its holding statement:
 //! an honest device's word is true, but a current device can claim to be up
@@ -76,7 +77,9 @@ pub struct FleetOtherCopy {
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
 pub enum FleetLastCopy {
     /// No other device holds the vault's current copy: switching sync off
-    /// here would lose the vault.
+    /// here would lose the vault. A device switched off isn't counted
+    /// though it may still hold a copy; switching it on again counts it
+    /// once more.
     OnlyHere,
     /// Each other device that holds it, in ascending order of device id;
     /// `up_to_date_elsewhere` if one of them is up to date, so switching

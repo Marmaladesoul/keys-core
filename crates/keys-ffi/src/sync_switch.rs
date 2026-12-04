@@ -347,7 +347,9 @@ impl SyncService {
     /// move the file to the Trash and keep the keyfile until the file is
     /// gone from it; on a mobile client with no Trash it can reach, keep
     /// both in app-private storage on a list of vaults removed from sync
-    /// until the user discards them, with no expiry.
+    /// until the user discards them, with no expiry. Keep the keyfile for
+    /// that copy, not for the vault: taking the vault up again later (a
+    /// switch-on after a re-key gives a new keyfile) mustn't replace it.
     ///
     /// # Errors
     /// [`SyncVerbError::SwitchOffRefused`] with the reason (keep syncing);
