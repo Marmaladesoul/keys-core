@@ -1491,6 +1491,17 @@ async fn a_written_off_vault_publishes_nothing_more_to_its_document() {
             Err(VerbError::NotInFleet)
         );
     }
+    // Indexing it again under its id would sign it a first epoch on the
+    // old document, sending both back to publishing there.
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(IndexVault {
+            vault: v.clone(),
+            account: Arc::clone(&new_account),
+            vault_key: p.da.vault_key(),
+        }))
+        .await,
+        Err(IndexVaultError::NotHandedOut)
+    );
     let engine_a = p.a.unlock(&v).await;
     engine_a.save(b"after the write-off");
     tokio::time::sleep(SETTLE).await;

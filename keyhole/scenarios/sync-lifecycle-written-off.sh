@@ -16,6 +16,11 @@
 # still syncs it, named by its id in the account, and reports it not
 # indexed rather than publishing to its old document.
 #
+# A then asks to index the vault again under the id it keeps: that would
+# sign it a first epoch on the old document and send A and B back to
+# publishing there, so it is refused (the id isn't one A handed out), and
+# A and B still report the vault not indexed.
+#
 # Across fresh processes (mirrors gone): B saves an edit and C comes back
 # online on the old document. The two meet there, but B publishes nothing:
 # C never gets B's edit.
@@ -100,6 +105,21 @@ for dir in "$A" "$B"; do
         || { echo "FAIL: $dir moved off the vault's document"; exit 1; }
 done
 echo "ok: A wrote the vault off, and A and B report it not indexed"
+
+# ── A asks to index the vault again: refused ────────────────────────────────
+serve a "$A" "$VA" --index-vault
+serve b "$B" "$VB"
+await a "^serve: indexing refused \(IndexRefused \{ reason: NotHandedOut \}\)$"
+for who in a b; do
+    await "$who" "^fleet: unindexed$"
+    await "$who" "publish=NotIndexed"
+done
+stop a
+stop b
+for who in a b; do
+    never "$who" "^fleet: indexed"
+done
+echo "ok: indexing the written-off vault again is refused, and it stays not indexed"
 
 # ── fresh: B's edit never reaches C on the old document ─────────────────────
 rm -rf "$VB.mirror" "$VC.mirror"

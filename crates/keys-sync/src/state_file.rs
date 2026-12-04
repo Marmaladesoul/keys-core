@@ -5,7 +5,9 @@
 //! It holds no secrets, only ids, hashes, sequences and times: per vault,
 //! the file the engine last vouched for, how far a joined document has
 //! proved itself, this device's own head, the last head accepted from each
-//! device, the peers forgotten and when each peer was last seen; the
+//! device, the peers forgotten and when each peer was last seen, and the id
+//! in the account this device handed out for the vault to be named by
+//! before it is indexed; the
 //! removals not yet finished; and, for the account's fleet document, this
 //! device's last sequence there, the entries its last read kept and the
 //! fleet epoch it accepted (so a successor can't lead it back). Those
@@ -40,10 +42,11 @@
 //! vault count (u32), then per vault, ascending by id:
 //!   id length (u8, 1..=128) | id (UTF-8)
 //!   flags (u8): 1 document, 2 vouched, 4 proved, 8 own head,
-//!     16 awaiting a copy (never with proved)
+//!     16 awaiting a copy (never with proved), 32 an id to index under
 //!   [document id (32)]                         if document
 //!   [hash (32) | mtime ms (i64) | size (u64)]  if vouched
 //!   [sequence (u64) | head entry (32) | copy (32)]  if own head
+//!   [id in the account (16)]                   if an id to index under
 //!   accepted count (u16), then (device (32) | sequence (u64)) ascending
 //!   forgotten count (u16), then node (32) ascending
 //!   last-seen count (u16), then (node (32) | ms (u64)) ascending
@@ -56,8 +59,11 @@
 //!   has accepted epoch (u8: 0 or 1) [| accepted epoch (u64)]
 //! ```
 //!
-//! Integers are big-endian. The proof, own head and the four lists belong to
-//! the vault's document, so they are empty when it has none. The fleet
+//! Integers are big-endian. The proof, own head, id to index under and the
+//! four lists belong to the vault's document, so they are empty when it has
+//! none. The id to index under came after version 3's other fields, as a
+//! flag bit a version-3 file never sets, so a file written before it still
+//! parses. The fleet
 //! document is never a vault's.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,7 +71,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use keys_account::fleet::{FleetEntry, MAX_SEALED_BYTES};
+use keys_account::fleet::{FleetEntry, MAX_SEALED_BYTES, VaultId as FleetVaultId};
 use keys_account::statement::MAX_ENTRY_KEY_BYTES;
 
 use crate::engine::{KdfCostId, Vouched};
@@ -98,10 +104,12 @@ const FLAG_VOUCHED: u8 = 2;
 const FLAG_PROVED: u8 = 4;
 const FLAG_OWN_HEAD: u8 = 8;
 const FLAG_AWAITING_COPY: u8 = 16;
+const FLAG_TO_INDEX: u8 = 32;
 const FLAGS_DEFINED: u8 =
-    FLAG_DOC | FLAG_VOUCHED | FLAG_PROVED | FLAG_OWN_HEAD | FLAG_AWAITING_COPY;
+    FLAG_DOC | FLAG_VOUCHED | FLAG_PROVED | FLAG_OWN_HEAD | FLAG_AWAITING_COPY | FLAG_TO_INDEX;
 
 const ID: usize = 32;
+const FLEET_VAULT_ID: usize = std::mem::size_of::<FleetVaultId>();
 const U64: usize = 8;
 const VAULT_ID_MAX_WIRE: usize = 1 + MAX_VAULT_ID_BYTES;
 const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
@@ -109,6 +117,7 @@ const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
     + ID
     + (ID + U64 + U64)
     + (U64 + ID + ID)
+    + FLEET_VAULT_ID
     + 2
     + MAX_ACCEPTED * (ID + U64)
     + 2
@@ -181,6 +190,11 @@ pub struct VaultRecord {
     /// The KDF settings the user declined, per device: its copies with
     /// these settings aren't asked about again. At most [`MAX_ACCEPTED`].
     pub declined: BTreeMap<DeviceId, KdfCostId>,
+    /// The id in the account this device handed out for the vault to be
+    /// named by, on this document, before indexing it: the only id not in
+    /// the account's index that the vault may be indexed under, or named
+    /// by and still publish. Forgotten once a read indexes it.
+    pub to_index: Option<FleetVaultId>,
 }
 
 impl VaultRecord {
@@ -445,6 +459,10 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
     if own_head.is_some() {
         flags |= FLAG_OWN_HEAD;
     }
+    let to_index = record.to_index.filter(|_| has_doc);
+    if to_index.is_some() {
+        flags |= FLAG_TO_INDEX;
+    }
     out.push(flags);
     if let Some(doc) = record.doc {
         out.extend_from_slice(&doc.0);
@@ -458,6 +476,9 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
         out.extend_from_slice(&own.sequence.to_be_bytes());
         out.extend_from_slice(&own.head_entry.0);
         out.extend_from_slice(&own.copy.0);
+    }
+    if let Some(id) = to_index {
+        out.extend_from_slice(&id);
     }
     // A record with no document has none of its document's lists.
     let take = |cap: usize| if has_doc { cap } else { 0 };
@@ -492,7 +513,7 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
         return Err(Malformed);
     }
     let has_doc = flags & FLAG_DOC != 0;
-    if !has_doc && flags & (FLAG_PROVED | FLAG_AWAITING_COPY | FLAG_OWN_HEAD) != 0 {
+    if !has_doc && flags & (FLAG_PROVED | FLAG_AWAITING_COPY | FLAG_OWN_HEAD | FLAG_TO_INDEX) != 0 {
         return Err(Malformed);
     }
     let mut record = VaultRecord::default();
@@ -518,6 +539,9 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
             head_entry: ContentHash(r.array()?),
             copy: ContentHash(r.array()?),
         });
+    }
+    if flags & FLAG_TO_INDEX != 0 {
+        record.to_index = Some(r.array()?);
     }
     let cap = |cap: usize| if has_doc { cap } else { 0 };
     let mut previous = None;
@@ -737,6 +761,7 @@ mod tests {
                 head_entry: ContentHash([3; 32]),
                 copy: ContentHash([2; 32]),
             }),
+            to_index: Some([15; FLEET_VAULT_ID]),
             ..VaultRecord::default()
         };
         record.accepted.insert(DeviceId([4; 32]), 9);
@@ -957,6 +982,13 @@ mod tests {
             Err(Malformed)
         );
 
+        let mut to_index_without_doc = bytes.clone();
+        to_index_without_doc[a_flags] |= FLAG_TO_INDEX;
+        assert_eq!(
+            PersistedState::decode(&to_index_without_doc),
+            Err(Malformed)
+        );
+
         // The same two vaults in the wrong order.
         let mut out_of_order = Vec::new();
         out_of_order.extend_from_slice(MAGIC);
@@ -1021,6 +1053,7 @@ mod tests {
                     head_entry: ContentHash([0; 32]),
                     copy: ContentHash([0; 32]),
                 }),
+                to_index: Some([0; FLEET_VAULT_ID]),
                 ..VaultRecord::default()
             };
             for i in 0..MAX_PEERS {

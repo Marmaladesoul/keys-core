@@ -8,12 +8,14 @@ use common::index::{
     KEYFILE_KEY, index_alone, index_named, index_request, indexed, naming, once_read,
     take_part_request, taken, with_keyfile,
 };
-use common::{FakeNet, SETTLE, also_syncing, pair, syncing, tunables, until, vault, wanted};
+use common::{
+    FakeNet, SETTLE, also_syncing, config, pair, syncing, tunables, until, vault, wanted,
+};
 use keys_account::fleet::{IndexRefused, MemberState, VaultId as FleetVaultId};
 use keys_pairing::AccountKeys;
 use keys_sync::{
-    IndexOutcome, IndexVault, IndexVaultError, IndexedVault, KeyError, TakePart, TakenPart,
-    VaultId, VaultSyncWanted, VerbError,
+    IndexOutcome, IndexVault, IndexVaultError, IndexedVault, KeyError, PublishStatus, TakePart,
+    TakenPart, VaultId, VaultSyncWanted, VerbError,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -131,14 +133,42 @@ async fn indexing_is_refused_where_it_would_mislead() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
-    let fleet_vault: FleetVaultId = [0x33; 16];
-    naming(&p.a, &v, doc, fleet_vault).await;
 
-    // A vault that opens without a keyfile isn't indexed.
+    // A vault named by an id the account doesn't index and this device
+    // didn't hand out left the account, or the id isn't the account's: it
+    // isn't indexed under it, and it publishes nothing.
+    let not_handed_out: FleetVaultId = [0x33; 16];
+    naming(&p.a, &v, doc, not_handed_out).await;
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Err(IndexVaultError::NotHandedOut)
+    );
+    until("the vault not indexed", || {
+        p.a.status(&v).publish == PublishStatus::NotIndexed
+    })
+    .await;
+
+    // Named instead by the id this device hands out, a vault that opens
+    // without a keyfile isn't indexed, but isn't stopped either: it
+    // publishes as it did unnamed.
+    p.a.service
+        .set_desired(vec![wanted(&v, Some(doc))])
+        .await
+        .expect("desired");
+    let Ok(IndexOutcome::ToName(fleet_vault)) =
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
+    else {
+        panic!("an id to name");
+    };
+    naming(&p.a, &v, doc, fleet_vault).await;
     assert_eq!(
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
         Err(IndexVaultError::Verb(VerbError::KeyfileRequired))
     );
+    let engine_a = p.a.unlock(&v).await;
+    engine_a.save(b"named, not indexed");
+    p.a.offers(doc, b"named, not indexed").await;
+    assert_ne!(p.a.status(&v).publish, PublishStatus::NotIndexed);
     with_keyfile(&p);
     // A key store that can't give the keyfile now is asked again; one with
     // no key for the vault needs the user.
@@ -195,6 +225,43 @@ async fn indexing_is_refused_where_it_would_mislead() {
             fleet_vault
         )))
     );
+}
+
+/// The id a vault is given to name is the same each time it's asked for
+/// before the vault is indexed, and is kept across a relaunch: named by
+/// it, the vault is indexed under it, never refused as one that left the
+/// account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_handed_out_is_kept_until_the_vault_is_indexed_under_it() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    with_keyfile(&p);
+    let Ok(IndexOutcome::ToName(given)) =
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
+    else {
+        panic!("an id to name");
+    };
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Ok(IndexOutcome::ToName(given))
+    );
+
+    p.a.service.shutdown().await;
+    let a = p.a.relaunch();
+    a.service
+        .set_account(Some(config(&p.account, &p.key, p.fleet)))
+        .await
+        .expect("account");
+    naming(&a, &v, doc, given).await;
+    let _engine = a.unlock(&v).await;
+    assert_eq!(
+        once_read(|| a.service.index_vault(index_request(&p, &v))).await,
+        Ok(IndexOutcome::Indexed(given))
+    );
+    until("the vault indexed", || indexed(&a, given).is_some()).await;
+    assert_eq!(a.status(&v).publish, PublishStatus::Current);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -274,8 +341,12 @@ async fn a_vault_named_by_its_id_is_found_by_it_beside_another_on_its_document()
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
     with_keyfile(&p);
-    // a names the vault before indexing it: the index keeps that id.
-    let named: FleetVaultId = [0xff; 16];
+    // a names the vault by the id it hands out: the index keeps that id.
+    let Ok(IndexOutcome::ToName(named)) =
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
+    else {
+        panic!("an id to name");
+    };
     naming(&p.a, &v, doc, named).await;
     assert_eq!(
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
@@ -461,9 +532,14 @@ async fn a_vault_renamed_while_its_ticket_is_fetched_is_left_alone() {
             .store(hung, std::sync::atomic::Ordering::SeqCst);
     };
     let other: FleetVaultId = [0xee; 16];
+    let Ok(IndexOutcome::ToName(handed_out)) =
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
+    else {
+        panic!("an id to name");
+    };
 
     // Indexing: the list names the vault by another id meanwhile.
-    naming(&p.a, &v, doc, [0xcc; 16]).await;
+    naming(&p.a, &v, doc, handed_out).await;
     hang(true);
     let indexing = p.a.service.index_vault(index_request(&p, &v));
     let renaming = async {
@@ -481,7 +557,8 @@ async fn a_vault_renamed_while_its_ticket_is_fetched_is_left_alone() {
     assert_eq!(read.view.vaults, Vec::new());
 
     // Taking part: indexed under the id the list names, then renamed.
-    let fleet_vault = other;
+    let fleet_vault = handed_out;
+    naming(&p.a, &v, doc, fleet_vault).await;
     assert_eq!(
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
         Ok(IndexOutcome::Indexed(fleet_vault))

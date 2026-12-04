@@ -5,10 +5,11 @@
 //! the service's read of the fleet lists it: the service makes the new fleet
 //! document and key, writes it, and writes the old document's successor and
 //! tombstone. With `--write-off` it writes off the vault the account
-//! indexes (by the id the device keeps); otherwise none. With `--rekey` it re-keys the vault
-//! the account indexes (by the id the device keeps) under a keyfile minted
-//! for it, for every remaining device; the service makes its new document,
-//! and each remaining device takes the re-key up once it names the move.
+//! indexes (by the id the device keeps); otherwise none. With `--rekey` it
+//! re-keys the vault the account indexes (by the id the device keeps) under
+//! a keyfile minted for it, for every remaining device; the service makes
+//! its new document, and each remaining device takes the re-key up once it
+//! names the move.
 //! Without it, a removed device that may hold a vault the account indexes
 //! gets the removal refused (naming the vaults it would leave open to the
 //! device) and the run ends.

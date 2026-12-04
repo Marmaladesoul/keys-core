@@ -31,7 +31,8 @@
 //! `--index-vault` puts the vault into the account's index through the
 //! core's `index_vault`, with the account's keys (the core takes the
 //! vault's keyfile from the run's key factors, `--keyfile`, and refuses a
-//! vault without one), and keeps the id it returns. At each unlock, a run
+//! vault without one), and keeps the id it returns; a refusal is printed
+//! (`serve: indexing refused (…)`) and the run goes on. At each unlock, a run
 //! takes its part in the vault once the account indexes its document (the
 //! core's `take_part`): a vault it doesn't name by its id yet is given the
 //! id, which it keeps and names, and the next pass seals itself the vault's
@@ -296,13 +297,13 @@ pub async fn run(serve: Serve) -> Result<()> {
         move_vault_unproven(&serve, &service, epoch).await?;
     }
     if let Some(removing) = &serve.remove_device {
-        let rekeyed = rekeyed_vault(device, removing.rekey)?;
-        let written_off = rekeyed_vault(device, removing.write_off)?;
+        let rekeyed = moved_vault(device, removing.rekey)?;
+        let written_off = moved_vault(device, removing.write_off)?;
         sync_succession::remove_device(&service, device, &removing.device, rekeyed, written_off)
             .await?;
     }
     if let Some(args) = &serve.lost_or_stolen {
-        let rekeyed = rekeyed_vault(device, args.rekey)?;
+        let rekeyed = moved_vault(device, args.rekey)?;
         sync_succession::lost_or_stolen(&service, device, args, rekeyed).await?;
     }
     let result = serve_until_stopped(&serve, &service, &keys).await;
@@ -675,7 +676,8 @@ async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
 
 /// Puts the vault into the account's index, asking again while the fleet
 /// hasn't been read enough, as a client does, then keeps the vault's id and
-/// names it. A refusal ends the run.
+/// names it. A refusal is printed and the run goes on syncing, as a client
+/// tells the user and keeps the vault as it is.
 async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(&serve.device, ACCOUNT_FILE)?)?;
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
@@ -712,7 +714,10 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
             Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(SYNC_POLL).await;
             }
-            Err(error) => bail!("indexing refused ({error:?})"),
+            Err(error) => {
+                println!("serve: indexing refused ({error:?})");
+                return Ok(());
+            }
         }
     }
     println!("serve: vault indexed");
@@ -819,14 +824,14 @@ enum RekeyStep {
     Unrecorded,
 }
 
-/// The id of the vault the account indexes, kept here, when a move re-keys
-/// it.
-fn rekeyed_vault(device: &Path, rekey: bool) -> Result<Option<Vec<u8>>> {
-    if !rekey {
+/// The id of the vault the account indexes, kept here, when a move acts
+/// on it (re-keys it, or writes it off).
+fn moved_vault(device: &Path, acts: bool) -> Result<Option<Vec<u8>>> {
+    if !acts {
         return Ok(None);
     }
     named(device)?
-        .context("nothing to re-key: the vault isn't indexed here")
+        .context("no vault to move: the vault isn't indexed here")
         .map(Some)
 }
 
