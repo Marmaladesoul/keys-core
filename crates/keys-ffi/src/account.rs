@@ -182,7 +182,8 @@ pub enum AccountFfiError {
     #[error("not the document the removal left")]
     RemovalNotTheOldDocument,
     /// A vault to write off may be held by a remaining device, perhaps one
-    /// locked since it followed: write off only a vault no remaining device
+    /// locked since it followed, or one that says it holds the vault's
+    /// secrets at any epoch: write off only a vault no remaining device
     /// may hold, or one that can't be re-keyed
     /// ([`Self::RemovalVaultEpochExhausted`]).
     #[error("a remaining device may hold a vault to write off")]

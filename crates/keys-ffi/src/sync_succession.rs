@@ -169,7 +169,8 @@ pub enum SyncRemovalRefused {
     UnknownVault { vault_id: Vec<u8> },
     /// A vault is given twice.
     GivenTwice { vault_id: Vec<u8> },
-    /// A remaining device may hold a vault to write off.
+    /// A remaining device may hold a vault to write off (at its epoch, or
+    /// by its own holding at any epoch).
     AnotherDeviceMayHold { vault_id: Vec<u8> },
     /// This device may not hold a vault it re-keys, isn't among the
     /// members chosen for it, or doesn't sync it, by its id in the account,

@@ -1289,6 +1289,8 @@ async fn lost_or_stolen_by_a_tombstoned_device_proves_from_the_document_it_syncs
 /// A removal whose device syncs the vault under two of its client's
 /// vaults, on documents neither the account indexes it at nor its holding
 /// names, can't tell which it holds: refused before any document is made.
+/// With one copy named, it gets past that, and the plan refuses the move
+/// as unproven from that copy's document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_refuses_a_vault_synced_on_two_documents_it_cant_choose_between() {
     let net = FakeNet::default();
@@ -1304,30 +1306,41 @@ async fn a_removal_refuses_a_vault_synced_on_two_documents_it_cant_choose_betwee
         let doc = p.a.service.create_doc(copy.clone()).await.expect("create");
         copies.push((copy, doc, engine));
     }
-    // v stays synced where it was, named by no id.
-    let mut list = vec![wanted(&v, Some(old_doc))];
-    for (copy, doc, _) in &copies {
-        list.push(VaultSyncWanted {
-            fleet_vault: Some(fv),
-            ..wanted(copy, Some(*doc))
-        });
-    }
-    p.a.service.set_desired(list).await.expect("desired");
+    // v stays synced where it was, named by no id; the first `copies_named`
+    // of its copies are named by v's id.
+    let listing = |copies_named: usize| {
+        let mut list = vec![wanted(&v, Some(old_doc))];
+        for (copy, doc, _) in copies.iter().take(copies_named) {
+            list.push(VaultSyncWanted {
+                fleet_vault: Some(fv),
+                ..wanted(copy, Some(*doc))
+            });
+        }
+        list
+    };
+    let removing_c = || RemoveDevice {
+        removed: dc.id().0,
+        rekeyed: vec![RekeyedVaultInput {
+            vault_id: fv,
+            keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+            members: vec![p.da.id().0, p.db.id().0],
+        }],
+        ..removing_b(&p, fv)
+    };
+    p.a.service.set_desired(listing(2)).await.expect("desired");
     let made = net.docs_made();
     assert!(matches!(
-        once_read(|| p.a.service.remove_device(RemoveDevice {
-            removed: dc.id().0,
-            rekeyed: vec![RekeyedVaultInput {
-                vault_id: fv,
-                keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
-                members: vec![p.da.id().0, p.db.id().0],
-            }],
-            ..removing_b(&p, fv)
-        }))
-        .await,
+        once_read(|| p.a.service.remove_device(removing_c())).await,
         Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fv
     ));
     assert_eq!(net.docs_made(), made);
+    // With one copy named, a proves from its document, which its holding
+    // doesn't name: the plan refuses it as unproven instead.
+    p.a.service.set_desired(listing(1)).await.expect("desired");
+    assert!(matches!(
+        once_read(|| p.a.service.remove_device(removing_c())).await,
+        Err(RemoveDeviceError::Refused(RemovalRefused::MoveUnproven(id))) if id == fv
+    ));
 }
 
 /// Remove Device after the old identity key alone moved a vault to a

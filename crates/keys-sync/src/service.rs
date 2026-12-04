@@ -536,9 +536,11 @@ impl<B: TransportBinder> SyncService<B> {
     /// what each authority reaches.
     ///
     /// This device re-keys only vaults it syncs, by their id in the
-    /// account, on the document the account indexes them at, since it
-    /// proves each move with that document's write secret; and a vault a
-    /// device that remains may hold can't be written off. So a vault the
+    /// account, on the document the account indexes them at or (past an
+    /// epoch no remaining device holds) one below it, since it proves each
+    /// move with that document's write secret; and a vault a device that
+    /// remains may hold, or says it holds at any epoch, can't be written
+    /// off. So a vault the
     /// removed devices may hold that this device doesn't sync, but another
     /// device that remains does, is refused either way: switch its sync on
     /// here and ask again once this device holds it, or run Lost or Stolen
