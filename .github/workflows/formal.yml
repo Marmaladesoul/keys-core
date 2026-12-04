@@ -8,7 +8,8 @@
 # across the runner's cores.
 #
 # Runs when the models, the pairing crate or keys-account's fleet records
-# they describe change, and weekly.
+# they describe change, when the gate script that runs them changes, and
+# weekly.
 # It proves the models, not that the Rust conforms to them: a change to the
 # crate's messages, transcript or acceptance order must change the model in
 # the same pull request, and review is what checks that it did.
@@ -22,6 +23,7 @@ on:
       - "formal/**"
       - "crates/keys-pairing/**"
       - "crates/keys-account/src/fleet/**"
+      - "scripts/gates.sh"
       - ".github/workflows/formal.yml"
   pull_request:
     branches: [main]
@@ -29,6 +31,7 @@ on:
       - "formal/**"
       - "crates/keys-pairing/**"
       - "crates/keys-account/src/fleet/**"
+      - "scripts/gates.sh"
       - ".github/workflows/formal.yml"
   schedule:
     - cron: "17 4 * * 1"
@@ -72,4 +75,4 @@ jobs:
           echo "PROVERIF=$PWD/proverif" >> "$GITHUB_ENV"
 
       - name: Run the models
-        run: formal/run.sh
+        run: scripts/gates.sh formal

@@ -41,7 +41,7 @@
 
 set -uo pipefail
 
-KEYHOLE="$(cd "$(dirname "$0")/../.." && pwd)/target/debug/keyhole"
+KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 PW="keyhole-se-session-key-pw"
 export KEYHOLE_PASSWORD="$PW"
 

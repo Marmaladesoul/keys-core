@@ -4,7 +4,7 @@
 # sheets in one process and plays the person; `pair-keygen` prints public
 # keys. Nothing touches disk.
 
-KEYHOLE="$(cd "$(dirname "$0")/../.." && pwd)/target/debug/keyhole"
+KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 
 # sim <flags...>: run a scripted pairing, output in $OUT.
 sim() { OUT="$("$KEYHOLE" pair-sim "$@")"; }

@@ -9,6 +9,11 @@
 # back to a sibling keepass-core checkout, which is how a local side-by-side
 # layout works with zero configuration.)
 # (Flip to crates.io version deps once keepass-core publishes there.)
+#
+# Every gate runs through scripts/gates.sh, one step per gate, so the commands
+# (and the compiler flags they run under) live in that script alone and a
+# local `scripts/gates.sh` runs exactly what CI does. Add a gate there, then a
+# step here; its workflow-sync gate fails while the two disagree.
 
 name: CI
 
@@ -30,8 +35,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-  RUSTDOCFLAGS: -D warnings
 
 jobs:
   build:
@@ -62,11 +65,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
 
+      - name: gate list matches the workflows
+        run: scripts/gates.sh workflow-sync
+
       - name: fmt check
-        run: cargo fmt --all -- --check
+        run: scripts/gates.sh fmt
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: scripts/gates.sh clippy
 
       - name: test
         env:
@@ -74,32 +80,29 @@ jobs:
           # round-trip) at the fixtures checked out above — the fixtures-path
           # contract; see crates/keys-ffi/tests/common/mod.rs.
           KEYS_TEST_FIXTURES_DIR: ${{ github.workspace }}/_keepass-core/tests/fixtures
-        run: cargo test --workspace --all-features --no-fail-fast
+        run: scripts/gates.sh test
 
       # keys-pairing's freed-memory checks depend on what the optimiser
       # does with a secret, so they run in the release profile too.
-      - name: cargo test (keys-pairing, release)
-        run: cargo test -p keys-pairing --release
+      - name: test (keys-pairing, release)
+        run: scripts/gates.sh test-pairing-release
 
       # The fuzz targets (fuzz/, their own workspace) use keys-pairing's
       # public API and its fuzzing-only hooks, and otherwise compile only
       # in the nightly fuzz workflow. Check them here so a change that
-      # breaks them fails its own pull request. The step's RUSTFLAGS
-      # replaces the workflow's, so it repeats the warning gate.
-      - name: cargo fmt --check (fuzz targets)
-        run: cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
-      - name: cargo check (fuzz targets)
-        env:
-          RUSTFLAGS: --cfg fuzzing -D warnings
-        run: cargo check --manifest-path fuzz/Cargo.toml --locked
+      # breaks them fails its own pull request.
+      - name: fmt check (fuzz targets)
+        run: scripts/gates.sh fuzz-fmt
+      - name: check (fuzz targets)
+        run: scripts/gates.sh fuzz-check
 
       # --all-features above builds keys-ffi with its test scaffolding
       # (pairing-test-clock). Clients build it without: check that shape.
-      - name: cargo clippy (keys-ffi, default features)
-        run: cargo clippy -p keys-ffi --all-targets -- -D warnings
+      - name: clippy (keys-ffi, default features)
+        run: scripts/gates.sh clippy-ffi-default
 
       - name: doc
-        run: cargo doc --workspace --no-deps --all-features
+        run: scripts/gates.sh doc
 
       # keyhole scenarios: end-to-end behaviour proofs one rung below the GUI
       # (see keyhole/DESIGN.md). keepassxc-cli seeds the cross-implementation
@@ -109,7 +112,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y keepassxc
 
       - name: keyhole scenarios
-        run: ./keyhole/scenarios/run-all.sh
+        run: scripts/gates.sh keyhole
 
   ios:
     name: iOS check
@@ -126,61 +129,46 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-      - name: cargo check (aarch64-apple-ios)
-        run: cargo check --target aarch64-apple-ios -p keys-ffi
+      - name: check (aarch64-apple-ios)
+        run: scripts/gates.sh ios
 
   msrv:
     name: MSRV build
     runs-on: ubuntu-latest
     # The workspace's `rust-version` is a promise; this keeps it true. A
     # dependency update that needs a newer compiler fails here, and the fix is
-    # to raise `rust-version` (in Cargo.toml) and this toolchain together.
+    # to raise `rust-version` in Cargo.toml, which this job reads.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read the MSRV
+        id: msrv
+        run: echo "toolchain=$(scripts/gates.sh --msrv)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          toolchain: "1.91"
+          toolchain: ${{ steps.msrv.outputs.toolchain }}
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-      - name: cargo check (MSRV)
-        run: cargo check --workspace --all-features --all-targets --locked
+      - name: check (MSRV)
+        run: scripts/gates.sh msrv
 
   audit:
     name: cargo audit
     runs-on: ubuntu-latest
     # Checks Cargo.lock against the RustSec Advisory Database for known CVEs
     # in any transitive dependency. Fast, and a no-brainer for a workspace
-    # that handles credentials and owns the iroh transport layer.
-    # audit-check reports its result as a check run.
-    permissions:
-      contents: read
-      checks: write
-    env:
-      CARGO_AUDIT_VERSION: "0.23.0"
+    # that handles credentials and owns the iroh transport layer. The
+    # advisories it ignores, and why, are in scripts/gates.sh and deny.toml.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # RUSTSEC-2026-0459: SQLite < 3.54 -wal page-size read; no
-          # SQLCipher build is patched yet. Mirrors deny.toml, which
-          # carries the rationale and the drop trigger.
-          # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend, built by
-          # 5.0.0 only under an explicit backend cfg or AVX-512 target
-          # features, neither of which keys-core sets. Mirrors deny.toml;
-          # drop with 5.1.0, once past the cooldown (13 Dec 2026).
-          ignore: RUSTSEC-2026-0459,RUSTSEC-2026-0620
-      # The fuzz crate is its own workspace with its own lockfile, which
-      # carries none of the crates ignored above except curve25519-dalek
-      # (RUSTSEC-2026-0620, same reason and drop trigger). Runs even if
-      # the root audit failed, so both results show.
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        if: success() || failure()
       - name: Install cargo-audit
-        if: success() || failure()
-        run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
+        run: cargo install cargo-audit --version "$(scripts/gates.sh --tool-version cargo-audit)" --locked
+      - name: Audit Cargo.lock
+        run: scripts/gates.sh audit
+      # The fuzz crate is its own workspace with its own lockfile. Runs even
+      # if the root audit failed, so both results show.
       - name: Audit fuzz/Cargo.lock
         if: success() || failure()
-        run: cargo audit --file fuzz/Cargo.lock --ignore RUSTSEC-2026-0620
+        run: scripts/gates.sh audit-fuzz
 
   deny:
     name: cargo deny
@@ -190,18 +178,17 @@ jobs:
     # (native-tls), and surfaces duplicate versions. Config in deny.toml.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
-        with:
-          command: check
-          arguments: --all-features
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version "$(scripts/gates.sh --tool-version cargo-deny)" --locked
+      - name: Check Cargo.lock
+        run: scripts/gates.sh deny
       # The fuzz crate is its own workspace with its own lockfile; the same
       # deny.toml applies. Runs even if the root check failed.
-      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
+      - name: Check fuzz/Cargo.lock
         if: success() || failure()
-        with:
-          command: check
-          manifest-path: ./fuzz/Cargo.toml
-          arguments: --all-features --locked
+        run: scripts/gates.sh deny-fuzz
 
   vet:
     name: cargo vet
@@ -214,19 +201,20 @@ jobs:
     # version with none of those fails, so no dependency change merges
     # unreviewed. Review procedure: "Reviewing an update" in keepass-core's
     # SUPPLY_CHAIN.md.
-    env:
-      CARGO_VET_VERSION: "0.10.3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-      - run: cargo install cargo-vet --version "$CARGO_VET_VERSION" --locked
-      # --locked: use the imports already recorded in imports.lock, so a
-      # change in someone else's published audits can't pass or fail a
-      # build without a commit here.
-      - run: cargo vet --locked
+      - name: Install cargo-vet
+        run: cargo install cargo-vet --version "$(scripts/gates.sh --tool-version cargo-vet)" --locked
+      # Uses the imports already recorded in imports.lock, so a change in
+      # someone else's published audits can't pass or fail a build without a
+      # commit here.
+      - name: Vet Cargo.lock
+        run: scripts/gates.sh vet
       # The fuzz crate is its own workspace, vetted against its own store
       # (fuzz/supply-chain/) at safe-to-run: it is built and run in CI and
       # never shipped. Runs even if the root check failed.
-      - if: success() || failure()
-        run: cargo vet --locked --manifest-path fuzz/Cargo.toml
+      - name: Vet fuzz/Cargo.lock
+        if: success() || failure()
+        run: scripts/gates.sh vet-fuzz

@@ -44,7 +44,7 @@
 
 set -uo pipefail
 
-KEYHOLE="$(cd "$(dirname "$0")/../.." && pwd)/target/debug/keyhole"
+KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 export KEYHOLE_PASSWORD="keyhole-reconcile-identity-pw"
 
 TMP="$(mktemp -d)"
