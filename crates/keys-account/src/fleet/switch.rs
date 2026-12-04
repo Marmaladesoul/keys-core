@@ -181,10 +181,10 @@ pub enum SwitchIntentRefused {
     /// copy, counting switch-offs already written as carried out.
     #[error("switching the vault off there would leave no device holding it")]
     WouldLeaveNoHolder,
-    /// Off, for this device itself while it holds a copy: it switches the
-    /// vault off for itself by letting it go, which writes its switch-off
-    /// with its release. Holding none (a switch-on it never took up), it
-    /// may write one, declining the vault.
+    /// Off, for this device itself while it syncs the vault: it switches
+    /// the vault off for itself by letting it go, which writes its
+    /// switch-off with its release. Syncing none of it (a switch-on it never
+    /// took up), it may write one, declining the vault.
     #[error("this device switches a vault off for itself by letting it go")]
     ThisDevice,
 }
@@ -219,10 +219,12 @@ pub fn plan_switch_intent(
     if on && !vault.members.iter().any(|m| m.device_id == *device) {
         return Err(SwitchIntentRefused::NotMember);
     }
-    if !on && *device == me.device_id() && vault.holds_a_copy(device) {
-        return Err(SwitchIntentRefused::ThisDevice);
-    }
-    if !on && !vault.leaves_a_holder(device) {
+    if !on && *device == me.device_id() {
+        // Declining a vault it doesn't sync strands no copy.
+        if vault.syncs(device) {
+            return Err(SwitchIntentRefused::ThisDevice);
+        }
+    } else if !on && !vault.leaves_a_holder(device) {
         return Err(SwitchIntentRefused::WouldLeaveNoHolder);
     }
     Ok(FleetRecord::SwitchIntent(SwitchIntent {

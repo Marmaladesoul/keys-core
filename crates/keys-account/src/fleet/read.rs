@@ -483,6 +483,15 @@ impl FleetVault {
             })
             .map(|(_, holding)| holding)
     }
+
+    /// Whether `device` syncs the vault: a holding of it at any epoch that
+    /// isn't released, with a copy or still awaiting one.
+    #[must_use]
+    pub fn syncs(&self, device: &DeviceId) -> bool {
+        self.holdings
+            .iter()
+            .any(|(holder, holding)| holder == device && !holding.released)
+    }
 }
 
 /// The vaults `kept` entries name (a device's secrets for one, carried

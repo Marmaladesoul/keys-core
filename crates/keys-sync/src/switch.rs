@@ -49,12 +49,14 @@
 //! with no Trash it can reach, a list of vaults removed from sync in
 //! app-private storage keeps it, with no expiry. Its keyfile is handled as
 //! for any vault the user removes, never put beside the file, and the copy
-//! is never re-keyed to open with the password alone. While the device is
-//! current, switching it on again gives the keyfile back
+//! is never re-keyed to open with the password alone. Until the vault is
+//! re-keyed or written off, switching the device on again gives the
+//! keyfile back
 //! ([`crate::SyncService::switched_on_keyfile`]); after a re-key or a
-//! write-off, only a backup that carries the keyfile opens the copy. This
-//! guards against losses the sync causes (a forged or raced switch-off),
-//! not a single copy kept with no backup.
+//! write-off, only a backup that carries the keyfile opens the copy. So
+//! it recovers a raced switch-off, whose seal still stands; a forged one
+//! followed by a re-key or write-off (KNOWN-SECURITY-LIMITATIONS.md §5)
+//! leaves the copy openable only from such a backup.
 //!
 //! **Taking it up** is the member's half, done once the app is unlocked,
 //! in the steps a re-key is taken up in ([`crate::rekey`]):

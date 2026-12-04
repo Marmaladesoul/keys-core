@@ -140,9 +140,9 @@ pub enum SyncSwitchIntentRefused {
     /// Off, where no device would be left holding the vault, counting
     /// switch-offs already written as carried out.
     WouldLeaveNoHolder,
-    /// Off, for this device itself while it holds a copy: let the vault go
-    /// here with `release_and_remove` instead. Holding none (a switch-on it
-    /// never took up), it may write one, declining the vault.
+    /// Off, for this device itself while it syncs the vault: let the vault
+    /// go here with `release_and_remove` instead. Syncing none of it (a
+    /// switch-on it never took up), it may write one, declining the vault.
     ThisDevice,
 }
 
@@ -354,9 +354,10 @@ impl SyncService {
     /// Trash it can reach, keep it in app-private storage on a list of
     /// vaults removed from sync, with no expiry. Handle its keyfile as for
     /// any vault the user removes: never put it beside the file, and never
-    /// re-key the copy to open with the password alone. While this device
-    /// is current, switching it on again gives the keyfile back
-    /// (`switched_on_keyfile`).
+    /// re-key the copy to open with the password alone. Until the vault is
+    /// re-keyed or written off, switching this device on again gives the
+    /// keyfile back (`switched_on_keyfile`); after, only a backup that
+    /// carries it opens the copy.
     ///
     /// # Errors
     /// [`SyncVerbError::SwitchOffRefused`] with the reason (keep syncing);

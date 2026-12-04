@@ -162,13 +162,6 @@ impl FleetVault {
             .is_some()
     }
 
-    /// Whether `device` holds the current epoch's copy: a holding that
-    /// names a copy and isn't released.
-    #[must_use]
-    pub fn holds_a_copy(&self, device: &DeviceId) -> bool {
-        self.copies_held(|other| other != device).next().is_some()
-    }
-
     /// Each member `skip` doesn't name that holds the current epoch's copy,
     /// in ascending order of device id, with its holding and whether it can
     /// open the vault (else it lacks the keyfile until next unlocked).

@@ -4138,14 +4138,19 @@ mod index {
             plan(&held, &fleet.alice, &bob, false),
             Ok(switch(&fleet.bob, false))
         );
-        // Off for this device itself while it holds a copy: it lets the
-        // vault go instead. Holding none, it may decline the vault.
+        // Off for this device itself while it syncs the vault: it lets the
+        // vault go instead. Syncing none of it, it may decline the vault,
+        // even with no other device holding it.
         assert_eq!(
             plan(&held, &fleet.alice, &alice, false),
             Err(SwitchIntentRefused::ThisDevice)
         );
         assert_eq!(
             plan(&held, &fleet.bob, &bob, false),
+            Ok(switch(&fleet.bob, false))
+        );
+        assert_eq!(
+            plan(&indexed, &fleet.bob, &bob, false),
             Ok(switch(&fleet.bob, false))
         );
         // On for bob, sealed it, from any current device, himself included.
