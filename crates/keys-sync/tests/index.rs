@@ -205,6 +205,30 @@ async fn indexing_is_refused_where_it_would_mislead() {
         Err(IndexVaultError::Refused(IndexRefused::NotTheAccount))
     );
 
+    assert_eq!(
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
+        Ok(IndexOutcome::Indexed(fleet_vault))
+    );
+}
+
+/// Where another device indexed a vault's document first, the id this
+/// device handed out for it is refused naming the index's, and taking part
+/// gives that id to name; an id neither indexed nor handed out is refused
+/// as one that left the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_another_device_indexed_first_gives_its_id_to_name() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    with_keyfile(&p);
+    let Ok(IndexOutcome::ToName(fleet_vault)) =
+        once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
+    else {
+        panic!("an id to name");
+    };
+    naming(&p.a, &v, doc, fleet_vault).await;
+
     // b is handed an id of its own for the vault and names it, before a
     // indexes the document under a's.
     let b_request = || IndexVault {
