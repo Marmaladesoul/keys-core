@@ -1447,6 +1447,11 @@ enum Command {
         /// or, with no file there, taking a peer's copy as the first.
         #[arg(long, conflicts_with_all = ["create", "join", "establish", "index_vault"])]
         switched_on: bool,
+        /// With `--switched-on`, first switch the vault back on for this
+        /// device over a switch-off that stands for it, as a client does
+        /// when the user adds the vault back.
+        #[arg(long, requires = "switched_on")]
+        add_back: bool,
         /// Act as a client killed after `--join`, `--switched-on` or a
         /// re-key taken up put the vault on a document and before it kept
         /// the document: keep nothing and end the run. The next run finds
@@ -1728,6 +1733,7 @@ async fn main() -> Result<()> {
             switch_on,
             switch_off,
             switched_on,
+            add_back,
             unrecorded,
         } => {
             let source = match (new_account, join_account, name, fresh) {
@@ -1775,6 +1781,7 @@ async fn main() -> Result<()> {
                 forget_account,
                 switch_on,
                 switch_off,
+                add_back,
                 recording: if unrecorded {
                     sync_serve::Recording::Lose
                 } else {

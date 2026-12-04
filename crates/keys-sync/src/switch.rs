@@ -14,7 +14,10 @@
 //! writes the intent: switching on, switching off from another device, and
 //! a device letting a vault go itself ([`crate::SyncService::release_and_remove`]).
 //! A device converges on what its intent says when it next reads the
-//! fleet document, whether its user is there or not.
+//! fleet document, whether its user is there or not. A client adding a
+//! vault back on a device, or switching it on there, writes that device's
+//! switch-on first ([`crate::SyncService::write_switch`]): nothing else
+//! tells the core the user asked.
 //!
 //! **Switching on** is the user's choice of a device, on a device that
 //! holds the vault: the core seals the chosen device the vault's secrets at
@@ -35,11 +38,11 @@
 //! refuses one that would leave no device holding the vault, counting
 //! switch-offs already written as carried out. The device switched off
 //! lists the vault ([`crate::SyncService::switched_off`]) and lets it go
-//! ([`crate::SyncService::release_switched_off`]) once a device other than
-//! the intent's writer, and not itself switched off, says it holds this
-//! device's present copy: one compromised device can't both ask a copy to
-//! go and vouch for it. The client then keeps its copy out of sync; the
-//! core asks no more of it.
+//! ([`crate::SyncService::release_switched_off`]) once another device, not
+//! itself switched off, says it holds this device's present copy (the
+//! intent's writer among them, so a lone custodian can switch off the one
+//! other holder). The client then keeps its copy out of sync; the core asks
+//! no more of it.
 //!
 //! **Taking it up** is the member's half, done once the app is unlocked,
 //! in the steps a re-key is taken up in ([`crate::rekey`]):
@@ -142,9 +145,8 @@ pub enum SwitchOffRefused {
     /// The latest switch intent for this device doesn't say off.
     #[error("the vault isn't switched off for this device")]
     NotSwitchedOff,
-    /// No device other than the intent's writer, and not switched off
-    /// itself, says it holds this device's present copy: keep syncing, and
-    /// ask again once one does.
+    /// No other device, not switched off itself, says it holds this
+    /// device's present copy: keep syncing, and ask again once one does.
     #[error("no other device vouches for this device's present copy")]
     NotUpToDateElsewhere,
 }

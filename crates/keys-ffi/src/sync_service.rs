@@ -809,7 +809,8 @@ impl SyncService {
     /// transport timeout), the vault keeps syncing: write a fresh holding to
     /// say this device still has it. The switch-off stands then until this
     /// device next takes its part, which switches it on again; nothing acts
-    /// on it meanwhile.
+    /// on it meanwhile. Once it's let go, adding it back here starts with
+    /// `write_switch` for this device.
     ///
     /// # Errors
     /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index as

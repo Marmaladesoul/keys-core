@@ -18,10 +18,13 @@
 //!
 //! A device told by another to switch a vault off ([`super::SwitchIntent`])
 //! acts with no one there to decide, so its guard
-//! ([`FleetVault::switched_off_copies`]) is stricter: the intent's writer
-//! doesn't count, so one compromised device can't both ask for a copy to go
-//! and vouch that it is safe elsewhere; nor does a device switched off
-//! itself, which may be letting go at the same moment. The writer checks
+//! ([`FleetVault::switched_off_copies`]) is stricter: a device switched off
+//! itself doesn't count, as it may be letting go at the same moment. The
+//! intent's writer does: a lone custodian holding the vault besides the
+//! device it switches off must be able to vouch, and a compromised device
+//! could enrol another to vouch for it anyway (one stolen current device
+//! can drive switch-offs; the copy the client keeps out of sync is the
+//! backstop, KNOWN-SECURITY-LIMITATIONS.md §5). The writer checks
 //! first that its switch-off leaves some device holding the vault
 //! ([`FleetVault::leaves_a_holder`]), counting switch-offs already written
 //! as carried out. Neither keeps state: both read the fleet as it stands.
@@ -97,9 +100,8 @@ impl FleetVault {
     /// Where the vault's copies are for this device (`me`) to act on a
     /// switch-off another device wrote for it, if the latest switch intent
     /// for it says off and another device wrote it; else `None` (this
-    /// device's own switch-off is its release's to act on, there and then). As [`Self::last_copy`], but not
-    /// counting the intent's writer, whose word alone can't vouch for the
-    /// copy it asks this device to let go, nor any device switched off
+    /// device's own switch-off is its release's to act on, there and then).
+    /// As [`Self::last_copy`], but not counting any device switched off
     /// itself, which may be letting go at the same time. Act only if
     /// [`LastCopy::up_to_date_elsewhere`].
     #[must_use]
@@ -109,9 +111,9 @@ impl FleetVault {
         me: &DeviceId,
         present_head: &HeadHash,
     ) -> Option<LastCopy> {
-        let switch = self.switched_off_by_another(me)?;
+        self.switched_off_by_another(me)?;
         Some(self.copies_except(devices, me, present_head, |device| {
-            device == me || *device == switch.by || self.switched_off_for(device)
+            device == me || self.switched_off_for(device)
         }))
     }
 

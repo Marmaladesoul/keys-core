@@ -3396,8 +3396,8 @@ impl<B: TransportBinder> Actor<B> {
             return Err(VerbError::TooManyRemovals);
         }
         // Asked by another device, only a device that vouches for this
-        // device's copy may hear the release: neither the writer nor a
-        // device switched off itself can stand in for it.
+        // device's copy may hear the release: a device switched off itself
+        // can't stand in for it.
         let peers = match asked {
             ReleaseAsked::Here => peers,
             ReleaseAsked::SwitchedOff { present_head } => {

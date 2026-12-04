@@ -3212,43 +3212,42 @@ mod vault_secrets {
         }
 
         #[test]
-        fn a_switch_off_counts_neither_its_writer_nor_a_device_switched_off_itself() {
+        fn a_switch_off_counts_its_writer_but_not_a_device_switched_off_itself() {
             let fleet = Fleet::new();
             let alice = fleet.alice.enrolment.device_id();
+            let bob = fleet.bob.enrolment.device_id();
             let carol = Fleet::device(&fleet.account);
             let mut entries = vault_with(&fleet, &[&carol], &[&fleet.alice, &fleet.bob, &carol]);
             let up_to_date = holds(true, None, vec![(alice, PRESENT)]);
             entries.push(fleet.own(&fleet.bob, 20, &up_to_date));
             // Not switched off: nothing to act on.
             assert_eq!(switched_off(&fleet, entries.clone()), None);
+            let vouchers = |report: LastCopy| {
+                let LastCopy::Elsewhere(copies) = report else {
+                    panic!("held elsewhere");
+                };
+                copies.iter().map(|c| c.device_id).collect::<Vec<_>>()
+            };
 
-            // Bob, up to date, switches alice off: his word alone doesn't
-            // vouch for the copy he asks her to let go.
+            // Bob, up to date, switches alice off: as the one other holder
+            // (a lone custodian), his own copy vouches for hers.
             entries.push(fleet.own(&fleet.bob, 21, &switch(&fleet.alice, false)));
             let report = switched_off(&fleet, entries.clone()).expect("switched off");
-            assert_eq!(report, LastCopy::OnlyHere);
-            // The plain guard would have let her go on bob's word.
-            let read = fleet.read(entries.clone());
-            let plain = read.view.vaults[0].last_copy(&read.view.devices, &alice, &PRESENT);
-            assert!(plain.up_to_date_elsewhere());
-
-            // Carol holds it up to date too: she vouches.
-            entries.push(fleet.own(&carol, 22, &up_to_date));
-            let report = switched_off(&fleet, entries.clone()).expect("switched off");
             assert!(report.up_to_date_elsewhere());
-            let LastCopy::Elsewhere(copies) = report else {
-                panic!("carol holds it");
-            };
-            assert_eq!(
-                copies.iter().map(|c| c.device_id).collect::<Vec<_>>(),
-                [carol.enrolment.device_id()]
-            );
+            assert_eq!(vouchers(report), [bob]);
 
-            // Carol is switched off too (the race of two switch-offs): she
-            // may be letting go at the same time, so she doesn't count.
+            // Bob is switched off too (the race of two switch-offs): he may
+            // be letting go at the same time, so he doesn't count.
             let mut racing = entries.clone();
-            racing.push(fleet.own(&fleet.bob, 23, &switch(&carol, false)));
-            assert_eq!(switched_off(&fleet, racing), Some(LastCopy::OnlyHere));
+            racing.push(fleet.own(&carol, 22, &switch(&fleet.bob, false)));
+            assert_eq!(
+                switched_off(&fleet, racing.clone()),
+                Some(LastCopy::OnlyHere)
+            );
+            // Carol holds it up to date: she vouches in his place.
+            racing.push(fleet.own(&carol, 23, &up_to_date));
+            let report = switched_off(&fleet, racing).expect("switched off");
+            assert_eq!(vouchers(report), [carol.enrolment.device_id()]);
 
             // Switched on again for alice: nothing to act on.
             entries.push(fleet.own(&carol, 24, &switch(&fleet.alice, true)));

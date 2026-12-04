@@ -162,9 +162,9 @@ impl From<SwitchIntentRefused> for SyncVerbError {
 pub enum SyncSwitchOffRefused {
     /// The latest switch intent for this device doesn't say off.
     NotSwitchedOff,
-    /// No device other than the intent's writer, and not switched off
-    /// itself, says it holds this device's present copy: keep syncing, and
-    /// ask again after a later read.
+    /// No other device, not switched off itself, says it holds this
+    /// device's present copy: keep syncing, and ask again after a later
+    /// read.
     NotUpToDateElsewhere,
 }
 
@@ -277,10 +277,18 @@ impl SyncService {
     /// wins. On, it seals nothing: it brings back a seal already standing
     /// for that device at the vault's current epoch (a device that let the
     /// vault go). Off, the device lets the vault go when it next reads the
-    /// fleet, once another device vouches for its copy. When the user adds
-    /// a vault back on this device, or switches it on here, write it on for
-    /// this device first: otherwise a switch-off another device wrote
-    /// stands, and the vault is let go again.
+    /// fleet, once another device vouches for its copy. On is refused
+    /// (`NotMember`) where no seal stands (a re-key since the device let the
+    /// vault go): a device holding the vault then calls `switch_on`, which
+    /// writes the switch-on itself.
+    ///
+    /// When the user adds a vault back on this device, or switches it on
+    /// here, write it on for this device first. That matters where a
+    /// switch-off another device wrote is the latest (written after this
+    /// device let the vault go, or ahead of it by clock): `take_part` can't
+    /// tell an add-back from a routine unlock and leaves it standing, so the
+    /// vault would be let go again. The switch-on is latest only by its
+    /// writer's clock (KNOWN-SECURITY-LIMITATIONS.md §5).
     ///
     /// # Errors
     /// [`SyncVerbError::SwitchIntentRefused`] with the reason;

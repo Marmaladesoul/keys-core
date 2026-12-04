@@ -206,7 +206,9 @@ pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> 
 /// switch-off (a release that failed, or a vault the user added back
 /// here), its switch-on of itself, as it holds the vault again. A
 /// switch-off another device wrote stands: acting on it is
-/// [`FleetVault::switched_off_copies`]'s. Each held vault is planned on its own, and one left out is
+/// [`FleetVault::switched_off_copies`]'s, and a client adding the vault
+/// back writes this device's switch-on first. Each held vault is planned
+/// on its own, and one left out is
 /// listed by why: the read doesn't index it, or indexes it on a document
 /// its ticket isn't for (a re-key this device hasn't taken up); its keyfile
 /// key differs from one sealed to this device there

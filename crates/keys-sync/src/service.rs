@@ -482,7 +482,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// switch-off stands in every such case until this device next takes
     /// its part ([`Self::take_part`]), which switches it on again here;
     /// nothing acts on it meanwhile ([`Self::switched_off`] lists only
-    /// switch-offs another device wrote).
+    /// switch-offs another device wrote). Once it's let go, adding it back
+    /// here starts with this device's switch-on ([`Self::write_switch`]).
     ///
     /// # Errors
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
@@ -506,8 +507,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// Lets `vault` go from this device as another device asked, by the
     /// switch intent for this device that [`Self::switched_off`] listed it
     /// for ([`crate::switch`]): as [`Self::release_and_remove`], but
-    /// writing no intent of its own, and only once a current device other
-    /// than the intent's writer, and not switched off itself, says it holds
+    /// writing no intent of its own, and only once another current device,
+    /// the intent's writer or not, and not switched off itself, says it holds
     /// `present_head` (the content hash of this device's present copy) by
     /// the account's latest complete fleet read; only such a device is
     /// asked to hold the release. After [`VerbError::ReleaseUnseen`] (no
@@ -550,14 +551,22 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Writes `switch`: whether a current device (this one or another)
     /// should sync a vault the account indexes, by its id in the account
-    /// ([`crate::switch`]). When the user adds a vault back on this device,
-    /// or switches it on here, write it on for this device first: taking
-    /// part can't tell that from a routine unlock, so a switch-off another
-    /// device wrote would otherwise stand, and the vault be let go again. Any current device may write it, holding the
+    /// ([`crate::switch`]). Any current device may write it, holding the
     /// vault or not; the latest wins. On, it seals nothing: it brings back
-    /// a seal already standing at the vault's current epoch. Off, it is
-    /// refused where it would leave no device holding the vault, counting
-    /// switch-offs already written as carried out.
+    /// a seal already standing at the vault's current epoch, and is refused
+    /// where none stands (a re-key since the device let the vault go): a
+    /// device holding the vault then switches it on with [`Self::switch_on`],
+    /// which writes the switch-on itself. Off, it is refused where it would
+    /// leave no device holding the vault, counting switch-offs already
+    /// written as carried out.
+    ///
+    /// When the user adds a vault back on this device, or switches it on
+    /// here, write it on for this device first. That matters where a
+    /// switch-off another device wrote is the latest (written after this
+    /// device let the vault go, or ahead of it by clock): taking part can't
+    /// tell an add-back from a routine unlock, and leaves such a switch-off
+    /// standing, so the vault would be let go again. The switch-on is latest
+    /// only by its writer's clock (KNOWN-SECURITY-LIMITATIONS.md §5).
     ///
     /// # Errors
     /// [`VerbError::SwitchIntent`] with the reason
@@ -732,8 +741,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// (what its holding there already claims, with what it has now
     /// added), unless that says the same already; and where the latest
     /// switch intent for this device is its own switch-off, its switch-on
-    /// of itself ([`crate::switch`]). Each vault goes on its
-    /// own. A vault the list names by no id takes no part: it comes back
+    /// of itself ([`crate::switch`]); a switch-off another device wrote it
+    /// leaves standing, so a client adding a vault back writes this
+    /// device's switch-on first ([`Self::write_switch`]). Each vault goes
+    /// on its own. A vault the list names by no id takes no part: it comes back
     /// with the id the account indexes it by ([`TakenPart::to_name`]), to
     /// name in the list before calling this again. Returns each vault that
     /// took part with its id ([`TakenPart::indexed`]), and the rest by why

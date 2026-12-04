@@ -56,6 +56,9 @@
 //! sealed to it (`switched_on_keyfile`), changes its copy to that keyfile
 //! and keeps it at `--keyfile`, joins the document with
 //! `take_up_switch_on`, keeps it in `sync.doc` and then takes its part.
+//! With `--add-back`, as a client does when the user adds back a vault a
+//! switch-off let go here, it first writes this device's own switch-on
+//! (the core's `write_switch`) over the switch-off that stands for it.
 //! A device with no copy (no file at `--vault`) keeps the keyfile sealed to
 //! it at `--keyfile` instead, and before it can open the vault takes a
 //! first copy (the core's `take_first_copy`), asked again each time the
@@ -199,6 +202,10 @@ pub struct Serve {
     /// Switch the vault off for the device whose directory this is, once
     /// the fleet lists it and this device has taken its part.
     pub switch_off: Option<PathBuf>,
+    /// With `--switched-on`, first switch the vault back on for this
+    /// device over a switch-off that stands for it, as a client does when
+    /// the user adds the vault back.
+    pub add_back: bool,
     /// What the run does with a document a verb put the vault on.
     pub recording: Recording,
 }
@@ -1114,6 +1121,9 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
         ) && tokio::time::Instant::now() < deadline
     };
     service.set_desired(Vec::new()).await?;
+    if serve.add_back {
+        add_back(serve, service, &retry).await?;
+    }
     let fleet_vault = loop {
         match service.switched_on().await {
             Ok(vaults) if !vaults.is_empty() => {
@@ -1193,6 +1203,44 @@ async fn name(serve: &Serve, service: &SyncService, fleet_vault: &[u8]) -> Resul
         .set_desired(vec![wanted(Some(doc), Some(fleet_vault.to_vec()))])
         .await?;
     Ok(())
+}
+
+/// Writes this device's own switch-on for the vault a switch-off stands
+/// for here, as a client does when the user adds the vault back: once the
+/// fleet read lists one, by its id in the account.
+async fn add_back(
+    serve: &Serve,
+    service: &SyncService,
+    retry: &impl Fn(&SyncVerbError) -> bool,
+) -> Result<()> {
+    let me = device_public_keys(&serve.device)?.signing;
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    loop {
+        let switched_off = service.account_status().read.and_then(|read| {
+            read.vaults
+                .into_iter()
+                .find(|vault| {
+                    vault
+                        .switches
+                        .iter()
+                        .any(|switch| switch.device_id == me && !switch.on)
+                })
+                .map(|vault| vault.vault_id)
+        });
+        match switched_off {
+            Some(vault_id) => match service.write_switch(vault_id, me.clone(), true).await {
+                Ok(()) => {
+                    println!("serve: added back");
+                    return Ok(());
+                }
+                Err(error) if retry(&error) => {}
+                Err(error) => bail!("adding the vault back refused ({error:?})"),
+            },
+            None if tokio::time::Instant::now() < deadline => {}
+            None => bail!("no vault is switched off for this device"),
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
 }
 
 /// The switch intents the account's fleet read holds for the vault on this
