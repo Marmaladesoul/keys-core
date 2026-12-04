@@ -3424,7 +3424,10 @@ impl<B: TransportBinder> Actor<B> {
             }
         };
         let fleet_vault = epoch.vault_id;
-        let switch_off = (asked == ReleaseAsked::Here).then(|| {
+        // A switch-off already standing, this device's or another's, says
+        // it: writing this device's own over another's would hide it.
+        let already_off = epoch.switched_off_for(&device.signing_public_key());
+        let switch_off = (asked == ReleaseAsked::Here && !already_off).then(|| {
             AccountRecord::SwitchIntent(SwitchIntent {
                 vault_id: fleet_vault,
                 device_id: device.signing_public_key(),

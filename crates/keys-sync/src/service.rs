@@ -456,7 +456,8 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Lets `vault` go from this device, telling the account first: writes
     /// this device's switch-off of itself (a switch intent,
-    /// [`crate::switch`]) and then its released holding of the vault's
+    /// [`crate::switch`]), unless one for it stands already, and then its
+    /// released holding of the vault's
     /// current epoch (the one the account's latest fleet read signs on the
     /// vault's document) to the fleet document, waits until another current device says its store
     /// holds that very entry whole (the core asks each of them, and keeps
@@ -509,7 +510,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// than the intent's writer, and not switched off itself, says it holds
     /// `present_head` (the content hash of this device's present copy) by
     /// the account's latest complete fleet read; only such a device is
-    /// asked to hold the release. Once it returns `Ok`, keep
+    /// asked to hold the release. After [`VerbError::ReleaseUnseen`] (no
+    /// such device answered in time) the released holding stands and
+    /// [`Self::switched_off`] leaves the vault out until this device takes
+    /// its part again; don't ask again on every read meanwhile. Once it returns `Ok`, keep
     /// the vault's copy out of sync; the core asks no more of it.
     ///
     /// # Errors
