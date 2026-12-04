@@ -286,14 +286,23 @@ let LostWorld =
    signed into the old document by a holder (an entry-signing oracle
    stronger than iroh-docs gives anyone) and any other vault id's move
    proven under it, but not the old document's namespace secret. The epoch is the attacker's to choose: the proof
-   doesn't name it, as each re-key makes a fresh document. In phase 1 a
-   current device that the re-key left out, which still holds the old
-   document's ticket, is the attacker's. *)
+   doesn't name it, as each re-key makes a fresh document. It also makes
+   documents of its own, holding their namespace secrets: it can sign, as
+   the account, an epoch moving the vault to one (no holder's proof), and
+   prove moves from them. A re-key may prove its move from the old
+   document below such an epoch (keys-account's re-key from a document the
+   remover still syncs, where no remaining device holds the epoch above):
+   the remover proves from the document it syncs whatever epoch the
+   attacker signed meanwhile, and the member checks the proof against the
+   document it syncs, never against what the epoch says. In
+   phase 1 a current device that the re-key left out, which still holds
+   the old document's ticket, is the attacker's. *)
 
 event Rekeyed(bitstring, bitstring).
 event TookUpMove(bitstring).
 event TookUpUnproven(bitstring).
 event TookUpLate(bitstring).
+event TookUpElsewhere(bitstring).
 
 let Rekey =
   new nextVaultCap: bitstring;
@@ -303,6 +312,11 @@ let Rekey =
   event Rekeyed(vaultId, newDoc);
   let ep = movedEpoch(vaultId, newDoc, e, docOf(oldVaultCap), moveSig) in
   out(net, (ep, sign(ska, ep))).
+
+(* A document of the attacker's own. *)
+let OwnDocument =
+  new cap: bitstring;
+  out(net, cap).
 
 let SignEntry =
   in(net, x: bitstring);
@@ -340,13 +354,26 @@ let TakeUpLate =
   if nsVerify(docOf(oldVaultCap), moveStatement(vaultId, newDoc), moveSig) then
   event TookUpLate(newDoc).
 
+(* A member syncing the vault on some document other than the old one: one
+   of the attacker's, as no remaining device does once the attacker's own
+   epoch moved the vault there. *)
+let TakeUpElsewhere =
+  in(net, (from: bitstring, ep: bitstring, epSig: bitstring));
+  if from <> docOf(oldVaultCap) then
+  if verify(spk(ska), ep, epSig) then
+  let movedEpoch(=vaultId, newDoc, e, =from, moveSig) = ep in
+  if nsVerify(from, moveStatement(vaultId, newDoc), moveSig) then
+  event TookUpElsewhere(newDoc).
+
 let RekeyWorld =
   out(net, ska);
   out(net, docOf(oldVaultCap));
   ( (!Rekey)
+  | (!OwnDocument)
   | (!SignEntry)
   | (!SignOtherMove)
   | (!TakeUp)
   | (!TakeUpUnproven)
+  | (!TakeUpElsewhere)
   | (phase 1; !TakeUpLate)
   | (phase 1; out(net, writeTicket(oldVaultCap))) ).

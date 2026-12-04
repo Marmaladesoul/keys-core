@@ -564,7 +564,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`keys_account::fleet::RemovalRefused::VaultsNotRekeyed`] naming every
     /// indexed vault not handled when the read missed anything;
     /// [`keys_account::fleet::RemovalRefused::NotHeldByRemover`] for a
-    /// re-keyed vault this device doesn't sync there, and
+    /// re-keyed vault this device doesn't sync on a document the move can
+    /// be proven from (as for [`Self::remove_device`]), and
     /// [`keys_account::fleet::RemovalRefused::AnotherDeviceMayHold`] for a
     /// written-off one a device that remains may hold (see above);
     /// [`VerbError::NotEnrolled`] if

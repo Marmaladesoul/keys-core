@@ -25,6 +25,13 @@
 # With MOVE=lost-or-stolen, A runs Lost or Stolen with the account's
 # recovery code instead, keeping B, and the move also replaces the
 # account's keys; the vault's re-key and its take-up are the same.
+#
+# With UNPROVEN=1, before the move C signs the vault a next epoch with the
+# account identity key alone, on a document nobody syncs it on and with no
+# proof of the move (what whoever holds that key can write): A and B see
+# the vault moved on and publish nothing. The move then re-keys the vault
+# again, proving the move from the document A and B still sync it on, at
+# an epoch above C's, and they take it up as before.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -86,6 +93,26 @@ stop b
 stop c
 echo "ok: the vault is indexed with three members"
 
+# ── UNPROVEN=1: C moves the vault with the account identity key alone ───────
+rekeyed_epoch=2
+if [ "${UNPROVEN:-}" = 1 ]; then
+    as a; serve a "$A" "$VA"
+    as b; serve b "$B" "$VB"
+    as c; serve c "$C" "$VC" --move-vault-unproven
+    await c "^serve: moved the vault unproven epoch=2$"
+    for who in a b; do
+        await "$who" "publish=MovedOn"
+    done
+    stop a
+    stop b
+    stop c
+    for who in a b; do
+        never "$who" "^serve: took up re-key"
+    done
+    rekeyed_epoch=3
+    echo "ok: C moved the vault where nobody syncs it, and A and B publish nothing"
+fi
+
 # ── C offline, A removes C re-keying the vault; A and B take it up ──────────
 case "${MOVE:-remove}" in
     remove)
@@ -110,12 +137,21 @@ for who in a b; do
     await "$who" "^serve: share refused \\((MovedOn|FleetUnread)\\)$"
     await "$who" "^serve: vault changed to the re-key's keyfile$"
     await "$who" "^serve: took up re-key doc "
-    await "$who" "^fleet: indexed epoch=2 ready=2 released=0$"
+    await "$who" "^fleet: indexed epoch=$rekeyed_epoch ready=2 released=0$"
 done
 stop a
 stop b
+# With UNPROVEN=1, a read of the old document before the move shows C's
+# epoch, whose move nothing proves: that refusal, and no other.
+expected_refusal=""
+[ "${UNPROVEN:-}" = 1 ] \
+    && expected_refusal="serve: re-key refused (RekeyRefused { reason: MoveUnproven })"
 for who in a b; do
-    never "$who" "re-key refused|taking up the re-key refused|shared a moved-off document"
+    if grep -E "re-key refused|taking up the re-key refused|shared a moved-off document" \
+        "$WORK/$who.out" | grep -vxF "$expected_refusal" | grep -q .; then
+        echo "FAIL: $who was refused the re-key or shared a moved-off document:"
+        cat "$WORK/$who.out"; exit 1
+    fi
 done
 new_doc="$(cat "$A/sync.doc")"
 [ "$new_doc" != "$old_doc" ] || { echo "FAIL: A stayed on the old document"; exit 1; }
@@ -147,7 +183,7 @@ as c; serve c "$C" "$VC"
 await a "^activity: Merged( |$)"
 await a "^serve: saved$"
 for who in a b; do
-    await "$who" "^fleet: indexed epoch=2 ready=2 released=0$"
+    await "$who" "^fleet: indexed epoch=$rekeyed_epoch ready=2 released=0$"
     await "$who" "$SETTLED"
 done
 # C's run has had as long as A's merge took, and the settle after it.

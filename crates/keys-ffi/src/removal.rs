@@ -347,7 +347,10 @@ fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
 /// document the account indexes it at now (`current_ticket`), whose secret
 /// signs the move so members know a holder made it. That must be the
 /// document this device syncs the vault on: a vault whose latest re-key it
-/// hasn't taken up yet is taken up first. The plan can check only that the
+/// hasn't taken up yet is taken up first. Past an epoch no remaining device
+/// may hold (the account identity key alone can sign one, moving the vault
+/// to a document nobody syncs), it is instead the document below it that
+/// this device still syncs the vault on and says it holds it on. The plan can check only that the
 /// ticket is for the indexed document, so a ticket for a new document this
 /// device holds but doesn't sync the vault on would prove a move from a
 /// document no member syncs, and every member would refuse it.

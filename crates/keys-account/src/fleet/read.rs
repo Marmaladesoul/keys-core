@@ -460,6 +460,16 @@ impl FleetVault {
 
     /// What `device` says it holds of the vault at its current epoch (number
     /// and document), if it says anything.
+    /// Whether a device that `remains` may hold this vault at its epoch:
+    /// counted by its own holding there or by a seal from a device that
+    /// remains (a removed device's seal says nothing of what a remaining
+    /// one took up), and not one that says it has let the vault go.
+    pub(super) fn held_at_epoch_by(&self, remains: impl Fn(&DeviceId) -> bool) -> bool {
+        self.held_by(&remains)
+            .iter()
+            .any(|id| remains(id) && !self.current_holding(id).is_some_and(|h| h.released))
+    }
+
     pub(super) fn current_holding(&self, device: &DeviceId) -> Option<&Holding> {
         self.holdings
             .iter()

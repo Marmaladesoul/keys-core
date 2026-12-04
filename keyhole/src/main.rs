@@ -1385,6 +1385,12 @@ enum Command {
         /// delete the copy and end the run.
         #[arg(long)]
         release: bool,
+        /// With the account identity key alone, sign the vault the account
+        /// indexes (by its id kept here) a next epoch on a document nobody
+        /// syncs it on, with no holder's proof of the move: what whoever
+        /// holds that key, a lost device's finder included, can write.
+        #[arg(long, conflicts_with_all = ["remove_device", "lost_or_stolen"])]
+        move_vault_unproven: bool,
         /// A fresh device with this name, in no account until `--sheet`
         /// pairs it.
         #[arg(long, requires = "sheet", conflicts_with_all = ["new_account", "join_account"])]
@@ -1702,6 +1708,7 @@ async fn main() -> Result<()> {
             flipped,
             index_vault,
             release,
+            move_vault_unproven,
             fresh,
             sheet,
             dials,
@@ -1749,6 +1756,7 @@ async fn main() -> Result<()> {
                 keyfile_path: keyfile_path.clone(),
                 index_vault,
                 release,
+                move_vault_unproven,
                 remove_device: remove_device
                     .map(|device| sync_serve::RemoveDevice { device, rekey }),
                 lost_or_stolen: lost_or_stolen.then_some(sync_succession::LostOrStolenArgs {

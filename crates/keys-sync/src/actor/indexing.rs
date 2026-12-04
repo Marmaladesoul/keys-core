@@ -408,6 +408,16 @@ impl<B: TransportBinder> Actor<B> {
         })
     }
 
+    /// A document this device syncs the account's vault `fleet_vault` on,
+    /// under a vault its client's list names by that id.
+    pub(super) fn doc_syncing_fleet_vault(&self, fleet_vault: FleetVaultId) -> Option<DocId> {
+        self.state
+            .vaults
+            .keys()
+            .filter(|vault| self.wanted_fleet_vault(vault) == Some(fleet_vault))
+            .find_map(|vault| self.synced_doc(vault))
+    }
+
     /// The id the client's list names `vault` by, where `read` indexes
     /// that id on `doc`.
     pub(super) fn named_fleet_vault_on(

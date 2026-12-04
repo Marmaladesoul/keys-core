@@ -189,11 +189,14 @@ pub enum AccountFfiError {
     RemovalAnotherDeviceMayHold,
     /// The device running the removal may not hold a vault it re-keys, or
     /// left itself out of the members it chose: it re-keys only a vault it
-    /// holds, and stays a member of it.
+    /// holds, and stays a member of it. Also a move proven from a document
+    /// below the vault's epoch where a remaining device may hold the vault
+    /// at that epoch: this device takes that epoch up first.
     #[error("the device running the removal doesn't hold a vault it re-keys")]
     RemovalNotHeldByRemover,
     /// A re-keyed vault's `current_ticket` isn't the write ticket of the
-    /// document the account indexes the vault at, so it can't prove the
+    /// document the account indexes the vault at, nor of one below its
+    /// epoch this device says it holds the vault on, so it can't prove the
     /// move to the members.
     #[error("a re-keyed vault's current ticket isn't for the document it is at")]
     RemovalMoveUnproven,

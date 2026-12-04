@@ -2,11 +2,14 @@
    that took the account's word alone (no proof) takes up a move of the
    attacker's, which signs as the account; and once a current device the
    re-key left out is the attacker's, its old document's secret proves a
-   move of its own to a member still on that document. Every query must be
-   false. *)
+   move of its own to a member still on that document; and the attacker's
+   own documents are real: it moves the vault to one, proven from another,
+   and a member syncing there takes that up (no remaining device does).
+   Every query must be false. *)
 
 query d: bitstring; event(TookUpMove(d)) ==> false.
 query d: bitstring; event(TookUpUnproven(d)) ==> event(Rekeyed(vaultId, d)).
 query d: bitstring; event(TookUpLate(d)) ==> event(Rekeyed(vaultId, d)).
+query d: bitstring; event(TookUpElsewhere(d)) ==> false.
 
 process RekeyWorld

@@ -239,11 +239,14 @@ pub enum RemovalRefused {
     /// ([`Self::VaultEpochExhausted`]).
     #[error("a remaining device may hold a vault to write off")]
     AnotherDeviceMayHold(VaultId),
-    /// The device running the removal may not hold a vault it re-keys, or
-    /// isn't among the members it chose for it: it re-keys only a vault it
-    /// holds, and stays a member of it. A sync service also refuses it for a
-    /// vault it doesn't sync, by the vault's id, on the document the account
-    /// indexes the vault at.
+    /// The device running the removal may not hold a vault it re-keys on
+    /// the document it proves the move from, or isn't among the members it
+    /// chose for it: it re-keys only a vault it holds, and stays a member
+    /// of it. A move proven from a document below the vault's epoch is
+    /// refused this way too where a remaining device may hold the vault at
+    /// that epoch: that device would be stranded, so this one takes that
+    /// epoch up first. A sync service also refuses it for a vault it syncs
+    /// on no document, by the vault's id.
     #[error("the device running the removal doesn't hold a vault it re-keys")]
     NotHeldByRemover(VaultId),
     /// A vault's epoch is already the highest there is (only the account
@@ -276,9 +279,10 @@ pub enum RemovalRefused {
     /// document.
     #[error("a re-keyed vault's ticket isn't the write ticket of its new document")]
     VaultTicketNotForDocument(VaultId),
-    /// A re-keyed vault's proof isn't its current document's signature over
-    /// the move to its new one.
-    #[error("a re-keyed vault's move isn't proven by its current document")]
+    /// A re-keyed vault's proof isn't signed, over the move to its new
+    /// document, by its current document or by one below its epoch that
+    /// the device running the removal says it holds the vault on.
+    #[error("a re-keyed vault's move isn't proven by a document it is at")]
     MoveUnproven(VaultId),
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
@@ -576,13 +580,7 @@ pub(super) fn check_vaults(
             // no remaining device holds, and writing the vault off then
             // would leave them publishing where the lost device reads.
             Counted::OnlyRemaining(remaining) => {
-                vault
-                    .held_by(|sealer| remaining.contains(sealer))
-                    .iter()
-                    .any(|id| {
-                        remaining.contains(id)
-                            && !vault.current_holding(id).is_some_and(|h| h.released)
-                    })
+                vault.held_at_epoch_by(|id| remaining.contains(id))
                     || vault.holdings.iter().any(|(holder, holding)| {
                         remaining.contains(holder) && holding.has_secrets && !holding.released
                     })
@@ -698,21 +696,59 @@ pub(super) fn check_new_document(
 /// flight at once is already more than happens.
 const SEALED_AHEAD_REACH: u64 = 4;
 
-/// The device running a removal, `by`, may hold each vault it re-keys, so
-/// it has the vault's data to move to the new document.
-pub(super) fn check_held_by_remover(
+/// The device running a removal, `by`, may hold each vault it re-keys
+/// from the vault's own document, so it has the vault's data to move. One
+/// it proves from anywhere else, [`check_proven_from`] checks.
+fn check_held_by_remover(
     old: &FleetView,
     by: &DeviceId,
     rekeyed: &[RekeyedVault<'_>],
 ) -> Result<(), RemovalRefused> {
     match rekeyed.iter().find(|vault| {
-        !old.vaults
-            .iter()
-            .any(|v| v.vault_id == vault.vault_id && v.may_hold(by))
+        !old.vaults.iter().any(|v| {
+            v.vault_id == vault.vault_id && (vault.proof.from_doc != v.doc_id || v.may_hold(by))
+        })
     }) {
         Some(vault) => Err(RemovalRefused::NotHeldByRemover(vault.vault_id)),
         None => Ok(()),
     }
+}
+
+/// Whether a re-key of `vault` by `by` may prove its move from `from_doc`:
+/// the vault's own document, or one below its epoch that `by` says it holds
+/// the vault's secrets on, where no device that `remains` may hold the
+/// vault at its epoch. An epoch no remaining device took up (one the
+/// account identity key signed without a holder's proof, moving the vault
+/// to a document none of them syncs) would otherwise leave the vault
+/// neither re-keyable nor safe to write off; proving from where they still
+/// sync it brings them along, as each checks the proof against the
+/// document it syncs. A document `by` doesn't hold the vault on proves
+/// nothing ([`RemovalRefused::MoveUnproven`]); a remaining device at the
+/// vault's epoch would be stranded by a move from below it, so `by` takes
+/// that epoch up first ([`RemovalRefused::NotHeldByRemover`]).
+fn check_proven_from(
+    vault: &FleetVault,
+    by: &DeviceId,
+    from_doc: &[u8; DOC_ID_BYTES],
+    remains: impl Fn(&DeviceId) -> bool,
+) -> Result<(), RemovalRefused> {
+    if *from_doc == vault.doc_id {
+        return Ok(());
+    }
+    let held_below = vault.holdings.iter().any(|(holder, holding)| {
+        holder == by
+            && holding.doc_id == *from_doc
+            && holding.epoch < vault.epoch
+            && holding.has_secrets
+            && !holding.released
+    });
+    if !held_below {
+        return Err(RemovalRefused::MoveUnproven(vault.vault_id));
+    }
+    if vault.held_at_epoch_by(remains) {
+        return Err(RemovalRefused::NotHeldByRemover(vault.vault_id));
+    }
+    Ok(())
 }
 
 /// The epoch a re-key of `vault` signs: above every epoch it may already
@@ -770,8 +806,14 @@ pub(super) fn rekey(
     if !vault.members.contains(&by.enrolment.device_id()) {
         return Err(RemovalRefused::NotHeldByRemover(vault.vault_id));
     }
-    if vault.proof.from_doc != current.doc_id || !vault.proof.proves(&vault.vault_id, &vault.doc_id)
-    {
+    let remains = |id: &DeviceId| remaining.iter().any(|e| e.device_id() == *id);
+    check_proven_from(
+        current,
+        &by.enrolment.device_id(),
+        &vault.proof.from_doc,
+        remains,
+    )?;
+    if !vault.proof.proves(&vault.vault_id, &vault.doc_id) {
         return Err(RemovalRefused::MoveUnproven(vault.vault_id));
     }
     let next =

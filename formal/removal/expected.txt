@@ -73,6 +73,10 @@ lost-authenticity  fleet oldkey     - false false
 # Without the proof check a member takes up the attacker's move; once a
 # current device the re-key left out (still holding the old document's
 # ticket) is the attacker's, it proves a move of its own to a member still
-# on the old document.
+# on the old document. The attacker also makes documents of its own, moves
+# the vault to one with the account's signature alone, and proves moves
+# from them: a member on the old document still takes up only its holder's
+# move, which is why a re-key may prove its move from the old document
+# below such an epoch. The last witness shows those documents are real.
 rekey-authenticity  fleet current - true
-rekey-witness       fleet current - false false false
+rekey-witness       fleet current - false false false false

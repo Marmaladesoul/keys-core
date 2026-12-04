@@ -2561,3 +2561,90 @@ fn a_removal_doesnt_carry_a_spent_enrolment_that_clashes_with_a_current_device()
             .any(|d| d.enrolment == w.bob.enrolment)
     );
 }
+
+/// The old identity key alone moves the shared vault to a document nobody
+/// syncs it on (an epoch with no holder's proof): a removal re-keys it with
+/// a move proven from the document the remover still syncs it on, at an
+/// epoch above, so long as no remaining device may hold the vault at the
+/// moved epoch; one that may would be stranded, so the remover takes that
+/// epoch up first.
+#[test]
+fn a_rekey_is_proven_from_below_an_epoch_no_remaining_device_holds() {
+    let w = World::new();
+    let moved_off = VaultEpoch::sign(&w.account, &SHARED, &SHARED_THIRD_DOC, 2, None);
+    let alice_holds = w.old(
+        &w.alice,
+        &FleetRecord::Holding(Holding {
+            vault_id: SHARED,
+            epoch: 1,
+            doc_id: SHARED_DOC,
+            has_secrets: true,
+            own_head: None,
+            peer_heads: Vec::new(),
+            released: false,
+        }),
+    );
+    let plan = |sealed: &[(&Device, &Device)], alice_holding: bool| {
+        let mut entries = w.before();
+        if alice_holding {
+            entries.push(alice_holds.clone());
+        }
+        entries.push(w.old(&w.carol, &FleetRecord::VaultEpoch(moved_off)));
+        for (sealer, member) in sealed {
+            entries.push(w.old(
+                sealer,
+                &World::secrets(
+                    sealer,
+                    member,
+                    &moved_off,
+                    SHARED_THIRD_TICKET,
+                    &OLD_KEYFILE_KEY,
+                ),
+            ));
+        }
+        let read = w.read_old(&entries);
+        assert_eq!(
+            read.view
+                .vaults
+                .iter()
+                .find(|v| v.vault_id == SHARED)
+                .map(|v| v.epoch),
+            Some(2)
+        );
+        plan_removal(
+            &read.view,
+            0,
+            &w.carol.id(),
+            &w.remover(),
+            &w.new_fleet(),
+            &[w.rekeyed_shared()],
+            &[],
+            write_document,
+        )
+    };
+    let proven_back = |planned: RemovalPlan| {
+        assert!(planned.new_doc.iter().any(|record| matches!(
+            record,
+            FleetRecord::VaultEpoch(epoch)
+                if epoch.vault_id() == SHARED
+                    && epoch.epoch() == 3
+                    && epoch.moved_from() == Some(&moved(SHARED, SHARED_DOC, SHARED_NEXT_DOC))
+        )));
+    };
+    // Nobody holds the moved epoch.
+    proven_back(plan(&[], true).expect("plans"));
+    // Only the removed device sealed it: that says nothing of what a
+    // remaining device took up.
+    proven_back(plan(&[(&w.carol, &w.alice), (&w.carol, &w.bob)], true).expect("plans"));
+    // A remaining device sealed it to Bob, who may hold it there.
+    assert_eq!(
+        plan(&[(&w.alice, &w.bob)], true).map(|_| ()),
+        Err(RemovalRefused::NotHeldByRemover(SHARED))
+    );
+    // The remover doesn't say it holds the vault on the document it proves
+    // the move from.
+    assert_eq!(
+        plan(&[], false).map(|_| ()),
+        Err(RemovalRefused::MoveUnproven(SHARED))
+    );
+}

@@ -173,13 +173,18 @@ pub enum SyncRemovalRefused {
     AnotherDeviceMayHold { vault_id: Vec<u8> },
     /// This device may not hold a vault it re-keys, isn't among the
     /// members chosen for it, or doesn't sync it, by its id in the account,
-    /// on the document the account indexes it at: it hasn't taken the
-    /// vault's latest re-key up yet (take it up first), its list doesn't
-    /// name the vault by that id (name it first), its sync for the vault is
-    /// off, or the client hasn't given its list of vaults since launch.
+    /// on a document the move can be proven from: the one the account
+    /// indexes it at, or one below the vault's epoch it says it holds the
+    /// vault on, where no remaining device may hold the vault at that epoch
+    /// (an epoch the account identity key alone moved it to). It hasn't
+    /// taken the vault's latest re-key up yet (take it up first), its list
+    /// doesn't name the vault by that id (name it first), its sync for the
+    /// vault is off, or the client hasn't given its list of vaults since
+    /// launch.
     NotHeldByRemover { vault_id: Vec<u8> },
     /// A vault's move to its new document isn't proven by the document it
-    /// is at: this device's copy of that document doesn't sign for it.
+    /// is at, nor by one below its epoch this device says it holds it on:
+    /// this device's copy of that document doesn't sign for it.
     MoveUnproven { vault_id: Vec<u8> },
     /// A vault's epoch can go no higher: write it off and add it again.
     VaultEpochExhausted { vault_id: Vec<u8> },
@@ -347,8 +352,10 @@ impl SyncService {
     /// A user-present act: `my_key` is this device's vault key.
     ///
     /// This device re-keys only vaults it syncs on the document the account
-    /// indexes them at, and can't write off one a device that remains may
-    /// hold. So a vault the removed devices may hold that this device
+    /// indexes them at (or, past an epoch the account identity key alone
+    /// moved a vault to, which no device that remains holds, on the one
+    /// below it that it still syncs), and can't write off one a device that
+    /// remains may hold, at any epoch. So a vault the removed devices may hold that this device
     /// doesn't sync, but another device that remains does, is refused
     /// either way: offer to switch its sync on here and ask again once this
     /// device holds it, or to run Lost or Stolen from that other device.
@@ -370,7 +377,8 @@ impl SyncService {
     /// [`PairingAccountKeys::check_recovery_code`] to tell the two apart);
     /// [`SyncRemovalRefused::NotTheAccount`] if `account` isn't the account
     /// as named; [`SyncRemovalRefused::NotHeldByRemover`] for a re-keyed
-    /// vault this device doesn't sync there, and
+    /// vault this device doesn't sync on a document the move can be proven
+    /// from, and
     /// [`SyncRemovalRefused::AnotherDeviceMayHold`] for a written-off one a
     /// device that remains may hold (see above);
     /// [`SyncVerbError::NotEnrolled`] if `my_enrolment` isn't this device's

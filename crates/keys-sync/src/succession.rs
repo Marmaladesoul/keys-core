@@ -594,6 +594,9 @@ pub(crate) struct Removing {
     /// it under Lost or Stolen.
     pub(crate) me: DeviceEnrolment,
     pub(crate) request: Asked,
+    /// The document this device syncs each re-keyed vault on, in
+    /// `request`'s order: what it proves each move from.
+    pub(crate) rekey_from: Vec<DocId>,
     /// Whether that read listed and fetched every entry.
     pub(crate) read: ReadCompleteness,
 }
@@ -622,7 +625,11 @@ async fn plan<T: Transport>(
     ctx: &Ctx<T>,
     removing: &Removing,
 ) -> Result<Planned, RemoveDeviceError> {
-    let Removing { old, request, .. } = removing;
+    let Removing {
+        request,
+        rekey_from,
+        ..
+    } = removing;
     let timeout = ctx.tunables.transport_call_timeout;
     let new_doc = within(timeout, ctx.transport.create_doc()).await?;
     let mut vault_docs = Vec::with_capacity(request.rekeyed().len());
@@ -643,8 +650,8 @@ async fn plan<T: Transport>(
             tickets.push(Zeroizing::new(ticket.into_bytes()));
         }
         let mut proofs = Vec::with_capacity(request.rekeyed().len());
-        for (vault, doc) in request.rekeyed().iter().zip(&vault_docs) {
-            proofs.push(prove_move(ctx, old, vault.vault_id, *doc).await?);
+        for ((vault, doc), from_doc) in request.rekeyed().iter().zip(&vault_docs).zip(rekey_from) {
+            proofs.push(prove_move(ctx, vault.vault_id, *from_doc, *doc).await?);
         }
         let rekeyed: Vec<RekeyedVault<'_>> = request
             .rekeyed()
@@ -753,32 +760,25 @@ fn plan_asked(
     })
 }
 
-/// The proof, signed with the write secret of the document `old` indexes
-/// `vault_id` at, that the vault moves to `new_doc`. A document this device
-/// doesn't have is one it doesn't hold the vault at:
+/// The proof, signed with the write secret of `from_doc`, the document
+/// this device syncs `vault_id` on, that the vault moves to `new_doc`. A
+/// document this device doesn't have is one it doesn't hold the vault at:
 /// [`RemovalRefused::NotHeldByRemover`].
 async fn prove_move<T: Transport>(
     ctx: &Ctx<T>,
-    old: &FleetRead,
     vault_id: FleetVaultId,
+    from_doc: DocId,
     new_doc: DocId,
 ) -> Result<RekeyProof, RemoveDeviceError> {
-    let from_doc = old
-        .view
-        .vaults
-        .iter()
-        .find(|v| v.vault_id == vault_id)
-        .ok_or(RemovalRefused::UnknownVault(vault_id))?
-        .doc_id;
     let message = RekeyProofMessage::new(&vault_id, &new_doc.0);
     let proved = within(
         ctx.tunables.transport_call_timeout,
-        ctx.transport.prove_rekey(DocId(from_doc), message),
+        ctx.transport.prove_rekey(from_doc, message),
     )
     .await;
     match proved {
         Ok(signature) => Ok(RekeyProof {
-            from_doc,
+            from_doc: from_doc.0,
             signature,
         }),
         Err(VerbError::Transport(TransportError::DocMissing)) => {
