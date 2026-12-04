@@ -111,7 +111,13 @@ jobs:
       - name: Install keepassxc-cli
         run: sudo apt-get update && sudo apt-get install -y keepassxc
 
+      # One scenario at a time here: kdf-approval.sh has a known load-
+      # sensitive failure (two writes in one mtime tick), which running
+      # scenarios in parallel makes likelier. Run them in parallel once that's
+      # fixed.
       - name: keyhole scenarios
+        env:
+          KEYHOLE_JOBS: 1
         run: scripts/gates.sh keyhole
 
   ios:
