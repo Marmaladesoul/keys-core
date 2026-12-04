@@ -756,6 +756,37 @@ async fn a_document_a_rekey_moved_a_vault_off_isnt_indexed_as_a_new_vault() {
     );
 }
 
+/// A vault the list names by an id is never told to rename to the id a
+/// re-key moved off its document: named by that id, the vault is indexed
+/// on the new document; named by an id the account doesn't index, it has
+/// left the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_vault_on_a_document_a_rekey_moved_off_is_given_no_id() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    rekey(&p, fleet_vault, &[&p.a]).await;
+    until("b to see the vault moved on", || {
+        p.b.status(&v).publish == PublishStatus::MovedOn
+    })
+    .await;
+    let index = || {
+        p.b.service.index_vault(IndexVault {
+            vault: v.clone(),
+            account: p.account.keys(),
+            vault_key: p.db.vault_key(),
+        })
+    };
+    assert_eq!(
+        once_read(index).await,
+        Err(IndexVaultError::Refused(IndexRefused::IndexedElsewhere))
+    );
+    let other: FleetVaultId = [0xee; 16];
+    naming(&p.b, &v, doc, other).await;
+    assert_eq!(once_read(index).await, Err(IndexVaultError::NotHandedOut));
+}
+
 /// Two writers of the vault's new document seal a member different keyfile
 /// keys: the member takes neither, and says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

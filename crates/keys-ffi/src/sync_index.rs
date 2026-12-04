@@ -83,8 +83,11 @@ pub enum SyncIndexRefused {
     /// on, or the id named is another vault's.
     IndexedElsewhere,
     /// A re-key moved the vault with this id off the vault's document: the
-    /// document is abandoned, not a new vault. Name the vault by this id and
-    /// take its re-key up, or pair it again.
+    /// document is abandoned, not a new vault. Given only for a vault the
+    /// list names by no id, or by the id this device handed out for it
+    /// ([`SyncIndexOutcome::ToName`]): name the vault by this id and take its
+    /// re-key up, or pair it again. A vault named by any other id is never
+    /// told to rename.
     DocMovedOff { fleet_vault_id: Vec<u8> },
     /// A keyfile key sealed to this device for the vault at its current
     /// epoch differs from the one the vault opens with here: its keyfile

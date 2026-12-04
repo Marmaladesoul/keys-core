@@ -50,26 +50,31 @@ impl<B: TransportBinder> Actor<B> {
     /// Indexes a vault; see [`crate::SyncService::index_vault`]. First the
     /// vault document's ticket, from the node.
     pub(super) fn index_vault(&mut self, request: IndexVault, reply: IndexReply) {
-        let asked =
-            self.index_asked(&request.vault)
-                .map_err(IndexVaultError::from)
-                .and_then(|(transport, doc)| {
-                    let read = self.read_to_move_from(RemovalSet::Nobody)?;
-                    // A vault the list names by no id is given one to name
-                    // first, and nothing is written: only a vault named by its
-                    // id stops publishing to a document a re-key moves it off.
-                    // Named, the next ask writes under the id the list names.
-                    // A document a re-key moved a vault off is abandoned, not a
-                    // new vault to mint an id for.
-                    if let Some(moved) = moved_off(&read.view, &doc.0) {
-                        return Err(IndexRefused::DocMovedOff(moved).into());
+        let asked = self
+            .index_asked(&request.vault)
+            .map_err(IndexVaultError::from)
+            .and_then(|(transport, doc)| {
+                let read = self.read_to_move_from(RemovalSet::Nobody)?;
+                // A vault the list names by no id is given one to name
+                // first, and nothing is written: only a vault named by its
+                // id stops publishing to a document a re-key moves it off.
+                // Named, the next ask writes under the id the list names.
+                // Here only an unnamed vault is refused with an id to name:
+                // one the list names by an indexed id is never handed
+                // another, and one named by its handed-out id only by the
+                // account's plan, which may rename it.
+                let fleet_vault = match self.wanted_fleet_vault(&request.vault) {
+                    Some(named) if self.may_index_under(&read, &request.vault, doc, named) => {
+                        Ok(named)
                     }
-                    let fleet_vault = match self.wanted_fleet_vault(&request.vault) {
-                        Some(named) if self.may_index_under(&read, &request.vault, doc, named) => {
-                            Ok(named)
+                    Some(_) => return Err(IndexVaultError::NotHandedOut),
+                    None => {
+                        // A document a re-key moved a vault off is
+                        // abandoned, not a new vault to mint an id for.
+                        if let Some(moved) = moved_off(&read.view, &doc.0) {
+                            return Err(IndexRefused::DocMovedOff(moved).into());
                         }
-                        Some(_) => return Err(IndexVaultError::NotHandedOut),
-                        None => match indexed_as(&read, doc) {
+                        match indexed_as(&read, doc) {
                             Some(fleet_vault) => Err(ToName::Indexed(fleet_vault)),
                             None => Err(ToName::HandedOut(
                                 match self.to_index(&request.vault, doc) {
@@ -79,10 +84,11 @@ impl<B: TransportBinder> Actor<B> {
                                         .map_err(|_| VerbError::Unsealable)?,
                                 },
                             )),
-                        },
-                    };
-                    Ok((transport, doc, fleet_vault))
-                });
+                        }
+                    }
+                };
+                Ok((transport, doc, fleet_vault))
+            });
         let (transport, doc, fleet_vault) = match asked {
             Ok((transport, doc, Ok(fleet_vault))) => (transport, doc, fleet_vault),
             Ok((_, _, Err(ToName::Indexed(fleet_vault)))) => {
