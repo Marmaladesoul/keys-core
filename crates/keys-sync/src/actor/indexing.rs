@@ -396,26 +396,22 @@ impl<B: TransportBinder> Actor<B> {
             .filter(|doc| self.state.vaults.get(vault).and_then(|r| r.doc) == Some(*doc))
     }
 
-    /// Whether this device syncs the account's vault `fleet_vault` on `doc`:
-    /// a vault its client's list names by that id, synced there as its
-    /// state confirms. Only a vault named by its id stops publishing to a
-    /// document it moved off and can take a re-key up, so one named by none
-    /// doesn't count.
-    pub(super) fn syncs_fleet_vault_on(&self, fleet_vault: FleetVaultId, doc: DocId) -> bool {
-        self.state.vaults.keys().any(|vault| {
-            self.wanted_fleet_vault(vault) == Some(fleet_vault)
-                && self.synced_doc(vault) == Some(doc)
-        })
-    }
-
-    /// A document this device syncs the account's vault `fleet_vault` on,
-    /// under a vault its client's list names by that id.
-    pub(super) fn doc_syncing_fleet_vault(&self, fleet_vault: FleetVaultId) -> Option<DocId> {
-        self.state
+    /// The documents this device syncs the account's vault `fleet_vault`
+    /// on: each under a vault its client's list names by that id, synced
+    /// there as its state confirms. Only a vault named by its id stops
+    /// publishing to a document it moved off and can take a re-key up, so
+    /// one named by none doesn't count.
+    pub(super) fn docs_syncing_fleet_vault(&self, fleet_vault: FleetVaultId) -> Vec<DocId> {
+        let mut docs: Vec<DocId> = self
+            .state
             .vaults
             .keys()
             .filter(|vault| self.wanted_fleet_vault(vault) == Some(fleet_vault))
-            .find_map(|vault| self.synced_doc(vault))
+            .filter_map(|vault| self.synced_doc(vault))
+            .collect();
+        docs.sort_unstable();
+        docs.dedup();
+        docs
     }
 
     /// The id the client's list names `vault` by, where `read` indexes

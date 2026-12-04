@@ -164,18 +164,26 @@ impl<B: TransportBinder> Actor<B> {
 
     /// The document this device syncs each vault `request` re-keys on, in
     /// the request's order: what it proves each move from, with that
-    /// document's write secret. The one `old` indexes the vault at where
-    /// this device syncs it there; otherwise another it syncs it on, which
-    /// the plan takes only where no remaining device holds the vault at its
-    /// epoch (one it hasn't taken up yet would be stranded: it takes that
-    /// up first). Its list must name the vault by its id: only then does it
-    /// stop publishing to the document the vault moves off, and take its
-    /// own re-key up. A vault it syncs nowhere is one it doesn't hold.
+    /// document's write secret. The one `old` indexes the vault at, where
+    /// this device syncs it there; otherwise the one `old` shows this
+    /// device holding it on, where it syncs it there; otherwise the only
+    /// other it syncs it on. The plan takes one other than the indexed
+    /// document only where no remaining device may hold the vault at its
+    /// epoch (one that hasn't taken it up yet would be stranded: it takes
+    /// that up first). Its list must name the vault by its id: only then
+    /// does it stop publishing to the document the vault moves off, and
+    /// take its own re-key up. A vault it syncs nowhere is one it doesn't
+    /// hold, and so is one it syncs on several documents, none the read
+    /// indexes it at or shows it holding it on: it can't tell which it
+    /// holds.
     fn rekey_sources(
         &self,
         old: &FleetRead,
         request: &Asked,
     ) -> Result<Vec<DocId>, RemovalRefused> {
+        let me = self
+            .enrolled()
+            .map(|(_, device)| device.signing_public_key());
         request
             .rekeyed()
             .iter()
@@ -186,11 +194,20 @@ impl<B: TransportBinder> Actor<B> {
                     .iter()
                     .find(|vault| vault.vault_id == rekeyed.vault_id)
                     .ok_or(RemovalRefused::UnknownVault(rekeyed.vault_id))?;
-                let doc = DocId(indexed.doc_id);
-                if self.syncs_fleet_vault_on(rekeyed.vault_id, doc) {
-                    return Ok(doc);
-                }
-                self.doc_syncing_fleet_vault(rekeyed.vault_id)
+                let synced = self.docs_syncing_fleet_vault(rekeyed.vault_id);
+                let held_on = indexed
+                    .holdings
+                    .iter()
+                    .find(|(holder, _)| Some(*holder) == me)
+                    .map(|(_, holding)| DocId(holding.doc_id));
+                [Some(DocId(indexed.doc_id)), held_on]
+                    .into_iter()
+                    .flatten()
+                    .find(|doc| synced.contains(doc))
+                    .or(match synced.as_slice() {
+                        [only] => Some(*only),
+                        _ => None,
+                    })
                     .ok_or(RemovalRefused::NotHeldByRemover(rekeyed.vault_id))
             })
             .collect()

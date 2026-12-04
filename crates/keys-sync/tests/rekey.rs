@@ -1255,6 +1255,10 @@ async fn a_removal_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it() {
     let moved = once_read(|| p.a.service.remove_device(removing_c()))
         .await
         .expect("removed");
+    until("b to follow", || {
+        p.b.service.account_status().moved.is_some()
+    })
+    .await;
     for peer in [&p.a, &p.b] {
         peer.service
             .set_account(Some(config(&p.account, &moved.fleet_key, moved.doc)))
@@ -1265,4 +1269,55 @@ async fn a_removal_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it() {
         takes_up(peer, &v, fv, old_doc).await;
         assert_eq!(indexed(peer, fv).expect("indexed").epoch, 3);
     }
+}
+
+/// As above, where a's list also names a second copy of the vault by the
+/// same id, synced on a document of its own: the move is proven from the
+/// document the read shows a holding the vault on, the one b syncs it on,
+/// so b takes it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_proves_from_the_document_the_remover_holds_a_vault_on() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
+    let copy = vault("copy");
+    p.a.files.set(&copy, b"copy");
+    let _engine = p.a.unlock(&copy).await;
+    let copy_doc = p.a.service.create_doc(copy.clone()).await.expect("create");
+    assert_ne!(copy_doc, old_doc);
+    let named = |vault: &VaultId, doc| VaultSyncWanted {
+        fleet_vault: Some(fv),
+        ..wanted(vault, Some(doc))
+    };
+    p.a.service
+        .set_desired(vec![named(&v, old_doc), named(&copy, copy_doc)])
+        .await
+        .expect("desired");
+    let (dc, _c) = moved_where_nobody_syncs(&net, &p, fv).await;
+    let moved = once_read(|| {
+        p.a.service.remove_device(RemoveDevice {
+            removed: dc.id().0,
+            rekeyed: vec![RekeyedVaultInput {
+                vault_id: fv,
+                keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+                members: vec![p.da.id().0, p.db.id().0],
+            }],
+            ..removing_b(&p, fv)
+        })
+    })
+    .await
+    .expect("removed");
+    until("b to follow", || {
+        p.b.service.account_status().moved.is_some()
+    })
+    .await;
+    for peer in [&p.a, &p.b] {
+        peer.service
+            .set_account(Some(config(&p.account, &moved.fleet_key, moved.doc)))
+            .await
+            .expect("named");
+    }
+    takes_up(&p.b, &v, fv, old_doc).await;
+    assert_eq!(indexed(&p.b, fv).expect("indexed").epoch, 3);
 }

@@ -360,7 +360,15 @@ fn new_document(
         new_doc.push(FleetRecord::Tombstone(Tombstone::sign(new_keys, device)?));
     }
     for vault in rekeyed {
-        new_doc.extend(rekey(old, new_keys, by, remaining, vault, write_document)?);
+        new_doc.extend(rekey(
+            old,
+            new_keys,
+            by,
+            remaining,
+            vault,
+            Counted::OnlyRemaining(&survivor_ids),
+            write_document,
+        )?);
     }
     for vault in old.vaults.iter().filter(|v| !replaced(&v.vault_id)) {
         new_doc.extend(carry_members(new_keys, vault, remains)?);

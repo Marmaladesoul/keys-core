@@ -458,8 +458,6 @@ impl FleetVault {
             .map_or(MemberState::WaitingToSync, held_state)
     }
 
-    /// What `device` says it holds of the vault at its current epoch (number
-    /// and document), if it says anything.
     /// Whether a device that `remains` may hold this vault at its epoch:
     /// counted by its own holding there or by a seal from a device that
     /// remains (a removed device's seal says nothing of what a remaining
@@ -470,6 +468,8 @@ impl FleetVault {
             .any(|id| remains(id) && !self.current_holding(id).is_some_and(|h| h.released))
     }
 
+    /// What `device` says it holds of the vault at its current epoch (number
+    /// and document), if it says anything.
     pub(super) fn current_holding(&self, device: &DeviceId) -> Option<&Holding> {
         self.holdings
             .iter()

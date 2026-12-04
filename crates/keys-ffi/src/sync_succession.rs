@@ -183,7 +183,8 @@ pub enum SyncRemovalRefused {
     /// launch.
     NotHeldByRemover { vault_id: Vec<u8> },
     /// A vault's move to its new document isn't proven by the document it
-    /// is at, nor by one below its epoch this device says it holds it on:
+    /// is at, nor by one below its epoch this device holds it on (removing
+    /// a device, as its holding says; Lost or Stolen, as it syncs it):
     /// this device's copy of that document doesn't sign for it.
     MoveUnproven { vault_id: Vec<u8> },
     /// A vault's epoch can go no higher: write it off and add it again.

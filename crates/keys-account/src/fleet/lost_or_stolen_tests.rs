@@ -1075,3 +1075,44 @@ fn a_read_missing_entries_makes_every_vault_one_to_rekey_or_write_off() {
         RemovalRefused::AnotherDeviceMayHold(BOBS)
     );
 }
+
+/// Lost or Stolen after the old identity key alone moved the shared vault
+/// to a document nobody syncs it on, at the same epoch number: the device
+/// running it proves the move from the document it says it syncs the vault
+/// on, even where the old identity key tombstoned it so the read shows it
+/// holding nothing, and the lost device's seals to the survivors don't
+/// count. A survivor that says it holds the moved epoch would be stranded,
+/// so that is refused until this device takes it up.
+#[test]
+fn lost_or_stolen_rekeys_from_below_an_epoch_only_the_old_key_signed() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let moved_off = VaultEpoch::sign(&w.account, &SHARED, &NOBODY_SYNCS_DOC, 1, None);
+    let lost_seals = || {
+        vec![
+            w.sealed_shared(&w.carol, &w.alice, &moved_off),
+            w.sealed_shared(&w.carol, &w.bob, &moved_off),
+        ]
+    };
+    let with_alice_tombstoned = || {
+        let mut extra = lost_seals();
+        extra.push(w.old(
+            &w.carol,
+            &FleetRecord::Tombstone(Tombstone::sign(&w.account, &w.alice.id()).expect("signs")),
+        ));
+        extra
+    };
+    let extras: [&dyn Fn() -> Vec<FleetEntry>; 2] = [&lost_seals, &with_alice_tombstoned];
+    for extra in extras {
+        let plan = w
+            .plan_lost(&w.moved_off(&moved_off, extra), &replaced)
+            .expect("plans");
+        assert!(proven_back(&plan.new_doc, 2));
+    }
+    let bob_holds = || vec![w.holds_shared(&w.bob, 1, NOBODY_SYNCS_DOC)];
+    assert_eq!(
+        w.plan_lost(&w.moved_off(&moved_off, bob_holds), &replaced)
+            .map(|_| ()),
+        Err(RemovalRefused::NotHeldByRemover(SHARED))
+    );
+}

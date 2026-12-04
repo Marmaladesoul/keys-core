@@ -195,9 +195,10 @@ pub enum AccountFfiError {
     #[error("the device running the removal doesn't hold a vault it re-keys")]
     RemovalNotHeldByRemover,
     /// A re-keyed vault's `current_ticket` isn't the write ticket of the
-    /// document the account indexes the vault at, nor of one below its
-    /// epoch this device says it holds the vault on, so it can't prove the
-    /// move to the members.
+    /// document the account indexes the vault at, nor (removing a device)
+    /// of one below its epoch this device's holding names, so it can't
+    /// prove the move to the members. Lost or Stolen takes any other
+    /// document's ticket on this device's word.
     #[error("a re-keyed vault's current ticket isn't for the document it is at")]
     RemovalMoveUnproven,
     /// Seals or carried members in the read name vaults whose epoch records

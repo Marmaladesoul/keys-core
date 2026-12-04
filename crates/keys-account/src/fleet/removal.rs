@@ -246,7 +246,8 @@ pub enum RemovalRefused {
     /// refused this way too where a remaining device may hold the vault at
     /// that epoch: that device would be stranded, so this one takes that
     /// epoch up first. A sync service also refuses it for a vault it syncs
-    /// on no document, by the vault's id.
+    /// on no document, by the vault's id, or on several, none of them the
+    /// one the read indexes it at or shows it holding it on.
     #[error("the device running the removal doesn't hold a vault it re-keys")]
     NotHeldByRemover(VaultId),
     /// A vault's epoch is already the highest there is (only the account
@@ -280,8 +281,12 @@ pub enum RemovalRefused {
     #[error("a re-keyed vault's ticket isn't the write ticket of its new document")]
     VaultTicketNotForDocument(VaultId),
     /// A re-keyed vault's proof isn't signed, over the move to its new
-    /// document, by its current document or by one below its epoch that
-    /// the device running the removal says it holds the vault on.
+    /// document, by its current document or, removing a device, by one
+    /// below its epoch that the device running the removal says it holds
+    /// the vault on. Lost or Stolen takes another document on the word of
+    /// the device running it, whose own holding a thief may have
+    /// tombstoned out of the read: the signature must still be that
+    /// document's.
     #[error("a re-keyed vault's move isn't proven by a document it is at")]
     MoveUnproven(VaultId),
     #[error(transparent)]
@@ -437,6 +442,7 @@ pub fn plan_removal(
             by,
             &remaining,
             vault,
+            Counted::Every,
             &write_document,
         )?);
     }
@@ -564,28 +570,22 @@ pub(super) fn check_vaults(
         }
         // A device that says it has let the vault go holds no copy of this
         // epoch to re-key; one sealed it above this epoch may yet.
-        let remaining_may_hold = match counted {
+        let remains = |id: &DeviceId| match counted {
             Counted::Every => {
-                let holders = vault.holders();
-                old.devices.iter().any(|device| {
-                    let id = device.enrolment.device_id();
-                    let released = vault.current_holding(&id).is_some_and(|h| h.released);
-                    !removed.contains(&id)
-                        && ((holders.contains(&id) && !released)
-                            || vault.sealed_ahead.iter().any(|(ahead, _)| *ahead == id))
-                })
+                !removed.contains(id) && old.devices.iter().any(|d| d.enrolment.device_id() == *id)
             }
-            // A remaining device that says it holds the vault's secrets at
-            // any epoch counts too: the old identity key can sign an epoch
-            // no remaining device holds, and writing the vault off then
-            // would leave them publishing where the lost device reads.
-            Counted::OnlyRemaining(remaining) => {
-                vault.held_at_epoch_by(|id| remaining.contains(id))
-                    || vault.holdings.iter().any(|(holder, holding)| {
-                        remaining.contains(holder) && holding.has_secrets && !holding.released
-                    })
-            }
+            Counted::OnlyRemaining(remaining) => remaining.contains(id),
         };
+        let remaining_may_hold = may_hold_at_epoch(vault, counted, remains)
+            // Under Lost or Stolen a remaining device that says it holds the
+            // vault's secrets at any epoch counts too: the old identity key
+            // can sign an epoch no remaining device holds, and writing the
+            // vault off then would leave them publishing where the lost
+            // device reads.
+            || matches!(counted, Counted::OnlyRemaining(_))
+                && vault.holdings.iter().any(|(holder, holding)| {
+                    remains(holder) && holding.has_secrets && !holding.released
+                });
         if remaining_may_hold {
             return Err(RemovalRefused::AnotherDeviceMayHold(*vault_id));
         }
@@ -715,40 +715,72 @@ fn check_held_by_remover(
 }
 
 /// Whether a re-key of `vault` by `by` may prove its move from `from_doc`:
-/// the vault's own document, or one below its epoch that `by` says it holds
-/// the vault's secrets on, where no device that `remains` may hold the
-/// vault at its epoch. An epoch no remaining device took up (one the
-/// account identity key signed without a holder's proof, moving the vault
-/// to a document none of them syncs) would otherwise leave the vault
-/// neither re-keyable nor safe to write off; proving from where they still
-/// sync it brings them along, as each checks the proof against the
-/// document it syncs. A document `by` doesn't hold the vault on proves
-/// nothing ([`RemovalRefused::MoveUnproven`]); a remaining device at the
-/// vault's epoch would be stranded by a move from below it, so `by` takes
-/// that epoch up first ([`RemovalRefused::NotHeldByRemover`]).
+/// the vault's own document, or one below it where no device that
+/// `remains` may hold the vault at its epoch, as `counted` counts. An epoch
+/// no remaining device took up (one the account identity key signed
+/// without a holder's proof, moving the vault to a document none of them
+/// syncs) would otherwise leave the vault neither re-keyable nor safe to
+/// write off; proving from where they still sync it brings them along, as
+/// each checks the proof against the document it syncs.
+///
+/// A removal takes the document from below the epoch only where `by` says
+/// it holds the vault's secrets there; elsewhere the move proves nothing
+/// ([`RemovalRefused::MoveUnproven`]). Under Lost or Stolen the document is
+/// the caller's to say, as what it holds is, its proof the signature of
+/// that document: the old identity key can make the read show this device
+/// holding nothing (a tombstone of it). A remaining device that may hold
+/// the vault at its epoch would be stranded by a move from below, so `by`
+/// takes that epoch up first ([`RemovalRefused::NotHeldByRemover`]).
 fn check_proven_from(
     vault: &FleetVault,
     by: &DeviceId,
     from_doc: &[u8; DOC_ID_BYTES],
+    counted: Counted<'_>,
     remains: impl Fn(&DeviceId) -> bool,
 ) -> Result<(), RemovalRefused> {
     if *from_doc == vault.doc_id {
         return Ok(());
     }
-    let held_below = vault.holdings.iter().any(|(holder, holding)| {
-        holder == by
-            && holding.doc_id == *from_doc
-            && holding.epoch < vault.epoch
-            && holding.has_secrets
-            && !holding.released
-    });
-    if !held_below {
-        return Err(RemovalRefused::MoveUnproven(vault.vault_id));
+    if let Counted::Every = counted {
+        // Below the vault's epoch by its order: epoch, then document, as a
+        // reader orders two epochs of one number.
+        let held_below = vault.holdings.iter().any(|(holder, holding)| {
+            holder == by
+                && holding.doc_id == *from_doc
+                && (holding.epoch, holding.doc_id) < (vault.epoch, vault.doc_id)
+                && holding.has_secrets
+                && !holding.released
+        });
+        if !held_below {
+            return Err(RemovalRefused::MoveUnproven(vault.vault_id));
+        }
     }
-    if vault.held_at_epoch_by(remains) {
+    if may_hold_at_epoch(vault, counted, remains) {
         return Err(RemovalRefused::NotHeldByRemover(vault.vault_id));
     }
     Ok(())
+}
+
+/// Whether a device that `remains` may hold `vault` at its epoch, as
+/// `counted` counts: under [`Counted::Every`], one of its
+/// [`holders`](FleetVault::holders) that hasn't let it go, or one sealed it
+/// above that epoch; under [`Counted::OnlyRemaining`], only by its own
+/// holding or a remaining device's seal.
+fn may_hold_at_epoch(
+    vault: &FleetVault,
+    counted: Counted<'_>,
+    remains: impl Fn(&DeviceId) -> bool,
+) -> bool {
+    match counted {
+        Counted::Every => {
+            vault
+                .holders()
+                .iter()
+                .any(|id| remains(id) && !vault.current_holding(id).is_some_and(|h| h.released))
+                || vault.sealed_ahead.iter().any(|(ahead, _)| remains(ahead))
+        }
+        Counted::OnlyRemaining(_) => vault.held_at_epoch_by(remains),
+    }
 }
 
 /// The epoch a re-key of `vault` signs: above every epoch it may already
@@ -784,12 +816,14 @@ fn next_epoch(old: &FleetView, vault: &FleetVault) -> Option<u64> {
 /// A re-keyed vault's records in the new document: its next epoch, signed
 /// by `account`, and its secrets sealed by `by` to each chosen member, each
 /// one of the `remaining` devices.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rekey(
     old: &FleetView,
     account: &AccountKeys,
     by: &Remover<'_>,
     remaining: &[&DeviceEnrolment],
     vault: &RekeyedVault<'_>,
+    counted: Counted<'_>,
     write_document: &impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
 ) -> Result<Vec<FleetRecord>, RemovalRefused> {
     let current = old
@@ -811,6 +845,7 @@ pub(super) fn rekey(
         current,
         &by.enrolment.device_id(),
         &vault.proof.from_doc,
+        counted,
         remains,
     )?;
     if !vault.proof.proves(&vault.vault_id, &vault.doc_id) {

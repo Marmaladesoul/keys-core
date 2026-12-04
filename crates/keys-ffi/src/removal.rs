@@ -350,10 +350,13 @@ fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
 /// hasn't taken up yet is taken up first. Past an epoch no remaining device
 /// may hold (the account identity key alone can sign one, moving the vault
 /// to a document nobody syncs), it is instead the document below it that
-/// this device still syncs the vault on and says it holds it on. The plan can check only that the
-/// ticket is for the indexed document, so a ticket for a new document this
-/// device holds but doesn't sync the vault on would prove a move from a
-/// document no member syncs, and every member would refuse it.
+/// this device still syncs the vault on and says it holds it on. The plan
+/// checks only the fleet's records: that the ticket is for the indexed
+/// document, or (removing a device) for one this device's holding names
+/// below the vault's epoch, or (Lost or Stolen) any other document, on
+/// this device's word. It can't tell whether this device or any member
+/// still syncs the vault there, so a ticket for another document would
+/// prove a move no member takes up.
 #[derive(uniffi::Record)]
 pub struct RekeyedVaultInput {
     pub vault_id: Vec<u8>,
