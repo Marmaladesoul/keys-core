@@ -1,11 +1,15 @@
-//! The actor's part in switching a vault on for another of the account's
-//! devices ([`crate::switch`]): sealing the device the vault's secrets, and,
-//! on the device it was switched on for, which vaults it has to take up
-//! and whether one is there to take ([`super::take_up`] takes it up).
+//! The actor's part in switching a vault on or off for one of the account's
+//! devices ([`crate::switch`]): sealing the device the vault's secrets and
+//! saying it should sync it, writing a switch intent alone, and, on the
+//! device switched, which vaults it has to take up ([`super::take_up`]
+//! takes it up) or let go (the release does).
+
+use std::sync::Arc;
 
 use keys_account::fleet::{
-    FleetRead, FleetVault, HeldVault, KeyfileKeyRefused, SwitchOn as Planned, SwitchRefused,
-    VaultId as FleetVaultId, plan_switch_on, switched_on,
+    FleetRead, FleetVault, HeldVault, KeyfileKeyRefused, MemberState, SwitchIntent,
+    SwitchOn as Planned, SwitchRefused, VaultId as FleetVaultId, plan_switch_intent,
+    plan_switch_on, switched_on,
 };
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -104,30 +108,111 @@ impl<B: TransportBinder> Actor<B> {
                 &request.member,
                 |ticket| transport.write_ticket_document(ticket).map(|doc| doc.0),
             )?;
-            let write = match planned {
-                Planned::Seal(record) => Some(self.seal_fleet(&record)?),
-                Planned::AlreadySealed => None,
+            let Planned { seal, intent } = planned;
+            let switched = if seal.is_some() {
+                SwitchedOn::Sealed
+            } else {
+                SwitchedOn::AlreadySealed
             };
-            Ok::<_, SwitchOnError>((transport, write))
+            // The seal first: an intent gives nothing without one.
+            let mut writes = Vec::new();
+            if let Some(seal) = seal {
+                writes.push(self.seal_fleet(&seal)?);
+            }
+            writes.push(self.seal_fleet(&intent)?);
+            Ok::<_, SwitchOnError>((transport, writes, switched))
         })();
         match planned {
-            Ok((_, None)) => {
-                let _ = reply.send(Ok(SwitchedOn::AlreadySealed));
-            }
-            Ok((transport, Some(write))) => {
+            Ok((transport, writes, switched)) => {
                 tokio::spawn(async move {
-                    let written = put_all(&transport, vec![write]).await;
-                    let _ = reply.send(
-                        written
-                            .map(|()| SwitchedOn::Sealed)
-                            .map_err(SwitchOnError::from),
-                    );
+                    let written = put_all(&transport, writes).await;
+                    let _ = reply.send(written.map(|()| switched).map_err(SwitchOnError::from));
                 });
             }
             Err(e) => {
                 let _ = reply.send(Err(e));
             }
         }
+    }
+
+    /// Writes a switch intent alone; see
+    /// [`crate::SyncService::write_switch`].
+    pub(super) fn write_switch(
+        &mut self,
+        transport: Arc<B::Transport>,
+        switch: SwitchIntent,
+        reply: Reply<()>,
+    ) {
+        let write = (|| {
+            if let Some(refused) = self.fleet_write_refused() {
+                return Err(refused);
+            }
+            let read = self.read_to_move_from(RemovalSet::Nobody)?;
+            let me = self.enrolment_in(&read).ok_or(VerbError::NotEnrolled)?;
+            // Switching this device on while it lets the vault go would
+            // list it switched on again the moment the release lands.
+            if switch.device_id == me.device_id() && self.release_in_flight(&switch.vault_id) {
+                return Err(VerbError::ReleaseInFlight);
+            }
+            let record = plan_switch_intent(
+                &read.view,
+                &me,
+                &switch.vault_id,
+                &switch.device_id,
+                switch.on,
+            )?;
+            self.seal_fleet(&record)
+        })();
+        match write {
+            Ok(write) => {
+                tokio::spawn(async move {
+                    let _ = reply.send(write.put(transport).await);
+                });
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
+    /// The vaults the list syncs that are switched off for this device and
+    /// not yet let go; see [`crate::SyncService::switched_off`].
+    pub(super) fn switched_off(&mut self, reply: Reply<Vec<VaultId>>) {
+        let listed = (|| {
+            self.node_ready()?;
+            let read = self.read_to_take_up()?;
+            let me = self
+                .enrolment_in(&read)
+                .ok_or(VerbError::NotEnrolled)?
+                .device_id();
+            let named: Vec<(VaultId, FleetVaultId)> = self
+                .desired
+                .iter()
+                .flat_map(|desired| desired.iter())
+                .filter(|(vault, wanted)| {
+                    wanted.doc.is_some()
+                        || self
+                            .state
+                            .vaults
+                            .get(*vault)
+                            .is_some_and(|r| r.doc.is_some())
+                })
+                .filter_map(|(vault, wanted)| Some((vault.clone(), wanted.fleet_vault?)))
+                .collect();
+            Ok(named
+                .into_iter()
+                .filter(|(_, fleet_vault)| !self.release_in_flight(fleet_vault))
+                .filter(|(_, fleet_vault)| {
+                    read.view.vaults.iter().any(|v| {
+                        v.vault_id == *fleet_vault
+                            && v.switched_off_by_another(&me).is_some()
+                            && v.member_state(&me) != Some(MemberState::Released)
+                    })
+                })
+                .map(|(vault, _)| vault)
+                .collect())
+        })();
+        let _ = reply.send(listed);
     }
 
     /// The node and the vault's document, if this device can write the

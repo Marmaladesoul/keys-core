@@ -42,6 +42,10 @@
 //! it at `--keyfile`, joins the new document with the core's
 //! `take_up_rekey` and keeps it in `sync.doc`, then takes its part again.
 //! A device the re-key left out is told so and keeps nothing new.
+//! `--switch-off <device dir>` writes a switch intent to the fleet document
+//! saying that device should no longer sync the vault, once this one has
+//! taken its part; each run prints the vault's intents as they change
+//! (`fleet: switches off=<n> here=<on|off|unset>`) once there are any.
 //! `--switch-on <device dir>` switches the vault on for that device once
 //! this one has taken its part: the core's `switch_on` seals it the
 //! vault's secrets at its current epoch, the device named by its id as
@@ -52,6 +56,9 @@
 //! sealed to it (`switched_on_keyfile`), changes its copy to that keyfile
 //! and keeps it at `--keyfile`, joins the document with
 //! `take_up_switch_on`, keeps it in `sync.doc` and then takes its part.
+//! With `--add-back`, as a client does when the user adds back a vault a
+//! switch-off let go here, it first writes this device's own switch-on
+//! (the core's `write_switch`) over the switch-off that stands for it.
 //! A device with no copy (no file at `--vault`) keeps the keyfile sealed to
 //! it at `--keyfile` instead, and before it can open the vault takes a
 //! first copy (the core's `take_first_copy`), asked again each time the
@@ -65,6 +72,15 @@
 //! asks the service to release and remove it, which returns only once
 //! another device says it holds the release, and then deletes the copy (the
 //! vault file, its mirror and `sync.doc`) and ends the run.
+//!
+//! Every run that has taken its part acts on a switch-off another device
+//! wrote for it, as a client does with no one asked: once the core's
+//! `switched_off` lists the vault, it asks `release_switched_off` with its
+//! own copy's head, printing each new refusal (`serve: switch-off waits
+//! (…)`) and asking again on later ticks. Once it's let go, it keeps the
+//! copy out of sync, moved aside to `<vault>.switched-off` (where a client keeps
+//! it recoverable until the user discards it), drops the mirror and the ids it kept, and ends
+//! the run.
 //!
 //! `--unrecorded` acts as a client killed after `--join`, `--switched-on`
 //! or a re-key taken up put the vault on a document, and before it kept
@@ -90,7 +106,7 @@ use keys_ffi::{
     SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus, SyncNodeStatus, SyncPhase,
     SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
     SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
-    SyncVerbError, VaultSyncStatus, open_device_enrolment,
+    SyncVerbError, VaultSyncStatus, copy_head, open_device_enrolment,
 };
 
 use crate::Session;
@@ -183,6 +199,13 @@ pub struct Serve {
     /// Switch the vault on for the device whose directory this is, once
     /// the fleet lists it and this device has taken its part.
     pub switch_on: Option<PathBuf>,
+    /// Switch the vault off for the device whose directory this is, once
+    /// the fleet lists it and this device has taken its part.
+    pub switch_off: Option<PathBuf>,
+    /// With `--switched-on`, first switch the vault back on for this
+    /// device over a switch-off that stands for it, as a client does when
+    /// the user adds the vault back.
+    pub add_back: bool,
     /// What the run does with a document a verb put the vault on.
     pub recording: Recording,
 }
@@ -357,7 +380,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut released = false;
     let mut took_part = false;
     let mut rekey_settled = false;
-    let mut switched = false;
+    let mut switching = Switching::default();
     let mut awaited_keys = None;
     let mut first_copy = FirstCopy::default();
     while !serve.stop_file.exists() {
@@ -427,10 +450,10 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
             && matches!(reported.fleet, Some(FleetVault::Indexed { .. }))
         {
             took_part = take_part(serve, service).await?;
-            switched = false; // taking part again may be at a new epoch
+            switching = Switching::default(); // taking part again may be at a new epoch
         }
-        if took_part && !switched {
-            switched = switch_on(serve, service).await?;
+        if took_part && switching.settle(serve, service, &mut session).await? {
+            return Ok(());
         }
         if serve.release
             && !released
@@ -550,6 +573,7 @@ struct Reported {
     roster: Option<usize>,
     epoch: Option<u64>,
     fleet: Option<FleetVault>,
+    switches: Option<String>,
 }
 
 impl Reported {
@@ -589,6 +613,14 @@ impl Reported {
             println!("fleet: {fleet}");
             self.fleet = Some(fleet);
         }
+        let switches = switches(serve, service)?;
+        if switches.is_some() && switches != self.switches {
+            println!(
+                "fleet: switches {}",
+                switches.as_deref().unwrap_or_default()
+            );
+            self.switches = switches;
+        }
         Ok(())
     }
 }
@@ -619,7 +651,7 @@ async fn release(
                 service.detach_engine(VAULT_ID.to_owned())?;
                 open.finish().await?;
             }
-            delete_copy(serve)?;
+            let_copy_go(serve, CopyFate::Deleted)?;
             println!("serve: copy deleted");
             Ok(true)
         }
@@ -935,6 +967,140 @@ async fn switch_on(serve: &Serve, service: &SyncService) -> Result<bool> {
     }
 }
 
+/// Whether `--switch-on` and `--switch-off` are settled since this device
+/// last took its part, and the switch-off refusal last printed for this
+/// device, so each is printed once.
+#[derive(Default)]
+struct Switching {
+    on: bool,
+    off: bool,
+    waiting: Option<String>,
+}
+
+impl Switching {
+    /// Asks again for each not yet settled, then acts on a switch-off for
+    /// this device. Says whether the vault went.
+    async fn settle(
+        &mut self,
+        serve: &Serve,
+        service: &SyncService,
+        session: &mut Option<Session>,
+    ) -> Result<bool> {
+        if !self.on {
+            self.on = switch_on(serve, service).await?;
+        }
+        if !self.off {
+            self.off = switch_off(serve, service).await?;
+        }
+        self.act_on_switch_off(serve, service, session).await
+    }
+}
+
+/// Where a copy let go at another device's word is kept out of sync.
+fn switched_off_copy(vault: &Path) -> PathBuf {
+    let mut aside = vault.as_os_str().to_owned();
+    aside.push(".switched-off");
+    PathBuf::from(aside)
+}
+
+impl Switching {
+    /// Lets the vault go if the core lists it switched off for this device
+    /// and its guard allows, keeping the copy aside. Says whether it went.
+    async fn act_on_switch_off(
+        &mut self,
+        serve: &Serve,
+        service: &SyncService,
+        session: &mut Option<Session>,
+    ) -> Result<bool> {
+        if session.is_none() {
+            return Ok(false);
+        }
+        let listed = match service.switched_off().await {
+            Ok(vaults) => vaults.iter().any(|vault| vault == VAULT_ID),
+            Err(
+                SyncVerbError::FleetUnread
+                | SyncVerbError::MoveInFlight
+                | SyncVerbError::NodeUnavailable { .. },
+            ) => false,
+            Err(error) => bail!("listing the vaults switched off here refused ({error:?})"),
+        };
+        if !listed {
+            return Ok(false);
+        }
+        // Read once the loop has saved what the engine owed the file: the
+        // copy this device would publish now.
+        let present_head = copy_head(fs::read(&serve.vault)?);
+        match service
+            .release_switched_off(VAULT_ID.to_owned(), present_head)
+            .await
+        {
+            Ok(removal) => {
+                println!("serve: switched off here ({removal:?})");
+                if let Some(open) = session.take() {
+                    service.detach_engine(VAULT_ID.to_owned())?;
+                    open.finish().await?;
+                }
+                let_copy_go(serve, CopyFate::KeptAside)?;
+                println!("serve: copy kept aside");
+                Ok(true)
+            }
+            Err(
+                SyncVerbError::FleetUnread
+                | SyncVerbError::MoveInFlight
+                | SyncVerbError::ReleaseInFlight
+                | SyncVerbError::ReleaseUnseen
+                | SyncVerbError::NodeUnavailable { .. },
+            ) => Ok(false),
+            Err(SyncVerbError::SwitchOffRefused { reason }) => {
+                let waiting = format!("{reason:?}");
+                if self.waiting.as_ref() != Some(&waiting) {
+                    println!("serve: switch-off waits ({waiting})");
+                    self.waiting = Some(waiting);
+                }
+                Ok(false)
+            }
+            Err(error) => bail!("letting the switched-off vault go refused ({error:?})"),
+        }
+    }
+}
+
+/// Switches the vault off for the device whose directory `--switch-off`
+/// names, if any, by writing a switch intent for it to the fleet document,
+/// once the fleet lists it. Says whether it's settled: not while the fleet
+/// asks to be written again.
+async fn switch_off(serve: &Serve, service: &SyncService) -> Result<bool> {
+    let Some(member) = &serve.switch_off else {
+        return Ok(true);
+    };
+    let member = device_public_keys(member)?.signing;
+    let listed = service.account_status().read.is_some_and(|read| {
+        read.devices
+            .iter()
+            .any(|device| device.enrolment.device_id == member)
+    });
+    let Some(vault_id) = named(&serve.device)? else {
+        return Ok(false);
+    };
+    if !listed {
+        return Ok(false);
+    }
+    match service.write_switch(vault_id, member.clone(), false).await {
+        Ok(()) => {
+            println!("serve: switch-off written");
+            Ok(true)
+        }
+        Err(
+            SyncVerbError::FleetUnread
+            | SyncVerbError::MoveInFlight
+            | SyncVerbError::NodeUnavailable { .. },
+        ) => Ok(false),
+        Err(error) => {
+            println!("serve: switch-off refused ({error:?})");
+            Ok(true)
+        }
+    }
+}
+
 /// Takes up the vault the account switches on for this device, as a client
 /// does once the app is unlocked: names it by its id in the account with no
 /// document yet, opens the keyfile sealed to this device, changes this
@@ -955,6 +1121,9 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
         ) && tokio::time::Instant::now() < deadline
     };
     service.set_desired(Vec::new()).await?;
+    if serve.add_back {
+        add_back(serve, service, &retry).await?;
+    }
     let fleet_vault = loop {
         match service.switched_on().await {
             Ok(vaults) if !vaults.is_empty() => {
@@ -1036,6 +1205,76 @@ async fn name(serve: &Serve, service: &SyncService, fleet_vault: &[u8]) -> Resul
     Ok(())
 }
 
+/// Writes this device's own switch-on for the vault a switch-off stands
+/// for here, as a client does when the user adds the vault back: once the
+/// fleet read lists one, by its id in the account.
+async fn add_back(
+    serve: &Serve,
+    service: &SyncService,
+    retry: &impl Fn(&SyncVerbError) -> bool,
+) -> Result<()> {
+    let me = device_public_keys(&serve.device)?.signing;
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    loop {
+        let switched_off = service.account_status().read.and_then(|read| {
+            read.vaults
+                .into_iter()
+                .find(|vault| {
+                    vault
+                        .switches
+                        .iter()
+                        .any(|switch| switch.device_id == me && !switch.on)
+                })
+                .map(|vault| vault.vault_id)
+        });
+        match switched_off {
+            Some(vault_id) => match service.write_switch(vault_id, me.clone(), true).await {
+                Ok(()) => {
+                    println!("serve: added back");
+                    return Ok(());
+                }
+                Err(error) if retry(&error) => {}
+                Err(error) => bail!("adding the vault back refused ({error:?})"),
+            },
+            None if tokio::time::Instant::now() < deadline => {}
+            None => bail!("no vault is switched off for this device"),
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
+}
+
+/// The switch intents the account's fleet read holds for the vault on this
+/// run's document: how many say off, and what the one for this device says.
+/// None while there are none.
+fn switches(serve: &Serve, service: &SyncService) -> Result<Option<String>> {
+    let Some(doc) = fs::read_to_string(serve.device.join(DOC_FILE))
+        .ok()
+        .map(|hex| unhex(hex.trim()))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let status = service.account_status();
+    let Some(vault) = status
+        .read
+        .as_ref()
+        .and_then(|read| read.vaults.iter().find(|vault| vault.doc_id == doc))
+    else {
+        return Ok(None);
+    };
+    if vault.switches.is_empty() {
+        return Ok(None);
+    }
+    let me = device_public_keys(&serve.device)?.signing;
+    let off = vault.switches.iter().filter(|switch| !switch.on).count();
+    let here = match vault.switches.iter().find(|switch| switch.device_id == me) {
+        Some(switch) if switch.on => "on",
+        Some(_) => "off",
+        None => "unset",
+    };
+    Ok(Some(format!("off={off} here={here}")))
+}
+
 /// The vault's id in the account, if the device keeps one.
 fn named(device: &Path) -> Result<Option<Vec<u8>>> {
     let file = device.join(FLEET_VAULT_FILE);
@@ -1111,10 +1350,30 @@ fn fleet_vault(serve: &Serve, service: &SyncService) -> Result<FleetVault> {
     })
 }
 
-/// Deletes the device's copy of the vault, as a client does once a release
-/// is heard: the vault file, its mirror, and the ids it kept.
-fn delete_copy(serve: &Serve) -> Result<()> {
-    fs::remove_file(&serve.vault).with_context(|| format!("delete {}", serve.vault.display()))?;
+/// What becomes of the device's copy once the vault is let go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyFate {
+    /// Deleted, as the user here asked.
+    Deleted,
+    /// Kept out of sync, as another device asked: moved aside to
+    /// `<vault>.switched-off`, where a client keeps it recoverable until
+    /// the user discards it.
+    KeptAside,
+}
+
+/// Lets the device's copy of the vault go, as a client does once a release
+/// is heard: the vault file (deleted or kept aside), its mirror, and the
+/// ids it kept.
+fn let_copy_go(serve: &Serve, fate: CopyFate) -> Result<()> {
+    match fate {
+        CopyFate::Deleted => fs::remove_file(&serve.vault)
+            .with_context(|| format!("delete {}", serve.vault.display()))?,
+        CopyFate::KeptAside => {
+            let aside = switched_off_copy(&serve.vault);
+            fs::rename(&serve.vault, &aside)
+                .with_context(|| format!("move {} aside", serve.vault.display()))?;
+        }
+    }
     let mirror = crate::mirror_dir_for(&serve.vault);
     if mirror.exists() {
         fs::remove_dir_all(&mirror).with_context(|| format!("delete {}", mirror.display()))?;

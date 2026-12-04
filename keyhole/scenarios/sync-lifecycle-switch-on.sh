@@ -21,8 +21,11 @@
 # with the vault's keyfile and holds both entries, both read two members
 # ready, and switching B on again writes nothing.
 #
-# Last, B lets the vault go; A switching it on for B again is refused, as
-# the seal B let go of still stands at that epoch.
+# Last, B lets the vault go, deleting its copy, which also says B is
+# switched off. A switches it on for B again: nothing is sealed afresh, as
+# the seal B let go of still stands at that epoch, and the switch intent,
+# later than B's release, brings it back. B takes it up with no copy of its
+# own, taking a first copy from the document.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -105,13 +108,28 @@ stop a
 stop b
 echo "ok: fresh, both copies hold both entries, B opens only with the vault's keyfile, and switching B on again writes nothing"
 
-# ── B lets the vault go; switching it on for B again is refused ─────────────
+# ── B lets the vault go; switched on again, B takes a first copy ──────────
 as a; serve a "$A" "$VA"
 as b; serve b "$B" "$VB" --release
 await b "^serve: copy deleted$"
 await a "^fleet: indexed epoch=1 ready=1 released=1$"
+await a "^fleet: switches off=1 here=unset$"
 stop a
+[ ! -e "$VB" ] || { echo "FAIL: B kept its copy"; exit 1; }
 as a; serve a "$A" "$VA" --switch-on "$B"
-await a "^serve: switch on refused \(SwitchRefused \{ reason: MemberReleased \}\)$"
+await a "^serve: switched on AlreadySealed$"
+await a "^fleet: switches off=0 here=unset$"
+as b; serve b "$B" "$VB" --switched-on
+await b "^serve: switched on here 1$"
+await b "^serve: took up switch-on doc "
+await b "^serve: first copy taken "
+await b "^serve: took part$"
+await a "^fleet: indexed epoch=1 ready=2 released=0$"
 stop a
-echo "ok: B let the vault go, and switching it on for B again is refused"
+stop b
+never b "^serve: kept the switch-on's keyfile$"
+on_disk "$VB" "Made on A"
+on_disk "$VB" "Made on B"
+echo "ok: B let the vault go, and switched on again it took a first copy with the seal that stood"
+
+echo "PASS: sync-lifecycle-switch-on"

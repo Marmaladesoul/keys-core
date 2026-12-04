@@ -72,7 +72,7 @@ pub use error::VaultError;
 pub use fleet::{
     FleetDeviceInfo, FleetDeviceRecord, FleetEntryRecord, FleetHoldingRecord, FleetKey,
     FleetMemberState, FleetReadResult, FleetRecordInput, FleetRefusal, FleetRefusalRecord,
-    FleetSettingRecord, FleetVaultLook, FleetVaultMember, FleetVaultRecord, PeerHead,
+    FleetSettingRecord, FleetSwitch, FleetVaultLook, FleetVaultMember, FleetVaultRecord, PeerHead,
     SealedFleetEntry, fleet_entry_max_bytes, fleet_entry_to_fetch, fleet_last_seen_due, read_fleet,
 };
 pub use identity::{VaultIdentityVerdict, verify_vault_identity};
@@ -84,7 +84,7 @@ pub use keyfile::generate_keyfile;
 /// Where a vault secrets record's fields sit, for drivers that take one
 /// apart.
 pub use keys_account::fleet::secrets::layout as vault_secrets_layout;
-pub use last_copy::{FleetCopies, FleetCopyState, FleetLastCopy, FleetOtherCopy};
+pub use last_copy::{FleetCopies, FleetCopyState, FleetLastCopy, FleetOtherCopy, copy_head};
 pub use merge::{
     AttachmentChoiceFfi, AttachmentChoiceKindFfi, AttachmentDeltaFfi, AttachmentDeltaKindFfi,
     ConflictCustomFieldFfi, ConflictEntrySnapshotFfi, ConflictSideFfi, DeleteEditChoiceEntryFfi,
@@ -126,7 +126,10 @@ pub use sync_service::{
     SyncWaitReason, VaultSyncStatus,
 };
 pub use sync_succession::{SyncFleetMove, SyncRekeyedVault, SyncRemovalRefused};
-pub use sync_switch::{SyncSwitchRefused, SyncSwitchedOn, SyncTakeUpRefused};
+pub use sync_switch::{
+    SyncSwitchIntentRefused, SyncSwitchOffRefused, SyncSwitchRefused, SyncSwitchedOn,
+    SyncTakeUpRefused,
+};
 pub use test_vault::mark_test_vault_file;
 pub use totp::{
     TotpAlgorithm, TotpFfiError, TotpParams, totp_base32_decode, totp_generate_code,
