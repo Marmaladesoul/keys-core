@@ -31,7 +31,7 @@
 
 set -euo pipefail
 
-KEYHOLE="$(cd "$(dirname "$0")/../.." && pwd)/target/debug/keyhole"
+KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 export KEYHOLE_PASSWORD="keyhole-scenario-pw"
 
 # The set of usernames across an entry's history snapshots, sorted+joined.

@@ -5,7 +5,7 @@
 # keyhole process and read back by another. Every directory here is a
 # throwaway under $WORK, removed on exit.
 
-KEYHOLE="$(cd "$(dirname "$0")/../.." && pwd)/target/debug/keyhole"
+KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 

@@ -30,7 +30,7 @@
 
 set -uo pipefail
 
-KEYHOLE="$(cd "$(dirname "$0")/../.." && pwd)/target/debug/keyhole"
+KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 P="keyhole-real-pw"
 W="keyhole-wrong-pw-DELIBERATELY-WRONG"
 

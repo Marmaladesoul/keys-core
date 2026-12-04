@@ -42,7 +42,7 @@
 
 set -uo pipefail
 
-KEYHOLE="$(cd "$(dirname "$0")/../.." && pwd)/target/debug/keyhole"
+KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FIXTURE="$HERE/fixtures/kdbx3-minimal.kdbx"
 
