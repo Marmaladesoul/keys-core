@@ -43,20 +43,18 @@
 //! itself switched off, says it holds this device's present copy (the
 //! intent's writer among them, so a lone custodian can switch off the one
 //! other holder). The core asks no more of it, and the client then keeps
-//! the copy **out of sync but recoverable**, together with the key material
-//! it needs to open (its keyfile), until the user discards it: never with
-//! the keyfile beside the file, and never re-keyed to open with the
-//! password alone. The vault may later be re-keyed or written off, after
-//! which nothing in the account can open that copy again. On a desktop
-//! with a system Trash (macOS, Windows' Recycle Bin, the freedesktop
-//! Trash) the file goes to the Trash and the keyfile is kept until the
-//! file is gone from it; on a mobile client with no Trash it can reach, a
-//! list of vaults removed from sync in app-private storage keeps both until
-//! the user discards them, with no expiry. The keyfile is kept for that
-//! copy, not for the vault: taking the vault up again later (a switch-on
-//! after a re-key gives a new keyfile) mustn't replace it. Until the user
-//! discards it, the device keeps an openable copy of the vault as it was,
-//! though it no longer syncs it.
+//! the copy **out of sync but recoverable as a file** until the user
+//! discards it: on a desktop with a system Trash (macOS, Windows' Recycle
+//! Bin, the freedesktop Trash) it goes to the Trash; on a mobile client
+//! with no Trash it can reach, a list of vaults removed from sync in
+//! app-private storage keeps it, with no expiry. Its keyfile is handled as
+//! for any vault the user removes, never put beside the file, and the copy
+//! is never re-keyed to open with the password alone. While the device is
+//! current, switching it on again gives the keyfile back
+//! ([`crate::SyncService::switched_on_keyfile`]); after a re-key or a
+//! write-off, only a backup that carries the keyfile opens the copy. This
+//! guards against losses the sync causes (a forged or raced switch-off),
+//! not a single copy kept with no backup.
 //!
 //! **Taking it up** is the member's half, done once the app is unlocked,
 //! in the steps a re-key is taken up in ([`crate::rekey`]):

@@ -4138,10 +4138,15 @@ mod index {
             plan(&held, &fleet.alice, &bob, false),
             Ok(switch(&fleet.bob, false))
         );
-        // Off for this device itself: it lets the vault go instead.
+        // Off for this device itself while it holds a copy: it lets the
+        // vault go instead. Holding none, it may decline the vault.
+        assert_eq!(
+            plan(&held, &fleet.alice, &alice, false),
+            Err(SwitchIntentRefused::ThisDevice)
+        );
         assert_eq!(
             plan(&held, &fleet.bob, &bob, false),
-            Err(SwitchIntentRefused::ThisDevice)
+            Ok(switch(&fleet.bob, false))
         );
         // On for bob, sealed it, from any current device, himself included.
         let sealed = sealed_to_bob(&fleet);

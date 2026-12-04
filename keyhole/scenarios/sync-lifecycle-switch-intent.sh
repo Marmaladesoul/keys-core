@@ -17,8 +17,8 @@
 #
 # Once A, the intent's writer and the one other holder (a lone custodian),
 # says it holds B's copy up to date (its holding, written again at its
-# next unlock), B lets the vault go, keeping its copy aside with the
-# keyfile it opens with rather than deleting it, and A reads B released.
+# next unlock), B lets the vault go, keeping its copy aside rather than
+# deleting it, and A reads B released.
 #
 # The user then adds the vault back on B, from the copy kept aside. As a
 # client does, B first writes its own switch-on over A's switch-off, then
@@ -108,18 +108,15 @@ await_count a "^serve: took part$" 2
 await b "^serve: switched off here \(Done\)$"
 await b "^serve: copy kept aside$"
 [ ! -e "$VB" ] || { echo "FAIL: B's copy is still in sync"; exit 1; }
-cmp -s "$VB.switched-off.keyfile" "$KEYFILE" \
-    || { echo "FAIL: B didn't keep its copy's keyfile"; exit 1; }
 on_disk "$VB.switched-off" "Made on B later"
 on_disk "$VA" "Made on B later"
 await a "^fleet: indexed epoch=1 ready=1 released=1$"
 stop b
 stop a
-echo "ok: A, the one other holder, vouched for B's copy, and B let the vault go, keeping it aside with its keyfile"
+echo "ok: A, the one other holder, vouched for B's copy, and B let the vault go, keeping it aside"
 
 # ── B adds the vault back over A's switch-off, and keeps it ─────────────────
 mv "$VB.switched-off" "$VB"
-rm "$VB.switched-off.keyfile"
 serve a "$A" "$VA"
 serve b "$B" "$VB" --switched-on --add-back
 await b "^serve: added back$"

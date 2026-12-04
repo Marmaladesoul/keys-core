@@ -140,8 +140,9 @@ pub enum SyncSwitchIntentRefused {
     /// Off, where no device would be left holding the vault, counting
     /// switch-offs already written as carried out.
     WouldLeaveNoHolder,
-    /// Off, for this device itself: let the vault go here with
-    /// `release_and_remove` instead.
+    /// Off, for this device itself while it holds a copy: let the vault go
+    /// here with `release_and_remove` instead. Holding none (a switch-on it
+    /// never took up), it may write one, declining the vault.
     ThisDevice,
 }
 
@@ -289,7 +290,9 @@ impl SyncService {
     /// When the user adds a vault back on this device, or switches it on
     /// here, write it on for this device first. That matters where a
     /// switch-off another device wrote is the latest (written after this
-    /// device let the vault go, or ahead of it by clock): `take_part` can't
+    /// device let the vault go, ahead of it by clock, or this device's own
+    /// carried by a removal another device ran, which makes that device its
+    /// writer): `take_part` can't
     /// tell an add-back from a routine unlock and leaves it standing, so the
     /// vault would be let go again. The switch-on is latest only by its
     /// writer's clock (KNOWN-SECURITY-LIMITATIONS.md §5).
@@ -345,17 +348,15 @@ impl SyncService {
     /// for `last_copy`). As [`SyncService::release_and_remove`] otherwise.
     ///
     /// Once it returns `Done`, keep the vault's copy out of sync but
-    /// recoverable, together with the keyfile it opens with, until the user
-    /// discards it: never delete it, never put the keyfile beside it, and
-    /// never re-key it to open with the password alone (a later re-key or
-    /// write-off leaves nothing else that opens it). On a desktop with a
-    /// system Trash (macOS, Windows' Recycle Bin, the freedesktop Trash),
-    /// move the file to the Trash and keep the keyfile until the file is
-    /// gone from it; on a mobile client with no Trash it can reach, keep
-    /// both in app-private storage on a list of vaults removed from sync
-    /// until the user discards them, with no expiry. Keep the keyfile for
-    /// that copy, not for the vault: taking the vault up again later (a
-    /// switch-on after a re-key gives a new keyfile) mustn't replace it.
+    /// recoverable as a file until the user discards it, never deleted: on
+    /// a desktop with a system Trash (macOS, Windows' Recycle Bin, the
+    /// freedesktop Trash), move it to the Trash; on a mobile client with no
+    /// Trash it can reach, keep it in app-private storage on a list of
+    /// vaults removed from sync, with no expiry. Handle its keyfile as for
+    /// any vault the user removes: never put it beside the file, and never
+    /// re-key the copy to open with the password alone. While this device
+    /// is current, switching it on again gives the keyfile back
+    /// (`switched_on_keyfile`).
     ///
     /// # Errors
     /// [`SyncVerbError::SwitchOffRefused`] with the reason (keep syncing);

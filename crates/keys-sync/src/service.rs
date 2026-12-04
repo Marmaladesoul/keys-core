@@ -515,9 +515,8 @@ impl<B: TransportBinder> SyncService<B> {
     /// such device answered in time) the released holding stands and
     /// [`Self::switched_off`] leaves the vault out until this device takes
     /// its part again; don't ask again on every read meanwhile. Once it returns `Ok`, keep
-    /// the vault's copy out of sync but recoverable, with its keyfile, until
-    /// the user discards it ([`crate::switch`]); the core asks no more of
-    /// it.
+    /// the vault's copy out of sync but recoverable as a file until the
+    /// user discards it ([`crate::switch`]); the core asks no more of it.
     ///
     /// # Errors
     /// [`VerbError::SwitchOff`] ([`SwitchOffRefused::NotSwitchedOff`],
@@ -565,7 +564,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// When the user adds a vault back on this device, or switches it on
     /// here, write it on for this device first. That matters where a
     /// switch-off another device wrote is the latest (written after this
-    /// device let the vault go, or ahead of it by clock): taking part can't
+    /// device let the vault go, ahead of it by clock, or this device's own
+    /// carried by a removal another device ran, which makes that device its
+    /// writer): taking part can't
     /// tell an add-back from a routine unlock, and leaves such a switch-off
     /// standing, so the vault would be let go again. The switch-on is latest
     /// only by its writer's clock (KNOWN-SECURITY-LIMITATIONS.md §5).

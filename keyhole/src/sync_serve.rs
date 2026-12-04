@@ -78,9 +78,8 @@
 //! `switched_off` lists the vault, it asks `release_switched_off` with its
 //! own copy's head, printing each new refusal (`serve: switch-off waits
 //! (…)`) and asking again on later ticks. Once it's let go, it keeps the
-//! copy out of sync, moved aside to `<vault>.switched-off` with the keyfile it
-//! opens with kept at `<vault>.switched-off.keyfile` (where a client keeps
-//! both recoverable until the user discards them), drops the mirror and the ids it kept, and ends
+//! copy out of sync, moved aside to `<vault>.switched-off` (where a client keeps
+//! it recoverable until the user discards it), drops the mirror and the ids it kept, and ends
 //! the run.
 //!
 //! `--unrecorded` acts as a client killed after `--join`, `--switched-on`
@@ -1004,14 +1003,6 @@ fn switched_off_copy(vault: &Path) -> PathBuf {
     PathBuf::from(aside)
 }
 
-/// Where the keyfile a copy kept aside opens with is kept, beside that
-/// copy's own name rather than the vault's.
-fn kept_copy_keyfile(aside: &Path) -> PathBuf {
-    let mut kept = aside.as_os_str().to_owned();
-    kept.push(".keyfile");
-    PathBuf::from(kept)
-}
-
 impl Switching {
     /// Lets the vault go if the core lists it switched off for this device
     /// and its guard allows, keeping the copy aside. Says whether it went.
@@ -1365,8 +1356,8 @@ enum CopyFate {
     /// Deleted, as the user here asked.
     Deleted,
     /// Kept out of sync, as another device asked: moved aside to
-    /// `<vault>.switched-off`, where a client keeps it recoverable, with
-    /// its keyfile, until the user discards it.
+    /// `<vault>.switched-off`, where a client keeps it recoverable until
+    /// the user discards it.
     KeptAside,
 }
 
@@ -1381,13 +1372,6 @@ fn let_copy_go(serve: &Serve, fate: CopyFate) -> Result<()> {
             let aside = switched_off_copy(&serve.vault);
             fs::rename(&serve.vault, &aside)
                 .with_context(|| format!("move {} aside", serve.vault.display()))?;
-            // The keyfile it opens with is kept for this copy, apart from
-            // `--keyfile`, which a later take-up of the vault may replace.
-            if let Some(keyfile) = &serve.keyfile_path {
-                let kept = kept_copy_keyfile(&aside);
-                fs::copy(keyfile, &kept)
-                    .with_context(|| format!("keep the keyfile at {}", kept.display()))?;
-            }
         }
     }
     let mirror = crate::mirror_dir_for(&serve.vault);

@@ -25,8 +25,8 @@
 //! intent's writer counts: a lone custodian holding the vault besides the
 //! device it switches off must be able to vouch, and a compromised device
 //! could enrol another to vouch for it anyway (one stolen current device
-//! can drive switch-offs; the copy the client keeps recoverable, with its
-//! keyfile, is the backstop, KNOWN-SECURITY-LIMITATIONS.md §5). The
+//! can drive switch-offs; the copy the client keeps recoverable is the
+//! backstop, KNOWN-SECURITY-LIMITATIONS.md §5). The
 //! writer checks first that its switch-off leaves some device holding the vault
 //! ([`FleetVault::leaves_a_holder`]), counting switch-offs already written
 //! as carried out. Neither keeps state: both read the fleet as it stands.
@@ -160,6 +160,13 @@ impl FleetVault {
         self.copies_held(|other| other == device || self.switched_off_for(other))
             .next()
             .is_some()
+    }
+
+    /// Whether `device` holds the current epoch's copy: a holding that
+    /// names a copy and isn't released.
+    #[must_use]
+    pub fn holds_a_copy(&self, device: &DeviceId) -> bool {
+        self.copies_held(|other| other != device).next().is_some()
     }
 
     /// Each member `skip` doesn't name that holds the current epoch's copy,
