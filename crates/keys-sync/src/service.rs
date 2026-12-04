@@ -456,7 +456,7 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Lets `vault` go from this device, telling the account first: writes
     /// this device's switch-off of itself (a switch intent,
-    /// [`crate::switch`]), unless one for it stands already, and then its
+    /// [`crate::switch`]), and then its
     /// released holding of the vault's
     /// current epoch (the one the account's latest fleet read signs on the
     /// vault's document) to the fleet document, waits until another current device says its store
@@ -550,7 +550,10 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Writes `switch`: whether a current device (this one or another)
     /// should sync a vault the account indexes, by its id in the account
-    /// ([`crate::switch`]). Any current device may write it, holding the
+    /// ([`crate::switch`]). When the user adds a vault back on this device,
+    /// or switches it on here, write it on for this device first: taking
+    /// part can't tell that from a routine unlock, so a switch-off another
+    /// device wrote would otherwise stand, and the vault be let go again. Any current device may write it, holding the
     /// vault or not; the latest wins. On, it seals nothing: it brings back
     /// a seal already standing at the vault's current epoch. Off, it is
     /// refused where it would leave no device holding the vault, counting

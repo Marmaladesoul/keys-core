@@ -277,7 +277,10 @@ impl SyncService {
     /// wins. On, it seals nothing: it brings back a seal already standing
     /// for that device at the vault's current epoch (a device that let the
     /// vault go). Off, the device lets the vault go when it next reads the
-    /// fleet, once another device vouches for its copy.
+    /// fleet, once another device vouches for its copy. When the user adds
+    /// a vault back on this device, or switches it on here, write it on for
+    /// this device first: otherwise a switch-off another device wrote
+    /// stands, and the vault is let go again.
     ///
     /// # Errors
     /// [`SyncVerbError::SwitchIntentRefused`] with the reason;
