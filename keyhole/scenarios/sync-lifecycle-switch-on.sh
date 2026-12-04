@@ -11,9 +11,11 @@
 # secrets at its current epoch (its document's ticket and its keyfile's
 # key). B finds the vault switched on for it (--switched-on): it names the
 # vault by its id in the account, opens the keyfile key sealed to it,
-# changes its own copy to that keyfile, joins the vault's document with the
-# ticket sealed beside it, and takes its part. The two copies combine: each
-# device ends up with both entries.
+# changes its own copy to that keyfile and joins the vault's document with
+# the ticket sealed beside it, but (--unrecorded) keeps nothing and ends,
+# as a client killed before it recorded the document. B's next run finds
+# the document with the core's `doc_of`, keeps it and takes its part. The
+# two copies combine: each device ends up with both entries.
 #
 # Across a close and reopen (fresh processes, mirrors gone): B's file opens
 # with the vault's keyfile and holds both entries, both read two members
@@ -54,11 +56,16 @@ echo "ok: A indexed the vault, B syncs nothing"
 # ── A switches the vault on for B; B takes it up ─────────────────────────────
 stop a
 as a; serve a "$A" "$VA" --switch-on "$B"
-as b; serve b "$B" "$VB" --switched-on
+as b; serve b "$B" "$VB" --switched-on --unrecorded
 await a "^serve: switched on Sealed$"
 await b "^serve: switched on here 1$"
 await b "^serve: vault changed to the switch-on's keyfile$"
-await b "^serve: took up switch-on doc "
+await b "^serve: doc not recorded$"
+await b "^serve: stopped$"
+stop b
+[ ! -e "$B/sync.doc" ] || { echo "FAIL: B kept the document it took up"; exit 1; }
+as b; serve b "$B" "$VB"
+await b "^serve: doc recovered $(cat "$A/sync.doc")$"
 await b "^serve: took part$"
 for who in a b; do
     await "$who" "^fleet: indexed epoch=1 ready=2 released=0$"

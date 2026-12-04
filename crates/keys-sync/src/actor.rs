@@ -251,6 +251,10 @@ pub(crate) enum Input<T> {
     Orphans {
         reply: Reply<Vec<DocId>>,
     },
+    DocOf {
+        vault: VaultId,
+        reply: Reply<Option<DocId>>,
+    },
     Attach {
         vault: VaultId,
         engine: Arc<dyn VaultEngine>,
@@ -1436,6 +1440,9 @@ impl<B: TransportBinder> Actor<B> {
             }
             Input::Share { vault, reply } => self.request(Request::Share { vault, reply }),
             Input::Orphans { reply } => self.request(Request::Orphans { reply }),
+            Input::DocOf { vault, reply } => {
+                let _ = reply.send(Ok(self.doc_of(&vault)));
+            }
             Input::Remove { vault, reply } => self.remove(&vault, reply),
             Input::Attach { vault, engine } => self.attach(&vault, engine),
             Input::Detach { vault } => {
@@ -3607,7 +3614,27 @@ impl<B: TransportBinder> Actor<B> {
             ActivityKind::Joined
         };
         self.line(Some(vault), kind, None, None, None);
-        let _ = reply.send(Ok(doc));
+        // Answered once the record is on disk, so a client killed before
+        // it recorded what this returns finds it in [`Self::doc_of`] after
+        // a relaunch. The pairing took effect whether or not the write
+        // succeeds: a failed one is reported, and tried again, as any is.
+        self.snapshot();
+        let persister = self.persister.clone();
+        let dir = self.config.state_dir.clone();
+        let me = self.me.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            Self::send(&me, Input::Persisted(persister.flush(&dir)));
+            let _ = reply.send(Ok(doc));
+        }));
+    }
+
+    /// The document this device's record keeps `vault` on; none for a vault
+    /// it's letting go of, whose record stays only until the document goes.
+    fn doc_of(&self, vault: &VaultId) -> Option<DocId> {
+        if self.state.tombstones.iter().any(|t| &t.vault == vault) {
+            return None;
+        }
+        self.state.vaults.get(vault).and_then(|record| record.doc)
     }
 
     fn start_open(&mut self, vault: &VaultId, doc: DocId) {

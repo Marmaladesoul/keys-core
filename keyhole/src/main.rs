@@ -1414,6 +1414,12 @@ enum Command {
         /// syncs no document for it yet, combining the copy at `--vault`.
         #[arg(long, conflicts_with_all = ["create", "join", "establish", "index_vault"])]
         switched_on: bool,
+        /// Act as a client killed after `--join`, `--switched-on` or a
+        /// re-key taken up put the vault on a document and before it kept
+        /// the document: keep nothing and end the run. The next run finds
+        /// the document with the core's `doc_of`.
+        #[arg(long, conflicts_with = "create")]
+        unrecorded: bool,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -1683,6 +1689,7 @@ async fn main() -> Result<()> {
             forget_account,
             switch_on,
             switched_on,
+            unrecorded,
         } => {
             let source = match (new_account, join_account, name, fresh) {
                 (Some(name), ..) => sync_account::AccountSource::Create { name },
@@ -1721,6 +1728,11 @@ async fn main() -> Result<()> {
                     .map(|device| sync_serve::RemoveDevice { device, rekey }),
                 forget_account,
                 switch_on,
+                recording: if unrecorded {
+                    sync_serve::Recording::Lose
+                } else {
+                    sync_serve::Recording::Keep
+                },
             })
             .await?;
         }

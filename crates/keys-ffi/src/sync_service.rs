@@ -719,7 +719,8 @@ impl SyncService {
     }
 
     /// Creates the vault's document, returning its id for the client to
-    /// keep with the vault.
+    /// keep with the vault once the core has written its own record of it,
+    /// as `join` does.
     ///
     /// # Errors
     /// [`SyncVerbError`].
@@ -728,7 +729,11 @@ impl SyncService {
         Ok(doc.0.to_vec())
     }
 
-    /// Joins the document a peer shared as `ticket`, returning its id.
+    /// Joins the document a peer shared as `ticket`, returning its id once
+    /// the core has written its own record of it: an app killed before it
+    /// recorded the id finds it with `doc_of`. Should that write fail, it
+    /// still returns the id, and the node reports `StateFileUnwritable`
+    /// until a retry lands.
     ///
     /// # Errors
     /// [`SyncVerbError`].
@@ -882,6 +887,33 @@ impl SyncService {
     pub async fn orphaned_docs(&self) -> Result<Vec<Vec<u8>>, SyncVerbError> {
         let docs = self.inner.orphaned_docs().await?;
         Ok(docs.into_iter().map(|d| d.0.to_vec()).collect())
+    }
+
+    /// The document (32 bytes) the core keeps `vault_id` on, from its own
+    /// record: where `create_doc`, `join`, `take_up_rekey` or
+    /// `take_up_switch_on` put it, on disk before the verb returned (unless
+    /// the node reports `StateFileUnwritable`). `None` where the core keeps
+    /// the vault on no document: no record of one (none yet, or a lost
+    /// state file), or it is removing the vault. It waits until the state
+    /// file is read, as `set_desired` does, and doesn't see a create, join
+    /// or take-up whose pairing hasn't landed yet.
+    ///
+    /// Ask at launch, before the first `set_desired`, for each vault the
+    /// registry keeps: where the answer names a document other than the
+    /// registry's (the app was killed before recording what such a verb
+    /// returned), record this one; `None` changes nothing. Send no list
+    /// while one of those verbs is in flight, and name what it returned in
+    /// the next. Ask too when a repeat is refused as already done
+    /// (`NotMovedOn`, `AlreadySynced`). Where the state file couldn't be
+    /// written, the answer at a relaunch can be the document a re-key moved
+    /// the vault off; the re-key flow then runs again. A document's full id
+    /// is enough to ask a peer for the document: keep it out of logs.
+    ///
+    /// # Errors
+    /// [`SyncVerbError`].
+    pub async fn doc_of(&self, vault_id: String) -> Result<Option<Vec<u8>>, SyncVerbError> {
+        let doc = self.inner.doc_of(self::vault_id(vault_id)?).await?;
+        Ok(doc.map(|d| d.0.to_vec()))
     }
 
     /// Stops the service: the node closes and nothing more is reported.
