@@ -101,14 +101,34 @@ pub(crate) struct RoundMemo {
     /// have been merged into a file the engine never saved, so it isn't
     /// claimed again until that device's next head is merged.
     pub(crate) merged_copies: BTreeMap<DeviceId, ContentHash>,
+    /// Peers' copies the latest round that listed the document found due
+    /// while no engine was attached, for a first copy
+    /// ([`crate::first_copy`]). Each round that lists the document replaces
+    /// them, and an engine attaching drops them.
+    pub(crate) due: Vec<DueCopy>,
+}
+
+/// A peer's copy a round found due while no engine was attached: its
+/// signed head was accepted, and the document offers the copy it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DueCopy {
+    pub(crate) author: AuthorId,
+    pub(crate) device: DeviceId,
+    /// The head's sequence: a signing-time counter, so roughly comparable
+    /// across devices.
+    pub(crate) sequence: u64,
+    pub(crate) copy: ContentHash,
+    pub(crate) size: u64,
 }
 
 impl RoundMemo {
-    /// An unlock: copies that failed or parked conflicts are worth trying
-    /// again.
+    /// An unlock (an engine attached): copies that failed or parked
+    /// conflicts are worth trying again, and no copy is due for a first
+    /// copy.
     pub(crate) fn unlocked(&mut self) {
         self.settled.retain(|_, (_, why)| *why == Settled::Refused);
         self.parked.clear();
+        self.due.clear();
     }
 }
 
@@ -428,7 +448,7 @@ impl RoundReport {
 }
 
 /// A transport call with the round's deadline.
-async fn bounded<R>(
+pub(crate) async fn bounded<R>(
     tunables: &Tunables,
     call: impl Future<Output = Result<R, TransportError>>,
 ) -> Result<R, TransportError> {
@@ -456,7 +476,7 @@ fn listed_authors(roster: Option<&Roster>, own_author: AuthorId) -> Vec<AuthorId
 }
 
 /// Whether the roster still binds `author` to `device`.
-fn still_bound(roster: Option<&Roster>, author: AuthorId, device: DeviceId) -> bool {
+pub(crate) fn still_bound(roster: Option<&Roster>, author: AuthorId, device: DeviceId) -> bool {
     roster
         .and_then(|r| r.device_by_author(&author.0))
         .is_some_and(|bound| DeviceId(bound.device_id()) == device)
@@ -501,9 +521,14 @@ pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
         }
     };
     let mut peer_copies = BTreeSet::new();
+    // A round that fails part-way keeps what the last one found due, not
+    // the part of it this one reached.
+    let due_before = std::mem::take(&mut report.memo.due);
     pull(&input, &entries, own_author, &mut peer_copies, &mut report).await;
     if report.failed.is_none() {
         publish(&input, &entries, own_author, &peer_copies, &mut report).await;
+    } else {
+        report.memo.due = due_before;
     }
     report
 }
@@ -802,13 +827,23 @@ async fn pull<T: Transport>(
             }
             None => {}
         }
-        let Some(engine) = input.engine.as_ref() else {
-            report.pending_heads += 1;
-            continue;
-        };
         let offered = entries
             .iter()
             .any(|e| e.author == author && e.key == VAULT_COPY_KEY && e.hash == copy_hash);
+        let Some(engine) = input.engine.as_ref() else {
+            // Counted only once its copy is offered, as with an engine.
+            if offered {
+                report.pending_heads += 1;
+                report.memo.due.push(DueCopy {
+                    author,
+                    device,
+                    sequence: head.sequence,
+                    copy: copy_hash,
+                    size: head.head.size,
+                });
+            }
+            continue;
+        };
         if !offered {
             // The head arrived before its copy: the next round looks again.
             continue;

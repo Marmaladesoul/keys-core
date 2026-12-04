@@ -36,7 +36,9 @@
 //!    takes its part ([`crate::SyncService::take_part`]).
 //!
 //! The device's own copy and the copies on the document are merged as any
-//! sync round merges them: switching on combines, it doesn't choose. But the
+//! sync round merges them: switching on combines, it doesn't choose. A
+//! device with no copy takes a first one from the document
+//! ([`crate::first_copy`]). But the
 //! document is joined awaiting a copy
 //! ([`crate::state_file::Proof::AwaitingCopy`]): nothing is published there
 //! until a peer's copy from it merges, whatever standing the account's

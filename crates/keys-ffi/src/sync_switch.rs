@@ -34,7 +34,8 @@
 //!
 //! The copy this device had and the copies on the document are merged as
 //! any sync round merges them: switching on combines two copies of one
-//! vault, it doesn't choose between them.
+//! vault, it doesn't choose between them. A device with no copy takes one
+//! from the document instead ([`crate::sync_first_copy`]).
 //!
 //! Nothing is published to the document until a copy from it has merged
 //! (the vault's status reads `AwaitingSwitchOnCopy`): until then nothing shows

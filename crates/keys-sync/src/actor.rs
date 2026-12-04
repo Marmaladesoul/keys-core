@@ -40,6 +40,7 @@ use crate::board::Board;
 use crate::budget::backoff;
 use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
+use crate::first_copy::{self, CopyOpener, FirstCopy, FirstCopyRefused};
 use crate::fleet::{
     self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, Missed,
     Overflowed, ReadFailure, ReadInput, ReadOutcome,
@@ -256,6 +257,11 @@ pub(crate) enum Input<T> {
         vault: VaultId,
         reply: Reply<Option<DocId>>,
     },
+    FirstCopy {
+        vault: VaultId,
+        opener: Arc<dyn CopyOpener>,
+        reply: Reply<FirstCopy>,
+    },
     Attach {
         vault: VaultId,
         engine: Arc<dyn VaultEngine>,
@@ -416,6 +422,8 @@ struct Slot {
     dirty: bool,
     open_attempt: u32,
     memo: RoundMemo,
+    /// A first copy of the vault is being taken.
+    first_copy: first_copy::InFlight,
     /// In the order raised, oldest first.
     problems: Vec<(ProblemKey, SyncProblem)>,
     peers: BTreeMap<NodeId, Peer>,
@@ -500,6 +508,7 @@ impl Slot {
             dirty: false,
             open_attempt: 0,
             memo: RoundMemo::default(),
+            first_copy: first_copy::InFlight::default(),
             problems: Vec::new(),
             peers: BTreeMap::new(),
             pending_heads: 0,
@@ -1126,6 +1135,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::Orphans { reply } => {
                 let _ = reply.send(Err(unavailable));
             }
+            Input::FirstCopy { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
             Input::WriteFleet { reply, .. }
             | Input::Establish { reply, .. }
             | Input::ForgetAccount { reply } => {
@@ -1456,6 +1468,11 @@ impl<B: TransportBinder> Actor<B> {
             Input::DocOf { vault, reply } => {
                 let _ = reply.send(Ok(self.doc_of(&vault)));
             }
+            Input::FirstCopy {
+                vault,
+                opener,
+                reply,
+            } => self.first_copy(vault, opener, reply),
             Input::Remove { vault, reply } => self.remove(&vault, reply),
             Input::Attach { vault, engine } => self.attach(&vault, engine),
             Input::Detach { vault } => {
@@ -1789,8 +1806,10 @@ impl<B: TransportBinder> Actor<B> {
             {
                 record.set_doc(Some(doc));
                 self.state_dirty = true;
-                // What was merged on the old document isn't on this one.
-                self.slot(&w.vault).memo.merged_copies.clear();
+                // What was merged or due on the old document isn't on this one.
+                let memo = &mut self.slot(&w.vault).memo;
+                memo.merged_copies.clear();
+                memo.due.clear();
             }
             // Standing follows the vault's id in the account.
             let renamed = fleet_vault_before.get(&w.vault).copied().flatten() != w.fleet_vault;
@@ -3650,6 +3669,59 @@ impl<B: TransportBinder> Actor<B> {
             return None;
         }
         self.state.vaults.get(vault).and_then(|record| record.doc)
+    }
+
+    /// Takes a first copy of `vault` from the copies its latest round found
+    /// due ([`crate::first_copy`]), off the actor.
+    fn first_copy(&mut self, vault: VaultId, opener: Arc<dyn CopyOpener>, reply: Reply<FirstCopy>) {
+        if self.engines.contains_key(&vault) {
+            let _ = reply.send(Err(FirstCopyRefused::HasCopy.into()));
+            return;
+        }
+        if let Some(reason) = self.node_unavailable() {
+            let _ = reply.send(Err(VerbError::NodeUnavailable(reason)));
+            return;
+        }
+        let Some((doc, due, in_flight)) =
+            self.slots.get(&vault).and_then(|slot| match slot.phase {
+                SlotPhase::Running(doc) => {
+                    // Only copies from devices the roster still names: one
+                    // removed since the round can't be merged from.
+                    let roster = self.roster.as_deref();
+                    let due: Vec<_> = (slot.memo.due.iter())
+                        .filter(|d| crate::round::still_bound(roster, d.author, d.device))
+                        .copied()
+                        .collect();
+                    Some((doc, due, &slot.first_copy))
+                }
+                _ => None,
+            })
+        else {
+            let _ = reply.send(Err(VerbError::NotRunning));
+            return;
+        };
+        let Some(claimed) = in_flight.claim() else {
+            let _ = reply.send(Err(FirstCopyRefused::InFlight.into()));
+            return;
+        };
+        let Some((transport, _)) = self.bound() else {
+            let _ = reply.send(Err(VerbError::NotRunning));
+            return;
+        };
+        let taking = first_copy::Taking {
+            vault,
+            doc,
+            transport,
+            keys: Arc::clone(&self.host.keys),
+            gate: self.gate.clone(),
+            tunables: self.config.tunables.clone(),
+            due,
+            opener,
+            claimed,
+        };
+        tokio::spawn(async move {
+            let _ = reply.send(first_copy::take(taking).await);
+        });
     }
 
     fn start_open(&mut self, vault: &VaultId, doc: DocId) {
