@@ -288,6 +288,15 @@ async fn a_document_another_device_indexed_first_gives_its_id_to_name() {
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
         Err(IndexVaultError::NotHandedOut)
     );
+    // Nor does taking part give it the index's id to name.
+    assert_eq!(
+        once_read(|| p.a.service.take_part(TakePart {
+            vault_key: p.da.vault_key(),
+        }))
+        .await
+        .map(|taken| taken.to_name),
+        Ok(Vec::new())
+    );
 }
 
 /// The id a vault is given to name is the same each time it's asked for

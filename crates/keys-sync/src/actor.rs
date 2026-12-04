@@ -2882,7 +2882,9 @@ impl<B: TransportBinder> Actor<B> {
     /// indexes the id again: a move wrote the vault off, and `doc` may be
     /// one a removed device still reads. The id this device handed out for
     /// the vault on `doc`, not indexed yet, is the one exception: the vault
-    /// publishes as it did before it was named.
+    /// publishes as it did before it was named, though like any named
+    /// vault it waits while there is no read, the account is moving or the
+    /// read missed entries.
     fn index_says(&self, vault: &VaultId, doc: DocId) -> IndexSays {
         match self
             .account

@@ -69,11 +69,15 @@ pub enum SyncIndexRefused {
     NotCurrent,
     /// The vault document's ticket isn't its write ticket.
     TicketNotForDocument,
-    /// The account indexes the vault's document as another vault: name the
-    /// vault by that id, or by none. Never rename a vault whose status is
-    /// [`crate::SyncPublishStatus::NotIndexed`]: it left the account, and
-    /// renaming it to an id the index holds would publish it again where a
-    /// removed device may read.
+    /// The account indexes the vault's document as another vault, and
+    /// doesn't index the id the vault is named by at all: only a vault named
+    /// by the id this device handed out is told this (another device
+    /// indexed the document first). Take part
+    /// ([`SyncService::take_part`]): it gives the index's id to name. Never
+    /// rename a vault to an id from anywhere else, and never one whose
+    /// status is [`crate::SyncPublishStatus::NotIndexed`]: it left the
+    /// account, and renaming it to an id the index holds would publish it
+    /// again where a removed device may read.
     DocIndexedAsAnother { fleet_vault_id: Vec<u8> },
     /// The account indexes the vault on another document: a re-key moved it
     /// on, or the id named is another vault's.
