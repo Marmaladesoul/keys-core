@@ -33,7 +33,7 @@ use keys_ffi::{
     BACKUP_HEADER_BYTES, BACKUP_SEALED_CHUNK_BYTES, BackupChoice, BackupFfiError, BackupKey,
     BackupVaultContents, DeviceSyncKeys, PairingAccountKeys, PairingRecoverySecret,
     RecoveryCodeCheck, choose_backup, open_backup, read_recovery_code, seal_backup,
-    set_up_backup_key,
+    set_up_backup_key, set_up_backup_key_again,
 };
 
 use crate::account::{ACCOUNT_FILE, DEVICE_SYNC_FILE, describe_check, read, write_secret};
@@ -113,7 +113,11 @@ pub fn setup(dir: &Path, code_file: &Path) -> Result<()> {
         println!("refused: recovery-code {}", describe_check(check));
         return Ok(());
     }
-    match set_up_backup_key(account, typed, stored(dir)?) {
+    let set_up = match stored(dir)? {
+        None => set_up_backup_key(account, typed),
+        Some(previous) => set_up_backup_key_again(account, typed, previous),
+    };
+    match set_up {
         Ok(key) => {
             write_whole(dir, BACKUP_KEY_FILE, &key.stored_form())?;
             println!("backup-key: set");

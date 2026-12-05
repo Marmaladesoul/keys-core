@@ -412,6 +412,12 @@ fn a_record_set_up_again_outranks_every_file_under_the_one_before() {
     )
     .expect("opens");
     assert_eq!(genuine.chain.generation, 2);
+    // The file carries the record, so a restore sets up over it and stays
+    // ahead of the lost device.
+    assert_eq!(genuine.record, again);
+    let restored =
+        BackupKeyRecord::set_up(&a.recovery, &after, Some(&genuine.record)).expect("set up");
+    assert_eq!(restored.binding().generation(), 3);
     assert_eq!(
         choose(&[lost.standing(), genuine.standing()]),
         Some(Choice::Preferred(1))

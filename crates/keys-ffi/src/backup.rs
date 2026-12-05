@@ -7,8 +7,9 @@
 //! opens a backup. A new account gets one from its recovery secret while
 //! the code is still in memory ([`PairingRecoverySecret::backup_key`]); an
 //! account without one sets it up by typing its code once
-//! ([`set_up_backup_key`]), as does a device setting it up again over the
-//! one it holds; a new device gets it in its pairing bundle.
+//! ([`set_up_backup_key`]); a device sets it up again over the one it holds,
+//! or over the one an opened backup carried ([`set_up_backup_key_again`]),
+//! one generation on; a new device gets it in its pairing bundle.
 //! The backup public key is device-confidential: keep it out of logs and
 //! never send it to a Person.
 //!
@@ -190,28 +191,49 @@ impl PairingRecoverySecret {
     }
 }
 
-/// Sets up the account's backup key from its recovery code typed once: for
-/// an account made without one (`previous` none), or again over the one the
-/// device holds (`previous`), which puts it a generation past every backup
-/// written under that one. The code is checked against the account before
-/// anything is signed, and wiped.
+/// Sets up the backup key of an account that never had one, from its
+/// recovery code typed once. The code is checked against the account before
+/// anything is signed, and wiped. Never for an account that had one: that
+/// is [`set_up_backup_key_again`], or files under the old one keep their
+/// rank.
 ///
 /// # Errors
 /// [`BackupFfiError::RecoveryCodeUnreadable`] for a code that doesn't read,
-/// [`BackupFfiError::NotThisAccount`] for another account's;
-/// [`BackupFfiError::BackupKeyNotVouched`] if `previous` isn't this
-/// account's.
+/// [`BackupFfiError::NotThisAccount`] for another account's.
 #[uniffi::export]
 pub fn set_up_backup_key(
     account: Arc<PairingAccountKeys>,
     typed_code: String,
-    previous: Option<Arc<BackupKey>>,
 ) -> Result<Arc<BackupKey>, BackupFfiError> {
     let secret = read_code(typed_code)?;
     Ok(BackupKey::wrap(BackupKeyRecord::set_up(
         &secret,
         &account.inner,
-        previous.as_deref().map(BackupKey::inner),
+        None,
+    )?))
+}
+
+/// Sets the account's backup key up again from its recovery code typed
+/// once, over `previous`: the one the device holds, or the one an opened
+/// backup carried ([`OpenedBackup::backup_key`]) when restoring. It is one
+/// generation past `previous`, so it outranks every backup written under
+/// it, a lost device's among them. `previous` need only be the account's
+/// under its recovery key, not vouch for its current keys.
+///
+/// # Errors
+/// As [`set_up_backup_key`]; [`BackupFfiError::BackupKeyNotVouched`] if
+/// `previous` isn't this account's.
+#[uniffi::export]
+pub fn set_up_backup_key_again(
+    account: Arc<PairingAccountKeys>,
+    typed_code: String,
+    previous: Arc<BackupKey>,
+) -> Result<Arc<BackupKey>, BackupFfiError> {
+    let secret = read_code(typed_code)?;
+    Ok(BackupKey::wrap(BackupKeyRecord::set_up(
+        &secret,
+        &account.inner,
+        Some(previous.inner()),
     )?))
 }
 
@@ -334,6 +356,10 @@ pub struct OpenedBackup {
     /// Otherwise one was signed by the identity key it replaced, which a
     /// lost device holds too: say so.
     pub vouched_by_code: bool,
+    /// The writer's backup key: what a restore sets the backup key up again
+    /// over ([`set_up_backup_key_again`]), so the restored account keeps the
+    /// generation it had and outranks the files written before.
+    pub backup_key: Arc<BackupKey>,
     /// The vaults, as they were sealed. Secrets: don't log them.
     pub vaults: Vec<BackupVaultContents>,
 }
@@ -360,6 +386,7 @@ pub fn open_backup(file: Vec<u8>, typed_code: String) -> Result<OpenedBackup, Ba
         device_id: opened.device_id.to_vec(),
         device_name: opened.device_name,
         vouched_by_code,
+        backup_key: BackupKey::wrap(opened.record),
         vaults: opened
             .vaults
             .into_iter()

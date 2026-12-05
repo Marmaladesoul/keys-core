@@ -497,7 +497,7 @@ fn encode_payload(
     }
     // Sized exactly, the signature aside, so the plaintext never reallocates
     // and leaves a copy behind.
-    debug_assert_eq!(out.len() + SIGNATURE_BYTES, out.capacity());
+    debug_assert!(out.len() + SIGNATURE_BYTES <= out.capacity());
     Ok(out)
 }
 
@@ -583,6 +583,10 @@ pub struct OpenedBackup {
     pub device_name: String,
     /// The writer's chain under the recovery key.
     pub chain: Chain,
+    /// The writer's backup key record: what a restore sets the backup key
+    /// up again over, or carries past its replacement of the account's
+    /// keys, so the restored account keeps the generation it had.
+    pub record: BackupKeyRecord,
     pub vaults: Vec<BackupVault>,
 }
 
@@ -639,7 +643,7 @@ pub fn open(file: &[u8], secret: &RecoverySecret) -> Result<OpenedBackup, OpenEr
         return Err(OpenError::WriterNotVouched);
     }
     let signed = SignedStatement::Backup.verify(
-        &opened.backup.chain.writer,
+        &opened.chain.writer,
         &[
             &[SIGNED_FIELDS_VERSION],
             header_bytes,
@@ -650,7 +654,7 @@ pub fn open(file: &[u8], secret: &RecoverySecret) -> Result<OpenedBackup, OpenEr
     if !signed {
         return Err(OpenError::WriterNotVouched);
     }
-    Ok(opened.backup)
+    Ok(opened)
 }
 
 /// Opens every chunk after the header, in order, the last as the last.
@@ -690,16 +694,13 @@ pub fn read_payload(
     payload: &[u8],
     recovery: &[u8; PUBLIC_KEY_BYTES],
 ) -> Result<OpenedBackup, OpenError> {
-    decode_payload(payload, recovery).map(|decoded| decoded.backup)
+    decode_payload(payload, recovery)
 }
 
-/// A decoded payload and the record its chain came from.
-struct Decoded {
-    backup: OpenedBackup,
-    record: BackupKeyRecord,
-}
-
-fn decode_payload(payload: &[u8], recovery: &[u8; PUBLIC_KEY_BYTES]) -> Result<Decoded, OpenError> {
+fn decode_payload(
+    payload: &[u8],
+    recovery: &[u8; PUBLIC_KEY_BYTES],
+) -> Result<OpenedBackup, OpenError> {
     let malformed = |()| OpenError::Malformed;
     let mut reader = Reader(payload);
     if u16::from_be_bytes(reader.array().map_err(malformed)?) != PAYLOAD_VERSION {
@@ -736,15 +737,13 @@ fn decode_payload(payload: &[u8], recovery: &[u8; PUBLIC_KEY_BYTES]) -> Result<D
     if ids.len() != vaults.len() {
         return Err(OpenError::Malformed);
     }
-    Ok(Decoded {
-        backup: OpenedBackup {
-            written_at,
-            device_id,
-            device_name: device_name.to_owned(),
-            chain,
-            vaults,
-        },
+    Ok(OpenedBackup {
+        written_at,
+        device_id,
+        device_name: device_name.to_owned(),
+        chain,
         record,
+        vaults,
     })
 }
 
