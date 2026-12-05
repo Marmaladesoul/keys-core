@@ -30,6 +30,7 @@ mod account_people;
 mod account_removal;
 mod account_vault_secrets;
 mod adapters;
+mod backup;
 mod kdf;
 mod pairing;
 mod pairing_frames;
@@ -969,6 +970,43 @@ enum Command {
         /// This device's document author id, 32 bytes of hex.
         #[arg(long, default_value = DEFAULT_AUTHOR_HEX)]
         author: String,
+        /// Leave the backup key unset, as on an account made before
+        /// backups (set it up later with `backup-setup`).
+        #[arg(long)]
+        without_backup_key: bool,
+    },
+    /// Set up the backup key of the account stored in `dir` from the
+    /// recovery code typed into `code_file`, checked against the account
+    /// first. Prints `backup-key: set` or `refused: ...`.
+    BackupSetup { dir: PathBuf, code_file: PathBuf },
+    /// Write a disaster-recovery backup of `--vault name=kdbx:keyfile`s,
+    /// sealed by the device stored in `dir`, to `out`. Throwaway vaults
+    /// only.
+    BackupWrite {
+        dir: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value = "keyhole")]
+        device_name: String,
+        #[arg(long = "vault")]
+        vaults: Vec<backup::VaultArg>,
+    },
+    /// As `backup-write`, but signed by account keys the backup key's chain
+    /// doesn't vouch for: a forged file, for scenarios to show it refused.
+    BackupForgeWriter {
+        dir: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value = "keyhole")]
+        device_name: String,
+        #[arg(long = "vault")]
+        vaults: Vec<backup::VaultArg>,
+    },
+    /// Open the backup `file` with the recovery code typed into `code_file`
+    /// and write its vaults and keyfiles into `out_dir`, which must not
+    /// exist. Prints what it holds, or `refused: ...`.
+    BackupRestore {
+        file: PathBuf,
+        code_file: PathBuf,
+        out_dir: PathBuf,
     },
     /// Generate a device's keys only, stored in `dir` (a new device before it
     /// is paired). Needs no vault and no password.
@@ -1526,7 +1564,26 @@ async fn main() -> Result<()> {
             dir,
             endpoint,
             author,
-        } => return account::create(dir, endpoint, author),
+            without_backup_key,
+        } => return account::create(dir, endpoint, author, *without_backup_key),
+        Command::BackupSetup { dir, code_file } => return backup::setup(dir, code_file),
+        Command::BackupWrite {
+            dir,
+            out,
+            device_name,
+            vaults,
+        } => return backup::write(dir, out, device_name, vaults),
+        Command::BackupForgeWriter {
+            dir,
+            out,
+            device_name,
+            vaults,
+        } => return backup::forge_writer(dir, out, device_name, vaults),
+        Command::BackupRestore {
+            file,
+            code_file,
+            out_dir,
+        } => return backup::restore(file, code_file, out_dir),
         Command::AccountDeviceKeygen { dir } => return account::device_keygen(dir),
         Command::AccountShow { dir, locked } => return account::show(dir, *locked),
         Command::AccountRecovery { code_file, dir } => {
@@ -2353,6 +2410,10 @@ async fn main() -> Result<()> {
             verify_identity(&picked, &expect, &password, keyfile.clone())?;
         }
         Command::AccountCreate { .. }
+        | Command::BackupSetup { .. }
+        | Command::BackupWrite { .. }
+        | Command::BackupForgeWriter { .. }
+        | Command::BackupRestore { .. }
         | Command::AccountDeviceKeygen { .. }
         | Command::AccountShow { .. }
         | Command::AccountRecovery { .. }

@@ -1,0 +1,770 @@
+//! The disaster-recovery backup: one file that gives back an account's
+//! vaults when every device is gone, opened with nothing but the recovery
+//! code.
+//!
+//! **Who can write one, who can read one.** A backup is sealed to the
+//! account's backup public key ([`keys_pairing::backup`]), which every device
+//! holds, so any device writes one at any time without the code; only the
+//! typed code derives the private key that opens it.
+//!
+//! **Who wrote it.** HPKE's base mode doesn't say who sealed a file, and
+//! anyone holding the backup public key could seal one. So the writing
+//! device signs the file with the account identity key, and the file carries
+//! the chain that links that key to the recovery key: the recovery-signed
+//! [`BackupKeyBinding`] (which names the identity key of when it was
+//! signed), then each replacement of the account's keys since
+//! ([`AccountReplacement`]), each authorised under the key before it. Open
+//! checks the chain against the typed code, and refuses a file whose writer
+//! it doesn't reach ([`OpenError::WriterNotVouched`]). A link the identity
+//! key signed (Lost or Stolen run without the code) is a link the code
+//! didn't vouch for: [`OpenedBackup::vouched_by_code`] says so, and
+//! [`Standing`] ranks files by recovery-signed links before anything else.
+//!
+//! **The account record** ([`BackupKeyRecord`]) is that binding and chain, as
+//! a device keeps it beside the account keys and as a pairing bundle hands
+//! it on. The backup public key is in it and in no file's clear text, and
+//! never goes to People.
+//!
+//! **The file**: a header in the clear, then the sealed chunks.
+//!
+//! | Field | Bytes | |
+//! |---|---|---|
+//! | Magic `KEYSBKUP` | 8 | |
+//! | Format version | 2 | [`FORMAT_VERSION`]; anything else is refused as newer |
+//! | Suite id | 2 | [`BackupSuite`] |
+//! | Code check salt, tag | 16 + 16 | [`keys_pairing::backup::code_check`] |
+//! | HPKE encapsulated key | 32 | fresh per file |
+//! | Chunk size | 4 | [`CHUNK_BYTES`] |
+//!
+//! HPKE's `info` is a label and the header without the encapsulated key
+//! (which HPKE binds itself); every chunk's associated data is the whole
+//! header. The plaintext is the payload followed by the writer's signature,
+//! cut into [`CHUNK_BYTES`] chunks, each sealed as STREAM says.
+//!
+//! **The payload**, length-prefixed, big-endian: the payload version, when
+//! it was written (Unix seconds, the writer's clock), the writing device's
+//! id and name, the writer's [`BackupKeyRecord`], then the vaults, each an
+//! id and its contents. What a vault's contents are is the caller's: the
+//! format carries them as opaque bytes. The signature is the account
+//! identity key's [`SignedStatement::Backup`] over the header and the
+//! payload's SHA-256.
+
+use keys_pairing::backup::{
+    BINDING_BYTES, BackupKeyBinding, BackupSealError, BackupSuite, BindingError, CHUNK_TAG_BYTES,
+    CODE_CHECK_SALT_BYTES, CODE_CHECK_TAG_BYTES, ENCAPPED_KEY_BYTES, PayloadKey, code_check,
+    code_checks_match, seal_to,
+};
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use keys_pairing::{AccountKeys, RecoverySecret, SignedStatement};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::fleet::record::{DeviceId, VAULT_ID_BYTES, VaultId, display_name};
+use crate::fleet::replacement::{AccountReplacement, ReplacementAuthority};
+use crate::statement::MAX_PAYLOAD_BYTES;
+
+/// The first bytes of every backup.
+pub const MAGIC: &[u8; 8] = b"KEYSBKUP";
+/// The file format this build writes and reads.
+pub const FORMAT_VERSION: u16 = 1;
+/// The payload format this build writes and reads.
+pub const PAYLOAD_VERSION: u16 = 1;
+/// The plaintext in each chunk but the last: small enough that a phone never
+/// holds a large vault twice over while sealing it.
+pub const CHUNK_BYTES: u32 = 1 << 20;
+/// A sealed chunk's length, the last one aside.
+pub const SEALED_CHUNK_BYTES: usize = CHUNK_BYTES as usize + CHUNK_TAG_BYTES;
+/// The header's length.
+pub const HEADER_BYTES: usize = MAGIC.len()
+    + VERSION_BYTES
+    + SUITE_BYTES
+    + CODE_CHECK_SALT_BYTES
+    + CODE_CHECK_TAG_BYTES
+    + ENCAPPED_KEY_BYTES
+    + CHUNK_SIZE_BYTES;
+/// The most account replacements a record carries: far more than an account
+/// is ever replaced, a bound on what a reader walks, and few enough that a
+/// record always fits a 2-byte length.
+pub const MAX_CHAIN_LINKS: usize = 32;
+/// The longest a record's byte form can be.
+pub const MAX_RECORD_BYTES: usize = 1
+    + BINDING_BYTES
+    + SHORT_LENGTH_BYTES
+    + MAX_CHAIN_LINKS * (SHORT_LENGTH_BYTES + MAX_PAYLOAD_BYTES);
+const _: () = assert!(
+    MAX_RECORD_BYTES <= u16::MAX as usize,
+    "a record fits a 2-byte length"
+);
+
+const VERSION_BYTES: usize = 2;
+const SUITE_BYTES: usize = keys_pairing::backup::SUITE_BYTES;
+const CHUNK_SIZE_BYTES: usize = 4;
+/// Where the encapsulated key sits in the header.
+const ENC_AT: usize =
+    MAGIC.len() + VERSION_BYTES + SUITE_BYTES + CODE_CHECK_SALT_BYTES + CODE_CHECK_TAG_BYTES;
+/// Labels HPKE's `info`, so it reads as nothing else.
+const HPKE_INFO_LABEL: &[u8] = b"keys backup";
+/// The version of a [`BackupKeyRecord`]'s byte form.
+const RECORD_VERSION: u8 = 1;
+/// The version of the fields a writer signs.
+const SIGNED_FIELDS_VERSION: u8 = 1;
+/// A short length prefix: a name, a record, one chain link.
+const SHORT_LENGTH_BYTES: usize = 2;
+/// A long length prefix and the vault count.
+const LONG_LENGTH_BYTES: usize = 4;
+/// A payload's fixed fields: version, time, device id, the two short
+/// lengths and the vault count.
+const PAYLOAD_FIXED_BYTES: usize =
+    VERSION_BYTES + 8 + PUBLIC_KEY_BYTES + 2 * SHORT_LENGTH_BYTES + LONG_LENGTH_BYTES;
+
+// ─── the account record ─────────────────────────────────────────────────────
+
+/// Why a backup key record was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BackupKeyError {
+    /// Not a record's byte form.
+    #[error("not a backup key record")]
+    Malformed,
+    /// The recovery code given isn't the account's.
+    #[error("the recovery code isn't this account's")]
+    NotTheRecoveryKey,
+    /// The binding isn't the account's recovery key's, or a link of the
+    /// chain isn't authorised under the key before it, or the chain doesn't
+    /// end at the account's identity key.
+    #[error("the backup key isn't vouched for by this account's recovery key")]
+    NotVouched,
+    /// More than [`MAX_CHAIN_LINKS`] replacements.
+    #[error("the backup key record's chain is too long")]
+    ChainTooLong,
+}
+
+/// Where a record's chain leads, checked under a recovery key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chain {
+    /// The identity key at its end: the only one that writes under it.
+    pub writer: [u8; PUBLIC_KEY_BYTES],
+    /// The replacements walked.
+    pub links: u32,
+    /// Of those, the ones the recovery key signed.
+    pub recovery_links: u32,
+}
+
+/// The account's backup public key as a device keeps it: the
+/// recovery-signed binding and each replacement of the account's keys since.
+/// Set up while the recovery code is in hand (account creation, or the code
+/// typed once), and replaced only with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupKeyRecord {
+    binding: BackupKeyBinding,
+    chain: Vec<AccountReplacement>,
+}
+
+impl BackupKeyRecord {
+    /// The record for `account`, from its recovery code. The code is checked
+    /// against the account's recovery public key before anything is signed.
+    ///
+    /// # Errors
+    /// [`BackupKeyError::NotTheRecoveryKey`].
+    pub fn set_up(secret: &RecoverySecret, account: &AccountKeys) -> Result<Self, BackupKeyError> {
+        let binding = BackupKeyBinding::sign(
+            secret,
+            &account.identity_public_key(),
+            &account.recovery_public_key(),
+        )
+        .map_err(|error| match error {
+            BindingError::NotTheRecoveryKey => BackupKeyError::NotTheRecoveryKey,
+            BindingError::Malformed => BackupKeyError::Malformed,
+        })?;
+        Ok(Self {
+            binding,
+            chain: Vec::new(),
+        })
+    }
+
+    /// This record carried past `replacement` of the account's keys, which
+    /// must be authorised, under `recovery`, from the identity key the
+    /// chain ends at now.
+    ///
+    /// # Errors
+    /// [`BackupKeyError::NotVouched`] if this record or the replacement
+    /// isn't, [`BackupKeyError::ChainTooLong`].
+    pub fn with_replacement(
+        &self,
+        replacement: &AccountReplacement,
+        recovery: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, BackupKeyError> {
+        let chain = self.chain(recovery)?;
+        if self.chain.len() >= MAX_CHAIN_LINKS {
+            return Err(BackupKeyError::ChainTooLong);
+        }
+        if !replacement.is_authorised(&chain.writer, recovery) {
+            return Err(BackupKeyError::NotVouched);
+        }
+        let mut extended = self.clone();
+        extended.chain.push(replacement.clone());
+        Ok(extended)
+    }
+
+    /// Walks the chain under the recovery key `recovery`.
+    ///
+    /// # Errors
+    /// [`BackupKeyError::NotVouched`] if the binding isn't `recovery`'s or a
+    /// link isn't authorised.
+    pub fn chain(&self, recovery: &[u8; PUBLIC_KEY_BYTES]) -> Result<Chain, BackupKeyError> {
+        if !self.binding.is_signed_by(recovery) {
+            return Err(BackupKeyError::NotVouched);
+        }
+        let mut chain = Chain {
+            writer: self.binding.identity(),
+            links: 0,
+            recovery_links: 0,
+        };
+        for link in &self.chain {
+            if !link.is_authorised(&chain.writer, recovery) {
+                return Err(BackupKeyError::NotVouched);
+            }
+            chain.writer = link.identity();
+            chain.links += 1;
+            if link.authority() == ReplacementAuthority::Recovery {
+                chain.recovery_links += 1;
+            }
+        }
+        Ok(chain)
+    }
+
+    /// Whether this record vouches for `account` as a writer: its chain,
+    /// under the account's recovery key, ends at the account's identity key.
+    #[must_use]
+    pub fn vouches_for(&self, account: &AccountKeys) -> bool {
+        self.chain(&account.recovery_public_key())
+            .is_ok_and(|chain| chain.writer == account.identity_public_key())
+    }
+
+    /// The recovery-signed binding.
+    #[must_use]
+    pub fn binding(&self) -> &BackupKeyBinding {
+        &self.binding
+    }
+
+    /// The byte form: `version ‖ binding ‖ link count ‖ (length ‖ link)…`.
+    ///
+    /// # Panics
+    /// Never: a record's links were each read or encoded once already.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![RECORD_VERSION];
+        out.extend_from_slice(&self.binding.to_bytes());
+        let links = u16::try_from(self.chain.len()).expect("at most MAX_CHAIN_LINKS");
+        out.extend_from_slice(&links.to_be_bytes());
+        for link in &self.chain {
+            let bytes = link.to_bytes().expect("a held replacement encodes");
+            push_short_field(&mut out, &bytes);
+        }
+        out
+    }
+
+    /// Reads a byte form back. Only its form is checked here; the chain's
+    /// signatures, by [`Self::chain`].
+    ///
+    /// # Errors
+    /// [`BackupKeyError::Malformed`], [`BackupKeyError::ChainTooLong`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BackupKeyError> {
+        let mut reader = Reader(bytes);
+        let record = Self::read(&mut reader)?;
+        reader.finish().map_err(|()| BackupKeyError::Malformed)?;
+        Ok(record)
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, BackupKeyError> {
+        let malformed = |()| BackupKeyError::Malformed;
+        if reader.array::<1>().map_err(malformed)? != [RECORD_VERSION] {
+            return Err(BackupKeyError::Malformed);
+        }
+        let binding =
+            BackupKeyBinding::from_bytes(&reader.array::<BINDING_BYTES>().map_err(malformed)?)
+                .map_err(|_| BackupKeyError::Malformed)?;
+        let links = usize::from(u16::from_be_bytes(reader.array().map_err(malformed)?));
+        if links > MAX_CHAIN_LINKS {
+            return Err(BackupKeyError::ChainTooLong);
+        }
+        let mut identity = binding.identity();
+        let mut chain = Vec::with_capacity(links);
+        for _ in 0..links {
+            let link =
+                AccountReplacement::from_bytes(reader.short_field().map_err(malformed)?, &identity)
+                    .map_err(|_| BackupKeyError::Malformed)?;
+            identity = link.identity();
+            chain.push(link);
+        }
+        Ok(Self { binding, chain })
+    }
+}
+
+// ─── the file ───────────────────────────────────────────────────────────────
+
+/// One vault in a backup: its id and its contents, which the format carries
+/// as they are. Wiped on drop.
+pub struct BackupVault {
+    pub id: VaultId,
+    pub contents: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for BackupVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupVault")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The device writing a backup.
+#[derive(Clone, Copy)]
+pub struct BackupWriter<'a> {
+    /// The account's keys, whose identity key signs the file.
+    pub account: &'a AccountKeys,
+    /// The account's backup key record, which must vouch for `account`.
+    pub record: &'a BackupKeyRecord,
+    pub device_id: DeviceId,
+    /// The device's name, as a display name (sanitised, not empty).
+    pub device_name: &'a str,
+    /// When it is written, in Unix seconds by the writer's clock.
+    pub written_at: u64,
+}
+
+/// Why a backup wasn't sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SealError {
+    /// The record doesn't vouch for the writer's keys
+    /// ([`BackupKeyRecord::vouches_for`]): a backup written with it would
+    /// never open as the account's.
+    #[error("the backup key record doesn't vouch for this account's keys")]
+    WriterNotVouched,
+    /// The device name isn't a display name, a vault id is given twice, or
+    /// there are more vaults, or a larger one, than the format counts.
+    #[error("the backup can't be written as given")]
+    Invalid,
+    /// See [`BackupSealError`].
+    #[error(transparent)]
+    Seal(#[from] BackupSealError),
+}
+
+/// Seals a backup of `vaults` by `writer`, to the backup key its record
+/// names. Every call is a fresh encapsulation, so two files share nothing
+/// but the key they are sealed to.
+///
+/// # Errors
+/// [`SealError`].
+pub fn seal(writer: &BackupWriter<'_>, vaults: &[BackupVault]) -> Result<Vec<u8>, SealError> {
+    if !writer.record.vouches_for(writer.account) {
+        return Err(SealError::WriterNotVouched);
+    }
+    seal_payload(writer, vaults)
+}
+
+/// Seals a backup without checking its record vouches for the writer: the
+/// file a holder of the backup public key could forge, for adversarial
+/// tests to show that [`open`] refuses it. Never what a client calls.
+///
+/// # Errors
+/// As [`seal`], never [`SealError::WriterNotVouched`].
+#[cfg(feature = "adversarial")]
+pub fn seal_unvouched(
+    writer: &BackupWriter<'_>,
+    vaults: &[BackupVault],
+) -> Result<Vec<u8>, SealError> {
+    seal_payload(writer, vaults)
+}
+
+fn seal_payload(writer: &BackupWriter<'_>, vaults: &[BackupVault]) -> Result<Vec<u8>, SealError> {
+    let payload = encode_payload(writer, vaults)?;
+    let binding = writer.record.binding();
+    let salt: [u8; CODE_CHECK_SALT_BYTES] =
+        keys_pairing::random_id().map_err(|_| BackupSealError::Random)?;
+    let mut header = Header {
+        suite: binding.suite(),
+        salt,
+        check: code_check(&binding.public_key(), &salt),
+        enc: [0; ENCAPPED_KEY_BYTES],
+    };
+    let (enc, key) = seal_to(&binding.public_key(), &header.hpke_info())?;
+    header.enc = enc;
+    let header = header.to_bytes();
+
+    let signature = writer.account.sign_statement(
+        SignedStatement::Backup,
+        &[
+            &[SIGNED_FIELDS_VERSION],
+            &header,
+            &Sha256::digest(&*payload),
+        ],
+    );
+    let mut plaintext = payload;
+    plaintext.extend_from_slice(&signature);
+
+    let chunks = plaintext.chunks(CHUNK_BYTES as usize);
+    let count = chunks.len();
+    let mut file = Vec::with_capacity(HEADER_BYTES + plaintext.len() + count * CHUNK_TAG_BYTES);
+    file.extend_from_slice(&header);
+    for (index, chunk) in chunks.enumerate() {
+        let index32 = u32::try_from(index).map_err(|_| BackupSealError::TooLarge)?;
+        file.extend_from_slice(&key.seal_chunk(index32, index + 1 == count, &header, chunk)?);
+    }
+    Ok(file)
+}
+
+fn encode_payload(
+    writer: &BackupWriter<'_>,
+    vaults: &[BackupVault],
+) -> Result<Zeroizing<Vec<u8>>, SealError> {
+    let name = display_name(writer.device_name).map_err(|_| SealError::Invalid)?;
+    let record = writer.record.to_bytes();
+    let mut ids: Vec<&VaultId> = vaults.iter().map(|vault| &vault.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() != vaults.len() {
+        return Err(SealError::Invalid);
+    }
+    let count = u32::try_from(vaults.len()).map_err(|_| SealError::Invalid)?;
+    let contents_bytes: usize = vaults.iter().map(|vault| vault.contents.len()).sum();
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        PAYLOAD_FIXED_BYTES
+            + name.len()
+            + record.len()
+            + vaults.len() * (VAULT_ID_BYTES + LONG_LENGTH_BYTES)
+            + contents_bytes
+            + SIGNATURE_BYTES,
+    ));
+    out.extend_from_slice(&PAYLOAD_VERSION.to_be_bytes());
+    out.extend_from_slice(&writer.written_at.to_be_bytes());
+    out.extend_from_slice(&writer.device_id);
+    push_short_field(&mut out, name);
+    push_short_field(&mut out, &record);
+    out.extend_from_slice(&count.to_be_bytes());
+    for vault in vaults {
+        let length = u32::try_from(vault.contents.len()).map_err(|_| SealError::Invalid)?;
+        out.extend_from_slice(&vault.id);
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(&vault.contents);
+    }
+    Ok(out)
+}
+
+/// Why a backup didn't open. None of these carries anything of the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OpenError {
+    /// Not a Keys backup at all.
+    #[error("not a Keys backup")]
+    NotABackup,
+    /// A format or payload version this build doesn't read.
+    #[error("made by a newer Keys")]
+    NewerFormat,
+    /// A suite this build doesn't read.
+    #[error("sealed in a way this Keys doesn't know")]
+    UnknownSuite,
+    /// The code isn't the one this backup was sealed to: another account's,
+    /// or a file of another account. Told before anything is decrypted.
+    #[error("this backup belongs to a different recovery code")]
+    WrongCode,
+    /// A chunk doesn't open: changed, dropped, repeated, reordered or cut
+    /// short, or a header that isn't one this build writes.
+    #[error("the backup is damaged")]
+    Damaged,
+    /// It opens, but its payload isn't one Keys writes.
+    #[error("the backup isn't one Keys wrote")]
+    Malformed,
+    /// It opens, but the recovery key doesn't vouch for whoever signed it:
+    /// its chain doesn't reach the writer, or the writer's signature fails.
+    #[error("the backup's writer isn't vouched for by the recovery code")]
+    WriterNotVouched,
+}
+
+/// How a backup ranks against another of the same account, the higher
+/// preferred: more recovery-signed replacements in its writer's chain, then
+/// more replacements, then the later write. A writer whose keys were
+/// replaced since can still write a file; it carries an older chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Standing {
+    pub recovery_links: u32,
+    pub links: u32,
+    pub written_at: u64,
+}
+
+/// A backup that opened under the recovery code, its writer vouched for.
+#[derive(Debug)]
+pub struct OpenedBackup {
+    /// When it was written, by the writer's clock.
+    pub written_at: u64,
+    pub device_id: DeviceId,
+    pub device_name: String,
+    /// The writer's chain under the recovery key.
+    pub chain: Chain,
+    pub vaults: Vec<BackupVault>,
+}
+
+impl OpenedBackup {
+    /// Whether every replacement between the recovery key's binding and the
+    /// writer was signed by the recovery key. Otherwise one was signed by
+    /// the identity key it replaced, which a lost device holds too.
+    #[must_use]
+    pub fn vouched_by_code(&self) -> bool {
+        self.chain.links == self.chain.recovery_links
+    }
+
+    /// How it ranks against another backup of the account.
+    #[must_use]
+    pub fn standing(&self) -> Standing {
+        Standing {
+            recovery_links: self.chain.recovery_links,
+            links: self.chain.links,
+            written_at: self.written_at,
+        }
+    }
+}
+
+/// Opens a backup with the recovery code read back into `secret`: the
+/// header, then the code check, then every chunk, then the writer and its
+/// chain. Anything wrong refuses the whole file.
+///
+/// # Errors
+/// [`OpenError`].
+pub fn open(file: &[u8], secret: &RecoverySecret) -> Result<OpenedBackup, OpenError> {
+    let header_bytes: &[u8; HEADER_BYTES] =
+        file.first_chunk().ok_or(if file.starts_with(MAGIC) {
+            OpenError::Damaged
+        } else {
+            OpenError::NotABackup
+        })?;
+    let header = Header::read(header_bytes)?;
+    let backup_key = secret.backup_key();
+    let backup_public = backup_key.public_key();
+    if !code_checks_match(&code_check(&backup_public, &header.salt), &header.check) {
+        return Err(OpenError::WrongCode);
+    }
+    let key = backup_key
+        .open(&header.enc, &header.hpke_info())
+        .ok_or(OpenError::Damaged)?;
+    let plaintext = open_chunks(&key, header_bytes, &file[HEADER_BYTES..])?;
+    let (payload, signature) = plaintext
+        .split_last_chunk::<SIGNATURE_BYTES>()
+        .ok_or(OpenError::Malformed)?;
+    let opened = decode_payload(payload, &secret.public_key())?;
+    if opened.record.binding().public_key() != backup_public
+        || opened.record.binding().suite() != header.suite
+    {
+        return Err(OpenError::WriterNotVouched);
+    }
+    let signed = SignedStatement::Backup.verify(
+        &opened.backup.chain.writer,
+        &[
+            &[SIGNED_FIELDS_VERSION],
+            header_bytes,
+            &Sha256::digest(payload),
+        ],
+        signature,
+    );
+    if !signed {
+        return Err(OpenError::WriterNotVouched);
+    }
+    Ok(opened.backup)
+}
+
+/// Opens every chunk after the header, in order, the last as the last.
+fn open_chunks(
+    key: &PayloadKey,
+    header: &[u8; HEADER_BYTES],
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, OpenError> {
+    let chunks = body.chunks(SEALED_CHUNK_BYTES);
+    let count = chunks.len();
+    if count == 0 {
+        return Err(OpenError::Damaged);
+    }
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(body.len()));
+    for (index, chunk) in chunks.enumerate() {
+        let index32 = u32::try_from(index).map_err(|_| OpenError::Damaged)?;
+        let opened = key
+            .open_chunk(index32, index + 1 == count, header, chunk)
+            .ok_or(OpenError::Damaged)?;
+        if opened.is_empty() {
+            // A writer never seals an empty chunk.
+            return Err(OpenError::Damaged);
+        }
+        plaintext.extend_from_slice(&opened);
+    }
+    Ok(plaintext)
+}
+
+/// Reads a payload as [`open`] does once every chunk has opened, its
+/// writer's signature aside: for the fuzz target, which reaches the payload
+/// without sealing one. A client opens a backup with [`open`].
+///
+/// # Errors
+/// As [`open`], for the payload.
+#[doc(hidden)]
+pub fn read_payload(
+    payload: &[u8],
+    recovery: &[u8; PUBLIC_KEY_BYTES],
+) -> Result<OpenedBackup, OpenError> {
+    decode_payload(payload, recovery).map(|decoded| decoded.backup)
+}
+
+/// A decoded payload and the record its chain came from.
+struct Decoded {
+    backup: OpenedBackup,
+    record: BackupKeyRecord,
+}
+
+fn decode_payload(payload: &[u8], recovery: &[u8; PUBLIC_KEY_BYTES]) -> Result<Decoded, OpenError> {
+    let malformed = |()| OpenError::Malformed;
+    let mut reader = Reader(payload);
+    if u16::from_be_bytes(reader.array().map_err(malformed)?) != PAYLOAD_VERSION {
+        return Err(OpenError::NewerFormat);
+    }
+    let written_at = u64::from_be_bytes(reader.array().map_err(malformed)?);
+    let device_id = reader.array().map_err(malformed)?;
+    let device_name = std::str::from_utf8(reader.short_field().map_err(malformed)?)
+        .map_err(|_| OpenError::Malformed)?;
+    display_name(device_name).map_err(|_| OpenError::Malformed)?;
+    let record = BackupKeyRecord::from_bytes(reader.short_field().map_err(malformed)?)
+        .map_err(|_| OpenError::Malformed)?;
+    let chain = record
+        .chain(recovery)
+        .map_err(|_| OpenError::WriterNotVouched)?;
+    let count = u32::from_be_bytes(reader.array().map_err(malformed)?);
+    let mut vaults = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..count {
+        let id: VaultId = reader.array().map_err(malformed)?;
+        let length = u32::from_be_bytes(reader.array().map_err(malformed)?);
+        let contents = reader
+            .take(usize::try_from(length).map_err(|_| OpenError::Malformed)?)
+            .map_err(malformed)?;
+        ids.push(id);
+        vaults.push(BackupVault {
+            id,
+            contents: Zeroizing::new(contents.to_vec()),
+        });
+    }
+    reader.finish().map_err(malformed)?;
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() != vaults.len() {
+        return Err(OpenError::Malformed);
+    }
+    Ok(Decoded {
+        backup: OpenedBackup {
+            written_at,
+            device_id,
+            device_name: device_name.to_owned(),
+            chain,
+            vaults,
+        },
+        record,
+    })
+}
+
+/// A file's header, the encapsulated key aside from what HPKE's `info`
+/// binds.
+struct Header {
+    suite: BackupSuite,
+    salt: [u8; CODE_CHECK_SALT_BYTES],
+    check: [u8; CODE_CHECK_TAG_BYTES],
+    enc: [u8; ENCAPPED_KEY_BYTES],
+}
+
+impl Header {
+    fn to_bytes(&self) -> [u8; HEADER_BYTES] {
+        let mut out = [0; HEADER_BYTES];
+        let mut at = 0;
+        for field in [
+            &MAGIC[..],
+            &FORMAT_VERSION.to_be_bytes(),
+            &self.suite.id().to_be_bytes(),
+            &self.salt,
+            &self.check,
+            &self.enc,
+            &CHUNK_BYTES.to_be_bytes(),
+        ] {
+            out[at..at + field.len()].copy_from_slice(field);
+            at += field.len();
+        }
+        debug_assert_eq!(at, HEADER_BYTES);
+        out
+    }
+
+    /// HPKE's `info`: a label and every header field but the encapsulated
+    /// key, which HPKE derives from and binds itself.
+    fn hpke_info(&self) -> Vec<u8> {
+        let mut header = self.to_bytes();
+        header[ENC_AT..ENC_AT + ENCAPPED_KEY_BYTES].fill(0);
+        let mut info = HPKE_INFO_LABEL.to_vec();
+        info.extend_from_slice(&header[..ENC_AT]);
+        info.extend_from_slice(&header[ENC_AT + ENCAPPED_KEY_BYTES..]);
+        info
+    }
+
+    fn read(bytes: &[u8; HEADER_BYTES]) -> Result<Self, OpenError> {
+        let mut reader = Reader(bytes);
+        let damaged = |()| OpenError::Damaged;
+        if reader.array::<8>().map_err(damaged)? != *MAGIC {
+            return Err(OpenError::NotABackup);
+        }
+        if u16::from_be_bytes(reader.array().map_err(damaged)?) != FORMAT_VERSION {
+            return Err(OpenError::NewerFormat);
+        }
+        let suite = BackupSuite::from_id(u16::from_be_bytes(reader.array().map_err(damaged)?))
+            .ok_or(OpenError::UnknownSuite)?;
+        let salt = reader.array().map_err(damaged)?;
+        let check = reader.array().map_err(damaged)?;
+        let enc = reader.array().map_err(damaged)?;
+        if u32::from_be_bytes(reader.array().map_err(damaged)?) != CHUNK_BYTES {
+            return Err(OpenError::Damaged);
+        }
+        Ok(Self {
+            suite,
+            salt,
+            check,
+            enc,
+        })
+    }
+}
+
+// ─── byte forms ─────────────────────────────────────────────────────────────
+
+/// A field with a 2-byte length. Every short field is a name, a record or a
+/// replacement, each far below 64 KiB.
+fn push_short_field(out: &mut Vec<u8>, field: &[u8]) {
+    let length = u16::try_from(field.len()).expect("a short field is below 64 KiB");
+    out.extend_from_slice(&length.to_be_bytes()[..SHORT_LENGTH_BYTES]);
+    out.extend_from_slice(field);
+}
+
+/// Reads a byte form front to back. Every refusal is `()`, for the caller
+/// to name.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], ()> {
+        let (&array, rest) = self.0.split_first_chunk::<N>().ok_or(())?;
+        self.0 = rest;
+        Ok(array)
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], ()> {
+        let (field, rest) = self.0.split_at_checked(length).ok_or(())?;
+        self.0 = rest;
+        Ok(field)
+    }
+
+    fn short_field(&mut self) -> Result<&'a [u8], ()> {
+        let length = usize::from(u16::from_be_bytes(self.array()?));
+        self.take(length)
+    }
+
+    fn finish(&self) -> Result<(), ()> {
+        if self.0.is_empty() { Ok(()) } else { Err(()) }
+    }
+}
+
+#[cfg(test)]
+mod tests;

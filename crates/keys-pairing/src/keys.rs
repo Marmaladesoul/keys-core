@@ -24,8 +24,9 @@
 //!
 //! **What the recovery key signs.** Only [`RecoveryStatement`]s, over
 //! `lv_cat(label, fields...)` with labels of their own, none shared with
-//! [`SignedStatement`] or [`DeviceStatement`]. It signs one thing: the
-//! account's keys replaced after a theft.
+//! [`SignedStatement`] or [`DeviceStatement`]. It signs two things: the
+//! account's keys replaced after a theft, and the account's backup public
+//! key.
 //!
 //! **Stored forms.** Each key set has a byte form for the platform's secure
 //! storage, one per protection class, so nothing readable on a locked device
@@ -135,6 +136,9 @@ pub enum SignedStatement {
     /// fields as [`RecoveryStatement::AccountReplaced`], under a label of
     /// its own.
     AccountReplaced,
+    /// A disaster-recovery backup, by the device that wrote it: the file's
+    /// header and a hash of its payload ([`crate::backup`]).
+    Backup,
 }
 
 impl SignedStatement {
@@ -149,6 +153,7 @@ impl SignedStatement {
             Self::FleetSuccessor => b"keys account fleet successor",
             Self::VaultCarriedMembers => b"keys account vault carried members",
             Self::AccountReplaced => b"keys account replaced",
+            Self::Backup => b"keys account backup",
         }
     }
 
@@ -180,12 +185,16 @@ pub enum RecoveryStatement {
     /// encryption keys, and the fleet successor the replacement travels
     /// with.
     AccountReplaced,
+    /// The account's backup public key: its suite, the key, and the account
+    /// identity key at the time it was signed ([`crate::backup`]).
+    BackupKey,
 }
 
 impl RecoveryStatement {
     const fn label(self) -> &'static [u8] {
         match self {
             Self::AccountReplaced => b"keys recovery account replaced",
+            Self::BackupKey => b"keys recovery backup key",
         }
     }
 
@@ -822,7 +831,9 @@ mod tests {
             SignedStatement::FleetSuccessor.label(),
             SignedStatement::VaultCarriedMembers.label(),
             SignedStatement::AccountReplaced.label(),
+            SignedStatement::Backup.label(),
             RecoveryStatement::AccountReplaced.label(),
+            RecoveryStatement::BackupKey.label(),
         ];
         for (index, label) in labels.iter().enumerate() {
             assert!(!labels[index + 1..].contains(label), "{label:?} twice");

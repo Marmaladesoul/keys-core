@@ -2567,7 +2567,9 @@ dependencies = [
  "anyhow",
  "clap",
  "keepass-core",
+ "keys-account",
  "keys-ffi",
+ "keys-pairing",
  "libc",
  "tokio",
 ]
@@ -2579,6 +2581,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "keys-pairing",
+ "sha2",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -2667,6 +2670,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "ghash 0.6.0",
+ "hkdf",
  "hmac",
  "hpke",
  "sha2",

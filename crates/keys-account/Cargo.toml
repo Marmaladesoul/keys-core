@@ -16,8 +16,15 @@ workspace = true
 [dependencies]
 # The account and device key sets, and the account identity key's statements.
 keys-pairing = { path = "../keys-pairing" }
+# A backup's payload hash, which its writer signs.
+sha2 = "0.11"
 thiserror = "2"
 zeroize = "1"
+
+[features]
+# Adversarial test hooks: sealing a backup its record doesn't vouch for, so
+# the headless driver can show it is refused. Never enabled by a client.
+adversarial = []
 
 [dev-dependencies]
 # To build keys with a small-order component, which enrolment must refuse.

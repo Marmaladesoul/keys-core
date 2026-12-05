@@ -919,7 +919,7 @@ fn peers_are_canonical(peers: &[(DeviceId, HeadHash)]) -> bool {
 
 /// `name` if it is a name as [`sanitize_display_name`] leaves it, and not
 /// empty.
-pub(super) fn display_name(name: &str) -> Result<&[u8], RecordError> {
+pub(crate) fn display_name(name: &str) -> Result<&[u8], RecordError> {
     if name.is_empty() || sanitize_display_name(name) != name {
         return Err(RecordError::Invalid);
     }
@@ -949,7 +949,7 @@ pub(super) fn push_field(out: &mut Vec<u8>, field: &[u8]) {
 }
 
 /// Reads a byte form front to back.
-pub(super) struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
 impl<'a> Reader<'a> {
     pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {

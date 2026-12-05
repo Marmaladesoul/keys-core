@@ -339,6 +339,7 @@ name = "keys-account"
 version = "0.0.0"
 dependencies = [
  "keys-pairing",
+ "sha2",
  "thiserror",
  "zeroize",
 ]

@@ -9,6 +9,7 @@
 
 mod account;
 mod add_device;
+mod backup;
 mod db_key_provider;
 mod engine;
 mod engine_error;
@@ -47,6 +48,10 @@ pub use account::{
     vault_head_entry_key,
 };
 pub use add_device::{PairingBundleReceived, PairingBundleSent, PairingNewDevice};
+pub use backup::{
+    BackupFfiError, BackupKey, BackupVaultContents, OpenedBackup, open_backup, seal_backup,
+    set_up_backup_key,
+};
 pub use db_key_provider::{VaultDbKeyProvider, VaultDbKeyProviderError};
 pub use engine::{
     Engine, SelfHealingOpen, SidecarRebuildReason, open_vault_self_healing, purge_vault_local_data,
@@ -81,6 +86,11 @@ pub use kdf::{
     read_kdbx_kdf, set_kdf_ceiling,
 };
 pub use keyfile::generate_keyfile;
+/// A backup's header length and a full sealed chunk's, for drivers that
+/// damage files on purpose.
+pub use keys_account::backup::{
+    HEADER_BYTES as BACKUP_HEADER_BYTES, SEALED_CHUNK_BYTES as BACKUP_SEALED_CHUNK_BYTES,
+};
 /// Where a vault secrets record's fields sit, for drivers that take one
 /// apart.
 pub use keys_account::fleet::secrets::layout as vault_secrets_layout;
