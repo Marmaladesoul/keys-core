@@ -214,8 +214,9 @@ pub fn set_up_backup_key(
 }
 
 /// Sets the account's backup key up again from its recovery code typed
-/// once, over `previous`: the one the device holds, or the one an opened
-/// backup carried ([`OpenedBackup::backup_key`]) when restoring. It is one
+/// once, over `previous`: the one the device holds, or, when restoring, the
+/// highest-generation one of every backup that opened
+/// ([`OpenedBackup::backup_key`]), not only the one restored from. It is one
 /// generation past `previous`, so it outranks every backup written under
 /// it, a lost device's among them. `previous` need only be the account's
 /// under its recovery key, not vouch for its current keys.
@@ -356,9 +357,10 @@ pub struct OpenedBackup {
     /// Otherwise one was signed by the identity key it replaced, which a
     /// lost device holds too: say so.
     pub vouched_by_code: bool,
-    /// The writer's backup key: what a restore sets the backup key up again
-    /// over ([`set_up_backup_key_again`]), so the restored account keeps the
-    /// generation it had and outranks the files written before.
+    /// The writer's backup key. A restore sets the backup key up again
+    /// ([`set_up_backup_key_again`]) over the highest-generation one of every
+    /// backup that opened, so the restored account outranks every file
+    /// written before.
     pub backup_key: Arc<BackupKey>,
     /// The vaults, as they were sealed. Secrets: don't log them.
     pub vaults: Vec<BackupVaultContents>,

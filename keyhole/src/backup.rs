@@ -55,15 +55,21 @@ pub struct VaultArg {
     keyfile: PathBuf,
 }
 
+/// A name keyhole writes as a vault's file stem: 1 to 16 bytes, no `/`,
+/// not `.` or `..`.
+fn is_vault_name(name: &str) -> bool {
+    (1..=VAULT_ID_BYTES).contains(&name.len()) && !name.contains('/') && name != "." && name != ".."
+}
+
 impl std::str::FromStr for VaultArg {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
         let (name, paths) = text.split_once('=').ok_or("expected name=kdbx:keyfile")?;
         let (kdbx, keyfile) = paths.rsplit_once(':').ok_or("expected name=kdbx:keyfile")?;
-        if name.is_empty() || name.len() > VAULT_ID_BYTES || name.contains('/') {
+        if !is_vault_name(name) {
             return Err(format!(
-                "a vault name is 1 to {VAULT_ID_BYTES} bytes, no '/'"
+                "a vault name is 1 to {VAULT_ID_BYTES} bytes, no '/', not '.' or '..'"
             ));
         }
         Ok(Self {
@@ -217,6 +223,10 @@ pub fn restore(file: &Path, code_file: &Path, out_dir: &Path) -> Result<()> {
     for vault in opened.vaults {
         let [name, kdbx, keyfile] = split_contents(&vault.contents)?;
         let name = std::str::from_utf8(name).context("a vault name")?;
+        // The name is the writer's, a lost device's included: never a path.
+        if !is_vault_name(name) {
+            bail!("a vault name in the backup isn't one keyhole writes");
+        }
         write_secret(out_dir, &format!("{name}.kdbx"), kdbx)?;
         write_secret(out_dir, &format!("{name}.keyfile"), keyfile)?;
         println!("vault {name} restored");
