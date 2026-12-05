@@ -23,8 +23,9 @@ fuzz_target!(|data: &[u8]| {
     // The payload decoder, as an opened file's plaintext reaches it.
     if let Ok(opened) = backup::read_payload(data, &secret.public_key()) {
         assert!(
-            opened.chain.recovery_links <= opened.chain.links,
-            "more recovery-signed links than links"
+            opened.chain.recovery_links <= opened.chain.links
+                && opened.chain.generation >= opened.chain.recovery_links,
+            "a chain counted wrong"
         );
     }
     // The whole file: the header and code check are what most inputs reach.

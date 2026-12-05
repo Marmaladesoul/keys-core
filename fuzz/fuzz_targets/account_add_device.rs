@@ -75,7 +75,8 @@ fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         keys_pairing::script_random_for_fuzzing(SEED);
         let (account, recovery) = AccountKeys::generate().expect("scripted random");
-        let backup = BackupKeyRecord::set_up(&recovery, &account).expect("the account's code");
+        let backup =
+            BackupKeyRecord::set_up(&recovery, &account, None).expect("the account's code");
         let fleet_key = FleetKey::generate().expect("scripted random");
         let device = DeviceKeys::generate().expect("scripted random");
         let keys = device.public_keys();

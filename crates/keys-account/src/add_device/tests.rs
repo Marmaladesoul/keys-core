@@ -74,7 +74,7 @@ struct Trusted {
 fn trusted() -> Trusted {
     let (account, recovery) = AccountKeys::generate().unwrap();
     Trusted {
-        backup: BackupKeyRecord::set_up(&recovery, &account).unwrap(),
+        backup: BackupKeyRecord::set_up(&recovery, &account, None).unwrap(),
         account,
         fleet_key: FleetKey::generate().unwrap(),
     }
@@ -333,7 +333,7 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
     // whose signing seed is the account's identity seed signs its request.
     let account = kat_account();
     let trusted = Trusted {
-        backup: BackupKeyRecord::set_up(&RecoverySecret::from_bytes(&[0x33; 16]), &account)
+        backup: BackupKeyRecord::set_up(&RecoverySecret::from_bytes(&[0x33; 16]), &account, None)
             .unwrap(),
         account,
         fleet_key: FleetKey::generate().unwrap(),

@@ -16,6 +16,9 @@
 #   refused, even though it is sealed to the right key.
 # - A dropped last chunk, a flipped byte in a chunk or in the header, and a
 #   format version this build doesn't know are each refused, whole.
+# - A lost device's file, dated far ahead, ranks below every file written
+#   after the code set the backup key up again: the generation the code
+#   signs, not the date a writer claims, decides which to restore.
 #
 # Throwaway accounts and vaults only, under $WORK.
 
@@ -192,4 +195,29 @@ run backup-restore "$WORK/old.keysbackup" "$OLD/recovery-code" "$WORK/r-old"
 expect "backup vouched-by-code yes"
 expect "vault personal restored"
 
-echo "PASS: a backup opens from the recovery code alone and gives back every vault and keyfile; wrong codes, unvouched writers, truncation, reordering, tampering and unknown versions are refused whole"
+# ── a lost device: the code sets the backup key up again ────────────────────
+# The lost device keeps the account's keys and the old backup key, and dates
+# its file far ahead. Typed again over the record the device holds, the code
+# puts the backup key a generation past every file under the old one.
+LOST="$WORK/lost-device"
+cp -R "$DEV" "$LOST"
+run backup-write "$LOST" "$WORK/lost.keysbackup" --device-name MacBook --written-at 4102444800 \
+    --vault "personal=$WORK/originals/personal.kdbx:$WORK/originals/personal.keyfile"
+expect "backup: written vaults=1"
+run backup-setup "$DEV" "$CODE"
+expect "backup-key: set"
+run backup-write "$DEV" "$WORK/after.keysbackup" --device-name MacBook \
+    --vault "family=$WORK/originals/family.kdbx:$WORK/originals/family.keyfile"
+expect "backup: written vaults=1"
+run backup-restore "$WORK/after.keysbackup" "$CODE" "$WORK/r-after"
+expect "backup generation 1"
+run backup-restore "$WORK/lost.keysbackup" "$CODE" "$WORK/r-lost"
+expect "backup generation 0"
+run backup-choose "$CODE" "$WORK/lost.keysbackup" "$WORK/after.keysbackup" "$FORGED"
+expect "refused: backup $FORGED writer-not-vouched"
+expect "backup choose preferred $WORK/after.keysbackup"
+# Of one writer's files at one generation, the latest.
+run backup-choose "$CODE" "$WORK/lost.keysbackup" "$BACKUP"
+expect "backup choose preferred $WORK/lost.keysbackup"
+
+echo "PASS: a backup opens from the recovery code alone and gives back every vault and keyfile; wrong codes, unvouched writers, truncation, reordering, tampering and unknown versions are refused whole; the code's generation, not a writer's date, picks which to restore"

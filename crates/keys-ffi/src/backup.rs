@@ -7,7 +7,8 @@
 //! opens a backup. A new account gets one from its recovery secret while
 //! the code is still in memory ([`PairingRecoverySecret::backup_key`]); an
 //! account without one sets it up by typing its code once
-//! ([`set_up_backup_key`]); a new device gets it in its pairing bundle.
+//! ([`set_up_backup_key`]), as does a device setting it up again over the
+//! one it holds; a new device gets it in its pairing bundle.
 //! The backup public key is device-confidential: keep it out of logs and
 //! never send it to a Person.
 //!
@@ -15,14 +16,19 @@
 //! and hands back the whole file: what goes in a vault's contents, and where
 //! the file is written, are the client's. **Opening** ([`open_backup`])
 //! takes the file and the typed code, and refuses the whole file on any
-//! fault. Every typed code handed in is wiped.
+//! fault; of several that open, [`choose_backup`] says which to restore.
+//! Every typed code handed in is wiped. Vault contents are wiped wherever
+//! core holds them; the copies uniffi makes crossing the boundary, and the
+//! client's own, are the client's to keep short-lived.
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
 
 use std::sync::Arc;
 
-use keys_account::backup::{self as bk, BackupKeyError, BackupKeyRecord, OpenError, SealError};
+use keys_account::backup::{
+    self as bk, BackupKeyError, BackupKeyRecord, Choice, OpenError, SealError, Standing,
+};
 use keys_account::fleet::record::VAULT_ID_BYTES;
 use keys_pairing::backup::BackupSealError;
 use zeroize::Zeroizing;
@@ -51,11 +57,12 @@ pub enum BackupFfiError {
     #[error("the backup key isn't vouched for by this account")]
     BackupKeyNotVouched,
     /// The device name isn't a display name, a vault id is given twice or
-    /// isn't 16 bytes, or a vault is larger than the format counts.
+    /// isn't 16 bytes, or a vault is larger than the format counts; or more
+    /// backups to choose between than an index counts.
     #[error("the backup can't be written as given")]
     Invalid,
-    /// A device id that isn't 32 bytes.
-    #[error("a device id must be 32 bytes")]
+    /// A device id or writer identity that isn't 32 bytes.
+    #[error("a device id or writer identity must be 32 bytes")]
     InvalidKeyLength,
     /// The system random source failed.
     #[error("the system random source failed")]
@@ -178,26 +185,33 @@ impl PairingRecoverySecret {
         Ok(BackupKey::wrap(BackupKeyRecord::set_up(
             &self.inner,
             &account.inner,
+            None,
         )?))
     }
 }
 
-/// Sets up the backup key of an account made without one, from its
-/// recovery code typed once. The code is checked against the account before
+/// Sets up the account's backup key from its recovery code typed once: for
+/// an account made without one (`previous` none), or again over the one the
+/// device holds (`previous`), which puts it a generation past every backup
+/// written under that one. The code is checked against the account before
 /// anything is signed, and wiped.
 ///
 /// # Errors
 /// [`BackupFfiError::RecoveryCodeUnreadable`] for a code that doesn't read,
-/// [`BackupFfiError::NotThisAccount`] for another account's.
+/// [`BackupFfiError::NotThisAccount`] for another account's;
+/// [`BackupFfiError::BackupKeyNotVouched`] if `previous` isn't this
+/// account's.
 #[uniffi::export]
 pub fn set_up_backup_key(
     account: Arc<PairingAccountKeys>,
     typed_code: String,
+    previous: Option<Arc<BackupKey>>,
 ) -> Result<Arc<BackupKey>, BackupFfiError> {
     let secret = read_code(typed_code)?;
     Ok(BackupKey::wrap(BackupKeyRecord::set_up(
         &secret,
         &account.inner,
+        previous.as_deref().map(BackupKey::inner),
     )?))
 }
 
@@ -228,12 +242,16 @@ pub fn seal_backup(
     written_at: u64,
     vaults: Vec<BackupVaultContents>,
 ) -> Result<Vec<u8>, BackupFfiError> {
-    let vaults = vaults
+    // Every vault's contents behind a wipe before any is checked, so a
+    // refusal leaves none unwiped.
+    let given: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)> = vaults
         .into_iter()
-        .map(|vault| {
-            let contents = Zeroizing::new(vault.contents);
-            let id: [u8; VAULT_ID_BYTES] = vault
-                .vault_id
+        .map(|vault| (vault.vault_id, Zeroizing::new(vault.contents)))
+        .collect();
+    let vaults = given
+        .into_iter()
+        .map(|(id, contents)| {
+            let id: [u8; VAULT_ID_BYTES] = id
                 .as_slice()
                 .try_into()
                 .map_err(|_| BackupFfiError::Invalid)?;
@@ -250,22 +268,71 @@ pub fn seal_backup(
     Ok(bk::seal(&writer, &vaults)?)
 }
 
+/// What [`choose_backup`] weighs of a backup that opened.
+#[derive(uniffi::Record, Clone)]
+pub struct BackupStanding {
+    /// Raised only by the recovery code: by setting the backup key up again
+    /// or replacing the account's keys with it.
+    pub generation: u32,
+    /// The account identity key that signed it.
+    pub writer_identity: Vec<u8>,
+    /// When it says it was written, in Unix seconds by the writer's clock.
+    pub written_at: u64,
+}
+
+/// Which of several backups to restore.
+#[derive(uniffi::Enum, Debug, PartialEq, Eq)]
+pub enum BackupChoice {
+    /// This one: the latest of the highest generation, all by one writer.
+    Preferred { index: u32 },
+    /// These, the highest generation, are by more than one writer: the code
+    /// can't tell which a lost device wrote, so the user chooses. Show each
+    /// one's device name, as the claim it is, and when it was written.
+    Disagree { indices: Vec<u32> },
+}
+
+/// Which of the backups that opened to restore, by their index in
+/// `backups`; none for none.
+///
+/// # Errors
+/// [`BackupFfiError::InvalidKeyLength`] for a writer identity that isn't 32
+/// bytes, [`BackupFfiError::Invalid`] for more than an index counts.
+#[uniffi::export]
+pub fn choose_backup(backups: Vec<BackupStanding>) -> Result<Option<BackupChoice>, BackupFfiError> {
+    let standings = backups
+        .iter()
+        .map(|backup| {
+            Ok(Standing {
+                generation: backup.generation,
+                writer: key32(&backup.writer_identity)
+                    .map_err(|_| BackupFfiError::InvalidKeyLength)?,
+                written_at: backup.written_at,
+            })
+        })
+        .collect::<Result<Vec<_>, BackupFfiError>>()?;
+    let index = |at: usize| u32::try_from(at).map_err(|_| BackupFfiError::Invalid);
+    bk::choose(&standings)
+        .map(|choice| match choice {
+            Choice::Preferred(at) => Ok(BackupChoice::Preferred { index: index(at)? }),
+            Choice::Disagree(at) => Ok(BackupChoice::Disagree {
+                indices: at.into_iter().map(index).collect::<Result<_, _>>()?,
+            }),
+        })
+        .transpose()
+}
+
 /// A backup that opened under the recovery code, its writer vouched for.
 #[derive(uniffi::Record)]
 pub struct OpenedBackup {
-    /// When it was written, in Unix seconds by the writer's clock.
-    pub written_at: u64,
+    /// Where it ranks, for [`choose_backup`], and when it was written.
+    pub standing: BackupStanding,
+    /// The writing device's id and name: the writer's claim, not proven.
     pub device_id: Vec<u8>,
     pub device_name: String,
-    /// The replacements of the account's keys between the recovery key's
-    /// signature on the backup key and the writer, and how many of them the
-    /// recovery key signed. Of two backups, prefer more recovery-signed
-    /// replacements, then more replacements, then the later write.
-    pub replacements: u32,
-    pub recovery_signed_replacements: u32,
-    /// Whether every replacement was signed by the recovery key. Otherwise
-    /// one was signed by the identity key it replaced, which a lost device
-    /// holds too: say so.
+    /// Whether every replacement of the account's keys between the backup
+    /// key's binding and the writer was signed by the recovery key.
+    /// Otherwise one was signed by the identity key it replaced, which a
+    /// lost device holds too: say so.
     pub vouched_by_code: bool,
     /// The vaults, as they were sealed. Secrets: don't log them.
     pub vaults: Vec<BackupVaultContents>,
@@ -283,19 +350,23 @@ pub fn open_backup(file: Vec<u8>, typed_code: String) -> Result<OpenedBackup, Ba
     let secret = read_code(typed_code)?;
     let opened = bk::open(&file, &secret)?;
     let vouched_by_code = opened.vouched_by_code();
+    let standing = opened.standing();
     Ok(OpenedBackup {
-        written_at: opened.written_at,
+        standing: BackupStanding {
+            generation: standing.generation,
+            writer_identity: standing.writer.to_vec(),
+            written_at: standing.written_at,
+        },
         device_id: opened.device_id.to_vec(),
         device_name: opened.device_name,
-        replacements: opened.chain.links,
-        recovery_signed_replacements: opened.chain.recovery_links,
         vouched_by_code,
         vaults: opened
             .vaults
             .into_iter()
-            .map(|vault| BackupVaultContents {
+            .map(|mut vault| BackupVaultContents {
                 vault_id: vault.id.to_vec(),
-                contents: vault.contents.to_vec(),
+                // Moved out, not copied: no unwiped copy is left behind.
+                contents: std::mem::take(&mut *vault.contents),
             })
             .collect(),
     })

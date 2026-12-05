@@ -977,7 +977,9 @@ enum Command {
     },
     /// Set up the backup key of the account stored in `dir` from the
     /// recovery code typed into `code_file`, checked against the account
-    /// first. Prints `backup-key: set` or `refused: ...`.
+    /// first; over the backup key the directory holds, if it holds one, a
+    /// generation past it. Prints `backup-key: set` or
+    /// `refused: ...`.
     BackupSetup { dir: PathBuf, code_file: PathBuf },
     /// Write a disaster-recovery backup of `--vault name=kdbx:keyfile`s,
     /// sealed by the device stored in `dir`, to `out`. Throwaway vaults
@@ -987,6 +989,9 @@ enum Command {
         out: PathBuf,
         #[arg(long, default_value = "keyhole")]
         device_name: String,
+        /// When it says it was written, in Unix seconds; now by default.
+        #[arg(long)]
+        written_at: Option<u64>,
         #[arg(long = "vault")]
         vaults: Vec<backup::VaultArg>,
     },
@@ -1007,6 +1012,15 @@ enum Command {
         file: PathBuf,
         code_file: PathBuf,
         out_dir: PathBuf,
+    },
+    /// Open each backup in `files` with the code typed into `code_file` and
+    /// say which to restore: `backup choose preferred <file>` or
+    /// `backup choose disagree <file>...`. A file that doesn't open is
+    /// `refused: backup <file> <reason>` and left out.
+    BackupChoose {
+        code_file: PathBuf,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Generate a device's keys only, stored in `dir` (a new device before it
     /// is paired). Needs no vault and no password.
@@ -1571,8 +1585,9 @@ async fn main() -> Result<()> {
             dir,
             out,
             device_name,
+            written_at,
             vaults,
-        } => return backup::write(dir, out, device_name, vaults),
+        } => return backup::write(dir, out, device_name, *written_at, vaults),
         Command::BackupForgeWriter {
             dir,
             out,
@@ -1584,6 +1599,7 @@ async fn main() -> Result<()> {
             code_file,
             out_dir,
         } => return backup::restore(file, code_file, out_dir),
+        Command::BackupChoose { code_file, files } => return backup::choose(code_file, files),
         Command::AccountDeviceKeygen { dir } => return account::device_keygen(dir),
         Command::AccountShow { dir, locked } => return account::show(dir, *locked),
         Command::AccountRecovery { code_file, dir } => {
@@ -2414,6 +2430,7 @@ async fn main() -> Result<()> {
         | Command::BackupWrite { .. }
         | Command::BackupForgeWriter { .. }
         | Command::BackupRestore { .. }
+        | Command::BackupChoose { .. }
         | Command::AccountDeviceKeygen { .. }
         | Command::AccountShow { .. }
         | Command::AccountRecovery { .. }

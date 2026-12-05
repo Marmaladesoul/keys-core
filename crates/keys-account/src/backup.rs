@@ -17,13 +17,24 @@
 //! checks the chain against the typed code, and refuses a file whose writer
 //! it doesn't reach ([`OpenError::WriterNotVouched`]). A link the identity
 //! key signed (Lost or Stolen run without the code) is a link the code
-//! didn't vouch for: [`OpenedBackup::vouched_by_code`] says so, and
-//! [`Standing`] ranks files by recovery-signed links before anything else.
+//! didn't vouch for: [`OpenedBackup::vouched_by_code`] says so.
+//!
+//! **Which backup to restore** ([`choose`]): the highest generation, the
+//! binding's signed generation plus the recovery-signed links after it.
+//! Only the code raises it, so a lost device's files, whatever date they
+//! claim, rank below every file written after the code replaced the
+//! account's keys or set the backup key up again. Files of that generation
+//! by one writer: the latest. By more than one: a lost device holding the
+//! same keys could have written any of them, so the code can't tell them
+//! apart, and the user chooses.
 //!
 //! **The account record** ([`BackupKeyRecord`]) is that binding and chain, as
 //! a device keeps it beside the account keys and as a pairing bundle hands
 //! it on. The backup public key is in it and in no file's clear text, and
-//! never goes to People.
+//! never goes to People. A device carries it past each replacement of the
+//! account's keys ([`BackupKeyRecord::with_replacement`]), and sets it up
+//! again from the code over the one it has ([`BackupKeyRecord::set_up`]),
+//! one generation on.
 //!
 //! **The file**: a header in the clear, then the sealed chunks.
 //!
@@ -45,7 +56,9 @@
 //! it was written (Unix seconds, the writer's clock), the writing device's
 //! id and name, the writer's [`BackupKeyRecord`], then the vaults, each an
 //! id and its contents. What a vault's contents are is the caller's: the
-//! format carries them as opaque bytes. The signature is the account
+//! format carries them as opaque bytes. The device id and name are the
+//! writer's claim, not proven: anyone holding the account's keys names
+//! whichever device it likes. The signature is the account
 //! identity key's [`SignedStatement::Backup`] over the header and the
 //! payload's SHA-256.
 
@@ -86,7 +99,7 @@ pub const HEADER_BYTES: usize = MAGIC.len()
 /// is ever replaced, a bound on what a reader walks, and few enough that a
 /// record always fits a 2-byte length.
 pub const MAX_CHAIN_LINKS: usize = 32;
-/// The longest a record's byte form can be.
+/// The longest a record's byte form can be: longer is refused as it is read.
 pub const MAX_RECORD_BYTES: usize = 1
     + BINDING_BYTES
     + SHORT_LENGTH_BYTES
@@ -147,6 +160,9 @@ pub struct Chain {
     pub links: u32,
     /// Of those, the ones the recovery key signed.
     pub recovery_links: u32,
+    /// The binding's generation plus [`Self::recovery_links`]: only the
+    /// code raises it.
+    pub generation: u32,
 }
 
 /// The account's backup public key as a device keeps it: the
@@ -162,14 +178,36 @@ pub struct BackupKeyRecord {
 impl BackupKeyRecord {
     /// The record for `account`, from its recovery code. The code is checked
     /// against the account's recovery public key before anything is signed.
+    /// Set up over the `previous` record the device holds, it is one
+    /// generation past it, so it outranks every file written under that one
+    /// (a lost device's among them); with none, it is generation 0.
     ///
     /// # Errors
-    /// [`BackupKeyError::NotTheRecoveryKey`].
-    pub fn set_up(secret: &RecoverySecret, account: &AccountKeys) -> Result<Self, BackupKeyError> {
+    /// [`BackupKeyError::NotTheRecoveryKey`]; [`BackupKeyError::NotVouched`]
+    /// if `previous` isn't this account's; [`BackupKeyError::ChainTooLong`]
+    /// if its generation can't go higher.
+    pub fn set_up(
+        secret: &RecoverySecret,
+        account: &AccountKeys,
+        previous: Option<&Self>,
+    ) -> Result<Self, BackupKeyError> {
+        let recovery = account.recovery_public_key();
+        if secret.public_key() != recovery {
+            return Err(BackupKeyError::NotTheRecoveryKey);
+        }
+        let generation = match previous {
+            None => 0,
+            Some(previous) => previous
+                .chain(&recovery)?
+                .generation
+                .checked_add(1)
+                .ok_or(BackupKeyError::ChainTooLong)?,
+        };
         let binding = BackupKeyBinding::sign(
             secret,
             &account.identity_public_key(),
-            &account.recovery_public_key(),
+            &recovery,
+            generation,
         )
         .map_err(|error| match error {
             BindingError::NotTheRecoveryKey => BackupKeyError::NotTheRecoveryKey,
@@ -218,6 +256,7 @@ impl BackupKeyRecord {
             writer: self.binding.identity(),
             links: 0,
             recovery_links: 0,
+            generation: self.binding.generation(),
         };
         for link in &self.chain {
             if !link.is_authorised(&chain.writer, recovery) {
@@ -227,6 +266,10 @@ impl BackupKeyRecord {
             chain.links += 1;
             if link.authority() == ReplacementAuthority::Recovery {
                 chain.recovery_links += 1;
+                chain.generation = chain
+                    .generation
+                    .checked_add(1)
+                    .ok_or(BackupKeyError::ChainTooLong)?;
             }
         }
         Ok(chain)
@@ -269,6 +312,9 @@ impl BackupKeyRecord {
     /// # Errors
     /// [`BackupKeyError::Malformed`], [`BackupKeyError::ChainTooLong`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BackupKeyError> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(BackupKeyError::Malformed);
+        }
         let mut reader = Reader(bytes);
         let record = Self::read(&mut reader)?;
         reader.finish().map_err(|()| BackupKeyError::Malformed)?;
@@ -290,9 +336,12 @@ impl BackupKeyRecord {
         let mut identity = binding.identity();
         let mut chain = Vec::with_capacity(links);
         for _ in 0..links {
-            let link =
-                AccountReplacement::from_bytes(reader.short_field().map_err(malformed)?, &identity)
-                    .map_err(|_| BackupKeyError::Malformed)?;
+            let link_bytes = reader.short_field().map_err(malformed)?;
+            if link_bytes.len() > MAX_PAYLOAD_BYTES {
+                return Err(BackupKeyError::Malformed);
+            }
+            let link = AccountReplacement::from_bytes(link_bytes, &identity)
+                .map_err(|_| BackupKeyError::Malformed)?;
             identity = link.identity();
             chain.push(link);
         }
@@ -446,6 +495,9 @@ fn encode_payload(
         out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(&vault.contents);
     }
+    // Sized exactly, the signature aside, so the plaintext never reallocates
+    // and leaves a copy behind.
+    debug_assert_eq!(out.len() + SIGNATURE_BYTES, out.capacity());
     Ok(out)
 }
 
@@ -478,15 +530,48 @@ pub enum OpenError {
     WriterNotVouched,
 }
 
-/// How a backup ranks against another of the same account, the higher
-/// preferred: more recovery-signed replacements in its writer's chain, then
-/// more replacements, then the later write. A writer whose keys were
-/// replaced since can still write a file; it carries an older chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// What [`choose`] weighs of a backup that opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Standing {
-    pub recovery_links: u32,
-    pub links: u32,
+    /// Its writer's [`Chain::generation`].
+    pub generation: u32,
+    /// The identity key that signed it.
+    pub writer: [u8; PUBLIC_KEY_BYTES],
+    /// When it says it was written, by the writer's clock.
     pub written_at: u64,
+}
+
+/// Which of several backups of one account to restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// This one: the latest of the highest generation, which one writer
+    /// wrote all of.
+    Preferred(usize),
+    /// These, the highest generation, came from more than one writer: the
+    /// code can't tell which a lost device wrote, so the user chooses.
+    /// In the order given.
+    Disagree(Vec<usize>),
+}
+
+/// Which of `backups` to restore, by their index, or `None` for none given.
+/// See the module's notes.
+#[must_use]
+pub fn choose(backups: &[Standing]) -> Option<Choice> {
+    let top = backups.iter().map(|backup| backup.generation).max()?;
+    let candidates: Vec<usize> = (0..backups.len())
+        .filter(|&index| backups[index].generation == top)
+        .collect();
+    let writer = backups[candidates[0]].writer;
+    if candidates
+        .iter()
+        .any(|&index| backups[index].writer != writer)
+    {
+        return Some(Choice::Disagree(candidates));
+    }
+    candidates
+        .into_iter()
+        .max_by_key(|&index| backups[index].written_at)
+        .map(Choice::Preferred)
 }
 
 /// A backup that opened under the recovery code, its writer vouched for.
@@ -510,12 +595,12 @@ impl OpenedBackup {
         self.chain.links == self.chain.recovery_links
     }
 
-    /// How it ranks against another backup of the account.
+    /// What [`choose`] weighs of it.
     #[must_use]
     pub fn standing(&self) -> Standing {
         Standing {
-            recovery_links: self.chain.recovery_links,
-            links: self.chain.links,
+            generation: self.chain.generation,
+            writer: self.chain.writer,
             written_at: self.written_at,
         }
     }

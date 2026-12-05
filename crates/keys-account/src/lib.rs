@@ -24,6 +24,11 @@
 //!   the roster, tombstones, vault index, holdings and settings, and how a
 //!   reader reduces its entries to one view of the account.
 
+// The adversarial hooks forge what a client must refuse; a release build
+// with them in is a mistake, never a configuration.
+#[cfg(all(feature = "adversarial", not(debug_assertions)))]
+compile_error!("keys-account's `adversarial` feature is for test drivers' debug builds only");
+
 pub mod add_device;
 pub mod backup;
 pub mod enrolment;

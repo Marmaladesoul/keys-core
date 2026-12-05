@@ -17,7 +17,7 @@ struct Account {
 
 fn account() -> Account {
     let (keys, recovery) = AccountKeys::generate().expect("rng");
-    let record = BackupKeyRecord::set_up(&recovery, &keys).expect("set up");
+    let record = BackupKeyRecord::set_up(&recovery, &keys, None).expect("set up");
     Account {
         keys,
         recovery,
@@ -270,7 +270,7 @@ fn a_writer_the_recovery_key_doesnt_vouch_for_is_refused() {
     // so the file is sealed to this account's key: the binding names an
     // identity key their chain never leaves.
     let b = account();
-    let mut mixed = BackupKeyRecord::set_up(&b.recovery, &b.keys).expect("set up");
+    let mut mixed = BackupKeyRecord::set_up(&b.recovery, &b.keys, None).expect("set up");
     mixed.binding = *a.record.binding();
     assert!(!mixed.vouches_for(&b.keys));
     let forged = seal_payload(&writer(&b.keys, &mixed), &[vault(1, b"forged")]).expect("seals");
@@ -296,12 +296,22 @@ fn the_chain_carries_the_writer_through_replacements() {
     let file = seal(&writer(&after, &record), &[vault(1, b"after")]).expect("seals");
     let genuine = open(&file, &a.recovery).expect("opens");
     assert_eq!((genuine.chain.links, genuine.chain.recovery_links), (1, 1));
+    assert_eq!(genuine.chain.generation, 1);
     assert!(genuine.vouched_by_code());
 
     // The old keys, which the lost device holds, still write a file the
-    // code opens, but it ranks below.
-    let stale = open(&sealed(&a, &[vault(1, b"stale")]), &a.recovery).expect("opens");
-    assert!(genuine.standing() > stale.standing());
+    // code opens, but it ranks below, however late it says it was written.
+    let mut late = writer(&a.keys, &a.record);
+    late.written_at = u64::MAX;
+    let stale = open(
+        &seal(&late, &[vault(1, b"stale")]).expect("seals"),
+        &a.recovery,
+    )
+    .expect("opens");
+    assert_eq!(
+        choose(&[stale.standing(), genuine.standing()]),
+        Some(Choice::Preferred(1))
+    );
 
     // Lost or Stolen without the code: opens, but not vouched by the code,
     // and ranks below a file whose chain the code signed.
@@ -313,7 +323,17 @@ fn the_chain_carries_the_writer_through_replacements() {
     let file = seal(&writer(&thief, &unvouched_record), &[vault(1, b"x")]).expect("seals");
     let unvouched = open(&file, &a.recovery).expect("opens");
     assert!(!unvouched.vouched_by_code());
-    assert!(genuine.standing() > unvouched.standing());
+    assert_eq!(unvouched.chain.generation, 0);
+    assert_eq!(
+        choose(&[unvouched.standing(), genuine.standing()]),
+        Some(Choice::Preferred(1))
+    );
+    // Without the code, the old keys' files and the new keys' are of one
+    // generation by two writers: the code can't say which is the thief's.
+    assert_eq!(
+        choose(&[stale.standing(), unvouched.standing()]),
+        Some(Choice::Disagree(vec![0, 1]))
+    );
 
     // A replacement from keys the chain doesn't end at isn't a link.
     let (_, elsewhere) = replace(&after, ReplacementSigner::Recovery(&a.recovery));
@@ -335,7 +355,7 @@ fn a_record_is_set_up_only_with_the_accounts_code_and_reads_back() {
     let a = account();
     let b = account();
     assert_eq!(
-        BackupKeyRecord::set_up(&b.recovery, &a.keys),
+        BackupKeyRecord::set_up(&b.recovery, &a.keys, None),
         Err(BackupKeyError::NotTheRecoveryKey)
     );
     let (after, link) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
@@ -362,6 +382,83 @@ fn a_record_is_set_up_only_with_the_accounts_code_and_reads_back() {
     assert_eq!(
         BackupKeyRecord::from_bytes(&long),
         Err(BackupKeyError::ChainTooLong)
+    );
+}
+
+#[test]
+fn a_record_set_up_again_outranks_every_file_under_the_one_before() {
+    let a = account();
+    // A lost device's file under the first binding, dated far ahead.
+    let mut late = writer(&a.keys, &a.record);
+    late.written_at = u64::MAX;
+    let lost = open(
+        &seal(&late, &[vault(1, b"lost")]).expect("seals"),
+        &a.recovery,
+    )
+    .expect("opens");
+    // The code typed again, over the record the device holds, after the
+    // account's keys were replaced: one generation on.
+    let (after, link) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    let carried = a
+        .record
+        .with_replacement(&link, &a.keys.recovery_public_key())
+        .expect("extends");
+    let again = BackupKeyRecord::set_up(&a.recovery, &after, Some(&carried)).expect("set up");
+    assert_eq!(again.binding().generation(), 2);
+    assert!(again.vouches_for(&after));
+    let genuine = open(
+        &seal(&writer(&after, &again), &[vault(1, b"new")]).expect("seals"),
+        &a.recovery,
+    )
+    .expect("opens");
+    assert_eq!(genuine.chain.generation, 2);
+    assert_eq!(
+        choose(&[lost.standing(), genuine.standing()]),
+        Some(Choice::Preferred(1))
+    );
+    // Set up again over the same keys, it is still one on.
+    let same = BackupKeyRecord::set_up(&a.recovery, &a.keys, Some(&a.record)).expect("set up");
+    assert_eq!(same.binding().generation(), 1);
+    // Over a record that isn't this account's, nothing is signed.
+    let b = account();
+    assert_eq!(
+        BackupKeyRecord::set_up(&a.recovery, &a.keys, Some(&b.record)),
+        Err(BackupKeyError::NotVouched)
+    );
+}
+
+#[test]
+fn choose_prefers_the_latest_of_one_writer_and_reports_a_disagreement() {
+    let standing = |generation, writer: u8, written_at| Standing {
+        generation,
+        writer: [writer; PUBLIC_KEY_BYTES],
+        written_at,
+    };
+    assert_eq!(choose(&[]), None);
+    assert_eq!(
+        choose(&[standing(0, 1, 5), standing(0, 1, 9), standing(0, 1, 7)]),
+        Some(Choice::Preferred(1))
+    );
+    // A higher generation wins over a later date.
+    assert_eq!(
+        choose(&[standing(0, 1, 9), standing(1, 2, 5)]),
+        Some(Choice::Preferred(1))
+    );
+    // Two writers at the top generation; a lower one doesn't count.
+    assert_eq!(
+        choose(&[standing(1, 1, 5), standing(0, 3, 9), standing(1, 2, 7)]),
+        Some(Choice::Disagree(vec![0, 2]))
+    );
+}
+
+#[test]
+fn a_record_longer_than_any_the_format_writes_is_refused() {
+    let a = account();
+    let mut long = a.record.to_bytes();
+    long.resize(MAX_RECORD_BYTES + 1, 0);
+    assert_eq!(
+        BackupKeyRecord::from_bytes(&long),
+        Err(BackupKeyError::Malformed)
     );
 }
 

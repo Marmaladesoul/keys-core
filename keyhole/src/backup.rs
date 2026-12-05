@@ -1,12 +1,14 @@
 //! `backup-*`: the disaster-recovery backup driven through the `keys-ffi`
 //! seam, against a device directory made by `account-create`.
 //!
-//! - `backup-setup`: the backup key of an account made without one, from its
-//!   recovery code typed once.
+//! - `backup-setup`: the backup key of an account made without one, or set
+//!   up again over the one the directory holds, from its recovery code
+//!   typed once.
 //! - `backup-write`: a backup of vault files and their keyfiles, sealed by
 //!   the device in the directory.
 //! - `backup-restore`: a backup opened with the recovery code alone, its
 //!   vaults and keyfiles written into a fresh directory.
+//! - `backup-choose`: which of several backups to restore.
 //! - `backup-forge-writer`: a backup sealed to the account's backup key but
 //!   signed by account keys its record doesn't vouch for. A hostile file,
 //!   not a client capability, so it goes around the seam.
@@ -28,12 +30,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use keys_ffi::{
-    BACKUP_HEADER_BYTES, BACKUP_SEALED_CHUNK_BYTES, BackupFfiError, BackupKey, BackupVaultContents,
-    DeviceSyncKeys, PairingAccountKeys, PairingRecoverySecret, RecoveryCodeCheck, open_backup,
-    read_recovery_code, seal_backup, set_up_backup_key,
+    BACKUP_HEADER_BYTES, BACKUP_SEALED_CHUNK_BYTES, BackupChoice, BackupFfiError, BackupKey,
+    BackupVaultContents, DeviceSyncKeys, PairingAccountKeys, PairingRecoverySecret,
+    RecoveryCodeCheck, choose_backup, open_backup, read_recovery_code, seal_backup,
+    set_up_backup_key,
 };
 
 use crate::account::{ACCOUNT_FILE, DEVICE_SYNC_FILE, describe_check, read, write_secret};
+use crate::account_pair::write_whole;
 use crate::pairing::kebab;
 
 /// The backup key's file in a device directory, beside the account's keys.
@@ -100,7 +104,7 @@ pub(crate) fn store_received(dir: &Path, who: &str, key: Option<Arc<BackupKey>>)
 }
 
 /// `backup-setup`: set up the backup key of the account in `dir` from the
-/// code typed into `code_file`.
+/// code typed into `code_file`, over the one `dir` holds if it holds one.
 pub fn setup(dir: &Path, code_file: &Path) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let typed = read_code(code_file)?;
@@ -109,9 +113,9 @@ pub fn setup(dir: &Path, code_file: &Path) -> Result<()> {
         println!("refused: recovery-code {}", describe_check(check));
         return Ok(());
     }
-    match set_up_backup_key(account, typed) {
+    match set_up_backup_key(account, typed, stored(dir)?) {
         Ok(key) => {
-            write_secret(dir, BACKUP_KEY_FILE, &key.stored_form())?;
+            write_whole(dir, BACKUP_KEY_FILE, &key.stored_form())?;
             println!("backup-key: set");
         }
         Err(error) => refused("backup-key", &error),
@@ -120,7 +124,13 @@ pub fn setup(dir: &Path, code_file: &Path) -> Result<()> {
 }
 
 /// `backup-write`: seal `vaults` by the device in `dir` into `out`.
-pub fn write(dir: &Path, out: &Path, device_name: &str, vaults: &[VaultArg]) -> Result<()> {
+pub fn write(
+    dir: &Path,
+    out: &Path,
+    device_name: &str,
+    written_at: Option<u64>,
+    vaults: &[VaultArg],
+) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let Some(key) = stored(dir)? else {
         println!("refused: backup-key not-set-up");
@@ -131,7 +141,7 @@ pub fn write(dir: &Path, out: &Path, device_name: &str, vaults: &[VaultArg]) -> 
         key,
         device_id(dir)?,
         device_name.to_owned(),
-        now()?,
+        written_at.map_or_else(now, Ok)?,
         contents(vaults)?,
     ) {
         Ok(file) => written(out, &file, vaults.len()),
@@ -194,7 +204,7 @@ pub fn restore(file: &Path, code_file: &Path, out_dir: &Path) -> Result<()> {
     };
     println!("backup: opened");
     println!("backup writer-device {}", opened.device_name);
-    println!("backup generation {}", opened.replacements);
+    println!("backup generation {}", opened.standing.generation);
     println!(
         "backup vouched-by-code {}",
         if opened.vouched_by_code { "yes" } else { "no" }
@@ -206,6 +216,45 @@ pub fn restore(file: &Path, code_file: &Path, out_dir: &Path) -> Result<()> {
         write_secret(out_dir, &format!("{name}.kdbx"), kdbx)?;
         write_secret(out_dir, &format!("{name}.keyfile"), keyfile)?;
         println!("vault {name} restored");
+    }
+    Ok(())
+}
+
+/// `backup-choose`: which of `files` to restore under the code typed into
+/// `code_file`.
+pub fn choose(code_file: &Path, files: &[PathBuf]) -> Result<()> {
+    let typed = read_code(code_file)?;
+    let mut opened = Vec::new();
+    for file in files {
+        let bytes = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+        match open_backup(bytes, typed.clone()) {
+            Ok(backup) => opened.push((file, backup.standing)),
+            Err(error) => println!(
+                "refused: backup {} {}",
+                file.display(),
+                kebab(&format!("{error:?}"))
+            ),
+        }
+    }
+    let standings = opened
+        .iter()
+        .map(|(_, standing)| standing.clone())
+        .collect();
+    let named = |index: u32| -> Result<String> {
+        let (file, _) = opened
+            .get(usize::try_from(index)?)
+            .context("an index choose gave")?;
+        Ok(file.display().to_string())
+    };
+    match choose_backup(standings)? {
+        None => println!("backup choose none"),
+        Some(BackupChoice::Preferred { index }) => {
+            println!("backup choose preferred {}", named(index)?);
+        }
+        Some(BackupChoice::Disagree { indices }) => {
+            let chosen = indices.into_iter().map(named).collect::<Result<Vec<_>>>()?;
+            println!("backup choose disagree {}", chosen.join(" "));
+        }
     }
     Ok(())
 }

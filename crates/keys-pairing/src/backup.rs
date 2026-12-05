@@ -79,9 +79,12 @@ pub const CHUNK_TAG_BYTES: usize = 16;
 const PAYLOAD_KEY_BYTES: usize = 32;
 /// Length of a suite id in its byte form.
 pub const SUITE_BYTES: usize = 2;
-/// Length of a binding's byte form: suite, backup public key, identity key,
-/// signature.
-pub const BINDING_BYTES: usize = SUITE_BYTES + 2 * PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
+/// Length of a binding's generation in its byte form.
+pub const GENERATION_BYTES: usize = 4;
+/// Length of a binding's byte form: suite, generation, backup public key,
+/// identity key, signature.
+pub const BINDING_BYTES: usize =
+    SUITE_BYTES + GENERATION_BYTES + 2 * PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
 /// HMAC-SHA256's output, the most one HKDF block gives.
 const HKDF_BLOCK_BYTES: usize = 32;
 /// The bytes of a chunk nonce before the index: zero, since every payload
@@ -343,12 +346,16 @@ pub enum BindingError {
 }
 
 /// The account's backup public key, signed by its recovery key with its
-/// suite and the account identity key of the moment. The backup public key
+/// suite, the account identity key of the moment, and its generation: how
+/// many recovery-signed replacements of the account's keys came before it,
+/// so a binding made again later outranks every file under an older one.
+/// The backup public key
 /// is device-confidential (it is in no file and goes to no Person), so
 /// `Debug` leaves it out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BackupKeyBinding {
     suite: BackupSuite,
+    generation: u32,
     public: [u8; PUBLIC_KEY_BYTES],
     identity: [u8; PUBLIC_KEY_BYTES],
     signature: [u8; SIGNATURE_BYTES],
@@ -358,6 +365,7 @@ impl std::fmt::Debug for BackupKeyBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BackupKeyBinding")
             .field("suite", &self.suite)
+            .field("generation", &self.generation)
             .field("identity", &self.identity)
             .finish_non_exhaustive()
     }
@@ -366,7 +374,7 @@ impl std::fmt::Debug for BackupKeyBinding {
 impl BackupKeyBinding {
     /// The binding of the backup key `secret` derives, made while the code
     /// is in hand, for the account whose identity key is `identity` and
-    /// recovery key `recovery`.
+    /// recovery key `recovery`, at `generation`.
     ///
     /// # Errors
     /// [`BindingError::NotTheRecoveryKey`] if `secret` isn't the recovery
@@ -377,6 +385,7 @@ impl BackupKeyBinding {
         secret: &RecoverySecret,
         identity: &[u8; PUBLIC_KEY_BYTES],
         recovery: &[u8; PUBLIC_KEY_BYTES],
+        generation: u32,
     ) -> Result<Self, BindingError> {
         if secret.public_key() != *recovery {
             return Err(BindingError::NotTheRecoveryKey);
@@ -386,6 +395,7 @@ impl BackupKeyBinding {
         }
         let mut binding = Self {
             suite: BackupSuite::X25519,
+            generation,
             public: secret.backup_key().public_key(),
             identity: *identity,
             signature: [0; SIGNATURE_BYTES],
@@ -408,6 +418,7 @@ impl BackupKeyBinding {
         with(&[
             &[BINDING_FIELDS_VERSION],
             &self.suite.id().to_be_bytes(),
+            &self.generation.to_be_bytes(),
             &self.public,
             &self.identity,
         ])
@@ -417,6 +428,13 @@ impl BackupKeyBinding {
     #[must_use]
     pub fn suite(&self) -> BackupSuite {
         self.suite
+    }
+
+    /// How many recovery-signed replacements of the account's keys came
+    /// before this binding.
+    #[must_use]
+    pub fn generation(&self) -> u32 {
+        self.generation
     }
 
     /// The backup public key.
@@ -432,13 +450,15 @@ impl BackupKeyBinding {
         self.identity
     }
 
-    /// The byte form: `suite ‖ backup public key ‖ identity ‖ signature`.
+    /// The byte form: `suite ‖ generation ‖ backup public key ‖ identity ‖
+    /// signature`.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; BINDING_BYTES] {
         let mut out = [0; BINDING_BYTES];
         let mut at = 0;
         for field in [
             &self.suite.id().to_be_bytes()[..],
+            &self.generation.to_be_bytes(),
             &self.public,
             &self.identity,
             &self.signature,
@@ -463,17 +483,22 @@ impl BackupKeyBinding {
             out.copy_from_slice(&bytes[at..at + PUBLIC_KEY_BYTES]);
             out
         };
-        let public = field(SUITE_BYTES);
-        let identity = field(SUITE_BYTES + PUBLIC_KEY_BYTES);
+        let keys_at = SUITE_BYTES + GENERATION_BYTES;
+        let public = field(keys_at);
+        let identity = field(keys_at + PUBLIC_KEY_BYTES);
         let mut signature = [0; SIGNATURE_BYTES];
-        signature.copy_from_slice(&bytes[SUITE_BYTES + 2 * PUBLIC_KEY_BYTES..]);
+        signature.copy_from_slice(&bytes[keys_at + 2 * PUBLIC_KEY_BYTES..]);
         let suite = BackupSuite::from_id(u16::from_be_bytes([bytes[0], bytes[1]]))
             .ok_or(BindingError::Malformed)?;
+        let mut generation = [0; GENERATION_BYTES];
+        generation.copy_from_slice(&bytes[SUITE_BYTES..keys_at]);
+        let generation = u32::from_be_bytes(generation);
         if !x25519_public_key_is_usable(&public) || !ed25519_public_key_is_usable(&identity) {
             return Err(BindingError::Malformed);
         }
         Ok(Self {
             suite,
+            generation,
             public,
             identity,
             signature,
@@ -493,6 +518,29 @@ mod tests {
     /// A fixed recovery secret, for the known answers.
     fn fixed_secret() -> RecoverySecret {
         RecoverySecret::from_bytes(&std::array::from_fn(|i| u8::try_from(i).expect("small")))
+    }
+
+    #[test]
+    fn the_backup_labels_are_distinct_from_each_other_and_the_crates_others() {
+        let ours = [
+            BACKUP_KEY_SALT,
+            BACKUP_KEY_INFO,
+            CODE_CHECK_INFO,
+            PAYLOAD_KEY_CONTEXT,
+        ];
+        let others: &[&[u8]] = &[
+            crate::fleet_key::ENTRY_KEY_LABEL,
+            crate::fleet_key::VALUE_KEY_LABEL,
+            crate::fleet_key::VALUE_AAD_LABEL,
+            crate::fleet_key::SUCCESSOR_CHECK_LABEL,
+        ];
+        for (i, label) in ours.iter().enumerate() {
+            assert!(!ours[i + 1..].contains(label));
+            assert!(!others.contains(label));
+        }
+        // A code check's salt is random and 16 bytes, so it is never the
+        // key's salt.
+        assert_ne!(BACKUP_KEY_SALT.len(), CODE_CHECK_SALT_BYTES);
     }
 
     #[test]
@@ -597,10 +645,11 @@ mod tests {
         let (account, secret) = AccountKeys::generate().expect("rng");
         let public = account.public_keys();
         let binding =
-            BackupKeyBinding::sign(&secret, &public.identity, &public.recovery).expect("signs");
+            BackupKeyBinding::sign(&secret, &public.identity, &public.recovery, 3).expect("signs");
         assert!(binding.is_signed_by(&public.recovery));
         assert_eq!(binding.public_key(), secret.backup_key().public_key());
         assert_eq!(binding.identity(), public.identity);
+        assert_eq!(binding.generation(), 3);
         let read = BackupKeyBinding::from_bytes(&binding.to_bytes()).expect("reads");
         assert_eq!(read, binding);
         assert!(read.is_signed_by(&public.recovery));
@@ -610,7 +659,7 @@ mod tests {
         assert!(!binding.is_signed_by(&other.public_keys().recovery));
         // Nothing is signed with a code that isn't the account's.
         assert_eq!(
-            BackupKeyBinding::sign(&other_secret, &public.identity, &public.recovery),
+            BackupKeyBinding::sign(&other_secret, &public.identity, &public.recovery, 3),
             Err(BindingError::NotTheRecoveryKey)
         );
         // Every field is signed: another backup key, another identity.
@@ -620,13 +669,17 @@ mod tests {
         let mut swapped = binding;
         swapped.identity = other.public_keys().identity;
         assert!(!swapped.is_signed_by(&public.recovery));
+        // And the generation: an old binding can't be moved up.
+        let mut promoted = binding;
+        promoted.generation = 4;
+        assert!(!promoted.is_signed_by(&public.recovery));
     }
 
     #[test]
     fn a_binding_byte_form_is_refused_unless_well_formed() {
         let (account, secret) = AccountKeys::generate().expect("rng");
         let public = account.public_keys();
-        let bytes = BackupKeyBinding::sign(&secret, &public.identity, &public.recovery)
+        let bytes = BackupKeyBinding::sign(&secret, &public.identity, &public.recovery, 3)
             .expect("signs")
             .to_bytes();
         assert!(BackupKeyBinding::from_bytes(&bytes[1..]).is_err());
@@ -639,7 +692,8 @@ mod tests {
         );
         // A small-order backup key.
         let mut small = bytes;
-        small[SUITE_BYTES..SUITE_BYTES + PUBLIC_KEY_BYTES].fill(0);
+        let keys_at = SUITE_BYTES + GENERATION_BYTES;
+        small[keys_at..keys_at + PUBLIC_KEY_BYTES].fill(0);
         assert_eq!(
             BackupKeyBinding::from_bytes(&small),
             Err(BindingError::Malformed)
