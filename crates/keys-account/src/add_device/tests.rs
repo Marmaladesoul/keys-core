@@ -3,7 +3,7 @@ use std::sync::Arc;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{
     AccountKeys, Clock, Credentials, DeviceKeys, DeviceSyncKeys, DisplaySheet, DisplayStatus,
-    ManualClock, Outcome, TypeSheet,
+    ManualClock, Outcome, RecoverySecret, TypeSheet,
 };
 
 use super::*;
@@ -68,11 +68,14 @@ fn paired() -> Paired {
 struct Trusted {
     account: AccountKeys,
     fleet_key: FleetKey,
+    backup: BackupKeyRecord,
 }
 
 fn trusted() -> Trusted {
+    let (account, recovery) = AccountKeys::generate().unwrap();
     Trusted {
-        account: AccountKeys::generate().unwrap().0,
+        backup: BackupKeyRecord::set_up(&recovery, &account, None).unwrap(),
+        account,
         fleet_key: FleetKey::generate().unwrap(),
     }
 }
@@ -138,12 +141,14 @@ fn a_new_device_that_types_is_enrolled_and_installs_the_bundle() {
         &trusted.account,
         &trusted.fleet_key,
         TICKET,
+        Some(&trusted.backup),
         opened,
     )
     .unwrap();
     let this = new.this_device(new_endpoint);
     let bundle = open_bundle(&mut new_session, trusted_endpoint, &bundle_frame, &this).unwrap();
     assert_bundle_is(&bundle, &trusted, &this);
+    assert_eq!(bundle.backup_key, Some(trusted.backup));
     assert_eq!(bundle.enrolment, enrolment);
     // What the trusted device writes into the fleet document opens against
     // the account.
@@ -182,6 +187,7 @@ fn with_the_direction_flipped_the_trusted_device_opens_and_the_flow_is_the_same(
         &trusted.account,
         &trusted.fleet_key,
         TICKET,
+        Some(&trusted.backup),
         opened,
     )
     .unwrap();
@@ -211,6 +217,7 @@ fn two_devices_playing_the_same_part_get_a_frame_of_the_wrong_kind() {
             &other.account,
             &other.fleet_key,
             TICKET,
+            None,
             stranger
         )
         .err(),
@@ -305,6 +312,7 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
             &trusted.account,
             &trusted.fleet_key,
             TICKET,
+            Some(&trusted.backup),
             opened
         )
         .err(),
@@ -323,8 +331,11 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
 
     // The account's own identity key as the device's signing key: a device
     // whose signing seed is the account's identity seed signs its request.
+    let account = kat_account();
     let trusted = Trusted {
-        account: kat_account(),
+        backup: BackupKeyRecord::set_up(&RecoverySecret::from_bytes(&[0x33; 16]), &account, None)
+            .unwrap(),
+        account,
         fleet_key: FleetKey::generate().unwrap(),
     };
     let twin = DeviceSyncKeys::from_stored(&stored(b'S', &[[0x11; 32], [0x55; 32]])).unwrap();
@@ -348,6 +359,7 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
             &trusted.account,
             &trusted.fleet_key,
             TICKET,
+            Some(&trusted.backup),
             opened
         )
         .err(),
@@ -434,6 +446,7 @@ fn a_bundle_goes_only_down_the_session_the_keys_came_from() {
             &trusted.account,
             &trusted.fleet_key,
             TICKET,
+            Some(&trusted.backup),
             opened
         )
         .err(),
@@ -463,6 +476,7 @@ fn a_ticket_a_bundle_cant_carry_is_refused_before_anything_is_signed() {
             &trusted.account,
             &trusted.fleet_key,
             ticket,
+            Some(&trusted.backup),
             opened,
         );
         if accepted {
@@ -487,6 +501,7 @@ fn bundle_payload(
     payload.extend_from_slice(&account.to_stored());
     payload.extend_from_slice(&fleet_key.to_stored());
     payload.extend_from_slice(&enrolment.to_bytes());
+    payload.extend_from_slice(&backup_key_section(None));
     payload.extend_from_slice(ticket);
     payload
 }
@@ -606,5 +621,70 @@ fn anything_but_a_bundle_in_its_exact_form_is_refused() {
     assert_eq!(
         read_bundle(&forged, &this).err(),
         Some(AddDeviceError::NotSignedByAccount)
+    );
+}
+
+#[test]
+fn a_bundle_carries_the_backup_key_only_as_its_account_vouches_for_it() {
+    let trusted = trusted();
+    let new = new_device();
+    let this = new.this_device(usable_ed25519());
+    let enrolment = DeviceEnrolment::sign(
+        &trusted.account,
+        &EnrolmentRequest::sign(&new.device, this.endpoint_id, this.author_id),
+    )
+    .unwrap();
+    let with = |section: Vec<u8>| {
+        let mut payload = vec![PAYLOAD_VERSION];
+        payload.extend_from_slice(&trusted.account.to_stored());
+        payload.extend_from_slice(&trusted.fleet_key.to_stored());
+        payload.extend_from_slice(&enrolment.to_bytes());
+        payload.extend_from_slice(&section);
+        payload.extend_from_slice(TICKET);
+        payload
+    };
+
+    // The account's own: taken.
+    let bundle = read_bundle(&with(backup_key_section(Some(&trusted.backup))), &this).unwrap();
+    assert_eq!(bundle.backup_key, Some(trusted.backup.clone()));
+    // None: an account without one set up yet.
+    let bundle = read_bundle(&with(backup_key_section(None)), &this).unwrap();
+    assert_eq!(bundle.backup_key, None);
+
+    // Another account's record, whose recovery key isn't this account's.
+    let stranger = self::trusted();
+    assert_eq!(
+        read_bundle(&with(backup_key_section(Some(&stranger.backup))), &this).err(),
+        Some(AddDeviceError::BackupKeyNotVouched)
+    );
+    // A presence byte that is neither, a cut record, a damaged one.
+    let genuine = backup_key_section(Some(&trusted.backup));
+    let mut unknown = genuine.clone();
+    unknown[0] = BACKUP_KEY_PRESENT + 1;
+    let mut damaged = genuine.clone();
+    damaged[1 + crate::fleet::record::LENGTH_BYTES] ^= 1;
+    for section in [unknown, genuine[..genuine.len() - 1].to_vec(), damaged] {
+        assert_eq!(
+            read_bundle(&with(section), &this).err(),
+            Some(AddDeviceError::Malformed)
+        );
+    }
+
+    // The trusted device won't send another account's record.
+    let mut p = paired();
+    let frame =
+        send_device_keys(&mut p.typing, &new.device, &p.typing_endpoint, &new.author).unwrap();
+    let opened = open_device_keys(&mut p.display, p.typing_endpoint, &frame).unwrap();
+    assert_eq!(
+        send_bundle(
+            &mut p.display,
+            &trusted.account,
+            &trusted.fleet_key,
+            TICKET,
+            Some(&stranger.backup),
+            opened,
+        )
+        .err(),
+        Some(AddDeviceError::BackupKeyNotVouched)
     );
 }

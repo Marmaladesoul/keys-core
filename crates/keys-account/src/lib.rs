@@ -7,6 +7,8 @@
 //! [`keys_pairing::keys`], because pairing binds them; this crate holds what
 //! sits on top:
 //!
+//! - [`backup`]: the disaster-recovery backup file, sealed to the
+//!   account's backup key and opened with the recovery code.
 //! - [`add_device`]: what travels down a device pairing's verified
 //!   session: the new device's keys one way, the pairing bundle the other.
 //! - [`mod@recovery_code`]: the recovery secret written out for a person to
@@ -22,7 +24,13 @@
 //!   the roster, tombstones, vault index, holdings and settings, and how a
 //!   reader reduces its entries to one view of the account.
 
+// The adversarial hooks forge what a client must refuse; a release build
+// with them in is a mistake, never a configuration.
+#[cfg(all(feature = "adversarial", not(debug_assertions)))]
+compile_error!("keys-account's `adversarial` feature is for test drivers' debug builds only");
+
 pub mod add_device;
+pub mod backup;
 pub mod enrolment;
 pub mod fleet;
 pub mod recovery_code;

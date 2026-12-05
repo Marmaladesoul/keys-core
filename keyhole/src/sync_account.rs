@@ -174,6 +174,7 @@ async fn create(service: &SyncService, dir: &Path, name: &str) -> Result<()> {
         RECOVERY_CODE_FILE,
         account.recovery_secret.recovery_code().as_bytes(),
     )?;
+    crate::backup::store_new(dir, &account.recovery_secret, account.keys.clone())?;
     let fleet_key = FleetKey::generate()?;
     let doc = service.create_fleet().await?;
     write_secret(dir, FLEET_KEY_FILE, &fleet_key.stored_form())?;
@@ -243,6 +244,7 @@ async fn join_from(
     )
     .await?;
     write_secret(dir, ACCOUNT_FILE, &bundle.account.stored_form())?;
+    crate::backup::store_received(dir, NEW, bundle.backup_key.clone())?;
     write_secret(dir, FLEET_KEY_FILE, &bundle.fleet_key.stored_form())?;
     let doc = service.join_fleet(bundle.fleet_ticket).await?;
     write_secret(dir, FLEET_DOC_FILE, hex(&doc).as_bytes())?;
@@ -297,6 +299,7 @@ async fn add_device(
         account,
         fleet_key,
         ticket,
+        crate::backup::stored(dir)?,
     )
     .await?;
     write_enrolment(service, enrolment).await?;
@@ -316,7 +319,16 @@ async fn hand_over_into_fleet(
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let fleet_key = FleetKey::from_stored(read(dir, FLEET_KEY_FILE)?)?;
     let ticket = service.share_fleet().await?;
-    let enrolment = hand_over(verified, TRUSTED, shows_code, account, fleet_key, ticket).await?;
+    let enrolment = hand_over(
+        verified,
+        TRUSTED,
+        shows_code,
+        account,
+        fleet_key,
+        ticket,
+        crate::backup::stored(dir)?,
+    )
+    .await?;
     write_enrolment(service, enrolment).await
 }
 

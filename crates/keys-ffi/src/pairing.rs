@@ -108,6 +108,11 @@ pub enum PairingFfiError {
     /// was sent.
     #[error("the fleet ticket can't go in a bundle")]
     AddDeviceInvalidTicket,
+    /// The bundle's backup key isn't vouched for by its account's recovery
+    /// key, or doesn't reach its identity key. Nothing was sent, or nothing
+    /// is installed.
+    #[error("the bundle's backup key isn't vouched for by its account")]
+    AddDeviceBackupKeyNotVouched,
 }
 
 impl From<kp::PairingError> for PairingFfiError {

@@ -35,13 +35,18 @@
 //!   transport authenticated and the transcript binds, and the signature
 //!   must be over that one.
 //! - **The bundle** is what makes the new device one of the account's:
-//!   `version ‖ account ‖ fleet key ‖ enrolment ‖ fleet ticket`. The account
+//!   `version ‖ account ‖ fleet key ‖ enrolment ‖ backup key ‖ fleet
+//!   ticket`. The account
 //!   keys (identity and encryption private keys, recovery public key) and
 //!   the fleet key are in their stored forms, versioned and tagged with
 //!   their kinds, so the new device can keep them as they come. The
 //!   enrolment is the trusted device's signature, with the account identity
 //!   key, over the new device's request: its keys, its endpoint id, its
-//!   author id and its own signature over them. The
+//!   author id and its own signature over them. The backup key is the
+//!   account's [`BackupKeyRecord`], if it has one: a byte saying whether it
+//!   does, then its length and byte form; the new device takes it only if
+//!   it vouches for the bundle's account, so it never seals a backup to a
+//!   key the recovery code didn't sign. The
 //!   ticket is the fleet document's write ticket, as the document layer
 //!   writes it, and is the rest of the frame. No vault keyfile travels: a
 //!   new device is a member of nothing. Nothing that can act as the recovery
@@ -68,11 +73,17 @@ use keys_pairing::{
 };
 use zeroize::Zeroizing;
 
+use crate::backup::BackupKeyRecord;
 use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError, EnrolmentRequest};
+use crate::fleet::record::{Reader, push_field};
 
 /// The version of both payload formats. Version 1 carried no enrolment
-/// request; it isn't read.
-pub const PAYLOAD_VERSION: u8 = 2;
+/// request, version 2 no backup key; neither is read.
+pub const PAYLOAD_VERSION: u8 = 3;
+/// A bundle's byte saying whether a backup key record follows.
+const BACKUP_KEY_ABSENT: u8 = 0;
+const BACKUP_KEY_PRESENT: u8 = 1;
+/// A bundle's backup key record's length prefix.
 /// The public keys a device-keys frame carries: signing, relay, vault,
 /// author.
 const DEVICE_KEYS_FIELDS: usize = 4;
@@ -120,6 +131,11 @@ pub enum AddDeviceError {
     /// printable ASCII. Nothing was sent.
     #[error("the fleet ticket can't go in a bundle")]
     InvalidTicket,
+    /// The bundle's backup key record doesn't vouch for its account
+    /// ([`BackupKeyRecord::vouches_for`]). Refused on either side: the
+    /// trusted device sends nothing.
+    #[error("the bundle's backup key isn't vouched for by its account")]
+    BackupKeyNotVouched,
 }
 
 /// A new device's request, as the trusted device opened it from its frame,
@@ -164,6 +180,8 @@ pub struct PairingBundle {
     pub account: AccountKeys,
     pub fleet_key: FleetKey,
     pub enrolment: DeviceEnrolment,
+    /// The account's backup key, if it has one set up.
+    pub backup_key: Option<BackupKeyRecord>,
     /// The fleet document's write ticket. A secret: whoever holds it can
     /// write to the document. Wiped on drop.
     pub fleet_ticket: Zeroizing<Vec<u8>>,
@@ -271,7 +289,8 @@ pub fn open_device_keys(
 
 /// The trusted device: enrols `new_device` into `account` and seals the
 /// bundle for it, carrying the account's keys, the fleet key, the
-/// enrolment and the fleet document's write ticket. Returns the enrolment,
+/// enrolment, the account's backup key record if it has one, and the fleet
+/// document's write ticket. Returns the enrolment,
 /// for the caller to write into the fleet document, and the frame.
 ///
 /// `new_device` must have been opened from this session's peer: the bundle
@@ -280,13 +299,15 @@ pub fn open_device_keys(
 /// # Errors
 /// [`AddDeviceError::UnusableKeys`] if the new device's keys can't be
 /// enrolled, [`AddDeviceError::InvalidTicket`] for a ticket a bundle can't
-/// carry (nothing is sealed in either case), and [`AddDeviceError::Session`]
-/// if the session can't send it.
+/// carry, [`AddDeviceError::BackupKeyNotVouched`] for a backup key record
+/// that doesn't vouch for `account` (nothing is sealed in any of these), and
+/// [`AddDeviceError::Session`] if the session can't send it.
 pub fn send_bundle(
     session: &mut VerifiedSession,
     account: &AccountKeys,
     fleet_key: &FleetKey,
     fleet_ticket: &[u8],
+    backup_key: Option<&BackupKeyRecord>,
     new_device: NewDevice,
 ) -> Result<(DeviceEnrolment, Vec<u8>), AddDeviceError> {
     if new_device.endpoint_id() != session.peer_endpoint_id() {
@@ -295,17 +316,24 @@ pub fn send_bundle(
     if !is_ticket(fleet_ticket) {
         return Err(AddDeviceError::InvalidTicket);
     }
+    if backup_key.is_some_and(|record| !record.vouches_for(account)) {
+        return Err(AddDeviceError::BackupKeyNotVouched);
+    }
     let enrolment = DeviceEnrolment::sign(account, &new_device.request)
         .map_err(|_| AddDeviceError::UnusableKeys)?;
     let account_stored = account.to_stored();
     let fleet_stored = fleet_key.to_stored();
-    let mut payload = Zeroizing::new(Vec::with_capacity(BUNDLE_FIXED_BYTES + fleet_ticket.len()));
+    let backup_section = backup_key_section(backup_key);
+    // Sized exactly, so the buffer holding the secrets never moves.
+    let length = BUNDLE_FIXED_BYTES + backup_section.len() + fleet_ticket.len();
+    let mut payload = Zeroizing::new(Vec::with_capacity(length));
     payload.push(PAYLOAD_VERSION);
     payload.extend_from_slice(&account_stored);
     payload.extend_from_slice(&fleet_stored);
     payload.extend_from_slice(&enrolment.to_bytes());
+    payload.extend_from_slice(&backup_section);
     payload.extend_from_slice(fleet_ticket);
-    debug_assert_eq!(payload.len(), BUNDLE_FIXED_BYTES + fleet_ticket.len());
+    debug_assert_eq!(payload.len(), length);
     let frame = session.seal(FrameKind::Bundle, &payload)?;
     Ok((enrolment, frame))
 }
@@ -354,9 +382,10 @@ pub fn read_bundle(
     let (fleet_key, rest) = rest
         .split_at_checked(FLEET_KEY_STORED_BYTES)
         .ok_or(AddDeviceError::Malformed)?;
-    let (enrolment, fleet_ticket) = rest
+    let (enrolment, rest) = rest
         .split_at_checked(ENROLMENT_BYTES)
         .ok_or(AddDeviceError::Malformed)?;
+    let (backup_key, fleet_ticket) = read_backup_key(rest)?;
     if !is_ticket(fleet_ticket) {
         return Err(AddDeviceError::Malformed);
     }
@@ -377,12 +406,49 @@ pub fn read_bundle(
     {
         return Err(AddDeviceError::NotThisDevice);
     }
+    if backup_key
+        .as_ref()
+        .is_some_and(|record| !record.vouches_for(&account))
+    {
+        return Err(AddDeviceError::BackupKeyNotVouched);
+    }
     Ok(PairingBundle {
         account,
         fleet_key,
         enrolment,
+        backup_key,
         fleet_ticket: Zeroizing::new(fleet_ticket.to_vec()),
     })
+}
+
+/// A bundle's backup key section: whether a record follows, then its
+/// length and byte form. Public bytes, not secret.
+fn backup_key_section(backup_key: Option<&BackupKeyRecord>) -> Vec<u8> {
+    match backup_key {
+        None => vec![BACKUP_KEY_ABSENT],
+        Some(record) => {
+            let mut section = vec![BACKUP_KEY_PRESENT];
+            push_field(&mut section, &record.to_bytes());
+            section
+        }
+    }
+}
+
+/// Reads a bundle's backup key section, and what follows it. Only its form
+/// is checked here.
+fn read_backup_key(bytes: &[u8]) -> Result<(Option<BackupKeyRecord>, &[u8]), AddDeviceError> {
+    let (&present, rest) = bytes.split_first().ok_or(AddDeviceError::Malformed)?;
+    match present {
+        BACKUP_KEY_ABSENT => Ok((None, rest)),
+        BACKUP_KEY_PRESENT => {
+            let mut reader = Reader(rest);
+            let record = reader.field().map_err(|_| AddDeviceError::Malformed)?;
+            let record =
+                BackupKeyRecord::from_bytes(record).map_err(|_| AddDeviceError::Malformed)?;
+            Ok((Some(record), reader.rest()))
+        }
+        _ => Err(AddDeviceError::Malformed),
+    }
 }
 
 /// Whether `ticket` is something a bundle carries: a document ticket of at

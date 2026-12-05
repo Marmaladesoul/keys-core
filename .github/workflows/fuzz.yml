@@ -61,6 +61,7 @@ jobs:
           - sync_state_file
           - account_fleet
           - account_add_device
+          - account_backup
           - account_vault_secrets
           - account_successor
           - account_carried

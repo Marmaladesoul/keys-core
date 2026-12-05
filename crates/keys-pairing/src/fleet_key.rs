@@ -59,10 +59,10 @@ const TAG_BYTES: usize = 16;
 /// What sealing adds to a value: the version, the salt and the tag.
 pub const SEALED_OVERHEAD_BYTES: usize = 1 + SALT_BYTES + TAG_BYTES;
 
-const ENTRY_KEY_LABEL: &[u8] = b"keys fleet entry key";
-const VALUE_KEY_LABEL: &[u8] = b"keys fleet value key";
-const VALUE_AAD_LABEL: &[u8] = b"keys fleet value";
-const SUCCESSOR_CHECK_LABEL: &[u8] = b"keys fleet successor check";
+pub(crate) const ENTRY_KEY_LABEL: &[u8] = b"keys fleet entry key";
+pub(crate) const VALUE_KEY_LABEL: &[u8] = b"keys fleet value key";
+pub(crate) const VALUE_AAD_LABEL: &[u8] = b"keys fleet value";
+pub(crate) const SUCCESSOR_CHECK_LABEL: &[u8] = b"keys fleet successor check";
 /// Length of a successor check.
 pub const SUCCESSOR_CHECK_BYTES: usize = 32;
 
