@@ -28,6 +28,12 @@ fuzz_target!(|data: &[u8]| {
             "a chain counted wrong"
         );
     }
+    // The vault list on its own: through a payload, only an input carrying
+    // a record SECRET's recovery key signed would reach it.
+    if let Ok(vaults) = backup::read_vaults(data) {
+        let ids: std::collections::BTreeSet<_> = vaults.iter().map(|vault| vault.id).collect();
+        assert_eq!(ids.len(), vaults.len(), "a vault id read twice");
+    }
     // The whole file: the header and code check are what most inputs reach.
     let _ = backup::open(data, &secret);
 });

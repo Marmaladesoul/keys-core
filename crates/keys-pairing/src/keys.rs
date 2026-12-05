@@ -185,8 +185,9 @@ pub enum RecoveryStatement {
     /// encryption keys, and the fleet successor the replacement travels
     /// with.
     AccountReplaced,
-    /// The account's backup public key: its suite, the key, and the account
-    /// identity key at the time it was signed ([`crate::backup`]).
+    /// The account's backup public key: its suite, its generation, the key,
+    /// and the account identity key at the time it was signed
+    /// ([`crate::backup`]).
     BackupKey,
 }
 

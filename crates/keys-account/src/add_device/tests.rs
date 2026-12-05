@@ -662,7 +662,7 @@ fn a_bundle_carries_the_backup_key_only_as_its_account_vouches_for_it() {
     let mut unknown = genuine.clone();
     unknown[0] = BACKUP_KEY_PRESENT + 1;
     let mut damaged = genuine.clone();
-    damaged[1 + BACKUP_KEY_LENGTH_BYTES] ^= 1;
+    damaged[1 + crate::fleet::record::LENGTH_BYTES] ^= 1;
     for section in [unknown, genuine[..genuine.len() - 1].to_vec(), damaged] {
         assert_eq!(
             read_bundle(&with(section), &this).err(),

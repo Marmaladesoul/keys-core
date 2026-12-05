@@ -90,6 +90,10 @@ const HKDF_BLOCK_BYTES: usize = 32;
 /// The bytes of a chunk nonce before the index: zero, since every payload
 /// key is fresh.
 const NONCE_PREFIX_BYTES: usize = 7;
+/// A chunk nonce's index: a big-endian `u32`.
+const NONCE_INDEX_BYTES: usize = 4;
+/// A chunk nonce's last byte, the flag below.
+const NONCE_FLAG_BYTES: usize = 1;
 /// A chunk nonce's last byte: the last chunk or not.
 const NONCE_NOT_LAST: u8 = 0;
 const NONCE_LAST: u8 = 1;
@@ -327,9 +331,10 @@ impl PayloadKey {
 /// STREAM's nonce: a zero prefix, the chunk's index, and whether it is the
 /// last.
 fn chunk_nonce(index: u32, last: bool) -> Nonce<aes_gcm::aes::cipher::consts::U12> {
-    let mut nonce = [0u8; NONCE_PREFIX_BYTES + 4 + 1];
-    nonce[NONCE_PREFIX_BYTES..NONCE_PREFIX_BYTES + 4].copy_from_slice(&index.to_be_bytes());
-    nonce[NONCE_PREFIX_BYTES + 4] = if last { NONCE_LAST } else { NONCE_NOT_LAST };
+    const FLAG_AT: usize = NONCE_PREFIX_BYTES + NONCE_INDEX_BYTES;
+    let mut nonce = [0u8; FLAG_AT + NONCE_FLAG_BYTES];
+    nonce[NONCE_PREFIX_BYTES..FLAG_AT].copy_from_slice(&index.to_be_bytes());
+    nonce[FLAG_AT] = if last { NONCE_LAST } else { NONCE_NOT_LAST };
     Nonce::from(nonce)
 }
 
@@ -346,9 +351,10 @@ pub enum BindingError {
 }
 
 /// The account's backup public key, signed by its recovery key with its
-/// suite, the account identity key of the moment, and its generation: how
-/// many recovery-signed replacements of the account's keys came before it,
-/// so a binding made again later outranks every file under an older one.
+/// suite, the account identity key of the moment, and its generation: one
+/// past the generation of the record it was set up over (the binding's own
+/// plus the recovery-signed replacements after it), or 0 for the first, so
+/// a binding made again later outranks every file under an older one.
 /// The backup public key
 /// is device-confidential (it is in no file and goes to no Person), so
 /// `Debug` leaves it out.
@@ -430,8 +436,8 @@ impl BackupKeyBinding {
         self.suite
     }
 
-    /// How many recovery-signed replacements of the account's keys came
-    /// before this binding.
+    /// Its generation, which the recovery key signs: 0 for the account's
+    /// first backup key, else one past the record it was set up over.
     #[must_use]
     pub fn generation(&self) -> u32 {
         self.generation

@@ -72,7 +72,9 @@ use keys_pairing::{AccountKeys, RecoverySecret, SignedStatement};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::fleet::record::{DeviceId, VAULT_ID_BYTES, VaultId, display_name};
+use crate::fleet::record::{
+    DeviceId, LENGTH_BYTES, Reader, RecordError, VAULT_ID_BYTES, VaultId, display_name, push_field,
+};
 use crate::fleet::replacement::{AccountReplacement, ReplacementAuthority};
 use crate::statement::MAX_PAYLOAD_BYTES;
 
@@ -82,8 +84,9 @@ pub const MAGIC: &[u8; 8] = b"KEYSBKUP";
 pub const FORMAT_VERSION: u16 = 1;
 /// The payload format this build writes and reads.
 pub const PAYLOAD_VERSION: u16 = 1;
-/// The plaintext in each chunk but the last: small enough that a phone never
-/// holds a large vault twice over while sealing it.
+/// The plaintext in each chunk but the last. Each chunk is sealed and opened
+/// on its own; slice 1 still holds the whole payload and file in memory on
+/// both sides, so streaming is for the client slices to add.
 pub const CHUNK_BYTES: u32 = 1 << 20;
 /// A sealed chunk's length, the last one aside.
 pub const SEALED_CHUNK_BYTES: usize = CHUNK_BYTES as usize + CHUNK_TAG_BYTES;
@@ -100,10 +103,8 @@ pub const HEADER_BYTES: usize = MAGIC.len()
 /// record always fits a 2-byte length.
 pub const MAX_CHAIN_LINKS: usize = 32;
 /// The longest a record's byte form can be: longer is refused as it is read.
-pub const MAX_RECORD_BYTES: usize = 1
-    + BINDING_BYTES
-    + SHORT_LENGTH_BYTES
-    + MAX_CHAIN_LINKS * (SHORT_LENGTH_BYTES + MAX_PAYLOAD_BYTES);
+pub const MAX_RECORD_BYTES: usize =
+    1 + BINDING_BYTES + LENGTH_BYTES + MAX_CHAIN_LINKS * (LENGTH_BYTES + MAX_PAYLOAD_BYTES);
 const _: () = assert!(
     MAX_RECORD_BYTES <= u16::MAX as usize,
     "a record fits a 2-byte length"
@@ -121,14 +122,14 @@ const HPKE_INFO_LABEL: &[u8] = b"keys backup";
 const RECORD_VERSION: u8 = 1;
 /// The version of the fields a writer signs.
 const SIGNED_FIELDS_VERSION: u8 = 1;
-/// A short length prefix: a name, a record, one chain link.
-const SHORT_LENGTH_BYTES: usize = 2;
 /// A long length prefix and the vault count.
 const LONG_LENGTH_BYTES: usize = 4;
+/// When a payload was written: Unix seconds, a `u64`.
+const WRITTEN_AT_BYTES: usize = 8;
 /// A payload's fixed fields: version, time, device id, the two short
 /// lengths and the vault count.
 const PAYLOAD_FIXED_BYTES: usize =
-    VERSION_BYTES + 8 + PUBLIC_KEY_BYTES + 2 * SHORT_LENGTH_BYTES + LONG_LENGTH_BYTES;
+    VERSION_BYTES + WRITTEN_AT_BYTES + PUBLIC_KEY_BYTES + 2 * LENGTH_BYTES + LONG_LENGTH_BYTES;
 
 // ─── the account record ─────────────────────────────────────────────────────
 
@@ -301,7 +302,7 @@ impl BackupKeyRecord {
         out.extend_from_slice(&links.to_be_bytes());
         for link in &self.chain {
             let bytes = link.to_bytes().expect("a held replacement encodes");
-            push_short_field(&mut out, &bytes);
+            push_field(&mut out, &bytes);
         }
         out
     }
@@ -317,12 +318,14 @@ impl BackupKeyRecord {
         }
         let mut reader = Reader(bytes);
         let record = Self::read(&mut reader)?;
-        reader.finish().map_err(|()| BackupKeyError::Malformed)?;
+        reader
+            .finish()
+            .map_err(|_: RecordError| BackupKeyError::Malformed)?;
         Ok(record)
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, BackupKeyError> {
-        let malformed = |()| BackupKeyError::Malformed;
+        let malformed = |_: RecordError| BackupKeyError::Malformed;
         if reader.array::<1>().map_err(malformed)? != [RECORD_VERSION] {
             return Err(BackupKeyError::Malformed);
         }
@@ -336,7 +339,7 @@ impl BackupKeyRecord {
         let mut identity = binding.identity();
         let mut chain = Vec::with_capacity(links);
         for _ in 0..links {
-            let link_bytes = reader.short_field().map_err(malformed)?;
+            let link_bytes = reader.field().map_err(malformed)?;
             if link_bytes.len() > MAX_PAYLOAD_BYTES {
                 return Err(BackupKeyError::Malformed);
             }
@@ -486,8 +489,8 @@ fn encode_payload(
     out.extend_from_slice(&PAYLOAD_VERSION.to_be_bytes());
     out.extend_from_slice(&writer.written_at.to_be_bytes());
     out.extend_from_slice(&writer.device_id);
-    push_short_field(&mut out, name);
-    push_short_field(&mut out, &record);
+    push_field(&mut out, name);
+    push_field(&mut out, &record);
     out.extend_from_slice(&count.to_be_bytes());
     for vault in vaults {
         let length = u32::try_from(vault.contents.len()).map_err(|_| SealError::Invalid)?;
@@ -683,39 +686,17 @@ fn open_chunks(
     Ok(plaintext)
 }
 
-/// Reads a payload as [`open`] does once every chunk has opened, its
-/// writer's signature aside: for the fuzz target, which reaches the payload
-/// without sealing one. A client opens a backup with [`open`].
+/// Reads a payload's vault list, the rest of it after the writer's record:
+/// the count, then each id, length and contents, ids distinct, nothing
+/// after. Public for the fuzz target, which can't reach it through a
+/// payload without a record the fuzz input's recovery key signed.
 ///
 /// # Errors
-/// As [`open`], for the payload.
+/// [`OpenError::Malformed`].
 #[doc(hidden)]
-pub fn read_payload(
-    payload: &[u8],
-    recovery: &[u8; PUBLIC_KEY_BYTES],
-) -> Result<OpenedBackup, OpenError> {
-    decode_payload(payload, recovery)
-}
-
-fn decode_payload(
-    payload: &[u8],
-    recovery: &[u8; PUBLIC_KEY_BYTES],
-) -> Result<OpenedBackup, OpenError> {
-    let malformed = |()| OpenError::Malformed;
-    let mut reader = Reader(payload);
-    if u16::from_be_bytes(reader.array().map_err(malformed)?) != PAYLOAD_VERSION {
-        return Err(OpenError::NewerFormat);
-    }
-    let written_at = u64::from_be_bytes(reader.array().map_err(malformed)?);
-    let device_id = reader.array().map_err(malformed)?;
-    let device_name = std::str::from_utf8(reader.short_field().map_err(malformed)?)
-        .map_err(|_| OpenError::Malformed)?;
-    display_name(device_name).map_err(|_| OpenError::Malformed)?;
-    let record = BackupKeyRecord::from_bytes(reader.short_field().map_err(malformed)?)
-        .map_err(|_| OpenError::Malformed)?;
-    let chain = record
-        .chain(recovery)
-        .map_err(|_| OpenError::WriterNotVouched)?;
+pub fn read_vaults(bytes: &[u8]) -> Result<Vec<BackupVault>, OpenError> {
+    let malformed = |_: RecordError| OpenError::Malformed;
+    let mut reader = Reader(bytes);
     let count = u32::from_be_bytes(reader.array().map_err(malformed)?);
     let mut vaults = Vec::new();
     let mut ids = Vec::new();
@@ -737,6 +718,43 @@ fn decode_payload(
     if ids.len() != vaults.len() {
         return Err(OpenError::Malformed);
     }
+    Ok(vaults)
+}
+
+/// Reads a payload as [`open`] does once every chunk has opened, its
+/// writer's signature aside: for the fuzz target, which reaches the payload
+/// without sealing one. A client opens a backup with [`open`].
+///
+/// # Errors
+/// As [`open`], for the payload.
+#[doc(hidden)]
+pub fn read_payload(
+    payload: &[u8],
+    recovery: &[u8; PUBLIC_KEY_BYTES],
+) -> Result<OpenedBackup, OpenError> {
+    decode_payload(payload, recovery)
+}
+
+fn decode_payload(
+    payload: &[u8],
+    recovery: &[u8; PUBLIC_KEY_BYTES],
+) -> Result<OpenedBackup, OpenError> {
+    let malformed = |_: RecordError| OpenError::Malformed;
+    let mut reader = Reader(payload);
+    if u16::from_be_bytes(reader.array().map_err(malformed)?) != PAYLOAD_VERSION {
+        return Err(OpenError::NewerFormat);
+    }
+    let written_at = u64::from_be_bytes(reader.array().map_err(malformed)?);
+    let device_id = reader.array().map_err(malformed)?;
+    let device_name = std::str::from_utf8(reader.field().map_err(malformed)?)
+        .map_err(|_| OpenError::Malformed)?;
+    display_name(device_name).map_err(|_| OpenError::Malformed)?;
+    let record = BackupKeyRecord::from_bytes(reader.field().map_err(malformed)?)
+        .map_err(|_| OpenError::Malformed)?;
+    let chain = record
+        .chain(recovery)
+        .map_err(|_| OpenError::WriterNotVouched)?;
+    let vaults = read_vaults(reader.rest())?;
     Ok(OpenedBackup {
         written_at,
         device_id,
@@ -789,8 +807,8 @@ impl Header {
 
     fn read(bytes: &[u8; HEADER_BYTES]) -> Result<Self, OpenError> {
         let mut reader = Reader(bytes);
-        let damaged = |()| OpenError::Damaged;
-        if reader.array::<8>().map_err(damaged)? != *MAGIC {
+        let damaged = |_: RecordError| OpenError::Damaged;
+        if reader.array::<{ MAGIC.len() }>().map_err(damaged)? != *MAGIC {
             return Err(OpenError::NotABackup);
         }
         if u16::from_be_bytes(reader.array().map_err(damaged)?) != FORMAT_VERSION {
@@ -810,43 +828,6 @@ impl Header {
             check,
             enc,
         })
-    }
-}
-
-// ─── byte forms ─────────────────────────────────────────────────────────────
-
-/// A field with a 2-byte length. Every short field is a name, a record or a
-/// replacement, each far below 64 KiB.
-fn push_short_field(out: &mut Vec<u8>, field: &[u8]) {
-    let length = u16::try_from(field.len()).expect("a short field is below 64 KiB");
-    out.extend_from_slice(&length.to_be_bytes()[..SHORT_LENGTH_BYTES]);
-    out.extend_from_slice(field);
-}
-
-/// Reads a byte form front to back. Every refusal is `()`, for the caller
-/// to name.
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ()> {
-        let (&array, rest) = self.0.split_first_chunk::<N>().ok_or(())?;
-        self.0 = rest;
-        Ok(array)
-    }
-
-    fn take(&mut self, length: usize) -> Result<&'a [u8], ()> {
-        let (field, rest) = self.0.split_at_checked(length).ok_or(())?;
-        self.0 = rest;
-        Ok(field)
-    }
-
-    fn short_field(&mut self) -> Result<&'a [u8], ()> {
-        let length = usize::from(u16::from_be_bytes(self.array()?));
-        self.take(length)
-    }
-
-    fn finish(&self) -> Result<(), ()> {
-        if self.0.is_empty() { Ok(()) } else { Err(()) }
     }
 }
 

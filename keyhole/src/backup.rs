@@ -55,10 +55,13 @@ pub struct VaultArg {
     keyfile: PathBuf,
 }
 
-/// A name keyhole writes as a vault's file stem: 1 to 16 bytes, no `/`,
-/// not `.` or `..`.
+/// A name keyhole writes as a vault's file stem: 1 to 16 bytes, no `/` or
+/// NUL, not `.` or `..`.
 fn is_vault_name(name: &str) -> bool {
-    (1..=VAULT_ID_BYTES).contains(&name.len()) && !name.contains('/') && name != "." && name != ".."
+    (1..=VAULT_ID_BYTES).contains(&name.len())
+        && !name.contains(['/', '\0'])
+        && name != "."
+        && name != ".."
 }
 
 impl std::str::FromStr for VaultArg {
@@ -69,7 +72,7 @@ impl std::str::FromStr for VaultArg {
         let (kdbx, keyfile) = paths.rsplit_once(':').ok_or("expected name=kdbx:keyfile")?;
         if !is_vault_name(name) {
             return Err(format!(
-                "a vault name is 1 to {VAULT_ID_BYTES} bytes, no '/', not '.' or '..'"
+                "a vault name is 1 to {VAULT_ID_BYTES} bytes, no '/' or NUL, not '.' or '..'"
             ));
         }
         Ok(Self {
@@ -219,14 +222,22 @@ pub fn restore(file: &Path, code_file: &Path, out_dir: &Path) -> Result<()> {
         "backup vouched-by-code {}",
         if opened.vouched_by_code { "yes" } else { "no" }
     );
-    crate::account::make_secret_dir(out_dir)?;
-    for vault in opened.vaults {
+    // Every vault is read and checked before anything is written, so a
+    // refusal leaves no half-restored directory. A name is the writer's, a
+    // lost device's included: it must be one keyhole writes, match the
+    // vault's id, and be distinct.
+    let mut restored = Vec::new();
+    for vault in &opened.vaults {
         let [name, kdbx, keyfile] = split_contents(&vault.contents)?;
         let name = std::str::from_utf8(name).context("a vault name")?;
-        // The name is the writer's, a lost device's included: never a path.
-        if !is_vault_name(name) {
-            bail!("a vault name in the backup isn't one keyhole writes");
+        if !is_vault_name(name) || vault_id(name) != vault.vault_id {
+            bail!("a vault name in the backup isn't one keyhole writes for its id");
         }
+        restored.push((name, kdbx, keyfile));
+    }
+    // Ids are distinct (the format refuses a repeat), and a name is its id.
+    crate::account::make_secret_dir(out_dir)?;
+    for (name, kdbx, keyfile) in restored {
         write_secret(out_dir, &format!("{name}.kdbx"), kdbx)?;
         write_secret(out_dir, &format!("{name}.keyfile"), keyfile)?;
         println!("vault {name} restored");
@@ -300,11 +311,19 @@ fn contents(vaults: &[VaultArg]) -> Result<Vec<BackupVaultContents>> {
                 contents.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
                 contents.extend_from_slice(field);
             }
-            let mut vault_id = vault.name.as_bytes().to_vec();
-            vault_id.resize(VAULT_ID_BYTES, 0);
-            Ok(BackupVaultContents { vault_id, contents })
+            Ok(BackupVaultContents {
+                vault_id: vault_id(&vault.name),
+                contents,
+            })
         })
         .collect()
+}
+
+/// A vault's id in keyhole: its name's bytes, zero-padded to 16.
+fn vault_id(name: &str) -> Vec<u8> {
+    let mut id = name.as_bytes().to_vec();
+    id.resize(VAULT_ID_BYTES, 0);
+    id
 }
 
 fn split_contents(contents: &[u8]) -> Result<[&[u8]; 3]> {

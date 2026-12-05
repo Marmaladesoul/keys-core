@@ -75,6 +75,7 @@ use zeroize::Zeroizing;
 
 use crate::backup::BackupKeyRecord;
 use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError, EnrolmentRequest};
+use crate::fleet::record::{Reader, push_field};
 
 /// The version of both payload formats. Version 1 carried no enrolment
 /// request, version 2 no backup key; neither is read.
@@ -83,7 +84,6 @@ pub const PAYLOAD_VERSION: u8 = 3;
 const BACKUP_KEY_ABSENT: u8 = 0;
 const BACKUP_KEY_PRESENT: u8 = 1;
 /// A bundle's backup key record's length prefix.
-const BACKUP_KEY_LENGTH_BYTES: usize = 2;
 /// The public keys a device-keys frame carries: signing, relay, vault,
 /// author.
 const DEVICE_KEYS_FIELDS: usize = 4;
@@ -427,11 +427,8 @@ fn backup_key_section(backup_key: Option<&BackupKeyRecord>) -> Vec<u8> {
     match backup_key {
         None => vec![BACKUP_KEY_ABSENT],
         Some(record) => {
-            let bytes = record.to_bytes();
-            let length = u16::try_from(bytes.len()).expect("a record is far below 64 KiB");
             let mut section = vec![BACKUP_KEY_PRESENT];
-            section.extend_from_slice(&length.to_be_bytes());
-            section.extend_from_slice(&bytes);
+            push_field(&mut section, &record.to_bytes());
             section
         }
     }
@@ -444,15 +441,11 @@ fn read_backup_key(bytes: &[u8]) -> Result<(Option<BackupKeyRecord>, &[u8]), Add
     match present {
         BACKUP_KEY_ABSENT => Ok((None, rest)),
         BACKUP_KEY_PRESENT => {
-            let (length, rest) = rest
-                .split_first_chunk::<BACKUP_KEY_LENGTH_BYTES>()
-                .ok_or(AddDeviceError::Malformed)?;
-            let (record, rest) = rest
-                .split_at_checked(usize::from(u16::from_be_bytes(*length)))
-                .ok_or(AddDeviceError::Malformed)?;
+            let mut reader = Reader(rest);
+            let record = reader.field().map_err(|_| AddDeviceError::Malformed)?;
             let record =
                 BackupKeyRecord::from_bytes(record).map_err(|_| AddDeviceError::Malformed)?;
-            Ok((Some(record), rest))
+            Ok((Some(record), reader.rest()))
         }
         _ => Err(AddDeviceError::Malformed),
     }
