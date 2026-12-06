@@ -293,14 +293,15 @@ impl BackupKeyRecord {
     }
 
     /// This record carried past `replacement` of the account's keys: the
-    /// record itself if its chain already ends with it, so carrying it again
-    /// is harmless; otherwise `replacement` appended to the longest prefix of
+    /// record itself if its chain already holds it, so carrying it again is
+    /// harmless; otherwise `replacement` appended to the longest prefix of
     /// the chain whose end it is authorised from. A device that carried past
-    /// a lower-ranked replacement (the old identity key's, which a lost
-    /// device can sign, or its twin) and then follows a recovery-signed one
-    /// from the same document drops the links it no longer follows. Only a
-    /// recovery-signed replacement may drop links, and never so as to lower
-    /// the record's generation.
+    /// one replacement and then follows another from the same document that
+    /// outranks it (the old identity key's twin, or a recovery-signed one)
+    /// drops the links it no longer follows. A replacement may drop only
+    /// links of no higher authority than its own (so only a recovery-signed
+    /// one drops a recovery-signed link), and never so as to lower the
+    /// record's generation.
     ///
     /// # Errors
     /// [`BackupKeyError::NotVouched`] if this record isn't `recovery`'s, or
@@ -312,12 +313,16 @@ impl BackupKeyRecord {
         recovery: &[u8; PUBLIC_KEY_BYTES],
     ) -> Result<Self, BackupKeyError> {
         let generation = self.chain(recovery)?.generation;
-        if self.chain.last() == Some(replacement) {
+        if self.chain.contains(replacement) {
             return Ok(self.clone());
         }
-        let may_drop = replacement.authority() == ReplacementAuthority::Recovery;
+        let by_recovery = replacement.authority() == ReplacementAuthority::Recovery;
         for keep in (0..=self.chain.len()).rev() {
-            if keep < self.chain.len() && !may_drop {
+            let dropping_recovery = self
+                .chain
+                .get(keep)
+                .is_some_and(|dropped| dropped.authority() == ReplacementAuthority::Recovery);
+            if dropping_recovery && !by_recovery {
                 break;
             }
             let prefix = Self {

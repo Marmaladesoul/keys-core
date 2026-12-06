@@ -991,9 +991,13 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     }
     let old_batch = plan.seal_old_doc(old.last_sequence, now_micros()?)?;
     write_batch(&me, &mut old, old_batch).await?;
+    // Carried before either is stored, so a refusal leaves the old keys
+    // and the old backup key together.
+    let carried_backup_key = crate::backup::stored(dir)?
+        .map(|key| plan.carry_backup_key(key, new.recovery.clone()))
+        .transpose()?;
     write_whole(dir, ACCOUNT_FILE, &new_account.stored_form())?;
-    if let Some(key) = crate::backup::stored(dir)? {
-        let carried = plan.carry_backup_key(key, new.recovery.clone())?;
+    if let Some(carried) = carried_backup_key {
         write_whole(dir, crate::backup::BACKUP_KEY_FILE, &carried.stored_form())?;
         println!("{who}: backup-key carried");
     }

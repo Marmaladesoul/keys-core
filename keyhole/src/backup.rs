@@ -173,23 +173,28 @@ pub async fn write(
         return Ok(());
     };
     let device = Device::open(dir, "writer").await?;
-    let mut fleet = Fleet::open(dir)?;
-    fleet.open_doc(&device).await?;
-    let read = fleet.read(&device).await?;
-    let ticket = device.node.share_doc(fleet.doc.clone(), true).await?;
-    let given = vault_inputs(&read, vaults)?;
-    let written = write_backup(
-        account,
-        key,
-        read.succession.clone(),
-        crate::account_removal::accepted_epoch(dir)?,
-        ticket.into_bytes(),
-        device.device_id().to_vec(),
-        device_name.to_owned(),
-        written_at.map_or_else(now, Ok)?,
-        given,
-    );
+    // The node shuts down however the write goes.
+    let attempt = async {
+        let mut fleet = Fleet::open(dir)?;
+        fleet.open_doc(&device).await?;
+        let read = fleet.read(&device).await?;
+        let ticket = device.node.share_doc(fleet.doc.clone(), true).await?;
+        let given = vault_inputs(&read, vaults)?;
+        Ok::<_, anyhow::Error>(write_backup(
+            account,
+            key,
+            read.succession.clone(),
+            crate::account_removal::accepted_epoch(dir)?,
+            ticket.into_bytes(),
+            device.device_id().to_vec(),
+            device_name.to_owned(),
+            written_at.map_or_else(now, Ok)?,
+            given,
+        ))
+    }
+    .await;
     device.node.shutdown().await?;
+    let written = attempt?;
     match written {
         Ok(file) => self::written(out, &file),
         Err(error) => {

@@ -84,9 +84,9 @@ pub enum BackupFfiError {
     /// in is older than what the device holds. Read again.
     #[error("a synced vault at an epoch the account hasn't reached")]
     VaultAheadOfIndex { vault_id: Vec<u8> },
-    /// A synced vault without its keyfile, or with an empty one: it would
-    /// never open from the backup.
-    #[error("a synced vault without its keyfile")]
+    /// A synced vault without its keyfile, or any vault with an empty one:
+    /// it would never open from the backup.
+    #[error("a vault without a usable keyfile")]
     VaultWithoutKeyfile { vault_id: Vec<u8> },
     /// A vault given as local whose id the account's index has: it would
     /// come back as a local vault, never re-keyed. Give it as synced, or,
@@ -229,7 +229,7 @@ impl BackupKey {
     }
 
     /// Whether this is `account`'s backup key, as its current keys stand:
-    /// what [`seal_backup`] checks first.
+    /// what [`write_backup`] checks first.
     #[must_use]
     pub fn vouches_for(&self, account: Arc<PairingAccountKeys>) -> bool {
         self.inner.vouches_for(&account.inner)
@@ -391,10 +391,11 @@ pub struct BackupAccountSection {
 /// [`BackupFfiError::BackupKeyNotVouched`] if `backup_key` doesn't vouch
 /// for `account` (after Lost or Stolen, until it is carried past the
 /// replacement); [`BackupFfiError::FleetTicketMismatch`],
-/// [`BackupFfiError::FleetOutOfStep`]; a synced vault refused
+/// [`BackupFfiError::FleetOutOfStep`]; a vault refused
 /// ([`BackupFfiError::VaultNotIndexed`],
 /// [`BackupFfiError::VaultAheadOfIndex`],
-/// [`BackupFfiError::VaultWithoutKeyfile`]); [`BackupFfiError::Invalid`] or
+/// [`BackupFfiError::VaultWithoutKeyfile`],
+/// [`BackupFfiError::VaultIndexedButLocal`]); [`BackupFfiError::Invalid`] or
 /// [`BackupFfiError::InvalidKeyLength`] for what can't be written;
 /// [`BackupFfiError::Random`].
 #[uniffi::export]

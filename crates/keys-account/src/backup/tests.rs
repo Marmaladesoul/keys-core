@@ -783,6 +783,10 @@ fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_do
         .expect("carries");
     assert_eq!(generation(&then_owner), 1);
     assert_eq!(then_owner, after_owner);
+    // Without the code, the twin outranking the thief's moves the device
+    // from one old-key link to the other.
+    let thief_then_twin = after_thief.carried_past(&twin, &recovery).expect("carries");
+    assert_eq!(thief_then_twin, after_twin);
     // But an old-key replacement never undoes one the device follows.
     assert_eq!(
         after_owner.carried_past(&thiefs, &recovery).err(),
@@ -797,6 +801,13 @@ fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_do
         .expect("carries");
     assert!(after_second.vouches_for(&second_keys));
     assert_eq!(generation(&after_second), 2);
+    // Carrying again past a replacement it already holds is harmless.
+    assert_eq!(
+        after_second
+            .carried_past(&owners, &recovery)
+            .expect("carries"),
+        after_second
+    );
     let (_, stale) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
     assert_eq!(
         after_second.carried_past(&stale, &recovery).err(),
@@ -820,6 +831,12 @@ fn a_snapshot_refuses_an_indexed_vault_given_as_local_and_an_empty_keyfile() {
     assert_eq!(
         snapshot(&index, vec![empty]).err(),
         Some(SnapshotRefused::NoKeyfile([1; VAULT_ID_BYTES]))
+    );
+    let mut local_empty = on_device(2, VaultOrigin::Own(VaultKind::Local));
+    local_empty.keyfile = Some(Zeroizing::new(Vec::new()));
+    assert_eq!(
+        snapshot(&index, vec![local_empty]).err(),
+        Some(SnapshotRefused::NoKeyfile([2; VAULT_ID_BYTES]))
     );
     let a = account();
     let mut sealed_empty = vault(1, b"a");

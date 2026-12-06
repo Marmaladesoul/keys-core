@@ -147,8 +147,8 @@ pub enum SnapshotRefused {
     /// A synced vault at an epoch the account's index hasn't reached.
     #[error("a synced vault at an epoch the account hasn't reached")]
     AheadOfIndex(VaultId),
-    /// A synced vault without its keyfile, or with an empty one.
-    #[error("a synced vault without its keyfile")]
+    /// A synced vault without its keyfile, or any vault with an empty one.
+    #[error("a vault without a usable keyfile")]
     NoKeyfile(VaultId),
     /// A vault given as local whose id the account's index has.
     #[error("a vault given as local that the account indexes")]
@@ -181,10 +181,10 @@ pub fn snapshot(
                 if epoch > indexed.epoch {
                     return Err(SnapshotRefused::AheadOfIndex(vault.id));
                 }
-                if !has_keyfile(kind, vault.keyfile.as_deref()) {
-                    return Err(SnapshotRefused::NoKeyfile(vault.id));
-                }
             }
+        }
+        if !has_keyfile(kind, vault.keyfile.as_deref()) {
+            return Err(SnapshotRefused::NoKeyfile(vault.id));
         }
         own.push(BackupVault {
             id: vault.id,
@@ -198,12 +198,12 @@ pub fn snapshot(
     Ok(own)
 }
 
-/// Whether a vault of `kind` carries the keyfile it must: a synced vault
-/// always has one, never empty.
+/// Whether a vault of `kind` carries the keyfile it must: never an empty
+/// one, and always one for a synced vault.
 fn has_keyfile(kind: VaultKind, keyfile: Option<&Vec<u8>>) -> bool {
-    match kind {
-        VaultKind::Local => true,
-        VaultKind::Synced { .. } => keyfile.is_some_and(|keyfile| !keyfile.is_empty()),
+    match keyfile {
+        Some(keyfile) => !keyfile.is_empty(),
+        None => matches!(kind, VaultKind::Local),
     }
 }
 
