@@ -1511,6 +1511,11 @@ enum Command {
         /// as when only it served what it wrote and it is gone.
         #[arg(long)]
         never_fetch_from: Vec<PathBuf>,
+        /// Serve the fleet document a move taken up left for this many
+        /// seconds from the moment it was taken up (a client serves it for
+        /// 14 days), so a scenario can see the window close.
+        #[arg(long, conflicts_with = "public_network")]
+        serve_window_secs: Option<u64>,
         /// Forget the account once the node runs, delete the account's keys
         /// and the device's, and end the run.
         #[arg(long, conflicts_with_all = ["new_account", "join_account", "fresh", "create", "join", "remove_device", "lost_or_stolen"])]
@@ -1863,6 +1868,7 @@ async fn main() -> Result<()> {
             keep,
             recovery_code,
             never_fetch_from,
+            serve_window_secs,
             forget_account,
             switch_on,
             switch_off,
@@ -1924,6 +1930,7 @@ async fn main() -> Result<()> {
                     rekey,
                 }),
                 never_fetch_from,
+                previous_doc_window: serve_window_secs.map(std::time::Duration::from_secs),
                 forget_account,
                 switch_on,
                 switch_off,

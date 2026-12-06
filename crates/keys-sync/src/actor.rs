@@ -936,7 +936,8 @@ struct Actor<B: TransportBinder> {
     /// done or dropped.
     fleet_writes: Arc<()>,
     /// The fleet document the account moved here from, kept open for the
-    /// devices still on it.
+    /// devices still on it, and for the move's window for a device it
+    /// removed to read that it was.
     serving: Option<DocId>,
     node_problems: BTreeSet<NodeProblem>,
     network_due: Option<Instant>,
@@ -2468,6 +2469,11 @@ impl<B: TransportBinder> Actor<B> {
         if let Node::Waiting { retry_at, .. } = self.node {
             consider(retry_at);
         }
+        if self.serving.is_some()
+            && let Some(left) = self.serve_window_left()
+        {
+            consider(now + left);
+        }
         if let Some(account) = &self.account {
             if let FleetPhase::Waiting { retry_at } = account.phase {
                 consider(retry_at);
@@ -2502,6 +2508,7 @@ impl<B: TransportBinder> Actor<B> {
     fn timer(&mut self, now: Instant) {
         self.hear_releases();
         self.expire_releases(now);
+        self.check_serve_window();
         if self.network_due.is_some_and(|at| at <= now) {
             self.network_due = None;
             self.network_changed(now);

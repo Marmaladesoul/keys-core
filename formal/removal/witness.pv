@@ -7,5 +7,7 @@ query m: spkey, e: bitstring, k: bitstring, t: bitstring;
   event(Followed(m, e, k, t)) ==> false.
 query attacker(oldKey) phase 1.
 query k: bitstring; event(NewKey(k)) && attacker(k) ==> false.
+(* The removed device does read its tombstone. *)
+query d: spkey; event(SawRemoved(d)) ==> false.
 
 process World
