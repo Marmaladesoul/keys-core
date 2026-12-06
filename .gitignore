@@ -1,7 +1,7 @@
  # Rust
 /target/
 **/target/
-Cargo.lock.bak
+*.bak
 *.rs.bk
 
 # Fuzz artefacts
