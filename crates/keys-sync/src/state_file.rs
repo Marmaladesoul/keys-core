@@ -10,7 +10,9 @@
 //! before it is indexed; the
 //! removals not yet finished; and, for the account's fleet document, this
 //! device's last sequence there, the entries its last read kept and the
-//! fleet epoch it accepted (so a successor can't lead it back). Those
+//! fleet epoch it accepted (so a successor can't lead it back) and when it
+//! took that move up (so the document it left is served for a window from
+//! then, across restarts). Those
 //! entries are sealed under the fleet key, so the file still holds nothing
 //! readable without the account's keys.
 //!
@@ -56,14 +58,16 @@
 //!   document id (32) | has sequence (u8: 0 or 1) [| sequence (u64)]
 //!   kept count (u16), then per entry, ascending:
 //!     author (32) | key length (u8) | key | value length (u16) | value
-//!   has accepted epoch (u8: 0 or 1) [| accepted epoch (u64)]
+//!   flags (u8): 1 accepted epoch, 2 taken up at (only with 1)
+//!   [accepted epoch (u64)] [taken up at, ms since the Unix epoch (u64)]
 //! ```
 //!
 //! Integers are big-endian. The proof, own head, id to index under and the
 //! four lists belong to the vault's document, so they are empty when it has
 //! none. The id to index under came after version 3's other fields, as a
 //! flag bit a version-3 file never sets, so a file written before it still
-//! parses. The fleet
+//! parses. The time a move was taken up came after them too, as a fleet
+//! flag bit such a file never sets (it wrote 0 or 1 there). The fleet
 //! document is never a vault's.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,7 +133,7 @@ const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
 
 const KEPT_MAX_WIRE: usize = ID + 1 + MAX_ENTRY_KEY_BYTES + 2 + MAX_SEALED_BYTES;
 const FLEET_MAX_WIRE: usize =
-    1 + ID + 1 + U64 + 2 + MAX_KEPT_FLEET_ENTRIES * KEPT_MAX_WIRE + 1 + U64;
+    1 + ID + 1 + U64 + 2 + MAX_KEPT_FLEET_ENTRIES * KEPT_MAX_WIRE + 1 + U64 + U64;
 
 /// The largest file the core writes, and so the most it reads.
 pub const MAX_STATE_FILE_BYTES: usize = MAGIC.len()
@@ -242,6 +246,10 @@ pub struct FleetRecord {
     /// epoch once the client names the move (never raised from a read). A
     /// successor at or below it is refused.
     pub accepted_epoch: Option<u64>,
+    /// When this device took up the move that made this its fleet document,
+    /// in milliseconds since the Unix epoch: the document the move left is
+    /// served for a window from then. Set only with `accepted_epoch`.
+    pub took_up_at_ms: Option<u64>,
 }
 
 impl FleetRecord {
@@ -253,6 +261,7 @@ impl FleetRecord {
             last_sequence: None,
             kept: BTreeSet::new(),
             accepted_epoch: None,
+            took_up_at_ms: None,
         }
     }
 
@@ -323,7 +332,7 @@ impl PersistedState {
                     put_count16(&mut out, entry.value.len());
                     out.extend_from_slice(&entry.value);
                 }
-                put_optional_u64(&mut out, fleet.accepted_epoch);
+                put_fleet_flags(&mut out, fleet);
             }
         }
         out
@@ -415,8 +424,46 @@ fn decode_fleet(r: &mut Reader<'_>) -> Result<FleetRecord, Malformed> {
         previous = Some(entry.clone());
         fleet.kept.insert(entry);
     }
-    fleet.accepted_epoch = optional_u64(r)?;
+    let flags = r.u8()?;
+    if flags & !FLEET_FLAGS_DEFINED != 0
+        || (flags & FLEET_TOOK_UP_AT != 0 && flags & FLEET_ACCEPTED_EPOCH == 0)
+    {
+        return Err(Malformed);
+    }
+    if flags & FLEET_ACCEPTED_EPOCH != 0 {
+        fleet.accepted_epoch = Some(r.u64()?);
+    }
+    if flags & FLEET_TOOK_UP_AT != 0 {
+        fleet.took_up_at_ms = Some(r.u64()?);
+    }
     Ok(fleet)
+}
+
+/// The fleet section's flag for an accepted epoch.
+const FLEET_ACCEPTED_EPOCH: u8 = 1;
+/// The fleet section's flag for the time a move was taken up: only ever
+/// with [`FLEET_ACCEPTED_EPOCH`], as taking a move up accepts its epoch.
+const FLEET_TOOK_UP_AT: u8 = 2;
+const FLEET_FLAGS_DEFINED: u8 = FLEET_ACCEPTED_EPOCH | FLEET_TOOK_UP_AT;
+
+/// Writes the fleet section's flags, then the values they say follow. A
+/// time taken up without an accepted epoch is left out: the core never
+/// holds one, and [`decode_fleet`] refuses it.
+fn put_fleet_flags(out: &mut Vec<u8>, fleet: &FleetRecord) {
+    let took_up_at = fleet
+        .took_up_at_ms
+        .filter(|_| fleet.accepted_epoch.is_some());
+    let mut flags = 0;
+    if fleet.accepted_epoch.is_some() {
+        flags |= FLEET_ACCEPTED_EPOCH;
+    }
+    if took_up_at.is_some() {
+        flags |= FLEET_TOOK_UP_AT;
+    }
+    out.push(flags);
+    for value in [fleet.accepted_epoch, took_up_at].into_iter().flatten() {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
 }
 
 /// Writes `value` as a presence byte (0 or 1), then the value if present.
@@ -812,6 +859,41 @@ mod tests {
     }
 
     #[test]
+    fn the_time_a_move_was_taken_up_survives_and_needs_its_epoch() {
+        let mut state = sample();
+        let fleet = state.fleet.as_mut().unwrap();
+        fleet.took_up_at_ms = Some(1_765_000_000_000);
+        let bytes = state.encode();
+        assert_eq!(PersistedState::decode(&bytes).unwrap(), state);
+        // Flags, then the accepted epoch, then the time, ending the file.
+        let flags = bytes.len() - 1 - 8 - 8;
+        assert_eq!(bytes[flags], 3);
+        assert_eq!(bytes[flags + 1 + 8..], 1_765_000_000_000u64.to_be_bytes());
+
+        // A file written before the time was kept says just "an epoch".
+        let mut before = bytes[..flags].to_vec();
+        before.push(1);
+        before.extend_from_slice(&3u64.to_be_bytes());
+        let read = PersistedState::decode(&before).unwrap();
+        assert_eq!(read.fleet.unwrap().took_up_at_ms, None);
+
+        // A time without an epoch, or a flag not defined, isn't a file.
+        let mut no_epoch = bytes[..flags].to_vec();
+        no_epoch.push(2);
+        no_epoch.extend_from_slice(&1u64.to_be_bytes());
+        assert_eq!(PersistedState::decode(&no_epoch), Err(Malformed));
+        let mut undefined = bytes.clone();
+        undefined[flags] = 3 | 4;
+        assert_eq!(PersistedState::decode(&undefined), Err(Malformed));
+
+        // Held without an epoch, the time isn't written.
+        let fleet = state.fleet.as_mut().unwrap();
+        fleet.accepted_epoch = None;
+        let read = PersistedState::decode(&state.encode()).unwrap();
+        assert_eq!(read.fleet.unwrap().took_up_at_ms, None);
+    }
+
+    #[test]
     fn a_fleet_section_is_canonical() {
         let bytes = sample().encode();
         let at = fleet_at();
@@ -1079,6 +1161,7 @@ mod tests {
         let mut fleet = FleetRecord::new(doc(MAX_VAULTS + MAX_TOMBSTONES));
         fleet.last_sequence = Some(u64::MAX);
         fleet.accepted_epoch = Some(u64::MAX);
+        fleet.took_up_at_ms = Some(u64::MAX);
         for k in 0..MAX_KEPT_FLEET_ENTRIES {
             let mut key = vec![0; MAX_ENTRY_KEY_BYTES];
             key[..2].copy_from_slice(&u16::try_from(k).unwrap().to_be_bytes());

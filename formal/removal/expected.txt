@@ -29,9 +29,13 @@
 # fleet transport with the `current` binding, repeats a run, or lists a run
 # with no expected results.
 
+# authenticity's second query: a device concludes it was removed only from
+# the account's tombstone of it, whatever the old document is served with
+# and for however long; witness's last query shows the removed device does
+# read it. It holds under every binding: none of them touches the tombstone.
 secrecy       fleet current - true true true true true
-authenticity  fleet current - true
-witness       fleet current - false false false
+authenticity  fleet current - true true
+witness       fleet current - false false false false
 
 # A fleet key ratcheted from the old one is the removed device's: it held
 # the old key. The new document's id and ticket, sealed and checked, stay
@@ -47,8 +51,8 @@ secrecy       fleet ratchet - false true true true true
 # impersonation), so the attacker, holding that device's relay key, seals it
 # a key and ticket of its own as from any current device, and sends it to a
 # document of its own.
-authenticity  fleet base    - true
-authenticity  fleet nocheck - false
+authenticity  fleet base    - true true
+authenticity  fleet nocheck - false true
 
 lost-secrecy       fleet current    - true true true true
 lost-authenticity  fleet current    - true true

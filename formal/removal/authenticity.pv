@@ -7,4 +7,9 @@
 query m: spkey, e: bitstring, k: bitstring, t: bitstring;
   event(Followed(m, e, k, t)) ==> event(Moved(e, k, t)).
 
+(* A device concludes it was removed only from the account's tombstone of
+   it: the remover, the remaining devices (those whose sync keys leaked
+   among them) never do, whatever the old document is served with. *)
+query d: spkey; event(SawRemoved(d)) ==> event(Removed(d)).
+
 process World

@@ -98,7 +98,11 @@
 //! Output is one line per event, for scenarios to grep: `serve: …` for what
 //! keyhole did, `activity: …` for the core's activity log, `status: …` and
 //! `node: …`, `account: …`, `fleet: …` (the vault in the account's index)
-//! and `serve: roster …` whenever those change.
+//! and `serve: roster …` whenever those change. A device another removed
+//! from the account says so once its read shows it
+//! (`serve: removed from the account successor_epoch=<n>`), as a client
+//! tells its user, and runs on: forgetting the account is a run of its own
+//! (`--forget-account`), as the user's answer to that is.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -214,6 +218,9 @@ pub struct Serve {
     pub lost_or_stolen: Option<sync_succession::LostOrStolenArgs>,
     /// Devices whose content the node never fetches.
     pub never_fetch_from: Vec<PathBuf>,
+    /// How long a move taken up serves the fleet document it left, in
+    /// place of the core's window (loopback only).
+    pub serve_window: Option<Duration>,
     /// Forget the account, delete its keys and the device's, and end.
     pub forget_account: bool,
     /// Switch the vault on for the device whose directory this is, once
@@ -387,6 +394,7 @@ async fn start_service(serve: &Serve, keys: Arc<Keys>) -> Result<Arc<SyncService
             &dirs,
             peers.clone(),
             authors_of(device, &serve.never_fetch_from)?,
+            serve.serve_window,
             files,
             host_keys,
             identity,
@@ -639,6 +647,10 @@ struct Reported {
     epoch: Option<u64>,
     fleet: Option<FleetVault>,
     switches: Option<String>,
+    /// This device's id, once its keys are there to read it from.
+    me: Option<Vec<u8>>,
+    /// The successor epoch of a removal the read shows of this device.
+    removed: Option<u64>,
 }
 
 impl Reported {
@@ -685,6 +697,19 @@ impl Reported {
                 switches.as_deref().unwrap_or_default()
             );
             self.switches = switches;
+        }
+        if self.me.is_none() {
+            self.me = device_id_at(&serve.device).ok();
+        }
+        let removed = self
+            .me
+            .as_deref()
+            .and_then(|me| sync_succession::removed_from_account(service, me));
+        if removed != self.removed {
+            if let Some(epoch) = removed {
+                println!("serve: removed from the account successor_epoch={epoch}");
+            }
+            self.removed = removed;
         }
         Ok(())
     }
