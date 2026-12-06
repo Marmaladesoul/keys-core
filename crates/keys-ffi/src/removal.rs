@@ -136,7 +136,7 @@ fn own_enrolment(
 }
 
 /// The document a write ticket is for: a client's ticket parser.
-fn write_document(ticket: &[u8]) -> Option<[u8; DOC_ID_BYTES]> {
+pub(crate) fn write_document(ticket: &[u8]) -> Option<[u8; DOC_ID_BYTES]> {
     keys_iroh_sync::write_ticket_document(ticket)
 }
 
@@ -224,6 +224,16 @@ pub struct FleetSuccession {
 impl FleetSuccession {
     pub(crate) fn new(view: FleetView, key: Arc<FleetKey>) -> Arc<Self> {
         Arc::new(Self { view, key })
+    }
+
+    /// The read.
+    pub(crate) fn view(&self) -> &FleetView {
+        &self.view
+    }
+
+    /// The fleet key the document was read with.
+    pub(crate) fn key(&self) -> &Arc<FleetKey> {
+        &self.key
     }
 
     /// `me`'s enrolment, if it is a current device in this read.
@@ -1055,6 +1065,13 @@ impl FleetRemovalPlan {
 pub struct FleetLostOrStolenPlan {
     plan: LostOrStolenPlan,
     writes: PlannedWrites,
+}
+
+impl FleetLostOrStolenPlan {
+    /// The plan.
+    pub(crate) fn plan(&self) -> &LostOrStolenPlan {
+        &self.plan
+    }
 }
 
 #[uniffi::export]

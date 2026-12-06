@@ -1,6 +1,7 @@
 use keys_pairing::{DeviceKeys, FleetKey};
 
 use super::*;
+use crate::fleet::record::VAULT_ID_BYTES;
 use crate::fleet::replacement::ReplacementSigner;
 use crate::test_support::usable_ed25519;
 use crate::{DeviceEnrolment, EnrolmentRequest};
@@ -25,10 +26,28 @@ fn account() -> Account {
     }
 }
 
-fn vault(id: u8, contents: &[u8]) -> BackupVault {
+/// A local vault with a keyfile and a password.
+fn vault(id: u8, kdbx: &[u8]) -> BackupVault {
     BackupVault {
         id: [id; VAULT_ID_BYTES],
-        contents: Zeroizing::new(contents.to_vec()),
+        name: format!("Vault {id}"),
+        kind: VaultKind::Local,
+        kdbx: Zeroizing::new(kdbx.to_vec()),
+        keyfile: Some(Zeroizing::new(vec![id; 32])),
+        password: Some(Zeroizing::new(format!("password {id}"))),
+    }
+}
+
+const FLEET_TICKET: &[u8] = b"docaaafleetticket";
+
+fn fleet_account() -> BackupAccount {
+    BackupAccount {
+        fleet_doc: OLD_DOC,
+        fleet_epoch: 3,
+        fleet_key: FleetKey::from_stored(&FleetKey::generate().expect("rng").to_stored())
+            .expect("reads"),
+        fleet_ticket: Zeroizing::new(FLEET_TICKET.to_vec()),
+        people: PeopleSecrets::default(),
     }
 }
 
@@ -43,7 +62,12 @@ fn writer<'a>(keys: &'a AccountKeys, record: &'a BackupKeyRecord) -> BackupWrite
 }
 
 fn sealed(account: &Account, vaults: &[BackupVault]) -> Vec<u8> {
-    seal(&writer(&account.keys, &account.record), vaults).expect("seals")
+    seal(
+        &writer(&account.keys, &account.record),
+        &fleet_account(),
+        vaults,
+    )
+    .expect("seals")
 }
 
 /// The account's keys replaced, signed by `signer`, from `old`.
@@ -97,7 +121,7 @@ fn a_backup_opens_with_the_recovery_code_and_gives_back_every_vault() {
     let vaults: Vec<(VaultId, &[u8])> = opened
         .vaults
         .iter()
-        .map(|v| (v.id, v.contents.as_slice()))
+        .map(|v| (v.id, v.kdbx.as_slice()))
         .collect();
     assert_eq!(
         vaults,
@@ -124,7 +148,7 @@ fn a_payload_of_exactly_whole_chunks_ends_on_a_full_last_chunk() {
     assert_eq!(file.len(), HEADER_BYTES + 2 * SEALED_CHUNK_BYTES);
     assert_eq!(
         open(&file, &a.recovery).expect("opens").vaults[0]
-            .contents
+            .kdbx
             .as_slice(),
         &contents[..]
     );
@@ -255,12 +279,13 @@ fn a_writer_the_recovery_key_doesnt_vouch_for_is_refused() {
     let unlinked = a.keys.replaced().expect("rng");
     let unlinked_writer = writer(&unlinked, &a.record);
     assert_eq!(
-        seal(&unlinked_writer, &[vault(1, b"forged")]).err(),
+        seal(&unlinked_writer, &fleet_account(), &[vault(1, b"forged")]).err(),
         Some(SealError::WriterNotVouched)
     );
     // Sealed regardless, as a holder of the backup public key could: the
     // code opens it, and refuses it.
-    let forged = seal_payload(&unlinked_writer, &[vault(1, b"forged")]).expect("seals");
+    let forged =
+        seal_payload(&unlinked_writer, &fleet_account(), &[vault(1, b"forged")]).expect("seals");
     assert_eq!(
         open(&forged, &a.recovery).err(),
         Some(OpenError::WriterNotVouched)
@@ -273,7 +298,12 @@ fn a_writer_the_recovery_key_doesnt_vouch_for_is_refused() {
     let mut mixed = BackupKeyRecord::set_up(&b.recovery, &b.keys, None).expect("set up");
     mixed.binding = *a.record.binding();
     assert!(!mixed.vouches_for(&b.keys));
-    let forged = seal_payload(&writer(&b.keys, &mixed), &[vault(1, b"forged")]).expect("seals");
+    let forged = seal_payload(
+        &writer(&b.keys, &mixed),
+        &fleet_account(),
+        &[vault(1, b"forged")],
+    )
+    .expect("seals");
     assert_eq!(
         open(&forged, &a.recovery).err(),
         Some(OpenError::WriterNotVouched)
@@ -293,7 +323,12 @@ fn the_chain_carries_the_writer_through_replacements() {
     assert!(record.vouches_for(&after));
     assert!(!record.vouches_for(&a.keys));
     assert!(!a.record.vouches_for(&after));
-    let file = seal(&writer(&after, &record), &[vault(1, b"after")]).expect("seals");
+    let file = seal(
+        &writer(&after, &record),
+        &fleet_account(),
+        &[vault(1, b"after")],
+    )
+    .expect("seals");
     let genuine = open(&file, &a.recovery).expect("opens");
     assert_eq!((genuine.chain.links, genuine.chain.recovery_links), (1, 1));
     assert_eq!(genuine.chain.generation, 1);
@@ -304,7 +339,7 @@ fn the_chain_carries_the_writer_through_replacements() {
     let mut late = writer(&a.keys, &a.record);
     late.written_at = u64::MAX;
     let stale = open(
-        &seal(&late, &[vault(1, b"stale")]).expect("seals"),
+        &seal(&late, &fleet_account(), &[vault(1, b"stale")]).expect("seals"),
         &a.recovery,
     )
     .expect("opens");
@@ -320,7 +355,12 @@ fn the_chain_carries_the_writer_through_replacements() {
         .record
         .with_replacement(&by_key, &recovery)
         .expect("extends");
-    let file = seal(&writer(&thief, &unvouched_record), &[vault(1, b"x")]).expect("seals");
+    let file = seal(
+        &writer(&thief, &unvouched_record),
+        &fleet_account(),
+        &[vault(1, b"x")],
+    )
+    .expect("seals");
     let unvouched = open(&file, &a.recovery).expect("opens");
     assert!(!unvouched.vouched_by_code());
     assert_eq!(unvouched.chain.generation, 0);
@@ -392,7 +432,7 @@ fn a_record_set_up_again_outranks_every_file_under_the_one_before() {
     let mut late = writer(&a.keys, &a.record);
     late.written_at = u64::MAX;
     let lost = open(
-        &seal(&late, &[vault(1, b"lost")]).expect("seals"),
+        &seal(&late, &fleet_account(), &[vault(1, b"lost")]).expect("seals"),
         &a.recovery,
     )
     .expect("opens");
@@ -407,7 +447,12 @@ fn a_record_set_up_again_outranks_every_file_under_the_one_before() {
     assert_eq!(again.binding().generation(), 2);
     assert!(again.vouches_for(&after));
     let genuine = open(
-        &seal(&writer(&after, &again), &[vault(1, b"new")]).expect("seals"),
+        &seal(
+            &writer(&after, &again),
+            &fleet_account(),
+            &[vault(1, b"new")],
+        )
+        .expect("seals"),
         &a.recovery,
     )
     .expect("opens");
@@ -474,6 +519,7 @@ fn a_backup_is_written_only_as_a_well_formed_one() {
     assert_eq!(
         seal(
             &writer(&a.keys, &a.record),
+            &fleet_account(),
             &[vault(1, b"a"), vault(1, b"b")]
         )
         .err(),
@@ -481,8 +527,186 @@ fn a_backup_is_written_only_as_a_well_formed_one() {
     );
     let mut nameless = writer(&a.keys, &a.record);
     nameless.device_name = "";
-    assert_eq!(seal(&nameless, &[]).err(), Some(SealError::Invalid));
+    assert_eq!(
+        seal(&nameless, &fleet_account(), &[]).err(),
+        Some(SealError::Invalid)
+    );
     let mut unsanitised = writer(&a.keys, &a.record);
     unsanitised.device_name = "Mac\u{202e}Book";
-    assert_eq!(seal(&unsanitised, &[]).err(), Some(SealError::Invalid));
+    assert_eq!(
+        seal(&unsanitised, &fleet_account(), &[]).err(),
+        Some(SealError::Invalid)
+    );
+    let w = writer(&a.keys, &a.record);
+    let mut badly_named = vault(1, b"a");
+    badly_named.name = "Per\u{202e}sonal".to_owned();
+    assert_eq!(
+        seal(&w, &fleet_account(), &[badly_named]).err(),
+        Some(SealError::Invalid)
+    );
+    let mut no_keyfile = vault(1, b"a");
+    no_keyfile.kind = VaultKind::Synced { epoch: 1 };
+    no_keyfile.keyfile = None;
+    assert_eq!(
+        seal(&w, &fleet_account(), &[no_keyfile]).err(),
+        Some(SealError::Invalid)
+    );
+    let mut not_a_ticket = fleet_account();
+    not_a_ticket.fleet_ticket = Zeroizing::new(b"not a ticket".to_vec());
+    assert_eq!(seal(&w, &not_a_ticket, &[]).err(), Some(SealError::Invalid));
+}
+
+#[test]
+fn a_backup_gives_back_each_vault_as_it_was_and_the_account_section() {
+    let a = account();
+    let mut synced = vault(1, b"synced kdbx");
+    synced.kind = VaultKind::Synced { epoch: 7 };
+    let mut bare = vault(2, b"local kdbx");
+    bare.keyfile = None;
+    bare.password = None;
+    let account_in = fleet_account();
+    let file = seal(&writer(&a.keys, &a.record), &account_in, &[synced, bare]).expect("seals");
+    let opened = open(&file, &a.recovery).expect("opens");
+    let [synced, bare] = &opened.vaults[..] else {
+        panic!("two vaults");
+    };
+    assert_eq!(synced.name, "Vault 1");
+    assert_eq!(synced.kind, VaultKind::Synced { epoch: 7 });
+    assert_eq!(synced.kdbx.as_slice(), b"synced kdbx");
+    assert_eq!(
+        synced.keyfile.as_deref().map(Vec::as_slice),
+        Some(&[1u8; 32][..])
+    );
+    assert_eq!(
+        synced.password.as_deref().map(String::as_str),
+        Some("password 1")
+    );
+    assert_eq!(bare.kind, VaultKind::Local);
+    assert!(bare.keyfile.is_none() && bare.password.is_none());
+    let account = &opened.account;
+    assert_eq!(account.fleet_doc, OLD_DOC);
+    assert_eq!(account.fleet_epoch, 3);
+    assert_eq!(
+        account.fleet_key.to_stored(),
+        account_in.fleet_key.to_stored()
+    );
+    assert_eq!(account.fleet_ticket.as_slice(), FLEET_TICKET);
+    assert_eq!(account.people, PeopleSecrets::default());
+}
+
+fn indexed(id: u8, epoch: u64) -> crate::fleet::FleetVault {
+    crate::fleet::FleetVault {
+        vault_id: [id; VAULT_ID_BYTES],
+        epoch,
+        doc_id: NEW_DOC,
+        moved_from: None,
+        look: None,
+        holdings: Vec::new(),
+        members: Vec::new(),
+        sealed_ahead: Vec::new(),
+        carried: Vec::new(),
+        switches: Vec::new(),
+    }
+}
+
+fn on_device(id: u8, origin: VaultOrigin) -> DeviceVault {
+    let vault = vault(id, b"kdbx");
+    DeviceVault {
+        id: vault.id,
+        name: vault.name.clone(),
+        origin,
+        kdbx: vault.kdbx.clone(),
+        keyfile: vault.keyfile.clone(),
+        password: vault.password.clone(),
+    }
+}
+
+#[test]
+fn a_snapshot_holds_the_users_own_vaults_and_none_shared_in() {
+    let index = [indexed(1, 4), indexed(3, 2)];
+    let vaults = vec![
+        on_device(1, VaultOrigin::Own(VaultKind::Synced { epoch: 4 })),
+        on_device(2, VaultOrigin::Own(VaultKind::Local)),
+        on_device(4, VaultOrigin::SharedIn),
+    ];
+    // A device that hasn't taken up a re-key yet writes the epoch it holds.
+    let mut behind = on_device(5, VaultOrigin::Own(VaultKind::Synced { epoch: 1 }));
+    behind.id = [3; VAULT_ID_BYTES];
+    let mut all = vaults;
+    all.push(behind);
+    let own = snapshot(&index, all).expect("takes");
+    let ids: Vec<(VaultId, VaultKind)> = own.iter().map(|v| (v.id, v.kind)).collect();
+    assert_eq!(
+        ids,
+        [
+            ([1; VAULT_ID_BYTES], VaultKind::Synced { epoch: 4 }),
+            ([2; VAULT_ID_BYTES], VaultKind::Local),
+            ([3; VAULT_ID_BYTES], VaultKind::Synced { epoch: 1 }),
+        ]
+    );
+}
+
+#[test]
+fn a_snapshot_refuses_a_synced_vault_it_cannot_vouch_for() {
+    let index = [indexed(1, 4)];
+    let synced = |id, epoch| on_device(id, VaultOrigin::Own(VaultKind::Synced { epoch }));
+    assert_eq!(
+        snapshot(&index, vec![synced(2, 1)]).err(),
+        Some(SnapshotRefused::NotIndexed([2; VAULT_ID_BYTES]))
+    );
+    assert_eq!(
+        snapshot(&index, vec![synced(1, 5)]).err(),
+        Some(SnapshotRefused::AheadOfIndex([1; VAULT_ID_BYTES]))
+    );
+    let mut no_keyfile = synced(1, 4);
+    no_keyfile.keyfile = None;
+    assert_eq!(
+        snapshot(&index, vec![no_keyfile]).err(),
+        Some(SnapshotRefused::NoKeyfile([1; VAULT_ID_BYTES]))
+    );
+    // A local vault needs no index entry, keyfile or password.
+    let mut local = on_device(2, VaultOrigin::Own(VaultKind::Local));
+    local.keyfile = None;
+    local.password = None;
+    assert_eq!(snapshot(&[], vec![local]).expect("takes").len(), 1);
+}
+
+#[test]
+fn a_record_carried_past_a_replacement_vouches_for_the_new_keys_and_again_is_the_same() {
+    let a = account();
+    let recovery = a.keys.recovery_public_key();
+    for signer in [
+        ReplacementSigner::Recovery(&a.recovery),
+        ReplacementSigner::AccountKey(&a.keys),
+    ] {
+        let (new, replacement) = replace(&a.keys, signer);
+        let carried = a
+            .record
+            .carried_past(&replacement, &recovery)
+            .expect("carries");
+        assert!(carried.vouches_for(&new) && !carried.vouches_for(&a.keys));
+        assert_eq!(
+            carried
+                .carried_past(&replacement, &recovery)
+                .expect("carries"),
+            carried
+        );
+        // The file a device writes under it opens, its writer the new keys.
+        let file = seal(
+            &writer(&new, &carried),
+            &fleet_account(),
+            &[vault(1, b"after")],
+        )
+        .expect("seals");
+        assert_eq!(
+            open(&file, &a.recovery).expect("opens").chain.writer,
+            new.identity_public_key()
+        );
+        // A replacement from keys the record doesn't end at isn't carried.
+        let (_, stray) = replace(&new, ReplacementSigner::AccountKey(&new));
+        assert_eq!(
+            a.record.carried_past(&stray, &recovery).err(),
+            Some(BackupKeyError::NotVouched)
+        );
+    }
 }

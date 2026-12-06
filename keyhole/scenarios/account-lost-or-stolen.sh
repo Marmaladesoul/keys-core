@@ -29,7 +29,17 @@
 #
 # Then without the recovery code: the old identity key signs the
 # replacement, and Bob and Dave follow it and take the new keys up as
-# before. (That the lost device can race it, and the recovery code then
+# before.
+#
+# Backups keep being written throughout: the device running Lost or Stolen
+# carries its backup key past the replacement, and every device that
+# follows does too, locked or not. So each remaining device writes a backup
+# after it, in a fresh process, that the recovery code opens: at the
+# generation the recovery-signed replacement raised, its synced vault at the
+# re-keyed epoch with the new keyfile, its writer vouched for by the code;
+# and the lost device's file, dated far ahead, ranks below them. Without the
+# code the replacement raises no generation, and the backup says its writer
+# isn't vouched for by the code. (That the lost device can race it, and the recovery code then
 # outranks both, is the plan's unit tests' and the ProVerif model's.)
 
 set -euo pipefail
@@ -37,6 +47,32 @@ source "$(dirname "$0")/account-common.inc"
 
 KEYFILE="$WORK/shared.key"
 head -c 100 /dev/urandom >"$KEYFILE"
+
+# A local vault every device backs up beside the fixture's synced ones; its
+# bytes are opaque to the backup.
+NOTES="$WORK/notes"
+printf 'a kdbx' >"$NOTES.kdbx"
+head -c 32 /dev/urandom >"$NOTES.keyfile"
+printf 'notes password' >"$NOTES.password"
+
+# backed_up <label> <who> <generation> <vouched> [backup-write flags...]:
+# <who>'s device writes a backup in a fresh process, with `notes` and its
+# `shared` (the keyfile it holds), and the code opens it at <generation>.
+backed_up() {
+    local label="$1" who="$2" generation="$3" vouched="$4" file
+    shift 4
+    file="$WORK/$label-$who.keysbackup"
+    run backup-write "$ROOM/$who" "$file" --device-name "$who" "$@" \
+        --vault "notes=$NOTES.kdbx:$NOTES.keyfile:$NOTES.password" \
+        --synced "shared=$NOTES.kdbx:$ROOM/$who/vault-shared.keyfile:$NOTES.password"
+    expect "backup: written"
+    run backup-restore "$file" "$ROOM/recovery-code" "$WORK/$label-restored-$who"
+    expect "backup: opened"
+    expect "backup generation $generation"
+    expect "backup vouched-by-code $vouched"
+    cmp -s "$WORK/$label-restored-$who/shared.keyfile" "$ROOM/$who/vault-shared.keyfile" \
+        || { echo "FAIL: $who's backup holds another keyfile for shared than it does"; exit 1; }
+}
 
 # lost <label> code|nocode <follower[:flags]>...: Alice runs Lost or Stolen
 # with the recovery code or without it, keeping the followers, while each
@@ -169,6 +205,27 @@ for who in bob dave; do
 done
 cmp -s "$ROOM/alice/account.keys" "$ROOM/carol/account.keys" \
     && { echo "FAIL: the lost device holds the new account keys"; exit 1; }
+
+# The backup key followed the replacement on every remaining device, Dave's
+# while he was locked; each writes a backup at generation 1, and the
+# re-keyed vault goes in at its new epoch with the keyfile that opens it.
+for who in alice bob dave; do
+    out honest "$who"
+    expect "$who: backup-key carried"
+    backed_up honest "$who" 1 yes
+    expect "vault shared restored synced epoch=2 keyfile=yes password=yes"
+    expect "vault notes restored local keyfile=yes password=yes"
+    expect "backup account fleet-epoch 1"
+    expect "backup account ticket-for-fleet-doc yes"
+done
+# The lost device still holds the old backup key and keys, and dates its
+# file far ahead: it opens, at the old generation, and ranks below.
+out honest carol
+refute_re "backup-key carried"
+backed_up honest carol 0 yes --written-at 4102444800
+expect "vault shared restored synced epoch=1 keyfile=yes password=yes"
+run backup-choose "$ROOM/recovery-code" "$WORK/honest-carol.keysbackup" "$WORK/honest-bob.keysbackup"
+expect "backup choose preferred $WORK/honest-bob.keysbackup"
 echo "ok: honest"
 
 # ─── thief first ────────────────────────────────────────────────────────────
@@ -228,6 +285,13 @@ done
 carol_removed nocode account-key
 cmp -s "$ROOM/alice/account.keys" "$ROOM/bob/account.keys" \
     || { echo "FAIL: Bob holds other account keys than Alice's"; exit 1; }
+# Without the code the replacement raises no generation, and the backup
+# says its writer's link wasn't signed by the code.
+for who in alice bob dave; do
+    out nocode "$who"
+    expect "$who: backup-key carried"
+    backed_up nocode "$who" 0 no
+done
 echo "ok: without the recovery code"
 
-echo "PASS: Lost or Stolen replaces the account's identity and encryption keys under the recovery code; every vault the lost device may hold and every vault the device running it holds is re-keyed; the remaining devices follow the recovery-signed replacement to a new fleet document read as the new identity's, locked or not, and take the new account keys up once unlocked, across a close and reopen; the lost device is removed and can't follow; devices a thief tombstoned with the old identity key first are reinstated by the replacement that names them, which without the recovery code is refused; and without the code the old identity key signs a replacement the remaining devices follow just the same"
+echo "PASS: Lost or Stolen replaces the account's identity and encryption keys under the recovery code; every vault the lost device may hold and every vault the device running it holds is re-keyed; the remaining devices follow the recovery-signed replacement to a new fleet document read as the new identity's, locked or not, and take the new account keys up once unlocked, across a close and reopen; the lost device is removed and can't follow; devices a thief tombstoned with the old identity key first are reinstated by the replacement that names them, which without the recovery code is refused; and without the code the old identity key signs a replacement the remaining devices follow just the same; and every remaining device's backup key follows the replacement, so each keeps writing backups the code opens, ranked above the lost device's"

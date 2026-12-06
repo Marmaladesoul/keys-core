@@ -4,24 +4,27 @@
 //! - `backup-setup`: the backup key of an account made without one, or set
 //!   up again over the one the directory holds, from its recovery code
 //!   typed once.
-//! - `backup-write`: a backup of vault files and their keyfiles, sealed by
-//!   the device in the directory.
+//! - `backup-write`: a backup of the device's vaults, each with its file,
+//!   keyfile and password, written by the device in the directory from its
+//!   stored fleet: the user's own vaults go in, a vault shared in by a
+//!   Person is left out, and the account section goes beside them.
 //! - `backup-restore`: a backup opened with the recovery code alone, its
-//!   vaults and keyfiles written into a fresh directory.
+//!   vaults (file, keyfile, password) and account section written into a
+//!   fresh directory.
 //! - `backup-choose`: which of several backups to restore.
 //! - `backup-forge-writer`: a backup sealed to the account's backup key but
 //!   signed by account keys its record doesn't vouch for. A hostile file,
 //!   not a client capability, so it goes around the seam.
 //!
-//! A vault's contents are opaque to the format: keyhole puts in its own
-//! stand-in, the vault's name, its `.kdbx` bytes and its keyfile's bytes,
-//! each with a 4-byte length. Its vault id is the name's bytes, zero-padded
-//! to 16 (so names are at most 16 bytes, and distinct). What a client puts
-//! in a vault's contents is a decision of its own.
+//! A vault is given as `name=kdbx:keyfile:password-file`. A local vault's,
+//! and a shared-in vault's, id is the name's bytes, zero-padded to 16 (so
+//! names are at most 16 bytes, and distinct); a synced vault is one of
+//! keyhole's fixture vaults, by name, at the epoch the account's index
+//! holds it.
 //!
 //! Output is one `what: detail` line per fact; a refusal is a
-//! `refused: <what> <reason>` line and still exits 0. Codes, keyfiles and
-//! vault bytes are never printed.
+//! `refused: <what> <reason>` line and still exits 0. Codes, keyfiles,
+//! passwords and vault bytes are never printed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,30 +32,46 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use keys_ffi::keys_iroh_sync::write_ticket_document;
 use keys_ffi::{
     BACKUP_HEADER_BYTES, BACKUP_SEALED_CHUNK_BYTES, BackupChoice, BackupFfiError, BackupKey,
-    BackupVaultContents, DeviceSyncKeys, PairingAccountKeys, PairingRecoverySecret,
-    RecoveryCodeCheck, choose_backup, open_backup, read_recovery_code, seal_backup,
-    set_up_backup_key, set_up_backup_key_again,
+    BackupVaultInput, BackupVaultKind, BackupVaultOrigin, FleetReadResult, PairingAccountKeys,
+    PairingRecoverySecret, RecoveryCodeCheck, choose_backup, open_backup, read_recovery_code,
+    set_up_backup_key, set_up_backup_key_again, write_backup,
 };
 
-use crate::account::{ACCOUNT_FILE, DEVICE_SYNC_FILE, describe_check, read, write_secret};
-use crate::account_pair::write_whole;
-use crate::pairing::kebab;
+use crate::account::{ACCOUNT_FILE, describe_check, read, write_secret};
+use crate::account_pair::{Device, FLEET_DOC_FILE, FLEET_KEY_FILE, Fleet, write_whole};
+use crate::pairing::{hex, kebab};
 
 /// The backup key's file in a device directory, beside the account's keys.
 pub(crate) const BACKUP_KEY_FILE: &str = "backup.key";
 /// Length of a vault id.
 const VAULT_ID_BYTES: usize = 16;
-/// Each of keyhole's stand-in contents fields has a 4-byte length.
-const CONTENTS_LENGTH_BYTES: usize = 4;
+/// What a restore writes beside each vault's `.kdbx`.
+const KEYFILE_EXTENSION: &str = "keyfile";
+const PASSWORD_EXTENSION: &str = "password";
+/// What a restore writes of the account section.
+const RESTORED_FLEET_KEY_FILE: &str = "account.fleet-key";
+const RESTORED_FLEET_DOC_FILE: &str = "account.fleet-doc";
 
-/// One `--vault name=kdbx:keyfile`.
+/// One `name=kdbx:keyfile:password-file`.
 #[derive(Clone)]
 pub struct VaultArg {
     name: String,
     kdbx: PathBuf,
     keyfile: PathBuf,
+    password: PathBuf,
+}
+
+/// The vaults `backup-write` hands over, by where each came from.
+pub struct VaultArgs<'a> {
+    /// The user's own, on this device only.
+    pub local: &'a [VaultArg],
+    /// The user's own, synced: keyhole fixture vaults.
+    pub synced: &'a [VaultArg],
+    /// Shared in by a Person.
+    pub shared_in: &'a [VaultArg],
 }
 
 /// A name keyhole writes as a vault's file stem: 1 to 16 bytes, no `/` or
@@ -68,8 +87,10 @@ impl std::str::FromStr for VaultArg {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        let (name, paths) = text.split_once('=').ok_or("expected name=kdbx:keyfile")?;
-        let (kdbx, keyfile) = paths.rsplit_once(':').ok_or("expected name=kdbx:keyfile")?;
+        const EXPECTED: &str = "expected name=kdbx:keyfile:password-file";
+        let (name, paths) = text.split_once('=').ok_or(EXPECTED)?;
+        let (rest, password) = paths.rsplit_once(':').ok_or(EXPECTED)?;
+        let (kdbx, keyfile) = rest.rsplit_once(':').ok_or(EXPECTED)?;
         if !is_vault_name(name) {
             return Err(format!(
                 "a vault name is 1 to {VAULT_ID_BYTES} bytes, no '/' or NUL, not '.' or '..'"
@@ -79,6 +100,7 @@ impl std::str::FromStr for VaultArg {
             name: name.to_owned(),
             kdbx: kdbx.into(),
             keyfile: keyfile.into(),
+            password: password.into(),
         })
     }
 }
@@ -136,28 +158,40 @@ pub fn setup(dir: &Path, code_file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `backup-write`: seal `vaults` by the device in `dir` into `out`.
-pub fn write(
+/// `backup-write`: the device in `dir` writes a backup of `vaults` into
+/// `out`, from a fresh read of its stored fleet.
+pub async fn write(
     dir: &Path,
     out: &Path,
     device_name: &str,
     written_at: Option<u64>,
-    vaults: &[VaultArg],
+    vaults: &VaultArgs<'_>,
 ) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     let Some(key) = stored(dir)? else {
         println!("refused: backup-key not-set-up");
         return Ok(());
     };
-    match seal_backup(
+    let device = Device::open(dir, "writer").await?;
+    let mut fleet = Fleet::open(dir)?;
+    fleet.open_doc(&device).await?;
+    let read = fleet.read(&device).await?;
+    let ticket = device.node.share_doc(fleet.doc.clone(), true).await?;
+    let given = vault_inputs(&read, vaults)?;
+    let written = write_backup(
         account,
         key,
-        device_id(dir)?,
+        read.succession.clone(),
+        crate::account_removal::accepted_epoch(dir)?,
+        ticket.into_bytes(),
+        device.device_id().to_vec(),
         device_name.to_owned(),
         written_at.map_or_else(now, Ok)?,
-        contents(vaults)?,
-    ) {
-        Ok(file) => written(out, &file, vaults.len()),
+        given,
+    );
+    device.node.shutdown().await?;
+    match written {
+        Ok(file) => self::written(out, &file),
         Err(error) => {
             refused("backup", &error);
             Ok(())
@@ -165,32 +199,48 @@ pub fn write(
     }
 }
 
-/// `backup-forge-writer`: as `backup-write`, but signed by the account's
-/// keys replaced with no link in the record to vouch for them, through
-/// keys-account's adversarial hook rather than the seam.
+/// `backup-forge-writer`: a backup of local `vaults`, sealed to the backup
+/// key of the device in `dir`, but signed by the account's keys replaced
+/// with no link in the record to vouch for them, through keys-account's
+/// adversarial hook rather than the seam.
 pub fn forge_writer(dir: &Path, out: &Path, device_name: &str, vaults: &[VaultArg]) -> Result<()> {
     use keys_account::backup as bk;
     let account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
     let unlinked = account.replaced()?;
     let record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
-    let vaults_in = contents(vaults)?
-        .into_iter()
+    let section = bk::BackupAccount {
+        fleet_doc: unhex32(&String::from_utf8(read(dir, FLEET_DOC_FILE)?)?)?,
+        fleet_epoch: 0,
+        fleet_key: keys_pairing::FleetKey::from_stored(&read(dir, FLEET_KEY_FILE)?)?,
+        fleet_ticket: b"forged".to_vec().into(),
+        people: bk::PeopleSecrets::default(),
+    };
+    let vaults_in = vaults
+        .iter()
         .map(|vault| -> Result<bk::BackupVault> {
+            let input = vault.input(BackupVaultOrigin::Local, local_id(&vault.name))?;
             Ok(bk::BackupVault {
-                id: vault.vault_id.as_slice().try_into()?,
-                contents: vault.contents.into(),
+                id: input.vault_id.as_slice().try_into()?,
+                name: input.name,
+                kind: bk::VaultKind::Local,
+                kdbx: input.kdbx.into(),
+                keyfile: input.keyfile.map(Into::into),
+                password: input.password.map(Into::into),
             })
         })
         .collect::<Result<Vec<_>>>()?;
     let writer = bk::BackupWriter {
         account: &unlinked,
         record: &record,
-        device_id: device_id(dir)?.as_slice().try_into()?,
+        device_id: crate::account_pair::device_public_keys(dir)?
+            .signing
+            .as_slice()
+            .try_into()?,
         device_name,
         written_at: now()?,
     };
-    let file = bk::seal_unvouched(&writer, &vaults_in)?;
-    written(out, &file, vaults.len())
+    let file = bk::seal_unvouched(&writer, &section, &vaults_in)?;
+    written(out, &file)
 }
 
 /// `backup-restore`: open `file` with the code typed into `code_file`, and
@@ -222,25 +272,63 @@ pub fn restore(file: &Path, code_file: &Path, out_dir: &Path) -> Result<()> {
         "backup vouched-by-code {}",
         if opened.vouched_by_code { "yes" } else { "no" }
     );
-    // Every vault is read and checked before anything is written, so a
-    // refusal leaves no half-restored directory. A name is the writer's, a
-    // lost device's included: it must be one keyhole writes, match the
-    // vault's id, and be distinct.
-    let mut restored = Vec::new();
-    for vault in &opened.vaults {
-        let [name, kdbx, keyfile] = split_contents(&vault.contents)?;
-        let name = std::str::from_utf8(name).context("a vault name")?;
-        if !is_vault_name(name) || vault_id(name) != vault.vault_id {
-            bail!("a vault name in the backup isn't one keyhole writes for its id");
+    let account = &opened.account;
+    println!("backup account fleet-epoch {}", account.fleet_epoch);
+    println!(
+        "backup account ticket-for-fleet-doc {}",
+        if write_ticket_document(&account.fleet_ticket)
+            .is_some_and(|doc| doc.as_slice() == account.fleet_doc_id)
+        {
+            "yes"
+        } else {
+            "no"
         }
-        restored.push((name, kdbx, keyfile));
+    );
+    // Every vault is checked before anything is written, so a refusal
+    // leaves no half-restored directory. A name is the writer's, a lost
+    // device's included: it must be one keyhole writes, and distinct.
+    let mut names: Vec<&str> = opened.vaults.iter().map(|v| v.name.as_str()).collect();
+    if names.iter().any(|name| !is_vault_name(name)) {
+        bail!("a vault name in the backup isn't one keyhole writes");
     }
-    // Ids are distinct (the format refuses a repeat), and a name is its id.
+    names.sort_unstable();
+    names.dedup();
+    if names.len() != opened.vaults.len() {
+        bail!("two vaults in the backup share a name");
+    }
     crate::account::make_secret_dir(out_dir)?;
-    for (name, kdbx, keyfile) in restored {
-        write_secret(out_dir, &format!("{name}.kdbx"), kdbx)?;
-        write_secret(out_dir, &format!("{name}.keyfile"), keyfile)?;
-        println!("vault {name} restored");
+    write_secret(
+        out_dir,
+        RESTORED_FLEET_KEY_FILE,
+        &account.fleet_key.stored_form(),
+    )?;
+    write_secret(
+        out_dir,
+        RESTORED_FLEET_DOC_FILE,
+        hex(&account.fleet_doc_id).as_bytes(),
+    )?;
+    for vault in &opened.vaults {
+        let name = &vault.name;
+        write_secret(out_dir, &format!("{name}.kdbx"), &vault.kdbx)?;
+        if let Some(keyfile) = &vault.keyfile {
+            write_secret(out_dir, &format!("{name}.{KEYFILE_EXTENSION}"), keyfile)?;
+        }
+        if let Some(password) = &vault.password {
+            write_secret(
+                out_dir,
+                &format!("{name}.{PASSWORD_EXTENSION}"),
+                password.as_bytes(),
+            )?;
+        }
+        let kind = match vault.kind {
+            BackupVaultKind::Local => "local".to_owned(),
+            BackupVaultKind::Synced { epoch } => format!("synced epoch={epoch}"),
+        };
+        println!(
+            "vault {name} restored {kind} keyfile={} password={}",
+            yes(vault.keyfile.is_some()),
+            yes(vault.password.is_some()),
+        );
     }
     Ok(())
 }
@@ -288,71 +376,82 @@ fn read_code(code_file: &Path) -> Result<String> {
     fs::read_to_string(code_file).with_context(|| format!("reading {}", code_file.display()))
 }
 
-/// This device's id: its signing key.
-fn device_id(dir: &Path) -> Result<Vec<u8>> {
-    Ok(DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?.signing_public_key())
-}
-
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-/// keyhole's stand-in contents for each vault.
-fn contents(vaults: &[VaultArg]) -> Result<Vec<BackupVaultContents>> {
-    vaults
-        .iter()
-        .map(|vault| {
-            let kdbx = fs::read(&vault.kdbx)
-                .with_context(|| format!("reading {}", vault.kdbx.display()))?;
-            let keyfile = fs::read(&vault.keyfile)
-                .with_context(|| format!("reading {}", vault.keyfile.display()))?;
-            let mut contents = Vec::new();
-            for field in [vault.name.as_bytes(), &kdbx, &keyfile] {
-                contents.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
-                contents.extend_from_slice(field);
-            }
-            Ok(BackupVaultContents {
-                vault_id: vault_id(&vault.name),
-                contents,
-            })
+impl VaultArg {
+    /// This vault, read from its files, as `origin` with id `vault_id`.
+    fn input(&self, origin: BackupVaultOrigin, vault_id: Vec<u8>) -> Result<BackupVaultInput> {
+        let read_file = |path: &Path| -> Result<Vec<u8>> {
+            fs::read(path).with_context(|| format!("reading {}", path.display()))
+        };
+        Ok(BackupVaultInput {
+            vault_id,
+            name: self.name.clone(),
+            origin,
+            kdbx: read_file(&self.kdbx)?,
+            keyfile: Some(read_file(&self.keyfile)?),
+            password: Some(String::from_utf8(read_file(&self.password)?)?),
         })
-        .collect()
+    }
 }
 
-/// A vault's id in keyhole: its name's bytes, zero-padded to 16.
-fn vault_id(name: &str) -> Vec<u8> {
+/// What `backup-write` hands over: each vault read from its files, a synced
+/// one as the fixture vault of its name at the epoch `read` indexes it.
+fn vault_inputs(read: &FleetReadResult, vaults: &VaultArgs<'_>) -> Result<Vec<BackupVaultInput>> {
+    let mut inputs = Vec::new();
+    for vault in vaults.local {
+        inputs.push(vault.input(BackupVaultOrigin::Local, local_id(&vault.name))?);
+    }
+    for vault in vaults.shared_in {
+        inputs.push(vault.input(BackupVaultOrigin::SharedIn, local_id(&vault.name))?);
+    }
+    for vault in vaults.synced {
+        let id = crate::account_pair::fixture_vault_id(&vault.name)
+            .or_else(|| crate::account_removal::fixture_vault_id(&vault.name))
+            .with_context(|| format!("no fixture vault named {}", vault.name))?;
+        let epoch = read
+            .vaults
+            .iter()
+            .find(|indexed| indexed.vault_id == id)
+            // One the index lacks is given at its first epoch, for the
+            // write to refuse.
+            .map_or(crate::account_removal::VAULT_FIRST_EPOCH, |indexed| {
+                indexed.epoch
+            });
+        inputs.push(vault.input(BackupVaultOrigin::Synced { epoch }, id.to_vec())?);
+    }
+    Ok(inputs)
+}
+
+/// A local or shared-in vault's id in keyhole: its name's bytes,
+/// zero-padded to 16.
+fn local_id(name: &str) -> Vec<u8> {
     let mut id = name.as_bytes().to_vec();
     id.resize(VAULT_ID_BYTES, 0);
     id
 }
 
-fn split_contents(contents: &[u8]) -> Result<[&[u8]; 3]> {
-    let mut rest = contents;
-    let mut fields = [&[][..]; 3];
-    for field in &mut fields {
-        let Some((length, after)) = rest.split_first_chunk::<CONTENTS_LENGTH_BYTES>() else {
-            bail!("a vault's contents aren't keyhole's");
-        };
-        let length = usize::try_from(u32::from_be_bytes(*length))?;
-        let Some((value, after)) = after.split_at_checked(length) else {
-            bail!("a vault's contents aren't keyhole's");
-        };
-        *field = value;
-        rest = after;
-    }
-    if !rest.is_empty() {
-        bail!("a vault's contents aren't keyhole's");
-    }
-    Ok(fields)
+fn unhex32(text: &str) -> Result<[u8; 32]> {
+    let bytes = crate::account_net::unhex(text.trim())?;
+    bytes
+        .as_slice()
+        .try_into()
+        .context("a document id is 32 bytes")
 }
 
-fn written(out: &Path, file: &[u8], vaults: usize) -> Result<()> {
+fn yes(flag: bool) -> &'static str {
+    if flag { "yes" } else { "no" }
+}
+
+fn written(out: &Path, file: &[u8]) -> Result<()> {
     let (dir, name) = (
         out.parent().context("an output path")?,
         out.file_name().context("an output file name")?,
     );
     write_secret(dir, &name.to_string_lossy(), file)?;
-    println!("backup: written vaults={vaults}");
+    println!("backup: written");
     println!(
         "backup chunks {}",
         (file.len() - BACKUP_HEADER_BYTES).div_ceil(BACKUP_SEALED_CHUNK_BYTES)
@@ -362,6 +461,10 @@ fn written(out: &Path, file: &[u8], vaults: usize) -> Result<()> {
     Ok(())
 }
 
+/// A refusal, by its kind alone: a vault it names is the scenario's to
+/// know, and its id isn't printed.
 fn refused(what: &str, error: &BackupFfiError) {
-    println!("refused: {what} {}", kebab(&format!("{error:?}")));
+    let debug = format!("{error:?}");
+    let kind = debug.split([' ', '(']).next().unwrap_or_default();
+    println!("refused: {what} {}", kebab(kind));
 }

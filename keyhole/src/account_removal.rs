@@ -81,7 +81,27 @@ const VAULTS: [Vault; 3] = [
         members: &[BOB],
     },
 ];
-const VAULT_FIRST_EPOCH: u64 = 1;
+/// A vault's first epoch, as this setup signs it.
+pub(crate) const VAULT_FIRST_EPOCH: u64 = 1;
+
+/// The id of this setup's vault named `name`, if it has one: for
+/// `backup-write`.
+pub(crate) fn fixture_vault_id(name: &str) -> Option<[u8; 16]> {
+    VAULTS
+        .iter()
+        .find(|vault| vault.name == name)
+        .map(|vault| vault.id)
+}
+
+/// The fleet epoch the device in `dir` accepted: 0, the account's first
+/// document's, until it stores one.
+pub(crate) fn accepted_epoch(dir: &Path) -> Result<u64> {
+    if dir.join(FLEET_EPOCH_FILE).exists() {
+        read_epoch(dir)
+    } else {
+        Ok(0)
+    }
+}
 
 /// A device directory's files beyond what `account-pair-*` keeps.
 const FLEET_EPOCH_FILE: &str = "fleet.epoch";
@@ -434,6 +454,7 @@ pub async fn setup(room: &Path, shared_keyfile: &Path, thief: Option<&Thief<'_>>
                 .await?;
         }
         write_secret(&device.dir, ACCOUNT_FILE, &account.keys.stored_form())?;
+        crate::backup::store_new(&device.dir, &account.recovery_secret, account.keys.clone())?;
         names.store(&device.dir)?;
         let enrolment = account.keys.enrol_device(
             device_keys(&device.dir)?,
@@ -971,6 +992,11 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     let old_batch = plan.seal_old_doc(old.last_sequence, now_micros()?)?;
     write_batch(&me, &mut old, old_batch).await?;
     write_whole(dir, ACCOUNT_FILE, &new_account.stored_form())?;
+    if let Some(key) = crate::backup::stored(dir)? {
+        let carried = plan.carry_backup_key(key, new.recovery.clone())?;
+        write_whole(dir, crate::backup::BACKUP_KEY_FILE, &carried.stored_form())?;
+        println!("{who}: backup-key carried");
+    }
     rekeyed_held.store(dir, who)?;
     let mut removed: Vec<&str> = old_read
         .devices
@@ -1216,6 +1242,16 @@ pub async fn follow(
     let identity = match &followed.new_identity {
         Some(identity) => {
             println!("{who}: follows new account keys");
+            // Locked or not: the backup key follows the replacement, and
+            // vouches for the new keys once they are taken up.
+            if let Some(key) = crate::backup::stored(dir)?
+                && let Some(carried) = old_read
+                    .succession
+                    .carry_backup_key(key, old.recovery.clone())?
+            {
+                write_whole(dir, crate::backup::BACKUP_KEY_FILE, &carried.stored_form())?;
+                println!("{who}: backup-key carried");
+            }
             identity.clone()
         }
         None => old.identity.clone(),

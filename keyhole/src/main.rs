@@ -981,9 +981,11 @@ enum Command {
     /// generation past it. Prints `backup-key: set` or
     /// `refused: ...`.
     BackupSetup { dir: PathBuf, code_file: PathBuf },
-    /// Write a disaster-recovery backup of `--vault name=kdbx:keyfile`s,
-    /// sealed by the device stored in `dir`, to `out`. Throwaway vaults
-    /// only.
+    /// Write a disaster-recovery backup to `out`, as the device stored in
+    /// `dir` (with a fleet: `account-fleet-create`, `account-pair-new` or
+    /// `account-removal-setup`) writes one from a fresh read of its fleet:
+    /// the vaults it holds, each `name=kdbx:keyfile:password-file`, and the
+    /// account section. Throwaway vaults only.
     BackupWrite {
         dir: PathBuf,
         out: PathBuf,
@@ -992,8 +994,16 @@ enum Command {
         /// When it says it was written, in Unix seconds; now by default.
         #[arg(long)]
         written_at: Option<u64>,
+        /// One of the user's own vaults, local to this device.
         #[arg(long = "vault")]
         vaults: Vec<backup::VaultArg>,
+        /// One of the user's own vaults, synced: a fixture vault of the
+        /// setup, by name, at the epoch the account's index holds it.
+        #[arg(long = "synced")]
+        synced: Vec<backup::VaultArg>,
+        /// A vault shared in by a Person: left out of the backup.
+        #[arg(long = "shared-in")]
+        shared_in: Vec<backup::VaultArg>,
     },
     /// As `backup-write`, but signed by account keys the backup key's chain
     /// doesn't vouch for: a forged file, for scenarios to show it refused.
@@ -1006,8 +1016,9 @@ enum Command {
         vaults: Vec<backup::VaultArg>,
     },
     /// Open the backup `file` with the recovery code typed into `code_file`
-    /// and write its vaults and keyfiles into `out_dir`, which must not
-    /// exist. Prints what it holds, or `refused: ...`.
+    /// and write its vaults (each `.kdbx`, `.keyfile` and `.password`) and
+    /// its account section's fleet key and document into `out_dir`, which
+    /// must not exist. Prints what it holds, or `refused: ...`.
     BackupRestore {
         file: PathBuf,
         code_file: PathBuf,
@@ -1220,6 +1231,9 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         name: String,
+        /// Make the account without a backup key, as before backups.
+        #[arg(long)]
+        without_backup_key: bool,
     },
     /// Add Device, on the side already in the account: the device kept in
     /// `dir` (made by `account-fleet-create`) finds the new device's
@@ -1603,7 +1617,16 @@ async fn main() -> Result<()> {
             device_name,
             written_at,
             vaults,
-        } => return backup::write(dir, out, device_name, *written_at, vaults),
+            synced,
+            shared_in,
+        } => {
+            let given = backup::VaultArgs {
+                local: vaults,
+                synced,
+                shared_in,
+            };
+            return backup::write(dir, out, device_name, *written_at, &given).await;
+        }
         Command::BackupForgeWriter {
             dir,
             out,
@@ -1691,8 +1714,12 @@ async fn main() -> Result<()> {
         } => return account_vault_secrets::run(*case, vault_keyfile, member_keyfile).await,
         Command::AccountLastCopy { case } => return account_last_copy::run(*case).await,
         Command::AccountPeople { case } => return account_people::run(*case).await,
-        Command::AccountFleetCreate { dir, name } => {
-            return account_pair::fleet_create(dir, name).await;
+        Command::AccountFleetCreate {
+            dir,
+            name,
+            without_backup_key,
+        } => {
+            return account_pair::fleet_create(dir, name, *without_backup_key).await;
         }
         Command::AccountPairTrusted {
             dir,

@@ -33,7 +33,16 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(vaults) = backup::read_vaults(data) {
         let ids: std::collections::BTreeSet<_> = vaults.iter().map(|vault| vault.id).collect();
         assert_eq!(ids.len(), vaults.len(), "a vault id read twice");
+        assert!(
+            vaults.iter().all(|vault| {
+                vault.keyfile.is_some()
+                    || matches!(vault.kind, backup::VaultKind::Local)
+            }),
+            "a synced vault read without its keyfile"
+        );
     }
+    // The account section on its own, likewise.
+    let _ = backup::read_account_section(data);
     // The whole file: the header and code check are what most inputs reach.
     let _ = backup::open(data, &secret);
 });

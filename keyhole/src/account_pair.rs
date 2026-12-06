@@ -129,6 +129,12 @@ const LENGTH_BYTES: usize = 4;
 const VAULT_ID: [u8; 16] = [0x7a; 16];
 const VAULT_FIRST_EPOCH: u64 = 1;
 const VAULT_NAME: &str = "Family";
+
+/// The id of this setup's vault named `name`, if it has one: for
+/// `backup-write`.
+pub(crate) fn fixture_vault_id(name: &str) -> Option<[u8; 16]> {
+    (name == VAULT_NAME).then_some(VAULT_ID)
+}
 const VAULT_ICON: &str = "house";
 const VAULT_COLOUR: u32 = 0x002a_7ab0;
 
@@ -453,7 +459,7 @@ fn ok_word(flag: bool) -> &'static str {
 /// `account-fleet-create`: a fresh account on a fresh device, with its
 /// fleet key and document, and the device's first records: its enrolment,
 /// what it says about itself, its name, and the account's first vault.
-pub async fn fleet_create(dir: &Path, name: &str) -> Result<()> {
+pub async fn fleet_create(dir: &Path, name: &str, without_backup_key: bool) -> Result<()> {
     let device = Device::create(dir, "trusted").await?;
     let account = generate_pairing_account()?;
     write_secret(dir, ACCOUNT_FILE, &account.keys.stored_form())?;
@@ -462,7 +468,9 @@ pub async fn fleet_create(dir: &Path, name: &str) -> Result<()> {
         RECOVERY_CODE_FILE,
         account.recovery_secret.recovery_code().as_bytes(),
     )?;
-    crate::backup::store_new(dir, &account.recovery_secret, account.keys.clone())?;
+    if !without_backup_key {
+        crate::backup::store_new(dir, &account.recovery_secret, account.keys.clone())?;
+    }
     let mut fleet = Fleet {
         identity: account.keys.public_keys().identity,
         recovery: account.keys.public_keys().recovery,
