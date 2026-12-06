@@ -34,11 +34,11 @@ fuzz_target!(|data: &[u8]| {
         let ids: std::collections::BTreeSet<_> = vaults.iter().map(|vault| vault.id).collect();
         assert_eq!(ids.len(), vaults.len(), "a vault id read twice");
         assert!(
-            vaults.iter().all(|vault| {
-                vault.keyfile.is_some()
-                    || matches!(vault.kind, backup::VaultKind::Local)
+            vaults.iter().all(|vault| match &vault.keyfile {
+                Some(keyfile) => !keyfile.is_empty(),
+                None => matches!(vault.kind, backup::VaultKind::Local),
             }),
-            "a synced vault read without its keyfile"
+            "a vault read with an empty keyfile, or a synced one without"
         );
     }
     // The account section on its own, likewise.
