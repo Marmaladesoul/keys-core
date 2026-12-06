@@ -54,11 +54,10 @@
 //!
 //! **The payload**, length-prefixed, big-endian: the payload version, when
 //! it was written (Unix seconds, the writer's clock), the writing device's
-//! id and name, the writer's [`BackupKeyRecord`], then the vaults, each an
-//! id and its contents. What a vault's contents are is the caller's: the
-//! format carries them as opaque bytes. The device id and name are the
-//! writer's claim, not proven: anyone holding the account's keys names
-//! whichever device it likes. The signature is the account
+//! id and name, the writer's [`BackupKeyRecord`], the account section, then
+//! the vaults ([`contents`] has what goes in, and their byte forms). The
+//! device id and name are the writer's claim, not proven: anyone holding
+//! the account's keys names whichever device it likes. The signature is the account
 //! identity key's [`SignedStatement::Backup`] over the header and the
 //! payload's SHA-256.
 
@@ -73,10 +72,21 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::fleet::record::{
-    DeviceId, LENGTH_BYTES, Reader, RecordError, VAULT_ID_BYTES, VaultId, display_name, push_field,
+    DeviceId, LENGTH_BYTES, Reader, RecordError, VaultId, display_name, push_field,
 };
 use crate::fleet::replacement::{AccountReplacement, ReplacementAuthority};
 use crate::statement::MAX_PAYLOAD_BYTES;
+
+pub mod contents;
+
+pub use contents::{
+    BackupAccount, BackupVault, DeviceVault, PeopleSecrets, SnapshotRefused, VaultKind,
+    VaultOrigin, snapshot,
+};
+use contents::{
+    LONG_LENGTH_BYTES, account_len, encode_account, encode_vault, read_account, read_vault,
+    vault_len,
+};
 
 /// The first bytes of every backup.
 pub const MAGIC: &[u8; 8] = b"KEYSBKUP";
@@ -122,8 +132,6 @@ const HPKE_INFO_LABEL: &[u8] = b"keys backup";
 const RECORD_VERSION: u8 = 1;
 /// The version of the fields a writer signs.
 const SIGNED_FIELDS_VERSION: u8 = 1;
-/// A long length prefix and the vault count.
-const LONG_LENGTH_BYTES: usize = 4;
 /// When a payload was written: Unix seconds, a `u64`.
 const WRITTEN_AT_BYTES: usize = 8;
 /// A payload's fixed fields: version, time, device id, the two short
@@ -284,6 +292,56 @@ impl BackupKeyRecord {
             .is_ok_and(|chain| chain.writer == account.identity_public_key())
     }
 
+    /// This record carried past `replacement` of the account's keys: the
+    /// record itself if its chain already holds it, so carrying it again is
+    /// harmless; otherwise `replacement` appended to the longest prefix of
+    /// the chain whose end it is authorised from. A device that carried past
+    /// one replacement and then follows another from the same document that
+    /// outranks it (the old identity key's twin, or a recovery-signed one)
+    /// drops the links it no longer follows. A replacement may drop only
+    /// links of no higher authority than its own (so only a recovery-signed
+    /// one drops a recovery-signed link), and never so as to lower the
+    /// record's generation.
+    ///
+    /// # Errors
+    /// [`BackupKeyError::NotVouched`] if this record isn't `recovery`'s, or
+    /// no prefix of its chain authorises `replacement` as allowed;
+    /// [`BackupKeyError::ChainTooLong`].
+    pub fn carried_past(
+        &self,
+        replacement: &AccountReplacement,
+        recovery: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, BackupKeyError> {
+        let generation = self.chain(recovery)?.generation;
+        if self.chain.contains(replacement) {
+            return Ok(self.clone());
+        }
+        let by_recovery = replacement.authority() == ReplacementAuthority::Recovery;
+        for keep in (0..=self.chain.len()).rev() {
+            let dropping_recovery = self
+                .chain
+                .get(keep)
+                .is_some_and(|dropped| dropped.authority() == ReplacementAuthority::Recovery);
+            if dropping_recovery && !by_recovery {
+                break;
+            }
+            let prefix = Self {
+                binding: self.binding,
+                chain: self.chain[..keep].to_vec(),
+            };
+            let end = prefix.chain(recovery)?.writer;
+            if !replacement.is_authorised(&end, recovery) {
+                continue;
+            }
+            let carried = prefix.with_replacement(replacement, recovery)?;
+            if carried.chain(recovery)?.generation < generation {
+                return Err(BackupKeyError::NotVouched);
+            }
+            return Ok(carried);
+        }
+        Err(BackupKeyError::NotVouched)
+    }
+
     /// The recovery-signed binding.
     #[must_use]
     pub fn binding(&self) -> &BackupKeyBinding {
@@ -354,21 +412,6 @@ impl BackupKeyRecord {
 
 // ─── the file ───────────────────────────────────────────────────────────────
 
-/// One vault in a backup: its id and its contents, which the format carries
-/// as they are. Wiped on drop.
-pub struct BackupVault {
-    pub id: VaultId,
-    pub contents: Zeroizing<Vec<u8>>,
-}
-
-impl std::fmt::Debug for BackupVault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BackupVault")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
-
 /// The device writing a backup.
 #[derive(Clone, Copy)]
 pub struct BackupWriter<'a> {
@@ -391,8 +434,10 @@ pub enum SealError {
     /// never open as the account's.
     #[error("the backup key record doesn't vouch for this account's keys")]
     WriterNotVouched,
-    /// The device name isn't a display name, a vault id is given twice, or
-    /// there are more vaults, or a larger one, than the format counts.
+    /// The device name or a vault's name isn't a display name, a vault id is
+    /// given twice, a synced vault has no keyfile, the account's fleet
+    /// ticket isn't a document ticket, or there are more vaults, or a larger
+    /// one, than the format counts.
     #[error("the backup can't be written as given")]
     Invalid,
     /// See [`BackupSealError`].
@@ -400,17 +445,22 @@ pub enum SealError {
     Seal(#[from] BackupSealError),
 }
 
-/// Seals a backup of `vaults` by `writer`, to the backup key its record
-/// names. Every call is a fresh encapsulation, so two files share nothing
-/// but the key they are sealed to.
+/// Seals a backup of `account`'s section (none before there is an account)
+/// and `vaults` ([`snapshot`] takes them) by `writer`, to the backup key its record names. Every call is a
+/// fresh encapsulation, so two files share nothing but the key they are
+/// sealed to.
 ///
 /// # Errors
 /// [`SealError`].
-pub fn seal(writer: &BackupWriter<'_>, vaults: &[BackupVault]) -> Result<Vec<u8>, SealError> {
+pub fn seal(
+    writer: &BackupWriter<'_>,
+    account: Option<&BackupAccount>,
+    vaults: &[BackupVault],
+) -> Result<Vec<u8>, SealError> {
     if !writer.record.vouches_for(writer.account) {
         return Err(SealError::WriterNotVouched);
     }
-    seal_payload(writer, vaults)
+    seal_payload(writer, account, vaults)
 }
 
 /// Seals a backup without checking its record vouches for the writer: the
@@ -422,13 +472,18 @@ pub fn seal(writer: &BackupWriter<'_>, vaults: &[BackupVault]) -> Result<Vec<u8>
 #[cfg(feature = "adversarial")]
 pub fn seal_unvouched(
     writer: &BackupWriter<'_>,
+    account: Option<&BackupAccount>,
     vaults: &[BackupVault],
 ) -> Result<Vec<u8>, SealError> {
-    seal_payload(writer, vaults)
+    seal_payload(writer, account, vaults)
 }
 
-fn seal_payload(writer: &BackupWriter<'_>, vaults: &[BackupVault]) -> Result<Vec<u8>, SealError> {
-    let payload = encode_payload(writer, vaults)?;
+fn seal_payload(
+    writer: &BackupWriter<'_>,
+    account: Option<&BackupAccount>,
+    vaults: &[BackupVault],
+) -> Result<Vec<u8>, SealError> {
+    let payload = encode_payload(writer, account, vaults)?;
     let binding = writer.record.binding();
     let salt: [u8; CODE_CHECK_SALT_BYTES] =
         keys_pairing::random_id().map_err(|_| BackupSealError::Random)?;
@@ -466,6 +521,7 @@ fn seal_payload(writer: &BackupWriter<'_>, vaults: &[BackupVault]) -> Result<Vec
 
 fn encode_payload(
     writer: &BackupWriter<'_>,
+    account: Option<&BackupAccount>,
     vaults: &[BackupVault],
 ) -> Result<Zeroizing<Vec<u8>>, SealError> {
     let name = display_name(writer.device_name).map_err(|_| SealError::Invalid)?;
@@ -477,13 +533,13 @@ fn encode_payload(
         return Err(SealError::Invalid);
     }
     let count = u32::try_from(vaults.len()).map_err(|_| SealError::Invalid)?;
-    let contents_bytes: usize = vaults.iter().map(|vault| vault.contents.len()).sum();
+    let vaults_bytes: usize = vaults.iter().map(vault_len).sum();
     let mut out = Zeroizing::new(Vec::with_capacity(
         PAYLOAD_FIXED_BYTES
             + name.len()
             + record.len()
-            + vaults.len() * (VAULT_ID_BYTES + LONG_LENGTH_BYTES)
-            + contents_bytes
+            + account_len(account)
+            + vaults_bytes
             + SIGNATURE_BYTES,
     ));
     out.extend_from_slice(&PAYLOAD_VERSION.to_be_bytes());
@@ -491,12 +547,10 @@ fn encode_payload(
     out.extend_from_slice(&writer.device_id);
     push_field(&mut out, name);
     push_field(&mut out, &record);
+    encode_account(&mut out, account).map_err(|_| SealError::Invalid)?;
     out.extend_from_slice(&count.to_be_bytes());
     for vault in vaults {
-        let length = u32::try_from(vault.contents.len()).map_err(|_| SealError::Invalid)?;
-        out.extend_from_slice(&vault.id);
-        out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(&vault.contents);
+        encode_vault(&mut out, vault).map_err(|_| SealError::Invalid)?;
     }
     // Sized exactly, the signature aside, so the plaintext never reallocates
     // and leaves a copy behind.
@@ -590,6 +644,9 @@ pub struct OpenedBackup {
     /// up again over, or carries past its replacement of the account's
     /// keys, so the restored account keeps the generation it had.
     pub record: BackupKeyRecord,
+    /// The account section: what a restore rejoins the account with; none
+    /// if it was written before there was an account.
+    pub account: Option<BackupAccount>,
     pub vaults: Vec<BackupVault>,
 }
 
@@ -686,9 +743,8 @@ fn open_chunks(
     Ok(plaintext)
 }
 
-/// Reads a payload's vault list, the rest of it after the writer's record:
-/// the count, then each id, length and contents, ids distinct, nothing
-/// after. Public for the fuzz target, which can't reach it through a
+/// Reads a payload's vault list, the rest of it after the account section:
+/// the count, then each vault's byte form, ids distinct, nothing after. Public for the fuzz target, which can't reach it through a
 /// payload without a record the fuzz input's recovery key signed.
 ///
 /// # Errors
@@ -701,16 +757,9 @@ pub fn read_vaults(bytes: &[u8]) -> Result<Vec<BackupVault>, OpenError> {
     let mut vaults = Vec::new();
     let mut ids = Vec::new();
     for _ in 0..count {
-        let id: VaultId = reader.array().map_err(malformed)?;
-        let length = u32::from_be_bytes(reader.array().map_err(malformed)?);
-        let contents = reader
-            .take(usize::try_from(length).map_err(|_| OpenError::Malformed)?)
-            .map_err(malformed)?;
-        ids.push(id);
-        vaults.push(BackupVault {
-            id,
-            contents: Zeroizing::new(contents.to_vec()),
-        });
+        let vault = read_vault(&mut reader)?;
+        ids.push(vault.id);
+        vaults.push(vault);
     }
     reader.finish().map_err(malformed)?;
     ids.sort_unstable();
@@ -719,6 +768,22 @@ pub fn read_vaults(bytes: &[u8]) -> Result<Vec<BackupVault>, OpenError> {
         return Err(OpenError::Malformed);
     }
     Ok(vaults)
+}
+
+/// Reads an account section on its own, nothing after it. Public for the
+/// fuzz target, which can't reach it through a payload without a record
+/// the fuzz input's recovery key signed.
+///
+/// # Errors
+/// [`OpenError::Malformed`], [`OpenError::NewerFormat`].
+#[doc(hidden)]
+pub fn read_account_section(bytes: &[u8]) -> Result<Option<BackupAccount>, OpenError> {
+    let mut reader = Reader(bytes);
+    let account = read_account(&mut reader)?;
+    reader
+        .finish()
+        .map_err(|_: RecordError| OpenError::Malformed)?;
+    Ok(account)
 }
 
 /// Reads a payload as [`open`] does once every chunk has opened, its
@@ -754,6 +819,7 @@ fn decode_payload(
     let chain = record
         .chain(recovery)
         .map_err(|_| OpenError::WriterNotVouched)?;
+    let account = read_account(&mut reader)?;
     let vaults = read_vaults(reader.rest())?;
     Ok(OpenedBackup {
         written_at,
@@ -761,6 +827,7 @@ fn decode_payload(
         device_name: device_name.to_owned(),
         chain,
         record,
+        account,
         vaults,
     })
 }

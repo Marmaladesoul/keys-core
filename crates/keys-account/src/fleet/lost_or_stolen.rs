@@ -83,6 +83,9 @@ pub struct NewAccount<'a> {
 pub struct LostOrStolenPlan {
     /// The new document's fleet epoch.
     pub epoch: u64,
+    /// The replacement of the account's keys, as written into the old
+    /// document: what a device carries its backup key record past.
+    pub replacement: AccountReplacement,
     pub old_doc: Vec<FleetRecord>,
     pub new_doc: Vec<FleetRecord>,
 }
@@ -224,7 +227,9 @@ pub fn plan_lost_or_stolen(
             .map(FleetRecord::SuccessorSecrets)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    old_doc.push(FleetRecord::AccountReplacement(Box::new(replacement)));
+    old_doc.push(FleetRecord::AccountReplacement(Box::new(
+        replacement.clone(),
+    )));
     for device in &removed {
         old_doc.push(FleetRecord::Tombstone(Tombstone::sign(by.account, device)?));
     }
@@ -243,6 +248,7 @@ pub fn plan_lost_or_stolen(
     )?;
     Ok(LostOrStolenPlan {
         epoch,
+        replacement,
         old_doc,
         new_doc,
     })

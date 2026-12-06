@@ -6,10 +6,17 @@
 # - A new account's devices hold the backup public key, signed by the
 #   recovery key; an account made without one gets it by typing its code once
 #   (a wrong code is refused before anything is signed).
-# - A backup written from vaults and their keyfiles opens on a fresh store
-#   from the recovery code alone, in a fresh process: each vault and keyfile
-#   comes back byte for byte, and the restored vault opens with its keyfile
-#   and holds what it held. A large vault spans several chunks.
+# - A device writes a backup from every vault it holds, after a fresh read
+#   of the account's fleet document: exactly the user's own vaults go in,
+#   local and synced, each with its keyfile and password, and a vault shared
+#   in by a Person is left out entirely. Beside them goes the account
+#   section: the fleet document, its key and its write ticket.
+# - It opens on a fresh store from the recovery code alone, in a fresh
+#   process: each vault, keyfile and password comes back byte for byte, and
+#   each restored vault opens with its restored keyfile and password and
+#   holds what it held. A large vault spans several chunks.
+# - A synced vault the account's index doesn't have is refused, writing
+#   nothing.
 # - Another account's code, or a mistyped one, is refused before anything is
 #   decrypted.
 # - A file signed by a writer the recovery key's chain doesn't vouch for is
@@ -27,9 +34,11 @@ source "$(dirname "$0")/account-common.inc"
 
 PW="keyhole-backup-master"
 DEV="$WORK/device"
-run account-create "$DEV"
+run account-fleet-create "$DEV" --name MacBook
 expect "backup-key: set"
 CODE="$DEV/recovery-code"
+# The fleet's first vault, 'Family', is synced; the rest are local, but for
+# 'mums', which a Person shares in.
 
 # ── vaults to back up ────────────────────────────────────────────────────────
 VAULTS="$WORK/vaults"
@@ -37,34 +46,50 @@ mkdir -p "$VAULTS"
 KEYHOLE_PASSWORD="$PW" "$KEYHOLE" create "$VAULTS/personal.kdbx" --keyfile "$VAULTS/personal.keyfile" >/dev/null
 KEYHOLE_PASSWORD="$PW" "$KEYHOLE" create-entry "$VAULTS/personal.kdbx" "Bank" \
     --username alice --entry-password "Tr0ub4dor&3" --keyfile "$VAULTS/personal.keyfile" >/dev/null
-KEYHOLE_PASSWORD="$PW" "$KEYHOLE" create "$VAULTS/family.kdbx" --keyfile "$VAULTS/family.keyfile" >/dev/null
-KEYHOLE_PASSWORD="$PW" "$KEYHOLE" create-entry "$VAULTS/family.kdbx" "Streaming" \
+KEYHOLE_PASSWORD="$PW-family" "$KEYHOLE" create "$VAULTS/family.kdbx" --keyfile "$VAULTS/family.keyfile" >/dev/null
+KEYHOLE_PASSWORD="$PW-family" "$KEYHOLE" create-entry "$VAULTS/family.kdbx" "Streaming" \
     --username bob --entry-password "correct horse" --keyfile "$VAULTS/family.keyfile" >/dev/null
+KEYHOLE_PASSWORD="$PW-mums" "$KEYHOLE" create "$VAULTS/mums.kdbx" --keyfile "$VAULTS/mums.keyfile" >/dev/null
+printf '%s' "$PW" >"$VAULTS/personal.password"
+printf '%s' "$PW-family" >"$VAULTS/family.password"
+printf '%s' "$PW-mums" >"$VAULTS/mums.password"
+printf '%s' "$PW-large" >"$VAULTS/large.password"
 # A large vault's worth of bytes, so the file spans more than one chunk. The
 # backup's contents are opaque to the format; it carries them as they are.
 head -c $((3 * 1024 * 1024 / 2)) /dev/urandom >"$VAULTS/large.kdbx"
 head -c 64 /dev/urandom >"$VAULTS/large.keyfile"
 
-digest_of() { # <vault> <keyfile>
+digest_of() { # <vault> <keyfile> <password-file>
     rm -rf "$1.mirror"
-    KEYHOLE_PASSWORD="$PW" "$KEYHOLE" digest "$1" --keyfile "$2" 2>/dev/null
+    KEYHOLE_PASSWORD="$(cat "$3")" "$KEYHOLE" digest "$1" --keyfile "$2" 2>/dev/null
 }
-PERSONAL_DIGEST="$(digest_of "$VAULTS/personal.kdbx" "$VAULTS/personal.keyfile")"
-FAMILY_DIGEST="$(digest_of "$VAULTS/family.kdbx" "$VAULTS/family.keyfile")"
+PERSONAL_DIGEST="$(digest_of "$VAULTS/personal.kdbx" "$VAULTS/personal.keyfile" "$VAULTS/personal.password")"
+FAMILY_DIGEST="$(digest_of "$VAULTS/family.kdbx" "$VAULTS/family.keyfile" "$VAULTS/family.password")"
 [ -n "$PERSONAL_DIGEST" ] && [ -n "$FAMILY_DIGEST" ] || { echo "FAIL(setup): no digests"; exit 1; }
 rm -rf "$VAULTS"/*.mirror
 cp -R "$VAULTS" "$WORK/originals"
 
+# vault_arg <name> [file-stem]: name=kdbx:keyfile:password-file.
+vault_arg() {
+    local stem="${2:-$1}"
+    echo "$1=$VAULTS/$stem.kdbx:$VAULTS/$stem.keyfile:$VAULTS/$stem.password"
+}
+ORIGINAL="$WORK/originals"
+original() { # <name> [file-stem], as vault_arg but from the untouched copies
+    local stem="${2:-$1}"
+    echo "$1=$ORIGINAL/$stem.kdbx:$ORIGINAL/$stem.keyfile:$ORIGINAL/$stem.password"
+}
 VAULT_ARGS=(
-    --vault "personal=$VAULTS/personal.kdbx:$VAULTS/personal.keyfile"
-    --vault "family=$VAULTS/family.kdbx:$VAULTS/family.keyfile"
-    --vault "large=$VAULTS/large.kdbx:$VAULTS/large.keyfile"
+    --vault "$(vault_arg personal)"
+    --synced "$(vault_arg Family family)"
+    --vault "$(vault_arg large)"
+    --shared-in "$(vault_arg mums)"
 )
 
 # ── write ────────────────────────────────────────────────────────────────────
 BACKUP="$WORK/Keys backup – MacBook.keysbackup"
 run backup-write "$DEV" "$BACKUP" --device-name MacBook "${VAULT_ARGS[@]}"
-expect "backup: written vaults=3"
+expect "backup: written"
 CHUNKS="$(field "backup chunks")"
 HEADER="$(field "backup header-bytes")"
 CHUNK="$(field "backup chunk-bytes")"
@@ -82,27 +107,47 @@ expect "backup: opened"
 expect "backup writer-device MacBook"
 expect "backup generation 0"
 expect "backup vouched-by-code yes"
-expect "vault personal restored"
-expect "vault family restored"
-expect "vault large restored"
-for name in personal family large; do
-    cmp -s "$RESTORED/$name.kdbx" "$WORK/originals/$name.kdbx" \
-        || { echo "FAIL: $name.kdbx didn't come back byte for byte"; exit 1; }
-    cmp -s "$RESTORED/$name.keyfile" "$WORK/originals/$name.keyfile" \
-        || { echo "FAIL: $name.keyfile didn't come back byte for byte"; exit 1; }
+expect "vault personal restored local keyfile=yes password=yes"
+expect "vault Family restored synced epoch=1 keyfile=yes password=yes"
+expect "vault large restored local keyfile=yes password=yes"
+refute_re "mums"
+# Exactly the own vaults, each with its keyfile and password, and the
+# account section: nothing of the shared-in vault.
+EXPECTED_FILES="Family.kdbx Family.keyfile Family.password account.fleet-doc account.fleet-key large.kdbx large.keyfile large.password personal.kdbx personal.keyfile personal.password"
+[ "$(ls "$RESTORED" | sort | tr '\n' ' ' | sed 's/ $//')" = "$EXPECTED_FILES" ] \
+    || { echo "FAIL: the restore holds other than the own vaults:"; ls "$RESTORED"; exit 1; }
+for pair in personal:personal Family:family large:large; do
+    name="${pair%%:*}" stem="${pair#*:}"
+    for ext in kdbx keyfile password; do
+        cmp -s "$RESTORED/$name.$ext" "$ORIGINAL/$stem.$ext" \
+            || { echo "FAIL: $name.$ext didn't come back byte for byte"; exit 1; }
+    done
 done
-# The restored vaults open with the restored keyfiles and hold what they held.
-[ "$(digest_of "$RESTORED/personal.kdbx" "$RESTORED/personal.keyfile")" = "$PERSONAL_DIGEST" ] \
+# The restored vaults open with the restored keyfiles and passwords, and
+# hold what they held.
+[ "$(digest_of "$RESTORED/personal.kdbx" "$RESTORED/personal.keyfile" "$RESTORED/personal.password")" = "$PERSONAL_DIGEST" ] \
     || { echo "FAIL: restored 'personal' doesn't open to its contents"; exit 1; }
-[ "$(digest_of "$RESTORED/family.kdbx" "$RESTORED/family.keyfile")" = "$FAMILY_DIGEST" ] \
-    || { echo "FAIL: restored 'family' doesn't open to its contents"; exit 1; }
+[ "$(digest_of "$RESTORED/Family.kdbx" "$RESTORED/Family.keyfile" "$RESTORED/Family.password")" = "$FAMILY_DIGEST" ] \
+    || { echo "FAIL: restored 'Family' doesn't open to its contents"; exit 1; }
+# The account section: the fleet document, its key, and a write ticket for it.
+expect "backup account fleet-epoch 0"
+expect "backup account ticket-for-fleet-doc yes"
+cmp -s "$RESTORED/account.fleet-key" "$DEV/fleet.key" \
+    || { echo "FAIL: the backup's fleet key isn't the account's"; exit 1; }
+[ "$(cat "$RESTORED/account.fleet-doc")" = "$(tr -d '[:space:]' <"$DEV/fleet.doc")" ] \
+    || { echo "FAIL: the backup's fleet document isn't the account's"; exit 1; }
+
+# A synced vault the account doesn't index is refused, writing nothing.
+run backup-write "$DEV" "$WORK/unindexed.keysbackup" --synced "$(original mine personal)"
+expect "refused: backup vault-not-indexed"
+[ ! -e "$WORK/unindexed.keysbackup" ] || { echo "FAIL: a refused backup was written"; exit 1; }
 
 # Restoring refuses to write over what is already there.
 run backup-restore "$BACKUP" "$CODE" "$RESTORED"
 expect "refused: restore-target-exists"
 
 # ── the wrong code ───────────────────────────────────────────────────────────
-run account-create "$WORK/other"
+run account-fleet-create "$WORK/other" --name Other
 run backup-restore "$BACKUP" "$WORK/other/recovery-code" "$WORK/r-other"
 expect "refused: backup wrong-code"
 [ ! -e "$WORK/r-other" ] || { echo "FAIL: a refused restore wrote something"; exit 1; }
@@ -117,9 +162,8 @@ expect "refused: recovery-code typo group=2"
 # Sealed to the right backup key (so the code opens it), but signed by an
 # account identity key that no recovery-signed link leads to.
 FORGED="$WORK/forged.keysbackup"
-run backup-forge-writer "$DEV" "$FORGED" --device-name MacBook \
-    --vault "personal=$WORK/originals/personal.kdbx:$WORK/originals/personal.keyfile"
-expect "backup: written vaults=1"
+run backup-forge-writer "$DEV" "$FORGED" --device-name MacBook --vault "$(original personal)"
+expect "backup: written"
 run backup-restore "$FORGED" "$CODE" "$WORK/r-forged"
 expect "refused: backup writer-not-vouched"
 [ ! -e "$WORK/r-forged" ] || { echo "FAIL: a forged backup wrote something"; exit 1; }
@@ -178,22 +222,20 @@ expect "backup: opened"
 
 # ── an account made before backups: the code typed once sets the key up ─────
 OLD="$WORK/old-device"
-run account-create "$OLD" --without-backup-key
+run account-fleet-create "$OLD" --name Old --without-backup-key
 refute_re "backup-key"
-run backup-write "$OLD" "$WORK/none.keysbackup" \
-    --vault "personal=$WORK/originals/personal.kdbx:$WORK/originals/personal.keyfile"
+run backup-write "$OLD" "$WORK/none.keysbackup" --vault "$(original personal)"
 expect "refused: backup-key not-set-up"
 run backup-setup "$OLD" "$WORK/other/recovery-code"
 expect "refused: recovery-code not-this-account"
 [ ! -e "$OLD/backup.key" ] || { echo "FAIL: a wrong code set a backup key up"; exit 1; }
 run backup-setup "$OLD" "$OLD/recovery-code"
 expect "backup-key: set"
-run backup-write "$OLD" "$WORK/old.keysbackup" \
-    --vault "personal=$WORK/originals/personal.kdbx:$WORK/originals/personal.keyfile"
-expect "backup: written vaults=1"
+run backup-write "$OLD" "$WORK/old.keysbackup" --vault "$(original personal)"
+expect "backup: written"
 run backup-restore "$WORK/old.keysbackup" "$OLD/recovery-code" "$WORK/r-old"
 expect "backup vouched-by-code yes"
-expect "vault personal restored"
+expect "vault personal restored local keyfile=yes password=yes"
 
 # ── a lost device: the code sets the backup key up again ────────────────────
 # The lost device keeps the account's keys and the old backup key, and dates
@@ -202,13 +244,13 @@ expect "vault personal restored"
 LOST="$WORK/lost-device"
 cp -R "$DEV" "$LOST"
 run backup-write "$LOST" "$WORK/lost.keysbackup" --device-name MacBook --written-at 4102444800 \
-    --vault "personal=$WORK/originals/personal.kdbx:$WORK/originals/personal.keyfile"
-expect "backup: written vaults=1"
+    --vault "$(original personal)"
+expect "backup: written"
 run backup-setup "$DEV" "$CODE"
 expect "backup-key: set"
 run backup-write "$DEV" "$WORK/after.keysbackup" --device-name MacBook \
-    --vault "family=$WORK/originals/family.kdbx:$WORK/originals/family.keyfile"
-expect "backup: written vaults=1"
+    --synced "$(original Family family)"
+expect "backup: written"
 run backup-restore "$WORK/after.keysbackup" "$CODE" "$WORK/r-after"
 expect "backup generation 1"
 run backup-restore "$WORK/lost.keysbackup" "$CODE" "$WORK/r-lost"
@@ -220,4 +262,4 @@ expect "backup choose preferred $WORK/after.keysbackup"
 run backup-choose "$CODE" "$WORK/lost.keysbackup" "$BACKUP"
 expect "backup choose preferred $WORK/lost.keysbackup"
 
-echo "PASS: a backup opens from the recovery code alone and gives back every vault and keyfile; wrong codes, unvouched writers, truncation, reordering, tampering and unknown versions are refused whole; the code's generation, not a writer's date, picks which to restore"
+echo "PASS: a backup holds exactly the user's own vaults, each with its keyfile and password, none shared in, and the account section, and opens from the recovery code alone to give them all back; wrong codes, unvouched writers, truncation, reordering, tampering and unknown versions are refused whole; the code's generation, not a writer's date, picks which to restore"

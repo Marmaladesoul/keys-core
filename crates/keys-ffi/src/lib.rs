@@ -49,8 +49,9 @@ pub use account::{
 };
 pub use add_device::{PairingBundleReceived, PairingBundleSent, PairingNewDevice};
 pub use backup::{
-    BackupChoice, BackupFfiError, BackupKey, BackupStanding, BackupVaultContents, OpenedBackup,
-    choose_backup, open_backup, seal_backup, set_up_backup_key, set_up_backup_key_again,
+    BackupAccountSection, BackupChoice, BackupFfiError, BackupKey, BackupStanding, BackupVault,
+    BackupVaultInput, BackupVaultKind, BackupVaultOrigin, OpenedBackup, choose_backup, open_backup,
+    set_up_backup_key, set_up_backup_key_again, write_backup,
 };
 pub use db_key_provider::{VaultDbKeyProvider, VaultDbKeyProviderError};
 pub use engine::{

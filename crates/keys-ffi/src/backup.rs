@@ -13,14 +13,26 @@
 //! The backup public key is device-confidential: keep it out of logs and
 //! never send it to a Person.
 //!
-//! **Sealing** ([`seal_backup`]) takes each vault's contents as opaque bytes
-//! and hands back the whole file: what goes in a vault's contents, and where
-//! the file is written, are the client's. **Opening** ([`open_backup`])
-//! takes the file and the typed code, and refuses the whole file on any
-//! fault; of several that open, [`choose_backup`] says which to restore.
-//! Every typed code handed in is wiped. Vault contents are wiped wherever
-//! core holds them; the copies uniffi makes crossing the boundary, and the
-//! client's own, are the client's to keep short-lived.
+//! **Writing** ([`write_backup`]) is the call a client makes on each
+//! trigger: it hands over every vault the device holds, with its file,
+//! keyfile and password, and the account's latest fleet read; core keeps
+//! the user's own vaults, leaves out every vault shared in by a Person,
+//! checks each synced vault against the account's index, adds the account
+//! section, signs and seals, and hands back the whole file. Where the file
+//! is written, and replacing the last one atomically, are the client's.
+//! **Opening** ([`open_backup`]) takes the file and the typed code, and
+//! refuses the whole file on any fault; of several that open,
+//! [`choose_backup`] says which to restore. Every typed code handed in is
+//! wiped. Vault files, keyfiles, passwords and the fleet's secrets are
+//! wiped wherever core holds them; the copies uniffi makes crossing the
+//! boundary, and the client's own, are the client's to keep short-lived.
+//!
+//! **After Lost or Stolen** the account's keys are replaced, and the backup
+//! key must be carried past the replacement or every later write is
+//! refused as not vouched for: the device that ran it carries its record
+//! past the plan's replacement ([`FleetLostOrStolenPlan::carry_backup_key`]),
+//! and each survivor past the replacement it follows
+//! ([`FleetSuccession::carry_backup_key`]), even while locked.
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
@@ -28,18 +40,19 @@
 use std::sync::Arc;
 
 use keys_account::backup::{
-    self as bk, BackupKeyError, BackupKeyRecord, Choice, OpenError, SealError, Standing,
+    self as bk, BackupKeyError, BackupKeyRecord, Choice, OpenError, SealError, SnapshotRefused,
+    Standing, VaultKind, VaultOrigin,
 };
-use keys_account::fleet::record::VAULT_ID_BYTES;
 use keys_pairing::backup::BackupSealError;
 use zeroize::Zeroizing;
 
 use crate::account::key32;
+use crate::fleet::FleetKey;
 use crate::pairing::{PairingAccountKeys, PairingRecoverySecret};
+use crate::removal::{FleetLostOrStolenPlan, FleetSuccession, write_document};
 
 /// Errors from backup calls. None carries anything of the code.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
 pub enum BackupFfiError {
     /// The typed code isn't a recovery code: check it with
     /// `read_recovery_code` for where.
@@ -57,11 +70,44 @@ pub enum BackupFfiError {
     /// identity key. Nothing was sealed.
     #[error("the backup key isn't vouched for by this account")]
     BackupKeyNotVouched,
-    /// The device name isn't a display name, a vault id is given twice or
-    /// isn't 16 bytes, or a vault is larger than the format counts; or more
-    /// backups to choose between than an index counts.
+    /// The device name or a vault's name isn't a display name, a vault id
+    /// is given twice or isn't 16 bytes, or a vault is larger than the
+    /// format counts; or more backups to choose between than an index
+    /// counts.
     #[error("the backup can't be written as given")]
     Invalid,
+    /// A synced vault the account's index doesn't have: say so, and write
+    /// it as local only if it no longer syncs here.
+    #[error("a synced vault the account doesn't index")]
+    VaultNotIndexed { vault_id: Vec<u8> },
+    /// A synced vault at an epoch past the account's index: the read handed
+    /// in is older than what the device holds. Read again.
+    #[error("a synced vault at an epoch the account hasn't reached")]
+    VaultAheadOfIndex { vault_id: Vec<u8> },
+    /// A synced vault without its keyfile, or any vault with an empty one:
+    /// it would never open from the backup.
+    #[error("a vault without a usable keyfile")]
+    VaultWithoutKeyfile { vault_id: Vec<u8> },
+    /// A vault given as local whose id the account's index has: it would
+    /// come back as a local vault, never re-keyed. Give it as synced, or,
+    /// for a copy that no longer syncs here, an id of its own.
+    #[error("a vault given as local that the account indexes")]
+    VaultIndexedButLocal { vault_id: Vec<u8> },
+    /// The fleet ticket isn't a write ticket for the document the fleet
+    /// read is of.
+    #[error("the fleet ticket isn't the fleet document's")]
+    FleetTicketMismatch,
+    /// The fleet read is of an epoch other than the one the device
+    /// accepted (a read that doesn't know its epoch counts as the account's
+    /// first document's, 0), or of a document the account's keys have been
+    /// replaced from: read the document the device is at.
+    #[error("the fleet read isn't of the epoch this device accepted")]
+    FleetOutOfStep,
+    /// The account's keys weren't replaced in this read or plan as the
+    /// backup key can follow: no replacement here, or one not authorised
+    /// from the keys the backup key's chain ends at.
+    #[error("no replacement of the account's keys the backup key can follow")]
+    NoReplacementToFollow,
     /// A device id or writer identity that isn't 32 bytes.
     #[error("a device id or writer identity must be 32 bytes")]
     InvalidKeyLength,
@@ -109,6 +155,25 @@ impl From<SealError> for BackupFfiError {
             SealError::Invalid | SealError::Seal(BackupSealError::TooLarge) => Self::Invalid,
             SealError::Seal(BackupSealError::Random) => Self::Random,
             SealError::Seal(BackupSealError::UnusableKey) => Self::BackupKeyDamaged,
+        }
+    }
+}
+
+impl From<SnapshotRefused> for BackupFfiError {
+    fn from(refused: SnapshotRefused) -> Self {
+        match refused {
+            SnapshotRefused::NotIndexed(id) => Self::VaultNotIndexed {
+                vault_id: id.to_vec(),
+            },
+            SnapshotRefused::AheadOfIndex(id) => Self::VaultAheadOfIndex {
+                vault_id: id.to_vec(),
+            },
+            SnapshotRefused::NoKeyfile(id) => Self::VaultWithoutKeyfile {
+                vault_id: id.to_vec(),
+            },
+            SnapshotRefused::LocalButIndexed(id) => Self::VaultIndexedButLocal {
+                vault_id: id.to_vec(),
+            },
         }
     }
 }
@@ -164,7 +229,7 @@ impl BackupKey {
     }
 
     /// Whether this is `account`'s backup key, as its current keys stand:
-    /// what [`seal_backup`] checks first.
+    /// what [`write_backup`] checks first.
     #[must_use]
     pub fn vouches_for(&self, account: Arc<PairingAccountKeys>) -> bool {
         self.inner.vouches_for(&account.inner)
@@ -238,49 +303,175 @@ pub fn set_up_backup_key_again(
     )?))
 }
 
-/// One vault in a backup: its 16-byte id and its contents, which the format
-/// carries as they are. The contents are secrets: don't log them.
-#[derive(uniffi::Record)]
-pub struct BackupVaultContents {
-    pub vault_id: Vec<u8>,
-    pub contents: Vec<u8>,
+/// Whether one of the user's own vaults syncs.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupVaultKind {
+    /// On this device only.
+    Local,
+    /// Synced through the account, at this epoch: the one whose keyfile
+    /// goes beside the file.
+    Synced { epoch: u64 },
 }
 
-/// Seals a backup of `vaults`, written by this device (`device_id`, named
-/// `device_name`) at `written_at` (Unix seconds), signed by `account` and
-/// sealed to `backup_key`. Hands back the whole file, for the client to
-/// write in place of the last one.
+impl From<VaultKind> for BackupVaultKind {
+    fn from(kind: VaultKind) -> Self {
+        match kind {
+            VaultKind::Local => Self::Local,
+            VaultKind::Synced { epoch } => Self::Synced { epoch },
+        }
+    }
+}
+
+/// Where a vault this device holds came from.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupVaultOrigin {
+    /// The user's own, on this device only.
+    Local,
+    /// The user's own, synced through the account. A device mid-re-key
+    /// gives the epoch it holds, with that epoch's file and keyfile.
+    Synced { epoch: u64 },
+    /// Shared in by a Person: left out of the backup entirely.
+    SharedIn,
+}
+
+/// A vault this device holds, as [`write_backup`] takes it. The file,
+/// keyfile and password are secrets: don't log them.
+#[derive(uniffi::Record)]
+pub struct BackupVaultInput {
+    /// The vault's 16-byte id: its sync id if it syncs, otherwise any id
+    /// the client keeps for it that no other vault has.
+    pub vault_id: Vec<u8>,
+    /// Its name as the user sees it.
+    pub name: String,
+    pub origin: BackupVaultOrigin,
+    /// The `.kdbx` file's bytes, as they stand at the epoch whose keyfile
+    /// goes beside them.
+    pub kdbx: Vec<u8>,
+    pub keyfile: Option<Vec<u8>>,
+    pub password: Option<String>,
+}
+
+/// One of the user's own vaults, as a backup gives it back. The file,
+/// keyfile and password are secrets: don't log them. The name is the
+/// writer's word: never build a path from it unchecked.
+#[derive(uniffi::Record)]
+pub struct BackupVault {
+    pub vault_id: Vec<u8>,
+    pub name: String,
+    pub kind: BackupVaultKind,
+    pub kdbx: Vec<u8>,
+    pub keyfile: Option<Vec<u8>>,
+    pub password: Option<String>,
+}
+
+/// The account section of a backup: where the account's fleet document is,
+/// and what opens and writes it. Secrets: don't log them.
+#[derive(uniffi::Record)]
+pub struct BackupAccountSection {
+    pub fleet_doc_id: Vec<u8>,
+    /// The fleet epoch the writer had accepted.
+    pub fleet_epoch: u64,
+    pub fleet_key: Arc<FleetKey>,
+    /// The fleet document's write ticket.
+    pub fleet_ticket: Vec<u8>,
+}
+
+/// Writes a backup: the call a client makes on each trigger. From every
+/// vault this device holds (`vaults`), it keeps the user's own, local and
+/// synced, and leaves out each one shared in by a Person; checks every
+/// synced vault against the account's index in `fleet` (the latest read of
+/// the account's fleet document, at the epoch this device accepted,
+/// `accepted_epoch`); adds the account section (the document, the key it
+/// was read with and `fleet_ticket`, its write ticket); and signs it as
+/// this device (`device_id`, named `device_name`) with `account`'s identity
+/// key at `written_at` (Unix seconds), sealed to `backup_key`. Hands back
+/// the whole file, for the client to write in place of the last one.
 ///
 /// # Errors
 /// [`BackupFfiError::BackupKeyNotVouched`] if `backup_key` doesn't vouch
-/// for `account`; [`BackupFfiError::Invalid`] or
+/// for `account` (after Lost or Stolen, until it is carried past the
+/// replacement); [`BackupFfiError::FleetTicketMismatch`],
+/// [`BackupFfiError::FleetOutOfStep`]; a vault refused
+/// ([`BackupFfiError::VaultNotIndexed`],
+/// [`BackupFfiError::VaultAheadOfIndex`],
+/// [`BackupFfiError::VaultWithoutKeyfile`],
+/// [`BackupFfiError::VaultIndexedButLocal`]); [`BackupFfiError::Invalid`] or
 /// [`BackupFfiError::InvalidKeyLength`] for what can't be written;
 /// [`BackupFfiError::Random`].
 #[uniffi::export]
-pub fn seal_backup(
+#[allow(clippy::too_many_arguments)]
+pub fn write_backup(
     account: Arc<PairingAccountKeys>,
     backup_key: Arc<BackupKey>,
+    fleet: Arc<FleetSuccession>,
+    accepted_epoch: u64,
+    fleet_ticket: Vec<u8>,
     device_id: Vec<u8>,
     device_name: String,
     written_at: u64,
-    vaults: Vec<BackupVaultContents>,
+    vaults: Vec<BackupVaultInput>,
 ) -> Result<Vec<u8>, BackupFfiError> {
-    // Every vault's contents behind a wipe before any is checked, so a
-    // refusal leaves none unwiped.
-    let given: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)> = vaults
+    // Every secret behind a wipe before anything is checked, so a refusal
+    // leaves none unwiped.
+    let fleet_ticket = Zeroizing::new(fleet_ticket);
+    let given: Vec<_> = vaults
         .into_iter()
-        .map(|vault| (vault.vault_id, Zeroizing::new(vault.contents)))
+        .map(|vault| {
+            (
+                vault.vault_id,
+                vault.name,
+                vault.origin,
+                Zeroizing::new(vault.kdbx),
+                vault.keyfile.map(Zeroizing::new),
+                vault.password.map(Zeroizing::new),
+            )
+        })
         .collect();
-    let vaults = given
+    let view = fleet.view();
+    if write_document(&fleet_ticket) != Some(view.doc_id) {
+        return Err(BackupFfiError::FleetTicketMismatch);
+    }
+    // A read of the account's first document doesn't know its epoch: 0.
+    // A document the account's current keys were replaced into is one the
+    // account has left, whose key and ticket a lost device may hold.
+    let moved_on = view
+        .replacing
+        .as_ref()
+        .is_some_and(|replacement| replacement.identity() == account.inner.identity_public_key());
+    if view.epoch.unwrap_or(0) != accepted_epoch || moved_on {
+        return Err(BackupFfiError::FleetOutOfStep);
+    }
+    let held = given
         .into_iter()
-        .map(|(id, contents)| {
-            let id: [u8; VAULT_ID_BYTES] = id
-                .as_slice()
-                .try_into()
-                .map_err(|_| BackupFfiError::Invalid)?;
-            Ok(bk::BackupVault { id, contents })
+        .map(|(id, name, origin, kdbx, keyfile, password)| {
+            Ok(bk::DeviceVault {
+                id: id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| BackupFfiError::Invalid)?,
+                name,
+                origin: match origin {
+                    BackupVaultOrigin::Local => VaultOrigin::Own(VaultKind::Local),
+                    BackupVaultOrigin::Synced { epoch } => {
+                        VaultOrigin::Own(VaultKind::Synced { epoch })
+                    }
+                    BackupVaultOrigin::SharedIn => VaultOrigin::SharedIn,
+                },
+                kdbx,
+                keyfile,
+                password,
+            })
         })
         .collect::<Result<Vec<_>, BackupFfiError>>()?;
+    let own = bk::snapshot(&view.vaults, held)?;
+    let section = bk::BackupAccount {
+        fleet_doc: view.doc_id,
+        fleet_epoch: accepted_epoch,
+        fleet_key: keys_pairing::FleetKey::from_stored(&fleet.key().inner().to_stored())
+            .map_err(|_| BackupFfiError::Invalid)?,
+        fleet_ticket,
+        people: bk::PeopleSecrets::default(),
+    };
     let writer = bk::BackupWriter {
         account: &account.inner,
         record: &backup_key.inner,
@@ -288,7 +479,82 @@ pub fn seal_backup(
         device_name: &device_name,
         written_at,
     };
-    Ok(bk::seal(&writer, &vaults)?)
+    Ok(bk::seal(&writer, Some(&section), &own)?)
+}
+
+#[uniffi::export]
+impl FleetLostOrStolenPlan {
+    /// The backup key carried past this plan's replacement of the account's
+    /// keys, under the account's recovery key `account_recovery`: store it
+    /// in place of `previous` with the new account keys. Without it, every
+    /// later backup is refused as not vouched for.
+    ///
+    /// # Errors
+    /// [`BackupFfiError::InvalidKeyLength`];
+    /// [`BackupFfiError::BackupKeyNotVouched`] if `previous` isn't the
+    /// account's under `account_recovery`;
+    /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
+    /// authorised from the keys `previous` ends at;
+    /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
+    pub fn carry_backup_key(
+        &self,
+        previous: Arc<BackupKey>,
+        account_recovery: Vec<u8>,
+    ) -> Result<Arc<BackupKey>, BackupFfiError> {
+        carry(&previous, &self.plan().replacement, &account_recovery)
+    }
+}
+
+#[uniffi::export]
+impl FleetSuccession {
+    /// The backup key carried past the replacement of the account's keys
+    /// this read follows (the one [`crate::fleet::FleetReadResult::replacement`]
+    /// shows), under the account's recovery key `account_recovery`: store
+    /// it in place of `previous` as this device follows that replacement,
+    /// and only then. A device that carried past one replacement and then
+    /// follows another from the same document that outranks it (the old
+    /// identity key's twin, or a recovery-signed one) carries past that one
+    /// instead. Needs no unlock, so a locked device carries it too; it
+    /// vouches for the new keys once they are taken up. Carrying it again is
+    /// harmless. `None`: the account's keys weren't replaced from this
+    /// document.
+    ///
+    /// # Errors
+    /// [`BackupFfiError::InvalidKeyLength`];
+    /// [`BackupFfiError::BackupKeyNotVouched`] if `previous` isn't the
+    /// account's under `account_recovery`;
+    /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
+    /// authorised from the keys `previous` ends at;
+    /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
+    pub fn carry_backup_key(
+        &self,
+        previous: Arc<BackupKey>,
+        account_recovery: Vec<u8>,
+    ) -> Result<Option<Arc<BackupKey>>, BackupFfiError> {
+        self.view()
+            .replacing
+            .as_ref()
+            .map(|replacement| carry(&previous, replacement, &account_recovery))
+            .transpose()
+    }
+}
+
+/// `previous` carried past `replacement`, under `recovery`.
+fn carry(
+    previous: &BackupKey,
+    replacement: &keys_account::fleet::AccountReplacement,
+    recovery: &[u8],
+) -> Result<Arc<BackupKey>, BackupFfiError> {
+    let recovery = key32(recovery).map_err(|_| BackupFfiError::InvalidKeyLength)?;
+    previous.inner.chain(&recovery)?;
+    let carried = previous
+        .inner
+        .carried_past(replacement, &recovery)
+        .map_err(|error| match error {
+            BackupKeyError::NotVouched => BackupFfiError::NoReplacementToFollow,
+            other => other.into(),
+        })?;
+    Ok(BackupKey::wrap(carried))
 }
 
 /// What [`choose_backup`] weighs of a backup that opened.
@@ -362,8 +628,11 @@ pub struct OpenedBackup {
     /// backup that opened, so the restored account outranks every file
     /// written before.
     pub backup_key: Arc<BackupKey>,
-    /// The vaults, as they were sealed. Secrets: don't log them.
-    pub vaults: Vec<BackupVaultContents>,
+    /// The account section: what a restore rejoins the account with. None
+    /// for a backup written before there was an account.
+    pub account: Option<BackupAccountSection>,
+    /// The user's own vaults, as they were written.
+    pub vaults: Vec<BackupVault>,
 }
 
 /// Opens a backup with the typed recovery code, which is wiped. Anything
@@ -376,7 +645,16 @@ pub struct OpenedBackup {
 #[uniffi::export]
 pub fn open_backup(file: Vec<u8>, typed_code: String) -> Result<OpenedBackup, BackupFfiError> {
     let secret = read_code(typed_code)?;
-    let opened = bk::open(&file, &secret)?;
+    let mut opened = bk::open(&file, &secret)?;
+    // The section is the writer's word, a lost device's included: its
+    // ticket must at least be a write ticket for the document it names.
+    if opened
+        .account
+        .as_ref()
+        .is_some_and(|account| write_document(&account.fleet_ticket) != Some(account.fleet_doc))
+    {
+        return Err(BackupFfiError::Malformed);
+    }
     let vouched_by_code = opened.vouched_by_code();
     let standing = opened.standing();
     Ok(OpenedBackup {
@@ -389,13 +667,33 @@ pub fn open_backup(file: Vec<u8>, typed_code: String) -> Result<OpenedBackup, Ba
         device_name: opened.device_name,
         vouched_by_code,
         backup_key: BackupKey::wrap(opened.record),
+        account: opened
+            .account
+            .take()
+            .map(|mut account| BackupAccountSection {
+                fleet_doc_id: account.fleet_doc.to_vec(),
+                fleet_epoch: account.fleet_epoch,
+                fleet_key: FleetKey::wrap(account.fleet_key),
+                // Moved out, not copied, as everything below: no unwiped copy
+                // is left behind.
+                fleet_ticket: std::mem::take(&mut *account.fleet_ticket),
+            }),
         vaults: opened
             .vaults
             .into_iter()
-            .map(|mut vault| BackupVaultContents {
+            .map(|mut vault| BackupVault {
                 vault_id: vault.id.to_vec(),
-                // Moved out, not copied: no unwiped copy is left behind.
-                contents: std::mem::take(&mut *vault.contents),
+                name: std::mem::take(&mut vault.name),
+                kind: vault.kind.into(),
+                kdbx: std::mem::take(&mut *vault.kdbx),
+                keyfile: vault
+                    .keyfile
+                    .as_mut()
+                    .map(|keyfile| std::mem::take(&mut **keyfile)),
+                password: vault
+                    .password
+                    .as_mut()
+                    .map(|password| std::mem::take(&mut **password)),
             })
             .collect(),
     })
