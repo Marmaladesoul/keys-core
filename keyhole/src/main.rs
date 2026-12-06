@@ -1400,8 +1400,14 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         vault: PathBuf,
-        #[arg(long)]
-        peers: PathBuf,
+        /// Where loopback nodes leave their addresses for each other.
+        #[arg(long, required_unless_present = "public_network")]
+        peers: Option<PathBuf>,
+        /// Bind a client's node on the public network (the transport's
+        /// default relays and address lookup) instead of loopback, so the
+        /// other devices can be on other machines.
+        #[arg(long, conflicts_with_all = ["peers", "never_fetch_from"])]
+        public_network: bool,
         #[arg(long, conflicts_with = "join")]
         create: Option<PathBuf>,
         #[arg(long)]
@@ -1459,8 +1465,9 @@ enum Command {
         /// other and types the code it shows.
         #[arg(long, requires = "sheet")]
         dials: bool,
-        /// Remove the device whose directory this is from the account, once
-        /// the fleet lists it.
+        /// Remove this device from the account, once the fleet lists it: its
+        /// directory, or a file holding its id as `keyhole device-id` prints
+        /// it.
         #[arg(long)]
         remove_device: Option<PathBuf>,
         /// With `--remove-device` or `--lost-or-stolen`: re-key the vault
@@ -1477,7 +1484,8 @@ enum Command {
         /// the fleet lists them.
         #[arg(long, conflicts_with = "remove_device")]
         lost_or_stolen: bool,
-        /// With `--lost-or-stolen`: the directory of a device to keep.
+        /// With `--lost-or-stolen`: a device to keep, by its directory or a
+        /// file holding its id.
         #[arg(long, requires = "lost_or_stolen")]
         keep: Vec<PathBuf>,
         /// With `--lost-or-stolen`: the file holding the account's recovery
@@ -1493,13 +1501,14 @@ enum Command {
         /// and the device's, and end the run.
         #[arg(long, conflicts_with_all = ["new_account", "join_account", "fresh", "create", "join", "remove_device", "lost_or_stolen"])]
         forget_account: bool,
-        /// Switch the vault on for the device whose directory this is, once
-        /// the fleet lists it and this device has taken its part.
+        /// Switch the vault on for this device (its directory, or a file
+        /// holding its id), once the fleet lists it and this device has
+        /// taken its part.
         #[arg(long)]
         switch_on: Option<PathBuf>,
-        /// Switch the vault off for the device whose directory this is (a
-        /// switch intent in the fleet document), once the fleet lists it and
-        /// this device has taken its part.
+        /// Switch the vault off for this device (its directory, or a file
+        /// holding its id): a switch intent in the fleet document, once the
+        /// fleet lists it and this device has taken its part.
         #[arg(long)]
         switch_off: Option<PathBuf>,
         /// Take up the vault the account switches on for this device, which
@@ -1531,6 +1540,13 @@ enum Command {
     PairName {
         /// The name as its sender wrote it.
         name: String,
+    },
+    /// Print the id of the device stored in a directory, in hex: what a
+    /// `sync-serve` flag naming another device takes in a file when that
+    /// device's directory is on another machine. Needs no password.
+    DeviceId {
+        /// The device's directory.
+        dir: PathBuf,
     },
 }
 
@@ -1766,6 +1782,13 @@ async fn main() -> Result<()> {
             pairing_net::sanitize_name(name);
             return Ok(());
         }
+        Command::DeviceId { dir } => {
+            println!(
+                "{}",
+                pairing::hex(&account_pair::device_public_keys(dir)?.signing)
+            );
+            return Ok(());
+        }
         _ => {}
     }
     let password = read_password(&cli.password_env)?;
@@ -1787,6 +1810,7 @@ async fn main() -> Result<()> {
             dir,
             vault,
             peers,
+            public_network,
             create,
             join,
             establish,
@@ -1833,10 +1857,15 @@ async fn main() -> Result<()> {
                 (None, None) if switched_on => sync_serve::DocSource::SwitchedOn,
                 (None, None) => sync_serve::DocSource::Stored { establish },
             };
+            let network = match (public_network, peers) {
+                (true, _) => sync_serve::Network::Public,
+                (false, Some(peers)) => sync_serve::Network::Loopback { peers },
+                (false, None) => unreachable!("clap requires --peers without --public-network"),
+            };
             sync_serve::run(sync_serve::Serve {
                 device: dir,
                 vault,
-                peers,
+                network,
                 doc,
                 account: sync_account::AccountSetup {
                     source,
@@ -2456,7 +2485,8 @@ async fn main() -> Result<()> {
         | Command::AccountRemovalUnlock { .. }
         | Command::AccountRemovalRead { .. }
         | Command::PairLink { .. }
-        | Command::PairName { .. } => {
+        | Command::PairName { .. }
+        | Command::DeviceId { .. } => {
             unreachable!("dispatched before the password read")
         }
     }

@@ -38,6 +38,9 @@ use crate::pairing::{describe, hex, ok, set_up_word, wrong};
 /// the loopback interface, so this is only ever reached when something is
 /// wrong.
 pub(crate) const WAIT_MS: u64 = 10_000;
+/// How long a scripted displaying side waits for the typing side to start
+/// its run.
+pub(crate) const RUN_START_WAIT: std::time::Duration = std::time::Duration::from_millis(WAIT_MS);
 /// How long an invite in a scenario lasts: a week.
 const INVITE_LIFETIME_SECS: u64 = 7 * 24 * 60 * 60;
 /// How long a scripted party gives an invite listener to have been told.
@@ -459,9 +462,9 @@ async fn run_end(
     })
 }
 
-/// The displaying side of one run: waits for the typing side to start it,
-/// then carries messages between the stream and the sheet until the sheet
-/// says the run is over.
+/// The displaying side of one run: waits up to `start_wait` for the typing
+/// side to start it, then carries messages between the stream and the
+/// sheet until the sheet says the run is over.
 ///
 /// When the stream fails, the sheet is told which endpoint's it was
 /// (`abandon_run_of`): a displaying sheet can hold links to several
@@ -470,8 +473,12 @@ pub(crate) async fn display_run(
     name: &str,
     sheet: &PairingDisplaySheet,
     link: &PairingLink,
+    start_wait: std::time::Duration,
 ) -> Result<RunEnd> {
-    let incoming = match link.accept_run(WAIT_MS).await {
+    let incoming = match link
+        .accept_run(u64::try_from(start_wait.as_millis())?)
+        .await
+    {
         Ok(incoming) => incoming,
         Err(error) => {
             println!("{name}: no run ({})", error_name(&error));
@@ -561,7 +568,12 @@ async fn pair(
         let typed = if attempt < typos { wrong(&code) } else { code };
         // Boxed: each run's future carries a whole stream's worth of state.
         let (display_end, type_end) = tokio::join!(
-            Box::pin(display_run(display.name, display.sheet, display.link)),
+            Box::pin(display_run(
+                display.name,
+                display.sheet,
+                display.link,
+                RUN_START_WAIT
+            )),
             Box::pin(type_run(typing.name, typing.sheet, typing.link, typed)),
         );
         match (display_end?, type_end?) {
@@ -824,7 +836,12 @@ async fn stranger_first(
     let theirs = stranger_sheet.shown_code()?.context("a code on show")?;
     let typed = if own == theirs { wrong(&own) } else { own };
     let (stranger_end, type_end) = tokio::join!(
-        Box::pin(display_run(stranger.name, &stranger_sheet, &stranger_link)),
+        Box::pin(display_run(
+            stranger.name,
+            &stranger_sheet,
+            &stranger_link,
+            RUN_START_WAIT
+        )),
         Box::pin(type_run(new_device.name, &type_sheet, &held, typed)),
     );
     stranger_end?;
@@ -1234,7 +1251,12 @@ async fn oversize() -> Result<()> {
     let code = display_sheet.shown_code()?.context("a code on show")?;
     let hello = type_sheet.submit_code(wrong(&code))?;
     let (display_end, sent) = tokio::join!(
-        Box::pin(display_run(display.name, &display_sheet, &display_link)),
+        Box::pin(display_run(
+            display.name,
+            &display_sheet,
+            &display_link,
+            RUN_START_WAIT
+        )),
         async {
             let stream = type_link.open_run(hello).await?;
             stream.receive(WAIT_MS).await?;

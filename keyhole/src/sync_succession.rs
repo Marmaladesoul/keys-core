@@ -55,7 +55,9 @@ use crate::account::{
     write_secret,
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT};
-use crate::account_pair::{FLEET_DOC_FILE, FLEET_KEY_FILE, device_public_keys, write_whole};
+use crate::account_pair::{
+    FLEET_DOC_FILE, FLEET_KEY_FILE, device_id_at, device_public_keys, write_whole,
+};
 use crate::pairing::hex;
 
 /// The account keys Lost or Stolen replaces the account's with, kept from
@@ -97,8 +99,8 @@ async fn wait_until_listed(
     Ok(())
 }
 
-/// Removes the device whose directory is `removed_dir` from the account,
-/// once the service's read lists it, asking again while the fleet hasn't
+/// Removes the device at `removed_dir` (its directory, or a file holding
+/// its id) from the account, once the service's read lists it, asking again while the fleet hasn't
 /// been read enough, as a client does. Any other refusal ends the run.
 pub async fn remove_device(
     service: &SyncService,
@@ -107,7 +109,7 @@ pub async fn remove_device(
     rekeyed: Option<Vec<u8>>,
     written_off: Option<Vec<u8>>,
 ) -> Result<()> {
-    let removed = device_public_keys(removed_dir)?.signing;
+    let removed = device_id_at(removed_dir)?;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     wait_until_listed(service, std::slice::from_ref(&removed), deadline).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
@@ -172,7 +174,7 @@ fn rekeyed_vaults(
 
 /// What `--lost-or-stolen` was asked.
 pub struct LostOrStolenArgs {
-    /// The directories of the devices to keep.
+    /// The devices to keep: each its directory, or a file holding its id.
     pub keep: Vec<PathBuf>,
     /// The file holding the account's recovery code, if the user has it.
     pub recovery_code: Option<PathBuf>,
@@ -192,7 +194,7 @@ pub async fn lost_or_stolen(
     let survivors = args
         .keep
         .iter()
-        .map(|kept| Ok(device_public_keys(kept)?.signing))
+        .map(|kept| device_id_at(kept))
         .collect::<Result<Vec<_>>>()?;
     let me = device_public_keys(dir)?.signing;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
