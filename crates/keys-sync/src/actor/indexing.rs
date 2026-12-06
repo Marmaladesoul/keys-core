@@ -589,7 +589,7 @@ impl KeyfileKeys {
         let asked = vault.clone();
         match self
             .gate
-            .call(Some(vault), Trait::Keys, self.timeout, move || {
+            .call_when_free(Some(vault), Trait::Keys, self.timeout, move || {
                 keys.keyfile_key(&asked)
             })
             .await

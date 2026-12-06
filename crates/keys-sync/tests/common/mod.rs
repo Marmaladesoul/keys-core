@@ -986,6 +986,11 @@ impl FakeFiles {
         lock(&self.files).insert(vault.clone(), bytes.to_vec());
     }
 
+    /// The vaults it has a file for.
+    pub fn vaults(&self) -> Vec<VaultId> {
+        lock(&self.files).keys().cloned().collect()
+    }
+
     pub fn get(&self, vault: &VaultId) -> Option<Vec<u8>> {
         lock(&self.files).get(vault).cloned()
     }
@@ -1415,6 +1420,23 @@ impl Peer {
         self.service.status(vault)
     }
 
+    /// What a wait that timed out reports: the node, each vault this
+    /// device has a file for, the account, and the activity seen.
+    pub fn diagnosis(&self) -> String {
+        let vaults: Vec<_> = self
+            .files
+            .vaults()
+            .into_iter()
+            .map(|vault| (self.status(&vault), vault))
+            .collect();
+        format!(
+            "node {:?}; vaults {vaults:?}; account {:?}; activity {:?}",
+            self.service.node_status(),
+            self.service.account_status(),
+            lock(&self.observer.lines),
+        )
+    }
+
     pub fn faults(&self) -> Arc<Faults> {
         self.net.faults(self.device.author)
     }
@@ -1459,9 +1481,9 @@ impl Peer {
         while !self.net.offers(doc, self.device.author, copy) {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for {:?} to publish; node {:?}",
+                "timed out waiting for {:?} to publish; {}",
                 String::from_utf8_lossy(copy),
-                self.service.node_status(),
+                self.diagnosis(),
             );
             tokio::time::sleep(POLL).await;
         }

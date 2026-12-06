@@ -277,7 +277,10 @@ async fn an_edit_is_held_back_while_the_account_moves() {
         .await
         .expect("named");
     p.b.offers(doc, b"saved while moving").await;
-    assert_eq!(p.b.status(&v).publish, PublishStatus::Current);
+    until("b to report the copy current", || {
+        p.b.status(&v).publish == PublishStatus::Current
+    })
+    .await;
 }
 
 /// A document the account moved a vault off is shared with no one: a
@@ -676,7 +679,10 @@ async fn an_edit_held_back_while_the_account_moves_stays_held_through_an_incompl
 
     p.b.faults().flooded.store(false, Ordering::SeqCst);
     p.b.offers(doc, b"saved while moving").await;
-    assert_eq!(p.b.status(&v).publish, PublishStatus::Current);
+    until("b to report the copy current", || {
+        p.b.status(&v).publish == PublishStatus::Current
+    })
+    .await;
 }
 
 /// A vault held because the account's reads miss entries is freed as soon
@@ -1149,6 +1155,47 @@ async fn takes_up(peer: &Peer, v: &VaultId, fv: FleetVaultId, old_doc: DocId) {
         vault: v.clone(),
         fleet_vault: fv,
     }));
+}
+
+/// Taking part while a round is asking the key provider for the same vault
+/// (here merging a peer's copy, as a round does straight after a re-key is
+/// taken up) waits for that ask to return: the vault takes part, rather
+/// than coming back to ask again for want of the keyfile's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taking_part_waits_for_a_round_asking_the_key_provider() {
+    let net = FakeNet::default();
+    let patient = Tunables {
+        foreign_call_timeout: WAIT_LIMIT,
+        ..tunables()
+    };
+    let p = pair(&net, patient).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let engine_a = p.a.unlock(&v).await;
+
+    // b's round merging a's next copy asks for the vault's key, and the
+    // provider holds on to the ask.
+    p.b.keys.hang.store(true, Ordering::SeqCst);
+    let asked = p.b.keys.asked.load(Ordering::SeqCst);
+    engine_a.save(b"merged by b");
+    until("b's merge to ask for the vault's key", || {
+        p.b.keys.asked.load(Ordering::SeqCst) > asked
+    })
+    .await;
+    let (taken_now, ()) = tokio::join!(
+        once_read(|| p.b.service.take_part(take_part_request(&p))),
+        async {
+            tokio::time::sleep(SETTLE).await;
+            p.b.keys.hang.store(false, Ordering::SeqCst);
+        }
+    );
+    assert_eq!(
+        taken_now,
+        Ok(taken(vec![IndexedVault {
+            vault: v.clone(),
+            fleet_vault,
+        }]))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
