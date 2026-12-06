@@ -46,8 +46,8 @@ use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 
 use keys_ffi::{
-    DeviceSyncKeys, DeviceVaultKey, FleetKey, PairingAccountKeys, SyncAccount, SyncFleetMove,
-    SyncRekeyedVault, SyncService, SyncVerbError,
+    DeviceSyncKeys, DeviceVaultKey, FleetKey, FleetReplacementAuthority, PairingAccountKeys,
+    SyncAccount, SyncFleetMove, SyncRekeyedVault, SyncService, SyncVerbError,
 };
 
 use crate::account::{
@@ -360,6 +360,26 @@ fn take_up_account_keys(service: &SyncService, dir: &Path, waiting: &AwaitedKeys
         waiting.moved.epoch
     );
     Ok(true)
+}
+
+/// The epoch the account moved on to, if the service's read says this
+/// device (`me`) was removed from it, as a client decides it: the read lists
+/// it as removed and names a successor, no move waits for it to take up,
+/// and no replacement under the recovery key reinstates it.
+pub fn removed_from_account(service: &SyncService, me: &[u8]) -> Option<u64> {
+    let status = service.account_status();
+    if status.moved.is_some() {
+        return None;
+    }
+    let read = status.read?;
+    let reinstated = read.replacement.as_ref().is_some_and(|replacement| {
+        replacement.authority == FleetReplacementAuthority::Recovery
+            && replacement.survivors.iter().any(|device| device == me)
+    });
+    if reinstated || !read.removed.iter().any(|device| device == me) {
+        return None;
+    }
+    read.successor_epoch
 }
 
 /// Stores a named move's fleet key and document in place of the old.

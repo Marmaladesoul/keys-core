@@ -66,6 +66,8 @@ event SyncLeaked(spkey).
 event NewKey(bitstring).
 event Moved(bitstring, bitstring, bitstring).
 event Followed(spkey, bitstring, bitstring, bitstring).
+event Removed(spkey).
+event SawRemoved(spkey).
 
 (* An enrolment as it travels: its fields, the device's signature over
    them and the account's over both. *)
@@ -133,6 +135,16 @@ let Follow =
   if names(k, docOf(cap), check) then
   event Followed(me, e, k, t).
 
+(* A device reading the old document concludes it was removed (says so and
+   forgets the account) only from a tombstone of its own id that the
+   account signed. However long the old document is served, whatever else
+   arrives there, from the removed device or anyone, ends nothing. *)
+let SeeRemoved(me: spkey) =
+  in(net, (t: bitstring, tSig: bitstring));
+  if verify(spk(ska), t, tSig) then
+  let tombstone(=me) = t in
+  event SawRemoved(me).
+
 let World =
   out(net, spk(ska));
   out(net, docOf(oldCap));
@@ -147,6 +159,7 @@ let World =
   out(net, enrolled(ska, skR, certR));
   insert current(spk(skS));
   let gone = tombstone(spk(skR)) in
+  event Removed(spk(skR));
   out(net, (gone, sign(ska, gone)));
   let newKey = nextKey(oldKey, freshKey) in
   let newTicket = writeTicket(newCap) in
@@ -160,6 +173,9 @@ let World =
   | (!SealFor(skS, vkS, newKey, newTicket, check))
   | (!Follow)
   | (phase 1; !Follow)
+  | (!(get survivor(me, msk, mrk, mvk) in SeeRemoved(me)))
+  | (!SeeRemoved(spk(skS)))
+  | (!SeeRemoved(spk(skR)))
   | (phase 1;
      out(net, (skR, rkR, vkR, oldKey, writeTicket(oldCap), writeTicket(oldVaultCap),
                oldKeyfile))) ).

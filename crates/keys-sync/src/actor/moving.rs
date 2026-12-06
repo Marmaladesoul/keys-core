@@ -1,9 +1,11 @@
 //! The actor's part in moving the account to a new fleet document
 //! ([`crate::succession`]): running a removal, following a move made
 //! elsewhere, taking a move up once the client names it, serving the old
-//! document to the devices still on it, and forgetting the account.
+//! document to the devices still on it and, for a window, to a device it
+//! removed, and forgetting the account.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use keys_account::fleet::{FleetRead, ReadCompleteness, RemovalRefused};
 use tokio::sync::oneshot;
@@ -619,12 +621,13 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The move the client names with `config`, if it is the one waiting:
-    /// it is taken up, its epoch accepted, and the document it leaves served
-    /// on (see [`Self::serve_previous`]).
+    /// it is taken up, its epoch accepted and the moment kept, and the
+    /// document it leaves served on (see [`Self::serve_previous`]).
     pub(super) fn take_up_move(&mut self, moved: &Moved, from: DocId) {
         self.state.fleet = Some(FleetRecord {
             last_sequence: moved.last_sequence,
             accepted_epoch: Some(moved.moved.epoch),
+            took_up_at_ms: Some(self.now_ms()),
             ..FleetRecord::new(moved.moved.doc)
         });
         self.state_changed();
@@ -662,20 +665,26 @@ impl<B: TransportBinder> Actor<B> {
     /// Serves the document the account moved here from (the latest complete
     /// read's [`keys_account::fleet::FleetView::previous`]) while any
     /// current device hasn't yet said what it is here, its own word, which
-    /// it carries over as it follows; then lets it go. Keeping it open lets
-    /// a device that was offline during the move follow from whichever
-    /// device is online.
+    /// it carries over as it follows, or while the move this device took up
+    /// is younger than [`crate::Tunables::previous_doc_serve_window`]; then
+    /// lets it go. Keeping it open lets a device that was offline during the
+    /// move follow from whichever device is online, and a device the move
+    /// removed read that it was removed, even when the device that removed
+    /// it is the only one left.
     pub(super) fn serve_previous(&mut self) {
         let Some((transport, _)) = self.bound() else {
             return;
         };
+        let within_window = self.serve_window_left().is_some();
         let Some(read) = self.complete_read() else {
             return;
         };
         let wanted = read
             .view
             .previous
-            .filter(|_| read.view.devices.iter().any(|device| device.info.is_none()))
+            .filter(|_| {
+                within_window || read.view.devices.iter().any(|device| device.info.is_none())
+            })
             .map(DocId)
             // Never the account's document or a vault's: letting it go
             // later would stop it syncing.
@@ -686,6 +695,10 @@ impl<B: TransportBinder> Actor<B> {
         let left = self.serving.take();
         self.serving = wanted;
         if let Some(left) = left {
+            // Left, not dropped, even past the window: a client that crashed
+            // before storing the move names the old document again at its
+            // next launch, however late, and reads the successor from this
+            // device's own copy.
             self.let_go_of(left, LetGo::Leave);
         }
         // Not in the store (joined by another route, or dropped): there is
@@ -695,6 +708,39 @@ impl<B: TransportBinder> Actor<B> {
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(timeout, transport.open_doc(old)).await;
             });
+        }
+    }
+
+    /// How long the document the move this device took up left is still
+    /// served for, whoever has followed: `None` once the window has closed,
+    /// or with no move taken up. By the wall clock, as the time it was
+    /// taken up must survive a restart; [`Self::check_serve_window`] keeps
+    /// a clock that was ahead, or was set back, from stretching it.
+    pub(super) fn serve_window_left(&self) -> Option<Duration> {
+        let took_up_at = self.state.fleet.as_ref()?.took_up_at_ms?;
+        let window = self.config.tunables.previous_doc_serve_window;
+        let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+        let now = self.now_ms();
+        let ends = took_up_at.saturating_add(window_ms);
+        (ends > now).then(|| Duration::from_millis(ends - now))
+    }
+
+    /// On every pass: a move taken up at a time the clock hasn't reached
+    /// (it was ahead then, or has been set back since) counts as taken up
+    /// now, so the window never runs longer than itself from a clock that
+    /// is right; and once the window has closed, the document served for
+    /// the move is let go, unless a device still to follow keeps it served
+    /// (decided by a complete read: without one it waits for the next).
+    pub(super) fn check_serve_window(&mut self) {
+        let now = self.now_ms();
+        if let Some(fleet) = self.state.fleet.as_mut()
+            && fleet.took_up_at_ms.is_some_and(|at| at > now)
+        {
+            fleet.took_up_at_ms = Some(now);
+            self.state_changed();
+        }
+        if self.serving.is_some() && self.serve_window_left().is_none() {
+            self.serve_previous();
         }
     }
 

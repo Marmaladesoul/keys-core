@@ -58,6 +58,13 @@ pub const FLEET_READ_INTERVAL: Duration = Duration::from_secs(5);
 /// made the move writes the new document before the old one's records that
 /// lead here, so a device online with it finds them within a few reads.
 pub const FLEET_FOLLOW_DEADLINE: Duration = Duration::from_secs(120);
+/// How long a device that took up a move serves the fleet document the
+/// move left, from the moment it took it up, even once every remaining
+/// device has followed: a removed device reads its removal (its tombstone
+/// and the successor) only from that document, and in an account of two
+/// the device that removed it is the only one left to serve it. A removed
+/// device first seen again after this learns nothing from it.
+pub const PREVIOUS_DOC_SERVE_WINDOW: Duration = Duration::from_hours(14 * 24);
 /// How long a release waits, once written, for another device to say it
 /// holds it before the core gives up and removes nothing. A device online
 /// with this one fetches it within a fleet read, a few seconds.
@@ -110,6 +117,7 @@ pub struct Tunables {
     pub fleet_read_deadline: Duration,
     pub fleet_read_interval: Duration,
     pub fleet_follow_deadline: Duration,
+    pub previous_doc_serve_window: Duration,
     pub release_seen_deadline: Duration,
     pub release_ask_retry: Duration,
 }
@@ -135,6 +143,7 @@ impl Default for Tunables {
             fleet_read_deadline: FLEET_READ_DEADLINE,
             fleet_read_interval: FLEET_READ_INTERVAL,
             fleet_follow_deadline: FLEET_FOLLOW_DEADLINE,
+            previous_doc_serve_window: PREVIOUS_DOC_SERVE_WINDOW,
             release_seen_deadline: RELEASE_SEEN_DEADLINE,
             release_ask_retry: RELEASE_ASK_RETRY,
         }
