@@ -54,7 +54,7 @@ use crate::account::{
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, sequence, unhex};
 use crate::pairing::{hex, kebab, set_up_word};
-use crate::pairing_net::{RunEnd, WAIT_MS, display_run, type_run};
+use crate::pairing_net::{RUN_START_WAIT, RunEnd, WAIT_MS, display_run, type_run};
 
 /// A device directory's files beyond the stored keys.
 pub(crate) const NODE_IDENTITY_FILE: &str = "node.identity";
@@ -106,6 +106,15 @@ impl Reach {
     pub(crate) fn wait(self) -> std::time::Duration {
         match self {
             Self::Loopback => SYNC_WAIT,
+            Self::Public => PUBLIC_NETWORK_WAIT,
+        }
+    }
+
+    /// How long the side showing the code waits for the other to type it
+    /// and start the run.
+    pub(crate) fn run_start_wait(self) -> std::time::Duration {
+        match self {
+            Self::Loopback => RUN_START_WAIT,
             Self::Public => PUBLIC_NETWORK_WAIT,
         }
     }
@@ -698,7 +707,7 @@ pub(crate) async fn dial(
         println!("{who}: approach accepted");
         let sheet = PairingDisplaySheet::open(PairingCredentials::Device, node.endpoint_id())?;
         show_code(rendezvous, &sheet)?;
-        let end = display_run(who, &sheet, &link).await?;
+        let end = display_run(who, &sheet, &link, reach.run_start_wait()).await?;
         (link, end)
     } else {
         let link = node.call(target).await?;
@@ -739,7 +748,7 @@ pub(crate) async fn await_dial(
         println!("{who}: called");
         let sheet = PairingDisplaySheet::open(PairingCredentials::Device, node.endpoint_id())?;
         show_code(rendezvous, &sheet)?;
-        display_run(who, &sheet, &link).await?
+        display_run(who, &sheet, &link, reach.run_start_wait()).await?
     } else {
         println!("{who}: approached");
         let sheet = PairingTypeSheet::open(
