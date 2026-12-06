@@ -309,7 +309,7 @@ async fn vault_key<T: Transport>(taking: &Taking<T>) -> Result<VaultKey, VerbErr
     let vault = taking.vault.clone();
     match taking
         .gate
-        .call(
+        .call_when_free(
             Some(&taking.vault),
             Trait::Keys,
             taking.tunables.foreign_call_timeout,
