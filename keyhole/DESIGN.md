@@ -168,6 +168,8 @@ happily carries unsaved state across processes (that's its job). The
 mirror cleans up with the scenario's temp dir; keyhole never deletes it
 itself.
 
+**Scenario-author rule (pipes):** never pipe into `grep -q`. Scenarios run under `set -o pipefail`; `grep -q` exits at its first match, and a producer still writing (keyhole, `sed`, a `printf` of more than a pipe buffer) then dies of SIGPIPE (exit 141), which `pipefail` reports as the pipeline failing although grep matched. How often depends on scheduling, so it shows up as a flake under load. Drain the pipe instead (`… | grep PATTERN >/dev/null`), or search a here-string or file (`grep -q PATTERN <<<"$out"`), where nothing upstream can be cut off.
+
 ### The persistence watermark (`persistence-state` / `flush`)
 
 Since engine migration 0012 the mirror also carries the engine-owned

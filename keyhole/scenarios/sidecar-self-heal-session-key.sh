@@ -64,7 +64,7 @@ ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Secret' | grep -oE '[0-
 # ── 1. rebuild discards the sidecar and re-ingests ────────────────────
 rb_out="$(KEYHOLE_FIELD_KEY="$ALT_FIELD_KEY" "$KEYHOLE" rebuild "$VAULT" 2>&1)" \
     || { echo "FAIL: rebuild verb errored"; printf '%s\n' "$rb_out" | sed 's/^/    /'; exit 1; }
-printf '%s\n' "$rb_out" | grep -q '^rebuilt: true$' \
+printf '%s\n' "$rb_out" | grep '^rebuilt: true$' >/dev/null \
     || { echo "FAIL: rebuild did not report success"; printf '%s\n' "$rb_out" | sed 's/^/    /'; exit 1; }
 discarded="$(printf '%s\n' "$rb_out" | sed -n 's/^sidecars-discarded: //p')"
 case "$discarded" in

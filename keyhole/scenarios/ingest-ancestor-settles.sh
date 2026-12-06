@@ -47,7 +47,7 @@ behind_is_noop() {
     case "$out" in *"ingested peer 'b': no change"*) : ;; *) fail "$label" "ingesting the stale peer was not a no-op: $out";; esac
     case "$out" in *"no local advance"*) : ;; *) fail "$label" "ingesting the stale peer left the mirror owing a write: $out";; esac
     [ "$(sum "$A")" = "$before" ] || fail "$label" "ingesting the stale peer rewrote the file"
-    "$KEYHOLE" persistence-state "$A" | grep -q 'dirty=false' \
+    "$KEYHOLE" persistence-state "$A" | grep 'dirty=false' >/dev/null \
         || fail "$label" "the mirror is dirty after ingesting the stale peer"
     echo "  ok($label): pulling the stale peer is a no-op"
 }

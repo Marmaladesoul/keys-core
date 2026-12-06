@@ -158,12 +158,12 @@ cp "$LOCAL" "$PEER"
 "$KEYHOLE" update-entry "$PEER" "$uuid" --username peer-side >/dev/null || fail "edit on the replica"
 "$KEYHOLE" ingest-peer "$LOCAL" "$PEER" >/dev/null 2>"$TMP/p6a.err" \
     || { cat "$TMP/p6a.err"; fail "the clashing replica was refused"; }
-"$KEYHOLE" list-conflicts "$LOCAL" | grep -q "$uuid" || fail "the clash didn't park a conflict"
+"$KEYHOLE" list-conflicts "$LOCAL" | grep "$uuid" >/dev/null || fail "the clash didn't park a conflict"
 "$KEYHOLE" resolve "$LOCAL" --entry "$uuid" --choose remote >/dev/null || fail "resolve the conflict"
 "$KEYHOLE" create-entry "$PEER" "Peer After Resolve" --username after >/dev/null || fail "edit the replica again"
 "$KEYHOLE" ingest-peer "$LOCAL" "$PEER" >/dev/null 2>"$TMP/p6b.err" \
     || { cat "$TMP/p6b.err"; fail "the first peer ingest after a resolve was refused"; }
-"$KEYHOLE" list "$LOCAL" | grep -q "Peer After Resolve" || fail "the post-resolve merge didn't land"
+"$KEYHOLE" list "$LOCAL" | grep "Peer After Resolve" >/dev/null || fail "the post-resolve merge didn't land"
 
 echo "note: a resolved conflict keeps the vault's recorded KDF cost"
 

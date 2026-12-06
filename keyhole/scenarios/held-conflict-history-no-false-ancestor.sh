@@ -44,7 +44,7 @@ cp "$A" "$B"
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
 "$KEYHOLE" ingest-peer "$A" "$B" --owner device-b >/dev/null
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
-"$KEYHOLE" list-conflicts "$B" | grep -q "$uuid" || { echo "FAIL(setup): B did not park the username clash"; exit 1; }
+"$KEYHOLE" list-conflicts "$B" | grep "$uuid" >/dev/null || { echo "FAIL(setup): B did not park the username clash"; exit 1; }
 
 # B converges on A's username by hand; the clash dissolves on the next pulls.
 "$KEYHOLE" --at 4000000 update-entry "$B" "$uuid" --username uA >/dev/null

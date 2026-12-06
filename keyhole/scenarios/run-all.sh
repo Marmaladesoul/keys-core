@@ -53,6 +53,16 @@ CARGO_TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 |
 [ -n "$CARGO_TARGET_DIR" ] || { echo "can't find cargo's target directory"; exit 2; }
 export CARGO_TARGET_DIR
 
+# A pipe into `grep -q` fails under pipefail whenever grep's early exit
+# kills the producer with SIGPIPE: a flake under load. Drain the pipe
+# instead (`| grep … >/dev/null`); see DESIGN.md → Scenario-author rule
+# (pipes).
+if grep -nE '(^|[^|])\|[[:space:]]*grep[[:space:]]+(-[[:alpha:]]+[[:space:]]+)*-[[:alpha:]]*q' \
+    "$DIR"/*.sh "$DIR"/*.inc; then
+    echo "a scenario pipes into grep -q (above): drain the pipe with '| grep … >/dev/null' instead"
+    exit 2
+fi
+
 echo "building keyhole…"
 ( cd "$ROOT" && cargo build ) || { echo "BUILD FAILED"; exit 2; }
 

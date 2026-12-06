@@ -129,7 +129,7 @@ BIG="$TMP/big.kdbx"
 "$KEYHOLE" create-entry "$BIG" "Big Login" --username big >/dev/null || fail "seed the big vault"
 "$KEYHOLE" set-kdf "$BIG" --argon2-memory-mib "$BIG_MEMORY_MIB" >/dev/null || fail "raise its memory"
 rm -rf "$BIG.mirror"   # a first open: nothing recorded to compare with
-"$KEYHOLE" kdf "$BIG" --kdf-ceiling memory-constrained | grep -q "exceeds_ceiling=true" \
+"$KEYHOLE" kdf "$BIG" --kdf-ceiling memory-constrained | grep "exceeds_ceiling=true" >/dev/null \
     || fail "the big vault isn't reported past the memory-constrained ceiling"
 expect_refused "$NEEDS_APPROVAL" "$BIG" "first open past the constrained ceiling" \
     list "$BIG" --kdf-ceiling memory-constrained
@@ -146,7 +146,7 @@ big_root="$("$KEYHOLE" root-uuid "$BIG")" || fail "read the big vault's root uui
 expect_refused "$PROBE_NEEDS_APPROVAL" "$BIG" "identity probe past the constrained ceiling" \
     verify-identity "$BIG" --expect "$big_root" --kdf-ceiling memory-constrained
 "$KEYHOLE" verify-identity "$BIG" --expect "$big_root" --kdf-ceiling memory-constrained \
-    --approve-kdf "$big_spec" | grep -qx match || fail "the approved identity probe didn't match"
+    --approve-kdf "$big_spec" | grep -x match >/dev/null || fail "the approved identity probe didn't match"
 # The standard ceiling takes the same vault unasked.
 rm -rf "$BIG.mirror"
 "$KEYHOLE" list "$BIG" >/dev/null || fail "a ${BIG_MEMORY_MIB} MiB vault needed approval under the standard ceiling"
@@ -179,7 +179,7 @@ grep -q "Local Login" "$TMP/p2.out" || fail "the approved open lost the vault's 
 [ "$(spec_of --recorded "$LOCAL")" = "$changed_spec" ] || fail "the changed settings weren't recorded"
 "$KEYHOLE" create-entry "$LOCAL" "After Approval" --username after >/dev/null \
     || fail "an ordinary edit after the approval"
-"$KEYHOLE" list "$LOCAL" | grep -q "After Approval" || fail "the post-approval edit didn't land"
+"$KEYHOLE" list "$LOCAL" | grep "After Approval" >/dev/null || fail "the post-approval edit didn't land"
 
 echo "note: a vault file whose KDF changed on disk is refused, by an open and a save, until approved"
 
@@ -204,7 +204,7 @@ grep -q "Local Login" "$TMP/p3-list.out" || fail "the vault lost its own entry i
     || fail "edit the replica"
 "$KEYHOLE" ingest-peer "$LOCAL" "$PEER" >/dev/null 2>"$TMP/p3b.err" \
     || { cat "$TMP/p3b.err"; fail "the adopted peer's next replica was refused"; }
-"$KEYHOLE" list "$LOCAL" | grep -q "Peer Later" || fail "the adopted peer's next replica didn't merge"
+"$KEYHOLE" list "$LOCAL" | grep "Peer Later" >/dev/null || fail "the adopted peer's next replica didn't merge"
 
 echo "note: an approved peer re-key merges and its settings become the vault's"
 
@@ -283,7 +283,7 @@ cp "$WEAK" "$TMP/weak-src.kdbx"
 K3PEER="$TMP/k3-peer.kdbx"
 "$KEYHOLE" rewrap "$TMP/weak-src.kdbx" "$KDBX3_FIXTURE" "$K3PEER" >/dev/null \
     || fail "rewrap the replica in the KDBX3 envelope"
-"$KEYHOLE" envelope "$K3PEER" | grep -q "^kdbx=3" || fail "the replica isn't KDBX3"
+"$KEYHOLE" envelope "$K3PEER" | grep "^kdbx=3" >/dev/null || fail "the replica isn't KDBX3"
 [ "$("$KEYHOLE" kdf "$K3PEER" --against "$WEAK")" = "weaker=loses-memory-hardness" ] \
     || fail "the KDBX3 replica's AES-KDF isn't reported weaker"
 envelope_before="$("$KEYHOLE" envelope "$WEAK")"

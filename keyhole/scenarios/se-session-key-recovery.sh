@@ -133,7 +133,7 @@ if [ "$rot_rc" -ne 0 ]; then
     printf '%s\n' "$rot_out" | sed 's/^/    /'
     exit 1
 fi
-printf '%s\n' "$rot_out" | grep -q 'rotated session key' \
+printf '%s\n' "$rot_out" | grep 'rotated session key' >/dev/null \
     || { echo "FAIL: the open did not report repairing a rotated session key"; printf '%s\n' "$rot_out" | sed 's/^/    /'; exit 1; }
 echo "note: the closed vault's rotated session key was caught and repaired at open"
 
@@ -142,14 +142,14 @@ echo "note: the closed vault's rotated session key was caught and repaired at op
 #    only come from the KDBX the repair re-ingested from.
 rm -rf "$VAULT.mirror"
 listing="$(KEYHOLE_FIELD_KEY="$ROTATED_KEY" "$KEYHOLE" list "$VAULT" 2>/dev/null)"
-printf '%s\n' "$listing" | grep -q 'Bank' \
+printf '%s\n' "$listing" | grep 'Bank' >/dev/null \
     || { echo "FAIL: the entry title did not survive the repair"; exit 1; }
-printf '%s\n' "$listing" | grep -q 'alice-after' \
+printf '%s\n' "$listing" | grep 'alice-after' >/dev/null \
     || { echo "FAIL: the username written after the repair did not reach the KDBX"; exit 1; }
 tags="$(KEYHOLE_FIELD_KEY="$ROTATED_KEY" "$KEYHOLE" tags "$VAULT" "$ENTRY" 2>/dev/null)"
-printf '%s\n' "$tags" | grep -q '^finance$' \
+printf '%s\n' "$tags" | grep '^finance$' >/dev/null \
     || { echo "FAIL: the 'finance' tag did not survive the repair"; printf '%s\n' "$tags" | sed 's/^/    /'; exit 1; }
-printf '%s\n' "$tags" | grep -q '^personal$' \
+printf '%s\n' "$tags" | grep '^personal$' >/dev/null \
     || { echo "FAIL: the 'personal' tag did not survive the repair"; printf '%s\n' "$tags" | sed 's/^/    /'; exit 1; }
 echo "note: the unsealed-column delta (title, username, tags) survived the repair"
 

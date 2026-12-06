@@ -97,7 +97,7 @@ cp "$C" "$F"
 "$KEYHOLE" --at 3000000 update-entry "$C" "$e" --username from-c >/dev/null
 "$KEYHOLE" --at 3100000 update-entry "$F" "$e" --username from-f >/dev/null
 "$KEYHOLE" ingest-peer "$C" "$F" --owner f >/dev/null
-"$KEYHOLE" list-conflicts "$C" | grep -q "$e" || fail "parked" "F's clash didn't park a conflict"
+"$KEYHOLE" list-conflicts "$C" | grep "$e" >/dev/null || fail "parked" "F's clash didn't park a conflict"
 A="$C" B="$F"
 derives "parked" --owner f
 "$KEYHOLE" resolve "$C" --entry "$e" --choose local >/dev/null

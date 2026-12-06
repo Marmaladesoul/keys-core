@@ -47,7 +47,7 @@ fi
 
 # Teeth: keyhole prints the FFI error's variant, so the typed refusal must
 # be what came back (not, say, an Internal wrapping keepass-core's text).
-if echo "$out" | grep -q "VaultKeyRefused"; then
+if echo "$out" | grep "VaultKeyRefused" >/dev/null; then
     echo "PASS: wrong-password ingest is rejected as VaultKeyRefused"
 else
     echo "FAIL: wrong-password ingest was rejected, but not as VaultKeyRefused — a"

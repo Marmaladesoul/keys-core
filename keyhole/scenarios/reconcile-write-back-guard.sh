@@ -108,7 +108,7 @@ grep -q "wrote back merged state" "$TMP/b-err2.txt" \
 rm -rf "$VAULT.mirror"
 list="$("$KEYHOLE" list "$VAULT")"
 for name in "Shared" "LocalOnly" "PeerOnly"; do
-    echo "$list" | grep -q "$name" \
+    echo "$list" | grep "$name" >/dev/null \
         || { echo "FAIL(b): '$name' missing after mirror-nuke re-ingest — write-back lost data:"; echo "$list"; exit 1; }
 done
 

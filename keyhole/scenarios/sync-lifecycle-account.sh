@@ -66,7 +66,7 @@ await_now_settled() {
     local latest waited=0
     while :; do
         latest="$(grep -E "^status: " "$WORK/$1.out" | tail -1)"
-        if echo "$latest" | grep -qE -- "$SETTLED.* problems=\[\]$"; then
+        if echo "$latest" | grep -E -- "$SETTLED.* problems=\[\]$" >/dev/null; then
             return 0
         fi
         if [ "$waited" -ge $((SYNC_WAIT_SECS * 10)) ]; then
