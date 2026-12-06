@@ -99,6 +99,8 @@ echo "ok: after A restarts, a B switched off through the removal still learns"
 serve a "$A" "$VA" --serve-window-secs 1
 await a "^serve: fleet epoch 1$"
 serve b3 "$WORK/device-b3" "$WORK/b3.kdbx"
+# b3 asks A for two documents: the vault's, which A holds, and the old fleet
+# document. So a refusal here is the old fleet document's.
 await_diag a "reject request reason=NotFound"
 stop b3
 stop a

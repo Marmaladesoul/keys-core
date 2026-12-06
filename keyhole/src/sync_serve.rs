@@ -220,7 +220,7 @@ pub struct Serve {
     pub never_fetch_from: Vec<PathBuf>,
     /// How long a move taken up serves the fleet document it left, in
     /// place of the core's window (loopback only).
-    pub serve_window: Option<Duration>,
+    pub previous_doc_window: Option<Duration>,
     /// Forget the account, delete its keys and the device's, and end.
     pub forget_account: bool,
     /// Switch the vault on for the device whose directory this is, once
@@ -394,7 +394,7 @@ async fn start_service(serve: &Serve, keys: Arc<Keys>) -> Result<Arc<SyncService
             &dirs,
             peers.clone(),
             authors_of(device, &serve.never_fetch_from)?,
-            serve.serve_window,
+            serve.previous_doc_window,
             files,
             host_keys,
             identity,

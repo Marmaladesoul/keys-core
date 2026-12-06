@@ -1903,7 +1903,7 @@ async fn main() -> Result<()> {
                     rekey,
                 }),
                 never_fetch_from,
-                serve_window: serve_window_secs.map(std::time::Duration::from_secs),
+                previous_doc_window: serve_window_secs.map(std::time::Duration::from_secs),
                 forget_account,
                 switch_on,
                 switch_off,

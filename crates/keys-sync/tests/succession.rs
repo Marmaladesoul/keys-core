@@ -16,7 +16,7 @@ use common::{
 use keys_account::fleet::{DeviceInfo, FleetRecord, FleetRefused, RemovalRefused, Tombstone};
 use keys_pairing::AccountKeys;
 use keys_pairing::FleetKey;
-use keys_sync::state_file::{Loaded, load};
+use keys_sync::state_file::{Loaded, load, store};
 use keys_sync::{
     AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, LostOrStolen,
     MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, RemoveDevice, RemoveDeviceError, Tunables,
@@ -383,6 +383,38 @@ async fn the_old_document_is_let_go_once_the_window_closes() {
     .await;
     assert!(named_at.elapsed() >= window);
     assert!(net.is_open(node, moved.doc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_stamped_ahead_of_the_clock_serves_a_window_from_now() {
+    let net = FakeNet::default();
+    let window = Duration::from_secs(1);
+    let fleet = Fleet::of_tuned(&net, 2, &serving_for(window)).await;
+    let a = &fleet.peers[0];
+    let moved = fleet.remove(0, 1).await.expect("removed");
+    name_alone(&fleet, a, &moved).await;
+    let _ = fleet_record(a).await;
+
+    // As if the clock had read a year ahead when the move was taken up.
+    let Loaded::Read(mut state) = load(&a.state_dir()) else {
+        panic!("no state file");
+    };
+    let ahead = now_ms() + 365 * 24 * 60 * 60 * 1000;
+    state.fleet.as_mut().expect("fleet").took_up_at_ms = Some(ahead);
+    store(&a.state_dir(), &state.encode()).expect("stored");
+
+    let a = a.relaunch();
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let relaunched_at = tokio::time::Instant::now();
+    name_alone(&fleet, &a, &moved).await;
+    let node = a.node().expect("node");
+    until("a to let the old document go", || {
+        !net.is_open(node, fleet.doc)
+    })
+    .await;
+    assert!(relaunched_at.elapsed() >= window);
+    let record = fleet_record(&a).await;
+    assert!(record.took_up_at_ms.is_some_and(|at| at <= now_ms()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2508,7 +2508,7 @@ impl<B: TransportBinder> Actor<B> {
     fn timer(&mut self, now: Instant) {
         self.hear_releases();
         self.expire_releases(now);
-        self.serve_window_closed();
+        self.check_serve_window();
         if self.network_due.is_some_and(|at| at <= now) {
             self.network_due = None;
             self.network_changed(now);

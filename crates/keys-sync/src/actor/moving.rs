@@ -695,6 +695,10 @@ impl<B: TransportBinder> Actor<B> {
         let left = self.serving.take();
         self.serving = wanted;
         if let Some(left) = left {
+            // Left, not dropped, even past the window: a client that crashed
+            // before storing the move names the old document again at its
+            // next launch, however late, and reads the successor from this
+            // device's own copy.
             self.let_go_of(left, LetGo::Leave);
         }
         // Not in the store (joined by another route, or dropped): there is
@@ -710,8 +714,8 @@ impl<B: TransportBinder> Actor<B> {
     /// How long the document the move this device took up left is still
     /// served for, whoever has followed: `None` once the window has closed,
     /// or with no move taken up. By the wall clock, as the time it was
-    /// taken up must survive a restart: a clock set back by some time
-    /// serves it that much longer.
+    /// taken up must survive a restart; [`Self::check_serve_window`] keeps
+    /// a clock that was ahead, or was set back, from stretching it.
     pub(super) fn serve_window_left(&self) -> Option<Duration> {
         let took_up_at = self.state.fleet.as_ref()?.took_up_at_ms?;
         let window = self.config.tunables.previous_doc_serve_window;
@@ -721,9 +725,20 @@ impl<B: TransportBinder> Actor<B> {
         (ends > now).then(|| Duration::from_millis(ends - now))
     }
 
-    /// Lets go of the document served for a move once its window has
-    /// closed, unless a device still to follow keeps it served.
-    pub(super) fn serve_window_closed(&mut self) {
+    /// On every pass: a move taken up at a time the clock hasn't reached
+    /// (it was ahead then, or has been set back since) counts as taken up
+    /// now, so the window never runs longer than itself from a clock that
+    /// is right; and once the window has closed, the document served for
+    /// the move is let go, unless a device still to follow keeps it served
+    /// (decided by a complete read: without one it waits for the next).
+    pub(super) fn check_serve_window(&mut self) {
+        let now = self.now_ms();
+        if let Some(fleet) = self.state.fleet.as_mut()
+            && fleet.took_up_at_ms.is_some_and(|at| at > now)
+        {
+            fleet.took_up_at_ms = Some(now);
+            self.state_changed();
+        }
         if self.serving.is_some() && self.serve_window_left().is_none() {
             self.serve_previous();
         }
