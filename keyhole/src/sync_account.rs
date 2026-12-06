@@ -24,6 +24,11 @@
 //! Two set-up devices, or a device that doesn't say, never get as far as a
 //! code.
 //!
+//! Over the public network (`sync-serve --public-network`) the advertising
+//! side also leaves its link in the rendezvous, and the dialler dials that,
+//! so the two devices can be on different machines with something carrying
+//! the rendezvous's files between them.
+//!
 //! The device's files are those `account-pair-*` keeps, less what the
 //! service keeps in its own state (what a read kept, the last sequence).
 
@@ -48,8 +53,8 @@ use crate::account::{
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
     DEVICE, FLEET_DOC_FILE, FLEET_KEY_FILE, NEW, NEW_PLATFORM, PAIRED_FLEET_DEVICES, PairingNode,
-    TRUSTED, TRUSTED_PLATFORM, Verified, await_dial, device_keys, dial, enrolment_record, find,
-    hand_over, info_record, name_record, pair_in, receive_bundle,
+    Reach, TRUSTED, TRUSTED_PLATFORM, Verified, await_dial, device_keys, dial, enrolment_record,
+    find, hand_over, info_record, name_record, pair_in, receive_bundle,
 };
 use crate::pairing::hex;
 
@@ -83,6 +88,8 @@ pub struct AccountSetup {
     pub flipped: bool,
     /// Open the Add Device sheet, once in the account if there is one.
     pub sheet: Option<Sheet>,
+    /// How a pairing reaches the other device.
+    pub reach: Reach,
 }
 
 impl AccountSetup {
@@ -112,6 +119,10 @@ impl PairingNode for SyncAccountNode {
     fn advertisement(&self, set_up: bool, kind: PairingDeviceKind) -> Result<PairingAdvertisement> {
         Ok(self.pairing_advertisement(set_up, kind)?)
     }
+
+    fn device_link(&self, set_up: bool, kind: PairingDeviceKind) -> Result<String> {
+        Ok(self.pairing_device_link(set_up, kind)?)
+    }
 }
 
 /// A fresh device in `dir`: its keys, stored. The service makes its node's
@@ -133,19 +144,19 @@ pub async fn set_up(service: &SyncService, dir: &Path, setup: &AccountSetup) -> 
         AccountSource::Stored => service.set_account(Some(stored(dir)?)).await?,
         AccountSource::Create { name } => create(service, dir, name).await?,
         AccountSource::Join { rendezvous, name } => {
-            links.push(join(service, dir, rendezvous, name, setup.flipped).await?);
+            links.push(join(service, dir, rendezvous, setup.reach, name, setup.flipped).await?);
         }
         AccountSource::Fresh { .. } => {}
     }
     if let Some(rendezvous) = &setup.add_device {
-        links.push(add_device(service, dir, rendezvous, setup.flipped).await?);
+        links.push(add_device(service, dir, rendezvous, setup.reach, setup.flipped).await?);
     }
     if let Some(sheet) = &setup.sheet {
         let fresh = match &setup.source {
             AccountSource::Fresh { name } => Some(name.as_str()),
             _ => None,
         };
-        links.extend(pair_sheet(service, dir, fresh, sheet).await?);
+        links.extend(pair_sheet(service, dir, fresh, sheet, setup.reach).await?);
     }
     if !links.is_empty() {
         wait_for_pair(service).await?;
@@ -212,11 +223,12 @@ async fn join(
     service: &SyncService,
     dir: &Path,
     rendezvous: &Path,
+    reach: Reach,
     name: &str,
     flipped: bool,
 ) -> Result<Verified> {
     let node = service.account_node().await?;
-    let verified = await_dial(node.as_ref(), rendezvous, NEW, flipped, false).await?;
+    let verified = await_dial(node.as_ref(), rendezvous, reach, NEW, flipped, false).await?;
     join_from(service, dir, name, &verified, flipped).await?;
     Ok(verified)
 }
@@ -277,6 +289,7 @@ async fn add_device(
     service: &SyncService,
     dir: &Path,
     rendezvous: &Path,
+    reach: Reach,
     flipped: bool,
 ) -> Result<Verified> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
@@ -295,6 +308,7 @@ async fn add_device(
     let (enrolment, verified) = pair_in(
         node.as_ref(),
         rendezvous,
+        reach,
         flipped,
         account,
         fleet_key,
@@ -360,6 +374,7 @@ async fn pair_sheet(
     dir: &Path,
     fresh: Option<&str>,
     sheet: &Sheet,
+    reach: Reach,
 ) -> Result<Option<Verified>> {
     let node = service.account_node().await?;
     let rendezvous = sheet.rendezvous.as_path();
@@ -369,6 +384,7 @@ async fn pair_sheet(
         let verified = await_dial(
             node.as_ref(),
             rendezvous,
+            reach,
             side(fresh),
             true,
             fresh.is_none(),
@@ -380,7 +396,7 @@ async fn pair_sheet(
         }
         return Ok(Some(verified));
     }
-    let (claims, target) = find(rendezvous, "sheet").await?;
+    let (claims, target) = find(rendezvous, "sheet", reach).await?;
     let Some(other_set_up) = claims.set_up else {
         println!("sheet: refused needs-newer-keys");
         return Ok(None);

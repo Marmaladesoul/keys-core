@@ -1400,8 +1400,14 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         vault: PathBuf,
-        #[arg(long)]
-        peers: PathBuf,
+        /// Where loopback nodes leave their addresses for each other.
+        #[arg(long, required_unless_present = "public_network")]
+        peers: Option<PathBuf>,
+        /// Bind a client's node on the public network (the transport's
+        /// default relays and address lookup) instead of loopback, so the
+        /// other devices can be on other machines.
+        #[arg(long, conflicts_with_all = ["peers", "never_fetch_from"])]
+        public_network: bool,
         #[arg(long, conflicts_with = "join")]
         create: Option<PathBuf>,
         #[arg(long)]
@@ -1531,6 +1537,13 @@ enum Command {
     PairName {
         /// The name as its sender wrote it.
         name: String,
+    },
+    /// Print the id of the device stored in a directory, in hex: what a
+    /// `sync-serve` flag naming another device takes in a file when that
+    /// device's directory is on another machine. Needs no password.
+    DeviceId {
+        /// The device's directory.
+        dir: PathBuf,
     },
 }
 
@@ -1766,6 +1779,13 @@ async fn main() -> Result<()> {
             pairing_net::sanitize_name(name);
             return Ok(());
         }
+        Command::DeviceId { dir } => {
+            println!(
+                "{}",
+                pairing::hex(&account_pair::device_public_keys(dir)?.signing)
+            );
+            return Ok(());
+        }
         _ => {}
     }
     let password = read_password(&cli.password_env)?;
@@ -1787,6 +1807,7 @@ async fn main() -> Result<()> {
             dir,
             vault,
             peers,
+            public_network,
             create,
             join,
             establish,
@@ -1833,16 +1854,25 @@ async fn main() -> Result<()> {
                 (None, None) if switched_on => sync_serve::DocSource::SwitchedOn,
                 (None, None) => sync_serve::DocSource::Stored { establish },
             };
+            let (network, reach) = match (public_network, peers) {
+                (true, _) => (sync_serve::Network::Public, account_pair::Reach::Public),
+                (false, Some(peers)) => (
+                    sync_serve::Network::Loopback { peers },
+                    account_pair::Reach::Loopback,
+                ),
+                (false, None) => unreachable!("clap requires --peers without --public-network"),
+            };
             sync_serve::run(sync_serve::Serve {
                 device: dir,
                 vault,
-                peers,
+                network,
                 doc,
                 account: sync_account::AccountSetup {
                     source,
                     add_device,
                     flipped,
                     sheet: sheet.map(|rendezvous| sync_account::Sheet { rendezvous, dials }),
+                    reach,
                 },
                 lock_file,
                 stop_file,
@@ -2456,7 +2486,8 @@ async fn main() -> Result<()> {
         | Command::AccountRemovalUnlock { .. }
         | Command::AccountRemovalRead { .. }
         | Command::PairLink { .. }
-        | Command::PairName { .. } => {
+        | Command::PairName { .. }
+        | Command::DeviceId { .. } => {
             unreachable!("dispatched before the password read")
         }
     }

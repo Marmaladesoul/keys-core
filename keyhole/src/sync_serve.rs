@@ -18,7 +18,13 @@
 //! (`--join`, waiting for that ticket); later runs reopen it.
 //!
 //! Nodes find each other over loopback through `--peers`, a directory both
-//! devices share. Two sentinel files steer a run, so a scenario needs no
+//! devices share. With `--public-network` instead, the node is a client's:
+//! on the public network, through the transport's default relays and
+//! address lookup, so the devices can be on different machines; a pairing
+//! then dials the other device's link (see [`crate::sync_account`]), and
+//! a flag naming another device (`--switch-on`, `--switch-off`,
+//! `--remove-device`, `--keep`) takes a file holding its id, as
+//! `keyhole device-id` prints it, as well as its directory. Two sentinel files steer a run, so a scenario needs no
 //! control channel: while `--lock-file` exists the vault is locked (no
 //! engine attached, the mirror closed), and the run ends once `--stop-file`
 //! exists. Edits are made between runs with keyhole's own verbs, which is
@@ -114,7 +120,9 @@ use crate::Session;
 use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
 use crate::account::{DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, SECRET_FILE_MODE, read};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
-use crate::account_pair::{BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE, device_public_keys};
+use crate::account_pair::{
+    BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE, device_id_at, device_public_keys,
+};
 use crate::pairing::hex;
 use crate::sync_account::{
     AccountSetup, describe_account, make_device, roster_size, set_up as set_up_account,
@@ -178,7 +186,7 @@ pub enum UnprovenEpoch {
 pub struct Serve {
     pub device: PathBuf,
     pub vault: PathBuf,
-    pub peers: PathBuf,
+    pub network: Network,
     pub doc: DocSource,
     pub account: AccountSetup,
     pub lock_file: Option<PathBuf>,
@@ -222,6 +230,16 @@ pub struct Serve {
     pub recording: Recording,
 }
 
+/// Where the run's node reaches its peers.
+pub enum Network {
+    /// Over loopback only, finding them through the addresses each node
+    /// leaves in this directory.
+    Loopback { peers: PathBuf },
+    /// On the public network, as a client's node: the transport's default
+    /// relays and address lookup.
+    Public,
+}
+
 /// What a run does with the document a verb (`--join`, `--switched-on`, a
 /// re-key taken up) put the vault on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,25 +261,11 @@ pub async fn run(serve: Serve) -> Result<()> {
     if serve.account.makes_device() {
         make_device(device)?;
     }
-    let dirs = SyncDirs {
-        state_dir: dir_in(device, STATE_DIR)?,
-        temp_dir: dir_in(device, TEMP_DIR)?,
-        blob_dir: device.join(BLOB_DIR).to_string_lossy().into_owned(),
-        doc_dir: device.join(DOC_DIR).to_string_lossy().into_owned(),
-    };
     let keys = Arc::new(Keys {
         password: serve.password.as_bytes().to_vec(),
         keyfile: Mutex::new(serve.keyfile.clone()),
     });
-    let service = SyncService::new_loopback(
-        &dirs,
-        serve.peers.clone(),
-        authors_of(device, &serve.never_fetch_from)?,
-        Arc::new(Files(serve.vault.clone())),
-        Arc::clone(&keys) as Arc<dyn SyncVaultKeys>,
-        Arc::new(Identity(device.clone())),
-        Arc::new(Printer),
-    );
+    let service = start_service(&serve, Arc::clone(&keys)).await?;
     set_up_account(&service, device, &serve.account).await?;
     if serve.forget_account {
         let result = sync_succession::forget(&service, device).await;
@@ -352,6 +356,46 @@ async fn stored_doc(service: &SyncService, doc_file: &Path) -> Result<Option<Vec
             Some(doc)
         }
         _ => kept,
+    })
+}
+
+/// Starts the sync service on the device's directories and the network the
+/// run asks for, with the run's vault file and keys as its host.
+async fn start_service(serve: &Serve, keys: Arc<Keys>) -> Result<Arc<SyncService>> {
+    let device = &serve.device;
+    let dirs = SyncDirs {
+        state_dir: dir_in(device, STATE_DIR)?,
+        temp_dir: dir_in(device, TEMP_DIR)?,
+        blob_dir: device.join(BLOB_DIR).to_string_lossy().into_owned(),
+        doc_dir: device.join(DOC_DIR).to_string_lossy().into_owned(),
+    };
+    let files = Arc::new(Files(serve.vault.clone()));
+    let host_keys = keys as Arc<dyn SyncVaultKeys>;
+    let identity = Arc::new(Identity(device.clone()));
+    Ok(match &serve.network {
+        Network::Loopback { peers } => SyncService::new_loopback(
+            &dirs,
+            peers.clone(),
+            authors_of(device, &serve.never_fetch_from)?,
+            files,
+            host_keys,
+            identity,
+            Arc::new(Printer),
+        ),
+        Network::Public => {
+            if !serve.never_fetch_from.is_empty() {
+                bail!("--never-fetch-from needs the loopback network");
+            }
+            SyncService::new(
+                dirs,
+                Vec::new(),
+                files,
+                host_keys,
+                identity,
+                Arc::new(Printer),
+            )
+            .await
+        }
     })
 }
 
@@ -966,7 +1010,7 @@ async fn switch_on(serve: &Serve, service: &SyncService) -> Result<bool> {
     let Some(member) = &serve.switch_on else {
         return Ok(true);
     };
-    let member = device_public_keys(member)?.signing;
+    let member = device_id_at(member)?;
     let listed = service.account_status().read.is_some_and(|read| {
         read.devices
             .iter()
@@ -1099,7 +1143,7 @@ async fn switch_off(serve: &Serve, service: &SyncService) -> Result<bool> {
     let Some(member) = &serve.switch_off else {
         return Ok(true);
     };
-    let member = device_public_keys(member)?.signing;
+    let member = device_id_at(member)?;
     let listed = service.account_status().read.is_some_and(|read| {
         read.devices
             .iter()

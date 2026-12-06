@@ -55,7 +55,9 @@ use crate::account::{
     write_secret,
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT};
-use crate::account_pair::{FLEET_DOC_FILE, FLEET_KEY_FILE, device_public_keys, write_whole};
+use crate::account_pair::{
+    FLEET_DOC_FILE, FLEET_KEY_FILE, device_id_at, device_public_keys, write_whole,
+};
 use crate::pairing::hex;
 
 /// The account keys Lost or Stolen replaces the account's with, kept from
@@ -107,7 +109,7 @@ pub async fn remove_device(
     rekeyed: Option<Vec<u8>>,
     written_off: Option<Vec<u8>>,
 ) -> Result<()> {
-    let removed = device_public_keys(removed_dir)?.signing;
+    let removed = device_id_at(removed_dir)?;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     wait_until_listed(service, std::slice::from_ref(&removed), deadline).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
@@ -192,7 +194,7 @@ pub async fn lost_or_stolen(
     let survivors = args
         .keep
         .iter()
-        .map(|kept| Ok(device_public_keys(kept)?.signing))
+        .map(|kept| device_id_at(kept))
         .collect::<Result<Vec<_>>>()?;
     let me = device_public_keys(dir)?.signing;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;

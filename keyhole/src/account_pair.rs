@@ -35,8 +35,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{
     DownloadPolicy, Identity, IrohNode, NodeConfig, PairingAdvertisement, PairingDeviceClaims,
-    PairingDeviceKind, PairingLink, PairingListener, PairingRole, PairingRunStream, PairingTarget,
-    PairingTransportKind, PairingTxtEntry, bind_local_node_for_testing, pairing_advertised_device,
+    PairingDeviceKind, PairingLink, PairingListener, PairingParsedLink, PairingRole,
+    PairingRunStream, PairingTarget, PairingTransportKind, PairingTxtEntry,
+    bind_local_node_for_testing, pairing_advertised_device, pairing_parse_link,
     pairing_target_from_advertisement,
 };
 use keys_ffi::{
@@ -69,6 +70,9 @@ pub(crate) const DOC_DIR: &str = "node-docs";
 
 /// A rendezvous directory's files.
 const ADVERT_FILE: &str = "advert";
+/// The advertising side's link (what its QR code and Copy Link carry), left
+/// beside the advertisement over the public network.
+const LINK_FILE: &str = "link";
 const CODE_FILE: &str = "code";
 pub(crate) const TRUSTED_DONE_FILE: &str = "trusted-done";
 pub(crate) const NEW_DONE_FILE: &str = "new-done";
@@ -77,6 +81,19 @@ const PARTIAL_SUFFIX: &str = ".partial";
 
 /// Where the scripted "local network" resolves the advertised device.
 const LOOPBACK_IP: &str = "127.0.0.1";
+
+/// How the two sides of a pairing reach each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Over this machine's loopback: the dialler resolves the
+    /// advertisement to [`LOOPBACK_IP`].
+    Loopback,
+    /// Over the public network, as from another machine: the advertising
+    /// side also leaves its link, and the dialler dials that (by endpoint
+    /// id and relay), as a person scanning the QR code or pasting the link
+    /// does.
+    Public,
+}
 /// How many devices the fleet holds once the new one has joined.
 pub(crate) const PAIRED_FLEET_DEVICES: usize = 2;
 /// The bytes of a length in the kept-entries file.
@@ -173,6 +190,17 @@ pub(crate) fn device_keys(dir: &Path) -> Result<Arc<PairingDeviceKeys>> {
 /// The public keys of the device stored in `dir`.
 pub(crate) fn device_public_keys(dir: &Path) -> Result<PairingDevicePublicKeys> {
     Ok(device_keys(dir)?.public_keys())
+}
+
+/// The id of the device `at` names: a device directory, or a file holding
+/// the device's id in hex as `keyhole device-id` prints it, for a device
+/// whose directory is on another machine.
+pub(crate) fn device_id_at(at: &Path) -> Result<Vec<u8>> {
+    if at.is_dir() {
+        return Ok(device_public_keys(at)?.signing);
+    }
+    let text = fs::read_to_string(at).with_context(|| format!("reading {}", at.display()))?;
+    unhex(text.trim()).with_context(|| format!("a device id in {}", at.display()))
 }
 
 /// The account's fleet document as a device keeps it, with what it kept
@@ -476,6 +504,7 @@ pub async fn pair_trusted(dir: &Path, rendezvous: &Path, flipped: bool) -> Resul
     let (enrolment, _link) = pair_in(
         device.node.as_ref(),
         rendezvous,
+        Reach::Loopback,
         flipped,
         account,
         fleet.key.clone(),
@@ -552,6 +581,7 @@ pub(crate) trait PairingNode {
     async fn call(&self, target: PairingTarget) -> Result<Arc<PairingLink>>;
     async fn approach(&self, target: PairingTarget) -> Result<Arc<PairingLink>>;
     fn advertisement(&self, set_up: bool, kind: PairingDeviceKind) -> Result<PairingAdvertisement>;
+    fn device_link(&self, set_up: bool, kind: PairingDeviceKind) -> Result<String>;
 }
 
 impl PairingNode for IrohNode {
@@ -574,6 +604,10 @@ impl PairingNode for IrohNode {
     fn advertisement(&self, set_up: bool, kind: PairingDeviceKind) -> Result<PairingAdvertisement> {
         Ok(self.pairing_advertisement(set_up, kind)?)
     }
+
+    fn device_link(&self, set_up: bool, kind: PairingDeviceKind) -> Result<String> {
+        Ok(self.pairing_device_link(set_up, kind)?)
+    }
 }
 
 /// A pairing whose code has verified: the session, its stream, and the
@@ -587,23 +621,40 @@ pub(crate) struct Verified {
     pub(crate) _listener: Option<Arc<PairingListener>>,
 }
 
-/// The device whose advertisement is in `rendezvous`: what it says about
-/// itself, read before dialling as a client reads it to know which way the
-/// pairing goes, and where to dial it.
+/// The device whose advertisement (or, over the public network, link) is
+/// in `rendezvous`: what it says about itself, read before dialling as a
+/// client reads it to know which way the pairing goes, and where to dial
+/// it.
 pub(crate) async fn find(
     rendezvous: &Path,
     who: &str,
+    reach: Reach,
 ) -> Result<(PairingDeviceClaims, PairingTarget)> {
-    let advert = read_advert(&wait_for(rendezvous, ADVERT_FILE).await?)?;
-    let found = pairing_advertised_device(advert.txt.clone())?;
-    let target =
-        pairing_target_from_advertisement(advert.txt, vec![LOOPBACK_IP.to_owned()], advert.port)?;
+    let (claims, target) = match reach {
+        Reach::Loopback => {
+            let advert = read_advert(&wait_for(rendezvous, ADVERT_FILE).await?)?;
+            let found = pairing_advertised_device(advert.txt.clone())?;
+            let target = pairing_target_from_advertisement(
+                advert.txt,
+                vec![LOOPBACK_IP.to_owned()],
+                advert.port,
+            )?;
+            (found.claims, target)
+        }
+        Reach::Public => {
+            let link = String::from_utf8(wait_for(rendezvous, LINK_FILE).await?)?;
+            match pairing_parse_link(link.trim().to_owned())? {
+                PairingParsedLink::Device { target, claims } => (claims, target),
+                PairingParsedLink::Person { .. } => bail!("the link is a person's, not a device's"),
+            }
+        }
+    };
     println!(
         "{who}: found set-up={} kind={}",
-        set_up_word(found.claims.set_up),
-        found.claims.kind.token()
+        set_up_word(claims.set_up),
+        claims.kind.token()
     );
-    Ok((found.claims, target))
+    Ok((claims, target))
 }
 
 /// Dials `target` and runs the code: this side shows it (`shows_code`, an
@@ -643,6 +694,7 @@ pub(crate) async fn dial(
 pub(crate) async fn await_dial(
     node: &impl PairingNode,
     rendezvous: &Path,
+    reach: Reach,
     who: &str,
     shows_code: bool,
     set_up: bool,
@@ -653,7 +705,7 @@ pub(crate) async fn await_dial(
         PairingRole::Type
     };
     let listener = node.listen(role)?;
-    leave_advert(rendezvous, node, set_up)?;
+    leave_advert(rendezvous, node, set_up, reach)?;
     println!("{who}: advertising");
     let link = listener.next_link().await?;
     let end = if shows_code {
@@ -758,9 +810,11 @@ pub(crate) async fn receive_bundle(
 /// device: dials it and hands over. Returns the new device's enrolment and
 /// the pairing, for the caller to hold. `flipped`: the new device shows the
 /// code and this one types it.
+#[allow(clippy::too_many_arguments)] // the hand-over's four parts, as `hand_over` takes them
 pub(crate) async fn pair_in(
     node: &impl PairingNode,
     rendezvous: &Path,
+    reach: Reach,
     flipped: bool,
     account: Arc<PairingAccountKeys>,
     fleet_key: Arc<FleetKey>,
@@ -768,7 +822,7 @@ pub(crate) async fn pair_in(
     backup_key: Option<Arc<BackupKey>>,
 ) -> Result<(Vec<u8>, Verified)> {
     let shows_code = !flipped;
-    let (_, target) = find(rendezvous, TRUSTED).await?;
+    let (_, target) = find(rendezvous, TRUSTED, reach).await?;
     let verified = dial(node, rendezvous, TRUSTED, target, shows_code).await?;
     let enrolment = hand_over(
         &verified, TRUSTED, shows_code, account, fleet_key, ticket, backup_key,
@@ -787,7 +841,7 @@ pub(crate) async fn pair_into(
     device: Arc<PairingDeviceKeys>,
     author: Vec<u8>,
 ) -> Result<(keys_ffi::PairingBundleReceived, Verified)> {
-    let verified = await_dial(node, rendezvous, NEW, flipped, false).await?;
+    let verified = await_dial(node, rendezvous, Reach::Loopback, NEW, flipped, false).await?;
     let bundle = receive_bundle(&verified, node, NEW, flipped, device, author).await?;
     Ok((bundle, verified))
 }
@@ -830,9 +884,22 @@ struct Advert {
 }
 
 /// Leaves this device's advertisement: its port, then one `name value` line
-/// per TXT entry.
-fn leave_advert(rendezvous: &Path, node: &impl PairingNode, set_up: bool) -> Result<()> {
+/// per TXT entry. Over the public network, its link too, which is written
+/// first, so a dialler that sees the advertisement finds the link.
+fn leave_advert(
+    rendezvous: &Path,
+    node: &impl PairingNode,
+    set_up: bool,
+    reach: Reach,
+) -> Result<()> {
     let kind = if set_up { TRUSTED_KIND } else { NEW_KIND };
+    if reach == Reach::Public {
+        write_whole(
+            rendezvous,
+            LINK_FILE,
+            node.device_link(set_up, kind)?.as_bytes(),
+        )?;
+    }
     let advert = node.advertisement(set_up, kind)?;
     let mut text = format!("{}\n", advert.port);
     for entry in &advert.txt {

@@ -78,7 +78,11 @@ on_disk "$VA" "Made on B"
 echo "ok: account made, vault synced and indexed, nothing switched"
 
 # ── A switches B off; B, holding a newer copy, waits ────────────────────────
-serve a "$A" "$VA" --switch-off "$B" --lock-file "$LOCK_A"
+# A names B by the id `device-id` prints, in a file, as for a device whose
+# directory is on another machine; B's own switch-off below names A by its
+# directory.
+"$KEYHOLE" device-id "$B" >"$WORK/b.device-id"
+serve a "$A" "$VA" --switch-off "$WORK/b.device-id" --lock-file "$LOCK_A"
 await a "^serve: switch-off written$"
 await a "^fleet: switches off=1 here=unset$"
 # A new entry on B, made while it's stopped: B publishes a copy A hasn't
