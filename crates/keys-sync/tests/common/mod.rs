@@ -68,6 +68,9 @@ pub fn tunables() -> Tunables {
         fleet_read_deadline: Duration::from_secs(1),
         fleet_read_interval: Duration::from_millis(20),
         fleet_follow_deadline: Duration::from_secs(2),
+        // Served only while a device is still to follow, unless a test
+        // gives a move a window of its own.
+        previous_doc_serve_window: Duration::ZERO,
         ..Tunables::default()
     }
 }
@@ -1404,6 +1407,11 @@ impl Peer {
     /// A fresh core for the same device, store and state directory, as
     /// after a relaunch. Call [`SyncService::shutdown`] (or crash) first.
     pub fn relaunch(&self) -> Self {
+        self.relaunch_tuned(self.tunables.clone())
+    }
+
+    /// [`Self::relaunch`] with other tunables.
+    pub fn relaunch_tuned(&self, tunables: Tunables) -> Self {
         let parts = Parts {
             device: Arc::clone(&self.device),
             net: self.net.clone(),
@@ -1413,7 +1421,7 @@ impl Peer {
             identity: Arc::clone(&self.identity),
             binds: Arc::clone(&self.binds),
         };
-        Self::build(parts, self.tunables.clone())
+        Self::build(parts, tunables)
     }
 
     pub fn status(&self, vault: &VaultId) -> VaultSyncStatus {

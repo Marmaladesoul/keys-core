@@ -681,14 +681,19 @@ impl SyncService {
     /// the others through files in `peers_dir`: for tests across processes
     /// on one machine. The node never fetches content `never_fetch` (document
     /// author ids) wrote, as when only the device that wrote it served it
-    /// and it is gone. Rust-only, for in-process test drivers; not exported
-    /// to the foreign bindings. Call it on a tokio runtime.
+    /// and it is gone. `serve_window`, if given, replaces how long a move
+    /// taken up serves the fleet document it left
+    /// ([`ks::Tunables::previous_doc_serve_window`]), so a test can see it
+    /// close. Rust-only, for in-process test drivers; not exported to the
+    /// foreign bindings. Call it on a tokio runtime.
     #[cfg(feature = "pairing-test-transport")]
     #[must_use]
+    #[allow(clippy::too_many_arguments)] // a test driver's constructor
     pub fn new_loopback(
         dirs: &SyncDirs,
         peers_dir: PathBuf,
         never_fetch: std::collections::BTreeSet<[u8; 32]>,
+        serve_window: Option<std::time::Duration>,
         files: Arc<dyn SyncVaultFiles>,
         keys: Arc<dyn SyncVaultKeys>,
         identity: Arc<dyn SyncIdentityStore>,
@@ -700,14 +705,21 @@ impl SyncService {
             peers_dir,
         )
         .never_fetching(never_fetch);
-        Self::start(dirs, host(files, keys, identity, observer), binder)
+        let mut config = Self::config(dirs);
+        if let Some(window) = serve_window {
+            config.tunables.previous_doc_serve_window = window;
+        }
+        Self::start(config, host(files, keys, identity, observer), binder)
     }
 
-    fn start(dirs: &SyncDirs, host: ks::SyncHost, binder: IrohBinder) -> Arc<Self> {
-        let config = ks::SyncConfig::new(
+    fn config(dirs: &SyncDirs) -> ks::SyncConfig {
+        ks::SyncConfig::new(
             PathBuf::from(&dirs.state_dir),
             PathBuf::from(&dirs.temp_dir),
-        );
+        )
+    }
+
+    fn start(config: ks::SyncConfig, host: ks::SyncHost, binder: IrohBinder) -> Arc<Self> {
         Arc::new(Self {
             inner: ks::SyncService::start(config, host, binder),
             runtime: tokio::runtime::Handle::current(),
@@ -740,7 +752,11 @@ impl SyncService {
             PathBuf::from(&dirs.doc_dir),
             relay_urls,
         );
-        Self::start(&dirs, host(files, keys, identity, observer), binder)
+        Self::start(
+            Self::config(&dirs),
+            host(files, keys, identity, observer),
+            binder,
+        )
     }
 
     /// Which vaults the client wants synced. Vaults it no longer names are

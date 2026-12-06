@@ -1,21 +1,26 @@
 //! The account moving to a new fleet document over the fake network: a
 //! removal or Lost or Stolen run by the core, the remaining devices
 //! following it, the client naming the move, the old document served while
-//! a device is still on it, and forgetting the account.
+//! a device is still on it or for a window after the move, and forgetting
+//! the account.
 
 mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use common::{Account, Device, FakeNet, Peer, SETTLE, WAIT_LIMIT, config, fleet_key, lock, until};
+use common::{
+    Account, Device, FakeNet, Peer, SETTLE, WAIT_LIMIT, config, fleet_key, lock, tunables, until,
+};
 use keys_account::fleet::{DeviceInfo, FleetRecord, FleetRefused, RemovalRefused, Tombstone};
 use keys_pairing::AccountKeys;
 use keys_pairing::FleetKey;
-use keys_sync::state_file::{Loaded, load};
+use keys_sync::state_file::{Loaded, load, store};
 use keys_sync::{
     AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, LostOrStolen,
-    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, RemoveDevice, RemoveDeviceError, VerbError,
+    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, RemoveDevice, RemoveDeviceError, Tunables,
+    VerbError,
 };
 
 /// Every device of an account running the core on one fleet document, each
@@ -30,9 +35,16 @@ struct Fleet {
 
 impl Fleet {
     async fn of(net: &FakeNet, count: usize) -> Self {
+        Self::of_tuned(net, count, &tunables()).await
+    }
+
+    async fn of_tuned(net: &FakeNet, count: usize, tuned: &Tunables) -> Self {
         let account = Account::new();
         let devices: Vec<_> = (0..count).map(|_| account.device()).collect();
-        let peers: Vec<_> = devices.iter().map(|d| Peer::start(net, d)).collect();
+        let peers: Vec<_> = devices
+            .iter()
+            .map(|d| Peer::start_tuned(net, d, tuned.clone()))
+            .collect();
         for peer in &peers {
             peer.service.set_desired(Vec::new()).await.expect("desired");
         }
@@ -284,6 +296,195 @@ async fn the_old_document_is_served_until_every_device_has_followed() {
     })
     .await;
     assert!(net.is_open(node, moved.doc));
+}
+
+/// The test tunables, with a move serving the document it left for
+/// `window` whoever has followed.
+fn serving_for(window: Duration) -> Tunables {
+    Tunables {
+        previous_doc_serve_window: window,
+        ..tunables()
+    }
+}
+
+/// Whether `peer`'s read of the old document says `device` was removed and
+/// names the account's successor.
+fn reads_removal(peer: &Peer, device: &Device) -> bool {
+    peer.service
+        .account_status()
+        .read
+        .is_some_and(|r| r.view.is_removed(&device.id().0) && r.view.successor.is_some())
+}
+
+/// `peer` names `moved` and reads the new document with itself the only
+/// device, having carried over what it is.
+async fn name_alone(fleet: &Fleet, peer: &Peer, moved: &FleetMove) {
+    peer.service
+        .set_account(Some(fleet.config_of(moved)))
+        .await
+        .expect("named");
+    until("the new document to be read alone", || {
+        peer.service.account_status().read.is_some_and(|r| {
+            r.view.doc_id == moved.doc.0
+                && r.view.devices.len() == 1
+                && r.view.devices.iter().all(|d| d.info.is_some())
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_removed_from_an_account_of_two_reads_its_removal_later() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of_tuned(&net, 2, &serving_for(WAIT_LIMIT * 6)).await;
+    let (a, b) = (&fleet.peers[0], &fleet.peers[1]);
+    // b is away through the removal.
+    b.faults().offline.store(true, Ordering::SeqCst);
+
+    let moved = fleet.remove(0, 1).await.expect("removed");
+    name_alone(&fleet, a, &moved).await;
+    // a is the only device left and has carried itself over, yet it serves
+    // the old document on: the move is younger than its window.
+    tokio::time::sleep(SETTLE).await;
+    let node = a.node().expect("node");
+    assert!(net.is_open(node, fleet.doc));
+    assert!(!reads_removal(b, &fleet.devices[1]));
+
+    // b comes back and reads, from a, that it was removed.
+    b.faults().offline.store(false, Ordering::SeqCst);
+    until("b to read its removal", || {
+        reads_removal(b, &fleet.devices[1])
+    })
+    .await;
+    assert!(waiting_move(b).is_none());
+    assert!(net.is_open(node, fleet.doc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_old_document_is_let_go_once_the_window_closes() {
+    let net = FakeNet::default();
+    let window = Duration::from_secs(1);
+    // No safety tick within the test: the window's own wake lets go.
+    let tuned = Tunables {
+        safety_tick: WAIT_LIMIT * 2,
+        ..serving_for(window)
+    };
+    let fleet = Fleet::of_tuned(&net, 2, &tuned).await;
+    let a = &fleet.peers[0];
+    let moved = fleet.remove(0, 1).await.expect("removed");
+    let named_at = tokio::time::Instant::now();
+    name_alone(&fleet, a, &moved).await;
+    let node = a.node().expect("node");
+    assert!(net.is_open(node, fleet.doc));
+
+    until("a to let the old document go", || {
+        !net.is_open(node, fleet.doc)
+    })
+    .await;
+    assert!(named_at.elapsed() >= window);
+    assert!(net.is_open(node, moved.doc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_stamped_ahead_of_the_clock_serves_a_window_from_now() {
+    let net = FakeNet::default();
+    let window = Duration::from_secs(1);
+    let fleet = Fleet::of_tuned(&net, 2, &serving_for(window)).await;
+    let a = &fleet.peers[0];
+    let moved = fleet.remove(0, 1).await.expect("removed");
+    name_alone(&fleet, a, &moved).await;
+    let _ = fleet_record(a).await;
+
+    // As if the clock had read a year ahead when the move was taken up.
+    let Loaded::Read(mut state) = load(&a.state_dir()) else {
+        panic!("no state file");
+    };
+    let ahead = now_ms() + 365 * 24 * 60 * 60 * 1000;
+    state.fleet.as_mut().expect("fleet").took_up_at_ms = Some(ahead);
+    store(&a.state_dir(), &state.encode()).expect("stored");
+
+    let a = a.relaunch();
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    let relaunched_at = tokio::time::Instant::now();
+    name_alone(&fleet, &a, &moved).await;
+    let node = a.node().expect("node");
+    until("a to let the old document go", || {
+        !net.is_open(node, fleet.doc)
+    })
+    .await;
+    assert!(relaunched_at.elapsed() >= window);
+    let record = fleet_record(&a).await;
+    assert!(record.took_up_at_ms.is_some_and(|at| at <= now_ms()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_window_runs_from_the_move_across_a_relaunch() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of_tuned(&net, 2, &serving_for(WAIT_LIMIT * 6)).await;
+    let a = &fleet.peers[0];
+    let moved = fleet.remove(0, 1).await.expect("removed");
+    let before = now_ms();
+    name_alone(&fleet, a, &moved).await;
+    let record = fleet_record(a).await;
+    let took_up_at = record.took_up_at_ms.expect("the time it was taken up");
+    assert!((before..=now_ms()).contains(&took_up_at));
+
+    // Relaunched, a serves the old document again: the window is the
+    // move's, not the run's.
+    let a = a.relaunch();
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    name_alone(&fleet, &a, &moved).await;
+    let node = a.node().expect("node");
+    until("a to serve the old document again", || {
+        net.is_open(node, fleet.doc)
+    })
+    .await;
+    let record = fleet_record(&a).await;
+    assert_eq!(record.took_up_at_ms, Some(took_up_at));
+
+    // Relaunched with the window already past, it serves it no more.
+    let tuned = Tunables {
+        previous_doc_serve_window: Duration::from_millis(now_ms() - took_up_at),
+        ..tunables()
+    };
+    let a = a.relaunch_tuned(tuned);
+    a.service.set_desired(Vec::new()).await.expect("desired");
+    name_alone(&fleet, &a, &moved).await;
+    let node = a.node().expect("node");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!net.is_open(node, fleet.doc));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_removed_by_lost_or_stolen_reads_its_removal_later() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of_tuned(&net, 2, &serving_for(WAIT_LIMIT * 6)).await;
+    let (a, b) = (&fleet.peers[0], &fleet.peers[1]);
+    b.faults().offline.store(true, Ordering::SeqCst);
+
+    let new_account = replaced(&fleet);
+    let moved = fleet
+        .lost_or_stolen(0, &[], &new_account, true)
+        .await
+        .expect("replaced");
+    name_alone(&fleet, a, &moved).await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(net.is_open(a.node().expect("node"), fleet.doc));
+
+    b.faults().offline.store(false, Ordering::SeqCst);
+    until("b to read its removal", || {
+        reads_removal(b, &fleet.devices[1])
+    })
+    .await;
+    assert!(waiting_move(b).is_none());
+}
+
+/// Milliseconds since the Unix epoch, as the core's clock reads them.
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch");
+    u64::try_from(since.as_millis()).expect("in range")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
