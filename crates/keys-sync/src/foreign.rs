@@ -6,12 +6,12 @@
 //! trait. A call that times out keeps its slot until its thread actually
 //! returns, so a client method that never returns costs its vault that one
 //! thread and nothing more: the vault's next call of that kind finds the
-//! slot taken and reports it, rather than piling up threads. A call that
-//! answers the client ([`Gate::call_when_free`]) waits for the slot instead,
-//! within its own timeout: the slot may be taken only by the core's own
-//! call of that kind (a round's), which returns.
+//! slot taken and reports it, rather than piling up threads. A call whose
+//! answer goes to the client ([`Gate::call_when_free`]) waits instead while
+//! the slot's call is still within its own time (a round's ask, say), and
+//! is told at once only once that call has timed out.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -46,28 +46,81 @@ pub(crate) enum Called<R> {
 
 type Key = (Option<VaultId>, Trait);
 
+/// A call outstanding in a slot.
+#[derive(Debug, Clone, Copy)]
+struct Holder {
+    /// Which claim this is, so a call that timed out marks only its own.
+    claim: u64,
+    /// It timed out and its thread hasn't returned: it may never.
+    overdue: bool,
+}
+
+/// What trying a slot found.
+enum Claim {
+    /// Taken by this call, as this claim.
+    Taken(u64),
+    /// Held by a call still within its time.
+    Held,
+    /// Held by a call that timed out.
+    Overdue,
+}
+
+#[derive(Debug, Default)]
+struct Slots {
+    next_claim: u64,
+    held: HashMap<Key, Holder>,
+}
+
 /// Which calls are outstanding.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Gate {
-    outstanding: Arc<Mutex<HashSet<Key>>>,
-    /// Told each time a slot is released.
-    released: Arc<Notify>,
+    slots: Arc<Mutex<Slots>>,
+    /// Told each time a slot is released, or its call times out.
+    changed: Arc<Notify>,
 }
 
 impl Gate {
-    fn claim(&self, key: &Key) -> bool {
-        self.outstanding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone())
+    fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn release(&self, key: &Key) {
-        self.outstanding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
-        self.released.notify_waiters();
+    fn claim(&self, key: &Key) -> Claim {
+        let mut slots = self.slots();
+        if let Some(holder) = slots.held.get(key) {
+            return if holder.overdue {
+                Claim::Overdue
+            } else {
+                Claim::Held
+            };
+        }
+        slots.next_claim += 1;
+        let claim = slots.next_claim;
+        slots.held.insert(
+            key.clone(),
+            Holder {
+                claim,
+                overdue: false,
+            },
+        );
+        Claim::Taken(claim)
+    }
+
+    fn release(&self, key: &Key, claim: u64) {
+        let mut slots = self.slots();
+        if slots.held.get(key).is_some_and(|h| h.claim == claim) {
+            slots.held.remove(key);
+        }
+        drop(slots);
+        self.changed.notify_waiters();
+    }
+
+    fn mark_overdue(&self, key: &Key, claim: u64) {
+        let mut slots = self.slots();
+        if let Some(holder) = slots.held.get_mut(key).filter(|h| h.claim == claim) {
+            holder.overdue = true;
+        }
+        drop(slots);
+        self.changed.notify_waiters();
     }
 
     /// Runs `f` on the blocking pool for `vault` (or the node, for `None`),
@@ -84,18 +137,19 @@ impl Gate {
         F: FnOnce() -> R + Send + 'static,
     {
         let key = (vault.cloned(), which);
-        if !self.claim(&key) {
-            return Called::Busy;
+        match self.claim(&key) {
+            Claim::Taken(claim) => self.run_claimed(key, claim, timeout, f).await,
+            Claim::Held | Claim::Overdue => Called::Busy,
         }
-        self.run_claimed(key, timeout, f).await
     }
 
-    /// As [`Self::call`], but a slot taken waits to be released, within
-    /// `timeout` all told, rather than being reported at once: for a call
-    /// whose answer goes to the client, which would otherwise be told to
-    /// ask again only because a round was asking the same trait for the
-    /// vault at that moment. It is [`Called::Busy`] if the slot isn't
-    /// released in time.
+    /// As [`Self::call`], but a slot held by a call still within its time
+    /// is waited for, at most `timeout`, rather than reported at once: for a
+    /// call whose answer goes to the client, which would otherwise be told
+    /// to ask again only because a round was asking the same trait for the
+    /// vault at that moment. Once claimed, `f` has the whole of `timeout`.
+    /// [`Called::Busy`] if the slot's call has timed out (it may never
+    /// return), or the slot isn't released in time.
     pub(crate) async fn call_when_free<R, F>(
         &self,
         vault: Option<&VaultId>,
@@ -109,41 +163,46 @@ impl Gate {
     {
         let key = (vault.cloned(), which);
         let deadline = Instant::now() + timeout;
-        loop {
-            // Listening before trying, so a release between the two isn't
+        let claim = loop {
+            // Listening before trying, so a change between the two isn't
             // missed.
-            let released = self.released.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            if self.claim(&key) {
-                break;
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match self.claim(&key) {
+                Claim::Taken(claim) => break claim,
+                Claim::Overdue => return Called::Busy,
+                Claim::Held => {
+                    if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                        return Called::Busy;
+                    }
+                }
             }
-            if tokio::time::timeout_at(deadline, released).await.is_err() {
-                return Called::Busy;
-            }
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        self.run_claimed(key, left, f).await
+        };
+        self.run_claimed(key, claim, timeout, f).await
     }
 
-    /// Runs `f` in the slot `key`, already claimed, releasing it once `f`
-    /// returns.
-    async fn run_claimed<R, F>(&self, key: Key, timeout: Duration, f: F) -> Called<R>
+    /// Runs `f` in the slot `key`, already claimed as `claim`, releasing it
+    /// once `f` returns.
+    async fn run_claimed<R, F>(&self, key: Key, claim: u64, timeout: Duration, f: F) -> Called<R>
     where
         R: Send + 'static,
         F: FnOnce() -> R + Send + 'static,
     {
         let gate = self.clone();
-        let release = key;
+        let release = key.clone();
         let task = tokio::task::spawn_blocking(move || {
             let result = catch_unwind(AssertUnwindSafe(f));
-            gate.release(&release);
+            gate.release(&release, claim);
             result
         });
         match tokio::time::timeout(timeout, task).await {
             Ok(Ok(Ok(value))) => Called::Done(value),
             Ok(Ok(Err(_)) | Err(_)) => Called::Panicked,
-            Err(_) => Called::TimedOut,
+            Err(_) => {
+                self.mark_overdue(&key, claim);
+                Called::TimedOut
+            }
         }
     }
 }
@@ -215,20 +274,39 @@ mod tests {
             },
         );
         assert!(matches!(held.await, Called::TimedOut));
-        // Still held: one that waits gives up once its time is spent.
+        // Held by a call that timed out, which may never return: told at
+        // once, not after waiting out its own time.
+        let started = Instant::now();
         assert!(matches!(
-            gate.call_when_free(Some(&a), Trait::Keys, Duration::from_millis(50), || 1)
+            gate.call_when_free(Some(&a), Trait::Keys, Duration::from_secs(5), || 1)
                 .await,
             Called::Busy
         ));
-        // Released while it waits: it runs.
-        let (waited, ()) = tokio::join!(
-            gate.call_when_free(Some(&a), Trait::Keys, Duration::from_secs(5), || 2),
+        assert!(started.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+
+        // Held by a call still within its time: waited for, and run once
+        // it is released.
+        let a = VaultId::new("another").unwrap();
+        let (release, wait) = mpsc::channel::<()>();
+        let (waited, held) = tokio::join!(
             async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                release.send(()).unwrap();
+                gate.call_when_free(Some(&a), Trait::Keys, Duration::from_secs(5), || 2)
+                    .await
+            },
+            async {
+                let held = gate.call(Some(&a), Trait::Keys, Duration::from_secs(5), move || {
+                    let _ = wait.recv();
+                });
+                let release = async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    release.send(()).unwrap();
+                };
+                tokio::join!(held, release).0
             }
         );
+        assert!(matches!(held, Called::Done(())));
         assert!(matches!(waited, Called::Done(2)));
     }
 

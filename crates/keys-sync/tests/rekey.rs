@@ -1182,15 +1182,18 @@ async fn taking_part_waits_for_a_round_asking_the_key_provider() {
         p.b.keys.asked.load(Ordering::SeqCst) > asked
     })
     .await;
-    let (taken_now, ()) = tokio::join!(
-        once_read(|| p.b.service.take_part(take_part_request(&p))),
-        async {
-            tokio::time::sleep(SETTLE).await;
-            p.b.keys.hang.store(false, Ordering::SeqCst);
-        }
+    let taking = once_read(|| p.b.service.take_part(take_part_request(&p)));
+    tokio::pin!(taking);
+    let answered_early = tokio::time::timeout(SETTLE, taking.as_mut()).await;
+    // Released before anything is asserted: a failing test mustn't leave
+    // the provider's thread stuck, or the runtime never shuts down.
+    p.b.keys.hang.store(false, Ordering::SeqCst);
+    assert!(
+        answered_early.is_err(),
+        "taking part answered while the round's ask held the key provider: {answered_early:?}"
     );
     assert_eq!(
-        taken_now,
+        taking.await,
         Ok(taken(vec![IndexedVault {
             vault: v.clone(),
             fleet_vault,
