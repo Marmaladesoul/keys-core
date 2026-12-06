@@ -239,7 +239,7 @@ pub fn forge_writer(dir: &Path, out: &Path, device_name: &str, vaults: &[VaultAr
         device_name,
         written_at: now()?,
     };
-    let file = bk::seal_unvouched(&writer, &section, &vaults_in)?;
+    let file = bk::seal_unvouched(&writer, Some(&section), &vaults_in)?;
     written(out, &file)
 }
 
@@ -272,18 +272,16 @@ pub fn restore(file: &Path, code_file: &Path, out_dir: &Path) -> Result<()> {
         "backup vouched-by-code {}",
         if opened.vouched_by_code { "yes" } else { "no" }
     );
-    let account = &opened.account;
-    println!("backup account fleet-epoch {}", account.fleet_epoch);
-    println!(
-        "backup account ticket-for-fleet-doc {}",
-        if write_ticket_document(&account.fleet_ticket)
-            .is_some_and(|doc| doc.as_slice() == account.fleet_doc_id)
-        {
-            "yes"
-        } else {
-            "no"
-        }
-    );
+    if let Some(account) = &opened.account {
+        println!("backup account fleet-epoch {}", account.fleet_epoch);
+        println!(
+            "backup account ticket-for-fleet-doc {}",
+            yes(write_ticket_document(&account.fleet_ticket)
+                .is_some_and(|doc| doc.as_slice() == account.fleet_doc_id))
+        );
+    } else {
+        println!("backup account none");
+    }
     // Every vault is checked before anything is written, so a refusal
     // leaves no half-restored directory. A name is the writer's, a lost
     // device's included: it must be one keyhole writes, and distinct.
@@ -297,16 +295,18 @@ pub fn restore(file: &Path, code_file: &Path, out_dir: &Path) -> Result<()> {
         bail!("two vaults in the backup share a name");
     }
     crate::account::make_secret_dir(out_dir)?;
-    write_secret(
-        out_dir,
-        RESTORED_FLEET_KEY_FILE,
-        &account.fleet_key.stored_form(),
-    )?;
-    write_secret(
-        out_dir,
-        RESTORED_FLEET_DOC_FILE,
-        hex(&account.fleet_doc_id).as_bytes(),
-    )?;
+    if let Some(account) = &opened.account {
+        write_secret(
+            out_dir,
+            RESTORED_FLEET_KEY_FILE,
+            &account.fleet_key.stored_form(),
+        )?;
+        write_secret(
+            out_dir,
+            RESTORED_FLEET_DOC_FILE,
+            hex(&account.fleet_doc_id).as_bytes(),
+        )?;
+    }
     for vault in &opened.vaults {
         let name = &vault.name;
         write_secret(out_dir, &format!("{name}.kdbx"), &vault.kdbx)?;

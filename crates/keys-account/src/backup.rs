@@ -413,8 +413,8 @@ pub enum SealError {
     Seal(#[from] BackupSealError),
 }
 
-/// Seals a backup of `account`'s section and `vaults` ([`snapshot`] takes
-/// them) by `writer`, to the backup key its record names. Every call is a
+/// Seals a backup of `account`'s section (none before there is an account)
+/// and `vaults` ([`snapshot`] takes them) by `writer`, to the backup key its record names. Every call is a
 /// fresh encapsulation, so two files share nothing but the key they are
 /// sealed to.
 ///
@@ -422,7 +422,7 @@ pub enum SealError {
 /// [`SealError`].
 pub fn seal(
     writer: &BackupWriter<'_>,
-    account: &BackupAccount,
+    account: Option<&BackupAccount>,
     vaults: &[BackupVault],
 ) -> Result<Vec<u8>, SealError> {
     if !writer.record.vouches_for(writer.account) {
@@ -440,7 +440,7 @@ pub fn seal(
 #[cfg(feature = "adversarial")]
 pub fn seal_unvouched(
     writer: &BackupWriter<'_>,
-    account: &BackupAccount,
+    account: Option<&BackupAccount>,
     vaults: &[BackupVault],
 ) -> Result<Vec<u8>, SealError> {
     seal_payload(writer, account, vaults)
@@ -448,7 +448,7 @@ pub fn seal_unvouched(
 
 fn seal_payload(
     writer: &BackupWriter<'_>,
-    account: &BackupAccount,
+    account: Option<&BackupAccount>,
     vaults: &[BackupVault],
 ) -> Result<Vec<u8>, SealError> {
     let payload = encode_payload(writer, account, vaults)?;
@@ -489,7 +489,7 @@ fn seal_payload(
 
 fn encode_payload(
     writer: &BackupWriter<'_>,
-    account: &BackupAccount,
+    account: Option<&BackupAccount>,
     vaults: &[BackupVault],
 ) -> Result<Zeroizing<Vec<u8>>, SealError> {
     let name = display_name(writer.device_name).map_err(|_| SealError::Invalid)?;
@@ -612,8 +612,9 @@ pub struct OpenedBackup {
     /// up again over, or carries past its replacement of the account's
     /// keys, so the restored account keeps the generation it had.
     pub record: BackupKeyRecord,
-    /// The account section: what a restore rejoins the account with.
-    pub account: BackupAccount,
+    /// The account section: what a restore rejoins the account with; none
+    /// if it was written before there was an account.
+    pub account: Option<BackupAccount>,
     pub vaults: Vec<BackupVault>,
 }
 
@@ -744,10 +745,12 @@ pub fn read_vaults(bytes: &[u8]) -> Result<Vec<BackupVault>, OpenError> {
 /// # Errors
 /// [`OpenError::Malformed`], [`OpenError::NewerFormat`].
 #[doc(hidden)]
-pub fn read_account_section(bytes: &[u8]) -> Result<BackupAccount, OpenError> {
+pub fn read_account_section(bytes: &[u8]) -> Result<Option<BackupAccount>, OpenError> {
     let mut reader = Reader(bytes);
     let account = read_account(&mut reader)?;
-    reader.finish().map_err(|_: RecordError| OpenError::Malformed)?;
+    reader
+        .finish()
+        .map_err(|_: RecordError| OpenError::Malformed)?;
     Ok(account)
 }
 

@@ -19,7 +19,10 @@
 //! and its write ticket, and the epoch the writer accepted, so a restore can
 //! read the old document and replace the account's keys from it. The People
 //! index is in the fleet document itself; the friendship documents' tickets
-//! and pairwise keys, once they exist, go in [`PeopleSecrets`].
+//! and pairwise keys, once they exist, go in [`PeopleSecrets`]. A backup
+//! written before there is any account (standalone backups, set up with the
+//! recovery code alone) has none: the section is optional, and a snapshot
+//! taken against an empty index holds only local vaults.
 //!
 //! A vault's byte form, in the payload's vault list: its id, its kind (and a
 //! synced vault's epoch), its name, its password and keyfile (each present
@@ -191,8 +194,17 @@ pub fn snapshot(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Unwritable;
 
-/// The account section's byte form, appended to `out`.
-pub(super) fn encode_account(out: &mut Vec<u8>, account: &BackupAccount) -> Result<(), Unwritable> {
+/// The account section's byte form, if there is one, appended to `out`:
+/// whether it is present, then its fields.
+pub(super) fn encode_account(
+    out: &mut Vec<u8>,
+    account: Option<&BackupAccount>,
+) -> Result<(), Unwritable> {
+    let Some(account) = account else {
+        out.push(ABSENT);
+        return Ok(());
+    };
+    out.push(PRESENT);
     if !is_document_ticket(&account.fleet_ticket, MAX_FLEET_TICKET_BYTES) {
         return Err(Unwritable);
     }
@@ -206,17 +218,22 @@ pub(super) fn encode_account(out: &mut Vec<u8>, account: &BackupAccount) -> Resu
 }
 
 /// The account section's length in bytes, for sizing a payload.
-pub(super) fn account_len(account: &BackupAccount) -> usize {
-    DOC_ID_BYTES
-        + EPOCH_BYTES
-        + LENGTH_BYTES
-        + keys_pairing::fleet_key::FLEET_KEY_STORED_BYTES
-        + LENGTH_BYTES
-        + account.fleet_ticket.len()
-        + LENGTH_BYTES
+pub(super) fn account_len(account: Option<&BackupAccount>) -> usize {
+    1 + account.map_or(0, |account| {
+        DOC_ID_BYTES
+            + EPOCH_BYTES
+            + LENGTH_BYTES
+            + keys_pairing::fleet_key::FLEET_KEY_STORED_BYTES
+            + LENGTH_BYTES
+            + account.fleet_ticket.len()
+            + LENGTH_BYTES
+    })
 }
 
-pub(super) fn read_account(reader: &mut Reader<'_>) -> Result<BackupAccount, OpenError> {
+pub(super) fn read_account(reader: &mut Reader<'_>) -> Result<Option<BackupAccount>, OpenError> {
+    if !present(reader)? {
+        return Ok(None);
+    }
     let malformed = |_: RecordError| OpenError::Malformed;
     let fleet_doc = reader.array().map_err(malformed)?;
     let fleet_epoch = u64::from_be_bytes(reader.array().map_err(malformed)?);
@@ -231,13 +248,13 @@ pub(super) fn read_account(reader: &mut Reader<'_>) -> Result<BackupAccount, Ope
         // Friendships are a newer Keys's: this build can't restore them.
         return Err(OpenError::NewerFormat);
     }
-    Ok(BackupAccount {
+    Ok(Some(BackupAccount {
         fleet_doc,
         fleet_epoch,
         fleet_key,
         fleet_ticket: Zeroizing::new(fleet_ticket.to_vec()),
         people: PeopleSecrets {},
-    })
+    }))
 }
 
 /// A vault's byte form's length, for sizing a payload.

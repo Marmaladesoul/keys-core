@@ -461,7 +461,7 @@ pub fn write_backup(
         device_name: &device_name,
         written_at,
     };
-    Ok(bk::seal(&writer, &section, &own)?)
+    Ok(bk::seal(&writer, Some(&section), &own)?)
 }
 
 #[uniffi::export]
@@ -601,8 +601,9 @@ pub struct OpenedBackup {
     /// backup that opened, so the restored account outranks every file
     /// written before.
     pub backup_key: Arc<BackupKey>,
-    /// The account section: what a restore rejoins the account with.
-    pub account: BackupAccountSection,
+    /// The account section: what a restore rejoins the account with. None
+    /// for a backup written before there was an account.
+    pub account: Option<BackupAccountSection>,
     /// The user's own vaults, as they were written.
     pub vaults: Vec<BackupVault>,
 }
@@ -630,14 +631,17 @@ pub fn open_backup(file: Vec<u8>, typed_code: String) -> Result<OpenedBackup, Ba
         device_name: opened.device_name,
         vouched_by_code,
         backup_key: BackupKey::wrap(opened.record),
-        account: BackupAccountSection {
-            fleet_doc_id: opened.account.fleet_doc.to_vec(),
-            fleet_epoch: opened.account.fleet_epoch,
-            fleet_key: FleetKey::wrap(opened.account.fleet_key),
-            // Moved out, not copied, as everything below: no unwiped copy
-            // is left behind.
-            fleet_ticket: std::mem::take(&mut *opened.account.fleet_ticket),
-        },
+        account: opened
+            .account
+            .take()
+            .map(|mut account| BackupAccountSection {
+                fleet_doc_id: account.fleet_doc.to_vec(),
+                fleet_epoch: account.fleet_epoch,
+                fleet_key: FleetKey::wrap(account.fleet_key),
+                // Moved out, not copied, as everything below: no unwiped copy
+                // is left behind.
+                fleet_ticket: std::mem::take(&mut *account.fleet_ticket),
+            }),
         vaults: opened
             .vaults
             .into_iter()
