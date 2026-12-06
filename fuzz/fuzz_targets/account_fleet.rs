@@ -99,6 +99,11 @@ struct Fixture {
     alice: [u8; 32],
     /// What the guard tells her, of her present copy and of a later one.
     last_copy: [LastCopy; 2],
+    /// The genuine entries without Bob's switch-off, so the guard counts
+    /// him and judges his copy's state.
+    switched_on: Vec<FleetEntry>,
+    /// What the guard tells her then.
+    switched_on_copies: [LastCopy; 2],
 }
 
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
@@ -327,18 +332,18 @@ fn fixture() -> &'static Fixture {
         ));
         // Alice switches Bob off. Kept apart below, for the guard's copy
         // states to be checked with Bob counted.
-        let switch_off_at = genuine.len();
         let bob_id = bob_enrolment.device_id();
-        genuine.push(write(
+        let switch_off = write(
             &alice,
             authors[0],
             11,
             &FleetRecord::SwitchIntent(SwitchIntent {
                 vault_id: VAULT,
-                device_id: bob_enrolment.device_id(),
+                device_id: bob_id,
                 on: false,
             }),
-        ));
+        );
+        genuine.push(switch_off.clone());
         let next_for_bob = SuccessorSecrets::seal(
             &DOC,
             &successor,
@@ -364,7 +369,7 @@ fn fixture() -> &'static Fixture {
 
         // Lost or Stolen, run by Alice keeping Bob: under the recovery key,
         // and an outranked one under the old identity key.
-        let survivors = [alice_enrolment.device_id(), bob_enrolment.device_id()];
+        let survivors = [alice_id, bob_id];
         let replace = |signer, doc_id, key: &FleetKey| {
             let new_keys = account.replaced().expect("scripted random");
             let replacement = AccountReplacement::sign(
@@ -428,25 +433,28 @@ fn fixture() -> &'static Fixture {
         let read = read_fleet(&anchor, &fleet_key, &DOC, Vec::new(), genuine.clone());
         // Bob, switched off, isn't counted by the guard: he may be letting
         // the vault go at the same time. He acts on it himself.
-        assert!(
-            guard(&read, &alice_id)
-                .iter()
-                .all(|report| *report == LastCopy::OnlyHere),
+        let last_copy = guard(&read, &alice_id);
+        assert_eq!(
+            last_copy,
+            [LastCopy::OnlyHere, LastCopy::OnlyHere],
             "Bob, switched off, isn't counted"
         );
-        assert!(
-            read.view.vaults[0]
-                .switched_off_copies(&read.view.devices, &bob_id, &PRESENT)
-                .is_some(),
-            "Alice switched Bob off"
+        // Bob is told of the switch-off, and that his is the only copy:
+        // Alice holds none, so he must keep it.
+        assert_eq!(
+            read.view.vaults[0].switched_off_copies(&read.view.devices, &bob_id, &PRESENT),
+            Some(LastCopy::OnlyHere),
+            "Alice switched Bob off, and his is the only copy"
         );
         // Without the switch-off, Bob counts, and his copy's state shows.
-        let mut switched_on = genuine.clone();
-        switched_on.remove(switch_off_at);
-        let read_on = read_fleet(&anchor, &fleet_key, &DOC, Vec::new(), switched_on);
+        let switched_on: Vec<FleetEntry> = genuine
+            .iter()
+            .filter(|entry| entry.key != switch_off.key)
+            .cloned()
+            .collect();
+        assert_eq!(switched_on.len() + 1, genuine.len(), "one switch-off");
+        let read_on = read_fleet(&anchor, &fleet_key, &DOC, Vec::new(), switched_on.clone());
         let switched_on_copies = guard(&read_on, &alice_id);
-        // What every fuzzed read is held to: the genuine read's guard.
-        let last_copy = guard(&read, &alice_id);
         for (report, state, what) in [
             (
                 &switched_on_copies[0],
@@ -533,6 +541,8 @@ fn fixture() -> &'static Fixture {
             read,
             alice: alice_id,
             last_copy,
+            switched_on,
+            switched_on_copies,
         }
     })
 }
@@ -666,8 +676,25 @@ fuzz_target!(|data: &[u8]| {
             )
         }
     };
+    let fuzzed = FleetEntry { author, key, value };
+    // With Bob switched on, the guard judges his copy's state: an entry
+    // no current device signed doesn't move it either.
+    let mut switched_on = fixture.switched_on.clone();
+    switched_on.push(fuzzed.clone());
+    let read_on = read_fleet(
+        &fixture.account,
+        &fixture.fleet_key,
+        &DOC,
+        Vec::new(),
+        switched_on,
+    );
+    assert_eq!(
+        guard(&read_on, &fixture.alice),
+        fixture.switched_on_copies,
+        "an entry no current device or the account signed moved a counted member's copy"
+    );
     let mut entries = fixture.genuine.clone();
-    entries.push(FleetEntry { author, key, value });
+    entries.push(fuzzed);
     let read = read_fleet(
         &fixture.account,
         &fixture.fleet_key,
