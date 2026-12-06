@@ -88,8 +88,6 @@ pub struct AccountSetup {
     pub flipped: bool,
     /// Open the Add Device sheet, once in the account if there is one.
     pub sheet: Option<Sheet>,
-    /// How a pairing reaches the other device.
-    pub reach: Reach,
 }
 
 impl AccountSetup {
@@ -135,7 +133,12 @@ pub fn make_device(dir: &Path) -> Result<()> {
 /// Names the device's account to the service, making or joining it first
 /// as `setup` says, then adds a device if asked. Once a pairing has run,
 /// waits until the service's read of the fleet holds both devices.
-pub async fn set_up(service: &SyncService, dir: &Path, setup: &AccountSetup) -> Result<()> {
+pub async fn set_up(
+    service: &SyncService,
+    dir: &Path,
+    setup: &AccountSetup,
+    reach: Reach,
+) -> Result<()> {
     // The pairings (their links, and a dialled side's listener) stay open
     // until the fleet holds both devices, so neither side's session ends
     // under the other.
@@ -144,22 +147,22 @@ pub async fn set_up(service: &SyncService, dir: &Path, setup: &AccountSetup) -> 
         AccountSource::Stored => service.set_account(Some(stored(dir)?)).await?,
         AccountSource::Create { name } => create(service, dir, name).await?,
         AccountSource::Join { rendezvous, name } => {
-            links.push(join(service, dir, rendezvous, setup.reach, name, setup.flipped).await?);
+            links.push(join(service, dir, rendezvous, reach, name, setup.flipped).await?);
         }
         AccountSource::Fresh { .. } => {}
     }
     if let Some(rendezvous) = &setup.add_device {
-        links.push(add_device(service, dir, rendezvous, setup.reach, setup.flipped).await?);
+        links.push(add_device(service, dir, rendezvous, reach, setup.flipped).await?);
     }
     if let Some(sheet) = &setup.sheet {
         let fresh = match &setup.source {
             AccountSource::Fresh { name } => Some(name.as_str()),
             _ => None,
         };
-        links.extend(pair_sheet(service, dir, fresh, sheet, setup.reach).await?);
+        links.extend(pair_sheet(service, dir, fresh, sheet, reach).await?);
     }
     if !links.is_empty() {
-        wait_for_pair(service).await?;
+        wait_for_pair(service, reach).await?;
     }
     Ok(())
 }
@@ -407,19 +410,19 @@ async fn pair_sheet(
             Ok(None)
         }
         (None, false) => {
-            let verified = dial(node.as_ref(), rendezvous, TRUSTED, target, false).await?;
+            let verified = dial(node.as_ref(), rendezvous, reach, TRUSTED, target, false).await?;
             hand_over_into_fleet(service, dir, &verified, false).await?;
             Ok(Some(verified))
         }
         (Some(name), true) => {
-            let verified = dial(node.as_ref(), rendezvous, NEW, target, false).await?;
+            let verified = dial(node.as_ref(), rendezvous, reach, NEW, target, false).await?;
             join_from(service, dir, name, &verified, false).await?;
             Ok(Some(verified))
         }
         (Some(name), false) => {
             // Neither is set up: the account is made only now the code has
             // verified, while the other device waits for the opening.
-            let verified = dial(node.as_ref(), rendezvous, TRUSTED, target, false).await?;
+            let verified = dial(node.as_ref(), rendezvous, reach, TRUSTED, target, false).await?;
             create(service, dir, name).await?;
             hand_over_into_fleet(service, dir, &verified, false).await?;
             Ok(Some(verified))
@@ -435,8 +438,8 @@ fn side(fresh: Option<&str>) -> &'static str {
 /// Waits until the service's read of the fleet holds both paired devices,
 /// each with its name and what it says about itself: what each side wrote
 /// takes a moment to sync across.
-async fn wait_for_pair(service: &SyncService) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+async fn wait_for_pair(service: &SyncService, reach: Reach) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + reach.wait();
     loop {
         let status = service.account_status();
         if status.read.as_ref().is_some_and(paired) {

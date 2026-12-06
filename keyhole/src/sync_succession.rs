@@ -99,8 +99,8 @@ async fn wait_until_listed(
     Ok(())
 }
 
-/// Removes the device whose directory is `removed_dir` from the account,
-/// once the service's read lists it, asking again while the fleet hasn't
+/// Removes the device at `removed_dir` (its directory, or a file holding
+/// its id) from the account, once the service's read lists it, asking again while the fleet hasn't
 /// been read enough, as a client does. Any other refusal ends the run.
 pub async fn remove_device(
     service: &SyncService,
@@ -174,7 +174,7 @@ fn rekeyed_vaults(
 
 /// What `--lost-or-stolen` was asked.
 pub struct LostOrStolenArgs {
-    /// The directories of the devices to keep.
+    /// The devices to keep: each its directory, or a file holding its id.
     pub keep: Vec<PathBuf>,
     /// The file holding the account's recovery code, if the user has it.
     pub recovery_code: Option<PathBuf>,

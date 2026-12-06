@@ -32,7 +32,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use keys_ffi::keys_iroh_sync::{
     DownloadPolicy, Identity, IrohNode, NodeConfig, PairingAdvertisement, PairingDeviceClaims,
     PairingDeviceKind, PairingLink, PairingListener, PairingParsedLink, PairingRole,
@@ -94,6 +94,23 @@ pub(crate) enum Reach {
     /// does.
     Public,
 }
+
+/// How long a pairing over the public network waits on the other side: it
+/// runs on another machine, reached through a relay, and may be a person
+/// (or a script driving a GUI) reading and typing the code, not a process
+/// on this one.
+const PUBLIC_NETWORK_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+impl Reach {
+    /// How long to wait on the other side of the pairing.
+    pub(crate) fn wait(self) -> std::time::Duration {
+        match self {
+            Self::Loopback => SYNC_WAIT,
+            Self::Public => PUBLIC_NETWORK_WAIT,
+        }
+    }
+}
+
 /// How many devices the fleet holds once the new one has joined.
 pub(crate) const PAIRED_FLEET_DEVICES: usize = 2;
 /// The bytes of a length in the kept-entries file.
@@ -200,7 +217,14 @@ pub(crate) fn device_id_at(at: &Path) -> Result<Vec<u8>> {
         return Ok(device_public_keys(at)?.signing);
     }
     let text = fs::read_to_string(at).with_context(|| format!("reading {}", at.display()))?;
-    unhex(text.trim()).with_context(|| format!("a device id in {}", at.display()))
+    let id = unhex(text.trim()).with_context(|| format!("a device id in {}", at.display()))?;
+    ensure!(
+        id.len() == keys_pairing::keys::PUBLIC_KEY_BYTES,
+        "{} holds {} bytes, not a device id",
+        at.display(),
+        id.len()
+    );
+    Ok(id)
 }
 
 /// The account's fleet document as a device keeps it, with what it kept
@@ -632,7 +656,8 @@ pub(crate) async fn find(
 ) -> Result<(PairingDeviceClaims, PairingTarget)> {
     let (claims, target) = match reach {
         Reach::Loopback => {
-            let advert = read_advert(&wait_for(rendezvous, ADVERT_FILE).await?)?;
+            let advert =
+                read_advert(&wait_for_within(rendezvous, ADVERT_FILE, reach.wait()).await?)?;
             let found = pairing_advertised_device(advert.txt.clone())?;
             let target = pairing_target_from_advertisement(
                 advert.txt,
@@ -642,7 +667,8 @@ pub(crate) async fn find(
             (found.claims, target)
         }
         Reach::Public => {
-            let link = String::from_utf8(wait_for(rendezvous, LINK_FILE).await?)?;
+            let link =
+                String::from_utf8(wait_for_within(rendezvous, LINK_FILE, reach.wait()).await?)?;
             match pairing_parse_link(link.trim().to_owned())? {
                 PairingParsedLink::Device { target, claims } => (claims, target),
                 PairingParsedLink::Person { .. } => bail!("the link is a person's, not a device's"),
@@ -662,6 +688,7 @@ pub(crate) async fn find(
 pub(crate) async fn dial(
     node: &impl PairingNode,
     rendezvous: &Path,
+    reach: Reach,
     who: &str,
     target: PairingTarget,
     shows_code: bool,
@@ -681,7 +708,7 @@ pub(crate) async fn dial(
             node.endpoint_id(),
             link.peer_endpoint_id(),
         )?;
-        let code = read_code(rendezvous).await?;
+        let code = read_code(rendezvous, reach).await?;
         let end = type_run(who, &sheet, &link, code).await?;
         (link, end)
     };
@@ -720,7 +747,7 @@ pub(crate) async fn await_dial(
             node.endpoint_id(),
             link.peer_endpoint_id(),
         )?;
-        let code = read_code(rendezvous).await?;
+        let code = read_code(rendezvous, reach).await?;
         type_run(who, &sheet, &link, code).await?
     };
     Ok(Verified {
@@ -823,7 +850,7 @@ pub(crate) async fn pair_in(
 ) -> Result<(Vec<u8>, Verified)> {
     let shows_code = !flipped;
     let (_, target) = find(rendezvous, TRUSTED, reach).await?;
-    let verified = dial(node, rendezvous, TRUSTED, target, shows_code).await?;
+    let verified = dial(node, rendezvous, reach, TRUSTED, target, shows_code).await?;
     let enrolment = hand_over(
         &verified, TRUSTED, shows_code, account, fleet_key, ticket, backup_key,
     )
@@ -883,9 +910,9 @@ struct Advert {
     txt: Vec<PairingTxtEntry>,
 }
 
-/// Leaves this device's advertisement: its port, then one `name value` line
-/// per TXT entry. Over the public network, its link too, which is written
-/// first, so a dialler that sees the advertisement finds the link.
+/// Leaves where to dial this device: over the loopback its advertisement
+/// (its port, then one `name value` line per TXT entry), over the public
+/// network its link.
 fn leave_advert(
     rendezvous: &Path,
     node: &impl PairingNode,
@@ -894,11 +921,11 @@ fn leave_advert(
 ) -> Result<()> {
     let kind = if set_up { TRUSTED_KIND } else { NEW_KIND };
     if reach == Reach::Public {
-        write_whole(
+        return write_whole(
             rendezvous,
             LINK_FILE,
             node.device_link(set_up, kind)?.as_bytes(),
-        )?;
+        );
     }
     let advert = node.advertisement(set_up, kind)?;
     let mut text = format!("{}\n", advert.port);
@@ -931,8 +958,10 @@ fn show_code(rendezvous: &Path, sheet: &PairingDisplaySheet) -> Result<()> {
 }
 
 /// The person types the code they read.
-async fn read_code(rendezvous: &Path) -> Result<String> {
-    Ok(String::from_utf8(wait_for(rendezvous, CODE_FILE).await?)?)
+async fn read_code(rendezvous: &Path, reach: Reach) -> Result<String> {
+    Ok(String::from_utf8(
+        wait_for_within(rendezvous, CODE_FILE, reach.wait()).await?,
+    )?)
 }
 
 /// Waits for the other process to leave `name`.

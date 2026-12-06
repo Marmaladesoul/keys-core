@@ -121,7 +121,7 @@ use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
 use crate::account::{DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, SECRET_FILE_MODE, read};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
-    BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE, device_id_at, device_public_keys,
+    BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE, Reach, device_id_at, device_public_keys,
 };
 use crate::pairing::hex;
 use crate::sync_account::{
@@ -240,6 +240,16 @@ pub enum Network {
     Public,
 }
 
+impl Network {
+    /// How a pairing on this network reaches the other device.
+    fn reach(&self) -> Reach {
+        match self {
+            Self::Loopback { .. } => Reach::Loopback,
+            Self::Public => Reach::Public,
+        }
+    }
+}
+
 /// What a run does with the document a verb (`--join`, `--switched-on`, a
 /// re-key taken up) put the vault on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +276,7 @@ pub async fn run(serve: Serve) -> Result<()> {
         keyfile: Mutex::new(serve.keyfile.clone()),
     });
     let service = start_service(&serve, Arc::clone(&keys)).await?;
-    set_up_account(&service, device, &serve.account).await?;
+    set_up_account(&service, device, &serve.account, serve.network.reach()).await?;
     if serve.forget_account {
         let result = sync_succession::forget(&service, device).await;
         service.shutdown().await;
@@ -383,9 +393,6 @@ async fn start_service(serve: &Serve, keys: Arc<Keys>) -> Result<Arc<SyncService
             Arc::new(Printer),
         ),
         Network::Public => {
-            if !serve.never_fetch_from.is_empty() {
-                bail!("--never-fetch-from needs the loopback network");
-            }
             SyncService::new(
                 dirs,
                 Vec::new(),
