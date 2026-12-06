@@ -35,7 +35,7 @@ state() { "$KEYHOLE" persistence-state "$VAULT"; }
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Sacrificial" --username bin >/dev/null
 
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Sacrificial/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Sacrificial/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || fail "could not find seeded entry"
 
 # 1. Seeded and saved → clean.
@@ -94,7 +94,7 @@ after_stat="$(stat -f '%m %z' "$VAULT" 2>/dev/null || stat -c '%Y %s' "$VAULT")"
 #    file (byte churn there is the reconcile ping-pong seed).
 EXT="$TMP/external-editor.kdbx"
 cp "$VAULT" "$EXT"
-uuid2="$("$KEYHOLE" list "$VAULT" | awk '/Saved Normally/ {print $1; exit}')"
+uuid2="$("$KEYHOLE" list "$VAULT" | awk '/Saved Normally/ && !seen++ {print $1}')"
 [ -n "$uuid2" ] || fail "could not find step-5 entry"
 "$KEYHOLE" update-entry "$EXT" "$uuid2" --title "Edited Elsewhere" >/dev/null
 rm -rf "$EXT.mirror"

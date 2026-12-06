@@ -37,9 +37,9 @@ seed() {
     "$KEYHOLE" --at 1100000 create-entry "$1" F --username f0 >/dev/null
     "$KEYHOLE" create-group "$1" G >/dev/null
     local e f g
-    e="$("$KEYHOLE" list "$1" | awk '$2=="E" {print $1; exit}')"
-    f="$("$KEYHOLE" list "$1" | awk '$2=="F" {print $1; exit}')"
-    g="$("$KEYHOLE" list-groups "$1" | awk '$2=="G" {print $1; exit}')"
+    e="$("$KEYHOLE" list "$1" | awk '$2=="E" && !seen++ {print $1}')"
+    f="$("$KEYHOLE" list "$1" | awk '$2=="F" && !seen++ {print $1}')"
+    g="$("$KEYHOLE" list-groups "$1" | awk '$2=="G" && !seen++ {print $1}')"
     echo "$e $f $g"
 }
 

@@ -39,21 +39,21 @@ converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }
 "$KEYHOLE" create-entry "$A" "keeper" --username u >/dev/null
 "$KEYHOLE" create-entry "$A" "victim-one" --username u >/dev/null
 "$KEYHOLE" create-entry "$A" "victim-two" --username u >/dev/null
-v1="$("$KEYHOLE" list "$A" | awk '/victim-one/ {print $1; exit}')"
-v2="$("$KEYHOLE" list "$A" | awk '/victim-two/ {print $1; exit}')"
+v1="$("$KEYHOLE" list "$A" | awk '/victim-one/ && !seen++ {print $1}')"
+v2="$("$KEYHOLE" list "$A" | awk '/victim-two/ && !seen++ {print $1}')"
 
 # Recycle the two victims → bin is lazily created, both land directly in it.
 "$KEYHOLE" recycle "$A" "$v1" >/dev/null
 "$KEYHOLE" recycle "$A" "$v2" >/dev/null
-bin="$("$KEYHOLE" list-groups "$A" | awk '/\[bin\]/ {print $1; exit}')"
+bin="$("$KEYHOLE" list-groups "$A" | awk '/\[bin\]/ && !seen++ {print $1}')"
 [ -n "$bin" ] || { echo "FAIL(setup): no recycle bin group after recycling"; exit 1; }
 
 # A subgroup parked inside the bin, holding its own entry, so empty-bin must
 # cascade (delete the nested entry AND the subgroup), not just the loose ones.
 "$KEYHOLE" create-group "$A" "Old Project" >/dev/null
-oldproj="$("$KEYHOLE" list-groups "$A" | awk '/Old Project/ {print $1; exit}')"
+oldproj="$("$KEYHOLE" list-groups "$A" | awk '/Old Project/ && !seen++ {print $1}')"
 "$KEYHOLE" create-entry "$A" "nested-secret" --username u --group "$oldproj" >/dev/null
-ns="$("$KEYHOLE" list "$A" | awk '/nested-secret/ {print $1; exit}')"
+ns="$("$KEYHOLE" list "$A" | awk '/nested-secret/ && !seen++ {print $1}')"
 "$KEYHOLE" move-group "$A" "$oldproj" --to "$bin" >/dev/null
 
 # B forks WITH the full pre-purge bin contents.

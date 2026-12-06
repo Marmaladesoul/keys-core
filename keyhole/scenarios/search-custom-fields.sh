@@ -48,7 +48,7 @@ printf '%s\n' "$PW" | keepassxc-cli add -g "$VAULT" "AWS-console" >/dev/null
 # A second, unrelated entry so the negative/positive counts are honest.
 printf '%s\n' "$PW" | keepassxc-cli add -g "$VAULT" "Unrelated-login" >/dev/null
 
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/AWS-console/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/AWS-console/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL: could not find AWS-console entry"; exit 1; }
 
 # Full-read grep (never grep -q — an early-closed pipe SIGPIPEs keyhole

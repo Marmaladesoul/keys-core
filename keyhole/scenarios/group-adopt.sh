@@ -23,7 +23,7 @@ B="$TMP/device-b.kdbx"
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-entry "$A" "Mover" --username m >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/Mover/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/Mover/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }
@@ -31,7 +31,7 @@ converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }
 # A creates a brand-new group B has never seen, and moves the entry in.
 sleep 1.1
 "$KEYHOLE" create-group "$A" "Fresh" >/dev/null
-fresh="$("$KEYHOLE" list-groups "$A" | awk '/Fresh/ {print $1; exit}')"
+fresh="$("$KEYHOLE" list-groups "$A" | awk '/Fresh/ && !seen++ {print $1}')"
 [ -n "$fresh" ] || { echo "FAIL(precondition): could not create group"; exit 1; }
 "$KEYHOLE" move-entry "$A" "$uuid" --to "$fresh" >/dev/null
 

@@ -96,7 +96,7 @@ fi
 # And the wrong-password write must not have leaked onto disk either.
 rm -rf "$VAULT.mirror"
 listing="$(KEYHOLE_PASSWORD="$CORRECT" "$KEYHOLE" list "$VAULT" 2>/dev/null)"
-if printf '%s\n' "$listing" | grep -q 'Injected'; then
+if printf '%s\n' "$listing" | grep 'Injected' >/dev/null; then
     echo "FAIL: the wrong-password write persisted an 'Injected' entry to disk"
     exit 1
 fi

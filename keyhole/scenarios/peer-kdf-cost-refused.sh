@@ -151,19 +151,19 @@ grep -q "Peer Later" "$TMP/p5-list.out" || fail "the replica's later entry didn'
 grep -q "Local Login" "$TMP/p5-list.out" || fail "the vault lost its own entry in the merge"
 
 # --- 6: AFTER A RESOLVE → the recorded cost survives ---------------------
-uuid="$("$KEYHOLE" list "$LOCAL" | awk '/Local Login/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$LOCAL" | awk '/Local Login/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || fail "find the entry to put in conflict"
 cp "$LOCAL" "$PEER"
 "$KEYHOLE" update-entry "$LOCAL" "$uuid" --username local-side >/dev/null || fail "edit locally"
 "$KEYHOLE" update-entry "$PEER" "$uuid" --username peer-side >/dev/null || fail "edit on the replica"
 "$KEYHOLE" ingest-peer "$LOCAL" "$PEER" >/dev/null 2>"$TMP/p6a.err" \
     || { cat "$TMP/p6a.err"; fail "the clashing replica was refused"; }
-"$KEYHOLE" list-conflicts "$LOCAL" | grep -q "$uuid" || fail "the clash didn't park a conflict"
+"$KEYHOLE" list-conflicts "$LOCAL" | grep "$uuid" >/dev/null || fail "the clash didn't park a conflict"
 "$KEYHOLE" resolve "$LOCAL" --entry "$uuid" --choose remote >/dev/null || fail "resolve the conflict"
 "$KEYHOLE" create-entry "$PEER" "Peer After Resolve" --username after >/dev/null || fail "edit the replica again"
 "$KEYHOLE" ingest-peer "$LOCAL" "$PEER" >/dev/null 2>"$TMP/p6b.err" \
     || { cat "$TMP/p6b.err"; fail "the first peer ingest after a resolve was refused"; }
-"$KEYHOLE" list "$LOCAL" | grep -q "Peer After Resolve" || fail "the post-resolve merge didn't land"
+"$KEYHOLE" list "$LOCAL" | grep "Peer After Resolve" >/dev/null || fail "the post-resolve merge didn't land"
 
 echo "note: a resolved conflict keeps the vault's recorded KDF cost"
 

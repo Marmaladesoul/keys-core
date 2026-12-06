@@ -29,7 +29,7 @@ printf '%s\n%s\n' "$PW" "$PW" | keepassxc-cli db-create --set-password "$VAULT" 
 printf '%s\n' "$PW" | keepassxc-cli add -g --username keep "$VAULT" "Keep Me"    >/dev/null
 printf '%s\n' "$PW" | keepassxc-cli add -g --username bin  "$VAULT" "Recycle Me" >/dev/null
 
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Recycle Me/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Recycle Me/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL: could not find seeded entry"; exit 1; }
 
 # Entries sitting in the recycle bin, as seen by a FRESH reopen from disk.

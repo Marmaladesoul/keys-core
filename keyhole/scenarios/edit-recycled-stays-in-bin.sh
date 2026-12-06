@@ -42,12 +42,12 @@ fail() { echo "FAIL: $*"; exit 1; }
 # --- seed: two entries living in a subfolder -------------------------
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-group "$VAULT" "Home" >/dev/null
-home="$("$KEYHOLE" list-groups "$VAULT" | awk '/Home/ {print $1; exit}')"
+home="$("$KEYHOLE" list-groups "$VAULT" | awk '/Home/ && !seen++ {print $1}')"
 [ -n "$home" ] || fail "could not find seeded group"
 "$KEYHOLE" create-entry "$VAULT" "Cold" --username u --group "$home" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Warm" --username u --group "$home" >/dev/null
-cold="$("$KEYHOLE" list "$VAULT" | awk '/Cold/ {print $1; exit}')"
-warm="$("$KEYHOLE" list "$VAULT" | awk '/Warm/ {print $1; exit}')"
+cold="$("$KEYHOLE" list "$VAULT" | awk '/Cold/ && !seen++ {print $1}')"
+warm="$("$KEYHOLE" list "$VAULT" | awk '/Warm/ && !seen++ {print $1}')"
 [ -n "$cold" ] && [ -n "$warm" ] || fail "could not find seeded entries"
 
 # All reads below come from a fresh ingest of the KDBX.
@@ -71,7 +71,7 @@ assert_in_bin() {
 
 # --- cold leg: each verb, asserted in place across a fresh reopen ----
 "$KEYHOLE" recycle "$VAULT" "$cold" >/dev/null
-bin="$("$KEYHOLE" list-groups "$VAULT" | awk '/Recycle Bin/ {print $1; exit}')"
+bin="$("$KEYHOLE" list-groups "$VAULT" | awk '/Recycle Bin/ && !seen++ {print $1}')"
 [ -n "$bin" ] || fail "recycle did not produce a bin group"
 assert_in_bin "$cold" "recycle" 1
 

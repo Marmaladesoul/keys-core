@@ -32,7 +32,7 @@ B="$TMP/device-b.kdbx"
 # --- case 1: edit strictly after delete → edit wins + resurrects ----
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-entry "$A" "Lazarus" --username alive >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/Lazarus/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/Lazarus/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 "$KEYHOLE" delete-entry "$B" "$uuid" >/dev/null
@@ -51,7 +51,7 @@ da="$("$KEYHOLE" digest "$A")"; db="$("$KEYHOLE" digest "$B")"
 
 # --- case 2: same-second delete and edit → tie → delete wins, both sides
 "$KEYHOLE" create-entry "$A" "Doomed" --username brief >/dev/null
-duuid="$("$KEYHOLE" list "$A" | awk '/Doomed/ {print $1; exit}')"
+duuid="$("$KEYHOLE" list "$A" | awk '/Doomed/ && !seen++ {print $1}')"
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null   # share it first
 "$KEYHOLE" list "$B" | grep "$duuid" || { echo "FAIL: setup — Doomed did not sync to B"; exit 1; } >/dev/null
 

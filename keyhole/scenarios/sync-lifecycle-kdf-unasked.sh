@@ -52,7 +52,7 @@ a_sets() {
 # matches (an earlier one that matched doesn't count).
 await_status() {
     local waited=0
-    until grep "^status: " "$WORK/$1.out" 2>/dev/null | tail -n 1 | grep -qE -- "$2"; do
+    until grep "^status: " "$WORK/$1.out" 2>/dev/null | tail -n 1 | grep -E -- "$2" >/dev/null; do
         if [ "$waited" -ge $((SYNC_WAIT_SECS * 10)) ]; then
             echo "FAIL: $1's status never came to '$2'"; dump; exit 1
         fi

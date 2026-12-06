@@ -28,7 +28,7 @@ B="$TMP/device-b.kdbx"
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-entry "$A" "Carrier" --username c >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/Carrier/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/Carrier/ && !seen++ {print $1}')"
 "$KEYHOLE" set-attachment "$A" "$uuid" doc.txt --text "base" >/dev/null
 cp "$A" "$B"
 

@@ -64,13 +64,13 @@ KEYHOLE_PASSWORD="$PW" "$KEYHOLE" create "$V1" >/dev/null \
 [ -f "$V1" ] || { echo "FAIL: create reported success but wrote no file"; exit 1; }
 
 OUT="$(inspect_fresh "$V1")" || { echo "FAIL: fresh process could not open the new vault"; exit 1; }
-echo "$OUT" | grep -q "recycle bin:  enabled" \
+echo "$OUT" | grep "recycle bin:  enabled" >/dev/null \
     || { echo "FAIL: new vault does not have the recycle bin enabled"; exit 1; }
-echo "$OUT" | grep -q "bin group:    present" \
+echo "$OUT" | grep "bin group:    present" >/dev/null \
     || { echo "FAIL: new vault is missing the eager bin group"; exit 1; }
-echo "$OUT" | grep -q "entries:      0" \
+echo "$OUT" | grep "entries:      0" >/dev/null \
     || { echo "FAIL: new vault is not empty"; exit 1; }
-echo "$OUT" | grep -q "groups:       2" \
+echo "$OUT" | grep "groups:       2" >/dev/null \
     || { echo "FAIL: new vault should hold exactly root + bin"; exit 1; }
 
 # ── (b) refuse overwrite ─────────────────────────────────────────────────────

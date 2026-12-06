@@ -26,7 +26,7 @@ B="$TMP/device-b.kdbx"
 # larger pinned second, so "newer" is exact (KDBX floors to seconds).
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-group "$A" "Shared" >/dev/null
-g="$("$KEYHOLE" list-groups "$A" | awk '/Shared/ {print $1}' | head -1)"
+g="$("$KEYHOLE" list-groups "$A" | awk '/Shared/ {print $1}' | sed -n 1p)"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }

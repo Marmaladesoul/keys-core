@@ -36,7 +36,7 @@ hist_users() { "$KEYHOLE" history "$1" "$2" | awk 'NF==2 && $1 ~ /^[0-9]+$/ && $
 # Cap history at 2 snapshots so a single extra edit trips the quota trim.
 "$KEYHOLE" set-history-max "$A" 2 >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username v0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 # Two edits → history snapshots v0, v1 (live entry is v2); still at the cap.
 "$KEYHOLE" --at 2000000 update-entry "$A" "$uuid" --username v1 >/dev/null
 "$KEYHOLE" --at 3000000 update-entry "$A" "$uuid" --username v2 >/dev/null

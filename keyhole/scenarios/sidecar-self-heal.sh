@@ -69,9 +69,9 @@ baseline="$("$KEYHOLE" digest "$VAULT" 2>/dev/null)"
 # longer decrypts, so the open must self-heal rather than fail.
 out="$(KEYHOLE_DB_KEY="$ALT_DB_KEY" "$KEYHOLE" list "$VAULT" 2>&1)" \
     || { echo "FAIL: stale-key open did not self-heal (it errored)"; printf '%s\n' "$out" | sed 's/^/    /'; exit 1; }
-printf '%s\n' "$out" | grep -q "$HEAL_NOTE" \
+printf '%s\n' "$out" | grep "$HEAL_NOTE" >/dev/null \
     || { echo "FAIL: open self-healed silently — the rebuild was not logged"; printf '%s\n' "$out" | sed 's/^/    /'; exit 1; }
-printf '%s\n' "$out" | grep -q 'Secret' \
+printf '%s\n' "$out" | grep 'Secret' >/dev/null \
     || { echo "FAIL: the re-ingested vault is missing the Secret entry"; printf '%s\n' "$out" | sed 's/^/    /'; exit 1; }
 after="$(KEYHOLE_DB_KEY="$ALT_DB_KEY" "$KEYHOLE" digest "$VAULT" 2>/dev/null)"
 [ "$after" = "$baseline" ] \
@@ -84,7 +84,7 @@ echo "note: stale db key triggered a self-heal; content digest preserved ($basel
 #       would mean we rebuild on every launch (perf + a false alarm).
 out2="$(KEYHOLE_DB_KEY="$ALT_DB_KEY" "$KEYHOLE" list "$VAULT" 2>&1)" \
     || { echo "FAIL: second open (healthy mirror) errored"; printf '%s\n' "$out2" | sed 's/^/    /'; exit 1; }
-if printf '%s\n' "$out2" | grep -q "$HEAL_NOTE"; then
+if printf '%s\n' "$out2" | grep "$HEAL_NOTE" >/dev/null; then
     echo "FAIL: self-heal fired again on a freshly-rebuilt mirror — not one-shot"
     exit 1
 fi
@@ -106,13 +106,13 @@ if [ "$wp_rc" -eq 0 ]; then
 fi
 # The surfaced error must be the KDBX unlock's refusal (the re-ingest),
 # not a swallowed success.
-printf '%s\n' "$wp_out" | grep -q 'VaultKeyRefused' \
+printf '%s\n' "$wp_out" | grep 'VaultKeyRefused' >/dev/null \
     || { echo "FAIL: wrong-password failure did not surface the KDBX key refusal"; printf '%s\n' "$wp_out" | sed 's/^/    /'; exit 1; }
 # The canonical KDBX is untouched: it still opens under the CORRECT
 # password (a fresh re-ingest), proving the failed heal harmed nothing.
 recover="$(KEYHOLE_DB_KEY="$ALT_DB_KEY" "$KEYHOLE" list "$VAULT_WP" 2>&1)" \
     || { echo "FAIL: vault did not re-open under the correct password after a failed heal"; printf '%s\n' "$recover" | sed 's/^/    /'; exit 1; }
-printf '%s\n' "$recover" | grep -q 'Secret' \
+printf '%s\n' "$recover" | grep 'Secret' >/dev/null \
     || { echo "FAIL: the Secret entry vanished after a failed heal — the KDBX was harmed"; exit 1; }
 echo "note: wrong password + stale key failed closed; KDBX untouched and re-opens correctly"
 
@@ -137,7 +137,7 @@ if [ "$heal_count" -gt 1 ]; then
     printf '%s\n' "$cr_out" | sed 's/^/    /'
     exit 1
 fi
-printf '%s\n' "$cr_out" | grep -qi 'kdbx' \
+printf '%s\n' "$cr_out" | grep -i 'kdbx' >/dev/null \
     || { echo "FAIL: corrupt-KDBX failure did not surface a KDBX error"; printf '%s\n' "$cr_out" | sed 's/^/    /'; exit 1; }
 echo "note: corrupt KDBX surfaced the real error after a single heal attempt (no loop)"
 
