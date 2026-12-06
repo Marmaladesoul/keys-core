@@ -511,15 +511,21 @@ impl FleetSuccession {
     /// this read follows (the one [`crate::fleet::FleetReadResult::replacement`]
     /// shows), under the account's recovery key `account_recovery`: store
     /// it in place of `previous` as this device follows that replacement,
-    /// and only then. A device that carried past a lower-ranked replacement
-    /// (the old identity key's) and then follows a recovery-signed one
-    /// carries past that one instead. Needs no unlock, so
-    /// a locked device carries it too; it vouches for the new keys once they
-    /// are taken up. Carrying it again is harmless. `None`: the account's
-    /// keys weren't replaced from this document.
+    /// and only then. A device that carried past one replacement and then
+    /// follows another from the same document that outranks it (the old
+    /// identity key's twin, or a recovery-signed one) carries past that one
+    /// instead. Needs no unlock, so a locked device carries it too; it
+    /// vouches for the new keys once they are taken up. Carrying it again is
+    /// harmless. `None`: the account's keys weren't replaced from this
+    /// document.
     ///
     /// # Errors
-    /// As [`FleetLostOrStolenPlan::carry_backup_key`].
+    /// [`BackupFfiError::InvalidKeyLength`];
+    /// [`BackupFfiError::BackupKeyNotVouched`] if `previous` isn't the
+    /// account's under `account_recovery`;
+    /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
+    /// authorised from the keys `previous` ends at;
+    /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
     pub fn carry_backup_key(
         &self,
         previous: Arc<BackupKey>,
