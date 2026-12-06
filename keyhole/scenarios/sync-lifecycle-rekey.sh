@@ -148,7 +148,7 @@ expected_refusal=""
     && expected_refusal="serve: re-key refused (RekeyRefused { reason: MoveUnproven })"
 for who in a b; do
     if grep -E "re-key refused|taking up the re-key refused|shared a moved-off document" \
-        "$WORK/$who.out" | grep -vxF "$expected_refusal" | grep -q .; then
+        "$WORK/$who.out" | grep -vxF "$expected_refusal" | grep . >/dev/null; then
         echo "FAIL: $who was refused the re-key or shared a moved-off document:"
         cat "$WORK/$who.out"; exit 1
     fi

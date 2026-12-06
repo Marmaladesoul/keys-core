@@ -24,7 +24,7 @@ VAULT="$TMP/att.kdbx"
 
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Carrier" --username c >/dev/null
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Carrier/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Carrier/ && !seen++ {print $1}')"
 
 # Set + read back from a fresh disk ingest.
 "$KEYHOLE" set-attachment "$VAULT" "$uuid" note.txt --text "v1-content" >/dev/null

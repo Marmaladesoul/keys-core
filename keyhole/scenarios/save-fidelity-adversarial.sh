@@ -54,7 +54,7 @@ xc() { printf '%s\n' "$PW" | "$XC" "$@" 2>/dev/null; }
 #     to disk through the engine projection, so $V IS the engine's output ----
 "$KEYHOLE" create "$V" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$V" "Secret" --username alpha --entry-password s3cret >/dev/null
-uuid="$("$KEYHOLE" list "$V" | awk '/Secret/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$V" | awk '/Secret/ && !seen++ {print $1}')"
 # Two edits → history snapshots. The ORIGINAL username "alpha" then lives only
 # in <History>; the live entry is "bravo". So "alpha" surviving in the saved
 # file proves history content round-tripped, not just an empty <History> tag.

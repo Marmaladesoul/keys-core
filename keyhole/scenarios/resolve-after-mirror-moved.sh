@@ -35,7 +35,7 @@ park_notes_conflict() {
     local vault="$1" peer="$2"
     "$KEYHOLE" create "$vault" >/dev/null || fail "create $vault"
     "$KEYHOLE" create-entry "$vault" "Shared" --username orig-user >/dev/null || fail "seed"
-    uuid="$("$KEYHOLE" list "$vault" | awk '/Shared/ {print $1; exit}')"
+    uuid="$("$KEYHOLE" list "$vault" | awk '/Shared/ && !seen++ {print $1}')"
     cp "$vault" "$peer"
     "$KEYHOLE" update-entry "$vault" "$uuid" --notes localnotes >/dev/null || fail "local edit"
     "$KEYHOLE" update-entry "$peer" "$uuid" --notes peernotes >/dev/null || fail "peer edit"

@@ -71,7 +71,7 @@ badge() { "$KEYHOLE" list-conflicts "$1" 2>/dev/null \
 "$KEYHOLE" --at 1000000 create-entry "$VAULT" "Bank" \
     --username alice --entry-password "Tr0ub4dor&3" >/dev/null \
     || { echo "FAIL(setup): could not seed entry"; exit 1; }
-ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Bank' | grep -oE '[0-9a-fA-F-]{36}' | head -1)"
+ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Bank' | grep -oE '[0-9a-fA-F-]{36}' | sed -n 1p)"
 [ -n "$ENTRY" ] || { echo "FAIL(setup): could not resolve the seeded entry uuid"; exit 1; }
 "$KEYHOLE" --at 1100000 set-tags "$VAULT" "$ENTRY" "finance,personal" >/dev/null \
     || { echo "FAIL(setup): could not set tags"; exit 1; }
@@ -91,9 +91,9 @@ cp "$VAULT" "$PEER"
 
 # ── 4. fail-closed guard, checked FIRST (before anything has healed) ───
 #    A protector that cannot produce a key must not cost us the mirror.
-MIRROR_DB="$(find "$VAULT.mirror" -maxdepth 1 -name '*.sqlite' -o -maxdepth 1 -name '*.db' 2>/dev/null | head -1)"
+MIRROR_DB="$(find "$VAULT.mirror" -maxdepth 1 -name '*.sqlite' -o -maxdepth 1 -name '*.db' 2>/dev/null | sed -n 1p)"
 if [ -z "$MIRROR_DB" ]; then
-    MIRROR_DB="$(find "$VAULT.mirror" -maxdepth 1 -type f 2>/dev/null | head -1)"
+    MIRROR_DB="$(find "$VAULT.mirror" -maxdepth 1 -type f 2>/dev/null | sed -n 1p)"
 fi
 [ -n "$MIRROR_DB" ] || { echo "FAIL(setup): could not locate the mirror db under $VAULT.mirror"; exit 1; }
 before_size="$(wc -c < "$MIRROR_DB" | tr -d ' ')"
@@ -133,7 +133,7 @@ if [ "$rot_rc" -ne 0 ]; then
     printf '%s\n' "$rot_out" | sed 's/^/    /'
     exit 1
 fi
-printf '%s\n' "$rot_out" | grep -q 'rotated session key' \
+printf '%s\n' "$rot_out" | grep 'rotated session key' >/dev/null \
     || { echo "FAIL: the open did not report repairing a rotated session key"; printf '%s\n' "$rot_out" | sed 's/^/    /'; exit 1; }
 echo "note: the closed vault's rotated session key was caught and repaired at open"
 
@@ -142,14 +142,14 @@ echo "note: the closed vault's rotated session key was caught and repaired at op
 #    only come from the KDBX the repair re-ingested from.
 rm -rf "$VAULT.mirror"
 listing="$(KEYHOLE_FIELD_KEY="$ROTATED_KEY" "$KEYHOLE" list "$VAULT" 2>/dev/null)"
-printf '%s\n' "$listing" | grep -q 'Bank' \
+printf '%s\n' "$listing" | grep 'Bank' >/dev/null \
     || { echo "FAIL: the entry title did not survive the repair"; exit 1; }
-printf '%s\n' "$listing" | grep -q 'alice-after' \
+printf '%s\n' "$listing" | grep 'alice-after' >/dev/null \
     || { echo "FAIL: the username written after the repair did not reach the KDBX"; exit 1; }
 tags="$(KEYHOLE_FIELD_KEY="$ROTATED_KEY" "$KEYHOLE" tags "$VAULT" "$ENTRY" 2>/dev/null)"
-printf '%s\n' "$tags" | grep -q '^finance$' \
+printf '%s\n' "$tags" | grep '^finance$' >/dev/null \
     || { echo "FAIL: the 'finance' tag did not survive the repair"; printf '%s\n' "$tags" | sed 's/^/    /'; exit 1; }
-printf '%s\n' "$tags" | grep -q '^personal$' \
+printf '%s\n' "$tags" | grep '^personal$' >/dev/null \
     || { echo "FAIL: the 'personal' tag did not survive the repair"; printf '%s\n' "$tags" | sed 's/^/    /'; exit 1; }
 echo "note: the unsealed-column delta (title, username, tags) survived the repair"
 

@@ -27,9 +27,9 @@ B="$TMP/device-b.kdbx"
 "$KEYHOLE" create-group "$A" "Folder-X" >/dev/null
 "$KEYHOLE" create-group "$A" "Folder-Y" >/dev/null
 "$KEYHOLE" create-entry "$A" "Mover" --username m >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/Mover/ {print $1; exit}')"
-fx="$("$KEYHOLE" list-groups "$A" | awk '/Folder-X/ {print $1; exit}')"
-fy="$("$KEYHOLE" list-groups "$A" | awk '/Folder-Y/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/Mover/ && !seen++ {print $1}')"
+fx="$("$KEYHOLE" list-groups "$A" | awk '/Folder-X/ && !seen++ {print $1}')"
+fy="$("$KEYHOLE" list-groups "$A" | awk '/Folder-Y/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }

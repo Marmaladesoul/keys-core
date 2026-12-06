@@ -49,7 +49,7 @@ one_sided() {
     local label="$1" editor="$2" receiver="$3" uuid
     "$KEYHOLE" create "$editor" >/dev/null
     "$KEYHOLE" --at 1000000 create-entry "$editor" "E" --username v0 >/dev/null
-    uuid="$("$KEYHOLE" list "$editor" | awk '/E/ {print $1; exit}')"
+    uuid="$("$KEYHOLE" list "$editor" | awk '/E/ && !seen++ {print $1}')"
     cp "$editor" "$receiver"   # the fork: both hold E (v0) with no history
     "$KEYHOLE" --at 2000000 update-entry "$editor" "$uuid" --username v1 >/dev/null
     "$KEYHOLE" --at 3000000 update-entry "$editor" "$uuid" --username v2 >/dev/null
@@ -76,7 +76,7 @@ A="$TMP/both-a.kdbx"
 B="$TMP/both-b.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username v0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 "$KEYHOLE" --at 2000000 update-entry "$A" "$uuid" --username v1 >/dev/null
 cp "$A" "$B"   # both: history {v0}, live v1
 # A: username v1 → a2 → a3.
@@ -112,7 +112,7 @@ A="$TMP/att-a.kdbx"
 B="$TMP/att-b.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username u0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 cp "$A" "$B"
 "$KEYHOLE" --at 2000000 set-attachment "$B" "$uuid" a.bin --text first >/dev/null
 "$KEYHOLE" --at 3000000 set-attachment "$B" "$uuid" a.bin --text second >/dev/null

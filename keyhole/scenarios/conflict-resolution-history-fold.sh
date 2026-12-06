@@ -50,7 +50,7 @@ run_direction() {
 
     "$KEYHOLE" create "$A" >/dev/null
     "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username base >/dev/null
-    uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+    uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
     # Shared snapshot {base} before the fork (live m1 on both).
     "$KEYHOLE" --at 2000000 update-entry "$A" "$uuid" --username m1 >/dev/null
     cp "$A" "$B"

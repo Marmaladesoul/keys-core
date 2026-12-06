@@ -44,7 +44,7 @@ A="$TMP/one-a.kdbx" B="$TMP/one-b.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 cp "$A" "$B"
 "$KEYHOLE" --at 1000000 create-entry "$A" "J" --username u0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/J/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/J/ && !seen++ {print $1}')"
 sync_pair "$A" "$B" 1500000
 "$KEYHOLE" --at 2000000 update-entry "$A" "$uuid" --title J2 >/dev/null
 sync_pair "$A" "$B" 2500000
@@ -57,7 +57,7 @@ sync_pair "$A" "$B" 3500000
 A="$TMP/both-a.kdbx" B="$TMP/both-b.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "K" --username u0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/K/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/K/ && !seen++ {print $1}')"
 cp "$A" "$B"
 "$KEYHOLE" --at 2000000 update-entry "$A" "$uuid" --username u1 >/dev/null
 "$KEYHOLE" --at 3000000 update-entry "$B" "$uuid" --notes "from b" >/dev/null
@@ -70,7 +70,7 @@ sync_pair "$A" "$B" 5000000
 A="$TMP/behind-a.kdbx" B="$TMP/behind-b.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "L" --username u0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/L/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/L/ && !seen++ {print $1}')"
 cp "$A" "$B"
 "$KEYHOLE" --at 2000000 update-entry "$B" "$uuid" --username u1 >/dev/null
 "$KEYHOLE" --at 3000000 ingest-peer "$B" "$A" --owner a >/dev/null

@@ -70,7 +70,7 @@ heads replayed
 expect "bob: copy owner=alice content=alice-1"
 expect "bob: copy owner=alice content=alice-2"
 expect "bob: refused head author=alice reason=not-newer"
-[ "$(tail -n 2 <<<"$OUT" | head -1)" = "bob: refused head author=alice reason=not-newer" ] \
+[ "$(tail -n 2 <<<"$OUT" | sed -n 1p)" = "bob: refused head author=alice reason=not-newer" ] \
     || { echo "FAIL: the replayed head wasn't the last thing read:"; echo "$OUT"; exit 1; }
 
 # A head naming a copy over the cap: refused before the copy is fetched.
@@ -83,7 +83,7 @@ refute_re "^bob: fetch copy"
 heads unserved
 expect "bob: copy owner=alice content=alice-2"
 refute_re "reason=not-newer"
-grep -A1 '^bob: failed author=alice' <<<"$OUT" | grep -q '^bob: ignored author=alice entry=zz-after-head' \
+grep -A1 '^bob: failed author=alice' <<<"$OUT" | grep '^bob: ignored author=alice entry=zz-after-head' >/dev/null \
     || { echo "FAIL: Bob stopped reading at the failed fetch:"; echo "$OUT"; exit 1; }
 
 echo "PASS: a reader asks for a copy only once its head is signed by the device its author is bound to, for this document, newer than the last accepted and within the cap, and spends a head only once its copy arrives; it never asks for strangers' entries"

@@ -33,7 +33,7 @@ B="$TMP/device-b.kdbx"
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-group "$A" "Shared" >/dev/null
-g="$("$KEYHOLE" list-groups "$A" | awk '/Shared/ {print $1}' | head -1)"
+g="$("$KEYHOLE" list-groups "$A" | awk '/Shared/ {print $1}' | sed -n 1p)"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }

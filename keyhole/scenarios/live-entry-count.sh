@@ -54,7 +54,7 @@ total()     { rm -rf "$VAULT.mirror"; "$KEYHOLE" inspect "$VAULT" | awk '/^entri
 [ "$(total)" = "3" ] || { echo "FAIL: fresh vault total $(total), want 3"; exit 1; }
 
 # --- 1) direct recycle drops out of the live count -------------------
-bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ {print $1; exit}')"
+bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ && !seen++ {print $1}')"
 [ -n "$bravo" ] || { echo "FAIL: could not find Bravo"; exit 1; }
 "$KEYHOLE" recycle "$VAULT" "$bravo" >/dev/null
 
@@ -68,8 +68,8 @@ n="$(live)"
 # move the whole group under the bin. The entry's flag stays 0; only its
 # ancestry says "binned".
 "$KEYHOLE" create-group "$VAULT" "Doomed" >/dev/null
-doomed="$("$KEYHOLE" list-groups "$VAULT" | awk '/Doomed/ {print $1; exit}')"
-bin="$(   "$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ {print $1; exit}')"
+doomed="$("$KEYHOLE" list-groups "$VAULT" | awk '/Doomed/ && !seen++ {print $1}')"
+bin="$(   "$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ && !seen++ {print $1}')"
 [ -n "$doomed" ] || { echo "FAIL: could not find Doomed group"; exit 1; }
 [ -n "$bin" ]    || { echo "FAIL: could not find bin group"; exit 1; }
 

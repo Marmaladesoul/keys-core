@@ -35,7 +35,7 @@ VAULT="$TMP/scenario.kdbx"
 # Direct count for the group whose list-groups line matches $1.
 count_of() {
     "$KEYHOLE" list-groups "$VAULT" | grep -F -- "$1" \
-        | sed -n 's/.*(\([0-9][0-9]*\) entries).*/\1/p' | head -n 1
+        | sed -n 's/.*(\([0-9][0-9]*\) entries).*/\1/p' | sed -n 1p
 }
 cold() { rm -rf "$VAULT.mirror"; }
 
@@ -44,13 +44,13 @@ printf '%s\n%s\n' "$PW" "$PW" | keepassxc-cli db-create --set-password "$VAULT" 
 printf '%s\n' "$PW" | keepassxc-cli add -g --username a "$VAULT" "Alpha" >/dev/null
 printf '%s\n' "$PW" | keepassxc-cli add -g --username b "$VAULT" "Bravo" >/dev/null
 
-bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ {print $1; exit}')"
+bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ && !seen++ {print $1}')"
 [ -n "$bravo" ] || { echo "FAIL: could not find Bravo"; exit 1; }
 "$KEYHOLE" recycle "$VAULT" "$bravo" >/dev/null   # lazily creates the bin
 
 "$KEYHOLE" create-group "$VAULT" "Doomed" >/dev/null
-doomed="$("$KEYHOLE" list-groups "$VAULT" | awk '/Doomed/ {print $1; exit}')"
-bin="$(   "$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ {print $1; exit}')"
+doomed="$("$KEYHOLE" list-groups "$VAULT" | awk '/Doomed/ && !seen++ {print $1}')"
+bin="$(   "$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ && !seen++ {print $1}')"
 [ -n "$doomed" ] || { echo "FAIL: could not find Doomed group"; exit 1; }
 [ -n "$bin" ]    || { echo "FAIL: could not find bin group"; exit 1; }
 

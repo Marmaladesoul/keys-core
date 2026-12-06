@@ -58,13 +58,13 @@ VAULT="$TMP/session-heal.kdbx"
 "$KEYHOLE" create-entry "$VAULT" "Secret" \
     --username alice --entry-password "Tr0ub4dor&3" >/dev/null \
     || { echo "FAIL: could not seed entry"; exit 1; }
-ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Secret' | grep -oE '[0-9a-fA-F-]{36}' | head -1)"
+ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Secret' | grep -oE '[0-9a-fA-F-]{36}' | sed -n 1p)"
 [ -n "$ENTRY" ] || { echo "FAIL: could not resolve the seeded entry uuid"; exit 1; }
 
 # ── 1. rebuild discards the sidecar and re-ingests ────────────────────
 rb_out="$(KEYHOLE_FIELD_KEY="$ALT_FIELD_KEY" "$KEYHOLE" rebuild "$VAULT" 2>&1)" \
     || { echo "FAIL: rebuild verb errored"; printf '%s\n' "$rb_out" | sed 's/^/    /'; exit 1; }
-printf '%s\n' "$rb_out" | grep -q '^rebuilt: true$' \
+printf '%s\n' "$rb_out" | grep '^rebuilt: true$' >/dev/null \
     || { echo "FAIL: rebuild did not report success"; printf '%s\n' "$rb_out" | sed 's/^/    /'; exit 1; }
 discarded="$(printf '%s\n' "$rb_out" | sed -n 's/^sidecars-discarded: //p')"
 case "$discarded" in

@@ -54,7 +54,7 @@ kdbx_major() { od -An -tx1 -j10 -N2 "$1" | tr -d ' \n'; }
 # --- build rich content through the engine (each mutation saves; the engine
 #     must preserve the KDBX3 format it opened) ------------------------------
 "$KEYHOLE" --at 1000000 create-entry "$V" "Secret" --username alpha --entry-password s3cret >/dev/null
-uuid="$("$KEYHOLE" list "$V" | awk '/Secret/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$V" | awk '/Secret/ && !seen++ {print $1}')"
 "$KEYHOLE" --at 2000000 update-entry "$V" "$uuid" --url "https://example.test" --notes "hello notes" >/dev/null
 "$KEYHOLE" --at 3000000 update-entry "$V" "$uuid" --username bravo >/dev/null   # alpha → history
 "$KEYHOLE" --at 4000000 set-attachment "$V" "$uuid" "file.bin" --text "PAYLOAD-k3-attach" >/dev/null

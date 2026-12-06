@@ -42,7 +42,7 @@ hist_users() { "$KEYHOLE" history "$1" "$2" | awk 'NF==2 && $1 ~ /^[0-9]+$/ && $
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username h0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 # Shared history {h0, h1} (live h2) before the fork.
 "$KEYHOLE" --at 2000000 update-entry "$A" "$uuid" --username h1 >/dev/null
 "$KEYHOLE" --at 3000000 update-entry "$A" "$uuid" --username h2 >/dev/null

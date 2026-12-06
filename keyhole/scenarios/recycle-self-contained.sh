@@ -23,7 +23,7 @@ VAULT="$TMP/self.kdbx"
 "$KEYHOLE" create-entry "$VAULT" "Keep Me"    --username keep >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Recycle Me" --username bin  >/dev/null
 
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Recycle Me/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Recycle Me/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL: could not find seeded entry"; exit 1; }
 
 # From-disk read: the persistent mirror would otherwise carry unsaved

@@ -40,7 +40,7 @@ PEER="$TMP/a-peer.kdbx"
 
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Shared Login" --username original >/dev/null
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Shared Login/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Shared Login/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL(a): could not find seeded entry"; exit 1; }
 
 # An external client (peer copy) edits the title, then that file lands on
@@ -108,7 +108,7 @@ grep -q "wrote back merged state" "$TMP/b-err2.txt" \
 rm -rf "$VAULT.mirror"
 list="$("$KEYHOLE" list "$VAULT")"
 for name in "Shared" "LocalOnly" "PeerOnly"; do
-    echo "$list" | grep -q "$name" \
+    echo "$list" | grep "$name" >/dev/null \
         || { echo "FAIL(b): '$name' missing after mirror-nuke re-ingest — write-back lost data:"; echo "$list"; exit 1; }
 done
 

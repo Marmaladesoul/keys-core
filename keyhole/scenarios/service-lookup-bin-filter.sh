@@ -53,7 +53,7 @@ has_warm() { "$KEYHOLE" service "$VAULT" "example.com" | grep -- "$1" >/dev/null
 [ "$(hits_cold)" = "3" ] || { echo "FAIL: fresh vault lookup hits $(hits_warm), want 3"; exit 1; }
 
 # --- 1) recycle Bravo: it drops out of the lookup warm ----------------
-bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ {print $1; exit}')"
+bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ && !seen++ {print $1}')"
 [ -n "$bravo" ] || { echo "FAIL: could not find Bravo-svc"; exit 1; }
 "$KEYHOLE" recycle "$VAULT" "$bravo" >/dev/null
 
@@ -64,8 +64,8 @@ bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ {print $1; exit}')"
 [ "$(hits_cold)" = "2" ] || { echo "FAIL: exclusion lost across reopen: $(hits_warm), want 2"; exit 1; }
 
 # --- 3) the discriminating case: an entry buried under a recycled group ---
-doomed="$("$KEYHOLE" list-groups "$VAULT" | awk '/Doomed/ {print $1; exit}')"
-bin="$(   "$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ {print $1; exit}')"
+doomed="$("$KEYHOLE" list-groups "$VAULT" | awk '/Doomed/ && !seen++ {print $1}')"
+bin="$(   "$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ && !seen++ {print $1}')"
 [ -n "$doomed" ] || { echo "FAIL: could not find Doomed group"; exit 1; }
 [ -n "$bin" ]    || { echo "FAIL: could not find bin group"; exit 1; }
 

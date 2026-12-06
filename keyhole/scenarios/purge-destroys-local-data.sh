@@ -70,7 +70,7 @@ out="$("$KEYHOLE" purge "$VAULT" 2>&1)" \
 
 # 3. the verb reports the db key deletion was driven (the verb already
 #    fails closed if deleteDbKey was not invoked; assert the signal too).
-printf '%s\n' "$out" | grep -q '^db-key-deleted: true$' \
+printf '%s\n' "$out" | grep '^db-key-deleted: true$' >/dev/null \
     || { echo "FAIL: purge did not report the db key was deleted"; printf '%s\n' "$out" | sed 's/^/    /'; exit 1; }
 
 # 3b. the verb reports a NON-ZERO sidecar-removed count — a populated
@@ -106,7 +106,7 @@ echo "note: purge removed every mirror sidecar and reported the db key deleted; 
 #    mirror did not survive (the sidecar is rebuilt) and the vault is
 #    intact (the entry reappears with the same content digest).
 listing="$("$KEYHOLE" list "$VAULT" 2>/dev/null)"
-printf '%s\n' "$listing" | grep -q 'Secret' \
+printf '%s\n' "$listing" | grep 'Secret' >/dev/null \
     || { echo "FAIL: the 'Secret' entry did not survive in the KDBX (re-ingest empty)"; exit 1; }
 [ -f "$SIDECAR" ] \
     || { echo "FAIL: a post-purge open did not rebuild the mirror (no fresh ingest)"; exit 1; }
