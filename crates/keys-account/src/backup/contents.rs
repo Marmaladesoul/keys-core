@@ -12,8 +12,11 @@
 //! beside it, which the account's index must have reached: the index names
 //! the vault, at that epoch or later (a device that hasn't taken up a
 //! re-key yet still writes the epoch it holds, file and keyfile together).
-//! A synced vault without its keyfile, or one the index doesn't have, fails
-//! the write rather than ship a backup that won't open.
+//! A synced vault without its keyfile (or with an empty one), or one the
+//! index doesn't have, fails the write rather than ship a backup that won't
+//! open; so does a vault given as local whose id the index has, since it
+//! would come back as a local vault never re-keyed. A copy that no longer
+//! syncs here is the client's to give an id of its own.
 //!
 //! **The account section** ([`BackupAccount`]): the fleet document, its key
 //! and its write ticket, and the epoch the writer accepted, so a restore can
@@ -144,9 +147,12 @@ pub enum SnapshotRefused {
     /// A synced vault at an epoch the account's index hasn't reached.
     #[error("a synced vault at an epoch the account hasn't reached")]
     AheadOfIndex(VaultId),
-    /// A synced vault without its keyfile.
+    /// A synced vault without its keyfile, or with an empty one.
     #[error("a synced vault without its keyfile")]
     NoKeyfile(VaultId),
+    /// A vault given as local whose id the account's index has.
+    #[error("a vault given as local that the account indexes")]
+    LocalButIndexed(VaultId),
 }
 
 /// The vaults of a backup, from every vault the writing device holds, as
@@ -164,16 +170,20 @@ pub fn snapshot(
         let VaultOrigin::Own(kind) = vault.origin else {
             continue;
         };
-        if let VaultKind::Synced { epoch } = kind {
-            let indexed = index
-                .iter()
-                .find(|indexed| indexed.vault_id == vault.id)
-                .ok_or(SnapshotRefused::NotIndexed(vault.id))?;
-            if epoch > indexed.epoch {
-                return Err(SnapshotRefused::AheadOfIndex(vault.id));
+        let indexed = index.iter().find(|indexed| indexed.vault_id == vault.id);
+        match kind {
+            VaultKind::Local if indexed.is_some() => {
+                return Err(SnapshotRefused::LocalButIndexed(vault.id));
             }
-            if vault.keyfile.is_none() {
-                return Err(SnapshotRefused::NoKeyfile(vault.id));
+            VaultKind::Local => {}
+            VaultKind::Synced { epoch } => {
+                let indexed = indexed.ok_or(SnapshotRefused::NotIndexed(vault.id))?;
+                if epoch > indexed.epoch {
+                    return Err(SnapshotRefused::AheadOfIndex(vault.id));
+                }
+                if !has_keyfile(kind, vault.keyfile.as_deref()) {
+                    return Err(SnapshotRefused::NoKeyfile(vault.id));
+                }
             }
         }
         own.push(BackupVault {
@@ -186,6 +196,15 @@ pub fn snapshot(
         });
     }
     Ok(own)
+}
+
+/// Whether a vault of `kind` carries the keyfile it must: a synced vault
+/// always has one, never empty.
+fn has_keyfile(kind: VaultKind, keyfile: Option<&Vec<u8>>) -> bool {
+    match kind {
+        VaultKind::Local => true,
+        VaultKind::Synced { .. } => keyfile.is_some_and(|keyfile| !keyfile.is_empty()),
+    }
 }
 
 // ─── byte forms ─────────────────────────────────────────────────────────────
@@ -277,7 +296,7 @@ pub(super) fn vault_len(vault: &BackupVault) -> usize {
 /// A vault's byte form, appended to `out`.
 pub(super) fn encode_vault(out: &mut Vec<u8>, vault: &BackupVault) -> Result<(), Unwritable> {
     let name = display_name(&vault.name).map_err(|_| Unwritable)?;
-    if matches!(vault.kind, VaultKind::Synced { .. }) && vault.keyfile.is_none() {
+    if !has_keyfile(vault.kind, vault.keyfile.as_deref()) {
         return Err(Unwritable);
     }
     out.extend_from_slice(&vault.id);
@@ -343,7 +362,7 @@ pub(super) fn read_vault(reader: &mut Reader<'_>) -> Result<BackupVault, OpenErr
     } else {
         None
     };
-    if matches!(kind, VaultKind::Synced { .. }) && keyfile.is_none() {
+    if !has_keyfile(kind, keyfile.as_deref()) {
         return Err(OpenError::Malformed);
     }
     Ok(BackupVault {

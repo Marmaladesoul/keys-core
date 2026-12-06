@@ -292,22 +292,49 @@ impl BackupKeyRecord {
             .is_ok_and(|chain| chain.writer == account.identity_public_key())
     }
 
-    /// This record carried past `replacement` of the account's keys, as
-    /// [`Self::with_replacement`], or this record itself if its chain
-    /// already ends past it (at the identity key it names), so carrying it
-    /// again is harmless.
+    /// This record carried past `replacement` of the account's keys: the
+    /// record itself if its chain already ends with it, so carrying it again
+    /// is harmless; otherwise `replacement` appended to the longest prefix of
+    /// the chain whose end it is authorised from. A device that carried past
+    /// a lower-ranked replacement (the old identity key's, which a lost
+    /// device can sign, or its twin) and then follows a recovery-signed one
+    /// from the same document drops the links it no longer follows. Only a
+    /// recovery-signed replacement may drop links, and never so as to lower
+    /// the record's generation.
     ///
     /// # Errors
-    /// As [`Self::with_replacement`].
+    /// [`BackupKeyError::NotVouched`] if this record isn't `recovery`'s, or
+    /// no prefix of its chain authorises `replacement` as allowed;
+    /// [`BackupKeyError::ChainTooLong`].
     pub fn carried_past(
         &self,
         replacement: &AccountReplacement,
         recovery: &[u8; PUBLIC_KEY_BYTES],
     ) -> Result<Self, BackupKeyError> {
-        if self.chain(recovery)?.writer == replacement.identity() {
+        let generation = self.chain(recovery)?.generation;
+        if self.chain.last() == Some(replacement) {
             return Ok(self.clone());
         }
-        self.with_replacement(replacement, recovery)
+        let may_drop = replacement.authority() == ReplacementAuthority::Recovery;
+        for keep in (0..=self.chain.len()).rev() {
+            if keep < self.chain.len() && !may_drop {
+                break;
+            }
+            let prefix = Self {
+                binding: self.binding,
+                chain: self.chain[..keep].to_vec(),
+            };
+            let end = prefix.chain(recovery)?.writer;
+            if !replacement.is_authorised(&end, recovery) {
+                continue;
+            }
+            let carried = prefix.with_replacement(replacement, recovery)?;
+            if carried.chain(recovery)?.generation < generation {
+                return Err(BackupKeyError::NotVouched);
+            }
+            return Ok(carried);
+        }
+        Err(BackupKeyError::NotVouched)
     }
 
     /// The recovery-signed binding.

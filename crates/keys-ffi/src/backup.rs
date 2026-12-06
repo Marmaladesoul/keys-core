@@ -84,16 +84,23 @@ pub enum BackupFfiError {
     /// in is older than what the device holds. Read again.
     #[error("a synced vault at an epoch the account hasn't reached")]
     VaultAheadOfIndex { vault_id: Vec<u8> },
-    /// A synced vault without its keyfile: it would never open from the
-    /// backup.
+    /// A synced vault without its keyfile, or with an empty one: it would
+    /// never open from the backup.
     #[error("a synced vault without its keyfile")]
     VaultWithoutKeyfile { vault_id: Vec<u8> },
+    /// A vault given as local whose id the account's index has: it would
+    /// come back as a local vault, never re-keyed. Give it as synced, or,
+    /// for a copy that no longer syncs here, an id of its own.
+    #[error("a vault given as local that the account indexes")]
+    VaultIndexedButLocal { vault_id: Vec<u8> },
     /// The fleet ticket isn't a write ticket for the document the fleet
     /// read is of.
     #[error("the fleet ticket isn't the fleet document's")]
     FleetTicketMismatch,
     /// The fleet read is of an epoch other than the one the device
-    /// accepted: read the document it is at.
+    /// accepted (a read that doesn't know its epoch counts as the account's
+    /// first document's, 0), or of a document the account's keys have been
+    /// replaced from: read the document the device is at.
     #[error("the fleet read isn't of the epoch this device accepted")]
     FleetOutOfStep,
     /// The account's keys weren't replaced in this read or plan as the
@@ -162,6 +169,9 @@ impl From<SnapshotRefused> for BackupFfiError {
                 vault_id: id.to_vec(),
             },
             SnapshotRefused::NoKeyfile(id) => Self::VaultWithoutKeyfile {
+                vault_id: id.to_vec(),
+            },
+            SnapshotRefused::LocalButIndexed(id) => Self::VaultIndexedButLocal {
                 vault_id: id.to_vec(),
             },
         }
@@ -420,7 +430,14 @@ pub fn write_backup(
     if write_document(&fleet_ticket) != Some(view.doc_id) {
         return Err(BackupFfiError::FleetTicketMismatch);
     }
-    if view.epoch.is_some_and(|epoch| epoch != accepted_epoch) {
+    // A read of the account's first document doesn't know its epoch: 0.
+    // A document the account's current keys were replaced into is one the
+    // account has left, whose key and ticket a lost device may hold.
+    let moved_on = view
+        .replacing
+        .as_ref()
+        .is_some_and(|replacement| replacement.identity() == account.inner.identity_public_key());
+    if view.epoch.unwrap_or(0) != accepted_epoch || moved_on {
         return Err(BackupFfiError::FleetOutOfStep);
     }
     let held = given
@@ -492,7 +509,10 @@ impl FleetSuccession {
     /// The backup key carried past the replacement of the account's keys
     /// this read follows (the one [`crate::fleet::FleetReadResult::replacement`]
     /// shows), under the account's recovery key `account_recovery`: store
-    /// it in place of `previous` as the device follows. Needs no unlock, so
+    /// it in place of `previous` as this device follows that replacement,
+    /// and only then. A device that carried past a lower-ranked replacement
+    /// (the old identity key's) and then follows a recovery-signed one
+    /// carries past that one instead. Needs no unlock, so
     /// a locked device carries it too; it vouches for the new keys once they
     /// are taken up. Carrying it again is harmless. `None`: the account's
     /// keys weren't replaced from this document.
@@ -619,6 +639,15 @@ pub struct OpenedBackup {
 pub fn open_backup(file: Vec<u8>, typed_code: String) -> Result<OpenedBackup, BackupFfiError> {
     let secret = read_code(typed_code)?;
     let mut opened = bk::open(&file, &secret)?;
+    // The section is the writer's word, a lost device's included: its
+    // ticket must at least be a write ticket for the document it names.
+    if opened
+        .account
+        .as_ref()
+        .is_some_and(|account| write_document(&account.fleet_ticket) != Some(account.fleet_doc))
+    {
+        return Err(BackupFfiError::Malformed);
+    }
     let vouched_by_code = opened.vouched_by_code();
     let standing = opened.standing();
     Ok(OpenedBackup {

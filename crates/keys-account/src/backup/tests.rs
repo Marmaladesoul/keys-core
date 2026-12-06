@@ -73,17 +73,27 @@ fn sealed(account: &Account, vaults: &[BackupVault]) -> Vec<u8> {
 /// The account's keys replaced, signed by `signer`, from `old`.
 fn replace(old: &AccountKeys, signer: ReplacementSigner<'_>) -> (AccountKeys, AccountReplacement) {
     let new = old.replaced().expect("rng");
+    let replacement = replace_to(old, &new, signer);
+    (new, replacement)
+}
+
+/// `old` replaced by `new`, signed by `signer`.
+fn replace_to(
+    old: &AccountKeys,
+    new: &AccountKeys,
+    signer: ReplacementSigner<'_>,
+) -> AccountReplacement {
     let device = DeviceKeys::generate().expect("rng");
     let remover = DeviceEnrolment::sign(
         old,
         &EnrolmentRequest::sign(&device, usable_ed25519(), usable_ed25519()),
     )
     .expect("enrols");
-    let replacement = AccountReplacement::sign(
+    AccountReplacement::sign(
         signer,
         &old.identity_public_key(),
         &old.recovery_public_key(),
-        &new,
+        new,
         &OLD_DOC,
         1,
         &FleetKey::generate().expect("rng"),
@@ -91,8 +101,7 @@ fn replace(old: &AccountKeys, signer: ReplacementSigner<'_>) -> (AccountKeys, Ac
         &remover,
         [remover.device_id()],
     )
-    .expect("signs");
-    (new, replacement)
+    .expect("signs")
 }
 
 /// A payload larger than one chunk.
@@ -741,4 +750,83 @@ fn a_record_carried_past_a_replacement_vouches_for_the_new_keys_and_again_is_the
             Some(BackupKeyError::NotVouched)
         );
     }
+}
+
+#[test]
+fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_document() {
+    let a = account();
+    let recovery = a.keys.recovery_public_key();
+    let generation =
+        |record: &BackupKeyRecord| record.chain(&recovery).expect("vouched").generation;
+    // The thief's old-key replacement reaches this device first.
+    let (_, thiefs) = replace(&a.keys, ReplacementSigner::AccountKey(&a.keys));
+    let after_thief = a.record.carried_past(&thiefs, &recovery).expect("carries");
+    assert_eq!(generation(&after_thief), 0);
+    // Then the owner's, with the code: the device follows it instead.
+    let (owners_keys, owners) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    let after_owner = after_thief
+        .carried_past(&owners, &recovery)
+        .expect("carries");
+    assert!(after_owner.vouches_for(&owners_keys));
+    assert_eq!(generation(&after_owner), 1);
+    // A twin of the owner's keys signed by the old key, served first,
+    // doesn't keep the device from the code's generation.
+    let twin = replace_to(
+        &a.keys,
+        &owners_keys,
+        ReplacementSigner::AccountKey(&a.keys),
+    );
+    let after_twin = a.record.carried_past(&twin, &recovery).expect("carries");
+    assert!(after_twin.vouches_for(&owners_keys));
+    let then_owner = after_twin
+        .carried_past(&owners, &recovery)
+        .expect("carries");
+    assert_eq!(generation(&then_owner), 1);
+    assert_eq!(then_owner, after_owner);
+    // But an old-key replacement never undoes one the device follows.
+    assert_eq!(
+        after_owner.carried_past(&thiefs, &recovery).err(),
+        Some(BackupKeyError::NotVouched)
+    );
+    // Nor does a stale recovery-signed one lower the generation: after a
+    // second Lost or Stolen with the code, another replacement of the first
+    // keys is refused.
+    let (second_keys, second) = replace(&owners_keys, ReplacementSigner::Recovery(&a.recovery));
+    let after_second = after_owner
+        .carried_past(&second, &recovery)
+        .expect("carries");
+    assert!(after_second.vouches_for(&second_keys));
+    assert_eq!(generation(&after_second), 2);
+    let (_, stale) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    assert_eq!(
+        after_second.carried_past(&stale, &recovery).err(),
+        Some(BackupKeyError::NotVouched)
+    );
+}
+
+#[test]
+fn a_snapshot_refuses_an_indexed_vault_given_as_local_and_an_empty_keyfile() {
+    let index = [indexed(1, 4)];
+    assert_eq!(
+        snapshot(
+            &index,
+            vec![on_device(1, VaultOrigin::Own(VaultKind::Local))]
+        )
+        .err(),
+        Some(SnapshotRefused::LocalButIndexed([1; VAULT_ID_BYTES]))
+    );
+    let mut empty = on_device(1, VaultOrigin::Own(VaultKind::Synced { epoch: 4 }));
+    empty.keyfile = Some(Zeroizing::new(Vec::new()));
+    assert_eq!(
+        snapshot(&index, vec![empty]).err(),
+        Some(SnapshotRefused::NoKeyfile([1; VAULT_ID_BYTES]))
+    );
+    let a = account();
+    let mut sealed_empty = vault(1, b"a");
+    sealed_empty.kind = VaultKind::Synced { epoch: 1 };
+    sealed_empty.keyfile = Some(Zeroizing::new(Vec::new()));
+    assert_eq!(
+        seal(&writer(&a.keys, &a.record), None, &[sealed_empty]).err(),
+        Some(SealError::Invalid)
+    );
 }
