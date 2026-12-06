@@ -23,7 +23,7 @@ B="$TMP/device-b.kdbx"
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-entry "$A" "Shared" --username orig-user >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/Shared/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/Shared/ && !seen++ {print $1}')"
 "$KEYHOLE" update-entry "$A" "$uuid" --notes orig-notes >/dev/null
 cp "$A" "$B"
 

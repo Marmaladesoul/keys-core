@@ -30,9 +30,9 @@ B="$TMP/device-b.kdbx"
 # strictly larger pinned second (KDBX floors to seconds).
 "$KEYHOLE" create "$A" >/dev/null
 for n in Home Parent-X Parent-Y; do "$KEYHOLE" --at 1000000 create-group "$A" "$n" >/dev/null; done
-home="$("$KEYHOLE" list-groups "$A" | awk '/Home/ {print $1}' | head -1)"
-px="$("$KEYHOLE" list-groups "$A" | awk '/Parent-X/ {print $1}' | head -1)"
-py="$("$KEYHOLE" list-groups "$A" | awk '/Parent-Y/ {print $1}' | head -1)"
+home="$("$KEYHOLE" list-groups "$A" | awk '/Home/ {print $1}' | sed -n 1p)"
+px="$("$KEYHOLE" list-groups "$A" | awk '/Parent-X/ {print $1}' | sed -n 1p)"
+py="$("$KEYHOLE" list-groups "$A" | awk '/Parent-Y/ {print $1}' | sed -n 1p)"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }

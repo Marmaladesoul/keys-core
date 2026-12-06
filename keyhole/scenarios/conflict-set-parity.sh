@@ -28,7 +28,7 @@ B="$TMP/device-b.kdbx"
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-entry "$A" "Shared" --username base >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/Shared/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/Shared/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }

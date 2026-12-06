@@ -29,7 +29,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username u0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 cp "$A" "$B"
 "$KEYHOLE" --at 2000000 update-entry "$A" "$uuid" --username uA >/dev/null
 "$KEYHOLE" --at 2100000 update-entry "$B" "$uuid" --title "E-peer" --username uB >/dev/null

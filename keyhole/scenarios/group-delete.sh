@@ -29,8 +29,8 @@ B="$TMP/device-b.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-group "$A" "Empty" >/dev/null
 "$KEYHOLE" create-group "$A" "Full" >/dev/null
-empty="$("$KEYHOLE" list-groups "$A" | awk '/Empty/ {print $1}' | head -1)"
-full="$("$KEYHOLE" list-groups "$A" | awk '/Full/ {print $1}' | head -1)"
+empty="$("$KEYHOLE" list-groups "$A" | awk '/Empty/ {print $1}' | sed -n 1p)"
+full="$("$KEYHOLE" list-groups "$A" | awk '/Full/ {print $1}' | sed -n 1p)"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }
@@ -49,7 +49,7 @@ converged || { echo "FAIL: replicas diverged after empty-group delete"; exit 1; 
 # Put an entry into Full on BOTH (shared base had Full empty; create the
 # entry on A, sync so B has it too), then A deletes Full.
 "$KEYHOLE" create-entry "$A" "Doomed" --username d >/dev/null
-ent="$("$KEYHOLE" list "$A" | awk '/Doomed/ {print $1; exit}')"
+ent="$("$KEYHOLE" list "$A" | awk '/Doomed/ && !seen++ {print $1}')"
 "$KEYHOLE" move-entry "$A" "$ent" --to "$full" >/dev/null
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
 converged || { echo "FAIL(precondition): B did not pick up the entry in Full"; exit 1; }

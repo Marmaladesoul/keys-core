@@ -52,25 +52,25 @@ entries_have() { local out; out="$("$KEYHOLE" entries-in-subtree "$VAULT" "$1")"
 printf '%s\n%s\n' "$PW" "$PW" | keepassxc-cli db-create --set-password "$VAULT" >/dev/null
 printf '%s\n' "$PW" | keepassxc-cli add -g --username a "$VAULT" "Bravo" >/dev/null
 
-bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ {print $1; exit}')"
+bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ && !seen++ {print $1}')"
 [ -n "$bravo" ] || { echo "FAIL: could not find Bravo"; exit 1; }
 "$KEYHOLE" recycle "$VAULT" "$bravo" >/dev/null   # lazily creates the bin
 
-bin="$("$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ {print $1; exit}')"
+bin="$("$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ && !seen++ {print $1}')"
 [ -n "$bin" ] || { echo "FAIL: could not find bin group"; exit 1; }
 
 # --- build a nested subtree OUTSIDE the bin: Attic > Cellar ------------
 "$KEYHOLE" create-group "$VAULT" "Attic" >/dev/null
-attic="$("$KEYHOLE" list-groups "$VAULT" | awk '/Attic/ {print $1; exit}')"
+attic="$("$KEYHOLE" list-groups "$VAULT" | awk '/Attic/ && !seen++ {print $1}')"
 [ -n "$attic" ] || { echo "FAIL: could not find Attic group"; exit 1; }
 "$KEYHOLE" create-group "$VAULT" "Cellar" --parent "$attic" >/dev/null
-cellar="$("$KEYHOLE" list-groups "$VAULT" | awk '/Cellar/ {print $1; exit}')"
+cellar="$("$KEYHOLE" list-groups "$VAULT" | awk '/Cellar/ && !seen++ {print $1}')"
 [ -n "$cellar" ] || { echo "FAIL: could not find Cellar group"; exit 1; }
 
 "$KEYHOLE" create-entry "$VAULT" "BuriedAttic" --group "$attic" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "BuriedCellar" --group "$cellar" >/dev/null
-buried_attic="$("$KEYHOLE" list "$VAULT" | awk '/BuriedAttic/ {print $1; exit}')"
-buried_cellar="$("$KEYHOLE" list "$VAULT" | awk '/BuriedCellar/ {print $1; exit}')"
+buried_attic="$("$KEYHOLE" list "$VAULT" | awk '/BuriedAttic/ && !seen++ {print $1}')"
+buried_cellar="$("$KEYHOLE" list "$VAULT" | awk '/BuriedCellar/ && !seen++ {print $1}')"
 [ -n "$buried_attic" ] && [ -n "$buried_cellar" ] || { echo "FAIL: could not find buried entries"; exit 1; }
 
 # --- (1) root-inclusive, and the bin holds only its direct recycle ----

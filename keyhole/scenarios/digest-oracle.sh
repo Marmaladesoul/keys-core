@@ -30,7 +30,7 @@ CLONE="$TMP/clone.kdbx"
 
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Anchor" --username anchor >/dev/null
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Anchor/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Anchor/ && !seen++ {print $1}')"
 
 # 1. Deterministic across fresh processes.
 d1="$("$KEYHOLE" digest "$VAULT")"
@@ -56,7 +56,7 @@ d4="$("$KEYHOLE" digest "$VAULT")"
 
 # 3c. Moving the entry into the new group changes it (location is
 # content — a moved entry is a divergence the oracle must see).
-gid="$("$KEYHOLE" list-groups "$VAULT" | awk '/Subfolder/ {print $1; exit}')"
+gid="$("$KEYHOLE" list-groups "$VAULT" | awk '/Subfolder/ && !seen++ {print $1}')"
 [ -n "$gid" ] || { echo "FAIL: could not find created group"; exit 1; }
 "$KEYHOLE" move-entry "$VAULT" "$uuid" --to "$gid" >/dev/null
 d5="$("$KEYHOLE" digest "$VAULT")"

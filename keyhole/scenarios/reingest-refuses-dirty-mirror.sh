@@ -45,7 +45,7 @@ recycled() { "$KEYHOLE" inspect "$VAULT" | awk '/^recycled:/ {print $2}'; }
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Keeper" --username keep >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Binned" --username bin >/dev/null
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Binned/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Binned/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || fail "could not find seeded entry"
 
 # 1. Unsaved mutation → dirty mirror, file untouched.

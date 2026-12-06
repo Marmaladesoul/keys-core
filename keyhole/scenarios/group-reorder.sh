@@ -37,12 +37,12 @@ VAULT="$TMP/group-reorder.kdbx"
 # A dedicated parent keeps the recycle bin (a root child) out of the
 # sibling list under test.
 "$KEYHOLE" create-group "$VAULT" "Shelf" >/dev/null
-shelf="$("$KEYHOLE" child-groups "$VAULT" | awk '$2 == "Shelf" {print $1; exit}')"
+shelf="$("$KEYHOLE" child-groups "$VAULT" | awk '$2 == "Shelf" && !seen++ {print $1}')"
 for n in A B C D E; do
     "$KEYHOLE" create-group "$VAULT" "$n" --parent "$shelf" >/dev/null
 done
 
-uuid_of() { "$KEYHOLE" child-groups "$VAULT" --parent "$shelf" | awk -v n="$1" '$2 == n {print $1; exit}'; }
+uuid_of() { "$KEYHOLE" child-groups "$VAULT" --parent "$shelf" | awk -v n="$1" '$2 == n && !seen++ {print $1}'; }
 # Sibling order from disk, as one space-separated line of names.
 order() {
     rm -rf "$VAULT.mirror"

@@ -87,7 +87,7 @@ SEED_AT=1799999000000
 CREATE_SEED=8000000000
 us=9000000000
 "$KEYHOLE" --at "$SEED_AT" --uuid-seed "$CREATE_SEED" create "$A" >/dev/null
-ROOT="$("$KEYHOLE" list-groups "$A" | awk '$1 ~ /^[0-9a-f-]{36}$/ {print $1; exit}')"
+ROOT="$("$KEYHOLE" list-groups "$A" | awk '$1 ~ /^[0-9a-f-]{36}$/ && !seen++ {print $1}')"
 for f in Folder Folder-2 Folder-3; do
     us=$((us + 1)); "$KEYHOLE" --at "$SEED_AT" --uuid-seed "$us" create-group "$A" "$f" >/dev/null
 done
@@ -101,7 +101,7 @@ done
 # exercised. Excluded from random_entry so a random delete/move can't
 # remove it out from under the contention step.
 us=$((us + 1)); "$KEYHOLE" --at "$SEED_AT" --uuid-seed "$us" create-entry "$A" "Contested" --username u-contested >/dev/null
-CONTESTED="$("$KEYHOLE" list "$A" | awk '/Contested/ {print $1; exit}')"
+CONTESTED="$("$KEYHOLE" list "$A" | awk '/Contested/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 # Deterministic pick index from the main-shell op counter $n, a per-call

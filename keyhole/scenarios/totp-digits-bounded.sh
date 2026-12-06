@@ -29,7 +29,7 @@ ERROR_EXIT=1
 
 "$KEYHOLE" create "$V" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$V" "E" --username u >/dev/null
-uuid="$("$KEYHOLE" list "$V" | awk '$2 == "E" {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$V" | awk '$2 == "E" && !seen++ {print $1}')"
 
 set_field() { "$KEYHOLE" set-field "$V" "$uuid" "$1" "$2" >/dev/null; rm -rf "$V.mirror"; }
 

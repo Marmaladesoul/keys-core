@@ -92,7 +92,7 @@ if [ "$after" != "$baseline" ]; then
 fi
 rm -rf "$VAULT.mirror"
 listing="$(KEYHOLE_PASSWORD="$NEW" "$KEYHOLE" list "$VAULT" 2>/dev/null)"
-printf '%s\n' "$listing" | grep -q 'Secret' \
+printf '%s\n' "$listing" | grep 'Secret' >/dev/null \
     || { echo "FAIL: the 'Secret' entry did not survive the re-key"; exit 1; }
 
 echo "note: re-key rotated OLD->NEW; old key inert, new key opens, digest preserved ($baseline)"

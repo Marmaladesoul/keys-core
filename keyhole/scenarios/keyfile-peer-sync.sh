@@ -57,7 +57,7 @@ WKF="$TMP/wrong.keyfile"     # an unrelated mint: valid keyfile, wrong vault
     || { echo "FAIL(setup): could not create the keyfile-keyed vault"; exit 1; }
 "$KEYHOLE" create-entry "$VAULT" "Shared Login" --username original --keyfile "$KF" >/dev/null \
     || { echo "FAIL(setup): could not seed the entry under pw+keyfile"; exit 1; }
-uuid="$("$KEYHOLE" list "$VAULT" --keyfile "$KF" | awk '/Shared Login/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" --keyfile "$KF" | awk '/Shared Login/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL(setup): could not find the seeded entry"; exit 1; }
 
 # A replica is the same vault on another device: same file, same key factors.

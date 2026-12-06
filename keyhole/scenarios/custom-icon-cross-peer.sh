@@ -33,7 +33,7 @@ icon_bytes() { "$KEYHOLE" custom-icon-bytes "$1" "$2"; }
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username u >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 # B adds a custom icon to the shared entry (one-sided). The icon UUID is a

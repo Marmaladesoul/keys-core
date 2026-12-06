@@ -28,7 +28,7 @@ converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username u >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 
 # --- 1. one-sided add propagates -----------------------------------------
 "$KEYHOLE" --at 1500000 set-tags "$A" "$uuid" "alpha, beta" >/dev/null

@@ -117,7 +117,7 @@ expect "bob: ticket is the vault document's"
 secrets rekeyed
 expect "bob: vault family epoch=2"
 expect "bob: member family device=alice sealers=alice state=waiting-to-sync"
-if sed -n '/^bob: vault family epoch=2$/,$p' <<<"$OUT" | grep -q "^bob: member family device=bob "; then
+if sed -n '/^bob: vault family epoch=2$/,$p' <<<"$OUT" | grep "^bob: member family device=bob " >/dev/null; then
     echo "FAIL: Bob is still a member after the re-key:"; echo "$OUT"; exit 1
 fi
 expect "bob: opened ticket=no keyfile-key=no"

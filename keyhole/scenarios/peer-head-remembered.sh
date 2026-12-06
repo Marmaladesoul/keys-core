@@ -89,7 +89,7 @@ D="$TMP/d.kdbx"
 F="$TMP/f.kdbx"
 "$KEYHOLE" create "$C" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$C" E --username v0 >/dev/null
-e="$("$KEYHOLE" list "$C" | awk '$2=="E" {print $1; exit}')"
+e="$("$KEYHOLE" list "$C" | awk '$2=="E" && !seen++ {print $1}')"
 cp "$C" "$D"
 cp "$C" "$F"
 "$KEYHOLE" --at 2000000 create-entry "$D" from-d >/dev/null
@@ -97,7 +97,7 @@ cp "$C" "$F"
 "$KEYHOLE" --at 3000000 update-entry "$C" "$e" --username from-c >/dev/null
 "$KEYHOLE" --at 3100000 update-entry "$F" "$e" --username from-f >/dev/null
 "$KEYHOLE" ingest-peer "$C" "$F" --owner f >/dev/null
-"$KEYHOLE" list-conflicts "$C" | grep -q "$e" || fail "parked" "F's clash didn't park a conflict"
+"$KEYHOLE" list-conflicts "$C" | grep "$e" >/dev/null || fail "parked" "F's clash didn't park a conflict"
 A="$C" B="$F"
 derives "parked" --owner f
 "$KEYHOLE" resolve "$C" --entry "$e" --choose local >/dev/null

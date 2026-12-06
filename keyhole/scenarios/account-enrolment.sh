@@ -75,7 +75,7 @@ run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
 # The format from before devices signed: version 1, the keys and the
 # account's signature, 225 bytes. A device enrolled that way pairs again.
-{ printf '\001'; tail -c +2 "$WORK/enrolment" | head -c 160; tail -c 64 "$WORK/enrolment"; } >"$WORK/altered"
+{ printf '\001'; head -c 161 "$WORK/enrolment" | tail -c +2; tail -c 64 "$WORK/enrolment"; } >"$WORK/altered"
 [ "$(wc -c <"$WORK/altered" | tr -d ' ')" = 225 ] || { echo "FAIL: the old form is not 225 bytes"; exit 1; }
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"

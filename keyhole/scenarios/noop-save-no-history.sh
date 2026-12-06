@@ -39,7 +39,7 @@ file_sum() { shasum -a 256 "$V" | awk '{print $1}'; }
 
 "$KEYHOLE" create "$V" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$V" "E" --username u0 --entry-password p0 >/dev/null
-uuid="$("$KEYHOLE" list "$V" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$V" | awk '/E/ && !seen++ {print $1}')"
 "$KEYHOLE" --at 2000000 set-tags "$V" "$uuid" "alpha,beta" >/dev/null
 "$KEYHOLE" --at 3000000 set-field "$V" "$uuid" "Plain" "visible" >/dev/null
 out="$("$KEYHOLE" --at 4000000 save-entry "$V" "$uuid" --set-protected "PIN=2468")"

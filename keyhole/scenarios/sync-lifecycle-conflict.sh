@@ -24,7 +24,7 @@ VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
 "$KEYHOLE" create "$VA" >/dev/null
 "$KEYHOLE" create-entry "$VA" "Shared Login" --username original >/dev/null
-uuid="$("$KEYHOLE" list "$VA" | awk '/Shared Login/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VA" | awk '/Shared Login/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL(setup): no seeded entry"; exit 1; }
 cp "$VA" "$VB"
 

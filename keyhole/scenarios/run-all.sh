@@ -53,6 +53,18 @@ CARGO_TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 |
 [ -n "$CARGO_TARGET_DIR" ] || { echo "can't find cargo's target directory"; exit 2; }
 export CARGO_TARGET_DIR
 
+# A pipe into a reader that stops early (`grep -q`, `head`, an awk rule
+# that exits) fails under pipefail whenever the producer is still writing
+# and dies of SIGPIPE: a flake under load, and a silent exit under set -e.
+# Read the pipe to its end instead; see DESIGN.md → Scenario-author rule
+# (pipes).
+EARLY_EXIT_READER='(^|[^|])\|[[:space:]]*(grep[[:space:]]+(-[[:alpha:]]+[[:space:]]+)*-[[:alpha:]]*q|head([[:space:]]|$)|awk[^|]*[;{][[:space:]]*exit[[:space:]]*\})'
+if grep -nE "$EARLY_EXIT_READER" "$DIR"/*.sh "$DIR"/*.inc; then
+    echo "a scenario pipes into a reader that stops early (above): read the pipe to its end"
+    echo "('| grep … >/dev/null', '| sed -n 1p', awk '<pattern> && !seen++ {…}')"
+    exit 2
+fi
+
 echo "building keyhole…"
 ( cd "$ROOT" && cargo build ) || { echo "BUILD FAILED"; exit 2; }
 

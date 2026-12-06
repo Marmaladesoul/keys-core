@@ -31,9 +31,9 @@ pool_count() { # $1=vault → blob row count
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-entry "$A" "Keeper" --username k >/dev/null
-keeper="$("$KEYHOLE" list "$A" | awk '/Keeper/ {print $1; exit}')"
+keeper="$("$KEYHOLE" list "$A" | awk '/Keeper/ && !seen++ {print $1}')"
 "$KEYHOLE" create-entry "$A" "Doomed" --username d >/dev/null
-doomed="$("$KEYHOLE" list "$A" | awk '/Doomed/ {print $1; exit}')"
+doomed="$("$KEYHOLE" list "$A" | awk '/Doomed/ && !seen++ {print $1}')"
 
 # Blobs across both entries; history snapshots hold replaced versions.
 "$KEYHOLE" set-attachment "$A" "$keeper" keep.txt --text "keep-v1" >/dev/null

@@ -40,7 +40,7 @@ conflicts_on() {
 A="$TMP/a.kdbx"; B="$TMP/b.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-entry "$A" "Shared" --username base >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/Shared/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/Shared/ && !seen++ {print $1}')"
 cp "$A" "$B"
 # Snapshot the pre-divergence base so the expected-state oracle shares
 # the entry's uuid + creation time with the real replicas (a fresh
@@ -79,7 +79,7 @@ de="$("$KEYHOLE" digest "$EXPECT")"
 C="$TMP/c.kdbx"; D="$TMP/d.kdbx"
 "$KEYHOLE" create "$C" >/dev/null
 "$KEYHOLE" create-entry "$C" "Clash" --username base >/dev/null
-cuuid="$("$KEYHOLE" list "$C" | awk '/Clash/ {print $1; exit}')"
+cuuid="$("$KEYHOLE" list "$C" | awk '/Clash/ && !seen++ {print $1}')"
 cp "$C" "$D"
 
 "$KEYHOLE" --at "$AT" set-field "$C" "$cuuid" "Note" "from-mac"     >/dev/null

@@ -31,7 +31,7 @@ PEER="$TMP/device-b.kdbx"
 # --- seed: one vault, one entry, then "sync" it to a second device ---
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Shared Login" --username original >/dev/null
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Shared Login/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Shared Login/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL: could not find seeded entry"; exit 1; }
 cp "$VAULT" "$PEER"
 
@@ -48,11 +48,11 @@ cp "$VAULT" "$PEER"
 
 # --- the payload names the diverged field, both sides intact ---------
 payload="$("$KEYHOLE" show-conflict "$VAULT" --entry "$uuid")"
-echo "$payload" | grep -q 'field UserName' \
+echo "$payload" | grep 'field UserName' >/dev/null \
     || { echo "FAIL: expected a UserName field delta in:"; echo "$payload"; exit 1; }
-echo "$payload" | grep -q 'username="alice"' \
+echo "$payload" | grep 'username="alice"' >/dev/null \
     || { echo "FAIL: local side (alice) missing from payload"; exit 1; }
-echo "$payload" | grep -q 'username="bob"' \
+echo "$payload" | grep 'username="bob"' >/dev/null \
     || { echo "FAIL: remote side (bob) missing from payload"; exit 1; }
 
 # --- resolve choosing the peer side, again in a fresh process --------
