@@ -136,6 +136,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "account_backup"
+path = "fuzz_targets/account_backup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "account_add_device"
 path = "fuzz_targets/account_add_device.rs"
 test = false

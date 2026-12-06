@@ -27,6 +27,7 @@ use keys_account::EnrolmentRequest;
 use keys_account::add_device::{
     self, AddDeviceError, DEVICE_KEYS_BYTES, NewDevice, PAYLOAD_VERSION, ThisDevice,
 };
+use keys_account::backup::BackupKeyRecord;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, FrameKind, Outcome, VerifiedSession};
 use libfuzzer_sys::fuzz_target;
@@ -43,6 +44,7 @@ const TICKET: &[u8] = b"docaaacfleetticket";
 
 struct Fixture {
     account: AccountKeys,
+    backup: BackupKeyRecord,
     fleet_key: FleetKey,
     this_device: ThisDevice,
     /// The genuine device-keys payload `this_device` sends.
@@ -72,7 +74,9 @@ fn device_sessions() -> (Box<VerifiedSession>, Box<VerifiedSession>) {
 fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         keys_pairing::script_random_for_fuzzing(SEED);
-        let (account, _) = AccountKeys::generate().expect("scripted random");
+        let (account, recovery) = AccountKeys::generate().expect("scripted random");
+        let backup =
+            BackupKeyRecord::set_up(&recovery, &account, None).expect("the account's code");
         let fleet_key = FleetKey::generate().expect("scripted random");
         let device = DeviceKeys::generate().expect("scripted random");
         let keys = device.public_keys();
@@ -99,15 +103,22 @@ fn fixture() -> &'static Fixture {
             .expect("send");
         let new_device =
             add_device::open_device_keys(&mut trusted, TYPE_ENDPOINT, &frame).expect("open");
-        let (enrolment, frame) =
-            add_device::send_bundle(&mut trusted, &account, &fleet_key, TICKET, new_device)
-                .expect("the fixture's keys enrol");
+        let (enrolment, frame) = add_device::send_bundle(
+            &mut trusted,
+            &account,
+            &fleet_key,
+            TICKET,
+            Some(&backup),
+            new_device,
+        )
+        .expect("the fixture's keys enrol");
         let genuine = new
             .open(DISPLAY_ENDPOINT, FrameKind::Bundle, &frame)
             .expect("the bundle opens")
             .to_vec();
         Fixture {
             account,
+            backup,
             fleet_key,
             this_device,
             genuine_keys,
@@ -171,6 +182,7 @@ fn device_keys_payload(fixture: &Fixture, payload: &[u8]) {
         &fixture.account,
         &fixture.fleet_key,
         TICKET,
+        Some(&fixture.backup),
         new_device,
     );
     let (enrolment, frame) = sent.expect("the genuine device's keys enrol");
@@ -195,6 +207,13 @@ fn bundle_payload(fixture: &Fixture, candidate: &[u8]) {
         "a bundle opened with another account's identity"
     );
     assert_eq!(bundle.enrolment.to_bytes().as_slice(), fixture.enrolment);
+    // A backup key is taken only as the bundle's account vouches for it.
+    if let Some(backup) = &bundle.backup_key {
+        assert!(
+            backup.vouches_for(&bundle.account),
+            "a bundle carried a backup key its account doesn't vouch for"
+        );
+    }
 }
 
 fuzz_target!(|data: &[u8]| {

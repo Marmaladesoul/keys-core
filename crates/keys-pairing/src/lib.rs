@@ -40,6 +40,7 @@
 
 pub mod address;
 pub mod advert;
+pub mod backup;
 pub mod code;
 mod cpace;
 mod device;

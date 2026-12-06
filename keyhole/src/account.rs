@@ -7,7 +7,7 @@
 //! in a directory of its own, and only for throwaway test accounts.
 //!
 //! - `account-create`: a fresh account and this device's keys, stored, with
-//!   this device's enrolment. The recovery code goes in a file, for
+//!   this device's enrolment and the account's backup key. The recovery code goes in a file, for
 //!   scenarios to type back; it is never printed.
 //! - `account-device-keygen`: a device's keys only (a new device before it
 //!   is paired).
@@ -45,8 +45,10 @@ pub(crate) const SECRET_FILE_MODE: u32 = 0o600;
 const SECRET_DIR_MODE: u32 = 0o700;
 
 /// `account-create`: generate and store an account and this device's keys,
-/// and enrol this device under `endpoint` and `author`.
-pub fn create(dir: &Path, endpoint: &str, author: &str) -> Result<()> {
+/// and enrol this device under `endpoint` and `author`. The account's backup
+/// key is set up from the recovery secret while it is in memory, unless
+/// `without_backup_key` (an account made before backups).
+pub fn create(dir: &Path, endpoint: &str, author: &str, without_backup_key: bool) -> Result<()> {
     let endpoint = parse_key(endpoint, "--endpoint")?;
     let author = parse_key(author, "--author")?;
     make_secret_dir(dir)?;
@@ -64,6 +66,9 @@ pub fn create(dir: &Path, endpoint: &str, author: &str) -> Result<()> {
             .keys
             .enrol_device(device.clone(), endpoint.to_vec(), author.to_vec())?;
     write_secret(dir, ENROLMENT_FILE, &enrolment)?;
+    if !without_backup_key {
+        crate::backup::store_new(dir, &account.recovery_secret, account.keys.clone())?;
+    }
     print_account(&account.keys);
     let public = device.public_keys();
     print_device(&public.signing, &public.relay);
@@ -229,7 +234,7 @@ fn refused(what: &str, error: &AccountFfiError) {
     println!("refused: {what} {}", kebab(&format!("{error:?}")));
 }
 
-fn describe_check(check: RecoveryCodeCheck) -> String {
+pub(crate) fn describe_check(check: RecoveryCodeCheck) -> String {
     match check {
         RecoveryCodeCheck::Valid => "valid".to_owned(),
         RecoveryCodeCheck::WrongLength { characters } => {
