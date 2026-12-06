@@ -87,6 +87,11 @@ for direction in nearby flipped; do
     expect "new: verified kind=device"
     expect "new: sent device-keys"
     expect "new: opened bundle"
+    # The account's backup key travels in the bundle, and the new device
+    # keeps the same one.
+    expect "new: backup-key received"
+    cmp -s "$TRUSTED/backup.key" "$NEW/backup.key" \
+        || { echo "FAIL: the new device's backup key isn't the account's"; exit 1; }
     expect "new: joined fleet"
     both_devices new no yes
     if [ "$direction" = flipped ]; then

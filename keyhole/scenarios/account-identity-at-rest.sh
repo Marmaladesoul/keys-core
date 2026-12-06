@@ -18,7 +18,9 @@ source "$(dirname "$0")/account-common.inc"
 
 DEV="$WORK/device"
 run account-create "$DEV"
-CREATED="$OUT"
+expect "backup-key: set"
+# The keys alone: the backup key is a record beside them, not a key.
+CREATED="$(grep -v '^backup-key: ' <<<"$OUT")"
 IDENTITY="$(field "account identity")"
 DEVICE_ID="$(field "device id")"
 for role in "account identity" "account recovery" "account encryption" \

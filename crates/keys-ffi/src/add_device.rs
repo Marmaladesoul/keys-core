@@ -35,6 +35,7 @@ use keys_account::add_device as ad;
 use keys_pairing as kp;
 use zeroize::Zeroizing;
 
+use crate::backup::BackupKey;
 use crate::fleet::FleetKey;
 use crate::pairing::{
     PairingAccountKeys, PairingDeviceKeys, PairingDevicePublicKeys, PairingFfiError,
@@ -51,6 +52,7 @@ impl From<ad::AddDeviceError> for PairingFfiError {
             ad::AddDeviceError::NotSignedByDevice => Self::AddDeviceNotSignedByDevice,
             ad::AddDeviceError::NotThisDevice => Self::AddDeviceNotThisDevice,
             ad::AddDeviceError::InvalidTicket => Self::AddDeviceInvalidTicket,
+            ad::AddDeviceError::BackupKeyNotVouched => Self::AddDeviceBackupKeyNotVouched,
         }
     }
 }
@@ -106,6 +108,10 @@ pub struct PairingBundleReceived {
     /// The fleet document's write ticket, to join it with. A secret: don't
     /// log it.
     pub fleet_ticket: String,
+    /// The account's backup key, checked against the account: store it
+    /// beside the account's keys. `None` for an account that hasn't set one
+    /// up.
+    pub backup_key: Option<Arc<BackupKey>>,
 }
 
 #[uniffi::export]
@@ -176,12 +182,15 @@ impl PairingSession {
     }
 
     /// Trusted device: enrols `new_device` into `account` and seals the
-    /// bundle, with the fleet key and the fleet document's write ticket.
+    /// bundle, with the fleet key, the fleet document's write ticket and
+    /// the account's backup key, if it has one set up.
     ///
     /// # Errors
     /// [`PairingFfiError::AddDeviceUnusableKeys`] if the new device's keys
     /// can't be enrolled; [`PairingFfiError::AddDeviceInvalidTicket`] for a
-    /// ticket a bundle can't carry; [`PairingFfiError::SessionWrongSender`]
+    /// ticket a bundle can't carry;
+    /// [`PairingFfiError::AddDeviceBackupKeyNotVouched`] for a backup key
+    /// that isn't this account's; [`PairingFfiError::SessionWrongSender`]
     /// if `new_device` was opened from an endpoint other than this session's
     /// peer; the session's refusal to send.
     pub fn send_bundle(
@@ -189,6 +198,7 @@ impl PairingSession {
         account: Arc<PairingAccountKeys>,
         fleet_key: Arc<FleetKey>,
         fleet_ticket: String,
+        backup_key: Option<Arc<BackupKey>>,
         new_device: Arc<PairingNewDevice>,
     ) -> Result<PairingBundleSent, PairingFfiError> {
         let fleet_ticket = Zeroizing::new(fleet_ticket);
@@ -197,6 +207,7 @@ impl PairingSession {
             &account.inner,
             fleet_key.inner(),
             fleet_ticket.as_bytes(),
+            backup_key.as_deref().map(BackupKey::inner),
             new_device.inner,
         )?;
         Ok(PairingBundleSent {
@@ -216,9 +227,10 @@ impl PairingSession {
     /// [`PairingFfiError::AddDeviceMalformed`],
     /// [`PairingFfiError::AddDeviceNotSignedByAccount`],
     /// [`PairingFfiError::AddDeviceNotSignedByDevice`],
-    /// [`PairingFfiError::AddDeviceUnusableKeys`] or
-    /// [`PairingFfiError::AddDeviceNotThisDevice`] for a bundle that doesn't
-    /// check out.
+    /// [`PairingFfiError::AddDeviceUnusableKeys`],
+    /// [`PairingFfiError::AddDeviceNotThisDevice`] or
+    /// [`PairingFfiError::AddDeviceBackupKeyNotVouched`] for a bundle that
+    /// doesn't check out.
     ///
     /// # Panics
     /// Never: a bundle opens only with a ticket of printable ASCII.
@@ -245,6 +257,7 @@ impl PairingSession {
             fleet_key: FleetKey::wrap(bundle.fleet_key),
             enrolment: bundle.enrolment.to_bytes().to_vec(),
             fleet_ticket,
+            backup_key: bundle.backup_key.map(BackupKey::wrap),
         })
     }
 }

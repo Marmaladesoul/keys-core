@@ -471,6 +471,25 @@ impl AccountReplacement {
         self.successor.encode(out);
     }
 
+    /// The replacement on its own, as a backup's chain carries it.
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    /// Reads [`Self::to_bytes`] back, as a replacement of the account whose
+    /// identity key is `old_identity` (see [`Self::decode`]).
+    pub(crate) fn from_bytes(
+        bytes: &[u8],
+        old_identity: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, RecordError> {
+        let mut reader = Reader(bytes);
+        let replacement = Self::decode(&mut reader, old_identity)?;
+        reader.finish()?;
+        Ok(replacement)
+    }
+
     fn authority_byte(&self) -> u8 {
         match self.authority {
             ReplacementAuthority::Recovery => AUTHORITY_RECOVERY,

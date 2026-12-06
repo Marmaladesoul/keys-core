@@ -70,12 +70,12 @@ pub const SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES: usize = SEALED_OVERHEAD_BYTES +
 pub const SEALED_ACCOUNT_KEYS_BYTES: usize = SEALED_OVERHEAD_BYTES + ACCOUNT_STORED_BYTES;
 
 /// The one suite.
-type Kem = X25519HkdfSha256;
+pub(crate) type Kem = X25519HkdfSha256;
 type PrivateKey = <Kem as hpke::Kem>::PrivateKey;
 type PublicKey = <Kem as hpke::Kem>::PublicKey;
-type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
+pub(crate) type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
 /// What the KEM draws for an ephemeral key: one X25519 secret's worth.
-const EPHEMERAL_IKM_BYTES: usize = 32;
+pub(crate) const EPHEMERAL_IKM_BYTES: usize = 32;
 
 /// What a device seals to another: which of the recipient's keys it is
 /// sealed to, and the HPKE `info` it is sealed under.
@@ -332,7 +332,7 @@ fn fixed_length<const N: usize>(sealed: Vec<u8>) -> [u8; N] {
 /// version: a release that draws differently panics here, in this module's
 /// tests, rather than sealing with too little randomness. Check the draw
 /// pattern again before moving the pin.
-struct OneBlock(Option<Zeroizing<[u8; EPHEMERAL_IKM_BYTES]>>);
+pub(crate) struct OneBlock(pub(crate) Option<Zeroizing<[u8; EPHEMERAL_IKM_BYTES]>>);
 
 impl TryRng for OneBlock {
     type Error = Infallible;
@@ -357,11 +357,11 @@ impl TryRng for OneBlock {
 
 impl TryCryptoRng for OneBlock {}
 
-fn private_key(secret: &X25519Secret) -> PrivateKey {
+pub(crate) fn private_key(secret: &X25519Secret) -> PrivateKey {
     PrivateKey::from_bytes(secret.as_bytes()).expect("32 bytes are an X25519 private key")
 }
 
-fn public_key(key: &[u8; PUBLIC_KEY_BYTES]) -> PublicKey {
+pub(crate) fn public_key(key: &[u8; PUBLIC_KEY_BYTES]) -> PublicKey {
     PublicKey::from_bytes(key).expect("32 bytes are an X25519 public key")
 }
 

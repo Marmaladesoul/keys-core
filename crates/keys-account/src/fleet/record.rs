@@ -71,7 +71,7 @@ const HOLDS_SECRETS: u8 = 1;
 const HAS_OWN_HEAD: u8 = 2;
 const RELEASED: u8 = 4;
 /// A variable field's length prefix.
-pub(super) const LENGTH_BYTES: usize = 2;
+pub(crate) const LENGTH_BYTES: usize = 2;
 pub(super) const EPOCH_BYTES: usize = 8;
 const COLOUR_BYTES: usize = 3;
 
@@ -919,7 +919,7 @@ fn peers_are_canonical(peers: &[(DeviceId, HeadHash)]) -> bool {
 
 /// `name` if it is a name as [`sanitize_display_name`] leaves it, and not
 /// empty.
-pub(super) fn display_name(name: &str) -> Result<&[u8], RecordError> {
+pub(crate) fn display_name(name: &str) -> Result<&[u8], RecordError> {
     if name.is_empty() || sanitize_display_name(name) != name {
         return Err(RecordError::Invalid);
     }
@@ -942,17 +942,17 @@ fn identifier(text: &str, max: usize) -> Result<&[u8], RecordError> {
     }
 }
 
-pub(super) fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+pub(crate) fn push_field(out: &mut Vec<u8>, field: &[u8]) {
     let length = u16::try_from(field.len()).expect("fields are capped far below 64 KiB");
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(field);
 }
 
 /// Reads a byte form front to back.
-pub(super) struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {
         let (&array, rest) = self
             .0
             .split_first_chunk::<N>()
@@ -965,8 +965,13 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
-    pub(super) fn field(&mut self) -> Result<&'a [u8], RecordError> {
+    pub(crate) fn field(&mut self) -> Result<&'a [u8], RecordError> {
         let length = usize::from(u16::from_be_bytes(self.array()?));
+        self.take(length)
+    }
+
+    /// The next `length` bytes.
+    pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], RecordError> {
         let (field, rest) = self
             .0
             .split_at_checked(length)
@@ -992,11 +997,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Everything left, which the caller reads whole.
-    fn rest(&mut self) -> &'a [u8] {
+    pub(crate) fn rest(&mut self) -> &'a [u8] {
         std::mem::take(&mut self.0)
     }
 
-    pub(super) fn finish(&self) -> Result<(), RecordError> {
+    pub(crate) fn finish(&self) -> Result<(), RecordError> {
         if self.0.is_empty() {
             Ok(())
         } else {

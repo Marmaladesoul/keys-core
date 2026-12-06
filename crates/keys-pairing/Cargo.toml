@@ -42,3 +42,5 @@ zeroize = "1"
 [dev-dependencies]
 # Constant-time comparison of codes in the tests.
 subtle = "2"
+# An independent HKDF to check the backup key's own against.
+hkdf = "0.13"

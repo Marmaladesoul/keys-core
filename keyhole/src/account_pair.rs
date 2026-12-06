@@ -40,7 +40,7 @@ use keys_ffi::keys_iroh_sync::{
     pairing_target_from_advertisement,
 };
 use keys_ffi::{
-    DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadCompleteness, FleetReadResult,
+    BackupKey, DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadCompleteness, FleetReadResult,
     FleetRecordInput, PairingAccountKeys, PairingCredentials, PairingDeviceKeys,
     PairingDevicePublicKeys, PairingDisplaySheet, PairingSession, PairingTypeSheet,
     fleet_entry_max_bytes, fleet_entry_to_fetch, generate_pairing_account, pairing_policy,
@@ -401,6 +401,7 @@ pub async fn fleet_create(dir: &Path, name: &str) -> Result<()> {
         RECOVERY_CODE_FILE,
         account.recovery_secret.recovery_code().as_bytes(),
     )?;
+    crate::backup::store_new(dir, &account.recovery_secret, account.keys.clone())?;
     let mut fleet = Fleet {
         identity: account.keys.public_keys().identity,
         recovery: account.keys.public_keys().recovery,
@@ -479,6 +480,7 @@ pub async fn pair_trusted(dir: &Path, rendezvous: &Path, flipped: bool) -> Resul
         account,
         fleet.key.clone(),
         ticket,
+        crate::backup::stored(dir)?,
     )
     .await?;
     fleet.write(&device, enrolment_record(enrolment)).await?;
@@ -505,6 +507,7 @@ pub async fn pair_new(dir: &Path, rendezvous: &Path, name: &str, flipped: bool) 
     .await?;
 
     write_secret(dir, ACCOUNT_FILE, &bundle.account.stored_form())?;
+    crate::backup::store_received(dir, "new", bundle.backup_key.clone())?;
     write_secret(dir, ENROLMENT_FILE, &bundle.enrolment)?;
     let doc = device
         .node
@@ -686,6 +689,7 @@ pub(crate) async fn hand_over(
     account: Arc<PairingAccountKeys>,
     fleet_key: Arc<FleetKey>,
     ticket: String,
+    backup_key: Option<Arc<BackupKey>>,
 ) -> Result<Vec<u8>> {
     let Verified {
         session, stream, ..
@@ -698,7 +702,7 @@ pub(crate) async fn hand_over(
     }
     let new_device = session.open_device_keys(peer, stream.receive(WAIT_MS).await?)?;
     println!("{who}: opened device-keys");
-    let sent = session.send_bundle(account, fleet_key, ticket, new_device)?;
+    let sent = session.send_bundle(account, fleet_key, ticket, backup_key, new_device)?;
     stream.send(sent.frame).await?;
     // The session's last frame from this side: finished, so it arrives
     // whatever is closed next.
@@ -761,11 +765,15 @@ pub(crate) async fn pair_in(
     account: Arc<PairingAccountKeys>,
     fleet_key: Arc<FleetKey>,
     ticket: String,
+    backup_key: Option<Arc<BackupKey>>,
 ) -> Result<(Vec<u8>, Verified)> {
     let shows_code = !flipped;
     let (_, target) = find(rendezvous, TRUSTED).await?;
     let verified = dial(node, rendezvous, TRUSTED, target, shows_code).await?;
-    let enrolment = hand_over(&verified, TRUSTED, shows_code, account, fleet_key, ticket).await?;
+    let enrolment = hand_over(
+        &verified, TRUSTED, shows_code, account, fleet_key, ticket, backup_key,
+    )
+    .await?;
     Ok((enrolment, verified))
 }
 
