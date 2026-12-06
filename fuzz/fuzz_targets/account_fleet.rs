@@ -325,6 +325,10 @@ fn fixture() -> &'static Fixture {
                 released: false,
             }),
         ));
+        // Alice switches Bob off. Kept apart below, for the guard's copy
+        // states to be checked with Bob counted.
+        let switch_off_at = genuine.len();
+        let bob_id = bob_enrolment.device_id();
         genuine.push(write(
             &alice,
             authors[0],
@@ -422,15 +426,35 @@ fn fixture() -> &'static Fixture {
             recovery: recovery.public_key(),
         };
         let read = read_fleet(&anchor, &fleet_key, &DOC, Vec::new(), genuine.clone());
+        // Bob, switched off, isn't counted by the guard: he may be letting
+        // the vault go at the same time. He acts on it himself.
+        assert!(
+            guard(&read, &alice_id)
+                .iter()
+                .all(|report| *report == LastCopy::OnlyHere),
+            "Bob, switched off, isn't counted"
+        );
+        assert!(
+            read.view.vaults[0]
+                .switched_off_copies(&read.view.devices, &bob_id, &PRESENT)
+                .is_some(),
+            "Alice switched Bob off"
+        );
+        // Without the switch-off, Bob counts, and his copy's state shows.
+        let mut switched_on = genuine.clone();
+        switched_on.remove(switch_off_at);
+        let read_on = read_fleet(&anchor, &fleet_key, &DOC, Vec::new(), switched_on);
+        let switched_on_copies = guard(&read_on, &alice_id);
+        // What every fuzzed read is held to: the genuine read's guard.
         let last_copy = guard(&read, &alice_id);
         for (report, state, what) in [
             (
-                &last_copy[0],
+                &switched_on_copies[0],
                 CopyState::UpToDate,
                 "Bob has Alice's present copy",
             ),
             (
-                &last_copy[1],
+                &switched_on_copies[1],
                 CopyState::Behind,
                 "Bob hasn't Alice's later copy",
             ),
