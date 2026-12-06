@@ -31,7 +31,7 @@ PEER="$TMP/device-b.kdbx"
 # --- seed: one vault, one entry, then "sync" it to a second device ---
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Shared Login" --username original >/dev/null
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Shared Login/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Shared Login/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL: could not find seeded entry"; exit 1; }
 cp "$VAULT" "$PEER"
 

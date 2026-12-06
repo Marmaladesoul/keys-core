@@ -64,7 +64,7 @@ user_on()  { "$KEYHOLE" list "$1" | awk -v u="$2" '$1==u {print $3}'; }   # yiel
 A="$TMP/a.kdbx"; PA="$TMP/a-peer.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "hoho" --username aa >/dev/null
-uuidA="$("$KEYHOLE" list "$A" | awk '$2=="hoho" {print $1; exit}')"
+uuidA="$("$KEYHOLE" list "$A" | awk '$2=="hoho" && !seen++ {print $1}')"
 [ -n "$uuidA" ] || { echo "FAIL(a): could not find seeded entry"; exit 1; }
 cp "$A" "$PA"                                                             # fork at V0
 
@@ -90,7 +90,7 @@ echo "PASS(a): fair-peer concurrent field edits both survive (hoho-1 / aabb)"
 B="$TMP/b.kdbx"; PB="$TMP/b-peer.kdbx"
 "$KEYHOLE" create "$B" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$B" "hoho" --username aa >/dev/null
-uuidB="$("$KEYHOLE" list "$B" | awk '$2=="hoho" {print $1; exit}')"
+uuidB="$("$KEYHOLE" list "$B" | awk '$2=="hoho" && !seen++ {print $1}')"
 [ -n "$uuidB" ] || { echo "FAIL(b): could not find seeded entry"; exit 1; }
 cp "$B" "$PB"                                                             # fork at V0
 

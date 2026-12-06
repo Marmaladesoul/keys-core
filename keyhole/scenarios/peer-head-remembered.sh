@@ -89,7 +89,7 @@ D="$TMP/d.kdbx"
 F="$TMP/f.kdbx"
 "$KEYHOLE" create "$C" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$C" E --username v0 >/dev/null
-e="$("$KEYHOLE" list "$C" | awk '$2=="E" {print $1; exit}')"
+e="$("$KEYHOLE" list "$C" | awk '$2=="E" && !seen++ {print $1}')"
 cp "$C" "$D"
 cp "$C" "$F"
 "$KEYHOLE" --at 2000000 create-entry "$D" from-d >/dev/null

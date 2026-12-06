@@ -70,7 +70,7 @@ heads replayed
 expect "bob: copy owner=alice content=alice-1"
 expect "bob: copy owner=alice content=alice-2"
 expect "bob: refused head author=alice reason=not-newer"
-[ "$(tail -n 2 <<<"$OUT" | head -1)" = "bob: refused head author=alice reason=not-newer" ] \
+[ "$(tail -n 2 <<<"$OUT" | sed -n 1p)" = "bob: refused head author=alice reason=not-newer" ] \
     || { echo "FAIL: the replayed head wasn't the last thing read:"; echo "$OUT"; exit 1; }
 
 # A head naming a copy over the cap: refused before the copy is fetched.

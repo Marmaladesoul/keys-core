@@ -71,7 +71,7 @@ badge() { "$KEYHOLE" list-conflicts "$1" 2>/dev/null \
 "$KEYHOLE" --at 1000000 create-entry "$VAULT" "Bank" \
     --username alice --entry-password "Tr0ub4dor&3" >/dev/null \
     || { echo "FAIL(setup): could not seed entry"; exit 1; }
-ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Bank' | grep -oE '[0-9a-fA-F-]{36}' | head -1)"
+ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Bank' | grep -oE '[0-9a-fA-F-]{36}' | sed -n 1p)"
 [ -n "$ENTRY" ] || { echo "FAIL(setup): could not resolve the seeded entry uuid"; exit 1; }
 "$KEYHOLE" --at 1100000 set-tags "$VAULT" "$ENTRY" "finance,personal" >/dev/null \
     || { echo "FAIL(setup): could not set tags"; exit 1; }
@@ -91,9 +91,9 @@ cp "$VAULT" "$PEER"
 
 # ── 4. fail-closed guard, checked FIRST (before anything has healed) ───
 #    A protector that cannot produce a key must not cost us the mirror.
-MIRROR_DB="$(find "$VAULT.mirror" -maxdepth 1 -name '*.sqlite' -o -maxdepth 1 -name '*.db' 2>/dev/null | head -1)"
+MIRROR_DB="$(find "$VAULT.mirror" -maxdepth 1 -name '*.sqlite' -o -maxdepth 1 -name '*.db' 2>/dev/null | sed -n 1p)"
 if [ -z "$MIRROR_DB" ]; then
-    MIRROR_DB="$(find "$VAULT.mirror" -maxdepth 1 -type f 2>/dev/null | head -1)"
+    MIRROR_DB="$(find "$VAULT.mirror" -maxdepth 1 -type f 2>/dev/null | sed -n 1p)"
 fi
 [ -n "$MIRROR_DB" ] || { echo "FAIL(setup): could not locate the mirror db under $VAULT.mirror"; exit 1; }
 before_size="$(wc -c < "$MIRROR_DB" | tr -d ' ')"

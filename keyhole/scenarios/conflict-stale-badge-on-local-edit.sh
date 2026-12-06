@@ -34,7 +34,7 @@ B="$TMP/device-b.kdbx"
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username V0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 # Badge count via list-conflicts ONLY (no show-conflict — it self-heals).

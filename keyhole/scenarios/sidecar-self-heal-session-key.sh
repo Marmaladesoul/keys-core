@@ -58,7 +58,7 @@ VAULT="$TMP/session-heal.kdbx"
 "$KEYHOLE" create-entry "$VAULT" "Secret" \
     --username alice --entry-password "Tr0ub4dor&3" >/dev/null \
     || { echo "FAIL: could not seed entry"; exit 1; }
-ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Secret' | grep -oE '[0-9a-fA-F-]{36}' | head -1)"
+ENTRY="$("$KEYHOLE" list "$VAULT" 2>/dev/null | grep -i 'Secret' | grep -oE '[0-9a-fA-F-]{36}' | sed -n 1p)"
 [ -n "$ENTRY" ] || { echo "FAIL: could not resolve the seeded entry uuid"; exit 1; }
 
 # ── 1. rebuild discards the sidecar and re-ingests ────────────────────

@@ -33,7 +33,7 @@ B="$TMP/b.kdbx"
 "$KEYHOLE" create "$B" >/dev/null
 "$KEYHOLE" set-history-max "$B" 2 >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$B" E --username v0 >/dev/null
-uuid="$("$KEYHOLE" list "$B" | awk '$2=="E" {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$B" | awk '$2=="E" && !seen++ {print $1}')"
 "$KEYHOLE" --at 1200000 update-entry "$B" "$uuid" --username v1 >/dev/null
 cp "$B" "$A"
 "$KEYHOLE" ingest-peer "$A" "$B" --owner b >/dev/null
@@ -70,7 +70,7 @@ C="$TMP/c.kdbx"
 D="$TMP/d.kdbx"
 "$KEYHOLE" create "$C" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$C" I --username i0 >/dev/null
-iu="$("$KEYHOLE" list "$C" | awk '$2=="I" {print $1; exit}')"
+iu="$("$KEYHOLE" list "$C" | awk '$2=="I" && !seen++ {print $1}')"
 cp "$C" "$D"
 "$KEYHOLE" ingest-peer "$C" "$D" --owner d >/dev/null
 "$KEYHOLE" --at 2000000 add-custom-icon "$D" "$iu" icon-bytes >/dev/null

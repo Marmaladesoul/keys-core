@@ -26,8 +26,8 @@ B="$TMP/device-b.kdbx"
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" create-group "$A" "GX" >/dev/null
 "$KEYHOLE" create-group "$A" "GY" >/dev/null
-gx="$("$KEYHOLE" list-groups "$A" | awk '/GX/ {print $1}' | head -1)"
-gy="$("$KEYHOLE" list-groups "$A" | awk '/GY/ {print $1}' | head -1)"
+gx="$("$KEYHOLE" list-groups "$A" | awk '/GX/ {print $1}' | sed -n 1p)"
+gy="$("$KEYHOLE" list-groups "$A" | awk '/GY/ {print $1}' | sed -n 1p)"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }

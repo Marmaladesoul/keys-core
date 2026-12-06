@@ -59,7 +59,7 @@ field() { "$KEYHOLE" list "$1" | awk -v u="$2" '$1==u {print $3}'; }
 
 "$KEYHOLE" create "$HUB" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$HUB" "E" --username V0 >/dev/null
-uuid="$("$KEYHOLE" list "$HUB" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$HUB" | awk '/E/ && !seen++ {print $1}')"
 cp "$HUB" "$P1"; cp "$HUB" "$P2"; cp "$HUB" "$P3"
 
 # Four-way same-instant divergence (genuine clashes; p1 and p2 land on Vp).

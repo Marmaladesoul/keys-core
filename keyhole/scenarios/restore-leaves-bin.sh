@@ -22,7 +22,7 @@ VAULT="$TMP/restore.kdbx"
 
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Phoenix" --username rise >/dev/null
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Phoenix/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Phoenix/ && !seen++ {print $1}')"
 root="$("$KEYHOLE" list-groups "$VAULT" | awk 'NR==1 {print $1}')"
 
 # From-disk bin count (mirror nuked first — see DESIGN.md).
@@ -44,9 +44,9 @@ n="$(bin_count)"
 # (KDBX 4.1 PreviousParentGroup, recorded by recycle.) An entry that
 # lived in a subfolder must come back to that subfolder, not to root.
 "$KEYHOLE" create-group "$VAULT" "Nest" >/dev/null
-nest="$("$KEYHOLE" list-groups "$VAULT" | awk '/Nest/ {print $1; exit}')"
+nest="$("$KEYHOLE" list-groups "$VAULT" | awk '/Nest/ && !seen++ {print $1}')"
 "$KEYHOLE" create-entry "$VAULT" "Nested" --username egg --group "$nest" >/dev/null
-nuuid="$("$KEYHOLE" list "$VAULT" | awk '/Nested/ {print $1; exit}')"
+nuuid="$("$KEYHOLE" list "$VAULT" | awk '/Nested/ && !seen++ {print $1}')"
 
 "$KEYHOLE" recycle "$VAULT" "$nuuid" >/dev/null
 

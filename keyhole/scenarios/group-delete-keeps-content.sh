@@ -31,9 +31,9 @@ B="$TMP/device-b.kdbx"
 "$KEYHOLE" create-group "$A" "Box" >/dev/null
 "$KEYHOLE" create-group "$A" "Empty" >/dev/null
 "$KEYHOLE" create-entry "$A" "Loose" --username l >/dev/null
-box="$("$KEYHOLE" list-groups "$A" | awk '/Box/ {print $1}' | head -1)"
-empty="$("$KEYHOLE" list-groups "$A" | awk '/Empty/ {print $1}' | head -1)"
-ent="$("$KEYHOLE" list "$A" | awk '/Loose/ {print $1; exit}')"
+box="$("$KEYHOLE" list-groups "$A" | awk '/Box/ {print $1}' | sed -n 1p)"
+empty="$("$KEYHOLE" list-groups "$A" | awk '/Empty/ {print $1}' | sed -n 1p)"
+ent="$("$KEYHOLE" list "$A" | awk '/Loose/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 converged() { [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ]; }

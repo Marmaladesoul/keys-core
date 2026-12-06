@@ -34,7 +34,7 @@ setup() {
     local a="$TMP/$1-a.kdbx" b="$TMP/$1-b.kdbx" uuid
     "$KEYHOLE" create "$a" >/dev/null
     "$KEYHOLE" --at 1000000 create-entry "$a" "E" --username u0 >/dev/null
-    uuid="$("$KEYHOLE" list "$a" | awk '/E/ {print $1; exit}')"
+    uuid="$("$KEYHOLE" list "$a" | awk '/E/ && !seen++ {print $1}')"
     "$KEYHOLE" --at 1500000 set-tags "$a" "$uuid" "alpha, beta" >/dev/null
     cp "$a" "$b"
     [ -z "$2" ] || "$KEYHOLE" --at 1800000 set-tags "$a" "$uuid" "$2" >/dev/null

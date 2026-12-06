@@ -55,7 +55,7 @@ has_warm() { "$KEYHOLE" search "$VAULT" "$1" --bin "$2" | grep -- "$3" >/dev/nul
 [ "$(hits_cold login exclude)" = "3" ] || { echo "FAIL: fresh vault exclude hits $(hits_warm login exclude), want 3"; exit 1; }
 
 # --- 1) recycle Bravo: one query, three caller choices ----------------
-bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ {print $1; exit}')"
+bravo="$("$KEYHOLE" list "$VAULT" | awk '/Bravo/ && !seen++ {print $1}')"
 [ -n "$bravo" ] || { echo "FAIL: could not find Bravo-login"; exit 1; }
 "$KEYHOLE" recycle "$VAULT" "$bravo" >/dev/null
 
@@ -70,8 +70,8 @@ has_warm login only "Bravo"           || { echo "FAIL: bin-only search did not f
 
 # --- 3) the discriminating case: an entry buried under a recycled group ---
 "$KEYHOLE" create-group "$VAULT" "Doomed" >/dev/null
-doomed="$("$KEYHOLE" list-groups "$VAULT" | awk '/Doomed/ {print $1; exit}')"
-bin="$(   "$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ {print $1; exit}')"
+doomed="$("$KEYHOLE" list-groups "$VAULT" | awk '/Doomed/ && !seen++ {print $1}')"
+bin="$(   "$KEYHOLE" list-groups "$VAULT" | awk '/\[bin\]/ && !seen++ {print $1}')"
 [ -n "$doomed" ] || { echo "FAIL: could not find Doomed group"; exit 1; }
 [ -n "$bin" ]    || { echo "FAIL: could not find bin group"; exit 1; }
 

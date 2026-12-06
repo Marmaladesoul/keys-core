@@ -151,7 +151,7 @@ grep -q "Peer Later" "$TMP/p5-list.out" || fail "the replica's later entry didn'
 grep -q "Local Login" "$TMP/p5-list.out" || fail "the vault lost its own entry in the merge"
 
 # --- 6: AFTER A RESOLVE → the recorded cost survives ---------------------
-uuid="$("$KEYHOLE" list "$LOCAL" | awk '/Local Login/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$LOCAL" | awk '/Local Login/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || fail "find the entry to put in conflict"
 cp "$LOCAL" "$PEER"
 "$KEYHOLE" update-entry "$LOCAL" "$uuid" --username local-side >/dev/null || fail "edit locally"

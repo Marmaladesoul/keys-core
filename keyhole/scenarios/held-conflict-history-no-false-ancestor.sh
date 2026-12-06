@@ -33,7 +33,7 @@ live() { "$KEYHOLE" list "$1" | awk -v u="$2" '$1==u {print $2, $3}'; }
 
 "$KEYHOLE" create "$A" >/dev/null
 "$KEYHOLE" --at 1000000 create-entry "$A" "E" --username u0 >/dev/null
-uuid="$("$KEYHOLE" list "$A" | awk '/E/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 "$KEYHOLE" --at 2000000 update-entry "$A" "$uuid" --title TA >/dev/null

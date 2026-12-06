@@ -45,7 +45,7 @@ for c in "${CASES[@]}"; do
     [ "$got" = "$want" ] || { echo "FAIL: origin($page) = $got, want $want"; exit 1; }
 
     "$KEYHOLE" create-entry "$VAULT" "$title" --username u >/dev/null
-    uuid="$("$KEYHOLE" list "$VAULT" | awk -v t="$title" '$2 == t {print $1; exit}')"
+    uuid="$("$KEYHOLE" list "$VAULT" | awk -v t="$title" '$2 == t && !seen++ {print $1}')"
     [ -n "$uuid" ] || { echo "FAIL: could not find $title"; exit 1; }
     "$KEYHOLE" update-entry "$VAULT" "$uuid" --url "$got" >/dev/null
 done

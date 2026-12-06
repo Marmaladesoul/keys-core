@@ -32,14 +32,14 @@ expect_re() {
 net() { OUT="$("$KEYHOLE" pair-net "$@")"; }
 
 # link_line: the link the last net run printed (links are public by design).
-link_line() { sed -n 's/^link: //p' <<<"$OUT" | head -1; }
+link_line() { sed -n 's/^link: //p' <<<"$OUT" | sed -n 1p; }
 
 # before <first> <second>: in the last output, the first exact line comes
 # before the second.
 before() {
     local first second
-    first="$(grep -nxF -- "$1" <<<"$OUT" | head -1 | cut -d: -f1)"
-    second="$(grep -nxF -- "$2" <<<"$OUT" | head -1 | cut -d: -f1)"
+    first="$(grep -nxF -- "$1" <<<"$OUT" | sed -n 1p | cut -d: -f1)"
+    second="$(grep -nxF -- "$2" <<<"$OUT" | sed -n 1p | cut -d: -f1)"
     if [ -z "$first" ] || [ -z "$second" ] || [ "$first" -ge "$second" ]; then
         echo "FAIL: expected '$1' before '$2' in:"; echo "$OUT"; exit 1
     fi

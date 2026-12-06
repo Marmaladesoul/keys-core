@@ -45,20 +45,20 @@ bin="$("$KEYHOLE" inspect "$VAULT" | awk '/^bin uuid:/ {print $3}')"
 # The entry lives in a live subfolder first, so its recorded origin is
 # distinguishable from restore's root fallback.
 "$KEYHOLE" create-group "$VAULT" "Nest" >/dev/null
-nest="$("$KEYHOLE" child-groups "$VAULT" | awk '$2 == "Nest" {print $1; exit}')"
+nest="$("$KEYHOLE" child-groups "$VAULT" | awk '$2 == "Nest" && !seen++ {print $1}')"
 "$KEYHOLE" create-entry "$VAULT" "Gull-login" --username gull --group "$nest" >/dev/null
-gull="$("$KEYHOLE" list "$VAULT" | awk '/Gull-login/ {print $1; exit}')"
+gull="$("$KEYHOLE" list "$VAULT" | awk '/Gull-login/ && !seen++ {print $1}')"
 "$KEYHOLE" recycle "$VAULT" "$gull" >/dev/null
 
 "$KEYHOLE" create-group "$VAULT" "Crate" >/dev/null
-crate="$("$KEYHOLE" child-groups "$VAULT" | awk '$2 == "Crate" {print $1; exit}')"
+crate="$("$KEYHOLE" child-groups "$VAULT" | awk '$2 == "Crate" && !seen++ {print $1}')"
 "$KEYHOLE" create-entry "$VAULT" "Cargo-login" --username cargo --group "$crate" >/dev/null
-cargo_uuid="$("$KEYHOLE" list "$VAULT" | awk '/Cargo-login/ {print $1; exit}')"
+cargo_uuid="$("$KEYHOLE" list "$VAULT" | awk '/Cargo-login/ && !seen++ {print $1}')"
 "$KEYHOLE" recycle-group "$VAULT" "$crate" >/dev/null
 
 # The bin subfolder the user drops onto.
 "$KEYHOLE" create-group "$VAULT" "Sorted" --parent "$bin" >/dev/null
-sorted="$("$KEYHOLE" child-groups "$VAULT" --parent "$bin" | awk '$2 == "Sorted" {print $1; exit}')"
+sorted="$("$KEYHOLE" child-groups "$VAULT" --parent "$bin" | awk '$2 == "Sorted" && !seen++ {print $1}')"
 [ -n "$sorted" ] || { echo "FAIL: could not create a subfolder of the bin"; exit 1; }
 
 # Preconditions, from disk: both start at the bin's top level.

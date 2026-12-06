@@ -42,7 +42,7 @@ done
     && { echo "FAIL: kept group still flagged as the bin"; exit 1; }
 
 # Bin off ⇒ recycling is PERMANENT (engine policy, tombstoned).
-v1="$("$KEYHOLE" list "$VAULT" | awk '/victim-one/ {print $1; exit}')"
+v1="$("$KEYHOLE" list "$VAULT" | awk '/victim-one/ && !seen++ {print $1}')"
 "$KEYHOLE" recycle "$VAULT" "$v1" >/dev/null
 rm -rf "$VAULT.mirror"
 "$KEYHOLE" list "$VAULT" | grep "$v1" >/dev/null \
@@ -54,7 +54,7 @@ rm -rf "$VAULT.mirror"
 [ "$(field 'recycle bin')" = "enabled" ] || { echo "FAIL: enable did not persist"; exit 1; }
 [ "$(field 'bin group')" = "present" ] || { echo "FAIL: enable did not auto-create/designate a bin"; exit 1; }
 
-v2="$("$KEYHOLE" list "$VAULT" | awk '/victim-two/ {print $1; exit}')"
+v2="$("$KEYHOLE" list "$VAULT" | awk '/victim-two/ && !seen++ {print $1}')"
 "$KEYHOLE" recycle "$VAULT" "$v2" >/dev/null
 [ "$(field 'recycled')" = "1" ] || { echo "FAIL: bin-on recycle should be recoverable"; exit 1; }
 
