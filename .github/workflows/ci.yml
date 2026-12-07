@@ -125,7 +125,7 @@ jobs:
     runs-on: macos-latest
     # The build job compiles for the host only, so code that is cfg-gated per
     # Apple platform (in this crate graph or a dependency's) can break the iOS
-    # staticlib while every other check stays green. Type-check the crate the
+    # staticlib while every other check stays green. Build the staticlib the
     # iOS app links (keys-ffi, which carries keys-iroh-sync), for the device
     # target.
     steps:
@@ -135,8 +135,26 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-      - name: check (aarch64-apple-ios)
+      - name: staticlib (aarch64-apple-ios)
         run: scripts/gates.sh ios
+
+  android:
+    name: Android build
+    runs-on: ubuntu-latest
+    # As the iOS job, for the shared library the Android app loads, built with
+    # the runner's preinstalled NDK.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version "$(scripts/gates.sh --tool-version cargo-ndk)" --locked
+      # The runner image sets ANDROID_NDK_HOME to its default NDK.
+      - name: cdylib (aarch64-linux-android)
+        run: scripts/gates.sh android
 
   msrv:
     name: MSRV build

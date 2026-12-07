@@ -18,7 +18,8 @@
 # Local prerequisites, each checked by the gate that needs it: rustup with an
 # up-to-date stable toolchain (CI uses the latest stable, and a new release
 # can bring new clippy lints), the MSRV toolchain and the aarch64-apple-ios
-# target; keepassxc-cli; ProVerif (on PATH or via $PROVERIF); gitleaks; and
+# and aarch64-linux-android targets; cargo-ndk and an Android NDK
+# (ANDROID_NDK_HOME); keepassxc-cli; ProVerif (on PATH or via $PROVERIF); gitleaks; and
 # cargo-audit, cargo-deny and cargo-vet at the versions `--tool-version`
 # prints. The ios gate needs macOS. The vault tests read the keepass-core
 # fixture corpus from KEYS_TEST_FIXTURES_DIR, else from a sibling
@@ -76,7 +77,7 @@ PII_EXEMPT_FILES=("scripts/gates.sh" ".gitignore" "CLAUDE.md")
 GATING_WORKFLOWS=(".github/workflows/ci.yml" ".github/workflows/formal.yml" ".github/workflows/secret-scan.yml")
 
 # Every gate, in the order CI runs them: the build + test job, then the iOS,
-# MSRV, audit, deny and vet jobs of ci.yml, then formal.yml and
+# Android, MSRV, audit, deny and vet jobs of ci.yml, then formal.yml and
 # secret-scan.yml.
 GATES=(
     workflow-sync
@@ -90,6 +91,7 @@ GATES=(
     doc
     keyhole
     ios
+    android
     msrv
     audit
     audit-fuzz
@@ -103,9 +105,9 @@ GATES=(
 )
 
 # --quick runs these: the compile-and-lint gates plus the fast static checks.
-# It skips the keyhole scenarios, the release-profile tests, the iOS and MSRV
-# builds, the supply-chain checks, the formal models and the history scan,
-# so a quick pass says nothing about those.
+# It skips the keyhole scenarios, the release-profile tests, the iOS, Android
+# and MSRV builds, the supply-chain checks, the formal models and the history
+# scan, so a quick pass says nothing about those.
 QUICK_GATES=(
     workflow-sync
     fmt
@@ -124,6 +126,7 @@ tool_version() {
         cargo-audit) echo "0.23.0" ;;
         cargo-deny) echo "0.22.0" ;;
         cargo-vet) echo "0.10.3" ;;
+        cargo-ndk) echo "4.1.2" ;;
         *) die "no pinned version for '$1'" ;;
     esac
 }
@@ -229,10 +232,22 @@ gate_keyhole() {
 }
 
 # Code cfg-gated per Apple platform can break the iOS staticlib while every
-# host build stays green. Type-check the crate the iOS app links.
+# host build stays green, and a dependency can type-check yet fail to compile
+# for the device. Build the staticlib the iOS app links (staticlib only: the
+# crate's cdylib doesn't link for iOS).
 gate_ios() {
     [ "$(uname -s)" = "Darwin" ] || die "the ios gate needs macOS (the iOS SDK)"
-    cargo check --target aarch64-apple-ios -p keys-ffi
+    cargo rustc --target aarch64-apple-ios -p keys-ffi --lib --crate-type staticlib
+}
+
+# The same for Android: the shared library the Android app loads, built with
+# the NDK's toolchain for its arm64 ABI, at the app's minimum API level.
+ANDROID_ABI="arm64-v8a"
+ANDROID_MIN_SDK=30
+gate_android() {
+    require_cargo_tool cargo-ndk
+    [ -n "${ANDROID_NDK_HOME:-}" ] || die "set ANDROID_NDK_HOME to an Android NDK"
+    cargo ndk -t "$ANDROID_ABI" -P "$ANDROID_MIN_SDK" rustc -p keys-ffi --lib --crate-type cdylib
 }
 
 # The workspace's rust-version is a promise; this keeps it true.

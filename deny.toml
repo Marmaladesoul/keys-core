@@ -146,6 +146,15 @@ highlight = "all"
 # crypto-only, not TLS.
 deny = [
     { crate = "native-tls", reason = "iroh uses rustls; no platform TLS in this workspace" },
+    # The post-quantum crates stay inside keys-pairing (within it, only the
+    # `hybrid` seam names them, by review rule), so the code to get right
+    # lives in one place. Each may be depended on only by the crates listed
+    # (hpke's X-Wing reaches ml-kem through x-wing).
+    { crate = "ml-dsa", wrappers = ["keys-pairing"], reason = "only keys-pairing's hybrid seam signs" },
+    { crate = "slh-dsa", wrappers = ["keys-pairing"], reason = "only keys-pairing's hybrid seam signs" },
+    { crate = "x-wing", wrappers = ["hpke"], reason = "reached only through hpke's X-Wing KEM" },
+    { crate = "ml-kem", wrappers = ["hpke", "x-wing"], reason = "reached only through hpke's X-Wing KEM" },
+    { crate = "hpke", wrappers = ["keys-pairing"], reason = "only keys-pairing seals" },
 ]
 skip = []
 
