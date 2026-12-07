@@ -121,7 +121,7 @@ jobs:
         run: scripts/gates.sh keyhole
 
   ios:
-    name: iOS build
+    name: iOS check
     runs-on: macos-latest
     # The build job compiles for the host only, so code that is cfg-gated per
     # Apple platform (in this crate graph or a dependency's) can break the iOS
