@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.anyhow]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.104 -> 1.0.105"
+notes = "Reviewed published diff: ensure! path qualification, boxed reallocate fix with one sound new unsafe fn, one unsafe block removed; build.rs unchanged; matches upstream tag."
+
 [[audits.async-trait]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -30,6 +36,18 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.2.1 -> 0.2.2"
 notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v0.2.2. Three trailing semicolons removed from internal macro arms; same emitted cfg lines. No dependencies or build script."
+
+[[audits.clap]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "4.6.7 -> 4.6.9"
+notes = "Reviewed published diff: docs and pin bumps only, no code change; forbid(unsafe_code) retained; matches upstream tag."
+
+[[audits.clap_derive]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "4.6.7 -> 4.6.9"
+notes = "Reviewed published diff: generated code switches let-shadowing to a mut binding, semantics unchanged; no new deps, no build.rs; matches upstream tag."
 
 [[audits.crossbeam-epoch]]
 who = "Marmalade Soul"
@@ -319,6 +337,12 @@ criteria = "safe-to-deploy"
 delta = "0.17.0 -> 0.19.3"
 notes = "Published package diff reviewed by one reviewer; manifest-only change (dependency bumps); src identical; matches net-tools@0030e57f."
 
+[[audits.proc-macro2]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.106 -> 1.0.107"
+notes = "Reviewed published diff: MSRV bump and two equivalent rewrites; build.rs unchanged; matches upstream tag."
+
 [[audits.psl]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -330,6 +354,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.1.254 -> 2.1.255"
 notes = "Two independent reviews of the published diff: Public Suffix List data refresh (26 private-section rules added, 2 removed, all traced to upstream publicsuffix/list) and the regenerated match table. No code, build script or dependency changes; package matches upstream commit."
+
+[[audits.psl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.1.255 -> 2.1.261"
+notes = "Reviewed published diff: Public Suffix List data refresh (new private suffixes, retired xihuan TLD) and regenerated match tree; forbid(unsafe_code); matches upstream tag."
 
 [[audits.quick-xml]]
 who = "Marmalade Soul"
@@ -385,6 +415,12 @@ criteria = "safe-to-deploy"
 version = "0.1.0"
 notes = "Full source review (one reviewer) of all 390 lines of src; tests skipped. Every packaged file blob-identical to upstream RustCrypto/utils @ 9c8674f4. Absorb and squeeze position bookkeeping was read for block-boundary errors and a line-by-line model was checked against reference SHAKE and SHA-3 over 864 split patterns around block boundaries. No build script, I/O or FFI. unsafe: two unreachable_unchecked hints guarded by a privately enforced pos < RATE invariant, and three little-endian u64-array-to-byte-array casts guarded by compile-time size asserts; all judged sound. Control flow depends only on lengths. Zeroize wipes the cursor position; sponge state is owned by the caller."
 
+[[audits.syn]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "3.0.9 -> 3.0.10"
+notes = "Reviewed published diff: expression-printing parenthesisation performance fix, logically equivalent; no build.rs, no new deps; matches upstream tag."
+
 [[audits.thiserror]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -402,6 +438,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 version = "0.7.1"
 notes = "Full source review (one reviewer) of all 220 lines of src; tests, test vectors and benches skipped. Every packaged file blob-identical to upstream RustCrypto/XOFs @ 8f3e56dc. 12-round Keccak-p, rates 168/136, domain separator range 0x01..=0x7F (compile-time checked) and padding conform to RFC 9861 by reading; not exercised against vectors in this review. forbid(unsafe_code); no build script, I/O or FFI. With zeroize, hasher and reader state are wiped on drop."
+
+[[audits.uuid]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.29.2 -> 1.29.3"
+notes = "Reviewed published diff: drops the optional atomic dep for core atomics, stricter serde length checks; no unsafe, no build.rs; matches upstream tag."
 
 [[audits.windows-sys]]
 who = "Marmalade Soul"
@@ -468,3 +510,9 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 version = "3.0.0"
 notes = "Full source review (two independent reviewers) as HPKE's X25519: every packaged file blob-identical to tag x25519-3.0.0 @ 07bef73f, published by the hpke maintainer. RFC 7748 clamping and the Montgomery ladder from curve25519-dalek; no build script, proc-macro, unsafe, FFI or I/O."
+
+[[audits.zeroize]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.9.1 -> 1.9.2"
+notes = "Two independent reviews of the published diff: slice and raw-byte wipes move from per-element volatile writes to a bulk fill followed by the unchanged non-pure asm! optimisation barrier (chunked volatile fallback on non-asm targets); array, scalar and initialised Vec element wipes unchanged; new unsafe in bulk.rs is sound; no build.rs; matches upstream tag zeroize-v1.9.2."

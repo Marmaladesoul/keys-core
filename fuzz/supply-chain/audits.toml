@@ -126,3 +126,9 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 version = "3.0.0"
 notes = "Full source review (two independent reviewers) as HPKE's X25519: every packaged file blob-identical to tag x25519-3.0.0 @ 07bef73f, published by the hpke maintainer. RFC 7748 clamping and the Montgomery ladder from curve25519-dalek; no build script, proc-macro, unsafe, FFI or I/O."
+
+[[audits.zeroize]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.9.1 -> 1.9.2"
+notes = "Two independent reviews of the published diff: slice and raw-byte wipes move from per-element volatile writes to a bulk fill followed by the unchanged non-pure asm! optimisation barrier (chunked volatile fallback on non-asm targets); array, scalar and initialised Vec element wipes unchanged; new unsafe in bulk.rs is sound; no build.rs; matches upstream tag zeroize-v1.9.2."
