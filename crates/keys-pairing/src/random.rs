@@ -8,6 +8,9 @@
 //! even where it exists a thread that never asked for it gets the system
 //! source.
 
+use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
+use zeroize::Zeroizing;
+
 /// Fills `bytes` from the operating system's random source.
 pub(crate) fn fill(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
     #[cfg(any(test, fuzzing))]
@@ -27,6 +30,52 @@ pub fn random_id<const N: usize>() -> Result<[u8; N], crate::PairingError> {
     fill(&mut id).map_err(|_| crate::PairingError::Random)?;
     Ok(id)
 }
+
+/// A random source that hands out the one block it was given, once, to a
+/// crate that draws through a `rand_core` generator (`hpke`, `ml-dsa`).
+/// The block is drawn beforehand through [`fill`], where a failure is an
+/// error rather than a panic and tests and fuzzing can script it.
+///
+/// Each caller names its block size after the pinned crate's draw pattern
+/// (one `fill_bytes` of exactly that many bytes per operation). A release
+/// that draws differently panics here, in the callers' tests, rather than
+/// running on too little randomness, so check the pattern again before
+/// moving a pin.
+pub(crate) struct OneBlock<const N: usize>(Option<Zeroizing<[u8; N]>>);
+
+impl<const N: usize> OneBlock<N> {
+    pub(crate) fn new(block: Zeroizing<[u8; N]>) -> Self {
+        Self(Some(block))
+    }
+
+    /// A block drawn from the system random source.
+    pub(crate) fn draw() -> Result<Self, getrandom::Error> {
+        let mut block = Zeroizing::new([0; N]);
+        fill(block.as_mut())?;
+        Ok(Self::new(block))
+    }
+}
+
+impl<const N: usize> TryRng for OneBlock<N> {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        unreachable!("key material is drawn as bytes")
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        unreachable!("key material is drawn as bytes")
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+        let block = self.0.take().expect("one draw per operation");
+        // Panics unless the draw is exactly the block.
+        dst.copy_from_slice(block.as_ref());
+        Ok(())
+    }
+}
+
+impl<const N: usize> TryCryptoRng for OneBlock<N> {}
 
 #[cfg(any(test, fuzzing))]
 pub(crate) mod scripted {

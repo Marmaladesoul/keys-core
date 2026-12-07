@@ -41,19 +41,19 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use hmac::{Hmac, Mac};
 use hpke::aead::AesGcm256;
 use hpke::kdf::HkdfSha256;
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
-use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::kdf::hkdf_sha256;
 use crate::keys::{
     PUBLIC_KEY_BYTES, RecoverySecret, RecoveryStatement, SIGNATURE_BYTES, X25519Secret,
     ed25519_public_key_is_usable, x25519_public_key_is_usable,
 };
+use crate::random::OneBlock;
 use crate::secret::Secret;
-use crate::vault_seal::{EPHEMERAL_IKM_BYTES, EncappedKey, Kem, OneBlock, private_key, public_key};
+use crate::vault_seal::{EPHEMERAL_IKM_BYTES, EncappedKey, Kem, private_key, public_key};
 
 /// HKDF's salt for the backup private key. Distinct from every other label
 /// in the crate.
@@ -85,8 +85,6 @@ pub const GENERATION_BYTES: usize = 4;
 /// identity key, signature.
 pub const BINDING_BYTES: usize =
     SUITE_BYTES + GENERATION_BYTES + 2 * PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
-/// HMAC-SHA256's output, the most one HKDF block gives.
-const HKDF_BLOCK_BYTES: usize = 32;
 /// The bytes of a chunk nonce before the index: zero, since every payload
 /// key is fresh.
 const NONCE_PREFIX_BYTES: usize = 7;
@@ -97,8 +95,6 @@ const NONCE_FLAG_BYTES: usize = 1;
 /// A chunk nonce's last byte: the last chunk or not.
 const NONCE_NOT_LAST: u8 = 0;
 const NONCE_LAST: u8 = 1;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// How a backup is sealed, as a file's header names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,23 +136,6 @@ pub enum BackupSealError {
     /// More chunks than a payload key's nonces count.
     #[error("the backup is too large")]
     TooLarge,
-}
-
-/// `HKDF-SHA256(salt, ikm, info)` (RFC 5869), one block or less of output.
-fn hkdf_sha256<const N: usize>(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; N]> {
-    const { assert!(N <= HKDF_BLOCK_BYTES, "one HKDF block") };
-    let mut prk = Zeroizing::new([0u8; HKDF_BLOCK_BYTES]);
-    let mut extract = HmacSha256::new_from_slice(salt).expect("HMAC accepts any key length");
-    extract.update(ikm);
-    hmac::digest::FixedOutput::finalize_into(extract, (&mut *prk).into());
-    let mut expand = HmacSha256::new_from_slice(&*prk).expect("HMAC accepts any key length");
-    expand.update(info);
-    expand.update(&[1]);
-    let mut block = Zeroizing::new([0u8; HKDF_BLOCK_BYTES]);
-    hmac::digest::FixedOutput::finalize_into(expand, (&mut *block).into());
-    let mut out = Zeroizing::new([0u8; N]);
-    out.copy_from_slice(&block[..N]);
-    out
 }
 
 /// The backup key pair, derived from the recovery secret. Exists only on
@@ -236,7 +215,7 @@ pub fn seal_to(
     }
     let mut ikm = Zeroizing::new([0; EPHEMERAL_IKM_BYTES]);
     crate::random::fill(ikm.as_mut()).map_err(|_| BackupSealError::Random)?;
-    let mut rng = OneBlock(Some(ikm));
+    let mut rng = OneBlock::new(ikm);
     let (enc, context) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha256, Kem>(
         &OpModeS::Base,
         &public_key(backup_public),
@@ -547,23 +526,6 @@ mod tests {
         // A code check's salt is random and 16 bytes, so it is never the
         // key's salt.
         assert_ne!(BACKUP_KEY_SALT.len(), CODE_CHECK_SALT_BYTES);
-    }
-
-    #[test]
-    fn the_hkdf_is_rfc_5869() {
-        // Cross-checked against an independent implementation.
-        let ours = hkdf_sha256::<32>(b"salt", b"input key material", b"info");
-        let mut theirs = [0u8; 32];
-        hkdf::Hkdf::<Sha256>::new(Some(b"salt"), b"input key material")
-            .expand(b"info", &mut theirs)
-            .expect("one block");
-        assert_eq!(*ours, theirs);
-        let short = hkdf_sha256::<16>(b"s", b"k", b"i");
-        let mut theirs = [0u8; 16];
-        hkdf::Hkdf::<Sha256>::new(Some(b"s"), b"k")
-            .expand(b"i", &mut theirs)
-            .expect("one block");
-        assert_eq!(*short, theirs);
     }
 
     #[test]

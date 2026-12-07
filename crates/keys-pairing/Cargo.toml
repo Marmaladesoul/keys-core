@@ -31,10 +31,21 @@ aes-gcm = { version = "0.11", default-features = false, features = ["aes", "allo
 aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 ghash = { version = "0.6", default-features = false, features = ["zeroize"] }
 # A vault's secrets sealed to a member device (`vault_seal`): RFC 9180 in auth
-# mode, one suite only. Pinned exactly, and held from Dependabot: the
-# version's whole compiled path was source-reviewed (supply-chain/audits.toml),
-# so any move is a fresh review.
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "aes", "hkdfsha2"] }
+# mode. `mlkem` adds the X-Wing KEM (X25519 + ML-KEM-768, through the `x-wing`
+# and `ml-kem` crates) that the `hybrid` seam seals with. Pinned exactly, and
+# held from Dependabot: the version's whole compiled path was source-reviewed
+# (supply-chain/audits.toml), so any move is a fresh review.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "aes", "hkdfsha2", "mlkem"] }
+# The `hybrid` seam's signatures: ML-DSA-65 (FIPS 204), the lattice half of
+# the composite ML-DSA-65 + Ed25519 signature, and SLH-DSA-SHA2-128s
+# (FIPS 205) for the recovery key. deny.toml's bans keep every post-quantum
+# crate inside keys-pairing; keeping them inside `hybrid` is a review rule.
+# Pinned exactly and held from Dependabot, as hpke is: each version was
+# source-reviewed.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+# Default features on: 0.2.0 fails to compile with `alloc` but without
+# `pkcs8/alloc` (its DER encoders assume both).
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 getrandom = { version = "0.2", features = ["std"] }
 thiserror = "2"
 zeroize = "1"

@@ -37,6 +37,12 @@ criteria = "safe-to-deploy"
 delta = "0.9.20 -> 0.9.21"
 notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag crossbeam-epoch-0.9.21. const Shared::null; a TSan-only ordering change; build.rs compares TARGET to one string and prints cfg lines only."
 
+[[audits.ctutils]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.4.5 -> 0.4.9"
+notes = "Delta review 0.4.5 -> 0.4.9 (one reviewer) of the full source diff, about 430 changed lines including the new ct_index.rs; test changes skimmed only. Both versions blob-identical to upstream RustCrypto/utils (@ 88d6e90d and @ 8f066b35) apart from the excluded checkct directory. Changes: Thumb-1 and riscv32 constant-time hardening that is cfg-gated and leaves aarch64 and x86_64 code paths equivalent; new branch-free borrowing_sub_mask primitives; CtLookup now bounded by a new CtIndex trait with a length-versus-index-range check that depends only on public table length (fixes index wrap, breaking for custom index types); signed CtNeg uses wrapping negation. Still forbid(unsafe_code), no build script, I/O or FFI. Requires cmov 0.5.4, not covered here. Generated code was not inspected."
+
 [[audits.curve25519-dalek]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -83,7 +89,7 @@ notes = "Full source review (two independent reviewers) as HPKE's KDF: every pac
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 version = "0.15.2"
-notes = "Full source review (two independent reviewers) for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM in auth mode, single shot: every packaged file blob-identical to upstream rozbb/rust-hpke @ 4165b3bd (no v0.15.2 tag). Labelled extract and expand, suite ids, the auth-mode DH order and kem_context, the empty PSK and the nonce schedule conform to RFC 9180, and the CFRG vectors for that suite reproduce. Both DH outputs are checked for all-zero in constant time. Public keys are not validated beyond that. No build script, unsafe, FFI or I/O; zeroize_derive is a build-time proc-macro via zeroize. 0.15.1 -> 0.15.2 changes nothing compiled for these features (X-Wing behind mlkem, tests, docs). Stack residue (PRKs, ephemeral bytes) is not wiped, and single_shot_open returns a plain Vec."
+notes = "Full source review (two independent reviewers) for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM in auth mode, single shot: every packaged file blob-identical to upstream rozbb/rust-hpke @ 4165b3bd (no v0.15.2 tag). Labelled extract and expand, suite ids, the auth-mode DH order and kem_context, the empty PSK and the nonce schedule conform to RFC 9180, and the CFRG vectors for that suite reproduce. Both DH outputs are checked for all-zero in constant time. Public keys are not validated beyond that. No build script, unsafe, FFI or I/O; zeroize_derive is a build-time proc-macro via zeroize. 0.15.1 -> 0.15.2 changes nothing compiled for these features (X-Wing behind mlkem, tests, docs). Stack residue (PRKs, ephemeral bytes) is not wiped, and single_shot_open returns a plain Vec. The mlkem and shake feature code was also reviewed by one reviewer (src/kem/xwing.rs, src/kem/mlkem.rs, src/kdf/one_stage_kdf.rs and the SHAKE/TurboSHAKE impls in src/kdf.rs, about 1,700 lines, same commit, blob-identical): the X-Wing KEM (id 0x647a) is a thin wrapper over x-wing 0.1.1 whose 32-byte shared secret feeds the key schedule directly, public keys are validated on parse including the ML-KEM modulus check, private keys are 32-byte seeds, encapsulation randomness and the seed parse buffer are wiped, authenticated modes panic by assertion, and the one-stage LabeledDerive matches draft-ietf-hpke-hpke-02 but is reached only from derive_keypair and the SHAKE KDFs, whose combine_secrets leaves its digest buffer unwiped."
 
 [[audits.hybrid-array]]
 who = "Marmalade Soul"
@@ -174,6 +180,36 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 version = "0.3.1"
 notes = "Reviewed by two independent reviewers: build.rs, Cargo.toml and the hand-written parts of src/lib.rs read, the function-pointer table sampled. Matches tag v0.3.1. jni.h type declarations re-exporting jni-sys 0.4; build.rs links libjvm only under upstream's own test environment variable."
+
+[[audits.keccak]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.2.2"
+notes = "Full source review (one reviewer) of all 664 lines of src, including the non-compiled portable-SIMD backend; tests and benches skipped. Every packaged file blob-identical to upstream RustCrypto/sponges @ ae480398. Round constants match the FIPS 202 LFSR derivation, and the rho/pi tables and the aarch64 FEAT_SHA3 backend's theta/rho-pi/chi-iota tables were checked against an independent reference round on random states; Keccak-p uses the last rounds as specified. No build script, I/O or FFI. unsafe is limited to calling target_feature(sha3) NEON intrinsic functions behind a cpufeatures runtime check on aarch64 (soft fallback otherwise); x86_64 uses the safe soft backend; SIMD and forced backends need an explicit keccak_backend cfg, which is not set. Branch-free with public indices. No zeroize support: stack copies of the state in the permutation are not wiped."
+
+[[audits.kem]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.3.0"
+notes = "Full source review (src/lib.rs, 251 lines) by one reviewer: every packaged file blob-identical to upstream RustCrypto/traits @ 23118eab (path kem). Trait definitions only (Kem, FromSeed, Encapsulate, Decapsulate, TryDecapsulate, Decapsulator) with slice-length-checked helpers; no cryptographic logic. forbid(unsafe_code); no build script, FFI or I/O; the getrandom feature is not enabled."
+
+[[audits.ml-dsa]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.1.2"
+notes = "Full source review by one reviewer of every file compiled for features alloc, rand_core, zeroize (3,686 lines across lib, signing, signing/steps, verifying, algebra, hint, sampling, param, encode, ntt, crypto; pkcs8.rs, tests and benches not compiled and not reviewed), plus the parts of module-lattice 0.2.4 it calls: every packaged file blob-identical to upstream RustCrypto/signatures @ 25e6bf94 (path ml-dsa), Cargo.toml.orig identical to upstream Cargo.toml. ML-DSA-65 parameters, KeyGen_internal (Alg 6), Sign_internal (Alg 7), Verify_internal (Alg 8), mu/context framing (Alg 2/3), ExpandA/ExpandS/ExpandMask, SampleInBall, NTT, Power2Round, Decompose, MakeHint/UseHint and the encodings conform to FIPS 204; Barrett reduction, Decompose and Power2Round were checked exhaustively over Z_q against the spec definitions. Signature decoding is strict and panic-free: exact length, HintBitUnpack (Alg 21) enforces monotonic cuts, cut <= omega, strictly increasing indices and zero padding, and z is norm-checked at decode. sign_randomized rejects contexts over 255 bytes, draws exactly one 32-byte rnd with one try_fill_bytes, errors on RNG failure, and returns an error rather than panicking if the bounded rejection loop is exhausted. No build script, unsafe, FFI or I/O; no_std. Field arithmetic, Decompose (multiply-shift, no hardware division), norms and NTT are branch-free via ctutils; rejection decisions, SampleInBall, MakeHint and the rejection samplers are variable-time as in the reference implementation. With zeroize, ExpandedSigningKey and SigningKey wipe rho, K, tr, s1, s2, t0, their NTT forms and the seed on drop, and SHAKE states and sampler buffers are wiped; stack intermediates (rho', rnd, mu, rho'', the mask y, w, cs1, cs2, ct0, and moved-from copies of the expanded key) are not wiped. The deprecated from_expanded can panic on malformed input and is not used."
+
+[[audits.ml-kem]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.3.4"
+notes = "Full source review of the compiled set (features hazmat, zeroize; 2,142 lines: lib, algebra, compress, crypto, param, pke, encapsulation_key, decapsulation_key; skipped the algebra.rs test module and pkcs8.rs, which is cfg'd out) by one reviewer: every packaged file blob-identical to upstream RustCrypto/KEMs @ 6855b16a (path ml-kem). K-PKE and ML-KEM keygen, encaps and decaps conform to FIPS 203: matrix sampling order, CBD counters, G(d||k), NTT tables computed in const from zeta=17, division-free compression (checked exhaustively against rational rounding), the section 7.2 encapsulation-key modulus check by decode and re-encode (relies on module-lattice reducing 12-bit values on decode), and implicit rejection via constant-time compare and select. No build script, unsafe, FFI or I/O; no forbid(unsafe_code) attribute. With zeroize the DecapsulationKey wipes s_hat, d and z on drop; stack residue (sigma, s, e, the pre-boxing s_hat, m, m', K', r', K-bar, seed copies) is not wiped."
+
+[[audits.module-lattice]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.2.4"
+notes = "Full source review (src: lib, algebra, encoding, maybe_box, truncate; 926 lines; tests skipped) by one reviewer, for the ML-KEM field q=3329, and by a second reviewer for the parts ml-dsa calls (field and polynomial operators, byte encode/decode, MaybeBox, Truncate): every packaged file blob-identical to upstream RustCrypto/KEMs @ d1f3b089 (path module-lattice). Field arithmetic uses a ctutils conditional subtract and Barrett reduction (bound checked for the largest ml-kem input, 2*3328^2); ByteEncode and ByteDecode conform to FIPS 203 and reduce 12-bit values on decode, which ml-kem's encapsulation-key modulus check depends on. No secret-dependent branches or indexing. No build script, unsafe, FFI or I/O; no forbid(unsafe_code) attribute. Zeroize impls cover Elem, Polynomial, Vector and the NTT types; MaybeBox is a Box only when the alloc feature is on."
 
 [[audits.moka]]
 who = "Marmalade Soul"
@@ -313,17 +349,41 @@ criteria = "safe-to-deploy"
 delta = "0.10.6 -> 0.11.0"
 notes = "Reviewed the full 0.10.6→0.11.0 diff (two independent reviewers): byte-identical to tag sha1-v0.11.0 @ 2f00175a; no build script, proc-macro, FFI or I/O; x86 SHA-NI and aarch64 sha2 intrinsics gated by cpufeatures on exactly their target features, bounds-safe unaligned loads; FIPS 180 constants and standard test vectors; zeroize feature wipes state on drop."
 
+[[audits.sha3]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.12.0"
+notes = "Full source review (one reviewer) of all 246 lines of src (oids.rs read but not compiled, default features off); tests, test vectors and benches skipped. Every packaged file blob-identical to upstream RustCrypto/hashes @ 0bdea4f9. Rates, output sizes, the 0x06 domain byte and final 0x80 bit conform to FIPS 202. forbid(unsafe_code); no build script, I/O or FFI. With zeroize, state and cursor are wiped on drop; the returned digest is a plain array."
+
+[[audits.shake]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.1.0"
+notes = "Full source review (one reviewer) of all 206 lines of src; tests, test vectors and benches skipped. Every packaged file blob-identical to upstream RustCrypto/XOFs @ 8f3e56dc. SHAKE128/256 rates (168/136, others rejected at compile time), the 0x1F suffix and final 0x80 bit conform to FIPS 202; the reader permutes before its first read, consistent with sponge-cursor. forbid(unsafe_code); no build script, I/O or FFI. With zeroize, hasher and reader state are wiped on drop (ShakeReader lacks only the ZeroizeOnDrop marker)."
+
 [[audits.simple-dns]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.11.3 -> 0.12.0"
 notes = "Published package diff reviewed by two independent reviewers; full diff read; matches release commit 5c7ec98. Header accessors length-check instead of panicking; NSEC length fix; compressed-write seek fix with no effect on growing Vec writers."
 
+[[audits.slh-dsa]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.2.0"
+notes = "Full source review by one reviewer for SLH-DSA-SHA2-128s keygen from seeds, hedged signing with context and verification: all 13 files under src/ (3,646 lines including inline test modules) plus the manifest; benches skipped as not compiled. Every packaged file is blob-identical to upstream RustCrypto/signatures @ 69d25bc5 (path slh-dsa; upstream tests/ excluded from the package), and Cargo.toml.orig matches the upstream manifest. slh_keygen_internal, slh_sign_internal, the 0x00 || len(ctx) || ctx || M framing, the digest split, WOTS+, XMSS, hypertree and FORS conform to FIPS 205 Algorithms 3 to 24 by reading; the category 1 hash suite matches section 11.2.1 (SHA-256 for PRF, F, H, T_l and H_msg with MGF1-SHA-256, HMAC-SHA-256 for PRF_msg, 22-byte compressed addresses); nothing was built or run. No build script, unsafe, FFI or I/O; no_std. Signature and verifying-key parsing is length-checked and panic-free on arbitrary bytes. pkcs8 is a non-optional dependency (pulls der, spki, const-oid, covered by their own entries); the PKCS#8 and SPKI impls it compiles here are thin wrappers and unused by keys-pairing. Residuals: SigningKey, SkSeed and SkPrf derive Debug and print the secret seeds, so the key must never be Debug-formatted; slh_keygen_internal and a Some(opt_rand) of the wrong length panic rather than return an error; zeroize wipes only sk_seed and sk_prf on drop, leaving moved seed temporaries, WOTS+ and FORS secret leaves, HMAC key state and to_bytes output on the stack; secret equality is not constant time; slh_keygen_internal is doc(hidden) with no stability promise."
+
 [[audits.slotmap]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 version = "1.1.1"
 notes = "Reviewed by two independent reviewers: build.rs, lib.rs, util.rs and dense.rs read in full, the other maps sampled at their unsafe sites. Matches tag v1.1.1. Unchecked indexing is guarded by key version checks; build.rs is a version_check probe. No I/O or FFI."
+
+[[audits.sponge-cursor]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.1.0"
+notes = "Full source review (one reviewer) of all 390 lines of src; tests skipped. Every packaged file blob-identical to upstream RustCrypto/utils @ 9c8674f4. Absorb and squeeze position bookkeeping was read for block-boundary errors and a line-by-line model was checked against reference SHAKE and SHA-3 over 864 split patterns around block boundaries. No build script, I/O or FFI. unsafe: two unreachable_unchecked hints guarded by a privately enforced pos < RATE invariant, and three little-endian u64-array-to-byte-array casts guarded by compile-time size asserts; all judged sound. Control flow depends only on lengths. Zeroize wipes the cursor position; sponge state is owned by the caller."
 
 [[audits.thiserror]]
 who = "Marmalade Soul"
@@ -336,6 +396,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.0.21 -> 1.0.69"
 notes = "Backward delta from the newer trusted release, reviewed by two independent reviewers; every file matches dtolnay/thiserror at tag 1.0.69. Pure syn/quote derive; no build script, unsafe or I/O."
+
+[[audits.turboshake]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.7.1"
+notes = "Full source review (one reviewer) of all 220 lines of src; tests, test vectors and benches skipped. Every packaged file blob-identical to upstream RustCrypto/XOFs @ 8f3e56dc. 12-round Keccak-p, rates 168/136, domain separator range 0x01..=0x7F (compile-time checked) and padding conform to RFC 9861 by reading; not exercised against vectors in this review. forbid(unsafe_code); no build script, I/O or FFI. With zeroize, hasher and reader state are wiped on drop."
 
 [[audits.windows-sys]]
 who = "Marmalade Soul"
@@ -390,6 +456,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "0.48.5 -> 0.42.2"
 notes = "Backward delta from the newer trusted release, reviewed by one reviewer; all files including the import library match windows-rs@00fe13a4. build.rs emits one link-search line; the archive holds import records only (GNU variants: standard 8-byte IAT thunks), importing a subset of 0.48.5's symbols."
+
+[[audits.x-wing]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+version = "0.1.1"
+notes = "Full source review (src/lib.rs and src/error.rs, 518 lines; tests skipped) by one reviewer: every packaged file blob-identical to upstream RustCrypto/KEMs @ 086c2959 (path x-wing). Combiner SHA3-256(ss_M || ss_X || ct_X || pk_X || label), SHAKE256(sk, 96) seed expansion into the ML-KEM-768 (d, z) seed and the X25519 secret, and deterministic encapsulation conform to draft-connolly-cfrg-xwing-kem (draft 06; its vectors are unchanged through draft 11); ML-KEM public keys pass the FIPS 203 modulus check on parse. The plain DecapsulationKey accepts non-contributory X25519 shares. No build script, unsafe, FFI or I/O; no forbid(unsafe_code) attribute. The key stores only the 32-byte seed (wiped on drop with zeroize) and re-expands on every decapsulation; the expanded ML-KEM key and X25519 secret wipe on drop, but the 96 bytes of SHAKE output, ss_M and encapsulation randomness copies remain as stack residue."
 
 [[audits.x25519-dalek]]
 who = "Marmalade Soul"

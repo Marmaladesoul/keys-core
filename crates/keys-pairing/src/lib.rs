@@ -49,7 +49,9 @@ pub mod greeting;
 #[cfg(test)]
 mod heap_watch;
 mod hex;
+pub mod hybrid;
 pub mod invite;
+mod kdf;
 pub mod keys;
 pub mod link;
 mod protocol;

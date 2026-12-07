@@ -41,7 +41,6 @@
 use hpke::aead::AesGcm256;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
-use hpke::rand_core::{Infallible, TryCryptoRng, TryRng};
 use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use zeroize::Zeroizing;
 
@@ -50,6 +49,7 @@ use crate::keys::{
     ACCOUNT_STORED_BYTES, AccountKeys, DevicePublicKeys, DeviceSyncKeys, DeviceVaultKey,
     PUBLIC_KEY_BYTES, X25519Secret, x25519_public_key_is_usable,
 };
+use crate::random::OneBlock;
 
 /// The encapsulated key at the front of every envelope: an X25519 public key.
 pub const ENCAPPED_KEY_BYTES: usize = 32;
@@ -322,41 +322,6 @@ fn fixed_length<const N: usize>(sealed: Vec<u8>) -> [u8; N] {
         .expect("an envelope is its plaintext plus the overhead")
 }
 
-/// A random source that hands out the one block it was given, once. HPKE's
-/// encapsulation draws exactly one ephemeral key's worth, so the block is
-/// drawn beforehand through the crate's one random door, where a failure is
-/// an error rather than a panic and tests and fuzzing can script it.
-///
-/// That draw pattern is `hpke` 0.15.2's (one `fill_bytes` of 32 bytes per
-/// encapsulation), which is why the crate is pinned to exactly that
-/// version: a release that draws differently panics here, in this module's
-/// tests, rather than sealing with too little randomness. Check the draw
-/// pattern again before moving the pin.
-pub(crate) struct OneBlock(pub(crate) Option<Zeroizing<[u8; EPHEMERAL_IKM_BYTES]>>);
-
-impl TryRng for OneBlock {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-        unreachable!("HPKE draws key material as bytes")
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-        unreachable!("HPKE draws key material as bytes")
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-        let block = self
-            .0
-            .take()
-            .expect("HPKE draws one ephemeral key per envelope");
-        dst.copy_from_slice(block.as_ref());
-        Ok(())
-    }
-}
-
-impl TryCryptoRng for OneBlock {}
-
 pub(crate) fn private_key(secret: &X25519Secret) -> PrivateKey {
     PrivateKey::from_bytes(secret.as_bytes()).expect("32 bytes are an X25519 private key")
 }
@@ -378,7 +343,7 @@ fn seal_raw(
     ikm: Zeroizing<[u8; EPHEMERAL_IKM_BYTES]>,
 ) -> Option<Vec<u8>> {
     let mode = OpModeS::Auth((private_key(sender), public_key(&sender.public_key())));
-    let mut rng = OneBlock(Some(ikm));
+    let mut rng = OneBlock::new(ikm);
     let (enc, ciphertext) = hpke::single_shot_seal_with_rng::<AesGcm256, HkdfSha256, Kem>(
         &mode,
         &public_key(recipient),

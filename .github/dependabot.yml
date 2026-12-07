@@ -51,6 +51,13 @@ updates:
       - dependency-name: "hpke"
       - dependency-name: "x25519-dalek"
       - dependency-name: "hkdf"
+      # The post-quantum crates behind keys-pairing's hybrid seam: each
+      # version was source-reviewed, so any move is a fresh review.
+      - dependency-name: "ml-dsa"
+      - dependency-name: "slh-dsa"
+      - dependency-name: "ml-kem"
+      - dependency-name: "x-wing"
+      - dependency-name: "module-lattice"
       # base64 decodes untrusted vault bytes. 0.23 is a breaking 0.x release
       # that also turns on new unsafe SIMD decode engines by default
       # (`simd-unsafe`); adopt it deliberately, with the feature decision
