@@ -19,6 +19,7 @@ use keys_sync::{
     ContentHash, DeviceId, IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, VaultEngine,
     VaultKey, Vouched,
 };
+use secrecy::SecretString;
 
 use crate::engine::Engine;
 use crate::engine_error::EngineError;
@@ -225,17 +226,21 @@ impl VaultEngine for SyncVaultEngine {
         let settings = crate::kdf::summary(&approved)
             .map_err(|_| IngestError::Failed(failure::COPY_UNREADABLE))?
             .settings;
-        // Checked in place, so a password that isn't text leaves no copy;
-        // the engine wraps the one it takes in a SecretString.
-        let password = std::str::from_utf8(&key.password)
-            .map_err(|_| IngestError::Failed(failure::PASSWORD_NOT_TEXT))?
-            .to_owned();
+        // Checked in place, so a password that isn't text is refused
+        // without a copy. The one copy taken goes straight into a
+        // SecretString, and the keyfile stays in zeroising storage (a
+        // zeroising clone), so neither factor is left in a plain buffer on
+        // this path.
+        let password = SecretString::from(
+            std::str::from_utf8(&key.password)
+                .map_err(|_| IngestError::Failed(failure::PASSWORD_NOT_TEXT))?,
+        );
         let adopted = self.runtime.block_on(self.engine.adopt_peer_copy(
             owner_id(owner),
             copy.to_string_lossy().into_owned(),
             vault_file.to_string_lossy().into_owned(),
             password,
-            key.keyfile.as_ref().map(|k| k.to_vec()),
+            key.keyfile.clone(),
             settings,
             None,
         ));

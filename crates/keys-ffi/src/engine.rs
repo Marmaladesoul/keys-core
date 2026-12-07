@@ -55,6 +55,7 @@ use keepass_core::CompositeKey;
 use keys_engine as eng;
 use keys_engine::KdfCost;
 use secrecy::{ExposeSecret, SecretString};
+use zeroize::Zeroizing;
 
 use crate::db_key_provider::{BridgeDbKeyProvider, VaultDbKeyProvider};
 use crate::engine_error::EngineError;
@@ -69,6 +70,7 @@ use crate::engine_types::{
     parse_uuid,
 };
 use crate::kdf::{KdfSettings, KdfSummary};
+use crate::keyfile::KeyfileBytes;
 use crate::merge::{
     AttachmentDeltaFfi, AttachmentDeltaKindFfi, DeleteEditConflictFfi, EntryConflictFfi,
     FieldDeltaFfi, FieldDeltaKindFfi, IconDeltaFfi, ResolutionFfi, resolution_ffi_to_km,
@@ -1039,7 +1041,7 @@ impl Engine {
         self.ingest_secret(
             PathBuf::from(kdbx_path),
             SecretString::from(password),
-            keyfile,
+            keyfile.map(Zeroizing::new),
             crate::kdf::approved_cost(approved_kdf)?,
         )
         .await
@@ -1082,8 +1084,9 @@ impl Engine {
     /// it can never overwrite another vault's file. Likewise, if that file is
     /// the other kind (a test vault vs an ordinary one, see
     /// [`keys_engine::test_vault`]), it is refused with
-    /// [`EngineError::TestVaultMarkerMismatch`]. Covers every save that
-    /// routes through here — including `sync_with_disk`'s write-back.
+    /// [`EngineError::TestVaultMarkerMismatch`]. The gate lives in
+    /// `save_secret`, which `sync_with_disk`'s write-back shares, so
+    /// it covers that save too.
     pub async fn save_to_kdbx_with_keyfile(
         &self,
         kdbx_path: String,
@@ -1091,38 +1094,13 @@ impl Engine {
         keyfile: Option<Vec<u8>>,
         temp_dir: Option<String>,
     ) -> Result<(), EngineError> {
-        let path = PathBuf::from(kdbx_path);
-        let pw = SecretString::from(password);
-        let temp_dir = temp_dir.map(PathBuf::from);
-        let path_for_open = path.clone();
-        // The template is derived at the cost recorded for it: a file whose
-        // KDF settings changed under the mirror needs approval through the
-        // reconcile, not a silent derive here.
-        let recorded = self.with_engine(|e| Ok(e.recorded_kdf_cost()?))?;
-        let (mut kdbx, _read_signature) = tokio::task::spawn_blocking(move || {
-            crate::kdf::open_vault_file(
-                &path_for_open,
-                &pw,
-                keyfile.as_deref(),
-                recorded.as_ref(),
-                None,
-            )
-        })
+        self.save_secret(
+            PathBuf::from(kdbx_path),
+            SecretString::from(password),
+            keyfile.map(Zeroizing::new),
+            temp_dir,
+        )
         .await
-        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
-        self.with_engine_mut(|e| {
-            // The template IS the file at `path` (as read above): refuse to
-            // overwrite it if it is a different vault or the other kind of
-            // vault (test vault vs ordinary). Checked under the same
-            // engine lock as the save, so no other engine op interleaves; a
-            // swap of the file itself between the read above and the rename
-            // is a residual window this gate does not close.
-            e.ensure_same_replica(
-                keys_engine::identity::file_identity(&kdbx),
-                &kdbx.vault().meta.custom_data,
-            )?;
-            Ok(e.save_to_kdbx(&path, &mut kdbx, temp_dir.as_deref())?)
-        })
     }
 
     /// Rotate the vault's key material and re-encrypt the KDBX at
@@ -1198,6 +1176,8 @@ impl Engine {
         let path = PathBuf::from(kdbx_path);
         let current_pw = SecretString::from(current_password);
         let new_pw = SecretString::from(new_password);
+        let current_keyfile = current_keyfile.map(Zeroizing::new);
+        let new_keyfile = new_keyfile.map(Zeroizing::new);
         let temp_dir = temp_dir.map(PathBuf::from);
         let path_for_open = path.clone();
         // Open the on-disk file under the CURRENT factors off-thread (the
@@ -1209,7 +1189,7 @@ impl Engine {
             crate::kdf::open_vault_file(
                 &path_for_open,
                 &current_pw,
-                current_keyfile.as_deref(),
+                current_keyfile.as_ref().map(|k| k.as_slice()),
                 recorded.as_ref(),
                 None,
             )
@@ -1221,7 +1201,7 @@ impl Engine {
         // this composite.
         let new_key = crate::keyfile::composite_for_engine(
             new_pw.expose_secret().as_bytes(),
-            new_keyfile.as_deref(),
+            new_keyfile.as_ref().map(|k| k.as_slice()),
         )?;
         self.with_engine_mut(|e| {
             // As for `save_to_kdbx_with_keyfile`: never re-key a different
@@ -1276,9 +1256,13 @@ impl Engine {
     ) -> Result<ParkConflictsResultFfi, EngineError> {
         let path = PathBuf::from(kdbx_path);
         let pw = SecretString::from(password);
+        let keyfile = keyfile.map(Zeroizing::new);
         let approved = crate::kdf::approved_cost(approved_kdf)?;
         let composite = tokio::task::spawn_blocking(move || {
-            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_deref())
+            crate::keyfile::composite_for_engine(
+                pw.expose_secret().as_bytes(),
+                keyfile.as_ref().map(|k| k.as_slice()),
+            )
         })
         .await
         .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
@@ -1341,92 +1325,14 @@ impl Engine {
         temp_dir: Option<String>,
         approved_kdf: Option<KdfSettings>,
     ) -> Result<SyncWithDiskFfi, EngineError> {
-        let path = PathBuf::from(kdbx_path);
-        let pw = SecretString::from(password);
-        let approved = crate::kdf::approved_cost(approved_kdf)?;
-
-        // Read as one pair under one lock: a mutation landing between two
-        // separate reads would skew the fresh-mirror decision.
-        let (recorded, owes_write) = self
-            .with_engine(|e| Ok((e.kdbx_state_signature()?, e.persistence_state()?.is_dirty())))?;
-        match recorded {
-            // Fresh mirror → ingest is the correspondence point. An
-            // unsigned mirror that owes a write is NOT fresh: it holds
-            // content no file has seen, which an ingest would replace —
-            // it falls through to the reconcile below instead.
-            None if !owes_write => {
-                match self
-                    .ingest_secret(path.clone(), pw.clone(), keyfile.clone(), approved.clone())
-                    .await
-                {
-                    Ok(()) => return Ok(SyncWithDiskFfi::FreshIngest),
-                    // A mutation landed after the check above, so the
-                    // engine refused to wipe it: reconcile instead, as
-                    // for any unsigned mirror that owes a write.
-                    Err(EngineError::MirrorOwesWrite) => {}
-                    Err(other) => return Err(other),
-                }
-            }
-            // Warm mirror, unchanged file → nothing to do.
-            Some(recorded) if recorded == eng::KdbxStateSignature::from_path(&path)? => {
-                return Ok(SyncWithDiskFfi::UpToDate);
-            }
-            _ => {}
-        }
-
-        // The file changed underneath the mirror (or an unsigned mirror
-        // owes a write) → reconcile (merges, parks divergences, never
-        // blocks). The engine settles the watermark itself on
-        // digest-proven convergence.
-        let pw_for_composite = pw.clone();
-        let keyfile_for_composite = keyfile.clone();
-        let composite = tokio::task::spawn_blocking(move || {
-            crate::keyfile::composite_for_engine(
-                pw_for_composite.expose_secret().as_bytes(),
-                keyfile_for_composite.as_deref(),
-            )
-        })
+        self.sync_with_disk_secret(
+            PathBuf::from(kdbx_path),
+            SecretString::from(password),
+            keyfile.map(Zeroizing::new),
+            temp_dir,
+            approved_kdf,
+        )
         .await
-        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
-        let outcome = self.with_engine_mut(|e| {
-            Ok(e.reconcile_with_disk_kdf_policy(
-                &path,
-                &composite,
-                chrono::Utc::now(),
-                crate::kdf::policy(approved.as_ref()),
-            )?)
-        })?;
-
-        match outcome {
-            eng::ParkConflictsResult::NoChange => Ok(SyncWithDiskFfi::NoChange),
-            eng::ParkConflictsResult::Applied {
-                applied,
-                parked,
-                needs_write_back,
-            } => {
-                if needs_write_back {
-                    // Merged mirror holds content the file lacks —
-                    // write the projection back. The save records the
-                    // correspondence (signature + watermark) itself.
-                    self.save_to_kdbx_with_keyfile(
-                        path.to_string_lossy().into_owned(),
-                        pw.expose_secret().to_owned(),
-                        keyfile,
-                        temp_dir,
-                    )
-                    .await?;
-                }
-                Ok(SyncWithDiskFfi::Applied {
-                    applied: applied.into(),
-                    parked: parked.into(),
-                    wrote_back: needs_write_back,
-                })
-            }
-            other => {
-                let _ = other;
-                Ok(SyncWithDiskFfi::NoChange)
-            }
-        }
     }
 
     /// Per-device-key sync transport: ingest a fetched peer KDBX blob (written
@@ -1469,8 +1375,12 @@ impl Engine {
     ) -> Result<ParkConflictsResultFfi, EngineError> {
         let path = PathBuf::from(kdbx_path);
         let pw = SecretString::from(password);
+        let keyfile = keyfile.map(Zeroizing::new);
         let composite = tokio::task::spawn_blocking(move || {
-            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_deref())
+            crate::keyfile::composite_for_engine(
+                pw.expose_secret().as_bytes(),
+                keyfile.as_ref().map(|k| k.as_slice()),
+            )
         })
         .await
         .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
@@ -1527,8 +1437,8 @@ impl Engine {
                 owner_id,
                 peer_kdbx_path,
                 vault_kdbx_path,
-                password,
-                keyfile,
+                SecretString::from(password),
+                keyfile.map(Zeroizing::new),
                 approved_kdf,
                 temp_dir,
             )
@@ -1727,7 +1637,7 @@ impl Engine {
         &self,
         path: PathBuf,
         pw: SecretString,
-        keyfile: Option<Vec<u8>>,
+        keyfile: Option<KeyfileBytes>,
         approved: Option<KdfCost>,
     ) -> Result<(), EngineError> {
         let path_for_open = path.clone();
@@ -1736,7 +1646,7 @@ impl Engine {
             crate::kdf::open_vault_file(
                 &path_for_open,
                 &pw,
-                keyfile.as_deref(),
+                keyfile.as_ref().map(|k| k.as_slice()),
                 recorded.as_ref(),
                 approved.as_ref(),
             )
@@ -1752,6 +1662,139 @@ impl Engine {
             // handed over from the read here.
             e.record_ingested_kdbx_signature(read_signature)?;
             Ok(())
+        })
+    }
+
+    /// [`Self::sync_with_disk`] over key factors already in zeroising
+    /// storage, so a caller holding them as secrets (peer KDF adoption)
+    /// lends zeroising clones instead of copying them out into plain
+    /// buffers. Every clone made along the way is wiped on drop.
+    async fn sync_with_disk_secret(
+        &self,
+        path: PathBuf,
+        pw: SecretString,
+        keyfile: Option<KeyfileBytes>,
+        temp_dir: Option<String>,
+        approved_kdf: Option<KdfSettings>,
+    ) -> Result<SyncWithDiskFfi, EngineError> {
+        let approved = crate::kdf::approved_cost(approved_kdf)?;
+
+        // Read as one pair under one lock: a mutation landing between two
+        // separate reads would skew the fresh-mirror decision.
+        let (recorded, owes_write) = self
+            .with_engine(|e| Ok((e.kdbx_state_signature()?, e.persistence_state()?.is_dirty())))?;
+        match recorded {
+            // Fresh mirror → ingest is the correspondence point. An
+            // unsigned mirror that owes a write is NOT fresh: it holds
+            // content no file has seen, which an ingest would replace —
+            // it falls through to the reconcile below instead.
+            None if !owes_write => {
+                match self
+                    .ingest_secret(path.clone(), pw.clone(), keyfile.clone(), approved.clone())
+                    .await
+                {
+                    Ok(()) => return Ok(SyncWithDiskFfi::FreshIngest),
+                    // A mutation landed after the check above, so the
+                    // engine refused to wipe it: reconcile instead, as
+                    // for any unsigned mirror that owes a write.
+                    Err(EngineError::MirrorOwesWrite) => {}
+                    Err(other) => return Err(other),
+                }
+            }
+            // Warm mirror, unchanged file → nothing to do.
+            Some(recorded) if recorded == eng::KdbxStateSignature::from_path(&path)? => {
+                return Ok(SyncWithDiskFfi::UpToDate);
+            }
+            _ => {}
+        }
+
+        // The file changed underneath the mirror (or an unsigned mirror
+        // owes a write) → reconcile (merges, parks divergences, never
+        // blocks). The engine settles the watermark itself on
+        // digest-proven convergence.
+        let pw_for_composite = pw.clone();
+        let keyfile_for_composite = keyfile.clone();
+        let composite = tokio::task::spawn_blocking(move || {
+            crate::keyfile::composite_for_engine(
+                pw_for_composite.expose_secret().as_bytes(),
+                keyfile_for_composite.as_ref().map(|k| k.as_slice()),
+            )
+        })
+        .await
+        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
+        let outcome = self.with_engine_mut(|e| {
+            Ok(e.reconcile_with_disk_kdf_policy(
+                &path,
+                &composite,
+                chrono::Utc::now(),
+                crate::kdf::policy(approved.as_ref()),
+            )?)
+        })?;
+
+        match outcome {
+            eng::ParkConflictsResult::NoChange => Ok(SyncWithDiskFfi::NoChange),
+            eng::ParkConflictsResult::Applied {
+                applied,
+                parked,
+                needs_write_back,
+            } => {
+                if needs_write_back {
+                    // Merged mirror holds content the file lacks —
+                    // write the projection back. The save records the
+                    // correspondence (signature + watermark) itself.
+                    self.save_secret(path, pw, keyfile, temp_dir).await?;
+                }
+                Ok(SyncWithDiskFfi::Applied {
+                    applied: applied.into(),
+                    parked: parked.into(),
+                    wrote_back: needs_write_back,
+                })
+            }
+            other => {
+                let _ = other;
+                Ok(SyncWithDiskFfi::NoChange)
+            }
+        }
+    }
+
+    /// [`Self::save_to_kdbx_with_keyfile`] over key factors already in
+    /// zeroising storage (see [`Self::sync_with_disk_secret`]).
+    async fn save_secret(
+        &self,
+        path: PathBuf,
+        pw: SecretString,
+        keyfile: Option<KeyfileBytes>,
+        temp_dir: Option<String>,
+    ) -> Result<(), EngineError> {
+        let temp_dir = temp_dir.map(PathBuf::from);
+        let path_for_open = path.clone();
+        // The template is derived at the cost recorded for it: a file whose
+        // KDF settings changed under the mirror needs approval through the
+        // reconcile, not a silent derive here.
+        let recorded = self.with_engine(|e| Ok(e.recorded_kdf_cost()?))?;
+        let (mut kdbx, _read_signature) = tokio::task::spawn_blocking(move || {
+            crate::kdf::open_vault_file(
+                &path_for_open,
+                &pw,
+                keyfile.as_ref().map(|k| k.as_slice()),
+                recorded.as_ref(),
+                None,
+            )
+        })
+        .await
+        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
+        self.with_engine_mut(|e| {
+            // The template IS the file at `path` (as read above): refuse to
+            // overwrite it if it is a different vault or the other kind of
+            // vault (test vault vs ordinary). Checked under the same
+            // engine lock as the save, so no other engine op interleaves; a
+            // swap of the file itself between the read above and the rename
+            // is a residual window this gate does not close.
+            e.ensure_same_replica(
+                keys_engine::identity::file_identity(&kdbx),
+                &kdbx.vault().meta.custom_data,
+            )?;
+            Ok(e.save_to_kdbx(&path, &mut kdbx, temp_dir.as_deref())?)
         })
     }
 
@@ -2068,6 +2111,7 @@ pub async fn open_vault_self_healing(
     approved_kdf: Option<KdfSettings>,
 ) -> Result<SelfHealingOpen, EngineError> {
     let pw = SecretString::from(password);
+    let keyfile = keyfile.map(Zeroizing::new);
     let approved = crate::kdf::approved_cost(approved_kdf)?;
     tokio::task::spawn_blocking(move || {
         let db = PathBuf::from(&db_path);
@@ -2090,7 +2134,7 @@ pub async fn open_vault_self_healing(
             let (unlocked, read_signature) = crate::kdf::open_vault_file(
                 &kdbx,
                 &pw,
-                keyfile.as_deref(),
+                keyfile.as_ref().map(|k| k.as_slice()),
                 recorded.as_ref(),
                 approved.as_ref(),
             )?;
@@ -2192,6 +2236,7 @@ pub async fn rebuild_vault_local_data(
     approved_kdf: Option<KdfSettings>,
 ) -> Result<u32, EngineError> {
     let pw = SecretString::from(password);
+    let keyfile = keyfile.map(Zeroizing::new);
     let approved = crate::kdf::approved_cost(approved_kdf)?;
     tokio::task::spawn_blocking(move || {
         let db = PathBuf::from(&db_path);
@@ -2199,8 +2244,13 @@ pub async fn rebuild_vault_local_data(
         let kp = BridgeDbKeyProvider::new(key_provider);
         let fp: Arc<dyn keepass_core::protector::FieldProtector> =
             Arc::new(BridgeProtector::new(field_protector));
-        let (unlocked, read_signature) =
-            crate::kdf::open_vault_file(&kdbx, &pw, keyfile.as_deref(), None, approved.as_ref())?;
+        let (unlocked, read_signature) = crate::kdf::open_vault_file(
+            &kdbx,
+            &pw,
+            keyfile.as_ref().map(|k| k.as_slice()),
+            None,
+            approved.as_ref(),
+        )?;
         let (mut inner, discarded) = eng::Engine::rebuild_local_data(
             &db,
             &kp,
@@ -2232,25 +2282,28 @@ impl Engine {
         owner_id: String,
         peer_kdbx_path: String,
         vault_kdbx_path: String,
-        password: String,
-        keyfile: Option<Vec<u8>>,
+        pw: SecretString,
+        keyfile: Option<KeyfileBytes>,
         approved_kdf: KdfSettings,
         temp_dir: Option<String>,
     ) -> Result<eng::PeerCopyIngest, EngineError> {
         let approved = crate::kdf::cost_of_settings(&approved_kdf)?;
         // The approval covers the vault's own file too, should it already
-        // carry the same settings (re-keyed by the same change).
-        self.sync_with_disk(
-            vault_kdbx_path.clone(),
-            password.clone(),
+        // carry the same settings (re-keyed by the same change). The key
+        // factors it is lent are zeroising clones.
+        self.sync_with_disk_secret(
+            PathBuf::from(&vault_kdbx_path),
+            pw.clone(),
             keyfile.clone(),
             temp_dir.clone(),
             Some(approved_kdf),
         )
         .await?;
-        let pw = SecretString::from(password);
         let composite = tokio::task::spawn_blocking(move || {
-            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_deref())
+            crate::keyfile::composite_for_engine(
+                pw.expose_secret().as_bytes(),
+                keyfile.as_ref().map(|k| k.as_slice()),
+            )
         })
         .await
         .map_err(|e| EngineError::Internal(format!("join: {e}")))??;

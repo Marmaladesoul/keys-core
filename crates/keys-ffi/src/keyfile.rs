@@ -17,6 +17,18 @@ use keepass_core::{CompositeKey, KeyFileError};
 
 use crate::engine_error::EngineError;
 
+/// A vault keyfile's raw file content as core holds it past the FFI
+/// boundary: wiped when dropped, and so is every clone (one lent to a
+/// blocking task, or to a second step of the same operation).
+///
+/// The UniFFI entry points still take `keyfile: Option<Vec<u8>>`, because a
+/// plain byte buffer is all the binding can lift; each wraps the `Vec` it is
+/// handed on entry (a move, not a copy), so Rust's copy is wiped when it is
+/// done with. The binding's own
+/// buffer and the caller's copy are outside Rust's reach — a known boundary
+/// limitation, recorded in `KNOWN-SECURITY-LIMITATIONS.md` §3.
+pub(crate) type KeyfileBytes = zeroize::Zeroizing<Vec<u8>>;
+
 /// Build the KDBX composite key from a password and an optional keyfile.
 ///
 /// With no keyfile this is the password-only composite. With one, it reduces
