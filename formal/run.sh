@@ -145,6 +145,12 @@ for suite in $SUITES; do
                     fail "$suite/$model.pv has no manifest line for the $transport transport with the $binding binding"
             done
         done
+        # A pairing model whose process publishes neither KEM world stalls
+        # every run before ISK′, and its true queries hold vacuously.
+        if [ "$suite" = pairing ]; then
+            worlds=$(grep -oE '\b(KemBroken|KemIntact) \|' "$file" | sort -u | wc -l | tr -d ' ')
+            [ "$worlds" = 1 ] || fail "$suite/$model.pv must run exactly one of KemBroken and KemIntact"
+        fi
     done
 
     sed "s|^|$suite |" "$suite_runs" >> "$runs"

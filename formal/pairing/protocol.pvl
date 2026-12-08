@@ -75,7 +75,11 @@ let Display(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
   in(net, (=typeEp, m3: bitstring, a3: bitstring));
   if transportAccepts(typeEp, ownEp, m3, a3) = true then
   let reply(yT, tagT) = m3 in
-  let i = hybridIsk(hisk(sessionId, dh(yT, y), yD, ct, yT, ek), encapsSs(ek, r)) in
+  (* The KEM's secret: the attacker's choice where the KEM gives nothing. *)
+  in(net, kemD: bitstring);
+  let ssD = kemTakeD(kemD, ek, r) in
+  out(net, ssLeak(ssD));
+  let i = hybridIsk(hisk(sessionId, dh(yT, y), yD, ct, yT, ek), ssD) in
   let mk = hmackey(sessionId, i) in
   (* D checks T's tag before it sends its own. *)
   if tagT = hmac(mk, yT, ek) then
@@ -154,7 +158,10 @@ let Type(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
   let sessionId = mksid(nT, nD) in
   new y[c, ownEsk, displayEp, nD, yD]: scalar;
   let yT = exp(h2c(c, ci, sessionId), y) in
-  let i = hybridIsk(hisk(sessionId, dh(yD, y), yD, ct, yT, ek), decaps(dk, ct)) in
+  in(net, kemT: bitstring);
+  let ssT = kemTakeT(kemT, dk, ct) in
+  out(net, ssLeak(ssT));
+  let i = hybridIsk(hisk(sessionId, dh(yD, y), yD, ct, yT, ek), ssT) in
   let mk = hmackey(sessionId, i) in
   let p = params(k, displayEp, ownEp, sessionId, yD, yT, ek, ct) in
   event TypeReplied(c, p);
@@ -237,11 +244,16 @@ let LeakedAfterUse(leakGate: channel, c: code) =
 
 (* ─── the breaks ──────────────────────────────────────────────────────── *)
 
-(* The KEM broken from the start: the attacker reads the shared secret out
-   of every ciphertext, so what holds rests on CPace alone, as in protocol
-   version 1. The models that don't say otherwise run in this world: every
-   property they prove holds with the KEM giving nothing. *)
+(* The KEM giving nothing from the start: the attacker sets the shared
+   secret each side takes from it, so what holds rests on CPace alone, as
+   in protocol version 1. The models that don't say otherwise run in this
+   world: every property they prove holds with the KEM giving nothing. *)
 let KemBroken = out(net, pqBreak).
+
+(* The KEM holding: each side takes the secret it computes. The worlds
+   that break only the curve, or break the KEM after the fact, run with
+   this. *)
+let KemIntact = out(net, kemIntact).
 
 (* The classical break from the start: a live attacker computes discrete
    logarithms while codes are on screen. *)

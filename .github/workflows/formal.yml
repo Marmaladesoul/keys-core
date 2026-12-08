@@ -4,8 +4,8 @@
 # ProVerif is built from the official INRIA release tarball, pinned by
 # SHA-256, without the interactive simulator (which would pull in GTK), on a
 # pinned runner image so the OCaml that builds it doesn't move unannounced. The
-# build takes about a minute; the models take a few minutes of CPU, spread
-# across the runner's cores.
+# build takes about a minute; the models take about twenty minutes of CPU,
+# spread across the runner's cores (about six minutes of wall time).
 #
 # Runs when the models, the pairing crate or keys-account's fleet records
 # they describe change, when the gate script that runs them changes, and
@@ -52,7 +52,7 @@ jobs:
   proverif:
     name: proverif
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

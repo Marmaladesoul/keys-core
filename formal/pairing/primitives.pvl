@@ -90,9 +90,6 @@ fun kempub(kemsk): bitstring.
 fun encapsCt(bitstring, kcoins): bitstring.
 fun encapsSs(bitstring, kcoins): kss.
 fun rejectedSs(kemsk, bitstring): kss [private].
-fun decaps(kemsk, bitstring): kss
-reduc forall k: kemsk, r: kcoins; decaps(k, encapsCt(kempub(k), r)) = encapsSs(kempub(k), r)
-otherwise forall k: kemsk, c: bitstring; decaps(k, c) = rejectedSs(k, c).
 
 (* ISK' = HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v2 hybrid
    isk"): everything the exchange derives (the tags and both session keys)
@@ -115,16 +112,27 @@ fun hybridIsk(isk, kss): isk.
    their own until their post-quantum slices: the harvest queries are about
    what the pairing adds, not about those keys.
 
-   `pqBreak` stands for the KEM failing: the attacker recovers the
-   decapsulation key from any encapsulation key, so it can decapsulate
-   anything, the implicit-rejection secret of a bad ciphertext included.
-   That is more than ML-KEM failing alone would give, since X-Wing's
-   X25519 half would still hold; the model gives it away whole. (Breaking
-   it at the ciphertext instead, giving the shared secret of any well-formed
-   one, is weaker and also makes ProVerif's resolution blow up against the
-   rejection branch of `decaps`.) *)
+   `pqBreak` stands for the KEM giving nothing while runs are live: the
+   attacker sets the shared secret each side takes from the KEM, each side
+   independently, to any value it likes. That covers every way a broken
+   X-Wing could fail a live run (the attacker learning the secret, making
+   two ciphertexts agree on one, steering it), with no destructor over
+   ciphertexts. Both halves of X-Wing are given away, more than ML-KEM
+   failing alone would give.
+
+   `pqHarvestBreak` stands for the KEM falling after the fact: each side
+   publishes the shared secret it used sealed by `ssLeak`, which only this
+   name opens, so a world that publishes it after every run has ended
+   gives the attacker the KEM secrets of recorded runs and nothing else.
+
+   (An earlier model recovered the decapsulation key from any encapsulation
+   key instead. The attacker could then decapsulate ciphertexts of its own
+   choosing, implicit rejection included, and ProVerif's resolution
+   outgrew a 16 GB machine on the models measured. See ../README.md, "Post-quantum: three
+   worlds".) *)
 const classicalBreak: bitstring [private].
 const pqBreak: bitstring [private].
+const pqHarvestBreak: bitstring [private].
 
 reduc forall g: gen, x: scalar, y: scalar;
   dhBreak(classicalBreak, exp(g, x), exp(g, y)) = dh(exp(g, x), y).
@@ -132,8 +140,32 @@ reduc forall g: gen, x: scalar;
   dlog(classicalBreak, g, exp(g, x)) = x.
 reduc forall k: esk;
   endpointBreak(classicalBreak, epk(k)) = k.
-reduc forall k: kemsk;
-  kemBreak(pqBreak, kempub(k)) = k.
+
+(* Each side reads one message from the attacker before it takes the KEM's
+   secret, and what that message can be is the world's. Where the KEM gives
+   nothing (`pqBreak` public), `kemForce(pqBreak, s)` makes the side take
+   `s`, and nothing else gets the run any further. Where the KEM holds
+   (`kemIntact` public, `pqBreak` private), the attacker can only send
+   `kemIntact`, and the side computes the secret honestly: D encapsulates,
+   and T decapsulates (`kemTakeT`'s last two rules). A world publishes
+   exactly one of the two, so no run of it mixes them. The honest
+   computation sits inside these rules, not beside them, so a world where
+   the KEM gives nothing never evaluates it. Both takes are public, so where
+   the KEM holds the attacker decapsulates with its own keys through
+   `kemTakeT(kemIntact, ...)`: the harvest results count on that, and
+   making the takes private would quietly weaken the attacker. *)
+const kemIntact: bitstring [private].
+fun kemForce(bitstring, kss): bitstring.
+fun kemTakeD(bitstring, bitstring, kcoins): kss
+reduc forall s: kss, ek: bitstring, r: kcoins; kemTakeD(kemForce(pqBreak, s), ek, r) = s
+otherwise forall ek: bitstring, r: kcoins; kemTakeD(kemIntact, ek, r) = encapsSs(ek, r).
+fun kemTakeT(bitstring, kemsk, bitstring): kss
+reduc forall s: kss, k: kemsk, c: bitstring; kemTakeT(kemForce(pqBreak, s), k, c) = s
+otherwise forall k: kemsk, r: kcoins; kemTakeT(kemIntact, k, encapsCt(kempub(k), r)) = encapsSs(kempub(k), r)
+otherwise forall k: kemsk, c: bitstring; kemTakeT(kemIntact, k, c) = rejectedSs(k, c).
+
+fun ssLeak(kss): bitstring.
+reduc forall s: kss; ssOpen(pqHarvestBreak, ssLeak(s)) = s.
 
 (* ─── key confirmation ────────────────────────────────────────────────── *)
 

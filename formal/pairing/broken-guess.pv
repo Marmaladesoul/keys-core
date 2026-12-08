@@ -34,7 +34,7 @@ weaksecret theCode.
 query p: bitstring; event(TypeAccepted(theCode, p)) ==> false.
 
 process
-  ClassicalBroken |
+  ClassicalBroken | KemIntact |
   ! new idsk: skey; new recsk: skey; new encsk: xsk;
     new displayEsk: esk; new typeEsk: esk;
     let cred = personCred(idsk, spk(recsk), xpk(encsk)) in

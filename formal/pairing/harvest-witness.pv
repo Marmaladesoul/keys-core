@@ -3,7 +3,9 @@
    them and the break there is wired.
 
    World: harvest.pv's, with every lever shut, and after every run has
-   ended the attacker gets both breaks, the classical one and the KEM's. *)
+   ended the attacker gets both breaks: the classical one, and the KEM's
+   after-the-fact one, which opens the shared secret each recorded run
+   used (`pqHarvestBreak`). *)
 
 query a: pkey, i: skey, e: xsk, fk: aeadkey, ft: bitstring, c: code,
       p: bitstring, k: aeadkey, j: aeadkey;
@@ -16,6 +18,6 @@ query a: pkey, i: skey, e: xsk, fk: aeadkey, ft: bitstring, c: code,
   attacker(fk) && event(AccountSecrets(a, i, e, fk, ft)) ==> false.
 
 process
-  ClassicalBrokenAfterUse | (phase 1; out(net, pqBreak)) |
+  ClassicalBrokenAfterUse | KemIntact | (phase 1; out(net, pqHarvestBreak)) |
   new shut: channel;
   World(shut, shut, shut, shut)
