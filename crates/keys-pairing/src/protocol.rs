@@ -1201,7 +1201,7 @@ mod tests {
         signer: &AccountKeys,
         role: SessionRole,
         transcript: &Transcript,
-        keys: AccountPublicKeys,
+        keys: &AccountPublicKeys,
     ) -> Vec<u8> {
         let signature = sign_person_keys(signer, role, transcript, keys);
         let key_set = lv_cat(&[
