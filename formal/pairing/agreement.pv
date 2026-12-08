@@ -21,5 +21,6 @@ query c: code, p: bitstring;
     || event(Lucky(c)) || event(AdversaryPeer(c)).
 
 process
+  KemBroken |
   new shut: channel;
   World(net, net, shut, net)

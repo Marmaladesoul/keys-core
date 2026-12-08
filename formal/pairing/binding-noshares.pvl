@@ -1,5 +1,7 @@
-(* A weakened key-set signature that leaves both CPace shares out: role, CI
-   and sid only. Not the protocol: loaded only by the misbinding models, to
-   show what covering the shares is for. See Findings in ../README.md. *)
-letfun keySetBinding(r: role, ci: bitstring, sessionId: bitstring, yD: G, yT: G) =
+(* A weakened key-set signature that leaves both CPace shares (and the
+   X-Wing exchange) out: role, CI and sid only. Not the protocol: loaded
+   only by the misbinding models, to show what covering the shares is for.
+   See Findings in ../README.md. *)
+letfun keySetBinding(r: role, ci: bitstring, sessionId: bitstring, yD: G, yT: G,
+                     ek: bitstring, ct: bitstring) =
   (r, ci, sessionId).

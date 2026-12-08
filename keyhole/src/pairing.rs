@@ -20,6 +20,7 @@ use keys_ffi::{
     PairingDisplayStatus, PairingOutcomeFfi, PairingSession, PairingTestClock, PairingTypeSheet,
     PairingTypeStatus, generate_pairing_account, pairing_policy,
 };
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, X25519_PUBLIC_BYTES};
 
 use crate::pairing_frames::{Frames, sends};
 
@@ -42,12 +43,14 @@ const FORGED_REFUSE_BUSY: [u8; 2] = [5, 3];
 const FORGED_REFUSE_DEAD_END: [u8; 2] = [5, 4];
 /// The wire type byte of a Reply, for a stray one sent out of turn.
 const REPLY_TYPE_BYTE: u8 = 3;
-/// A Hello (type 1) of a protocol version no sheet runs, with a kind byte
-/// and a 16-byte nonce after it.
-const HELLO_OF_UNKNOWN_VERSION: [u8; 19] = {
+/// A well-formed Hello of protocol version 1, the exchange before X-Wing
+/// was folded in: type 1, version 1, kind 1 (device), a 16-byte nonce and
+/// no encapsulation key. Nothing old is read, so no sheet runs it.
+const HELLO_OF_PROTOCOL_V1: [u8; 19] = {
     let mut hello = [0x55; 19];
     hello[0] = 1;
-    hello[1] = 0xff;
+    hello[1] = 1;
+    hello[2] = 1;
     hello
 };
 /// A byte added to the end of a message that should end where it does.
@@ -62,6 +65,26 @@ const FORGED_FRAME: [u8; 41] = [6; 41];
 /// Where the displaying side's share starts in a Share: after the type byte
 /// and its 16-byte nonce.
 const SHARE_POINT_OFFSET: usize = 1 + 16;
+/// A `CPace` share: an encoded ristretto255 element.
+const CPACE_SHARE_BYTES: usize = 32;
+/// Where the X-Wing ciphertext starts in a Share: after the share.
+const SHARE_CIPHERTEXT_OFFSET: usize = SHARE_POINT_OFFSET + CPACE_SHARE_BYTES;
+/// Where the typing side's X-Wing encapsulation key starts in a Hello: after
+/// the type, version and kind bytes and its 16-byte nonce.
+const HELLO_KEY_OFFSET: usize = 3 + 16;
+/// An ML-KEM-768 encapsulation key, the first part of an X-Wing key.
+const MLKEM_KEY_BYTES: usize = KEM_PUBLIC_BYTES - X25519_PUBLIC_BYTES;
+/// The ML-KEM key's matrix seed ρ, its last 32 bytes, which no key check
+/// covers.
+const MLKEM_RHO_BYTES: usize = 32;
+/// Where ρ starts in a Hello.
+const HELLO_KEY_RHO_OFFSET: usize = HELLO_KEY_OFFSET + MLKEM_KEY_BYTES - MLKEM_RHO_BYTES;
+/// Where the key's X25519 half starts: after the ML-KEM-768 encapsulation
+/// key.
+const HELLO_KEY_X25519_OFFSET: usize = HELLO_KEY_OFFSET + MLKEM_KEY_BYTES;
+/// The first two bytes of an ML-KEM key whose first coefficient (the low
+/// twelve bits) is 4095, above the modulus 3329.
+const UNREDUCED_COEFFICIENT: [u8; 2] = [0xff, 0xff];
 /// A bound on simulated attempts, comfortably above the sheet's run budget,
 /// so a policy bug can't loop the driver forever.
 const MAX_SIMULATED_ATTEMPTS: u32 = 10;
@@ -108,6 +131,17 @@ pub enum SimTamper {
     ShareTrailing,
     /// One more byte on the end of the Reply.
     ReplyTrailing,
+    /// A bit of the ML-KEM half's matrix seed ρ in the Hello's X-Wing
+    /// encapsulation key: still a usable key, just not the typing side's.
+    HelloKey,
+    /// A bit of the Share's X-Wing ciphertext.
+    ShareCiphertext,
+    /// The Hello's encapsulation key made invalid: its first ML-KEM
+    /// coefficient set to 4095, above the modulus (FIPS 203's input check).
+    HelloKeyInvalid,
+    /// The Hello's encapsulation key with an X25519 half of all zeros, a
+    /// point of small order.
+    HelloKeySmallOrder,
 }
 
 /// An active attack on the exchange.
@@ -298,6 +332,41 @@ fn flip_last_bit(message: &mut [u8]) -> bool {
 fn flip_first_payload_bit(message: &mut [u8]) {
     // Byte 0 is the message type; corrupt the first byte after it.
     flip_bit_at(message, 1);
+}
+
+/// The Hello tampers: each changes the typing side's X-Wing encapsulation
+/// key on its way to the displaying side.
+fn tamper_hello(tamper: Option<SimTamper>, hello: &mut [u8]) {
+    match tamper {
+        Some(SimTamper::HelloKey) => {
+            flip_bit_at(hello, HELLO_KEY_RHO_OFFSET);
+            println!("wire: tampered hello encapsulation key");
+        }
+        Some(SimTamper::HelloKeyInvalid) => {
+            if let Some(start) =
+                hello.get_mut(HELLO_KEY_OFFSET..HELLO_KEY_OFFSET + UNREDUCED_COEFFICIENT.len())
+            {
+                start.copy_from_slice(&UNREDUCED_COEFFICIENT);
+                println!("wire: hello with an invalid encapsulation key");
+            }
+        }
+        Some(SimTamper::HelloKeySmallOrder) => {
+            if let Some(half) = hello
+                .get_mut(HELLO_KEY_X25519_OFFSET..HELLO_KEY_X25519_OFFSET + X25519_PUBLIC_BYTES)
+            {
+                half.fill(0);
+                println!("wire: hello with a small-order encapsulation key");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the displaying sheet still shows `code` after turning a Hello away.
+fn report_code_kept(display: &PairingDisplaySheet, code: &str) -> Result<()> {
+    let kept = shown_code(display)?.as_deref() == Some(code);
+    println!("display: code-kept {}", if kept { "yes" } else { "NO" });
+    Ok(())
 }
 
 /// One impostor guess against the displaying sheet, from a third endpoint.
@@ -552,10 +621,9 @@ fn attempt(
     if first && script.attack == Some(SimAttack::UnusableHello) {
         let refused = parties
             .display
-            .handle(TYPING_ENDPOINT.to_vec(), HELLO_OF_UNKNOWN_VERSION.to_vec())?;
+            .handle(TYPING_ENDPOINT.to_vec(), HELLO_OF_PROTOCOL_V1.to_vec())?;
         println!("display: unusable-hello {}", describe(&refused.outcome));
-        let kept = shown_code(&parties.display)?.as_deref() == Some(code);
-        println!("display: code-kept {}", if kept { "yes" } else { "NO" });
+        report_code_kept(&parties.display, code)?;
     }
     if first && script.reroll_then_type_stale {
         parties.display.new_code()?;
@@ -574,7 +642,10 @@ fn attempt(
         ensure_shown_code_differs(&parties.display, code)?;
     }
     println!("type: submit");
-    let hello = parties.typing.submit_code(typed)?;
+    let mut hello = parties.typing.submit_code(typed)?;
+    if first {
+        tamper_hello(script.tamper, &mut hello);
+    }
     let seen = if script.relay {
         RELAY_ENDPOINT
     } else {
@@ -582,6 +653,14 @@ fn attempt(
     };
     let share = parties.display.handle(seen.to_vec(), hello.clone())?;
     println!("display: {}", describe(&share.outcome));
+    if first
+        && matches!(
+            script.tamper,
+            Some(SimTamper::HelloKeyInvalid | SimTamper::HelloKeySmallOrder)
+        )
+    {
+        report_code_kept(&parties.display, code)?;
+    }
     if let Some(end) = ends(&share.outcome) {
         deliver_to_typing(parties, share.reply)?;
         return Ok(end);
@@ -604,6 +683,10 @@ fn attempt(
     if first && script.tamper == Some(SimTamper::ShareTrailing) {
         share_message.push(TRAILING_BYTE);
         println!("wire: share with a trailing byte");
+    }
+    if first && script.tamper == Some(SimTamper::ShareCiphertext) {
+        flip_bit_at(&mut share_message, SHARE_CIPHERTEXT_OFFSET);
+        println!("wire: tampered share ciphertext");
     }
     if first && script.stall {
         clock.advance_ms(pairing_policy().run_timeout_ms);

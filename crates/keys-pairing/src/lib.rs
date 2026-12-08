@@ -76,7 +76,10 @@ pub use keys::{
     DeviceVaultKey, RecoverySecret, RecoveryStatement, SignedStatement, StoredKeysError,
 };
 pub use link::{DeviceLink, LinkError, PairingLink};
-pub use protocol::{Credentials, PROTOCOL_VERSION, PairingKind, RefuseReason, RunFailure};
+pub use protocol::{
+    Credentials, MAX_EXCHANGE_MESSAGE_BYTES, PROTOCOL_VERSION, PairingKind, RefuseReason,
+    RunFailure,
+};
 pub use random::random_id;
 pub use session::{FrameKind, SessionError, VerifiedSession};
 pub use sheet::{

@@ -13,5 +13,6 @@ query event(Completed(deviceTrustedDisplays));
       event(Completed(personFlow)).
 
 process
+  KemBroken |
   new shut: channel;
   World(shut, shut, shut, shut)

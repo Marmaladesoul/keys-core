@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEM_SECRET_BYTES, KemSecret};
 use keys_pairing::{
     AccountKeys, Credentials, DisplaySheet, DisplayStatus, EndpointId, FrameKind, ManualClock,
     Outcome, PairingCode, TypeSheet,
@@ -101,6 +102,35 @@ pub fn first_frame_kinds(selector: u8) -> (FrameKind, FrameKind) {
 /// arrives, and (Person pairings) as far as the wait for a key set.
 pub const PAST_FIRST_MESSAGE: u8 = 0x80;
 pub const AWAITING_KEY_SET: u8 = 0x40;
+/// A selector bit for a target that sends a fuzzed Hello: splice a usable
+/// X-Wing encapsulation key into it (see [`hello_with_usable_key`]).
+pub const USABLE_KEY: u8 = 0x20;
+
+/// A Hello's bytes before its encapsulation key: the type, version and
+/// kind bytes and the 16-byte nonce.
+const HELLO_HEADER_BYTES: usize = 1 + 1 + 1 + 16;
+/// The seed of the key spliced into fuzzed Hellos.
+const SPLICED_KEY_SEED: [u8; KEM_SECRET_BYTES] = [0x4b; KEM_SECRET_BYTES];
+
+/// A Hello built around a usable X-Wing encapsulation key: the first
+/// [`HELLO_HEADER_BYTES`] of `fuzzed` (padded with zeros), the key, then the
+/// rest of `fuzzed`. Fuzzed bytes almost never pass the key check, so
+/// without this the paths a Hello opens (a run started by whoever sent it)
+/// would be out of the fuzzer's reach.
+pub fn hello_with_usable_key(fuzzed: &[u8]) -> Vec<u8> {
+    static KEY: OnceLock<[u8; KEM_PUBLIC_BYTES]> = OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        KemSecret::from_seed(&SPLICED_KEY_SEED)
+            .public_key()
+            .to_bytes()
+    });
+    let (header, tail) = fuzzed.split_at(fuzzed.len().min(HELLO_HEADER_BYTES));
+    let mut hello = header.to_vec();
+    hello.resize(HELLO_HEADER_BYTES, 0);
+    hello.extend_from_slice(key);
+    hello.extend_from_slice(tail);
+    hello
+}
 
 pub struct Pair {
     pub display: DisplaySheet,

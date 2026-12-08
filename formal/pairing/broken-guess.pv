@@ -1,0 +1,45 @@
+(* The residual: a live attacker with the classical break.
+
+   offline-guess.pv's world (one code, honest devices running both kinds
+   any number of times, no lucky guess), with the KEM intact and the
+   classical break held from the start. EVERY QUERY HERE IS EXPECTED TO BE
+   FALSE.
+
+   An attacker posing as the displaying side encapsulates to the typing
+   side's key itself, so it knows that run's shared secret. With discrete
+   logarithms it can then test each candidate code against the typing
+   side's tag: take the scalar of the typing side's share on the generator
+   the candidate gives, compute the Diffie-Hellman value with its own
+   share, and check the tag. One live exchange, then an offline search of
+   the code space (about 10^6 discrete logarithms), and it holds the code
+   while it may still be live, which is the lucky guess of the other files.
+   The fold does not close this; a post-quantum PAKE would.
+
+   That residual is argued on paper; B1 does not witness it. The model's
+   discrete-log break is partial (`dlog` succeeds only on the generator a
+   share was made with), so any share the attacker sees tests a guessed
+   code, with no tag and no KEM involved: B1 would fail for a protocol
+   with the residual closed, and the model over-approximates a passive
+   attacker, who in the real protocol learns nothing without the X-Wing
+   secret. B1 is here to show the classical break is wired into this
+   world. See ../README.md, "Post-quantum: three worlds". *)
+
+free theCode: code [private].
+
+(* B1. EXPECTED FALSE: the code is open to an offline test, here through
+   the partial discrete-log break on any share (see above). *)
+weaksecret theCode.
+
+(* B2. EXPECTED FALSE: a typing side does accept a run in this world. *)
+query p: bitstring; event(TypeAccepted(theCode, p)) ==> false.
+
+process
+  ClassicalBroken | KemIntact |
+  ! new idsk: skey; new recsk: skey; new encsk: xsk;
+    new displayEsk: esk; new typeEsk: esk;
+    let cred = personCred(idsk, spk(recsk), xpk(encsk)) in
+    out(net, (spk(idsk), spk(recsk), xpk(encsk), epk(displayEsk), epk(typeEsk)));
+    ( (! Display(personFlow, theCode, displayEsk, cred, nothing))
+    | (! Type(personFlow, theCode, typeEsk, cred, nothing))
+    | (! Display(deviceNewDisplays, theCode, displayEsk, deviceCred, nothing))
+    | (! Type(deviceTrustedDisplays, theCode, typeEsk, deviceCred, nothing)) )

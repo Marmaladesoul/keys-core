@@ -1,9 +1,9 @@
 (* Symbolic primitives shared by every keys-pairing model.
 
    Everything here is an idealisation: hashes, HMAC, the AEAD and signatures
-   are perfect, terms carry no lengths, and the group is an abstract
-   Diffie-Hellman group with a hash-to-group function. See ../README.md for
-   the full list of abstractions. *)
+   are perfect, terms carry no lengths, the group is an abstract
+   Diffie-Hellman group with a hash-to-group function, and X-Wing is an
+   abstract KEM. See ../README.md for the full list of abstractions. *)
 
 (* ─── the network ─────────────────────────────────────────────────────── *)
 
@@ -16,7 +16,7 @@ const go: bitstring.
 (* ─── protocol constants ──────────────────────────────────────────────── *)
 
 type version.
-const v1: version.
+const v2: version.
 
 type kind.
 const device: kind.
@@ -74,6 +74,99 @@ equation forall g: gen, x: scalar, y: scalar; dh(exp(g, x), y) = dh(exp(g, y), x
 type isk.
 fun hisk(bitstring, G, G, bitstring, G, bitstring): isk.
 
+(* ─── X-Wing, folded into the exchange ───────────────────────────────── *)
+
+(* The typing side's ephemeral X-Wing key pair: `ek = kempub(dk)`, made
+   fresh for each run. The displaying side encapsulates to the `ek` it
+   received with fresh coins, giving the ciphertext `ct` and the shared
+   secret `ss`. Decapsulating the ciphertext made for one's own key gives
+   `ss` back; any other ciphertext gives a value no one without the key
+   can compute (ML-KEM's implicit rejection), so the run goes on and fails
+   at the tags, as the implementation's does. *)
+type kemsk.
+type kcoins.
+type kss.
+fun kempub(kemsk): bitstring.
+fun encapsCt(bitstring, kcoins): bitstring.
+fun encapsSs(bitstring, kcoins): kss.
+fun rejectedSs(kemsk, bitstring): kss [private].
+
+(* ISK' = HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v2 hybrid
+   isk"): everything the exchange derives (the tags and both session keys)
+   is derived from ISK', so from both the CPace value and the KEM's. *)
+fun hybridIsk(isk, kss): isk.
+
+(* ─── the breaks ──────────────────────────────────────────────────────── *)
+
+(* Each world says which break the attacker holds, and from when, by
+   publishing these names or not.
+
+   `classicalBreak` stands for discrete logarithms in the curve groups
+   becoming computable. Given it, the attacker gets the Diffie-Hellman
+   value of any two shares on one generator, without knowing the code (more
+   than a real break gives: it would need the generator, and so the code);
+   a share's scalar on a generator it can name (with a guessed code, say);
+   and an endpoint's identity secret from its id, which turns the
+   authenticated transport into the claimed one. It leaves out the
+   account's own Ed25519 and X25519 keys, which fall to the same break on
+   their own until their post-quantum slices: the harvest queries are about
+   what the pairing adds, not about those keys.
+
+   `pqBreak` stands for the KEM giving nothing while runs are live: the
+   attacker sets the shared secret each side takes from the KEM, each side
+   independently, to any value it likes. That covers every way a broken
+   X-Wing could fail a live run (the attacker learning the secret, making
+   two ciphertexts agree on one, steering it), with no destructor over
+   ciphertexts. Both halves of X-Wing are given away, more than ML-KEM
+   failing alone would give.
+
+   `pqHarvestBreak` stands for the KEM falling after the fact: each side
+   publishes the shared secret it used sealed by `ssLeak`, which only this
+   name opens, so a world that publishes it after every run has ended
+   gives the attacker the KEM secrets of recorded runs and nothing else.
+
+   (An earlier model recovered the decapsulation key from any encapsulation
+   key instead. The attacker could then decapsulate ciphertexts of its own
+   choosing, implicit rejection included, and ProVerif's resolution
+   outgrew a 16 GB machine on the models measured. See ../README.md, "Post-quantum: three
+   worlds".) *)
+const classicalBreak: bitstring [private].
+const pqBreak: bitstring [private].
+const pqHarvestBreak: bitstring [private].
+
+reduc forall g: gen, x: scalar, y: scalar;
+  dhBreak(classicalBreak, exp(g, x), exp(g, y)) = dh(exp(g, x), y).
+reduc forall g: gen, x: scalar;
+  dlog(classicalBreak, g, exp(g, x)) = x.
+reduc forall k: esk;
+  endpointBreak(classicalBreak, epk(k)) = k.
+
+(* Each side reads one message from the attacker before it takes the KEM's
+   secret, and what that message can be is the world's. Where the KEM gives
+   nothing (`pqBreak` public), `kemForce(pqBreak, s)` makes the side take
+   `s`, and nothing else gets the run any further. Where the KEM holds
+   (`kemIntact` public, `pqBreak` private), the attacker can only send
+   `kemIntact`, and the side computes the secret honestly: D encapsulates,
+   and T decapsulates (`kemTakeT`'s last two rules). A world publishes
+   exactly one of the two, so no run of it mixes them. The honest
+   computation sits inside these rules, not beside them, so a world where
+   the KEM gives nothing never evaluates it. Both takes are public, so where
+   the KEM holds the attacker decapsulates with its own keys through
+   `kemTakeT(kemIntact, ...)`: the harvest results count on that, and
+   making the takes private would quietly weaken the attacker. *)
+const kemIntact: bitstring [private].
+fun kemForce(bitstring, kss): bitstring.
+fun kemTakeD(bitstring, bitstring, kcoins): kss
+reduc forall s: kss, ek: bitstring, r: kcoins; kemTakeD(kemForce(pqBreak, s), ek, r) = s
+otherwise forall ek: bitstring, r: kcoins; kemTakeD(kemIntact, ek, r) = encapsSs(ek, r).
+fun kemTakeT(bitstring, kemsk, bitstring): kss
+reduc forall s: kss, k: kemsk, c: bitstring; kemTakeT(kemForce(pqBreak, s), k, c) = s
+otherwise forall k: kemsk, r: kcoins; kemTakeT(kemIntact, k, encapsCt(kempub(k), r)) = encapsSs(kempub(k), r)
+otherwise forall k: kemsk, c: bitstring; kemTakeT(kemIntact, k, c) = rejectedSs(k, c).
+
+fun ssLeak(kss): bitstring.
+reduc forall s: kss; ssOpen(pqHarvestBreak, ssLeak(s)) = s.
+
 (* ─── key confirmation ────────────────────────────────────────────────── *)
 
 type mackey.
@@ -124,18 +217,17 @@ reduc forall k: skey, m: bitstring; signedMessage(sign(k, m)) = m.
 const deviceCred: bitstring.
 fun personCred(skey, pkey, pkey): bitstring [data].
 
-(* The exchange's associated data is empty for both kinds: nothing about an
-   account travels before the code is proved. The constant keeps AD's place
-   in the transcript hash and the tags. *)
-const emptyAD: bitstring.
-
 (* What a run learnt about the other account. *)
 fun peerAccount(pkey, pkey, pkey): bitstring [data].
 
 (* ─── wire messages ───────────────────────────────────────────────────── *)
 
-fun hello(version, kind, nonce): bitstring [data].
-fun share(nonce, G): bitstring [data].
+(* The exchange's associated data is the X-Wing exchange, the same for
+   both kinds: `ek` is the typing side's AD (CPace's ADb) and `ct` the
+   displaying side's (ADa). Nothing about an account travels before the
+   code is proved. *)
+fun hello(version, kind, nonce, bitstring): bitstring [data].
+fun share(nonce, G, bitstring): bitstring [data].
 fun reply(G, tag): bitstring [data].
 fun confirm(tag): bitstring [data].
 
@@ -174,8 +266,9 @@ fun profile(bitstring): bitstring [data].
 const nothing: bitstring.
 
 (* Everything a run agrees on: kind, both endpoint ids in their roles, sid,
-   both shares. The version is a constant and both ADs are empty. *)
-fun params(kind, ep, ep, bitstring, G, G): bitstring [data].
+   both shares, the encapsulation key and the ciphertext. The version is a
+   constant. *)
+fun params(kind, ep, ep, bitstring, G, G, bitstring, bitstring): bitstring [data].
 
 (* ─── the three flows ─────────────────────────────────────────────────── *)
 

@@ -49,7 +49,8 @@ mod test_support;
 
 pub use kem::{
     KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, KEM_SECRET_BYTES, KEM_SHARED_SECRET_BYTES, KemPublic,
-    KemSecret, SEAL_OVERHEAD_BYTES, SUITE_XWING_AES256GCM, open, pairing_kem, seal,
+    KemSecret, SEAL_OVERHEAD_BYTES, SUITE_XWING_AES256GCM, X25519_PUBLIC_BYTES, open, pairing_kem,
+    seal,
 };
 pub use key_id::{KEY_ID_BYTES, KeyId, KeyRole};
 pub use recovery::{RECOVERY_PUBLIC_BYTES, RECOVERY_SIG_BYTES, RecoverySig};

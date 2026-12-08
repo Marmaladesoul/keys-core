@@ -1,8 +1,11 @@
 //! Fuzz target for the two sheets as state machines. The input is a script
 //! of operations: type a code (right or wrong), carry the pending message
 //! one way or the other (once, or again as a duplicate), hand either side
-//! arbitrary bytes from its peer or from a stranger, move either side's
-//! clock, press New Code, abandon a run, poll a side's status.
+//! arbitrary bytes from its peer or from a stranger, hand the displaying
+//! side a Hello from either with a usable X-Wing key spliced in (fuzzed
+//! bytes almost never pass the key check, and only a Hello that does starts
+//! a run), move either side's clock, press New Code, abandon a run, poll a
+//! side's status.
 //!
 //! Polling is an operation of its own, not something done after every step:
 //! a poll settles an expired code or a timed-out run, and the paths where a
@@ -49,15 +52,15 @@ use keys_pairing::sheet::MAX_RUNS_PER_SHEET as MAX_RUNS;
 use keys_pairing::{DisplayStatus, Outcome, PairingCode, TypeStatus, VerifiedSession};
 
 use common::{
-    DISPLAY_ENDPOINT, Pair, STRANGER_ENDPOINT, TYPE_ENDPOINT, first_frame_kinds, is_person,
-    open_pair,
+    DISPLAY_ENDPOINT, Pair, STRANGER_ENDPOINT, TYPE_ENDPOINT, first_frame_kinds,
+    hello_with_usable_key, is_person, open_pair,
 };
 
 /// What the typing side types when told to type a wrong code, or when the
 /// displaying side shows none.
 const WRONG_CODE: &str = "000000";
 /// The script's operations, in the order of their codes.
-const OPERATIONS: u8 = 17;
+const OPERATIONS: u8 = 18;
 /// The wire type bytes of a Hello, a Share and a Reply.
 const HELLO_TYPE: u8 = 1;
 const SHARE_TYPE: u8 = 2;
@@ -431,7 +434,17 @@ fuzz_target!(|data: &[u8]| {
             // The person looks at the displaying side's screen...
             15 => known_code = world.poll_display(),
             // ...or at the typing side's.
-            _ => world.poll_typing(),
+            16 => world.poll_typing(),
+            // A Hello that passes the key check, from the peer or a
+            // stranger.
+            _ => {
+                let sender = if script.byte().unwrap_or(0) % 2 == 0 {
+                    TYPE_ENDPOINT
+                } else {
+                    STRANGER_ENDPOINT
+                };
+                world.to_display_sheet(sender, &hello_with_usable_key(script.blob()));
+            }
         }
         world.check_tallies();
     }
