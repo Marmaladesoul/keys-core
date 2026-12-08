@@ -21,5 +21,6 @@ query a: pkey, i: skey, e: xsk, fk: aeadkey, ft: bitstring, c: code, p: bitstrin
   attacker(c) && event(TypeReplied(c, p)) && event(TrustedCode(a, c)) ==> false.
 
 process
+  KemBroken |
   new shut: channel;
   World(shut, net, net, net)

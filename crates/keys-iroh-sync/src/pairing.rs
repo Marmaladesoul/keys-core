@@ -104,9 +104,11 @@ pub const MAX_INBOUND_CONNECTIONS: usize = 16;
 pub const MAX_DISPLAY_LINKS: usize = 4;
 /// Links a typing listener holds at once: the device that approached it.
 pub const MAX_TYPE_LINKS: usize = 1;
-/// The longest message before a pairing has verified. Every exchange
-/// message, and a Person's key-set frame, is a fraction of this.
-pub const MAX_EXCHANGE_MESSAGE_BYTES: usize = 1024;
+/// The longest message before a pairing has verified: the exchange's own
+/// cap, the length of its longest message (the Hello, with its X-Wing
+/// encapsulation key). Every other exchange message, and a Person's key-set
+/// frame, fits under it.
+pub const MAX_EXCHANGE_MESSAGE_BYTES: usize = keys_pairing::MAX_EXCHANGE_MESSAGE_BYTES;
 /// The longest verified-session frame.
 pub const MAX_SESSION_FRAME_BYTES: usize = 1 << 20;
 

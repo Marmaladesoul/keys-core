@@ -1,0 +1,21 @@
+(* Harvest witnesses. EVERY QUERY HERE IS EXPECTED TO BE FALSE: each shows
+   that harvest.pv's properties rest on the KEM, so the fold is what holds
+   them and the break there is wired.
+
+   World: harvest.pv's, with every lever shut, and after every run has
+   ended the attacker gets both breaks, the classical one and the KEM's. *)
+
+query a: pkey, i: skey, e: xsk, fk: aeadkey, ft: bitstring, c: code,
+      p: bitstring, k: aeadkey, j: aeadkey;
+
+  (* HW1. With both breaks after the fact, a recorded run's session key
+     falls. *)
+  attacker(j) && event(TypeKeys(c, p, k, j)) ==> false;
+
+  (* HW2. And with it the fleet key a recorded bundle carried. *)
+  attacker(fk) && event(AccountSecrets(a, i, e, fk, ft)) ==> false.
+
+process
+  ClassicalBrokenAfterUse | (phase 1; out(net, pqBreak)) |
+  new shut: channel;
+  World(shut, shut, shut, shut)

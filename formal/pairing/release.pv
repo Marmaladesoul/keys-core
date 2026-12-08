@@ -35,5 +35,6 @@ query c: code, c2: code, i: pkey, s: bitstring, p: bitstring, r: role, rk: pkey,
     ==> event(TypeReplied(c, p)) || event(Lucky(c)) || event(AdversaryPeer(c)).
 
 process
+  KemBroken |
   new shut: channel;
   World(net, net, net, shut)

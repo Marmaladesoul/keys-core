@@ -21,6 +21,12 @@
 # Heaviest models first, so the job pool packs well.
 #
 # model            transport      binding  options  results
+harvest            authenticated  current  -        true true true true true true true true
+harvest            claimed        current  -        true true true true true true true true
+harvest-witness    authenticated  current  -        false false
+harvest-witness    claimed        current  -        false false
+broken-guess       authenticated  current  -        false false
+broken-guess       claimed        current  -        false false
 misbinding-guess   claimed        noshares precise  false false false false
 misbinding         claimed        noshares precise  false false false false
 device-roles       authenticated  current  -        true true true true true true false false

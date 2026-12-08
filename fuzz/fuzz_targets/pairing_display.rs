@@ -2,8 +2,10 @@
 //! place of the honest one, a Reply after an honest Hello and Share, or (in
 //! a Person pairing) a key-set frame after an honest Confirm.
 //!
-//! The first byte picks the credentials and the stage; the rest is the
-//! message, sent from the typing endpoint. A panic is a bug. So is a fuzzed
+//! The first byte picks the credentials and the stage, and whether a usable
+//! X-Wing key is spliced into the message after a Hello's header (fuzzed
+//! bytes almost never pass the key check, and a run starts only past it);
+//! the rest is the message, sent from the typing endpoint. A panic is a bug. So is a fuzzed
 //! message verifying a run, and so is a sheet whose state doesn't match the
 //! outcome it reported: in particular, whatever arrives in place of the
 //! Reply or the key set must cost the run.
@@ -19,7 +21,8 @@ use keys_pairing::sheet::MAX_RUNS_PER_SHEET as ALL_RUNS;
 use keys_pairing::{DisplayStatus, Outcome};
 
 use common::{
-    AWAITING_KEY_SET, PAST_FIRST_MESSAGE, TYPE_ENDPOINT, assert_not_verified, is_person, open_pair,
+    AWAITING_KEY_SET, PAST_FIRST_MESSAGE, TYPE_ENDPOINT, USABLE_KEY, assert_not_verified,
+    hello_with_usable_key, is_person, open_pair,
 };
 
 /// The wire type byte of a Hello.
@@ -28,8 +31,15 @@ const HELLO_TYPE: u8 = 1;
 const ONE_RUN_SPENT: u8 = ALL_RUNS - 1;
 
 fuzz_target!(|data: &[u8]| {
-    let Some((&selector, message)) = data.split_first() else {
+    let Some((&selector, fuzzed)) = data.split_first() else {
         return;
+    };
+    let spliced;
+    let message = if selector & USABLE_KEY != 0 {
+        spliced = hello_with_usable_key(fuzzed);
+        spliced.as_slice()
+    } else {
+        fuzzed
     };
     let mut pair = open_pair(selector);
     let run_in_flight = selector & PAST_FIRST_MESSAGE != 0;

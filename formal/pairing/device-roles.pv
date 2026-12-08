@@ -47,6 +47,7 @@ query event(Completed(deviceTrustedDisplays));
       event(Completed(deviceNewDisplays)).
 
 process
+  KemBroken |
     (! new idsk: skey; new encsk: xsk; new recsk: skey;
        new fleetKey: aeadkey; new fleetTicket: bitstring;
        event AccountSecrets(spk(idsk), idsk, encsk, fleetKey, fleetTicket);

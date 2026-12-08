@@ -17,6 +17,7 @@ query c1: code, c2: code, p1: bitstring, p2: bitstring, k: aeadkey, j1: aeadkey,
   event(TypeKeys(c1, p1, k, j1)) ==> false.
 
 process
+  KemBroken |
   ! new idsk: skey; new recsk: skey; new encsk: xsk;
     new displayEsk: esk; new typeEsk: esk;
     let cred = personCred(idsk, spk(recsk), xpk(encsk)) in

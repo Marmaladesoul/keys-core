@@ -6,15 +6,20 @@
 //! run, because it is the one the person has just typed into:
 //!
 //! ```text
-//!   typing (T)                                displaying (D)
-//!   Hello   { version, kind, nonce_T }   ──▶
-//!                                        ◀──  Share   { nonce_D, Y_D }
-//!   Reply   { Y_T, tag_T }               ──▶
-//!                                        ◀──  Confirm { tag_D }   (or Refuse)
+//!   typing (T)                                     displaying (D)
+//!   Hello   { version, kind, nonce_T, ek_T }   ──▶
+//!                                              ◀──  Share   { nonce_D, Y_D, ct_D }
+//!   Reply   { Y_T, tag_T }                     ──▶
+//!                                              ◀──  Confirm { tag_D }   (or Refuse)
 //! ```
 //!
 //! `CPace` (draft-irtf-cfrg-cpace-21) runs initiator-responder with D as the
-//! initiator: D's share is the first `CPace` message.
+//! initiator: D's share is the first `CPace` message. An X-Wing key exchange
+//! (X25519 + ML-KEM-768, through [`crate::hybrid::pairing_kem`]) is folded
+//! into it, so that a recorded exchange stays sealed if the curve's discrete
+//! logarithms later fall: T makes a fresh X-Wing key for the run and sends
+//! its encapsulation key `ek_T`; D encapsulates to it and sends the
+//! ciphertext `ct_D`; both then hold the shared secret `ss`.
 //!
 //! - **PRS** is the six code digits.
 //! - **CI** binds the protocol version, the pairing kind and both roles to the
@@ -27,7 +32,27 @@
 //!   as a Person run: nothing else in the exchange differs between them.
 //! - **sid** is `nonce_T || nonce_D`, one fresh random contribution from each
 //!   side (§10.9).
-//! - **AD** is empty, on both sides and for both kinds.
+//! - **AD** is the X-Wing exchange, for both kinds: `ADa = ct_D` (D, the
+//!   initiator) and `ADb = ek_T`. So `CPace`'s transcript, and the ISK
+//!   hashed over it, bind both. Neither says anything about an account, and
+//!   `ek_T` is made fresh for the run (its decapsulation key is wiped once
+//!   the Share is decapsulated), so nothing about who is pairing travels
+//!   before the code is proved.
+//! - **ISK′** = `HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v2
+//!   hybrid isk")`. Everything derived from the ISK (the confirmation key,
+//!   so both tags, and both directions' session keys) is derived from ISK′,
+//!   so it needs `ss` as well as `CPace`'s value. A recorder who later
+//!   computes discrete logarithms gets neither the session nor an offline
+//!   test of the code from the tags; only ML-KEM falling as well would give
+//!   them. A live attacker who computes discrete logarithms while a code is
+//!   displayed is not stopped: it can pose as D, encapsulate to `ek_T`
+//!   itself and test every code against T's tag. Closing that needs a
+//!   post-quantum PAKE.
+//! - An `ek_T` that isn't a usable key (FIPS 203's encapsulation-key check,
+//!   or an X25519 half that isn't a canonical point of prime order) makes
+//!   the Hello malformed: D runs nothing with it. A changed `ek_T` or `ct_D` that is still well formed
+//!   leaves the two sides with different ISK′s, so the run fails at D's
+//!   check of T's tag, as a wrong code does, and burns the code.
 //!
 //! **A Person pairing has one more step, inside the session.** Each side's
 //! first frame of the verified session is its account's key set, the typing
@@ -40,7 +65,7 @@
 //!
 //! The frame's plaintext is `lv_cat(identity, recovery, encryption, sig)`,
 //! with `sig` the identity key's signature over
-//! `lv_cat("keys-pairing person keys", role, CI, sid, Y_D, Y_T, identity, recovery, encryption)`.
+//! `lv_cat("keys-pairing person keys", role, CI, sid, Y_D, Y_T, ek_T, ct_D, identity, recovery, encryption)`.
 //! The receiver checks the signature, the keys themselves and, if it was
 //! given one, that the identity is the one it expected; only then does it
 //! record the account, and only then does the displaying side send its own
@@ -61,9 +86,10 @@
 //! leaves. (It is the displaying side, the invite's opener, that normally
 //! holds an expected identity.)
 //!
-//! **Key confirmation** follows §10.4: `mac_key = SHA-512("CPaceMac" || sid || ISK)`
-//! and each side's tag is `HMAC-SHA-512(mac_key, lv_cat(Y, AD))` over the
-//! message it sent. D checks T's tag before it sends its own, so a wrong code
+//! **Key confirmation** follows §10.4, with ISK′ in the ISK's place:
+//! `mac_key = SHA-512("CPaceMac" || sid || ISK′)` and each side's tag is
+//! `HMAC-SHA-512(mac_key, lv_cat(Y, AD))` over its own share and AD (D's
+//! over `Y_D` and `ct_D`, T's over `Y_T` and `ek_T`). D checks T's tag before it sends its own, so a wrong code
 //! is detected by the side that made it, and nothing from D proves anything to
 //! a guesser. Each side holds a [`VerifiedSession`] only after it has checked
 //! the other's tag and, in a Person pairing, the other's key set.
@@ -79,6 +105,10 @@ use zeroize::Zeroizing;
 use crate::EndpointId;
 use crate::code::PairingCode;
 use crate::cpace::{CpaceParty, CpaceRole, ISK_BYTES, Isk, SHARE_BYTES, lv_cat};
+use crate::hybrid::{
+    KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, KEM_SHARED_SECRET_BYTES, KemPublic, KemSecret,
+    pairing_kem,
+};
 use crate::keys::{
     AccountKeys, AccountPublicKeys, PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SignedStatement,
 };
@@ -90,25 +120,51 @@ use crate::wire::Reader;
 
 /// The pairing protocol version. Bound into CI, so two sides that disagree
 /// derive different keys; a displaying side refuses a Hello of any other
-/// version outright. There is no negotiation and no fallback.
-pub const PROTOCOL_VERSION: u8 = 1;
+/// version outright, before reading the rest of it. There is no negotiation
+/// and no fallback: version 1, the exchange without X-Wing, is not read.
+/// The refusal goes one way only: a version-1 displaying side bounded an
+/// exchange message at 1,024 bytes, so a version-2 Hello is dropped by its
+/// transport unread, and the typing side's run times out instead of being
+/// refused as unsupported. Both ends need version 2.
+pub const PROTOCOL_VERSION: u8 = 2;
 /// Length of each side's sid contribution.
 pub const NONCE_BYTES: usize = 16;
 /// Length of a key-confirmation tag (HMAC-SHA-512).
 pub const TAG_BYTES: usize = 64;
+/// A message's type byte.
+const TYPE_BYTES: usize = 1;
+/// A Hello's version and kind bytes.
+const VERSION_BYTES: usize = 1;
+const KIND_BYTES: usize = 1;
+/// A Hello: type, version, kind, `nonce_T` and `ek_T`.
+pub const HELLO_BYTES: usize =
+    TYPE_BYTES + VERSION_BYTES + KIND_BYTES + NONCE_BYTES + KEM_PUBLIC_BYTES;
+/// A Share: type, `nonce_D`, `Y_D` and `ct_D`.
+pub const SHARE_MESSAGE_BYTES: usize =
+    TYPE_BYTES + NONCE_BYTES + SHARE_BYTES + KEM_CIPHERTEXT_BYTES;
+/// A Reply: type, `Y_T` and `tag_T`.
+pub const REPLY_BYTES: usize = TYPE_BYTES + SHARE_BYTES + TAG_BYTES;
+/// A Confirm: type and `tag_D`.
+pub const CONFIRM_BYTES: usize = TYPE_BYTES + TAG_BYTES;
+/// The longest message a side sends before its pairing has verified: the
+/// Hello, which carries the X-Wing encapsulation key. Every other exchange
+/// message, a refusal and a Person's key-set frame are shorter (a test
+/// checks each). A transport bounds what it buffers for an unverified peer
+/// by this.
+pub const MAX_EXCHANGE_MESSAGE_BYTES: usize = HELLO_BYTES;
 
 const CI_LABEL: &[u8] = b"keys-pairing";
 const ROLE_DISPLAY: &[u8] = b"display";
 const ROLE_TYPE: &[u8] = b"type";
 /// The confirmation-key prefix from §10.4.
 const CPACE_MAC_LABEL: &[u8] = b"CPaceMac";
+/// HKDF's info for ISK′, the ISK with the X-Wing shared secret folded in.
+/// It names the protocol version, which a test holds to
+/// [`PROTOCOL_VERSION`]: a new version that changes the fold changes this.
+const HYBRID_ISK_LABEL: &[u8] = b"keys-pairing v2 hybrid isk";
 const SESSION_KEY_LABEL: &[u8] = b"keys-pairing session key";
 const DIRECTION_DISPLAY_TO_TYPE: &[u8] = b"display to type";
 const DIRECTION_TYPE_TO_DISPLAY: &[u8] = b"type to display";
-/// The exchange's associated data, for both sides and both kinds: none. The
-/// draft's AD fields are still there, empty, so the transcript and the tags
-/// are exactly the draft's.
-const NO_ASSOCIATED_DATA: &[u8] = &[];
 /// The single HKDF-Expand block counter (RFC 5869 §2.3, `T(1)`).
 const HKDF_FIRST_BLOCK: u8 = 0x01;
 
@@ -296,6 +352,10 @@ pub(crate) struct Transcript {
     sid: Vec<u8>,
     display_share: [u8; SHARE_BYTES],
     typing_share: [u8; SHARE_BYTES],
+    /// `ek_T`, the typing side's X-Wing encapsulation key.
+    encapsulation_key: Box<[u8; KEM_PUBLIC_BYTES]>,
+    /// `ct_D`, the displaying side's X-Wing ciphertext.
+    ciphertext: Box<[u8; KEM_CIPHERTEXT_BYTES]>,
 }
 
 /// What a Person's identity key signs: its key set, as one role of one
@@ -303,20 +363,22 @@ pub(crate) struct Transcript {
 /// protocol found by removing it (`formal/pairing`): without both shares, a
 /// party at one end of two sessions can make their session ids equal and
 /// carry a signed key set from one into the other; without the role, a
-/// side's own key set verifies when reflected back at it.
-/// What a side's account signs over its key set: the role, the run's
-/// transcript, and the keys.
+/// side's own key set verifies when reflected back at it. The X-Wing
+/// encapsulation key and ciphertext are there so that the signature covers
+/// the whole exchange it was made in.
 fn person_keys_fields<'a>(
     role: SessionRole,
     transcript: &'a Transcript,
     keys: &'a AccountPublicKeys,
-) -> [&'a [u8]; 8] {
+) -> [&'a [u8]; 10] {
     [
         role_label(role),
         &transcript.ci,
         &transcript.sid,
         &transcript.display_share,
         &transcript.typing_share,
+        transcript.encapsulation_key.as_slice(),
+        transcript.ciphertext.as_slice(),
         &keys.identity,
         &keys.recovery,
         &keys.encryption,
@@ -480,6 +542,8 @@ pub fn key_set_is_accepted_for_fuzzing(key_set: &[u8]) -> bool {
         sid: vec![0x5d; 2 * NONCE_BYTES],
         display_share: [0x0d; SHARE_BYTES],
         typing_share: [0x07; SHARE_BYTES],
+        encapsulation_key: Box::new([0xe7; KEM_PUBLIC_BYTES]),
+        ciphertext: Box::new([0xcd; KEM_CIPHERTEXT_BYTES]),
     };
     check_key_set(key_set, SessionRole::Typing, &transcript, None).is_ok()
 }
@@ -515,8 +579,25 @@ impl DisplayingKeyExchange {
 
 type HmacSha512 = Hmac<Sha512>;
 
-/// The §10.4 confirmation key: `SHA-512("CPaceMac" || sid || ISK)`.
-fn confirmation_key(sid: &[u8], isk: &Isk) -> Secret<ISK_BYTES> {
+/// ISK′: `HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v2 hybrid
+/// isk")`, one 64-byte block. What the exchange derives from here on needs
+/// both `CPace`'s value and the X-Wing shared secret.
+fn hybrid_isk(isk: &Isk, shared: &[u8; KEM_SHARED_SECRET_BYTES]) -> Secret<ISK_BYTES> {
+    let mut extract =
+        HmacSha512::new_from_slice(isk.as_bytes()).expect("HMAC accepts any key length");
+    extract.update(shared);
+    let mut prk = Zeroizing::new([0u8; ISK_BYTES]);
+    hmac::digest::FixedOutput::finalize_into(extract, (&mut *prk).into());
+    let mut expand = HmacSha512::new_from_slice(&*prk).expect("HMAC accepts any key length");
+    expand.update(HYBRID_ISK_LABEL);
+    expand.update(&[HKDF_FIRST_BLOCK]);
+    let mut hybrid = Secret::zeroed();
+    hmac::digest::FixedOutput::finalize_into(expand, hybrid.as_mut().into());
+    hybrid
+}
+
+/// The §10.4 confirmation key: `SHA-512("CPaceMac" || sid || ISK′)`.
+fn confirmation_key(sid: &[u8], isk: &Secret<ISK_BYTES>) -> Secret<ISK_BYTES> {
     let mut hasher = Sha512::new();
     hasher.update(CPACE_MAC_LABEL);
     hasher.update(sid);
@@ -526,34 +607,40 @@ fn confirmation_key(sid: &[u8], isk: &Isk) -> Secret<ISK_BYTES> {
     key
 }
 
-/// The §10.4 tag computation, with no role label, exactly as the draft has
-/// it. The two sides' tags differ because their shares differ, and a tag
-/// can't be reflected because the displaying side's share is fixed before
-/// the typing side's exists and the displaying side never sends its tag
-/// first. Both rest on the message order: keep it.
-fn confirmation_mac(mac_key: &[u8], share: &[u8]) -> HmacSha512 {
+/// The §10.4 tag computation over a side's share and AD, with no role
+/// label, exactly as the draft has it. The two sides' tags differ because
+/// their shares differ, and a tag can't be reflected because the displaying
+/// side's share is fixed before the typing side's exists and the displaying
+/// side never sends its tag first. Both rest on the message order: keep it.
+fn confirmation_mac(mac_key: &[u8], share: &[u8], ad: &[u8]) -> HmacSha512 {
     let mut mac = HmacSha512::new_from_slice(mac_key).expect("HMAC accepts any key length");
-    mac.update(&lv_cat(&[share, NO_ASSOCIATED_DATA]));
+    mac.update(&lv_cat(&[share, ad]));
     mac
 }
 
-fn confirmation_tag(mac_key: &[u8], share: &[u8]) -> [u8; TAG_BYTES] {
-    confirmation_mac(mac_key, share)
+fn confirmation_tag(mac_key: &[u8], share: &[u8], ad: &[u8]) -> [u8; TAG_BYTES] {
+    confirmation_mac(mac_key, share, ad)
         .finalize()
         .into_bytes()
         .into()
 }
 
 /// Constant-time check of the other side's tag.
-fn verify_confirmation(mac_key: &[u8], share: &[u8], tag: &[u8]) -> Result<(), RunFailure> {
-    confirmation_mac(mac_key, share)
+fn verify_confirmation(
+    mac_key: &[u8],
+    share: &[u8],
+    ad: &[u8],
+    tag: &[u8],
+) -> Result<(), RunFailure> {
+    confirmation_mac(mac_key, share, ad)
         .verify_slice(tag)
         .map_err(|_| RunFailure::ConfirmationFailed)
 }
 
-/// One direction's session key: HKDF-Expand (RFC 5869) with PRK = ISK (already
-/// a uniform 64-byte hash output, so no Extract step) and one output block.
-fn session_key(isk: &Isk, direction: &[u8]) -> Secret<SESSION_KEY_BYTES> {
+/// One direction's session key: HKDF-Expand (RFC 5869) with PRK = ISK′
+/// (already a uniform 64-byte HKDF output, so no Extract step) and one
+/// output block.
+fn session_key(isk: &Secret<ISK_BYTES>, direction: &[u8]) -> Secret<SESSION_KEY_BYTES> {
     let mut mac = HmacSha512::new_from_slice(isk.as_bytes()).expect("HMAC accepts any key length");
     mac.update(&lv_cat(&[
         SESSION_KEY_LABEL,
@@ -568,7 +655,7 @@ fn session_key(isk: &Isk, direction: &[u8]) -> Secret<SESSION_KEY_BYTES> {
     key
 }
 
-fn session_keys(isk: &Isk, own_is_display: bool) -> SessionKeys {
+fn session_keys(isk: &Secret<ISK_BYTES>, own_is_display: bool) -> SessionKeys {
     let display_to_type = session_key(isk, DIRECTION_DISPLAY_TO_TYPE);
     let type_to_display = session_key(isk, DIRECTION_TYPE_TO_DISPLAY);
     if own_is_display {
@@ -586,13 +673,16 @@ fn session_keys(isk: &Isk, own_is_display: bool) -> SessionKeys {
 
 // ─── the typing side ────────────────────────────────────────────────────────
 
-/// The typing side after sending Hello, waiting for Share.
+/// The typing side after sending Hello, waiting for Share. Holds the run's
+/// X-Wing key, which is wiped when the run moves on or is dropped.
 pub(crate) struct TypeAwaitingShare {
     credentials: Credentials,
     own_endpoint: EndpointId,
     display_endpoint: EndpointId,
     code: PairingCode,
     nonce_t: [u8; NONCE_BYTES],
+    kem: KemSecret,
+    encapsulation_key: Box<[u8; KEM_PUBLIC_BYTES]>,
 }
 
 /// The typing side after sending Reply, waiting for Confirm.
@@ -618,10 +708,20 @@ impl TypeAwaitingConfirm {
 }
 
 #[cfg(test)]
+impl TypeAwaitingShare {
+    /// Registers the run's X-Wing key seed with the freed-memory watch.
+    pub(crate) fn watch_secrets(&self) {
+        crate::heap_watch::register(self.kem.as_seed());
+    }
+}
+
+#[cfg(test)]
 impl DisplayAwaitingReply {
-    /// Registers the run's secret scalar with the freed-memory watch.
+    /// Registers the run's secret scalar and X-Wing shared secret with the
+    /// freed-memory watch.
     pub(crate) fn watch_secrets(&self) {
         self.cpace.watch_secrets();
+        crate::heap_watch::register(self.shared.as_bytes());
     }
 }
 
@@ -633,24 +733,31 @@ pub(crate) fn type_hello(
     code: PairingCode,
 ) -> Result<(TypeAwaitingShare, Vec<u8>), RunFailure> {
     let nonce_t = random_nonce()?;
-    let mut hello = vec![
+    let kem = KemSecret::generate().map_err(|_| RunFailure::Random)?;
+    let encapsulation_key = Box::new(kem.public_key().to_bytes());
+    let mut hello = Vec::with_capacity(HELLO_BYTES);
+    hello.extend_from_slice(&[
         MessageType::Hello as u8,
         PROTOCOL_VERSION,
         credentials.kind().wire(),
-    ];
+    ]);
     hello.extend_from_slice(&nonce_t);
+    hello.extend_from_slice(encapsulation_key.as_slice());
     let state = TypeAwaitingShare {
         credentials,
         own_endpoint,
         display_endpoint,
         code,
         nonce_t,
+        kem,
+        encapsulation_key,
     };
     Ok((state, hello))
 }
 
-/// The typing side's response to Share: runs its half of `CPace` and returns
-/// the Reply, carrying its share and its confirmation tag.
+/// The typing side's response to Share: decapsulates the X-Wing ciphertext,
+/// runs its half of `CPace` and returns the Reply, carrying its share and
+/// its confirmation tag.
 pub(crate) fn type_reply(
     state: TypeAwaitingShare,
     share_message: &[u8],
@@ -661,12 +768,20 @@ pub(crate) fn type_reply(
         display_endpoint,
         code,
         nonce_t,
+        kem,
+        encapsulation_key,
     } = state;
     let mut reader = Reader::new(share_message);
     reader.expect_type(MessageType::Share)?;
     let nonce_d = reader.array::<NONCE_BYTES>()?;
     let display_share = reader.array::<SHARE_BYTES>()?;
+    let ciphertext = Box::new(reader.array::<KEM_CIPHERTEXT_BYTES>()?);
     reader.finish()?;
+
+    // Never fails: a ciphertext that wasn't made for this key gives an
+    // unrelated secret, and the tags then fail.
+    let shared = pairing_kem::decapsulate(&kem, &ciphertext);
+    drop(kem);
 
     let kind = credentials.kind();
     let ci = channel_identifier(kind, &display_endpoint, &own_endpoint);
@@ -677,15 +792,21 @@ pub(crate) fn type_reply(
     let isk = cpace
         .finish(
             CpaceRole::Responder,
-            NO_ASSOCIATED_DATA,
+            encapsulation_key.as_slice(),
             &display_share,
-            NO_ASSOCIATED_DATA,
+            ciphertext.as_slice(),
         )
         .map_err(|_| RunFailure::InvalidShare)?;
+    let isk = hybrid_isk(&isk, &shared);
     let mac_key = confirmation_key(&sid, &isk);
-    let tag = confirmation_tag(mac_key.as_bytes(), &typing_share);
+    let tag = confirmation_tag(
+        mac_key.as_bytes(),
+        &typing_share,
+        encapsulation_key.as_slice(),
+    );
 
-    let mut reply = vec![MessageType::Reply as u8];
+    let mut reply = Vec::with_capacity(REPLY_BYTES);
+    reply.push(MessageType::Reply as u8);
     reply.extend_from_slice(&typing_share);
     reply.extend_from_slice(&tag);
     let next = TypeAwaitingConfirm {
@@ -699,6 +820,8 @@ pub(crate) fn type_reply(
             sid,
             display_share,
             typing_share,
+            encapsulation_key,
+            ciphertext,
         },
     };
     Ok((next, reply))
@@ -717,6 +840,7 @@ fn type_confirmed(
     verify_confirmation(
         state.mac_key.as_bytes(),
         &state.transcript.display_share,
+        state.transcript.ciphertext.as_slice(),
         &tag,
     )?;
     let session = VerifiedSession::new(
@@ -765,6 +889,10 @@ pub(crate) fn type_finish(
 pub(crate) struct Hello {
     kind: PairingKind,
     nonce_t: [u8; NONCE_BYTES],
+    encapsulation_key: KemPublic,
+    /// The key's bytes as they arrived: what the transcript binds, so the
+    /// two sides agree on them whatever `KemPublic` would re-encode.
+    encapsulation_key_bytes: Box<[u8; KEM_PUBLIC_BYTES]>,
 }
 
 /// Why a Hello was turned away before any run started.
@@ -782,20 +910,38 @@ pub(crate) fn parse_hello(
     reader
         .expect_type(MessageType::Hello)
         .map_err(|_| HelloRejection::Malformed)?;
+    // The version comes first and decides how the rest reads: a Hello of
+    // another version is refused before any more of it is parsed.
     let version = reader.byte().map_err(|_| HelloRejection::Malformed)?;
+    if version != PROTOCOL_VERSION {
+        return Err(HelloRejection::Unsupported);
+    }
     let kind_byte = reader.byte().map_err(|_| HelloRejection::Malformed)?;
     let nonce_t = reader
         .array::<NONCE_BYTES>()
         .map_err(|_| HelloRejection::Malformed)?;
+    let encapsulation_key_bytes = Box::new(
+        reader
+            .array::<KEM_PUBLIC_BYTES>()
+            .map_err(|_| HelloRejection::Malformed)?,
+    );
     reader.finish().map_err(|_| HelloRejection::Malformed)?;
     let kind = PairingKind::from_wire(kind_byte).ok_or(HelloRejection::Malformed)?;
-    if version != PROTOCOL_VERSION || kind != expected_kind {
+    if kind != expected_kind {
         return Err(HelloRejection::Unsupported);
     }
-    Ok(Hello { kind, nonce_t })
+    let encapsulation_key =
+        KemPublic::from_bytes(&encapsulation_key_bytes).map_err(|_| HelloRejection::Malformed)?;
+    Ok(Hello {
+        kind,
+        nonce_t,
+        encapsulation_key,
+        encapsulation_key_bytes,
+    })
 }
 
-/// The displaying side after sending Share, waiting for Reply.
+/// The displaying side after sending Share, waiting for Reply. Holds the
+/// X-Wing shared secret, wiped when the run moves on or is dropped.
 pub(crate) struct DisplayAwaitingReply {
     credentials: Credentials,
     typing_endpoint: EndpointId,
@@ -803,10 +949,14 @@ pub(crate) struct DisplayAwaitingReply {
     ci: Vec<u8>,
     sid: Vec<u8>,
     kind: PairingKind,
+    shared: Secret<KEM_SHARED_SECRET_BYTES>,
+    encapsulation_key: Box<[u8; KEM_PUBLIC_BYTES]>,
+    ciphertext: Box<[u8; KEM_CIPHERTEXT_BYTES]>,
 }
 
-/// The displaying side's answer to an accepted Hello: starts `CPace` with the
-/// code and returns the Share.
+/// The displaying side's answer to an accepted Hello: encapsulates to the
+/// typing side's X-Wing key, starts `CPace` with the code and returns the
+/// Share.
 pub(crate) fn display_share(
     credentials: Credentials,
     own_endpoint: EndpointId,
@@ -815,13 +965,18 @@ pub(crate) fn display_share(
     code: &PairingCode,
 ) -> Result<(DisplayAwaitingReply, Vec<u8>), RunFailure> {
     let nonce_d = random_nonce()?;
+    let (ciphertext, shared) =
+        pairing_kem::encapsulate(&hello.encapsulation_key).map_err(|_| RunFailure::Random)?;
+    let ciphertext = Box::new(ciphertext);
     let ci = channel_identifier(hello.kind, &own_endpoint, &typing_endpoint);
     let sid = session_id(&hello.nonce_t, &nonce_d);
     let cpace = CpaceParty::start(code.prs(), &ci, &sid).map_err(|_| RunFailure::Random)?;
 
-    let mut share = vec![MessageType::Share as u8];
+    let mut share = Vec::with_capacity(SHARE_MESSAGE_BYTES);
+    share.push(MessageType::Share as u8);
     share.extend_from_slice(&nonce_d);
     share.extend_from_slice(cpace.share());
+    share.extend_from_slice(ciphertext.as_slice());
     let state = DisplayAwaitingReply {
         credentials,
         typing_endpoint,
@@ -829,6 +984,9 @@ pub(crate) fn display_share(
         ci,
         sid,
         kind: hello.kind,
+        shared: Secret::copy_of(&shared),
+        encapsulation_key: hello.encapsulation_key_bytes.clone(),
+        ciphertext,
     };
     Ok((state, share))
 }
@@ -851,16 +1009,27 @@ pub(crate) fn display_finish(
         .cpace
         .finish(
             CpaceRole::Initiator,
-            NO_ASSOCIATED_DATA,
+            state.ciphertext.as_slice(),
             &typing_share,
-            NO_ASSOCIATED_DATA,
+            state.encapsulation_key.as_slice(),
         )
         .map_err(|_| RunFailure::InvalidShare)?;
+    let isk = hybrid_isk(&isk, state.shared.as_bytes());
     let mac_key = confirmation_key(&state.sid, &isk);
-    verify_confirmation(mac_key.as_bytes(), &typing_share, &typing_tag)?;
+    verify_confirmation(
+        mac_key.as_bytes(),
+        &typing_share,
+        state.encapsulation_key.as_slice(),
+        &typing_tag,
+    )?;
 
-    let mut confirm = vec![MessageType::Confirm as u8];
-    confirm.extend_from_slice(&confirmation_tag(mac_key.as_bytes(), &display_share));
+    let mut confirm = Vec::with_capacity(CONFIRM_BYTES);
+    confirm.push(MessageType::Confirm as u8);
+    confirm.extend_from_slice(&confirmation_tag(
+        mac_key.as_bytes(),
+        &display_share,
+        state.ciphertext.as_slice(),
+    ));
     let session = VerifiedSession::new(
         SessionRole::Displaying,
         state.kind,
@@ -872,6 +1041,8 @@ pub(crate) fn display_finish(
         sid: state.sid,
         display_share,
         typing_share,
+        encapsulation_key: state.encapsulation_key,
+        ciphertext: state.ciphertext,
     };
     let step = match state.credentials {
         Credentials::Device => DisplayingStep::Verified(session),
@@ -892,6 +1063,8 @@ pub(crate) fn display_finish(
 mod tests {
     use super::*;
     use crate::FrameKind;
+    use crate::hybrid::X25519_PUBLIC_BYTES;
+    use sha2::Sha256;
 
     const DISPLAY: EndpointId = [0xd1; 32];
     const TYPING: EndpointId = [0x71; 32];
@@ -1022,6 +1195,8 @@ mod tests {
             sid: transcript.sid.clone(),
             display_share: transcript.display_share,
             typing_share: transcript.typing_share,
+            encapsulation_key: transcript.encapsulation_key.clone(),
+            ciphertext: transcript.ciphertext.clone(),
         }
     }
 
@@ -1103,6 +1278,15 @@ mod tests {
             parse_hello(&newer, PairingKind::Device),
             Err(HelloRejection::Unsupported)
         ));
+        // Version 1's Hello (no encapsulation key) is another version, not
+        // a short version-2 one: refused as unsupported, never read.
+        let mut version_one =
+            hello[..TYPE_BYTES + VERSION_BYTES + KIND_BYTES + NONCE_BYTES].to_vec();
+        version_one[1] = 1;
+        assert!(matches!(
+            parse_hello(&version_one, PairingKind::Device),
+            Err(HelloRejection::Unsupported)
+        ));
         assert!(matches!(
             parse_hello(&hello[..5], PairingKind::Device),
             Err(HelloRejection::Malformed)
@@ -1150,11 +1334,11 @@ mod tests {
     #[test]
     fn a_key_set_signed_for_another_exchange_is_refused() {
         // The signature covers this exchange's channel identifier, session
-        // id and both shares. A key set signed against a transcript that
-        // differs in any one of them is refused, though it arrives inside
-        // the right session.
+        // id, both shares, the encapsulation key and the ciphertext. A key
+        // set signed against a transcript that differs in any one of them
+        // is refused, though it arrives inside the right session.
         let (a, b) = two_accounts();
-        let alterations: [(&str, Alteration); 4] = [
+        let alterations: [(&str, Alteration); 6] = [
             ("channel identifier", |transcript| transcript.ci[0] ^= 1),
             ("session id", |transcript| transcript.sid[0] ^= 1),
             ("displaying side's share", |transcript| {
@@ -1163,6 +1347,10 @@ mod tests {
             ("typing side's share", |transcript| {
                 transcript.typing_share[0] ^= 1;
             }),
+            ("encapsulation key", |transcript| {
+                transcript.encapsulation_key[0] ^= 1;
+            }),
+            ("ciphertext", |transcript| transcript.ciphertext[0] ^= 1),
         ];
         for (what, alter) in alterations {
             let (display, mut typing) = person_exchanges(person(&b, None), person(&a, None));
@@ -1335,6 +1523,8 @@ mod tests {
             sid: session_id(&[1; NONCE_BYTES], &[2; NONCE_BYTES]),
             display_share: [3; SHARE_BYTES],
             typing_share: [4; SHARE_BYTES],
+            encapsulation_key: Box::new([5; KEM_PUBLIC_BYTES]),
+            ciphertext: Box::new([6; KEM_CIPHERTEXT_BYTES]),
         };
         let keys = a.public_keys();
         let signature = sign_person_keys(&a, SessionRole::Typing, &transcript, &keys);
@@ -1433,7 +1623,7 @@ mod tests {
             let hello = parse_hello(&hello, credentials.kind()).unwrap();
             let (_, mut share) =
                 display_share(credentials.clone(), DISPLAY, TYPING, &hello, &code).unwrap();
-            assert_eq!(share.len(), 1 + NONCE_BYTES + SHARE_BYTES);
+            assert_eq!(share.len(), SHARE_MESSAGE_BYTES);
             share.push(0);
             assert_eq!(
                 type_reply(t1, &share).err(),
@@ -1497,6 +1687,159 @@ mod tests {
         assert_eq!(
             type_finish(t2, &confirm).err(),
             Some(RunFailure::ConfirmationFailed)
+        );
+    }
+
+    /// Where the encapsulation key starts in a Hello, and the ciphertext in
+    /// a Share.
+    const HELLO_KEY_AT: usize = TYPE_BYTES + VERSION_BYTES + KIND_BYTES + NONCE_BYTES;
+    const SHARE_CIPHERTEXT_AT: usize = TYPE_BYTES + NONCE_BYTES + SHARE_BYTES;
+    /// Where the X25519 half starts in an X-Wing encapsulation key.
+    const X25519_HALF_AT: usize = KEM_PUBLIC_BYTES - X25519_PUBLIC_BYTES;
+    /// The length of ML-KEM's matrix seed ρ, at the end of its key.
+    const MLKEM_RHO_BYTES: usize = 32;
+    /// The first two bytes of an ML-KEM key whose first coefficient (the
+    /// low twelve bits) is 4095, above the modulus 3329.
+    const UNREDUCED_COEFFICIENT: [u8; 2] = [0xff, 0xff];
+    /// Where the ML-KEM key's matrix seed ρ starts in an X-Wing
+    /// encapsulation key: its last 32 bytes before the X25519 half. No
+    /// check covers ρ, so a changed one is still a usable key (a changed
+    /// X25519 half almost never is).
+    const MLKEM_RHO_AT: usize = X25519_HALF_AT - MLKEM_RHO_BYTES;
+
+    #[test]
+    fn every_exchange_message_is_its_stated_length_and_within_the_cap() {
+        for credentials in [Credentials::Device, person(&two_accounts().0, None)] {
+            let code = PairingCode::generate().unwrap();
+            let (t1, hello) =
+                type_hello(credentials.clone(), TYPING, DISPLAY, code.clone()).unwrap();
+            let parsed = parse_hello(&hello, credentials.kind()).unwrap();
+            let (d1, share) =
+                display_share(credentials.clone(), DISPLAY, TYPING, &parsed, &code).unwrap();
+            let (t2, reply) = type_reply(t1, &share).unwrap();
+            let (display, confirm) = display_finish(d1, &reply).unwrap();
+            assert_eq!(hello.len(), HELLO_BYTES);
+            assert_eq!(share.len(), SHARE_MESSAGE_BYTES);
+            assert_eq!(reply.len(), REPLY_BYTES);
+            assert_eq!(confirm.len(), CONFIRM_BYTES);
+            for message in [&hello, &share, &reply, &confirm] {
+                assert!(message.len() <= MAX_EXCHANGE_MESSAGE_BYTES);
+            }
+            assert!(encode_refuse(RefuseReason::RunFailed).len() <= MAX_EXCHANGE_MESSAGE_BYTES);
+            // A Person pairing's key sets travel before the transport
+            // allows session-sized frames: both must fit the cap too.
+            if let (
+                DisplayingStep::AwaitingPeerKeys(display),
+                TypingStep::AwaitingPeerKeys { own_keys, .. },
+            ) = (display, type_finish(t2, &confirm).unwrap())
+            {
+                assert!(own_keys.len() <= MAX_EXCHANGE_MESSAGE_BYTES);
+                let (_, display_keys) = display.finish(&own_keys).unwrap();
+                assert!(display_keys.len() <= MAX_EXCHANGE_MESSAGE_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hello_whose_encapsulation_key_is_not_usable_is_malformed() {
+        let code = PairingCode::generate().unwrap();
+        let (_, hello) = type_hello(Credentials::Device, TYPING, DISPLAY, code).unwrap();
+        // ML-KEM's check: the first coefficient (the low twelve bits of the
+        // first two bytes) at 4095, above the modulus.
+        let mut unreduced = hello.clone();
+        unreduced[HELLO_KEY_AT..HELLO_KEY_AT + UNREDUCED_COEFFICIENT.len()]
+            .copy_from_slice(&UNREDUCED_COEFFICIENT);
+        // The X25519 half all zeros: a point of small order.
+        let mut small_order = hello.clone();
+        small_order[HELLO_KEY_AT + X25519_HALF_AT..].fill(0);
+        for bad in [unreduced, small_order] {
+            assert!(matches!(
+                parse_hello(&bad, PairingKind::Device),
+                Err(HelloRejection::Malformed)
+            ));
+        }
+        // A Hello one byte short of its key, or one byte over.
+        assert!(matches!(
+            parse_hello(&hello[..HELLO_BYTES - 1], PairingKind::Device),
+            Err(HelloRejection::Malformed)
+        ));
+        let mut long = hello.clone();
+        long.push(0);
+        assert!(matches!(
+            parse_hello(&long, PairingKind::Device),
+            Err(HelloRejection::Malformed)
+        ));
+        assert!(parse_hello(&hello, PairingKind::Device).is_ok());
+    }
+
+    #[test]
+    fn a_changed_encapsulation_key_or_ciphertext_fails_the_run_at_the_confirmation() {
+        // Still well-formed, so the run goes ahead; the two sides then hold
+        // different ISK′s and the displaying side refuses the typing side's
+        // tag, as for a wrong code.
+        for credentials in [Credentials::Device, person(&two_accounts().0, None)] {
+            let code = PairingCode::generate().unwrap();
+
+            // ek_T: a bit of the ML-KEM key's seed ρ.
+            let (t1, mut hello) =
+                type_hello(credentials.clone(), TYPING, DISPLAY, code.clone()).unwrap();
+            hello[HELLO_KEY_AT + MLKEM_RHO_AT] ^= 1;
+            let parsed = parse_hello(&hello, credentials.kind()).expect("still a usable key");
+            let (d1, share) =
+                display_share(credentials.clone(), DISPLAY, TYPING, &parsed, &code).unwrap();
+            let (_, reply) = type_reply(t1, &share).unwrap();
+            assert_eq!(
+                display_finish(d1, &reply).err(),
+                Some(RunFailure::ConfirmationFailed)
+            );
+
+            // ct_D: a bit of the ciphertext (decapsulation never fails).
+            let (t1, hello) =
+                type_hello(credentials.clone(), TYPING, DISPLAY, code.clone()).unwrap();
+            let parsed = parse_hello(&hello, credentials.kind()).unwrap();
+            let (d1, mut share) =
+                display_share(credentials.clone(), DISPLAY, TYPING, &parsed, &code).unwrap();
+            share[SHARE_CIPHERTEXT_AT] ^= 1;
+            let (_, reply) = type_reply(t1, &share).unwrap();
+            assert_eq!(
+                display_finish(d1, &reply).err(),
+                Some(RunFailure::ConfirmationFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_secret_is_folded_into_the_keys() {
+        // Same ISK, different X-Wing secret: different ISK′, so different
+        // confirmation and session keys.
+        let cpace = |prs: &[u8]| {
+            let display = CpaceParty::start(prs, b"ci", b"sid").unwrap();
+            let typing = CpaceParty::start(prs, b"ci", b"sid").unwrap();
+            let typing_share = *typing.share();
+            display
+                .finish(CpaceRole::Initiator, b"ad", &typing_share, b"ad")
+                .unwrap()
+        };
+        let isk = cpace(b"123456");
+        let one = hybrid_isk(&isk, &[1; KEM_SHARED_SECRET_BYTES]);
+        let two = hybrid_isk(&isk, &[2; KEM_SHARED_SECRET_BYTES]);
+        assert_ne!(one.as_bytes(), two.as_bytes());
+        assert_ne!(one.as_bytes(), isk.as_bytes());
+        // RFC 5869 by another implementation.
+        let mut theirs = [0u8; ISK_BYTES];
+        hkdf::Hkdf::<Sha512>::new(Some(isk.as_bytes()), &[1; KEM_SHARED_SECRET_BYTES])
+            .expand(HYBRID_ISK_LABEL, &mut theirs)
+            .unwrap();
+        assert_eq!(one.as_bytes(), &theirs);
+    }
+
+    #[test]
+    fn the_fold_label_names_the_protocol_version() {
+        let version = format!(" v{PROTOCOL_VERSION} ");
+        assert!(
+            HYBRID_ISK_LABEL
+                .windows(version.len())
+                .any(|w| w == version.as_bytes())
         );
     }
 
@@ -1672,9 +2015,11 @@ mod tests {
             let (t2, reply) = type_reply(t1, &share).unwrap();
             let (display, confirm) = display_finish(d1, &reply).unwrap();
             let typing = type_finish(t2, &confirm).unwrap();
+            // The Hello and the Share carry the X-Wing key and ciphertext
+            // (over a kilobyte each), so they are pinned by their SHA-256.
             let mut messages = vec![
-                ("hello", hex(&hello)),
-                ("share", hex(&share)),
+                ("hello sha-256", hex(&Sha256::digest(&hello))),
+                ("share sha-256", hex(&Sha256::digest(&share))),
                 ("reply", hex(&reply)),
                 ("confirm", hex(&confirm)),
             ];
@@ -1720,115 +2065,72 @@ mod tests {
 
     /// Known answers for one device run and one Person run, from the
     /// scripted random stream. They pin every label, field order and
-    /// derivation in this module (CI, sid, the Person-key signature, the
-    /// confirmation key and tags, the session keys and the frame format):
+    /// derivation in this module (CI, sid, the X-Wing exchange and ISK′, the
+    /// Person-key signature, the confirmation key and tags, the session keys
+    /// and the frame format):
     /// an accidental change to any of them shows up here, and a second
     /// implementation has something to check itself against.
     ///
     /// They are this implementation's own output, not an outside
     /// authority's: they guard against drift, they don't prove the design.
     const DEVICE_KNOWN_ANSWERS: &[(&str, &str)] = &[
-        ("hello", "01010117f54ab5ba19e4d3207ddd237571a235"),
         (
-            "share",
-            concat!(
-                "0263bbd7c6b7f596400de1c9a078dcb0e0e0ef2abbc41280db223ce067c9661e",
-                "057ef795d0bdc8b6371fc372a251e6b55c",
-            ),
+            "hello sha-256",
+            "f9f544c351ec4d2ea3e87321de29a35bc73fc666bbdee8326b159b8f663407a5",
+        ),
+        (
+            "share sha-256",
+            "8b0e0e9ee19aa1ddd19be4ba49476a1d9f66bb7621c4067c31ab67a09b9b0137",
         ),
         (
             "reply",
-            concat!(
-                "03c616328d2545b53229fe74cd0dab804cd97aaa1bd1e623eb37d560bf426435",
-                "3b50d044a1b97cc8949fd99358e006917bc616f0c271ab84edea2e63a47e6aba",
-                "df0b744021b1975999afeb755ea7c8f589706d15ad85f931ea0f95df062f0854",
-                "c3",
-            ),
+            "03967e582af09aa87cc077e97302816b956d63b18123c33b0fe19b361a12ba8762dbb85f0a9ba608ab92276b1cf8d056bd36a4975a118689730404fbf49526eace36ac8ad2453e0213f7f3b7201fa1a9695b652b68c5f446ddbc09aaa9660301b2",
         ),
         (
             "confirm",
-            concat!(
-                "048e60fb927781c318c7ea1bcf2ae67ec51d24b387571e85e64f2e7270d5e8a6",
-                "65641ee9a8f3252f4ee03668c5a454b339fe010e567978a770283fd1d2b041eb",
-                "00",
-            ),
+            "0442f7bcca4f07b7ca02b77f59dc81faebfd241c111e5f9f6d70b5914db16c2dea50e7c7da52f583ccfa2917e6176308ffd4ac06b836c0cf422df9ba3ec7cf97d5",
         ),
         (
             "frame type to display",
-            concat!(
-                "060000000000000000d70c560120b05e12c5965f69a4bae84f9a1af44d1370b2",
-                "2504aa173f06990e330e68ef21a4",
-            ),
+            "060000000000000000e494c903b4cb7c32957176d4470496279f2afb314573d8a3f648a14adb482ef98b091ce053",
         ),
         (
             "frame display to type",
-            concat!(
-                "06000000000000000062f81280a448dd69d480099b3e11ce6ee7a01d12424268",
-                "0a018020d5cf164436203f77f7613bb561b9",
-            ),
+            "06000000000000000041ca6183a86c88869abfd666a56d80e5ae634d4869cb2119228e3e2abc7dcbea71dd37d5c4075a93a4",
         ),
     ];
     const PERSON_KNOWN_ANSWERS: &[(&str, &str)] = &[
-        ("hello", "0101027a5db4edaa4e7cedf936c74c58006736"),
         (
-            "share",
-            concat!(
-                "02b4a40434959d771e0dda939f975acf150e22b4926f3c9f622be2762611da30",
-                "4ba47aee98b375d7620af869291817d864",
-            ),
+            "hello sha-256",
+            "1009afa9a3b55039395deee32c0bd1f198bd4c10fcc8fc3c63f404f31e7886fe",
+        ),
+        (
+            "share sha-256",
+            "38824e92a72d024bec5b4b60d0bc43d11d3bdd67bb66449d2fcff732152f2d88",
         ),
         (
             "reply",
-            concat!(
-                "03a4421f7f861a6897f2d38f965d18108802c2211d96b109a0d3b552c3d0162e",
-                "22be382f46f20c6b66c645fee854ea06cabdd7d3d59a1eebdfe5b2399bb7b0cf",
-                "fe0cdcd09106e1c2298290e10d61edb347f3fb151d96bc7f41aa8562ce59a703",
-                "5b",
-            ),
+            "0344c856a4aa87a6b0f8c66856cf7fbf4835b41063b9b2f65ec19bfb61e9f255397af95a33de49a1c7fa82715cb31eb61a20172242feb98f674a4d3ac4e967f8fc00a064600a911dde171c68ec1a68be1a5c5ef5c0b8e08266c2a675f8a7663c72",
         ),
         (
             "confirm",
-            concat!(
-                "0400154a4ecc8f7fbea05eff03382e7e8acf0ad3a14f276f6c2f64e23d8658a2",
-                "aed8ce64995caf53fc953ce05c349725e9f1e56d706a0f0fa57b15f74a1ad3b4",
-                "ae",
-            ),
+            "04fa1fdabce21e89b9c12ec85f0b26c898a5fa765a3ee91dc5fbc8edb8a7a9bc5f981db279abfb4b92214b55037dc8b6cad915841ef7765311a7f8039678107465",
         ),
         (
             "key set type to display",
-            concat!(
-                "060000000000000000d18f41e3cc17650157cf13e42aa41fafdb9886a392d7a0",
-                "1ea2c5dbd4bc71ab21c694a11c8d3921763be605f9362ee151111f3262727243",
-                "6a4e270c8f0eedb3182e59becf998946b091330d88374453637d94ebdc5fe8c2",
-                "c224b58659037865528fd6e96d7d3986b9c3f6b57a17bb6889cc4cac387b186f",
-                "01cfb20f67daa1a4a886578a8b0cf18ae57f25294525b5e2aeed34122209a886",
-                "370f70314654637b1b1dce160c15780f00bf775d113cf08a0c3e93ae2954",
-            ),
+            "0600000000000000005ed35cc983ced29712ebc74dff78c44dc6da657f9059a9a4de11c95f838103dd9764dcda99511caa2a728916b91cfb7000de61a5376a2b167e9beed161ac9465bc749929dcbfd1fb46ab647d21559c37c1fac8cf1de233bcd03b03909391c1387ed0a8dfed2d6551c2271c1bf02a6d54d5d87d66032115e37d821716028b940283f8a98cd6cb70510efab88c867ae07cb20382a9ce9a30b6bebab60cccc2af7857bfaadfe42d008bb6f6cfea370bd0b625cc9bafd8",
         ),
         (
             "key set display to type",
-            concat!(
-                "060000000000000000bce619d143cab3c141d8813d4fcc0109b08ad089670fc9",
-                "f8cc38c27d9a3d26f76063d4a54b717836f7c9bccc243c4a943c4b19dad34436",
-                "33dc56d53966204bd01a4a2bb94b08a8b967e862d3c30f371b148afb4331c622",
-                "e149da9f9901444981efcf17b0255055f580b98ffbf70d23b5a0e2e11c9cdaf5",
-                "ab7b1ee62f7edcb6007ddded78de69dfa73bb5fd0846863545897000af67bebd",
-                "f2f35593057f3f777cfe47366fafbbecb7af0af667b6b8489b34e94bbb83",
-            ),
+            "06000000000000000046192d471fe2bca2a5708c361a5275a3b5455ad39037d2b84508850fd59c958eddf915cf9416998db83a522b8cf5f616703f65934bb4009362b7db67863e7162428e78446fc8f3c8cb73021d70847a4b6492eba6648323c580e281aaef0da4d254c84e831b4333e269b13503b3d2292759d9895fd353e9d14c8af8add293d9f36ea39cc806f29014385e1dce81c6d27d0f4e723ad84513f1938a2da3d723f72d2788c0a20553a66dcb5cc4b22abbdf187e8827eaba",
         ),
         (
             "frame type to display",
-            concat!(
-                "060000000000000001855162f530c55e6871c014d600781928f447ed36ce0c48",
-                "92bf163031dee09112ae6085cb19",
-            ),
+            "0600000000000000012696bb19caa3165b2cfa1b911c07ddee75c41b3e06559878b8c75f17405ed65c7c4a3d573a",
         ),
         (
             "frame display to type",
-            concat!(
-                "060000000000000001ae7f1f9b476129020ae4aff602d5953740af34b9717561",
-                "a43d05e13f8524782a318cac713c26d39873",
-            ),
+            "0600000000000000018b45f898690410015fbfe1bb43a14c01c42eb73dadc3ed11908f9c86bf71d09095c189156d9a46027a",
         ),
     ];
 

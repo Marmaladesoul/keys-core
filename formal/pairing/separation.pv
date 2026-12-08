@@ -24,5 +24,6 @@ query c1: code, c2: code, p1: bitstring, p2: bitstring,
   event(TypeKeys(c1, p1, k, j1)) && event(TypeKeys(c2, p2, j2, k)) ==> false.
 
 process
+  KemBroken |
   new shut: channel;
   World(net, net, shut, net)

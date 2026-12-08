@@ -2287,6 +2287,10 @@ mod tests {
             drop(code);
 
             let hello = typing.submit_code(typed).unwrap();
+            let TypeState::AwaitingShare { run, .. } = &typing.state else {
+                panic!("the Hello is out");
+            };
+            run.watch_secrets();
             let share = display.handle(TYPING, &hello).unwrap();
             let DisplayState::Running {
                 run: DisplayRun::AwaitingReply(run),

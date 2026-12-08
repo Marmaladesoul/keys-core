@@ -17,7 +17,7 @@ pub const KEM_SECRET_BYTES: usize = 32;
 /// public key.
 pub const KEM_PUBLIC_BYTES: usize = 1216;
 /// The X25519 public key at the end of an X-Wing public key.
-const X25519_PUBLIC_BYTES: usize = 32;
+pub const X25519_PUBLIC_BYTES: usize = 32;
 /// An X-Wing ciphertext: the ML-KEM-768 ciphertext, then the X25519
 /// ephemeral public key.
 pub const KEM_CIPHERTEXT_BYTES: usize = 1120;

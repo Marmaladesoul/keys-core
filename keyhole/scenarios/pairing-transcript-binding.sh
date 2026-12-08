@@ -13,6 +13,11 @@
 #      of a Share or a Reply. A tampered confirm leaves the displaying side
 #      holding a session the typer doesn't have; it reports "verified,
 #      awaiting peer" and its session refuses to send.
+#   2a. The X-Wing encapsulation folded into the exchange is bound the same
+#      way: the typing side's encapsulation key (in the Hello) or the
+#      displaying side's ciphertext (in the Share), altered on the wire,
+#      fails the run at the displaying side's check of the typing side's
+#      tag, exactly as a wrong code does, and burns the code.
 #   3. Person pairing: each side ends up holding exactly the other's account
 #      identity, recovery and encryption public keys, signed for this run.
 #      They travel inside the verified session, after both confirmations:
@@ -75,8 +80,30 @@ for kind in device person; do
     expect "result: verified"
 done
 
-# What the exchange's four messages weigh, for a device pairing...
-EXCHANGE_LENGTHS="wire: exchange-lengths hello=19 share=49 reply=97 confirm=65"
+# The typing side's X-Wing encapsulation key is CPace's associated data on
+# its side (ADb) and the displaying side's ciphertext is the other side's
+# (ADa), so both are in the transcript the ISK is hashed over, and the
+# shared secret is folded into every key derived from the ISK. Either one
+# altered on the wire gives the two sides different keys: the displaying
+# side refuses the typing side's tag and the code is burnt. (A changed
+# encapsulation key that is still a usable key; an unusable one is refused
+# before any run, see pairing-adversarial.sh.)
+for kind in device person; do
+    sim --kind "$kind" --tamper hello-key
+    expect "wire: tampered hello encapsulation key"
+    expect "display: run-failed failure=confirmation-failed runs-left=2"
+    expect "result: verified"
+
+    sim --kind "$kind" --tamper share-ciphertext
+    expect "wire: tampered share ciphertext"
+    expect "display: run-failed failure=confirmation-failed runs-left=2"
+    expect "result: verified"
+done
+
+# What the exchange's four messages weigh, for a device pairing: the Hello
+# carries the 1,216-byte X-Wing encapsulation key, the Share the 1,120-byte
+# ciphertext...
+EXCHANGE_LENGTHS="wire: exchange-lengths hello=1235 share=1169 reply=97 confirm=65"
 sim --kind device
 expect "$EXCHANGE_LENGTHS"
 
@@ -146,4 +173,4 @@ expect "display: run-failed failure=unexpected-peer-identity runs-left=2"
 expect "display: dead-end failure=unexpected-peer-identity"
 expect "result: not-verified"
 
-echo "PASS: endpoints and messages are bound into the confirmed transcript; Person keys are signed over it and travel only inside the session"
+echo "PASS: endpoints, messages and the X-Wing encapsulation are bound into the confirmed transcript; Person keys are signed over it and travel only inside the session"

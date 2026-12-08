@@ -19,5 +19,6 @@ query c: code, c2: code, p: bitstring, i: pkey, r: pkey, e: pkey, k: aeadkey, j:
     ==> event(KeySetSent(c, p, roleType, i, r, e)) || (event(Lucky(c2)) && event(TrustedCode(i, c2))).
 
 process
+  KemBroken |
   new shut: channel;
   World(net, net, shut, shut)

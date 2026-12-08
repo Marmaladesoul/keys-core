@@ -38,5 +38,6 @@ query c: code, p: bitstring, i: pkey, r: pkey, e: pkey, k: aeadkey, j: aeadkey;
     ==> inj-event(KeySetSent(c, p, roleType, i, r, e)).
 
 process
+  KemBroken |
   new shut: channel;
   World(shut, net, shut, shut)

@@ -1,5 +1,8 @@
-(* What the key-set signature of protocol version 1 covers, besides its
+(* What the key-set signature of protocol version 2 covers, besides its
    label and the three public keys: the signer's role, CI (version, kind
-   and both endpoint ids in their roles), sid and both CPace shares. *)
-letfun keySetBinding(r: role, ci: bitstring, sessionId: bitstring, yD: G, yT: G) =
-  (r, ci, sessionId, yD, yT).
+   and both endpoint ids in their roles), sid, both CPace shares, the
+   typing side's X-Wing encapsulation key and the displaying side's
+   ciphertext. *)
+letfun keySetBinding(r: role, ci: bitstring, sessionId: bitstring, yD: G, yT: G,
+                     ek: bitstring, ct: bitstring) =
+  (r, ci, sessionId, yD, yT, ek, ct).

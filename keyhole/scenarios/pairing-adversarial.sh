@@ -11,8 +11,11 @@
 #   against. A third endpoint's forged refusal or Share changes nothing.
 #   The displaying side, mid-run, ignores a third endpoint's Reply and
 #   turns its Hello away as busy; the run in flight still verifies.
-# - A Hello the displaying side can't run (an unknown protocol version) is
-#   refused without a run: the code showing survives and still verifies.
+# - A Hello the displaying side can't run is refused without a run, and the
+#   code showing survives and still verifies: one of protocol version 1 (the
+#   exchange before X-Wing was folded in; nothing old is read), or one whose
+#   X-Wing encapsulation key fails the key check (an ML-KEM coefficient above
+#   the modulus, or an X25519 half of small order).
 # - Giving up on a run in flight counts as a failed run on that side.
 # - A Reply replayed from an earlier run fails the run it is replayed into,
 #   even though it was made with a right code. (A run burns its code, so the
@@ -81,11 +84,26 @@ expect "session: display-sends-first refused"
 refute "display: verified"
 expect "result: not-verified"
 
-# 7. A Hello of a version the sheet doesn't run, before the genuine one.
+# 7. A version-1 Hello, before the genuine one.
 sim --attack unusable-hello
 expect "display: unusable-hello no-run reason=unsupported"
 expect "display: code-kept yes"
 expect "result: verified"
 refute "display: showing reason=run-failed runs-left=2"
 
-echo "PASS: forged refusals, strangers, replays, burnt codes, out-of-turn messages, a lost Confirm and an unusable Hello gain nothing"
+# 8. A Hello whose encapsulation key is invalid: turned away before any run,
+#    so no share goes out and the code is not spent. The typer's next try,
+#    with the same code, verifies.
+for tamper in hello-key-invalid hello-key-small-order; do
+    sim --tamper "$tamper"
+    expect_re "wire: hello with an? (invalid|small-order) encapsulation key"
+    expect "display: no-run reason=unsupported"
+    expect "display: code-kept yes"
+    refute "display: showing reason=run-failed runs-left=2"
+    if grep -q '^display: run-failed' <<<"$OUT"; then
+        echo "FAIL: an invalid encapsulation key cost the displaying side a run:"; echo "$OUT"; exit 1
+    fi
+    expect "result: verified"
+done
+
+echo "PASS: forged refusals, strangers, replays, burnt codes, out-of-turn messages, a lost Confirm, a version-1 Hello and an invalid encapsulation key gain nothing"
