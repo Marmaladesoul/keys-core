@@ -19,12 +19,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 
 use keys_account::fleet::{FleetRecord, RekeyProof, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, sign_vault_head};
-use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{
     AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey, RecoverySecret,
@@ -32,10 +31,10 @@ use keys_pairing::{
 use keys_sync::{
     AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef,
     EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId,
-    NodeSecret, PersistenceTap, RekeyProofMessage, SyncActivity, SyncConfig, SyncHost,
-    SyncIdentityStore, SyncObserver, SyncService, Transport, TransportBinder, TransportError,
-    TransportEvent, Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey,
-    VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
+    NodeSecret, PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore,
+    SyncObserver, SyncService, Transport, TransportBinder, TransportError, TransportEvent,
+    Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider,
+    VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -193,13 +192,14 @@ impl Account {
     }
 
     /// The account's statement that `vault`'s epoch `epoch` syncs through
-    /// `doc`.
+    /// `doc`, under the keyfile whose key is [`index::KEYFILE_KEY`].
     pub fn vault_epoch(&self, vault: [u8; 16], doc: DocId, epoch: u64) -> VaultEpoch {
-        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch, None)
+        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch, &index::KEYFILE_KEY, None)
     }
 
-    /// As [`Account::vault_epoch`], carrying `moved_from`, the old
-    /// document's proof of the vault's move to `doc`.
+    /// The account's statement that `vault` moved to `doc` at `epoch`, under
+    /// the keyfile whose key is [`rekey::NEW_KEYFILE_KEY`], carrying
+    /// `moved_from`, the proof of the move under the old epoch's keyfile.
     pub fn moved_epoch(
         &self,
         vault: [u8; 16],
@@ -207,7 +207,14 @@ impl Account {
         epoch: u64,
         moved_from: Option<&RekeyProof>,
     ) -> VaultEpoch {
-        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch, moved_from)
+        VaultEpoch::sign(
+            &self.keys,
+            &vault,
+            &doc.0,
+            epoch,
+            &rekey::NEW_KEYFILE_KEY,
+            moved_from,
+        )
     }
 
     pub fn roster(&self, devices: &[&Arc<Device>]) -> Roster {
@@ -767,26 +774,6 @@ impl Transport for FakeTransport {
             .keys()
             .copied()
             .find(|d| hex_of(&d.0) == hex)
-    }
-
-    async fn prove_rekey(
-        &self,
-        doc: DocId,
-        message: RekeyProofMessage,
-    ) -> Result<[u8; SIGNATURE_BYTES], TransportError> {
-        self.up()?;
-        let net = lock(&self.net.0);
-        if !net
-            .nodes
-            .get(&self.node)
-            .is_some_and(|n| n.store.contains(&doc))
-        {
-            return Err(TransportError::DocMissing);
-        }
-        let n = (1..=net.next_doc)
-            .find(|n| made_doc(*n) == doc)
-            .expect("a stored document the network made");
-        Ok(doc_secret(n).sign(message.as_bytes()).to_bytes())
     }
 
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {
@@ -1527,7 +1514,7 @@ pub async fn devices_seen(peer: &Peer, count: usize) {
 /// `peer` writes `device`'s enrolment to the fleet document.
 pub async fn enrol(peer: &Peer, device: &Device) {
     peer.service
-        .write_fleet(FleetRecord::Enrolment(device.enrolment))
+        .write_fleet(FleetRecord::Enrolment(device.enrolment.clone()))
         .await
         .expect("enrolment written");
 }
