@@ -41,7 +41,7 @@
 
 use keys_pairing::DeviceVaultKey;
 
-use super::index::{is_current, keys_sealed_to};
+use super::index::{committed_sealers, is_current};
 use super::intent::SwitchIntent;
 use super::read::FleetView;
 use super::record::{DeviceId, FleetRecord, VaultId};
@@ -68,13 +68,14 @@ pub enum SwitchRefused {
     /// account doesn't index.
     #[error("the vault isn't indexed on the document this device holds it on")]
     NotIndexedHere,
-    /// Nothing sealed to this device at the vault's current epoch opens
-    /// here: it hasn't taken its part yet.
+    /// This device's own seal to itself at the vault's current epoch
+    /// doesn't open here as the key the account committed to: it hasn't
+    /// taken its part yet.
     #[error("this device isn't a member of the vault at its current epoch")]
     NotMemberHere,
-    /// A keyfile key sealed to this device at the vault's current epoch
-    /// differs from the one the vault opens with here.
-    #[error("a keyfile key sealed to this device differs")]
+    /// The keyfile key the vault opens with here isn't the one the account
+    /// committed to for the vault's current epoch.
+    #[error("the vault's keyfile key isn't the one the account committed to")]
     KeyfileDiffers,
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
@@ -117,7 +118,8 @@ pub fn plan_switch_on(
         .iter()
         .find(|device| device.enrolment.device_id() == *member)
         .ok_or(SwitchRefused::MemberNotCurrent)?
-        .enrolment;
+        .enrolment
+        .clone();
     let vault = view
         .vaults
         .iter()
@@ -125,11 +127,20 @@ pub fn plan_switch_on(
         .filter(|v| write_document(held.ticket) == Some(v.doc_id))
         .ok_or(SwitchRefused::NotIndexedHere)?;
     let binding = vault.binding();
-    let opened = keys_sealed_to(Some(vault), &view.devices, &binding, &me_id, vault_key);
-    if !opened.iter().any(|(sealer, _)| *sealer == me_id) {
+    let commitment = &vault.keyfile_commitment;
+    let sealers = committed_sealers(
+        Some(vault),
+        &view.devices,
+        &binding,
+        commitment,
+        &me_id,
+        vault_key,
+    );
+    if !sealers.contains(&me_id) {
         return Err(SwitchRefused::NotMemberHere);
     }
-    if opened.iter().any(|(_, key)| **key != *held.keyfile_key) {
+    // Sealing to another device only ever passes on the committed key.
+    if !binding.commits_to(held.keyfile_key, commitment) {
         return Err(SwitchRefused::KeyfileDiffers);
     }
     let sealed_already = vault
@@ -142,9 +153,9 @@ pub fn plan_switch_on(
         None
     } else {
         Some(Box::new(FleetRecord::VaultSecrets(VaultSecrets::seal(
-            me,
-            vault_key,
+            &me_id,
             &binding,
+            commitment,
             &member_enrolment,
             held.ticket,
             held.keyfile_key,

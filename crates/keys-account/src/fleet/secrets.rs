@@ -25,12 +25,14 @@
 //!
 //! **What an envelope is for is bound in** as HPKE's associated data: the
 //! vault, the epoch's document, the epoch, the sealer and the member, so an
-//! envelope opens only in the record it was sealed for, as written by the
-//! device that sealed it. The sealer is bound three ways: by HPKE's auth
-//! mode (its vault key), by its device id in the associated data, and by
-//! its signature over the record. The device id means an envelope copied
-//! into another device's record doesn't open there, even if that device's
-//! enrolment names the same vault key.
+//! envelope opens only in the record it was sealed for. The envelope is
+//! HPKE base mode, which names no sender: anyone holding a member's public
+//! keys can seal to it, and the sealer is only the record's signature. So
+//! **a keyfile key counts only if the account committed to it**: the
+//! epoch's account-signed commitment ([`VaultEpoch::commits_to`]). Opening
+//! drops a key that doesn't match it, and sealing refuses one, so a device
+//! whose sync keys leaked can't plant a keyfile key of its own on another
+//! member, and nobody can make honest members disagree.
 //!
 //! **The record names the epoch's document too**, so a reader counts it
 //! only for the epoch it was sealed for, even where two epochs of one
@@ -43,7 +45,9 @@
 
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::vault_seal::{
-    KEYFILE_KEY_BYTES, SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES, VaultSealError,
+    EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, SEALED_KEYFILE_KEY_BYTES,
+    SEALED_OVERHEAD_BYTES, VaultSealError, keyfile_commitment_matches, seal_keyfile_key,
+    seal_ticket,
 };
 use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
@@ -75,13 +79,14 @@ pub mod layout {
 
 /// A vault secrets record's length before its sealed ticket.
 const SECRETS_FIXED_BYTES: usize = layout::SEALED_TICKET_AT;
-/// The longest vault document ticket a member can be sealed: what fits in
-/// a statement beside the rest of the record (806 bytes). A ticket is the
-/// document's write secret and the relay and direct addresses of the
+/// The longest vault document ticket a member can be sealed. A ticket is
+/// the document's write secret and the relay and direct addresses of the
 /// device that shared it, so a device with many network interfaces can
 /// share one too long to seal, and sealing it is refused.
-pub const MAX_VAULT_TICKET_BYTES: usize =
-    MAX_PAYLOAD_BYTES - SECRETS_FIXED_BYTES - SEALED_OVERHEAD_BYTES;
+pub const MAX_VAULT_TICKET_BYTES: usize = 806;
+/// The longest vault secrets record.
+pub(crate) const MAX_SECRETS_BYTES: usize =
+    SECRETS_FIXED_BYTES + SEALED_OVERHEAD_BYTES + MAX_VAULT_TICKET_BYTES;
 
 /// Labels the associated data, so it reads as nothing else.
 const BINDING_LABEL: &[u8] = b"keys vault secrets binding";
@@ -96,6 +101,26 @@ pub struct EpochBinding {
     pub vault_id: VaultId,
     pub doc_id: [u8; DOC_ID_BYTES],
     pub epoch: u64,
+}
+
+impl EpochBinding {
+    /// Whether `keyfile_key` is the one `commitment` commits to here.
+    #[must_use]
+    pub fn commits_to(
+        &self,
+        keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+        commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
+    ) -> bool {
+        keyfile_commitment_matches(
+            keyfile_key,
+            &EpochPlace {
+                vault_id: &self.vault_id,
+                epoch: self.epoch,
+                doc_id: &self.doc_id,
+            },
+            commitment,
+        )
+    }
 }
 
 impl From<&VaultEpoch> for EpochBinding {
@@ -137,9 +162,10 @@ pub enum SealSecretsError {
     /// [`MAX_VAULT_TICKET_BYTES`] bytes.
     #[error("not a vault document ticket a member can be sealed")]
     Ticket,
-    /// The vault key isn't the one the sealer's enrolment names.
-    #[error("the vault key isn't the sealing device's enrolled one")]
-    SealerKey,
+    /// The keyfile key isn't the one the account committed to for the
+    /// epoch.
+    #[error("the keyfile key isn't the one the account committed to")]
+    NotCommitted,
     #[error(transparent)]
     Seal(#[from] VaultSealError),
 }
@@ -158,9 +184,10 @@ pub struct VaultSecrets {
 
 impl VaultSecrets {
     /// `epoch`'s secrets, the vault document's write ticket and the vault's
-    /// keyfile key, sealed by this device (enrolment `sealer`, vault key
-    /// `sealer_key`) for `member`. `epoch` is one the account signed, as a
-    /// fleet read gives it. The record opens only as written by `sealer`.
+    /// keyfile key, sealed by this device (`sealer`) for `member`. `epoch`
+    /// is one the account signed, as a fleet read gives it, with the
+    /// keyfile commitment it carries: a key it doesn't commit to is never
+    /// sealed.
     ///
     /// Sealing to a device gives it the vault. Seal only to a device the user
     /// chose, by its device id as the client knows it from outside the fleet,
@@ -170,13 +197,13 @@ impl VaultSecrets {
     ///
     /// # Errors
     /// [`SealSecretsError::Ticket`] if `ticket` isn't a document ticket that
-    /// fits, [`SealSecretsError::SealerKey`] if `sealer_key` isn't
-    /// `sealer`'s enrolled vault key, [`SealSecretsError::Seal`] if sealing
-    /// fails.
+    /// fits, [`SealSecretsError::NotCommitted`] if `epoch` doesn't commit to
+    /// `keyfile_key` (nothing is sealed), [`SealSecretsError::Seal`] if
+    /// sealing fails.
     pub fn seal(
-        sealer: &DeviceEnrolment,
-        sealer_key: &DeviceVaultKey,
+        sealer: &DeviceId,
         epoch: &EpochBinding,
+        commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
         member: &DeviceEnrolment,
         ticket: &[u8],
         keyfile_key: &[u8; KEYFILE_KEY_BYTES],
@@ -184,14 +211,14 @@ impl VaultSecrets {
         if !is_document_ticket(ticket, MAX_VAULT_TICKET_BYTES) {
             return Err(SealSecretsError::Ticket);
         }
-        if sealer_key.public_key() != sealer.device_keys().vault {
-            return Err(SealSecretsError::SealerKey);
+        if !epoch.commits_to(keyfile_key, commitment) {
+            return Err(SealSecretsError::NotCommitted);
         }
         let member_id = member.device_id();
         let keys = member.device_keys();
-        let aad = binding(epoch, &sealer.device_id(), &member_id);
-        let sealed_keyfile_key = sealer_key.seal_keyfile_key(&keys, &aad, keyfile_key)?;
-        let sealed_ticket = sealer_key.seal_ticket(&keys, &aad, ticket)?;
+        let aad = binding(epoch, sealer, &member_id);
+        let sealed_keyfile_key = seal_keyfile_key(keys, &aad, keyfile_key)?;
+        let sealed_ticket = seal_ticket(keys, &aad, ticket)?;
         Ok(Self {
             vault_id: epoch.vault_id,
             doc_id: epoch.doc_id,
@@ -203,46 +230,51 @@ impl VaultSecrets {
     }
 
     /// The vault document's write ticket, for this device, `me`, at
-    /// `epoch`, as sealed by `sealer`. `None` unless the record is for `me`
-    /// at exactly `epoch` and the ticket opens as sealed by `sealer`'s vault
-    /// key for exactly this.
+    /// `epoch`, from the record `sealer` signed. `None` unless the record is
+    /// for `me` at exactly `epoch` and the ticket opens for exactly this.
+    /// Anyone could have sealed it (base mode names no sender): the caller
+    /// takes only a ticket that writes the document the account signed.
     #[must_use]
     pub fn open_ticket(
         &self,
         me: &DeviceSyncKeys,
-        sealer: &DeviceEnrolment,
+        sealer: &DeviceId,
         epoch: &EpochBinding,
     ) -> Option<Zeroizing<Vec<u8>>> {
         let aad = self.binding_for(sealer, &me.signing_public_key(), epoch)?;
-        let ticket = me.open_ticket(&sealer.device_keys().vault, &aad, &self.sealed_ticket)?;
+        let ticket = me.open_ticket(&aad, &self.sealed_ticket)?;
         is_document_ticket(&ticket, MAX_VAULT_TICKET_BYTES).then_some(ticket)
     }
 
     /// The vault's keyfile key, for this device, `me` (its device id) with
-    /// vault key `my_key`, at `epoch`, as sealed by `sealer`. `None` unless
-    /// the record is for `me` at exactly `epoch` and the key opens as sealed
-    /// by `sealer`'s vault key for exactly this.
+    /// vault key `my_key`, at `epoch`, from the record `sealer` signed.
+    /// `None` unless the record is for `me` at exactly `epoch`, the key
+    /// opens for exactly this, and it is the key `commitment` (the epoch's,
+    /// as the account signed it) commits to.
     #[must_use]
     pub fn open_keyfile_key(
         &self,
         me: &DeviceId,
         my_key: &DeviceVaultKey,
-        sealer: &DeviceEnrolment,
+        sealer: &DeviceId,
         epoch: &EpochBinding,
+        commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
     ) -> Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>> {
         let aad = self.binding_for(sealer, me, epoch)?;
-        my_key.open_keyfile_key(&sealer.device_keys().vault, &aad, &self.sealed_keyfile_key)
+        my_key
+            .open_keyfile_key(&aad, &self.sealed_keyfile_key)
+            .filter(|key| epoch.commits_to(key, commitment))
     }
 
     /// The associated data to open with, as sealed by `sealer`, if this
     /// record is for `me` at exactly `epoch`.
     fn binding_for(
         &self,
-        sealer: &DeviceEnrolment,
+        sealer: &DeviceId,
         me: &DeviceId,
         epoch: &EpochBinding,
     ) -> Option<[u8; BINDING_BYTES]> {
-        (self.member == *me && self.is_at(epoch)).then(|| binding(epoch, &sealer.device_id(), me))
+        (self.member == *me && self.is_at(epoch)).then(|| binding(epoch, sealer, me))
     }
 
     /// Whether this record is for exactly `epoch`: its vault, document and
@@ -340,7 +372,5 @@ fn sealed_ticket_fits(sealed: &[u8]) -> bool {
         .contains(&sealed.len())
 }
 
-// The longest record fits in a statement, by construction of the bound.
-const _: () = assert!(
-    SECRETS_FIXED_BYTES + SEALED_OVERHEAD_BYTES + MAX_VAULT_TICKET_BYTES == MAX_PAYLOAD_BYTES
-);
+// The longest record fits in a statement.
+const _: () = assert!(MAX_SECRETS_BYTES <= MAX_PAYLOAD_BYTES);

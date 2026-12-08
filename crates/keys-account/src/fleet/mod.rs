@@ -67,20 +67,26 @@ pub use read::{
 };
 pub use record::{
     DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, RekeyProof,
-    RekeyProofMessage, Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
+    Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
 };
 pub use removal::{
-    CarriedOver, HeldVault, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
-    RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,
+    CarriedOver, HeldVault, MovedFrom, NewFleet, NotTheOldDocument, ReadCompleteness,
+    RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,
 };
 pub use replacement::{
-    AccountReplacement, MAX_SURVIVORS, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,
+    AccountReplacement, MAX_SURVIVORS, ReplacedBy, ReplacementAuthority, ReplacementSigner,
+    SealedAccountKeys,
 };
 pub use secrets::{EpochBinding, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
 pub use successor::{FleetSuccessor, MAX_FLEET_TICKET_BYTES, SuccessorSecrets};
 pub use switch::{
     SwitchIntentRefused, SwitchOn, SwitchRefused, plan_switch_intent, plan_switch_on, switched_on,
 };
+
+/// The longest record's byte form: an account replacement naming the most
+/// survivors. Every other record's longest form is asserted to fit beside
+/// it, so this is what sets a statement's payload bound.
+pub const LONGEST_RECORD_BYTES: usize = replacement::MAX_REPLACEMENT_BYTES;
 
 /// The longest fleet value: a sealed statement. A reader fetches nothing
 /// longer.

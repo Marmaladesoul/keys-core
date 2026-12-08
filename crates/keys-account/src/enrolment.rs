@@ -24,30 +24,38 @@
 //! ([`DeviceEnrolment::request`]), and the devices kept need nothing new.
 //!
 //! The byte form is fixed-length: `version ‖ signing ‖ relay ‖ vault ‖
-//! endpoint ‖ author ‖ device signature ‖ account signature`, 289 bytes.
+//! endpoint ‖ author ‖ device signature ‖ account signature`, 2,657 bytes:
+//! the relay and vault keys are X-Wing keys of 1,216 bytes, the rest 32.
 //! The device signature is the request's, over the version and the five
 //! keys, each a field of its own; the account signature is the account
 //! identity key's [`SignedStatement::DeviceEnrolment`] over the same fields
 //! and the device signature, so it covers every byte after the version.
 //! There is no way to hold an enrolment that hasn't been checked:
 //! [`DeviceEnrolment::open`] parses and verifies in one step, and an
-//! enrolment of unusable keys (not canonically encoded, off the curve, not
-//! in the prime-order subgroup, or one key in two roles, the account's
-//! identity key among them) is neither signed nor accepted.
+//! enrolment of unusable keys (an Ed25519 key not canonically encoded, off
+//! the curve or not in the prime-order subgroup; an X-Wing key failing
+//! ML-KEM's encapsulation-key check or with an unusable X25519 half; or one
+//! key in two roles, the account's identity key among them) is neither
+//! signed nor accepted.
 
-use keys_pairing::keys::{
-    PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable, x25519_public_key_is_usable,
-};
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, DeviceStatement, SignedStatement};
 
-/// The version of the enrolment format. Version 1 had no device signature;
-/// it isn't read.
-const ENROLMENT_VERSION: u8 = 2;
+/// The version of the enrolment format. Version 1 had no device signature,
+/// version 2 X25519 relay and vault keys; neither is read.
+const ENROLMENT_VERSION: u8 = 3;
 /// The public keys an enrolment carries: signing, relay, vault, endpoint,
 /// author.
 const ENROLMENT_KEYS: usize = 5;
+/// Where each key starts in the byte form.
+const SIGNING_AT: usize = 1;
+const RELAY_AT: usize = SIGNING_AT + PUBLIC_KEY_BYTES;
+const VAULT_AT: usize = RELAY_AT + KEM_PUBLIC_BYTES;
+const ENDPOINT_AT: usize = VAULT_AT + KEM_PUBLIC_BYTES;
+const AUTHOR_AT: usize = ENDPOINT_AT + PUBLIC_KEY_BYTES;
 /// Where the device signature starts in the byte form.
-const DEVICE_SIGNATURE_AT: usize = 1 + ENROLMENT_KEYS * PUBLIC_KEY_BYTES;
+const DEVICE_SIGNATURE_AT: usize = AUTHOR_AT + PUBLIC_KEY_BYTES;
 /// Where the account signature starts in the byte form.
 const ACCOUNT_SIGNATURE_AT: usize = DEVICE_SIGNATURE_AT + SIGNATURE_BYTES;
 /// Length of an enrolment's byte form.
@@ -78,7 +86,7 @@ pub enum EnrolmentError {
 /// device ([`EnrolmentRequest::sign`]) or checked against the device it
 /// names ([`EnrolmentRequest::open`]); there is no other way to hold one.
 /// Its keys are checked when the account signs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrolmentRequest {
     device: DevicePublicKeys,
     endpoint_id: [u8; PUBLIC_KEY_BYTES],
@@ -141,6 +149,17 @@ impl EnrolmentRequest {
         )
     }
 
+    /// The bytes of its keys and ids, in the byte form's order.
+    fn key_bytes(&self) -> KeyBytes<'_> {
+        KeyBytes {
+            signing: &self.device.signing,
+            relay: self.device.relay.as_bytes(),
+            vault: self.device.vault.as_bytes(),
+            endpoint: &self.endpoint_id,
+            author: &self.author_id,
+        }
+    }
+
     /// The device's id in the account: its signing public key.
     #[must_use]
     pub fn device_id(&self) -> [u8; PUBLIC_KEY_BYTES] {
@@ -148,8 +167,8 @@ impl EnrolmentRequest {
     }
 
     #[must_use]
-    pub fn device_keys(&self) -> DevicePublicKeys {
-        self.device
+    pub fn device_keys(&self) -> &DevicePublicKeys {
+        &self.device
     }
 
     /// The device's transport endpoint id.
@@ -173,7 +192,7 @@ impl EnrolmentRequest {
 
 /// A device enrolment that has been checked: signed by the account it was
 /// opened against and by the device it enrols, with usable keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceEnrolment {
     request: EnrolmentRequest,
     signature: [u8; SIGNATURE_BYTES],
@@ -210,7 +229,7 @@ impl DeviceEnrolment {
             &account_signed_fields(request),
         );
         Ok(Self {
-            request: *request,
+            request: request.clone(),
             signature,
         })
     }
@@ -225,40 +244,42 @@ impl DeviceEnrolment {
         bytes: &[u8],
         account_identity: &[u8; PUBLIC_KEY_BYTES],
     ) -> Result<Self, EnrolmentError> {
-        let (&version, rest) = bytes.split_first().ok_or(EnrolmentError::Malformed)?;
-        if version != ENROLMENT_VERSION {
+        let bytes: &[u8; ENROLMENT_BYTES] =
+            bytes.try_into().map_err(|_| EnrolmentError::Malformed)?;
+        if bytes[0] != ENROLMENT_VERSION {
             return Err(EnrolmentError::Malformed);
         }
-        let (rest, &signature) = rest
-            .split_last_chunk::<SIGNATURE_BYTES>()
-            .ok_or(EnrolmentError::Malformed)?;
-        let (keys, &device_signature) = rest
-            .split_last_chunk::<SIGNATURE_BYTES>()
-            .ok_or(EnrolmentError::Malformed)?;
-        let (keys, []) = keys.as_chunks::<PUBLIC_KEY_BYTES>() else {
-            return Err(EnrolmentError::Malformed);
+        let raw = KeyBytes {
+            signing: fixed(bytes, SIGNING_AT),
+            relay: fixed(bytes, RELAY_AT),
+            vault: fixed(bytes, VAULT_AT),
+            endpoint: fixed(bytes, ENDPOINT_AT),
+            author: fixed(bytes, AUTHOR_AT),
         };
-        let &[signing, relay, vault, endpoint_id, author_id] = keys else {
-            return Err(EnrolmentError::Malformed);
-        };
-        let request = EnrolmentRequest {
-            device: DevicePublicKeys {
-                signing,
-                relay,
-                vault,
-            },
-            endpoint_id,
-            author_id,
-            signature: device_signature,
-        };
-
+        let device_signature: [u8; SIGNATURE_BYTES] = *fixed(bytes, DEVICE_SIGNATURE_AT);
+        let signature: [u8; SIGNATURE_BYTES] = *fixed(bytes, ACCOUNT_SIGNATURE_AT);
+        // The account's signature first, over the bytes as they are, before
+        // any key in them is parsed.
         if !SignedStatement::DeviceEnrolment.verify(
             account_identity,
-            &account_signed_fields(&request),
+            &raw.account_signed(&device_signature),
             &signature,
         ) {
             return Err(EnrolmentError::NotSignedByAccount);
         }
+        let kem = |key: &[u8; KEM_PUBLIC_BYTES]| {
+            KemPublic::from_bytes(key).map_err(|_| EnrolmentError::UnusableKey)
+        };
+        let request = EnrolmentRequest {
+            device: DevicePublicKeys {
+                signing: *raw.signing,
+                relay: kem(raw.relay)?,
+                vault: kem(raw.vault)?,
+            },
+            endpoint_id: *raw.endpoint,
+            author_id: *raw.author,
+            signature: device_signature,
+        };
         check_device_keys(
             &request.device,
             &request.endpoint_id,
@@ -277,19 +298,17 @@ impl DeviceEnrolment {
         let mut out = [0u8; ENROLMENT_BYTES];
         out[0] = ENROLMENT_VERSION;
         let request = &self.request;
-        let keys = [
-            &request.device.signing,
-            &request.device.relay,
-            &request.device.vault,
-            &request.endpoint_id,
-            &request.author_id,
-        ];
-        let (slots, _) = out[1..DEVICE_SIGNATURE_AT].as_chunks_mut::<PUBLIC_KEY_BYTES>();
-        for (slot, key) in slots.iter_mut().zip(keys) {
-            *slot = *key;
+        let mut at = SIGNING_AT;
+        for field in request
+            .key_bytes()
+            .fields()
+            .into_iter()
+            .chain([request.signature.as_slice(), self.signature.as_slice()])
+        {
+            out[at..at + field.len()].copy_from_slice(field);
+            at += field.len();
         }
-        out[DEVICE_SIGNATURE_AT..ACCOUNT_SIGNATURE_AT].copy_from_slice(&request.signature);
-        out[ACCOUNT_SIGNATURE_AT..].copy_from_slice(&self.signature);
+        debug_assert_eq!(at, ENROLMENT_BYTES);
         out
     }
 
@@ -298,7 +317,7 @@ impl DeviceEnrolment {
     /// ([`DeviceEnrolment::sign`]).
     #[must_use]
     pub fn request(&self) -> EnrolmentRequest {
-        self.request
+        self.request.clone()
     }
 
     /// The device's id in the account: its signing public key.
@@ -308,7 +327,7 @@ impl DeviceEnrolment {
     }
 
     #[must_use]
-    pub fn device_keys(&self) -> DevicePublicKeys {
+    pub fn device_keys(&self) -> &DevicePublicKeys {
         self.request.device_keys()
     }
 
@@ -325,46 +344,88 @@ impl DeviceEnrolment {
     }
 }
 
-/// What the device signs: the format version and each key, as fields of
-/// their own.
+/// An enrolment's keys and ids as bytes, in the byte form's order.
+struct KeyBytes<'a> {
+    signing: &'a [u8; PUBLIC_KEY_BYTES],
+    relay: &'a [u8; KEM_PUBLIC_BYTES],
+    vault: &'a [u8; KEM_PUBLIC_BYTES],
+    endpoint: &'a [u8; PUBLIC_KEY_BYTES],
+    author: &'a [u8; PUBLIC_KEY_BYTES],
+}
+
+impl<'a> KeyBytes<'a> {
+    fn fields(&self) -> [&'a [u8]; ENROLMENT_KEYS] {
+        [
+            self.signing,
+            self.relay,
+            self.vault,
+            self.endpoint,
+            self.author,
+        ]
+    }
+
+    /// What the device signs: the format version and each key, as fields
+    /// of their own.
+    fn device_signed(&self) -> [&'a [u8]; 1 + ENROLMENT_KEYS] {
+        let [signing, relay, vault, endpoint, author] = self.fields();
+        [&[ENROLMENT_VERSION], signing, relay, vault, endpoint, author]
+    }
+
+    /// What the account signs: what the device signs, and the device's
+    /// signature.
+    fn account_signed<'s>(
+        &self,
+        device_signature: &'s [u8; SIGNATURE_BYTES],
+    ) -> [&'s [u8]; 2 + ENROLMENT_KEYS]
+    where
+        'a: 's,
+    {
+        let [version, signing, relay, vault, endpoint, author] = self.device_signed();
+        [
+            version,
+            signing,
+            relay,
+            vault,
+            endpoint,
+            author,
+            device_signature,
+        ]
+    }
+}
+
+/// The `N` bytes of `bytes` at `at`.
+fn fixed<const N: usize>(bytes: &[u8; ENROLMENT_BYTES], at: usize) -> &[u8; N] {
+    bytes[at..at + N].try_into().expect("within the byte form")
+}
+
+/// What the device signs.
 fn signed_fields<'a>(
     device: &'a DevicePublicKeys,
     endpoint_id: &'a [u8; PUBLIC_KEY_BYTES],
     author_id: &'a [u8; PUBLIC_KEY_BYTES],
 ) -> [&'a [u8]; 1 + ENROLMENT_KEYS] {
-    [
-        &[ENROLMENT_VERSION],
-        &device.signing,
-        &device.relay,
-        &device.vault,
-        endpoint_id,
-        author_id,
-    ]
+    KeyBytes {
+        signing: &device.signing,
+        relay: device.relay.as_bytes(),
+        vault: device.vault.as_bytes(),
+        endpoint: endpoint_id,
+        author: author_id,
+    }
+    .device_signed()
 }
 
-/// What the account signs: what the device signs, and the device's
-/// signature.
+/// What the account signs.
 fn account_signed_fields(request: &EnrolmentRequest) -> [&[u8]; 2 + ENROLMENT_KEYS] {
-    let [version, signing, relay, vault, endpoint, author] =
-        signed_fields(&request.device, &request.endpoint_id, &request.author_id);
-    [
-        version,
-        signing,
-        relay,
-        vault,
-        endpoint,
-        author,
-        &request.signature,
-    ]
+    request.key_bytes().account_signed(&request.signature)
 }
 
 /// A device's keys are usable if its signing key, endpoint id and author id
 /// are usable Ed25519 keys (the transport's endpoint and author ids are
 /// Ed25519 keys too) and, with the account identity key, four different
-/// keys, so no key signs for two protocols; and its relay and vault keys are
-/// usable X25519 keys that differ, so the two protection classes stay two.
-/// The checks demand canonical encodings in the prime-order subgroup, so
-/// "differ" compares keys, not spellings.
+/// keys, so no key signs for two protocols; and its relay and vault keys
+/// (X-Wing keys, checked as they were read) differ, so the two protection
+/// classes stay two. The Ed25519 checks demand canonical encodings in the
+/// prime-order subgroup, so "differ" compares keys, not spellings.
 fn check_device_keys(
     device: &DevicePublicKeys,
     endpoint_id: &[u8; PUBLIC_KEY_BYTES],
@@ -381,8 +442,6 @@ fn check_device_keys(
         .iter()
         .all(|key| ed25519_public_key_is_usable(key))
         && distinct(&[&device.signing, endpoint_id, author_id, account_identity])
-        && x25519_public_key_is_usable(&device.relay)
-        && x25519_public_key_is_usable(&device.vault)
         && device.relay != device.vault;
     if usable {
         Ok(())

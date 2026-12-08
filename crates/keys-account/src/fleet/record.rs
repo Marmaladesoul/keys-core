@@ -26,8 +26,10 @@
 
 use keys_pairing::address::{MAX_DISPLAY_NAME_BYTES, MAX_RELAY_URL_BYTES};
 use keys_pairing::invite::INVITE_ID_BYTES;
-use keys_pairing::keys::{
-    PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable, verify_signature,
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::vault_seal::{
+    EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_PROOF_BYTES, VaultMove,
+    keyfile_commitment, keyfile_commitment_matches, move_proof, move_proof_matches,
 };
 use keys_pairing::{AccountKeys, SignedStatement, sanitize_display_name};
 
@@ -191,40 +193,86 @@ fn tombstone_fields(device_id: &DeviceId) -> [&[u8]; 2] {
     [&[ACCOUNT_FIELDS_VERSION], device_id]
 }
 
-/// A vault's epoch: which document it syncs through from that epoch on.
-/// Made by the account identity key, so only a re-key (a user-present act)
-/// moves a vault to a new document, and only forward.
+/// A vault's epoch: which document it syncs through from that epoch on,
+/// and the account's commitment to the epoch's keyfile key. Made by the
+/// account identity key, so only a re-key (a user-present act) moves a
+/// vault to a new document, and only forward.
+///
+/// **The commitment** ([`keys_pairing::vault_seal::keyfile_commitment`])
+/// is what makes a keyfile key the account's: a sealed envelope names no
+/// sender (HPKE base mode), so a device takes, and seals, only a keyfile
+/// key the epoch commits to. A thief holding a device's sync keys can
+/// write a record sealing a key of its own, but can't sign an epoch that
+/// commits to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VaultEpoch {
     vault_id: VaultId,
     doc_id: [u8; DOC_ID_BYTES],
     epoch: u64,
+    keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
     moved_from: Option<RekeyProof>,
     signature: [u8; SIGNATURE_BYTES],
 }
 
 impl VaultEpoch {
     /// The account's statement that `vault_id`'s epoch `epoch` syncs through
-    /// document `doc_id`, moved there from the document `moved_from` names
-    /// (none for a vault's first epoch).
+    /// document `doc_id` under the keyfile key `keyfile_key`, moved there
+    /// from the document `moved_from` names (none for a vault's first
+    /// epoch).
     #[must_use]
     pub fn sign(
         account: &AccountKeys,
         vault_id: &VaultId,
         doc_id: &[u8; DOC_ID_BYTES],
         epoch: u64,
+        keyfile_key: &[u8; KEYFILE_KEY_BYTES],
         moved_from: Option<&RekeyProof>,
     ) -> Self {
-        let signature = with_epoch_fields(vault_id, doc_id, epoch, moved_from, |fields| {
-            account.sign_statement(SignedStatement::VaultEpoch, fields)
-        });
-        Self {
+        let commitment = keyfile_commitment(
+            keyfile_key,
+            &EpochPlace {
+                vault_id,
+                epoch,
+                doc_id,
+            },
+        );
+        Self::sign_committed(account, vault_id, doc_id, epoch, &commitment, moved_from)
+    }
+
+    /// This epoch as `account` signs it: the same document, number,
+    /// commitment and proof, copied verbatim. For carrying an epoch the
+    /// signer doesn't hold into another document.
+    #[must_use]
+    pub fn signed_again(&self, account: &AccountKeys) -> Self {
+        Self::sign_committed(
+            account,
+            &self.vault_id,
+            &self.doc_id,
+            self.epoch,
+            &self.keyfile_commitment,
+            self.moved_from.as_ref(),
+        )
+    }
+
+    fn sign_committed(
+        account: &AccountKeys,
+        vault_id: &VaultId,
+        doc_id: &[u8; DOC_ID_BYTES],
+        epoch: u64,
+        keyfile_commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
+        moved_from: Option<&RekeyProof>,
+    ) -> Self {
+        let mut signed = Self {
             vault_id: *vault_id,
             doc_id: *doc_id,
             epoch,
+            keyfile_commitment: *keyfile_commitment,
             moved_from: moved_from.copied(),
-            signature,
-        }
+            signature: [0; SIGNATURE_BYTES],
+        };
+        signed.signature =
+            signed.with_fields(|fields| account.sign_statement(SignedStatement::VaultEpoch, fields));
+        signed
     }
 
     /// The holder's proof of the move to this epoch's document, if the
@@ -249,6 +297,26 @@ impl VaultEpoch {
         self.epoch
     }
 
+    /// The account's commitment to the epoch's keyfile key.
+    #[must_use]
+    pub fn keyfile_commitment(&self) -> [u8; KEYFILE_COMMITMENT_BYTES] {
+        self.keyfile_commitment
+    }
+
+    /// Whether `keyfile_key` is the one this epoch commits to.
+    #[must_use]
+    pub fn commits_to(&self, keyfile_key: &[u8; KEYFILE_KEY_BYTES]) -> bool {
+        keyfile_commitment_matches(
+            keyfile_key,
+            &EpochPlace {
+                vault_id: &self.vault_id,
+                epoch: self.epoch,
+                doc_id: &self.doc_id,
+            },
+            &self.keyfile_commitment,
+        )
+    }
+
     /// Reads an epoch's byte form, as [`FleetRecord::encode`] writes it, and
     /// checks it is signed by the account whose identity key is `identity`.
     ///
@@ -267,11 +335,13 @@ impl VaultEpoch {
             vault_id: reader.array()?,
             doc_id: reader.array()?,
             epoch: reader.u64()?,
+            keyfile_commitment: reader.array()?,
             moved_from: match reader.array()? {
                 [EPOCH_FIRST] => None,
                 [EPOCH_MOVED] => Some(RekeyProof {
                     from_doc: reader.array()?,
-                    signature: reader.array()?,
+                    from_epoch: reader.u64()?,
+                    mac: reader.array()?,
                 }),
                 _ => return Err(RecordError::Malformed),
             },
@@ -285,116 +355,140 @@ impl VaultEpoch {
     }
 
     fn verify(&self, identity: &[u8; PUBLIC_KEY_BYTES]) -> bool {
-        with_epoch_fields(
-            &self.vault_id,
-            &self.doc_id,
-            self.epoch,
-            self.moved_from.as_ref(),
-            |fields| SignedStatement::VaultEpoch.verify(identity, fields, &self.signature),
-        )
+        self.with_fields(|fields| {
+            SignedStatement::VaultEpoch.verify(identity, fields, &self.signature)
+        })
     }
 
-    /// Its byte form's fields after the epoch number: whether it moved, and
-    /// from where.
-    fn encode_moved_from(&self, out: &mut Vec<u8>) {
+    /// Its byte form's fields after the epoch number: the commitment, then
+    /// whether it moved, and from where.
+    fn encode_rest(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.keyfile_commitment);
         match &self.moved_from {
             None => out.push(EPOCH_FIRST),
             Some(proof) => {
                 out.push(EPOCH_MOVED);
                 out.extend_from_slice(&proof.from_doc);
-                out.extend_from_slice(&proof.signature);
+                out.extend_from_slice(&proof.from_epoch.to_be_bytes());
+                out.extend_from_slice(&proof.mac);
+            }
+        }
+    }
+
+    /// The fields the account signs.
+    fn with_fields<R>(&self, f: impl FnOnce(&[&[u8]]) -> R) -> R {
+        let epoch = self.epoch.to_be_bytes();
+        let head: [&[u8]; 5] = [
+            &[EPOCH_FIELDS_VERSION],
+            &self.vault_id,
+            &self.doc_id,
+            &epoch,
+            &self.keyfile_commitment,
+        ];
+        match &self.moved_from {
+            None => f(&[head[0], head[1], head[2], head[3], head[4], &[EPOCH_FIRST]]),
+            Some(proof) => {
+                let from_epoch = proof.from_epoch.to_be_bytes();
+                f(&[
+                    head[0],
+                    head[1],
+                    head[2],
+                    head[3],
+                    head[4],
+                    &[EPOCH_MOVED],
+                    &proof.from_doc,
+                    &from_epoch,
+                    &proof.mac,
+                ])
             }
         }
     }
 }
 
+/// The version of the fields the account identity key signs in a vault
+/// epoch. Version 1 carried no keyfile commitment and a proof signed by the
+/// old document's write secret, and isn't read.
+const EPOCH_FIELDS_VERSION: u8 = 2;
 /// A vault epoch's byte form says whether the vault moved to it from
 /// another document: a first epoch, with nothing after...
 const EPOCH_FIRST: u8 = 0;
 /// ...or a move, with its [`RekeyProof`] after.
 const EPOCH_MOVED: u8 = 1;
 
-fn with_epoch_fields<R>(
-    vault_id: &VaultId,
-    doc_id: &[u8; DOC_ID_BYTES],
-    epoch: u64,
-    moved_from: Option<&RekeyProof>,
-    f: impl FnOnce(&[&[u8]]) -> R,
-) -> R {
-    let epoch = epoch.to_be_bytes();
-    match moved_from {
-        None => f(&[
-            &[ACCOUNT_FIELDS_VERSION],
-            vault_id,
-            doc_id,
-            &epoch,
-            &[EPOCH_FIRST],
-        ]),
-        Some(proof) => f(&[
-            &[ACCOUNT_FIELDS_VERSION],
-            vault_id,
-            doc_id,
-            &epoch,
-            &[EPOCH_MOVED],
-            &proof.from_doc,
-            &proof.signature,
-        ]),
-    }
-}
-
-/// The domain a re-key proof is signed in. The document layer signs each
-/// entry with a document's write secret too, over bytes that begin with the
-/// document's own id, so a proof's signature can stand for no entry, and no
-/// entry's for a proof.
-const REKEY_PROOF_CONTEXT: &[u8] = b"keys/v1/fleet/vault-rekey-proof";
-
-const REKEY_PROOF_MESSAGE_BYTES: usize = REKEY_PROOF_CONTEXT.len() + VAULT_ID_BYTES + DOC_ID_BYTES;
-
-/// What a vault's old document's write secret signs to move the vault to a
-/// new document: the one message a transport signs with a document's
-/// secret, built only here, so asking it to sign anything else can't be
-/// expressed.
-pub struct RekeyProofMessage([u8; REKEY_PROOF_MESSAGE_BYTES]);
-
-impl RekeyProofMessage {
-    /// The message moving `vault_id` to `new_doc`.
-    #[must_use]
-    pub fn new(vault_id: &VaultId, new_doc: &[u8; DOC_ID_BYTES]) -> Self {
-        let mut message = [0; REKEY_PROOF_MESSAGE_BYTES];
-        let (context, rest) = message.split_at_mut(REKEY_PROOF_CONTEXT.len());
-        let (vault, doc) = rest.split_at_mut(VAULT_ID_BYTES);
-        context.copy_from_slice(REKEY_PROOF_CONTEXT);
-        vault.copy_from_slice(vault_id);
-        doc.copy_from_slice(new_doc);
-        Self(message)
-    }
-
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-/// A holder's word that a vault moved on: the document it moved from, and
-/// that document's write secret's signature over the move
-/// ([`RekeyProofMessage`]). A document's id is its write secret's public
-/// key, and the fleet gives that secret (in its write ticket) only to the
-/// vault's holders, so whoever holds the account identity key, which signs
-/// the epoch, can't make one without holding the vault too.
+/// A holder's word that a vault moved on: the document and epoch it moved
+/// from, and a MAC over the move under that epoch's keyfile key
+/// ([`keys_pairing::vault_seal::move_proof`]). The fleet gives that key
+/// only to the vault's holders, so whoever holds the account identity key,
+/// which signs the epoch, can't make one without holding the vault too.
+///
+/// Two checks read it. **Claiming** a move off a document
+/// ([`Self::claims_from`]) needs no key, and is enough to stop publishing
+/// or sharing the old document: it fails safe. **Proving** it
+/// ([`Self::proves`]) needs the old keyfile key, and is what a device
+/// must see before it acts on a move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RekeyProof {
     pub from_doc: [u8; DOC_ID_BYTES],
-    pub signature: [u8; SIGNATURE_BYTES],
+    pub from_epoch: u64,
+    pub mac: [u8; MOVE_PROOF_BYTES],
 }
 
 impl RekeyProof {
-    /// Whether this proves `vault_id`'s move to `new_doc`.
+    /// The proof, by a holder of `from_key` (the keyfile key of `vault_id`'s
+    /// epoch `from_epoch` at `from_doc`), that the vault moved to `new_doc`
+    /// at `new_epoch`.
     #[must_use]
-    pub fn proves(&self, vault_id: &VaultId, new_doc: &[u8; DOC_ID_BYTES]) -> bool {
-        verify_signature(
-            &self.from_doc,
-            RekeyProofMessage::new(vault_id, new_doc).as_bytes(),
-            &self.signature,
+    pub fn make(
+        from_key: &[u8; KEYFILE_KEY_BYTES],
+        vault_id: &VaultId,
+        from_doc: &[u8; DOC_ID_BYTES],
+        from_epoch: u64,
+        new_doc: &[u8; DOC_ID_BYTES],
+        new_epoch: u64,
+    ) -> Self {
+        let mac = move_proof(
+            from_key,
+            &VaultMove {
+                vault_id,
+                from_doc,
+                from_epoch,
+                new_doc,
+                new_epoch,
+            },
+        );
+        Self {
+            from_doc: *from_doc,
+            from_epoch,
+            mac,
+        }
+    }
+
+    /// Whether this claims a move off `doc`. Says nothing of who made it.
+    #[must_use]
+    pub fn claims_from(&self, doc: &[u8; DOC_ID_BYTES]) -> bool {
+        self.from_doc == *doc
+    }
+
+    /// Whether this proves `vault_id`'s move to `new_doc` at `new_epoch`,
+    /// under `from_key`, the keyfile key of the epoch it moved from.
+    #[must_use]
+    pub fn proves(
+        &self,
+        from_key: &[u8; KEYFILE_KEY_BYTES],
+        vault_id: &VaultId,
+        new_doc: &[u8; DOC_ID_BYTES],
+        new_epoch: u64,
+    ) -> bool {
+        move_proof_matches(
+            from_key,
+            &VaultMove {
+                vault_id,
+                from_doc: &self.from_doc,
+                from_epoch: self.from_epoch,
+                new_doc,
+                new_epoch,
+            },
+            &self.mac,
         )
     }
 }
@@ -561,13 +655,7 @@ impl FleetRecord {
             Self::Tombstone(tombstone) => {
                 Self::Tombstone(Tombstone::sign(account, &tombstone.device_id())?)
             }
-            Self::VaultEpoch(epoch) => Self::VaultEpoch(VaultEpoch::sign(
-                account,
-                &epoch.vault_id(),
-                &epoch.doc_id(),
-                epoch.epoch(),
-                epoch.moved_from(),
-            )),
+            Self::VaultEpoch(epoch) => Self::VaultEpoch(epoch.signed_again(account)),
             Self::PersonPin(pin) => Self::PersonPin(PersonPin::sign(
                 account,
                 &pin.person_id(),
@@ -682,7 +770,7 @@ impl FleetRecord {
                 out.extend_from_slice(&epoch.vault_id);
                 out.extend_from_slice(&epoch.doc_id);
                 out.extend_from_slice(&epoch.epoch.to_be_bytes());
-                epoch.encode_moved_from(&mut out);
+                epoch.encode_rest(&mut out);
                 out.extend_from_slice(&epoch.signature);
             }
             Self::DeviceInfo(info) => {

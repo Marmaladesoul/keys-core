@@ -103,11 +103,11 @@ use super::record::{
     DeviceId, DeviceInfo, FleetRecord, Holding, RecordError, RekeyProof, VaultEpoch, VaultId,
     VaultLook,
 };
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::vault_seal::{KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES};
 use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
-use super::replacement::{AccountReplacement, SealedAccountKeys};
+use super::replacement::{AccountReplacement, ReplacedBy, SealedAccountKeys};
 use super::secrets::{EpochBinding, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
@@ -194,6 +194,9 @@ pub struct FleetVault {
     pub epoch: u64,
     /// The document the vault syncs through at that epoch.
     pub doc_id: [u8; DOC_ID_BYTES],
+    /// The account's commitment to the epoch's keyfile key
+    /// ([`VaultEpoch::commits_to`]).
+    pub keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
     /// The holder's proof of the move to that document, as the epoch
     /// carries it; none for the vault's first epoch.
     pub moved_from: Option<RekeyProof>,
@@ -258,14 +261,36 @@ pub enum KeyfileKeyRefused {
 }
 
 impl FleetVault {
-    /// Whether the vault moved to its epoch's document from `doc` on the
-    /// word of a holder there: the epoch carries `doc`'s proof of the move,
-    /// signed with its write secret ([`RekeyProof`]).
+    /// Whether the account says the vault moved off `doc` to its epoch's
+    /// document: the epoch names `doc` as where it moved from. Needs no key,
+    /// so proves nothing about who moved it; enough only to stop publishing
+    /// or sharing `doc`, which fails safe.
     #[must_use]
-    pub fn move_proven_from(&self, doc: &[u8; DOC_ID_BYTES]) -> bool {
+    pub fn claims_moved_from(&self, doc: &[u8; DOC_ID_BYTES]) -> bool {
+        self.moved_from.is_some_and(|proof| proof.claims_from(doc))
+    }
+
+    /// Whether the vault moved to its epoch's document from `doc` on the
+    /// word of a holder there: the epoch carries a move proof from `doc`
+    /// under `from_key`, the keyfile key of the epoch at `doc`
+    /// ([`RekeyProof::proves`]). What a device must see before acting on a
+    /// move.
+    #[must_use]
+    pub fn move_proven_from(
+        &self,
+        doc: &[u8; DOC_ID_BYTES],
+        from_key: &[u8; KEYFILE_KEY_BYTES],
+    ) -> bool {
         self.moved_from.is_some_and(|proof| {
-            proof.from_doc == *doc && proof.proves(&self.vault_id, &self.doc_id)
+            proof.claims_from(doc) && proof.proves(from_key, &self.vault_id, &self.doc_id, self.epoch)
         })
+    }
+
+    /// Whether `keyfile_key` is the one the account committed to for the
+    /// vault's current epoch.
+    #[must_use]
+    pub fn commits_to(&self, keyfile_key: &[u8; KEYFILE_KEY_BYTES]) -> bool {
+        self.binding().commits_to(keyfile_key, &self.keyfile_commitment)
     }
 
     /// Whether `device` may hold this vault's secrets: it is one of the
@@ -369,9 +394,12 @@ impl FleetVault {
 
     /// The vault's keyfile key for this device, `me` with vault key
     /// `my_key`, at the vault's current epoch, from its sealers (in
-    /// `devices`, the current devices). Every current sealer of the epoch
-    /// holds the same key, but any current device can seal one of its own
-    /// that opens, so where two that open differ, none is taken.
+    /// `devices`, the current devices). Only a key the account committed to
+    /// for the epoch counts: one that doesn't match is dropped before any
+    /// comparison, so a key planted by a device whose sync keys leaked is
+    /// never taken, and can't make two sealers disagree either. Two that
+    /// match differ only if the commitment collides, and then none is
+    /// taken.
     ///
     /// # Errors
     ///
@@ -385,9 +413,9 @@ impl FleetVault {
         my_key: &DeviceVaultKey,
     ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, KeyfileKeyRefused> {
         let binding = self.binding();
-        let mut opened = self
-            .sealed_for(devices, me)
-            .filter_map(|(sealer, secrets)| secrets.open_keyfile_key(me, my_key, sealer, &binding));
+        let mut opened = self.sealed_for(devices, me).filter_map(|(sealer, secrets)| {
+            secrets.open_keyfile_key(me, my_key, sealer, &binding, &self.keyfile_commitment)
+        });
         let key = opened.next().ok_or(KeyfileKeyRefused::NothingOpens)?;
         if opened.any(|other| *other != *key) {
             return Err(KeyfileKeyRefused::SealersDisagree);
@@ -399,10 +427,10 @@ impl FleetVault {
     /// device, `me` with vault key `my_key`, at the vault's current epoch,
     /// both opened from one record. Only a record whose ticket gives write
     /// access to the epoch's document (as `write_document` reads a ticket)
-    /// counts: any current device can seal a key of its own that opens, but
-    /// only one that can write the document the account signed for this
-    /// epoch can seal a ticket for it, so no other device chooses the key.
-    /// Where two such records' keys differ, none is taken.
+    /// and whose key the account committed to for the epoch counts; a key
+    /// that doesn't match is dropped before any comparison
+    /// ([`Self::open_keyfile_key`]). Where two such records' keys differ,
+    /// none is taken.
     ///
     /// # Errors
     ///
@@ -424,7 +452,13 @@ impl FleetVault {
                 let ticket = secrets
                     .open_ticket(me, sealer, &binding)
                     .filter(|ticket| write_document(ticket) == Some(self.doc_id))?;
-                let keyfile_key = secrets.open_keyfile_key(&me_id, my_key, sealer, &binding)?;
+                let keyfile_key = secrets.open_keyfile_key(
+                    &me_id,
+                    my_key,
+                    sealer,
+                    &binding,
+                    &self.keyfile_commitment,
+                )?;
                 Some(OpenedSecrets {
                     ticket,
                     keyfile_key,
@@ -437,21 +471,21 @@ impl FleetVault {
         Ok(first)
     }
 
-    /// Each current sealer's enrolment and its record for `member`.
+    /// Each current sealer and its record for `member`.
     fn sealed_for<'a>(
         &'a self,
         devices: &'a [FleetDevice],
         member: &DeviceId,
-    ) -> impl Iterator<Item = (&'a DeviceEnrolment, &'a VaultSecrets)> {
+    ) -> impl Iterator<Item = (&'a DeviceId, &'a VaultSecrets)> {
         self.members
             .iter()
             .filter(move |m| m.device_id == *member)
             .flat_map(|m| m.sealed.iter())
             .filter_map(|(sealer, secrets)| {
-                let device = devices
+                devices
                     .iter()
-                    .find(|device| device.enrolment.device_id() == *sealer)?;
-                Some((&device.enrolment, secrets))
+                    .any(|device| device.enrolment.device_id() == *sealer)
+                    .then_some((sealer, secrets))
             })
     }
 
@@ -721,13 +755,14 @@ pub enum SuccessorRefused {
 
 /// The account's new fleet document, as a device follows it: its epoch, its
 /// id, its fleet key and its write ticket, and for a replacement the new
-/// account identity key the new document is read as.
+/// account keys: the identity key the new document is read as, and the
+/// encryption key the account keys sealed to this device there must hold.
 pub struct FollowedSuccessor {
     pub epoch: u64,
     pub doc_id: [u8; DOC_ID_BYTES],
     pub key: FleetKey,
     pub ticket: Zeroizing<Vec<u8>>,
-    pub new_identity: Option<[u8; PUBLIC_KEY_BYTES]>,
+    pub replaced_by: Option<ReplacedBy>,
 }
 
 /// The write ticket gives write access to the document, so it isn't shown.
@@ -737,7 +772,7 @@ impl std::fmt::Debug for FollowedSuccessor {
             .field("epoch", &self.epoch)
             .field("doc_id", &self.doc_id)
             .field("key", &self.key)
-            .field("new_identity", &self.new_identity)
+            .field("replaced_by", &self.replaced_by)
             .finish_non_exhaustive()
     }
 }
@@ -783,14 +818,15 @@ impl FleetView {
         self.successor_secrets
             .iter()
             .find_map(|(sealer, secrets)| {
+                // A replacement's secrets are the remover's; others, a
+                // current device's.
                 let sealer = match &self.replacing {
-                    Some(replacement) => replacement.remover(),
-                    None => {
-                        self.devices
-                            .iter()
-                            .find(|device| device.enrolment.device_id() == *sealer)?
-                            .enrolment
-                    }
+                    Some(replacement) => replacement.remover().device_id(),
+                    None => self
+                        .devices
+                        .iter()
+                        .any(|device| device.enrolment.device_id() == *sealer)
+                        .then_some(*sealer)?,
                 };
                 let (key, ticket) = secrets.open(&self.doc_id, &successor, me, &sealer)?;
                 let doc_id = write_document(&ticket)?;
@@ -799,7 +835,7 @@ impl FleetView {
                     doc_id,
                     key,
                     ticket,
-                    new_identity: self.replacing.as_ref().map(AccountReplacement::identity),
+                    replaced_by: self.replacing.as_ref().map(AccountReplacement::replaced_by),
                 })
             })
             .ok_or(SuccessorRefused::NothingOpens)
@@ -959,7 +995,7 @@ pub fn read_fleet(
             FleetRecord::Enrolment(enrolment)
                 if !removed.contains(&enrolment.device_id()) && !clashing.contains(enrolment) =>
             {
-                Some((enrolment.device_id(), *enrolment))
+                Some((enrolment.device_id(), enrolment.clone()))
             }
             _ => None,
         })
@@ -970,7 +1006,7 @@ pub fn read_fleet(
         .iter()
         .filter_map(|o| match &o.record {
             FleetRecord::Enrolment(enrolment) if !clashing.contains(enrolment) => {
-                Some((enrolment.device_id(), *enrolment))
+                Some((enrolment.device_id(), enrolment.clone()))
             }
             _ => None,
         })
@@ -1104,7 +1140,7 @@ fn pinned(opened: &[Opened], kept: &BTreeSet<FleetEntry>) -> BTreeSet<DeviceEnro
         .iter()
         .filter(|o| kept.contains(&o.entry))
         .filter_map(|o| match &o.record {
-            FleetRecord::Enrolment(enrolment) => Some(*enrolment),
+            FleetRecord::Enrolment(enrolment) => Some(enrolment.clone()),
             _ => None,
         })
         .collect()
@@ -1137,7 +1173,7 @@ fn clashing_enrolments(
     let enrolments: BTreeSet<DeviceEnrolment> = opened
         .iter()
         .filter_map(|o| match &o.record {
-            FleetRecord::Enrolment(enrolment) => Some(*enrolment),
+            FleetRecord::Enrolment(enrolment) => Some(enrolment.clone()),
             _ => None,
         })
         .collect();
@@ -1148,7 +1184,7 @@ fn clashing_enrolments(
             enrolment.endpoint_id(),
             enrolment.author_id(),
         ] {
-            by_key.entry(key).or_default().push(*enrolment);
+            by_key.entry(key).or_default().push(enrolment.clone());
         }
     }
     by_key
@@ -1158,17 +1194,16 @@ fn clashing_enrolments(
             let kept: Vec<DeviceEnrolment> = sharing
                 .iter()
                 .filter(|e| pinned.contains(*e))
-                .copied()
+                .cloned()
                 .collect();
             let current: Vec<DeviceEnrolment> = kept
                 .iter()
                 .filter(|e| !removed.contains(&e.device_id()))
-                .copied()
+                .cloned()
                 .collect();
             match (current.as_slice(), kept.as_slice()) {
                 ([first], _) | ([], [first]) => {
-                    let first = *first;
-                    sharing.into_iter().filter(|e| *e != first).collect()
+                    sharing.into_iter().filter(|e| e != first).collect()
                 }
                 _ => sharing,
             }
@@ -1484,7 +1519,7 @@ fn view(
         .map(|enrolment| {
             let id = enrolment.device_id();
             FleetDevice {
-                enrolment: *enrolment,
+                enrolment: enrolment.clone(),
                 name: latest(kept.iter().filter_map(|o| match &o.record {
                     FleetRecord::DeviceName(name) if name.device_id == id => {
                         Some((o, name.name.clone()))
@@ -1531,6 +1566,7 @@ fn view(
                 vault_id: id,
                 epoch: epoch.epoch(),
                 doc_id: epoch.doc_id(),
+                keyfile_commitment: epoch.keyfile_commitment(),
                 moved_from: epoch.moved_from().copied(),
                 look: latest(kept.iter().filter_map(|o| match &o.record {
                     FleetRecord::VaultLook(look) if look.vault_id == id => Some((o, look.clone())),
@@ -1841,7 +1877,7 @@ fn people(kept: &[Opened]) -> Vec<FleetPerson> {
             // Kept holds one pin per Person: the latest.
             FleetRecord::PersonPin(pin) => {
                 ids.insert(pin.person_id());
-                pins.insert(pin.person_id(), *pin);
+                pins.insert(pin.person_id(), pin.clone());
             }
             FleetRecord::PersonRetired(person) => {
                 retired.insert(person.person_id());
