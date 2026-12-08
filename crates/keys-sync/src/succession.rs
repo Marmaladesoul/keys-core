@@ -59,14 +59,14 @@ use std::sync::Arc;
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord, FollowedSuccessor,
-    NewAccount, NewFleet, ReadCompleteness, RekeyProof, RekeyProofMessage, RekeyedVault,
-    RemovalRefused, Remover, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
+    MovedFrom, NewAccount, NewFleet, ReadCompleteness, RekeyedVault, RemovalRefused, Remover,
+    ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
     plan_lost_or_stolen, plan_removal,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
-use keys_pairing::{AccountKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey, RecoverySecret};
+use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey, RecoverySecret};
 use zeroize::Zeroizing;
 
 use crate::config::{Clock, Tunables};
@@ -86,9 +86,10 @@ pub struct FleetMove {
     pub fleet_key: Arc<FleetKey>,
     /// Its fleet epoch.
     pub epoch: u64,
-    /// The account's new identity public key, if Lost or Stolen replaced
-    /// it: the new document is read as that identity's.
-    pub new_identity: Option<[u8; PUBLIC_KEY_BYTES]>,
+    /// The account's new keys, if Lost or Stolen replaced them: the new
+    /// document is read as that identity's, and the account keys sealed to
+    /// this device there hold exactly these.
+    pub replaced_by: Option<ReplacedBy>,
 }
 
 impl fmt::Debug for FleetMove {
@@ -96,7 +97,7 @@ impl fmt::Debug for FleetMove {
         f.debug_struct("FleetMove")
             .field("doc", &self.doc)
             .field("epoch", &self.epoch)
-            .field("new_identity", &self.new_identity.is_some())
+            .field("replaced", &self.replaced_by.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -114,7 +115,13 @@ impl FleetMove {
         config.doc == self.doc
             && config.fleet_key.successor_check(&self.doc.0)
                 == self.fleet_key.successor_check(&self.doc.0)
-            && config.identity == self.new_identity.unwrap_or(identity)
+            && config.identity == self.new_identity().unwrap_or(identity)
+    }
+
+    /// The account's new identity public key, if Lost or Stolen replaced it.
+    #[must_use]
+    pub fn new_identity(&self) -> Option<[u8; PUBLIC_KEY_BYTES]> {
+        self.replaced_by.as_ref().map(|keys| keys.identity)
     }
 }
 
@@ -130,9 +137,9 @@ pub struct RekeyedVaultInput {
     pub members: Vec<FleetDeviceId>,
 }
 
-/// What removing a device takes: the device, the account's keys and this
-/// device's vault key (removal is a user-present act, so the app is
-/// unlocked), and the vaults it re-keys or writes off. Every other vault
+/// What removing a device takes: the device, the account's keys (removal
+/// is a user-present act, so the app is unlocked), and the vaults it
+/// re-keys or writes off. Every other vault
 /// this device keeps as a device that follows the move does: the new
 /// document carries its members over, and once the move is named,
 /// [`crate::SyncService::take_part`] seals it again to this device there.
@@ -140,7 +147,6 @@ pub struct RemoveDevice {
     /// The device to remove.
     pub removed: FleetDeviceId,
     pub account: Arc<AccountKeys>,
-    pub vault_key: Arc<DeviceVaultKey>,
     /// Every vault the removed device may hold that isn't written off.
     pub rekeyed: Vec<RekeyedVaultInput>,
     /// Vaults only the removed device held, which leave the account: the
@@ -161,8 +167,8 @@ impl fmt::Debug for RemoveDevice {
 /// one remains whether named or not), the account's keys and their
 /// replacement, the recovery key from the code the user typed (`None` for a
 /// user without it), this device's own enrolment as it stored it when it
-/// paired, its vault key (a user-present act, so the app is unlocked), and
-/// the vaults it re-keys or writes off. Every other vault this device keeps
+/// paired (a user-present act, so the app is unlocked), and the vaults it
+/// re-keys or writes off. Every other vault this device keeps
 /// as a device that follows the move does: once the move is named,
 /// [`crate::SyncService::take_part`] seals it again to this device there.
 pub struct LostOrStolen {
@@ -174,7 +180,6 @@ pub struct LostOrStolen {
     pub new_account: Arc<AccountKeys>,
     pub recovery: Option<Arc<RecoverySecret>>,
     pub my_enrolment: DeviceEnrolment,
-    pub vault_key: Arc<DeviceVaultKey>,
     /// Every vault a removed device may hold and every vault this device
     /// holds, that isn't written off
     /// (`FleetSuccession::vaults_to_rekey_when_lost`).
@@ -373,10 +378,10 @@ impl Asked {
                 .devices
                 .iter()
                 .find(|device| device.enrolment.device_id() == me)
-                .map(|device| device.enrolment)
+                .map(|device| device.enrolment.clone())
                 .ok_or(RemovalRefused::RemoverNotCurrent.into()),
             Self::LostOrStolen(request) if request.my_enrolment.device_id() == me => {
-                Ok(request.my_enrolment)
+                Ok(request.my_enrolment.clone())
             }
             Self::LostOrStolen(_) => Err(VerbError::NotEnrolled.into()),
         }
@@ -415,12 +420,18 @@ impl Asked {
         }
     }
 
-    /// The identity the new document is read as: the new one under Lost or
+    /// The keys the new document is read as: the new ones under Lost or
     /// Stolen.
-    fn new_identity(&self) -> Option<[u8; PUBLIC_KEY_BYTES]> {
+    fn replaced_by(&self) -> Option<ReplacedBy> {
         match self {
             Self::Remove(_) => None,
-            Self::LostOrStolen(request) => Some(request.new_account.identity_public_key()),
+            Self::LostOrStolen(request) => {
+                let keys = request.new_account.public_keys();
+                Some(ReplacedBy {
+                    identity: keys.identity,
+                    encryption: keys.encryption,
+                })
+            }
         }
     }
 }
@@ -594,11 +605,20 @@ pub(crate) struct Removing {
     /// it under Lost or Stolen.
     pub(crate) me: DeviceEnrolment,
     pub(crate) request: Asked,
-    /// The document this device syncs each re-keyed vault on, in
-    /// `request`'s order: what it proves each move from.
-    pub(crate) rekey_from: Vec<DocId>,
+    /// Where this device holds each re-keyed vault, in `request`'s order:
+    /// what it proves each move from.
+    pub(crate) rekey_from: Vec<RekeyFrom>,
     /// Whether that read listed and fetched every entry.
     pub(crate) read: ReadCompleteness,
+}
+
+/// Where this device holds a vault a move re-keys: the epoch's document and
+/// number, and that epoch's keyfile key, which proves the move to the
+/// vault's other holders there. No `Debug`: the key is secret.
+pub(crate) struct RekeyFrom {
+    pub(crate) doc: DocId,
+    pub(crate) epoch: u64,
+    pub(crate) keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
 }
 
 /// What a planned move writes: the new document's epoch, and the records
@@ -649,23 +669,23 @@ async fn plan<T: Transport>(
             let ticket = within(timeout, ctx.transport.share_ticket(doc)).await?;
             tickets.push(Zeroizing::new(ticket.into_bytes()));
         }
-        let mut proofs = Vec::with_capacity(request.rekeyed().len());
-        for ((vault, doc), from_doc) in request.rekeyed().iter().zip(&vault_docs).zip(rekey_from) {
-            proofs.push(prove_move(ctx, vault.vault_id, *from_doc, *doc).await?);
-        }
         let rekeyed: Vec<RekeyedVault<'_>> = request
             .rekeyed()
             .iter()
             .zip(&vault_docs)
             .zip(&tickets)
-            .zip(proofs)
-            .map(|(((vault, doc), ticket), proof)| RekeyedVault {
+            .zip(rekey_from)
+            .map(|(((vault, doc), ticket), from)| RekeyedVault {
                 vault_id: vault.vault_id,
                 doc_id: doc.0,
                 ticket,
                 keyfile_key: &vault.keyfile_key,
                 members: vault.members.clone(),
-                proof,
+                from: MovedFrom {
+                    doc_id: from.doc.0,
+                    epoch: from.epoch,
+                    keyfile_key: &from.keyfile_key,
+                },
             })
             .collect();
         let new_fleet = NewFleet {
@@ -718,7 +738,6 @@ fn plan_asked(
                 &Remover {
                     account: &request.account,
                     enrolment: me,
-                    vault_key: &request.vault_key,
                 },
                 new_fleet,
                 rekeyed,
@@ -738,7 +757,6 @@ fn plan_asked(
                 &Remover {
                     account: &request.account,
                     enrolment: me,
-                    vault_key: &request.vault_key,
                 },
                 &NewAccount {
                     keys: &request.new_account,
@@ -758,34 +776,6 @@ fn plan_asked(
             }
         }
     })
-}
-
-/// The proof, signed with the write secret of `from_doc`, the document
-/// this device syncs `vault_id` on, that the vault moves to `new_doc`. A
-/// document this device doesn't have is one it doesn't hold the vault at:
-/// [`RemovalRefused::NotHeldByRemover`].
-async fn prove_move<T: Transport>(
-    ctx: &Ctx<T>,
-    vault_id: FleetVaultId,
-    from_doc: DocId,
-    new_doc: DocId,
-) -> Result<RekeyProof, RemoveDeviceError> {
-    let message = RekeyProofMessage::new(&vault_id, &new_doc.0);
-    let proved = within(
-        ctx.tunables.transport_call_timeout,
-        ctx.transport.prove_rekey(from_doc, message),
-    )
-    .await;
-    match proved {
-        Ok(signature) => Ok(RekeyProof {
-            from_doc: from_doc.0,
-            signature,
-        }),
-        Err(VerbError::Transport(TransportError::DocMissing)) => {
-            Err(RemovalRefused::NotHeldByRemover(vault_id).into())
-        }
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// Drops a removal's new fleet document and its re-keyed vaults' new
@@ -834,9 +824,11 @@ async fn fill_new_doc<T: Transport>(
         key: new_key,
         vault_docs,
     } = planned;
-    let new_identity = request.new_identity();
+    let replaced_by = request.replaced_by();
     let config = AccountConfig {
-        identity: new_identity.unwrap_or(old_config.identity),
+        identity: replaced_by
+            .as_ref()
+            .map_or(old_config.identity, |keys| keys.identity),
         recovery: old_config.recovery,
         fleet_key: Arc::new(new_key),
         doc: new_doc,
@@ -848,7 +840,7 @@ async fn fill_new_doc<T: Transport>(
         .await?;
     // What it holds of the vaults it keeps it seals itself again by taking
     // part once the move is named, as a device that follows does.
-    let carried = carry_over(&old.view, &new.view, &me, None, &[], |ticket| {
+    let carried = carry_over(&old.view, &new.view, &me, &[], |ticket| {
         ctx.write_document(ticket)
     })
     .map_err(RemovalRefused::Seal)?;
@@ -861,7 +853,7 @@ async fn fill_new_doc<T: Transport>(
                 doc: new_doc,
                 fleet_key: config.fleet_key,
                 epoch: plan.epoch,
-                new_identity,
+                replaced_by,
             },
             last_sequence: last,
         },
@@ -885,7 +877,7 @@ pub(crate) async fn follow<T: Transport>(
         doc_id,
         key,
         ticket,
-        new_identity,
+        replaced_by,
     } = followed;
     let ticket = String::from_utf8(ticket.to_vec())
         .map_err(|_| VerbError::Transport(TransportError::InvalidTicket))?;
@@ -898,7 +890,9 @@ pub(crate) async fn follow<T: Transport>(
         return Err(VerbError::Transport(TransportError::InvalidTicket));
     }
     let config = AccountConfig {
-        identity: new_identity.unwrap_or(old_config.identity),
+        identity: replaced_by
+            .as_ref()
+            .map_or(old_config.identity, |keys| keys.identity),
         recovery: old_config.recovery,
         fleet_key: Arc::new(key),
         doc,
@@ -918,17 +912,17 @@ pub(crate) async fn follow<T: Transport>(
     // Of this device's word, only what is newer than its own copy here is
     // carried (see `carry_over`), so following again never buries what it
     // has said here since. Its writes here go above what it has written
-    // here already. Without the vault key nothing is sealed, so nothing can
+    // here already. With no held vaults nothing is sealed, so nothing can
     // fail to be.
     let floor = new.last_sequences.get(&me_id).copied();
-    let carried = carry_over(&old.view, &new.view, me, None, &[], |ticket| {
+    let carried = carry_over(&old.view, &new.view, me, &[], |ticket| {
         ctx.write_document(ticket)
     })
     .map_err(|_| VerbError::Unsealable)?;
     let last = ctx.write(&config, &carried.records, floor).await?;
     // Under a new identity key the new document's tombstones don't count in
     // the old one, which the old key anchors.
-    let tombstones = if new_identity.is_some() {
+    let tombstones = if replaced_by.is_some() {
         Vec::new()
     } else {
         new.view
@@ -947,7 +941,7 @@ pub(crate) async fn follow<T: Transport>(
                 doc,
                 fleet_key: config.fleet_key,
                 epoch,
-                new_identity,
+                replaced_by,
             },
             last_sequence: last,
         },

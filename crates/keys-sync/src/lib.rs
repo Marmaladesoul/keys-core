@@ -116,6 +116,6 @@ pub use switch::{
     SwitchOffRefused, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused,
 };
 pub use transport::{
-    DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, RekeyProofMessage,
+    DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret,
     Transport, TransportBinder, TransportError, TransportEvent, Writers,
 };

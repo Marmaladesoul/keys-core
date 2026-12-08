@@ -25,12 +25,10 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use iroh::{PublicKey, SecretKey};
-use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEvent};
-use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_sync::{
     AuthorId, ContentHash, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink, NodeId,
-    NodeSecret, RekeyProofMessage, Transport, TransportBinder, TransportError, TransportEvent,
+    NodeSecret, Transport, TransportBinder, TransportError, TransportEvent,
     Writers,
 };
 use n0_future::task::AbortOnDropHandle;
@@ -363,24 +361,6 @@ impl Transport for IrohTransport {
 
     fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId> {
         crate::write_ticket_document(ticket).map(DocId)
-    }
-
-    async fn prove_rekey(
-        &self,
-        doc: DocId,
-        message: RekeyProofMessage,
-    ) -> Result<[u8; SIGNATURE_BYTES], TransportError> {
-        let handle = self.joined(doc).await?;
-        // The doc's write capability, read through a ticket that names no
-        // address and is never encoded: the secret signs here and goes.
-        let ticket = handle
-            .share(ShareMode::Write, AddrInfoOptions::Id)
-            .await
-            .map_err(|e| self.failed("reading a doc's write capability", &e))?;
-        if ticket.capability.id() != namespace(doc) {
-            return Err(TransportError::Failed);
-        }
-        crate::ticket::sign_rekey_proof(&ticket.capability, &message).ok_or(TransportError::Failed)
     }
 
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {

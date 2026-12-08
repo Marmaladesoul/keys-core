@@ -17,8 +17,10 @@ use crate::ids::DocId;
 use crate::service::VerbError;
 use crate::state_file::FleetRecord;
 use crate::status::WaitReason;
+use super::indexing::KeyfileKeys;
+use crate::ids::VaultId;
 use crate::succession::{
-    self, Asked, Ctx, FleetMove, Followed, MayMiss, Moved, NewDocWritten, RemovalSet,
+    self, Asked, Ctx, FleetMove, Followed, MayMiss, Moved, NewDocWritten, RekeyFrom, RemovalSet,
     RemoveDeviceError, Removing,
 };
 use crate::transport::{NodeSecret, Transport, TransportBinder, TransportError};
@@ -163,25 +165,18 @@ impl<B: TransportBinder> Actor<B> {
         })
     }
 
-    /// The document this device syncs each vault `request` re-keys on, in
-    /// the request's order: what it proves each move from, with that
-    /// document's write secret. The one `old` indexes the vault at, where
-    /// this device syncs it there; otherwise the one `old` shows this
-    /// device holding it on, where it syncs it there; otherwise the only
-    /// other it syncs it on. The plan takes one other than the indexed
-    /// document only where no remaining device may hold the vault at its
-    /// epoch (one that hasn't taken it up yet would be stranded: it takes
-    /// that up first). Its list must name the vault by its id: only then
-    /// does it stop publishing to the document the vault moves off, and
-    /// take its own re-key up. A vault it syncs nowhere is one it doesn't
-    /// hold, and so is one it syncs on several documents, none the read
-    /// indexes it at or shows it holding it on: it can't tell which it
-    /// holds.
+    /// Where this device holds each vault `request` re-keys, which its move
+    /// proof is made from: the epoch (document and number) it syncs the
+    /// vault at, and the client's vault there, whose keyfile key proves the
+    /// move. The vault's current epoch if it syncs that, else the one its
+    /// own holding in `old` names, if it syncs that; a vault it syncs at
+    /// neither it doesn't hold where the read can say
+    /// ([`RemovalRefused::NotHeldByRemover`]).
     fn rekey_sources(
         &self,
         old: &FleetRead,
         request: &Asked,
-    ) -> Result<Vec<DocId>, RemovalRefused> {
+    ) -> Result<Vec<RekeySource>, RemovalRefused> {
         let me = self
             .enrolled()
             .map(|(_, device)| device.signing_public_key());
@@ -195,19 +190,17 @@ impl<B: TransportBinder> Actor<B> {
                     .iter()
                     .find(|vault| vault.vault_id == rekeyed.vault_id)
                     .ok_or(RemovalRefused::UnknownVault(rekeyed.vault_id))?;
-                let synced = self.docs_syncing_fleet_vault(rekeyed.vault_id);
-                let held_on = indexed
+                let held = indexed
                     .holdings
                     .iter()
                     .find(|(holder, _)| Some(*holder) == me)
-                    .map(|(_, holding)| DocId(holding.doc_id));
-                [Some(DocId(indexed.doc_id)), held_on]
+                    .map(|(_, holding)| (DocId(holding.doc_id), holding.epoch));
+                [Some((DocId(indexed.doc_id), indexed.epoch)), held]
                     .into_iter()
                     .flatten()
-                    .find(|doc| synced.contains(doc))
-                    .or(match synced.as_slice() {
-                        [only] => Some(*only),
-                        _ => None,
+                    .find_map(|(doc, epoch)| {
+                        let vault = self.vault_syncing(rekeyed.vault_id, doc)?;
+                        Some(RekeySource { doc, epoch, vault })
                     })
                     .ok_or(RemovalRefused::NotHeldByRemover(rekeyed.vault_id))
             })
@@ -281,8 +274,8 @@ impl<B: TransportBinder> Actor<B> {
             Ok(me) => me,
             Err(error) => return answer(reply, error),
         };
-        let rekey_from = match self.rekey_sources(&old, &request) {
-            Ok(docs) => docs,
+        let sources = match self.rekey_sources(&old, &request) {
+            Ok(sources) => sources,
             Err(refused) => return answer(reply, refused.into()),
         };
         let accepted_epoch = self.accepted_epoch();
@@ -295,22 +288,28 @@ impl<B: TransportBinder> Actor<B> {
         } else {
             ReadCompleteness::MissedEntries
         };
-        let removing = Removing {
-            old,
-            old_config: account.config.clone(),
-            accepted_epoch,
-            me,
-            request,
-            rekey_from,
-            read,
-        };
+        let old_config = account.config.clone();
         self.account_version += 1;
-        let me = self.me.clone();
+        let keys = self.keyfile_keys();
+        let actor = self.me.clone();
         let node_generation = self.node_generation;
         tokio::spawn(async move {
-            let result = succession::write_new_doc(&ctx, removing).await;
+            let result = async {
+                let rekey_from = rekey_keys(&keys, sources).await?;
+                let removing = Removing {
+                    old,
+                    old_config,
+                    accepted_epoch,
+                    me,
+                    request,
+                    rekey_from,
+                    read,
+                };
+                succession::write_new_doc(&ctx, removing).await
+            }
+            .await;
             Self::send(
-                &me,
+                &actor,
                 Input::RemovalNewDoc {
                     token,
                     node_generation,
@@ -502,7 +501,7 @@ impl<B: TransportBinder> Actor<B> {
             .enrolled
             .iter()
             .find(|enrolment| enrolment.device_id() == me_id)
-            .copied()
+            .cloned()
         else {
             return;
         };
@@ -923,4 +922,34 @@ impl<B: TransportBinder> Actor<B> {
         }
         let _ = reply.send(result);
     }
+}
+
+/// Where this device holds a vault a move re-keys: the epoch's document and
+/// number, and the client's vault synced there.
+pub(super) struct RekeySource {
+    doc: DocId,
+    epoch: u64,
+    vault: VaultId,
+}
+
+/// Each source's keyfile key, from the key provider: the old epoch's key,
+/// which proves the move. A vault that opens without a keyfile can't be in
+/// the account's index, so it has none to prove with.
+async fn rekey_keys(
+    keys: &KeyfileKeys,
+    sources: Vec<RekeySource>,
+) -> Result<Vec<RekeyFrom>, RemoveDeviceError> {
+    let mut from = Vec::with_capacity(sources.len());
+    for source in sources {
+        let keyfile_key = keys
+            .of(&source.vault)
+            .await?
+            .ok_or(VerbError::KeyFactorsUnusable)?;
+        from.push(RekeyFrom {
+            doc: source.doc,
+            epoch: source.epoch,
+            keyfile_key,
+        });
+    }
+    Ok(from)
 }

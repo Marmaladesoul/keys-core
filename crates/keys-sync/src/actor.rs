@@ -154,6 +154,13 @@ pub(crate) enum Input<T> {
         request: Box<TakeUpRequest>,
         reply: Reply<KeyfileKey>,
     },
+    /// The key provider's keyfile key for a vault a re-key moved (the old
+    /// epoch's), which proves the move before the sealed key is given.
+    SealedKeyfileFrom {
+        request: Box<TakeUpRequest>,
+        old_key: KeyfileKey,
+        reply: Reply<KeyfileKey>,
+    },
     /// This device takes up a re-key, or a vault switched on for it.
     TakeUp {
         request: Box<TakeUpRequest>,
@@ -1191,7 +1198,7 @@ impl<B: TransportBinder> Actor<B> {
             Input::TakePart { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
-            Input::SealedKeyfile { reply, .. } => {
+            Input::SealedKeyfile { reply, .. } | Input::SealedKeyfileFrom { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             Input::SwitchedOn { reply } => {
@@ -1406,7 +1413,12 @@ impl<B: TransportBinder> Actor<B> {
                 left_out,
                 reply,
             } => self.take_part_tickets(&request, &held, *left_out, reply),
-            Input::SealedKeyfile { request, reply } => self.sealed_keyfile(&request, reply),
+            Input::SealedKeyfile { request, reply } => self.sealed_keyfile(*request, reply),
+            Input::SealedKeyfileFrom {
+                request,
+                old_key,
+                reply,
+            } => self.open_sealed_keyfile(&request, Some(&old_key), reply),
             Input::TakeUp { request, reply } => self.take_up(*request, reply),
             Input::TakeUpKeyfile {
                 request,

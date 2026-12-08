@@ -510,6 +510,19 @@ impl<B: TransportBinder> Actor<B> {
         docs
     }
 
+    /// A vault of the client's list named by the account's `fleet_vault`
+    /// and synced on `doc`, as its state confirms.
+    pub(super) fn vault_syncing(&self, fleet_vault: FleetVaultId, doc: DocId) -> Option<VaultId> {
+        self.state
+            .vaults
+            .keys()
+            .find(|vault| {
+                self.wanted_fleet_vault(vault) == Some(fleet_vault)
+                    && self.synced_doc(vault) == Some(doc)
+            })
+            .cloned()
+    }
+
     /// The id the client's list names `vault` by, where `read` indexes
     /// that id on `doc`.
     pub(super) fn named_fleet_vault_on(
@@ -534,7 +547,7 @@ impl<B: TransportBinder> Actor<B> {
             .devices
             .iter()
             .find(|d| d.enrolment.device_id() == me)
-            .map(|d| d.enrolment)
+            .map(|d| d.enrolment.clone())
     }
 
     /// What this device has of `vault`'s copies, for its holding: its own
