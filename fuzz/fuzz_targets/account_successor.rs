@@ -15,7 +15,7 @@
 
 use std::sync::OnceLock;
 
-use keys_account::fleet::{FleetRecord, FleetSuccessor, SuccessorSecrets};
+use keys_account::fleet::{DeviceId, FleetRecord, FleetSuccessor, SuccessorSecrets};
 use keys_account::statement::FleetKind;
 use keys_account::{DeviceEnrolment, EnrolmentRequest};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey};
@@ -32,8 +32,8 @@ const TICKET: &[u8] = b"docaaaaticketforthenextfleetdocument";
 struct Fixture {
     identity: [u8; 32],
     successor: FleetSuccessor,
-    sealer: DeviceEnrolment,
-    other: DeviceEnrolment,
+    sealer: DeviceId,
+    other: DeviceId,
     member: DeviceKeys,
     genuine_successor: Vec<u8>,
     genuine_secrets: Vec<u8>,
@@ -65,12 +65,11 @@ fn fixture() -> &'static Fixture {
         let carol = DeviceKeys::generate().expect("scripted random");
         let successor = FleetSuccessor::sign(&account, &OLD_DOC, EPOCH, &next_key, &NEXT_DOC)
             .expect("not epoch 0");
-        let sealer = enrol(&alice);
+        let sealer = enrol(&alice).device_id();
         let secrets = SuccessorSecrets::seal(
             &OLD_DOC,
             &successor,
             &sealer,
-            alice.vault_key(),
             &enrol(&bob),
             &next_key,
             TICKET,
@@ -86,7 +85,7 @@ fn fixture() -> &'static Fixture {
                 .expect("encodes"),
             successor,
             sealer,
-            other: enrol(&carol),
+            other: enrol(&carol).device_id(),
             member: bob,
         }
     })

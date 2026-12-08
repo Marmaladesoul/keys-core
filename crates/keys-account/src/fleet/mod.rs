@@ -70,8 +70,8 @@ pub use record::{
     Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
 };
 pub use removal::{
-    CarriedOver, HeldVault, MovedFrom, NewFleet, NotTheOldDocument, ReadCompleteness,
-    RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,
+    CarriedOver, HeldVault, MovedFrom, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
+    RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,
 };
 pub use replacement::{
     AccountReplacement, MAX_SURVIVORS, ReplacedBy, ReplacementAuthority, ReplacementSigner,

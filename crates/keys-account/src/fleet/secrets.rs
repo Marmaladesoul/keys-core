@@ -351,7 +351,7 @@ impl VaultSecrets {
         doc_id: [u8; DOC_ID_BYTES],
         member: DeviceId,
         epoch: u64,
-        sealed_keyfile_key: [u8; SEALED_KEYFILE_KEY_BYTES],
+        sealed_keyfile_key: &[u8; SEALED_KEYFILE_KEY_BYTES],
         sealed_ticket: Vec<u8>,
     ) -> Self {
         Self {
@@ -359,7 +359,7 @@ impl VaultSecrets {
             doc_id,
             member,
             epoch,
-            sealed_keyfile_key,
+            sealed_keyfile_key: *sealed_keyfile_key,
             sealed_ticket,
         }
     }

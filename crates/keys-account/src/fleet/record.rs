@@ -270,8 +270,8 @@ impl VaultEpoch {
             moved_from: moved_from.copied(),
             signature: [0; SIGNATURE_BYTES],
         };
-        signed.signature =
-            signed.with_fields(|fields| account.sign_statement(SignedStatement::VaultEpoch, fields));
+        signed.signature = signed
+            .with_fields(|fields| account.sign_statement(SignedStatement::VaultEpoch, fields));
         signed
     }
 
@@ -659,7 +659,7 @@ impl FleetRecord {
             Self::PersonPin(pin) => Self::PersonPin(PersonPin::sign(
                 account,
                 &pin.person_id(),
-                &pin.keys(),
+                pin.keys(),
                 &pin.verified_by(),
                 pin.verified_at(),
             )?),

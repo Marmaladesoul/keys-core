@@ -74,8 +74,8 @@ use zeroize::Zeroizing;
 use crate::fleet::record::{
     DeviceId, LENGTH_BYTES, Reader, RecordError, VaultId, display_name, push_field,
 };
-use crate::fleet::replacement::{AccountReplacement, ReplacementAuthority};
 use crate::fleet::replacement::MAX_REPLACEMENT_BYTES;
+use crate::fleet::replacement::{AccountReplacement, ReplacementAuthority};
 
 pub mod contents;
 

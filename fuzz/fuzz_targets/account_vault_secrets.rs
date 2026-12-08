@@ -18,6 +18,7 @@ use keys_account::fleet::secrets::layout;
 use keys_account::fleet::{EpochBinding, FleetRecord, VaultEpoch, VaultSecrets};
 use keys_account::statement::FleetKind;
 use keys_account::{DeviceEnrolment, EnrolmentRequest};
+use keys_pairing::vault_seal::KEYFILE_COMMITMENT_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys};
 use libfuzzer_sys::fuzz_target;
 
@@ -42,6 +43,7 @@ struct Fixture {
     other: DeviceEnrolment,
     member: DeviceKeys,
     epoch: EpochBinding,
+    commitment: [u8; KEYFILE_COMMITMENT_BYTES],
     genuine: Vec<u8>,
 }
 
@@ -68,12 +70,13 @@ fn fixture() -> &'static Fixture {
         let alice = DeviceKeys::generate().expect("scripted random");
         let bob = DeviceKeys::generate().expect("scripted random");
         let carol = DeviceKeys::generate().expect("scripted random");
-        let epoch = EpochBinding::from(&VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH, None));
+        let signed = VaultEpoch::sign(&account, &VAULT, &DOC, EPOCH, &KEYFILE_KEY, None);
+        let (epoch, commitment) = (EpochBinding::from(&signed), signed.keyfile_commitment());
         let sealer = enrol(&alice);
         let secrets = VaultSecrets::seal(
-            &sealer,
-            alice.vault_key(),
+            &sealer.device_id(),
             &epoch,
+            &commitment,
             &enrol(&bob),
             TICKET,
             &KEYFILE_KEY,
@@ -88,6 +91,7 @@ fn fixture() -> &'static Fixture {
             other: enrol(&carol),
             member: bob,
             epoch,
+            commitment,
             genuine,
         }
     })
@@ -97,8 +101,15 @@ fn fixture() -> &'static Fixture {
 /// then the keyfile key.
 fn opens(fixture: &Fixture, secrets: &VaultSecrets, sealer: &DeviceEnrolment) -> (bool, bool) {
     let me = fixture.member.public_keys().signing;
-    let ticket = secrets.open_ticket(fixture.member.sync_keys(), sealer, &fixture.epoch);
-    let key = secrets.open_keyfile_key(&me, fixture.member.vault_key(), sealer, &fixture.epoch);
+    let sealer = sealer.device_id();
+    let ticket = secrets.open_ticket(fixture.member.sync_keys(), &sealer, &fixture.epoch);
+    let key = secrets.open_keyfile_key(
+        &me,
+        fixture.member.vault_key(),
+        &sealer,
+        &fixture.epoch,
+        &fixture.commitment,
+    );
     if let Some(ticket) = &ticket {
         assert_eq!(ticket.as_slice(), TICKET, "a ticket opened as another");
     }

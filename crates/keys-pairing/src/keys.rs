@@ -484,8 +484,7 @@ impl AccountPublicKeys {
     /// key's signature is checked separately, strictly.
     #[must_use]
     pub fn are_well_formed(&self) -> bool {
-        ed25519_public_key_is_usable(&self.identity)
-            && ed25519_public_key_is_usable(&self.recovery)
+        ed25519_public_key_is_usable(&self.identity) && ed25519_public_key_is_usable(&self.recovery)
     }
 }
 
@@ -1052,7 +1051,7 @@ mod tests {
     /// An X25519 public key, as the backup's key and X-Wing's X25519 half
     /// are.
     fn x25519_public() -> [u8; PUBLIC_KEY_BYTES] {
-        X25519Secret::copy_of(&*random_secret().expect("rng")).public_key()
+        X25519Secret::copy_of(&random_secret().expect("rng")).public_key()
     }
 
     /// One key, one byte string: aliases of a key (X25519's ignored top bit,
@@ -1098,9 +1097,7 @@ mod tests {
         let torsion = EIGHT_TORSION[1];
 
         let honest = x25519_public();
-        let encryption = MontgomeryPoint(honest)
-            .to_edwards(0)
-            .expect("on the curve");
+        let encryption = MontgomeryPoint(honest).to_edwards(0).expect("on the curve");
         let aliased = (encryption + torsion).to_montgomery().to_bytes();
         assert_ne!(aliased, honest);
         // The same key agreement as the honest key, for every secret.

@@ -369,7 +369,5 @@ fn sealed_fits(sealed: &[u8]) -> bool {
 
 // The longest record fits in a statement, by construction of the bound, and
 // the envelope carries the key before the ticket.
-const _: () = assert!(
-    MAX_SUCCESSOR_SECRETS_BYTES <= MAX_PAYLOAD_BYTES
-);
+const _: () = assert!(MAX_SUCCESSOR_SECRETS_BYTES <= MAX_PAYLOAD_BYTES);
 const _: () = assert!(FLEET_KEY_BYTES < SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES);

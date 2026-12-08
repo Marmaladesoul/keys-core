@@ -282,7 +282,8 @@ impl FleetVault {
         from_key: &[u8; KEYFILE_KEY_BYTES],
     ) -> bool {
         self.moved_from.is_some_and(|proof| {
-            proof.claims_from(doc) && proof.proves(from_key, &self.vault_id, &self.doc_id, self.epoch)
+            proof.claims_from(doc)
+                && proof.proves(from_key, &self.vault_id, &self.doc_id, self.epoch)
         })
     }
 
@@ -290,7 +291,8 @@ impl FleetVault {
     /// vault's current epoch.
     #[must_use]
     pub fn commits_to(&self, keyfile_key: &[u8; KEYFILE_KEY_BYTES]) -> bool {
-        self.binding().commits_to(keyfile_key, &self.keyfile_commitment)
+        self.binding()
+            .commits_to(keyfile_key, &self.keyfile_commitment)
     }
 
     /// Whether `device` may hold this vault's secrets: it is one of the
@@ -413,9 +415,11 @@ impl FleetVault {
         my_key: &DeviceVaultKey,
     ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, KeyfileKeyRefused> {
         let binding = self.binding();
-        let mut opened = self.sealed_for(devices, me).filter_map(|(sealer, secrets)| {
-            secrets.open_keyfile_key(me, my_key, sealer, &binding, &self.keyfile_commitment)
-        });
+        let mut opened = self
+            .sealed_for(devices, me)
+            .filter_map(|(sealer, secrets)| {
+                secrets.open_keyfile_key(me, my_key, sealer, &binding, &self.keyfile_commitment)
+            });
         let key = opened.next().ok_or(KeyfileKeyRefused::NothingOpens)?;
         if opened.any(|other| *other != *key) {
             return Err(KeyfileKeyRefused::SealersDisagree);

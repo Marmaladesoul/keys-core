@@ -114,7 +114,8 @@ use crate::keys::{
 };
 use crate::secret::Secret;
 use crate::session::{
-    FRAME_OVERHEAD_BYTES, PERSON_KEYS_WIRE, SESSION_KEY_BYTES, SessionError, SessionKeys, SessionRole, VerifiedSession,
+    FRAME_OVERHEAD_BYTES, PERSON_KEYS_WIRE, SESSION_KEY_BYTES, SessionError, SessionKeys,
+    SessionRole, VerifiedSession,
 };
 use crate::wire::Reader;
 
@@ -1202,8 +1203,13 @@ mod tests {
         transcript: &Transcript,
         keys: AccountPublicKeys,
     ) -> Vec<u8> {
-        let signature = sign_person_keys(signer, role, transcript, &keys);
-        let key_set = lv_cat(&[&keys.identity, &keys.recovery, keys.encryption.as_bytes(), &signature]);
+        let signature = sign_person_keys(signer, role, transcript, keys);
+        let key_set = lv_cat(&[
+            &keys.identity,
+            &keys.recovery,
+            keys.encryption.as_bytes(),
+            &signature,
+        ]);
         sender
             .session
             .seal_wire(PERSON_KEYS_WIRE, &key_set)
@@ -1382,7 +1388,7 @@ mod tests {
                 &a,
                 SessionRole::Typing,
                 &other,
-                a.public_keys(),
+                &a.public_keys(),
             );
             assert_eq!(
                 display.finish(&frame).err(),
@@ -1398,7 +1404,7 @@ mod tests {
             &a,
             SessionRole::Typing,
             &transcript,
-            a.public_keys(),
+            &a.public_keys(),
         );
         let (session, _) = display.finish(&frame).unwrap();
         assert_eq!(session.peer_account(), Some(a.public_keys()));
@@ -1417,7 +1423,7 @@ mod tests {
             &b,
             SessionRole::Displaying,
             &transcript,
-            b.public_keys(),
+            &b.public_keys(),
         );
         assert_eq!(
             display.finish(&reflected).err(),
@@ -1451,7 +1457,12 @@ mod tests {
         let (display, mut typing) = exchanges();
         let keys = a.public_keys();
         let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &keys);
-        let mut key_set = lv_cat(&[&keys.identity, &keys.recovery, keys.encryption.as_bytes(), &signature]);
+        let mut key_set = lv_cat(&[
+            &keys.identity,
+            &keys.recovery,
+            keys.encryption.as_bytes(),
+            &signature,
+        ]);
         key_set.push(0);
         let frame = typing
             .session
@@ -1466,7 +1477,12 @@ mod tests {
         // key set.
         let (display, mut typing) = exchanges();
         let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &keys);
-        let key_set = lv_cat(&[&keys.identity, &keys.recovery, keys.encryption.as_bytes(), &signature]);
+        let key_set = lv_cat(&[
+            &keys.identity,
+            &keys.recovery,
+            keys.encryption.as_bytes(),
+            &signature,
+        ]);
         let frame = typing
             .session
             .seal(FrameKind::Friendship, &key_set)
@@ -1500,7 +1516,12 @@ mod tests {
         for sent in altered {
             let (display, mut typing) = person_exchanges(person(&b, None), person(&a, None));
             let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &genuine);
-            let key_set = lv_cat(&[&sent.identity, &sent.recovery, sent.encryption.as_bytes(), &signature]);
+            let key_set = lv_cat(&[
+                &sent.identity,
+                &sent.recovery,
+                sent.encryption.as_bytes(),
+                &signature,
+            ]);
             let frame = typing
                 .session
                 .seal_wire(PERSON_KEYS_WIRE, &key_set)
@@ -1528,7 +1549,7 @@ mod tests {
             &b,
             SessionRole::Displaying,
             &other,
-            b.public_keys(),
+            &b.public_keys(),
         );
         assert_eq!(
             TypingKeyExchange(typing).finish(&frame).err(),
@@ -1549,7 +1570,12 @@ mod tests {
         };
         let keys = a.public_keys();
         let signature = sign_person_keys(&a, SessionRole::Typing, &transcript, &keys);
-        let key_set = lv_cat(&[&keys.identity, &keys.recovery, keys.encryption.as_bytes(), &signature]);
+        let key_set = lv_cat(&[
+            &keys.identity,
+            &keys.recovery,
+            keys.encryption.as_bytes(),
+            &signature,
+        ]);
         let check = |key_set: &[u8]| check_key_set(key_set, SessionRole::Typing, &transcript, None);
         assert_eq!(check(&key_set), Ok(keys.clone()));
 
@@ -1902,7 +1928,11 @@ mod tests {
         unreduced[0] = 0x01;
         unreduced[1] = (unreduced[1] & 0xf0) | 0x0d;
         let unusable = [
-            (good.identity, good.recovery, with_x25519([0; PUBLIC_KEY_BYTES])),
+            (
+                good.identity,
+                good.recovery,
+                with_x25519([0; PUBLIC_KEY_BYTES]),
+            ),
             (good.identity, good.recovery, with_x25519(one)),
             (good.identity, good.recovery, with_x25519(two)),
             (good.identity, good.recovery, unreduced),

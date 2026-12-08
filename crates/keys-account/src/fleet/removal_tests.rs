@@ -1,9 +1,11 @@
 //! Tests of removing a device: the successor and its secrets, the removal's
 //! plan, following it, and carrying a device's own word over.
 
-use ed25519_dalek::{Signer, SigningKey};
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
-use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, RecoverySecret};
+use keys_pairing::vault_seal::{
+    EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES,
+    keyfile_commitment,
+};
+use keys_pairing::{AccountKeys, AccountPublicKeys, DeviceKeys, FleetKey, RecoverySecret};
 
 use super::read::FleetRefused;
 use super::*;
@@ -18,64 +20,24 @@ const NEW_DOC: [u8; 32] = [0xb2; 32];
 const ROGUE_DOC: [u8; 32] = [0xe5; 32];
 const SHARED: VaultId = [0x51; 16];
 const MINE: VaultId = [0x52; 16];
-const SHARED_DOC_SECRET: [u8; 32] = [0xc3; 32];
-/// The public key of [`SHARED_DOC_SECRET`], as a document's id is its write
-/// secret's.
-const SHARED_DOC: [u8; 32] = [
-    0xd4, 0x04, 0xbc, 0x44, 0x56, 0x5a, 0xed, 0xbb, 0x89, 0x91, 0x50, 0xe5, 0xb0, 0xb3, 0xb3, 0x2b,
-    0x94, 0x41, 0xbf, 0x0c, 0xb7, 0x88, 0x4c, 0x33, 0x13, 0x0d, 0xa8, 0xdb, 0xc2, 0x7d, 0xd2, 0xcf,
-];
-const SHARED_NEXT_DOC_SECRET: [u8; 32] = [0xc4; 32];
-/// The public key of [`SHARED_NEXT_DOC_SECRET`], as a document's id is its write
-/// secret's.
-const SHARED_NEXT_DOC: [u8; 32] = [
-    0xdc, 0x51, 0x7f, 0xf5, 0x27, 0xe7, 0xbc, 0xfa, 0xb0, 0x67, 0xf2, 0xcc, 0x61, 0xbb, 0xef, 0x8e,
-    0x75, 0xf9, 0xba, 0x8e, 0x13, 0x32, 0xad, 0x3d, 0x42, 0xf8, 0x93, 0x8e, 0x00, 0x45, 0xed, 0x89,
-];
-const MINE_DOC_SECRET: [u8; 32] = [0xc5; 32];
-/// The public key of [`MINE_DOC_SECRET`], as a document's id is its write
-/// secret's.
-const MINE_DOC: [u8; 32] = [
-    0x2d, 0xb7, 0x97, 0x63, 0x6e, 0x32, 0x3e, 0xd5, 0x76, 0xe9, 0xb0, 0xe0, 0x3e, 0x27, 0xcb, 0x92,
-    0x17, 0x1a, 0x89, 0x6b, 0x63, 0xe9, 0x18, 0x6f, 0x0d, 0x4a, 0x43, 0xb9, 0xc7, 0xd3, 0x82, 0xd1,
-];
-const MINE_NEXT_DOC_SECRET: [u8; 32] = [0xc6; 32];
-/// The public key of [`MINE_NEXT_DOC_SECRET`], as a document's id is its write
-/// secret's.
-const MINE_NEXT_DOC: [u8; 32] = [
-    0xbb, 0x47, 0xd3, 0x3d, 0x77, 0x7b, 0x45, 0x59, 0xbb, 0x91, 0x7d, 0x18, 0x25, 0x82, 0x74, 0x21,
-    0xc4, 0xa6, 0xb1, 0xb9, 0x73, 0x7f, 0x12, 0xe1, 0xc5, 0x8e, 0xa4, 0x30, 0x5a, 0xf8, 0x8b, 0x74,
-];
-const SHARED_THIRD_DOC_SECRET: [u8; 32] = [0xc7; 32];
-/// The public key of [`SHARED_THIRD_DOC_SECRET`], as a document's id is its write
-/// secret's.
-const SHARED_THIRD_DOC: [u8; 32] = [
-    0xd5, 0xaf, 0x25, 0xe2, 0x04, 0xad, 0x03, 0xd0, 0xa2, 0x6e, 0x23, 0x69, 0x96, 0x40, 0x4f, 0x1b,
-    0xe5, 0x1a, 0x60, 0x94, 0x8b, 0xcc, 0x02, 0x6c, 0xd0, 0x84, 0xa8, 0x36, 0x90, 0xb7, 0x56, 0xd3,
-];
+const SHARED_DOC: [u8; 32] = [0xd4; 32];
+const SHARED_NEXT_DOC: [u8; 32] = [0xdc; 32];
+const MINE_DOC: [u8; 32] = [0x2d; 32];
+const MINE_NEXT_DOC: [u8; 32] = [0xbb; 32];
+const SHARED_THIRD_DOC: [u8; 32] = [0xd5; 32];
 const THIRD_DOC: [u8; 32] = [0xb3; 32];
 
-/// The vault documents these tests move vaults from, by id, with their
-/// write secrets.
-const DOC_SECRETS: [([u8; 32], [u8; 32]); 5] = [
-    (SHARED_DOC, SHARED_DOC_SECRET),
-    (SHARED_NEXT_DOC, SHARED_NEXT_DOC_SECRET),
-    (MINE_DOC, MINE_DOC_SECRET),
-    (MINE_NEXT_DOC, MINE_NEXT_DOC_SECRET),
-    (SHARED_THIRD_DOC, SHARED_THIRD_DOC_SECRET),
-];
-
-/// Document `from`'s proof of `vault_id`'s move to `to`.
-fn moved(vault_id: VaultId, from: [u8; 32], to: [u8; 32]) -> RekeyProof {
-    let (_, secret) = DOC_SECRETS
-        .iter()
-        .find(|(doc, _)| *doc == from)
-        .expect("a document these tests hold the secret of");
-    RekeyProof {
-        from_doc: from,
-        signature: SigningKey::from_bytes(secret)
-            .sign(RekeyProofMessage::new(&vault_id, &to).as_bytes())
-            .to_bytes(),
+/// Where the device running a removal holds a vault: `doc_id` at `epoch`,
+/// whose keyfile key is `keyfile_key`.
+fn held_at(
+    doc_id: [u8; 32],
+    epoch: u64,
+    keyfile_key: &'static [u8; KEYFILE_KEY_BYTES],
+) -> MovedFrom<'static> {
+    MovedFrom {
+        doc_id,
+        epoch,
+        keyfile_key,
     }
 }
 
@@ -90,6 +52,22 @@ const SHARED_THIRD_TICKET: &[u8] = b"ticket-shared-third";
 const THIRD_FLEET_TICKET: &[u8] = b"ticket-third-fleet";
 const OLD_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x0a; KEYFILE_KEY_BYTES];
 const NEW_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x0b; KEYFILE_KEY_BYTES];
+
+/// The commitment to `keyfile_key` at `binding`, as whoever seals there
+/// without the account's epoch to hand makes it.
+fn commitment(
+    binding: &EpochBinding,
+    keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+) -> [u8; KEYFILE_COMMITMENT_BYTES] {
+    keyfile_commitment(
+        keyfile_key,
+        &EpochPlace {
+            vault_id: &binding.vault_id,
+            epoch: binding.epoch,
+            doc_id: &binding.doc_id,
+        },
+    )
+}
 
 /// The document each stand-in ticket gives write access to.
 fn write_document(ticket: &[u8]) -> Option<[u8; 32]> {
@@ -237,9 +215,9 @@ impl World {
     ) -> FleetRecord {
         FleetRecord::VaultSecrets(
             VaultSecrets::seal(
-                &sealer.enrolment,
-                sealer.keys.vault_key(),
+                &sealer.id(),
                 &epoch.into(),
+                &epoch.keyfile_commitment(),
                 &member.enrolment,
                 ticket,
                 key,
@@ -253,15 +231,22 @@ impl World {
     /// members, switched off for Bob from Alice, on for Carol from Bob and
     /// off for Alice from Carol, and Alice's and Bob's own vault with just them; Bob holding both.
     fn before(&self) -> Vec<FleetEntry> {
-        let shared = VaultEpoch::sign(&self.account, &SHARED, &SHARED_DOC, 1, None);
-        let mine = VaultEpoch::sign(&self.account, &MINE, &MINE_DOC, 1, None);
+        let shared = VaultEpoch::sign(
+            &self.account,
+            &SHARED,
+            &SHARED_DOC,
+            1,
+            &OLD_KEYFILE_KEY,
+            None,
+        );
+        let mine = VaultEpoch::sign(&self.account, &MINE, &MINE_DOC, 1, &OLD_KEYFILE_KEY, None);
         let mut entries = Vec::new();
         for (device, name) in [
             (&self.alice, "Mac"),
             (&self.bob, "Phone"),
             (&self.carol, "iPad"),
         ] {
-            entries.push(self.old(device, &FleetRecord::Enrolment(device.enrolment)));
+            entries.push(self.old(device, &FleetRecord::Enrolment(device.enrolment.clone())));
             entries.push(self.old(
                 &self.alice,
                 &FleetRecord::DeviceName(DeviceName {
@@ -347,7 +332,10 @@ impl World {
     /// squatting enrolment, which clashes with Bob's.
     fn bob_squatted(&self) -> (FleetRead, Vec<FleetEntry>, DeviceEnrolment) {
         let mut old = self.before();
-        let carols_copy = self.old(&self.carol, &FleetRecord::Enrolment(self.bob.enrolment));
+        let carols_copy = self.old(
+            &self.carol,
+            &FleetRecord::Enrolment(self.bob.enrolment.clone()),
+        );
         old.retain(|e| !(e.author == self.bob.author && e.key == carols_copy.key));
         old.push(carols_copy.clone());
         let first = self.read_old(&old);
@@ -370,7 +358,7 @@ impl World {
         )
         .expect("signs");
         let mut after: Vec<FleetEntry> = old.into_iter().filter(|e| *e != carols_copy).collect();
-        after.push(self.old(&self.carol, &FleetRecord::Enrolment(squatter)));
+        after.push(self.old(&self.carol, &FleetRecord::Enrolment(squatter.clone())));
         (first, after, squatter)
     }
 
@@ -389,7 +377,6 @@ impl World {
         Remover {
             account: &self.account,
             enrolment: &self.alice.enrolment,
-            vault_key: self.alice.keys.vault_key(),
         }
     }
 
@@ -408,7 +395,7 @@ impl World {
             ticket: SHARED_NEXT_TICKET,
             keyfile_key: &NEW_KEYFILE_KEY,
             members: vec![self.alice.id(), self.bob.id()],
-            proof: moved(SHARED, SHARED_DOC, SHARED_NEXT_DOC),
+            from: held_at(SHARED_DOC, 1, &OLD_KEYFILE_KEY),
         }
     }
 
@@ -518,8 +505,7 @@ fn successor_secrets_open_only_for_their_member_as_from_their_sealer() {
         SuccessorSecrets::seal(
             &OLD_DOC,
             &successor,
-            &sealer.enrolment,
-            sealer.keys.vault_key(),
+            &sealer.id(),
             &member.enrolment,
             &w.new_key,
             NEW_FLEET_TICKET,
@@ -528,12 +514,7 @@ fn successor_secrets_open_only_for_their_member_as_from_their_sealer() {
     };
     let for_bob = seal(&w.alice, &w.bob);
     let (key, ticket) = for_bob
-        .open(
-            &OLD_DOC,
-            &successor,
-            w.bob.keys.sync_keys(),
-            &w.alice.enrolment,
-        )
+        .open(&OLD_DOC, &successor, w.bob.keys.sync_keys(), &w.alice.id())
         .expect("opens");
     assert!(successor.names(&key, &NEW_DOC));
     assert_eq!(ticket.as_slice(), NEW_FLEET_TICKET);
@@ -545,7 +526,7 @@ fn successor_secrets_open_only_for_their_member_as_from_their_sealer() {
                  me: &Device,
                  sealer: &Device| {
         secrets
-            .open(doc, s, me.keys.sync_keys(), &sealer.enrolment)
+            .open(doc, s, me.keys.sync_keys(), &sealer.id())
             .is_some()
     };
     assert!(!opens(&for_bob, &OLD_DOC, &successor, &w.carol, &w.alice));
@@ -568,39 +549,46 @@ fn successor_secrets_open_only_for_their_member_as_from_their_sealer() {
     assert!(!opens(&renamed, &OLD_DOC, &successor, &w.carol, &w.alice));
     assert!(!opens(&renamed, &OLD_DOC, &successor, &w.bob, &w.alice));
 
-    // Sealing refuses a ticket that isn't one, and a vault key not the
-    // sealer's.
+    // Sealing refuses a ticket that isn't one.
     assert_eq!(
         SuccessorSecrets::seal(
             &OLD_DOC,
             &successor,
-            &w.alice.enrolment,
-            w.alice.keys.vault_key(),
+            &w.alice.id(),
             &w.bob.enrolment,
             &w.new_key,
             b""
         ),
         Err(SealSecretsError::Ticket)
     );
-    assert_eq!(
-        SuccessorSecrets::seal(
-            &OLD_DOC,
-            &successor,
-            &w.alice.enrolment,
-            w.bob.keys.vault_key(),
-            &w.bob.enrolment,
-            &w.new_key,
-            NEW_FLEET_TICKET
-        ),
-        Err(SealSecretsError::SealerKey)
-    );
+    // The envelope names no sender, so anyone holding Bob's public keys
+    // (Carol here) can seal him a key and ticket of their own under
+    // Alice's id, and it opens as from her: what makes it the account's is
+    // only that the account-signed successor names it, which it doesn't.
+    let rogue_key = FleetKey::generate().expect("rng");
+    let planted = SuccessorSecrets::seal(
+        &OLD_DOC,
+        &successor,
+        &w.alice.id(),
+        &w.bob.enrolment,
+        &rogue_key,
+        ROGUE_TICKET,
+    )
+    .expect("seals");
+    let (key, ticket) = planted
+        .open(&OLD_DOC, &successor, w.bob.keys.sync_keys(), &w.alice.id())
+        .expect("opens");
+    let doc = write_document(&ticket).expect("a ticket");
+    assert!(!successor.names(&key, &doc));
 }
 
 #[test]
 fn successor_secrets_decode_only_in_their_one_canonical_form() {
     let w = World::new();
     let check = [7; 32];
-    let good = SuccessorSecrets::from_parts(1, check, w.bob.id(), vec![0; 80 + 1]);
+    // The envelope's overhead and the fleet key, before the ticket.
+    let key_sealed = SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES;
+    let good = SuccessorSecrets::from_parts(1, check, w.bob.id(), vec![0; key_sealed + 1]);
     let bytes = FleetRecord::SuccessorSecrets(good.clone())
         .encode()
         .expect("encodes");
@@ -609,8 +597,8 @@ fn successor_secrets_decode_only_in_their_one_canonical_form() {
         Ok(FleetRecord::SuccessorSecrets(good))
     );
     for bad in [
-        SuccessorSecrets::from_parts(0, check, w.bob.id(), vec![0; 81]),
-        SuccessorSecrets::from_parts(1, check, [0; 32], vec![0; 81]),
+        SuccessorSecrets::from_parts(0, check, w.bob.id(), vec![0; key_sealed + 1]),
+        SuccessorSecrets::from_parts(1, check, [0; 32], vec![0; key_sealed + 1]),
     ] {
         let mut out = Vec::new();
         bad.encode(&mut out).expect("encodes");
@@ -621,7 +609,7 @@ fn successor_secrets_decode_only_in_their_one_canonical_form() {
     }
     // A sealed field with no ticket after the key, or too long, can't be
     // written or read.
-    for length in [80, 80 + MAX_FLEET_TICKET_BYTES + 1] {
+    for length in [key_sealed, key_sealed + MAX_FLEET_TICKET_BYTES + 1] {
         let record = FleetRecord::SuccessorSecrets(SuccessorSecrets::from_parts(
             1,
             check,
@@ -795,7 +783,7 @@ fn a_device_carries_the_secrets_it_sealed_for_a_vault_kept_as_it_was() {
     let w = World::new();
     let (mut old, mut new, _) = w.removed();
     // Alice had also sealed her and Bob's vault for Carol, now removed.
-    let mine_epoch = VaultEpoch::sign(&w.account, &MINE, &MINE_DOC, 1, None);
+    let mine_epoch = VaultEpoch::sign(&w.account, &MINE, &MINE_DOC, 1, &OLD_KEYFILE_KEY, None);
     old.push(w.old(
         &w.alice,
         &World::secrets(
@@ -808,15 +796,8 @@ fn a_device_carries_the_secrets_it_sealed_for_a_vault_kept_as_it_was() {
     ));
     let at_old = w.read_old(&old).view;
     let at_new = w.read_new(&new).view;
-    let carried = carry_over(
-        &at_old,
-        &at_new,
-        &w.alice.enrolment,
-        None,
-        &[],
-        write_document,
-    )
-    .expect("carries");
+    let carried =
+        carry_over(&at_old, &at_new, &w.alice.enrolment, &[], write_document).expect("carries");
     let sealed: Vec<_> = carried
         .records
         .iter()
@@ -878,17 +859,11 @@ fn a_device_carries_its_own_word_over_and_stays_a_member_once_unlocked() {
         },
     ];
 
-    // Locked: what it says about itself and holds, no secrets.
-    let locked = carry_over(
-        &at_old,
-        &at_new,
-        &w.bob.enrolment,
-        None,
-        &held,
-        write_document,
-    )
-    .expect("carries");
-    assert_eq!(locked.not_resealed, [MINE, SHARED]);
+    // Locked, so with no keyfile keys to give: what it says about itself
+    // and holds, no secrets.
+    let locked =
+        carry_over(&at_old, &at_new, &w.bob.enrolment, &[], write_document).expect("carries");
+    assert_eq!(locked.not_resealed, Vec::<VaultId>::new());
     assert!(
         locked
             .records
@@ -910,17 +885,35 @@ fn a_device_carries_its_own_word_over_and_stays_a_member_once_unlocked() {
             .any(|r| matches!(r, FleetRecord::VaultSecrets(_)))
     );
 
-    // Unlocked: its own vault's secrets, sealed to itself; the shared vault
-    // was re-keyed, so what it held there isn't the current epoch's.
-    let unlocked = carry_over(
+    // Unlocked, holding a key for its own vault that the epoch there
+    // doesn't commit to: that key is never passed on, not even to itself.
+    let wrong_key = [
+        HeldVault {
+            keyfile_key: &NEW_KEYFILE_KEY,
+            ..held[0]
+        },
+        HeldVault { ..held[1] },
+    ];
+    let differs = carry_over(
         &at_old,
         &at_new,
         &w.bob.enrolment,
-        Some(w.bob.keys.vault_key()),
-        &held,
+        &wrong_key,
         write_document,
     )
     .expect("carries");
+    assert_eq!(differs.not_resealed, [MINE, SHARED]);
+    assert!(
+        !differs
+            .records
+            .iter()
+            .any(|r| matches!(r, FleetRecord::VaultSecrets(_)))
+    );
+
+    // Unlocked: its own vault's secrets, sealed to itself; the shared vault
+    // was re-keyed, so what it held there isn't the current epoch's.
+    let unlocked =
+        carry_over(&at_old, &at_new, &w.bob.enrolment, &held, write_document).expect("carries");
     assert_eq!(unlocked.not_resealed, [SHARED]);
     new.extend(unlocked.records.iter().map(|r| w.new_doc(&w.bob, r)));
     let after = w.read_new(&new).view;
@@ -1094,7 +1087,7 @@ fn the_new_document_neither_goes_back_nor_points_back() {
     let (old, mut new, _) = w.removed();
     // A fleet-key holder puts the shared vault's old epoch back, and copies
     // in the old document's successor (the one naming this document).
-    let old_epoch = VaultEpoch::sign(&w.account, &SHARED, &SHARED_DOC, 1, None);
+    let old_epoch = VaultEpoch::sign(&w.account, &SHARED, &SHARED_DOC, 1, &OLD_KEYFILE_KEY, None);
     new.push(w.new_doc(&w.bob, &FleetRecord::VaultEpoch(old_epoch)));
     let at_old = w.read_old(&old).view;
     let successor = at_old.successor.expect("a successor");
@@ -1122,8 +1115,7 @@ fn a_current_device_cant_lead_another_to_a_document_of_its_own() {
     let rogue = SuccessorSecrets::seal(
         &OLD_DOC,
         &successor,
-        &w.bob.enrolment,
-        w.bob.keys.vault_key(),
+        &w.bob.id(),
         &w.alice.enrolment,
         &rogue_key,
         ROGUE_TICKET,
@@ -1161,8 +1153,7 @@ fn a_removed_devices_successor_secrets_are_not_kept() {
     let for_carol = SuccessorSecrets::seal(
         &OLD_DOC,
         &successor,
-        &w.alice.enrolment,
-        w.alice.keys.vault_key(),
+        &w.alice.id(),
         &w.carol.enrolment,
         &w.new_key,
         NEW_FLEET_TICKET,
@@ -1306,14 +1297,15 @@ fn a_device_sealed_a_vault_above_its_epoch_has_it_re_keyed_too() {
     // Carol, never a member of `mine`, holds secrets of it sealed for an
     // epoch above the one this read has: that epoch's record may not have
     // arrived, so she may hold it.
+    let binding = EpochBinding {
+        vault_id: MINE,
+        doc_id: ROGUE_DOC,
+        epoch: 2,
+    };
     let ahead = VaultSecrets::seal(
-        &w.carol.enrolment,
-        w.carol.keys.vault_key(),
-        &EpochBinding {
-            vault_id: MINE,
-            doc_id: ROGUE_DOC,
-            epoch: 2,
-        },
+        &w.carol.id(),
+        &binding,
+        &commitment(&binding, &OLD_KEYFILE_KEY),
         &w.carol.enrolment,
         MINE_TICKET,
         &OLD_KEYFILE_KEY,
@@ -1468,7 +1460,7 @@ fn a_device_that_followed_locked_has_its_vaults_re_keyed_when_removed_later() {
     // Once `mine` moves to its next epoch, what was carried at the last one
     // is moot: not kept, and naming nobody.
     let mut moved = new.clone();
-    let next = VaultEpoch::sign(&w.account, &MINE, &ROGUE_DOC, 2, None);
+    let next = VaultEpoch::sign(&w.account, &MINE, &ROGUE_DOC, 2, &NEW_KEYFILE_KEY, None);
     moved.push(w.new_doc(&w.alice, &FleetRecord::VaultEpoch(next)));
     let read = w.read_new(&moved);
     let mine = read
@@ -1519,7 +1511,7 @@ fn a_removal_carries_no_older_carried_members_and_leaves_out_the_removed_device(
         ticket,
         keyfile_key: &NEW_KEYFILE_KEY,
         members: vec![w.alice.id()],
-        proof: moved(vault_id, from, doc_id),
+        from,
     };
     let second = plan_removal(
         &w.read_new(&new).view,
@@ -1530,11 +1522,16 @@ fn a_removal_carries_no_older_carried_members_and_leaves_out_the_removed_device(
         &[
             rekey(
                 SHARED,
-                SHARED_NEXT_DOC,
+                held_at(SHARED_NEXT_DOC, 2, &NEW_KEYFILE_KEY),
                 SHARED_THIRD_DOC,
                 SHARED_THIRD_TICKET,
             ),
-            rekey(MINE, MINE_DOC, MINE_NEXT_DOC, MINE_NEXT_TICKET),
+            rekey(
+                MINE,
+                held_at(MINE_DOC, 1, &OLD_KEYFILE_KEY),
+                MINE_NEXT_DOC,
+                MINE_NEXT_TICKET,
+            ),
         ],
         &[],
         write_document,
@@ -1579,14 +1576,16 @@ fn carried_members_take_as_many_records_as_they_need() {
     assert!(named.contains(&w.alice.id()) && named.contains(&w.bob.id()));
 }
 
-/// A re-key is planned only with its vault's current document's proof of
-/// the move to the new one: the account identity key alone can't move a
-/// vault, and the epoch the removal signs carries the proof.
+/// A re-key is planned only from the epoch the remover holds the vault
+/// at, under the keyfile key the account committed to there: so the move
+/// it proves holds for the vault's other holders, and the account identity
+/// key alone, holding no keyfile key, can't move a vault. The epoch the
+/// removal signs carries the proof it makes, under that key.
 #[test]
-fn a_rekey_its_current_document_doesnt_prove_is_refused() {
+fn a_rekey_not_from_the_epoch_the_remover_holds_is_refused() {
     let w = World::new();
     let before = w.read_old(&w.before()).view;
-    let plan = |proof| {
+    let plan = |from| {
         plan_removal(
             &before,
             0,
@@ -1594,7 +1593,7 @@ fn a_rekey_its_current_document_doesnt_prove_is_refused() {
             &w.remover(),
             &w.new_fleet(),
             &[RekeyedVault {
-                proof,
+                from,
                 ..w.rekeyed_shared()
             }],
             &[],
@@ -1602,28 +1601,54 @@ fn a_rekey_its_current_document_doesnt_prove_is_refused() {
         )
     };
     for unproven in [
-        // Signed by a document the vault isn't at.
-        moved(SHARED, MINE_DOC, SHARED_NEXT_DOC),
-        // Its own document's, for a move elsewhere.
-        moved(SHARED, SHARED_DOC, SHARED_THIRD_DOC),
-        // Another's signature, claimed as its own document's.
-        RekeyProof {
-            from_doc: SHARED_DOC,
-            ..moved(SHARED, MINE_DOC, SHARED_NEXT_DOC)
-        },
+        // The current document, at another epoch than the current one.
+        held_at(SHARED_DOC, 2, &OLD_KEYFILE_KEY),
+        // The current epoch, under a key the account didn't commit to.
+        held_at(SHARED_DOC, 1, &NEW_KEYFILE_KEY),
+        // A document below the current epoch the remover doesn't hold.
+        held_at(MINE_DOC, 1, &OLD_KEYFILE_KEY),
+        // A document above the current epoch, by readers' order.
+        held_at(SHARED_THIRD_DOC, 1, &OLD_KEYFILE_KEY),
     ] {
         assert_eq!(
             plan(unproven).map(|_| ()),
             Err(RemovalRefused::MoveUnproven(SHARED))
         );
     }
-    let proof = moved(SHARED, SHARED_DOC, SHARED_NEXT_DOC);
-    let planned = plan(proof).expect("plans");
+    let planned = plan(held_at(SHARED_DOC, 1, &OLD_KEYFILE_KEY)).expect("plans");
+    let proof = RekeyProof::make(
+        &OLD_KEYFILE_KEY,
+        &SHARED,
+        &SHARED_DOC,
+        1,
+        &SHARED_NEXT_DOC,
+        2,
+    );
     assert!(planned.new_doc.iter().any(|record| matches!(
         record,
         FleetRecord::VaultEpoch(epoch)
-            if epoch.vault_id() == SHARED && epoch.moved_from() == Some(&proof)
+            if epoch.vault_id() == SHARED
+                && epoch.moved_from() == Some(&proof)
+                && epoch.commits_to(&NEW_KEYFILE_KEY)
     )));
+    // As the vault's holders read it: proven from the old epoch under its
+    // key, and under no other.
+    let new: Vec<FleetEntry> = planned
+        .new_doc
+        .iter()
+        .map(|r| w.new_doc(&w.alice, r))
+        .collect();
+    let read = w.read_new(&new).view;
+    let shared = read
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == SHARED)
+        .expect("shared");
+    assert!(shared.claims_moved_from(&SHARED_DOC));
+    assert!(shared.move_proven_from(&SHARED_DOC, &OLD_KEYFILE_KEY));
+    assert!(!shared.move_proven_from(&SHARED_DOC, &NEW_KEYFILE_KEY));
+    assert!(!shared.move_proven_from(&MINE_DOC, &OLD_KEYFILE_KEY));
+    assert!(shared.commits_to(&NEW_KEYFILE_KEY));
 }
 
 #[test]
@@ -1638,7 +1663,6 @@ fn a_removal_raced_from_the_same_document_is_told_what_the_other_removed() {
     let bob = Remover {
         account: &w.account,
         enrolment: &w.bob.enrolment,
-        vault_key: w.bob.keys.vault_key(),
     };
     let third_key = FleetKey::generate().expect("rng");
     let third = NewFleet {
@@ -1646,13 +1670,13 @@ fn a_removal_raced_from_the_same_document_is_told_what_the_other_removed() {
         doc_id: THIRD_DOC,
         ticket: THIRD_FLEET_TICKET,
     };
-    let rekey = |vault_id, from, doc_id, ticket| RekeyedVault {
+    let rekey = |vault_id, from_doc, doc_id, ticket| RekeyedVault {
         vault_id,
         doc_id,
         ticket,
         keyfile_key: &NEW_KEYFILE_KEY,
         members: vec![w.bob.id()],
-        proof: moved(vault_id, from, doc_id),
+        from: held_at(from_doc, 1, &OLD_KEYFILE_KEY),
     };
     let bobs = plan_removal(
         &before,
@@ -1722,7 +1746,7 @@ fn a_device_sealed_ahead_stays_carried_once_that_epoch_arrives() {
     // Bob is sealed `mine` at epoch 2 before Alice has read that epoch's
     // record; she removes Carol, not re-keying `mine`.
     let mut before = w.before();
-    let next = VaultEpoch::sign(&w.account, &MINE, &MINE_NEXT_DOC, 2, None);
+    let next = VaultEpoch::sign(&w.account, &MINE, &MINE_NEXT_DOC, 2, &NEW_KEYFILE_KEY, None);
     before.push(w.old(
         &w.alice,
         &World::secrets(&w.alice, &w.bob, &next, MINE_NEXT_TICKET, &NEW_KEYFILE_KEY),
@@ -1803,7 +1827,7 @@ const CAROLS_TICKET: &[u8] = b"ticket-carols";
 fn a_vault_only_the_removed_device_held_is_written_off_and_leaves_the_account() {
     let w = World::new();
     let mut before = w.before();
-    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, None);
+    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, &OLD_KEYFILE_KEY, None);
     before.push(w.old(&w.alice, &FleetRecord::VaultEpoch(carols)));
     before.push(w.old(
         &w.alice,
@@ -1880,15 +1904,8 @@ fn a_vault_only_the_removed_device_held_is_written_off_and_leaves_the_account() 
     assert!(view.vaults.iter().all(|v| v.vault_id != CAROLS));
     assert_eq!(view.vaults.len(), 2, "shared and mine stay");
     // Bob, following, doesn't carry his holding of it over.
-    let carried = carry_over(
-        &read.view,
-        &view,
-        &w.bob.enrolment,
-        None,
-        &[],
-        write_document,
-    )
-    .expect("carries");
+    let carried =
+        carry_over(&read.view, &view, &w.bob.enrolment, &[], write_document).expect("carries");
     assert!(!carried.records.iter().any(names_carols_holding));
 }
 
@@ -1918,7 +1935,6 @@ fn a_locked_survivors_vault_is_not_written_off() {
     let bob = Remover {
         account: &w.account,
         enrolment: &w.bob.enrolment,
-        vault_key: w.bob.keys.vault_key(),
     };
     // Bob, removing Alice, may not write `mine` off: Bob may hold it.
     assert_eq!(
@@ -1934,7 +1950,7 @@ fn a_locked_survivors_vault_is_not_written_off() {
                 ticket: SHARED_THIRD_TICKET,
                 keyfile_key: &NEW_KEYFILE_KEY,
                 members: vec![w.bob.id()],
-                proof: moved(SHARED, SHARED_NEXT_DOC, SHARED_THIRD_DOC),
+                from: held_at(SHARED_NEXT_DOC, 2, &NEW_KEYFILE_KEY),
             }],
             &[MINE],
             write_document,
@@ -1948,7 +1964,7 @@ fn a_locked_survivors_vault_is_not_written_off() {
 fn a_sealer_and_a_device_holding_the_secrets_may_hold_a_vault() {
     let w = World::new();
     let mut before = w.before();
-    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, None);
+    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, &OLD_KEYFILE_KEY, None);
     before.push(w.old(&w.alice, &FleetRecord::VaultEpoch(carols)));
     // Alice seals Carol's vault to Carol alone: she knows what she sealed.
     before.push(w.old(
@@ -2003,7 +2019,6 @@ fn the_remover_re_keys_only_a_vault_it_holds_and_stays_its_member() {
     let carol = Remover {
         account: &w.account,
         enrolment: &w.carol.enrolment,
-        vault_key: w.carol.keys.vault_key(),
     };
     let shared = |members: Vec<DeviceId>| RekeyedVault {
         members,
@@ -2016,7 +2031,7 @@ fn the_remover_re_keys_only_a_vault_it_holds_and_stays_its_member() {
         ticket: MINE_NEXT_TICKET,
         keyfile_key: &NEW_KEYFILE_KEY,
         members: vec![w.alice.id(), w.carol.id()],
-        proof: moved(MINE, MINE_DOC, MINE_NEXT_DOC),
+        from: held_at(MINE_DOC, 1, &OLD_KEYFILE_KEY),
     };
     assert_eq!(
         plan_removal(
@@ -2078,7 +2093,7 @@ fn a_reader_keeps_the_enrolment_it_read_first_over_a_squatter() {
     assert!(fresh.view.devices.iter().any(|d| d.enrolment == squatter));
     // One that reads both at once, having kept neither, refuses both.
     let mut both = after.clone();
-    both.push(w.old(&w.bob, &FleetRecord::Enrolment(w.bob.enrolment)));
+    both.push(w.old(&w.bob, &FleetRecord::Enrolment(w.bob.enrolment.clone())));
     let both = w.read_old(&both);
     assert!(
         !both
@@ -2107,7 +2122,7 @@ fn a_tombstoned_throwaway_on_a_current_devices_ids_doesnt_unpin_it() {
     )
     .expect("signs");
     let mut document = after;
-    document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent)));
+    document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent.clone())));
     document.push(w.old(
         &w.carol,
         &FleetRecord::Tombstone(Tombstone::sign(&w.account, &spent.device_id()).expect("signs")),
@@ -2159,7 +2174,7 @@ fn a_removal_keeps_a_remaining_devices_enrolment_over_a_squatter() {
 #[test]
 fn a_removal_waits_for_the_epoch_record_of_a_vault_its_read_names() {
     let w = World::new();
-    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, None);
+    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, &OLD_KEYFILE_KEY, None);
     let plan = |read: &FleetRead, written_off: &[VaultId]| {
         plan_removal(
             &read.view,
@@ -2237,7 +2252,7 @@ fn a_removal_waits_for_the_epoch_record_of_a_vault_its_read_names() {
 fn a_survivor_that_let_the_vault_go_doesnt_hold_its_write_off_up() {
     let w = World::new();
     let mut before = w.before();
-    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, None);
+    let carols = VaultEpoch::sign(&w.account, &CAROLS, &CAROLS_DOC, 1, &OLD_KEYFILE_KEY, None);
     before.push(w.old(&w.alice, &FleetRecord::VaultEpoch(carols)));
     // Bob sealed it to Carol and himself, then let it go.
     for member in [&w.bob, &w.carol] {
@@ -2283,7 +2298,14 @@ fn a_re_key_lands_above_every_epoch_the_vault_may_already_be_at() {
     let mut before = w.before();
     // Alice moved `shared` to epoch 2 and sealed it to Carol there; the
     // epoch's record hasn't reached this read.
-    let second = VaultEpoch::sign(&w.account, &SHARED, &SHARED_THIRD_DOC, 2, None);
+    let second = VaultEpoch::sign(
+        &w.account,
+        &SHARED,
+        &SHARED_THIRD_DOC,
+        2,
+        &OLD_KEYFILE_KEY,
+        None,
+    );
     before.push(w.old(
         &w.alice,
         &World::secrets(
@@ -2338,7 +2360,14 @@ fn a_far_off_seal_doesnt_choose_the_epoch_a_re_key_signs() {
     let w = World::new();
     for far in [u64::MAX, u64::MAX - 1, 100] {
         let mut before = w.before();
-        let ahead = VaultEpoch::sign(&w.account, &SHARED, &SHARED_THIRD_DOC, far, None);
+        let ahead = VaultEpoch::sign(
+            &w.account,
+            &SHARED,
+            &SHARED_THIRD_DOC,
+            far,
+            &OLD_KEYFILE_KEY,
+            None,
+        );
         before.push(w.old(
             &w.alice,
             &World::secrets(
@@ -2369,43 +2398,45 @@ fn a_far_off_seal_doesnt_choose_the_epoch_a_re_key_signs() {
 }
 
 #[test]
-fn sealed_account_keys_open_only_for_their_member_from_their_sealer_under_the_recovery_key() {
+fn sealed_account_keys_open_only_for_their_member_from_their_sealer_as_the_expected_account() {
     let w = World::new();
     let replaced = w.account.replaced().expect("rng");
-    let recovery = w.account.recovery_public_key();
-    let seal = |sealer: &Device, member: &Device| {
-        SealedAccountKeys::seal(
-            &NEW_DOC,
-            &replaced,
-            &sealer.enrolment,
-            sealer.keys.vault_key(),
-            &member.enrolment,
-        )
-        .expect("seals")
-    };
-    let for_bob = seal(&w.alice, &w.bob);
+    let expected = replaced.public_keys();
+    let for_bob = seal_for(&replaced, &w.alice, &w.bob);
     assert_eq!(for_bob.identity(), replaced.identity_public_key());
     let opens = |sealed: &SealedAccountKeys,
                  doc: &[u8; 32],
                  me: &Device,
                  sealer: &Device,
-                 recovery: &[u8; 32]| {
-        sealed.open(
-            doc,
-            &me.id(),
-            me.keys.vault_key(),
-            &sealer.enrolment,
-            recovery,
-        )
+                 expected: &AccountPublicKeys| {
+        sealed.open(doc, &me.id(), me.keys.vault_key(), &sealer.id(), expected)
     };
-    let opened = opens(&for_bob, &NEW_DOC, &w.bob, &w.alice, &recovery).expect("opens");
+    let opened = opens(&for_bob, &NEW_DOC, &w.bob, &w.alice, &expected).expect("opens");
     assert_eq!(opened.public_keys(), replaced.public_keys());
 
-    // Not for another member, sealer, document, or recovery key.
-    assert!(opens(&for_bob, &NEW_DOC, &w.carol, &w.alice, &recovery).is_none());
-    assert!(opens(&for_bob, &NEW_DOC, &w.bob, &w.carol, &recovery).is_none());
-    assert!(opens(&for_bob, &OLD_DOC, &w.bob, &w.alice, &recovery).is_none());
-    assert!(opens(&for_bob, &NEW_DOC, &w.bob, &w.alice, &usable_ed25519()).is_none());
+    // Not for another member, sealer or document.
+    assert!(opens(&for_bob, &NEW_DOC, &w.carol, &w.alice, &expected).is_none());
+    assert!(opens(&for_bob, &NEW_DOC, &w.bob, &w.carol, &expected).is_none());
+    assert!(opens(&for_bob, &OLD_DOC, &w.bob, &w.alice, &expected).is_none());
+    // Nor as any account but exactly the one expected: another recovery
+    // key, identity key or encryption key.
+    let other = AccountKeys::generate().expect("rng").0.public_keys();
+    for unexpected in [
+        AccountPublicKeys {
+            recovery: usable_ed25519(),
+            ..expected.clone()
+        },
+        AccountPublicKeys {
+            identity: other.identity,
+            ..expected.clone()
+        },
+        AccountPublicKeys {
+            encryption: other.encryption.clone(),
+            ..expected.clone()
+        },
+    ] {
+        assert!(opens(&for_bob, &NEW_DOC, &w.bob, &w.alice, &unexpected).is_none());
+    }
 
     // A record rewritten to name another identity key, or another member,
     // opens for nobody.
@@ -2429,44 +2460,41 @@ fn sealed_account_keys_open_only_for_their_member_from_their_sealer_under_the_re
             &NEW_DOC,
             &w.bob,
             &w.alice,
-            &recovery
+            &expected
         )
         .is_none()
     );
     let mut renamed = bytes.clone();
     renamed[32..64].copy_from_slice(&w.carol.id());
     let renamed = decode(&renamed);
-    assert!(opens(&renamed, &NEW_DOC, &w.carol, &w.alice, &recovery).is_none());
-    assert!(opens(&renamed, &NEW_DOC, &w.bob, &w.alice, &recovery).is_none());
+    assert!(opens(&renamed, &NEW_DOC, &w.carol, &w.alice, &expected).is_none());
+    assert!(opens(&renamed, &NEW_DOC, &w.bob, &w.alice, &expected).is_none());
 
-    // Keys under another recovery key don't open as this account's, even
-    // sealed for this record's identity.
+    // The envelope names no sender, so anyone holding Bob's public keys can
+    // seal him account keys under Alice's id: keys of another account
+    // don't open as this one's, expected as the replacement or as that
+    // account's own identity and encryption keys under this account's
+    // recovery key.
     let (stranger, _) = AccountKeys::generate().expect("rng");
     let foreign = seal_for(&stranger, &w.alice, &w.bob);
-    assert!(opens(&foreign, &NEW_DOC, &w.bob, &w.alice, &recovery).is_none());
-
-    // Sealing refuses a vault key not the sealer's.
-    assert_eq!(
-        SealedAccountKeys::seal(
-            &NEW_DOC,
-            &replaced,
-            &w.alice.enrolment,
-            w.bob.keys.vault_key(),
-            &w.bob.enrolment,
-        ),
-        Err(SealSecretsError::SealerKey)
-    );
+    assert!(opens(&foreign, &NEW_DOC, &w.bob, &w.alice, &expected).is_none());
+    let as_ours = ReplacedBy {
+        identity: stranger.identity_public_key(),
+        encryption: stranger.public_keys().encryption,
+    }
+    .account(&w.account.recovery_public_key());
+    assert!(opens(&foreign, &NEW_DOC, &w.bob, &w.alice, &as_ours).is_none());
+    // And claiming the replacement's identity in the record breaks what
+    // the envelope was bound to.
+    let mut claimed = FleetRecord::SealedAccountKeys(foreign)
+        .encode()
+        .expect("encodes");
+    claimed[..32].copy_from_slice(&replaced.identity_public_key());
+    assert!(opens(&decode(&claimed), &NEW_DOC, &w.bob, &w.alice, &expected).is_none());
 }
 
 fn seal_for(account: &AccountKeys, sealer: &Device, member: &Device) -> SealedAccountKeys {
-    SealedAccountKeys::seal(
-        &NEW_DOC,
-        account,
-        &sealer.enrolment,
-        sealer.keys.vault_key(),
-        &member.enrolment,
-    )
-    .expect("seals")
+    SealedAccountKeys::seal(&NEW_DOC, account, &sealer.id(), &member.enrolment).expect("seals")
 }
 
 #[test]
@@ -2550,7 +2578,7 @@ fn a_removal_doesnt_carry_a_spent_enrolment_that_clashes_with_a_current_device()
     .expect("signs");
     let tombstone = Tombstone::sign(&w.account, &spent.device_id()).expect("signs");
     let mut document = after;
-    document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent)));
+    document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent.clone())));
     document.push(w.old(&w.carol, &FleetRecord::Tombstone(tombstone)));
     let read = w.read_old_after(&w.read_old_after(&first, &document), &document);
     assert!(
@@ -2644,15 +2672,24 @@ impl World {
 }
 
 /// Whether `new_doc` carries the shared vault's re-key at `epoch`, proven
-/// from its first document.
+/// from its first epoch under that epoch's keyfile key.
 fn proven_back(new_doc: &[FleetRecord], epoch: u64) -> bool {
+    let proof = RekeyProof::make(
+        &OLD_KEYFILE_KEY,
+        &SHARED,
+        &SHARED_DOC,
+        1,
+        &SHARED_NEXT_DOC,
+        epoch,
+    );
     new_doc.iter().any(|record| {
         matches!(
             record,
             FleetRecord::VaultEpoch(e)
                 if e.vault_id() == SHARED
                     && e.epoch() == epoch
-                    && e.moved_from() == Some(&moved(SHARED, SHARED_DOC, SHARED_NEXT_DOC))
+                    && e.moved_from() == Some(&proof)
+                    && e.commits_to(&NEW_KEYFILE_KEY)
         )
     })
 }
@@ -2668,8 +2705,22 @@ fn proven_back(new_doc: &[FleetRecord], epoch: u64) -> bool {
 #[test]
 fn a_removal_rekeys_from_below_an_epoch_no_remaining_device_may_hold() {
     let w = World::new();
-    let next = VaultEpoch::sign(&w.account, &SHARED, &NOBODY_SYNCS_DOC, 2, None);
-    let same = VaultEpoch::sign(&w.account, &SHARED, &NOBODY_SYNCS_DOC, 1, None);
+    let next = VaultEpoch::sign(
+        &w.account,
+        &SHARED,
+        &NOBODY_SYNCS_DOC,
+        2,
+        &OLD_KEYFILE_KEY,
+        None,
+    );
+    let same = VaultEpoch::sign(
+        &w.account,
+        &SHARED,
+        &NOBODY_SYNCS_DOC,
+        1,
+        &OLD_KEYFILE_KEY,
+        None,
+    );
     let plan = |entries: Vec<FleetEntry>| {
         plan_removal(
             &w.read_old(&entries).view,
@@ -2701,7 +2752,7 @@ fn a_removal_rekeys_from_below_an_epoch_no_remaining_device_may_hold() {
     // The remover doesn't say it holds the vault on the document it proves
     // the move from, or holds it there at or above the vault's epoch (by
     // epoch, then document, as readers order them).
-    let lower = VaultEpoch::sign(&w.account, &SHARED, &[0; 32], 2, None);
+    let lower = VaultEpoch::sign(&w.account, &SHARED, &[0; 32], 2, &OLD_KEYFILE_KEY, None);
     for (moved_off, held_at) in [(&next, None), (&lower, Some(2)), (&lower, Some(3))] {
         assert_eq!(
             plan(w.moved_off(moved_off, || {
@@ -2724,7 +2775,14 @@ fn a_removal_rekeys_from_below_an_epoch_no_remaining_device_may_hold() {
 #[test]
 fn a_removal_doesnt_write_off_a_vault_held_below_its_epoch() {
     let w = World::new();
-    let next = VaultEpoch::sign(&w.account, &SHARED, &NOBODY_SYNCS_DOC, 2, None);
+    let next = VaultEpoch::sign(
+        &w.account,
+        &SHARED,
+        &NOBODY_SYNCS_DOC,
+        2,
+        &OLD_KEYFILE_KEY,
+        None,
+    );
     let entries = w.moved_off(&next, || {
         vec![
             w.holds_shared(&w.bob, 1, SHARED_DOC),

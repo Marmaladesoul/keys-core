@@ -37,8 +37,8 @@
 //! were chosen by whoever made it: show them as a claim.
 
 use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
-use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
+use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::{
     AccountKeys, AccountPublicKeys, EndpointId, Invite, PairingAddress, SignedStatement,

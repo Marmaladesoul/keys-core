@@ -324,7 +324,8 @@ pub fn send_bundle(
     backup_key: Option<&BackupKeyRecord>,
     new_device: NewDevice,
 ) -> Result<(DeviceEnrolment, Vec<u8>), AddDeviceError> {
-    if new_device.endpoint_id() != session.peer_endpoint_id() {
+    let NewDevice { request } = new_device;
+    if request.endpoint_id() != session.peer_endpoint_id() {
         return Err(AddDeviceError::Session(SessionError::WrongSender));
     }
     if !is_ticket(fleet_ticket) {
@@ -333,8 +334,8 @@ pub fn send_bundle(
     if backup_key.is_some_and(|record| !record.vouches_for(account)) {
         return Err(AddDeviceError::BackupKeyNotVouched);
     }
-    let enrolment = DeviceEnrolment::sign(account, &new_device.request)
-        .map_err(|_| AddDeviceError::UnusableKeys)?;
+    let enrolment =
+        DeviceEnrolment::sign(account, &request).map_err(|_| AddDeviceError::UnusableKeys)?;
     let account_stored = account.to_stored();
     let fleet_stored = fleet_key.to_stored();
     let backup_section = backup_key_section(backup_key);

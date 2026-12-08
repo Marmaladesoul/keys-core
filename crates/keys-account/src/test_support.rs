@@ -4,9 +4,13 @@
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, RecoverySecret};
 
+/// The stored forms' format version: 2, whose encryption keys are X-Wing
+/// seeds (version 1's were X25519 secrets).
+const STORED_FORMAT_VERSION: u8 = 2;
+
 /// A stored form of `kind` over `fields`, built by hand from the format.
 pub(crate) fn stored(kind: u8, fields: &[[u8; PUBLIC_KEY_BYTES]]) -> Vec<u8> {
-    let mut form = vec![0x01, kind];
+    let mut form = vec![STORED_FORMAT_VERSION, kind];
     for field in fields {
         form.extend_from_slice(field);
     }

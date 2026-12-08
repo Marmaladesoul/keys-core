@@ -59,7 +59,9 @@ use crate::cpace::lv_cat;
 use crate::fleet_key::{FLEET_KEY_BYTES, FleetKey};
 use crate::hybrid::{HybridError, KemPublic, KemSecret, SEAL_OVERHEAD_BYTES};
 use crate::kdf::hkdf_sha256;
-use crate::keys::{ACCOUNT_STORED_BYTES, AccountKeys, DevicePublicKeys, DeviceSyncKeys, DeviceVaultKey};
+use crate::keys::{
+    ACCOUNT_STORED_BYTES, AccountKeys, DevicePublicKeys, DeviceSyncKeys, DeviceVaultKey,
+};
 
 /// What an envelope adds to its plaintext: the suite byte, the X-Wing
 /// encapsulation and AES-256-GCM's tag.
@@ -354,11 +356,11 @@ pub struct VaultMove<'a> {
 /// of the epoch whose document is `from_doc`. Only a device that holds the
 /// vault there can make it.
 #[must_use]
-pub fn move_proof(from_key: &[u8; KEYFILE_KEY_BYTES], moved: &VaultMove<'_>) -> [u8; MOVE_PROOF_BYTES] {
-    move_mac(from_key, moved)
-        .finalize()
-        .into_bytes()
-        .into()
+pub fn move_proof(
+    from_key: &[u8; KEYFILE_KEY_BYTES],
+    moved: &VaultMove<'_>,
+) -> [u8; MOVE_PROOF_BYTES] {
+    move_mac(from_key, moved).finalize().into_bytes().into()
 }
 
 /// Whether `proof` is the move proof of `moved` under `from_key`, compared
@@ -369,17 +371,24 @@ pub fn move_proof_matches(
     moved: &VaultMove<'_>,
     proof: &[u8; MOVE_PROOF_BYTES],
 ) -> bool {
-    move_mac(from_key, moved)
-        .verify_slice(proof)
-        .is_ok()
+    move_mac(from_key, moved).verify_slice(proof).is_ok()
 }
 
 fn move_mac(from_key: &[u8; KEYFILE_KEY_BYTES], moved: &VaultMove<'_>) -> Hmac<Sha256> {
-    let (from_epoch, new_epoch) = (moved.from_epoch.to_be_bytes(), moved.new_epoch.to_be_bytes());
+    let (from_epoch, new_epoch) = (
+        moved.from_epoch.to_be_bytes(),
+        moved.new_epoch.to_be_bytes(),
+    );
     keyfile_mac(
         from_key,
         MOVE_LABEL,
-        &[moved.vault_id, moved.from_doc, &from_epoch, moved.new_doc, &new_epoch],
+        &[
+            moved.vault_id,
+            moved.from_doc,
+            &from_epoch,
+            moved.new_doc,
+            &new_epoch,
+        ],
     )
 }
 
@@ -457,7 +466,8 @@ mod tests {
         // info (and the key: the ticket is sealed to the relay key).
         let ticket = ticket_to(&w.bob, &KEYFILE_KEY);
         assert!(!keyfile_key_opens(&w.bob, CONTEXT, &ticket));
-        let as_keyfile = SealedSecret::KeyfileKey.open(w.bob.sync_keys().relay_secret(), CONTEXT, &ticket);
+        let as_keyfile =
+            SealedSecret::KeyfileKey.open(w.bob.sync_keys().relay_secret(), CONTEXT, &ticket);
         assert!(as_keyfile.is_none());
     }
 
@@ -487,7 +497,10 @@ mod tests {
     fn two_seals_of_one_secret_differ() {
         let w = World::new();
         let (first, second) = (ticket_to(&w.bob, TICKET), ticket_to(&w.bob, TICKET));
-        assert_ne!(first[..SEALED_OVERHEAD_BYTES], second[..SEALED_OVERHEAD_BYTES]);
+        assert_ne!(
+            first[..SEALED_OVERHEAD_BYTES],
+            second[..SEALED_OVERHEAD_BYTES]
+        );
         assert_ne!(first, second);
     }
 
@@ -508,8 +521,8 @@ mod tests {
     fn a_fleet_successor_opens_only_for_its_relay_key() {
         let w = World::new();
         let new_key = FleetKey::generate().expect("random");
-        let sealed = seal_fleet_successor(&w.bob.public_keys(), CONTEXT, &new_key, TICKET)
-            .expect("seals");
+        let sealed =
+            seal_fleet_successor(&w.bob.public_keys(), CONTEXT, &new_key, TICKET).expect("seals");
         assert_eq!(
             sealed.len(),
             SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES + TICKET.len()
@@ -560,13 +573,9 @@ mod tests {
     fn a_fleet_successor_with_no_ticket_after_the_key_opens_as_nothing() {
         let w = World::new();
         let bob = w.bob.public_keys();
-        let key_only = seal_fleet_successor(
-            &bob,
-            CONTEXT,
-            &FleetKey::generate().expect("random"),
-            b"",
-        )
-        .expect("seals");
+        let key_only =
+            seal_fleet_successor(&bob, CONTEXT, &FleetKey::generate().expect("random"), b"")
+                .expect("seals");
         assert!(
             w.bob
                 .sync_keys()
@@ -601,8 +610,7 @@ mod tests {
     fn account_keys_open_only_with_the_vault_key_they_were_sealed_to() {
         let w = World::new();
         let (account, _) = AccountKeys::generate().expect("rng");
-        let sealed =
-            seal_account_keys(&w.bob.public_keys(), CONTEXT, &account).expect("seals");
+        let sealed = seal_account_keys(&w.bob.public_keys(), CONTEXT, &account).expect("seals");
         let opened = w
             .bob
             .vault_key()
@@ -640,14 +648,32 @@ mod tests {
     #[test]
     fn a_commitment_matches_only_its_key_at_its_place() {
         let commitment = keyfile_commitment(&KEYFILE_KEY, &PLACE);
-        assert!(keyfile_commitment_matches(&KEYFILE_KEY, &PLACE, &commitment));
-        assert!(!keyfile_commitment_matches(&[0x5b; 32], &PLACE, &commitment));
+        assert!(keyfile_commitment_matches(
+            &KEYFILE_KEY,
+            &PLACE,
+            &commitment
+        ));
+        assert!(!keyfile_commitment_matches(
+            &[0x5b; 32],
+            &PLACE,
+            &commitment
+        ));
         for place in [
-            EpochPlace { vault_id: &[0x7b; 16], ..PLACE },
+            EpochPlace {
+                vault_id: &[0x7b; 16],
+                ..PLACE
+            },
             EpochPlace { epoch: 4, ..PLACE },
-            EpochPlace { doc_id: &[0xd1; 32], ..PLACE },
+            EpochPlace {
+                doc_id: &[0xd1; 32],
+                ..PLACE
+            },
         ] {
-            assert!(!keyfile_commitment_matches(&KEYFILE_KEY, &place, &commitment));
+            assert!(!keyfile_commitment_matches(
+                &KEYFILE_KEY,
+                &place,
+                &commitment
+            ));
         }
         let mut changed = commitment;
         changed[0] ^= 1;
@@ -668,11 +694,26 @@ mod tests {
         assert!(move_proof_matches(&KEYFILE_KEY, &MOVE, &proof));
         assert!(!move_proof_matches(&[0x5b; 32], &MOVE, &proof));
         for moved in [
-            VaultMove { vault_id: &[0x7b; 16], ..MOVE },
-            VaultMove { from_doc: &[0xd2; 32], ..MOVE },
-            VaultMove { from_epoch: 2, ..MOVE },
-            VaultMove { new_doc: &[0xd2; 32], ..MOVE },
-            VaultMove { new_epoch: 5, ..MOVE },
+            VaultMove {
+                vault_id: &[0x7b; 16],
+                ..MOVE
+            },
+            VaultMove {
+                from_doc: &[0xd2; 32],
+                ..MOVE
+            },
+            VaultMove {
+                from_epoch: 2,
+                ..MOVE
+            },
+            VaultMove {
+                new_doc: &[0xd2; 32],
+                ..MOVE
+            },
+            VaultMove {
+                new_epoch: 5,
+                ..MOVE
+            },
         ] {
             assert!(!move_proof_matches(&KEYFILE_KEY, &moved, &proof));
         }
@@ -684,8 +725,12 @@ mod tests {
     fn the_commitment_and_the_move_proof_are_keyed_apart() {
         assert_ne!(COMMITMENT_LABEL, MOVE_LABEL);
         let fields: [&[u8]; 1] = [b"same"];
-        let a = keyfile_mac(&KEYFILE_KEY, COMMITMENT_LABEL, &fields).finalize().into_bytes();
-        let b = keyfile_mac(&KEYFILE_KEY, MOVE_LABEL, &fields).finalize().into_bytes();
+        let a = keyfile_mac(&KEYFILE_KEY, COMMITMENT_LABEL, &fields)
+            .finalize()
+            .into_bytes();
+        let b = keyfile_mac(&KEYFILE_KEY, MOVE_LABEL, &fields)
+            .finalize()
+            .into_bytes();
         assert_ne!(a, b);
     }
 

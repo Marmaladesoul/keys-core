@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{
     AccountKeys, Clock, Credentials, DeviceKeys, DeviceSyncKeys, DisplaySheet, DisplayStatus,
@@ -98,7 +99,7 @@ fn new_device() -> New {
 impl New {
     fn this_device(&self, endpoint_id: EndpointId) -> ThisDevice {
         ThisDevice {
-            keys: self.keys,
+            keys: self.keys.clone(),
             endpoint_id,
             author_id: self.author,
         }
@@ -113,7 +114,7 @@ fn assert_bundle_is(bundle: &PairingBundle, trusted: &Trusted, this: &ThisDevice
         *trusted.fleet_key.to_stored()
     );
     assert_eq!(bundle.fleet_ticket.as_slice(), TICKET);
-    assert_eq!(bundle.enrolment.device_keys(), this.keys);
+    assert_eq!(*bundle.enrolment.device_keys(), this.keys);
     assert_eq!(bundle.enrolment.endpoint_id(), this.endpoint_id);
     assert_eq!(bundle.enrolment.author_id(), this.author_id);
 }
@@ -132,7 +133,7 @@ fn a_new_device_that_types_is_enrolled_and_installs_the_bundle() {
     let keys_frame =
         send_device_keys(&mut new_session, &new.device, &new_endpoint, &new.author).unwrap();
     let opened = open_device_keys(&mut trusted_session, new_endpoint, &keys_frame).unwrap();
-    assert_eq!(opened.keys(), new.keys);
+    assert_eq!(*opened.keys(), new.keys);
     assert_eq!(opened.author_id(), new.author);
     assert_eq!(opened.endpoint_id(), new_endpoint);
 
@@ -246,7 +247,7 @@ fn two_devices_playing_the_same_part_get_a_frame_of_the_wrong_kind() {
 }
 
 #[test]
-fn the_device_keys_frame_is_its_version_four_keys_and_its_request_exactly() {
+fn the_device_keys_frame_is_its_version_keys_author_and_request_exactly() {
     let new = new_device();
     let mut p = paired();
     let frame =
@@ -255,13 +256,11 @@ fn the_device_keys_frame_is_its_version_four_keys_and_its_request_exactly() {
         .display
         .open(p.typing_endpoint, FrameKind::DeviceKeys, &frame)
         .unwrap();
-    let mut expected = vec![PAYLOAD_VERSION];
-    for key in [new.keys.signing, new.keys.relay, new.keys.vault, new.author] {
-        expected.extend_from_slice(&key);
-    }
     let request = EnrolmentRequest::sign(&new.device, p.typing_endpoint, new.author);
-    expected.extend_from_slice(&request.signature());
+    let expected = device_keys_payload(&new.keys, &new.author, &request);
     assert_eq!(payload.as_slice(), expected.as_slice());
+    // Version, signing key, X-Wing relay and vault keys, author, signature.
+    assert_eq!(DEVICE_KEYS_BYTES, 1 + 32 + 1216 + 1216 + 32 + 64);
     assert_eq!(payload.len(), DEVICE_KEYS_BYTES);
 
     // One byte short, one too many, another version: none is a device's
@@ -341,16 +340,12 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
     let twin = DeviceSyncKeys::from_stored(&stored(b'S', &[[0x11; 32], [0x55; 32]])).unwrap();
     let keys = DevicePublicKeys {
         signing: twin.signing_public_key(),
-        ..new.keys
+        ..new.keys.clone()
     };
     assert_eq!(keys.signing, trusted.account.identity_public_key());
     let mut p = paired();
-    let request = EnrolmentRequest::signed_by(&twin, keys, p.typing_endpoint, new.author);
-    let mut payload = vec![PAYLOAD_VERSION];
-    for key in [keys.signing, keys.relay, keys.vault, new.author] {
-        payload.extend_from_slice(&key);
-    }
-    payload.extend_from_slice(&request.signature());
+    let request = EnrolmentRequest::signed_by(&twin, keys.clone(), p.typing_endpoint, new.author);
+    let payload = device_keys_payload(&keys, &new.author, &request);
     let frame = p.typing.seal(FrameKind::DeviceKeys, &payload).unwrap();
     let opened = open_device_keys(&mut p.display, p.typing_endpoint, &frame).unwrap();
     assert_eq!(
@@ -381,39 +376,35 @@ fn keys_their_device_didnt_sign_over_this_pairing_are_refused() {
         .display
         .open(p.typing_endpoint, FrameKind::DeviceKeys, &genuine)
         .unwrap();
-    let relay_at = 1 + PUBLIC_KEY_BYTES;
-    let vault_at = relay_at + PUBLIC_KEY_BYTES;
-    let author_at = vault_at + PUBLIC_KEY_BYTES;
-    let signature_at = author_at + PUBLIC_KEY_BYTES;
     let mut cases = Vec::new();
     // Another device's relay key, vault key or author in place of its own.
     for (at, key) in [
-        (relay_at, other.keys.relay),
-        (vault_at, other.keys.vault),
-        (author_at, other.author),
+        (KEYS_RELAY_AT, other.keys.relay.as_bytes().as_slice()),
+        (KEYS_VAULT_AT, other.keys.vault.as_bytes().as_slice()),
+        (KEYS_AUTHOR_AT, other.author.as_slice()),
     ] {
         let mut swapped = payload.to_vec();
-        swapped[at..at + PUBLIC_KEY_BYTES].copy_from_slice(&key);
+        swapped[at..at + key.len()].copy_from_slice(key);
         cases.push(swapped);
     }
     // A flipped bit in the signature.
     let mut flipped = payload.to_vec();
-    flipped[signature_at] ^= 1;
+    flipped[KEYS_SIGNATURE_AT] ^= 1;
     cases.push(flipped);
     // Signed over another endpoint than the one the pairing ran with.
     let elsewhere = EnrolmentRequest::sign(&new.device, usable_ed25519(), new.author);
     let mut moved = payload.to_vec();
-    moved[signature_at..].copy_from_slice(&elsewhere.signature());
+    moved[KEYS_SIGNATURE_AT..].copy_from_slice(&elsewhere.signature());
     cases.push(moved);
     // The device's keys, signed by another device.
     let theirs = EnrolmentRequest::signed_by(
         other.device.sync_keys(),
-        new.keys,
+        new.keys.clone(),
         p.typing_endpoint,
         new.author,
     );
     let mut borrowed = payload.to_vec();
-    borrowed[signature_at..].copy_from_slice(&theirs.signature());
+    borrowed[KEYS_SIGNATURE_AT..].copy_from_slice(&theirs.signature());
     cases.push(borrowed);
     for (index, payload) in cases.into_iter().enumerate() {
         let mut p = paired();
@@ -423,6 +414,53 @@ fn keys_their_device_didnt_sign_over_this_pairing_are_refused() {
             Some(AddDeviceError::NotSignedByDevice),
             "case {index}"
         );
+    }
+}
+
+/// A device-keys payload, built by hand from the layout.
+fn device_keys_payload(
+    keys: &DevicePublicKeys,
+    author: &[u8; PUBLIC_KEY_BYTES],
+    request: &EnrolmentRequest,
+) -> Vec<u8> {
+    let mut payload = vec![PAYLOAD_VERSION];
+    payload.extend_from_slice(&keys.signing);
+    payload.extend_from_slice(keys.relay.as_bytes());
+    payload.extend_from_slice(keys.vault.as_bytes());
+    payload.extend_from_slice(author);
+    payload.extend_from_slice(&request.signature());
+    payload
+}
+
+/// A relay or vault key that isn't a usable X-Wing key (here an ML-KEM
+/// coefficient not reduced mod q, or a small-order X25519 half) is refused
+/// as the frame is read, before any signature is looked at.
+#[test]
+fn unusable_x_wing_keys_in_the_frame_are_refused() {
+    let new = new_device();
+    let mut p = paired();
+    let genuine =
+        send_device_keys(&mut p.typing, &new.device, &p.typing_endpoint, &new.author).unwrap();
+    let payload = p
+        .display
+        .open(p.typing_endpoint, FrameKind::DeviceKeys, &genuine)
+        .unwrap();
+    for at in [KEYS_RELAY_AT, KEYS_VAULT_AT] {
+        let mut unreduced = payload.to_vec();
+        unreduced[at] = 0xff;
+        unreduced[at + 1] = 0xff;
+        let mut small_order = payload.to_vec();
+        let x25519_at = at + KEM_PUBLIC_BYTES - PUBLIC_KEY_BYTES;
+        small_order[x25519_at..at + KEM_PUBLIC_BYTES].fill(0);
+        for (index, payload) in [unreduced, small_order].into_iter().enumerate() {
+            let mut p = paired();
+            let frame = p.typing.seal(FrameKind::DeviceKeys, &payload).unwrap();
+            assert_eq!(
+                open_device_keys(&mut p.display, p.typing_endpoint, &frame).err(),
+                Some(AddDeviceError::UnusableKeys),
+                "at {at}, case {index}"
+            );
+        }
     }
 }
 
@@ -543,7 +581,7 @@ fn a_new_device_installs_only_its_own_enrolment() {
         &trusted.account,
         &EnrolmentRequest::signed_by(
             other.device.sync_keys(),
-            this.keys,
+            this.keys.clone(),
             this.endpoint_id,
             this.author_id,
         ),
