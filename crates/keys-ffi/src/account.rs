@@ -52,7 +52,7 @@ pub enum AccountFfiError {
     #[error("the stored keys are damaged")]
     StoredKeysDamaged,
     /// An endpoint id, author id or public key was not 32 bytes.
-    #[error("an id or public key must be 32 bytes")]
+    #[error("an id or public key isn't its type's length")]
     InvalidKeyLength,
     /// Not a device enrolment.
     #[error("not a device enrolment")]
@@ -108,9 +108,14 @@ pub enum AccountFfiError {
     /// An empty keyfile: a vault's keyfile has to hold something secret.
     #[error("the keyfile is empty")]
     KeyfileEmpty,
-    /// A vault key that isn't the sealing device's enrolled one.
-    #[error("the vault key isn't the sealing device's enrolled one")]
-    SealerVaultKeyMismatch,
+    /// A keyfile whose key isn't the one the account committed to for the
+    /// vault's epoch: it isn't the vault's keyfile there.
+    #[error("the keyfile isn't the one the account committed to for the vault")]
+    KeyfileNotCommitted,
+    /// An envelope couldn't be sealed (beyond the AEAD's limit, which no
+    /// caller's secret comes near).
+    #[error("the envelope could not be sealed")]
+    SealFailed,
     /// Nothing of the vault's secrets at its current epoch opens for this
     /// device: it isn't a member.
     #[error("no vault secrets open for this device")]
@@ -472,7 +477,7 @@ impl DeviceSyncKeys {
 
     #[must_use]
     pub fn relay_public_key(&self) -> Vec<u8> {
-        self.inner.relay_public_key().to_vec()
+        self.inner.relay_public_key().as_bytes().to_vec()
     }
 
     /// This device's head record for its copy of a vault in document
@@ -536,7 +541,7 @@ impl DeviceVaultKey {
 
     #[must_use]
     pub fn public_key(&self) -> Vec<u8> {
-        self.inner.public_key().to_vec()
+        self.inner.public_key().as_bytes().to_vec()
     }
 }
 

@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use keys_pairing as kp;
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
 
 /// Errors from driving pairing objects. A run that fails is not one of these:
 /// it's a [`PairingOutcomeFfi`].
@@ -51,8 +52,9 @@ pub enum PairingFfiError {
     /// The call doesn't apply to the sheet's current state.
     #[error("the pairing sheet is not in a state that allows this")]
     WrongState,
-    /// An endpoint id or public key was not 32 bytes.
-    #[error("an endpoint id or public key must be 32 bytes")]
+    /// An endpoint id or public key wasn't its type's length (32 bytes, or
+    /// 1,216 for an X-Wing key).
+    #[error("an endpoint id or public key isn't its type's length")]
     InvalidKeyLength,
     /// A session frame was out of sequence or didn't authenticate; the
     /// session refuses everything from now on.
@@ -144,6 +146,13 @@ pub(crate) fn key32(bytes: &[u8]) -> Result<[u8; kp::keys::PUBLIC_KEY_BYTES], Pa
     key32_or(bytes, PairingFfiError::InvalidKeyLength)
 }
 
+/// An X-Wing public key from the foreign side's bytes: `wrong_length` if
+/// they aren't 1,216 bytes, `unusable` if they aren't an X-Wing key.
+pub(crate) fn kem_public_or<E>(bytes: &[u8], wrong_length: E, unusable: E) -> Result<KemPublic, E> {
+    let bytes: &[u8; KEM_PUBLIC_BYTES] = bytes.try_into().map_err(|_| wrong_length)?;
+    KemPublic::from_bytes(bytes).map_err(|_| unusable)
+}
+
 /// A 32-byte key from the foreign side's bytes, or `wrong_length`.
 pub(crate) fn key32_or<E>(
     bytes: &[u8],
@@ -193,12 +202,12 @@ pub struct PairingAccountPublicKeys {
     pub encryption: Vec<u8>,
 }
 
-impl From<kp::AccountPublicKeys> for PairingAccountPublicKeys {
-    fn from(keys: kp::AccountPublicKeys) -> Self {
+impl From<&kp::AccountPublicKeys> for PairingAccountPublicKeys {
+    fn from(keys: &kp::AccountPublicKeys) -> Self {
         Self {
             identity: keys.identity.to_vec(),
             recovery: keys.recovery.to_vec(),
-            encryption: keys.encryption.to_vec(),
+            encryption: keys.encryption.as_bytes().to_vec(),
         }
     }
 }
@@ -211,27 +220,29 @@ pub struct PairingDevicePublicKeys {
     pub vault: Vec<u8>,
 }
 
-impl From<kp::DevicePublicKeys> for PairingDevicePublicKeys {
-    fn from(keys: kp::DevicePublicKeys) -> Self {
+impl From<&kp::DevicePublicKeys> for PairingDevicePublicKeys {
+    fn from(keys: &kp::DevicePublicKeys) -> Self {
         Self {
             signing: keys.signing.to_vec(),
-            relay: keys.relay.to_vec(),
-            vault: keys.vault.to_vec(),
+            relay: keys.relay.as_bytes().to_vec(),
+            vault: keys.vault.as_bytes().to_vec(),
         }
     }
 }
 
 impl PairingDevicePublicKeys {
-    /// The keys as the core takes them, or `wrong_length()` for one that
-    /// isn't 32 bytes.
+    /// The keys as the core takes them: `wrong_length()` for one that isn't
+    /// its type's length, `unusable()` for a relay or vault key that isn't
+    /// an X-Wing key.
     pub(crate) fn to_core<E>(
         &self,
         wrong_length: impl Fn() -> E,
+        unusable: impl Fn() -> E,
     ) -> Result<kp::DevicePublicKeys, E> {
         Ok(kp::DevicePublicKeys {
             signing: key32_or(&self.signing, wrong_length())?,
-            relay: key32_or(&self.relay, wrong_length())?,
-            vault: key32_or(&self.vault, wrong_length())?,
+            relay: kem_public_or(&self.relay, wrong_length(), unusable())?,
+            vault: kem_public_or(&self.vault, wrong_length(), unusable())?,
         })
     }
 }
@@ -246,7 +257,7 @@ pub struct PairingAccountKeys {
 impl PairingAccountKeys {
     #[must_use]
     pub fn public_keys(&self) -> PairingAccountPublicKeys {
-        self.inner.public_keys().into()
+        (&self.inner.public_keys()).into()
     }
 }
 
@@ -300,7 +311,7 @@ impl PairingDeviceKeys {
 
     #[must_use]
     pub fn public_keys(&self) -> PairingDevicePublicKeys {
-        self.inner.public_keys().into()
+        (&self.inner.public_keys()).into()
     }
 }
 
@@ -868,7 +879,7 @@ impl PairingSession {
 
     /// For a Person pairing, the other account's verified public keys.
     pub fn peer_account(&self) -> Option<PairingAccountPublicKeys> {
-        lock(&self.inner).peer_account().map(Into::into)
+        lock(&self.inner).peer_account().as_ref().map(Into::into)
     }
 
     /// Whether the other side is known to hold this session too. Always

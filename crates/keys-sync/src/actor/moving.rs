@@ -11,14 +11,14 @@ use keys_account::fleet::{FleetRead, ReadCompleteness, RemovalRefused};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use super::indexing::KeyfileKeys;
 use super::{Actor, Input, Node, OwnWrites, Reply};
 use crate::foreign::{Called, Trait};
 use crate::ids::DocId;
+use crate::ids::VaultId;
 use crate::service::VerbError;
 use crate::state_file::FleetRecord;
 use crate::status::WaitReason;
-use super::indexing::KeyfileKeys;
-use crate::ids::VaultId;
 use crate::succession::{
     self, Asked, Ctx, FleetMove, Followed, MayMiss, Moved, NewDocWritten, RekeyFrom, RemovalSet,
     RemoveDeviceError, Removing,

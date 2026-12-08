@@ -28,8 +28,7 @@ use iroh::{PublicKey, SecretKey};
 use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEvent};
 use keys_sync::{
     AuthorId, ContentHash, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink, NodeId,
-    NodeSecret, Transport, TransportBinder, TransportError, TransportEvent,
-    Writers,
+    NodeSecret, Transport, TransportBinder, TransportError, TransportEvent, Writers,
 };
 use n0_future::task::AbortOnDropHandle;
 use zeroize::{Zeroize, Zeroizing};

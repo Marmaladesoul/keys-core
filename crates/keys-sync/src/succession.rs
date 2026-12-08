@@ -60,8 +60,8 @@ use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
     DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord, FollowedSuccessor,
     MovedFrom, NewAccount, NewFleet, ReadCompleteness, RekeyedVault, RemovalRefused, Remover,
-    ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
-    plan_lost_or_stolen, plan_removal,
+    ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over, plan_lost_or_stolen,
+    plan_removal,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
