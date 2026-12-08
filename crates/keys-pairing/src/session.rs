@@ -71,6 +71,12 @@ const KIND_BYTES: usize = 1;
 const SEQUENCE_BYTES: usize = 8;
 /// AES-GCM's nonce is 96 bits: four zero bytes, then the sequence number.
 const NONCE_PADDING_BYTES: usize = 4;
+/// AES-256-GCM's tag at the end of every frame.
+const FRAME_TAG_BYTES: usize = 16;
+/// What a frame adds to its payload: the type tag, the sequence number, the
+/// payload kind and the tag.
+pub(crate) const FRAME_OVERHEAD_BYTES: usize =
+    TYPE_BYTES + SEQUENCE_BYTES + KIND_BYTES + FRAME_TAG_BYTES;
 const FRAME_LABEL: &[u8] = b"keys-pairing frame";
 
 /// The two directions' keys, as derived by the protocol layer.
@@ -260,7 +266,7 @@ impl VerifiedSession {
     /// For a Person pairing, the other account's verified public keys.
     #[must_use]
     pub fn peer_account(&self) -> Option<AccountPublicKeys> {
-        self.peer_account
+        self.peer_account.clone()
     }
 
     /// Whether the other side is known to hold this session too. Always

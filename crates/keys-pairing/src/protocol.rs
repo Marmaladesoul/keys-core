@@ -104,7 +104,7 @@ use zeroize::Zeroizing;
 
 use crate::EndpointId;
 use crate::code::PairingCode;
-use crate::cpace::{CpaceParty, CpaceRole, ISK_BYTES, Isk, SHARE_BYTES, lv_cat};
+use crate::cpace::{CpaceParty, CpaceRole, ISK_BYTES, Isk, SHARE_BYTES, lv_cat, prepend_len_size};
 use crate::hybrid::{
     KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, KEM_SHARED_SECRET_BYTES, KemPublic, KemSecret,
     pairing_kem,
@@ -114,7 +114,7 @@ use crate::keys::{
 };
 use crate::secret::Secret;
 use crate::session::{
-    PERSON_KEYS_WIRE, SESSION_KEY_BYTES, SessionError, SessionKeys, SessionRole, VerifiedSession,
+    FRAME_OVERHEAD_BYTES, PERSON_KEYS_WIRE, SESSION_KEY_BYTES, SessionError, SessionKeys, SessionRole, VerifiedSession,
 };
 use crate::wire::Reader;
 
@@ -146,12 +146,24 @@ pub const SHARE_MESSAGE_BYTES: usize =
 pub const REPLY_BYTES: usize = TYPE_BYTES + SHARE_BYTES + TAG_BYTES;
 /// A Confirm: type and `tag_D`.
 pub const CONFIRM_BYTES: usize = TYPE_BYTES + TAG_BYTES;
-/// The longest message a side sends before its pairing has verified: the
-/// Hello, which carries the X-Wing encapsulation key. Every other exchange
-/// message, a refusal and a Person's key-set frame are shorter (a test
-/// checks each). A transport bounds what it buffers for an unverified peer
-/// by this.
-pub const MAX_EXCHANGE_MESSAGE_BYTES: usize = HELLO_BYTES;
+/// A Person's key-set frame: the session frame around `lv_cat(identity,
+/// recovery, encryption, signature)`, the encryption key an X-Wing key.
+pub const PERSON_KEYS_FRAME_BYTES: usize = FRAME_OVERHEAD_BYTES
+    + prepend_len_size(PUBLIC_KEY_BYTES)
+    + prepend_len_size(PUBLIC_KEY_BYTES)
+    + prepend_len_size(KEM_PUBLIC_BYTES)
+    + prepend_len_size(SIGNATURE_BYTES);
+/// The longest message a side sends before its pairing has verified: a
+/// Person's key-set frame, which carries the account's X-Wing encryption
+/// key, or the Hello, which carries the X-Wing encapsulation key, whichever
+/// is longer. Every other exchange message and a refusal are shorter (a
+/// test checks each). A transport bounds what it buffers for an unverified
+/// peer by this.
+pub const MAX_EXCHANGE_MESSAGE_BYTES: usize = if PERSON_KEYS_FRAME_BYTES > HELLO_BYTES {
+    PERSON_KEYS_FRAME_BYTES
+} else {
+    HELLO_BYTES
+};
 
 const CI_LABEL: &[u8] = b"keys-pairing";
 const ROLE_DISPLAY: &[u8] = b"display";
@@ -381,7 +393,7 @@ fn person_keys_fields<'a>(
         transcript.ciphertext.as_slice(),
         &keys.identity,
         &keys.recovery,
-        &keys.encryption,
+        keys.encryption.as_bytes(),
     ]
 }
 
@@ -454,7 +466,12 @@ impl PersonKeyExchange {
         let keys = self.account.public_keys();
         let signature =
             sign_person_keys(&self.account, self.session.role(), &self.transcript, &keys);
-        let key_set = lv_cat(&[&keys.identity, &keys.recovery, &keys.encryption, &signature]);
+        let key_set = lv_cat(&[
+            &keys.identity,
+            &keys.recovery,
+            keys.encryption.as_bytes(),
+            &signature,
+        ]);
         // The typing side's session may always send, and seals this once,
         // from `type_finish`. The displaying side's may send once it has
         // opened the typing side's key set, which is where
@@ -507,10 +524,14 @@ fn check_key_set(
     expected_identity: Option<[u8; PUBLIC_KEY_BYTES]>,
 ) -> Result<AccountPublicKeys, RunFailure> {
     let mut reader = Reader::new(key_set);
+    let identity = reader.lv_array::<PUBLIC_KEY_BYTES>()?;
+    let recovery = reader.lv_array::<PUBLIC_KEY_BYTES>()?;
+    let encryption = KemPublic::from_bytes(&reader.lv_array::<KEM_PUBLIC_BYTES>()?)
+        .map_err(|_| RunFailure::InvalidPeerKeys)?;
     let keys = AccountPublicKeys {
-        identity: reader.lv_array::<PUBLIC_KEY_BYTES>()?,
-        recovery: reader.lv_array::<PUBLIC_KEY_BYTES>()?,
-        encryption: reader.lv_array::<PUBLIC_KEY_BYTES>()?,
+        identity,
+        recovery,
+        encryption,
     };
     let signature = reader.lv_array::<SIGNATURE_BYTES>()?;
     reader.finish()?;
@@ -1182,7 +1203,7 @@ mod tests {
         keys: AccountPublicKeys,
     ) -> Vec<u8> {
         let signature = sign_person_keys(signer, role, transcript, &keys);
-        let key_set = lv_cat(&[&keys.identity, &keys.recovery, &keys.encryption, &signature]);
+        let key_set = lv_cat(&[&keys.identity, &keys.recovery, keys.encryption.as_bytes(), &signature]);
         sender
             .session
             .seal_wire(PERSON_KEYS_WIRE, &key_set)
@@ -1430,7 +1451,7 @@ mod tests {
         let (display, mut typing) = exchanges();
         let keys = a.public_keys();
         let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &keys);
-        let mut key_set = lv_cat(&[&keys.identity, &keys.recovery, &keys.encryption, &signature]);
+        let mut key_set = lv_cat(&[&keys.identity, &keys.recovery, keys.encryption.as_bytes(), &signature]);
         key_set.push(0);
         let frame = typing
             .session
@@ -1445,7 +1466,7 @@ mod tests {
         // key set.
         let (display, mut typing) = exchanges();
         let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &keys);
-        let key_set = lv_cat(&[&keys.identity, &keys.recovery, &keys.encryption, &signature]);
+        let key_set = lv_cat(&[&keys.identity, &keys.recovery, keys.encryption.as_bytes(), &signature]);
         let frame = typing
             .session
             .seal(FrameKind::Friendship, &key_set)
@@ -1465,21 +1486,21 @@ mod tests {
         let altered = [
             AccountPublicKeys {
                 identity: other.identity,
-                ..genuine
+                ..genuine.clone()
             },
             AccountPublicKeys {
                 recovery: other.recovery,
-                ..genuine
+                ..genuine.clone()
             },
             AccountPublicKeys {
                 encryption: other.encryption,
-                ..genuine
+                ..genuine.clone()
             },
         ];
         for sent in altered {
             let (display, mut typing) = person_exchanges(person(&b, None), person(&a, None));
             let signature = sign_person_keys(&a, SessionRole::Typing, &typing.transcript, &genuine);
-            let key_set = lv_cat(&[&sent.identity, &sent.recovery, &sent.encryption, &signature]);
+            let key_set = lv_cat(&[&sent.identity, &sent.recovery, sent.encryption.as_bytes(), &signature]);
             let frame = typing
                 .session
                 .seal_wire(PERSON_KEYS_WIRE, &key_set)
@@ -1528,9 +1549,9 @@ mod tests {
         };
         let keys = a.public_keys();
         let signature = sign_person_keys(&a, SessionRole::Typing, &transcript, &keys);
-        let key_set = lv_cat(&[&keys.identity, &keys.recovery, &keys.encryption, &signature]);
+        let key_set = lv_cat(&[&keys.identity, &keys.recovery, keys.encryption.as_bytes(), &signature]);
         let check = |key_set: &[u8]| check_key_set(key_set, SessionRole::Typing, &transcript, None);
-        assert_eq!(check(&key_set), Ok(keys));
+        assert_eq!(check(&key_set), Ok(keys.clone()));
 
         // Cut short anywhere, or with anything after it.
         for len in 0..key_set.len() {
@@ -1547,7 +1568,7 @@ mod tests {
         let short_identity = lv_cat(&[
             &keys.identity[1..],
             &keys.recovery,
-            &keys.encryption,
+            keys.encryption.as_bytes(),
             &signature,
         ]);
         assert_eq!(
@@ -1733,8 +1754,10 @@ mod tests {
                 TypingStep::AwaitingPeerKeys { own_keys, .. },
             ) = (display, type_finish(t2, &confirm).unwrap())
             {
+                assert_eq!(own_keys.len(), PERSON_KEYS_FRAME_BYTES);
                 assert!(own_keys.len() <= MAX_EXCHANGE_MESSAGE_BYTES);
                 let (_, display_keys) = display.finish(&own_keys).unwrap();
+                assert_eq!(display_keys.len(), PERSON_KEYS_FRAME_BYTES);
                 assert!(display_keys.len() <= MAX_EXCHANGE_MESSAGE_BYTES);
             }
         }
@@ -1862,37 +1885,57 @@ mod tests {
         let (a, b) = two_accounts();
         let good = a.public_keys();
         // u = 0 and u = 1 are X25519 points of small order; u = 2 is on the
-        // twist. The Ed25519 identity point (y = 1) has order one.
+        // twist: as the X-Wing key's X25519 half, each leaves its secret
+        // resting on ML-KEM alone. An ML-KEM coefficient of q is out of
+        // range. The Ed25519 identity point (y = 1) has order one.
         let mut one = [0u8; PUBLIC_KEY_BYTES];
         one[0] = 1;
         let mut two = [0u8; PUBLIC_KEY_BYTES];
         two[0] = 2;
+        let with_x25519 = |half: [u8; PUBLIC_KEY_BYTES]| {
+            let mut key = good.encryption.to_bytes();
+            key[KEM_PUBLIC_BYTES - PUBLIC_KEY_BYTES..].copy_from_slice(&half);
+            key
+        };
+        let mut unreduced = good.encryption.to_bytes();
+        // The first 12-bit coefficient set to q = 3329 (0xd01).
+        unreduced[0] = 0x01;
+        unreduced[1] = (unreduced[1] & 0xf0) | 0x0d;
         let unusable = [
-            AccountPublicKeys {
-                encryption: [0u8; PUBLIC_KEY_BYTES],
-                ..good
-            },
-            AccountPublicKeys {
-                encryption: one,
-                ..good
-            },
-            AccountPublicKeys {
-                encryption: two,
-                ..good
-            },
-            AccountPublicKeys {
-                recovery: one,
-                ..good
-            },
+            (good.identity, good.recovery, with_x25519([0; PUBLIC_KEY_BYTES])),
+            (good.identity, good.recovery, with_x25519(one)),
+            (good.identity, good.recovery, with_x25519(two)),
+            (good.identity, good.recovery, unreduced),
+            (good.identity, one, good.encryption.to_bytes()),
         ];
-        for keys in unusable {
+        for (identity, recovery, encryption) in unusable {
             let (display, mut typing) = person_exchanges(person(&b, None), person(&a, None));
             let transcript = copy_of(&typing.transcript);
-            let frame = key_set_frame(&mut typing, &a, SessionRole::Typing, &transcript, keys);
+            let role = SessionRole::Typing;
+            let signature = a.sign_statement(
+                SignedStatement::PersonKeys,
+                &[
+                    role_label(role),
+                    &transcript.ci,
+                    &transcript.sid,
+                    &transcript.display_share,
+                    &transcript.typing_share,
+                    transcript.encapsulation_key.as_slice(),
+                    transcript.ciphertext.as_slice(),
+                    &identity,
+                    &recovery,
+                    &encryption,
+                ],
+            );
+            let key_set = lv_cat(&[&identity, &recovery, &encryption, &signature]);
+            let frame = typing
+                .session
+                .seal_wire(PERSON_KEYS_WIRE, &key_set)
+                .unwrap();
             assert_eq!(
                 display.finish(&frame).err(),
                 Some(RunFailure::InvalidPeerKeys),
-                "{keys:?}"
+                "{recovery:02x?}"
             );
         }
     }
@@ -2032,8 +2075,14 @@ mod tests {
                     TypingStep::AwaitingPeerKeys { own_keys, exchange },
                 ) => {
                     let (display, display_keys) = display.finish(&own_keys).unwrap();
-                    messages.push(("key set type to display", hex(&own_keys)));
-                    messages.push(("key set display to type", hex(&display_keys)));
+                    messages.push((
+                        "key set type to display sha-256",
+                        hex(&Sha256::digest(&own_keys)),
+                    ));
+                    messages.push((
+                        "key set display to type sha-256",
+                        hex(&Sha256::digest(&display_keys)),
+                    ));
                     (display, exchange.finish(&display_keys).unwrap())
                 }
                 _ => panic!("the two sides ran different kinds"),
@@ -2064,7 +2113,8 @@ mod tests {
     }
 
     /// Known answers for one device run and one Person run, from the
-    /// scripted random stream. They pin every label, field order and
+    /// scripted random stream (the Hello, the Share and the key sets, over a
+    /// kilobyte each, by SHA-256). They pin every label, field order and
     /// derivation in this module (CI, sid, the X-Wing exchange and ISK′, the
     /// Person-key signature, the confirmation key and tags, the session keys
     /// and the frame format):
@@ -2117,12 +2167,12 @@ mod tests {
             "04fa1fdabce21e89b9c12ec85f0b26c898a5fa765a3ee91dc5fbc8edb8a7a9bc5f981db279abfb4b92214b55037dc8b6cad915841ef7765311a7f8039678107465",
         ),
         (
-            "key set type to display",
-            "0600000000000000005ed35cc983ced29712ebc74dff78c44dc6da657f9059a9a4de11c95f838103dd9764dcda99511caa2a728916b91cfb7000de61a5376a2b167e9beed161ac9465bc749929dcbfd1fb46ab647d21559c37c1fac8cf1de233bcd03b03909391c1387ed0a8dfed2d6551c2271c1bf02a6d54d5d87d66032115e37d821716028b940283f8a98cd6cb70510efab88c867ae07cb20382a9ce9a30b6bebab60cccc2af7857bfaadfe42d008bb6f6cfea370bd0b625cc9bafd8",
+            "key set type to display sha-256",
+            "f70e01a89cd2db5adf27ce5e91b03360e6d8334898b036ac6624ac78ab6d4390",
         ),
         (
-            "key set display to type",
-            "06000000000000000046192d471fe2bca2a5708c361a5275a3b5455ad39037d2b84508850fd59c958eddf915cf9416998db83a522b8cf5f616703f65934bb4009362b7db67863e7162428e78446fc8f3c8cb73021d70847a4b6492eba6648323c580e281aaef0da4d254c84e831b4333e269b13503b3d2292759d9895fd353e9d14c8af8add293d9f36ea39cc806f29014385e1dce81c6d27d0f4e723ad84513f1938a2da3d723f72d2788c0a20553a66dcb5cc4b22abbdf187e8827eaba",
+            "key set display to type sha-256",
+            "03ed2f4952c1946db790f40e5da1b1861c2694f12eafc76dc55c07a1e392b7c8",
         ),
         (
             "frame type to display",

@@ -1892,7 +1892,7 @@ mod tests {
         // arrives, and it sends no key set of its own.
         let clock = Arc::new(ManualClock::default());
         let (mut display, mut typing, ..) =
-            person_sheets(&clock, |typer| Some(typer.encryption), |_| None);
+            person_sheets(&clock, |typer| Some(typer.recovery), |_| None);
         let typing_keys = person_run_to_typing_keys(&mut display, &mut typing);
         let refused = display.handle(TYPING, &typing_keys).unwrap();
         assert!(matches!(
@@ -1916,7 +1916,7 @@ mod tests {
         // its run, and the displaying side's session never gets to send.
         let clock = Arc::new(ManualClock::default());
         let (mut display, mut typing, ..) =
-            person_sheets(&clock, |_| None, |displayer| Some(displayer.encryption));
+            person_sheets(&clock, |_| None, |displayer| Some(displayer.recovery));
         let typing_keys = person_run_to_typing_keys(&mut display, &mut typing);
         let accepted = display.handle(TYPING, &typing_keys).unwrap();
         let Outcome::Verified(mut display_session) = accepted.outcome else {

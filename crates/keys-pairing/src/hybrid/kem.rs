@@ -69,7 +69,7 @@ impl KemSecret {
     /// The public key.
     #[must_use]
     pub fn public_key(&self) -> KemPublic {
-        KemPublic(Box::new(XWing::sk_to_pk(&self.private_key())))
+        KemPublic::from_key(XWing::sk_to_pk(&self.private_key()))
     }
 
     /// The seed as `hpke`'s private key: deserialised directly, never
@@ -85,11 +85,43 @@ impl std::fmt::Debug for KemSecret {
     }
 }
 
-/// An X-Wing public key that passed ML-KEM's encapsulation-key check.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KemPublic(Box<PublicKey>);
+/// An X-Wing public key that passed ML-KEM's encapsulation-key check, with
+/// its byte form beside it (callers bind and write the bytes far more often
+/// than they seal).
+#[derive(Clone)]
+pub struct KemPublic {
+    key: Box<PublicKey>,
+    bytes: Box<[u8; KEM_PUBLIC_BYTES]>,
+}
+
+impl PartialEq for KemPublic {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for KemPublic {}
+
+impl std::fmt::Debug for KemPublic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 1,216 bytes: the first eight tell keys apart in a test's output.
+        write!(f, "KemPublic(")?;
+        for byte in &self.bytes[..8] {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, "…)")
+    }
+}
 
 impl KemPublic {
+    fn from_key(key: PublicKey) -> Self {
+        let bytes = Box::new(key.to_bytes().into());
+        Self {
+            key: Box::new(key),
+            bytes,
+        }
+    }
+
     /// The public key with these bytes.
     ///
     /// # Errors
@@ -108,14 +140,20 @@ impl KemPublic {
             return Err(HybridError::InvalidPublicKey);
         }
         PublicKey::from_bytes(bytes)
-            .map(|key| Self(Box::new(key)))
+            .map(Self::from_key)
             .map_err(|_| HybridError::InvalidPublicKey)
     }
 
     /// The key's bytes.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; KEM_PUBLIC_BYTES] {
-        self.0.to_bytes().into()
+        *self.bytes
+    }
+
+    /// The key's bytes, borrowed.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; KEM_PUBLIC_BYTES] {
+        &self.bytes
     }
 }
 
@@ -147,7 +185,7 @@ fn seal_with(
 ) -> Result<Vec<u8>, HybridError> {
     let (enc, ciphertext) = hpke::single_shot_seal_with_rng::<AesGcm256, HkdfSha256, XWing>(
         &OpModeS::Base,
-        &recipient.0,
+        &recipient.key,
         info,
         plaintext,
         &suite_aad(aad),
@@ -236,7 +274,7 @@ pub mod pairing_kem {
         [u8; KEM_CIPHERTEXT_BYTES],
         Zeroizing<[u8; KEM_SHARED_SECRET_BYTES]>,
     ) {
-        let (shared, enc) = XWing::encap_with_rng(&recipient.0, None, &mut rng)
+        let (shared, enc) = XWing::encap_with_rng(&recipient.key, None, &mut rng)
             .expect("X-Wing encapsulation is infallible");
         (enc.to_bytes().into(), Zeroizing::new(shared.0.into()))
     }
