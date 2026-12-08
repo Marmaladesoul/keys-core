@@ -373,6 +373,12 @@ criteria = "safe-to-deploy"
 delta = "2.1.2 -> 2.1.3"
 notes = "Published package diff reviewed by two independent reviewers; full diff read; matches tag v2.1.3. Default is derived instead of macro-generated; the optional rand feature moves to 0.9. Hash output unchanged."
 
+[[audits.serde_json]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.0.154 -> 1.0.157"
+notes = "Published package diff reviewed by two independent reviewers; full diff of src/, build.rs and the manifest read. Published crate contents are byte-identical to upstream tag v1.0.157 (fb0e0849) apart from cargo's normal manifest rewrite; publisher unchanged. Delta fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650 by validating RawValue contents in the deserialisation visitors with an iterative, non-recursive checker and rejecting nested RawValue tokens; also fixes an invalid-UTF-8 &str in map-key bool deserialisation. No new dependencies or features and no net new unsafe (existing transmutes and from_utf8_unchecked are only renamed or moved); the Value Display buffering was checked for bounds and UTF-8 validity. build.rs now writes two small generated source files into OUT_DIR only; no network, process or other filesystem access."
+
 [[audits.sha1]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
