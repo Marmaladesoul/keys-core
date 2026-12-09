@@ -28,6 +28,9 @@ pub const KEM_SHARED_SECRET_BYTES: usize = 32;
 pub const SUITE_XWING_AES256GCM: u8 = 0x02;
 /// AES-256-GCM's tag.
 const TAG_BYTES: usize = 16;
+/// What [`seal_export`] and [`open_export`] export: one hash length of
+/// HKDF-SHA256, a 256-bit key.
+pub const EXPORT_BYTES: usize = 32;
 /// What [`seal`] adds to a plaintext: the suite byte, the encapsulation and
 /// the tag.
 pub const SEAL_OVERHEAD_BYTES: usize = 1 + KEM_CIPHERTEXT_BYTES + TAG_BYTES;
@@ -235,6 +238,79 @@ fn suite_aad(aad: &[u8]) -> Vec<u8> {
     [&[SUITE_XWING_AES256GCM], aad].concat()
 }
 
+/// Sets up HPKE base mode to `recipient` under `info` and fills `out` from
+/// its export interface under `exporter_context`: the key to seal a stream
+/// with, for a caller that seals more than one message under one
+/// encapsulation. Returns the encapsulation to send beside it. No suite
+/// byte is added: the caller binds its own suite into `info`. Every call
+/// draws a fresh encapsulation.
+///
+/// # Errors
+/// [`HybridError::Random`] if the system random source fails.
+pub fn seal_export(
+    recipient: &KemPublic,
+    info: &[u8],
+    exporter_context: &[u8],
+    out: &mut [u8; EXPORT_BYTES],
+) -> Result<[u8; KEM_CIPHERTEXT_BYTES], HybridError> {
+    let rng = OneBlock::draw().map_err(|_| HybridError::Random)?;
+    Ok(seal_export_with(
+        recipient,
+        info,
+        exporter_context,
+        out,
+        rng,
+    ))
+}
+
+fn seal_export_with(
+    recipient: &KemPublic,
+    info: &[u8],
+    exporter_context: &[u8],
+    out: &mut [u8; EXPORT_BYTES],
+    mut rng: OneBlock<ENCAPSULATION_RANDOMNESS_BYTES>,
+) -> [u8; KEM_CIPHERTEXT_BYTES] {
+    let (enc, context) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha256, XWing>(
+        &OpModeS::Base,
+        &recipient.key,
+        info,
+        &mut rng,
+    )
+    .expect("X-Wing encapsulation is infallible");
+    context
+        .export(exporter_context, out)
+        .expect("one hash length is within HPKE's export limit");
+    enc.to_bytes().into()
+}
+
+/// The receiving side of [`seal_export`]: fills `out` from the export
+/// interface of the context `enc` sets up for `recipient` under `info`.
+/// X-Wing decapsulation never fails, so an encapsulation that wasn't made
+/// for `recipient` under `info` gives an unrelated key, which the caller's
+/// first authenticated decryption then refuses.
+///
+/// # Panics
+/// Never: the encapsulation's length is fixed, X-Wing decapsulation is
+/// total, and one hash length is within HPKE's export limit.
+pub fn open_export(
+    recipient: &KemSecret,
+    enc: &[u8; KEM_CIPHERTEXT_BYTES],
+    info: &[u8],
+    exporter_context: &[u8],
+    out: &mut [u8; EXPORT_BYTES],
+) {
+    let enc = EncappedKey::from_bytes(enc).expect("the encapsulation's length is fixed");
+    hpke::setup_receiver::<AesGcm256, HkdfSha256, XWing>(
+        &OpModeR::Base,
+        &recipient.private_key(),
+        &enc,
+        info,
+    )
+    .expect("X-Wing decapsulation is infallible")
+    .export(exporter_context, out)
+    .expect("one hash length is within HPKE's export limit");
+}
+
 /// The bare X-Wing KEM, for an ephemeral key exchange: one side makes a
 /// fresh [`KemSecret`] and sends its public key, the other encapsulates to
 /// it, and both hold the same shared secret.
@@ -361,8 +437,14 @@ mod tests {
     }
 
     /// RFC 9180's key schedule for base mode, by hand: `(key, base_nonce)`
-    /// for an AEAD with a 32-byte key and a 12-byte nonce.
-    fn key_schedule(aead_id: u16, shared_secret: &[u8], info: &[u8]) -> ([u8; 32], [u8; 12]) {
+    /// for an AEAD with a 32-byte key and a 12-byte nonce, and with
+    /// `export`, its export under a context, into the buffer given.
+    fn key_schedule(
+        aead_id: u16,
+        shared_secret: &[u8],
+        info: &[u8],
+        export: Option<(&[u8], &mut [u8])>,
+    ) -> ([u8; 32], [u8; 12]) {
         use hkdf::Hkdf;
         use sha2::Sha256;
         let suite_id = [
@@ -397,6 +479,11 @@ mod tests {
         let mut base_nonce = [0; 12];
         expand(&secret, b"key", &context, &mut key);
         expand(&secret, b"base_nonce", &context, &mut base_nonce);
+        if let Some((exporter_context, out)) = export {
+            let mut exporter_secret = [0; 32];
+            expand(&secret, b"exp", &context, &mut exporter_secret);
+            expand(&exporter_secret, b"sec", exporter_context, out);
+        }
         (key, base_nonce)
     }
 
@@ -409,13 +496,13 @@ mod tests {
             let info = hex(&vector["info"]);
             // The hand-written schedule reproduces the published suite's
             // (ChaCha20-Poly1305, AEAD id 3) key and nonce...
-            let (key, nonce) = key_schedule(3, &shared, &info);
+            let (key, nonce) = key_schedule(3, &shared, &info, None);
             assert_eq!(key.as_slice(), hex(&vector["k"]));
             assert_eq!(nonce.as_slice(), hex(&vector["base_nonce"]));
             // ...so it gives Keys' suite (AES-256-GCM, AEAD id 2) too, and the
             // envelope is exactly suite byte, encapsulation, then AES-256-GCM
             // under that schedule with the suite byte before the caller's AAD.
-            let (key, nonce) = key_schedule(2, &shared, &info);
+            let (key, nonce) = key_schedule(2, &shared, &info, None);
             let expected_ciphertext = aes_gcm::Aes256Gcm::new(&key.into())
                 .encrypt(
                     &nonce.into(),
@@ -448,6 +535,61 @@ mod tests {
                 Some(b"plaintext".as_slice())
             );
         });
+    }
+
+    #[test]
+    fn the_export_is_frozen_against_an_independent_key_schedule() {
+        on_platform_thread(|| {
+            let vector = &records(include_str!("vectors/hpke_xwing.txt"))[0];
+            let info = hex(&vector["info"]);
+            // The schedule the test above checks against the published
+            // vector, taken on to RFC 9180's exporter for Keys' suite.
+            let mut expected = [0; 32];
+            key_schedule(
+                2,
+                &hex(&vector["ss"]),
+                &info,
+                Some((b"context", &mut expected)),
+            );
+            let secret = KemSecret::from_seed(&array(&hex(&vector["skRm"])));
+            let mut exported = [0; 32];
+            let enc = seal_export_with(
+                &secret.public_key(),
+                &info,
+                b"context",
+                &mut exported,
+                block(&hex(&vector["ikmE"])),
+            );
+            assert_eq!(enc.as_slice(), hex(&vector["enc"]));
+            assert_eq!(exported, expected);
+            let mut opened = [0; 32];
+            open_export(&secret, &enc, &info, b"context", &mut opened);
+            assert_eq!(opened, expected);
+        });
+    }
+
+    #[test]
+    fn an_export_agrees_only_for_its_recipient_info_and_context() {
+        let (secret, public) = pair();
+        let mut sent = [0; 32];
+        let enc = seal_export(&public, b"info", b"context", &mut sent).expect("exports");
+        let opened = |secret: &KemSecret, info: &[u8], context: &[u8]| {
+            let mut out = [0; 32];
+            open_export(secret, &enc, info, context, &mut out);
+            out
+        };
+        assert_eq!(opened(&secret, b"info", b"context"), sent);
+        assert_ne!(opened(&secret, b"infp", b"context"), sent);
+        assert_ne!(opened(&secret, b"info", b"contexu"), sent);
+        let (stranger, _) = pair();
+        assert_ne!(opened(&stranger, b"info", b"context"), sent);
+        // A fresh encapsulation, and so a fresh key, every time.
+        let mut again = [0; 32];
+        assert_ne!(
+            seal_export(&public, b"info", b"context", &mut again).expect("exports"),
+            enc
+        );
+        assert_ne!(again, sent);
     }
 
     #[test]

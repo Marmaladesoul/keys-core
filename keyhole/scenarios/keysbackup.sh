@@ -21,8 +21,19 @@
 #   decrypted.
 # - A file signed by a writer the recovery key's chain doesn't vouch for is
 #   refused, even though it is sealed to the right key.
+# - The file is sealed with suite 2, HPKE base mode with the X-Wing KEM
+#   (X25519 + ML-KEM-768), its 1,120-byte encapsulation in the header. A
+#   suite-1 (X25519-only) file is refused, whether its header says suite 1
+#   or the format version that only ever carried it; no reader of it is
+#   kept.
 # - A dropped last chunk, a flipped byte in a chunk or in the header, and a
 #   format version this build doesn't know are each refused, whole.
+# - A writer chain of the most account replacements a record holds, each
+#   signed by the identity key it replaces and naming the most survivors one
+#   can (what a lost device can pad a chain with), still writes and opens:
+#   the longest record the format has, carried under its 4-byte length. One
+#   link more is refused. The code vouches for none of those links, so the
+#   file says so and ranks at the binding's generation.
 # - A lost device's file, dated far ahead, ranks below every file written
 #   after the code set the backup key up again: the generation the code
 #   signs, not the date a writer claims, decides which to restore.
@@ -93,6 +104,9 @@ expect "backup: written"
 CHUNKS="$(field "backup chunks")"
 HEADER="$(field "backup header-bytes")"
 CHUNK="$(field "backup chunk-bytes")"
+# Magic, versions, the code check, the X-Wing encapsulation (1,120 bytes)
+# and the chunk size.
+expect "backup header-bytes 1168"
 [ "$CHUNKS" -ge 2 ] || { echo "FAIL: a 1.5 MiB vault should span chunks, got $CHUNKS"; exit 1; }
 
 # Nothing a device stores opens it: the account and device keys don't name
@@ -196,8 +210,8 @@ head -c $((HEADER + CHUNK)) "$BACKUP" >"$WORK/replayed"
 head -c $((HEADER + CHUNK)) "$BACKUP" | tail -c "$CHUNK" >>"$WORK/replayed"
 tail -c +$((HEADER + 2 * CHUNK + 1)) "$BACKUP" >>"$WORK/replayed"
 damaged replayed "$WORK/replayed"
-# A flipped byte in the encapsulated key (the header's last 36 bytes are the
-# key and the chunk size), which every chunk binds.
+# A flipped byte in the encapsulated key (the header's last 1,124 bytes are
+# the X-Wing encapsulation and the chunk size), which every chunk binds.
 cp "$BACKUP" "$WORK/flip-enc"
 flip "$WORK/flip-enc" $((HEADER - 10))
 damaged flip-enc "$WORK/flip-enc"
@@ -211,6 +225,24 @@ cp "$BACKUP" "$WORK/suite"
 flip "$WORK/suite" 11   # the suite id's low byte
 run backup-restore "$WORK/suite" "$CODE" "$WORK/r-suite"
 expect "refused: backup unknown-suite"
+# A suite-1 file: X25519 alone, deleted with no reader kept. Its header
+# names suite 1, or the format version before this one, which carried
+# nothing else.
+poke() { # <file> <offset> <byte>: set the byte at <offset>, in place.
+    printf "$(printf '\\%03o' "$3")" | dd of="$1" bs=1 seek="$2" count=1 conv=notrunc 2>/dev/null
+}
+cp "$BACKUP" "$WORK/suite-1"
+poke "$WORK/suite-1" 10 0
+poke "$WORK/suite-1" 11 1
+run backup-restore "$WORK/suite-1" "$CODE" "$WORK/r-suite-1"
+expect "refused: backup unknown-suite"
+cp "$BACKUP" "$WORK/format-1"
+poke "$WORK/format-1" 8 0
+poke "$WORK/format-1" 9 1
+run backup-restore "$WORK/format-1" "$CODE" "$WORK/r-format-1"
+expect "refused: backup unknown-suite"
+[ ! -e "$WORK/r-suite-1" ] && [ ! -e "$WORK/r-format-1" ] \
+    || { echo "FAIL: a suite-1 file wrote something"; exit 1; }
 cp "$BACKUP" "$WORK/magic"
 flip "$WORK/magic" 0
 run backup-restore "$WORK/magic" "$CODE" "$WORK/r-magic"
@@ -262,4 +294,26 @@ expect "backup choose preferred $WORK/after.keysbackup"
 run backup-choose "$CODE" "$WORK/lost.keysbackup" "$BACKUP"
 expect "backup choose preferred $WORK/lost.keysbackup"
 
-echo "PASS: a backup holds exactly the user's own vaults, each with its keyfile and password, none shared in, and the account section, and opens from the recovery code alone to give them all back; wrong codes, unvouched writers, truncation, reordering, tampering and unknown versions are refused whole; the code's generation, not a writer's date, picks which to restore"
+# ── a maximal writer chain ───────────────────────────────────────────────────
+# A lost device holding the account's keys can replace them itself, as often
+# as the record allows, each link signed by the identity key it replaces.
+# The longest such record still writes and opens; the code vouches for none
+# of its links, so the file says so and gains no generation.
+run backup-pad-chain "$DEV" "$WORK/padded.keysbackup" --links 14 --device-name MacBook \
+    --vault "$(original personal)"
+expect "backup chain-links 14"
+[ "$(field "backup record-bytes")" = "$(field "backup record-max-bytes")" ] \
+    || { echo "FAIL: the padded record isn't the longest the format has"; exit 1; }
+expect "backup: written"
+run backup-restore "$WORK/padded.keysbackup" "$CODE" "$WORK/r-padded"
+expect "backup: opened"
+expect "backup generation 1"
+expect "backup vouched-by-code no"
+expect "backup account none"
+expect "vault personal restored local keyfile=yes password=yes"
+run backup-pad-chain "$DEV" "$WORK/overlong.keysbackup" --links 15 --device-name MacBook \
+    --vault "$(original personal)"
+expect "refused: backup-key chain-too-long"
+[ ! -e "$WORK/overlong.keysbackup" ] || { echo "FAIL: an overlong chain was written"; exit 1; }
+
+echo "PASS: a backup holds exactly the user's own vaults, each with its keyfile and password, none shared in, and the account section, and opens from the recovery code alone to give them all back; wrong codes, unvouched writers, truncation, reordering, tampering and unknown versions are refused whole; the code's generation, not a writer's date, picks which to restore; it is sealed with X-Wing, a suite-1 file is refused, and the longest writer chain a record holds writes and opens"

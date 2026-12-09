@@ -387,26 +387,6 @@ fn random_kem_secret() -> Result<KemSecret, PairingError> {
     KemSecret::generate().map_err(|_| PairingError::Random)
 }
 
-/// An X25519 key pair: the backup key's ([`crate::backup`]). The secret
-/// lives in an allocation of its own and is wiped on drop.
-pub struct X25519Secret(Secret<SECRET_KEY_BYTES>);
-
-impl X25519Secret {
-    pub(crate) fn copy_of(bytes: &[u8; SECRET_KEY_BYTES]) -> Self {
-        Self(Secret::copy_of(bytes))
-    }
-
-    /// The public key, `X25519(secret, 9)` (RFC 7748, with its clamping).
-    #[must_use]
-    pub fn public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
-        MontgomeryPoint::mul_base_clamped(*self.0.as_bytes()).to_bytes()
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8; SECRET_KEY_BYTES] {
-        self.0.as_bytes()
-    }
-}
-
 /// The recovery secret: 128 random bits from which the recovery signing key is
 /// derived. Handed back once, at account generation, and never kept by
 /// [`AccountKeys`]. It lives in an allocation of its own, is wiped on drop,
@@ -887,18 +867,6 @@ mod tests {
         assert_ne!(DeviceKeys::generate().expect("rng").public_keys(), public);
     }
 
-    /// RFC 7748 §6.1: Alice's X25519 private key and public key.
-    #[test]
-    fn x25519_public_key_matches_rfc7748() {
-        let secret = X25519Secret(Secret::copy_of(&hex32(
-            "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
-        )));
-        assert_eq!(
-            secret.public_key(),
-            hex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
-        );
-    }
-
     /// RFC 8032 §7.1 TEST 1: the Ed25519 public key for its secret key.
     #[test]
     fn ed25519_public_key_matches_rfc8032() {
@@ -1048,10 +1016,9 @@ mod tests {
         assert!(!SignedStatement::DeviceEnrolment.verify(&identity, &[b"onet", b"wo"], &signature));
     }
 
-    /// An X25519 public key, as the backup's key and X-Wing's X25519 half
-    /// are.
+    /// An X25519 public key, as X-Wing's X25519 half is.
     fn x25519_public() -> [u8; PUBLIC_KEY_BYTES] {
-        X25519Secret::copy_of(&random_secret().expect("rng")).public_key()
+        MontgomeryPoint::mul_base_clamped(*random_secret().expect("rng")).to_bytes()
     }
 
     /// One key, one byte string: aliases of a key (X25519's ignored top bit,

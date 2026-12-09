@@ -26,9 +26,9 @@ fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
-# keys-pairing's exchange, a vault's secrets sealed between devices, and
-# removing a device.
-SUITES="pairing vault-secrets removal"
+# keys-pairing's exchange, a vault's secrets sealed between devices,
+# removing a device, and the disaster-recovery backup.
+SUITES="pairing vault-secrets removal backup"
 # Every model must be listed with each of these. Other bindings (the
 # weakened ones) are run only where a manifest lists them.
 BINDINGS="current"
@@ -39,6 +39,7 @@ transports_of() {
         pairing) echo "claimed authenticated" ;;
         vault-secrets) echo "fleet" ;;
         removal) echo "fleet" ;;
+        backup) echo "cloud" ;;
     esac
 }
 
@@ -50,6 +51,7 @@ worlds_of() {
         vault-secrets)
             echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken|SignaturesBroken" ;;
         removal) echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken" ;;
+        backup) echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken" ;;
     esac
 }
 

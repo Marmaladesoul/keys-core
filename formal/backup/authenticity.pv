@@ -1,0 +1,27 @@
+(* Authenticity with the curves intact.
+
+   1. Restore accepts only a file whose writer the recovery key's chain
+      vouches for: one an honest device of that account wrote, or one by a
+      key a lost device of that account held. So a file of one account is
+      refused for another.
+   2. A file at the generation the code's replacement raised (1) was written
+      by an honest device: a lost device's file never outranks one written
+      after the code replaced the keys, whatever links it adds.
+   3. A device seals only to a backup key the account's recovery key bound.
+   4. Restore accepts a file only under a suite and backup key the recovery
+      key bound, together, at some generation for some identity key. This
+      one doesn't rest on the binding's signature: restore derives the
+      backup key from the code and reads only suite 2, and the record must
+      name both.
+   5. The vaults restored under one account's code were written for that
+      account. *)
+
+query r: spkey, r2: spkey, g: gen, w: spkey, w2: spkey, l: spkey, s: bitstring,
+      k: kempk, v: bitstring, g2: gen, i: spkey;
+  event(Accepted(r, g, w, s, k, v)) ==> event(Wrote(r, w, v)) || event(Leaked(r, l));
+  event(Accepted(r, gnext(g0), w, s, k, v)) ==> event(Wrote(r, w, v));
+  event(SealedTo(r, k)) ==> event(Bound(r, s, g, k, i));
+  event(Accepted(r, g, w, s, k, v)) ==> event(Bound(r, s, g2, k, i));
+  event(Accepted(r, g, w, s, k, v)) && event(Wrote(r2, w2, v)) ==> r = r2.
+
+process ClassicalIntact | World

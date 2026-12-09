@@ -36,7 +36,8 @@ use zeroize::Zeroizing;
 
 use crate::fleet::FleetVault;
 use crate::fleet::record::{
-    LENGTH_BYTES, Reader, RecordError, VAULT_ID_BYTES, VaultId, display_name, push_field,
+    LENGTH_BYTES, LONG_LENGTH_BYTES, Reader, RecordError, VAULT_ID_BYTES, VaultId, display_name,
+    push_field, push_long_field,
 };
 use crate::fleet::successor::MAX_FLEET_TICKET_BYTES;
 use crate::statement::DOC_ID_BYTES;
@@ -44,8 +45,6 @@ use crate::ticket::is_document_ticket;
 
 use super::OpenError;
 
-/// A long length prefix: a keyfile's or a `.kdbx` file's.
-pub(super) const LONG_LENGTH_BYTES: usize = 4;
 /// A vault's kind on the wire.
 const KIND_LOCAL: u8 = 1;
 const KIND_SYNCED: u8 = 2;
@@ -329,10 +328,7 @@ pub(super) fn encode_vault(out: &mut Vec<u8>, vault: &BackupVault) -> Result<(),
 }
 
 fn push_long(out: &mut Vec<u8>, field: &[u8]) -> Result<(), Unwritable> {
-    let length = u32::try_from(field.len()).map_err(|_| Unwritable)?;
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(field);
-    Ok(())
+    push_long_field(out, field).map_err(|_| Unwritable)
 }
 
 pub(super) fn read_vault(reader: &mut Reader<'_>) -> Result<BackupVault, OpenError> {
@@ -384,10 +380,8 @@ fn present(reader: &mut Reader<'_>) -> Result<bool, OpenError> {
 }
 
 fn read_long(reader: &mut Reader<'_>) -> Result<Zeroizing<Vec<u8>>, OpenError> {
-    let malformed = |_: RecordError| OpenError::Malformed;
-    let length = u32::from_be_bytes(reader.array().map_err(malformed)?);
     let bytes = reader
-        .take(usize::try_from(length).map_err(|_| OpenError::Malformed)?)
-        .map_err(malformed)?;
+        .long_field()
+        .map_err(|_: RecordError| OpenError::Malformed)?;
     Ok(Zeroizing::new(bytes.to_vec()))
 }

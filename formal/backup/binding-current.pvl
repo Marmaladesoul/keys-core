@@ -1,0 +1,6 @@
+(* As built: suite 2, X-Wing; a device seals only to a backup key whose
+   binding the pinned recovery key signed. *)
+
+letfun kind = xwing.
+letfun suite = suite2.
+letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = verify(rpk, fields, s).

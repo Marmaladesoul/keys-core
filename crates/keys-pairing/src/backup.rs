@@ -1,13 +1,15 @@
 //! The account's backup key, and the cryptography of a disaster-recovery
 //! backup sealed to it.
 //!
-//! **The backup key** is an X25519 key pair derived from the recovery
-//! secret, beside the recovery signing key: its private key is
-//! `HKDF-SHA256(salt = "keys backup key v1", ikm = secret, info = "x25519
-//! private key")`, 32 bytes, clamped as RFC 7748 says. The recovery signing
-//! key's seed is never converted. Devices hold only the public half, so any
-//! device can seal a backup and none can open one: only the typed recovery
-//! code can ([`BackupKey`]).
+//! **The backup key** is an X-Wing (X25519 + ML-KEM-768) key pair derived
+//! from the recovery secret, beside the recovery signing key: its private
+//! key is X-Wing's 32-byte seed, `HKDF-SHA256(salt = "keys backup key v2",
+//! ikm = secret, info = "x-wing seed")`, taken as the seed directly (never
+//! through HPKE's `DeriveKeyPair`, which would hash it again; X-Wing does
+//! its own expansion, so no clamping is ours). The recovery signing key's
+//! seed is never converted. Devices hold only the public half (1,216
+//! bytes), so any device can seal a backup and none can open one: only the
+//! typed recovery code can ([`BackupKey`]).
 //!
 //! **The binding** ([`BackupKeyBinding`]): the recovery key signs the backup
 //! public key, its suite, and the account identity key of the moment, as a
@@ -25,10 +27,12 @@
 //! wrong code from a damaged file before anything is decrypted, and under a
 //! fresh salt it links no two files to one account.
 //!
-//! **Sealing** is the one suite [`BackupSuite::X25519`]: HPKE (RFC 9180) in
-//! base mode to the backup public key, DHKEM(X25519, HKDF-SHA256),
+//! **Sealing** is the one suite [`BackupSuite::XWing`] (id 2): HPKE (RFC
+//! 9180) in base mode to the backup public key with the X-Wing KEM,
 //! HKDF-SHA256, AES-256-GCM, whose export interface gives a 32-byte payload
-//! key ([`seal_to`], [`BackupKey::open`]). The payload is then cut into
+//! key ([`seal_to`], [`BackupKey::open`]), through the post-quantum seam
+//! ([`crate::hybrid`]). Suite 1 (DHKEM(X25519) alone) is deleted: no
+//! reader of it is kept, so a file sealed with it is refused by its id. The payload is then cut into
 //! chunks, each sealed with AES-256-GCM under that key in the STREAM
 //! construction ([`PayloadKey`]): the nonce is the chunk's index and a flag
 //! for the last chunk, so a reordered, dropped, repeated or truncated chunk
@@ -41,57 +45,42 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use hpke::aead::AesGcm256;
-use hpke::kdf::HkdfSha256;
-use hpke::{Deserializable, OpModeR, OpModeS, Serializable};
 use zeroize::Zeroizing;
 
+use crate::hybrid::{
+    EXPORT_BYTES, HybridError, KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, KEM_SECRET_BYTES, KemPublic,
+    KemSecret, open_export, seal_export,
+};
 use crate::kdf::hkdf_sha256;
 use crate::keys::{
-    PUBLIC_KEY_BYTES, RecoverySecret, RecoveryStatement, SIGNATURE_BYTES, X25519Secret,
-    ed25519_public_key_is_usable, x25519_public_key_is_usable,
+    PUBLIC_KEY_BYTES, RecoverySecret, RecoveryStatement, SIGNATURE_BYTES,
+    ed25519_public_key_is_usable,
 };
-use crate::random::OneBlock;
 use crate::secret::Secret;
-
-/// The backup's suite-1 KEM: DHKEM(X25519, HKDF-SHA256).
-type Kem = hpke::kem::X25519HkdfSha256;
-type PrivateKey = <Kem as hpke::Kem>::PrivateKey;
-type PublicKey = <Kem as hpke::Kem>::PublicKey;
-type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
-/// What the KEM draws for an ephemeral key: one X25519 secret's worth.
-const EPHEMERAL_IKM_BYTES: usize = 32;
-
-fn private_key(secret: &X25519Secret) -> PrivateKey {
-    PrivateKey::from_bytes(secret.as_bytes()).expect("32 bytes are an X25519 private key")
-}
-
-fn public_key(key: &[u8; PUBLIC_KEY_BYTES]) -> PublicKey {
-    PublicKey::from_bytes(key).expect("32 bytes are an X25519 public key")
-}
 
 /// HKDF's salt for the backup private key. Distinct from every other label
 /// in the crate.
-const BACKUP_KEY_SALT: &[u8] = b"keys backup key v1";
-/// HKDF's info for the backup private key.
-const BACKUP_KEY_INFO: &[u8] = b"x25519 private key";
+const BACKUP_KEY_SALT: &[u8] = b"keys backup key v2";
+/// HKDF's info for the backup private key: X-Wing's seed.
+const BACKUP_KEY_INFO: &[u8] = b"x-wing seed";
 /// HKDF's info for a file's code check.
 const CODE_CHECK_INFO: &[u8] = b"keys backup check v1";
 /// HPKE's export context for the payload key.
 const PAYLOAD_KEY_CONTEXT: &[u8] = b"keys backup payload key";
-/// The version of the fields the recovery key signs in a binding.
-const BINDING_FIELDS_VERSION: u8 = 1;
+/// The version of the fields the recovery key signs in a binding. Version 1
+/// named an X25519 backup key and isn't read.
+const BINDING_FIELDS_VERSION: u8 = 2;
 
 /// Length of the random salt a code check is made under.
 pub const CODE_CHECK_SALT_BYTES: usize = 16;
 /// Length of a code check's tag.
 pub const CODE_CHECK_TAG_BYTES: usize = 16;
-/// Length of HPKE's encapsulated key: an X25519 public key.
-pub const ENCAPPED_KEY_BYTES: usize = 32;
+/// Length of HPKE's encapsulated key: an X-Wing ciphertext.
+pub const ENCAPPED_KEY_BYTES: usize = KEM_CIPHERTEXT_BYTES;
 /// AES-256-GCM's tag, at the end of every sealed chunk.
 pub const CHUNK_TAG_BYTES: usize = 16;
-/// Length of a payload key.
-const PAYLOAD_KEY_BYTES: usize = 32;
+/// Length of a payload key: what the seam's export gives.
+const PAYLOAD_KEY_BYTES: usize = EXPORT_BYTES;
 /// Length of a suite id in its byte form.
 pub const SUITE_BYTES: usize = 2;
 /// Length of a binding's generation in its byte form.
@@ -99,7 +88,7 @@ pub const GENERATION_BYTES: usize = 4;
 /// Length of a binding's byte form: suite, generation, backup public key,
 /// identity key, signature.
 pub const BINDING_BYTES: usize =
-    SUITE_BYTES + GENERATION_BYTES + 2 * PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
+    SUITE_BYTES + GENERATION_BYTES + KEM_PUBLIC_BYTES + PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
 /// The bytes of a chunk nonce before the index: zero, since every payload
 /// key is fresh.
 const NONCE_PREFIX_BYTES: usize = 7;
@@ -114,10 +103,10 @@ const NONCE_LAST: u8 = 1;
 /// How a backup is sealed, as a file's header names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupSuite {
-    /// HPKE base mode with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and
-    /// AES-256-GCM, then chunked AES-256-GCM. Id 1. Id 2 is kept for a
-    /// hybrid X25519 + ML-KEM-768 suite derived from the same code.
-    X25519,
+    /// HPKE base mode with the X-Wing KEM (X25519 + ML-KEM-768),
+    /// HKDF-SHA256 and AES-256-GCM, then chunked AES-256-GCM. Id 2. Id 1,
+    /// DHKEM(X25519) alone, is deleted and never read.
+    XWing,
 }
 
 impl BackupSuite {
@@ -125,7 +114,7 @@ impl BackupSuite {
     #[must_use]
     pub const fn id(self) -> u16 {
         match self {
-            Self::X25519 => 1,
+            Self::XWing => 2,
         }
     }
 
@@ -133,7 +122,7 @@ impl BackupSuite {
     #[must_use]
     pub const fn from_id(id: u16) -> Option<Self> {
         match id {
-            1 => Some(Self::X25519),
+            2 => Some(Self::XWing),
             _ => None,
         }
     }
@@ -145,9 +134,6 @@ pub enum BackupSealError {
     /// The system random source failed.
     #[error("the system random source failed")]
     Random,
-    /// The backup public key isn't a usable X25519 key.
-    #[error("the backup key isn't usable")]
-    UnusableKey,
     /// More chunks than a payload key's nonces count.
     #[error("the backup is too large")]
     TooLarge,
@@ -156,7 +142,7 @@ pub enum BackupSealError {
 /// The backup key pair, derived from the recovery secret. Exists only on
 /// the way to signing a binding or opening a backup; the secret is wiped on
 /// drop.
-pub struct BackupKey(X25519Secret);
+pub struct BackupKey(KemSecret);
 
 impl std::fmt::Debug for BackupKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -168,48 +154,33 @@ impl RecoverySecret {
     /// The account's backup key pair.
     #[must_use]
     pub fn backup_key(&self) -> BackupKey {
-        let mut private =
-            hkdf_sha256::<PUBLIC_KEY_BYTES>(BACKUP_KEY_SALT, self.as_bytes(), BACKUP_KEY_INFO);
-        // RFC 7748's clamping, kept in the stored key itself.
-        private[0] &= 0b1111_1000;
-        private[PUBLIC_KEY_BYTES - 1] &= 0b0111_1111;
-        private[PUBLIC_KEY_BYTES - 1] |= 0b0100_0000;
-        BackupKey(X25519Secret::copy_of(&private))
+        let seed =
+            hkdf_sha256::<KEM_SECRET_BYTES>(BACKUP_KEY_SALT, self.as_bytes(), BACKUP_KEY_INFO);
+        BackupKey(KemSecret::from_seed(&seed))
     }
 }
 
 impl BackupKey {
     /// The backup public key.
     #[must_use]
-    pub fn public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn public_key(&self) -> KemPublic {
         self.0.public_key()
     }
 
     /// The payload key a backup sealed to this key, with encapsulated key
-    /// `enc` under HPKE `info`, carries. `None` if it doesn't open: sealed
-    /// to another key, or under another `info`, gives some other key, so
-    /// the first chunk fails; an `enc` that isn't a usable key fails here.
+    /// `enc` under HPKE `info`, carries. Always some key: X-Wing never
+    /// refuses an encapsulation, so one sealed to another key or under
+    /// another `info` gives some other key, and the first chunk fails.
     #[must_use]
-    pub fn open(&self, enc: &[u8; ENCAPPED_KEY_BYTES], info: &[u8]) -> Option<PayloadKey> {
-        if !x25519_public_key_is_usable(enc) {
-            return None;
-        }
-        let enc = EncappedKey::from_bytes(enc).ok()?;
-        let context = hpke::setup_receiver::<AesGcm256, HkdfSha256, Kem>(
-            &OpModeR::Base,
-            &private_key(&self.0),
-            &enc,
-            info,
-        )
-        .ok()?;
+    pub fn open(&self, enc: &[u8; ENCAPPED_KEY_BYTES], info: &[u8]) -> PayloadKey {
         let mut key = PayloadKey(Secret::zeroed());
-        context.export(PAYLOAD_KEY_CONTEXT, key.0.as_mut()).ok()?;
-        Some(key)
+        open_export(&self.0, enc, info, PAYLOAD_KEY_CONTEXT, key.0.as_mut());
+        key
     }
 
     #[cfg(test)]
-    pub(crate) fn secret_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
-        self.0.as_bytes()
+    pub(crate) fn seed(&self) -> &[u8; KEM_SECRET_BYTES] {
+        self.0.as_seed()
     }
 }
 
@@ -218,42 +189,25 @@ impl BackupKey {
 /// chunks with. Every call draws a fresh encapsulation.
 ///
 /// # Errors
-/// [`BackupSealError::UnusableKey`] if `backup_public` isn't a usable
-/// X25519 key, [`BackupSealError::Random`] if the system random source
-/// fails.
+/// [`BackupSealError::Random`] if the system random source fails.
 pub fn seal_to(
-    backup_public: &[u8; PUBLIC_KEY_BYTES],
+    backup_public: &KemPublic,
     info: &[u8],
 ) -> Result<([u8; ENCAPPED_KEY_BYTES], PayloadKey), BackupSealError> {
-    if !x25519_public_key_is_usable(backup_public) {
-        return Err(BackupSealError::UnusableKey);
-    }
-    let mut ikm = Zeroizing::new([0; EPHEMERAL_IKM_BYTES]);
-    crate::random::fill(ikm.as_mut()).map_err(|_| BackupSealError::Random)?;
-    let mut rng = OneBlock::new(ikm);
-    let (enc, context) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha256, Kem>(
-        &OpModeS::Base,
-        &public_key(backup_public),
-        info,
-        &mut rng,
-    )
-    .map_err(|_| BackupSealError::UnusableKey)?;
     let mut key = PayloadKey(Secret::zeroed());
-    context
-        .export(PAYLOAD_KEY_CONTEXT, key.0.as_mut())
-        .map_err(|_| BackupSealError::UnusableKey)?;
-    let mut enc_bytes = [0; ENCAPPED_KEY_BYTES];
-    enc_bytes.copy_from_slice(&enc.to_bytes());
-    Ok((enc_bytes, key))
+    // The seam's export fails only when the random source does.
+    let enc = seal_export(backup_public, info, PAYLOAD_KEY_CONTEXT, key.0.as_mut())
+        .map_err(|_: HybridError| BackupSealError::Random)?;
+    Ok((enc, key))
 }
 
 /// A backup's code check under `salt`, from the backup public key.
 #[must_use]
 pub fn code_check(
-    backup_public: &[u8; PUBLIC_KEY_BYTES],
+    backup_public: &KemPublic,
     salt: &[u8; CODE_CHECK_SALT_BYTES],
 ) -> [u8; CODE_CHECK_TAG_BYTES] {
-    *hkdf_sha256::<CODE_CHECK_TAG_BYTES>(salt, backup_public, CODE_CHECK_INFO)
+    *hkdf_sha256::<CODE_CHECK_TAG_BYTES>(salt, backup_public.as_bytes(), CODE_CHECK_INFO)
 }
 
 /// Whether two code checks are equal, in time that doesn't depend on where
@@ -352,11 +306,11 @@ pub enum BindingError {
 /// The backup public key
 /// is device-confidential (it is in no file and goes to no Person), so
 /// `Debug` leaves it out.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BackupKeyBinding {
     suite: BackupSuite,
     generation: u32,
-    public: [u8; PUBLIC_KEY_BYTES],
+    public: KemPublic,
     identity: [u8; PUBLIC_KEY_BYTES],
     signature: [u8; SIGNATURE_BYTES],
 }
@@ -394,7 +348,7 @@ impl BackupKeyBinding {
             return Err(BindingError::Malformed);
         }
         let mut binding = Self {
-            suite: BackupSuite::X25519,
+            suite: BackupSuite::XWing,
             generation,
             public: secret.backup_key().public_key(),
             identity: *identity,
@@ -419,7 +373,7 @@ impl BackupKeyBinding {
             &[BINDING_FIELDS_VERSION],
             &self.suite.id().to_be_bytes(),
             &self.generation.to_be_bytes(),
-            &self.public,
+            self.public.as_bytes(),
             &self.identity,
         ])
     }
@@ -439,8 +393,8 @@ impl BackupKeyBinding {
 
     /// The backup public key.
     #[must_use]
-    pub fn public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
-        self.public
+    pub fn public_key(&self) -> &KemPublic {
+        &self.public
     }
 
     /// The account identity key it was signed with: where a writer's chain
@@ -459,7 +413,7 @@ impl BackupKeyBinding {
         for field in [
             &self.suite.id().to_be_bytes()[..],
             &self.generation.to_be_bytes(),
-            &self.public,
+            self.public.as_bytes(),
             &self.identity,
             &self.signature,
         ] {
@@ -470,30 +424,45 @@ impl BackupKeyBinding {
     }
 
     /// Reads a byte form back. The signature isn't checked here
-    /// ([`Self::is_signed_by`]).
+    /// ([`Self::is_signed_by`]); the backup public key is (ML-KEM's
+    /// encapsulation-key check and the X25519 half's usable-key check).
     ///
     /// # Errors
     /// [`BindingError::Malformed`].
+    ///
+    /// # Panics
+    /// Never: the length is checked first, so every field is there.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BindingError> {
         if bytes.len() != BINDING_BYTES {
             return Err(BindingError::Malformed);
         }
-        let field = |at: usize| -> [u8; PUBLIC_KEY_BYTES] {
-            let mut out = [0; PUBLIC_KEY_BYTES];
-            out.copy_from_slice(&bytes[at..at + PUBLIC_KEY_BYTES]);
-            out
+        let mut reader = bytes;
+        let mut take = |length: usize| {
+            let (field, rest) = reader.split_at(length);
+            reader = rest;
+            field
         };
-        let keys_at = SUITE_BYTES + GENERATION_BYTES;
-        let public = field(keys_at);
-        let identity = field(keys_at + PUBLIC_KEY_BYTES);
-        let mut signature = [0; SIGNATURE_BYTES];
-        signature.copy_from_slice(&bytes[keys_at + 2 * PUBLIC_KEY_BYTES..]);
-        let suite = BackupSuite::from_id(u16::from_be_bytes([bytes[0], bytes[1]]))
+        let suite = take(SUITE_BYTES);
+        let suite = BackupSuite::from_id(u16::from_be_bytes([suite[0], suite[1]]))
             .ok_or(BindingError::Malformed)?;
-        let mut generation = [0; GENERATION_BYTES];
-        generation.copy_from_slice(&bytes[SUITE_BYTES..keys_at]);
-        let generation = u32::from_be_bytes(generation);
-        if !x25519_public_key_is_usable(&public) || !ed25519_public_key_is_usable(&identity) {
+        let generation = u32::from_be_bytes(
+            take(GENERATION_BYTES)
+                .try_into()
+                .expect("the generation's length"),
+        );
+        let public = KemPublic::from_bytes(
+            take(KEM_PUBLIC_BYTES)
+                .try_into()
+                .expect("the public key's length"),
+        )
+        .map_err(|_| BindingError::Malformed)?;
+        let identity: [u8; PUBLIC_KEY_BYTES] = take(PUBLIC_KEY_BYTES)
+            .try_into()
+            .expect("the identity key's length");
+        let signature: [u8; SIGNATURE_BYTES] = take(SIGNATURE_BYTES)
+            .try_into()
+            .expect("the signature's length");
+        if !ed25519_public_key_is_usable(&identity) {
             return Err(BindingError::Malformed);
         }
         Ok(Self {
@@ -508,7 +477,10 @@ impl BackupKeyBinding {
 
 #[cfg(test)]
 mod tests {
+    use sha2::Digest as _;
+
     use super::*;
+    use crate::hybrid::X25519_PUBLIC_BYTES;
     use crate::keys::AccountKeys;
 
     fn hex(bytes: &[u8]) -> String {
@@ -546,29 +518,31 @@ mod tests {
     #[test]
     fn the_backup_key_has_known_answers() {
         let key = fixed_secret().backup_key();
-        assert_eq!(hex(key.secret_bytes()), BACKUP_PRIVATE_KAT);
-        assert_eq!(hex(&key.public_key()), BACKUP_PUBLIC_KAT);
+        assert_eq!(hex(key.seed()), BACKUP_SEED_KAT);
+        // The public key is X-Wing's expansion of that seed, which the
+        // seam's draft vectors pin; its 1,216 bytes are pinned here by hash.
+        assert_eq!(
+            hex(&sha2::Sha256::digest(key.public_key().as_bytes())),
+            BACKUP_PUBLIC_SHA256_KAT
+        );
         let check = code_check(&key.public_key(), &[7; CODE_CHECK_SALT_BYTES]);
         assert_eq!(hex(&check), CODE_CHECK_KAT);
     }
 
-    // Computed independently (RFC 5869 over Python's hmac, and an RFC 7748
-    // ladder) for the secret 00 01 … 0f and a salt of sixteen 07s.
-    const BACKUP_PRIVATE_KAT: &str =
-        "38787d69ee78dd1003d64893de88669763abe6c01152dd664ac1ecdf0282e24c";
-    const BACKUP_PUBLIC_KAT: &str =
-        "76f4852f69680b79112f49ab0e163bcf82f2dadb1d1830e91c9af24c1e199f0b";
-    const CODE_CHECK_KAT: &str = "0660442d5d964e5126fcdde7ea982dc5";
+    // The seed computed independently (RFC 5869 over Python's hmac) for the
+    // secret 00 01 … 0f; the code check likewise, over the public key's
+    // bytes, for a salt of sixteen 07s.
+    const BACKUP_SEED_KAT: &str =
+        "db3ad562f9621fcc316a9afb8f51e417f42c13003d10dd2f776b392ce346d4e4";
+    const BACKUP_PUBLIC_SHA256_KAT: &str =
+        "886ea29a06177a65a1a127a68858c27ba3fcbbcfd4d99a4edc89e1600c60dbec";
+    const CODE_CHECK_KAT: &str = "e51a4de0379c35634bcbcd3d9c58cba6";
 
     #[test]
-    fn the_backup_key_is_clamped_and_independent_of_the_signing_key() {
+    fn the_backup_key_is_independent_of_the_signing_key() {
         let secret = fixed_secret();
         let key = secret.backup_key();
-        let bytes = key.secret_bytes();
-        assert_eq!(bytes[0] & 0b111, 0);
-        assert_eq!(bytes[31] & 0b1100_0000, 0b0100_0000);
-        assert_ne!(&bytes[..], &secret.signing_key().to_bytes()[..]);
-        assert_ne!(key.public_key(), secret.public_key());
+        assert_ne!(&key.seed()[..], &secret.signing_key().to_bytes()[..]);
         // Another secret, another key.
         let (_, other) = AccountKeys::generate().expect("rng");
         assert_ne!(other.backup_key().public_key(), key.public_key());
@@ -579,7 +553,7 @@ mod tests {
         let secret = fixed_secret();
         let key = secret.backup_key();
         let (enc, sealing) = seal_to(&key.public_key(), b"info").expect("seal");
-        let opened = key.open(&enc, b"info").expect("opens");
+        let opened = key.open(&enc, b"info");
         let chunk = sealing.seal_chunk(0, true, b"aad", b"hello").expect("seal");
         assert_eq!(
             opened
@@ -589,28 +563,28 @@ mod tests {
             Some(&b"hello"[..])
         );
         // Another info, another key: the chunk fails.
-        let other = key.open(&enc, b"infp").expect("a key");
+        let other = key.open(&enc, b"infp");
         assert!(other.open_chunk(0, true, b"aad", &chunk).is_none());
         // Another account's backup key.
         let (_, stranger) = AccountKeys::generate().expect("rng");
-        let wrong = stranger.backup_key().open(&enc, b"info").expect("a key");
+        let wrong = stranger.backup_key().open(&enc, b"info");
         assert!(wrong.open_chunk(0, true, b"aad", &chunk).is_none());
+        // A changed encapsulation gives another key (X-Wing's implicit
+        // rejection), so the chunk fails too.
+        let mut flipped = enc;
+        flipped[0] ^= 1;
+        let rejected = key.open(&flipped, b"info");
+        assert!(rejected.open_chunk(0, true, b"aad", &chunk).is_none());
         // A fresh encapsulation each time.
         let (again, _) = seal_to(&key.public_key(), b"info").expect("seal");
         assert_ne!(enc, again);
-        // An unusable key is refused, either way.
-        assert_eq!(
-            seal_to(&[0; PUBLIC_KEY_BYTES], b"info").err(),
-            Some(BackupSealError::UnusableKey)
-        );
-        assert!(key.open(&[0; ENCAPPED_KEY_BYTES], b"info").is_none());
     }
 
     #[test]
     fn a_chunk_opens_only_at_its_index_and_lastness_with_its_aad() {
         let key = fixed_secret().backup_key();
         let (enc, sealing) = seal_to(&key.public_key(), b"info").expect("seal");
-        let opening = key.open(&enc, b"info").expect("opens");
+        let opening = key.open(&enc, b"info");
         let chunk = sealing
             .seal_chunk(3, false, b"aad", b"middle")
             .expect("seal");
@@ -630,11 +604,12 @@ mod tests {
         let binding =
             BackupKeyBinding::sign(&secret, &public.identity, &public.recovery, 3).expect("signs");
         assert!(binding.is_signed_by(&public.recovery));
-        assert_eq!(binding.public_key(), secret.backup_key().public_key());
+        assert_eq!(*binding.public_key(), secret.backup_key().public_key());
         assert_eq!(binding.identity(), public.identity);
         assert_eq!(binding.generation(), 3);
         let read = BackupKeyBinding::from_bytes(&binding.to_bytes()).expect("reads");
         assert_eq!(read, binding);
+        assert_eq!(read.suite(), BackupSuite::XWing);
         assert!(read.is_signed_by(&public.recovery));
 
         // Not under another recovery key.
@@ -646,14 +621,14 @@ mod tests {
             Err(BindingError::NotTheRecoveryKey)
         );
         // Every field is signed: another backup key, another identity.
-        let mut swapped = binding;
+        let mut swapped = binding.clone();
         swapped.public = other_secret.backup_key().public_key();
         assert!(!swapped.is_signed_by(&public.recovery));
-        let mut swapped = binding;
+        let mut swapped = binding.clone();
         swapped.identity = other.public_keys().identity;
         assert!(!swapped.is_signed_by(&public.recovery));
         // And the generation: an old binding can't be moved up.
-        let mut promoted = binding;
+        let mut promoted = binding.clone();
         promoted.generation = 4;
         assert!(!promoted.is_signed_by(&public.recovery));
     }
@@ -666,21 +641,47 @@ mod tests {
             .expect("signs")
             .to_bytes();
         assert!(BackupKeyBinding::from_bytes(&bytes[1..]).is_err());
-        // The reserved hybrid suite isn't one this build reads.
-        let mut hybrid = bytes;
-        hybrid[1] = 2;
+        // Suite 1, X25519 alone, is deleted: not one this build reads.
+        let mut suite_1 = bytes;
+        suite_1[1] = 1;
         assert_eq!(
-            BackupKeyBinding::from_bytes(&hybrid),
+            BackupKeyBinding::from_bytes(&suite_1),
             Err(BindingError::Malformed)
         );
-        // A small-order backup key.
+        // A small-order X25519 half of the backup key.
         let mut small = bytes;
-        let keys_at = SUITE_BYTES + GENERATION_BYTES;
-        small[keys_at..keys_at + PUBLIC_KEY_BYTES].fill(0);
+        let x25519_at = SUITE_BYTES + GENERATION_BYTES + KEM_PUBLIC_BYTES - X25519_PUBLIC_BYTES;
+        small[x25519_at..x25519_at + X25519_PUBLIC_BYTES].fill(0);
         assert_eq!(
             BackupKeyBinding::from_bytes(&small),
             Err(BindingError::Malformed)
         );
+        // An ML-KEM half failing the encapsulation-key check: a coefficient
+        // not reduced mod q (the first twelve bits all set, 4095 > 3328).
+        let mut unreduced = bytes;
+        let mlkem_at = SUITE_BYTES + GENERATION_BYTES;
+        unreduced[mlkem_at] = 0xff;
+        unreduced[mlkem_at + 1] |= 0x0f;
+        assert_eq!(
+            BackupKeyBinding::from_bytes(&unreduced),
+            Err(BindingError::Malformed)
+        );
+        // The identity key is checked too.
+        let mut identity = bytes;
+        let identity_at = SUITE_BYTES + GENERATION_BYTES + KEM_PUBLIC_BYTES;
+        identity[identity_at..identity_at + PUBLIC_KEY_BYTES].fill(0);
+        assert_eq!(
+            BackupKeyBinding::from_bytes(&identity),
+            Err(BindingError::Malformed)
+        );
+    }
+
+    #[test]
+    fn a_binding_is_its_fields_and_signature_exactly() {
+        assert_eq!(BINDING_BYTES, 2 + 4 + 1216 + 32 + 64);
+        // Every field the recovery key signs is versioned, past the X25519
+        // binding of version 1.
+        assert_eq!(BINDING_FIELDS_VERSION, 2);
     }
 
     #[test]

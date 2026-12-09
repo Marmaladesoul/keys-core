@@ -120,7 +120,8 @@ pub enum BackupFfiError {
     /// Made by a newer Keys.
     #[error("made by a newer Keys")]
     NewerFormat,
-    /// Sealed in a way this Keys doesn't know.
+    /// Sealed in a way this Keys doesn't know: a suite other than X-Wing's,
+    /// including the deleted X25519-only suite 1.
     #[error("sealed in a way this Keys doesn't know")]
     UnknownSuite,
     /// The backup belongs to a different recovery code. Told before
@@ -154,7 +155,6 @@ impl From<SealError> for BackupFfiError {
             SealError::WriterNotVouched => Self::BackupKeyNotVouched,
             SealError::Invalid | SealError::Seal(BackupSealError::TooLarge) => Self::Invalid,
             SealError::Seal(BackupSealError::Random) => Self::Random,
-            SealError::Seal(BackupSealError::UnusableKey) => Self::BackupKeyDamaged,
         }
     }
 }

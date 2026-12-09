@@ -1,0 +1,15 @@
+(* Secrecy with the curves intact, against an attacker holding everything a
+   stolen device holds (the backup public key, every record, the lost
+   device's identity key) and every backup file.
+
+   1. A backup's vaults stay secret, the lost device's own earlier files
+      included: only the code opens a backup.
+   2. The recovery secret stays secret.
+   3. So does the backup private key. *)
+
+query r: spkey, w: spkey, v: bitstring, c: rsecret, k: kemsk;
+  attacker(v) && event(Wrote(r, w, v));
+  attacker(c) && event(AccountCode(r, c));
+  attacker(k) && event(BackupKeyOf(r, k)).
+
+process ClassicalIntact | World

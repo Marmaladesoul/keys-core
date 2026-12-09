@@ -7,8 +7,12 @@ use keys_pairing::vault_seal::{
 };
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, RecoverySecret};
 
-use crate::fleet::{MovedFrom, RekeyProof, VaultEpoch, VaultId};
+use crate::backup::BackupKeyRecord;
+use crate::fleet::{
+    AccountReplacement, MovedFrom, RekeyProof, ReplacementSigner, VaultEpoch, VaultId,
+};
 use crate::statement::DOC_ID_BYTES;
+use crate::{DeviceEnrolment, EnrolmentRequest};
 
 /// The stored forms' format version: 2, whose encryption keys are X-Wing
 /// seeds (version 1's were X25519 secrets).
@@ -91,4 +95,79 @@ pub(crate) fn commitment(
             doc_id: new_doc,
         },
     )
+}
+
+/// The account's keys replaced, signed by `signer`, from `old`.
+pub(crate) fn replace(
+    old: &AccountKeys,
+    signer: ReplacementSigner<'_>,
+) -> (AccountKeys, AccountReplacement) {
+    let new = old.replaced().expect("rng");
+    let replacement = replace_to(old, &new, signer);
+    (new, replacement)
+}
+
+/// `old` replaced by `new`, signed by `signer`: from document `[1; 32]` to
+/// `[2; 32]`, run by a fresh device enrolled under `old`.
+pub(crate) fn replace_to(
+    old: &AccountKeys,
+    new: &AccountKeys,
+    signer: ReplacementSigner<'_>,
+) -> AccountReplacement {
+    replace_with_survivors(old, new, signer, 0)
+}
+
+/// As [`replace_to`], with `others` usable device ids beside the remover
+/// remaining.
+fn replace_with_survivors(
+    old: &AccountKeys,
+    new: &AccountKeys,
+    signer: ReplacementSigner<'_>,
+    others: usize,
+) -> AccountReplacement {
+    let device = DeviceKeys::generate().expect("rng");
+    let remover = DeviceEnrolment::sign(
+        old,
+        &EnrolmentRequest::sign(&device, usable_ed25519(), usable_ed25519()),
+    )
+    .expect("enrols");
+    AccountReplacement::sign(
+        signer,
+        &old.identity_public_key(),
+        &old.recovery_public_key(),
+        new,
+        &[1; DOC_ID_BYTES],
+        1,
+        &keys_pairing::FleetKey::generate().expect("rng"),
+        &[2; DOC_ID_BYTES],
+        &remover,
+        std::iter::once(remover.device_id()).chain((0..others).map(|_| usable_ed25519())),
+    )
+    .expect("signs")
+}
+
+/// `record`, which vouches for `keys`, carried past `links` replacements
+/// of them, each signed by the identity key it replaces and naming the most
+/// survivors a replacement can: the longest chain a lost device holding the
+/// account's keys can pad a record with. The last keys, and the record.
+pub(crate) fn padded_record(
+    keys: &AccountKeys,
+    record: &BackupKeyRecord,
+    links: usize,
+) -> (AccountKeys, BackupKeyRecord) {
+    let recovery = keys.recovery_public_key();
+    let mut keys = AccountKeys::from_stored(&keys.to_stored()).expect("reads");
+    let mut record = record.clone();
+    for _ in 0..links {
+        let next = keys.replaced().expect("rng");
+        let link = replace_with_survivors(
+            &keys,
+            &next,
+            ReplacementSigner::AccountKey(&keys),
+            crate::fleet::MAX_SURVIVORS - 1,
+        );
+        record = record.with_replacement(&link, &recovery).expect("carries");
+        keys = next;
+    }
+    (keys, record)
 }

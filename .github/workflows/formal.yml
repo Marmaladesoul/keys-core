@@ -23,6 +23,8 @@ on:
       - "formal/**"
       - "crates/keys-pairing/**"
       - "crates/keys-account/src/fleet/**"
+      - "crates/keys-account/src/backup.rs"
+      - "crates/keys-account/src/backup/**"
       - "scripts/gates.sh"
       - ".github/workflows/formal.yml"
   pull_request:
@@ -31,6 +33,8 @@ on:
       - "formal/**"
       - "crates/keys-pairing/**"
       - "crates/keys-account/src/fleet/**"
+      - "crates/keys-account/src/backup.rs"
+      - "crates/keys-account/src/backup/**"
       - "scripts/gates.sh"
       - ".github/workflows/formal.yml"
   schedule:

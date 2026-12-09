@@ -663,6 +663,32 @@ fn anything_but_a_bundle_in_its_exact_form_is_refused() {
 }
 
 #[test]
+fn a_bundle_carries_a_maximal_backup_key_record() {
+    let trusted = trusted();
+    let (account, record) = crate::test_support::padded_record(
+        &trusted.account,
+        &trusted.backup,
+        crate::backup::MAX_CHAIN_LINKS,
+    );
+    assert_eq!(record.to_bytes().len(), crate::backup::MAX_RECORD_BYTES);
+    let new = new_device();
+    let this = new.this_device(usable_ed25519());
+    let enrolment = DeviceEnrolment::sign(
+        &account,
+        &EnrolmentRequest::sign(&new.device, this.endpoint_id, this.author_id),
+    )
+    .unwrap();
+    let mut payload = vec![PAYLOAD_VERSION];
+    payload.extend_from_slice(&account.to_stored());
+    payload.extend_from_slice(&trusted.fleet_key.to_stored());
+    payload.extend_from_slice(&enrolment.to_bytes());
+    payload.extend_from_slice(&backup_key_section(Some(&record)));
+    payload.extend_from_slice(TICKET);
+    let bundle = read_bundle(&payload, &this).unwrap();
+    assert_eq!(bundle.backup_key, Some(record));
+}
+
+#[test]
 fn a_bundle_carries_the_backup_key_only_as_its_account_vouches_for_it() {
     let trusted = trusted();
     let new = new_device();
@@ -700,7 +726,7 @@ fn a_bundle_carries_the_backup_key_only_as_its_account_vouches_for_it() {
     let mut unknown = genuine.clone();
     unknown[0] = BACKUP_KEY_PRESENT + 1;
     let mut damaged = genuine.clone();
-    damaged[1 + crate::fleet::record::LENGTH_BYTES] ^= 1;
+    damaged[1 + crate::fleet::record::LONG_LENGTH_BYTES] ^= 1;
     for section in [unknown, genuine[..genuine.len() - 1].to_vec(), damaged] {
         assert_eq!(
             read_bundle(&with(section), &this).err(),

@@ -1,0 +1,26 @@
+(* The classical break from the start, Ed25519 recovery and identity keys
+   with it.
+
+   Secrecy's three still hold (the first three): every file is sealed with
+   X-Wing, and an honest device seals to the backup key it was given at
+   set-up. Authenticity's 1 to 3 fail (the next three), tracked: they rest
+   on the recovery key's and the identity keys' signatures, so they are
+   turned on as the recovery key becomes hash-based (3, and 2's
+   recovery-signed link) and identity signatures composite (1, and 2's
+   writer). Authenticity's 4 and 5 hold (the last two): restore derives the
+   backup key from the code and reads only suite 2, so no forged binding
+   moves either; and restoring another account's vaults would need them,
+   and they stay secret. *)
+
+query r: spkey, r2: spkey, g: gen, w: spkey, w2: spkey, l: spkey, s: bitstring,
+      k: kempk, v: bitstring, g2: gen, i: spkey, c: rsecret, bk: kemsk;
+  attacker(v) && event(Wrote(r, w, v));
+  attacker(c) && event(AccountCode(r, c));
+  attacker(bk) && event(BackupKeyOf(r, bk));
+  event(Accepted(r, g, w, s, k, v)) ==> event(Wrote(r, w, v)) || event(Leaked(r, l));
+  event(Accepted(r, gnext(g0), w, s, k, v)) ==> event(Wrote(r, w, v));
+  event(SealedTo(r, k)) ==> event(Bound(r, s, g, k, i));
+  event(Accepted(r, g, w, s, k, v)) ==> event(Bound(r, s, g2, k, i));
+  event(Accepted(r, g, w, s, k, v)) && event(Wrote(r2, w2, v)) ==> r = r2.
+
+process ClassicalBroken | World
