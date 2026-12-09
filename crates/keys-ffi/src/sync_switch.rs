@@ -201,9 +201,6 @@ pub enum SyncTakeUpRefused {
     /// Nothing sealed to this device at the vault's current epoch opens
     /// here.
     NotSealedHere,
-    /// Two of the vault's sealers sealed this device different keyfiles, so
-    /// neither is taken.
-    SealersDisagree,
     /// The key store doesn't give the sealed keyfile for the vault yet:
     /// change the vault to the keyfile [`SyncService::switched_on_keyfile`]
     /// gives, and store it, first.
@@ -218,7 +215,6 @@ impl From<ks::TakeUpRefused> for SyncVerbError {
             ks::TakeUpRefused::AlreadySynced => R::AlreadySynced,
             ks::TakeUpRefused::NotSwitchedOn => R::NotSwitchedOn,
             ks::TakeUpRefused::NotSealedHere => R::NotSealedHere,
-            ks::TakeUpRefused::SealersDisagree => R::SealersDisagree,
             ks::TakeUpRefused::KeyfileNotTaken => R::KeyfileNotTaken,
         };
         Self::TakeUpRefused { reason }

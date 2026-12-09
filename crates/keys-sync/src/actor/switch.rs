@@ -290,7 +290,6 @@ impl<B: TransportBinder> Actor<B> {
 pub(super) fn take_up_refused(refused: KeyfileKeyRefused) -> VerbError {
     match refused {
         KeyfileKeyRefused::NothingOpens => TakeUpRefused::NotSealedHere,
-        KeyfileKeyRefused::SealersDisagree => TakeUpRefused::SealersDisagree,
     }
     .into()
 }

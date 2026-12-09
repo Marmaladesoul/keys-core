@@ -84,10 +84,6 @@ pub enum RekeyRefused {
     /// earlier one) is refused this way too, and the vault is paired again.
     #[error("the vault's move isn't proven by the document it syncs on here")]
     MoveUnproven,
-    /// Two of the new epoch's sealers sealed this device different keyfile
-    /// keys, so neither is taken.
-    #[error("the new epoch's sealers sealed this device different keyfile keys")]
-    SealersDisagree,
     /// The key provider doesn't give the new keyfile's key for the vault
     /// yet: change the vault to the keyfile
     /// [`crate::SyncService::rekeyed_keyfile`] gives, and give that to the

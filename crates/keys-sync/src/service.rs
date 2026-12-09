@@ -796,8 +796,8 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
-    /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`],
-    /// [`RekeyRefused::SealersDisagree`]), [`VerbError::FleetUnread`] (ask
+    /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`]),
+    /// [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] (also if this device isn't a current
     /// device), [`VerbError::NodeUnavailable`].
@@ -902,7 +902,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// # Errors
     /// [`VerbError::TakeUp`] ([`TakeUpRefused::NotNamed`],
     /// [`TakeUpRefused::AlreadySynced`], [`TakeUpRefused::NotSwitchedOn`],
-    /// [`TakeUpRefused::NotSealedHere`], [`TakeUpRefused::SealersDisagree`]),
+    /// [`TakeUpRefused::NotSealedHere`]),
     /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
     /// device isn't a current device), [`VerbError::NodeUnavailable`].

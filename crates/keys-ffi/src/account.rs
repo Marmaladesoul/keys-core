@@ -127,12 +127,6 @@ pub enum AccountFfiError {
     /// has them.
     #[error("not one of the account's current devices")]
     DeviceUnknown,
-    /// Two of the vault's keyfile keys sealed for this device at its current
-    /// epoch open and differ, so neither is taken: a current device sealed
-    /// one of its own. It stands until that device's record goes: the device
-    /// seals again, or it is removed.
-    #[error("the vault's keyfile keys sealed for this device differ")]
-    VaultSealersDisagree,
     /// A device can't remove itself: another device runs the removal.
     #[error("a device can't remove itself")]
     RemovalOfItself,

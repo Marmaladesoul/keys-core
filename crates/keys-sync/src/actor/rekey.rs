@@ -46,7 +46,6 @@ impl<B: TransportBinder> Actor<B> {
 pub(super) fn rekey_refused(refused: KeyfileKeyRefused) -> VerbError {
     match refused {
         KeyfileKeyRefused::NothingOpens => RekeyRefused::NotSealedHere,
-        KeyfileKeyRefused::SealersDisagree => RekeyRefused::SealersDisagree,
     }
     .into()
 }

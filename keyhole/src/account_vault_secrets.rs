@@ -142,7 +142,6 @@ impl Member {
         );
         let keyfile_key_opened = match &keyfile_key {
             Ok(_) => "yes",
-            Err(AccountFfiError::VaultSealersDisagree) => "sealers-disagree",
             Err(_) => "no",
         };
         println!(

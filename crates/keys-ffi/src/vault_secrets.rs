@@ -177,8 +177,7 @@ impl FleetVaultSecrets {
     /// [`AccountFfiError::InvalidVaultIdLength`], [`AccountFfiError::VaultUnknown`];
     /// [`AccountFfiError::VaultSecretsNotOpened`] if no current device's
     /// record of the vault's secrets at its current epoch opens for this
-    /// device: it isn't a member; [`AccountFfiError::VaultSealersDisagree`]
-    /// if two open and differ.
+    /// device: it isn't a member.
     pub fn open_keyfile_key(
         &self,
         vault_id: Vec<u8>,
@@ -192,10 +191,7 @@ impl FleetVaultSecrets {
                 &me.inner.signing_public_key(),
                 my_key.inner(),
             )
-            .map_err(|refused| match refused {
-                KeyfileKeyRefused::NothingOpens => AccountFfiError::VaultSecretsNotOpened,
-                KeyfileKeyRefused::SealersDisagree => AccountFfiError::VaultSealersDisagree,
-            })?;
+            .map_err(|KeyfileKeyRefused::NothingOpens| AccountFfiError::VaultSecretsNotOpened)?;
         Ok(key.to_vec())
     }
 }

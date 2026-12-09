@@ -254,10 +254,6 @@ pub enum KeyfileKeyRefused {
     /// Nothing sealed for the device at the vault's current epoch opens.
     #[error("no keyfile key sealed for this device opens")]
     NothingOpens,
-    /// Two keyfile keys sealed for the device at the vault's current epoch
-    /// open and differ.
-    #[error("the keyfile keys sealed for this device differ")]
-    SealersDisagree,
 }
 
 impl FleetVault {
@@ -405,15 +401,13 @@ impl FleetVault {
     /// `devices`, the current devices). Only a key the account committed to
     /// for the epoch counts: one that doesn't match is dropped before any
     /// comparison, so a key planted by a device whose sync keys leaked is
-    /// never taken, and can't make two sealers disagree either. Two that
-    /// match differ only if the commitment collides, and then none is
-    /// taken.
+    /// never taken. Every key that counts is the one the commitment names,
+    /// so any of them is the vault's.
     ///
     /// # Errors
     ///
     /// [`KeyfileKeyRefused::NothingOpens`] if this device isn't a member or
-    /// nothing opens; [`KeyfileKeyRefused::SealersDisagree`] if two that
-    /// open differ.
+    /// nothing opens.
     pub fn open_keyfile_key(
         &self,
         devices: &[FleetDevice],
@@ -421,16 +415,11 @@ impl FleetVault {
         my_key: &DeviceVaultKey,
     ) -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, KeyfileKeyRefused> {
         let binding = self.binding();
-        let mut opened = self
-            .sealed_for(devices, me)
-            .filter_map(|(sealer, secrets)| {
+        self.sealed_for(devices, me)
+            .find_map(|(sealer, secrets)| {
                 secrets.open_keyfile_key(me, my_key, sealer, &binding, &self.keyfile_commitment)
-            });
-        let key = opened.next().ok_or(KeyfileKeyRefused::NothingOpens)?;
-        if opened.any(|other| *other != *key) {
-            return Err(KeyfileKeyRefused::SealersDisagree);
-        }
-        Ok(key)
+            })
+            .ok_or(KeyfileKeyRefused::NothingOpens)
     }
 
     /// The vault document's ticket and the vault's keyfile key for this
@@ -438,15 +427,12 @@ impl FleetVault {
     /// both opened from one record. Only a record whose ticket gives write
     /// access to the epoch's document (as `write_document` reads a ticket)
     /// and whose key the account committed to for the epoch counts; a key
-    /// that doesn't match is dropped before any comparison
-    /// ([`Self::open_keyfile_key`]). Where two such records' keys differ,
-    /// none is taken.
+    /// that doesn't match is dropped ([`Self::open_keyfile_key`]).
     ///
     /// # Errors
     ///
     /// [`KeyfileKeyRefused::NothingOpens`] if this device isn't a member or
-    /// no record's ticket and key both open; [`KeyfileKeyRefused::SealersDisagree`]
-    /// if two that open differ in their keys.
+    /// no record's ticket and key both open.
     pub fn open_secrets(
         &self,
         devices: &[FleetDevice],
@@ -456,9 +442,8 @@ impl FleetVault {
     ) -> Result<OpenedSecrets, KeyfileKeyRefused> {
         let binding = self.binding();
         let me_id = me.signing_public_key();
-        let mut opened = self
-            .sealed_for(devices, &me_id)
-            .filter_map(|(sealer, secrets)| {
+        self.sealed_for(devices, &me_id)
+            .find_map(|(sealer, secrets)| {
                 let ticket = secrets
                     .open_ticket(me, sealer, &binding)
                     .filter(|ticket| write_document(ticket) == Some(self.doc_id))?;
@@ -473,12 +458,8 @@ impl FleetVault {
                     ticket,
                     keyfile_key,
                 })
-            });
-        let first = opened.next().ok_or(KeyfileKeyRefused::NothingOpens)?;
-        if opened.any(|other| *other.keyfile_key != *first.keyfile_key) {
-            return Err(KeyfileKeyRefused::SealersDisagree);
-        }
-        Ok(first)
+            })
+            .ok_or(KeyfileKeyRefused::NothingOpens)
     }
 
     /// Each current sealer and its record for `member`.

@@ -59,9 +59,6 @@ pub enum SyncRekeyRefused {
     /// that skipped an earlier re-key of the vault is refused this way too;
     /// the user pairs the vault there again.
     MoveUnproven,
-    /// Two of the new epoch's sealers sealed this device different keyfile
-    /// keys, so neither is taken.
-    SealersDisagree,
     /// The key store doesn't give the new keyfile for the vault yet: change
     /// the vault to the keyfile [`SyncService::rekeyed_keyfile`] gives, and
     /// store it, first.
@@ -75,7 +72,6 @@ impl From<ks::RekeyRefused> for SyncVerbError {
             ks::RekeyRefused::NotMovedOn => R::NotMovedOn,
             ks::RekeyRefused::NotSealedHere => R::NotSealedHere,
             ks::RekeyRefused::MoveUnproven => R::MoveUnproven,
-            ks::RekeyRefused::SealersDisagree => R::SealersDisagree,
             ks::RekeyRefused::KeyfileNotRekeyed => R::KeyfileNotRekeyed,
         };
         Self::RekeyRefused { reason }
