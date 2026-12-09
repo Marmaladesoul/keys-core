@@ -108,22 +108,11 @@ pub(crate) fn replace(
 }
 
 /// `old` replaced by `new`, signed by `signer`: from document `[1; 32]` to
-/// `[2; 32]`, run by a fresh device enrolled under `old`.
+/// `[2; 32]`, run by a fresh device enrolled under `old`, the only survivor.
 pub(crate) fn replace_to(
     old: &AccountKeys,
     new: &AccountKeys,
     signer: ReplacementSigner<'_>,
-) -> AccountReplacement {
-    replace_with_survivors(old, new, signer, 0)
-}
-
-/// As [`replace_to`], with `others` usable device ids beside the remover
-/// remaining.
-fn replace_with_survivors(
-    old: &AccountKeys,
-    new: &AccountKeys,
-    signer: ReplacementSigner<'_>,
-    others: usize,
 ) -> AccountReplacement {
     let device = DeviceKeys::generate().expect("rng");
     let remover = DeviceEnrolment::sign(
@@ -141,33 +130,18 @@ fn replace_with_survivors(
         &keys_pairing::FleetKey::generate().expect("rng"),
         &[2; DOC_ID_BYTES],
         &remover,
-        std::iter::once(remover.device_id()).chain((0..others).map(|_| usable_ed25519())),
+        [remover.device_id()],
     )
     .expect("signs")
 }
 
-/// `record`, which vouches for `keys`, carried past `links` replacements
-/// of them, each signed by the identity key it replaces and naming the most
-/// survivors a replacement can: the longest chain a lost device holding the
-/// account's keys can pad a record with. The last keys, and the record.
+/// `record`, which vouches for `keys`, padded with `links` identity-signed
+/// replacements ([`crate::backup::adversarial::pad_record`]).
 pub(crate) fn padded_record(
     keys: &AccountKeys,
     record: &BackupKeyRecord,
     links: usize,
 ) -> (AccountKeys, BackupKeyRecord) {
-    let recovery = keys.recovery_public_key();
-    let mut keys = AccountKeys::from_stored(&keys.to_stored()).expect("reads");
-    let mut record = record.clone();
-    for _ in 0..links {
-        let next = keys.replaced().expect("rng");
-        let link = replace_with_survivors(
-            &keys,
-            &next,
-            ReplacementSigner::AccountKey(&keys),
-            crate::fleet::MAX_SURVIVORS - 1,
-        );
-        record = record.with_replacement(&link, &recovery).expect("carries");
-        keys = next;
-    }
-    (keys, record)
+    let keys = AccountKeys::from_stored(&keys.to_stored()).expect("reads");
+    crate::backup::adversarial::pad_record(keys, record, links).expect("pads")
 }

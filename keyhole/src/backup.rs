@@ -227,25 +227,11 @@ fn local_backup_vaults(vaults: &[VaultArg]) -> Result<Vec<keys_account::backup::
         .collect()
 }
 
-/// The account section a hand-made backup carries: the stored fleet's
-/// document and key, under a stand-in ticket.
-fn hand_made_section(dir: &Path) -> Result<keys_account::backup::BackupAccount> {
-    use keys_account::backup as bk;
-    Ok(bk::BackupAccount {
-        fleet_doc: unhex32(&String::from_utf8(read(dir, FLEET_DOC_FILE)?)?)?,
-        fleet_epoch: 0,
-        fleet_key: keys_pairing::FleetKey::from_stored(&read(dir, FLEET_KEY_FILE)?)?,
-        fleet_ticket: b"forged".to_vec().into(),
-        people: bk::PeopleSecrets::default(),
-    })
-}
-
 /// `backup-pad-chain`: a backup of local `vaults` by the account of `dir`
 /// replaced `links` times, each replacement signed by the identity key it
-/// replaces (a remover enrolled under that key, the most survivors a
-/// replacement names, a stand-in fleet document), the record carried past
-/// each with `with_replacement`, as a client does. Sealed with `seal`, so
-/// the record must vouch for the last keys, with no account section.
+/// replaces (keys-account's `adversarial::pad_record`), the record carried
+/// past each. Sealed with `seal`, so the record must vouch for the last
+/// keys, with no account section.
 pub fn pad_chain(
     dir: &Path,
     out: &Path,
@@ -254,54 +240,18 @@ pub fn pad_chain(
     vaults: &[VaultArg],
 ) -> Result<()> {
     use keys_account::backup as bk;
-    use keys_account::fleet::{AccountReplacement, MAX_SURVIVORS, ReplacementSigner};
-    use keys_account::{DeviceEnrolment, EnrolmentRequest};
-    // A stand-in fleet document each replacement leaves, and the one it
-    // names: they must differ.
-    const STAND_IN_FROM_DOC: [u8; 32] = [7; 32];
-    const STAND_IN_TO_DOC: [u8; 32] = [8; 32];
-    // A stand-in fleet epoch: any after the account's first (epoch 0).
-    const STAND_IN_EPOCH: u64 = 1;
-    let mut account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
-    let mut record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
+    let account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
+    let record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
     let recovery = account.recovery_public_key();
-    let fleet_key = keys_pairing::FleetKey::generate()?;
-    for _ in 0..links {
-        let next = account.replaced()?;
-        let remover_keys = keys_pairing::DeviceKeys::generate()?;
-        let stand_in_id = || -> Result<[u8; 32]> {
-            Ok(keys_pairing::DeviceKeys::generate()?.public_keys().signing)
-        };
-        let others = (1..MAX_SURVIVORS)
-            .map(|_| stand_in_id())
-            .collect::<Result<Vec<_>>>()?;
-        let remover = DeviceEnrolment::sign(
-            &account,
-            &EnrolmentRequest::sign(&remover_keys, stand_in_id()?, stand_in_id()?),
-        )?;
-        let link = AccountReplacement::sign(
-            ReplacementSigner::AccountKey(&account),
-            &account.identity_public_key(),
-            &recovery,
-            &next,
-            &STAND_IN_FROM_DOC,
-            STAND_IN_EPOCH,
-            &fleet_key,
-            &STAND_IN_TO_DOC,
-            &remover,
-            std::iter::once(remover.device_id()).chain(others),
-        )?;
-        match record.with_replacement(&link, &recovery) {
-            Ok(carried) => record = carried,
-            Err(bk::BackupKeyError::ChainTooLong) => {
-                println!("refused: backup-key chain-too-long");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+    let (account, record) = match bk::adversarial::pad_record(account, &record, links) {
+        Ok(padded) => padded,
+        Err(bk::adversarial::PadError::BackupKey(bk::BackupKeyError::ChainTooLong)) => {
+            println!("refused: backup-key chain-too-long");
+            return Ok(());
         }
-        account = next;
-    }
-    println!("backup chain-links {links}");
+        Err(error) => return Err(error.into()),
+    };
+    println!("backup chain-links {}", record.chain(&recovery)?.links);
     println!("backup record-bytes {}", record.to_bytes().len());
     println!("backup record-max-bytes {}", bk::MAX_RECORD_BYTES);
     let writer = bk::BackupWriter {
@@ -329,7 +279,13 @@ pub fn forge_writer(dir: &Path, out: &Path, device_name: &str, vaults: &[VaultAr
     let account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
     let unlinked = account.replaced()?;
     let record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
-    let section = hand_made_section(dir)?;
+    let section = bk::BackupAccount {
+        fleet_doc: unhex32(&String::from_utf8(read(dir, FLEET_DOC_FILE)?)?)?,
+        fleet_epoch: 0,
+        fleet_key: keys_pairing::FleetKey::from_stored(&read(dir, FLEET_KEY_FILE)?)?,
+        fleet_ticket: b"forged".to_vec().into(),
+        people: bk::PeopleSecrets::default(),
+    };
     let vaults_in = local_backup_vaults(vaults)?;
     let writer = bk::BackupWriter {
         account: &unlinked,

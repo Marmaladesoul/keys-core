@@ -79,6 +79,8 @@ use crate::fleet::record::{
 use crate::fleet::replacement::MAX_REPLACEMENT_BYTES;
 use crate::fleet::replacement::{AccountReplacement, ReplacementAuthority};
 
+#[cfg(any(test, feature = "adversarial"))]
+pub mod adversarial;
 pub mod contents;
 
 pub use contents::{
@@ -89,9 +91,11 @@ use contents::{account_len, encode_account, encode_vault, read_account, read_vau
 
 /// The first bytes of every backup.
 pub const MAGIC: &[u8; 8] = b"KEYSBKUP";
-/// The file format this build writes and reads. Format 1 carried suite 1
-/// (X25519 alone) and a 32-byte encapsulated key; it isn't read.
+/// The file format this build writes and reads.
 pub const FORMAT_VERSION: u16 = 2;
+/// The format that carried only suite 1 (X25519 alone, a 32-byte
+/// encapsulated key), which is deleted: refused as an unknown suite.
+const SUITE_1_FORMAT_VERSION: u16 = 1;
 /// The payload format this build writes and reads. Payload 1 carried the
 /// record under a 2-byte length and isn't read.
 pub const PAYLOAD_VERSION: u16 = 2;
@@ -686,13 +690,11 @@ impl OpenedBackup {
 /// # Errors
 /// [`OpenError`].
 pub fn open(file: &[u8], secret: &RecoverySecret) -> Result<OpenedBackup, OpenError> {
-    let header_bytes: &[u8; HEADER_BYTES] =
-        file.first_chunk().ok_or(if file.starts_with(MAGIC) {
-            OpenError::Damaged
-        } else {
-            OpenError::NotABackup
-        })?;
-    let header = Header::read(header_bytes)?;
+    // The header is read field by field from the file, so a file too short
+    // for this format's header is still refused by its magic, version and
+    // suite first.
+    let header = Header::read(file)?;
+    let header_bytes: &[u8; HEADER_BYTES] = file.first_chunk().ok_or(OpenError::Damaged)?;
     let backup_key = secret.backup_key();
     let backup_public = backup_key.public_key();
     if !code_checks_match(&code_check(&backup_public, &header.salt), &header.check) {
@@ -813,8 +815,11 @@ fn decode_payload(
 ) -> Result<OpenedBackup, OpenError> {
     let malformed = |_: RecordError| OpenError::Malformed;
     let mut reader = Reader(payload);
-    if u16::from_be_bytes(reader.array().map_err(malformed)?) != PAYLOAD_VERSION {
-        return Err(OpenError::NewerFormat);
+    match u16::from_be_bytes(reader.array().map_err(malformed)?) {
+        PAYLOAD_VERSION => {}
+        newer if newer > PAYLOAD_VERSION => return Err(OpenError::NewerFormat),
+        // No format-2 file was written with an older payload.
+        _ => return Err(OpenError::Malformed),
     }
     let written_at = u64::from_be_bytes(reader.array().map_err(malformed)?);
     let device_id = reader.array().map_err(malformed)?;
@@ -879,17 +884,18 @@ impl Header {
         info
     }
 
-    fn read(bytes: &[u8; HEADER_BYTES]) -> Result<Self, OpenError> {
-        let mut reader = Reader(bytes);
-        let damaged = |_: RecordError| OpenError::Damaged;
-        if reader.array::<{ MAGIC.len() }>().map_err(damaged)? != *MAGIC {
+    /// The header at the start of `file`, which may run on past it.
+    fn read(file: &[u8]) -> Result<Self, OpenError> {
+        let Some(rest) = file.strip_prefix(MAGIC) else {
             return Err(OpenError::NotABackup);
-        }
+        };
+        let mut reader = Reader(rest);
+        let damaged = |_: RecordError| OpenError::Damaged;
         match u16::from_be_bytes(reader.array().map_err(damaged)?) {
             FORMAT_VERSION => {}
-            // Format 1 only ever carried suite 1, which is deleted.
-            older if older < FORMAT_VERSION => return Err(OpenError::UnknownSuite),
-            _ => return Err(OpenError::NewerFormat),
+            SUITE_1_FORMAT_VERSION => return Err(OpenError::UnknownSuite),
+            newer if newer > FORMAT_VERSION => return Err(OpenError::NewerFormat),
+            _ => return Err(OpenError::Damaged),
         }
         let suite = BackupSuite::from_id(u16::from_be_bytes(reader.array().map_err(damaged)?))
             .ok_or(OpenError::UnknownSuite)?;

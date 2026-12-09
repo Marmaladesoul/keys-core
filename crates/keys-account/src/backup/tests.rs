@@ -246,6 +246,16 @@ fn header_fields_this_build_doesnt_write_are_refused_by_name() {
         open(&format_1, &a.recovery).err(),
         Some(OpenError::UnknownSuite)
     );
+    // A format-1 file is shorter than this format's header when it holds
+    // little: still refused by its version, not as damaged.
+    assert_eq!(
+        open(&format_1[..HEADER_BYTES / 2], &a.recovery).err(),
+        Some(OpenError::UnknownSuite)
+    );
+    // A version no Keys wrote.
+    let mut format_0 = file.clone();
+    format_0[MAGIC.len() + 1] = 0;
+    assert_eq!(open(&format_0, &a.recovery).err(), Some(OpenError::Damaged));
     // Suite 1 itself, in this format's header.
     let mut suite_1 = file.clone();
     suite_1[MAGIC.len() + VERSION_BYTES + 1] = 1;
@@ -874,6 +884,9 @@ const FROZEN_BACKUP_PATH: &str = concat!(
     "/testdata/backup-format-2.keysbackup"
 );
 
+/// The environment variable that lets `write_the_frozen_backup` write.
+const REWRITE_FROZEN_BACKUP: &str = "REWRITE_FROZEN_BACKUP";
+
 /// The frozen backup's account section, under fleet key `fleet_key`.
 fn frozen_account(fleet_key: &[u8]) -> BackupAccount {
     BackupAccount {
@@ -893,11 +906,18 @@ fn frozen_vault() -> BackupVault {
 /// Writes the frozen backup and prints the recovery secret and fleet key
 /// it was sealed with (test values), for `the_frozen_backup_opens`. Only
 /// for a deliberate format change, which also bumps [`FORMAT_VERSION`]:
-/// `cargo test -p keys-account --lib write_the_frozen_backup -- --ignored
-/// --nocapture`, then paste the two values below.
+/// `REWRITE_FROZEN_BACKUP=1 cargo test -p keys-account --lib
+/// write_the_frozen_backup -- --ignored --nocapture`, then rename the file
+/// for the new format and paste the two values below.
 #[test]
 #[ignore = "writes testdata; run only for a deliberate format change"]
 fn write_the_frozen_backup() {
+    // Ignored tests run with `--include-ignored` too: never overwrite the
+    // frozen file unless asked to by name.
+    if std::env::var_os(REWRITE_FROZEN_BACKUP).is_none() {
+        println!("set {REWRITE_FROZEN_BACKUP}=1 to rewrite the frozen backup");
+        return;
+    }
     let a = account();
     let fleet_key = FleetKey::generate().expect("rng").to_stored();
     let file = seal(

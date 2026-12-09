@@ -62,7 +62,9 @@ pub enum BackupFfiError {
     /// signed.
     #[error("that is not this account's recovery code")]
     NotThisAccount,
-    /// A backup key's stored form that doesn't read back.
+    /// A backup key's stored form that doesn't read back, including one
+    /// stored before suite 2 (an X25519 key, deleted with no reader kept):
+    /// either way, the backup key is set up again from the recovery code.
     #[error("the stored backup key is damaged")]
     BackupKeyDamaged,
     /// The backup key isn't vouched for by the account given: its recovery
