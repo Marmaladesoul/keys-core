@@ -1,0 +1,142 @@
+(* The disaster-recovery backup (keys-pairing backup, keys-account backup).
+
+   An account's recovery secret gives the recovery signing key and the
+   backup key. The recovery key signs the binding: the suite, generation 0,
+   the backup public key, and the account identity key of the moment. Later
+   the recovery key replaces the account's keys (Lost or Stolen with the
+   code), a link that raises the generation by one, and a device then
+   replaces them again with its identity key (Remove Device), a link that
+   doesn't. Each account's devices
+   write backups: a fresh encapsulation to the backup key, a header in the
+   clear, and one chunk sealed under the exported payload key holding the
+   payload (the writer's record and the vaults) and the writer's identity
+   signature over the header and payload. Restore holds only the code: it
+   checks the code check, opens the chunk, walks the record's chain under
+   the recovery key, and checks the writer's signature.
+
+   The attacker holds what a stolen device holds from the start: the
+   backup public key, every record, every public key, and in a lost account
+   the identity key of before the replacement (the lost device's). It reads
+   and writes the backup folder. It never holds the code. *)
+
+event Bound(spkey, bitstring, gen, kempk, spkey).
+event Leaked(spkey, spkey).
+event Wrote(spkey, spkey, bitstring).
+event Accepted(spkey, gen, spkey, bitstring, kempk, bitstring).
+event SealedTo(spkey, kempk).
+event AccountCode(spkey, rsecret).
+event BackupKeyOf(spkey, kemsk).
+event TwoLinks(spkey, spkey).
+
+(* One link of a chain, from identity `cur` at generation `g`: a
+   recovery-signed one raises the generation, an identity-signed one
+   doesn't. Fails unless its authority signed it. *)
+letfun step(rpk: spkey, cur: spkey, g: gen, lk: bitstring) =
+  let link(a, nxt, s) = lk in
+  if a = byRecovery then
+    (if verify(rpk, replFields(a, cur, nxt), s) = true then (nxt, gnext(g)))
+  else
+    (if a = byKey then (if verify(cur, replFields(a, cur, nxt), s) = true then (nxt, g))).
+
+(* A record's chain from its binding: where it ends, and its generation. *)
+letfun walk(rpk: spkey, id: spkey, g: gen, chain: bitstring) =
+  if chain = nolinks then (id, g)
+  else
+    (let one(l1) = chain in step(rpk, id, g, l1)
+     else
+       (let two(l1, l2) = chain in
+        let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
+        step(rpk, w1, g1, l2))).
+
+(* A device writes a backup of `v` under record `r`, which vouches for its
+   identity key `id`, to backup key `bpk`. *)
+let Writer(rpk: spkey, bpk: kempk, id: sigkey, r: bitstring) =
+  new v: bitstring;
+  new salt: bitstring;
+  new coins: kcoins;
+  let enc = encapsCt(bpk, coins) in
+  let check = codeCheck(salt, bpk) in
+  let h = hdr(suite, salt, check, enc) in
+  let key = kdf(encapsSs(bpk, coins), enc, bpk, hdrInfo(suite, salt, check)) in
+  let p = payload(r, v) in
+  event Wrote(rpk, spk(id), v);
+  out(net, (h, aenc(key, h, (p, sign(id, writerFields(h, p)))))).
+
+(* A device given a record (a pairing bundle, its own store) seals to the
+   backup key the record names only if its binding verifies under the
+   account's recovery key, which the device holds pinned. *)
+let Device(rpk: spkey) =
+  in(net, r: bitstring);
+  let rec(bindFields(s, g, bpk, id), bsig, chain) = r in
+  if deviceTrusts(rpk, bindFields(s, g, bpk, id), bsig) = true then
+  event SealedTo(rpk, bpk).
+
+(* Restore, with the code typed. *)
+let Restore(rs: rsecret) =
+  let rpk = spk(recoveryKey(rs)) in
+  let bsk = backupKey(rs, kind) in
+  let bpk = kempub(kind, bsk) in
+  in(net, (h: bitstring, body: bitstring));
+  let hdr(s, salt, check, enc) = h in
+  if s = suite then
+  if check = codeCheck(salt, bpk) then
+  let key = kdf(decaps(kind, bsk, enc), enc, bpk, hdrInfo(s, salt, check)) in
+  let (p: bitstring, wsig: bitstring) = adec(key, h, body) in
+  let payload(r, v) = p in
+  let rec(bindFields(bs, bg, bbpk, bid), bsig, chain) = r in
+  if verify(rpk, bindFields(bs, bg, bbpk, bid), bsig) = true then
+  if bbpk = bpk then
+  if bs = s then
+  let (w: spkey, g: gen) = walk(rpk, bid, bg, chain) in
+  if verify(w, writerFields(h, p), wsig) = true then
+  event Accepted(rpk, g, w, s, bbpk, v).
+
+(* An account; a lost one's device, holding the identity key of before the
+   replacement, is the attacker's. *)
+let Account(lost: bool) =
+  new rs: rsecret;
+  let rsk = recoveryKey(rs) in
+  let rpk = spk(rsk) in
+  let bsk = backupKey(rs, kind) in
+  let bpk = kempub(kind, bsk) in
+  event AccountCode(rpk, rs);
+  event BackupKeyOf(rpk, bsk);
+  new id0: sigkey;
+  new id1: sigkey;
+  new id2: sigkey;
+  let fields = bindFields(suite, g0, bpk, spk(id0)) in
+  event Bound(rpk, suite, g0, bpk, spk(id0));
+  let bsig = sign(rsk, fields) in
+  let l1 = link(byRecovery, spk(id1), sign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
+  let l2 = link(byKey, spk(id2), sign(id1, replFields(byKey, spk(id1), spk(id2)))) in
+  let rec0 = rec(fields, bsig, nolinks) in
+  let rec1 = rec(fields, bsig, one(l1)) in
+  let rec2 = rec(fields, bsig, two(l1, l2)) in
+  event TwoLinks(rpk, spk(id2));
+  out(net, (rpk, spk(id0), spk(id1), spk(id2), bpk, rec0, rec1, rec2));
+  ( (if lost then (event Leaked(rpk, spk(id0)); out(net, id0)))
+  | !Writer(rpk, bpk, id0, rec0)
+  | !Writer(rpk, bpk, id1, rec1)
+  | !Writer(rpk, bpk, id2, rec2)
+  | !Device(rpk)
+  | !Restore(rs) ).
+
+let World = !Account(true) | !Account(false).
+
+(* ─── the worlds ──────────────────────────────────────────────────────────
+
+   Every model runs exactly one of these beside World (run.sh checks), so
+   each says which break its results are under.
+
+   ClassicalIntact: no break. ClassicalBrokenAfterUse (harvest): the break
+   is handed over in a second phase, after every backup is written and
+   restored, to an attacker that kept every file. ClassicalBroken: the
+   attacker holds the break from the start, and with it the Ed25519
+   recovery and identity keys, which is where things stand until the
+   recovery key is hash-based and identity signatures are composite. *)
+
+let ClassicalIntact = 0.
+
+let ClassicalBrokenAfterUse = phase 1; out(net, classicalBreak).
+
+let ClassicalBroken = out(net, classicalBreak).

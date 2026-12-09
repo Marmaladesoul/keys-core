@@ -62,7 +62,9 @@ pub enum BackupFfiError {
     /// signed.
     #[error("that is not this account's recovery code")]
     NotThisAccount,
-    /// A backup key's stored form that doesn't read back.
+    /// A backup key's stored form that doesn't read back, including one
+    /// stored before suite 2 (an X25519 key, deleted with no reader kept):
+    /// either way, the backup key is set up again from the recovery code.
     #[error("the stored backup key is damaged")]
     BackupKeyDamaged,
     /// The backup key isn't vouched for by the account given: its recovery
@@ -120,7 +122,8 @@ pub enum BackupFfiError {
     /// Made by a newer Keys.
     #[error("made by a newer Keys")]
     NewerFormat,
-    /// Sealed in a way this Keys doesn't know.
+    /// Sealed in a way this Keys doesn't know: a suite other than X-Wing's,
+    /// including the deleted X25519-only suite 1.
     #[error("sealed in a way this Keys doesn't know")]
     UnknownSuite,
     /// The backup belongs to a different recovery code. Told before
@@ -154,7 +157,6 @@ impl From<SealError> for BackupFfiError {
             SealError::WriterNotVouched => Self::BackupKeyNotVouched,
             SealError::Invalid | SealError::Seal(BackupSealError::TooLarge) => Self::Invalid,
             SealError::Seal(BackupSealError::Random) => Self::Random,
-            SealError::Seal(BackupSealError::UnusableKey) => Self::BackupKeyDamaged,
         }
     }
 }

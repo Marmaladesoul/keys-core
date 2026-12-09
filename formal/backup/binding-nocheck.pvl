@@ -1,0 +1,6 @@
+(* Weakened: a device seals to whatever backup key a record names, without
+   checking that the recovery key signed its binding. *)
+
+letfun kind = xwing.
+letfun suite = suite2.
+letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = true.

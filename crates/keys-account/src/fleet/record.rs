@@ -1067,6 +1067,21 @@ pub(crate) fn push_field(out: &mut Vec<u8>, field: &[u8]) {
     out.extend_from_slice(field);
 }
 
+/// A long length prefix: a 4-byte big-endian length, for a field that can
+/// pass 64 KiB (a backup's vault file or keyfile, a backup key record).
+pub(crate) const LONG_LENGTH_BYTES: usize = 4;
+
+/// A field under a [`LONG_LENGTH_BYTES`] length.
+///
+/// # Errors
+/// [`RecordError::Invalid`] if it is longer than a 4-byte length counts.
+pub(crate) fn push_long_field(out: &mut Vec<u8>, field: &[u8]) -> Result<(), RecordError> {
+    let length = u32::try_from(field.len()).map_err(|_| RecordError::Invalid)?;
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(field);
+    Ok(())
+}
+
 /// Reads a byte form front to back.
 pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
@@ -1087,6 +1102,12 @@ impl<'a> Reader<'a> {
     pub(crate) fn field(&mut self) -> Result<&'a [u8], RecordError> {
         let length = usize::from(u16::from_be_bytes(self.array()?));
         self.take(length)
+    }
+
+    /// A field under a [`LONG_LENGTH_BYTES`] length.
+    pub(crate) fn long_field(&mut self) -> Result<&'a [u8], RecordError> {
+        let length = u32::from_be_bytes(self.array()?);
+        self.take(usize::try_from(length).map_err(|_| RecordError::Malformed)?)
     }
 
     /// The next `length` bytes.

@@ -7,8 +7,12 @@ use keys_pairing::vault_seal::{
 };
 use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, RecoverySecret};
 
-use crate::fleet::{MovedFrom, RekeyProof, VaultEpoch, VaultId};
+use crate::backup::BackupKeyRecord;
+use crate::fleet::{
+    AccountReplacement, MovedFrom, RekeyProof, ReplacementSigner, VaultEpoch, VaultId,
+};
 use crate::statement::DOC_ID_BYTES;
+use crate::{DeviceEnrolment, EnrolmentRequest};
 
 /// The stored forms' format version: 2, whose encryption keys are X-Wing
 /// seeds (version 1's were X25519 secrets).
@@ -91,4 +95,53 @@ pub(crate) fn commitment(
             doc_id: new_doc,
         },
     )
+}
+
+/// The account's keys replaced, signed by `signer`, from `old`.
+pub(crate) fn replace(
+    old: &AccountKeys,
+    signer: ReplacementSigner<'_>,
+) -> (AccountKeys, AccountReplacement) {
+    let new = old.replaced().expect("rng");
+    let replacement = replace_to(old, &new, signer);
+    (new, replacement)
+}
+
+/// `old` replaced by `new`, signed by `signer`: from document `[1; 32]` to
+/// `[2; 32]`, run by a fresh device enrolled under `old`, the only survivor.
+pub(crate) fn replace_to(
+    old: &AccountKeys,
+    new: &AccountKeys,
+    signer: ReplacementSigner<'_>,
+) -> AccountReplacement {
+    let device = DeviceKeys::generate().expect("rng");
+    let remover = DeviceEnrolment::sign(
+        old,
+        &EnrolmentRequest::sign(&device, usable_ed25519(), usable_ed25519()),
+    )
+    .expect("enrols");
+    AccountReplacement::sign(
+        signer,
+        &old.identity_public_key(),
+        &old.recovery_public_key(),
+        new,
+        &[1; DOC_ID_BYTES],
+        1,
+        &keys_pairing::FleetKey::generate().expect("rng"),
+        &[2; DOC_ID_BYTES],
+        &remover,
+        [remover.device_id()],
+    )
+    .expect("signs")
+}
+
+/// `record`, which vouches for `keys`, padded with `links` identity-signed
+/// replacements ([`crate::backup::adversarial::pad_record`]).
+pub(crate) fn padded_record(
+    keys: &AccountKeys,
+    record: &BackupKeyRecord,
+    links: usize,
+) -> (AccountKeys, BackupKeyRecord) {
+    let keys = AccountKeys::from_stored(&keys.to_stored()).expect("reads");
+    crate::backup::adversarial::pad_record(keys, record, links).expect("pads")
 }

@@ -44,7 +44,8 @@
 //!   key, over the new device's request: its keys, its endpoint id, its
 //!   author id and its own signature over them. The backup key is the
 //!   account's [`BackupKeyRecord`], if it has one: a byte saying whether it
-//!   does, then its length and byte form; the new device takes it only if
+//!   does, then its 4-byte length (with room for larger post-quantum
+//!   signatures) and byte form; the new device takes it only if
 //!   it vouches for the bundle's account, so it never seals a backup to a
 //!   key the recovery code didn't sign. The
 //!   ticket is the fleet document's write ticket, as the document layer
@@ -76,12 +77,13 @@ use zeroize::Zeroizing;
 
 use crate::backup::BackupKeyRecord;
 use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError, EnrolmentRequest};
-use crate::fleet::record::{Reader, push_field};
+use crate::fleet::record::{Reader, push_long_field};
 
 /// The version of both payload formats. Version 1 carried no enrolment
-/// request, version 2 no backup key, version 3 X25519 relay and vault keys;
-/// none is read.
-pub const PAYLOAD_VERSION: u8 = 4;
+/// request, version 2 no backup key, version 3 X25519 relay and vault keys,
+/// version 4 an X25519 backup key record under a 2-byte length; none is
+/// read.
+pub const PAYLOAD_VERSION: u8 = 5;
 /// A bundle's byte saying whether a backup key record follows.
 const BACKUP_KEY_ABSENT: u8 = 0;
 const BACKUP_KEY_PRESENT: u8 = 1;
@@ -443,7 +445,8 @@ fn backup_key_section(backup_key: Option<&BackupKeyRecord>) -> Vec<u8> {
         None => vec![BACKUP_KEY_ABSENT],
         Some(record) => {
             let mut section = vec![BACKUP_KEY_PRESENT];
-            push_field(&mut section, &record.to_bytes());
+            push_long_field(&mut section, &record.to_bytes())
+                .expect("a record is capped far below 4 GiB");
             section
         }
     }
@@ -457,7 +460,7 @@ fn read_backup_key(bytes: &[u8]) -> Result<(Option<BackupKeyRecord>, &[u8]), Add
         BACKUP_KEY_ABSENT => Ok((None, rest)),
         BACKUP_KEY_PRESENT => {
             let mut reader = Reader(rest);
-            let record = reader.field().map_err(|_| AddDeviceError::Malformed)?;
+            let record = reader.long_field().map_err(|_| AddDeviceError::Malformed)?;
             let record =
                 BackupKeyRecord::from_bytes(record).map_err(|_| AddDeviceError::Malformed)?;
             Ok((Some(record), reader.rest()))

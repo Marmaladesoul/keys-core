@@ -1,0 +1,5 @@
+(* Deleted: suite 1, DHKEM(X25519) alone, for the harvest witness. *)
+
+letfun kind = x25519only.
+letfun suite = suite1.
+letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = verify(rpk, fields, s).

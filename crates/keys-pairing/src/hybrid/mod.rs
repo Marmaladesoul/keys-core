@@ -6,7 +6,9 @@
 //!
 //! - [`KemSecret`] / [`KemPublic`], [`seal`] and [`open`]: HPKE (RFC 9180)
 //!   base mode with the X-Wing KEM (X25519 + ML-KEM-768), HKDF-SHA256 and
-//!   AES-256-GCM, behind a leading suite byte. [`pairing_kem`] is the bare
+//!   AES-256-GCM, behind a leading suite byte. [`seal_export`] and
+//!   [`open_export`] are the same suite's export interface, for a key to
+//!   seal a stream with (the backup). [`pairing_kem`] is the bare
 //!   X-Wing encapsulation, for an ephemeral key exchange.
 //! - [`SigSecret`] / [`SigPublic`]: the composite ML-DSA-65 + Ed25519
 //!   signature of RFC 10073 (`id-MLDSA65-Ed25519-SHA512`).
@@ -48,11 +50,15 @@ mod sig;
 mod test_support;
 
 pub use kem::{
-    KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, KEM_SECRET_BYTES, KEM_SHARED_SECRET_BYTES, KemPublic,
-    KemSecret, SEAL_OVERHEAD_BYTES, SUITE_XWING_AES256GCM, X25519_PUBLIC_BYTES, open, pairing_kem,
-    seal,
+    EXPORT_BYTES, KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, KEM_SECRET_BYTES,
+    KEM_SHARED_SECRET_BYTES, KemPublic, KemSecret, SEAL_OVERHEAD_BYTES, SUITE_XWING_AES256GCM,
+    X25519_PUBLIC_BYTES, open, open_export, pairing_kem, seal, seal_export,
 };
 pub use key_id::{KEY_ID_BYTES, KeyId, KeyRole};
+#[cfg(test)]
+pub(crate) use recovery::{
+    DERIVATION_INFO as RECOVERY_DERIVATION_INFO, DERIVATION_SALT as RECOVERY_DERIVATION_SALT,
+};
 pub use recovery::{RECOVERY_PUBLIC_BYTES, RECOVERY_SIG_BYTES, RecoverySig};
 pub use sig::{SIG_BYTES, SIG_PUBLIC_BYTES, SIG_SECRET_BYTES, SigPublic, SigSecret};
 

@@ -1,10 +1,9 @@
-use keys_pairing::{DeviceKeys, FleetKey};
+use keys_pairing::FleetKey;
 
 use super::*;
 use crate::fleet::record::VAULT_ID_BYTES;
 use crate::fleet::replacement::ReplacementSigner;
-use crate::test_support::usable_ed25519;
-use crate::{DeviceEnrolment, EnrolmentRequest};
+use crate::test_support::{padded_record, replace, replace_to, unhex};
 
 const DEVICE: &str = "MacBook";
 const OLD_DOC: [u8; 32] = [1; 32];
@@ -68,40 +67,6 @@ fn sealed(account: &Account, vaults: &[BackupVault]) -> Vec<u8> {
         vaults,
     )
     .expect("seals")
-}
-
-/// The account's keys replaced, signed by `signer`, from `old`.
-fn replace(old: &AccountKeys, signer: ReplacementSigner<'_>) -> (AccountKeys, AccountReplacement) {
-    let new = old.replaced().expect("rng");
-    let replacement = replace_to(old, &new, signer);
-    (new, replacement)
-}
-
-/// `old` replaced by `new`, signed by `signer`.
-fn replace_to(
-    old: &AccountKeys,
-    new: &AccountKeys,
-    signer: ReplacementSigner<'_>,
-) -> AccountReplacement {
-    let device = DeviceKeys::generate().expect("rng");
-    let remover = DeviceEnrolment::sign(
-        old,
-        &EnrolmentRequest::sign(&device, usable_ed25519(), usable_ed25519()),
-    )
-    .expect("enrols");
-    AccountReplacement::sign(
-        signer,
-        &old.identity_public_key(),
-        &old.recovery_public_key(),
-        new,
-        &OLD_DOC,
-        1,
-        &FleetKey::generate().expect("rng"),
-        &NEW_DOC,
-        &remover,
-        [remover.device_id()],
-    )
-    .expect("signs")
 }
 
 /// A payload larger than one chunk.
@@ -180,9 +145,12 @@ fn every_file_is_a_fresh_encapsulation_and_salt() {
         one[ENC_AT..ENC_AT + ENCAPPED_KEY_BYTES],
         two[ENC_AT..ENC_AT + ENCAPPED_KEY_BYTES]
     );
-    // The backup public key is nowhere in the file.
-    let public = a.record.binding().public_key();
-    assert!(!one.windows(PUBLIC_KEY_BYTES).any(|w| w == public));
+    // The backup public key is nowhere in the file, nor either half of it.
+    let public = a.record.binding().public_key().as_bytes();
+    assert!(!one.windows(public.len()).any(|w| w == public));
+    let (mlkem, x25519) = public.split_at(public.len() - PUBLIC_KEY_BYTES);
+    assert!(!one.windows(mlkem.len()).any(|w| w == mlkem));
+    assert!(!one.windows(x25519.len()).any(|w| w == x25519));
 }
 
 #[test]
@@ -266,18 +234,74 @@ fn header_fields_this_build_doesnt_write_are_refused_by_name() {
         Some(OpenError::Damaged)
     );
     let mut version = file.clone();
-    version[MAGIC.len() + 1] = 2;
+    version[MAGIC.len() + 1] = 3;
     assert_eq!(
         open(&version, &a.recovery).err(),
         Some(OpenError::NewerFormat)
     );
-    // Suite 2 is reserved for the hybrid suite; this build doesn't read it.
-    let mut suite = file.clone();
-    suite[MAGIC.len() + VERSION_BYTES + 1] = 2;
+    // Format 1 carried only suite 1, X25519 alone, which is deleted.
+    let mut format_1 = file.clone();
+    format_1[MAGIC.len() + 1] = 1;
     assert_eq!(
-        open(&suite, &a.recovery).err(),
+        open(&format_1, &a.recovery).err(),
         Some(OpenError::UnknownSuite)
     );
+    // A format-1 file is shorter than this format's header when it holds
+    // little: still refused by its version, not as damaged.
+    assert_eq!(
+        open(&format_1[..HEADER_BYTES / 2], &a.recovery).err(),
+        Some(OpenError::UnknownSuite)
+    );
+    // A version no Keys wrote.
+    let mut format_0 = file.clone();
+    format_0[MAGIC.len() + 1] = 0;
+    assert_eq!(open(&format_0, &a.recovery).err(), Some(OpenError::Damaged));
+    // Suite 1 itself, in this format's header.
+    let mut suite_1 = file.clone();
+    suite_1[MAGIC.len() + VERSION_BYTES + 1] = 1;
+    assert_eq!(
+        open(&suite_1, &a.recovery).err(),
+        Some(OpenError::UnknownSuite)
+    );
+    let mut suite_3 = file.clone();
+    suite_3[MAGIC.len() + VERSION_BYTES + 1] = 3;
+    assert_eq!(
+        open(&suite_3, &a.recovery).err(),
+        Some(OpenError::UnknownSuite)
+    );
+    assert_eq!(a.record.binding().suite(), BackupSuite::XWing);
+}
+
+#[test]
+fn a_maximal_writer_chain_writes_and_opens() {
+    let a = account();
+    let (keys, record) = padded_record(&a.keys, &a.record, MAX_CHAIN_LINKS);
+    let bytes = record.to_bytes();
+    // Every link as long as a replacement gets: the longest record there is.
+    assert_eq!(bytes.len(), MAX_RECORD_BYTES);
+    assert_eq!(BackupKeyRecord::from_bytes(&bytes).expect("reads"), record);
+    let file = seal(
+        &writer(&keys, &record),
+        Some(&fleet_account()),
+        &[vault(1, b"personal")],
+    )
+    .expect("seals");
+    let opened = open(&file, &a.recovery).expect("opens");
+    assert_eq!(opened.record, record);
+    assert_eq!(
+        opened.chain.links,
+        u32::try_from(MAX_CHAIN_LINKS).expect("small")
+    );
+    assert_eq!(opened.chain.recovery_links, 0);
+    assert!(!opened.vouched_by_code());
+    assert_eq!(opened.standing().generation, 0);
+    // One link more is refused.
+    let (more, link) = replace(&keys, ReplacementSigner::AccountKey(&keys));
+    assert_eq!(
+        record.with_replacement(&link, &keys.recovery_public_key()),
+        Err(BackupKeyError::ChainTooLong)
+    );
+    assert!(!record.vouches_for(&more));
 }
 
 #[test]
@@ -314,7 +338,7 @@ fn a_writer_the_recovery_key_doesnt_vouch_for_is_refused() {
     // identity key their chain never leaves.
     let b = account();
     let mut mixed = BackupKeyRecord::set_up(&b.recovery, &b.keys, None).expect("set up");
-    mixed.binding = *a.record.binding();
+    mixed.binding = a.record.binding().clone();
     assert!(!mixed.vouches_for(&b.keys));
     let forged = seal_payload(
         &writer(&b.keys, &mixed),
@@ -848,4 +872,104 @@ fn a_snapshot_refuses_an_indexed_vault_given_as_local_and_an_empty_keyfile() {
         seal(&writer(&a.keys, &a.record), None, &[sealed_empty]).err(),
         Some(SealError::Invalid)
     );
+}
+
+/// Where the frozen backup lives: a file this format wrote once, kept so
+/// that a change to how a backup is put together (a label, the HPKE `info`,
+/// the exporter context, chunk nonces or AAD, the payload layout, the
+/// signed fields) can't pass the round trips and quietly orphan every
+/// backup already written.
+const FROZEN_BACKUP_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/testdata/backup-format-2.keysbackup"
+);
+
+/// The environment variable that lets `write_the_frozen_backup` write.
+const REWRITE_FROZEN_BACKUP: &str = "REWRITE_FROZEN_BACKUP";
+
+/// The frozen backup's account section, under fleet key `fleet_key`.
+fn frozen_account(fleet_key: &[u8]) -> BackupAccount {
+    BackupAccount {
+        fleet_doc: OLD_DOC,
+        fleet_epoch: 3,
+        fleet_key: FleetKey::from_stored(fleet_key).expect("reads"),
+        fleet_ticket: Zeroizing::new(FLEET_TICKET.to_vec()),
+        people: PeopleSecrets::default(),
+    }
+}
+
+/// The frozen backup's one vault.
+fn frozen_vault() -> BackupVault {
+    vault(1, b"frozen kdbx")
+}
+
+/// Writes the frozen backup and prints the recovery secret and fleet key
+/// it was sealed with (test values), for `the_frozen_backup_opens`. Only
+/// for a deliberate format change, which also bumps [`FORMAT_VERSION`]:
+/// `REWRITE_FROZEN_BACKUP=1 cargo test -p keys-account --lib
+/// write_the_frozen_backup -- --ignored --nocapture`, then rename the file
+/// for the new format and paste the two values below.
+#[test]
+#[ignore = "writes testdata; run only for a deliberate format change"]
+fn write_the_frozen_backup() {
+    // Ignored tests run with `--include-ignored` too: never overwrite the
+    // frozen file unless asked to by name.
+    if std::env::var_os(REWRITE_FROZEN_BACKUP).is_none() {
+        println!("set {REWRITE_FROZEN_BACKUP}=1 to rewrite the frozen backup");
+        return;
+    }
+    let a = account();
+    let fleet_key = FleetKey::generate().expect("rng").to_stored();
+    let file = seal(
+        &writer(&a.keys, &a.record),
+        Some(&frozen_account(&fleet_key)),
+        &[frozen_vault()],
+    )
+    .expect("seals");
+    std::fs::write(FROZEN_BACKUP_PATH, &file).expect("writes");
+    let hex = |bytes: &[u8]| -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut out, b| {
+            write!(out, "{b:02x}").expect("writes to a string");
+            out
+        })
+    };
+    println!("FROZEN_SECRET = {}", hex(a.recovery.as_bytes()));
+    println!("FROZEN_FLEET_KEY = {}", hex(&fleet_key));
+}
+
+/// The recovery secret and fleet key the frozen backup was sealed with:
+/// test values, printed by `write_the_frozen_backup`.
+const FROZEN_SECRET: &str = "e6478021652ed17a2bb35beb243b8c03";
+const FROZEN_FLEET_KEY: &str =
+    "0246dec930507d4cc926d6cb077231ecd84166723b80fc17044f6a2f2177e5a18249";
+
+#[test]
+fn the_frozen_backup_opens() {
+    let file = std::fs::read(FROZEN_BACKUP_PATH).expect("the frozen backup is there");
+    let secret: [u8; 16] = unhex(FROZEN_SECRET).try_into().expect("16 bytes");
+    let opened = open(&file, &RecoverySecret::from_bytes(&secret)).expect("opens");
+    let (account, vault) = (frozen_account(&unhex(FROZEN_FLEET_KEY)), frozen_vault());
+    assert_eq!(opened.device_name, DEVICE);
+    assert_eq!(opened.device_id, [9; PUBLIC_KEY_BYTES]);
+    assert_eq!(opened.written_at, 1_765_000_000);
+    assert_eq!(opened.standing().generation, 0);
+    assert!(opened.vouched_by_code());
+    let opened_account = opened.account.expect("an account section");
+    assert_eq!(opened_account.fleet_doc, account.fleet_doc);
+    assert_eq!(opened_account.fleet_epoch, account.fleet_epoch);
+    assert_eq!(
+        *opened_account.fleet_key.to_stored(),
+        *account.fleet_key.to_stored()
+    );
+    assert_eq!(*opened_account.fleet_ticket, *account.fleet_ticket);
+    let [opened_vault] = &opened.vaults[..] else {
+        panic!("one vault");
+    };
+    assert_eq!(opened_vault.id, vault.id);
+    assert_eq!(opened_vault.name, vault.name);
+    assert_eq!(opened_vault.kind, vault.kind);
+    assert_eq!(*opened_vault.kdbx, *vault.kdbx);
+    assert_eq!(opened_vault.keyfile, vault.keyfile);
+    assert_eq!(opened_vault.password, vault.password);
 }

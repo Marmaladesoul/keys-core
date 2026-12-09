@@ -1015,6 +1015,23 @@ enum Command {
         #[arg(long = "vault")]
         vaults: Vec<backup::VaultArg>,
     },
+    /// As `backup-write` of local vaults, but by the account's keys replaced
+    /// `links` times over, each replacement signed by the identity key it
+    /// replaces and naming the most survivors one can, carried into the
+    /// backup key record: the longest chain a lost device holding the
+    /// account's keys can pad a record with. Prints `backup chain-links <n>`,
+    /// `backup record-bytes <n>` and `backup record-max-bytes <n>`, then as
+    /// `backup-write`; or `refused: backup-key chain-too-long`.
+    BackupPadChain {
+        dir: PathBuf,
+        out: PathBuf,
+        #[arg(long)]
+        links: usize,
+        #[arg(long, default_value = "keyhole")]
+        device_name: String,
+        #[arg(long = "vault")]
+        vaults: Vec<backup::VaultArg>,
+    },
     /// Open the backup `file` with the recovery code typed into `code_file`
     /// and write its vaults (each `.kdbx`, `.keyfile` and `.password`) and
     /// its account section's fleet key and document into `out_dir`, which
@@ -1638,6 +1655,13 @@ async fn main() -> Result<()> {
             device_name,
             vaults,
         } => return backup::forge_writer(dir, out, device_name, vaults),
+        Command::BackupPadChain {
+            dir,
+            out,
+            links,
+            device_name,
+            vaults,
+        } => return backup::pad_chain(dir, out, *links, device_name, vaults),
         Command::BackupRestore {
             file,
             code_file,
@@ -2492,6 +2516,7 @@ async fn main() -> Result<()> {
         | Command::BackupSetup { .. }
         | Command::BackupWrite { .. }
         | Command::BackupForgeWriter { .. }
+        | Command::BackupPadChain { .. }
         | Command::BackupRestore { .. }
         | Command::BackupChoose { .. }
         | Command::AccountDeviceKeygen { .. }

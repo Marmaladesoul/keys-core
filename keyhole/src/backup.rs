@@ -15,6 +15,10 @@
 //! - `backup-forge-writer`: a backup sealed to the account's backup key but
 //!   signed by account keys its record doesn't vouch for. A hostile file,
 //!   not a client capability, so it goes around the seam.
+//! - `backup-pad-chain`: a backup by the account's keys replaced over and
+//!   over, each replacement signed by the key it replaces, its record
+//!   carried past each: the longest writer chain a lost device can make.
+//!   Around the seam too.
 //!
 //! A vault is given as `name=kdbx:keyfile:password-file`. A local vault's,
 //! and a shared-in vault's, id is the name's bytes, zero-padded to 16 (so
@@ -204,6 +208,68 @@ pub async fn write(
     }
 }
 
+/// The local vaults a hand-made backup carries, in keys-account's form.
+fn local_backup_vaults(vaults: &[VaultArg]) -> Result<Vec<keys_account::backup::BackupVault>> {
+    use keys_account::backup as bk;
+    vaults
+        .iter()
+        .map(|vault| -> Result<bk::BackupVault> {
+            let input = vault.input(BackupVaultOrigin::Local, local_id(&vault.name))?;
+            Ok(bk::BackupVault {
+                id: input.vault_id.as_slice().try_into()?,
+                name: input.name,
+                kind: bk::VaultKind::Local,
+                kdbx: input.kdbx.into(),
+                keyfile: input.keyfile.map(Into::into),
+                password: input.password.map(Into::into),
+            })
+        })
+        .collect()
+}
+
+/// `backup-pad-chain`: a backup of local `vaults` by the account of `dir`
+/// replaced `links` times, each replacement signed by the identity key it
+/// replaces (keys-account's `adversarial::pad_record`), the record carried
+/// past each. Sealed with `seal`, so the record must vouch for the last
+/// keys, with no account section.
+pub fn pad_chain(
+    dir: &Path,
+    out: &Path,
+    links: usize,
+    device_name: &str,
+    vaults: &[VaultArg],
+) -> Result<()> {
+    use keys_account::backup as bk;
+    let account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
+    let record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
+    let recovery = account.recovery_public_key();
+    let (account, record) = match bk::adversarial::pad_record(account, &record, links) {
+        Ok(padded) => padded,
+        Err(bk::adversarial::PadError::BackupKey(bk::BackupKeyError::ChainTooLong)) => {
+            println!("refused: backup-key chain-too-long");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    println!("backup chain-links {}", record.chain(&recovery)?.links);
+    println!("backup record-bytes {}", record.to_bytes().len());
+    println!("backup record-max-bytes {}", bk::MAX_RECORD_BYTES);
+    let writer = bk::BackupWriter {
+        account: &account,
+        record: &record,
+        device_id: crate::account_pair::device_public_keys(dir)?
+            .signing
+            .as_slice()
+            .try_into()?,
+        device_name,
+        written_at: now()?,
+    };
+    // No account section: the chain is what's under test, and a hand-made
+    // section's stand-in ticket would be refused on opening.
+    let file = bk::seal(&writer, None, &local_backup_vaults(vaults)?)?;
+    written(out, &file)
+}
+
 /// `backup-forge-writer`: a backup of local `vaults`, sealed to the backup
 /// key of the device in `dir`, but signed by the account's keys replaced
 /// with no link in the record to vouch for them, through keys-account's
@@ -220,20 +286,7 @@ pub fn forge_writer(dir: &Path, out: &Path, device_name: &str, vaults: &[VaultAr
         fleet_ticket: b"forged".to_vec().into(),
         people: bk::PeopleSecrets::default(),
     };
-    let vaults_in = vaults
-        .iter()
-        .map(|vault| -> Result<bk::BackupVault> {
-            let input = vault.input(BackupVaultOrigin::Local, local_id(&vault.name))?;
-            Ok(bk::BackupVault {
-                id: input.vault_id.as_slice().try_into()?,
-                name: input.name,
-                kind: bk::VaultKind::Local,
-                kdbx: input.kdbx.into(),
-                keyfile: input.keyfile.map(Into::into),
-                password: input.password.map(Into::into),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let vaults_in = local_backup_vaults(vaults)?;
     let writer = bk::BackupWriter {
         account: &unlinked,
         record: &record,

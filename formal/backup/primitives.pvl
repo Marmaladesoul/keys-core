@@ -1,0 +1,116 @@
+(* Symbolic primitives for the backup models.
+
+   Perfect cryptography, no lengths: the backup's KEM as an abstract KEM,
+   Ed25519 as a perfect signature, AES-256-GCM as a perfect AEAD, HPKE's
+   base-mode key schedule and export as one perfect KDF over everything RFC
+   9180 feeds it, and the derivations from the recovery secret as
+   independent one-way functions. One chunk stands for the STREAM of chunks:
+   that a reordered, dropped or cut chunk fails is the AEAD's nonce
+   discipline, which keys-account's tests cover, not something these models
+   ask. See ../README.md for what else that leaves out. *)
+
+(* ─── Ed25519 ─────────────────────────────────────────────────────────── *)
+
+type sigkey.
+type spkey.
+fun spk(sigkey): spkey.
+fun sign(sigkey, bitstring): bitstring.
+reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
+
+(* ─── the recovery secret ─────────────────────────────────────────────── *)
+
+(* The 128-bit secret behind the paper code. The recovery signing key
+   (SHA-512 over a labelled encoding of it, until the recovery key is
+   hash-based) and the backup key's seed (HKDF-SHA256 under a label of its
+   own) are each derived from it one way, and neither gives the other. *)
+type rsecret.
+fun recoveryKey(rsecret): sigkey.
+
+(* ─── the backup's KEM ────────────────────────────────────────────────── *)
+
+(* `kempub(t, k)` is the public key of kind `t` for private key `k`; an
+   encapsulation to it with fresh coins gives a ciphertext and a shared
+   secret, and decapsulating that ciphertext with `k` gives the secret
+   back. Any other ciphertext gives nothing here: X-Wing's implicit
+   rejection would give a secret no one else can compute, under which the
+   first chunk fails just the same. Two kinds: X-Wing (suite 2, as built),
+   and DHKEM(X25519) alone (suite 1, deleted), which only the witness binding
+   uses. *)
+type kemsk.
+type kempk.
+type kcoins.
+type kss.
+type kemkind.
+const xwing: kemkind.
+const x25519only: kemkind.
+fun backupKey(rsecret, kemkind): kemsk.
+fun kempub(kemkind, kemsk): kempk.
+fun encapsCt(kempk, kcoins): bitstring.
+fun encapsSs(kempk, kcoins): kss.
+reduc forall t: kemkind, k: kemsk, r: kcoins;
+  decaps(t, k, encapsCt(kempub(t, k), r)) = encapsSs(kempub(t, k), r).
+
+(* ─── HPKE base mode's export, then the chunk's AEAD ──────────────────── *)
+
+type aeadkey.
+(* payload key = Export(KeySchedule(shared secret, enc, pkR, info)). *)
+fun kdf(kss, bitstring, kempk, bitstring): aeadkey.
+fun aenc(aeadkey, bitstring, bitstring): bitstring.
+reduc forall k: aeadkey, a: bitstring, m: bitstring; adec(k, a, aenc(k, a, m)) = m.
+
+(* The suite ids a header and a binding name. *)
+const suite1: bitstring.
+const suite2: bitstring.
+
+(* ─── the file ────────────────────────────────────────────────────────── *)
+
+(* The code check: HKDF-SHA256 over the backup public key under a file's
+   random salt. *)
+fun codeCheck(bitstring, kempk): bitstring.
+(* Header: suite, salt, code check, encapsulation. HPKE's info is the header
+   without the encapsulation. *)
+fun hdr(bitstring, bitstring, bitstring, bitstring): bitstring [data].
+fun hdrInfo(bitstring, bitstring, bitstring): bitstring [data].
+(* Payload: the writer's backup key record, then the vaults (one secret
+   stands for them). *)
+fun payload(bitstring, bitstring): bitstring [data].
+(* What the writer's identity key signs: the header and the payload. *)
+fun writerFields(bitstring, bitstring): bitstring [data].
+
+(* ─── the backup key record ───────────────────────────────────────────── *)
+
+(* Generations: the binding's, raised by one for each recovery-signed link. *)
+type gen.
+const g0: gen.
+fun gnext(gen): gen [data].
+
+(* The binding's signed fields: suite, generation, backup public key, the
+   account identity key of the moment (a statement of its own label). *)
+fun bindFields(bitstring, gen, kempk, spkey): bitstring [data].
+(* A replacement of the account's keys: who signed it, then the identity
+   key it replaces and the one it names. The recovery key and the identity
+   key sign under labels of their own, so the authority is in the signed
+   fields. *)
+const byRecovery: bitstring.
+const byKey: bitstring.
+fun replFields(bitstring, spkey, spkey): bitstring [data].
+fun link(bitstring, spkey, bitstring): bitstring [data].
+(* A record: the binding's fields and signature, then its chain: no link,
+   one, or two (enough for a lost device's link after the code's). *)
+const nolinks: bitstring.
+fun one(bitstring): bitstring [data].
+fun two(bitstring, bitstring): bitstring [data].
+fun rec(bitstring, bitstring, bitstring): bitstring [data].
+
+(* ─── the classical break ─────────────────────────────────────────────── *)
+
+(* `classicalBreak` stands for discrete logarithms in the curve groups
+   becoming computable. A world says whether the attacker holds it, and from
+   when, by publishing it or not. It gives every Ed25519 signing key from its
+   public key (the recovery and identity keys are Ed25519 for now), and an
+   X25519-only KEM's private key from its public key. X-Wing's X25519 half
+   falls too, which gives nothing while ML-KEM holds, so nothing here
+   breaks X-Wing. *)
+const classicalBreak: bitstring [private].
+reduc forall k: sigkey; sigBreak(classicalBreak, spk(k)) = k.
+reduc forall k: kemsk; dhBreak(classicalBreak, kempub(x25519only, k)) = k.

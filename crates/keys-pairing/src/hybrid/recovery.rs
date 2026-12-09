@@ -21,8 +21,8 @@ pub const RECOVERY_PUBLIC_BYTES: usize = 2 * N;
 /// A recovery signature.
 pub const RECOVERY_SIG_BYTES: usize = 7856;
 /// The HKDF salt and info that turn the recovery secret into the seeds.
-const DERIVATION_SALT: &[u8] = b"keys recovery key v2";
-const DERIVATION_INFO: &[u8] = b"slh-dsa-sha2-128s seeds";
+pub(crate) const DERIVATION_SALT: &[u8] = b"keys recovery key v2";
+pub(crate) const DERIVATION_INFO: &[u8] = b"slh-dsa-sha2-128s seeds";
 /// Keys' application context: always empty; its own domain separation is in
 /// the message.
 const CONTEXT: &[u8] = b"";

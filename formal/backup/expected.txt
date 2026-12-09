@@ -1,0 +1,48 @@
+# What every query of every run must print, for run.sh.
+#
+# One line per ProVerif run: a model (backup/<model>.pv), the transport
+# library and the binding library it is loaded with, extra options, then the
+# result expected of each query in file order: `true`, or `false` for a
+# query that is meant to fail (an attack witness, or a query tracked until
+# signatures are post-quantum). Nothing here expects `unproved`.
+#
+# transport: `cloud`, the backup folder and everything a stolen device
+# holds, which the attacker reads and writes.
+#
+# binding: `current` is the backup as built (suite 2, X-Wing; a device seals
+# only to a binding the recovery key signed). The weakened ones: `nocheck`
+# skips the device's binding check; `suite1` is the deleted X25519-only
+# suite.
+#
+# Each model runs one world, which its last line names: no break (secrecy,
+# authenticity), the classical break after everything (harvest), or the
+# classical break from the start, Ed25519 signing keys with it (broken).
+# run.sh refuses a model that names none, or two.
+#
+# Tracked, not yet modelled: the standalone backup's device certificate (not
+# built yet); chains holding links an old account key authorised once
+# that key's signatures can be forged (with composite identity signatures);
+# and setting the backup key up again (a second binding at a later
+# generation, which `BackupKeyRecord::set_up` makes and keys-account's tests
+# cover; every binding here is generation 0).
+
+secrecy       cloud current - true true true
+
+# Sanity: every query false, so the results above aren't vacuous.
+witness       cloud current - false false false false false
+harvest       cloud current - true true true
+authenticity  cloud current - true true true true true
+
+# Broken: secrecy's three hold; authenticity's 1 to 3 are tracked (false)
+# until the recovery key is hash-based and identity signatures composite;
+# its 4 (pinned by the code, not a signature) and 5 hold.
+broken        cloud current - true true true false false false true true
+
+# Suite 1 alone: the break after the fact gives the backup private key (the
+# third), and with it every file's vaults (the first). The code itself is
+# never derived from the key (the second).
+harvest       cloud suite1  - false true false
+
+# The binding check is what stops key substitution: without it a device
+# seals to a backup key the attacker picked (authenticity's 3).
+authenticity  cloud nocheck - true true false true true

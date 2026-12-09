@@ -41,10 +41,10 @@
 //! | Field | Bytes | |
 //! |---|---|---|
 //! | Magic `KEYSBKUP` | 8 | |
-//! | Format version | 2 | [`FORMAT_VERSION`]; anything else is refused as newer |
-//! | Suite id | 2 | [`BackupSuite`] |
+//! | Format version | 2 | [`FORMAT_VERSION`] (2); a later one is refused as newer, an earlier one as an unknown suite (format 1 carried only suite 1, X25519 alone, which is deleted) |
+//! | Suite id | 2 | [`BackupSuite`]: 2, HPKE base mode with X-Wing; suite 1 is refused |
 //! | Code check salt, tag | 16 + 16 | [`keys_pairing::backup::code_check`] |
-//! | HPKE encapsulated key | 32 | fresh per file |
+//! | HPKE encapsulated key | 1,120 | an X-Wing ciphertext, fresh per file |
 //! | Chunk size | 4 | [`CHUNK_BYTES`] |
 //!
 //! HPKE's `info` is a label and the header without the encapsulated key
@@ -54,7 +54,8 @@
 //!
 //! **The payload**, length-prefixed, big-endian: the payload version, when
 //! it was written (Unix seconds, the writer's clock), the writing device's
-//! id and name, the writer's [`BackupKeyRecord`], the account section, then
+//! id and name, the writer's [`BackupKeyRecord`] (under a 4-byte length,
+//! with room for larger post-quantum signatures), the account section, then
 //! the vaults ([`contents`] has what goes in, and their byte forms). The
 //! device id and name are the writer's claim, not proven: anyone holding
 //! the account's keys names whichever device it likes. The signature is the account
@@ -72,28 +73,32 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::fleet::record::{
-    DeviceId, LENGTH_BYTES, Reader, RecordError, VaultId, display_name, push_field,
+    DeviceId, LENGTH_BYTES, LONG_LENGTH_BYTES, Reader, RecordError, VaultId, display_name,
+    push_field, push_long_field,
 };
 use crate::fleet::replacement::MAX_REPLACEMENT_BYTES;
 use crate::fleet::replacement::{AccountReplacement, ReplacementAuthority};
 
+#[cfg(any(test, feature = "adversarial"))]
+pub mod adversarial;
 pub mod contents;
 
 pub use contents::{
     BackupAccount, BackupVault, DeviceVault, PeopleSecrets, SnapshotRefused, VaultKind,
     VaultOrigin, snapshot,
 };
-use contents::{
-    LONG_LENGTH_BYTES, account_len, encode_account, encode_vault, read_account, read_vault,
-    vault_len,
-};
+use contents::{account_len, encode_account, encode_vault, read_account, read_vault, vault_len};
 
 /// The first bytes of every backup.
 pub const MAGIC: &[u8; 8] = b"KEYSBKUP";
 /// The file format this build writes and reads.
-pub const FORMAT_VERSION: u16 = 1;
-/// The payload format this build writes and reads.
-pub const PAYLOAD_VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 2;
+/// The format that carried only suite 1 (X25519 alone, a 32-byte
+/// encapsulated key), which is deleted: refused as an unknown suite.
+const SUITE_1_FORMAT_VERSION: u16 = 1;
+/// The payload format this build writes and reads. Payload 1 carried the
+/// record under a 2-byte length and isn't read.
+pub const PAYLOAD_VERSION: u16 = 2;
 /// The plaintext in each chunk but the last. Each chunk is sealed and opened
 /// on its own; slice 1 still holds the whole payload and file in memory on
 /// both sides, so streaming is for the client slices to add.
@@ -108,17 +113,23 @@ pub const HEADER_BYTES: usize = MAGIC.len()
     + CODE_CHECK_TAG_BYTES
     + ENCAPPED_KEY_BYTES
     + CHUNK_SIZE_BYTES;
-/// The most account replacements a record carries: far more than an account
-/// is ever replaced (each is a Lost or Stolen), a bound on what a reader
-/// walks, and the most that keep a record within a 2-byte length now that a
-/// replacement carries an X-Wing encryption key (the assertion below).
+/// The most account replacements a record carries. Each is a Lost or
+/// Stolen, so an honest account makes a handful in its life; the cap is a
+/// bound on what a reader walks and holds, and on how far a lost device
+/// holding the account's keys can pad a chain with links the identity key
+/// signs (a restore sets the backup key up afresh rather than carrying such
+/// a chain on). It isn't set by a length field: the record travels under a
+/// 4-byte length in a file and in a pairing bundle. At today's sizes the
+/// longest record is just under 64 KiB, and composite post-quantum
+/// signatures take a replacement to tens of kilobytes, so a 2-byte length
+/// wouldn't last.
 pub const MAX_CHAIN_LINKS: usize = 14;
 /// The longest a record's byte form can be: longer is refused as it is read.
 pub const MAX_RECORD_BYTES: usize =
     1 + BINDING_BYTES + LENGTH_BYTES + MAX_CHAIN_LINKS * (LENGTH_BYTES + MAX_REPLACEMENT_BYTES);
 const _: () = assert!(
-    MAX_RECORD_BYTES <= u16::MAX as usize,
-    "a record fits a 2-byte length"
+    MAX_RECORD_BYTES <= u32::MAX as usize,
+    "a record fits a 4-byte length"
 );
 
 const VERSION_BYTES: usize = 2;
@@ -129,16 +140,17 @@ const ENC_AT: usize =
     MAGIC.len() + VERSION_BYTES + SUITE_BYTES + CODE_CHECK_SALT_BYTES + CODE_CHECK_TAG_BYTES;
 /// Labels HPKE's `info`, so it reads as nothing else.
 const HPKE_INFO_LABEL: &[u8] = b"keys backup";
-/// The version of a [`BackupKeyRecord`]'s byte form.
-const RECORD_VERSION: u8 = 1;
+/// The version of a [`BackupKeyRecord`]'s byte form. Version 1 held an
+/// X25519 binding and isn't read.
+const RECORD_VERSION: u8 = 2;
 /// The version of the fields a writer signs.
 const SIGNED_FIELDS_VERSION: u8 = 1;
 /// When a payload was written: Unix seconds, a `u64`.
 const WRITTEN_AT_BYTES: usize = 8;
-/// A payload's fixed fields: version, time, device id, the two short
-/// lengths and the vault count.
+/// A payload's fixed fields: version, time, device id, the name's short
+/// length, the record's long one and the vault count.
 const PAYLOAD_FIXED_BYTES: usize =
-    VERSION_BYTES + WRITTEN_AT_BYTES + PUBLIC_KEY_BYTES + 2 * LENGTH_BYTES + LONG_LENGTH_BYTES;
+    VERSION_BYTES + WRITTEN_AT_BYTES + PUBLIC_KEY_BYTES + LENGTH_BYTES + 2 * LONG_LENGTH_BYTES;
 
 // ─── the account record ─────────────────────────────────────────────────────
 
@@ -327,7 +339,7 @@ impl BackupKeyRecord {
                 break;
             }
             let prefix = Self {
-                binding: self.binding,
+                binding: self.binding.clone(),
                 chain: self.chain[..keep].to_vec(),
             };
             let end = prefix.chain(recovery)?.writer;
@@ -491,10 +503,10 @@ fn seal_payload(
     let mut header = Header {
         suite: binding.suite(),
         salt,
-        check: code_check(&binding.public_key(), &salt),
+        check: code_check(binding.public_key(), &salt),
         enc: [0; ENCAPPED_KEY_BYTES],
     };
-    let (enc, key) = seal_to(&binding.public_key(), &header.hpke_info())?;
+    let (enc, key) = seal_to(binding.public_key(), &header.hpke_info())?;
     header.enc = enc;
     let header = header.to_bytes();
 
@@ -547,7 +559,7 @@ fn encode_payload(
     out.extend_from_slice(&writer.written_at.to_be_bytes());
     out.extend_from_slice(&writer.device_id);
     push_field(&mut out, name);
-    push_field(&mut out, &record);
+    push_long_field(&mut out, &record).map_err(|_| SealError::Invalid)?;
     encode_account(&mut out, account).map_err(|_| SealError::Invalid)?;
     out.extend_from_slice(&count.to_be_bytes());
     for vault in vaults {
@@ -678,27 +690,23 @@ impl OpenedBackup {
 /// # Errors
 /// [`OpenError`].
 pub fn open(file: &[u8], secret: &RecoverySecret) -> Result<OpenedBackup, OpenError> {
-    let header_bytes: &[u8; HEADER_BYTES] =
-        file.first_chunk().ok_or(if file.starts_with(MAGIC) {
-            OpenError::Damaged
-        } else {
-            OpenError::NotABackup
-        })?;
-    let header = Header::read(header_bytes)?;
+    // The header is read field by field from the file, so a file too short
+    // for this format's header is still refused by its magic, version and
+    // suite first.
+    let header = Header::read(file)?;
+    let header_bytes: &[u8; HEADER_BYTES] = file.first_chunk().ok_or(OpenError::Damaged)?;
     let backup_key = secret.backup_key();
     let backup_public = backup_key.public_key();
     if !code_checks_match(&code_check(&backup_public, &header.salt), &header.check) {
         return Err(OpenError::WrongCode);
     }
-    let key = backup_key
-        .open(&header.enc, &header.hpke_info())
-        .ok_or(OpenError::Damaged)?;
+    let key = backup_key.open(&header.enc, &header.hpke_info());
     let plaintext = open_chunks(&key, header_bytes, &file[HEADER_BYTES..])?;
     let (payload, signature) = plaintext
         .split_last_chunk::<SIGNATURE_BYTES>()
         .ok_or(OpenError::Malformed)?;
     let opened = decode_payload(payload, &secret.public_key())?;
-    if opened.record.binding().public_key() != backup_public
+    if *opened.record.binding().public_key() != backup_public
         || opened.record.binding().suite() != header.suite
     {
         return Err(OpenError::WriterNotVouched);
@@ -807,15 +815,18 @@ fn decode_payload(
 ) -> Result<OpenedBackup, OpenError> {
     let malformed = |_: RecordError| OpenError::Malformed;
     let mut reader = Reader(payload);
-    if u16::from_be_bytes(reader.array().map_err(malformed)?) != PAYLOAD_VERSION {
-        return Err(OpenError::NewerFormat);
+    match u16::from_be_bytes(reader.array().map_err(malformed)?) {
+        PAYLOAD_VERSION => {}
+        newer if newer > PAYLOAD_VERSION => return Err(OpenError::NewerFormat),
+        // No format-2 file was written with an older payload.
+        _ => return Err(OpenError::Malformed),
     }
     let written_at = u64::from_be_bytes(reader.array().map_err(malformed)?);
     let device_id = reader.array().map_err(malformed)?;
     let device_name = std::str::from_utf8(reader.field().map_err(malformed)?)
         .map_err(|_| OpenError::Malformed)?;
     display_name(device_name).map_err(|_| OpenError::Malformed)?;
-    let record = BackupKeyRecord::from_bytes(reader.field().map_err(malformed)?)
+    let record = BackupKeyRecord::from_bytes(reader.long_field().map_err(malformed)?)
         .map_err(|_| OpenError::Malformed)?;
     let chain = record
         .chain(recovery)
@@ -873,14 +884,18 @@ impl Header {
         info
     }
 
-    fn read(bytes: &[u8; HEADER_BYTES]) -> Result<Self, OpenError> {
-        let mut reader = Reader(bytes);
-        let damaged = |_: RecordError| OpenError::Damaged;
-        if reader.array::<{ MAGIC.len() }>().map_err(damaged)? != *MAGIC {
+    /// The header at the start of `file`, which may run on past it.
+    fn read(file: &[u8]) -> Result<Self, OpenError> {
+        let Some(rest) = file.strip_prefix(MAGIC) else {
             return Err(OpenError::NotABackup);
-        }
-        if u16::from_be_bytes(reader.array().map_err(damaged)?) != FORMAT_VERSION {
-            return Err(OpenError::NewerFormat);
+        };
+        let mut reader = Reader(rest);
+        let damaged = |_: RecordError| OpenError::Damaged;
+        match u16::from_be_bytes(reader.array().map_err(damaged)?) {
+            FORMAT_VERSION => {}
+            SUITE_1_FORMAT_VERSION => return Err(OpenError::UnknownSuite),
+            newer if newer > FORMAT_VERSION => return Err(OpenError::NewerFormat),
+            _ => return Err(OpenError::Damaged),
         }
         let suite = BackupSuite::from_id(u16::from_be_bytes(reader.array().map_err(damaged)?))
             .ok_or(OpenError::UnknownSuite)?;

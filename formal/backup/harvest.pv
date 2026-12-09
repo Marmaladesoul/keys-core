@@ -1,0 +1,13 @@
+(* Harvest: every backup is written and restored with the curves intact, and
+   the classical break is handed over afterwards to an attacker that kept
+   every file and everything a stolen device holds: secrecy's three hold
+   still. X-Wing is what holds the first and third; with suite 1's X25519
+   alone (the suite1 binding) the break gives the backup private key, and
+   with it every file's vaults. *)
+
+query r: spkey, w: spkey, v: bitstring, c: rsecret, k: kemsk;
+  attacker(v) phase 1 && event(Wrote(r, w, v));
+  attacker(c) phase 1 && event(AccountCode(r, c));
+  attacker(k) phase 1 && event(BackupKeyOf(r, k)).
+
+process ClassicalBrokenAfterUse | World

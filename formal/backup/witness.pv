@@ -1,0 +1,20 @@
+(* Sanity: the world isn't empty, so the authenticity above isn't vacuous.
+   Every query must be false.
+
+   1. Restore accepts an honest device's file at generation 0 (no links).
+   2. It accepts one at generation 1, through the code's replacement.
+   3. It accepts one at generation 1 whose writer is two links from the
+      binding (the code's replacement, then an identity-signed one).
+   4. It accepts a file by a key neither an honest writer nor the lost
+      device held: one a lost device vouched for with an identity-signed
+      link of its own.
+   5. A device seals to a backup key. *)
+
+query r: spkey, w: spkey, s: bitstring, k: kempk, v: bitstring, g: gen;
+  event(Accepted(r, g0, w, s, k, v)) && event(Wrote(r, w, v)) ==> false;
+  event(Accepted(r, gnext(g0), w, s, k, v)) && event(Wrote(r, w, v)) ==> false;
+  event(Accepted(r, gnext(g0), w, s, k, v)) && event(Wrote(r, w, v)) && event(TwoLinks(r, w)) ==> false;
+  event(Accepted(r, g, w, s, k, v)) ==> event(Wrote(r, w, v)) || event(Leaked(r, w));
+  event(SealedTo(r, k)) ==> false.
+
+process ClassicalIntact | World

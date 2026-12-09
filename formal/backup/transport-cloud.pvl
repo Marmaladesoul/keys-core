@@ -1,0 +1,5 @@
+(* The folder backups land in, the cloud drive or Time Machine that keeps
+   every version, and everything a stolen device holds: the attacker reads
+   and writes all of it. *)
+
+free net: channel.

@@ -1,6 +1,6 @@
 # Formal models
 
-Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are three suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 2), under `pairing/`; a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records and the keyfile commitment in a vault's epoch), under `vault-secrets/`; and removing a device from an account (`keys-account`'s `fleet::removal` and `fleet::successor`), Lost or Stolen, which also replaces the account's keys (`fleet::lost_or_stolen`, `fleet::replacement`), and taking up a re-key with its move proof (`keys-sync`'s take-up), under `removal/`. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or those crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
+Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are four suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 2), under `pairing/`; a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records and the keyfile commitment in a vault's epoch), under `vault-secrets/`; and removing a device from an account (`keys-account`'s `fleet::removal` and `fleet::successor`), Lost or Stolen, which also replaces the account's keys (`fleet::lost_or_stolen`, `fleet::replacement`), and taking up a re-key with its move proof (`keys-sync`'s take-up), under `removal/`; and the disaster-recovery backup (`keys-pairing`'s `backup`, `keys-account`'s `backup`), under `backup/`. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or those crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
 
 A symbolic model treats cryptography as perfect and asks whether the protocol's logic holds against an attacker who controls the network. It finds and rules out logical attacks: relays, replays, reflections, mix-ups between runs, kinds and roles, misbound identities. It says nothing about the strength of a primitive, about side channels, or about whether the Rust code matches the model. Those need other tools.
 
@@ -361,6 +361,39 @@ Assumed or argued, not proven:
 - **One replacement.** Two from one document under the same authority: the highest epoch and check wins for every reader, and each seals to the devices the other removes, as two removals split the account. Under different authorities the recovery key's wins whatever its epoch, which is how the recovery code answers a thief's old-key replacement, for the devices still reading that document. Each sits in a slot of its own (all of it but its signature), so a copy of any part of one can't put that one out of what a reader keeps.
 - **The take-up world against a lost device.** `LostRekeyWorld` is the take-up before a member has followed the replacement, reading epochs under the old identity key, which the attacker holds: the worst case. After it follows, epochs count under the new identity.
 
+## The backup, as modelled
+
+`backup/` models the disaster-recovery backup: one file that gives back an account's vaults when every device is gone, opened with nothing but the recovery code. The recovery secret gives the recovery signing key and the backup key (an X-Wing key, suite 2), as independent one-way derivations. The recovery key signs the binding: the suite, generation 0, the backup public key and the account identity key of the moment. It later replaces the account's keys (Lost or Stolen with the code), a link that raises the generation by one, and a device then replaces them again with its identity key (Remove Device), a link that doesn't. Devices write backups: a fresh encapsulation to the backup key, a header in the clear (suite, code-check salt and tag, encapsulation), and a chunk sealed under HPKE's exported payload key holding the payload (the writer's record and the vaults) and the writer's identity signature over the header and payload. Restore holds only the code: it checks the code check, opens the chunk, walks the record's chain under the recovery key (no link, one or two, each recovery- or identity-signed), checks the record names the code's own backup key and the header's suite, and checks the writer's signature.
+
+The attacker holds from the start what a stolen device holds: the backup public key (device-confidential in the code, given away here), every record, every public key, and in a lost account the identity key of before the replacement. It reads and writes the backup folder, so it can also seal files to the backup key. It never holds the code. Accounts come lost and not lost, any number of each.
+
+### What is proven
+
+`witness.pv` first shows none of it is vacuous (every query fails, as it should): restore does accept an honest file at generation 0, one at generation 1 through the code's replacement, and one whose writer is two links from the binding; it accepts a file by a key a lost device vouched for with an identity-signed link of its own; and a device does seal to a backup key.
+
+With the curves intact (`secrecy.pv`, `authenticity.pv`):
+- A backup's vaults stay secret, the lost device's own earlier files included; so do the recovery secret and the backup private key.
+- Restore accepts only a file whose writer the recovery key's chain vouches for: written by an honest device of that account, or by a key a lost device of that account held. A file of one account is refused for another, and the vaults restored under one account's code were written for that account.
+- A file at the generation the code's replacement raised was written by an honest device: a lost device's file never outranks one written after the code replaced the keys, whatever identity-signed links it adds.
+- A device seals only to a backup key the account's recovery key bound (no key substitution).
+- Restore accepts a file only under a suite and backup key the recovery key bound. This one doesn't rest on the binding's signature: restore derives the key from the code and reads only suite 2.
+
+**Harvest** (`harvest.pv`, the classical break after every file is written and restored): the three secrecy claims hold. X-Wing is what holds them: with the deleted suite 1's X25519 alone (`binding-suite1.pvl`) the break gives the backup private key and every file's vaults, though not the code.
+
+**Broken** (`broken.pv`, the classical break from the start, which forges every Ed25519 signature): the secrecy claims still hold for files written by devices that took their backup key at set-up, as do the suite-and-key claim and the cross-account claim. The writer chain, the ranking and the device's binding check are **tracked, expected false**: they rest on the recovery key's and the identity keys' signatures, and turn on as the recovery key becomes hash-based (the binding check, and the ranking's recovery-signed link) and identity signatures composite (the writer chain, and the ranking's writer).
+
+### Weakened bindings
+
+- `nocheck`: a device seals to whatever backup key a record names, without checking the binding. Key substitution follows: the device seals to a key the attacker picked.
+- `suite1`: DHKEM(X25519) alone, the deleted suite, in the harvest world (above).
+
+### Assumed or argued, not proven
+
+- **One chunk.** The STREAM construction's per-chunk nonce (index and last-chunk flag) is what refuses a reordered, dropped, repeated or truncated chunk; it is an AEAD property, covered by keys-account's tests, not modelled.
+- **The code is a strong secret here.** It is 128 bits, never guessed; Grover's square root against it is the plan's accepted residual, not modelled.
+- **Set up again.** A generation is raised here only by a recovery-signed replacement. Setting the backup key up again over the same identity key while a lost device still holds that key would let the lost device write at the new generation; the client must raise it together with a replacement, as `keys-account`'s backup notes say.
+- **Not yet modelled:** setting the backup key up again (a second binding at a later generation; every binding here is generation 0, and keys-account's tests cover `set_up`), the standalone backup's device certificate (not built yet), and chains holding links an old account key authorised, in a world where that key's signatures can be forged (with composite identity signatures).
+
 | File | What it holds |
 | --- | --- |
 | `run.sh` | Runs every suite and checks each against its manifest |
@@ -382,3 +415,9 @@ Assumed or argued, not proven:
 | `removal/binding-*.pvl` | The removal, Lost or Stolen and the move proof as built (`current`) and six weakenings; exactly one is loaded |
 | `removal/protocol.pvl` | The removal, the remaining devices, following, the removed device's two phases and the world; Lost or Stolen's world; taking up a re-key in its two steps, with its move proof and commitment; the take-up against a lost device; the break worlds |
 | `removal/*.pv` | One group of queries each |
+| `backup/expected.txt` | The backup suite's manifest |
+| `backup/primitives.pvl` | Signatures, the recovery secret's derivations, the backup KEM (X-Wing, and X25519 alone for the witness), HPKE's export and the chunk's AEAD, the file's and record's formats, generations and the classical break |
+| `backup/transport-cloud.pvl` | The backup folder and what a stolen device holds, which the attacker reads and writes |
+| `backup/binding-*.pvl` | The backup as built (`current`) and two weakenings; exactly one is loaded |
+| `backup/protocol.pvl` | Writing, the device's binding check, restore, the account and the break worlds |
+| `backup/*.pv` | One group of queries each |
