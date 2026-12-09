@@ -743,8 +743,10 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
 }
 
 /// A document a re-key moved a vault off, as the vault's current epoch
-/// proves, isn't indexed again as a new vault: it is abandoned, and the
-/// removed device still holds its ticket and old keyfile.
+/// says, isn't indexed again as a new vault: it is abandoned, and the
+/// removed device still holds its ticket and old keyfile. That holds for a
+/// copy that opens with another keyfile than the epoch moved from too,
+/// which couldn't check the move's proof.
 #[test]
 fn a_document_a_rekey_moved_a_vault_off_isnt_indexed_as_a_new_vault() {
     let w = World::new();
@@ -752,23 +754,25 @@ fn a_document_a_rekey_moved_a_vault_off_isnt_indexed_as_a_new_vault() {
     let at_new = w.read_new(&new).view;
     assert_eq!(moved_off(&at_new, &SHARED_DOC), Some(SHARED));
     assert_eq!(moved_off(&at_new, &MINE_DOC), None);
-    assert_eq!(
-        plan_index(
-            &at_new,
-            &w.account,
-            &w.alice.enrolment,
-            w.alice.keys.vault_key(),
-            &VaultToIndex {
-                vault_id: [0x99; 16],
-                doc_id: SHARED_DOC,
-                ticket: SHARED_TICKET,
-                keyfile_key: &OLD_KEYFILE_KEY,
-            },
-            Heads::default(),
-            write_document,
-        ),
-        Err(IndexRefused::DocMovedOff(SHARED))
-    );
+    for keyfile_key in [&OLD_KEYFILE_KEY, &THIRD_KEYFILE_KEY] {
+        assert_eq!(
+            plan_index(
+                &at_new,
+                &w.account,
+                &w.alice.enrolment,
+                w.alice.keys.vault_key(),
+                &VaultToIndex {
+                    vault_id: [0x99; 16],
+                    doc_id: SHARED_DOC,
+                    ticket: SHARED_TICKET,
+                    keyfile_key,
+                },
+                Heads::default(),
+                write_document,
+            ),
+            Err(IndexRefused::DocMovedOff(SHARED))
+        );
+    }
 }
 
 /// The secrets a device sealed for a vault the removal keeps at the same

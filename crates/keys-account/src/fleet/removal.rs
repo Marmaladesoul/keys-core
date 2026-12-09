@@ -749,9 +749,13 @@ fn check_held_by_remover(
 /// A removal takes the document from below the epoch only where `by` says
 /// it holds the vault's secrets there; elsewhere the move proves nothing
 /// ([`RemovalRefused::MoveUnproven`]). Under Lost or Stolen the document is
-/// the caller's to say, as what it holds is, its proof the signature of
-/// that document: the old identity key can make the read show this device
-/// holding nothing (a tombstone of it). A remaining device that may hold
+/// the caller's to say, as what it holds is: the old identity key can make
+/// the read show this device holding nothing (a tombstone of it). Below the
+/// epoch the key the move is proven under isn't checked, as the read keeps
+/// only the current epoch's commitment: a key other than the one that
+/// epoch committed to makes a proof its holders refuse (`MoveUnproven`),
+/// which fails safe, and a later re-key from that document brings them
+/// along. A remaining device that may hold
 /// the vault at its epoch would be stranded by a move from below, so `by`
 /// takes that epoch up first ([`RemovalRefused::NotHeldByRemover`]).
 fn check_proven_from(

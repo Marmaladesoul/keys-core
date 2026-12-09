@@ -967,7 +967,8 @@ pub(super) struct RekeySource {
 
 /// Each source's keyfile key, from the key provider: the old epoch's key,
 /// which proves the move. A vault that opens without a keyfile can't be in
-/// the account's index, so it has none to prove with.
+/// the account's index, so it has none to prove with
+/// ([`VerbError::KeyfileRequired`]).
 async fn rekey_keys(
     keys: &KeyfileKeys,
     sources: Vec<RekeySource>,
@@ -977,7 +978,7 @@ async fn rekey_keys(
         let keyfile_key = keys
             .of(&source.vault)
             .await?
-            .ok_or(VerbError::KeyFactorsUnusable)?;
+            .ok_or(VerbError::KeyfileRequired)?;
         from.push(RekeyFrom {
             doc: source.doc,
             keyfile_key,

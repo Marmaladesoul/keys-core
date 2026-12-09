@@ -15,24 +15,29 @@ impl<B: TransportBinder> Actor<B> {
     /// The vault `read` indexes, by the id the client's list names `vault`
     /// by, on a document other than the one the list syncs it on, which
     /// the account says it moved there from that one
-    /// ([`FleetVault::claims_moved_from`]). With `old_key`, the keyfile key
-    /// of the epoch this device syncs, the move must be proven too
-    /// ([`FleetVault::move_proven_from`]): what this device checks before
-    /// it changes its copy to the new keyfile. Without it (the copy changed
-    /// already, so the old key may be gone), only the new key's commitment
-    /// is checked, where the secrets are opened.
+    /// ([`FleetVault::claims_moved_from`]). With `held_key`, the key
+    /// provider's keyfile key for the vault, the move must be proven under
+    /// it ([`FleetVault::move_proven_from`]): what this device checks before
+    /// it changes its copy to the new keyfile. Where the copy changed
+    /// already, `held_key` is the new epoch's own key
+    /// ([`FleetVault::commits_to`]), so asking again after a crash gives the
+    /// same keyfile back. Without it (the old key may be gone), only the new
+    /// key's commitment is checked, where the secrets are opened.
     pub(super) fn rekey_in<'r>(
         &self,
         read: &'r FleetRead,
         vault: &VaultId,
-        old_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
+        held_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
     ) -> Result<&'r FleetVault, RekeyRefused> {
         let doc = self.synced_doc(vault).ok_or(RekeyRefused::NotMovedOn)?;
         let moved = self
             .indexed_elsewhere(read, vault, doc)
             .ok_or(RekeyRefused::NotMovedOn)?;
-        let proven = match old_key {
-            Some(old_key) => moved.move_proven_from(&doc.0, old_key),
+        let proven = match held_key {
+            Some(key) => {
+                moved.move_proven_from(&doc.0, key)
+                    || (moved.claims_moved_from(&doc.0) && moved.commits_to(key))
+            }
             None => moved.claims_moved_from(&doc.0),
         };
         if !proven {

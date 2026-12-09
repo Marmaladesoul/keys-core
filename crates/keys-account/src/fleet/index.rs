@@ -164,7 +164,10 @@ pub fn plan_index(
             if let Some(other) = view.vaults.iter().find(|v| v.doc_id == vault.doc_id) {
                 return Err(IndexRefused::DocIndexedAsAnother(other.vault_id));
             }
-            if let Some(moved) = moved_off_proven(view, &vault.doc_id, vault.keyfile_key) {
+            // On the account's claim alone: a device whose copy opens with
+            // another keyfile than the epoch moved from couldn't check the
+            // proof, and refusing fails safe.
+            if let Some(moved) = moved_off(view, &vault.doc_id) {
                 return Err(IndexRefused::DocMovedOff(moved));
             }
             let epoch = VaultEpoch::sign(
@@ -204,20 +207,6 @@ pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> 
     view.vaults
         .iter()
         .find(|vault| vault.doc_id != *doc && vault.claims_moved_from(doc))
-        .map(|vault| vault.vault_id)
-}
-
-/// The vault a re-key provably moved off `doc`, if one did: its current
-/// epoch carries a move proof from `doc` under `from_key`, the keyfile key
-/// of the vault's epoch there ([`FleetVault::move_proven_from`]).
-fn moved_off_proven(
-    view: &FleetView,
-    doc: &[u8; DOC_ID_BYTES],
-    from_key: &[u8; KEYFILE_KEY_BYTES],
-) -> Option<VaultId> {
-    view.vaults
-        .iter()
-        .find(|vault| vault.doc_id != *doc && vault.move_proven_from(doc, from_key))
         .map(|vault| vault.vault_id)
 }
 

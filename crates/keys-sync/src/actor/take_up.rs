@@ -100,8 +100,9 @@ impl<B: TransportBinder> Actor<B> {
     /// The keyfile's key sealed to this device for the vault `request`
     /// takes up; see [`crate::SyncService::rekeyed_keyfile`] and
     /// [`crate::SyncService::switched_on_keyfile`]. For a re-key, first the
-    /// key provider's key for the vault, the old epoch's: the move must be
-    /// proven under it before the client changes its copy to the new key.
+    /// key provider's key for the vault: the old epoch's, which the move
+    /// must be proven under before the client changes its copy to the new
+    /// key, or the new epoch's, where the client changed it already.
     pub(super) fn sealed_keyfile(&mut self, request: TakeUpRequest, reply: Reply<KeyfileKey>) {
         if request.take_up == TakeUp::SwitchOn {
             return self.open_sealed_keyfile(&request, None, reply);
@@ -114,11 +115,11 @@ impl<B: TransportBinder> Actor<B> {
         let keys = self.keyfile_keys();
         tokio::spawn(async move {
             match keys.of(&request.vault).await {
-                Ok(Some(old_key)) => Self::send(
+                Ok(Some(held_key)) => Self::send(
                     &me,
                     Input::SealedKeyfileFrom {
                         request: Box::new(request),
-                        old_key,
+                        held_key,
                         reply,
                     },
                 ),
@@ -135,11 +136,12 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// The keyfile's key sealed to this device for the vault `request`
-    /// takes up, a re-key proven under `old_key` where there is one.
+    /// takes up, a re-key proven under (or already taken up with) `held_key`
+    /// where there is one.
     pub(super) fn open_sealed_keyfile(
         &mut self,
         request: &TakeUpRequest,
-        old_key: Option<&KeyfileKey>,
+        held_key: Option<&KeyfileKey>,
         reply: Reply<KeyfileKey>,
     ) {
         let opened = self
@@ -147,7 +149,7 @@ impl<B: TransportBinder> Actor<B> {
             .and_then(|()| self.read_to_take_up())
             .and_then(|read| {
                 Ok(self
-                    .secrets_to_take_up(&read, request, old_key.map(|key| &**key))?
+                    .secrets_to_take_up(&read, request, held_key.map(|key| &**key))?
                     .keyfile_key)
             });
         let _ = reply.send(opened);
@@ -230,15 +232,15 @@ impl<B: TransportBinder> Actor<B> {
     /// takes up, opened together from one record whose ticket gives write
     /// access to the epoch's document and whose keyfile key the account
     /// committed to for the epoch. A re-key's move must be proven under
-    /// `old_key` where it is given ([`Self::rekey_in`]).
+    /// `held_key` where it is given ([`Self::rekey_in`]).
     fn secrets_to_take_up(
         &self,
         read: &FleetRead,
         request: &TakeUpRequest,
-        old_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
+        held_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
     ) -> Result<OpenedSecrets, VerbError> {
         let vault = match request.take_up {
-            TakeUp::Rekey => self.rekey_in(read, &request.vault, old_key)?,
+            TakeUp::Rekey => self.rekey_in(read, &request.vault, held_key)?,
             TakeUp::SwitchOn => self.switched_on_in(read, &request.vault)?,
         };
         self.sealed_secrets(read, vault, &request.vault_key, request.take_up.refused())

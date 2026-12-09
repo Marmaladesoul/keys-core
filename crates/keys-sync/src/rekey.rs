@@ -35,11 +35,15 @@
 //!
 //! Whoever holds the account identity key can sign an epoch, so the epoch
 //! alone doesn't say a holder of the vault moved it. The device that
-//! re-keys signs the move (the vault and its new document) with the write
-//! secret of the document the vault is at, and the epoch carries that proof
-//! ([`keys_account::fleet::RekeyProof`]). A member takes a re-key only if the
-//! proof is the document it syncs the vault on: the fleet gives that
-//! document's write secret only to the vault's holders.
+//! re-keys proves the move (the vault, the document moved from, the new
+//! document, the new epoch's number and its keyfile commitment) with an
+//! HMAC under a key derived from the keyfile key of the document moved
+//! from, and the epoch carries that proof
+//! ([`keys_account::fleet::RekeyProof`]). A member takes a re-key only if it
+//! is proven from the document it syncs the vault on, under the keyfile key
+//! it holds the vault with there. The account's claim of a move, with no
+//! proof checked, is enough to stop publishing or sharing the old document,
+//! which fails safe.
 
 use std::fmt;
 use std::sync::Arc;
@@ -76,9 +80,10 @@ pub enum RekeyRefused {
     /// document its sealer hasn't carried the seal into yet.
     #[error("nothing sealed to this device at the vault's new epoch opens")]
     NotSealedHere,
-    /// The account's move of the vault carries no proof signed by the
-    /// document this device syncs it on: anyone with the account identity
-    /// key can sign an epoch, so a move is taken only on a holder's word.
+    /// The account's move of the vault isn't proven from the document this
+    /// device syncs it on, under the keyfile key it holds the vault with
+    /// there: anyone with the account identity key can sign an epoch, so a
+    /// move is taken only on a holder's word.
     /// The device that re-keys always proves its move; a move from a
     /// document this device has yet to take up a re-key to (it skipped an
     /// earlier one) is refused this way too, and the vault is paired again.

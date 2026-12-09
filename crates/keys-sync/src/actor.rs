@@ -154,11 +154,12 @@ pub(crate) enum Input<T> {
         request: Box<TakeUpRequest>,
         reply: Reply<KeyfileKey>,
     },
-    /// The key provider's keyfile key for a vault a re-key moved (the old
-    /// epoch's), which proves the move before the sealed key is given.
+    /// The key provider's keyfile key for a vault a re-key moved: the old
+    /// epoch's, which proves the move before the sealed key is given, or the
+    /// new epoch's, where the client has taken it up already.
     SealedKeyfileFrom {
         request: Box<TakeUpRequest>,
-        old_key: KeyfileKey,
+        held_key: KeyfileKey,
         reply: Reply<KeyfileKey>,
     },
     /// This device takes up a re-key, or a vault switched on for it.
@@ -1416,9 +1417,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::SealedKeyfile { request, reply } => self.sealed_keyfile(*request, reply),
             Input::SealedKeyfileFrom {
                 request,
-                old_key,
+                held_key,
                 reply,
-            } => self.open_sealed_keyfile(&request, Some(&old_key), reply),
+            } => self.open_sealed_keyfile(&request, Some(&held_key), reply),
             Input::TakeUp { request, reply } => self.take_up(*request, reply),
             Input::TakeUpKeyfile {
                 request,
@@ -3184,8 +3185,9 @@ impl<B: TransportBinder> Actor<B> {
                 _ => None,
             })
             .ok_or(VerbError::NoDoc)?;
-        // A document a re-key provably moved a vault off is shared with no
-        // one, whether or not the list names the vault by its id.
+        // A document the account says a re-key moved a vault off is shared
+        // with no one, whether or not the list names the vault by its id:
+        // the claim alone, unproven, fails safe.
         let read = self.account.as_ref().and_then(|a| a.read.as_ref());
         if read.is_some_and(|(read, _)| moved_off(&read.view, &doc.0).is_some()) {
             return Err(VerbError::MovedOn);

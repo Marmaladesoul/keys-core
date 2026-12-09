@@ -321,7 +321,11 @@ impl SyncService {
     /// that device's entries), or since this device's latest fleet write
     /// (ask again); [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::Superseded`],
-    /// [`SyncVerbError::NodeUnavailable`], [`SyncVerbError::Unsealable`],
+    /// [`SyncVerbError::NodeUnavailable`], [`SyncVerbError::Unsealable`];
+    /// [`SyncVerbError::KeyUnavailable`] (ask again) or
+    /// [`SyncVerbError::KeyFactorsUnusable`] from [`crate::SyncVaultKeys`]
+    /// for the keyfile key a re-keyed vault's move is proven under, and
+    /// [`SyncVerbError::KeyfileRequired`] if that vault opens without one;
     /// or a write's.
     pub async fn remove_device(
         &self,

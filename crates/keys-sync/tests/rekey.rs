@@ -165,6 +165,12 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     // publishes there on the account's word, and lets go of the old one.
     // Taken up, that edit is what b publishes to the new document.
     *p.b.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    // Asked again with its copy already changed (a crash before the
+    // take-up), b is given the same keyfile back.
+    let again = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
+        .await
+        .expect("opened again");
+    assert_eq!(*again, NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
         Ok(new_doc)

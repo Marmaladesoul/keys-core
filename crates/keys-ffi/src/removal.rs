@@ -757,7 +757,8 @@ impl FleetSuccession {
     /// `None`: none here for this device, or none opens.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidKeyLength`].
+    /// [`AccountFfiError::InvalidKeyLength`] if a key isn't its length, or
+    /// `account_encryption` is 1,216 bytes that aren't an X-Wing key.
     pub fn take_up_account_keys(
         &self,
         me: Arc<DeviceSyncKeys>,

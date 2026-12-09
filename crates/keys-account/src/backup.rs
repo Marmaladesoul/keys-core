@@ -109,8 +109,9 @@ pub const HEADER_BYTES: usize = MAGIC.len()
     + ENCAPPED_KEY_BYTES
     + CHUNK_SIZE_BYTES;
 /// The most account replacements a record carries: far more than an account
-/// is ever replaced, a bound on what a reader walks, and few enough that a
-/// record always fits a 2-byte length.
+/// is ever replaced (each is a Lost or Stolen), a bound on what a reader
+/// walks, and the most that keep a record within a 2-byte length now that a
+/// replacement carries an X-Wing encryption key (the assertion below).
 pub const MAX_CHAIN_LINKS: usize = 14;
 /// The longest a record's byte form can be: longer is refused as it is read.
 pub const MAX_RECORD_BYTES: usize =
