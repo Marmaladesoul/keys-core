@@ -80,7 +80,7 @@ pub struct NewFleet<'a> {
 /// user chose as its members (never read from the fleet: KNOWN-SECURITY-
 /// LIMITATIONS.md §5, "Whom to seal to"), and where the device running the
 /// removal holds the vault now (`from`), whose keyfile key proves the move
-/// ([`RekeyProof`]): the document it syncs the vault on, having taken up
+/// ([`RekeyProof`](super::RekeyProof)): the document it syncs the vault on, having taken up
 /// any earlier re-key of it first. The vault's KDBX is the caller's to
 /// re-encrypt under the new keyfile.
 pub struct RekeyedVault<'a> {
