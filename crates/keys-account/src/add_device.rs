@@ -65,6 +65,7 @@
 //! reader ([`crate::fleet::read`]).
 
 use keys_pairing::fleet_key::FLEET_KEY_STORED_BYTES;
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
 use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::keys::{ACCOUNT_STORED_BYTES, PUBLIC_KEY_BYTES};
 use keys_pairing::{
@@ -78,18 +79,22 @@ use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError, Enrolme
 use crate::fleet::record::{Reader, push_field};
 
 /// The version of both payload formats. Version 1 carried no enrolment
-/// request, version 2 no backup key; neither is read.
-pub const PAYLOAD_VERSION: u8 = 3;
+/// request, version 2 no backup key, version 3 X25519 relay and vault keys;
+/// none is read.
+pub const PAYLOAD_VERSION: u8 = 4;
 /// A bundle's byte saying whether a backup key record follows.
 const BACKUP_KEY_ABSENT: u8 = 0;
 const BACKUP_KEY_PRESENT: u8 = 1;
-/// A bundle's backup key record's length prefix.
-/// The public keys a device-keys frame carries: signing, relay, vault,
-/// author.
-const DEVICE_KEYS_FIELDS: usize = 4;
-/// Length of a device-keys frame's payload: the keys, then the request's
+/// Where a device-keys frame's fields start: the version, then the signing
+/// key, the relay and vault keys, the author id and the request's
 /// signature.
-pub const DEVICE_KEYS_BYTES: usize = 1 + DEVICE_KEYS_FIELDS * PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
+const KEYS_SIGNING_AT: usize = 1;
+const KEYS_RELAY_AT: usize = KEYS_SIGNING_AT + PUBLIC_KEY_BYTES;
+const KEYS_VAULT_AT: usize = KEYS_RELAY_AT + KEM_PUBLIC_BYTES;
+const KEYS_AUTHOR_AT: usize = KEYS_VAULT_AT + KEM_PUBLIC_BYTES;
+const KEYS_SIGNATURE_AT: usize = KEYS_AUTHOR_AT + PUBLIC_KEY_BYTES;
+/// Length of a device-keys frame's payload.
+pub const DEVICE_KEYS_BYTES: usize = KEYS_SIGNATURE_AT + SIGNATURE_BYTES;
 /// Length of a bundle's payload before the fleet ticket.
 const BUNDLE_FIXED_BYTES: usize =
     1 + ACCOUNT_STORED_BYTES + FLEET_KEY_STORED_BYTES + ENROLMENT_BYTES;
@@ -141,14 +146,14 @@ pub enum AddDeviceError {
 /// A new device's request, as the trusted device opened it from its frame,
 /// with the endpoint id the exchange ran with. There is no other way to
 /// make one, so a trusted device enrols only what a new device sent it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDevice {
     request: EnrolmentRequest,
 }
 
 impl NewDevice {
     #[must_use]
-    pub fn keys(&self) -> DevicePublicKeys {
+    pub fn keys(&self) -> &DevicePublicKeys {
         self.request.device_keys()
     }
 
@@ -166,7 +171,7 @@ impl NewDevice {
 
 /// What the new device needs to know about itself to check a bundle: its
 /// public keys, the endpoint id it paired from, and its author id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThisDevice {
     pub keys: DevicePublicKeys,
     pub endpoint_id: EndpointId,
@@ -238,10 +243,16 @@ pub fn send_device_keys(
     let keys = request.device_keys();
     let mut payload = Vec::with_capacity(DEVICE_KEYS_BYTES);
     payload.push(PAYLOAD_VERSION);
-    for field in [&keys.signing, &keys.relay, &keys.vault, author_id] {
+    for field in [
+        &keys.signing[..],
+        keys.relay.as_bytes(),
+        keys.vault.as_bytes(),
+        author_id,
+    ] {
         payload.extend_from_slice(field);
     }
     payload.extend_from_slice(&request.signature());
+    debug_assert_eq!(payload.len(), DEVICE_KEYS_BYTES);
     Ok(session.seal(FrameKind::DeviceKeys, &payload)?)
 }
 
@@ -252,7 +263,8 @@ pub fn send_device_keys(
 /// # Errors
 /// [`AddDeviceError::Session`] if the session refuses the frame (a frame of
 /// another kind included), [`AddDeviceError::Malformed`] if its payload
-/// isn't a device's keys, [`AddDeviceError::NotSignedByDevice`] if the
+/// isn't a device's keys, [`AddDeviceError::UnusableKeys`] if its relay or
+/// vault key isn't an X-Wing key, [`AddDeviceError::NotSignedByDevice`] if the
 /// request isn't the named device's over these keys, this author and the
 /// session's peer. The keys themselves are checked when they are enrolled
 /// ([`send_bundle`]). A frame refused for its payload leaves the session
@@ -264,24 +276,26 @@ pub fn open_device_keys(
     frame: &[u8],
 ) -> Result<NewDevice, AddDeviceError> {
     let payload = session.open(sender, FrameKind::DeviceKeys, frame)?;
-    let (&version, fields) = payload.split_first().ok_or(AddDeviceError::Malformed)?;
-    if version != PAYLOAD_VERSION {
+    let payload: &[u8; DEVICE_KEYS_BYTES] = payload
+        .as_slice()
+        .try_into()
+        .map_err(|_| AddDeviceError::Malformed)?;
+    if payload[0] != PAYLOAD_VERSION {
         return Err(AddDeviceError::Malformed);
     }
-    let (fields, &signature) = fields
-        .split_last_chunk::<SIGNATURE_BYTES>()
-        .ok_or(AddDeviceError::Malformed)?;
-    let (fields, []) = fields.as_chunks::<PUBLIC_KEY_BYTES>() else {
-        return Err(AddDeviceError::Malformed);
-    };
-    let &[signing, relay, vault, author_id] = fields else {
-        return Err(AddDeviceError::Malformed);
+    let field = |at: usize, len: usize| &payload[at..at + len];
+    let relay = KemPublic::from_bytes(&array(field(KEYS_RELAY_AT, KEM_PUBLIC_BYTES)));
+    let vault = KemPublic::from_bytes(&array(field(KEYS_VAULT_AT, KEM_PUBLIC_BYTES)));
+    let (Ok(relay), Ok(vault)) = (relay, vault) else {
+        return Err(AddDeviceError::UnusableKeys);
     };
     let keys = DevicePublicKeys {
-        signing,
+        signing: array(field(KEYS_SIGNING_AT, PUBLIC_KEY_BYTES)),
         relay,
         vault,
     };
+    let author_id = array(field(KEYS_AUTHOR_AT, PUBLIC_KEY_BYTES));
+    let signature = array(field(KEYS_SIGNATURE_AT, SIGNATURE_BYTES));
     let request = EnrolmentRequest::open(keys, session.peer_endpoint_id(), author_id, signature)
         .map_err(|_| AddDeviceError::NotSignedByDevice)?;
     Ok(NewDevice { request })
@@ -310,7 +324,8 @@ pub fn send_bundle(
     backup_key: Option<&BackupKeyRecord>,
     new_device: NewDevice,
 ) -> Result<(DeviceEnrolment, Vec<u8>), AddDeviceError> {
-    if new_device.endpoint_id() != session.peer_endpoint_id() {
+    let NewDevice { request } = new_device;
+    if request.endpoint_id() != session.peer_endpoint_id() {
         return Err(AddDeviceError::Session(SessionError::WrongSender));
     }
     if !is_ticket(fleet_ticket) {
@@ -319,8 +334,8 @@ pub fn send_bundle(
     if backup_key.is_some_and(|record| !record.vouches_for(account)) {
         return Err(AddDeviceError::BackupKeyNotVouched);
     }
-    let enrolment = DeviceEnrolment::sign(account, &new_device.request)
-        .map_err(|_| AddDeviceError::UnusableKeys)?;
+    let enrolment =
+        DeviceEnrolment::sign(account, &request).map_err(|_| AddDeviceError::UnusableKeys)?;
     let account_stored = account.to_stored();
     let fleet_stored = fleet_key.to_stored();
     let backup_section = backup_key_section(backup_key);
@@ -400,7 +415,7 @@ pub fn read_bundle(
                 EnrolmentError::UnusableKey => AddDeviceError::UnusableKeys,
             }
         })?;
-    if enrolment.device_keys() != this_device.keys
+    if *enrolment.device_keys() != this_device.keys
         || enrolment.endpoint_id() != this_device.endpoint_id
         || enrolment.author_id() != this_device.author_id
     {
@@ -459,3 +474,8 @@ fn is_ticket(ticket: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// A fixed-length field of a payload whose length was already checked.
+fn array<const N: usize>(field: &[u8]) -> [u8; N] {
+    field.try_into().expect("a field of a checked payload")
+}

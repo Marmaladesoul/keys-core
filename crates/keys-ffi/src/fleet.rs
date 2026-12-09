@@ -155,26 +155,32 @@ impl PairingAccountKeys {
     }
 
     /// The account's statement that epoch `epoch` of the vault `vault_id`
-    /// syncs through document `doc_id`, with no proof of a move to it: a
+    /// syncs through document `doc_id` under `keyfile` (its file contents,
+    /// in any format a vault's keyfile may take), whose key it commits to,
+    /// with no proof of a move to it: a
     /// vault's first epoch (a member takes no re-key to an epoch without
     /// one; a removal signs those). Seal it as
     /// [`FleetRecordInput::VaultEpoch`].
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`] or
-    /// [`AccountFfiError::InvalidKeyLength`].
+    /// [`AccountFfiError::InvalidKeyLength`];
+    /// [`AccountFfiError::KeyfileEmpty`], [`AccountFfiError::KeyfileUnreadable`].
     pub fn sign_vault_epoch(
         &self,
         vault_id: Vec<u8>,
         doc_id: Vec<u8>,
         epoch: u64,
+        keyfile: Vec<u8>,
     ) -> Result<Vec<u8>, AccountFfiError> {
         let id = self::vault_id(&vault_id)?;
+        let keyfile_key = crate::removal::keyfile_key(&Zeroizing::new(keyfile))?;
         Ok(FleetRecord::VaultEpoch(VaultEpoch::sign(
             &self.inner,
             &id,
             &key32(&doc_id)?,
             epoch,
+            &keyfile_key,
             None,
         ))
         .encode()?)

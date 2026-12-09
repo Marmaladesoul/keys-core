@@ -1,19 +1,10 @@
 (* Symbolic primitives for the vault secrets models.
 
-   Perfect cryptography, no lengths: X25519 as an abstract Diffie-Hellman
-   group with one equation, Ed25519 as a perfect signature, AES-256-GCM as a
-   perfect AEAD and HPKE's key schedule as one perfect KDF over everything
-   RFC 9180 feeds it. See ../README.md for what that leaves out. *)
-
-(* ─── X25519 ──────────────────────────────────────────────────────────── *)
-
-type skey.
-type G.
-const g: G.
-fun exp(G, skey): G.
-equation forall x: skey, y: skey; exp(exp(g, x), y) = exp(exp(g, y), x).
-(* What base mode puts where auth mode has the sender's DH and key. *)
-const absent: G.
+   Perfect cryptography, no lengths: X-Wing as an abstract KEM, Ed25519 as a
+   perfect signature, AES-256-GCM as a perfect AEAD, HPKE's base-mode key
+   schedule as one perfect KDF over everything RFC 9180 feeds it, and the
+   keyfile commitment as a perfect MAC. See ../README.md for what that
+   leaves out. *)
 
 (* ─── Ed25519 ─────────────────────────────────────────────────────────── *)
 
@@ -23,26 +14,103 @@ fun spk(sigkey): spkey.
 fun sign(sigkey, bitstring): bitstring.
 reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
 
-(* ─── HPKE: one KDF over the key schedule's inputs, then the AEAD ─────── *)
+(* ─── X-Wing ──────────────────────────────────────────────────────────── *)
+
+(* `kempub(k)` is the encapsulation key; an encapsulation to it with fresh
+   coins gives a ciphertext and a shared secret, and decapsulating that
+   ciphertext with `k` gives the secret back. Any other ciphertext gives
+   nothing here: ML-KEM's implicit rejection would give a secret no one
+   else can compute, under which the envelope's AEAD fails just the same.
+   Nothing here breaks it: X-Wing holds while either of its halves does,
+   and no world of this suite gives the attacker ML-KEM. *)
+type kemsk.
+type kempk.
+type kcoins.
+type kss.
+fun kempub(kemsk): kempk.
+fun encapsCt(kempk, kcoins): bitstring.
+fun encapsSs(kempk, kcoins): kss.
+reduc forall k: kemsk, r: kcoins; decaps(k, encapsCt(kempub(k), r)) = encapsSs(kempub(k), r).
+
+(* ─── HPKE base mode: one KDF over the key schedule's inputs, the AEAD ── *)
 
 type aeadkey.
-(* key = KDF(DH(eph), DH(static), enc, pkR, pkS, info) *)
-fun kdf(G, G, G, G, G, bitstring): aeadkey.
+(* key = KDF(shared secret, enc, pkR, info). No sender key: base mode. *)
+fun kdf(kss, bitstring, kempk, bitstring): aeadkey.
 fun aenc(aeadkey, bitstring, bitstring): bitstring.
 reduc forall k: aeadkey, a: bitstring, m: bitstring; adec(k, a, aenc(k, a, m)) = m.
+
+(* The envelope's leading suite byte (HPKE base, X-Wing, HKDF-SHA256,
+   AES-256-GCM), bound into the associated data. *)
+const suite2: bitstring.
+
+(* An envelope: the encapsulation, then the ciphertext. Anyone who knows
+   the recipient's key can make one. *)
+letfun hpkeSeal(recipient: kempk, info: bitstring, aad: bitstring, m: bitstring) =
+  new coins: kcoins;
+  let enc = encapsCt(recipient, coins) in
+  (enc, aenc(kdf(encapsSs(recipient, coins), enc, recipient, info), (suite2, aad), m)).
+
+letfun hpkeOpen(k: kemsk, info: bitstring, aad: bitstring, enc: bitstring, ct: bitstring) =
+  adec(kdf(decaps(k, enc), enc, kempub(k), info), (suite2, aad), ct).
 
 (* The two HPKE infos (keys-pairing vault_seal::SealedSecret). *)
 const infoTicket: bitstring.
 const infoKeyfile: bitstring.
 
+(* ─── documents and write tickets ─────────────────────────────────────── *)
+
+(* A document's id is the one-way public half of its namespace secret. A
+   write ticket is that secret and the peers to dial for the document,
+   which nothing binds. *)
+fun docOf(bitstring): bitstring.
+fun writeTicket(bitstring, bitstring): bitstring [data].
+(* The peers an honest sealer names: its own addresses, public. *)
+fun peersOf(spkey): bitstring.
+
+(* ─── the keyfile commitment ──────────────────────────────────────────── *)
+
+(* HMAC-SHA256(HKDF-SHA256(keyfile key, label), lv_cat(fields))
+   (keys-pairing vault_seal::keyfile_commitment): a perfect MAC keyed by the
+   keyfile key under a label of its own. *)
+fun kfMac(bitstring, bitstring, bitstring): bitstring.
+const labelCommit: bitstring.
+(* What the commitment covers: vault, epoch, document. *)
+fun commitFields(bitstring, bitstring, bitstring): bitstring [data].
+letfun commitment(k: bitstring, v: bitstring, e: bitstring, doc: bitstring) =
+  kfMac(k, labelCommit, commitFields(v, e, doc)).
+
 (* ─── what the account and its devices sign ───────────────────────────── *)
 
-(* Each is a statement of its own label, so none reads as another. *)
-fun enrolment(spkey, G, G): bitstring [data].
-fun epochOf(bitstring, bitstring, bitstring): bitstring [data].
+(* Each is a statement of its own label, so none reads as another. An
+   enrolment: the device's id (its signing key), relay key and vault key. *)
+fun enrolment(spkey, kempk, kempk): bitstring [data].
+(* A vault epoch: vault, document, epoch, the commitment to its keyfile
+   key. *)
+fun epochOf(bitstring, bitstring, bitstring, bitstring): bitstring [data].
 (* vault, document, member, epoch, then the two envelopes. *)
-fun secretsRecord(bitstring, bitstring, spkey, bitstring, G, bitstring, G, bitstring): bitstring [data].
+fun secretsRecord(bitstring, bitstring, spkey, bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 (* The associated data an envelope binds: vault, document, epoch, sealer,
    member. *)
 fun boundTo(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
 const nothingBound: bitstring.
+
+(* ─── the classical break ─────────────────────────────────────────────── *)
+
+(* `classicalBreak` stands for discrete logarithms in the curve groups
+   becoming computable. A world says whether the attacker holds it, and
+   from when, by publishing it or not. What it gives here: a document's
+   namespace secret from the document's id (iroh-docs namespaces are
+   Ed25519 keys and stay so). X-Wing's X25519 half falls too, which gives
+   nothing while ML-KEM holds.
+
+   It leaves out the account's and the devices' Ed25519 signing keys,
+   which fall to the same break until signatures are composite: these
+   worlds ask what sealing, the commitment and the move proof give, with
+   signatures taken to hold. `signatureBreak` is that other half, kept
+   apart so that a model can show what the signatures still carry. *)
+const classicalBreak: bitstring [private].
+reduc forall cap: bitstring; nsBreak(classicalBreak, docOf(cap)) = cap.
+
+const signatureBreak: bitstring [private].
+reduc forall k: sigkey; sigBreak(signatureBreak, spk(k)) = k.

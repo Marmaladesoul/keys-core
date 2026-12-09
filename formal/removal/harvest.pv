@@ -1,0 +1,21 @@
+(* Harvest: the removal, every follow and the removed device's capture
+   happen with the curves intact, and the classical break is handed over
+   afterwards (phase 2) to an attacker that recorded the fleet document.
+   secrecy.pv's queries, at that last phase.
+
+   The new fleet key, the new document's id and write capability, and the
+   re-keyed vault's keyfile key stay secret, with secrecy.pv's exception
+   and no other: they are sealed with X-Wing, and the successor's check,
+   the commitment and the move proof are MACs.
+
+   The last is expected to fail: the re-keyed vault's write capability.
+   Its document's id is in the fleet document, and the break gives the
+   namespace secret from the id. *)
+
+query k: bitstring, m: spkey; event(NewKey(k)) && attacker(k) phase 2 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(docOf(newCap)) phase 2 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newCap) phase 2 ==> event(SyncLeaked(m)).
+query attacker(newKeyfile) phase 2.
+query m: spkey; attacker(newVaultCap) phase 2 ==> event(SyncLeaked(m)).
+
+process ClassicalBrokenAfterUse | World

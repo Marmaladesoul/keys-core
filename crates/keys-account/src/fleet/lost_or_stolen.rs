@@ -218,8 +218,7 @@ pub fn plan_lost_or_stolen(
             SuccessorSecrets::seal(
                 &old.doc_id,
                 &successor,
-                by.enrolment,
-                by.vault_key,
+                &by.enrolment.device_id(),
                 member,
                 new_fleet.key,
                 new_fleet.ticket,
@@ -342,7 +341,7 @@ fn new_document(
         .filter(|enrolment| enrolment.device_id() != by_id)
         .chain([by.enrolment]);
     let account_records = enrolments
-        .map(|enrolment| FleetRecord::Enrolment(*enrolment))
+        .map(|enrolment| FleetRecord::Enrolment(enrolment.clone()))
         .chain(
             old.account_records
                 .iter()
@@ -383,8 +382,7 @@ fn new_document(
         new_doc.push(FleetRecord::SealedAccountKeys(SealedAccountKeys::seal(
             new_doc_id,
             new_keys,
-            by.enrolment,
-            by.vault_key,
+            &by.enrolment.device_id(),
             member,
         )?));
     }

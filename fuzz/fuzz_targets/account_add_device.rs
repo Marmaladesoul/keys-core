@@ -28,6 +28,7 @@ use keys_account::add_device::{
     self, AddDeviceError, DEVICE_KEYS_BYTES, NewDevice, PAYLOAD_VERSION, ThisDevice,
 };
 use keys_account::backup::BackupKeyRecord;
+use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, FrameKind, Outcome, VerifiedSession};
 use libfuzzer_sys::fuzz_target;
@@ -86,15 +87,20 @@ fn fixture() -> &'static Fixture {
             .expect("scripted random")
             .public_keys()
             .signing;
+        let mut genuine_keys = vec![PAYLOAD_VERSION];
+        for key in [
+            keys.signing.as_slice(),
+            keys.relay.as_bytes(),
+            keys.vault.as_bytes(),
+            author_id.as_slice(),
+        ] {
+            genuine_keys.extend_from_slice(key);
+        }
         let this_device = ThisDevice {
             keys,
             endpoint_id: TYPE_ENDPOINT,
             author_id,
         };
-        let mut genuine_keys = vec![PAYLOAD_VERSION];
-        for key in [keys.signing, keys.relay, keys.vault, author_id] {
-            genuine_keys.extend_from_slice(&key);
-        }
         genuine_keys.extend_from_slice(
             &EnrolmentRequest::sign(&device, TYPE_ENDPOINT, author_id).signature(),
         );
@@ -128,12 +134,19 @@ fn fixture() -> &'static Fixture {
     })
 }
 
-fn key_at(bytes: &[u8], field: usize) -> [u8; PUBLIC_KEY_BYTES] {
+/// The widths of the payload's keys, in order: signing, relay, vault,
+/// author.
+const KEY_WIDTHS: [usize; 4] = [
+    PUBLIC_KEY_BYTES,
+    KEM_PUBLIC_BYTES,
+    KEM_PUBLIC_BYTES,
+    PUBLIC_KEY_BYTES,
+];
+
+fn key_at(bytes: &[u8], field: usize) -> &[u8] {
     // After the version byte.
-    let start = 1 + field * PUBLIC_KEY_BYTES;
-    bytes[start..start + PUBLIC_KEY_BYTES]
-        .try_into()
-        .expect("a key's bytes")
+    let start = 1 + KEY_WIDTHS[..field].iter().sum::<usize>();
+    &bytes[start..start + KEY_WIDTHS[field]]
 }
 
 fn device_keys_payload(fixture: &Fixture, payload: &[u8]) {
@@ -166,11 +179,11 @@ fn device_keys_payload(fixture: &Fixture, payload: &[u8]) {
         payload, fixture.genuine_keys,
         "a device's keys opened without its signature"
     );
-    let keys = new_device.keys();
-    assert_eq!(keys.signing, key_at(payload, 0));
-    assert_eq!(keys.relay, key_at(payload, 1));
-    assert_eq!(keys.vault, key_at(payload, 2));
-    assert_eq!(new_device.author_id(), key_at(payload, 3));
+    let keys = new_device.keys().clone();
+    assert_eq!(keys.signing.as_slice(), key_at(payload, 0));
+    assert_eq!(keys.relay.as_bytes().as_slice(), key_at(payload, 1));
+    assert_eq!(keys.vault.as_bytes().as_slice(), key_at(payload, 2));
+    assert_eq!(new_device.author_id().as_slice(), key_at(payload, 3));
     assert_eq!(new_device.endpoint_id(), TYPE_ENDPOINT);
     let this_device = ThisDevice {
         keys,

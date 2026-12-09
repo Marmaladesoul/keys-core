@@ -8,10 +8,12 @@
    document it leaves, the new fleet epoch and a check naming the new
    document under the new key;
    and seals the new key and the new document's write ticket to each
-   remaining device's relay key, from the remover's vault key, binding the
-   old document, the epoch, the check, the sealer and the member. It
-   re-keys the vault: a new document and keyfile, sealed to each remaining
-   device. Any number of remaining devices, honest, and any number whose
+   remaining device's relay key, binding the old document, the epoch, the
+   check, the sealer and the member. It re-keys the vault: a new document
+   and keyfile key, sealed to each remaining device, under an epoch the
+   account signs with its commitment to the new keyfile key and the move's
+   proof, a MAC under the old keyfile key. Every envelope is HPKE base mode,
+   which names no sender: the sealer is whoever signed the record. Any number of remaining devices, honest, and any number whose
    sync keys leaked but whose vault key didn't (a device taken after its
    first unlock: its signing and relay keys work while it is locked, its
    vault key is behind the app's unlock), which go on as honest devices do.
@@ -30,8 +32,8 @@
    sealer is a current
    device (enrolled and not tombstoned), the sealer's signature, that the
    record is for it and for that successor, opens the key and ticket with
-   its relay key as from the sealer's vault key, and takes them only if the
-   successor's check names them. The network is transport-fleet.pvl's.
+   its relay key, and takes them only if the successor's check names
+   them. The network is transport-fleet.pvl's.
 
    Every enrolment travels as its fields, the device's own signature over
    them (its enrolment request) and the account identity key's over both.
@@ -59,7 +61,7 @@ free newKeyfile: bitstring [private].
 const epoch1: bitstring.
 const vaultEpoch2: bitstring.
 
-table survivor(spkey, sigkey, skey, skey).
+table survivor(spkey, sigkey, kemsk, kemsk).
 table current(spkey).
 
 event SyncLeaked(spkey).
@@ -75,21 +77,17 @@ letfun enrolled(account: sigkey, device: sigkey, cert: bitstring) =
   let deviceSig = sign(device, cert) in
   (cert, deviceSig, sign(account, (cert, deviceSig))).
 
-letfun sealed(sender: skey, recipient: G, info: bitstring, aad: bitstring, m: bitstring) =
-  new ephemeral: skey;
-  (exp(g, ephemeral), aenc(sealKey(ephemeral, sender, recipient, info), aad, m)).
-
 let Survivor =
-  new sk: sigkey; new rk: skey; new vk: skey;
-  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  new sk: sigkey; new rk: kemsk; new vk: kemsk;
+  let cert = enrolment(spk(sk), kempub(rk), kempub(vk)) in
   out(net, enrolled(ska, sk, cert));
   insert survivor(spk(sk), sk, rk, vk);
   insert current(spk(sk)).
 
 let SyncLeakedSurvivor =
-  new sk: sigkey; new rk: skey; new vk: skey;
+  new sk: sigkey; new rk: kemsk; new vk: kemsk;
   event SyncLeaked(spk(sk));
-  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  let cert = enrolment(spk(sk), kempub(rk), kempub(vk)) in
   out(net, enrolled(ska, sk, cert));
   insert survivor(spk(sk), sk, rk, vk);
   insert current(spk(sk));
@@ -99,21 +97,21 @@ let SyncLeakedSurvivor =
    its key and ticket for the new document, in the old one, and the
    re-keyed vault's secrets, sealed to the keys of an enrolment of `m` read
    off the network. *)
-let SealFor(skS: sigkey, vkS: skey, newKey: bitstring, newTicket: bitstring, check: bitstring) =
+let SealFor(skS: sigkey, newKey: bitstring, newTicket: bitstring, check: bitstring) =
   get survivor(m, msk, mrk, mvk) in
   in(net, (cert: bitstring, deviceSig: bitstring, accountSig: bitstring));
   if verify(spk(ska), (cert, deviceSig), accountSig) then
   let enrolment(=m, relay, vault) = cert in
   if deviceSigned(m, cert, deviceSig) then
   let aad = successorAad(docOf(oldCap), epoch1, check, spk(skS), m) in
-  let (enc: G, ct: bitstring) =
-    sealed(vkS, relay, infoSuccessor, aad, keyAndTicket(newKey, newTicket)) in
+  let (enc: bitstring, ct: bitstring) =
+    hpkeSeal(relay, infoSuccessor, aad, keyAndTicket(newKey, newTicket)) in
   let record = successorRecord(epoch1, check, m, enc, ct) in
   out(net, (record, sign(skS, record)));
   let vaultAad = vaultBound(vaultId, docOf(newVaultCap), vaultEpoch2, spk(skS), m) in
-  let (encT: G, ctT: bitstring) =
-    sealed(vkS, relay, infoTicket, vaultAad, writeTicket(newVaultCap)) in
-  let (encK: G, ctK: bitstring) = sealed(vkS, vault, infoKeyfile, vaultAad, newKeyfile) in
+  let (encT: bitstring, ctT: bitstring) =
+    hpkeSeal(relay, infoTicket, vaultAad, writeTicket(newVaultCap)) in
+  let (encK: bitstring, ctK: bitstring) = hpkeSeal(vault, infoKeyfile, vaultAad, newKeyfile) in
   out(net, (encT, ctT, encK, ctK)).
 
 let Follow =
@@ -129,8 +127,7 @@ let Follow =
   if verify(sealer, record, recordSig) then
   let successorRecord(=e, =check, =me, enc, ct) = record in
   let keyAndTicket(k, t) =
-    adec(openKey(mrk, sealerVault, enc, infoSuccessor),
-         successorAad(docOf(oldCap), e, check, sealer, me), ct) in
+    hpkeOpen(mrk, infoSuccessor, successorAad(docOf(oldCap), e, check, sealer, me), enc, ct) in
   let writeTicket(cap) = t in
   if names(k, docOf(cap), check) then
   event Followed(me, e, k, t).
@@ -151,10 +148,10 @@ let World =
   (* The re-keyed vault's new document is named in the fleet document (its
      vault epoch), so its id is public too. *)
   out(net, docOf(newVaultCap));
-  new skS: sigkey; new rkS: skey; new vkS: skey;
-  new skR: sigkey; new rkR: skey; new vkR: skey;
-  let certS = enrolment(spk(skS), exp(g, rkS), exp(g, vkS)) in
-  let certR = enrolment(spk(skR), exp(g, rkR), exp(g, vkR)) in
+  new skS: sigkey; new rkS: kemsk; new vkS: kemsk;
+  new skR: sigkey; new rkR: kemsk; new vkR: kemsk;
+  let certS = enrolment(spk(skS), kempub(rkS), kempub(vkS)) in
+  let certR = enrolment(spk(skR), kempub(rkR), kempub(vkR)) in
   out(net, enrolled(ska, skS, certS));
   out(net, enrolled(ska, skR, certR));
   insert current(spk(skS));
@@ -168,9 +165,19 @@ let World =
   event Moved(epoch1, newKey, newTicket);
   let succ = successor(docOf(oldCap), epoch1, check) in
   out(net, (succ, sign(ska, succ)));
+  (* The re-keyed vault's epoch, as the fleet document shows it: the
+     commitment to the new keyfile key and the move's proof under the old
+     one. *)
+  let vaultEpoch =
+    movedEpoch(vaultId, docOf(newVaultCap), vaultEpoch2,
+               commitment(newKeyfile, vaultId, vaultEpoch2, docOf(newVaultCap)),
+               docOf(oldVaultCap),
+               moveProof(oldKeyfile, oldVaultCap, vaultId, docOf(newVaultCap), vaultEpoch2,
+                         commitment(newKeyfile, vaultId, vaultEpoch2, docOf(newVaultCap)))) in
+  out(net, (vaultEpoch, sign(ska, vaultEpoch)));
   ( (!Survivor)
   | (!SyncLeakedSurvivor)
-  | (!SealFor(skS, vkS, newKey, newTicket, check))
+  | (!SealFor(skS, newKey, newTicket, check))
   | (!Follow)
   | (phase 1; !Follow)
   | (!(get survivor(me, msk, mrk, mvk) in SeeRemoved(me)))
@@ -194,8 +201,8 @@ let World =
    The recovery key is private: no device holds it, the user enters its
    code. The replacement makes new account keys under it, signs the
    replacement with it (the old document, the new fleet epoch, the check
-   naming the new document under the new key, the new identity and the
-   remover's enrolment) and seals the new fleet key and ticket to each
+   naming the new document under the new key, the new identity and
+   encryption keys and the remover's enrolment) and seals the new fleet key and ticket to each
    remaining device as Remove Device does. In the new document, whose
    records count under the new identity, it enrols itself again and seals
    the new account keys to each remaining device's vault key, binding the
@@ -211,54 +218,55 @@ let World =
    user's choice and left out too: it decides who may follow, not what
    they follow to. Then, as the new identity's, it reads the sealer's
    enrolment there and takes up the account keys sealed to it if they are
-   that identity's under the recovery key it holds. *)
+   that identity's and the encryption key the replacement signed, under the
+   recovery key it holds: the envelope names no sender, so the keys count
+   only as the ones the replacement names. *)
 
 free skr: sigkey [private].
 free freshIdentity: sigkey [private].
+free freshEncryption: kemsk [private].
 
-event NewAccount(sigkey).
-event Replaced(bitstring, bitstring, bitstring, spkey).
-event FollowedReplacement(spkey, bitstring, bitstring, bitstring, spkey).
-event TookUp(spkey, sigkey).
+event NewAccount(sigkey, kemsk).
+event Replaced(bitstring, bitstring, bitstring, spkey, kempk).
+event FollowedReplacement(spkey, bitstring, bitstring, bitstring, spkey, kempk).
+event TookUp(spkey, sigkey, kemsk).
 
 (* The new account keys sealed for one remaining device, chosen by its id
    `m`, in the new document: to the vault key of an enrolment of `m` read
    off the old document, as SealFor reads it. *)
-let SealAccountFor(vkS: skey, sealer: spkey, newDoc: bitstring, newAccount: sigkey) =
+let SealAccountFor(sealer: spkey, newDoc: bitstring, newAccount: sigkey, newEncryption: kemsk) =
   get survivor(m, msk, mrk, mvk) in
   in(net, (cert: bitstring, deviceSig: bitstring, accountSig: bitstring));
   if verify(spk(ska), (cert, deviceSig), accountSig) then
   let enrolment(=m, relay, vault) = cert in
   if deviceSigned(m, cert, deviceSig) then
   let aad = accountBound(newDoc, spk(newAccount), sealer, m) in
-  let (enc: G, ct: bitstring) =
-    sealed(vkS, vault, infoAccountKeys, aad, accountKeys(newAccount, spk(skr))) in
+  let (enc: bitstring, ct: bitstring) =
+    hpkeSeal(vault, infoAccountKeys, aad, accountKeys(newAccount, newEncryption, spk(skr))) in
   out(net, (m, enc, ct)).
 
 let FollowReplacement =
   get survivor(me, msk, mrk, mvk) in
   in(net, (repl: bitstring, replSig: bitstring, record: bitstring, recordSig: bitstring));
   if verify(replacementAuthority(spk(skr), spk(ska)), repl, replSig) then
-  let replacement(=docOf(oldCap), e, check, newId, cert) = repl in
+  let replacement(=docOf(oldCap), e, check, newId, newEnc, cert) = repl in
   let enrolment(sealer, sealerRelay, sealerVault) = cert in
   if verify(sealer, record, recordSig) then
   let successorRecord(=e, =check, =me, enc, ct) = record in
   let keyAndTicket(k, t) =
-    adec(openKey(mrk, sealerVault, enc, infoSuccessor),
-         successorAad(docOf(oldCap), e, check, sealer, me), ct) in
+    hpkeOpen(mrk, infoSuccessor, successorAad(docOf(oldCap), e, check, sealer, me), enc, ct) in
   let writeTicket(cap) = t in
   if names(k, docOf(cap), check) then
-  event FollowedReplacement(me, e, k, t, newId);
-  in(net, (newCert: bitstring, newCertDeviceSig: bitstring, newCertSig: bitstring, encA: G,
-           ctA: bitstring));
+  event FollowedReplacement(me, e, k, t, newId, newEnc);
+  in(net, (newCert: bitstring, newCertDeviceSig: bitstring, newCertSig: bitstring,
+           encA: bitstring, ctA: bitstring));
   if verify(newId, (newCert, newCertDeviceSig), newCertSig) then
   let enrolment(newSealer, newSealerRelay, newSealerVault) = newCert in
   if deviceSigned(newSealer, newCert, newCertDeviceSig) then
-  let accountKeys(key, =spk(skr)) =
-    adec(openKey(mvk, newSealerVault, encA, infoAccountKeys),
-         accountBound(docOf(cap), newId, newSealer, me), ctA) in
-  if spk(key) = newId then
-  event TookUp(me, key).
+  let accountKeys(key, encKey, =spk(skr)) =
+    hpkeOpen(mvk, infoAccountKeys, accountBound(docOf(cap), newId, newSealer, me), encA, ctA) in
+  if spk(key) = newId && kempub(encKey) = newEnc then
+  event TookUp(me, key, encKey).
 
 let LostWorld =
   out(net, spk(skr));
@@ -266,130 +274,238 @@ let LostWorld =
   out(net, docOf(newVaultCap));
   (* Everything the lost device held, the account identity key with it. *)
   out(net, (ska, oldKey, writeTicket(oldCap), writeTicket(oldVaultCap), oldKeyfile));
-  new skS: sigkey; new rkS: skey; new vkS: skey;
-  let certS = enrolment(spk(skS), exp(g, rkS), exp(g, vkS)) in
+  new skS: sigkey; new rkS: kemsk; new vkS: kemsk;
+  let certS = enrolment(spk(skS), kempub(rkS), kempub(vkS)) in
   let (=certS, deviceSigS: bitstring, accountSigS: bitstring) = enrolled(ska, skS, certS) in
   out(net, (certS, deviceSigS, accountSigS));
   let newAccount = freshIdentity in
-  event NewAccount(newAccount);
+  let newEncryption = freshEncryption in
+  event NewAccount(newAccount, newEncryption);
   let newKey = nextKey(oldKey, freshKey) in
   let newTicket = writeTicket(newCap) in
   let check = mac(newKey, docOf(newCap)) in
   event NewKey(newKey);
-  event Replaced(epoch1, newKey, newTicket, spk(newAccount));
-  let repl = replacement(docOf(oldCap), epoch1, check, spk(newAccount), certS) in
+  event Replaced(epoch1, newKey, newTicket, spk(newAccount), kempub(newEncryption));
+  let repl = replacement(docOf(oldCap), epoch1, check, spk(newAccount), kempub(newEncryption), certS) in
   out(net, (repl, sign(skr, repl)));
   (* Signed again by the new identity: the device's signature carries
      over. *)
   out(net, (certS, deviceSigS, sign(newAccount, (certS, deviceSigS))));
   ( (!Survivor)
   | (!SyncLeakedSurvivor)
-  | (!SealFor(skS, vkS, newKey, newTicket, check))
-  | (!SealAccountFor(vkS, spk(skS), docOf(newCap), newAccount))
+  | (!SealFor(skS, newKey, newTicket, check))
+  | (!SealAccountFor(spk(skS), docOf(newCap), newAccount, newEncryption))
   | (!FollowReplacement) ).
 
-(* ─── Taking up a re-key: the move proof ─────────────────────────────────
+(* ─── Taking up a re-key: the move proof and the commitment ──────────────
 
-   As keys-account's fleet::removal and keys-sync's take-up build it: the
-   device re-keying a vault signs, with the vault's old document's
-   namespace secret, a statement naming the vault and its new document,
-   and the account-signed epoch carries that proof and the old document's
-   id. A member syncing the vault on the old document takes the move up
-   only if the epoch names that document and its proof checks against it.
+   As keys-account's fleet::removal and keys-sync's take-up build it. The
+   device re-keying a vault makes a new document and a new keyfile key, and
+   the account-signed epoch carries the commitment to the new key, the id
+   of the document the vault moved from, and the move's proof: a MAC, under
+   the keyfile key of the epoch at that document, over the vault, that
+   document, the new document, the new epoch and the commitment. It seals the new keyfile
+   key to each member's vault key.
+
+   A member syncing the vault on the old document takes the move up in two
+   steps. First (keys-sync's `rekeyed_keyfile`), with the old keyfile key
+   it holds: the epoch must name the document it syncs as where the vault
+   moved from, the proof must check under the old key, and the new key that
+   opens for it must be the one the epoch commits to; then the client
+   changes its copy of the vault to the new key. Second (`take_up_rekey`),
+   perhaps after a crash, when the old key is gone: the epoch must still
+   claim the move from the document it syncs, and the key it now holds
+   must be the one the epoch commits to; then it joins the new document.
+
+   The proof covers the commitment, so the new keyfile key is the
+   holder's: without it, whoever signs as the account could sign the
+   holder's epoch again with a commitment to a key of its own, under the
+   holder's own proof (`binding-proofnocommit.pvl`).
+
+   The proof doesn't name the epoch the vault moved from. A document and
+   its keyfile key belong to one epoch, which this world assumes (every
+   re-key makes both fresh): the document moved from then says which epoch
+   that was, and the MAC is under that epoch's own key. The one party that
+   could replay a proof made at an epoch is one that held that epoch, and
+   it holds the key to make any proof from there itself.
+
+   Nothing here rests on who can write a document. A take-up used to count
+   on a sealed ticket coming only from someone able to write the epoch's
+   document; a write ticket is a namespace secret, which a classical break
+   gives from the document's id, so that guard is gone from the argument:
+   what a member takes up rests on the proof and the commitment alone.
 
    The attacker holds the account identity key from the start, as a current
-   device that never held the vault does, and can have any entry it likes
-   signed into the old document by a holder (an entry-signing oracle
-   stronger than iroh-docs gives anyone) and any other vault id's move
-   proven under it, but not the old document's namespace secret. The epoch is the attacker's to choose: the proof
-   doesn't name it, as each re-key makes a fresh document. It also makes
-   documents of its own, holding their namespace secrets: it can sign, as
-   the account, an epoch moving the vault to one (no holder's proof), and
-   prove moves from them. A re-key may prove its move from the old
-   document below such an epoch (keys-account's re-key from a document the
-   remover still syncs, where no remaining device holds the epoch above):
-   the remover proves from the document it syncs whatever epoch the
-   attacker signed meanwhile, and the member checks the proof against the
-   document it syncs, never against what the epoch says. In
-   phase 1 a current device that the re-key left out, which still holds
-   the old document's ticket, is the attacker's. *)
+   device that never held the vault does, and as a lost device does before
+   Lost or Stolen has run: it signs any epoch it likes, with a commitment
+   to a keyfile key of its own, and seals that key to the member (the
+   envelope names no sender; the record's signature isn't modelled here,
+   which accepts more). It can have any entry it likes signed into the old
+   document by a holder (an entry-signing oracle stronger than iroh-docs
+   gives anyone), and any other vault id's move proven under the old
+   keyfile key. The new epoch is the attacker's to choose. It also makes
+   documents of its own: it can sign, as the account, an epoch moving the
+   vault to one (no holder's proof), and prove moves from them. A re-key
+   may prove its move from the old document below such an epoch
+   (keys-account's re-key from a document the remover still syncs, where no
+   remaining device holds the epoch above): the remover proves from the
+   document it syncs whatever epoch the attacker signed meanwhile, and the
+   member checks the proof under the key of the document it syncs, never
+   against what the epoch says. In phase 1 a current device that the re-key
+   left out, which still holds the old document's ticket and keyfile key,
+   is the attacker's. *)
 
-event Rekeyed(bitstring, bitstring).
-event TookUpMove(bitstring).
+(* The member's vault key. *)
+free vkM: kemsk [private].
+
+(* vault, new document, new epoch, new keyfile key. *)
+event Rekeyed(bitstring, bitstring, bitstring, bitstring).
+event TookUpMove(bitstring, bitstring, bitstring, bitstring).
+event Joined(bitstring, bitstring, bitstring, bitstring).
 event TookUpUnproven(bitstring).
 event TookUpLate(bitstring).
 event TookUpElsewhere(bitstring).
 
-let Rekey =
-  new nextVaultCap: bitstring;
+(* The keyfile key a member changed its copy of a vault to (step one), as
+   its key provider gives it at step two. *)
+table changedTo(bitstring, bitstring).
+
+(* The associated data of a keyfile key sealed in a re-key: the sealer and
+   the member are left out with the record's signature. *)
+fun rekeyBound(bitstring, bitstring, bitstring): bitstring [data].
+
+let Rekey(v: bitstring, fromCap: bitstring, fromKey: bitstring) =
+  new nextCap: bitstring; new nextKeyfile: bitstring;
   in(net, e: bitstring);
-  let newDoc = docOf(nextVaultCap) in
-  let moveSig = nsSign(oldVaultCap, moveStatement(vaultId, newDoc)) in
-  event Rekeyed(vaultId, newDoc);
-  let ep = movedEpoch(vaultId, newDoc, e, docOf(oldVaultCap), moveSig) in
-  out(net, (ep, sign(ska, ep))).
+  let newDoc = docOf(nextCap) in
+  event Rekeyed(v, newDoc, e, nextKeyfile);
+  let ep = movedEpoch(v, newDoc, e, commitment(nextKeyfile, v, e, newDoc), docOf(fromCap),
+                      moveProof(fromKey, fromCap, v, newDoc, e, commitment(nextKeyfile, v, e, newDoc))) in
+  out(net, (ep, sign(ska, ep)));
+  out(net, hpkeSeal(kempub(vkM), infoKeyfile, rekeyBound(v, newDoc, e), nextKeyfile)).
 
 (* A document of the attacker's own. *)
 let OwnDocument =
   new cap: bitstring;
   out(net, cap).
 
-let SignEntry =
+let SignEntry(fromCap: bitstring) =
   in(net, x: bitstring);
-  out(net, nsSign(oldVaultCap, docEntry(docOf(oldVaultCap), x))).
+  out(net, nsSign(fromCap, docEntry(docOf(fromCap), x))).
 
 (* The same document's holder proving a move of any other vault id it is
-   asked to, onto any document: the proof names its vault, so it proves
-   nothing for this one. *)
-let SignOtherMove =
-  in(net, (v: bitstring, d: bitstring));
-  if v <> vaultId then
-  out(net, nsSign(oldVaultCap, moveStatement(v, d))).
+   asked to, onto any document at any epoch: the proof names its vault, so
+   it proves nothing for this one. *)
+let ProveOtherMove(v: bitstring, fromCap: bitstring, fromKey: bitstring) =
+  in(net, (other: bitstring, d: bitstring, e: bitstring, c: bitstring));
+  if other <> v then
+  out(net, moveProof(fromKey, fromCap, other, d, e, c)).
 
-let TakeUp =
+(* Step one: the move proven under the old key, the new key the one the
+   epoch commits to. *)
+let TakeUp(v: bitstring, fromDoc: bitstring, fromKey: bitstring) =
+  in(net, (ep: bitstring, epSig: bitstring, enc: bitstring, ct: bitstring));
+  if verify(spk(ska), ep, epSig) then
+  let movedEpoch(=v, newDoc, e, c, =fromDoc, tag) = ep in
+  if moveProven(fromKey, fromDoc, v, newDoc, e, c, tag) then
+  let k = hpkeOpen(vkM, infoKeyfile, rekeyBound(v, newDoc, e), enc, ct) in
+  if c = commitment(k, v, e, newDoc) then
+  event TookUpMove(v, newDoc, e, k);
+  insert changedTo(v, k).
+
+(* Step two: no old key, so only the claim and the commitment. *)
+let Join(v: bitstring, fromDoc: bitstring) =
+  get changedTo(=v, k) in
   in(net, (ep: bitstring, epSig: bitstring));
   if verify(spk(ska), ep, epSig) then
-  let movedEpoch(=vaultId, newDoc, e, =docOf(oldVaultCap), moveSig) = ep in
-  if nsVerify(docOf(oldVaultCap), moveStatement(vaultId, newDoc), moveSig) then
-  event TookUpMove(newDoc).
+  let movedEpoch(=v, newDoc, e, c, =fromDoc, tag) = ep in
+  if c = commitment(k, v, e, newDoc) then
+  event Joined(v, newDoc, e, k).
 
-(* A member that took the account's word alone, as the take-up did before
-   the proof. *)
-let TakeUpUnproven =
-  in(net, (ep: bitstring, epSig: bitstring));
+(* A member that took the account's word alone: the claim and the
+   commitment, no proof. *)
+let TakeUpUnproven(v: bitstring, fromDoc: bitstring) =
+  in(net, (ep: bitstring, epSig: bitstring, enc: bitstring, ct: bitstring));
   if verify(spk(ska), ep, epSig) then
-  let movedEpoch(=vaultId, newDoc, e, =docOf(oldVaultCap), moveSig) = ep in
+  let movedEpoch(=v, newDoc, e, c, =fromDoc, tag) = ep in
+  let k = hpkeOpen(vkM, infoKeyfile, rekeyBound(v, newDoc, e), enc, ct) in
+  if c = commitment(k, v, e, newDoc) then
   event TookUpUnproven(newDoc).
 
 (* A member still on the old document once a left-out device is the
    attacker's. *)
-let TakeUpLate =
+let TakeUpLate(v: bitstring, fromDoc: bitstring, fromKey: bitstring) =
   in(net, (ep: bitstring, epSig: bitstring));
   if verify(spk(ska), ep, epSig) then
-  let movedEpoch(=vaultId, newDoc, e, =docOf(oldVaultCap), moveSig) = ep in
-  if nsVerify(docOf(oldVaultCap), moveStatement(vaultId, newDoc), moveSig) then
+  let movedEpoch(=v, newDoc, e, c, =fromDoc, tag) = ep in
+  if moveProven(fromKey, fromDoc, v, newDoc, e, c, tag) then
   event TookUpLate(newDoc).
 
-(* A member syncing the vault on some document other than the old one: one
-   of the attacker's, as no remaining device does once the attacker's own
-   epoch moved the vault there. *)
-let TakeUpElsewhere =
-  in(net, (from: bitstring, ep: bitstring, epSig: bitstring));
-  if from <> docOf(oldVaultCap) then
+(* A member syncing the vault on some document other than the old one, with
+   that document's keyfile key: one of the attacker's, as no remaining
+   device does once the attacker's own epoch moved the vault there. *)
+let TakeUpElsewhere(v: bitstring, notFrom: bitstring) =
+  in(net, (from: bitstring, fromKey: bitstring, ep: bitstring, epSig: bitstring));
+  if from <> notFrom then
   if verify(spk(ska), ep, epSig) then
-  let movedEpoch(=vaultId, newDoc, e, =from, moveSig) = ep in
-  if nsVerify(from, moveStatement(vaultId, newDoc), moveSig) then
+  let movedEpoch(=v, newDoc, e, c, =from, tag) = ep in
+  if moveProven(fromKey, from, v, newDoc, e, c, tag) then
   event TookUpElsewhere(newDoc).
+
+(* One vault on its old document: its holders re-key it and prove what
+   they are asked, and its members take moves up. *)
+let VaultOnOld(v: bitstring, fromCap: bitstring, fromKey: bitstring) =
+  ( (!Rekey(v, fromCap, fromKey))
+  | (!SignEntry(fromCap))
+  | (!ProveOtherMove(v, fromCap, fromKey))
+  | (!TakeUp(v, docOf(fromCap), fromKey))
+  | (!Join(v, docOf(fromCap)))
+  | (!TakeUpUnproven(v, docOf(fromCap)))
+  | (!TakeUpElsewhere(v, docOf(fromCap))) ).
 
 let RekeyWorld =
   out(net, ska);
+  out(net, kempub(vkM));
   out(net, docOf(oldVaultCap));
-  ( (!Rekey)
+  ( VaultOnOld(vaultId, oldVaultCap, oldKeyfile)
   | (!OwnDocument)
-  | (!SignEntry)
-  | (!SignOtherMove)
-  | (!TakeUp)
-  | (!TakeUpUnproven)
-  | (!TakeUpElsewhere)
-  | (phase 1; !TakeUpLate)
-  | (phase 1; out(net, writeTicket(oldVaultCap))) ).
+  | (phase 1; !TakeUpLate(vaultId, docOf(oldVaultCap), oldKeyfile))
+  | (phase 1; out(net, (writeTicket(oldVaultCap), oldKeyfile))) ).
+
+(* ─── Lost or Stolen, and the vaults the lost device held ────────────────
+
+   The same take-up against a lost device: it holds the account identity
+   key, as above, and everything it held of the vaults it was a member of.
+   Two vaults, each on its old document: one the lost device never held
+   (`vaultId`), and one it did (`heldVault`), whose document's ticket and
+   keyfile key are the attacker's from the start. *)
+
+free heldVault: bitstring.
+free heldVaultCap: bitstring [private].
+free heldKeyfile: bitstring [private].
+
+let LostRekeyWorld =
+  out(net, ska);
+  out(net, kempub(vkM));
+  out(net, docOf(oldVaultCap));
+  out(net, docOf(heldVaultCap));
+  out(net, (writeTicket(heldVaultCap), heldKeyfile));
+  ( VaultOnOld(vaultId, oldVaultCap, oldKeyfile)
+  | VaultOnOld(heldVault, heldVaultCap, heldKeyfile)
+  | (!OwnDocument) ).
+
+(* ─── the worlds ──────────────────────────────────────────────────────────
+
+   Every model runs exactly one of these beside its world (run.sh checks),
+   so each says which break its results are under.
+
+   ClassicalIntact: no break. ClassicalBrokenAfterUse (harvest): the break
+   is handed over in a last phase, after the removal, every follow and the
+   removed device's capture, to an attacker that recorded everything.
+   ClassicalBroken: the attacker holds the break from the start. *)
+
+let ClassicalIntact = 0.
+
+let ClassicalBrokenAfterUse = phase 2; out(net, classicalBreak).
+
+let ClassicalBroken = out(net, classicalBreak).

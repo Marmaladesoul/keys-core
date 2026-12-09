@@ -11,20 +11,20 @@ use common::index::{
     KEYFILE_KEY, index_alone, index_named, indexed, naming, once_read, take_part_request, taken,
     with_keyfile,
 };
-use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
+use common::rekey::{MoveProof, NEW_EPOCH, NEW_KEYFILE_KEY, rekey_by};
 use common::{
     Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol, lock, made_doc,
     pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
-    EpochBinding, FleetRecord, IndexRefused, RemovalRefused, Tombstone, VaultId as FleetVaultId,
-    VaultSecrets,
+    EpochBinding, FleetRecord, IndexRefused, RemovalRefused, SealSecretsError, Tombstone,
+    VaultId as FleetVaultId, VaultSecrets,
 };
 use keys_sync::{
     AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexOutcome, IndexVault,
-    IndexVaultError, IndexedVault, LostOrStolen, PublishStatus, RekeyProofMessage, RekeyRefused,
-    RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport,
-    TransportError, Tunables, VaultId, VaultSyncWanted, VerbError,
+    IndexVaultError, IndexedVault, LostOrStolen, PublishStatus, RekeyRefused, RekeyedVault,
+    RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, Tunables, VaultId,
+    VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -41,7 +41,6 @@ fn removing_b(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
     RemoveDevice {
         removed: p.db.id().0,
         account: p.account.keys(),
-        vault_key: p.da.vault_key(),
         rekeyed: vec![RekeyedVaultInput {
             vault_id: fleet_vault,
             keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
@@ -166,6 +165,12 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     // publishes there on the account's word, and lets go of the old one.
     // Taken up, that edit is what b publishes to the new document.
     *p.b.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    // Asked again with its copy already changed (a crash before the
+    // take-up), b is given the same keyfile back.
+    let again = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
+        .await
+        .expect("opened again");
+    assert_eq!(*again, NEW_KEYFILE_KEY);
     assert_eq!(
         once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
         Ok(new_doc)
@@ -560,7 +565,7 @@ async fn the_remover_takes_up_its_rekey_and_takes_part_again_in_what_it_kept() {
     assert!(
         indexed(&p.a, rekeyed_vault)
             .expect("indexed")
-            .move_proven_from(&rekeyed_doc.0)
+            .move_proven_from(&rekeyed_doc.0, &KEYFILE_KEY)
     );
     p.a.service
         .set_desired(list(new_doc, Some(kept_vault)))
@@ -835,46 +840,35 @@ async fn a_handed_out_vault_on_a_document_a_rekey_moved_off_is_given_the_moved_i
     );
 }
 
-/// Two writers of the vault's new document seal a member different keyfile
-/// keys: the member takes neither, and says why.
+/// A keyfile key the account didn't commit to for the new epoch is never
+/// sealed: b, holding the new document's ticket, can't seal itself a key of
+/// its own, and takes up the committed one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keyfile_keys_two_sealers_of_the_new_document_disagree_on_are_refused() {
+async fn a_keyfile_key_the_epoch_doesnt_commit_to_isnt_sealed() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let (_, fleet_vault) = indexed_on_both(&p, &v).await;
     let new_doc = rekey(&p, fleet_vault, &[&p.b]).await;
-    // b, holding the new document's ticket, seals itself a key of its own.
     let node = p.a.service.node().await.expect("node");
     let ticket = node.share_ticket(new_doc).await.expect("ticket");
-    let binding = EpochBinding::from(&p.account.vault_epoch(fleet_vault, new_doc, 2));
-    let own = VaultSecrets::seal(
-        &p.db.enrolment,
-        &p.db.vault_key(),
-        &binding,
-        &p.db.enrolment,
-        ticket.as_bytes(),
-        &[0x3c; 32],
-    )
-    .expect("sealed");
-    p.b.service
-        .write_fleet(FleetRecord::VaultSecrets(own))
-        .await
-        .expect("secrets");
-    until("b to read both seals", || {
-        indexed(&p.b, fleet_vault).is_some_and(|vault| {
-            vault
-                .members
-                .iter()
-                .find(|member| member.device_id == p.db.id().0)
-                .is_some_and(|member| member.sealed.len() == 2)
-        })
-    })
-    .await;
+    let epoch = p.account.moved_epoch(fleet_vault, new_doc, NEW_EPOCH, None);
     assert_eq!(
-        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
-        Err(VerbError::Rekey(RekeyRefused::SealersDisagree))
+        VaultSecrets::seal(
+            &p.db.id().0,
+            &EpochBinding::from(&epoch),
+            &epoch.keyfile_commitment(),
+            &p.db.enrolment,
+            ticket.as_bytes(),
+            &[0x3c; 32],
+        ),
+        Err(SealSecretsError::NotCommitted)
     );
+    until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
+    let opened = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
+        .await
+        .expect("opened");
+    assert_eq!(*opened, NEW_KEYFILE_KEY);
 }
 
 /// Nor does it reach the old document while the client names no account:
@@ -908,20 +902,38 @@ async fn a_rekey_its_old_document_doesnt_prove_is_refused() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
     let v = vault("v");
-    let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
 
     // c, a current device of the account that never synced the vault.
     let (_, c) = third_device(&net, &p).await;
 
-    let c_node = c.service.node().await.expect("node");
-    assert_eq!(
-        c_node
-            .prove_rekey(old_doc, RekeyProofMessage::new(&fleet_vault, &[0x5a; 32]))
-            .await,
-        Err(TransportError::DocMissing)
-    );
+    // It holds neither the old document nor its keyfile, so it can't prove
+    // the move.
     rekey_by(&c, &p, fleet_vault, &[&p.b], MoveProof::Unproven).await;
     refused_unproven(&p, &v, fleet_vault).await;
+}
+
+/// Nor is a proof that names the document the member syncs the vault on but
+/// was made without its keyfile: a device that knows the document's id and
+/// epoch, but not the keyfile, can't forge it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekey_whose_proof_is_forged_is_refused() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    rekey_by(&p.a, &p, fleet_vault, &[&p.b], MoveProof::ForgedFromIndexed).await;
+    until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
+    assert_eq!(
+        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
+        Err(VerbError::Rekey(RekeyRefused::MoveUnproven))
+    );
+    // Taking up checks only that the copy changed to the committed keyfile,
+    // which b never does without the proof.
+    assert_eq!(
+        once_read(|| p.b.service.take_up_rekey(rekeyed(&p.b, &v))).await,
+        Err(VerbError::Rekey(RekeyRefused::KeyfileNotRekeyed))
+    );
 }
 
 /// Nor is a proof by any other document taken: one the sealer holds proves
@@ -1055,8 +1067,7 @@ fn lost_or_stolen(
         account: p.account.keys(),
         new_account: Arc::clone(new_account),
         recovery: Some(p.account.recovery_secret()),
-        my_enrolment: by.device.enrolment,
-        vault_key: by.device.vault_key(),
+        my_enrolment: by.device.enrolment.clone(),
         rekeyed: rekeyed
             .into_iter()
             .map(|(vault_id, members)| RekeyedVaultInput {
@@ -1072,7 +1083,7 @@ fn lost_or_stolen(
 /// The account as a client names it after `moved`, a Lost or Stolen move.
 fn named_after(p: &Pair, moved: &FleetMove) -> AccountConfig {
     AccountConfig {
-        identity: moved.new_identity.expect("new identity"),
+        identity: moved.new_identity().expect("new identity"),
         ..config(&p.account, &moved.fleet_key, moved.doc)
     }
 }
@@ -1132,7 +1143,7 @@ async fn takes_up(peer: &Peer, v: &VaultId, fv: FleetVaultId, old_doc: DocId) {
     assert!(
         indexed(peer, fv)
             .expect("indexed")
-            .move_proven_from(&old_doc.0)
+            .move_proven_from(&old_doc.0, &KEYFILE_KEY)
     );
     let opened = once_read(|| peer.service.rekeyed_keyfile(rekeyed(peer, v)))
         .await

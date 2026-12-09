@@ -1,0 +1,19 @@
+(* Broken, for Lost or Stolen: the attacker holds the old account identity
+   key, everything the lost device held, and the classical break, from the
+   start. lost-secrecy.pv's queries, then lost-authenticity.pv's; all hold
+   as they do there. Signatures are taken to hold (see primitives.pvl): the
+   recovery key's, which everything here rests on, is to be hash-based. *)
+
+query k: bitstring, m: spkey; event(NewKey(k)) && attacker(k) ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newCap) ==> event(SyncLeaked(m)).
+query key: sigkey, enc: kemsk, m: spkey;
+  event(NewAccount(key, enc)) && attacker(key) ==> event(SyncLeaked(m)).
+query key: sigkey, enc: kemsk, m: spkey;
+  event(NewAccount(key, enc)) && attacker(enc) ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newKeyfile) ==> event(SyncLeaked(m)).
+
+query m: spkey, e: bitstring, k: bitstring, t: bitstring, i: spkey, x: kempk;
+  event(FollowedReplacement(m, e, k, t, i, x)) ==> event(Replaced(e, k, t, i, x)).
+query m: spkey, key: sigkey, enc: kemsk; event(TookUp(m, key, enc)) ==> event(NewAccount(key, enc)).
+
+process ClassicalBroken | LostWorld

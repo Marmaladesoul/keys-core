@@ -107,7 +107,7 @@ async fn a_device_not_yet_enrolled_runs_its_node_for_the_account() {
         .expect("account");
     assert_eq!(
         a.service
-            .write_fleet(FleetRecord::Enrolment(da.enrolment))
+            .write_fleet(FleetRecord::Enrolment(da.enrolment.clone()))
             .await,
         Err(VerbError::NotEnrolled)
     );

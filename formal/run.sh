@@ -42,6 +42,17 @@ transports_of() {
     esac
 }
 
+# The worlds of a suite, as its protocol.pvl names them: every model's
+# process must run exactly one, written `<World> |`.
+worlds_of() {
+    case "$1" in
+        pairing) echo "KemBroken|KemIntact" ;;
+        vault-secrets)
+            echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken|SignaturesBroken" ;;
+        removal) echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken" ;;
+    esac
+}
+
 # The file a run's verdict is written to. Suite, model, transport and
 # binding identify a run; a manifest may not list the same run twice.
 verdict_file() {
@@ -145,12 +156,15 @@ for suite in $SUITES; do
                     fail "$suite/$model.pv has no manifest line for the $transport transport with the $binding binding"
             done
         done
-        # A pairing model whose process publishes neither KEM world stalls
-        # every run before ISK′, and its true queries hold vacuously.
-        if [ "$suite" = pairing ]; then
-            worlds=$(grep -oE '\b(KemBroken|KemIntact) \|' "$file" | sort -u | wc -l | tr -d ' ')
-            [ "$worlds" = 1 ] || fail "$suite/$model.pv must run exactly one of KemBroken and KemIntact"
-        fi
+        # A model must say which world its results are under, and only
+        # one. A pairing model whose process publishes neither KEM world
+        # stalls every run before ISK′, and its true queries hold
+        # vacuously; a sealing model that names no world would pass as
+        # though it had been asked under a break it never ran.
+        named=$(worlds_of "$suite")
+        worlds=$(grep -oE "\\b($named) \\|" "$file" | sort -u | wc -l | tr -d ' ')
+        [ "$worlds" = 1 ] ||
+            fail "$suite/$model.pv must run exactly one of: $(echo "$named" | tr '|' ' ')"
     done
 
     sed "s|^|$suite |" "$suite_runs" >> "$runs"

@@ -873,7 +873,13 @@ async fn move_vault_unproven(
             .context("no epoch above the vault's")?,
         UnprovenEpoch::Highest => u64::MAX,
     };
-    let vault_epoch = account.sign_vault_epoch(fleet_vault, DOC_NOBODY_SYNCS.to_vec(), next)?;
+    // Nobody syncs the document, so no keyfile of any vault is moved to it.
+    let vault_epoch = account.sign_vault_epoch(
+        fleet_vault,
+        DOC_NOBODY_SYNCS.to_vec(),
+        next,
+        keys_ffi::generate_keyfile()?,
+    )?;
     service
         .write_fleet(FleetRecordInput::VaultEpoch { vault_epoch })
         .await?;

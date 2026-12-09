@@ -63,7 +63,7 @@ impl Fleet {
                 .await
                 .expect("account");
             peer.service
-                .write_fleet(FleetRecord::Enrolment(device.enrolment))
+                .write_fleet(FleetRecord::Enrolment(device.enrolment.clone()))
                 .await
                 .expect("enrolment");
             peer.service
@@ -126,7 +126,6 @@ impl Fleet {
             .remove_device(RemoveDevice {
                 removed: self.devices[target].id().0,
                 account: self.account.keys(),
-                vault_key: self.devices[by].vault_key(),
                 rekeyed: Vec::new(),
                 written_off: Vec::new(),
             })
@@ -150,8 +149,7 @@ impl Fleet {
                 account: self.account.keys(),
                 new_account: Arc::clone(new_account),
                 recovery: with_recovery.then(|| self.account.recovery_secret()),
-                my_enrolment: self.devices[by].enrolment,
-                vault_key: self.devices[by].vault_key(),
+                my_enrolment: self.devices[by].enrolment.clone(),
                 rekeyed: Vec::new(),
                 written_off: Vec::new(),
             })
@@ -161,7 +159,7 @@ impl Fleet {
     /// The account named as `moved` names it.
     fn config_of(&self, moved: &FleetMove) -> AccountConfig {
         AccountConfig {
-            identity: moved.new_identity.unwrap_or(self.account.identity()),
+            identity: moved.new_identity().unwrap_or(self.account.identity()),
             ..config(&self.account, &moved.fleet_key, moved.doc)
         }
     }
@@ -213,7 +211,7 @@ async fn a_removal_moves_the_remaining_devices_and_not_the_removed_one() {
     let moved = fleet.remove(0, 2).await.expect("removed");
     assert_eq!(moved.epoch, 1);
     assert_ne!(moved.doc, fleet.doc);
-    assert_eq!(moved.new_identity, None);
+    assert_eq!(moved.new_identity(), None);
     // Never the old key, which the removed device holds.
     assert_ne!(
         moved.fleet_key.successor_check(&moved.doc.0),
@@ -960,7 +958,14 @@ async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
             .expect("replaced");
         assert_eq!(moved.epoch, 1);
         assert_ne!(moved.doc, fleet.doc);
-        assert_eq!(moved.new_identity, Some(new_identity));
+        assert_eq!(moved.new_identity(), Some(new_identity));
+        assert_eq!(
+            moved
+                .replaced_by
+                .as_ref()
+                .map(|keys| keys.encryption.clone()),
+            Some(new_account.public_keys().encryption)
+        );
         until("the move to wait in a's status", || {
             waiting_move(a).is_some_and(|m| same_move(&m, &moved))
         })
@@ -968,7 +973,7 @@ async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
         // The kept device follows to the same document and new identity.
         until("b to follow", || {
             waiting_move(b)
-                .is_some_and(|m| same_move(&m, &moved) && m.new_identity == moved.new_identity)
+                .is_some_and(|m| same_move(&m, &moved) && m.new_identity() == moved.new_identity())
         })
         .await;
         tokio::time::sleep(SETTLE).await;
@@ -1040,7 +1045,10 @@ async fn lost_or_stolen_cut_short_finishes_on_the_same_new_document_when_asked_a
         }
     };
     assert_eq!(net.docs_made(), made + 1);
-    assert_eq!(moved.new_identity, Some(new_account.public_keys().identity));
+    assert_eq!(
+        moved.new_identity(),
+        Some(new_account.public_keys().identity)
+    );
     until("b to follow", || {
         waiting_move(b).is_some_and(|m| same_move(&m, &moved))
     })
@@ -1059,8 +1067,7 @@ async fn lost_or_stolen_under_another_devices_enrolment_is_refused() {
             account: fleet.account.keys(),
             new_account: replaced(&fleet),
             recovery: Some(fleet.account.recovery_secret()),
-            my_enrolment: fleet.devices[1].enrolment,
-            vault_key: fleet.devices[0].vault_key(),
+            my_enrolment: fleet.devices[1].enrolment.clone(),
             rekeyed: Vec::new(),
             written_off: Vec::new(),
         })
@@ -1219,7 +1226,7 @@ async fn lost_or_stolen_keeping_a_tombstoned_survivor_runs_past_a_flood() {
     // floods the listing of every other writer.
     let survivor = fleet.account.device();
     lost.service
-        .write_fleet(FleetRecord::Enrolment(survivor.enrolment))
+        .write_fleet(FleetRecord::Enrolment(survivor.enrolment.clone()))
         .await
         .expect("enrolment");
     until("a to read the survivor", || {
@@ -1264,8 +1271,7 @@ async fn lost_or_stolen_keeping_a_tombstoned_survivor_runs_past_a_flood() {
                 account: fleet.account.keys(),
                 new_account: Arc::clone(&new_account),
                 recovery: Some(fleet.account.recovery_secret()),
-                my_enrolment: fleet.devices[0].enrolment,
-                vault_key: fleet.devices[0].vault_key(),
+                my_enrolment: fleet.devices[0].enrolment.clone(),
                 rekeyed: Vec::new(),
                 written_off: Vec::new(),
             })
@@ -1335,8 +1341,7 @@ async fn lost_or_stolen_from_a_read_missing_entries_rekeys_every_vault() {
             account: fleet.account.keys(),
             new_account: Arc::clone(&new_account),
             recovery: Some(fleet.account.recovery_secret()),
-            my_enrolment: fleet.devices[0].enrolment,
-            vault_key: fleet.devices[0].vault_key(),
+            my_enrolment: fleet.devices[0].enrolment.clone(),
             rekeyed: Vec::new(),
             written_off: vec![vault],
         })
@@ -1480,8 +1485,7 @@ async fn lost_or_stolen_under_account_keys_already_replaced_is_refused() {
                 account: fleet.account.keys(),
                 new_account: replaced(&fleet),
                 recovery: with_recovery.then(|| fleet.account.recovery_secret()),
-                my_enrolment: fleet.devices[1].enrolment,
-                vault_key: fleet.devices[1].vault_key(),
+                my_enrolment: fleet.devices[1].enrolment.clone(),
                 rekeyed: Vec::new(),
                 written_off: Vec::new(),
             })
@@ -1558,7 +1562,6 @@ async fn a_cut_short_removal_writing_off_other_vaults_is_another_move() {
         .remove_device(RemoveDevice {
             removed: fleet.devices[2].id().0,
             account: fleet.account.keys(),
-            vault_key: fleet.devices[0].vault_key(),
             rekeyed: Vec::new(),
             written_off: vec![written_off],
         })
@@ -1725,7 +1728,7 @@ async fn join_unread(net: &FakeNet, fleet: &Fleet) -> Arc<Device> {
         .expect("account");
     net.stall_fetches_by(device.author);
     peer.service
-        .write_fleet(FleetRecord::Enrolment(device.enrolment))
+        .write_fleet(FleetRecord::Enrolment(device.enrolment.clone()))
         .await
         .expect("enrolment");
     device
@@ -1762,8 +1765,7 @@ async fn lost_or_stolen_keeping_a_device_whose_enrolment_it_never_read_is_refuse
             account: fleet.account.keys(),
             new_account,
             recovery: Some(fleet.account.recovery_secret()),
-            my_enrolment: fleet.devices[0].enrolment,
-            vault_key: fleet.devices[0].vault_key(),
+            my_enrolment: fleet.devices[0].enrolment.clone(),
             rekeyed: Vec::new(),
             written_off: Vec::new(),
         })
@@ -1788,7 +1790,7 @@ async fn lost_or_stolen_runs_past_a_device_the_old_identity_key_enrolled() {
     let extra = fleet.account.device();
     fleet.peers[1]
         .service
-        .write_fleet(FleetRecord::Enrolment(extra.enrolment))
+        .write_fleet(FleetRecord::Enrolment(extra.enrolment.clone()))
         .await
         .expect("enrolment");
     until("a to read the extra device", || {
@@ -1829,7 +1831,7 @@ async fn a_follower_of_a_recovery_signed_replacement_isnt_held_by_a_device_enrol
     // author what nobody serves.
     let extra = fleet.account.device();
     c.service
-        .write_fleet(FleetRecord::Enrolment(extra.enrolment))
+        .write_fleet(FleetRecord::Enrolment(extra.enrolment.clone()))
         .await
         .expect("enrolment");
     net.stall_fetches_by(extra.author);

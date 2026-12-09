@@ -185,10 +185,6 @@ pub enum TakeUpRefused {
     /// a ticket for the epoch's document with a keyfile key beside it.
     #[error("nothing sealed to this device at the vault's epoch opens")]
     NotSealedHere,
-    /// Two of the epoch's sealers sealed this device different keyfile
-    /// keys, so neither is taken.
-    #[error("the epoch's sealers sealed this device different keyfile keys")]
-    SealersDisagree,
     /// The key provider doesn't give the sealed keyfile's key for the vault
     /// yet: change the vault to the keyfile
     /// [`crate::SyncService::switched_on_keyfile`] gives, and give that to

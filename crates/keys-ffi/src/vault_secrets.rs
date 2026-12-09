@@ -37,9 +37,9 @@ impl From<SealSecretsError> for AccountFfiError {
     fn from(error: SealSecretsError) -> Self {
         match error {
             SealSecretsError::Ticket => Self::VaultTicketInvalid,
-            SealSecretsError::SealerKey => Self::SealerVaultKeyMismatch,
-            SealSecretsError::Seal(VaultSealError::UnusableKey) => Self::EnrolmentUnusableKey,
+            SealSecretsError::NotCommitted => Self::KeyfileNotCommitted,
             SealSecretsError::Seal(VaultSealError::Random) => Self::Random,
+            SealSecretsError::Seal(VaultSealError::Seal) => Self::SealFailed,
         }
     }
 }
@@ -78,10 +78,11 @@ impl FleetVaultSecrets {
 #[uniffi::export]
 impl FleetVaultSecrets {
     /// Vault `vault_id`'s secrets at its current epoch, as this read has it,
-    /// sealed by this device (`sealer`, its device id, with vault key
-    /// `sealer_key`) for `member` (a current device's id): the vault
-    /// document's write `ticket` and the key of the vault's `keyfile` (its
-    /// file contents, in any format a vault's keyfile may take). Write the
+    /// sealed by this device (`sealer`, its device id) for `member` (a
+    /// current device's id): the vault document's write `ticket` and the key
+    /// of the vault's `keyfile` (its file contents, in any format a vault's
+    /// keyfile may take), which must be the key the account committed to for
+    /// the epoch. Write the
     /// result as [`crate::fleet::FleetRecordInput::VaultSecrets`], from this
     /// device: it opens only as written by `sealer`, so a `sealer` other
     /// than the writing device gives a record that never opens. It replaces this
@@ -99,8 +100,8 @@ impl FleetVaultSecrets {
     /// [`AccountFfiError::InvalidKeyLength`];
     /// [`AccountFfiError::VaultUnknown`], [`AccountFfiError::DeviceUnknown`]
     /// if the vault, the sealer or the member isn't in this read;
-    /// [`AccountFfiError::SealerVaultKeyMismatch`] if `sealer_key` isn't
-    /// `sealer`'s enrolled vault key;
+    /// [`AccountFfiError::KeyfileNotCommitted`] if `keyfile` isn't the
+    /// epoch's committed keyfile;
     /// [`AccountFfiError::VaultTicketInvalid`] for a ticket that isn't a
     /// write ticket for the epoch's document, or is too long to seal;
     /// [`AccountFfiError::KeyfileEmpty`], [`AccountFfiError::KeyfileUnreadable`];
@@ -110,7 +111,6 @@ impl FleetVaultSecrets {
         vault_id: Vec<u8>,
         member: Vec<u8>,
         sealer: Vec<u8>,
-        sealer_key: Arc<DeviceVaultKey>,
         ticket: Vec<u8>,
         keyfile: Vec<u8>,
     ) -> Result<Vec<u8>, AccountFfiError> {
@@ -129,9 +129,9 @@ impl FleetVaultSecrets {
             keepass_core::keyfile_hash(&keyfile).map_err(|_| AccountFfiError::KeyfileUnreadable)?,
         );
         let secrets = VaultSecrets::seal(
-            &sealer.enrolment,
-            sealer_key.inner(),
+            &sealer.enrolment.device_id(),
             &vault.binding(),
+            &vault.keyfile_commitment,
             &member.enrolment,
             &ticket,
             &keyfile_key,
@@ -177,8 +177,7 @@ impl FleetVaultSecrets {
     /// [`AccountFfiError::InvalidVaultIdLength`], [`AccountFfiError::VaultUnknown`];
     /// [`AccountFfiError::VaultSecretsNotOpened`] if no current device's
     /// record of the vault's secrets at its current epoch opens for this
-    /// device: it isn't a member; [`AccountFfiError::VaultSealersDisagree`]
-    /// if two open and differ.
+    /// device: it isn't a member.
     pub fn open_keyfile_key(
         &self,
         vault_id: Vec<u8>,
@@ -192,10 +191,7 @@ impl FleetVaultSecrets {
                 &me.inner.signing_public_key(),
                 my_key.inner(),
             )
-            .map_err(|refused| match refused {
-                KeyfileKeyRefused::NothingOpens => AccountFfiError::VaultSecretsNotOpened,
-                KeyfileKeyRefused::SealersDisagree => AccountFfiError::VaultSealersDisagree,
-            })?;
+            .map_err(|KeyfileKeyRefused::NothingOpens| AccountFfiError::VaultSecretsNotOpened)?;
         Ok(key.to_vec())
     }
 }

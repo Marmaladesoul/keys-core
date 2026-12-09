@@ -1,11 +1,12 @@
 (* Lost or Stolen, against an attacker holding the old account identity key
    and everything the lost device held from the start: a remaining device
    follows a replacement only to the new document and key the recovery
-   code's replacement made, and to the identity it signed, and takes up
-   only that identity's account keys. *)
+   code's replacement made, and to the identity and encryption keys it
+   signed, and takes up only those account keys: the envelope they come in
+   names no sender, so they count only as the keys the replacement names. *)
 
-query m: spkey, e: bitstring, k: bitstring, t: bitstring, i: spkey;
-  event(FollowedReplacement(m, e, k, t, i)) ==> event(Replaced(e, k, t, i)).
-query m: spkey, key: sigkey; event(TookUp(m, key)) ==> event(NewAccount(key)).
+query m: spkey, e: bitstring, k: bitstring, t: bitstring, i: spkey, x: kempk;
+  event(FollowedReplacement(m, e, k, t, i, x)) ==> event(Replaced(e, k, t, i, x)).
+query m: spkey, key: sigkey, enc: kemsk; event(TookUp(m, key, enc)) ==> event(NewAccount(key, enc)).
 
-process LostWorld
+process ClassicalIntact | LostWorld

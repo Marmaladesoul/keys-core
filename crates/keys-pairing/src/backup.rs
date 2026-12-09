@@ -53,7 +53,22 @@ use crate::keys::{
 };
 use crate::random::OneBlock;
 use crate::secret::Secret;
-use crate::vault_seal::{EPHEMERAL_IKM_BYTES, EncappedKey, Kem, private_key, public_key};
+
+/// The backup's suite-1 KEM: DHKEM(X25519, HKDF-SHA256).
+type Kem = hpke::kem::X25519HkdfSha256;
+type PrivateKey = <Kem as hpke::Kem>::PrivateKey;
+type PublicKey = <Kem as hpke::Kem>::PublicKey;
+type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
+/// What the KEM draws for an ephemeral key: one X25519 secret's worth.
+const EPHEMERAL_IKM_BYTES: usize = 32;
+
+fn private_key(secret: &X25519Secret) -> PrivateKey {
+    PrivateKey::from_bytes(secret.as_bytes()).expect("32 bytes are an X25519 private key")
+}
+
+fn public_key(key: &[u8; PUBLIC_KEY_BYTES]) -> PublicKey {
+    PublicKey::from_bytes(key).expect("32 bytes are an X25519 public key")
+}
 
 /// HKDF's salt for the backup private key. Distinct from every other label
 /// in the crate.

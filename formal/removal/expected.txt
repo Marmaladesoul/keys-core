@@ -3,19 +3,29 @@
 # One line per ProVerif run: a model (removal/<model>.pv), the transport
 # library and the binding library it is loaded with, extra options, then the
 # result expected of each query in file order: `true`, or `false` for a
-# query that is meant to fail (a sanity check or an attack witness).
+# query that is meant to fail (a sanity check or an attack witness). Nothing
+# here expects `unproved`.
 #
 # transport: `fleet`, the fleet document, which the attacker reads and
 # writes.
 #
-# binding: `current` is the removal as built (HPKE auth mode; the old
-# document, epoch, check, sealer and member as associated data; the follower
-# checks the successor names what opened; a fresh fleet key). The weakened
-# ones: `ratchet` derives the new fleet key from the old one; `base` drops
-# the sender's key (HPKE base mode); `nocheck` drops the follower's check;
-# `oldkey` is Lost or Stolen without the recovery code: the replacement
-# counts under the old account key; `noself` counts an enrolment on the
-# account's signature alone, without the device's.
+# binding: `current` is the removal as built (HPKE base mode with X-Wing;
+# the old document, epoch, check, sealer and member as associated data; the
+# follower checks the successor names what opened; a fresh fleet key; a
+# vault's move proven by a MAC under the keyfile key of the epoch it moved
+# from, covering the new epoch's keyfile commitment). The weakened ones:
+# `ratchet` derives the new fleet key from the old one; `nocheck` drops the
+# follower's check; `oldkey` is Lost or Stolen without the recovery code:
+# the replacement counts under the old account key; `noself` counts an
+# enrolment on the account's signature alone, without the device's;
+# `nsproof` proves a vault's move with a signature under the old document's
+# namespace secret, as it once was; `proofnocommit` leaves the commitment
+# out of the move proof.
+#
+# Each model runs one world, which its last line names: no break, the
+# classical break after everything (harvest, lost-harvest), or the
+# classical break from the start (broken, lost-broken, rekey-broken,
+# lost-rekey-broken). run.sh refuses a model that names none, or two.
 #
 # The lost-* models are Lost or Stolen's world: the attacker holds the old
 # account identity key and everything the lost device held from the start.
@@ -37,32 +47,37 @@ secrecy       fleet current - true true true true true
 authenticity  fleet current - true true
 witness       fleet current - false false false false
 
+# Harvest: secrecy's queries after the break. The last fails: the re-keyed
+# vault's write capability, whose document's id the fleet document shows.
+harvest       fleet current - true true true true false
+
+# Broken: secrecy's queries (the fifth fails, as in harvest), then
+# authenticity's two.
+broken        fleet current - true true true true false true true
+
 # A fleet key ratcheted from the old one is the removed device's: it held
 # the old key. The new document's id and ticket, sealed and checked, stay
 # secret.
 secrecy       fleet ratchet - false true true true true
 
 # The successor check is what keeps a follower on the removal's own
-# document, against a remaining device whose sync keys leaked. Without the
-# sender's key (base mode), the attacker can seal any member a key and
-# ticket of its own, but the account's check doesn't name them. Without the
-# check, auth mode isn't enough: HPKE's sender authentication doesn't hold
-# for a recipient whose own private key leaked (key-compromise
-# impersonation), so the attacker, holding that device's relay key, seals it
-# a key and ticket of its own as from any current device, and sends it to a
-# document of its own.
-authenticity  fleet base    - true true
+# document. The envelope names no sender, so anyone seals a member a key
+# and ticket of their own; the record must be signed by a current device,
+# which a remaining device whose sync keys leaked is. Without the check
+# such a device's thief sends a follower to a document of its own.
 authenticity  fleet nocheck - false true
 
-lost-secrecy       fleet current    - true true true true
+lost-secrecy       fleet current    - true true true true true
 lost-authenticity  fleet current    - true true
 lost-witness       fleet current    - false false false false
+lost-harvest       fleet current    - true true true true true
+lost-broken        fleet current    - true true true true true true true
 
 # Without the device's signature on an enrolment, the old account key alone
 # enrols a remaining device's id with keys of the attacker's, and the
 # remover seals the new fleet key, the new document's capability, the new
-# account identity and the re-keyed keyfile to them.
-lost-secrecy       fleet noself     - false false false false
+# account identity and encryption keys and the re-keyed keyfile to them.
+lost-secrecy       fleet noself     - false false false false false
 
 # What the old-key authority can't do: against a lost device holding the
 # old account key, it signs a replacement of its own, naming a document, key
@@ -72,15 +87,40 @@ lost-secrecy       fleet noself     - false false false false
 lost-authenticity  fleet oldkey     - false false
 
 # Taking up a re-key (RekeyWorld): the attacker signs as the account, as a
-# current device that never held the vault does. The epoch's proof, signed
-# with the vault's old document's namespace secret, is what it can't make.
-# Without the proof check a member takes up the attacker's move; once a
-# current device the re-key left out (still holding the old document's
-# ticket) is the attacker's, it proves a move of its own to a member still
-# on the old document. The attacker also makes documents of its own, moves
-# the vault to one with the account's signature alone, and proves moves
-# from them: a member on the old document still takes up only its holder's
-# move, which is why a re-key may prove its move from the old document
-# below such an epoch. The last witness shows those documents are real.
-rekey-authenticity  fleet current - true
-rekey-witness       fleet current - false false false false
+# current device that never held the vault does, and seals a member
+# keyfile keys of its own. The epoch's proof, a MAC under the old keyfile
+# key over the move and the new commitment, is what it can't make. Without
+# the proof check a member takes up the attacker's move; once a current
+# device the re-key left out (still holding the old keyfile key) is the
+# attacker's, it proves a move of its own to a member still on the old
+# document. The attacker also makes documents of its own, moves the vault
+# to one with the account's signature alone, and proves moves from them: a
+# member on the old document still takes up only its holder's move, which
+# is why a re-key may prove its move from the old document below such an
+# epoch. The last witness shows those documents are real.
+rekey-authenticity  fleet current - true true true
+rekey-witness       fleet current - false false false false false
+
+# The same under the classical break, which gives the old document's
+# namespace secret from its id; and Lost or Stolen's own: a vault the lost
+# device never held moves only on a holder's proof, to the holder's key,
+# and one it did hold it moves itself (the third, owed).
+rekey-broken        fleet current - true true true
+lost-rekey-broken   fleet current - true true false
+
+# The proof as a signature under the old document's namespace secret
+# holds only while the curve does: under the break the attacker, signing
+# as the account, proves a move of its own, of any vault, held or not.
+rekey-authenticity  fleet nsproof - true true true
+rekey-broken        fleet nsproof - false false false
+lost-rekey-broken   fleet nsproof - false false false
+
+# A proof that leaves the new epoch's keyfile commitment out still ties a
+# move to its holder's document and epoch (the first), but not to its
+# keyfile key: whoever signs as the account signs the holder's epoch again
+# with a commitment to a key of its own, under the holder's own proof,
+# seals a member that key, and the member changes its copy to it (the
+# second), then joins wherever an epoch committing to that key says (the
+# third). No break is needed.
+rekey-authenticity  fleet proofnocommit - true false false
+rekey-broken        fleet proofnocommit - true false false

@@ -53,15 +53,12 @@ pub enum SyncRekeyRefused {
     /// document its sealer hasn't carried the seal into yet (ask again once
     /// the account has changed).
     NotSealedHere,
-    /// The account's move of the vault carries no proof signed by the
-    /// document this device syncs it on, as the device that re-keys always
-    /// gives: the re-key isn't taken, and the vault stays moved on. A device
+    /// The account's move of the vault isn't proven from the document this
+    /// device syncs it on, under the keyfile key the vault opens with here,
+    /// as the device that re-keys always proves it: the re-key isn't taken, and the vault stays moved on. A device
     /// that skipped an earlier re-key of the vault is refused this way too;
     /// the user pairs the vault there again.
     MoveUnproven,
-    /// Two of the new epoch's sealers sealed this device different keyfile
-    /// keys, so neither is taken.
-    SealersDisagree,
     /// The key store doesn't give the new keyfile for the vault yet: change
     /// the vault to the keyfile [`SyncService::rekeyed_keyfile`] gives, and
     /// store it, first.
@@ -75,7 +72,6 @@ impl From<ks::RekeyRefused> for SyncVerbError {
             ks::RekeyRefused::NotMovedOn => R::NotMovedOn,
             ks::RekeyRefused::NotSealedHere => R::NotSealedHere,
             ks::RekeyRefused::MoveUnproven => R::MoveUnproven,
-            ks::RekeyRefused::SealersDisagree => R::SealersDisagree,
             ks::RekeyRefused::KeyfileNotRekeyed => R::KeyfileNotRekeyed,
         };
         Self::RekeyRefused { reason }
@@ -97,7 +93,10 @@ impl SyncService {
     /// [`SyncVerbError::FleetUnread`] (ask again);
     /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`] (also if this device isn't a current
-    /// device), [`SyncVerbError::NodeUnavailable`].
+    /// device), [`SyncVerbError::NodeUnavailable`];
+    /// [`SyncVerbError::KeyUnavailable`] (ask again) or
+    /// [`SyncVerbError::KeyFactorsUnusable`] from [`crate::SyncVaultKeys`]
+    /// for the key the move is proven under.
     pub async fn rekeyed_keyfile(
         &self,
         vault_id: String,

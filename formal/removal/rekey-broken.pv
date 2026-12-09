@@ -1,0 +1,14 @@
+(* rekey-authenticity.pv's three queries with the classical break in the
+   attacker's hands from the start: it has the old document's namespace
+   secret from the document's id, which the fleet document shows. The MAC
+   proof is under the old keyfile key, which the break doesn't give, so
+   the results are those of rekey-authenticity.pv. Under `nsproof`, the
+   proof as a signature by that namespace secret, all three fail: the
+   attacker, signing as the account, proves a move of its own. *)
+
+query d: bitstring, e: bitstring, k: bitstring, k2: bitstring;
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k2));
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k));
+  event(Joined(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k)).
+
+process ClassicalBroken | RekeyWorld

@@ -32,9 +32,12 @@ const SEQUENCE_BYTES: usize = 8;
 /// Everything in a statement but its payload: version, kind, signer,
 /// sequence, signature.
 const STATEMENT_OVERHEAD_BYTES: usize = 2 + PUBLIC_KEY_BYTES + SEQUENCE_BYTES + SIGNATURE_BYTES;
-/// The longest payload a statement carries. Statements are small records;
-/// anything bigger is content, which a statement names by hash.
-pub const MAX_PAYLOAD_BYTES: usize = 1024;
+/// The longest payload a statement carries: the longest record's byte form
+/// (an account replacement naming the most survivors), computed from each
+/// record's layout ([`crate::fleet::LONGEST_RECORD_BYTES`]), never chosen.
+/// Statements are records; anything bigger is content, which a statement
+/// names by hash.
+pub const MAX_PAYLOAD_BYTES: usize = crate::fleet::LONGEST_RECORD_BYTES;
 /// The longest statement: what a reader may fetch before checking it.
 pub const MAX_STATEMENT_BYTES: usize = STATEMENT_OVERHEAD_BYTES + MAX_PAYLOAD_BYTES;
 /// The longest entry key a statement may be placed under.

@@ -1,36 +1,44 @@
-(* Who a member takes its secrets from.
+(* What a member takes, and from whom, with no break.
 
-   The first two queries: a member takes a ticket or keyfile as sealed by
-   a device whose vault key is safe only if that device sealed exactly that
-   for exactly this member, vault and epoch. So an envelope can't be moved
-   to another member, vault, epoch or sealer, nor a ticket opened as a
-   keyfile, even by a thief of the sealer's signing key, who can sign any
-   record as the sealer. The exception for the ticket is the member's own
-   relay key: auth mode lets whoever holds a recipient's key forge to it as
-   any sender (key-compromise impersonation), and a member's relay key
-   works while it is locked.
+   1. A ticket a member takes writes the document the account signed for
+      that epoch of that vault, whoever sealed it.
+   2. A keyfile key a member takes is the one the account committed to for
+      that epoch, whoever sealed it: a compromised device, one whose sync
+      keys leaked, one enrolled under another's keys. No exception. This is
+      what the commitment is for: a planted keyfile key is never taken.
+   3, 4. Base mode names no sender, so the sealer is the record's signature
+      and nothing more: a member takes a ticket, or a keyfile key, as
+      sealed by a device only if that device sealed exactly it for exactly
+      this member, vault and epoch, or the device's signing key is the
+      attacker's (compromised, sync keys leaked, or enrolled under
+      another's keys). So an envelope can't be moved to another member,
+      vault, epoch or sealer, nor a ticket opened as a keyfile key.
+   5, 6. A member takes an epoch's own ticket, or keyfile key, as sealed by
+      any device, those the attacker signs as included, only if that device
+      sealed it, or the secret had already been sealed for a device whose
+      key for it leaked (so the attacker held it anyway; for the ticket,
+      also one enrolled under the relay key of a device whose sync keys
+      leaked). So a device whose signing key the attacker holds can't pass
+      off an honest device's envelope as its own. The exceptions are in
+      events rather than attacker knowledge so that ProVerif can rebuild
+      the trace where it fails. *)
 
-   The last two: a member takes an epoch's own ticket or keyfile as sealed
-   by any device, a compromised one or one enrolled under another's keys
-   included, only if that device sealed it, or the secrets had already been
-   sealed for a device whose key for them leaked (so the attacker held them
-   anyway; for the ticket, also one enrolled under the relay key of a
-   device whose sync keys leaked). So a device whose signing key the
-   attacker holds can't pass off an honest device's envelope as its own,
-   even one enrolled with that device's vault key. The exceptions are in events
-   rather than attacker knowledge so that ProVerif can rebuild the trace
-   where it fails. *)
-
-query m: spkey, s: spkey, s2: spkey, m2: spkey, h: spkey, v: bitstring, e: bitstring, t: bitstring, k: bitstring;
+query m: spkey, s: spkey, s2: spkey, m2: spkey, h: spkey, v: bitstring, e: bitstring,
+      cap: bitstring, p: bitstring, t: bitstring, t2: bitstring, k: bitstring;
+  event(AcceptedTicket(m, s, v, e, writeTicket(cap, p))) ==> event(EpochSecrets(v, e, cap, k));
+  event(AcceptedKeyfile(m, s, v, e, k)) ==> event(EpochSecrets(v, e, cap, k));
   event(AcceptedTicket(m, s, v, e, t)) ==>
-    event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s)) || event(SyncLeaked(m));
-  event(AcceptedKeyfile(m, s, v, e, k)) ==> event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s));
-  event(AcceptedTicket(m, s, v, e, t)) && event(EpochSecrets(v, e, t, k)) ==>
-    event(SealedTo(s, v, e, m, t, k))
-    || (event(SealedTo(s2, v, e, m2, t, k)) && event(Compromised(m2)))
-    || (event(SealedTo(s2, v, e, m2, t, k)) && event(SyncLeaked(m2)))
-    || (event(SealedTo(s2, v, e, m2, t, k)) && event(Copier(m2, h)) && event(SyncLeaked(h)));
-  event(AcceptedKeyfile(m, s, v, e, k)) && event(EpochSecrets(v, e, t, k)) ==>
-    event(SealedTo(s, v, e, m, t, k)) || (event(SealedTo(s2, v, e, m2, t, k)) && event(Compromised(m2))).
+    event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s)) || event(SyncLeaked(s))
+    || event(Copier(s, h));
+  event(AcceptedKeyfile(m, s, v, e, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s)) || event(SyncLeaked(s))
+    || event(Copier(s, h));
+  event(AcceptedTicket(m, s, v, e, writeTicket(cap, p))) && event(EpochSecrets(v, e, cap, k)) ==>
+    event(SealedTo(s, v, e, m, writeTicket(cap, p), k))
+    || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Compromised(m2)))
+    || (event(SealedTo(s2, v, e, m2, t2, k)) && event(SyncLeaked(m2)))
+    || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Copier(m2, h)) && event(SyncLeaked(h)));
+  event(AcceptedKeyfile(m, s, v, e, k)) && event(EpochSecrets(v, e, cap, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)) || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Compromised(m2))).
 
-process World
+process ClassicalIntact | World

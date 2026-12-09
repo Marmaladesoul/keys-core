@@ -38,7 +38,9 @@ AUTHOR="$(field "device id")"
 run account-enrol "$WORK/account" --device "$WORK/new" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/enrolment"
 expect "enrolment: signed"
-[ "$(wc -c <"$WORK/enrolment" | tr -d ' ')" = 289 ] || { echo "FAIL: enrolment is not 289 bytes"; exit 1; }
+# version, signing key, X-Wing relay and vault keys (1,216 bytes each),
+# endpoint, author, device signature, account signature.
+[ "$(wc -c <"$WORK/enrolment" | tr -d ' ')" = 2657 ] || { echo "FAIL: enrolment is not 2657 bytes"; exit 1; }
 
 # It checks out against its account and says what it certifies.
 run account-open-enrolment "$WORK/enrolment" --identity "$IDENTITY"
@@ -57,7 +59,7 @@ expect "refused: enrolment enrolment-not-signed-by-account"
 # The account's signature covers each key and the device's signature, and
 # is itself checked: a flipped byte at the start and end of each field is
 # refused.
-for offset in 1 32 33 64 65 96 97 128 129 160 161 224 225 288; do
+for offset in 1 32 33 1248 1249 2464 2465 2496 2497 2528 2529 2592 2593 2656; do
     cp "$WORK/enrolment" "$WORK/altered"
     flip "$WORK/altered" "$offset"
     run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
@@ -67,14 +69,15 @@ done
 cp "$WORK/enrolment" "$WORK/altered"; flip "$WORK/altered" 0
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
-cp "$WORK/enrolment" "$WORK/altered"; truncate_to "$WORK/altered" 288
+cp "$WORK/enrolment" "$WORK/altered"; truncate_to "$WORK/altered" 2656
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
 { cat "$WORK/enrolment"; printf '\0'; } >"$WORK/altered"
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
-# The format from before devices signed: version 1, the keys and the
-# account's signature, 225 bytes. A device enrolled that way pairs again.
+# The format from before devices signed: version 1, five 32-byte keys and
+# the account's signature, 225 bytes. A device enrolled that way pairs
+# again.
 { printf '\001'; head -c 161 "$WORK/enrolment" | tail -c +2; tail -c 64 "$WORK/enrolment"; } >"$WORK/altered"
 [ "$(wc -c <"$WORK/altered" | tr -d ' ')" = 225 ] || { echo "FAIL: the old form is not 225 bytes"; exit 1; }
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
@@ -83,7 +86,7 @@ expect "refused: enrolment enrolment-malformed"
 # The account won't sign for keys that can't be used. A device whose vault
 # key is its relay key would merge two protection classes into one:
 rm -rf "$WORK/merged" && cp -R "$WORK/new" "$WORK/merged"
-{ printf '\001V'; tail -c 32 "$WORK/new/device-sync.keys"; } >"$WORK/merged/device-vault.keys"
+{ printf '\002V'; tail -c 32 "$WORK/new/device-sync.keys"; } >"$WORK/merged/device-vault.keys"
 run account-enrol "$WORK/account" --device "$WORK/merged" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/merged-enrolment"
 expect "refused: enrolment enrolment-unusable-key"

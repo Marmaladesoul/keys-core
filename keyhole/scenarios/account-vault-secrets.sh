@@ -27,9 +27,9 @@
 #    record for Bob to the vault's next epoch, or to another vault, or makes
 #    Alice's keyfile-key envelope Bob's ticket: nothing moved opens;
 #  - Carol, a current device, can't seal Bob a write ticket for a document
-#    of her own; switched onto the vault, she seals him its ticket with a
-#    keyfile of her own, and with two keyfile keys that differ, Bob takes
-#    neither;
+#    of her own; switched onto the vault, she can't seal him a keyfile
+#    other than the one its epoch commits to, and the vault's own secrets
+#    she seals him sit beside Alice's, so Bob opens both;
 #  - the vault is re-keyed to epoch 2 for Alice alone: Bob is no longer a
 #    member and opens nothing.
 
@@ -103,14 +103,15 @@ expect "bob: opened ticket=no keyfile-key=no"
 secrets swapped
 expect "bob: opened ticket=no keyfile-key=yes"
 
-# Carol's own secrets for Bob: her own document's ticket isn't sealed; her
-# own keyfile key is refused beside Alice's.
+# Carol's own secrets for Bob: her own document's ticket isn't sealed, nor
+# a keyfile the epoch doesn't commit to; the vault's own, sealed beside
+# Alice's, open.
 secrets own-secrets
 expect "carol: seal refused ticket=her-own-document"
 expect "carol: seal refused keyfile=empty"
-expect "carol: seal refused sealer=alice key=carol's"
+expect "carol: seal refused keyfile=not-committed"
 expect "bob: member family device=bob sealers=alice,carol state=ready"
-expect "bob: opened ticket=yes keyfile-key=sealers-disagree"
+expect "bob: opened ticket=yes keyfile-key=yes"
 expect "bob: ticket is the vault document's"
 
 # Re-keyed for Alice alone.
@@ -123,4 +124,4 @@ fi
 expect "bob: opened ticket=no keyfile-key=no"
 expect "alice: opened ticket=yes keyfile-key=yes"
 
-echo "PASS: a vault's members are the devices sealed its secrets at its current epoch; a member opens its ticket while locked and its keyfile key once unlocked, and the key opens the KDBX as a raw keyfile after a fresh ingest; a record opens for no other device, and moved to another epoch or vault, or with an envelope in the other's place, opens nothing; a current device's own secrets for a member don't stand in for the vault's; a re-key that leaves a device out takes its membership"
+echo "PASS: a vault's members are the devices sealed its secrets at its current epoch; a member opens its ticket while locked and its keyfile key once unlocked, and the key opens the KDBX as a raw keyfile after a fresh ingest; a record opens for no other device, and moved to another epoch or vault, or with an envelope in the other's place, opens nothing; a current device can't seal a member a ticket or keyfile other than the vault's; a re-key that leaves a device out takes its membership"

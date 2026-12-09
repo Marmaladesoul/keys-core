@@ -4,13 +4,6 @@
 letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
   successorBound(old, e, c, s, m).
 
-letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
-  kdf(exp(recipient, ephemeral), exp(recipient, sender), exp(g, ephemeral), recipient,
-      exp(g, sender), info).
-
-letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
-  kdf(exp(enc, recipient), exp(sender, recipient), enc, exp(g, recipient), sender, info).
-
 letfun names(k: bitstring, doc: bitstring, c: bitstring) = true.
 
 letfun nextKey(old: bitstring, fresh: bitstring) = fresh.
@@ -23,3 +16,13 @@ letfun replacementAuthority(recovery: spkey, oldIdentity: spkey) = recovery.
    fields (its enrolment request). *)
 letfun deviceSigned(device: spkey, cert: bitstring, deviceSig: bitstring) =
   verify(device, cert, deviceSig).
+
+(* The move proof: a MAC under the keyfile key of the epoch the vault
+   moved from, over the move and the new epoch's keyfile commitment. *)
+letfun moveProof(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
+                 e: bitstring, c: bitstring) =
+  kfMac(fromKey, labelMove, moveFields(v, docOf(fromCap), newDoc, e, c)).
+
+letfun moveProven(fromKey: bitstring, fromDoc: bitstring, v: bitstring, newDoc: bitstring,
+                  e: bitstring, c: bitstring, tag: bitstring) =
+  (tag = kfMac(fromKey, labelMove, moveFields(v, fromDoc, newDoc, e, c))).

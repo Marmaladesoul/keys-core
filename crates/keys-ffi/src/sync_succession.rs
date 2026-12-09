@@ -67,7 +67,7 @@ use std::sync::Arc;
 use keys_account::fleet::RemovalRefused;
 use keys_sync as ks;
 
-use crate::account::{DeviceVaultKey, key32};
+use crate::account::key32;
 use crate::fleet::{FleetKey, vault_id};
 use crate::pairing::PairingAccountKeys;
 use crate::removal::keyfile_key;
@@ -126,15 +126,24 @@ pub struct SyncFleetMove {
     /// The account's new identity public key, if Lost or Stolen replaced
     /// it: name the account with it, then store it in place of the old one.
     pub new_identity: Option<Vec<u8>>,
+    /// The new account encryption key the replacement signed, beside
+    /// `new_identity`: keep it until the new account keys are taken up
+    /// ([`crate::removal::FleetSuccession::take_up_account_keys`]), which
+    /// must hold exactly it.
+    pub new_encryption: Option<Vec<u8>>,
 }
 
 impl From<ks::FleetMove> for SyncFleetMove {
     fn from(moved: ks::FleetMove) -> Self {
         Self {
+            new_identity: moved.new_identity().map(|key| key.to_vec()),
+            new_encryption: moved
+                .replaced_by
+                .as_ref()
+                .map(|keys| keys.encryption.as_bytes().to_vec()),
             doc_id: moved.doc.0.to_vec(),
             fleet_key: FleetKey::from_shared(moved.fleet_key),
             epoch: moved.epoch,
-            new_identity: moved.new_identity.map(|key| key.to_vec()),
         }
     }
 }
@@ -162,6 +171,8 @@ pub enum SyncRemovalRefused {
     VaultsUnindexed { vault_ids: Vec<Vec<u8>> },
     /// The new document is the old one.
     SameDocument,
+    /// A re-keyed vault's new keyfile is the one it moves off.
+    SameKeyfile { vault_id: Vec<u8> },
     /// The removed device may hold these vaults, and they're neither
     /// re-keyed nor written off.
     VaultsNotRekeyed { vault_ids: Vec<Vec<u8>> },
@@ -225,6 +236,9 @@ impl From<RemovalRefused> for SyncVerbError {
                 vault_ids: ids(vaults),
             },
             RemovalRefused::SameDocument => R::SameDocument,
+            RemovalRefused::SameKeyfile(id) => R::SameKeyfile {
+                vault_id: id.to_vec(),
+            },
             RemovalRefused::VaultsNotRekeyed(vaults) => R::VaultsNotRekeyed {
                 vault_ids: ids(vaults),
             },
@@ -287,8 +301,8 @@ impl SyncService {
     /// user confirmed by name. Every other vault is carried over with its
     /// members, as for a device that follows the move: once the move is
     /// named, [`SyncService::take_part`] seals it again to this device in
-    /// the new document. A user-present act: `account` and `my_key` are the account's keys and
-    /// this device's vault key.
+    /// the new document. A user-present act: `account` is the account's
+    /// keys.
     ///
     /// On `Ok` the removal is done; name the move, then store it
     /// ([`SyncService::set_account`]), as for any move. On an error nothing
@@ -307,13 +321,16 @@ impl SyncService {
     /// that device's entries), or since this device's latest fleet write
     /// (ask again); [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::Superseded`],
-    /// [`SyncVerbError::NodeUnavailable`], [`SyncVerbError::Unsealable`],
+    /// [`SyncVerbError::NodeUnavailable`], [`SyncVerbError::Unsealable`];
+    /// [`SyncVerbError::KeyUnavailable`] (ask again) or
+    /// [`SyncVerbError::KeyFactorsUnusable`] from [`crate::SyncVaultKeys`]
+    /// for the keyfile key a re-keyed vault's move is proven under, and
+    /// [`SyncVerbError::KeyfileRequired`] if that vault opens without one;
     /// or a write's.
     pub async fn remove_device(
         &self,
         removed: Vec<u8>,
         account: Arc<PairingAccountKeys>,
-        my_key: Arc<DeviceVaultKey>,
         rekeyed: Vec<SyncRekeyedVault>,
         written_off: Vec<Vec<u8>>,
     ) -> Result<SyncFleetMove, SyncVerbError> {
@@ -322,7 +339,6 @@ impl SyncService {
                 kind: SyncIdKind::Device,
             })?,
             account: Arc::clone(&account.inner),
-            vault_key: my_key.shared(),
             rekeyed: rekeyed
                 .into_iter()
                 .map(SyncRekeyedVault::into_sync)
@@ -353,7 +369,7 @@ impl SyncService {
     /// removes; it then needs every indexed vault re-keyed or written off,
     /// and refuses with [`SyncRemovalRefused::VaultsNotRekeyed`] naming the
     /// ones not given: re-key (or write off) those as well and ask again.
-    /// A user-present act: `my_key` is this device's vault key.
+    /// A user-present act: `account` is the account's keys.
     ///
     /// This device re-keys only vaults it syncs on the document the account
     /// indexes them at (or, past an epoch the account identity key alone
@@ -395,7 +411,6 @@ impl SyncService {
         new_account: Arc<PairingAccountKeys>,
         recovery_code: Option<String>,
         my_enrolment: Vec<u8>,
-        my_key: Arc<DeviceVaultKey>,
         rekeyed: Vec<SyncRekeyedVault>,
         written_off: Vec<Vec<u8>>,
     ) -> Result<SyncFleetMove, SyncVerbError> {
@@ -428,7 +443,6 @@ impl SyncService {
             new_account: Arc::clone(&new_account.inner),
             recovery,
             my_enrolment,
-            vault_key: my_key.shared(),
             rekeyed: rekeyed
                 .into_iter()
                 .map(SyncRekeyedVault::into_sync)

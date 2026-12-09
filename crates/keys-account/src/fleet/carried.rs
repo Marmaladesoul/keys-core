@@ -50,8 +50,10 @@ use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
 const CARRIED_FIELDS_VERSION: u8 = 1;
 /// The record's length but for its members.
 const FIXED_BYTES: usize = size_of::<VaultId>() + DOC_ID_BYTES + EPOCH_BYTES + 1 + SIGNATURE_BYTES;
-/// The most members one statement names: what fits in a statement.
-pub const MAX_CARRIED_MEMBERS: usize = (MAX_PAYLOAD_BYTES - FIXED_BYTES) / PUBLIC_KEY_BYTES;
+/// The most members one statement names.
+pub const MAX_CARRIED_MEMBERS: usize = 28;
+/// The longest carried-members record.
+pub(crate) const MAX_CARRIED_BYTES: usize = FIXED_BYTES + MAX_CARRIED_MEMBERS * PUBLIC_KEY_BYTES;
 
 /// The account's statement that `members` may hold vault `vault_id`'s
 /// secrets at `epoch`, whose document is `doc_id`. Made by the account
@@ -242,4 +244,4 @@ fn device_ids_are_usable(ids: &[DeviceId]) -> bool {
 }
 
 const _: () = assert!(MAX_CARRIED_MEMBERS <= u8::MAX as usize);
-const _: () = assert!(FIXED_BYTES + MAX_CARRIED_MEMBERS * PUBLIC_KEY_BYTES <= MAX_PAYLOAD_BYTES);
+const _: () = assert!(MAX_CARRIED_BYTES <= MAX_PAYLOAD_BYTES);

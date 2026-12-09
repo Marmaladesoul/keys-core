@@ -23,7 +23,8 @@
 //!   Alice's keyfile-key envelope;
 //! - `own-secrets`: Carol, a current device, tries to seal Bob a write
 //!   ticket for a document of her own; then, the vault switched onto her,
-//!   seals him the vault's ticket with a keyfile of her own;
+//!   a keyfile other than the one the epoch commits to; then seals him the
+//!   vault's own secrets beside Alice's;
 //! - `rekeyed`: the vault moves to epoch 2 with a new document, sealed for
 //!   Alice alone.
 //!
@@ -67,7 +68,7 @@ pub enum SecretsCase {
     /// The same thief gives Bob Alice's keyfile-key envelope as his ticket.
     Swapped,
     /// Carol seals Bob a ticket for her own document, then, a member, a
-    /// keyfile of her own.
+    /// keyfile the epoch doesn't commit to, then the vault's own secrets.
     OwnSecrets,
     /// The vault re-keyed for Alice alone.
     Rekeyed,
@@ -141,7 +142,6 @@ impl Member {
         );
         let keyfile_key_opened = match &keyfile_key {
             Ok(_) => "yes",
-            Err(AccountFfiError::VaultSealersDisagree) => "sealers-disagree",
             Err(_) => "no",
         };
         println!(
@@ -243,9 +243,12 @@ struct World {
 
 impl World {
     fn epoch(&self, vault: &[u8], doc: &str, epoch: u64) -> Result<Vec<u8>> {
-        Ok(self
-            .account
-            .sign_vault_epoch(vault.to_vec(), unhex(doc)?, epoch)?)
+        Ok(self.account.sign_vault_epoch(
+            vault.to_vec(),
+            unhex(doc)?,
+            epoch,
+            self.keyfile.clone(),
+        )?)
     }
 
     /// `sealer`'s record of the vault's secrets for `member`, at the epoch
@@ -268,15 +271,15 @@ impl World {
             VAULT_ID.to_vec(),
             member.id(),
             sealer.id(),
-            sealer.vault_key.clone(),
             ticket.as_bytes().to_vec(),
             keyfile.to_vec(),
         )?)
     }
 }
 
-/// Carol's own secrets for Bob: what the seam refuses her, then a keyfile
-/// key of her own beside Alice's once the vault is switched onto her.
+/// Carol's own secrets for Bob: what the seam refuses her (a ticket for her
+/// own document; once the vault is switched onto her, a keyfile other than
+/// the one the epoch commits to), then the vault's secrets beside Alice's.
 async fn own_secrets(world: &World) -> Result<()> {
     let carol = &world.carol;
     let own_doc = carol.device.node.create_doc().await?;
@@ -293,24 +296,14 @@ async fn own_secrets(world: &World) -> Result<()> {
         &AccountFfiError::KeyfileEmpty,
         "carol: seal refused keyfile=empty",
     )?;
-    let read = carol.read_quietly(world).await?;
     refused_as(
-        read.secrets
-            .seal_for(
-                VAULT_ID.to_vec(),
-                world.bob.id(),
-                world.alice.id(),
-                carol.vault_key.clone(),
-                world.vault_ticket.as_bytes().to_vec(),
-                world.keyfile.clone(),
-            )
-            .map_err(Into::into),
-        &AccountFfiError::SealerVaultKeyMismatch,
-        "carol: seal refused sealer=alice key=carol's",
+        world
+            .seal_keyfile(carol, &world.bob, &world.vault_ticket, b"carol's keyfile")
+            .await,
+        &AccountFfiError::KeyfileNotCommitted,
+        "carol: seal refused keyfile=not-committed",
     )?;
-    let own = world
-        .seal_keyfile(carol, &world.bob, &world.vault_ticket, b"carol's keyfile")
-        .await?;
+    let own = world.seal(carol, &world.bob, &world.vault_ticket).await?;
     let written = carol.write(&world.fleet, secrets(own)).await?;
     world.bob.wait_for(world, &[written]).await?;
     let read = world.bob.read(world).await?;

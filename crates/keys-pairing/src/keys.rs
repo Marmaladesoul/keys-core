@@ -3,15 +3,15 @@
 //! Account keys (one set per account, the same on all of its devices):
 //! - the **identity key** (Ed25519): signs as the account towards People,
 //!   certifies its devices and its encryption key;
-//! - the **encryption key** (X25519): what People seal envelopes to. Signing
-//!   keys are never used for encryption;
+//! - the **encryption key** (X-Wing, [`crate::hybrid`]): what People seal
+//!   envelopes to. Signing keys are never used for encryption;
 //! - the **recovery key** (Ed25519): the offline root. Its secret half exists
 //!   only as the recovery secret handed back once at generation, for the
 //!   person to record; an [`AccountKeys`] holds only its public half.
 //!
 //! Device keys (one set per device and account, generated on the device; the
 //! private halves never leave it): a **signing key** (Ed25519) and two
-//! **encryption keys** (X25519) for the two protection classes: the **relay
+//! **encryption keys** (X-Wing) for the two protection classes: the **relay
 //! key**, usable while the device is locked, and the **vault key**, behind
 //! the app's unlock. The transport's endpoint identity and the document
 //! author keys belong to the sync transport and are not generated here.
@@ -37,8 +37,11 @@
 //! - [`DeviceVaultKey::to_stored`]: behind the app's unlock.
 //!
 //! A stored form is `[version, kind]` followed by the 32-byte secrets (and,
-//! for an account, the recovery public key). It is a secret: it is handed
-//! back wiped-on-drop, and the caller must not log it.
+//! for an account, the recovery public key): Ed25519 seeds and X-Wing seeds,
+//! each expanded on load. It is a secret: it is handed back wiped-on-drop,
+//! and the caller must not log it. Version 2 is the one with X-Wing
+//! encryption keys; a version-1 form (X25519 secrets in the same places) is
+//! refused, never read as the other.
 //!
 //! This module only generates, holds and serialises keys. Where the stored
 //! forms are kept, and how the recovery secret is rendered for a person to
@@ -52,10 +55,14 @@ use zeroize::Zeroizing;
 
 use crate::PairingError;
 use crate::cpace::lv_cat;
+use crate::hybrid::{KemPublic, KemSecret};
 use crate::secret::Secret;
 
-/// Length of every public key in these sets (Ed25519 and X25519 alike).
+/// Length of a signing public key in these sets (Ed25519), and of an X25519
+/// public key.
 pub const PUBLIC_KEY_BYTES: usize = 32;
+/// Length of an encryption public key in these sets: an X-Wing public key.
+pub const ENCRYPTION_PUBLIC_KEY_BYTES: usize = crate::hybrid::KEM_PUBLIC_BYTES;
 /// Length of an Ed25519 signature.
 pub const SIGNATURE_BYTES: usize = 64;
 /// Length of the recovery secret: 128 bits.
@@ -69,9 +76,9 @@ const RECOVERY_DIGEST_BYTES: usize = 64;
 /// secret.
 const RECOVERY_KEY_LABEL: &[u8] = b"keys recovery key v1";
 
-/// The version of every stored form. There is one; a form of any other
-/// version is refused as damaged.
-const STORED_FORMAT_VERSION: u8 = 1;
+/// The version of every stored form. There is one, 2 (X-Wing encryption
+/// keys); a form of any other version is refused as damaged.
+const STORED_FORMAT_VERSION: u8 = 2;
 /// What a stored form holds, so one kept in the wrong place is refused
 /// rather than read as another kind.
 const STORED_KIND_ACCOUNT: u8 = b'A';
@@ -81,11 +88,12 @@ pub(crate) const STORED_KIND_FLEET: u8 = b'F';
 /// Length of a stored form's header: the version and the kind.
 pub(crate) const STORED_HEADER_BYTES: usize = 2;
 /// Length of an account's stored form: the header, the identity seed, the
-/// encryption secret and the recovery public key.
+/// encryption key's X-Wing seed and the recovery public key.
 pub const ACCOUNT_STORED_BYTES: usize = STORED_HEADER_BYTES + 3 * SECRET_KEY_BYTES;
-// A stored form's fields are all 32 bytes: secrets, and the account's
+// A stored form's fields are all 32 bytes: seeds, and the account's
 // recovery public key.
 const _: () = assert!(PUBLIC_KEY_BYTES == SECRET_KEY_BYTES);
+const _: () = assert!(crate::hybrid::KEM_SECRET_BYTES == SECRET_KEY_BYTES);
 
 /// Why a stored form was refused. Neither means the stored item may be
 /// deleted: a client keeps it and reports the problem, since a form from a
@@ -375,17 +383,15 @@ fn random_signing_key() -> Result<Box<SigningKey>, PairingError> {
     Ok(boxed_signing_key(&*random_secret()?))
 }
 
-/// An X25519 key pair. The secret lives in an allocation of its own and is
-/// wiped on drop.
+fn random_kem_secret() -> Result<KemSecret, PairingError> {
+    KemSecret::generate().map_err(|_| PairingError::Random)
+}
+
+/// An X25519 key pair: the backup key's ([`crate::backup`]). The secret
+/// lives in an allocation of its own and is wiped on drop.
 pub struct X25519Secret(Secret<SECRET_KEY_BYTES>);
 
 impl X25519Secret {
-    fn generate() -> Result<Self, PairingError> {
-        let mut secret = Secret::zeroed();
-        crate::random::fill(secret.as_mut()).map_err(|_| PairingError::Random)?;
-        Ok(Self(secret))
-    }
-
     pub(crate) fn copy_of(bytes: &[u8; SECRET_KEY_BYTES]) -> Self {
         Self(Secret::copy_of(bytes))
     }
@@ -459,27 +465,26 @@ impl RecoverySecret {
     }
 }
 
-/// An account's public key set: what a Person verifies in a pairing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An account's public key set: what a Person verifies in a pairing. The
+/// encryption key is an X-Wing key that passed its checks when it was read
+/// ([`KemPublic::from_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPublicKeys {
     pub identity: [u8; PUBLIC_KEY_BYTES],
     pub recovery: [u8; PUBLIC_KEY_BYTES],
-    pub encryption: [u8; PUBLIC_KEY_BYTES],
+    pub encryption: KemPublic,
 }
 
 impl AccountPublicKeys {
     /// Whether all three are usable keys: the identity and recovery keys
-    /// usable Ed25519 keys, the encryption key a usable X25519 key, each
-    /// canonically encoded in the prime-order subgroup
-    /// ([`ed25519_public_key_is_usable`], [`x25519_public_key_is_usable`]).
-    /// So no key here is a small-order key, which would force a known
-    /// shared secret, or another spelling of a key. The identity key's
-    /// signature is checked separately, strictly.
+    /// usable Ed25519 keys, each canonically encoded in the prime-order
+    /// subgroup ([`ed25519_public_key_is_usable`]), so no key here is a
+    /// small-order key or another spelling of a key. The encryption key is
+    /// usable by its type: it was checked as it was read. The identity
+    /// key's signature is checked separately, strictly.
     #[must_use]
     pub fn are_well_formed(&self) -> bool {
-        ed25519_public_key_is_usable(&self.identity)
-            && ed25519_public_key_is_usable(&self.recovery)
-            && x25519_public_key_is_usable(&self.encryption)
+        ed25519_public_key_is_usable(&self.identity) && ed25519_public_key_is_usable(&self.recovery)
     }
 }
 
@@ -488,7 +493,7 @@ impl AccountPublicKeys {
 /// wiped on drop.
 pub struct AccountKeys {
     identity: Box<SigningKey>,
-    encryption: X25519Secret,
+    encryption: KemSecret,
     recovery_public: [u8; PUBLIC_KEY_BYTES],
 }
 
@@ -504,7 +509,7 @@ impl AccountKeys {
         crate::random::fill(recovery.0.as_mut()).map_err(|_| PairingError::Random)?;
         let keys = Self {
             identity: random_signing_key()?,
-            encryption: X25519Secret::generate()?,
+            encryption: random_kem_secret()?,
             recovery_public: recovery.public_key(),
         };
         Ok((keys, recovery))
@@ -519,20 +524,20 @@ impl AccountKeys {
     pub fn replaced(&self) -> Result<Self, PairingError> {
         Ok(Self {
             identity: random_signing_key()?,
-            encryption: X25519Secret::generate()?,
+            encryption: random_kem_secret()?,
             recovery_public: self.recovery_public,
         })
     }
 
-    /// The stored form: identity seed, encryption secret, recovery public
-    /// key. Behind the app's unlock.
+    /// The stored form: identity seed, encryption key's X-Wing seed,
+    /// recovery public key. Behind the app's unlock.
     #[must_use]
     pub fn to_stored(&self) -> Zeroizing<Vec<u8>> {
         stored_form(
             STORED_KIND_ACCOUNT,
             &[
                 self.identity.as_bytes(),
-                self.encryption.0.as_bytes(),
+                self.encryption.as_seed(),
                 &self.recovery_public,
             ],
         )
@@ -551,7 +556,7 @@ impl AccountKeys {
         }
         Ok(Self {
             identity: boxed_signing_key(identity),
-            encryption: X25519Secret::copy_of(encryption),
+            encryption: KemSecret::from_seed(encryption),
             recovery_public: *recovery_public,
         })
     }
@@ -566,8 +571,8 @@ impl AccountKeys {
         self.identity.sign(&statement.message(fields)).to_bytes()
     }
 
-    /// All three public keys. Computing the encryption public key uses the
-    /// encryption secret; where only one key is wanted, ask for it alone.
+    /// All three public keys. Computing the encryption public key expands
+    /// the X-Wing seed; where only one key is wanted, ask for it alone.
     #[must_use]
     pub fn public_keys(&self) -> AccountPublicKeys {
         AccountPublicKeys {
@@ -595,7 +600,7 @@ impl AccountKeys {
     #[cfg(test)]
     pub(crate) fn watch_secrets(&self) {
         crate::heap_watch::register(self.identity.as_bytes());
-        crate::heap_watch::register(self.encryption.0.as_bytes());
+        crate::heap_watch::register(self.encryption.as_seed());
     }
 }
 
@@ -613,12 +618,14 @@ pub fn verify_signature(
     })
 }
 
-/// A device's public key set: what goes into its roster entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A device's public key set: what goes into its roster entry. The relay
+/// and vault keys are X-Wing keys that passed their checks when they were
+/// read ([`KemPublic::from_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevicePublicKeys {
     pub signing: [u8; PUBLIC_KEY_BYTES],
-    pub relay: [u8; PUBLIC_KEY_BYTES],
-    pub vault: [u8; PUBLIC_KEY_BYTES],
+    pub relay: KemPublic,
+    pub vault: KemPublic,
 }
 
 /// One device's keys, as generated. Private halves are wiped on drop.
@@ -640,9 +647,9 @@ impl DeviceKeys {
         Ok(Self {
             sync: DeviceSyncKeys {
                 signing: random_signing_key()?,
-                relay: X25519Secret::generate()?,
+                relay: random_kem_secret()?,
             },
-            vault: DeviceVaultKey(X25519Secret::generate()?),
+            vault: DeviceVaultKey(random_kem_secret()?),
         })
     }
 
@@ -676,7 +683,7 @@ impl DeviceKeys {
 /// the app is locked. Readable after the device's first unlock.
 pub struct DeviceSyncKeys {
     signing: Box<SigningKey>,
-    relay: X25519Secret,
+    relay: KemSecret,
 }
 
 impl DeviceSyncKeys {
@@ -687,7 +694,7 @@ impl DeviceSyncKeys {
     }
 
     #[must_use]
-    pub fn relay_public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn relay_public_key(&self) -> KemPublic {
         self.relay.public_key()
     }
 
@@ -704,12 +711,12 @@ impl DeviceSyncKeys {
             .to_bytes()
     }
 
-    /// The stored form: signing seed, relay secret.
+    /// The stored form: signing seed, relay key's X-Wing seed.
     #[must_use]
     pub fn to_stored(&self) -> Zeroizing<Vec<u8>> {
         stored_form(
             STORED_KIND_DEVICE_SYNC,
-            &[self.signing.as_bytes(), self.relay.0.as_bytes()],
+            &[self.signing.as_bytes(), self.relay.as_seed()],
         )
     }
 
@@ -722,40 +729,40 @@ impl DeviceSyncKeys {
         let [signing, relay] = stored_fields(stored, STORED_KIND_DEVICE_SYNC)?;
         Ok(Self {
             signing: boxed_signing_key(signing),
-            relay: X25519Secret::copy_of(relay),
+            relay: KemSecret::from_seed(relay),
         })
     }
 
     /// The relay key's secret, which opens what is sealed to the relay key.
-    pub(crate) fn relay_secret(&self) -> &X25519Secret {
+    pub(crate) fn relay_secret(&self) -> &KemSecret {
         &self.relay
     }
 
     #[cfg(test)]
     fn watch_secrets(&self) {
         crate::heap_watch::register(self.signing.as_bytes());
-        crate::heap_watch::register(self.relay.0.as_bytes());
+        crate::heap_watch::register(self.relay.as_seed());
     }
 }
 
 /// A device's vault key: what opens the vault secrets sealed to the device.
 /// Behind the app's unlock.
-pub struct DeviceVaultKey(X25519Secret);
+pub struct DeviceVaultKey(KemSecret);
 
 impl DeviceVaultKey {
-    pub(crate) fn secret(&self) -> &X25519Secret {
+    pub(crate) fn secret(&self) -> &KemSecret {
         &self.0
     }
 
     #[must_use]
-    pub fn public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn public_key(&self) -> KemPublic {
         self.0.public_key()
     }
 
-    /// The stored form: the vault secret.
+    /// The stored form: the vault key's X-Wing seed.
     #[must_use]
     pub fn to_stored(&self) -> Zeroizing<Vec<u8>> {
-        stored_form(STORED_KIND_DEVICE_VAULT, &[self.0.0.as_bytes()])
+        stored_form(STORED_KIND_DEVICE_VAULT, &[self.0.as_seed()])
     }
 
     /// Reads a stored form back. The caller still owns, and must wipe,
@@ -765,12 +772,12 @@ impl DeviceVaultKey {
     /// [`StoredKeysError`] if `stored` isn't a device's stored vault key.
     pub fn from_stored(stored: &[u8]) -> Result<Self, StoredKeysError> {
         let [vault] = stored_fields(stored, STORED_KIND_DEVICE_VAULT)?;
-        Ok(Self(X25519Secret::copy_of(vault)))
+        Ok(Self(KemSecret::from_seed(vault)))
     }
 
     #[cfg(test)]
     fn watch_secrets(&self) {
-        crate::heap_watch::register(self.0.0.as_bytes());
+        crate::heap_watch::register(self.0.as_seed());
     }
 }
 
@@ -783,7 +790,6 @@ mod tests {
         let (keys, recovery) = AccountKeys::generate().expect("rng");
         let public = keys.public_keys();
         assert_ne!(public.identity, public.recovery);
-        assert_ne!(public.identity, public.encryption);
         assert_eq!(
             recovery.signing_key().verifying_key().to_bytes(),
             public.recovery
@@ -878,7 +884,6 @@ mod tests {
         let device = DeviceKeys::generate().expect("rng");
         let public = device.public_keys();
         assert_ne!(public.relay, public.vault);
-        assert_ne!(public.signing, public.relay);
         assert_ne!(DeviceKeys::generate().expect("rng").public_keys(), public);
     }
 
@@ -972,8 +977,9 @@ mod tests {
             AccountKeys::from_stored(&long).err(),
             Some(StoredKeysError::Damaged)
         );
-        // Another version, and an unknown kind.
-        for (index, value) in [(0, STORED_FORMAT_VERSION + 1), (1, b'?')] {
+        // Another version (version 1's X25519 secrets among them), and an
+        // unknown kind.
+        for (index, value) in [(0, 1), (0, STORED_FORMAT_VERSION + 1), (1, b'?')] {
             let mut bad = form.to_vec();
             bad[index] = value;
             assert_eq!(
@@ -1042,13 +1048,19 @@ mod tests {
         assert!(!SignedStatement::DeviceEnrolment.verify(&identity, &[b"onet", b"wo"], &signature));
     }
 
+    /// An X25519 public key, as the backup's key and X-Wing's X25519 half
+    /// are.
+    fn x25519_public() -> [u8; PUBLIC_KEY_BYTES] {
+        X25519Secret::copy_of(&random_secret().expect("rng")).public_key()
+    }
+
     /// One key, one byte string: aliases of a key (X25519's ignored top bit,
     /// either encoding at or above the field prime) are refused.
     #[test]
     fn public_key_checks_refuse_non_canonical_encodings() {
         let (keys, _) = AccountKeys::generate().expect("rng");
         let public = keys.public_keys();
-        let mut top_bit = public.encryption;
+        let mut top_bit = x25519_public();
         top_bit[PUBLIC_KEY_BYTES - 1] ^= 0x80;
         assert!(!x25519_public_key_is_usable(&top_bit));
         // p + 9: the X25519 base point's u, unreduced (0xed + 9 carries
@@ -1084,18 +1096,17 @@ mod tests {
         let public = keys.public_keys();
         let torsion = EIGHT_TORSION[1];
 
-        let encryption = MontgomeryPoint(public.encryption)
-            .to_edwards(0)
-            .expect("on the curve");
+        let honest = x25519_public();
+        let encryption = MontgomeryPoint(honest).to_edwards(0).expect("on the curve");
         let aliased = (encryption + torsion).to_montgomery().to_bytes();
-        assert_ne!(aliased, public.encryption);
+        assert_ne!(aliased, honest);
         // The same key agreement as the honest key, for every secret.
         let secret = [0x5a; SECRET_KEY_BYTES];
         assert_eq!(
             MontgomeryPoint(aliased).mul_clamped(secret),
-            MontgomeryPoint(public.encryption).mul_clamped(secret)
+            MontgomeryPoint(honest).mul_clamped(secret)
         );
-        assert!(x25519_public_key_is_usable(&public.encryption));
+        assert!(x25519_public_key_is_usable(&honest));
         assert!(!x25519_public_key_is_usable(&aliased));
 
         let identity = CompressedEdwardsY(public.identity)
@@ -1132,7 +1143,7 @@ mod tests {
         let (keys, _) = AccountKeys::generate().expect("rng");
         let public = keys.public_keys();
         assert!(ed25519_public_key_is_usable(&public.identity));
-        assert!(x25519_public_key_is_usable(&public.encryption));
+        assert!(x25519_public_key_is_usable(&x25519_public()));
     }
 
     /// The Edwards identity point's encoding: a valid point of small order.
@@ -1142,47 +1153,53 @@ mod tests {
         point
     };
 
-    /// The stored forms' bytes, pinned with literal headers (version 1;
+    /// The stored forms' bytes, pinned with literal headers (version 2;
     /// kinds `A`, `S`, `V`) so a change to the format can't pass unnoticed:
     /// every existing device's keys would stop reading. Also pins the
-    /// recovery key's derivation from its secret.
+    /// recovery key's derivation from its secret, and each X-Wing seed's
+    /// public key (by SHA-256: it is 1,216 bytes).
     #[test]
     fn stored_forms_known_answers() {
         let recovery = RecoverySecret::from_bytes(&[0x33; RECOVERY_SECRET_BYTES]);
         assert_eq!(hex(&recovery.public_key()), KAT_RECOVERY_PUBLIC);
 
-        let mut account_form = vec![0x01, 0x41];
+        let mut account_form = vec![0x02, 0x41];
         account_form.extend_from_slice(&[0x11; SECRET_KEY_BYTES]);
         account_form.extend_from_slice(&[0x22; SECRET_KEY_BYTES]);
         account_form.extend_from_slice(&recovery.public_key());
         let account = AccountKeys::from_stored(&account_form).expect("pinned account form");
         let public = account.public_keys();
         assert_eq!(hex(&public.identity), KAT_IDENTITY);
-        assert_eq!(hex(&public.encryption), KAT_ENCRYPTION);
+        assert_eq!(digest(&public.encryption), KAT_ENCRYPTION);
         assert_eq!(account.to_stored().as_slice(), account_form.as_slice());
 
-        let mut sync_form = vec![0x01, 0x53];
+        let mut sync_form = vec![0x02, 0x53];
         sync_form.extend_from_slice(&[0x44; SECRET_KEY_BYTES]);
         sync_form.extend_from_slice(&[0x55; SECRET_KEY_BYTES]);
         let sync = DeviceSyncKeys::from_stored(&sync_form).expect("pinned sync form");
         assert_eq!(hex(&sync.signing_public_key()), KAT_SIGNING);
-        assert_eq!(hex(&sync.relay_public_key()), KAT_RELAY);
+        assert_eq!(digest(&sync.relay_public_key()), KAT_RELAY);
         assert_eq!(sync.to_stored().as_slice(), sync_form.as_slice());
 
-        let mut vault_form = vec![0x01, 0x56];
+        let mut vault_form = vec![0x02, 0x56];
         vault_form.extend_from_slice(&[0x66; SECRET_KEY_BYTES]);
         let vault = DeviceVaultKey::from_stored(&vault_form).expect("pinned vault form");
-        assert_eq!(hex(&vault.public_key()), KAT_VAULT);
+        assert_eq!(digest(&vault.public_key()), KAT_VAULT);
         assert_eq!(vault.to_stored().as_slice(), vault_form.as_slice());
     }
 
     const KAT_RECOVERY_PUBLIC: &str =
         "85dd34bca900fd4bc10106af65de65c60a810d87fb7ceccd7f1347059f053bf0";
     const KAT_IDENTITY: &str = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
-    const KAT_ENCRYPTION: &str = "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20";
+    const KAT_ENCRYPTION: &str = "efa4292736dc4550e9e73c92b3736fbe48757cc0516d9b5468be59ce270227ad";
     const KAT_SIGNING: &str = "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48";
-    const KAT_RELAY: &str = "38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67";
-    const KAT_VAULT: &str = "219e4d800da968d2a5fcb009c784f4746c7138edb9ee4844b739e830b05cf424";
+    const KAT_RELAY: &str = "d05c159f31d8ed88cb2d544e09f94a95cb95480b93853858587656d51f36e08e";
+    const KAT_VAULT: &str = "70306d5fb0ace4f97b7d621d3e72c141045149a18823d3d41600dae878eba58a";
+
+    /// SHA-256 of an X-Wing public key, in hex.
+    fn digest(key: &KemPublic) -> String {
+        hex(&sha2::Sha256::digest(key.to_bytes()))
+    }
 
     fn hex(bytes: &[u8]) -> String {
         use std::fmt::Write as _;

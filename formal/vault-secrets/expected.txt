@@ -1,43 +1,62 @@
 # What every query of every run must print, for run.sh.
 #
-# One line per ProVerif run: a model (vault-secrets/<model>.pv), the
-# transport library and the binding library it is loaded with, extra
-# options, then the result expected of each query in file order: `true`, or
-# `false` for a query that is meant to fail (a sanity check or an attack
-# witness). Nothing here expects `unproved`.
+# One line per ProVerif run: a model (vault-secrets/<model>.pv), the transport
+# library and the binding library it is loaded with, extra options, then the
+# result expected of each query in file order: `true`, or `false` for a
+# query that is meant to fail (a sanity check or an attack witness). Nothing
+# here expects `unproved`.
 #
 # transport: `fleet`, the fleet document, which the attacker reads and
 # writes.
 #
-# binding: `current` is the sealing as built (HPKE auth mode, the vault,
-# document, epoch, sealer and member as associated data). The weakened ones:
-# `noaad` drops the associated data, `base` drops the sender's key (HPKE
-# base mode), `none` drops both.
+# binding: `current` is the sealing as built (HPKE base mode with X-Wing;
+# the vault, document, epoch, sealer and member as associated data; a
+# keyfile key taken only if the account's epoch commits to it). The
+# weakened ones: `nocommit` drops the commitment check, `noaad` the
+# associated data.
+#
+# Each model runs one world, which its last line names: no break
+# (secrecy, authenticity, witness), the classical break after everything
+# (harvest), the classical break from the start (broken), or that with the
+# signing keys too (broken-signatures). run.sh refuses a model that names
+# none, or two.
 #
 # run.sh refuses a manifest that leaves out a model in vault-secrets/ under
 # the fleet transport with the `current` binding, repeats a run, or lists a
 # run with no expected results.
 
-secrecy       fleet current - true true
-authenticity  fleet current - true true true true
-witness       fleet current - false false
+secrecy            fleet current  - true true
+authenticity       fleet current  - true true true true true true
+witness            fleet current  - false false false false
 
-# The associated data holds against a thief of a sealer's sync keys alone
-# (signing and relay, as after a device's first unlock): it can sign any
-# record as the sealer, so only the associated data keeps that sealer's
-# envelopes for a member at their vault, document and epoch (the first two
-# queries fail without it). It also names the sealer, which is what stops a
-# device with an attacker-held signing key, enrolled under an honest
-# device's vault key, re-signing that device's envelopes as its own (the
-# last two fail without it).
-secrecy       fleet noaad   - true true
-authenticity  fleet noaad   - false false false false
+# Harvest: the keyfile key outlasts the break; a write ticket doesn't (the
+# second), as a document's id is public and its namespace secret follows
+# from it.
+harvest            fleet current  - true false
 
-# Secrecy doesn't rest on the sender's key. Without it, a thief of a
-# sealer's signing key can seal secrets of its own as from that sealer (the
-# first two fail). The sealer named in the associated data still stops a
-# device with an attacker-held signing key re-signing an honest device's
-# envelope as its own (the last two hold); with neither, every query fails.
-secrecy       fleet base    - true true
-authenticity  fleet base    - false false true true
-authenticity  fleet none    - false false false false
+# Broken: authenticity's six, then secrecy's two. The fifth and seventh
+# fail for the one reason: a write ticket is no secret once a document's
+# id is known. Everything about the keyfile key holds.
+broken             fleet current  - true true true true false true false true
+
+# With the signing keys given to the break too, the attacker signs an
+# epoch committing to a keyfile key of its own, and records as any device.
+# Both fail until signatures are composite.
+broken-signatures  fleet current  - false false
+
+# The commitment is what keeps a planted keyfile key out. Without the
+# check, a thief of a device's sync keys signs a record as that device
+# sealing a member a keyfile key of its own (the envelope names no
+# sender), and the member takes it: authenticity's second fails, with no
+# break at all. Secrecy doesn't rest on it.
+secrecy            fleet nocommit - true true
+authenticity       fleet nocommit - true false true true true true
+broken             fleet nocommit - true false true true false true false true
+
+# The associated data names the sealer, which is what stops a device whose
+# signing key the attacker holds re-signing an honest device's envelopes
+# as its own (the last two fail without it). The record's signature covers
+# the vault, document, member and epoch, and the commitment the keyfile
+# key's place, so the first four hold without it.
+secrecy            fleet noaad    - true true
+authenticity       fleet noaad    - true true true true false false

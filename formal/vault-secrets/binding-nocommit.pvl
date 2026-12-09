@@ -1,0 +1,6 @@
+(* Weakened: a member takes whatever keyfile key opens for it, whether or
+   not the account's epoch commits to it. *)
+
+letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: spkey, m: spkey) = boundTo(v, doc, e, s, m).
+
+letfun committed(k: bitstring, v: bitstring, e: bitstring, doc: bitstring, c: bitstring) = true.

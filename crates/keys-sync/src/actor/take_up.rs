@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use keys_account::fleet::{FleetRead, FleetVault, KeyfileKeyRefused, OpenedSecrets};
 use keys_pairing::DeviceVaultKey;
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 
 use super::rekey::rekey_refused;
 use super::switch::take_up_refused;
@@ -98,12 +99,59 @@ impl From<SwitchedOnVault> for TakeUpRequest {
 impl<B: TransportBinder> Actor<B> {
     /// The keyfile's key sealed to this device for the vault `request`
     /// takes up; see [`crate::SyncService::rekeyed_keyfile`] and
-    /// [`crate::SyncService::switched_on_keyfile`].
-    pub(super) fn sealed_keyfile(&mut self, request: &TakeUpRequest, reply: Reply<KeyfileKey>) {
+    /// [`crate::SyncService::switched_on_keyfile`]. For a re-key, first the
+    /// key provider's key for the vault: the old epoch's, which the move
+    /// must be proven under before the client changes its copy to the new
+    /// key, or the new epoch's, where the client changed it already.
+    pub(super) fn sealed_keyfile(&mut self, request: TakeUpRequest, reply: Reply<KeyfileKey>) {
+        if request.take_up == TakeUp::SwitchOn {
+            return self.open_sealed_keyfile(&request, None, reply);
+        }
+        if let Err(e) = self.node_ready() {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        let me = self.me.clone();
+        let keys = self.keyfile_keys();
+        tokio::spawn(async move {
+            match keys.of(&request.vault).await {
+                Ok(Some(held_key)) => Self::send(
+                    &me,
+                    Input::SealedKeyfileFrom {
+                        request: Box::new(request),
+                        held_key,
+                        reply,
+                    },
+                ),
+                // A vault that opens without a keyfile isn't synced: there
+                // is no old key to prove the move with.
+                Ok(None) => {
+                    let _ = reply.send(Err(RekeyRefused::MoveUnproven.into()));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
+        });
+    }
+
+    /// The keyfile's key sealed to this device for the vault `request`
+    /// takes up, a re-key proven under (or already taken up with) `held_key`
+    /// where there is one.
+    pub(super) fn open_sealed_keyfile(
+        &mut self,
+        request: &TakeUpRequest,
+        held_key: Option<&KeyfileKey>,
+        reply: Reply<KeyfileKey>,
+    ) {
         let opened = self
             .node_ready()
             .and_then(|()| self.read_to_take_up())
-            .and_then(|read| Ok(self.secrets_to_take_up(&read, request)?.keyfile_key));
+            .and_then(|read| {
+                Ok(self
+                    .secrets_to_take_up(&read, request, held_key.map(|key| &**key))?
+                    .keyfile_key)
+            });
         let _ = reply.send(opened);
     }
 
@@ -114,7 +162,7 @@ impl<B: TransportBinder> Actor<B> {
         let asked = (|| {
             self.node_ready()?;
             let read = self.read_to_take_up()?;
-            self.secrets_to_take_up(&read, &request)?;
+            self.secrets_to_take_up(&read, &request, None)?;
             Ok(())
         })();
         if let Err(e) = asked {
@@ -151,7 +199,7 @@ impl<B: TransportBinder> Actor<B> {
         let take_up = request.take_up;
         let sealed = (|| {
             let read = self.read_to_take_up()?;
-            let sealed = self.secrets_to_take_up(&read, request)?;
+            let sealed = self.secrets_to_take_up(&read, request, None)?;
             if keyfile_key.is_none_or(|key| **key != *sealed.keyfile_key) {
                 return Err(take_up.keyfile_not_taken());
             }
@@ -182,14 +230,17 @@ impl<B: TransportBinder> Actor<B> {
 
     /// The secrets sealed to this device in `read` for the vault `request`
     /// takes up, opened together from one record whose ticket gives write
-    /// access to the epoch's document.
+    /// access to the epoch's document and whose keyfile key the account
+    /// committed to for the epoch. A re-key's move must be proven under
+    /// `held_key` where it is given ([`Self::rekey_in`]).
     fn secrets_to_take_up(
         &self,
         read: &FleetRead,
         request: &TakeUpRequest,
+        held_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
     ) -> Result<OpenedSecrets, VerbError> {
         let vault = match request.take_up {
-            TakeUp::Rekey => self.rekey_in(read, &request.vault)?,
+            TakeUp::Rekey => self.rekey_in(read, &request.vault, held_key)?,
             TakeUp::SwitchOn => self.switched_on_in(read, &request.vault)?,
         };
         self.sealed_secrets(read, vault, &request.vault_key, request.take_up.refused())

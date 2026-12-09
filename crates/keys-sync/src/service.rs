@@ -623,7 +623,11 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::MoveInFlight`] (a removal runs, or a move waits to be
     /// named), [`VerbError::Superseded`]
     /// (another account was named meanwhile),
-    /// [`VerbError::NodeUnavailable`], or a write's.
+    /// [`VerbError::NodeUnavailable`], the key provider's
+    /// [`VerbError::KeyUnavailable`] (ask again) or
+    /// [`VerbError::KeyFactorsUnusable`] for the keyfile key a re-keyed
+    /// vault's move is proven under, [`VerbError::KeyfileRequired`] if that
+    /// vault opens without one, or a write's.
     pub async fn remove_device(
         &self,
         request: RemoveDevice,
@@ -796,11 +800,14 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
-    /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`],
-    /// [`RekeyRefused::SealersDisagree`]), [`VerbError::FleetUnread`] (ask
+    /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`]),
+    /// [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] (also if this device isn't a current
-    /// device), [`VerbError::NodeUnavailable`].
+    /// device), [`VerbError::NodeUnavailable`], and the key provider's
+    /// [`VerbError::KeyUnavailable`] (ask again) or
+    /// [`VerbError::KeyFactorsUnusable`] for the key the move is proven
+    /// under.
     pub async fn rekeyed_keyfile(
         &self,
         request: RekeyedVault,
@@ -902,7 +909,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// # Errors
     /// [`VerbError::TakeUp`] ([`TakeUpRefused::NotNamed`],
     /// [`TakeUpRefused::AlreadySynced`], [`TakeUpRefused::NotSwitchedOn`],
-    /// [`TakeUpRefused::NotSealedHere`], [`TakeUpRefused::SealersDisagree`]),
+    /// [`TakeUpRefused::NotSealedHere`]),
     /// [`VerbError::FleetUnread`] (ask again), [`VerbError::MoveInFlight`],
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`] (also if this
     /// device isn't a current device), [`VerbError::NodeUnavailable`].

@@ -1,8 +1,8 @@
 //! Tests of the fleet document: the records' byte forms, sealing, and the
 //! reader's rules.
 
-use ed25519_dalek::{Signer, SigningKey};
 use keys_pairing::keys::SIGNATURE_BYTES;
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey};
 
 use super::read::FleetRefused;
@@ -10,11 +10,15 @@ use super::record::MAX_PEER_HEADS;
 use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::{FleetKind, Placement, Statement, StatementKind};
-use crate::test_support::{kat_account, kat_device_sync, unhex, usable_ed25519};
+use crate::test_support::{
+    commitment, kat_account, kat_device_sync, rekey_proof, unhex, usable_ed25519,
+};
 
 const DOC: [u8; 32] = [0xf1; 32];
 const VAULT: VaultId = [0x7a; 16];
 const VAULT_DOC: [u8; 32] = [0xd2; 32];
+/// The keyfile key the account commits to in the tests' vault epochs.
+const KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x5a; KEYFILE_KEY_BYTES];
 /// How many fleets a test runs where its random keys decide which entry
 /// sorts first, so that a rule leaning on that order fails at least once
 /// but for a chance of 2^-16.
@@ -106,9 +110,13 @@ impl Fleet {
             self.own(
                 &self.alice,
                 1,
-                &FleetRecord::Enrolment(self.alice.enrolment),
+                &FleetRecord::Enrolment(self.alice.enrolment.clone()),
             ),
-            self.own(&self.bob, 1, &FleetRecord::Enrolment(self.bob.enrolment)),
+            self.own(
+                &self.bob,
+                1,
+                &FleetRecord::Enrolment(self.bob.enrolment.clone()),
+            ),
         ]
     }
 
@@ -117,7 +125,14 @@ impl Fleet {
     }
 
     fn epoch(&self, epoch: u64, doc: [u8; 32]) -> FleetRecord {
-        FleetRecord::VaultEpoch(VaultEpoch::sign(&self.account, &VAULT, &doc, epoch, None))
+        FleetRecord::VaultEpoch(VaultEpoch::sign(
+            &self.account,
+            &VAULT,
+            &doc,
+            epoch,
+            &KEYFILE_KEY,
+            None,
+        ))
     }
 }
 
@@ -260,7 +275,7 @@ fn entries_not_sealed_for_their_place_under_this_fleet_key_are_refused() {
     let genuine = fleet.own(
         &fleet.alice,
         1,
-        &FleetRecord::Enrolment(fleet.alice.enrolment),
+        &FleetRecord::Enrolment(fleet.alice.enrolment.clone()),
     );
     // Under another fleet key (a stranger with the ticket, or another
     // account's fleet).
@@ -268,7 +283,7 @@ fn entries_not_sealed_for_their_place_under_this_fleet_key_are_refused() {
     let foreign = stranger.own(
         &stranger.alice,
         1,
-        &FleetRecord::Enrolment(stranger.alice.enrolment),
+        &FleetRecord::Enrolment(stranger.alice.enrolment.clone()),
     );
     // Moved to another entry key.
     let moved = FleetEntry {
@@ -299,7 +314,7 @@ fn a_record_sealed_into_another_slot_is_misplaced() {
     let fleet = Fleet::new();
     // Signed and sealed honestly for an entry key, but not its own slot's.
     let key = fleet.key.entry_key(b"not the slot");
-    let record = FleetRecord::Enrolment(fleet.alice.enrolment);
+    let record = FleetRecord::Enrolment(fleet.alice.enrolment.clone());
     let statement = Statement::sign(
         fleet.alice.keys.sync_keys(),
         StatementKind::Fleet(FleetKind::Enrolment),
@@ -333,7 +348,7 @@ fn a_devices_word_counts_only_from_a_current_device_under_its_own_author() {
     let outsider = DeviceKeys::generate().expect("rng");
     let outsider = Device {
         author: usable_ed25519(),
-        enrolment: fleet.alice.enrolment,
+        enrolment: fleet.alice.enrolment.clone(),
         keys: outsider,
     };
     let mut entries = fleet.enrolled();
@@ -366,7 +381,7 @@ fn the_accounts_records_count_whoever_writes_them() {
         fleet.own(
             &fleet.bob,
             1,
-            &FleetRecord::Enrolment(fleet.alice.enrolment),
+            &FleetRecord::Enrolment(fleet.alice.enrolment.clone()),
         ),
         fleet.own(&fleet.bob, 2, &fleet.epoch(1, VAULT_DOC)),
     ];
@@ -384,7 +399,7 @@ fn account_records_not_signed_by_this_account_are_refused() {
         fleet.own(
             &fleet.alice,
             1,
-            &FleetRecord::Enrolment(other.alice.enrolment),
+            &FleetRecord::Enrolment(other.alice.enrolment.clone()),
         ),
         fleet.own(
             &fleet.alice,
@@ -402,6 +417,7 @@ fn account_records_not_signed_by_this_account_are_refused() {
                 &VAULT,
                 &VAULT_DOC,
                 1,
+                &KEYFILE_KEY,
                 None,
             )),
         ),
@@ -429,7 +445,11 @@ fn a_tombstone_outranks_every_enrolment_and_word_of_its_device() {
     ));
     // Bob, removed, writes his enrolment back with a later sequence, and
     // goes on writing.
-    entries.push(fleet.own(&fleet.bob, 9, &FleetRecord::Enrolment(fleet.bob.enrolment)));
+    entries.push(fleet.own(
+        &fleet.bob,
+        9,
+        &FleetRecord::Enrolment(fleet.bob.enrolment.clone()),
+    ));
     entries.push(fleet.own(&fleet.bob, 10, &name(&fleet.alice, "Bob was here")));
     entries.push(fleet.own(&fleet.bob, 11, &fleet.epoch(1, VAULT_DOC)));
     let read = fleet.read(entries);
@@ -744,6 +764,21 @@ fn every_record_round_trips_through_its_byte_form() {
     let account = kat_account();
     let identity = account.identity_public_key();
     let device = usable_ed25519();
+    let from_key = [0x6b; KEYFILE_KEY_BYTES];
+    let proof = MovedFrom {
+        doc_id: DOC,
+        keyfile_key: &from_key,
+    };
+    let epoch = |moved_from| {
+        FleetRecord::VaultEpoch(VaultEpoch::sign(
+            &account,
+            &VAULT,
+            &VAULT_DOC,
+            3,
+            &KEYFILE_KEY,
+            moved_from,
+        ))
+    };
     let records = [
         FleetRecord::Enrolment(
             DeviceEnrolment::sign(
@@ -757,7 +792,8 @@ fn every_record_round_trips_through_its_byte_form() {
             .expect("usable keys"),
         ),
         FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id")),
-        FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, None)),
+        epoch(None),
+        epoch(Some(&proof)),
         info(5),
         FleetRecord::DeviceName(DeviceName {
             device_id: device,
@@ -857,7 +893,14 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
             .expect("usable keys"),
         ),
         FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id")),
-        FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, None)),
+        FleetRecord::VaultEpoch(VaultEpoch::sign(
+            &account,
+            &VAULT,
+            &VAULT_DOC,
+            3,
+            &KEYFILE_KEY,
+            None,
+        )),
         FleetRecord::PersonPin(
             PersonPin::sign(&account, &person, &other, &device, 7).expect("usable keys"),
         ),
@@ -890,6 +933,48 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
         FleetRecord::FleetSuccessor(successor).signed_again(&replaced),
         Ok(None)
     );
+}
+
+/// An epoch signed again by a replacement account carries the old one's
+/// commitment and move proof byte for byte: the signer holds neither the
+/// keyfile key nor the key the vault moved from, so it can only copy them,
+/// and its holders still find the key they were sealed committed to, and
+/// the move still proven.
+#[test]
+fn an_epoch_signed_again_keeps_its_commitment_and_proof_exactly() {
+    let account = kat_account();
+    let replaced = account.replaced().expect("rng");
+    let from_key = [0x6b; KEYFILE_KEY_BYTES];
+    let proof = MovedFrom {
+        doc_id: DOC,
+        keyfile_key: &from_key,
+    };
+    for moved_from in [None, Some(&proof)] {
+        let epoch = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, moved_from);
+        let again = epoch.signed_again(&replaced);
+        assert_eq!(again.keyfile_commitment(), epoch.keyfile_commitment());
+        assert_eq!(again.moved_from(), epoch.moved_from());
+        assert!(again.commits_to(&KEYFILE_KEY));
+        assert!(!again.commits_to(&from_key));
+        let FleetRecord::VaultEpoch(read) = FleetRecord::decode(
+            FleetKind::VaultEpoch,
+            &FleetRecord::VaultEpoch(again).encode().expect("encodes"),
+            &replaced.identity_public_key(),
+        )
+        .expect("the new key's") else {
+            panic!("an epoch");
+        };
+        assert_eq!(read.keyfile_commitment(), epoch.keyfile_commitment());
+        assert_eq!(read.moved_from(), epoch.moved_from());
+        // The signed fields but the signature are the old epoch's, byte
+        // for byte.
+        let old_bytes = FleetRecord::VaultEpoch(epoch).encode().expect("encodes");
+        let new_bytes = FleetRecord::VaultEpoch(read).encode().expect("encodes");
+        let signed = old_bytes.len() - SIGNATURE_BYTES;
+        assert_eq!(old_bytes.len(), new_bytes.len());
+        assert_eq!(old_bytes[..signed], new_bytes[..signed]);
+        assert_ne!(old_bytes[signed..], new_bytes[signed..]);
+    }
 }
 
 #[test]
@@ -1066,33 +1151,139 @@ fn account_records_known_answer() {
         .encode()
         .expect("encodes");
     assert_eq!(tombstone, unhex(KAT_TOMBSTONE));
-    let epoch = FleetRecord::VaultEpoch(VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, None))
-        .encode()
-        .expect("encodes");
+    let epoch = FleetRecord::VaultEpoch(VaultEpoch::sign(
+        &account,
+        &VAULT,
+        &VAULT_DOC,
+        3,
+        &KEYFILE_KEY,
+        None,
+    ))
+    .encode()
+    .expect("encodes");
     assert_eq!(epoch, unhex(KAT_VAULT_EPOCH));
-    let from = SigningKey::from_bytes(&KAT_FROM_DOC_SECRET);
-    let proof = RekeyProof {
-        from_doc: from.verifying_key().to_bytes(),
-        signature: from
-            .sign(RekeyProofMessage::new(&VAULT, &VAULT_DOC).as_bytes())
-            .to_bytes(),
+    let from = MovedFrom {
+        doc_id: KAT_FROM_DOC,
+        keyfile_key: &KAT_FROM_KEYFILE_KEY,
     };
-    let moved = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, Some(&proof));
+    let moved = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, Some(&from));
+    let proof = *moved.moved_from().expect("moved");
+    let committed = commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
     let bytes = FleetRecord::VaultEpoch(moved).encode().expect("encodes");
     assert_eq!(bytes, unhex(KAT_MOVED_VAULT_EPOCH));
     let identity = account.public_keys().identity;
     let opened = VaultEpoch::open(&bytes, &identity).expect("opens");
     assert_eq!(opened.moved_from(), Some(&proof));
-    assert!(proof.proves(&VAULT, &VAULT_DOC));
-    assert!(!proof.proves(&VAULT, &[0xd3; 32]));
-    // The account signs the proof with the rest: a different one fails it.
-    let mut forged = bytes.clone();
-    let last_proof_byte = forged.len() - SIGNATURE_BYTES - 1;
-    forged[last_proof_byte] ^= 1;
-    assert_eq!(
-        VaultEpoch::open(&forged, &identity),
-        Err(RecordError::NotAccountSigned)
+    assert!(opened.commits_to(&KEYFILE_KEY));
+    assert!(!opened.commits_to(&KAT_FROM_KEYFILE_KEY));
+    assert!(proof.proves(&KAT_FROM_KEYFILE_KEY, &VAULT, &VAULT_DOC, 3, &committed));
+    assert!(!proof.proves(&KAT_FROM_KEYFILE_KEY, &VAULT, &[0xd3; 32], 3, &committed));
+    // The account signs the commitment and the proof with the rest: a
+    // different one fails it.
+    for at in [VAULT_EPOCH_FLAG - 1, bytes.len() - SIGNATURE_BYTES - 1] {
+        let mut forged = bytes.clone();
+        forged[at] ^= 1;
+        assert_eq!(
+            VaultEpoch::open(&forged, &identity),
+            Err(RecordError::NotAccountSigned),
+            "byte {at}"
+        );
+    }
+}
+
+/// A move proof proves exactly its move, and only under the keyfile key of
+/// the epoch the vault moved from: not under any other key (the account
+/// identity key's holder has none of the vault's), and not for another
+/// vault, new document or new epoch; and a proof claiming another document
+/// to move from proves nothing either.
+#[test]
+fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
+    let from_key = KAT_FROM_KEYFILE_KEY;
+    let proof = rekey_proof(
+        &from_key,
+        &VAULT,
+        &KAT_FROM_DOC,
+        &VAULT_DOC,
+        3,
+        &KEYFILE_KEY,
     );
+    let committed = commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
+    assert!(proof.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
+    assert!(proof.claims_from(&KAT_FROM_DOC));
+    assert!(!proof.claims_from(&VAULT_DOC));
+    // The new epoch's own key, or any other, proves nothing.
+    for key in [
+        KEYFILE_KEY,
+        [0; KEYFILE_KEY_BYTES],
+        [0x6c; KEYFILE_KEY_BYTES],
+    ] {
+        assert!(!proof.proves(&key, &VAULT, &VAULT_DOC, 3, &committed));
+    }
+    // Another vault, new document, new epoch or new keyfile.
+    assert!(!proof.proves(&from_key, &[0x7b; 16], &VAULT_DOC, 3, &committed));
+    assert!(!proof.proves(&from_key, &VAULT, &[0xd3; 32], 3, &committed));
+    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 4, &committed));
+    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 2, &committed));
+    let other_key = commitment(&[0x6c; KEYFILE_KEY_BYTES], &VAULT, &VAULT_DOC, 3);
+    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 3, &other_key));
+    // The same MAC, claiming another document moved from.
+    let other_doc = RekeyProof {
+        from_doc: [0x98; 32],
+        ..proof
+    };
+    assert!(!other_doc.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
+    // Made under another key, for the same move: proves only under that
+    // key.
+    let planted = rekey_proof(
+        &KEYFILE_KEY,
+        &VAULT,
+        &KAT_FROM_DOC,
+        &VAULT_DOC,
+        3,
+        &KEYFILE_KEY,
+    );
+    assert_ne!(planted.mac, proof.mac);
+    assert!(!planted.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
+}
+
+/// Whoever holds the account identity key can re-sign a moved epoch, but
+/// not swap its commitment under the holder's proof: the proof vouches for
+/// the keyfile the holder committed to, so an epoch committing to another
+/// key, carrying the same proof, isn't proven to the vault's holders.
+#[test]
+fn a_moved_epoch_resigned_with_another_commitment_is_unproven() {
+    let fleet = Fleet::new();
+    let from = MovedFrom {
+        doc_id: KAT_FROM_DOC,
+        keyfile_key: &KAT_FROM_KEYFILE_KEY,
+    };
+    let honest = VaultEpoch::sign(
+        &fleet.account,
+        &VAULT,
+        &VAULT_DOC,
+        3,
+        &KEYFILE_KEY,
+        Some(&from),
+    );
+    let planted_key = [0x6c; KEYFILE_KEY_BYTES];
+    let swapped = VaultEpoch::sign_committed(
+        &fleet.account,
+        &VAULT,
+        &VAULT_DOC,
+        3,
+        &commitment(&planted_key, &VAULT, &VAULT_DOC, 3),
+        honest.moved_from().copied(),
+    );
+    let read = |epoch: VaultEpoch| {
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &FleetRecord::VaultEpoch(epoch)));
+        fleet.read(entries).view.vaults.remove(0)
+    };
+    let (honest, swapped) = (read(honest), read(swapped));
+    assert!(honest.move_proven_from(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY));
+    assert!(swapped.claims_moved_from(&KAT_FROM_DOC));
+    assert!(swapped.commits_to(&planted_key));
+    assert!(!swapped.move_proven_from(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY));
 }
 
 /// A vault epoch's byte form is exact: an unknown form, a moved epoch cut
@@ -1117,16 +1308,18 @@ fn a_vault_epoch_not_in_either_form_is_malformed() {
     }
 }
 
-/// Where a vault epoch's form flag sits: after the vault id, document and
-/// epoch.
-const VAULT_EPOCH_FLAG: usize = 16 + 32 + 8;
+/// Where a vault epoch's form flag sits: after the vault id, document,
+/// epoch and keyfile commitment.
+const VAULT_EPOCH_FLAG: usize = 16 + 32 + 8 + 32;
 
-/// The write secret of the document [`KAT_MOVED_VAULT_EPOCH`] moves from.
-const KAT_FROM_DOC_SECRET: [u8; 32] = [0x99; 32];
-const KAT_MOVED_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000301332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e53c7899e4fd5caa8f5e1c682100e7d69594adeb248ae82d791313e322dda3c41b10003d29bcbfe49b6c493265d117088789a8a800c29365ba6cb66d9df226ef07568d6d8703ede5a13b5fe7050bb5df260d1ef98df1836ceabf2c9151825163150f18ea1e0d6d0848bf7d7583ea72befcd57b57d67fe72fded7fee8f92ed7c605";
+/// The document [`KAT_MOVED_VAULT_EPOCH`] moves from, at epoch 2, and that
+/// epoch's keyfile key.
+const KAT_FROM_DOC: [u8; 32] = [0x99; 32];
+const KAT_FROM_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
+const KAT_MOVED_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983eb5d8857870df09663341b49de1fbf5811ec15b99c250b81019999999999999999999999999999999999999999999999999999999999999999197c8cc626066a3cbf255327f38e4bed987df259db3b09b75674370377c9c0381067137947bfe5341d5820f53fc14e9d19ac4397bd37c540abf2f402a06438bd8fada5bf789eccd4ee0db00c599b9a21087be4a269a1a83de8eb565415691303";
 
 const KAT_TOMBSTONE: &str = "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48bb2c196262a58e767280f73aca41a1de81fc9513265eaacf47aede3b0e8b49511093086508b34ae49cb2f527c5ee154005056d42abe262ccc01b074a0031640b";
-const KAT_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d20000000000000003003e57432e00890d9f0d0b7a040378127cb1acf00c8ad721e85209a995bc297f05887875b05aaf58e3a03ab0c7306d3043fb89faee0a48a7bdf069ea5400004d0d";
+const KAT_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983eb5d8857870df09663341b49de1fbf5811ec15b99c250b810098b95e76c379c097ee3ed0ba440442e4bf58c9be9a60435910ba883f526bb609849481f59c6750e31b95ac193fbc77128d0dc8c6be9d7ef8655d8b9e12b09306";
 
 #[test]
 fn copies_of_the_accounts_records_are_kept_once_whoever_copies_them() {
@@ -1148,7 +1341,7 @@ fn copies_of_the_accounts_records_are_kept_once_whoever_copies_them() {
             &stranger,
             usable_ed25519(),
             1,
-            &FleetRecord::Enrolment(fleet.alice.enrolment),
+            &FleetRecord::Enrolment(fleet.alice.enrolment.clone()),
         ));
     }
     let copied = fleet.read(entries);
@@ -1236,7 +1429,7 @@ fn a_removed_devices_ids_are_never_enrolled_again() {
     .expect("usable keys");
     let mut entries = fleet.enrolled();
     entries.push(fleet.own(&fleet.alice, 2, &bob_removed));
-    entries.push(fleet.own(&fleet.alice, 3, &FleetRecord::Enrolment(fresh)));
+    entries.push(fleet.own(&fleet.alice, 3, &FleetRecord::Enrolment(fresh.clone())));
     let read = fleet.read(entries);
     assert_eq!(
         device_ids(&read),
@@ -1376,6 +1569,7 @@ fn a_tombstone_names_a_usable_key() {
 
 /// The People index: its records and the reader's rules for them.
 mod people {
+    use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
     use keys_pairing::invite::INVITE_ID_BYTES;
     use keys_pairing::{AccountPublicKeys, DeviceSyncKeys, Invite, PairingAddress};
 
@@ -1532,30 +1726,42 @@ mod people {
             cases.push((
                 AccountPublicKeys {
                     identity: bad,
-                    ..good
+                    ..good.clone()
                 },
                 device,
             ));
             cases.push((
                 AccountPublicKeys {
                     recovery: bad,
-                    ..good
+                    ..good.clone()
                 },
                 device,
             ));
-            cases.push((
-                AccountPublicKeys {
-                    encryption: [0; 32],
-                    ..good
-                },
-                device,
-            ));
-            cases.push((good, bad));
+            cases.push((good.clone(), bad));
         }
         for (keys, verified_by) in cases {
             assert_eq!(
                 PersonPin::sign(&fleet.account, &MUM, &keys, &verified_by, VERIFIED_AT),
                 Err(RecordError::Invalid)
+            );
+        }
+        // An encryption key that isn't a usable X-Wing key can't be held as
+        // a key, so can't be pinned; one in a pin's bytes (here an ML-KEM
+        // coefficient not reduced mod q, or a small-order X25519 half) is
+        // refused as it is read.
+        let bytes = pin(&fleet, MUM, &good, VERIFIED_AT)
+            .encode()
+            .expect("encodes");
+        let encryption_at = PERSON_ID_BYTES + 2 * 32;
+        let x25519_at = encryption_at + KEM_PUBLIC_BYTES - 32;
+        let mut unreduced = bytes.clone();
+        unreduced[encryption_at..encryption_at + 2].copy_from_slice(&[0xff, 0xff]);
+        let mut small_order = bytes.clone();
+        small_order[x25519_at..x25519_at + 32].fill(0);
+        for bytes in [unreduced, small_order] {
+            assert_eq!(
+                FleetRecord::decode(FleetKind::PersonPin, &bytes, &fleet.identity()),
+                Err(RecordError::Malformed)
             );
         }
     }
@@ -1638,8 +1844,53 @@ mod people {
         );
     }
 
-    const KAT_PERSON_PIN: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a730d3c865a48fceb3d6118577cf2e5f228d6ff69866264757785b253cb7a4806ad759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c480006651728988000d9291e5c01e76725930315c8acef5421223728bf567f25eb9fdd1404b6e594c1cf2cbc57d7358c0c98910b4ca9c9a7d5d079ea6ce82d059d5359806c97d85200";
-    const KAT_PERSON_RETIRED: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9eca4ae556e98c88ff2da06cc7d00910e38d565a90327bf5ae95de05257f6c360bb89f567920a0248c69e6af7c4bedc822aba59494ffcbf784c24fbef97352cf01";
+    const KAT_PERSON_PIN: &str = concat!(
+        "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e34b4d9043156cb6dcf0beb0a2949b755",
+        "9c940d2bcb6dbe8c53a9b30278e3a746c853ad0f0cd2b619aea92ceec4fd56a2",
+        "4d6499d584ce79257e45cfd8139b60a72da33b5de3c6399752125b67a820afa8",
+        "682d518865eb1ac69cc4a35806711e86c1be942f046c09cca64fe97468a6614e",
+        "7a651febf9776aa37a5c5a9e3bc721c4f6311ae5c21b82a86b9b792626950251",
+        "6612f84549371b8fd0aa5eb0c512c730f440a4f3865e0109a7f68809f7470498",
+        "b0b4cf63502a9c5e05348ebfc59604eb1f2ffca033dc6587380aef15a1469b30",
+        "b90b467ce7b97c467e2b3c068f72bac99bb8acd802b898a342d7806e3b1d2f54",
+        "3478c289c7255a5ebb34431b3324815463bb9b97bb0e27a63164e9451db93b6f",
+        "a294aabc6cace68c1f3741c35061dab3c587b355f1c5426a783cfd54c23a1358",
+        "be92a272e78d5f1ccf7050abb2b1a9d6e305f063b871f1a80c61432c1c07a83b",
+        "beef14a2742105fad53141da4c043266fd39986928233445c26f0c8574b46caa",
+        "721b686919a8636b6a29c63e8753e9d14584e7215d365bfc6538015958023372",
+        "f7f5638e254175a5ac74b0682f2a4ff7a451b8172fed36505d5786c7c7835849",
+        "cc7ef3c687693239a4a61086678e17ad0fdb86527a6d9fa0850139927ad17874",
+        "9702e772398d6535e4542d3f695503fb58d6a11b28f16295fc46bd958733329f",
+        "d5db9c45c28f8f56bd6f892e0c9122be305b3ed52f6c7324dd046cb4f76bf603",
+        "0fe123bc9789cd0a201e12265c8bf59925d67573e95a799aa5858269187142af",
+        "631fc4f62d752b0366d07012d620a1861d839050f643c2868251406c59cae68e",
+        "1609436f068f5e7b8924fb929e6a5d2c655ebe7b196156684a25b1b267218a20",
+        "89fc319af02441aeb2a6c99ac049011620b4b6030613a9704447ba7748674cb4",
+        "daa751e217d2f70a2501ad927807026494864968b79b7162979458b26d979747",
+        "d5d30fc6d58fb0481ac40191c105913abb4108020829803045b29264706c7710",
+        "3889594749556bc1f130f097a9fa3654de27aa2e2c76e7f30424c1637cc3916b",
+        "42218a98b1bc543f9a224fb45ccdd4e050e1c901bff24a2ae8854be669c1d93c",
+        "253c3e88189eb0411206f00a7dba6e22a967acb58bc2b36d98145565024fb276",
+        "3e4b93465483bea814ac2401070c6bc166927898e76ae92023838370e35b5e70",
+        "f9b935d95e865cb95754871e0124caf386480739617a43c056c38dea73446478",
+        "82093a28cc2d2e157bf685ad7534bd7aaa084f6cb900fca5a1a3c8ba65834c23",
+        "75cc42c9cc59b0c5db31c6f07321d90379e4a24a35435f298c378a8721724699",
+        "d3c4add9028b2a99f61bc386450aacb1c1587077a782a33ffa62e6596c57b713",
+        "e58529900bcd6915a973149bbda78be363347c354f6e29721029292ae10b0de4",
+        "57c77ba1ccd58f908cc9c3e330922146229493415a6dde9ca44c9cc2f7772c43",
+        "381c0cd5a11fd1000642973399c1af09c2773c6cef243ee7a52627868def169c",
+        "0507b9881b9862c59b69fa59044a812ab51e4856a5d085ce51aba3193426146c",
+        "3558122ad1131fac54c835352096d06a4df292dbf2194597756b50bea8218a32",
+        "b81555fab74a925916b2099d791338232913db48410965cd4c0615757c0338a0",
+        "11f15ecd05bf35253b07d7371b5a82fbf37e0ef697256146e8f649a44aabc1e8",
+        "1adbfa304e119e37d8b5aeb04091615f7d6bd2d4e8eee83c32ea0c90f5cae1ca",
+        "214b967b7b4fcca8d38b50884d94e2309ffae0a083a5c943c2504a7836402960",
+        "69f347166b66c510133d22cfa963ea76d759793bbc13a2819a827c76adb6fba8",
+        "a49aee007f49f2d0992d99b825ad2c48000665172898800018ca144cbbf5f11e",
+        "5723e686c9fd6e2a5be20da300296bec2a59524c1837e54898d6886672b1a203",
+        "07c801197cf952dea228eb4497187f49daa28b7a4cf9fc03",
+    );
+    const KAT_PERSON_RETIRED: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e1f566a5fa6b2ea7626e88ab75ea5bc755517b2b73e8c1750ee9a6c72126a80deb0307e9c218334e113e1b1498151a837e9f7dba88d831fa24269edddf8a3d70a";
 
     #[test]
     fn an_issued_invite_is_invited_until_opened_and_restores_only_on_its_issuer() {
@@ -1881,7 +2132,7 @@ mod people {
         let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
             panic!("connected");
         };
-        assert_eq!(pinned.keys(), keys);
+        assert_eq!(*pinned.keys(), keys);
         assert_eq!(
             read.view
                 .people
@@ -2020,7 +2271,7 @@ mod people {
             let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
                 panic!("connected");
             };
-            assert_eq!(pinned.keys(), new);
+            assert_eq!(*pinned.keys(), new);
             assert_eq!(
                 read.kept.len(),
                 fleet.read(fleet.enrolled()).kept.len() + 1,
@@ -2032,7 +2283,7 @@ mod people {
             let Some(PersonState::Connected(pinned)) = state(&read, &MUM) else {
                 panic!("connected");
             };
-            assert_eq!(pinned.keys(), new);
+            assert_eq!(*pinned.keys(), new);
         }
     }
 
@@ -2106,7 +2357,7 @@ mod vault_secrets {
             doc_at(epoch),
             member,
             epoch,
-            [0xab; SEALED_KEYFILE_KEY_BYTES],
+            &[0xab; SEALED_KEYFILE_KEY_BYTES],
             vec![0xcd; SEALED_OVERHEAD_BYTES + ticket_bytes],
         ))
     }
@@ -2202,7 +2453,7 @@ mod vault_secrets {
         let fleet = Fleet::new();
         let carol = Fleet::device(&fleet.account);
         let mut entries = fleet.enrolled();
-        entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+        entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment.clone())));
         entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
         entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.alice, 1)));
         entries.push(fleet.own(&fleet.alice, 4, &secrets_for(&fleet.bob, 1)));
@@ -2366,7 +2617,7 @@ mod vault_secrets {
         let fleet = Fleet::new();
         let carol = Fleet::device(&fleet.account);
         let mut entries = fleet.enrolled();
-        entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+        entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment.clone())));
         entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
         entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&carol, 1)));
         entries.push(fleet.own(&fleet.bob, 4, &secrets_for(&carol, 1)));
@@ -2397,7 +2648,7 @@ mod vault_secrets {
     }
 
     mod sealed {
-        use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, SEALED_KEYFILE_KEY_BYTES};
+        use keys_pairing::vault_seal::{EpochPlace, SEALED_KEYFILE_KEY_BYTES, keyfile_commitment};
 
         use super::*;
         use crate::fleet::record::VAULT_ID_BYTES;
@@ -2410,16 +2661,22 @@ mod vault_secrets {
         const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
         /// A ticket that opens as well, but for another document.
         const OTHER_DOCUMENT_TICKET: &[u8] = b"docaaaaticketforanotherdocument";
-        const KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x5a; KEYFILE_KEY_BYTES];
 
         fn epoch(fleet: &Fleet, vault: &VaultId, doc: &[u8; 32], number: u64) -> VaultEpoch {
-            VaultEpoch::sign(&fleet.account, vault, doc, number, None)
+            VaultEpoch::sign(&fleet.account, vault, doc, number, &KEYFILE_KEY, None)
         }
 
         fn sealed_for(fleet: &Fleet, member: &Device, ticket: &[u8]) -> VaultSecrets {
             sealed_by(fleet, &fleet.alice, member, ticket, &KEYFILE_KEY)
         }
 
+        /// `sealer`'s record of `ticket` and `keyfile_key` for `member` at
+        /// the vault's epoch 1, whether or not the account committed to
+        /// that key there. Sealing checks the key only against the
+        /// commitment it is handed, and anyone with a member's public keys
+        /// can seal to it (base mode names no sender), so a device that
+        /// hands it a commitment of its own, as a thief with a device's
+        /// sync keys could, seals any key it likes.
         fn sealed_by(
             fleet: &Fleet,
             sealer: &Device,
@@ -2427,10 +2684,19 @@ mod vault_secrets {
             ticket: &[u8],
             keyfile_key: &[u8; KEYFILE_KEY_BYTES],
         ) -> VaultSecrets {
+            let at = EpochBinding::from(&epoch(fleet, &VAULT, &VAULT_DOC, 1));
+            let commitment = keyfile_commitment(
+                keyfile_key,
+                &EpochPlace {
+                    vault_id: &at.vault_id,
+                    epoch: at.epoch,
+                    doc_id: &at.doc_id,
+                },
+            );
             VaultSecrets::seal(
-                &sealer.enrolment,
-                sealer.keys.vault_key(),
-                &(&epoch(fleet, &VAULT, &VAULT_DOC, 1)).into(),
+                &sealer.enrolment.device_id(),
+                &at,
+                &commitment,
                 &member.enrolment,
                 ticket,
                 keyfile_key,
@@ -2455,17 +2721,20 @@ mod vault_secrets {
             sealer: &Device,
             at: &VaultEpoch,
         ) -> (Option<Vec<u8>>, Option<[u8; KEYFILE_KEY_BYTES]>) {
+            let commitment = at.keyfile_commitment();
             let at = &EpochBinding::from(at);
+            let sealer = sealer.enrolment.device_id();
             (
                 secrets
-                    .open_ticket(member.keys.sync_keys(), &sealer.enrolment, at)
+                    .open_ticket(member.keys.sync_keys(), &sealer, at)
                     .map(|ticket| ticket.to_vec()),
                 secrets
                     .open_keyfile_key(
                         &member.enrolment.device_id(),
                         member.keys.vault_key(),
-                        &sealer.enrolment,
+                        &sealer,
                         at,
+                        &commitment,
                     )
                     .map(|key| *key),
             )
@@ -2484,14 +2753,16 @@ mod vault_secrets {
             }
         }
 
+        /// The envelopes bind the sealer's device id, the only sealer
+        /// binding base mode leaves: another enrolment naming Alice's relay
+        /// and vault keys under a signing key of its own can write Alice's
+        /// envelopes into a record of its own, but they don't open as from
+        /// it.
         #[test]
-        fn secrets_open_only_as_from_the_device_that_sealed_them() {
+        fn secrets_open_only_under_the_sealer_id_they_were_sealed_for() {
             let fleet = Fleet::new();
             let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
             let secrets = sealed_for(&fleet, &fleet.bob, TICKET);
-            // Another enrolment naming Alice's relay and vault keys under a
-            // signing key of its own: it can write Alice's envelopes into a
-            // record of its own, but they don't open as from it.
             let alice = fleet.alice.keys.public_keys();
             let copier_keys = DeviceKeys::generate().expect("rng");
             let copier = DeviceEnrolment::sign(
@@ -2507,7 +2778,8 @@ mod vault_secrets {
                     usable_ed25519(),
                 ),
             )
-            .expect("usable keys");
+            .expect("usable keys")
+            .device_id();
             let binding = EpochBinding::from(&at);
             assert!(
                 secrets
@@ -2521,6 +2793,7 @@ mod vault_secrets {
                         fleet.bob.keys.vault_key(),
                         &copier,
                         &binding,
+                        &at.keyfile_commitment(),
                     )
                     .is_none()
             );
@@ -2530,20 +2803,48 @@ mod vault_secrets {
             );
         }
 
+        /// A keyfile key the epoch doesn't commit to is never sealed: not
+        /// another key, and not this key against another epoch's
+        /// commitment. And one sealed anyway, under a commitment the
+        /// sealer made up, is dropped as it is opened, though its ticket
+        /// still opens.
         #[test]
-        fn sealing_with_a_vault_key_not_the_sealers_is_refused() {
+        fn a_keyfile_key_the_epoch_doesnt_commit_to_is_refused_at_seal_and_dropped_at_open() {
+            const OTHER_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
             let fleet = Fleet::new();
             let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
+            let later = epoch(&fleet, &VAULT, &VAULT_DOC, 2);
+            for (key, commitment) in [
+                (OTHER_KEY, at.keyfile_commitment()),
+                (KEYFILE_KEY, later.keyfile_commitment()),
+            ] {
+                assert_eq!(
+                    VaultSecrets::seal(
+                        &fleet.alice.enrolment.device_id(),
+                        &(&at).into(),
+                        &commitment,
+                        &fleet.bob.enrolment,
+                        TICKET,
+                        &key,
+                    ),
+                    Err(SealSecretsError::NotCommitted)
+                );
+            }
+            let planted = sealed_by(&fleet, &fleet.alice, &fleet.bob, TICKET, &OTHER_KEY);
             assert_eq!(
-                VaultSecrets::seal(
-                    &fleet.alice.enrolment,
-                    fleet.bob.keys.vault_key(),
-                    &(&at).into(),
-                    &fleet.bob.enrolment,
-                    TICKET,
-                    &KEYFILE_KEY,
-                ),
-                Err(SealSecretsError::SealerKey)
+                opened(&planted, &fleet.bob, &fleet.alice, &at),
+                (Some(TICKET.to_vec()), None)
+            );
+            assert!(
+                planted
+                    .open_keyfile_key(
+                        &fleet.bob.enrolment.device_id(),
+                        fleet.bob.keys.vault_key(),
+                        &fleet.alice.enrolment.device_id(),
+                        &(&at).into(),
+                        &later.keyfile_commitment(),
+                    )
+                    .is_none()
             );
         }
 
@@ -2663,9 +2964,9 @@ mod vault_secrets {
             ] {
                 assert_eq!(
                     VaultSecrets::seal(
-                        &fleet.alice.enrolment,
-                        fleet.alice.keys.vault_key(),
+                        &fleet.alice.enrolment.device_id(),
                         &(&at).into(),
+                        &at.keyfile_commitment(),
                         &fleet.bob.enrolment,
                         ticket,
                         &KEYFILE_KEY,
@@ -2681,7 +2982,7 @@ mod vault_secrets {
             let fleet = Fleet::new();
             let carol = Fleet::device(&fleet.account);
             let mut entries = fleet.enrolled();
-            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment.clone())));
             entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
             // Carol writes Bob a record that opens as nothing; Alice writes
             // the real one.
@@ -2740,7 +3041,11 @@ mod vault_secrets {
                 enrolment,
             };
             let mut entries = fleet.enrolled();
-            entries.push(fleet.own(&copier, 1, &FleetRecord::Enrolment(copier.enrolment)));
+            entries.push(fleet.own(
+                &copier,
+                1,
+                &FleetRecord::Enrolment(copier.enrolment.clone()),
+            ));
             entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
             // Alice's genuine record for Bob, written as the copier's own.
             let alices = sealed_for(&fleet, &fleet.bob, TICKET);
@@ -2790,7 +3095,7 @@ mod vault_secrets {
             carols: VaultSecrets,
         ) -> FleetRead {
             let mut entries = fleet.enrolled();
-            entries.push(fleet.own(carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+            entries.push(fleet.own(carol, 1, &FleetRecord::Enrolment(carol.enrolment.clone())));
             entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
             entries.push(fleet.own(carol, 3, &FleetRecord::VaultSecrets(carols)));
             let alices = sealed_for(fleet, &fleet.bob, TICKET);
@@ -2825,7 +3130,7 @@ mod vault_secrets {
             let fleet = Fleet::new();
             let carol = Fleet::device(&fleet.account);
             let mut entries = fleet.enrolled();
-            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment.clone())));
             entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
             let carols = sealed_by(
                 &fleet,
@@ -2848,23 +3153,52 @@ mod vault_secrets {
             );
         }
 
+        /// A current device other than the honest sealer (one whose sync
+        /// keys leaked, say) seals Bob a keyfile key of its own at the
+        /// current epoch, beside a ticket that writes the epoch's document.
+        /// Whichever record sorts first, Bob takes the key the account
+        /// committed to: the planted one is dropped before any comparison,
+        /// so it neither makes the sealers disagree nor is ever taken, and
+        /// on its own it gives nothing.
         #[test]
-        fn keyfile_keys_that_differ_between_sealers_are_refused() {
+        fn a_planted_keyfile_key_is_dropped_and_the_committed_one_taken() {
+            const PLANTED_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
+            for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
+                let fleet = Fleet::new();
+                let carol = Fleet::device(&fleet.account);
+                let carols = sealed_by(&fleet, &carol, &fleet.bob, TICKET, &PLANTED_KEY);
+                let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
+                assert_eq!(sealers(&read, &fleet.bob).len(), 2);
+                let bob = fleet.bob.enrolment.device_id();
+                let key = read.view.vaults[0]
+                    .open_keyfile_key(&read.view.devices, &bob, fleet.bob.keys.vault_key())
+                    .map(|key| *key);
+                assert_eq!(key, Ok(KEYFILE_KEY));
+                assert_eq!(
+                    opened_secrets(&fleet, &read),
+                    Ok((TICKET.to_vec(), KEYFILE_KEY))
+                );
+            }
+            // The planted record alone: nothing is taken.
             let fleet = Fleet::new();
             let carol = Fleet::device(&fleet.account);
-            let carols = sealed_by(
-                &fleet,
-                &carol,
-                &fleet.bob,
-                TICKET,
-                &[0x6b; KEYFILE_KEY_BYTES],
-            );
-            let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment.clone())));
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            let carols = sealed_by(&fleet, &carol, &fleet.bob, TICKET, &PLANTED_KEY);
+            entries.push(fleet.own(&carol, 3, &FleetRecord::VaultSecrets(carols)));
+            let read = fleet.read(entries);
             let bob = fleet.bob.enrolment.device_id();
-            let key = read.view.vaults[0]
-                .open_keyfile_key(&read.view.devices, &bob, fleet.bob.keys.vault_key())
-                .map(|key| *key);
-            assert_eq!(key, Err(KeyfileKeyRefused::SealersDisagree));
+            assert_eq!(
+                read.view.vaults[0]
+                    .open_keyfile_key(&read.view.devices, &bob, fleet.bob.keys.vault_key())
+                    .map(|key| *key),
+                Err(KeyfileKeyRefused::NothingOpens)
+            );
+            assert_eq!(
+                opened_secrets(&fleet, &read),
+                Err(KeyfileKeyRefused::NothingOpens)
+            );
         }
 
         #[test]
@@ -2920,19 +3254,19 @@ mod vault_secrets {
                 );
             }
             // Two sealers of the epoch's document that seal different keys:
-            // neither is taken.
+            // only the one the account committed to counts.
             let fleet = Fleet::new();
             let carol = Fleet::device(&fleet.account);
             let carols = sealed_by(&fleet, &carol, &fleet.bob, TICKET, &OTHER_KEY);
             let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
             assert_eq!(
                 opened_secrets(&fleet, &read),
-                Err(KeyfileKeyRefused::SealersDisagree)
+                Ok((TICKET.to_vec(), KEYFILE_KEY))
             );
             // Carol's alone, with no ticket for the epoch's document, gives
             // nothing.
             let mut entries = fleet.enrolled();
-            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment)));
+            entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(carol.enrolment.clone())));
             entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
             let carols = sealed_by(
                 &fleet,
@@ -3018,7 +3352,11 @@ mod vault_secrets {
         fn vault_with(fleet: &Fleet, others: &[&Device], members: &[&Device]) -> Vec<FleetEntry> {
             let mut entries = fleet.enrolled();
             for device in others {
-                entries.push(fleet.own(device, 1, &FleetRecord::Enrolment(device.enrolment)));
+                entries.push(fleet.own(
+                    device,
+                    1,
+                    &FleetRecord::Enrolment(device.enrolment.clone()),
+                ));
             }
             entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
             for (sequence, member) in (3..).zip(members) {
@@ -3314,15 +3652,12 @@ mod vault_secrets {
 }
 
 mod index {
-    use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
-
     use super::*;
 
     const TICKET: &[u8] = b"docaaaaticketforavaultdocument";
     /// A ticket that opens as well, but for another document.
     const OTHER_DOCUMENT_TICKET: &[u8] = b"docaaaaticketforanotherdocument";
     const OTHER_DOC: [u8; 32] = [0xd9; 32];
-    const KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x5a; KEYFILE_KEY_BYTES];
     const OTHER_VAULT: VaultId = [0x7b; 16];
     const HEAD: HeadHash = [0x11; 32];
 
@@ -3458,13 +3793,14 @@ mod index {
                 .expect_err("refused")
             };
         let alice = &fleet.alice;
+        let account = &fleet.account;
         assert_eq!(
             refused(&stranger, alice, &read, &to_index(VAULT, TICKET)),
             IndexRefused::NotTheAccount
         );
         assert_eq!(
             refused(
-                &fleet.account,
+                account,
                 alice,
                 &read,
                 &to_index(VAULT, OTHER_DOCUMENT_TICKET)
@@ -3473,7 +3809,7 @@ mod index {
         );
         let outsider = Fleet::device(&fleet.account);
         assert_eq!(
-            refused(&fleet.account, &outsider, &read, &to_index(VAULT, TICKET)),
+            refused(account, &outsider, &read, &to_index(VAULT, TICKET)),
             IndexRefused::NotCurrent
         );
         let indexed = written(
@@ -3484,12 +3820,7 @@ mod index {
             &[fleet.epoch(FIRST_VAULT_EPOCH, VAULT_DOC)],
         );
         assert_eq!(
-            refused(
-                &fleet.account,
-                alice,
-                &indexed,
-                &to_index(OTHER_VAULT, TICKET)
-            ),
+            refused(account, alice, &indexed, &to_index(OTHER_VAULT, TICKET)),
             IndexRefused::DocIndexedAsAnother(VAULT)
         );
         let elsewhere = written(
@@ -3500,7 +3831,7 @@ mod index {
             &[fleet.epoch(FIRST_VAULT_EPOCH, OTHER_DOC)],
         );
         assert_eq!(
-            refused(&fleet.account, alice, &elsewhere, &to_index(VAULT, TICKET)),
+            refused(account, alice, &elsewhere, &to_index(VAULT, TICKET)),
             IndexRefused::IndexedElsewhere
         );
 
@@ -3513,6 +3844,7 @@ mod index {
             &OTHER_VAULT,
             &VAULT_DOC,
             FIRST_VAULT_EPOCH,
+            &KEYFILE_KEY,
             None,
         ));
         let beside = written(
@@ -3538,12 +3870,7 @@ mod index {
             &[fleet.epoch(FIRST_VAULT_EPOCH, OTHER_DOC), other_on_doc],
         );
         assert_eq!(
-            refused(
-                &fleet.account,
-                alice,
-                &elsewhere_beside,
-                &to_index(VAULT, TICKET)
-            ),
+            refused(account, alice, &elsewhere_beside, &to_index(VAULT, TICKET)),
             IndexRefused::IndexedElsewhere
         );
     }
@@ -3711,54 +4038,71 @@ mod index {
         assert_eq!(skipped.keyfile_differs, [VAULT]);
         assert_eq!(skipped.skipped, Vec::<VaultId>::new());
     }
+    /// A keyfile key another device seals a holder doesn't sway it either
+    /// way: only the account's commitment does. Alice seals bob a key the
+    /// epoch doesn't commit to (as any device can, base mode naming no
+    /// sender); bob, holding the committed key, takes part as ever, and
+    /// bob holding the sealed key instead is skipped, though a sealer
+    /// "agrees" with it.
     #[test]
-    fn a_keyfile_key_another_device_sealed_to_a_holder_is_checked_before_it_takes_part() {
-        const OTHER_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0xa5; KEYFILE_KEY_BYTES];
+    fn a_keyfile_key_another_device_seals_a_holder_neither_sways_nor_stops_it() {
+        use keys_pairing::vault_seal::{EpochPlace, keyfile_commitment};
+        const PLANTED_KEY: [u8; KEYFILE_KEY_BYTES] = [0xa5; KEYFILE_KEY_BYTES];
         let fleet = Fleet::new();
         let read = fleet.read(fleet.enrolled());
         let planned = plan(&fleet, &read).expect("plans");
         let indexed = written(&fleet, &read, &fleet.alice, 2, &planned);
-        let epoch = VaultEpoch::sign(&fleet.account, &VAULT, &VAULT_DOC, 1, None);
-        // Alice, the indexer, seals bob `keyfile_key` at the vault's epoch.
-        let sealed_to_bob = |keyfile_key: &[u8; KEYFILE_KEY_BYTES]| {
-            let secrets = VaultSecrets::seal(
-                &fleet.alice.enrolment,
-                fleet.alice.keys.vault_key(),
-                &(&epoch).into(),
-                &fleet.bob.enrolment,
-                TICKET,
-                keyfile_key,
-            )
-            .expect("seals");
-            written(
-                &fleet,
-                &indexed,
-                &fleet.alice,
-                2 + planned.len() as u64,
-                &[FleetRecord::VaultSecrets(secrets)],
-            )
-        };
-        let take_part = |read: &FleetRead| {
+        let binding = indexed.view.vaults[0].binding();
+        let planted_commitment = keyfile_commitment(
+            &PLANTED_KEY,
+            &EpochPlace {
+                vault_id: &binding.vault_id,
+                epoch: binding.epoch,
+                doc_id: &binding.doc_id,
+            },
+        );
+        let secrets = VaultSecrets::seal(
+            &fleet.alice.enrolment.device_id(),
+            &binding,
+            &planted_commitment,
+            &fleet.bob.enrolment,
+            TICKET,
+            &PLANTED_KEY,
+        )
+        .expect("seals");
+        let with_planted = written(
+            &fleet,
+            &indexed,
+            &fleet.alice,
+            2 + planned.len() as u64,
+            &[FleetRecord::VaultSecrets(secrets)],
+        );
+        let take_part = |keyfile_key: &[u8; KEYFILE_KEY_BYTES]| {
             plan_take_part(
-                &read.view,
+                &with_planted.view,
                 &fleet.bob.enrolment,
                 fleet.bob.keys.vault_key(),
-                &[(held(TICKET), Heads::default())],
+                &[(
+                    HeldVault {
+                        keyfile_key,
+                        ..held(TICKET)
+                    },
+                    Heads::default(),
+                )],
                 write_document,
             )
             .expect("plans")
         };
-        // A key that differs from the one bob's vault opens with: skipped.
-        let differs = take_part(&sealed_to_bob(&OTHER_KEYFILE_KEY));
-        assert_eq!(differs.records, Vec::<FleetRecord>::new());
-        assert_eq!(differs.keyfile_differs, [VAULT]);
-        // The same key: bob still seals its own and says what it holds.
-        let agrees = take_part(&sealed_to_bob(&KEYFILE_KEY));
+        let committed = take_part(&KEYFILE_KEY);
         assert_eq!(
-            kinds(&agrees.records),
+            kinds(&committed.records),
             [FleetKind::VaultSecrets, FleetKind::Holding]
         );
-        assert_eq!(agrees.skipped, Vec::<VaultId>::new());
+        assert_eq!(committed.keyfile_differs, Vec::<VaultId>::new());
+        assert_eq!(committed.skipped, Vec::<VaultId>::new());
+        let sealed = take_part(&PLANTED_KEY);
+        assert_eq!(sealed.records, Vec::<FleetRecord>::new());
+        assert_eq!(sealed.keyfile_differs, [VAULT]);
     }
 
     #[test]

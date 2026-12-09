@@ -625,6 +625,8 @@ fn indexed(id: u8, epoch: u64) -> crate::fleet::FleetVault {
         vault_id: [id; VAULT_ID_BYTES],
         epoch,
         doc_id: NEW_DOC,
+        // A backup never looks at the commitment.
+        keyfile_commitment: [0; 32],
         moved_from: None,
         look: None,
         holdings: Vec::new(),

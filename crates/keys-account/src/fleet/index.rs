@@ -27,9 +27,8 @@
 
 use std::collections::BTreeMap;
 
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::vault_seal::{KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES};
 use keys_pairing::{AccountKeys, DeviceVaultKey};
-use zeroize::Zeroizing;
 
 use super::intent::SwitchIntent;
 use super::read::{FleetDevice, FleetVault, FleetView};
@@ -40,9 +39,6 @@ use super::removal::HeldVault;
 use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
 use crate::DeviceEnrolment;
 use crate::statement::DOC_ID_BYTES;
-
-/// A keyfile key as opened.
-pub(super) type KeyfileKey = Zeroizing<[u8; KEYFILE_KEY_BYTES]>;
 
 /// The epoch a vault is indexed at: the first. A re-key moves it on from
 /// here, one at a time.
@@ -95,12 +91,12 @@ pub enum IndexRefused {
     /// one that left the account.
     #[error("a re-key moved a vault off the document")]
     DocMovedOff(VaultId),
-    /// A keyfile key sealed to this device for the vault at its current
-    /// epoch differs from the one the vault opens with here: the vault's
-    /// keyfile changed without a re-key (which is how a vault's keyfile
-    /// changes for its members), or this device hasn't taken up the
-    /// keyfile a re-key sealed it, or a seal is wrong.
-    #[error("a keyfile key sealed to this device differs")]
+    /// The keyfile key the vault opens with here isn't the one the account
+    /// committed to for the vault's current epoch: the vault's keyfile
+    /// changed without a re-key (which is how a vault's keyfile changes for
+    /// its members), or this device hasn't taken up the keyfile a re-key
+    /// sealed it.
+    #[error("the vault's keyfile key isn't the one the account committed to")]
     KeyfileDiffers,
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
@@ -157,6 +153,7 @@ pub fn plan_index(
                 Some(current),
                 &view.devices,
                 &current.binding(),
+                &current.keyfile_commitment,
                 me,
                 vault_key,
                 &held,
@@ -167,6 +164,9 @@ pub fn plan_index(
             if let Some(other) = view.vaults.iter().find(|v| v.doc_id == vault.doc_id) {
                 return Err(IndexRefused::DocIndexedAsAnother(other.vault_id));
             }
+            // On the account's claim alone: a device whose copy opens with
+            // another keyfile than the epoch moved from couldn't check the
+            // proof, and refusing fails safe.
             if let Some(moved) = moved_off(view, &vault.doc_id) {
                 return Err(IndexRefused::DocMovedOff(moved));
             }
@@ -175,14 +175,17 @@ pub fn plan_index(
                 &vault.vault_id,
                 &vault.doc_id,
                 FIRST_VAULT_EPOCH,
+                vault.keyfile_key,
                 None,
             );
             let binding = EpochBinding::from(&epoch);
+            let commitment = epoch.keyfile_commitment();
             records.push(FleetRecord::VaultEpoch(epoch));
             records.extend(seal_and_hold(
                 None,
                 &view.devices,
                 &binding,
+                &commitment,
                 me,
                 vault_key,
                 &held,
@@ -193,14 +196,17 @@ pub fn plan_index(
     Ok(records)
 }
 
-/// The vault a re-key provably moved off `doc`, if one did: its current
-/// epoch's move proof is from `doc`. Only the latest hop is known, as only
-/// the current epoch's proof is kept.
+/// The vault the account says a re-key moved off `doc`, if it says one
+/// did: its current epoch claims a move from `doc`
+/// ([`FleetVault::claims_moved_from`]). Needs no key, so a locked or
+/// relay-only device can ask it too, and proves nothing about who moved
+/// it: enough only to stop publishing or sharing `doc`, which fails safe.
+/// Only the latest hop is known, as only the current epoch's proof is kept.
 #[must_use]
 pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> {
     view.vaults
         .iter()
-        .find(|vault| vault.doc_id != *doc && vault.move_proven_from(doc))
+        .find(|vault| vault.doc_id != *doc && vault.claims_moved_from(doc))
         .map(|vault| vault.vault_id)
 }
 
@@ -248,6 +254,7 @@ pub fn plan_take_part(
             Some(current),
             &view.devices,
             &current.binding(),
+            &current.keyfile_commitment,
             me,
             vault_key,
             vault,
@@ -311,29 +318,32 @@ pub(super) fn is_current(view: &FleetView, me: &DeviceEnrolment) -> bool {
         .is_some_and(|d| d.enrolment == *me)
 }
 
-/// Every keyfile key sealed to this device (`me`, vault key `vault_key`)
-/// at `binding` in `current` (the vault as read, if it is indexed yet)
-/// that opens, by its sealer (among `devices`, the current devices).
-pub(super) fn keys_sealed_to(
+/// The current sealers (among `devices`) of every keyfile key sealed to
+/// this device (`me`, vault key `vault_key`) at `binding` in `current` (the
+/// vault as read, if it is indexed yet) that opens and is the one
+/// `commitment` commits to.
+pub(super) fn committed_sealers(
     current: Option<&FleetVault>,
     devices: &[FleetDevice],
     binding: &EpochBinding,
+    commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
     me: &DeviceId,
     vault_key: &DeviceVaultKey,
-) -> Vec<(DeviceId, KeyfileKey)> {
+) -> Vec<DeviceId> {
     current
         .into_iter()
         .flat_map(|vault| &vault.members)
         .filter(|member| member.device_id == *me)
         .flat_map(|member| &member.sealed)
-        .filter_map(|(sealer, secrets)| {
-            let enrolment = &devices
+        .filter(|(sealer, secrets)| {
+            devices
                 .iter()
-                .find(|device| device.enrolment.device_id() == *sealer)?
-                .enrolment;
-            let key = secrets.open_keyfile_key(me, vault_key, enrolment, binding)?;
-            Some((*sealer, key))
+                .any(|device| device.enrolment.device_id() == *sealer)
+                && secrets
+                    .open_keyfile_key(me, vault_key, sealer, binding, commitment)
+                    .is_some()
         })
+        .map(|(sealer, _)| *sealer)
         .collect()
 }
 
@@ -352,6 +362,7 @@ fn seal_and_hold(
     current: Option<&FleetVault>,
     devices: &[FleetDevice],
     binding: &EpochBinding,
+    commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
     me: &DeviceEnrolment,
     vault_key: &DeviceVaultKey,
     held: &HeldVault<'_>,
@@ -359,20 +370,20 @@ fn seal_and_hold(
 ) -> Result<Vec<FleetRecord>, IndexRefused> {
     let me_id = me.device_id();
     let mut records = Vec::new();
-    // Every keyfile key sealed to this device here that opens, by its
-    // sealer: any other than the one the vault opens with is refused, so
-    // this device never seals itself a key that disagrees with one it was
-    // given; its own seal, if it opens, stands; one that doesn't is sealed
-    // over.
-    let opened = keys_sealed_to(current, devices, binding, &me_id, vault_key);
-    if opened.iter().any(|(_, key)| **key != *held.keyfile_key) {
+    // A holder whose key isn't the one the account committed to for the
+    // epoch refuses: it never seals, or adopts, another key within an
+    // epoch. Only a proven move changes the key.
+    if !binding.commits_to(held.keyfile_key, commitment) {
         return Err(IndexRefused::KeyfileDiffers);
     }
-    if !opened.iter().any(|(sealer, _)| *sealer == me_id) {
+    // Its own seal of the committed key, if one opens, stands; one that
+    // doesn't is sealed over.
+    let sealers = committed_sealers(current, devices, binding, commitment, &me_id, vault_key);
+    if !sealers.contains(&me_id) {
         records.push(FleetRecord::VaultSecrets(VaultSecrets::seal(
-            me,
-            vault_key,
+            &me_id,
             binding,
+            commitment,
             me,
             held.ticket,
             held.keyfile_key,

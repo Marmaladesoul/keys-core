@@ -24,8 +24,10 @@
 //!   device, written by the device that made the move: the new fleet key
 //!   and the new document's write ticket, sealed to that device's relay key
 //!   ([`keys_pairing::vault_seal`]), so a locked device can follow. They
-//!   open only for that device, as from the device that sealed them, for
-//!   that successor in that old document.
+//!   open only for that device, for that successor in that old document.
+//!   The envelope (HPKE base mode) names no sender, so anyone could seal
+//!   one; what a device takes from one is only ever what the account's
+//!   check names.
 //!
 //! A device follows a successor only if its epoch is above every fleet
 //! epoch the device has accepted, and only to a key and document the
@@ -39,8 +41,8 @@
 
 use keys_pairing::fleet_key::{FLEET_KEY_BYTES, SUCCESSOR_CHECK_BYTES};
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
-use keys_pairing::vault_seal::SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES;
-use keys_pairing::{AccountKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey, SignedStatement};
+use keys_pairing::vault_seal::{SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES, seal_fleet_successor};
+use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey, SignedStatement};
 use zeroize::Zeroizing;
 
 use super::record::{DeviceId, EPOCH_BYTES, LENGTH_BYTES, Reader, RecordError, push_field};
@@ -54,10 +56,14 @@ const SUCCESSOR_FIELDS_VERSION: u8 = 1;
 /// A successor secrets record's length before its sealed field.
 const SECRETS_FIXED_BYTES: usize =
     EPOCH_BYTES + SUCCESSOR_CHECK_BYTES + PUBLIC_KEY_BYTES + LENGTH_BYTES;
-/// The longest fleet document ticket a device can be sealed: what fits in a
-/// statement beside the rest of the record and the new fleet key.
-pub const MAX_FLEET_TICKET_BYTES: usize =
-    MAX_PAYLOAD_BYTES - SECRETS_FIXED_BYTES - SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES;
+/// The longest fleet document ticket a device can be sealed. A ticket is
+/// the document's write secret and the relay and direct addresses of the
+/// device that shared it, so a device with many network interfaces can
+/// share one too long to seal, and sealing it is refused.
+pub const MAX_FLEET_TICKET_BYTES: usize = 870;
+/// The longest successor secrets record.
+pub(crate) const MAX_SUCCESSOR_SECRETS_BYTES: usize =
+    SECRETS_FIXED_BYTES + SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES + MAX_FLEET_TICKET_BYTES;
 
 /// Labels the associated data, so it reads as nothing else.
 const BINDING_LABEL: &[u8] = b"keys fleet successor binding";
@@ -201,21 +207,18 @@ pub struct SuccessorSecrets {
 
 impl SuccessorSecrets {
     /// `successor`'s new fleet key `key` and the new document's write
-    /// `ticket`, sealed by this device (enrolment `sealer`, vault key
-    /// `sealer_key`) for `member`, to be written into the old document
-    /// `old_doc_id`. The caller has checked that `successor` names `key`
-    /// and the ticket's document.
+    /// `ticket`, sealed by this device (`sealer`) for `member`, to be
+    /// written into the old document `old_doc_id`. The caller has checked
+    /// that `successor` names `key` and the ticket's document.
     ///
     /// # Errors
     /// [`SealSecretsError::Ticket`] if `ticket` isn't a document ticket of
-    /// one to [`MAX_FLEET_TICKET_BYTES`] bytes,
-    /// [`SealSecretsError::SealerKey`] if `sealer_key` isn't `sealer`'s
-    /// enrolled vault key, [`SealSecretsError::Seal`] if sealing fails.
+    /// one to [`MAX_FLEET_TICKET_BYTES`] bytes, [`SealSecretsError::Seal`]
+    /// if sealing fails.
     pub fn seal(
         old_doc_id: &[u8; DOC_ID_BYTES],
         successor: &FleetSuccessor,
-        sealer: &DeviceEnrolment,
-        sealer_key: &DeviceVaultKey,
+        sealer: &DeviceId,
         member: &DeviceEnrolment,
         key: &FleetKey,
         ticket: &[u8],
@@ -223,12 +226,9 @@ impl SuccessorSecrets {
         if !is_document_ticket(ticket, MAX_FLEET_TICKET_BYTES) {
             return Err(SealSecretsError::Ticket);
         }
-        if sealer_key.public_key() != sealer.device_keys().vault {
-            return Err(SealSecretsError::SealerKey);
-        }
         let member_id = member.device_id();
-        let aad = binding(old_doc_id, successor, &sealer.device_id(), &member_id);
-        let envelope = sealer_key.seal_fleet_successor(&member.device_keys(), &aad, key, ticket)?;
+        let aad = binding(old_doc_id, successor, sealer, &member_id);
+        let envelope = seal_fleet_successor(member.device_keys(), &aad, key, ticket)?;
         Ok(Self {
             epoch: successor.epoch,
             check: successor.check,
@@ -238,25 +238,26 @@ impl SuccessorSecrets {
     }
 
     /// The new fleet key and the new document's ticket, for this device,
-    /// `me`, as sealed by `sealer` in the old document `old_doc_id` for
-    /// `successor`. `None` unless the record is for `me` and for exactly
-    /// that successor, and opens as sealed by `sealer` for exactly this. The
-    /// caller still checks that the successor names what opened.
+    /// `me`, as the record signed by `sealer` in the old document
+    /// `old_doc_id` holds them for `successor`. `None` unless the record is
+    /// for `me` and for exactly that successor, and opens for exactly this.
+    /// The envelope names no sender (HPKE base mode): what makes what opened
+    /// the account's is the caller's check that the account-signed
+    /// successor names it.
     #[must_use]
     pub fn open(
         &self,
         old_doc_id: &[u8; DOC_ID_BYTES],
         successor: &FleetSuccessor,
         me: &DeviceSyncKeys,
-        sealer: &DeviceEnrolment,
+        sealer: &DeviceId,
     ) -> Option<(FleetKey, Zeroizing<Vec<u8>>)> {
         let me_id = me.signing_public_key();
         if self.member != me_id || !self.is_for(successor) {
             return None;
         }
-        let aad = binding(old_doc_id, successor, &sealer.device_id(), &me_id);
-        let (key, ticket) =
-            me.open_fleet_successor(&sealer.device_keys().vault, &aad, &self.sealed)?;
+        let aad = binding(old_doc_id, successor, sealer, &me_id);
+        let (key, ticket) = me.open_fleet_successor(&aad, &self.sealed)?;
         is_document_ticket(&ticket, MAX_FLEET_TICKET_BYTES).then_some((key, ticket))
     }
 
@@ -368,8 +369,5 @@ fn sealed_fits(sealed: &[u8]) -> bool {
 
 // The longest record fits in a statement, by construction of the bound, and
 // the envelope carries the key before the ticket.
-const _: () = assert!(
-    SECRETS_FIXED_BYTES + SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES + MAX_FLEET_TICKET_BYTES
-        == MAX_PAYLOAD_BYTES
-);
+const _: () = assert!(MAX_SUCCESSOR_SECRETS_BYTES <= MAX_PAYLOAD_BYTES);
 const _: () = assert!(FLEET_KEY_BYTES < SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES);

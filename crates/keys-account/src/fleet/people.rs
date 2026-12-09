@@ -37,6 +37,7 @@
 //! were chosen by whoever made it: show them as a claim.
 
 use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
 use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::{
@@ -54,14 +55,23 @@ pub const PERSON_ID_BYTES: usize = 16;
 pub type PersonId = [u8; PERSON_ID_BYTES];
 
 /// The version of the fields the account identity key signs in a People
-/// record.
-const ACCOUNT_FIELDS_VERSION: u8 = 1;
+/// record. Version 1 pinned an X25519 encryption key and isn't read.
+const ACCOUNT_FIELDS_VERSION: u8 = 2;
 const TIME_BYTES: usize = 8;
 /// An issued invite's flag: some endpoint has opened it.
 const OPENED: u8 = 1;
+/// A pin's byte form: the Person, the pinned keys, the verifier, when, and
+/// the account's signature.
+const PIN_BYTES: usize = PERSON_ID_BYTES
+    + 2 * PUBLIC_KEY_BYTES
+    + KEM_PUBLIC_BYTES
+    + PUBLIC_KEY_BYTES
+    + TIME_BYTES
+    + SIGNATURE_BYTES;
+const _: () = assert!(PIN_BYTES <= crate::statement::MAX_PAYLOAD_BYTES);
 
 /// The account public keys a verification pinned for a Person.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonPin {
     person_id: PersonId,
     keys: AccountPublicKeys,
@@ -96,7 +106,7 @@ impl PersonPin {
         });
         Ok(Self {
             person_id: *person_id,
-            keys: *keys,
+            keys: keys.clone(),
             verified_by: *verified_by,
             verified_at,
             signature,
@@ -110,8 +120,8 @@ impl PersonPin {
 
     /// The Person's account public keys, as the verification pinned them.
     #[must_use]
-    pub fn keys(&self) -> AccountPublicKeys {
-        self.keys
+    pub fn keys(&self) -> &AccountPublicKeys {
+        &self.keys
     }
 
     /// The device that ran the verification. Informational.
@@ -141,7 +151,7 @@ impl PersonPin {
         out.extend_from_slice(&self.person_id);
         out.extend_from_slice(&self.keys.identity);
         out.extend_from_slice(&self.keys.recovery);
-        out.extend_from_slice(&self.keys.encryption);
+        out.extend_from_slice(self.keys.encryption.as_bytes());
         out.extend_from_slice(&self.verified_by);
         out.extend_from_slice(&self.verified_at.to_be_bytes());
         out.extend_from_slice(&self.signature);
@@ -151,12 +161,17 @@ impl PersonPin {
         reader: &mut Reader<'_>,
         identity: &[u8; PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
+        let person_id = reader.array()?;
+        let identity_key = reader.array()?;
+        let recovery = reader.array()?;
+        let encryption = KemPublic::from_bytes(&reader.array::<KEM_PUBLIC_BYTES>()?)
+            .map_err(|_| RecordError::Malformed)?;
         let pin = Self {
-            person_id: reader.array()?,
+            person_id,
             keys: AccountPublicKeys {
-                identity: reader.array()?,
-                recovery: reader.array()?,
-                encryption: reader.array()?,
+                identity: identity_key,
+                recovery,
+                encryption,
             },
             verified_by: reader.array()?,
             verified_at: reader.u64()?,
@@ -197,7 +212,7 @@ fn with_pin_fields<R>(
         person_id,
         &keys.identity,
         &keys.recovery,
-        &keys.encryption,
+        keys.encryption.as_bytes(),
         verified_by,
         &verified_at.to_be_bytes(),
     ])

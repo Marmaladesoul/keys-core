@@ -3,13 +3,15 @@
 //! old identity key included.
 
 use super::*;
-use keys_pairing::DevicePublicKeys;
+use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
+use keys_pairing::{AccountPublicKeys, DevicePublicKeys};
 
-/// What a device is left with once it follows: the new document's reader
-/// and the account keys it takes up.
+/// What a device is left with once it follows: the new document's reader,
+/// its fleet key, and the account keys it takes up there must be.
 struct Followed {
     new_anchor: AccountAnchor,
     key: FleetKey,
+    expected: AccountPublicKeys,
 }
 
 impl World {
@@ -20,7 +22,7 @@ impl World {
             ticket: MINE_NEXT_TICKET,
             keyfile_key: &NEW_KEYFILE_KEY,
             members: vec![self.alice.id(), self.bob.id()],
-            proof: moved(MINE, MINE_DOC, MINE_NEXT_DOC),
+            from: held_at(MINE_DOC, &OLD_KEYFILE_KEY),
         }
     }
 
@@ -105,13 +107,19 @@ impl World {
             .open_successor(0, me.keys.sync_keys(), write_document)
             .expect("follows");
         assert_eq!((followed.epoch, followed.doc_id), (1, NEW_DOC));
-        assert_eq!(followed.new_identity, Some(replaced.identity_public_key()));
+        let recovery = self.account.recovery_public_key();
+        let expected = followed
+            .replaced_by
+            .expect("a replacement")
+            .account(&recovery);
+        assert_eq!(expected, replaced.public_keys());
         Followed {
             new_anchor: AccountAnchor {
                 identity: replaced.identity_public_key(),
-                recovery: self.account.recovery_public_key(),
+                recovery,
             },
             key: followed.key,
+            expected,
         }
     }
 
@@ -130,8 +138,7 @@ impl World {
                     SuccessorSecrets::seal(
                         &OLD_DOC,
                         &rogue,
-                        &self.carol.enrolment,
-                        self.carol.keys.vault_key(),
+                        &self.carol.id(),
                         &self.carol.enrolment,
                         &rogue_key,
                         ROGUE_TICKET,
@@ -195,8 +202,8 @@ fn assert_moved(w: &World, new: Vec<FleetEntry>, followed: &Followed, replaced: 
             &NEW_DOC,
             &w.bob.id(),
             w.bob.keys.vault_key(),
-            &w.alice.enrolment,
-            &w.account.recovery_public_key(),
+            &w.alice.id(),
+            &followed.expected,
         )
         .expect("Bob takes the new keys up");
     assert_eq!(taken_up.public_keys(), replaced.public_keys());
@@ -217,7 +224,7 @@ fn lost_or_stolen_moves_the_remaining_devices_to_new_account_keys() {
     let at_old = w.read_old(&old).view;
     let replacement = at_old.replacing.clone().expect("replaced");
     assert_eq!(replacement.identity(), replaced.identity_public_key());
-    assert_eq!(replacement.remover(), w.alice.enrolment);
+    assert_eq!(*replacement.remover(), w.alice.enrolment);
     assert_eq!(
         replacement.survivors(),
         sorted(vec![w.alice.id(), w.bob.id()])
@@ -307,7 +314,7 @@ fn a_clashing_enrolment_from_the_old_key_doesnt_stop_the_replacement() {
 /// An enrolment the old identity key signs naming `device`'s id with the
 /// thief's relay, vault, endpoint and author keys, signed by the thief's
 /// own device key rather than `device`'s.
-fn forged_enrolment(w: &World, device: DevicePublicKeys) -> DeviceEnrolment {
+fn forged_enrolment(w: &World, device: &DevicePublicKeys) -> DeviceEnrolment {
     let thief = DeviceKeys::generate().expect("rng");
     let theirs = thief.public_keys();
     DeviceEnrolment::sign(
@@ -317,7 +324,7 @@ fn forged_enrolment(w: &World, device: DevicePublicKeys) -> DeviceEnrolment {
             DevicePublicKeys {
                 relay: theirs.relay,
                 vault: theirs.vault,
-                ..device
+                ..*device
             },
             usable_ed25519(),
             usable_ed25519(),
@@ -334,7 +341,7 @@ fn lost_or_stolen_seals_only_to_keys_the_survivor_signed() {
     let mut old = w.before();
     old.push(w.old(
         &w.carol,
-        &FleetRecord::Enrolment(forged_enrolment(&w, w.bob.keys.public_keys())),
+        &FleetRecord::Enrolment(forged_enrolment(&w, &w.bob.keys.public_keys())),
     ));
     let view = w.read_old(&old).view;
     let bobs: Vec<_> = view
@@ -353,7 +360,7 @@ fn lost_or_stolen_seals_only_to_keys_the_survivor_signed() {
     let mut old = w.before();
     old.push(w.old(
         &w.carol,
-        &FleetRecord::Enrolment(forged_enrolment(&w, stranger)),
+        &FleetRecord::Enrolment(forged_enrolment(&w, &stranger)),
     ));
     let stranger_id: DeviceId = stranger.signing;
     assert_eq!(
@@ -594,6 +601,60 @@ fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
     assert_eq!(
         sign(&foreign.enrolment, vec![foreign.id()]),
         Err(RecordError::Invalid)
+    );
+}
+
+/// The longest record there is, an account replacement naming the most
+/// survivors, is exactly as long as a statement's payload may be, and
+/// seals: the bound is computed from it, so the longest real statement
+/// always fits. One survivor more is never signed, and its byte form is
+/// refused as it is read.
+#[test]
+fn the_longest_replacement_is_the_longest_statement_and_seals() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let sign = |survivors: usize| {
+        AccountReplacement::sign(
+            ReplacementSigner::Recovery(&w.recovery),
+            &w.identity(),
+            &w.account.recovery_public_key(),
+            &replaced,
+            &OLD_DOC,
+            1,
+            &w.new_key,
+            &NEW_DOC,
+            &w.alice.enrolment,
+            std::iter::once(w.alice.id()).chain((1..survivors).map(|_| usable_ed25519())),
+        )
+    };
+    let longest = FleetRecord::AccountReplacement(Box::new(sign(MAX_SURVIVORS).expect("signs")));
+    let bytes = longest.encode().expect("encodes");
+    assert_eq!(bytes.len(), crate::statement::MAX_PAYLOAD_BYTES);
+    assert_eq!(bytes.len(), LONGEST_RECORD_BYTES);
+    let sealed = seal_record(&w.old_key, &OLD_DOC, w.alice.keys.sync_keys(), 1, &longest)
+        .expect("the longest statement seals");
+    assert!(sealed.value.len() <= MAX_SEALED_BYTES);
+    assert_eq!(
+        FleetRecord::decode(FleetKind::AccountReplacement, &bytes, &w.identity()),
+        Ok(longest)
+    );
+
+    assert_eq!(sign(MAX_SURVIVORS + 1), Err(RecordError::Invalid));
+    // The longest form with one more usable survivor in its list, in
+    // order.
+    let survivors_at = 32 + KEM_PUBLIC_BYTES + crate::enrolment::ENROLMENT_BYTES + 1 + 64;
+    let length = u16::from_be_bytes([bytes[survivors_at], bytes[survivors_at + 1]]);
+    assert_eq!(usize::from(length), MAX_SURVIVORS * 32);
+    let list = survivors_at + 2..survivors_at + 2 + usize::from(length);
+    let mut survivors = bytes[list.clone()].as_chunks::<32>().0.to_vec();
+    survivors.push(usable_ed25519());
+    survivors.sort_unstable();
+    let mut one_more = bytes.clone();
+    one_more[survivors_at..survivors_at + 2].copy_from_slice(&(length + 32).to_be_bytes());
+    one_more.splice(list, survivors.concat());
+    assert_eq!(
+        FleetRecord::decode(FleetKind::AccountReplacement, &one_more, &w.identity()),
+        Err(RecordError::Malformed)
     );
 }
 
@@ -888,8 +949,8 @@ fn lost_or_stolen_seals_to_the_survivors_enrolment_read_first_not_a_squatter() {
             &NEW_DOC,
             &w.bob.id(),
             w.bob.keys.vault_key(),
-            &w.alice.enrolment,
-            &w.account.recovery_public_key(),
+            &w.alice.id(),
+            &replaced.public_keys(),
         )
         .expect("Bob, not the squatter, opens the new keys");
     assert_eq!(taken_up.public_keys(), replaced.public_keys());
@@ -903,7 +964,7 @@ const FORGED_DOC: [u8; 32] = [0xf6; 32];
 #[test]
 fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
     let w = World::new();
-    let forged = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, None);
+    let forged = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, None);
     let binding = EpochBinding::from(&forged);
     let replaced = w.account.replaced().expect("rng");
     let lost = |old: &[FleetEntry], written_off: &[VaultId]| {
@@ -951,7 +1012,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
     );
     // Seals Carol makes to Alice and Bob, at the epoch and above it.
     let mut sealed = base.clone();
-    let ahead = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 2, None);
+    let ahead = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 2, &OLD_KEYFILE_KEY, None);
     for member in [&w.alice, &w.bob, &w.carol] {
         for epoch in [&forged, &ahead] {
             sealed.push(w.old(
@@ -990,7 +1051,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
 #[test]
 fn lost_or_stolen_lets_a_vault_only_removed_devices_name_drop_out_of_the_index() {
     let w = World::new();
-    let unindexed = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, None);
+    let unindexed = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, None);
     let replaced = w.account.replaced().expect("rng");
     let lost = |old: &[FleetEntry]| {
         plan_lost_or_stolen(
@@ -1040,7 +1101,7 @@ fn a_read_missing_entries_makes_every_vault_one_to_rekey_or_write_off() {
     let w = World::new();
     // A vault only Bob, who remains, holds.
     let mut old = w.before();
-    let bobs = VaultEpoch::sign(&w.account, &BOBS, &BOBS_DOC, 1, None);
+    let bobs = VaultEpoch::sign(&w.account, &BOBS, &BOBS_DOC, 1, &OLD_KEYFILE_KEY, None);
     old.push(w.old(&w.alice, &FleetRecord::VaultEpoch(bobs)));
     old.push(w.old(
         &w.bob,
@@ -1087,7 +1148,14 @@ fn a_read_missing_entries_makes_every_vault_one_to_rekey_or_write_off() {
 fn lost_or_stolen_rekeys_from_below_an_epoch_only_the_old_key_signed() {
     let w = World::new();
     let replaced = w.account.replaced().expect("rng");
-    let moved_off = VaultEpoch::sign(&w.account, &SHARED, &NOBODY_SYNCS_DOC, 1, None);
+    let moved_off = VaultEpoch::sign(
+        &w.account,
+        &SHARED,
+        &NOBODY_SYNCS_DOC,
+        1,
+        &OLD_KEYFILE_KEY,
+        None,
+    );
     let lost_seals = || {
         vec![
             w.sealed_shared(&w.carol, &w.alice, &moved_off),

@@ -74,8 +74,8 @@ use zeroize::Zeroizing;
 use crate::fleet::record::{
     DeviceId, LENGTH_BYTES, Reader, RecordError, VaultId, display_name, push_field,
 };
+use crate::fleet::replacement::MAX_REPLACEMENT_BYTES;
 use crate::fleet::replacement::{AccountReplacement, ReplacementAuthority};
-use crate::statement::MAX_PAYLOAD_BYTES;
 
 pub mod contents;
 
@@ -109,12 +109,13 @@ pub const HEADER_BYTES: usize = MAGIC.len()
     + ENCAPPED_KEY_BYTES
     + CHUNK_SIZE_BYTES;
 /// The most account replacements a record carries: far more than an account
-/// is ever replaced, a bound on what a reader walks, and few enough that a
-/// record always fits a 2-byte length.
-pub const MAX_CHAIN_LINKS: usize = 32;
+/// is ever replaced (each is a Lost or Stolen), a bound on what a reader
+/// walks, and the most that keep a record within a 2-byte length now that a
+/// replacement carries an X-Wing encryption key (the assertion below).
+pub const MAX_CHAIN_LINKS: usize = 14;
 /// The longest a record's byte form can be: longer is refused as it is read.
 pub const MAX_RECORD_BYTES: usize =
-    1 + BINDING_BYTES + LENGTH_BYTES + MAX_CHAIN_LINKS * (LENGTH_BYTES + MAX_PAYLOAD_BYTES);
+    1 + BINDING_BYTES + LENGTH_BYTES + MAX_CHAIN_LINKS * (LENGTH_BYTES + MAX_REPLACEMENT_BYTES);
 const _: () = assert!(
     MAX_RECORD_BYTES <= u16::MAX as usize,
     "a record fits a 2-byte length"
@@ -398,7 +399,7 @@ impl BackupKeyRecord {
         let mut chain = Vec::with_capacity(links);
         for _ in 0..links {
             let link_bytes = reader.field().map_err(malformed)?;
-            if link_bytes.len() > MAX_PAYLOAD_BYTES {
+            if link_bytes.len() > MAX_REPLACEMENT_BYTES {
                 return Err(BackupKeyError::Malformed);
             }
             let link = AccountReplacement::from_bytes(link_bytes, &identity)

@@ -1,0 +1,19 @@
+(* Lost or Stolen under the classical break. The lost device holds the old
+   account identity key and what it held of its vaults; the attacker also
+   holds the break from the start, so every document's namespace secret.
+
+   1. A member changes its copy of a vault the lost device never held only
+      for a move a holder of that vault's old document made, to that
+      document and at that epoch.
+   2. And only to the keyfile key that holder made.
+   3. Expected to fail, the exception that is owed: a vault the lost device
+      did hold, it moves. It has that epoch's keyfile key, and proves a
+      move of its own. Re-keying those vaults is what Lost or Stolen is
+      for. *)
+
+query d: bitstring, e: bitstring, k: bitstring, k2: bitstring;
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k2));
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k));
+  event(TookUpMove(heldVault, d, e, k)) ==> event(Rekeyed(heldVault, d, e, k2)).
+
+process ClassicalBroken | LostRekeyWorld

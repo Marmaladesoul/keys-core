@@ -68,11 +68,12 @@ use std::sync::Arc;
 
 use keys_account::fleet::{
     self, CarriedOver, FleetRecord, FleetView, HeldVault, LostOrStolenPlan, MAX_FLEET_TICKET_BYTES,
-    NewAccount, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyProof, RekeyProofMessage,
-    RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
+    MovedFrom, NewAccount, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
+    RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::{DeviceEnrolment, next_sequence};
+use keys_pairing as kp;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use zeroize::Zeroizing;
 
@@ -80,7 +81,7 @@ use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, key32};
 #[cfg(doc)]
 use crate::fleet::FleetReplacementAuthority;
 use crate::fleet::{FleetKey, SealedFleetEntry, vault_id};
-use crate::pairing::PairingAccountKeys;
+use crate::pairing::{PairingAccountKeys, kem_public_or};
 
 impl From<RemovalRefused> for AccountFfiError {
     fn from(refused: RemovalRefused) -> Self {
@@ -94,6 +95,7 @@ impl From<RemovalRefused> for AccountFfiError {
             RemovalRefused::OutOfStep => Self::RemovalOutOfStep,
             RemovalRefused::VaultsUnindexed(_) => Self::RemovalVaultsUnindexed,
             RemovalRefused::SameDocument => Self::RemovalSameDocument,
+            RemovalRefused::SameKeyfile(_) => Self::RemovalSameKeyfile,
             RemovalRefused::VaultsNotRekeyed(_) => Self::RemovalVaultsNotRekeyed,
             RemovalRefused::AnotherDeviceMayHold(_) => Self::RemovalAnotherDeviceMayHold,
             RemovalRefused::NotHeldByRemover(_) => Self::RemovalNotHeldByRemover,
@@ -138,25 +140,6 @@ fn own_enrolment(
 /// The document a write ticket is for: a client's ticket parser.
 pub(crate) fn write_document(ticket: &[u8]) -> Option<[u8; DOC_ID_BYTES]> {
     keys_iroh_sync::write_ticket_document(ticket)
-}
-
-/// The proof, signed with the write secret `current_ticket` gives, that
-/// `vault_id` moves to `new_doc`. Whether that is the vault's current
-/// document is the plan's to check
-/// ([`AccountFfiError::RemovalMoveUnproven`]).
-fn prove_move(
-    current_ticket: &[u8],
-    vault_id: &VaultId,
-    new_doc: &[u8; DOC_ID_BYTES],
-) -> Result<RekeyProof, AccountFfiError> {
-    let from_doc = write_document(current_ticket).ok_or(AccountFfiError::VaultTicketInvalid)?;
-    let signature =
-        keys_iroh_sync::prove_rekey(current_ticket, &RekeyProofMessage::new(vault_id, new_doc))
-            .ok_or(AccountFfiError::VaultTicketInvalid)?;
-    Ok(RekeyProof {
-        from_doc,
-        signature,
-    })
 }
 
 /// The key of a keyfile, given as its file contents in any format a vault's
@@ -275,9 +258,13 @@ impl FleetSuccession {
         }
         let mut keyfile_keys = Vec::with_capacity(rekeyed.len());
         let mut doc_ids = Vec::with_capacity(rekeyed.len());
+        let mut from = Vec::with_capacity(rekeyed.len());
         for vault in &rekeyed {
             keyfile_keys.push(keyfile_key(&vault.keyfile)?);
             doc_ids.push(write_document(&vault.ticket).ok_or(AccountFfiError::VaultTicketInvalid)?);
+            let current_doc =
+                write_document(&vault.current_ticket).ok_or(AccountFfiError::VaultTicketInvalid)?;
+            from.push((current_doc, keyfile_key(&vault.current_keyfile)?));
         }
         Ok(RemovalInputs {
             new_doc_id,
@@ -285,6 +272,7 @@ impl FleetSuccession {
             rekeyed,
             keyfile_keys,
             doc_ids,
+            from,
             written_off,
         })
     }
@@ -313,6 +301,9 @@ struct RemovalInputs {
     rekeyed: Vec<SecretRekeyedVault>,
     keyfile_keys: Vec<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>,
     doc_ids: Vec<[u8; DOC_ID_BYTES]>,
+    /// Where this device holds each re-keyed vault: the document its
+    /// current ticket is for, and that epoch's keyfile key.
+    from: Vec<([u8; DOC_ID_BYTES], Zeroizing<[u8; KEYFILE_KEY_BYTES]>)>,
     written_off: Vec<VaultId>,
 }
 
@@ -330,15 +321,18 @@ impl RemovalInputs {
             .iter()
             .zip(&self.keyfile_keys)
             .zip(&self.doc_ids)
-            .map(|((vault, keyfile_key), doc_id)| {
-                let id = vault_id(&vault.vault_id)?;
+            .zip(&self.from)
+            .map(|(((vault, keyfile_key), doc_id), (from_doc, from_key))| {
                 Ok(RekeyedVault {
-                    vault_id: id,
+                    vault_id: vault_id(&vault.vault_id)?,
                     doc_id: *doc_id,
                     ticket: &vault.ticket,
                     keyfile_key,
                     members: ids(&vault.members)?,
-                    proof: prove_move(&vault.current_ticket, &id, doc_id)?,
+                    from: MovedFrom {
+                        doc_id: *from_doc,
+                        keyfile_key: from_key,
+                    },
                 })
             })
             .collect()
@@ -353,9 +347,10 @@ fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
 /// A vault re-keyed for a removal: its new document's write `ticket`, its
 /// new `keyfile` (the file contents, in any format a vault's keyfile may
 /// take; the KDBX is re-encrypted under it), the remaining devices the
-/// user chose as its `members`, by device id, and the write ticket of the
-/// document the account indexes it at now (`current_ticket`), whose secret
-/// signs the move so members know a holder made it. That must be the
+/// user chose as its `members`, by device id, and where this device holds
+/// it now: the write ticket of that epoch's document (`current_ticket`) and
+/// its keyfile (`current_keyfile`, the file contents), whose key proves the
+/// move so members know a holder made it. That must be the
 /// document this device syncs the vault on: a vault whose latest re-key it
 /// hasn't taken up yet is taken up first. Past an epoch no remaining device
 /// may hold (the account identity key alone can sign one, moving the vault
@@ -374,9 +369,10 @@ pub struct RekeyedVaultInput {
     pub keyfile: Vec<u8>,
     pub members: Vec<Vec<u8>>,
     pub current_ticket: Vec<u8>,
+    pub current_keyfile: Vec<u8>,
 }
 
-/// A [`RekeyedVaultInput`] whose tickets and keyfile are wiped when
+/// A [`RekeyedVaultInput`] whose tickets and keyfiles are wiped when
 /// dropped.
 struct SecretRekeyedVault {
     vault_id: Vec<u8>,
@@ -384,6 +380,7 @@ struct SecretRekeyedVault {
     keyfile: Zeroizing<Vec<u8>>,
     members: Vec<Vec<u8>>,
     current_ticket: Zeroizing<Vec<u8>>,
+    current_keyfile: Zeroizing<Vec<u8>>,
 }
 
 impl From<RekeyedVaultInput> for SecretRekeyedVault {
@@ -394,6 +391,7 @@ impl From<RekeyedVaultInput> for SecretRekeyedVault {
             keyfile: Zeroizing::new(vault.keyfile),
             members: vault.members,
             current_ticket: Zeroizing::new(vault.current_ticket),
+            current_keyfile: Zeroizing::new(vault.current_keyfile),
         }
     }
 }
@@ -440,16 +438,20 @@ pub struct FollowedFleet {
     /// unlocked, take up the new account keys from the new document
     /// ([`FleetSuccession::take_up_account_keys`]).
     pub new_identity: Option<Vec<u8>>,
+    /// The new account encryption key the replacement signed, beside
+    /// `new_identity`: keep it until the new account keys are taken up,
+    /// which must hold exactly it.
+    pub new_encryption: Option<Vec<u8>>,
 }
 
 /// What a device says again in the account's new fleet document.
 #[derive(uniffi::Record)]
 pub struct FleetCarryOver {
     pub sealed: SealedFleetBatch,
-    /// Vaults it holds whose secrets it couldn't seal to itself: no vault key
-    /// was given (the app is locked), or the ticket isn't for the vault's
-    /// current document in the new one (a vault re-keyed by the removal,
-    /// whose new secrets it opens instead).
+    /// Vaults it holds whose secrets it couldn't seal to itself: the ticket
+    /// isn't for the vault's current document in the new one (a vault
+    /// re-keyed by the removal, whose new secrets it opens instead), or its
+    /// keyfile key isn't the one the account committed to there.
     pub not_resealed: Vec<Vec<u8>>,
 }
 
@@ -493,8 +495,7 @@ impl FleetSuccession {
     }
 
     /// Plans removing the device `removed`, run by this device (`me`, with
-    /// its vault key `my_key`, since removal is user-present, and the
-    /// account's keys), which has accepted fleet epochs up to
+    /// the account's keys, since removal is user-present), which has accepted fleet epochs up to
     /// `accepted_epoch`, from this read, which must be fresh: the new fleet
     /// document's key `new_key` and write ticket `new_ticket`, and every
     /// vault in [`Self::vaults_to_rekey`], re-keyed, as `rekeyed`, or
@@ -565,15 +566,13 @@ impl FleetSuccession {
     /// read was made with;
     /// [`AccountFfiError::VaultTicketInvalid`] likewise for a vault's;
     /// [`AccountFfiError::KeyfileEmpty`], [`AccountFfiError::KeyfileUnreadable`];
-    /// [`AccountFfiError::SealerVaultKeyMismatch`] if `my_key` isn't this
-    /// device's enrolled vault key; [`AccountFfiError::Random`].
+    /// [`AccountFfiError::Random`].
     #[allow(clippy::too_many_arguments)]
     pub fn plan_removal(
         &self,
         accepted_epoch: u64,
         removed: Vec<u8>,
         me: Arc<DeviceSyncKeys>,
-        my_key: Arc<DeviceVaultKey>,
         account: Arc<PairingAccountKeys>,
         new_key: Arc<FleetKey>,
         new_ticket: Vec<u8>,
@@ -589,7 +588,6 @@ impl FleetSuccession {
             &Remover {
                 account: &account.inner,
                 enrolment: self.enrolment_of(&me)?,
-                vault_key: my_key.inner(),
             },
             &inputs.new_fleet(&new_key),
             &inputs.rekeyed()?,
@@ -643,8 +641,7 @@ impl FleetSuccession {
     /// stored before anything is written) under the recovery code the user
     /// typed, `recovery_code`, or, for a user without it (`None`), under the
     /// old identity key, keeping the devices `survivors` and removing
-    /// every other, run by this device (`me`, with its vault key `my_key`)
-    /// from this read, which must be fresh, at the fleet epoch it accepted,
+    /// every other, run by this device (`me`) from this read, which must be fresh, at the fleet epoch it accepted,
     /// `accepted_epoch` (the read may show a higher one: see below). The new
     /// fleet document, its key, and the vaults re-keyed or written off are
     /// as for [`Self::plan_removal`], every vault in
@@ -703,7 +700,6 @@ impl FleetSuccession {
         accepted_epoch: u64,
         me: Arc<DeviceSyncKeys>,
         my_enrolment: Vec<u8>,
-        my_key: Arc<DeviceVaultKey>,
         account: Arc<PairingAccountKeys>,
         recovery_code: Option<String>,
         new_account: Arc<PairingAccountKeys>,
@@ -734,7 +730,6 @@ impl FleetSuccession {
             &Remover {
                 account: &account.inner,
                 enrolment: &my_enrolment,
-                vault_key: my_key.inner(),
             },
             &NewAccount {
                 keys: &new_account.inner,
@@ -754,41 +749,47 @@ impl FleetSuccession {
     /// The account's replacement keys sealed for this device (`me`, with its
     /// vault key `my_key`, so once the app is unlocked) in this read of the
     /// account's fleet document, if a current device sealed them and they
-    /// are the keys of the account this document is read as
-    /// (`account_identity`, under `account_recovery`, the recovery key this
-    /// device already holds). Store their stored form in place of the old
-    /// account keys. `None`: none here for this device, or none opens.
+    /// are exactly the keys the followed replacement signed: the account
+    /// this document is read as (`account_identity`), its new encryption
+    /// key (`account_encryption`, from [`FollowedFleet::new_encryption`]),
+    /// under `account_recovery`, the recovery key this device already
+    /// holds. Store their stored form in place of the old account keys.
+    /// `None`: none here for this device, or none opens.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidKeyLength`].
+    /// [`AccountFfiError::InvalidKeyLength`] if a key isn't its length, or
+    /// `account_encryption` is 1,216 bytes that aren't an X-Wing key.
     pub fn take_up_account_keys(
         &self,
         me: Arc<DeviceSyncKeys>,
         my_key: Arc<DeviceVaultKey>,
         account_identity: Vec<u8>,
+        account_encryption: Vec<u8>,
         account_recovery: Vec<u8>,
     ) -> Result<Option<Arc<PairingAccountKeys>>, AccountFfiError> {
-        let identity = key32(&account_identity)?;
-        let recovery = key32(&account_recovery)?;
+        let expected = kp::AccountPublicKeys {
+            identity: key32(&account_identity)?,
+            recovery: key32(&account_recovery)?,
+            encryption: kem_public_or(
+                &account_encryption,
+                AccountFfiError::InvalidKeyLength,
+                AccountFfiError::InvalidKeyLength,
+            )?,
+        };
         let me = me.inner.signing_public_key();
         Ok(self
             .view
             .sealed_account_keys
             .iter()
-            .filter(|(_, sealed)| sealed.identity() == identity)
-            .find_map(|(sealer, sealed)| {
-                let sealer = self
-                    .view
+            .filter(|(_, sealed)| sealed.identity() == expected.identity)
+            .filter(|(sealer, _)| {
+                self.view
                     .devices
                     .iter()
-                    .find(|device| device.enrolment.device_id() == *sealer)?;
-                sealed.open(
-                    &self.view.doc_id,
-                    &me,
-                    my_key.inner(),
-                    &sealer.enrolment,
-                    &recovery,
-                )
+                    .any(|device| device.enrolment.device_id() == *sealer)
+            })
+            .find_map(|(sealer, sealed)| {
+                sealed.open(&self.view.doc_id, &me, my_key.inner(), sealer, &expected)
             })
             .map(|keys| {
                 Arc::new(PairingAccountKeys {
@@ -840,7 +841,14 @@ impl FleetSuccession {
             doc_id: followed.doc_id.to_vec(),
             key: FleetKey::wrap(followed.key),
             ticket: followed.ticket.to_vec(),
-            new_identity: followed.new_identity.map(|identity| identity.to_vec()),
+            new_identity: followed
+                .replaced_by
+                .as_ref()
+                .map(|keys| keys.identity.to_vec()),
+            new_encryption: followed
+                .replaced_by
+                .as_ref()
+                .map(|keys| keys.encryption.as_bytes().to_vec()),
         })
     }
 
@@ -849,9 +857,9 @@ impl FleetSuccession {
     /// (`new`, under the key it was read with) at its sequences there after
     /// `last_sequence` (`None` in a document it hasn't written to) as of
     /// `now_micros`: what it says about itself, what it holds, the invites it
-    /// issued or opened and, given its vault key (`my_key`, once the app is
-    /// unlocked), the secrets of each vault it holds (`held`) sealed to
-    /// itself, so it stays a member.
+    /// issued or opened and the secrets of each vault it holds (`held`,
+    /// given once the app is unlocked) sealed to itself, so it stays a
+    /// member.
     ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`];
@@ -861,16 +869,14 @@ impl FleetSuccession {
     /// [`AccountFfiError::DeviceUnknown`] if this device isn't current in
     /// `new`; [`AccountFfiError::KeyfileEmpty`],
     /// [`AccountFfiError::KeyfileUnreadable`];
-    /// [`AccountFfiError::SealerVaultKeyMismatch`] if `my_key` isn't this
-    /// device's enrolled vault key; [`AccountFfiError::VaultTicketInvalid`]
-    /// for a ticket too long to seal;
+    /// [`AccountFfiError::VaultTicketInvalid`] for a ticket too long to
+    /// seal;
     /// [`AccountFfiError::FleetSequencesUsedUp`]; [`AccountFfiError::Random`].
     #[allow(clippy::too_many_arguments)]
     pub fn carry_over(
         &self,
         new: Arc<FleetSuccession>,
         me: Arc<DeviceSyncKeys>,
-        my_key: Option<Arc<DeviceVaultKey>>,
         held: Vec<HeldVaultInput>,
         last_sequence: Option<u64>,
         now_micros: u64,
@@ -906,14 +912,7 @@ impl FleetSuccession {
         let CarriedOver {
             records,
             not_resealed,
-        } = fleet::carry_over(
-            &self.view,
-            &new.view,
-            enrolment,
-            my_key.as_deref().map(DeviceVaultKey::inner),
-            &held,
-            write_document,
-        )?;
+        } = fleet::carry_over(&self.view, &new.view, enrolment, &held, write_document)?;
         Ok(FleetCarryOver {
             sealed: seal_batch(
                 &me,

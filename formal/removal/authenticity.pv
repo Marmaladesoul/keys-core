@@ -1,8 +1,10 @@
 (* A remaining device follows the account only to the new document and key
    the removal made, before the removed device is the attacker's and after:
    its account-signed enrolment doesn't make it a sealer once tombstoned,
-   and a remaining device whose sync keys leaked can sign a record as itself
-   but can't seal one. *)
+   and though anyone can seal a remaining device a key and ticket (base
+   mode names no sender), and a remaining device whose sync keys leaked
+   signs records for the attacker, the account's check names only the
+   removal's own. *)
 
 query m: spkey, e: bitstring, k: bitstring, t: bitstring;
   event(Followed(m, e, k, t)) ==> event(Moved(e, k, t)).
@@ -12,4 +14,4 @@ query m: spkey, e: bitstring, k: bitstring, t: bitstring;
    among them) never do, whatever the old document is served with. *)
 query d: spkey; event(SawRemoved(d)) ==> event(Removed(d)).
 
-process World
+process ClassicalIntact | World

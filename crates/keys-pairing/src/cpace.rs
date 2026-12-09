@@ -97,7 +97,7 @@ pub(crate) fn lv_cat(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// Length of `prepend_len(data)` for data of length `len`.
-fn prepend_len_size(len: usize) -> usize {
+pub(crate) const fn prepend_len_size(len: usize) -> usize {
     let mut leb_bytes = 1;
     let mut rest = len >> LEB128_PAYLOAD_BITS;
     while rest != 0 {

@@ -1,0 +1,20 @@
+(* What the signatures still carry. With the signing keys given to the
+   classical break too, which is where things stand until the account's
+   and the devices' signatures are composite, the attacker signs epochs as
+   the account and records as any device. Every query must be false:
+
+   1. A member takes a keyfile key the account never committed to: the
+      attacker signs an epoch committing to a key of its own.
+   2. A member takes a keyfile key as sealed by an honest device that
+      never sealed it.
+
+   When signatures are composite the break no longer gives a signing key,
+   and this file goes: broken.pv then covers them. *)
+
+query m: spkey, s: spkey, h: spkey, v: bitstring, e: bitstring, cap: bitstring, t: bitstring, k: bitstring;
+  event(AcceptedKeyfile(m, s, v, e, k)) ==> event(EpochSecrets(v, e, cap, k));
+  event(AcceptedKeyfile(m, s, v, e, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s)) || event(SyncLeaked(s))
+    || event(Copier(s, h)).
+
+process SignaturesBroken | World

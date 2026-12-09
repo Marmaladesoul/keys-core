@@ -64,6 +64,8 @@ const REPLACED_EPOCH: u64 = 2;
 const VAULT: [u8; 16] = [0x7a; 16];
 /// The vault's epoch, and the document it syncs through then.
 const VAULT_EPOCH: u64 = 4;
+/// The key of the vault's keyfile, which its epoch commits to.
+const VAULT_KEYFILE_KEY: [u8; 32] = [0x42; 32];
 const VAULT_DOC: [u8; 32] = [0xd2; 32];
 /// The fuzzer's choices that come before its bytes.
 const MODES: u8 = 5;
@@ -164,6 +166,7 @@ fn fixture() -> &'static Fixture {
                 &VAULT,
                 &VAULT_DOC,
                 VAULT_EPOCH,
+                &VAULT_KEYFILE_KEY,
                 None,
             )),
             FleetRecord::PersonPin(
@@ -301,12 +304,12 @@ fn fixture() -> &'static Fixture {
             unreachable!("Alice's and Bob's enrolments and the vault's epoch");
         };
         let for_bob = VaultSecrets::seal(
-            alice_enrolment,
-            alice.vault_key(),
-            &epoch.into(),
+            &alice_enrolment.device_id(),
+            &EpochBinding::from(epoch),
+            &epoch.keyfile_commitment(),
             bob_enrolment,
             b"vaultdocumentticket",
-            &[0x42; 32],
+            &VAULT_KEYFILE_KEY,
         )
         .expect("seals");
         genuine.push(write(
@@ -347,8 +350,7 @@ fn fixture() -> &'static Fixture {
         let next_for_bob = SuccessorSecrets::seal(
             &DOC,
             &successor,
-            alice_enrolment,
-            alice.vault_key(),
+            &alice_enrolment.device_id(),
             bob_enrolment,
             &next_key,
             NEXT_TICKET,
@@ -401,21 +403,15 @@ fn fixture() -> &'static Fixture {
         let replaced_for_bob = SuccessorSecrets::seal(
             &DOC,
             &replacement.successor(),
-            alice_enrolment,
-            alice.vault_key(),
+            &alice_enrolment.device_id(),
             bob_enrolment,
             &replaced_key,
             REPLACED_TICKET,
         )
         .expect("seals");
-        let keys_for_bob = SealedAccountKeys::seal(
-            &DOC,
-            &new_keys,
-            alice_enrolment,
-            alice.vault_key(),
-            bob_enrolment,
-        )
-        .expect("seals");
+        let keys_for_bob =
+            SealedAccountKeys::seal(&DOC, &new_keys, &alice_enrolment.device_id(), bob_enrolment)
+                .expect("seals");
         for replacement in [replacement, old_key_replacement] {
             account_records.push(FleetRecord::AccountReplacement(Box::new(replacement)));
         }

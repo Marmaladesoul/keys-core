@@ -33,8 +33,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use keys_account::fleet::RekeyProofMessage;
-use keys_pairing::keys::SIGNATURE_BYTES;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -300,17 +298,6 @@ pub trait Transport: Send + Sync + 'static {
     /// The document a write ticket gives write access to, if it is one:
     /// the transport's own ticket parser, with no node needed.
     fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId>;
-
-    /// Signs a re-key's proof ([`keys_account::fleet::RekeyProof`]) with an
-    /// open document's write secret, which never leaves the transport. A
-    /// [`RekeyProofMessage`] is the only thing it signs: the type can only
-    /// be built as a domain-separated statement of a vault's move, so this
-    /// is no signing oracle for anything else the secret signs.
-    fn prove_rekey(
-        &self,
-        doc: DocId,
-        message: RekeyProofMessage,
-    ) -> impl Future<Output = Result<[u8; SIGNATURE_BYTES], TransportError>> + Send;
 
     /// A ticket that lets another device write to an open document.
     fn share_ticket(

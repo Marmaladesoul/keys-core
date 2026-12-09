@@ -58,7 +58,10 @@ impl From<ad::AddDeviceError> for PairingFfiError {
 }
 
 fn device_keys(keys: &PairingDevicePublicKeys) -> Result<kp::DevicePublicKeys, PairingFfiError> {
-    keys.to_core(|| PairingFfiError::InvalidKeyLength)
+    keys.to_core(
+        || PairingFfiError::InvalidKeyLength,
+        || PairingFfiError::AddDeviceUnusableKeys,
+    )
 }
 
 /// A new device's keys as the trusted device opened them, with the endpoint
@@ -208,7 +211,7 @@ impl PairingSession {
             fleet_key.inner(),
             fleet_ticket.as_bytes(),
             backup_key.as_deref().map(BackupKey::inner),
-            new_device.inner,
+            new_device.inner.clone(),
         )?;
         Ok(PairingBundleSent {
             frame,

@@ -1,0 +1,19 @@
+(* Harvest: everything is sealed and opened with the curves intact, and
+   the classical break is handed over afterwards to an attacker that
+   recorded the fleet document.
+
+   1. An epoch's keyfile key stays secret, with the exception secrecy.pv
+      has and no other: it is sealed with X-Wing, and the commitment is a
+      MAC.
+   2. Expected to fail: a document's write ticket doesn't. Its id is in the
+      fleet document, and the break gives the namespace secret from the
+      id. What that secret guards is who may write the document, not what
+      is in it. *)
+
+query v: bitstring, e: bitstring, cap: bitstring, t: bitstring, k: bitstring, s: spkey, m: spkey;
+  attacker(k) phase 1 && event(EpochSecrets(v, e, cap, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m));
+  attacker(cap) phase 1 && event(EpochSecrets(v, e, cap, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)).
+
+process ClassicalBrokenAfterUse | World
