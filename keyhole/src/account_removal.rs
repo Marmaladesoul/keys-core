@@ -36,8 +36,8 @@ use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{DownloadPolicy, write_ticket_document};
 use keys_ffi::{
     AccountFfiError, DeviceVaultKey, FleetKey, FleetReadResult, FleetRecordInput, FleetRemovalPlan,
-    FleetRemovalRace, HeldVaultInput, PairingAccountKeys, RekeyedVaultInput, SealedFleetBatch,
-    generate_keyfile, generate_pairing_account,
+    FleetRemovalRace, FollowedFleet, HeldVaultInput, PairingAccountKeys, RekeyedVaultInput,
+    SealedFleetBatch, generate_keyfile, generate_pairing_account,
 };
 
 use crate::account::{
@@ -110,6 +110,9 @@ const NAMES_FILE: &str = "keyhole.names";
 const VAULT_FILE_PREFIX: &str = "vault-";
 const TICKET_SUFFIX: &str = ".ticket";
 const KEYFILE_SUFFIX: &str = ".keyfile";
+/// The new account encryption key a followed replacement signed, kept until
+/// the new account keys are taken up, which must hold exactly it.
+const AWAITED_ENCRYPTION_FILE: &str = "account.encryption.awaited";
 
 /// A rendezvous directory's files.
 const OLD_TICKET_FILE: &str = "old-fleet.ticket";
@@ -587,6 +590,12 @@ async fn create_vaults(
         let (creator, fleet) = (&devices[at], &mut fleets[at]);
         let vault_doc = creator.node.create_doc().await?;
         let vault_ticket = creator.node.share_doc(vault_doc.clone(), true).await?;
+        let keyfile = if vault.name == VAULTS[0].name {
+            std::fs::read(shared_keyfile)
+                .with_context(|| format!("reading {}", shared_keyfile.display()))?
+        } else {
+            generate_keyfile()?
+        };
         fleet
             .write(
                 creator,
@@ -595,18 +604,12 @@ async fn create_vaults(
                         vault.id.to_vec(),
                         unhex(&vault_doc)?,
                         VAULT_FIRST_EPOCH,
+                        keyfile.clone(),
                     )?,
                 },
             )
             .await?;
-        let keyfile = if vault.name == VAULTS[0].name {
-            std::fs::read(shared_keyfile)
-                .with_context(|| format!("reading {}", shared_keyfile.display()))?
-        } else {
-            generate_keyfile()?
-        };
         store_held(&creator.dir, vault, vault_ticket.as_bytes(), &keyfile)?;
-        let creator_key = DeviceVaultKey::from_stored(read(&creator.dir, DEVICE_VAULT_FILE)?)?;
         let view = read_until(creator, fleet, names, vault.name, |view| {
             view.vaults.iter().any(|v| v.vault_id == vault.id)
         })
@@ -616,7 +619,6 @@ async fn create_vaults(
                 vault.id.to_vec(),
                 names.id(member)?,
                 creator.device_id().to_vec(),
-                creator_key.clone(),
                 vault_ticket.as_bytes().to_vec(),
                 keyfile.clone(),
             )?;
@@ -658,11 +660,12 @@ async fn rekey(
             .iter()
             .find(|v| v.vault_id == vault_id)
             .context("a vault to re-key that isn't in the read")?;
-        let current_ticket = current_ticket(held, &vault_id)?;
+        let here = current_held(held, &vault_id)?;
         let doc = me.node.create_doc().await?;
         rekeyed.push(RekeyedVaultInput {
+            current_ticket: here.ticket.clone(),
+            current_keyfile: here.keyfile.clone(),
             vault_id,
-            current_ticket,
             ticket: me.node.share_doc(doc, true).await?.into_bytes(),
             keyfile: generate_keyfile()?,
             members: current
@@ -707,7 +710,6 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
     let me = names.open(dir).await?;
     let who = me.name;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
     let mut old = Fleet::open(dir)?;
     old.open_doc(&me).await?;
     let old_read = old.read(&me).await?;
@@ -729,7 +731,6 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
         read_epoch(dir)?,
         removed_id,
         me.sync_keys.clone(),
-        my_key.clone(),
         account,
         new_key.clone(),
         new_ticket.clone().into_bytes(),
@@ -759,7 +760,6 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
     let carried = old_read.succession.carry_over(
         new_read.succession.clone(),
         me.sync_keys.clone(),
-        Some(my_key),
         held_before,
         new.last_sequence,
         now_micros()?,
@@ -813,9 +813,11 @@ async fn rekey_for(
             .iter()
             .find(|v| v.id == vault_id.as_slice())
             .context("a vault to re-key this script doesn't know")?;
+        let here = current_held(held, vault_id)?;
         let doc = me.node.create_doc().await?;
         rekeyed.push(RekeyedVaultInput {
-            current_ticket: current_ticket(held, vault_id)?,
+            current_ticket: here.ticket.clone(),
+            current_keyfile: here.keyfile.clone(),
             vault_id: vault_id.clone(),
             ticket: me.node.share_doc(doc, true).await?.into_bytes(),
             keyfile: generate_keyfile()?,
@@ -830,12 +832,12 @@ async fn rekey_for(
     Ok(rekeyed)
 }
 
-/// The write ticket of the document this device holds `vault_id` at, which
-/// signs its move: the one it syncs the vault on.
-fn current_ticket(held: &[HeldVaultInput], vault_id: &[u8]) -> Result<Vec<u8>> {
+/// What this device holds of `vault_id` now: the write ticket of the
+/// document it syncs the vault on, and the keyfile under whose key it
+/// proves the vault's move.
+fn current_held<'a>(held: &'a [HeldVaultInput], vault_id: &[u8]) -> Result<&'a HeldVaultInput> {
     held.iter()
         .find(|vault| vault.vault_id == vault_id)
-        .map(|vault| vault.ticket.clone())
         .context("a vault to re-key isn't held here; switch it onto this device first")
 }
 
@@ -896,7 +898,6 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     let me = names.open(dir).await?;
     let who = me.name;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
     let recovery_code = options
         .recovery_code
         .map(|path| {
@@ -948,7 +949,6 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
         read_epoch(dir)?,
         me.sync_keys.clone(),
         read(dir, ENROLMENT_FILE)?,
-        my_key.clone(),
         account,
         recovery_code,
         new_account.clone(),
@@ -977,7 +977,6 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     let carried = old_read.succession.carry_over(
         new_read.succession.clone(),
         me.sync_keys.clone(),
-        Some(my_key),
         held_before,
         new.last_sequence,
         now_micros()?,
@@ -1038,8 +1037,9 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
 }
 
 /// Takes up the replacement account keys sealed for this device in `view`,
-/// read as the account `fleet` names, and stores them in place of the old:
-/// whether any opened.
+/// read as the account `fleet` names, with the new encryption key the
+/// replacement signed (kept since it was followed), and stores them in
+/// place of the old: whether any opened.
 fn take_up(
     dir: &Path,
     me: &Device,
@@ -1051,12 +1051,15 @@ fn take_up(
         me.sync_keys.clone(),
         vault_key.clone(),
         fleet.identity.clone(),
+        read(dir, AWAITED_ENCRYPTION_FILE)?,
         fleet.recovery.clone(),
     )?
     else {
         return Ok(false);
     };
     write_whole(dir, ACCOUNT_FILE, &keys.stored_form())?;
+    std::fs::remove_file(dir.join(AWAITED_ENCRYPTION_FILE))
+        .context("delete the awaited encryption key")?;
     println!("{}: took up the account keys", me.name);
     Ok(true)
 }
@@ -1243,6 +1246,7 @@ pub async fn follow(
         bail!("{who}: the successor's ticket is for another document");
     }
     println!("{who}: followed epoch={}", followed.epoch);
+    let new_encryption = keep_new_encryption(dir, &followed)?;
     let identity = match &followed.new_identity {
         Some(identity) => {
             println!("{who}: follows new account keys");
@@ -1282,35 +1286,25 @@ pub async fn follow(
                     .iter()
                     .all(|v| !v.members.is_empty() || !v.carried.is_empty()))
             && (locked
-                || followed.new_identity.is_none()
-                || view
-                    .succession
-                    .take_up_account_keys(
-                        me.sync_keys.clone(),
-                        my_key.clone(),
-                        identity.clone(),
-                        recovery.clone(),
-                    )
-                    .is_ok_and(|keys| keys.is_some()))
+                || new_encryption.as_ref().is_none_or(|encryption| {
+                    view.succession
+                        .take_up_account_keys(
+                            me.sync_keys.clone(),
+                            my_key.clone(),
+                            identity.clone(),
+                            encryption.clone(),
+                            recovery.clone(),
+                        )
+                        .is_ok_and(|keys| keys.is_some())
+                }))
     })
     .await?;
-    let carried = old_read.succession.carry_over(
-        new_read.succession.clone(),
-        me.sync_keys.clone(),
-        (!locked).then(|| my_key.clone()),
-        held(dir)?,
-        None,
-        now_micros()?,
-    )?;
-    for vault in &carried.not_resealed {
-        println!("{who}: not resealed {}", vault_named(vault));
-    }
-    write_batch(&me, &mut new, carried.sealed).await?;
+    let carried = carry_over_following(dir, &me, &old_read, &new_read, locked)?;
+    write_batch(&me, &mut new, carried).await?;
     if reinstated {
         new.write(&me, info_record()).await?;
     }
-    if followed.new_identity.is_some() && (locked || !take_up(dir, &me, &new_read, &new, &my_key)?)
-    {
+    if new_encryption.is_some() && (locked || !take_up(dir, &me, &new_read, &new, &my_key)?) {
         println!("{who}: account keys not taken up");
     }
     let view = new.read(&me).await?;
@@ -1318,6 +1312,51 @@ pub async fn follow(
     store_fleet(dir, &new, followed.epoch)?;
     print_view(who, &view, &names, me.device_id());
     finish(&me, rendezvous, serving).await
+}
+
+/// Keeps the new account encryption key a followed replacement signed until
+/// the new account keys are taken up, locked or not: `None` for a move that
+/// kept the account's keys.
+fn keep_new_encryption(dir: &Path, followed: &FollowedFleet) -> Result<Option<Vec<u8>>> {
+    if followed.new_identity.is_none() {
+        return Ok(None);
+    }
+    let encryption = followed
+        .new_encryption
+        .clone()
+        .context("a replacement with a new identity but no new encryption key")?;
+    write_whole(dir, AWAITED_ENCRYPTION_FILE, &encryption)?;
+    Ok(Some(encryption))
+}
+
+/// What this device (`me`, kept in `dir`) carries over from `old_read` into
+/// `new_read` as it follows, saying each vault it doesn't reseal. Locked,
+/// the keyfiles are behind the unlock: it gives none, so it reseals none,
+/// and each vault it holds waits for the unlock.
+fn carry_over_following(
+    dir: &Path,
+    me: &Device,
+    old_read: &FleetReadResult,
+    new_read: &FleetReadResult,
+    locked: bool,
+) -> Result<SealedFleetBatch> {
+    let (given, kept_back) = if locked {
+        (Vec::new(), held(dir)?)
+    } else {
+        (held(dir)?, Vec::new())
+    };
+    let carried = old_read.succession.carry_over(
+        new_read.succession.clone(),
+        me.sync_keys.clone(),
+        given,
+        None,
+        now_micros()?,
+    )?;
+    let kept_back = kept_back.iter().map(|vault| &vault.vault_id);
+    for vault in carried.not_resealed.iter().chain(kept_back) {
+        println!("{}: not resealed {}", me.name, vault_named(vault));
+    }
+    Ok(carried.sealed)
 }
 
 /// Opens what this device was sealed of each vault at its current epoch and
@@ -1398,7 +1437,6 @@ pub async fn unlock(dir: &Path) -> Result<()> {
                     vault.id.to_vec(),
                     me.device_id().to_vec(),
                     me.device_id().to_vec(),
-                    my_key.clone(),
                     held.ticket,
                     held.keyfile,
                 )?;

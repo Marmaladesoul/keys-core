@@ -35,6 +35,9 @@ use crate::pairing::kebab;
 
 /// The vault in the index.
 const VAULT_ID: [u8; 16] = [0x7a; 16];
+/// The keyfile the vault's epochs commit to; nothing here seals it, so any
+/// keyfile will do.
+const VAULT_KEYFILE: &[u8] = b"keyhole account-fleet keyfile";
 const VAULT_NAME: &str = "Family";
 const VAULT_ICON: &str = "house";
 const VAULT_COLOUR: u32 = 0x002a_7ab0;
@@ -207,7 +210,12 @@ fn info_record(platform: &str) -> FleetRecordInput {
 
 fn epoch_record(account: &PairingAccountKeys, doc: &[u8], epoch: u64) -> Result<FleetRecordInput> {
     Ok(FleetRecordInput::VaultEpoch {
-        vault_epoch: account.sign_vault_epoch(VAULT_ID.to_vec(), doc.to_vec(), epoch)?,
+        vault_epoch: account.sign_vault_epoch(
+            VAULT_ID.to_vec(),
+            doc.to_vec(),
+            epoch,
+            VAULT_KEYFILE.to_vec(),
+        )?,
     })
 }
 

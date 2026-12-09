@@ -2,7 +2,9 @@
 #
 # Scenario: pairing key generation. One call makes an account key set
 # (identity, recovery, encryption) and a device key set (signing, relay,
-# vault), all 32-byte public keys, all distinct, and fresh on every call.
+# vault), all distinct, and fresh on every call: the identity, recovery and
+# signing keys are 32-byte Ed25519 keys, the encryption, relay and vault
+# keys 1,216-byte X-Wing keys.
 # Only public halves cross the seam; nothing is stored.
 
 set -euo pipefail
@@ -15,7 +17,12 @@ roles="account identity|account recovery|account encryption|device signing|devic
 [ "$(wc -l <<<"$first" | tr -d ' ')" = 6 ] || { echo "FAIL: want 6 keys, got:"; echo "$first"; exit 1; }
 while read -r set role key; do
     grep -qE "^($roles)$" <<<"$set $role" || { echo "FAIL: unexpected key '$set $role'"; exit 1; }
-    [[ "$key" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: $set $role is not 32 bytes of hex: $key"; exit 1; }
+    case "$role" in
+        encryption|relay|vault) bytes=1216 ;;
+        *) bytes=32 ;;
+    esac
+    [[ "$key" =~ ^[0-9a-f]+$ ]] && [ "${#key}" -eq $((bytes * 2)) ] \
+        || { echo "FAIL: $set $role is not $bytes bytes of hex: $key"; exit 1; }
 done <<<"$first"
 
 keys() { awk '{print $3}' <<<"$1"; }

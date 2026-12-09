@@ -496,6 +496,7 @@ pub async fn fleet_create(dir: &Path, name: &str, without_backup_key: bool) -> R
                 VAULT_ID.to_vec(),
                 vault_doc,
                 VAULT_FIRST_EPOCH,
+                keys_ffi::generate_keyfile()?,
             )?,
         },
         FleetRecordInput::VaultLook {

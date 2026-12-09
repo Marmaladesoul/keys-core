@@ -113,7 +113,6 @@ pub async fn remove_device(
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     wait_until_listed(service, std::slice::from_ref(&removed), deadline).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
     // Minted once, so asking again finishes the same removal.
     let keyfile = new_keyfile()?;
     let members: Vec<Vec<u8>> = service
@@ -132,7 +131,6 @@ pub async fn remove_device(
             .remove_device(
                 removed.clone(),
                 Arc::clone(&account),
-                Arc::clone(&my_key),
                 rekeyed_vaults(rekeyed.as_ref(), &keyfile, &members),
                 written_off.iter().cloned().collect(),
             )
@@ -217,7 +215,6 @@ pub async fn lost_or_stolen(
         })
         .transpose()?;
     let my_enrolment = read(dir, ENROLMENT_FILE)?;
-    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
     // Minted once, so asking again finishes the same replacement.
     let keyfile = new_keyfile()?;
     loop {
@@ -228,7 +225,6 @@ pub async fn lost_or_stolen(
                 Arc::clone(&new_account),
                 recovery_code.clone(),
                 my_enrolment.clone(),
-                Arc::clone(&my_key),
                 rekeyed_vaults(rekeyed.as_ref(), &keyfile, &listed),
                 Vec::new(),
             )
@@ -254,6 +250,9 @@ pub async fn lost_or_stolen(
 /// device hasn't taken up yet.
 pub struct AwaitedKeys {
     identity: Vec<u8>,
+    /// The new account encryption key the replacement signed, which the
+    /// keys taken up must hold.
+    encryption: Vec<u8>,
     recovery: Vec<u8>,
     moved: SyncFleetMove,
 }
@@ -300,8 +299,13 @@ pub async fn take_up_move(
         store_move(dir, &moved.fleet_key, &moved.doc_id)?;
         return Ok(true);
     }
+    let encryption = moved
+        .new_encryption
+        .clone()
+        .context("a move with a new identity but no new encryption key")?;
     *awaited = Some(AwaitedKeys {
         identity,
+        encryption,
         recovery,
         moved,
     });
@@ -340,6 +344,7 @@ fn take_up_account_keys(service: &SyncService, dir: &Path, waiting: &AwaitedKeys
             me,
             DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?,
             waiting.identity.clone(),
+            waiting.encryption.clone(),
             waiting.recovery.clone(),
         )? {
             Some(sealed) => (sealed, "sealed"),

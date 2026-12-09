@@ -32,8 +32,8 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use keys_ffi::keys_iroh_sync::DownloadPolicy;
 use keys_ffi::{
-    DeviceVaultKey, FleetCopyState, FleetKey, FleetLastCopy, FleetMemberState, FleetReadResult,
-    FleetRecordInput, PairingAccountKeys, PeerHead, generate_pairing_account,
+    FleetCopyState, FleetKey, FleetLastCopy, FleetMemberState, FleetReadResult, FleetRecordInput,
+    PairingAccountKeys, PeerHead, generate_pairing_account,
 };
 
 use crate::account_net::{Device, Fleet, FleetState, Names, Written, unhex, wait_for_all};
@@ -75,17 +75,14 @@ pub enum LastCopyCase {
 /// A device in the fleet.
 struct Member {
     device: Device,
-    vault_key: Arc<DeviceVaultKey>,
     fleet: FleetState,
 }
 
 impl Member {
     async fn start(name: &'static str) -> Result<Self> {
         let device = Device::start(name).await?;
-        let vault_key = DeviceVaultKey::from_stored(device.keys.vault_stored_form())?;
         Ok(Self {
             device,
-            vault_key,
             fleet: FleetState::default(),
         })
     }
@@ -203,7 +200,6 @@ impl World {
             VAULT_ID.to_vec(),
             member.id(),
             self.alice.id(),
-            self.alice.vault_key.clone(),
             ticket.as_bytes().to_vec(),
             KEYFILE.to_vec(),
         )?;
@@ -213,9 +209,12 @@ impl World {
     /// The vault's epoch `epoch` through document `doc`, signed by the
     /// account and written by Alice.
     async fn epoch(&self, doc: &str, epoch: u64) -> Result<Written> {
-        let vault_epoch = self
-            .account
-            .sign_vault_epoch(VAULT_ID.to_vec(), unhex(doc)?, epoch)?;
+        let vault_epoch = self.account.sign_vault_epoch(
+            VAULT_ID.to_vec(),
+            unhex(doc)?,
+            epoch,
+            KEYFILE.to_vec(),
+        )?;
         self.alice
             .write(&self.fleet, FleetRecordInput::VaultEpoch { vault_epoch })
             .await
