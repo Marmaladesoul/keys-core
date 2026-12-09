@@ -863,8 +863,10 @@ pub(super) fn rekey(
     // A document and its keyfile key belong to one epoch: each re-key moves
     // to a document the transport has just made, under a keyfile just
     // minted. The move proof (`keys_pairing::vault_seal::move_proof`)
-    // carries no epoch of the document it moves from, so this is what
-    // keeps one epoch's key from proving a move off another's.
+    // carries no epoch of the document it moves from, so these checks keep
+    // a re-key from reusing the current or moved-from document or key; an
+    // older epoch's could only be reused by a holder of it, and the proof
+    // binds the document moved from and the new epoch's number anyway.
     if vault.doc_id == current.doc_id || vault.doc_id == vault.from.doc_id {
         return Err(RemovalRefused::SameDocument);
     }

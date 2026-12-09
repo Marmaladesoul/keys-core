@@ -304,8 +304,10 @@ fn keyfile_mac(
 /// The account's commitment to `place`'s keyfile key:
 /// `HMAC-SHA256(HKDF-SHA256(keyfile key, "keys vault keyfile commitment
 /// v1"), lv_cat(vault, epoch, document))`, which the account signs in the
-/// epoch. It is an offline test of a guessed keyfile key, so it is only
-/// ever made for a keyfile key Keys minted (32 random bytes).
+/// epoch. It is an offline test of a guessed keyfile key: nothing against
+/// a keyfile Keys minted (32 random bytes), as every re-key's is, but a
+/// keyfile the user picked, which indexing commits to until the vault's
+/// first re-key, is only as strong as the user's choice.
 #[must_use]
 pub fn keyfile_commitment(
     keyfile_key: &[u8; KEYFILE_KEY_BYTES],
@@ -355,16 +357,18 @@ pub struct VaultMove<'a> {
 /// The proof that a holder of the vault at `from_doc` moved it:
 /// `HMAC-SHA256(HKDF-SHA256(K, "keys vault move v1"), lv_cat(vault,
 /// from_doc, new_doc, new_epoch, new_commitment))`, where `K` is the keyfile
-/// key of the epoch whose document is `from_doc`. Only a device that holds
-/// the vault there can make it, and it vouches for the new epoch's keyfile
+/// key of the epoch whose document is `from_doc`. Only a holder of `K` can
+/// make it: once the vault has been re-keyed, `K` was minted and only its
+/// holders have it, but a keyfile the user picked may be held outside the
+/// vault until its first re-key. It vouches for the new epoch's keyfile
 /// too: whoever holds the account identity key can't re-sign the epoch with
 /// a commitment to a keyfile of its own under a holder's proof.
 ///
 /// It names no epoch for `from_doc`: a document and its keyfile key belong
 /// to one epoch only (each re-key makes a new document and mints a new
 /// keyfile, and the account's removal plan, `keys_account::fleet`'s
-/// `rekey`, refuses one that keeps either), so `from_doc` and `K` already
-/// fix it, and a remover may sync a
+/// `rekey`, refuses one that keeps the current or moved-from document or
+/// key), so `from_doc` and `K` already fix it, and a remover may sync a
 /// document without knowing its epoch (one the account tombstoned, running
 /// Lost or Stolen). Anyone who could replay a proof into another epoch holds
 /// `K`, and with it could make that proof anyway.
