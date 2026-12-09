@@ -1,20 +1,11 @@
 (* Symbolic primitives for the removal models.
 
-   Perfect cryptography, no lengths: X25519 as an abstract Diffie-Hellman
-   group with one equation, Ed25519 as a perfect signature, AES-256-GCM as a
-   perfect AEAD, HPKE's key schedule as one perfect KDF over everything
-   RFC 9180 feeds it, and HMAC under the fleet key as a perfect MAC. See
-   ../README.md for what that leaves out. *)
-
-(* ─── X25519 ──────────────────────────────────────────────────────────── *)
-
-type skey.
-type G.
-const g: G.
-fun exp(G, skey): G.
-equation forall x: skey, y: skey; exp(exp(g, x), y) = exp(exp(g, y), x).
-(* What base mode puts where auth mode has the sender's DH and key. *)
-const absent: G.
+   Perfect cryptography, no lengths: X-Wing as an abstract KEM, Ed25519 as a
+   perfect signature, AES-256-GCM as a perfect AEAD, HPKE's base-mode key
+   schedule as one perfect KDF over everything RFC 9180 feeds it, HMAC
+   under the fleet key as a perfect MAC, and the keyfile commitment and the
+   move proof as perfect MACs under the keyfile key. See ../README.md for
+   what that leaves out. *)
 
 (* ─── Ed25519 ─────────────────────────────────────────────────────────── *)
 
@@ -24,13 +15,45 @@ fun spk(sigkey): spkey.
 fun sign(sigkey, bitstring): bitstring.
 reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
 
-(* ─── HPKE: one KDF over the key schedule's inputs, then the AEAD ─────── *)
+(* ─── X-Wing ──────────────────────────────────────────────────────────── *)
+
+(* `kempub(k)` is the encapsulation key; an encapsulation to it with fresh
+   coins gives a ciphertext and a shared secret, and decapsulating that
+   ciphertext with `k` gives the secret back. Any other ciphertext gives
+   nothing here: ML-KEM's implicit rejection would give a secret no one
+   else can compute, under which the envelope's AEAD fails just the same.
+   Nothing here breaks it: X-Wing holds while either of its halves does,
+   and no world of this suite gives the attacker ML-KEM. *)
+type kemsk.
+type kempk.
+type kcoins.
+type kss.
+fun kempub(kemsk): kempk.
+fun encapsCt(kempk, kcoins): bitstring.
+fun encapsSs(kempk, kcoins): kss.
+reduc forall k: kemsk, r: kcoins; decaps(k, encapsCt(kempub(k), r)) = encapsSs(kempub(k), r).
+
+(* ─── HPKE base mode: one KDF over the key schedule's inputs, the AEAD ── *)
 
 type aeadkey.
-(* key = KDF(DH(eph), DH(static), enc, pkR, pkS, info) *)
-fun kdf(G, G, G, G, G, bitstring): aeadkey.
+(* key = KDF(shared secret, enc, pkR, info). No sender key: base mode. *)
+fun kdf(kss, bitstring, kempk, bitstring): aeadkey.
 fun aenc(aeadkey, bitstring, bitstring): bitstring.
 reduc forall k: aeadkey, a: bitstring, m: bitstring; adec(k, a, aenc(k, a, m)) = m.
+
+(* The envelope's leading suite byte (HPKE base, X-Wing, HKDF-SHA256,
+   AES-256-GCM), bound into the associated data. *)
+const suite2: bitstring.
+
+(* An envelope: the encapsulation, then the ciphertext. Anyone who knows
+   the recipient's key can make one. *)
+letfun hpkeSeal(recipient: kempk, info: bitstring, aad: bitstring, m: bitstring) =
+  new coins: kcoins;
+  let enc = encapsCt(recipient, coins) in
+  (enc, aenc(kdf(encapsSs(recipient, coins), enc, recipient, info), (suite2, aad), m)).
+
+letfun hpkeOpen(k: kemsk, info: bitstring, aad: bitstring, enc: bitstring, ct: bitstring) =
+  adec(kdf(decaps(k, enc), enc, kempub(k), info), (suite2, aad), ct).
 
 (* The HPKE infos (keys-pairing vault_seal::SealedSecret). *)
 const infoTicket: bitstring.
@@ -44,6 +67,30 @@ const infoAccountKeys: bitstring.
 fun mac(bitstring, bitstring): bitstring.
 fun hash(bitstring): bitstring.
 
+(* ─── the keyfile key's two MACs ──────────────────────────────────────── *)
+
+(* HMAC-SHA256(HKDF-SHA256(keyfile key, label), lv_cat(fields))
+   (keys-pairing vault_seal): a perfect MAC keyed by the keyfile key, under
+   a label for each use, so neither stands for the other. *)
+fun kfMac(bitstring, bitstring, bitstring): bitstring.
+const labelCommit: bitstring.
+const labelMove: bitstring.
+(* What the commitment covers: vault, epoch, document. *)
+fun commitFields(bitstring, bitstring, bitstring): bitstring [data].
+letfun commitment(k: bitstring, v: bitstring, e: bitstring, doc: bitstring) =
+  kfMac(k, labelCommit, commitFields(v, e, doc)).
+(* What the move proof covers: vault, the document moved from, the new
+   document, the new epoch and the new epoch's keyfile commitment
+   (keys-pairing vault_seal::move_proof). Not the epoch moved from: a
+   document and its keyfile key belong to one epoch, so the document moved
+   from, and the key the MAC is under, already say which epoch that was,
+   and anyone able to replay a proof made at an epoch holds that epoch's
+   key, and can make any proof from there itself. *)
+fun moveFields(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
+(* The same without the commitment, for the weakening that shows what the
+   commitment is there for. *)
+fun moveFieldsBare(bitstring, bitstring, bitstring, bitstring): bitstring [data].
+
 (* ─── documents, and what the account and its devices sign ───────────── *)
 
 (* A write ticket carries its document's namespace secret, whose public
@@ -54,14 +101,14 @@ fun docOf(bitstring): bitstring.
 (* An enrolment's fields: the device's id (its signing key), relay key and
    vault key. The device signs them (its enrolment request), and the
    account identity key signs them with the device's signature. *)
-fun enrolment(spkey, G, G): bitstring [data].
+fun enrolment(spkey, kempk, kempk): bitstring [data].
 fun tombstone(spkey): bitstring [data].
 (* The account's successor: the document it leaves, the new fleet epoch
    and the check naming the new document under the new key. *)
 fun successor(bitstring, bitstring, bitstring): bitstring [data].
 (* The new key and ticket sealed for one member: epoch, check, member, then
    the envelope. *)
-fun successorRecord(bitstring, bitstring, spkey, G, bitstring): bitstring [data].
+fun successorRecord(bitstring, bitstring, spkey, bitstring, bitstring): bitstring [data].
 fun keyAndTicket(bitstring, bitstring): bitstring [data].
 (* The associated data a successor envelope binds: the old document, the
    epoch, the check, the sealer and the member. *)
@@ -72,26 +119,44 @@ fun vaultBound(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
 const nothingBound: bitstring.
 (* Lost or Stolen's replacement, signed by the recovery key: the document
    it leaves, the new fleet epoch, the check, the new account identity and
-   the remover's enrolment. *)
-fun replacement(bitstring, bitstring, bitstring, spkey, bitstring): bitstring [data].
-(* The new account keys as sealed: its identity key and the recovery key it
-   is under. *)
-fun accountKeys(sigkey, spkey): bitstring [data].
+   encryption keys and the remover's enrolment. *)
+fun replacement(bitstring, bitstring, bitstring, spkey, kempk, bitstring): bitstring [data].
+(* The new account keys as sealed: its identity key, its encryption key and
+   the recovery key it is under. *)
+fun accountKeys(sigkey, kemsk, spkey): bitstring [data].
 (* The associated data the sealed account keys bind: the new document, the
    new identity, the sealer and the member. *)
 fun accountBound(bitstring, spkey, spkey, spkey): bitstring [data].
+(* A vault epoch that moved: vault, new document, epoch, the commitment to
+   its keyfile key, the document it moved from and the move's proof. *)
+fun movedEpoch(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 
-(* ─── a document's namespace secret, signing (the move proof) ─────────── *)
+(* ─── a document's namespace secret, signing ──────────────────────────── *)
 
 (* What a document's namespace secret signs, checked against the document's
-   id: iroh-docs entries, and a re-key's proof of a vault's move. *)
+   id: iroh-docs entries. The move proof was once such a signature too,
+   over a statement of its own (`binding-nsproof.pvl` keeps it, to show why
+   it no longer is). An entry's signed bytes begin with the document's id,
+   that statement's with a context of its own, so neither reads as the
+   other. *)
 fun nsSign(bitstring, bitstring): bitstring.
 reduc forall cap: bitstring, m: bitstring; nsVerify(docOf(cap), m, nsSign(cap, m)) = true.
-(* The two things it signs, never one for the other: an entry's signed
-   bytes begin with the document's id, the proof's with a context of its
-   own (keys-account fleet::RekeyProofMessage). *)
 fun docEntry(bitstring, bitstring): bitstring [data].
-fun moveStatement(bitstring, bitstring): bitstring [data].
-(* A vault epoch carrying its move's proof: vault, new document, epoch,
-   the document it moved from and the proof. *)
-fun movedEpoch(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
+
+(* ─── the classical break ─────────────────────────────────────────────── *)
+
+(* `classicalBreak` stands for discrete logarithms in the curve groups
+   becoming computable. A world says whether the attacker holds it, and
+   from when, by publishing it or not. What it gives here: a document's
+   namespace secret from the document's id (iroh-docs namespaces are
+   Ed25519 keys and stay so). X-Wing's X25519 half falls too, which gives
+   nothing while ML-KEM holds.
+
+   It leaves out the account's, the devices' and the recovery key's
+   Ed25519 signing keys, which fall to the same break until signatures are
+   composite (and the recovery key's hash-based): these worlds ask what
+   sealing, the successor's check, the commitment and the move proof give,
+   with signatures taken to hold. ../vault-secrets/broken-signatures.pv
+   shows what falls without them. *)
+const classicalBreak: bitstring [private].
+reduc forall cap: bitstring; nsBreak(classicalBreak, docOf(cap)) = cap.

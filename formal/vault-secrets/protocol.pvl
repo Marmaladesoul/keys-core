@@ -11,50 +11,62 @@
    as honest devices do. And any number of devices enrolled with an honest
    device's relay and vault public keys under a signing key the attacker
    holds (nothing refuses two enrolments that share a key), which can't
-   seal as that device but can re-sign its records. Any number of
-   vault epochs, each with
-   a fresh document, write ticket and keyfile, signed by the account, for a
-   vault id the attacker picks, so one vault can have many epochs. Any
-   honest device may seal any epoch's secrets for any enrolled device the
-   attacker names, compromised ones included. A member opens a record from
-   the network: it checks the sealer's enrolment, the sealer's signature,
-   that the record names it, and that the account signed that epoch of
-   that vault with the record's document, then opens the
-   ticket with its relay key and the keyfile with its vault key, each as
-   from the sealer's vault key. The network is transport-fleet.pvl's. *)
+   open what is sealed to that device but can sign any record.
+
+   Any number of vault epochs, each with a fresh document, a fresh keyfile
+   key and a commitment to that key, signed by the account, for a vault id
+   the attacker picks, so one vault can have many epochs. Any honest device
+   may seal any epoch's secrets for any enrolled device the attacker names,
+   compromised ones included: the document's write ticket, naming the
+   sealer's own peers, to the member's relay key, and the keyfile key to
+   its vault key. An honest device holds only the keyfile key the epoch
+   commits to, so the implementation's check before sealing has nothing to
+   refuse here.
+
+   The envelopes are HPKE base mode: they name no sender, and anyone who
+   knows a member's keys can seal to it. A member opens a record from the
+   network: it checks the sealer's enrolment, the sealer's signature, that
+   the record names it, and that the account signed that epoch of that
+   vault with the record's document. It takes a ticket that opens with its
+   relay key only if it writes that document, and a keyfile key that opens
+   with its vault key only if the epoch commits to it. The network is
+   transport-fleet.pvl's. *)
 
 free ska: sigkey [private].
 
-table honest(spkey, sigkey, skey, skey).
-table epochs(bitstring, bitstring, bitstring, bitstring, bitstring).
+table honest(spkey, sigkey, kemsk, kemsk).
+table epochs(bitstring, bitstring, bitstring, bitstring).
 
 event Compromised(spkey).
 event SyncLeaked(spkey).
 (* A device enrolled under another's (the second) relay and vault keys. It
    is excused only where the device it copies leaked. *)
 event Copier(spkey, spkey).
+(* vault, epoch, the document's namespace secret, the keyfile key. *)
 event EpochSecrets(bitstring, bitstring, bitstring, bitstring).
+(* sealer, vault, epoch, member, ticket, keyfile key. *)
 event SealedTo(spkey, bitstring, bitstring, spkey, bitstring, bitstring).
+(* member, sealer, vault, epoch, then what was taken. *)
 event AcceptedTicket(spkey, spkey, bitstring, bitstring, bitstring).
 event AcceptedKeyfile(spkey, spkey, bitstring, bitstring, bitstring).
 
 let HonestDevice =
-  new sk: sigkey; new rk: skey; new vk: skey;
-  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  new sk: sigkey; new rk: kemsk; new vk: kemsk;
+  let cert = enrolment(spk(sk), kempub(rk), kempub(vk)) in
   out(net, (cert, sign(ska, cert)));
   insert honest(spk(sk), sk, rk, vk).
 
 let CompromisedDevice =
-  new sk: sigkey; new rk: skey; new vk: skey;
+  new sk: sigkey; new rk: kemsk; new vk: kemsk;
   event Compromised(spk(sk));
-  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  let cert = enrolment(spk(sk), kempub(rk), kempub(vk)) in
   out(net, (cert, sign(ska, cert)));
   out(net, (sk, rk, vk)).
 
 let SyncLeakedDevice =
-  new sk: sigkey; new rk: skey; new vk: skey;
+  new sk: sigkey; new rk: kemsk; new vk: kemsk;
   event SyncLeaked(spk(sk));
-  let cert = enrolment(spk(sk), exp(g, rk), exp(g, vk)) in
+  let cert = enrolment(spk(sk), kempub(rk), kempub(vk)) in
   out(net, (cert, sign(ska, cert)));
   insert honest(spk(sk), sk, rk, vk);
   out(net, (sk, rk)).
@@ -63,37 +75,38 @@ let CopierDevice =
   get honest(hid, hsk, hrk, hvk) in
   new sk: sigkey;
   event Copier(spk(sk), hid);
-  let cert = enrolment(spk(sk), exp(g, hrk), exp(g, hvk)) in
+  let cert = enrolment(spk(sk), kempub(hrk), kempub(hvk)) in
   out(net, (cert, sign(ska, cert)));
   out(net, sk).
 
 (* A re-key or a vault's creation: a user-present act, so the account key
-   signs the epoch. *)
+   signs the epoch, with its commitment to the epoch's keyfile key. Every
+   epoch has a document and a keyfile key of its own. *)
 let Epoch =
   in(net, v: bitstring);
-  new doc: bitstring; new e: bitstring; new ticket: bitstring; new keyfile: bitstring;
-  event EpochSecrets(v, e, ticket, keyfile);
-  let statement = epochOf(v, doc, e) in
+  new cap: bitstring; new e: bitstring; new keyfile: bitstring;
+  event EpochSecrets(v, e, cap, keyfile);
+  let statement = epochOf(v, docOf(cap), e, commitment(keyfile, v, e, docOf(cap))) in
   out(net, (statement, sign(ska, statement)));
-  insert epochs(v, doc, e, ticket, keyfile).
-
-letfun sealed(sender: skey, recipient: G, info: bitstring, aad: bitstring, m: bitstring) =
-  new ephemeral: skey;
-  (exp(g, ephemeral), aenc(sealKey(ephemeral, sender, recipient, info), aad, m)).
+  insert epochs(v, cap, e, keyfile).
 
 let Seal =
   get honest(sid, ssk, srk, svk) in
-  get epochs(v, doc, e, ticket, keyfile) in
+  get epochs(v, cap, e, keyfile) in
   in(net, (cert: bitstring, certSig: bitstring));
   if verify(spk(ska), cert, certSig) then
   let enrolment(member, relay, vault) = cert in
+  let doc = docOf(cap) in
   let aad = aadFor(v, doc, e, sid, member) in
-  let (encT: G, ctT: bitstring) = sealed(svk, relay, infoTicket, aad, ticket) in
-  let (encK: G, ctK: bitstring) = sealed(svk, vault, infoKeyfile, aad, keyfile) in
+  let ticket = writeTicket(cap, peersOf(sid)) in
+  let (encT: bitstring, ctT: bitstring) = hpkeSeal(relay, infoTicket, aad, ticket) in
+  let (encK: bitstring, ctK: bitstring) = hpkeSeal(vault, infoKeyfile, aad, keyfile) in
   event SealedTo(sid, v, e, member, ticket, keyfile);
   let record = secretsRecord(v, doc, member, e, encK, ctK, encT, ctT) in
   out(net, (record, sign(ssk, record))).
 
+(* The ticket and the keyfile key are taken apart, which accepts more than
+   a take-up does (it wants both from one record). *)
 let Open =
   get honest(me, msk, mrk, mvk) in
   in(net, (record: bitstring, recordSig: bitstring, cert: bitstring, certSig: bitstring,
@@ -103,13 +116,35 @@ let Open =
   if verify(sealer, record, recordSig) then
   let secretsRecord(v, doc, =me, e, encK, ctK, encT, ctT) = record in
   if verify(spk(ska), statement, statementSig) then
-  let epochOf(=v, =doc, =e) = statement in
+  let epochOf(=v, =doc, =e, c) = statement in
   let aad = aadFor(v, doc, e, sealer, me) in
-  let ticket = adec(openKey(mrk, sealerVault, encT, infoTicket), aad, ctT) in
-  event AcceptedTicket(me, sealer, v, e, ticket);
-  let keyfile = adec(openKey(mvk, sealerVault, encK, infoKeyfile), aad, ctK) in
-  event AcceptedKeyfile(me, sealer, v, e, keyfile).
+  ( (let writeTicket(cap, peers) = hpkeOpen(mrk, infoTicket, aad, encT, ctT) in
+     if docOf(cap) = doc then
+     event AcceptedTicket(me, sealer, v, e, writeTicket(cap, peers)))
+  | (let keyfile = hpkeOpen(mvk, infoKeyfile, aad, encK, ctK) in
+     if committed(keyfile, v, e, doc, c) then
+     event AcceptedKeyfile(me, sealer, v, e, keyfile)) ).
 
 let World =
   out(net, spk(ska));
   (!HonestDevice | !CompromisedDevice | !SyncLeakedDevice | !CopierDevice | !Epoch | !Seal | !Open).
+
+(* ─── the worlds ──────────────────────────────────────────────────────────
+
+   Every model runs exactly one of these beside World (run.sh checks), so
+   each says which break its results are under.
+
+   ClassicalIntact: no break. ClassicalBrokenAfterUse (harvest): the break
+   is handed over in a second phase, after every seal and every opening,
+   to an attacker that recorded everything. ClassicalBroken: the attacker
+   holds the break from the start. SignaturesBroken: the classical break
+   from the start with the signing keys too, which is where things stand
+   until signatures are composite. *)
+
+let ClassicalIntact = 0.
+
+let ClassicalBrokenAfterUse = phase 1; out(net, classicalBreak).
+
+let ClassicalBroken = out(net, classicalBreak).
+
+let SignaturesBroken = out(net, (classicalBreak, signatureBreak)).

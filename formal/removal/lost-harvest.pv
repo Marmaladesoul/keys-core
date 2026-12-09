@@ -1,0 +1,19 @@
+(* Harvest, for Lost or Stolen: lost-secrecy.pv's queries with the
+   classical break handed over after everything (phase 2). The new fleet
+   key, the new document's write capability, the new account encryption key
+   and the re-keyed keyfile key keep lost-secrecy.pv's one exception.
+
+   The new account identity key is a signing key: the break is taken not
+   to give signing keys here (see primitives.pvl), and until signatures
+   are composite its secrecy against a classical break is not something
+   sealing can give. *)
+
+query k: bitstring, m: spkey; event(NewKey(k)) && attacker(k) phase 2 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newCap) phase 2 ==> event(SyncLeaked(m)).
+query key: sigkey, enc: kemsk, m: spkey;
+  event(NewAccount(key, enc)) && attacker(key) phase 2 ==> event(SyncLeaked(m)).
+query key: sigkey, enc: kemsk, m: spkey;
+  event(NewAccount(key, enc)) && attacker(enc) phase 2 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newKeyfile) phase 2 ==> event(SyncLeaked(m)).
+
+process ClassicalBrokenAfterUse | LostWorld

@@ -1,10 +1,16 @@
-(* Sanity: the world isn't empty. A member does take secrets, and the
-   attacker does learn an epoch's keyfile when it is sealed for a
-   compromised device, so the exceptions above are reachable. Both queries
-   must be false. *)
+(* Sanity, and what base mode leaves. A member does take a keyfile key and
+   a ticket, and the attacker does learn an epoch's keyfile key when it is
+   sealed for a compromised device, so the exceptions elsewhere are
+   reachable. And the peer choice: a thief of a sealer's sync keys opens
+   that device's own ticket, and seals a member a ticket for the same
+   document naming peers of its choosing, signed as that sealer, which the
+   member takes (the record's signature is all that names the sealer).
+   Every query must be false. *)
 
-query m: spkey, s: spkey, v: bitstring, e: bitstring, t: bitstring, k: bitstring;
+query m: spkey, s: spkey, v: bitstring, e: bitstring, cap: bitstring, t: bitstring, k: bitstring;
   event(AcceptedKeyfile(m, s, v, e, k)) ==> false;
-  attacker(k) && event(EpochSecrets(v, e, t, k)) ==> false.
+  event(AcceptedTicket(m, s, v, e, t)) ==> false;
+  attacker(k) && event(EpochSecrets(v, e, cap, k)) ==> false;
+  event(AcceptedTicket(m, s, v, e, t)) ==> event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s)).
 
-process World
+process ClassicalIntact | World

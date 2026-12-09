@@ -1,0 +1,24 @@
+(* Broken: the attacker holds the classical break from the start.
+   Signatures are taken to hold (see primitives.pvl). secrecy.pv's queries,
+   then authenticity.pv's.
+
+   The new fleet key, the new document's id and write capability and the
+   re-keyed keyfile key stay secret as in secrecy.pv: the new fleet
+   document's capability is safe because its id is, which nothing shows a
+   device that didn't follow. A remaining device follows only to the
+   removal's key and ticket, and a device concludes it was removed only
+   from the account's tombstone.
+
+   The fifth is expected to fail: the re-keyed vault's write capability,
+   whose document's id the fleet document shows. *)
+
+query k: bitstring, m: spkey; event(NewKey(k)) && attacker(k) phase 1 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(docOf(newCap)) phase 1 ==> event(SyncLeaked(m)).
+query m: spkey; attacker(newCap) phase 1 ==> event(SyncLeaked(m)).
+query attacker(newKeyfile) phase 1.
+query m: spkey; attacker(newVaultCap) phase 1 ==> event(SyncLeaked(m)).
+query m: spkey, e: bitstring, k: bitstring, t: bitstring;
+  event(Followed(m, e, k, t)) ==> event(Moved(e, k, t)).
+query d: spkey; event(SawRemoved(d)) ==> event(Removed(d)).
+
+process ClassicalBroken | World

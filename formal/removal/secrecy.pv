@@ -11,4 +11,4 @@ query m: spkey; attacker(newCap) phase 1 ==> event(SyncLeaked(m)).
 query m: spkey; attacker(newVaultCap) phase 1 ==> event(SyncLeaked(m)).
 query attacker(newKeyfile) phase 1.
 
-process World
+process ClassicalIntact | World

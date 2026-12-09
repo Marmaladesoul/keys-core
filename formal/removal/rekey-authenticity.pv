@@ -1,8 +1,25 @@
-(* A member takes up only a move a holder of the vault's old document made,
-   though the attacker signs as the account and has entries of its choosing
-   signed into that document: the epoch's proof can't be made without the
-   document's namespace secret, nor taken from an entry's signature. *)
+(* What a member takes up, though the attacker signs as the account, has
+   entries of its choosing signed into the vault's old document, and seals
+   the member keyfile keys of its own.
 
-query d: bitstring; event(TookUpMove(d)) ==> event(Rekeyed(vaultId, d)).
+   1. A member changes its copy only for a move a holder of the vault's old
+      document made, to the document and at the epoch that holder moved it
+      to: the proof can't be made without the old keyfile key, nor carried
+      to another document or epoch. That it doesn't name the epoch moved
+      from costs nothing here: every epoch has a document and key of its
+      own.
+   2. And only to the keyfile key that holder made for the move.
+   3. A member joins a new document (step two, without the old key) only
+      as that holder moved the vault, under the key it made.
 
-process RekeyWorld
+   Under `proofnocommit`, whose proof leaves the commitment out, 2 and 3
+   fail: the proof then says nothing of the new keyfile key, so the
+   attacker signs the holder's epoch again with a commitment to a key of
+   its own, under the holder's own proof, and seals the member that key. *)
+
+query d: bitstring, e: bitstring, k: bitstring, k2: bitstring;
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k2));
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k));
+  event(Joined(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k)).
+
+process ClassicalIntact | RekeyWorld

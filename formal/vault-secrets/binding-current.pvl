@@ -1,11 +1,8 @@
-(* As built: HPKE auth mode, with the vault, document, epoch, sealer and
-   member as associated data. *)
+(* As built: the vault, document, epoch, sealer and member as associated
+   data, and a keyfile key taken only if the account's epoch commits to
+   it. *)
 
 letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: spkey, m: spkey) = boundTo(v, doc, e, s, m).
 
-letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
-  kdf(exp(recipient, ephemeral), exp(recipient, sender), exp(g, ephemeral), recipient,
-      exp(g, sender), info).
-
-letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
-  kdf(exp(enc, recipient), exp(sender, recipient), enc, exp(g, recipient), sender, info).
+letfun committed(k: bitstring, v: bitstring, e: bitstring, doc: bitstring, c: bitstring) =
+  (c = commitment(k, v, e, doc)).

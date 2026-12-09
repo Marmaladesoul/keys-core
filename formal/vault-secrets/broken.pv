@@ -1,0 +1,42 @@
+(* Broken: the attacker holds the classical break from the start, so it
+   has every document's namespace secret from the document's id.
+   Signatures are taken to hold (see primitives.pvl). The queries are
+   authenticity.pv's six, then secrecy.pv's two, in that order.
+
+   What holds: 1 and 2 (a taken ticket writes the account-signed document;
+   a taken keyfile key is the one the account committed to), 3 and 4 (the
+   sealer is whoever signs the record), 6 (the keyfile key can't be passed
+   off) and the keyfile key's secrecy.
+
+   What is expected to fail, both for one reason: write tickets are no
+   secret once a document's id is known. Query 5: a compromised device
+   seals a member a ticket for the epoch's document that nobody sealed it.
+   Query 7: the attacker holds an epoch's namespace secret though nothing
+   was sealed to a device it holds. *)
+
+query m: spkey, s: spkey, s2: spkey, m2: spkey, h: spkey, v: bitstring, e: bitstring,
+      cap: bitstring, p: bitstring, t: bitstring, t2: bitstring, k: bitstring;
+  event(AcceptedTicket(m, s, v, e, writeTicket(cap, p))) ==> event(EpochSecrets(v, e, cap, k));
+  event(AcceptedKeyfile(m, s, v, e, k)) ==> event(EpochSecrets(v, e, cap, k));
+  event(AcceptedTicket(m, s, v, e, t)) ==>
+    event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s)) || event(SyncLeaked(s))
+    || event(Copier(s, h));
+  event(AcceptedKeyfile(m, s, v, e, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)) || event(Compromised(s)) || event(SyncLeaked(s))
+    || event(Copier(s, h));
+  event(AcceptedTicket(m, s, v, e, writeTicket(cap, p))) && event(EpochSecrets(v, e, cap, k)) ==>
+    event(SealedTo(s, v, e, m, writeTicket(cap, p), k))
+    || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Compromised(m2)))
+    || (event(SealedTo(s2, v, e, m2, t2, k)) && event(SyncLeaked(m2)))
+    || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Copier(m2, h)) && event(SyncLeaked(h)));
+  event(AcceptedKeyfile(m, s, v, e, k)) && event(EpochSecrets(v, e, cap, k)) ==>
+    event(SealedTo(s, v, e, m, t, k)) || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Compromised(m2))).
+
+query v: bitstring, e: bitstring, cap: bitstring, t: bitstring, k: bitstring, s: spkey, m: spkey, h: spkey;
+  attacker(cap) && event(EpochSecrets(v, e, cap, k)) ==>
+    (event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m)))
+    || (event(SealedTo(s, v, e, m, t, k)) && event(SyncLeaked(m)))
+    || (event(SealedTo(s, v, e, m, t, k)) && event(Copier(m, h)) && event(SyncLeaked(h)));
+  attacker(k) && event(EpochSecrets(v, e, cap, k)) ==> event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m)).
+
+process ClassicalBroken | World

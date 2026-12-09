@@ -10,4 +10,4 @@ query k: bitstring; event(NewKey(k)) && attacker(k) ==> false.
 (* The removed device does read its tombstone. *)
 query d: spkey; event(SawRemoved(d)) ==> false.
 
-process World
+process ClassicalIntact | World

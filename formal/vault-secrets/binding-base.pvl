@@ -1,9 +1,0 @@
-(* Weakened: base mode (no sender key), the binding kept as associated data. *)
-
-letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: spkey, m: spkey) = boundTo(v, doc, e, s, m).
-
-letfun sealKey(ephemeral: skey, sender: skey, recipient: G, info: bitstring) =
-  kdf(exp(recipient, ephemeral), absent, exp(g, ephemeral), recipient, absent, info).
-
-letfun openKey(recipient: skey, sender: G, enc: G, info: bitstring) =
-  kdf(exp(enc, recipient), absent, enc, exp(g, recipient), absent, info).

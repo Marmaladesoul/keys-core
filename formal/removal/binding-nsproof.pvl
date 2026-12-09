@@ -1,0 +1,32 @@
+(* Weakened: a vault's move is proven by a signature under the namespace
+   secret of the document it moved from, as it was before the move proof
+   became a MAC under the keyfile key. Sound while the curve holds; under
+   a classical break the namespace secret follows from the document's id,
+   which the fleet document shows. *)
+
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+  successorBound(old, e, c, s, m).
+
+letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).
+
+letfun nextKey(old: bitstring, fresh: bitstring) = fresh.
+
+(* A replacement counts only under the recovery key, never the old account
+   key, which a lost device may hold. *)
+letfun replacementAuthority(recovery: spkey, oldIdentity: spkey) = recovery.
+
+(* An enrolment counts only with the device's own signature over its
+   fields (its enrolment request). *)
+letfun deviceSigned(device: spkey, cert: bitstring, deviceSig: bitstring) =
+  verify(device, cert, deviceSig).
+
+(* The move proof as it was: the same statement, signed with the
+   namespace secret of the document the vault moved from and checked
+   against that document's id. *)
+letfun moveProof(fromKey: bitstring, fromCap: bitstring, v: bitstring, newDoc: bitstring,
+                 e: bitstring, c: bitstring) =
+  nsSign(fromCap, moveFields(v, docOf(fromCap), newDoc, e, c)).
+
+letfun moveProven(fromKey: bitstring, fromDoc: bitstring, v: bitstring, newDoc: bitstring,
+                  e: bitstring, c: bitstring, tag: bitstring) =
+  nsVerify(fromDoc, moveFields(v, fromDoc, newDoc, e, c), tag).
