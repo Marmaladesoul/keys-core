@@ -941,7 +941,7 @@ async fn a_rekey_another_document_proves_is_refused() {
     let other = net.new_doc();
     let a_node = Transport::node_id(&*p.a.service.node().await.expect("node"));
     net.store(a_node, other);
-    rekey_by(&p.a, &p, fleet_vault, &[&p.b], MoveProof::From(other, 1)).await;
+    rekey_by(&p.a, &p, fleet_vault, &[&p.b], MoveProof::From(other)).await;
     refused_unproven(&p, &v, fleet_vault).await;
 }
 

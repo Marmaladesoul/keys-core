@@ -612,12 +612,11 @@ pub(crate) struct Removing {
     pub(crate) read: ReadCompleteness,
 }
 
-/// Where this device holds a vault a move re-keys: the epoch's document and
-/// number, and that epoch's keyfile key, which proves the move to the
-/// vault's other holders there. No `Debug`: the key is secret.
+/// Where this device holds a vault a move re-keys: the document, and its
+/// epoch's keyfile key, which proves the move to the vault's other holders
+/// there. No `Debug`: the key is secret.
 pub(crate) struct RekeyFrom {
     pub(crate) doc: DocId,
-    pub(crate) epoch: u64,
     pub(crate) keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
 }
 
@@ -683,7 +682,6 @@ async fn plan<T: Transport>(
                 members: vault.members.clone(),
                 from: MovedFrom {
                     doc_id: from.doc.0,
-                    epoch: from.epoch,
                     keyfile_key: &from.keyfile_key,
                 },
             })

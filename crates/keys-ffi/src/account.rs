@@ -179,6 +179,9 @@ pub enum AccountFfiError {
     /// A new document is the one it replaces.
     #[error("a new document is the one it replaces")]
     RemovalSameDocument,
+    /// A re-keyed vault's new keyfile is the one it moves off.
+    #[error("a re-keyed vault's keyfile is the one it moves off")]
+    RemovalSameKeyfile,
     /// The new fleet document given, read with the key given, doesn't carry
     /// the account's successor from the old one to it.
     #[error("not the document the fleet's successor names")]

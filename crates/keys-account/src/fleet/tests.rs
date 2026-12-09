@@ -10,7 +10,9 @@ use super::record::MAX_PEER_HEADS;
 use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::{FleetKind, Placement, Statement, StatementKind};
-use crate::test_support::{kat_account, kat_device_sync, unhex, usable_ed25519};
+use crate::test_support::{
+    commitment, kat_account, kat_device_sync, rekey_proof, unhex, usable_ed25519,
+};
 
 const DOC: [u8; 32] = [0xf1; 32];
 const VAULT: VaultId = [0x7a; 16];
@@ -762,7 +764,11 @@ fn every_record_round_trips_through_its_byte_form() {
     let account = kat_account();
     let identity = account.identity_public_key();
     let device = usable_ed25519();
-    let proof = RekeyProof::make(&[0x6b; KEYFILE_KEY_BYTES], &VAULT, &DOC, 2, &VAULT_DOC, 3);
+    let from_key = [0x6b; KEYFILE_KEY_BYTES];
+    let proof = MovedFrom {
+        doc_id: DOC,
+        keyfile_key: &from_key,
+    };
     let epoch = |moved_from| {
         FleetRecord::VaultEpoch(VaultEpoch::sign(
             &account,
@@ -939,7 +945,10 @@ fn an_epoch_signed_again_keeps_its_commitment_and_proof_exactly() {
     let account = kat_account();
     let replaced = account.replaced().expect("rng");
     let from_key = [0x6b; KEYFILE_KEY_BYTES];
-    let proof = RekeyProof::make(&from_key, &VAULT, &DOC, 2, &VAULT_DOC, 3);
+    let proof = MovedFrom {
+        doc_id: DOC,
+        keyfile_key: &from_key,
+    };
     for moved_from in [None, Some(&proof)] {
         let epoch = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, moved_from);
         let again = epoch.signed_again(&replaced);
@@ -1153,15 +1162,13 @@ fn account_records_known_answer() {
     .encode()
     .expect("encodes");
     assert_eq!(epoch, unhex(KAT_VAULT_EPOCH));
-    let proof = RekeyProof::make(
-        &KAT_FROM_KEYFILE_KEY,
-        &VAULT,
-        &KAT_FROM_DOC,
-        2,
-        &VAULT_DOC,
-        3,
-    );
-    let moved = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, Some(&proof));
+    let from = MovedFrom {
+        doc_id: KAT_FROM_DOC,
+        keyfile_key: &KAT_FROM_KEYFILE_KEY,
+    };
+    let moved = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, Some(&from));
+    let proof = *moved.moved_from().expect("moved");
+    let committed = commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
     let bytes = FleetRecord::VaultEpoch(moved).encode().expect("encodes");
     assert_eq!(bytes, unhex(KAT_MOVED_VAULT_EPOCH));
     let identity = account.public_keys().identity;
@@ -1169,8 +1176,8 @@ fn account_records_known_answer() {
     assert_eq!(opened.moved_from(), Some(&proof));
     assert!(opened.commits_to(&KEYFILE_KEY));
     assert!(!opened.commits_to(&KAT_FROM_KEYFILE_KEY));
-    assert!(proof.proves(&KAT_FROM_KEYFILE_KEY, &VAULT, &VAULT_DOC, 3));
-    assert!(!proof.proves(&KAT_FROM_KEYFILE_KEY, &VAULT, &[0xd3; 32], 3));
+    assert!(proof.proves(&KAT_FROM_KEYFILE_KEY, &VAULT, &VAULT_DOC, 3, &committed));
+    assert!(!proof.proves(&KAT_FROM_KEYFILE_KEY, &VAULT, &[0xd3; 32], 3, &committed));
     // The account signs the commitment and the proof with the rest: a
     // different one fails it.
     for at in [VAULT_EPOCH_FLAG - 1, bytes.len() - SIGNATURE_BYTES - 1] {
@@ -1187,13 +1194,21 @@ fn account_records_known_answer() {
 /// A move proof proves exactly its move, and only under the keyfile key of
 /// the epoch the vault moved from: not under any other key (the account
 /// identity key's holder has none of the vault's), and not for another
-/// vault, new document or new epoch; and a proof claiming another epoch or
-/// document to move from proves nothing either.
+/// vault, new document or new epoch; and a proof claiming another document
+/// to move from proves nothing either.
 #[test]
 fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
     let from_key = KAT_FROM_KEYFILE_KEY;
-    let proof = RekeyProof::make(&from_key, &VAULT, &KAT_FROM_DOC, 2, &VAULT_DOC, 3);
-    assert!(proof.proves(&from_key, &VAULT, &VAULT_DOC, 3));
+    let proof = rekey_proof(
+        &from_key,
+        &VAULT,
+        &KAT_FROM_DOC,
+        &VAULT_DOC,
+        3,
+        &KEYFILE_KEY,
+    );
+    let committed = commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
+    assert!(proof.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
     assert!(proof.claims_from(&KAT_FROM_DOC));
     assert!(!proof.claims_from(&VAULT_DOC));
     // The new epoch's own key, or any other, proves nothing.
@@ -1202,30 +1217,73 @@ fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
         [0; KEYFILE_KEY_BYTES],
         [0x6c; KEYFILE_KEY_BYTES],
     ] {
-        assert!(!proof.proves(&key, &VAULT, &VAULT_DOC, 3));
+        assert!(!proof.proves(&key, &VAULT, &VAULT_DOC, 3, &committed));
     }
-    // Another vault, new document or new epoch.
-    assert!(!proof.proves(&from_key, &[0x7b; 16], &VAULT_DOC, 3));
-    assert!(!proof.proves(&from_key, &VAULT, &[0xd3; 32], 3));
-    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 4));
-    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 2));
-    // The same MAC, claiming another epoch or document moved from.
-    let other_epoch = RekeyProof {
-        from_epoch: 1,
-        ..proof
-    };
+    // Another vault, new document, new epoch or new keyfile.
+    assert!(!proof.proves(&from_key, &[0x7b; 16], &VAULT_DOC, 3, &committed));
+    assert!(!proof.proves(&from_key, &VAULT, &[0xd3; 32], 3, &committed));
+    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 4, &committed));
+    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 2, &committed));
+    let other_key = commitment(&[0x6c; KEYFILE_KEY_BYTES], &VAULT, &VAULT_DOC, 3);
+    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 3, &other_key));
+    // The same MAC, claiming another document moved from.
     let other_doc = RekeyProof {
         from_doc: [0x98; 32],
         ..proof
     };
-    for forged in [other_epoch, other_doc] {
-        assert!(!forged.proves(&from_key, &VAULT, &VAULT_DOC, 3));
-    }
+    assert!(!other_doc.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
     // Made under another key, for the same move: proves only under that
     // key.
-    let planted = RekeyProof::make(&KEYFILE_KEY, &VAULT, &KAT_FROM_DOC, 2, &VAULT_DOC, 3);
+    let planted = rekey_proof(
+        &KEYFILE_KEY,
+        &VAULT,
+        &KAT_FROM_DOC,
+        &VAULT_DOC,
+        3,
+        &KEYFILE_KEY,
+    );
     assert_ne!(planted.mac, proof.mac);
-    assert!(!planted.proves(&from_key, &VAULT, &VAULT_DOC, 3));
+    assert!(!planted.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
+}
+
+/// Whoever holds the account identity key can re-sign a moved epoch, but
+/// not swap its commitment under the holder's proof: the proof vouches for
+/// the keyfile the holder committed to, so an epoch committing to another
+/// key, carrying the same proof, isn't proven to the vault's holders.
+#[test]
+fn a_moved_epoch_resigned_with_another_commitment_is_unproven() {
+    let fleet = Fleet::new();
+    let from = MovedFrom {
+        doc_id: KAT_FROM_DOC,
+        keyfile_key: &KAT_FROM_KEYFILE_KEY,
+    };
+    let honest = VaultEpoch::sign(
+        &fleet.account,
+        &VAULT,
+        &VAULT_DOC,
+        3,
+        &KEYFILE_KEY,
+        Some(&from),
+    );
+    let planted_key = [0x6c; KEYFILE_KEY_BYTES];
+    let swapped = VaultEpoch::sign_committed(
+        &fleet.account,
+        &VAULT,
+        &VAULT_DOC,
+        3,
+        &commitment(&planted_key, &VAULT, &VAULT_DOC, 3),
+        honest.moved_from().copied(),
+    );
+    let read = |epoch: VaultEpoch| {
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &FleetRecord::VaultEpoch(epoch)));
+        fleet.read(entries).view.vaults.remove(0)
+    };
+    let (honest, swapped) = (read(honest), read(swapped));
+    assert!(honest.move_proven_from(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY));
+    assert!(swapped.claims_moved_from(&KAT_FROM_DOC));
+    assert!(swapped.commits_to(&planted_key));
+    assert!(!swapped.move_proven_from(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY));
 }
 
 /// A vault epoch's byte form is exact: an unknown form, a moved epoch cut
@@ -1258,7 +1316,7 @@ const VAULT_EPOCH_FLAG: usize = 16 + 32 + 8 + 32;
 /// epoch's keyfile key.
 const KAT_FROM_DOC: [u8; 32] = [0x99; 32];
 const KAT_FROM_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
-const KAT_MOVED_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983eb5d8857870df09663341b49de1fbf5811ec15b99c250b810199999999999999999999999999999999999999999999999999999999999999990000000000000002ac618b66123ffe88974ad2b00f7b3876acfe698dae672305ea7b7e71dd0be306d079a8603a609e86000f485ee3c01a3ba52e3134d9955e08eda9f1994a88c051c634e1b43d80604bfc5156ff829aca9dbff94e9efe9295119bce65f0f7023901";
+const KAT_MOVED_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983eb5d8857870df09663341b49de1fbf5811ec15b99c250b81019999999999999999999999999999999999999999999999999999999999999999197c8cc626066a3cbf255327f38e4bed987df259db3b09b75674370377c9c0381067137947bfe5341d5820f53fc14e9d19ac4397bd37c540abf2f402a06438bd8fada5bf789eccd4ee0db00c599b9a21087be4a269a1a83de8eb565415691303";
 
 const KAT_TOMBSTONE: &str = "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48bb2c196262a58e767280f73aca41a1de81fc9513265eaacf47aede3b0e8b49511093086508b34ae49cb2f527c5ee154005056d42abe262ccc01b074a0031640b";
 const KAT_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983eb5d8857870df09663341b49de1fbf5811ec15b99c250b810098b95e76c379c097ee3ed0ba440442e4bf58c9be9a60435910ba883f526bb609849481f59c6750e31b95ac193fbc77128d0dc8c6be9d7ef8655d8b9e12b09306";

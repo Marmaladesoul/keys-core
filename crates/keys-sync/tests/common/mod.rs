@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 
-use keys_account::fleet::{FleetRecord, RekeyProof, VaultEpoch};
+use keys_account::fleet::{FleetRecord, MovedFrom, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, sign_vault_head};
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
@@ -205,7 +205,7 @@ impl Account {
         vault: [u8; 16],
         doc: DocId,
         epoch: u64,
-        moved_from: Option<&RekeyProof>,
+        moved_from: Option<&MovedFrom<'_>>,
     ) -> VaultEpoch {
         VaultEpoch::sign(
             &self.keys,

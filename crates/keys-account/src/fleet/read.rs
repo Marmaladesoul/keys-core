@@ -283,7 +283,13 @@ impl FleetVault {
     ) -> bool {
         self.moved_from.is_some_and(|proof| {
             proof.claims_from(doc)
-                && proof.proves(from_key, &self.vault_id, &self.doc_id, self.epoch)
+                && proof.proves(
+                    from_key,
+                    &self.vault_id,
+                    &self.doc_id,
+                    self.epoch,
+                    &self.keyfile_commitment,
+                )
         })
     }
 

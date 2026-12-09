@@ -22,7 +22,7 @@ impl World {
             ticket: MINE_NEXT_TICKET,
             keyfile_key: &NEW_KEYFILE_KEY,
             members: vec![self.alice.id(), self.bob.id()],
-            from: held_at(MINE_DOC, 1, &OLD_KEYFILE_KEY),
+            from: held_at(MINE_DOC, &OLD_KEYFILE_KEY),
         }
     }
 

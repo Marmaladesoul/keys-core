@@ -345,16 +345,29 @@ fn commitment_mac(keyfile_key: &[u8; KEYFILE_KEY_BYTES], place: &EpochPlace<'_>)
 pub struct VaultMove<'a> {
     pub vault_id: &'a [u8],
     pub from_doc: &'a [u8],
-    pub from_epoch: u64,
     pub new_doc: &'a [u8],
     pub new_epoch: u64,
+    /// The new epoch's keyfile commitment ([`keyfile_commitment`]): the
+    /// proof vouches for the new keyfile, not only the new document.
+    pub new_commitment: &'a [u8; KEYFILE_COMMITMENT_BYTES],
 }
 
 /// The proof that a holder of the vault at `from_doc` moved it:
 /// `HMAC-SHA256(HKDF-SHA256(K, "keys vault move v1"), lv_cat(vault,
-/// from_doc, from_epoch, new_doc, new_epoch))`, where `K` is the keyfile key
-/// of the epoch whose document is `from_doc`. Only a device that holds the
-/// vault there can make it.
+/// from_doc, new_doc, new_epoch, new_commitment))`, where `K` is the keyfile
+/// key of the epoch whose document is `from_doc`. Only a device that holds
+/// the vault there can make it, and it vouches for the new epoch's keyfile
+/// too: whoever holds the account identity key can't re-sign the epoch with
+/// a commitment to a keyfile of its own under a holder's proof.
+///
+/// It names no epoch for `from_doc`: a document and its keyfile key belong
+/// to one epoch only (each re-key makes a new document and mints a new
+/// keyfile, and the account's removal plan, `keys_account::fleet`'s
+/// `rekey`, refuses one that keeps either), so `from_doc` and `K` already
+/// fix it, and a remover may sync a
+/// document without knowing its epoch (one the account tombstoned, running
+/// Lost or Stolen). Anyone who could replay a proof into another epoch holds
+/// `K`, and with it could make that proof anyway.
 #[must_use]
 pub fn move_proof(
     from_key: &[u8; KEYFILE_KEY_BYTES],
@@ -375,19 +388,16 @@ pub fn move_proof_matches(
 }
 
 fn move_mac(from_key: &[u8; KEYFILE_KEY_BYTES], moved: &VaultMove<'_>) -> Hmac<Sha256> {
-    let (from_epoch, new_epoch) = (
-        moved.from_epoch.to_be_bytes(),
-        moved.new_epoch.to_be_bytes(),
-    );
+    let new_epoch = moved.new_epoch.to_be_bytes();
     keyfile_mac(
         from_key,
         MOVE_LABEL,
         &[
             moved.vault_id,
             moved.from_doc,
-            &from_epoch,
             moved.new_doc,
             &new_epoch,
+            moved.new_commitment,
         ],
     )
 }
@@ -683,9 +693,9 @@ mod tests {
     const MOVE: VaultMove<'static> = VaultMove {
         vault_id: &[0x7a; 16],
         from_doc: &[0xd0; 32],
-        from_epoch: 3,
         new_doc: &[0xd1; 32],
         new_epoch: 4,
+        new_commitment: &[0xc0; KEYFILE_COMMITMENT_BYTES],
     };
 
     #[test]
@@ -703,15 +713,15 @@ mod tests {
                 ..MOVE
             },
             VaultMove {
-                from_epoch: 2,
-                ..MOVE
-            },
-            VaultMove {
                 new_doc: &[0xd2; 32],
                 ..MOVE
             },
             VaultMove {
                 new_epoch: 5,
+                ..MOVE
+            },
+            VaultMove {
+                new_commitment: &[0xc1; KEYFILE_COMMITMENT_BYTES],
                 ..MOVE
             },
         ] {
@@ -751,5 +761,5 @@ mod tests {
     }
 
     const KAT_COMMITMENT: &str = "71734afe17c7b1b70532185a488394048ffb64c1fc28371ef26f42707e366c23";
-    const KAT_MOVE_PROOF: &str = "3f43b422bfaf2f85df2c2da994df6c042f9d45c60b9e55f737d1b63028366893";
+    const KAT_MOVE_PROOF: &str = "f410345a69d7f799f012ec5860e49f324f7a00314f23efd9b82c50cc1a7dfa5b";
 }

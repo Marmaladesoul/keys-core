@@ -171,6 +171,8 @@ pub enum SyncRemovalRefused {
     VaultsUnindexed { vault_ids: Vec<Vec<u8>> },
     /// The new document is the old one.
     SameDocument,
+    /// A re-keyed vault's new keyfile is the one it moves off.
+    SameKeyfile { vault_id: Vec<u8> },
     /// The removed device may hold these vaults, and they're neither
     /// re-keyed nor written off.
     VaultsNotRekeyed { vault_ids: Vec<Vec<u8>> },
@@ -234,6 +236,9 @@ impl From<RemovalRefused> for SyncVerbError {
                 vault_ids: ids(vaults),
             },
             RemovalRefused::SameDocument => R::SameDocument,
+            RemovalRefused::SameKeyfile(id) => R::SameKeyfile {
+                vault_id: id.to_vec(),
+            },
             RemovalRefused::VaultsNotRekeyed(vaults) => R::VaultsNotRekeyed {
                 vault_ids: ids(vaults),
             },

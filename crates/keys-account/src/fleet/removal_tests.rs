@@ -11,7 +11,7 @@ use super::read::FleetRefused;
 use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::FleetKind;
-use crate::test_support::usable_ed25519;
+use crate::test_support::{rekey_proof, usable_ed25519};
 use std::collections::BTreeSet;
 
 const OLD_DOC: [u8; 32] = [0xa1; 32];
@@ -27,16 +27,11 @@ const MINE_NEXT_DOC: [u8; 32] = [0xbb; 32];
 const SHARED_THIRD_DOC: [u8; 32] = [0xd5; 32];
 const THIRD_DOC: [u8; 32] = [0xb3; 32];
 
-/// Where the device running a removal holds a vault: `doc_id` at `epoch`,
-/// whose keyfile key is `keyfile_key`.
-fn held_at(
-    doc_id: [u8; 32],
-    epoch: u64,
-    keyfile_key: &'static [u8; KEYFILE_KEY_BYTES],
-) -> MovedFrom<'static> {
+/// Where the device running a removal holds a vault: `doc_id`, whose
+/// epoch's keyfile key is `keyfile_key`.
+fn held_at(doc_id: [u8; 32], keyfile_key: &'static [u8; KEYFILE_KEY_BYTES]) -> MovedFrom<'static> {
     MovedFrom {
         doc_id,
-        epoch,
         keyfile_key,
     }
 }
@@ -52,6 +47,8 @@ const SHARED_THIRD_TICKET: &[u8] = b"ticket-shared-third";
 const THIRD_FLEET_TICKET: &[u8] = b"ticket-third-fleet";
 const OLD_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x0a; KEYFILE_KEY_BYTES];
 const NEW_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x0b; KEYFILE_KEY_BYTES];
+/// The keyfile key of a second re-key, past `NEW_KEYFILE_KEY`'s.
+const THIRD_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x0c; KEYFILE_KEY_BYTES];
 
 /// The commitment to `keyfile_key` at `binding`, as whoever seals there
 /// without the account's epoch to hand makes it.
@@ -395,7 +392,7 @@ impl World {
             ticket: SHARED_NEXT_TICKET,
             keyfile_key: &NEW_KEYFILE_KEY,
             members: vec![self.alice.id(), self.bob.id()],
-            from: held_at(SHARED_DOC, 1, &OLD_KEYFILE_KEY),
+            from: held_at(SHARED_DOC, &OLD_KEYFILE_KEY),
         }
     }
 
@@ -994,6 +991,14 @@ fn a_removal_refuses_to_leave_a_vault_the_removed_device_holds() {
         plan(&w.carol, &[not_rekeyed]).unwrap_err(),
         RemovalRefused::SameDocument
     );
+    // A document and its keyfile key belong to one epoch: a re-key keeps
+    // neither the keyfile it moves off nor the document.
+    let mut same_keyfile = w.rekeyed_shared();
+    same_keyfile.keyfile_key = same_keyfile.from.keyfile_key;
+    assert_eq!(
+        plan(&w.carol, &[same_keyfile]).unwrap_err(),
+        RemovalRefused::SameKeyfile(SHARED)
+    );
     let rogue = NewFleet {
         key: &w.new_key,
         doc_id: NEW_DOC,
@@ -1509,7 +1514,7 @@ fn a_removal_carries_no_older_carried_members_and_leaves_out_the_removed_device(
         vault_id,
         doc_id,
         ticket,
-        keyfile_key: &NEW_KEYFILE_KEY,
+        keyfile_key: &THIRD_KEYFILE_KEY,
         members: vec![w.alice.id()],
         from,
     };
@@ -1522,13 +1527,13 @@ fn a_removal_carries_no_older_carried_members_and_leaves_out_the_removed_device(
         &[
             rekey(
                 SHARED,
-                held_at(SHARED_NEXT_DOC, 2, &NEW_KEYFILE_KEY),
+                held_at(SHARED_NEXT_DOC, &NEW_KEYFILE_KEY),
                 SHARED_THIRD_DOC,
                 SHARED_THIRD_TICKET,
             ),
             rekey(
                 MINE,
-                held_at(MINE_DOC, 1, &OLD_KEYFILE_KEY),
+                held_at(MINE_DOC, &OLD_KEYFILE_KEY),
                 MINE_NEXT_DOC,
                 MINE_NEXT_TICKET,
             ),
@@ -1601,28 +1606,26 @@ fn a_rekey_not_from_the_epoch_the_remover_holds_is_refused() {
         )
     };
     for unproven in [
-        // The current document, at another epoch than the current one.
-        held_at(SHARED_DOC, 2, &OLD_KEYFILE_KEY),
         // The current epoch, under a key the account didn't commit to.
-        held_at(SHARED_DOC, 1, &NEW_KEYFILE_KEY),
+        held_at(SHARED_DOC, &THIRD_KEYFILE_KEY),
         // A document below the current epoch the remover doesn't hold.
-        held_at(MINE_DOC, 1, &OLD_KEYFILE_KEY),
+        held_at(MINE_DOC, &OLD_KEYFILE_KEY),
         // A document above the current epoch, by readers' order.
-        held_at(SHARED_THIRD_DOC, 1, &OLD_KEYFILE_KEY),
+        held_at(SHARED_THIRD_DOC, &OLD_KEYFILE_KEY),
     ] {
         assert_eq!(
             plan(unproven).map(|_| ()),
             Err(RemovalRefused::MoveUnproven(SHARED))
         );
     }
-    let planned = plan(held_at(SHARED_DOC, 1, &OLD_KEYFILE_KEY)).expect("plans");
-    let proof = RekeyProof::make(
+    let planned = plan(held_at(SHARED_DOC, &OLD_KEYFILE_KEY)).expect("plans");
+    let proof = rekey_proof(
         &OLD_KEYFILE_KEY,
         &SHARED,
         &SHARED_DOC,
-        1,
         &SHARED_NEXT_DOC,
         2,
+        &NEW_KEYFILE_KEY,
     );
     assert!(planned.new_doc.iter().any(|record| matches!(
         record,
@@ -1676,7 +1679,7 @@ fn a_removal_raced_from_the_same_document_is_told_what_the_other_removed() {
         ticket,
         keyfile_key: &NEW_KEYFILE_KEY,
         members: vec![w.bob.id()],
-        from: held_at(from_doc, 1, &OLD_KEYFILE_KEY),
+        from: held_at(from_doc, &OLD_KEYFILE_KEY),
     };
     let bobs = plan_removal(
         &before,
@@ -1950,7 +1953,7 @@ fn a_locked_survivors_vault_is_not_written_off() {
                 ticket: SHARED_THIRD_TICKET,
                 keyfile_key: &NEW_KEYFILE_KEY,
                 members: vec![w.bob.id()],
-                from: held_at(SHARED_NEXT_DOC, 2, &NEW_KEYFILE_KEY),
+                from: held_at(SHARED_NEXT_DOC, &NEW_KEYFILE_KEY),
             }],
             &[MINE],
             write_document,
@@ -2031,7 +2034,7 @@ fn the_remover_re_keys_only_a_vault_it_holds_and_stays_its_member() {
         ticket: MINE_NEXT_TICKET,
         keyfile_key: &NEW_KEYFILE_KEY,
         members: vec![w.alice.id(), w.carol.id()],
-        from: held_at(MINE_DOC, 1, &OLD_KEYFILE_KEY),
+        from: held_at(MINE_DOC, &OLD_KEYFILE_KEY),
     };
     assert_eq!(
         plan_removal(
@@ -2674,13 +2677,13 @@ impl World {
 /// Whether `new_doc` carries the shared vault's re-key at `epoch`, proven
 /// from its first epoch under that epoch's keyfile key.
 fn proven_back(new_doc: &[FleetRecord], epoch: u64) -> bool {
-    let proof = RekeyProof::make(
+    let proof = rekey_proof(
         &OLD_KEYFILE_KEY,
         &SHARED,
         &SHARED_DOC,
-        1,
         &SHARED_NEXT_DOC,
         epoch,
+        &NEW_KEYFILE_KEY,
     );
     new_doc.iter().any(|record| {
         matches!(

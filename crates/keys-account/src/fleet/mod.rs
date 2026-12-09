@@ -66,11 +66,11 @@ pub use read::{
     read_fleet,
 };
 pub use record::{
-    DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, RecordError, RekeyProof,
-    Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
+    DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, MovedFrom, RecordError,
+    RekeyProof, Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
 };
 pub use removal::{
-    CarriedOver, HeldVault, MovedFrom, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
+    CarriedOver, HeldVault, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
     RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,
 };
 pub use replacement::{

@@ -165,13 +165,22 @@ impl<B: TransportBinder> Actor<B> {
         })
     }
 
-    /// Where this device holds each vault `request` re-keys, which its move
-    /// proof is made from: the epoch (document and number) it syncs the
-    /// vault at, and the client's vault there, whose keyfile key proves the
-    /// move. The vault's current epoch if it syncs that, else the one its
-    /// own holding in `old` names, if it syncs that; a vault it syncs at
-    /// neither it doesn't hold where the read can say
-    /// ([`RemovalRefused::NotHeldByRemover`]).
+    /// Where this device holds each vault `request` re-keys, in the
+    /// request's order: the document it syncs the vault on, which its move
+    /// proof is made from, and the client's vault there, whose keyfile key
+    /// proves the move. The one `old` indexes the vault at, where this
+    /// device syncs it there; otherwise the one `old` shows this device
+    /// holding it on, where it syncs it there; otherwise the only other it
+    /// syncs it on (a device the account tombstoned holds nothing in the
+    /// read, but runs Lost or Stolen from where it syncs). The plan takes
+    /// one other than the indexed document only where no remaining device
+    /// may hold the vault at its epoch (one that hasn't taken it up yet
+    /// would be stranded: it takes that up first). Its list must name the
+    /// vault by its id: only then does it stop publishing to the document
+    /// the vault moves off, and take its own re-key up. A vault it syncs
+    /// nowhere is one it doesn't hold, and so is one it syncs on several
+    /// documents, none the read indexes it at or shows it holding it on: it
+    /// can't tell which it holds ([`RemovalRefused::NotHeldByRemover`]).
     fn rekey_sources(
         &self,
         old: &FleetRead,
@@ -190,21 +199,65 @@ impl<B: TransportBinder> Actor<B> {
                     .iter()
                     .find(|vault| vault.vault_id == rekeyed.vault_id)
                     .ok_or(RemovalRefused::UnknownVault(rekeyed.vault_id))?;
-                let held = indexed
+                let synced = self.docs_syncing_fleet_vault(rekeyed.vault_id);
+                let held_on = indexed
                     .holdings
                     .iter()
                     .find(|(holder, _)| Some(*holder) == me)
-                    .map(|(_, holding)| (DocId(holding.doc_id), holding.epoch));
-                [Some((DocId(indexed.doc_id), indexed.epoch)), held]
+                    .map(|(_, holding)| DocId(holding.doc_id));
+                let doc = [Some(DocId(indexed.doc_id)), held_on]
                     .into_iter()
                     .flatten()
-                    .find_map(|(doc, epoch)| {
-                        let vault = self.vault_syncing(rekeyed.vault_id, doc)?;
-                        Some(RekeySource { doc, epoch, vault })
+                    .find(|doc| synced.contains(doc))
+                    .or(match synced.as_slice() {
+                        [only] => Some(*only),
+                        _ => None,
                     })
-                    .ok_or(RemovalRefused::NotHeldByRemover(rekeyed.vault_id))
+                    .ok_or(RemovalRefused::NotHeldByRemover(rekeyed.vault_id))?;
+                let vault = self
+                    .vault_syncing(rekeyed.vault_id, doc)
+                    .ok_or(RemovalRefused::NotHeldByRemover(rekeyed.vault_id))?;
+                Ok(RekeySource { doc, vault })
             })
             .collect()
+    }
+
+    /// Finishes a move whose new document was `written` (asked again after
+    /// it was): the old document's part, against `read`, a read past the
+    /// move's gate. One naming another successor means the account moved on
+    /// without this removal, which the next read's follow lets go of.
+    fn finish_move(
+        &mut self,
+        token: u64,
+        written: Box<NewDocWritten>,
+        read: Result<Arc<FleetRead>, VerbError>,
+        reply: RemovalReply,
+    ) {
+        let Some(account) = self.account.as_mut() else {
+            let _ = reply.send(Err(VerbError::NoAccount.into()));
+            return;
+        };
+        let read = match read {
+            Ok(read) => read,
+            Err(refused) => {
+                account.moving = Moving::Unfinished(written);
+                let _ = reply.send(Err(refused.into()));
+                return;
+            }
+        };
+        let moved = &written.moved.moved;
+        if read
+            .view
+            .successor
+            .as_ref()
+            .is_some_and(|successor| !successor.names(&moved.fleet_key, &moved.doc.0))
+        {
+            account.moving = Moving::Unfinished(written);
+            let _ = reply.send(Err(keys_account::fleet::RemovalRefused::MovedOn.into()));
+            return self.follow_if_moved();
+        }
+        account.moving = Moving::Removing { token, doc: None };
+        self.write_old_doc(token, *written, reply);
     }
 
     /// Runs a move this device was asked to make: removing a device (see
@@ -237,26 +290,7 @@ impl<B: TransportBinder> Actor<B> {
             // successor means the account moved on without this removal,
             // which the next read's follow lets go of.
             Moving::Unfinished(written) if written.asked == request.key() => {
-                let moved = &written.moved.moved;
-                let read = match read {
-                    Ok(read) => read,
-                    Err(refused) => {
-                        account.moving = Moving::Unfinished(written);
-                        return refuse(reply, refused);
-                    }
-                };
-                if read
-                    .view
-                    .successor
-                    .as_ref()
-                    .is_some_and(|successor| !successor.names(&moved.fleet_key, &moved.doc.0))
-                {
-                    account.moving = Moving::Unfinished(written);
-                    let _ = reply.send(Err(keys_account::fleet::RemovalRefused::MovedOn.into()));
-                    return self.follow_if_moved();
-                }
-                account.moving = Moving::Removing { token, doc: None };
-                return self.write_old_doc(token, *written, reply);
+                return self.finish_move(token, written, read, reply);
             }
             other => {
                 account.moving = other;
@@ -924,11 +958,10 @@ impl<B: TransportBinder> Actor<B> {
     }
 }
 
-/// Where this device holds a vault a move re-keys: the epoch's document and
-/// number, and the client's vault synced there.
+/// Where this device holds a vault a move re-keys: the document, and the
+/// client's vault synced there.
 pub(super) struct RekeySource {
     doc: DocId,
-    epoch: u64,
     vault: VaultId,
 }
 
@@ -947,7 +980,6 @@ async fn rekey_keys(
             .ok_or(VerbError::KeyFactorsUnusable)?;
         from.push(RekeyFrom {
             doc: source.doc,
-            epoch: source.epoch,
             keyfile_key,
         });
     }

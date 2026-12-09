@@ -52,7 +52,7 @@ use super::intent::SwitchIntent;
 use super::people::PersonName;
 use super::read::{FleetVault, FleetView, PersonState, UnindexedVault};
 use super::record::{
-    DeviceId, DeviceName, FleetRecord, RecordError, RekeyProof, Setting, Tombstone, VaultEpoch,
+    DeviceId, DeviceName, FleetRecord, MovedFrom, RecordError, Setting, Tombstone, VaultEpoch,
     VaultId,
 };
 use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
@@ -90,15 +90,6 @@ pub struct RekeyedVault<'a> {
     pub keyfile_key: &'a [u8; KEYFILE_KEY_BYTES],
     pub members: Vec<DeviceId>,
     pub from: MovedFrom<'a>,
-}
-
-/// Where a re-keyed vault moves from: the epoch the device running the
-/// removal holds it at (its document and number) and that epoch's keyfile
-/// key, which proves the move to whoever else holds the vault there.
-pub struct MovedFrom<'a> {
-    pub doc_id: [u8; DOC_ID_BYTES],
-    pub epoch: u64,
-    pub keyfile_key: &'a [u8; KEYFILE_KEY_BYTES],
 }
 
 /// What a removal writes: into the old document, and into the new one, each
@@ -224,9 +215,14 @@ pub enum RemovalRefused {
     /// the user writes them off by name.
     #[error("the read is missing vaults' epoch records")]
     VaultsUnindexed(Vec<VaultId>),
-    /// A new document is the one it replaces.
+    /// A new document is the one it replaces (for a re-keyed vault, its
+    /// current one or the one it moves from).
     #[error("a new document is the one it replaces")]
     SameDocument,
+    /// A re-keyed vault's new keyfile key is the one it moves off: whoever
+    /// held the vault there would hold it at the new epoch too.
+    #[error("a re-keyed vault's keyfile is the one it moves off")]
+    SameKeyfile(VaultId),
     /// The removed device may hold these vaults (a member at their epoch,
     /// sealed them above it, or named by carried members) and they are
     /// neither re-keyed nor written off: removal would leave them open to
@@ -768,14 +764,11 @@ fn check_proven_from(
     if from.doc_id == vault.doc_id {
         // From the current epoch: under the key the account committed to
         // there, or the proof would prove nothing to its other holders.
-        return if from.epoch == vault.epoch && vault.commits_to(from.keyfile_key) {
+        return if vault.commits_to(from.keyfile_key) {
             Ok(())
         } else {
             Err(RemovalRefused::MoveUnproven(vault.vault_id))
         };
-    }
-    if (from.epoch, from.doc_id) >= (vault.epoch, vault.doc_id) {
-        return Err(RemovalRefused::MoveUnproven(vault.vault_id));
     }
     if let Counted::Every = counted {
         // Below the vault's epoch by its order: epoch, then document, as a
@@ -783,7 +776,7 @@ fn check_proven_from(
         let held_below = vault.holdings.iter().any(|(holder, holding)| {
             holder == by
                 && holding.doc_id == from.doc_id
-                && holding.epoch == from.epoch
+                && (holding.epoch, holding.doc_id) < (vault.epoch, vault.doc_id)
                 && holding.has_secrets
                 && !holding.released
         });
@@ -867,8 +860,16 @@ pub(super) fn rekey(
         .iter()
         .find(|v| v.vault_id == vault.vault_id)
         .ok_or(RemovalRefused::UnknownVault(vault.vault_id))?;
-    if vault.doc_id == current.doc_id {
+    // A document and its keyfile key belong to one epoch: each re-key moves
+    // to a document the transport has just made, under a keyfile just
+    // minted. The move proof (`keys_pairing::vault_seal::move_proof`)
+    // carries no epoch of the document it moves from, so this is what
+    // keeps one epoch's key from proving a move off another's.
+    if vault.doc_id == current.doc_id || vault.doc_id == vault.from.doc_id {
         return Err(RemovalRefused::SameDocument);
+    }
+    if vault.keyfile_key == vault.from.keyfile_key {
+        return Err(RemovalRefused::SameKeyfile(vault.vault_id));
     }
     if write_document(vault.ticket) != Some(vault.doc_id) {
         return Err(RemovalRefused::VaultTicketNotForDocument(vault.vault_id));
@@ -886,21 +887,13 @@ pub(super) fn rekey(
     )?;
     let next =
         next_epoch(old, current).ok_or(RemovalRefused::VaultEpochExhausted(vault.vault_id))?;
-    let proof = RekeyProof::make(
-        vault.from.keyfile_key,
-        &vault.vault_id,
-        &vault.from.doc_id,
-        vault.from.epoch,
-        &vault.doc_id,
-        next,
-    );
     let epoch = VaultEpoch::sign(
         account,
         &vault.vault_id,
         &vault.doc_id,
         next,
         vault.keyfile_key,
-        Some(&proof),
+        Some(&vault.from),
     );
     let binding = EpochBinding::from(&epoch);
     let commitment = epoch.keyfile_commitment();

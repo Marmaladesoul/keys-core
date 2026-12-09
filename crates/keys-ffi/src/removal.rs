@@ -95,6 +95,7 @@ impl From<RemovalRefused> for AccountFfiError {
             RemovalRefused::OutOfStep => Self::RemovalOutOfStep,
             RemovalRefused::VaultsUnindexed(_) => Self::RemovalVaultsUnindexed,
             RemovalRefused::SameDocument => Self::RemovalSameDocument,
+            RemovalRefused::SameKeyfile(_) => Self::RemovalSameKeyfile,
             RemovalRefused::VaultsNotRekeyed(_) => Self::RemovalVaultsNotRekeyed,
             RemovalRefused::AnotherDeviceMayHold(_) => Self::RemovalAnotherDeviceMayHold,
             RemovalRefused::NotHeldByRemover(_) => Self::RemovalNotHeldByRemover,
@@ -330,7 +331,6 @@ impl RemovalInputs {
                     members: ids(&vault.members)?,
                     from: MovedFrom {
                         doc_id: *from_doc,
-                        epoch: vault.current_epoch,
                         keyfile_key: from_key,
                     },
                 })
@@ -348,10 +348,9 @@ fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
 /// new `keyfile` (the file contents, in any format a vault's keyfile may
 /// take; the KDBX is re-encrypted under it), the remaining devices the
 /// user chose as its `members`, by device id, and where this device holds
-/// it now: the write ticket of that epoch's document (`current_ticket`), the
-/// epoch's number (`current_epoch`) and its keyfile (`current_keyfile`, the
-/// file contents), whose key proves the move so members know a holder made
-/// it. That must be the
+/// it now: the write ticket of that epoch's document (`current_ticket`) and
+/// its keyfile (`current_keyfile`, the file contents), whose key proves the
+/// move so members know a holder made it. That must be the
 /// document this device syncs the vault on: a vault whose latest re-key it
 /// hasn't taken up yet is taken up first. Past an epoch no remaining device
 /// may hold (the account identity key alone can sign one, moving the vault
@@ -370,7 +369,6 @@ pub struct RekeyedVaultInput {
     pub keyfile: Vec<u8>,
     pub members: Vec<Vec<u8>>,
     pub current_ticket: Vec<u8>,
-    pub current_epoch: u64,
     pub current_keyfile: Vec<u8>,
 }
 
@@ -382,7 +380,6 @@ struct SecretRekeyedVault {
     keyfile: Zeroizing<Vec<u8>>,
     members: Vec<Vec<u8>>,
     current_ticket: Zeroizing<Vec<u8>>,
-    current_epoch: u64,
     current_keyfile: Zeroizing<Vec<u8>>,
 }
 
@@ -394,7 +391,6 @@ impl From<RekeyedVaultInput> for SecretRekeyedVault {
             keyfile: Zeroizing::new(vault.keyfile),
             members: vault.members,
             current_ticket: Zeroizing::new(vault.current_ticket),
-            current_epoch: vault.current_epoch,
             current_keyfile: Zeroizing::new(vault.current_keyfile),
         }
     }
