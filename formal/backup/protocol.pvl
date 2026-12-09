@@ -4,7 +4,9 @@
    backup key. The recovery key signs the binding: the suite, generation 0,
    the backup public key, and the account identity key of the moment. Later
    the recovery key replaces the account's keys (Lost or Stolen with the
-   code), a link that raises the generation by one. Each account's devices
+   code), a link that raises the generation by one, and a device then
+   replaces them again with its identity key (Remove Device), a link that
+   doesn't. Each account's devices
    write backups: a fresh encapsulation to the backup key, a header in the
    clear, and one chunk sealed under the exported payload key holding the
    payload (the writer's record and the vaults) and the writer's identity
@@ -13,7 +15,7 @@
    the recovery key, and checks the writer's signature.
 
    The attacker holds what a stolen device holds from the start: the
-   backup public key, both records, every public key, and in a lost account
+   backup public key, every record, every public key, and in a lost account
    the identity key of before the replacement (the lost device's). It reads
    and writes the backup folder. It never holds the code. *)
 
@@ -24,6 +26,7 @@ event Accepted(spkey, gen, spkey, bitstring, kempk, bitstring).
 event SealedTo(spkey, kempk).
 event AccountCode(spkey, rsecret).
 event BackupKeyOf(spkey, kemsk).
+event TwoLinks(spkey, spkey).
 
 (* One link of a chain, from identity `cur` at generation `g`: a
    recovery-signed one raises the generation, an identity-signed one
@@ -100,16 +103,21 @@ let Account(lost: bool) =
   event BackupKeyOf(rpk, bsk);
   new id0: sigkey;
   new id1: sigkey;
+  new id2: sigkey;
   let fields = bindFields(suite, g0, bpk, spk(id0)) in
   event Bound(rpk, suite, g0, bpk, spk(id0));
   let bsig = sign(rsk, fields) in
   let l1 = link(byRecovery, spk(id1), sign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
+  let l2 = link(byKey, spk(id2), sign(id1, replFields(byKey, spk(id1), spk(id2)))) in
   let rec0 = rec(fields, bsig, nolinks) in
   let rec1 = rec(fields, bsig, one(l1)) in
-  out(net, (rpk, spk(id0), spk(id1), bpk, rec0, rec1));
+  let rec2 = rec(fields, bsig, two(l1, l2)) in
+  event TwoLinks(rpk, spk(id2));
+  out(net, (rpk, spk(id0), spk(id1), spk(id2), bpk, rec0, rec1, rec2));
   ( (if lost then (event Leaked(rpk, spk(id0)); out(net, id0)))
   | !Writer(rpk, bpk, id0, rec0)
   | !Writer(rpk, bpk, id1, rec1)
+  | !Writer(rpk, bpk, id2, rec2)
   | !Device(rpk)
   | !Restore(rs) ).
 

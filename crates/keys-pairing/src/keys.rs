@@ -74,7 +74,7 @@ const SECRET_KEY_BYTES: usize = 32;
 const RECOVERY_DIGEST_BYTES: usize = 64;
 /// Domain separator for deriving the recovery signing key from the recovery
 /// secret.
-const RECOVERY_KEY_LABEL: &[u8] = b"keys recovery key v1";
+pub(crate) const RECOVERY_KEY_LABEL: &[u8] = b"keys recovery key v1";
 
 /// The version of every stored form. There is one, 2 (X-Wing encryption
 /// keys); a form of any other version is refused as damaged.

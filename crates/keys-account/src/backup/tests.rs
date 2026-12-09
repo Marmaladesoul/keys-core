@@ -3,7 +3,7 @@ use keys_pairing::FleetKey;
 use super::*;
 use crate::fleet::record::VAULT_ID_BYTES;
 use crate::fleet::replacement::ReplacementSigner;
-use crate::test_support::{padded_record, replace, replace_to};
+use crate::test_support::{padded_record, replace, replace_to, unhex};
 
 const DEVICE: &str = "MacBook";
 const OLD_DOC: [u8; 32] = [1; 32];
@@ -862,4 +862,94 @@ fn a_snapshot_refuses_an_indexed_vault_given_as_local_and_an_empty_keyfile() {
         seal(&writer(&a.keys, &a.record), None, &[sealed_empty]).err(),
         Some(SealError::Invalid)
     );
+}
+
+/// Where the frozen backup lives: a file this format wrote once, kept so
+/// that a change to how a backup is put together (a label, the HPKE `info`,
+/// the exporter context, chunk nonces or AAD, the payload layout, the
+/// signed fields) can't pass the round trips and quietly orphan every
+/// backup already written.
+const FROZEN_BACKUP_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/testdata/backup-format-2.keysbackup"
+);
+
+/// The frozen backup's account section, under fleet key `fleet_key`.
+fn frozen_account(fleet_key: &[u8]) -> BackupAccount {
+    BackupAccount {
+        fleet_doc: OLD_DOC,
+        fleet_epoch: 3,
+        fleet_key: FleetKey::from_stored(fleet_key).expect("reads"),
+        fleet_ticket: Zeroizing::new(FLEET_TICKET.to_vec()),
+        people: PeopleSecrets::default(),
+    }
+}
+
+/// The frozen backup's one vault.
+fn frozen_vault() -> BackupVault {
+    vault(1, b"frozen kdbx")
+}
+
+/// Writes the frozen backup and prints the recovery secret and fleet key
+/// it was sealed with (test values), for `the_frozen_backup_opens`. Only
+/// for a deliberate format change, which also bumps [`FORMAT_VERSION`]:
+/// `cargo test -p keys-account --lib write_the_frozen_backup -- --ignored
+/// --nocapture`, then paste the two values below.
+#[test]
+#[ignore = "writes testdata; run only for a deliberate format change"]
+fn write_the_frozen_backup() {
+    let a = account();
+    let fleet_key = FleetKey::generate().expect("rng").to_stored();
+    let file = seal(
+        &writer(&a.keys, &a.record),
+        Some(&frozen_account(&fleet_key)),
+        &[frozen_vault()],
+    )
+    .expect("seals");
+    std::fs::write(FROZEN_BACKUP_PATH, &file).expect("writes");
+    let hex = |bytes: &[u8]| -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut out, b| {
+            write!(out, "{b:02x}").expect("writes to a string");
+            out
+        })
+    };
+    println!("FROZEN_SECRET = {}", hex(a.recovery.as_bytes()));
+    println!("FROZEN_FLEET_KEY = {}", hex(&fleet_key));
+}
+
+/// The recovery secret and fleet key the frozen backup was sealed with:
+/// test values, printed by `write_the_frozen_backup`.
+const FROZEN_SECRET: &str = "e6478021652ed17a2bb35beb243b8c03";
+const FROZEN_FLEET_KEY: &str =
+    "0246dec930507d4cc926d6cb077231ecd84166723b80fc17044f6a2f2177e5a18249";
+
+#[test]
+fn the_frozen_backup_opens() {
+    let file = std::fs::read(FROZEN_BACKUP_PATH).expect("the frozen backup is there");
+    let secret: [u8; 16] = unhex(FROZEN_SECRET).try_into().expect("16 bytes");
+    let opened = open(&file, &RecoverySecret::from_bytes(&secret)).expect("opens");
+    let (account, vault) = (frozen_account(&unhex(FROZEN_FLEET_KEY)), frozen_vault());
+    assert_eq!(opened.device_name, DEVICE);
+    assert_eq!(opened.device_id, [9; PUBLIC_KEY_BYTES]);
+    assert_eq!(opened.written_at, 1_765_000_000);
+    assert_eq!(opened.standing().generation, 0);
+    assert!(opened.vouched_by_code());
+    let opened_account = opened.account.expect("an account section");
+    assert_eq!(opened_account.fleet_doc, account.fleet_doc);
+    assert_eq!(opened_account.fleet_epoch, account.fleet_epoch);
+    assert_eq!(
+        *opened_account.fleet_key.to_stored(),
+        *account.fleet_key.to_stored()
+    );
+    assert_eq!(*opened_account.fleet_ticket, *account.fleet_ticket);
+    let [opened_vault] = &opened.vaults[..] else {
+        panic!("one vault");
+    };
+    assert_eq!(opened_vault.id, vault.id);
+    assert_eq!(opened_vault.name, vault.name);
+    assert_eq!(opened_vault.kind, vault.kind);
+    assert_eq!(*opened_vault.kdbx, *vault.kdbx);
+    assert_eq!(opened_vault.keyfile, vault.keyfile);
+    assert_eq!(opened_vault.password, vault.password);
 }

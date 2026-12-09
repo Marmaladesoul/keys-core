@@ -55,6 +55,10 @@ pub use kem::{
     X25519_PUBLIC_BYTES, open, open_export, pairing_kem, seal, seal_export,
 };
 pub use key_id::{KEY_ID_BYTES, KeyId, KeyRole};
+#[cfg(test)]
+pub(crate) use recovery::{
+    DERIVATION_INFO as RECOVERY_DERIVATION_INFO, DERIVATION_SALT as RECOVERY_DERIVATION_SALT,
+};
 pub use recovery::{RECOVERY_PUBLIC_BYTES, RECOVERY_SIG_BYTES, RecoverySig};
 pub use sig::{SIG_BYTES, SIG_PUBLIC_BYTES, SIG_SECRET_BYTES, SigPublic, SigSecret};
 

@@ -20,10 +20,16 @@
 # run.sh refuses a model that names none, or two.
 #
 # Tracked, not yet modelled: the standalone backup's device certificate (not
-# built yet), and chains holding links an old account key authorised once
-# that key's signatures can be forged (with composite identity signatures).
+# built yet); chains holding links an old account key authorised once
+# that key's signatures can be forged (with composite identity signatures);
+# and setting the backup key up again (a second binding at a later
+# generation, which `BackupKeyRecord::set_up` makes and keys-account's tests
+# cover; every binding here is generation 0).
 
 secrecy       cloud current - true true true
+
+# Sanity: every query false, so the results above aren't vacuous.
+witness       cloud current - false false false false false
 harvest       cloud current - true true true
 authenticity  cloud current - true true true true true
 

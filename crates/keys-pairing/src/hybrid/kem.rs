@@ -700,6 +700,11 @@ mod tests {
                 pairing_kem::encapsulate(&public).err(),
                 Some(HybridError::Random)
             );
+            let mut exported = [0; EXPORT_BYTES];
+            assert_eq!(
+                seal_export(&public, b"", b"", &mut exported).err(),
+                Some(HybridError::Random)
+            );
         });
     }
 
@@ -723,6 +728,9 @@ mod tests {
         let public = secret.public_key();
         let sealed = seal(&public, b"info", b"aad", b"secret").expect("seals");
         drop(open(&secret, b"info", b"aad", &sealed));
+        let mut exported = [0; EXPORT_BYTES];
+        let enc = seal_export(&public, b"info", b"context", &mut exported).expect("seals");
+        open_export(&secret, &enc, b"info", b"context", &mut exported);
         drop(pairing_kem::decapsulate(
             &secret,
             &[0; KEM_CIPHERTEXT_BYTES],

@@ -10,7 +10,12 @@
    writer). Authenticity's 4 and 5 hold (the last two): restore derives the
    backup key from the code and reads only suite 2, so no forged binding
    moves either; and restoring another account's vaults would need them,
-   and they stay secret. *)
+   and they stay secret.
+
+   Secrecy here is of what honest writers seal to the honest backup key.
+   What a device that accepted a forged binding would then seal (authenticity's
+   3 failing) is outside it: records reach a device only by local set-up or
+   the pairing bundle, which is post-quantum already. *)
 
 query r: spkey, r2: spkey, g: gen, w: spkey, w2: spkey, l: spkey, s: bitstring,
       k: kempk, v: bitstring, g2: gen, i: spkey, c: rsecret, bk: kemsk;

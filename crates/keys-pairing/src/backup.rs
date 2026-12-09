@@ -505,6 +505,11 @@ mod tests {
             crate::fleet_key::VALUE_KEY_LABEL,
             crate::fleet_key::VALUE_AAD_LABEL,
             crate::fleet_key::SUCCESSOR_CHECK_LABEL,
+            // The derivations that also take the recovery secret: the
+            // recovery key's, today's and the hash-based one's.
+            crate::keys::RECOVERY_KEY_LABEL,
+            crate::hybrid::RECOVERY_DERIVATION_SALT,
+            crate::hybrid::RECOVERY_DERIVATION_INFO,
         ];
         for (i, label) in ours.iter().enumerate() {
             assert!(!ours[i + 1..].contains(label));

@@ -19,9 +19,10 @@ reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
 
 (* ─── the recovery secret ─────────────────────────────────────────────── *)
 
-(* The 128-bit secret behind the paper code. The recovery signing key and
-   the backup key's seed are each HKDF-SHA256 of it under labels of their
-   own: one-way, and neither gives the other. *)
+(* The 128-bit secret behind the paper code. The recovery signing key
+   (SHA-512 over a labelled encoding of it, until the recovery key is
+   hash-based) and the backup key's seed (HKDF-SHA256 under a label of its
+   own) are each derived from it one way, and neither gives the other. *)
 type rsecret.
 fun recoveryKey(rsecret): sigkey.
 
