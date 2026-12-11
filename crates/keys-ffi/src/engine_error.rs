@@ -197,11 +197,11 @@ pub enum EngineError {
     },
 
     /// The vault file a write was about to replace changed after the mirror
-    /// was brought current with it (checked from its stat signature), so it
-    /// wasn't written over: nothing written.
+    /// last read, merged or wrote it (checked from its stat signature), so it
+    /// wasn't written over: nothing written. Any save or re-key can meet it.
     ///
-    /// Contract: bring the vault current with its file (`sync_with_disk`)
-    /// and retry; not a wrong password.
+    /// Contract: bring the vault current with its file (`sync_with_disk`, or
+    /// `reconcile_with_disk_park_conflicts`) and retry; not a wrong password.
     #[error("the vault file changed since this vault was brought current with it")]
     VaultFileChanged,
 

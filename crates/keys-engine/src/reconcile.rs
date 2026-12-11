@@ -911,11 +911,11 @@ pub(crate) fn adopt_peer_kdf(
         .decode_kdf_params()
         .map_err(|e| EngineError::Serialise(format!("read peer kdf parameters: {e}")))?;
     // The save template is the vault's own file, which the save replaces —
-    // so it must still be the file the mirror is current with: what sits at
-    // the path otherwise has been neither merged nor identity-checked.
+    // so it must be one the mirror has absorbed (as for any save): what sits
+    // at the path otherwise has been neither merged nor identity-checked.
     // Checked here, and again after the derives, which can take a while.
     let (bytes, signature) = crate::KdbxStateSignature::read_file(vault_path)?;
-    ensure_corresponds(engine, signature)?;
+    crate::save::ensure_absorbed(engine, signature)?;
     let template = parse_kdbx_header(bytes)?;
     // A KDBX3 header carries AES-KDF rounds only; anything else would mean
     // changing the vault's format, which the approval doesn't cover.
@@ -952,7 +952,7 @@ pub(crate) fn adopt_peer_kdf(
                 "re-key the vault file to the approved KDF settings: {e}"
             ))
         })?;
-    ensure_vault_file_current(engine, vault_path)?;
+    crate::save::ensure_replaceable(engine, vault_path)?;
     let ingested = ingest_kdbx_as_owner(engine, &peer, owner)?;
     let written = crate::save::save(engine, vault_path, &mut template, temp_dir)?;
     // The adopted settings become the recorded ones. The fact rows are
@@ -968,26 +968,6 @@ pub(crate) fn adopt_peer_kdf(
     }
     engine.emit(ChangeEvent::SaveCompleted);
     Ok(ingested.into())
-}
-
-/// Refuse with [`EngineError::VaultFileChanged`] unless the file at
-/// `vault_path` is the one the mirror last corresponded with (its stat
-/// signature) — the precondition for writing over it.
-fn ensure_vault_file_current(engine: &Engine, vault_path: &Path) -> Result<(), EngineError> {
-    ensure_corresponds(engine, crate::KdbxStateSignature::from_path(vault_path)?)
-}
-
-/// Refuse with [`EngineError::VaultFileChanged`] unless `signature` is the
-/// one the mirror last recorded for its vault file.
-fn ensure_corresponds(
-    engine: &Engine,
-    signature: crate::KdbxStateSignature,
-) -> Result<(), EngineError> {
-    if engine.kdbx_state_signature()? == Some(signature) {
-        Ok(())
-    } else {
-        Err(EngineError::VaultFileChanged)
-    }
 }
 
 /// Parse a KDBX file's bytes up to its outer header — everything that can

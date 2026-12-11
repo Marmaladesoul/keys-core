@@ -336,7 +336,10 @@ fn save_inner(
         .save_to_bytes()
         .map_err(|e| EngineError::Serialise(e.to_string()))?;
 
-    // 4. Atomic write.
+    // 4. Atomic write, over a file the mirror has absorbed. Checked last,
+    //    so the window for another writer to land unseen is the stat-to-
+    //    rename gap rather than the whole projection.
+    ensure_replaceable(engine, path)?;
     let signature = atomic_write(path, &bytes, temp_dir)?;
 
     // 5. Record signature.
@@ -369,6 +372,38 @@ fn save_inner(
     }
 
     Ok(written)
+}
+
+/// Refuse with [`EngineError::VaultFileChanged`] unless the file now at
+/// `path` is one the mirror has absorbed, so a write may replace it without
+/// discarding changes nothing merged. The cases are those documented on
+/// [`Engine::save_to_kdbx`](crate::engine::Engine::save_to_kdbx).
+pub(crate) fn ensure_replaceable(engine: &Engine, path: &Path) -> Result<(), EngineError> {
+    match KdbxStateSignature::from_path(path) {
+        Ok(on_disk) => ensure_absorbed(engine, on_disk),
+        // No file at the path: the write replaces nothing.
+        Err(EngineError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`ensure_replaceable`] for a file already stat'd (or read): `signature`
+/// must be the file the mirror last corresponded with or the one this engine
+/// last reconciled, unless the mirror is unsigned.
+pub(crate) fn ensure_absorbed(
+    engine: &Engine,
+    signature: KdbxStateSignature,
+) -> Result<(), EngineError> {
+    // An unsigned mirror's first save: it has never corresponded with a
+    // vault file, so there is no file of its own to have moved on.
+    let Some(recorded) = engine.kdbx_state_signature()? else {
+        return Ok(());
+    };
+    if signature == recorded || engine.merged_file() == Some(signature) {
+        Ok(())
+    } else {
+        Err(EngineError::VaultFileChanged)
+    }
 }
 
 /// Write `bytes` to `path` atomically, then stat it for the self-write

@@ -172,9 +172,21 @@ async fn every_device_ingesting_the_same_nil_root_file_stamps_the_same_identity(
         .save_to_kdbx(path_str(&first_path), KDBX_PASSWORD.to_owned(), None)
         .await
         .expect("first device stamps");
-    // The second device's copy of the vault file is now the stamped one.
+    // The second device's copy of the vault file is now the stamped one. It
+    // merges that file before saving over it, as any client must with a file
+    // it hasn't read: both the merge and the save gate on vault identity.
     std::fs::copy(&first_path, &second_path).expect("propagate");
 
+    second
+        .sync_with_disk(
+            path_str(&second_path),
+            KDBX_PASSWORD.to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the second device's mirror merges the stamped file as the same vault");
     second
         .save_to_kdbx(path_str(&second_path), KDBX_PASSWORD.to_owned(), None)
         .await

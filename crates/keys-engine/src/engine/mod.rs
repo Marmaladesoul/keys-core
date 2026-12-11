@@ -160,6 +160,14 @@ pub struct Engine {
     /// Where every file the mirror comes to correspond with is reported
     /// ([`Engine::set_persistence_tap`]); `None` until one is set.
     persistence_tap: Option<crate::save::PersistenceTap>,
+    /// The stat signature of the vault file this engine last reconciled into
+    /// its mirror, until it next records a correspondence (a save, an ingest,
+    /// a settling reconcile). A reconcile that keeps local changes or holds a
+    /// conflict absorbs the file without corresponding with it, so it records
+    /// no signature; this is what lets a save replace that file anyway (the
+    /// save precondition, `save::ensure_replaceable`). In memory only: a new
+    /// process reconciles again before it saves over such a file.
+    merged_file: Option<crate::KdbxStateSignature>,
     /// Optional file watcher. When `Some`, the engine registers an
     /// internal [`FileWatcherObserver`] on it during
     /// [`Engine::open`] that translates [`FileWatcherEvent`]s into
@@ -497,6 +505,7 @@ impl Engine {
             shared,
             observer: None,
             persistence_tap: None,
+            merged_file: None,
             file_watcher,
             pending_conflicts: Arc::new(Mutex::new(HashMap::new())),
             pending_conflict_contexts: Arc::new(Mutex::new(HashMap::new())),
@@ -681,8 +690,31 @@ impl Engine {
     /// overwrite a different vault, or the other kind of vault (keys-ffi's
     /// save and re-key do).
     ///
+    /// ## The file must be one the mirror has absorbed
+    ///
+    /// The save never replaces a vault file whose changes the mirror hasn't
+    /// taken in: that would silently drop what another writer put there. So
+    /// what is at `path`, as stat'd just before the rename, must be one of:
+    ///
+    /// - the file this mirror last corresponded with
+    ///   ([`Self::kdbx_state_signature`]): the one it last ingested, saved,
+    ///   or settled with;
+    /// - the file this engine last reconciled into its mirror
+    ///   ([`Self::reconcile_with_disk_park_conflicts`]), which absorbs a file
+    ///   even when it keeps local changes or holds a conflict and so records
+    ///   no correspondence;
+    /// - any file, when the mirror is unsigned: it has never corresponded
+    ///   with a vault file, so this is its first save, the one that makes
+    ///   the file its own;
+    /// - no file at all: the save replaces nothing.
+    ///
+    /// Otherwise it refuses with [`EngineError::VaultFileChanged`], having
+    /// written nothing; reconcile with the file and save again.
+    ///
     /// # Errors
     ///
+    /// - [`EngineError::VaultFileChanged`] if the file at `path` is not one
+    ///   the mirror has absorbed (above).
     /// - [`EngineError::Projection`] if projection fails.
     /// - [`EngineError::Serialise`] if `keepass-core`'s `save_to_bytes`
     ///   rejects the spliced vault.
@@ -739,10 +771,12 @@ impl Engine {
     /// save; emits [`ChangeEvent::SaveCompleted`].
     ///
     /// As for [`Self::save_to_kdbx`], a caller re-keying the file at `path`
-    /// in place gates on [`Self::ensure_same_replica`] first.
+    /// in place gates on [`Self::ensure_same_replica`] first, and the file
+    /// must be one the mirror has absorbed.
     ///
     /// # Errors
     ///
+    /// - [`EngineError::VaultFileChanged`] as for [`Self::save_to_kdbx`].
     /// - [`EngineError::Projection`] if projecting the mirror fails.
     /// - [`EngineError::Serialise`] if the re-key KDF step or
     ///   `keepass-core`'s `save_to_bytes` rejects the vault.
@@ -822,6 +856,12 @@ impl Engine {
     /// the signature after a successful atomic write.
     pub(crate) fn set_last_self_write(&mut self, signature: SelfWriteSignature) {
         self.shared.lock().unwrap().last_self_write = Some(signature);
+    }
+
+    /// The stat signature of the vault file this engine last reconciled into
+    /// its mirror without recording a correspondence since (see the field).
+    pub(crate) fn merged_file(&self) -> Option<crate::KdbxStateSignature> {
+        self.merged_file
     }
 
     /// The `(mtime, size)` of the KDBX file whose contents this engine's
@@ -938,6 +978,7 @@ impl Engine {
             rusqlite::params![persisted_seq_value],
         )?;
         tx.commit()?;
+        self.merged_file = None;
         Ok(())
     }
 
@@ -960,6 +1001,7 @@ impl Engine {
         let tx = self.conn.transaction()?;
         write_kdbx_correspondence(&tx, &file)?;
         tx.commit()?;
+        self.merged_file = None;
         self.vouch(&file);
         Ok(())
     }
@@ -1147,6 +1189,9 @@ impl Engine {
             now,
             kdf,
         )?;
+        // Whatever it adopted or held, the mirror has now absorbed this file:
+        // a save may replace it, even where nothing below records it.
+        self.merged_file = Some(read_signature.signature);
 
         // Digest-proven convergence is a mirror↔disk correspondence
         // point — but only when the mirror was CLEAN going in. Then
@@ -1250,7 +1295,8 @@ impl Engine {
     /// approved one (checked before deriving; nothing written);
     /// [`EngineError::MirrorKdfUnknown`] if, in that case, the mirror records
     /// no cost to report; [`EngineError::VaultFileChanged`] if the file at
-    /// `vault_path` isn't the one the mirror last corresponded with, before
+    /// `vault_path` isn't one the mirror has absorbed (as for
+    /// [`Self::save_to_kdbx`]), before
     /// or after the derive (nothing merged or written);
     /// [`EngineError::KdfApprovalRequired`] if the vault's own file no longer
     /// demands its recorded settings (or the approved ones);

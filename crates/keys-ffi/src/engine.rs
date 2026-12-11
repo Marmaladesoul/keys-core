@@ -1087,6 +1087,13 @@ impl Engine {
     /// [`EngineError::TestVaultMarkerMismatch`]. The gate lives in
     /// `save_secret`, which `sync_with_disk`'s write-back shares, so
     /// it covers that save too.
+    ///
+    /// Nor does it write over a file the mirror hasn't absorbed: if the file
+    /// changed since the mirror last read, merged or wrote it, the save is
+    /// refused with [`EngineError::VaultFileChanged`], nothing written (see
+    /// [`keys_engine::Engine::save_to_kdbx`]). Reconcile with the file
+    /// ([`Self::reconcile_with_disk_park_conflicts`] or
+    /// [`Self::sync_with_disk`]) and save again.
     pub async fn save_to_kdbx_with_keyfile(
         &self,
         kdbx_path: String,
@@ -1162,8 +1169,9 @@ impl Engine {
     ///
     /// Refused with [`EngineError::VaultIdentityMismatch`], before anything is
     /// written, if the file at `kdbx_path` is a different vault, and with
-    /// [`EngineError::TestVaultMarkerMismatch`] if it is the other kind —
-    /// exactly as [`Self::save_to_kdbx_with_keyfile`].
+    /// [`EngineError::TestVaultMarkerMismatch`] if it is the other kind, and
+    /// with [`EngineError::VaultFileChanged`] if the mirror hasn't absorbed
+    /// the file — exactly as [`Self::save_to_kdbx_with_keyfile`].
     pub async fn rekey_to_kdbx_with_keyfile(
         &self,
         kdbx_path: String,
