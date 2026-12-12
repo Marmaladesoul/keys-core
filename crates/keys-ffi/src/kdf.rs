@@ -258,7 +258,7 @@ pub(crate) fn summary(cost: &KdfCost) -> Result<KdfSummary, EngineError> {
 pub(crate) fn open_vault_file(
     path: &Path,
     password: &SecretString,
-    keyfile: Option<&[u8]>,
+    keyfile: Option<&crate::keyfile::KeyfileBytes>,
     recorded: Option<&KdfCost>,
     approved: Option<&KdfCost>,
 ) -> Result<(Kdbx<Unlocked>, VouchedFile), EngineError> {

@@ -340,10 +340,13 @@ fn save_inner(
     //    so the window for another writer to land unseen is the stat-to-
     //    rename gap rather than the whole projection.
     ensure_replaceable(engine, path)?;
-    let signature = atomic_write(path, &bytes, temp_dir)?;
+    let written_meta = write_durably(path, &bytes, temp_dir, Existing::Replace)?;
 
     // 5. Record signature.
-    engine.set_last_self_write(signature);
+    engine.set_last_self_write(SelfWriteSignature {
+        mtime: written_meta.modified()?,
+        size: written_meta.len(),
+    });
 
     // 6. Record the kdbx-state signature so Keys-Mac can skip re-ingest
     //    on the next unlock if SQLite already matches the on-disk KDBX.
@@ -354,8 +357,11 @@ fn save_inner(
     //    watermark to the sequence snapshotted at step 0 — the file
     //    just written corresponds to the mirror as of save start, not
     //    as of now. The file is vouched for by the bytes just written;
-    //    the stat is only the hint that goes with them.
-    let written = VouchedFile::of(&bytes, KdbxStateSignature::from_path(path)?);
+    //    the stat is only the hint that goes with them. Both signatures
+    //    come from the written file's own handle, not a stat of `path`
+    //    after the rename: another writer replacing the file in between
+    //    would otherwise have its version recorded as this one.
+    let written = VouchedFile::of(&bytes, KdbxStateSignature::from_metadata(&written_meta)?);
     engine.record_kdbx_correspondence(written, seq_at_start)?;
 
     // 7. Sweep the mirror's attachment blob pool — the mirror-side twin
@@ -406,20 +412,6 @@ pub(crate) fn ensure_absorbed(
     }
 }
 
-/// Write `bytes` to `path` atomically, then stat it for the self-write
-/// signature: [`write_atomically`] plus the stat a save records.
-fn atomic_write(
-    path: &Path,
-    bytes: &[u8],
-    temp_dir: Option<&Path>,
-) -> Result<SelfWriteSignature, EngineError> {
-    write_atomically(path, bytes, temp_dir)?;
-    let meta = std::fs::metadata(path)?;
-    let mtime = meta.modified()?;
-    let size = meta.len();
-    Ok(SelfWriteSignature { mtime, size })
-}
-
 /// Write `bytes` to `path` atomically.
 ///
 /// 1. Create a `NamedTempFile` in `temp_dir` (when supplied) or the
@@ -446,7 +438,7 @@ pub fn write_atomically(
     bytes: &[u8],
     temp_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
-    write_durably(path, bytes, temp_dir, Existing::Replace)
+    write_durably(path, bytes, temp_dir, Existing::Replace).map(drop)
 }
 
 /// [`write_atomically`], never over a file already at `path`: the rename
@@ -464,7 +456,7 @@ pub fn write_new_atomically(
     bytes: &[u8],
     temp_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
-    write_durably(path, bytes, temp_dir, Existing::Refuse)
+    write_durably(path, bytes, temp_dir, Existing::Refuse).map(drop)
 }
 
 /// What a durable write does with a file already at its path.
@@ -474,12 +466,16 @@ enum Existing {
     Refuse,
 }
 
+/// The durable write behind [`write_atomically`] and
+/// [`write_new_atomically`]. Returns the written file's metadata, taken from
+/// its own handle after the rename, so it describes this write even if
+/// another file has replaced it at `path` since.
 fn write_durably(
     path: &Path,
     bytes: &[u8],
     temp_dir: Option<&Path>,
     existing: Existing,
-) -> Result<(), EngineError> {
+) -> Result<Metadata, EngineError> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -499,7 +495,7 @@ fn write_durably(
     // `persist` does an `fs::rename` under the hood, `persist_noclobber` a
     // rename that refuses an existing name; each returns the PersistError
     // on failure (which derefs to io::Error).
-    match existing {
+    let written = match existing {
         Existing::Replace => tmp.persist(path),
         Existing::Refuse => tmp.persist_noclobber(path),
     }
@@ -517,7 +513,7 @@ fn write_durably(
         let _ = dir.sync_all();
     }
 
-    Ok(())
+    Ok(written.metadata()?)
 }
 
 #[cfg(test)]

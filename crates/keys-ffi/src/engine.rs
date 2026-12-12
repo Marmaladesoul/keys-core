@@ -1197,7 +1197,7 @@ impl Engine {
             crate::kdf::open_vault_file(
                 &path_for_open,
                 &current_pw,
-                current_keyfile.as_ref().map(|k| k.as_slice()),
+                current_keyfile.as_ref(),
                 recorded.as_ref(),
                 None,
             )
@@ -1209,7 +1209,7 @@ impl Engine {
         // this composite.
         let new_key = crate::keyfile::composite_for_engine(
             new_pw.expose_secret().as_bytes(),
-            new_keyfile.as_ref().map(|k| k.as_slice()),
+            new_keyfile.as_ref(),
         )?;
         self.with_engine_mut(|e| {
             // As for `save_to_kdbx_with_keyfile`: never re-key a different
@@ -1267,10 +1267,7 @@ impl Engine {
         let keyfile = keyfile.map(Zeroizing::new);
         let approved = crate::kdf::approved_cost(approved_kdf)?;
         let composite = tokio::task::spawn_blocking(move || {
-            crate::keyfile::composite_for_engine(
-                pw.expose_secret().as_bytes(),
-                keyfile.as_ref().map(|k| k.as_slice()),
-            )
+            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_ref())
         })
         .await
         .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
@@ -1385,10 +1382,7 @@ impl Engine {
         let pw = SecretString::from(password);
         let keyfile = keyfile.map(Zeroizing::new);
         let composite = tokio::task::spawn_blocking(move || {
-            crate::keyfile::composite_for_engine(
-                pw.expose_secret().as_bytes(),
-                keyfile.as_ref().map(|k| k.as_slice()),
-            )
+            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_ref())
         })
         .await
         .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
@@ -1654,7 +1648,7 @@ impl Engine {
             crate::kdf::open_vault_file(
                 &path_for_open,
                 &pw,
-                keyfile.as_ref().map(|k| k.as_slice()),
+                keyfile.as_ref(),
                 recorded.as_ref(),
                 approved.as_ref(),
             )
@@ -1725,7 +1719,7 @@ impl Engine {
         let composite = tokio::task::spawn_blocking(move || {
             crate::keyfile::composite_for_engine(
                 pw_for_composite.expose_secret().as_bytes(),
-                keyfile_for_composite.as_ref().map(|k| k.as_slice()),
+                keyfile_for_composite.as_ref(),
             )
         })
         .await
@@ -1784,7 +1778,7 @@ impl Engine {
             crate::kdf::open_vault_file(
                 &path_for_open,
                 &pw,
-                keyfile.as_ref().map(|k| k.as_slice()),
+                keyfile.as_ref(),
                 recorded.as_ref(),
                 None,
             )
@@ -2142,7 +2136,7 @@ pub async fn open_vault_self_healing(
             let (unlocked, read_signature) = crate::kdf::open_vault_file(
                 &kdbx,
                 &pw,
-                keyfile.as_ref().map(|k| k.as_slice()),
+                keyfile.as_ref(),
                 recorded.as_ref(),
                 approved.as_ref(),
             )?;
@@ -2252,13 +2246,8 @@ pub async fn rebuild_vault_local_data(
         let kp = BridgeDbKeyProvider::new(key_provider);
         let fp: Arc<dyn keepass_core::protector::FieldProtector> =
             Arc::new(BridgeProtector::new(field_protector));
-        let (unlocked, read_signature) = crate::kdf::open_vault_file(
-            &kdbx,
-            &pw,
-            keyfile.as_ref().map(|k| k.as_slice()),
-            None,
-            approved.as_ref(),
-        )?;
+        let (unlocked, read_signature) =
+            crate::kdf::open_vault_file(&kdbx, &pw, keyfile.as_ref(), None, approved.as_ref())?;
         let (mut inner, discarded) = eng::Engine::rebuild_local_data(
             &db,
             &kp,
@@ -2308,10 +2297,7 @@ impl Engine {
         )
         .await?;
         let composite = tokio::task::spawn_blocking(move || {
-            crate::keyfile::composite_for_engine(
-                pw.expose_secret().as_bytes(),
-                keyfile.as_ref().map(|k| k.as_slice()),
-            )
+            crate::keyfile::composite_for_engine(pw.expose_secret().as_bytes(), keyfile.as_ref())
         })
         .await
         .map_err(|e| EngineError::Internal(format!("join: {e}")))??;

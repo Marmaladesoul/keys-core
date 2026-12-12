@@ -321,6 +321,18 @@ pub enum EngineError {
         /// The approved cost the file's format can't carry.
         kdf: crate::kdf_cost::KdfCost,
     },
+
+    /// A custom field was given the name of one of the five standard KDBX
+    /// entry strings (`Title`, `UserName`, `Password`, `URL`, `Notes`). The KDBX
+    /// format keys standard and custom strings alike by name, so such a
+    /// field would replace the real one when the file is next read. Nothing
+    /// was written. (The entry's own password is set under `Password`
+    /// through [`crate::Engine::set_protected_field`], which stays allowed.)
+    #[error("\"{name}\" is a standard field name and can't be used for a custom field")]
+    ReservedFieldName {
+        /// The refused field name.
+        name: String,
+    },
 }
 
 /// True when a `keepass-core` unlock failed because the composite key

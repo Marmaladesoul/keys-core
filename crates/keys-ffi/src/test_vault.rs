@@ -12,7 +12,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::engine_error::EngineError;
 use crate::error::VaultError;
-use crate::keyfile::composite_from_factors;
+use crate::keyfile::{KeyfileBytes, composite_from_factors};
 use crate::vault_create::vault_err_to_engine_err;
 
 /// Mark the KDBX at `kdbx_path` as a test vault (`marked`), or remove the
@@ -41,12 +41,13 @@ pub async fn mark_test_vault_file(
     temp_dir: Option<String>,
     approved_kdf: Option<crate::KdfSettings>,
 ) -> Result<(), EngineError> {
+    let keyfile = keyfile.map(KeyfileBytes::new);
     let approved = crate::kdf::approved_cost(approved_kdf)?;
     tokio::task::spawn_blocking(move || {
         rewrite_marker(
             &kdbx_path,
             password,
-            keyfile.as_deref(),
+            keyfile.as_ref(),
             marked,
             temp_dir.as_deref(),
             approved.as_ref(),
@@ -60,7 +61,7 @@ pub async fn mark_test_vault_file(
 fn rewrite_marker(
     kdbx_path: &str,
     password: String,
-    keyfile: Option<&[u8]>,
+    keyfile: Option<&KeyfileBytes>,
     marked: bool,
     temp_dir: Option<&str>,
     approved: Option<&keys_engine::KdfCost>,
