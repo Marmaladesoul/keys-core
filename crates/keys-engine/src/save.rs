@@ -33,7 +33,7 @@
 //! and `sync_all`'d so the rename survives a power loss between the
 //! file sync and a hypothetical follow-up crash. After the rename the
 //! save records the written file's mtime + size as its signatures
-//! ([`written_signature`]): from a stat of the destination when that is
+//! (`written_signature`): from a stat of the destination when that is
 //! still the file it wrote, and from the written file's own handle when
 //! another file has been renamed over it, so that file is never recorded
 //! as the save's own.
