@@ -35,7 +35,7 @@ SHADOW="shadow-value"
 
 "$KEYHOLE" create "$VAULT" >/dev/null
 "$KEYHOLE" create-entry "$VAULT" "Guarded" --username "$REAL_USER" --entry-password "real-pw" >/dev/null
-uuid="$("$KEYHOLE" list "$VAULT" | awk '/Guarded/ {print $1; exit}')"
+uuid="$("$KEYHOLE" list "$VAULT" | awk '/Guarded/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL: seeded entry not listed"; exit 1; }
 
 # Each write must fail, and with the reserved-name refusal rather than
@@ -62,7 +62,7 @@ echo "ok: the real username survives a reopen from disk"
 
 "$KEYHOLE" set-field "$VAULT" "$uuid" "Account" "acct-123" >/dev/null
 rm -rf "$VAULT.mirror"
-"$KEYHOLE" search "$VAULT" "acct-123" | grep -q "$uuid" \
+"$KEYHOLE" search "$VAULT" "acct-123" | grep "$uuid" >/dev/null \
     || { echo "FAIL: an ordinary custom field didn't save"; exit 1; }
 echo "ok: an ordinary custom field still saves"
 
