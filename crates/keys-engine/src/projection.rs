@@ -57,6 +57,7 @@ use crate::meta;
 use crate::util::PASSWORD_FIELD;
 use crate::util::codec::{b64_decode, hex_to_bytes};
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
+use crate::util::sql::clamp_ms_to_kdbx_range;
 
 /// Top-level projection entry point. Runs every read inside a single
 /// immediate transaction so the snapshot is consistent.
@@ -799,7 +800,12 @@ fn unwrap_b64_field(
 /// decisions must be pure functions of disk-serialised bytes, never of
 /// mirror-local precision a peer cannot see. The mirror's own ms
 /// columns are untouched — UI reads keep full resolution.
+///
+/// Clamped first into the range a KDBX file can hold
+/// ([`clamp_ms_to_kdbx_range`]), so a mirror that holds an out-of-range
+/// time still projects a vault that saves.
 fn ms_to_dt(ms: i64) -> Option<DateTime<Utc>> {
+    let ms = clamp_ms_to_kdbx_range(ms);
     Utc.timestamp_millis_opt(ms - ms.rem_euclid(1000)).single()
 }
 

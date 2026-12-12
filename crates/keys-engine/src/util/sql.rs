@@ -10,7 +10,10 @@
 //! (`EngineError::Sqlite` is `#[from]`).
 
 use chrono::{DateTime, Utc};
+use keepass_core::model::{KDBX_TIMESTAMP_MAX_UNIX_SECS, KDBX_TIMESTAMP_MIN_UNIX_SECS};
 use rusqlite::{Connection, OptionalExtension, params};
+
+const MS_PER_SECOND: i64 = 1000;
 
 /// Parse the host out of a URL, lowercased, for the indexed
 /// `entry.url_host` column (`AutoFill` lookups are case-insensitive).
@@ -45,6 +48,24 @@ pub(crate) fn parse_host(url: &str) -> String {
 /// encodes.
 pub(crate) fn dt_to_ms(dt: Option<DateTime<Utc>>) -> i64 {
     dt.map_or(0, |d| d.timestamp_millis())
+}
+
+/// `ms` (since the Unix epoch) moved into the range a KDBX file can hold,
+/// `0001-01-01T00:00:00Z..=9999-12-31T23:59:59.999Z`.
+///
+/// keepass-core refuses to encode a timestamp outside that range (there
+/// is no form of it that reads back), and clamps any it decodes into it.
+/// The mirror's `*_at` columns can still hold one: a client hands the
+/// engine an expiry, or a mirror ingested a file before the decoder
+/// clamped. So every client-supplied time is clamped as it is stored, and
+/// every mirror time again as it is projected back into a vault to save,
+/// which keeps a save from ever failing (or, before the encoder refused,
+/// writing a file that wouldn't reopen) over one bad timestamp.
+pub(crate) fn clamp_ms_to_kdbx_range(ms: i64) -> i64 {
+    ms.clamp(
+        KDBX_TIMESTAMP_MIN_UNIX_SECS * MS_PER_SECOND,
+        (KDBX_TIMESTAMP_MAX_UNIX_SECS + 1) * MS_PER_SECOND - 1,
+    )
 }
 
 /// The expiry timestamp of `times`, or `None` when the record doesn't
@@ -123,6 +144,23 @@ mod tests {
     #[test]
     fn parse_host_empty_when_scheme_carries_no_host() {
         assert_eq!(parse_host("mailto:someone@example.com"), "");
+    }
+
+    #[test]
+    fn clamp_ms_to_kdbx_range_holds_the_bounds_and_moves_values_past_them() {
+        let min = -62_135_596_800_000; // 0001-01-01T00:00:00.000Z
+        let max = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+        for (ms, expected) in [
+            (0, 0),
+            (min, min),
+            (max, max),
+            (min - 1, min),
+            (max + 1, max),
+            (i64::MIN, min),
+            (i64::MAX, max),
+        ] {
+            assert_eq!(clamp_ms_to_kdbx_range(ms), expected, "{ms}");
+        }
     }
 
     #[test]
