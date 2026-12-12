@@ -9,7 +9,7 @@ use keys_account::fleet::{
 use keys_sync::{DocId, Transport};
 
 use super::index::{KEYFILE_KEY, indexed};
-use super::{Pair, Peer};
+use super::{Pair, Peer, until};
 
 /// The new keyfile's key the re-key seals.
 pub const NEW_KEYFILE_KEY: [u8; 32] = [0x6b; 32];
@@ -50,6 +50,12 @@ pub async fn rekey_by(
     sealer.net.store(Transport::node_id(&*node), doc);
     let from = match proof {
         MoveProof::FromIndexed | MoveProof::ForgedFromIndexed => {
+            // The sealer proves the move from the document its own read
+            // indexes the vault at, which may trail what it or others wrote.
+            until("the sealer to read the vault indexed", || {
+                indexed(sealer, fleet_vault).is_some()
+            })
+            .await;
             Some(indexed(sealer, fleet_vault).expect("indexed").doc_id)
         }
         MoveProof::From(from) => Some(from.0),

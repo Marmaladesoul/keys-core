@@ -366,18 +366,22 @@ async fn a_vault_being_let_go_keeps_its_released_holding() {
     .await;
     // With b down, nobody says it holds a's release, which stays in flight.
     p.b.service.shutdown().await;
-    let before = net.hashes_by(p.fleet, p.da.author);
     let a = std::sync::Arc::new(p.a);
     let releasing = {
         let a = std::sync::Arc::clone(&a);
         let v = v.clone();
         tokio::spawn(async move { once_read(|| a.service.release_and_remove(v.clone())).await })
     };
-    // It goes over a's holding, in the same slot.
-    until("the release to be written", || {
-        net.hashes_by(p.fleet, p.da.author)
-            .iter()
-            .any(|h| !before.contains(h))
+    // The switch-off lands first, in a slot of its own, then the release
+    // over a's holding, in the holding's slot: a new entry of a's may be
+    // the switch-off alone, so wait for a to read its holding released.
+    until("a to read its holding released", || {
+        indexed(&a, fleet_vault).is_some_and(|vault| {
+            vault
+                .holdings
+                .iter()
+                .any(|(holder, holding)| *holder == p.da.id().0 && holding.released)
+        })
     })
     .await;
     let released = net.hashes_by(p.fleet, p.da.author);

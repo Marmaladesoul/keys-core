@@ -132,7 +132,8 @@ pub fn make_device(dir: &Path) -> Result<()> {
 
 /// Names the device's account to the service, making or joining it first
 /// as `setup` says, then adds a device if asked. Once a pairing has run,
-/// waits until the service's read of the fleet holds both devices.
+/// waits until the service's read of the fleet holds the device at the
+/// other end of each.
 pub async fn set_up(
     service: &SyncService,
     dir: &Path,
@@ -162,7 +163,11 @@ pub async fn set_up(
         links.extend(pair_sheet(service, dir, fresh, sheet, reach).await?);
     }
     if !links.is_empty() {
-        wait_for_pair(service, reach).await?;
+        let partners: Vec<Vec<u8>> = links
+            .iter()
+            .map(|verified| verified.link.peer_endpoint_id())
+            .collect();
+        wait_for_pair(service, reach, &partners).await?;
     }
     Ok(())
 }
@@ -437,12 +442,20 @@ fn side(fresh: Option<&str>) -> &'static str {
 
 /// Waits until the service's read of the fleet holds both paired devices,
 /// each with its name and what it says about itself: what each side wrote
-/// takes a moment to sync across.
-async fn wait_for_pair(service: &SyncService, reach: Reach) -> Result<()> {
+/// takes a moment to sync across. `partners`: the device at the other end
+/// of each pairing, by the endpoint it paired from (and enrolled under).
+/// Until the read holds it, the pairing stays open: a device joining an
+/// account that already had two finishes its side after it opens the
+/// bundle, and only then writes its own records.
+async fn wait_for_pair(service: &SyncService, reach: Reach, partners: &[Vec<u8>]) -> Result<()> {
     let deadline = tokio::time::Instant::now() + reach.wait();
     loop {
         let status = service.account_status();
-        if status.read.as_ref().is_some_and(paired) {
+        if status
+            .read
+            .as_ref()
+            .is_some_and(|read| paired(read, partners))
+        {
             println!("serve: account paired");
             return Ok(());
         }
@@ -456,15 +469,20 @@ async fn wait_for_pair(service: &SyncService, reach: Reach) -> Result<()> {
     }
 }
 
-/// Every device the fleet lists has said its name and what it is, and
-/// there are at least the two a pairing makes: a device paired into a
-/// larger account sees the others too.
-fn paired(read: &FleetReadResult) -> bool {
+/// Every device the fleet lists has said its name and what it is, there
+/// are at least the two a pairing makes (a device paired into a larger
+/// account sees the others too), and each of `partners` is among them.
+fn paired(read: &FleetReadResult, partners: &[Vec<u8>]) -> bool {
     read.devices.len() >= PAIRED_FLEET_DEVICES
         && read
             .devices
             .iter()
             .all(|d| d.name.is_some() && d.info.is_some())
+        && partners.iter().all(|partner| {
+            read.devices
+                .iter()
+                .any(|d| d.enrolment.endpoint_id == *partner)
+        })
 }
 
 /// The account's status as one greppable line: the phase, the devices the
