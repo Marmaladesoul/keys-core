@@ -140,6 +140,37 @@ pub fn origin(service_identifier: &str) -> Option<String> {
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
+/// A site as the AutoFill lookup matches it: its host and, when it has
+/// one, the registrable domain its subdomains share.
+pub(crate) struct Site {
+    /// Lower-cased, `www.` stripped. An IP literal is spelt as the
+    /// `url` crate's `host_str` spells it (IPv6 bracketed), which is
+    /// how the mirror's `url_host` column stores it.
+    pub(crate) host: String,
+    /// The PSL registrable domain. `None` for an IP literal, a
+    /// single-label host and a public suffix itself: those match their
+    /// own host exactly and nothing else, as [`credential_domain`]
+    /// registers them.
+    pub(crate) registrable: Option<String>,
+}
+
+/// The [`Site`] `s` names: a service identifier, or a stored URL that
+/// may lack a scheme. `None` when [`domain_candidates`] would find no
+/// host.
+pub(crate) fn site(s: &str) -> Option<Site> {
+    let parsed = parse_with_default_scheme(s)?;
+    match site_host(&parsed)? {
+        Host::Ip(_) => Some(Site {
+            host: parsed.host_str()?.to_owned(),
+            registrable: None,
+        }),
+        Host::Domain(host) => {
+            let registrable = registrable_domain(&host);
+            Some(Site { host, registrable })
+        }
+    }
+}
+
 /// A normalised service-identifier host. IP literals are kept apart
 /// because label-walking and public-suffix lookups are meaningless on
 /// them (and actively wrong under the PSL's wildcard rule).
@@ -158,6 +189,11 @@ fn site_host(parsed: &Url) -> Option<Host> {
     let host = match parsed.host()? {
         url::Host::Ipv4(ip) => return Some(Host::Ip(ip.to_string())),
         url::Host::Ipv6(ip) => return Some(Host::Ip(ip.to_string())),
+        // A non-special scheme (`ssh://10.0.1.1`) leaves the host
+        // opaque, so `url` reports an IPv4 literal as a domain.
+        url::Host::Domain(domain) if domain.parse::<std::net::Ipv4Addr>().is_ok() => {
+            return Some(Host::Ip(domain.to_owned()));
+        }
         url::Host::Domain(domain) => domain.to_lowercase(),
     };
     let host = host.strip_prefix("www.").unwrap_or(&host);
@@ -319,6 +355,12 @@ mod tests {
         );
         assert_eq!(domain_candidates("10.0.0.1"), vec!["10.0.0.1"]);
         assert_eq!(domain_candidates("https://[::1]:8443/"), vec!["::1"]);
+        // Opaque host under a non-special scheme: still one IP.
+        assert_eq!(domain_candidates("ssh://10.0.1.1"), vec!["10.0.1.1"]);
+        assert_eq!(
+            credential_domain("ssh://10.0.1.1").as_deref(),
+            Some("10.0.1.1")
+        );
     }
 
     /// `url` parses these, but no site has an empty label; a suffix
