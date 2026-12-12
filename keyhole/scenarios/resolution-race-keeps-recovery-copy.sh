@@ -47,7 +47,7 @@ setup_race() {
     "$KEYHOLE" --at 2000000 update-entry "$A" "$UUID" --username a1 >/dev/null
     "$KEYHOLE" --at 2000000 update-entry "$B" "$UUID" --username b1 >/dev/null
     "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
-    "$KEYHOLE" list-conflicts "$B" | grep -q "$UUID" || fail "B did not park the clash"
+    "$KEYHOLE" list-conflicts "$B" | grep "$UUID" >/dev/null || fail "B did not park the clash"
 
     "$KEYHOLE" --at 3000000 update-entry "$A" "$UUID" --username a2 >/dev/null
     "$KEYHOLE" --at 4000000 resolve "$B" --entry "$UUID" --choose local >/dev/null
