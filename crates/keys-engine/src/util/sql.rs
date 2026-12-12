@@ -51,7 +51,9 @@ pub(crate) fn dt_to_ms(dt: Option<DateTime<Utc>>) -> i64 {
 }
 
 /// `ms` (since the Unix epoch) moved into the range a KDBX file can hold,
-/// `0001-01-01T00:00:00Z..=9999-12-31T23:59:59.999Z`.
+/// `0001-01-01T00:00:00Z..=9999-12-31T23:59:59Z`. The top is the last
+/// whole second, not the last millisecond, so a clamped value reads the
+/// same from the mirror as from the file (which holds whole seconds).
 ///
 /// keepass-core refuses to encode a timestamp outside that range (there
 /// is no form of it that reads back), and clamps any it decodes into it.
@@ -64,7 +66,7 @@ pub(crate) fn dt_to_ms(dt: Option<DateTime<Utc>>) -> i64 {
 pub(crate) fn clamp_ms_to_kdbx_range(ms: i64) -> i64 {
     ms.clamp(
         KDBX_TIMESTAMP_MIN_UNIX_SECS * MS_PER_SECOND,
-        (KDBX_TIMESTAMP_MAX_UNIX_SECS + 1) * MS_PER_SECOND - 1,
+        KDBX_TIMESTAMP_MAX_UNIX_SECS * MS_PER_SECOND,
     )
 }
 
@@ -149,7 +151,7 @@ mod tests {
     #[test]
     fn clamp_ms_to_kdbx_range_holds_the_bounds_and_moves_values_past_them() {
         let min = -62_135_596_800_000; // 0001-01-01T00:00:00.000Z
-        let max = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+        let max = 253_402_300_799_000; // 9999-12-31T23:59:59Z
         for (ms, expected) in [
             (0, 0),
             (min, min),
