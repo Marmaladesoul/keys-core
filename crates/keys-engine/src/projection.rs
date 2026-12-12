@@ -205,6 +205,13 @@ pub(crate) fn project(
     }
 
     attach_entries_to_tree(&mut root, &mut entries_by_group);
+    // Every group is in the tree (`build_group_tree` checked), so an entry
+    // left over names a group that has no row.
+    if let Some(stray) = entries_by_group.keys().next() {
+        return Err(EngineError::Projection(ProjectionError::SchemaInvariant(
+            format!("entries in group {stray}, which has no row"),
+        )));
+    }
 
     let mut vault = Vault::empty(root.id);
     vault.root = root;
@@ -338,6 +345,14 @@ fn build_group_tree(rows: Vec<GroupRow>) -> Result<(Group, Option<GroupId>), Eng
     })?;
 
     let root = build_subtree(root_uuid, &mut by_uuid, &children_of)?;
+    // `build_subtree` consumes every row it reaches; any left over are cut
+    // off from the root (a detached loop), and a projection without them
+    // would save a vault that silently lacks them.
+    if let Some(stray) = by_uuid.keys().next() {
+        return Err(EngineError::Projection(ProjectionError::SchemaInvariant(
+            format!("group {stray} is unreachable from the root"),
+        )));
+    }
     Ok((root, recycle_bin_uuid.map(GroupId)))
 }
 

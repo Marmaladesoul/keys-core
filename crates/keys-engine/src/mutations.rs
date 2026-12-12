@@ -2519,14 +2519,17 @@ pub(crate) fn update_group(
 /// Read paths that need to surface "is this row in the bin?" should
 /// walk ancestors or consult the entry's `is_recycled` column for
 /// entries moved into the bin directly.
+///
+/// A recycle is a move into the bin, under [`move_group`]'s rules: the bin
+/// itself, the root, and any group that contains the bin are refused with
+/// [`EngineError::CycleDetected`], and the move is stamped.
 pub(crate) fn recycle_group(
     conn: &mut Connection,
     uuid: Uuid,
     now: i64,
 ) -> Result<(), EngineError> {
-    let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
-    if !group_exists(&tx, &uuid_str)? {
+    if !group_exists(&tx, &uuid.to_string())? {
         return Err(EngineError::NotFound { entity: "group" });
     }
     let Some(bin) = recycle_bin_uuid(&tx)? else {
@@ -2534,14 +2537,9 @@ pub(crate) fn recycle_group(
             entity: "recycle_bin",
         });
     };
-    if bin == uuid_str {
-        // Refuse to recycle the bin itself.
-        return Err(EngineError::CycleDetected);
-    }
-    tx.execute(
-        "UPDATE \"group\" SET parent_uuid = ?1, modified_at = ?2 WHERE uuid = ?3",
-        params![bin, now, uuid_str],
-    )?;
+    let bin = Uuid::parse_str(&bin)
+        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
+    reparent_group(&tx, uuid, bin, now)?;
     tx.commit()?;
     Ok(())
 }
@@ -2732,13 +2730,28 @@ pub(crate) fn move_group(
     new_parent_uuid: Uuid,
     now: i64,
 ) -> Result<MoveGroupOutcome, EngineError> {
+    let tx = conn.transaction()?;
+    let outcome = reparent_group(&tx, uuid, new_parent_uuid, now)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Move group `uuid` under `new_parent_uuid`, at the end of its children,
+/// stamping the move. Refuses ([`EngineError::CycleDetected`]) a move under
+/// itself or a descendant, and any move of the root. The body shared by
+/// [`move_group`] and [`recycle_group`]; the caller owns the transaction.
+fn reparent_group(
+    tx: &Connection,
+    uuid: Uuid,
+    new_parent_uuid: Uuid,
+    now: i64,
+) -> Result<MoveGroupOutcome, EngineError> {
     let uuid_str = uuid.to_string();
     let new_parent_str = new_parent_uuid.to_string();
 
     if uuid_str == new_parent_str {
         return Err(EngineError::CycleDetected);
     }
-    let tx = conn.transaction()?;
     let previous_parent_str: Option<String> = match tx
         .query_row(
             "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
@@ -2750,19 +2763,16 @@ pub(crate) fn move_group(
         Some(p) => p,
         None => return Err(EngineError::NotFound { entity: "group" }),
     };
-    if !group_exists(&tx, &new_parent_str)? {
+    if !group_exists(tx, &new_parent_str)? {
         return Err(EngineError::NotFound { entity: "group" });
     }
-    let from_parent = match previous_parent_str {
-        Some(s) => Uuid::parse_str(&s).map_err(|e| {
-            EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-        })?,
-        // Root has no parent — we still need a sentinel. Use the
-        // moved group's own uuid; callers shouldn't be moving the root
-        // anyway, so this branch is degenerate. The cycle check below
-        // will also catch the self-move.
-        None => uuid,
+    // The root has no parent, and every group descends from it: moving it
+    // anywhere would be a cycle.
+    let Some(previous_parent_str) = previous_parent_str else {
+        return Err(EngineError::CycleDetected);
     };
+    let from_parent = Uuid::parse_str(&previous_parent_str)
+        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
 
     // Walk up from new_parent; if we hit `uuid`, it's a cycle.
     let mut cursor: Option<String> = Some(new_parent_str.clone());
@@ -2798,7 +2808,6 @@ pub(crate) fn move_group(
          WHERE uuid = ?4",
         params![new_parent_str, next_sort_order, now, uuid_str],
     )?;
-    tx.commit()?;
     Ok(MoveGroupOutcome {
         from_parent,
         to_parent: new_parent_uuid,

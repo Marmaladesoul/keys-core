@@ -1488,3 +1488,77 @@ fn mutation_perf_877_creates() {
         "per-create > 10ms (got {per:?})"
     );
 }
+
+// ── tree integrity ─────────────────────────────────────────────────────
+
+fn plain_group(name: &str) -> NewGroupFields {
+    NewGroupFields {
+        name: name.into(),
+        notes: String::new(),
+        icon: IconRef::Builtin(0),
+    }
+}
+
+/// A group row the root can't reach (a detached two-group loop, the shape an
+/// unchecked group move used to leave) makes projection refuse, so a save
+/// can't write a vault that silently lacks that subtree.
+#[test]
+fn projection_refuses_rows_unreachable_from_the_root() {
+    let (mut engine, root, dir) = engine_with_empty_vault();
+    let a = engine.create_group(root, plain_group("A")).expect("a");
+    let b = engine.create_group(a, plain_group("B")).expect("b");
+    engine
+        .create_entry(b, new_entry("Inside", "pw"))
+        .expect("entry");
+    engine.project_to_vault().expect("a sound tree projects");
+
+    let path = dir.path().join("keys.db");
+    engine.close().expect("close");
+    let raw = raw_open(&path);
+    raw.execute(
+        "UPDATE \"group\" SET parent_uuid = ?1 WHERE uuid = ?2",
+        params![b.to_string(), a.to_string()],
+    )
+    .expect("detach A and B into a loop");
+    drop(raw);
+
+    let engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("reopen");
+    let err = engine.project_to_vault().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            keys_engine::EngineError::Projection(keys_engine::ProjectionError::SchemaInvariant(_))
+        ),
+        "{err:?}"
+    );
+}
+
+/// A peer copy that gives a nested group the root's UUID is refused whole,
+/// before it can re-parent the root.
+#[test]
+fn ingest_peer_refuses_a_repeated_group_uuid() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    let a = engine.create_group(root, plain_group("A")).expect("a");
+    let local = engine.project_to_vault().expect("project");
+    let mut peer = local.clone();
+    let nested = peer
+        .root
+        .groups
+        .iter_mut()
+        .find(|g| g.id.0 == a)
+        .expect("A in the peer");
+    nested.id = peer.root.id;
+
+    let err = engine.ingest_peer("peer", &peer).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            keys_engine::EngineError::Ingest(keys_engine::IngestError::DuplicateGroupId(u))
+                if u == root
+        ),
+        "{err:?}"
+    );
+    let tree = engine.group_tree().expect("tree");
+    let a_node = tree.iter().find(|n| n.uuid == a).expect("A");
+    assert_eq!(a_node.parent_uuid, Some(root), "the tree is untouched");
+}

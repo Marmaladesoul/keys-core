@@ -22,11 +22,15 @@ path = "src/main.rs"
 # alongside its staticlib/cdylib, so it links as a normal Rust dep.
 keys-ffi = { path = "../crates/keys-ffi", features = ["pairing-test-clock", "pairing-test-transport"] }
 
-# Only for the adversarial `forge-kdf` verb, which edits a KDBX header's
+# Only for the adversarial `forge-kdf` and `forge-tree` verbs, which edit a KDBX header's
 # bytes directly — a hostile file, not a client capability, so it can't go
 # through the seam. Same git source as keys-engine's, so it resolves to the
 # same locked revision.
 keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core" }
+# `forge-tree` edits a vault's group ids and stamps; the same versions
+# keys-engine already locks.
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+uuid = "1"
 # Only for the adversarial `backup-forge-writer` verb, which seals a backup
 # its record doesn't vouch for: a hostile file, not a client capability, so
 # it can't go through the seam. The feature adds one function no FFI export

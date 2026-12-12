@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::PersistenceState;
 use crate::conflict_rows;
-use crate::error::{EngineError, IngestError};
+use crate::error::{EngineError, IngestError, ProjectionError};
 use crate::fingerprint;
 use crate::history_snapshot::HistorySnapshotIo;
 use crate::meta;
@@ -251,6 +251,7 @@ fn replace_vault(
     vault: &Vault,
     source: Source<'_>,
 ) -> Result<Replaced, EngineError> {
+    refuse_repeated_group_ids(&vault.root)?;
     let session_key = protector
         .acquire_session_key()
         .map_err(|e| EngineError::Ingest(IngestError::SessionKey(e.to_string())))?;
@@ -260,7 +261,12 @@ fn replace_vault(
         return Ok(Replaced::Refused(state));
     }
 
-    let recycle_bin_uuid = vault.meta.recycle_bin_uuid;
+    // The root can't be the bin (see `keep_local_bin_over_root`): a file
+    // naming it has no bin until one is made.
+    let recycle_bin_uuid = vault
+        .meta
+        .recycle_bin_uuid
+        .filter(|&bin| bin != vault.root.id);
     let recycle_bin_enabled = vault.meta.recycle_bin_enabled;
 
     clear_vault_tables(&tx)?;
@@ -845,6 +851,7 @@ pub(crate) fn ingest_peer(
     peer: &Vault,
     now: DateTime<Utc>,
 ) -> Result<IngestPeerOutcome, EngineError> {
+    refuse_repeated_group_ids(&peer.root)?;
     // One session-key fetch per call — same discipline as `ingest`.
     let session_key = protector
         .acquire_session_key()
@@ -865,6 +872,7 @@ pub(crate) fn ingest_peer(
     // same way.
     let mut merged_meta = local.meta.clone();
     merge_meta_scalars(&mut merged_meta, &peer.meta);
+    keep_local_bin_over_root(&mut merged_meta, &local.meta, local.root.id);
     let history_fold = HistoryFoldContext {
         session_key: &session_key,
         max_items: merged_meta.history_max_items,
@@ -1284,6 +1292,36 @@ fn reconcile_peer_meta(
         _ => meta::clear_recycle_bin_group(tx)?,
     }
     Ok(())
+}
+
+/// Refuse a vault whose group tree gives two groups the same UUID. Group
+/// UUIDs key the mirror's tree: a repeat collides on insert, and in a peer
+/// copy a nested group carrying the root's UUID would merge as a move of the
+/// local root under its own descendant.
+fn refuse_repeated_group_ids(root: &Group) -> Result<(), EngineError> {
+    let mut seen = HashSet::new();
+    let mut pending = vec![root];
+    while let Some(group) = pending.pop() {
+        if !seen.insert(group.id.0) {
+            return Err(EngineError::Ingest(IngestError::DuplicateGroupId(
+                group.id.0,
+            )));
+        }
+        pending.extend(&group.groups);
+    }
+    Ok(())
+}
+
+/// The bin can't be the root: that would put the whole vault in the bin, out
+/// of search and auto-fill, and the next "Empty Recycle Bin" would delete
+/// everything. When the merged bin facet names the root (a peer's winning
+/// pointer), keep the local facet whole, as if the peer had never changed it.
+fn keep_local_bin_over_root(merged: &mut Meta, local: &Meta, root: GroupId) {
+    if merged.recycle_bin_uuid == Some(root) {
+        merged.recycle_bin_enabled = local.recycle_bin_enabled;
+        merged.recycle_bin_uuid = local.recycle_bin_uuid;
+        merged.recycle_bin_changed = local.recycle_bin_changed;
+    }
 }
 
 /// True if a group row with `uuid` exists in the mirror.
@@ -1797,15 +1835,18 @@ fn reconcile_group_location(
 /// keeps its `location_changed` (the winning stamp), so its row stays
 /// byte-identical across replicas.
 ///
-/// Bounded by the group count (each iteration breaks one cycle by removing
-/// an edge); groups are few, so the repeated scan is cheap.
+/// Bounded by the group count: each pass breaks one cycle by re-rooting a
+/// member, so a pass count beyond it means the parent map isn't the tree this
+/// assumes (the root itself under a group), and the merge is refused rather
+/// than spin. Groups are few, so the repeated scan is cheap.
 fn break_group_cycles(
     tx: &Connection,
     root_uuid: Uuid,
     outcome: &mut IngestPeerOutcome,
 ) -> Result<(), EngineError> {
     let root_str = root_uuid.to_string();
-    loop {
+    let group_count: i64 = tx.query_row("SELECT COUNT(*) FROM \"group\"", [], |r| r.get(0))?;
+    for _ in 0..=group_count {
         // Load the parent map (non-root groups only).
         let parent_of: HashMap<String, String> = {
             let mut stmt = tx
@@ -1840,6 +1881,9 @@ fn break_group_cycles(
             outcome.groups_moved.push(u);
         }
     }
+    Err(EngineError::Projection(ProjectionError::SchemaInvariant(
+        "group cycles outlast the group count: the root has a parent".into(),
+    )))
 }
 
 /// Return the members of one cycle in `parent_of` (uuid → parent uuid), or
