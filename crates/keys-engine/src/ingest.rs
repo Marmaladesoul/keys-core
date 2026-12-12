@@ -2761,7 +2761,7 @@ mod ingest_peer_tests {
     use crate::conflict_rows;
     use crate::migrations;
     use keepass_core::model::{
-        CustomField, DeletedObject, Entry, EntryId, GroupId, Timestamps, Vault,
+        Attachment, Binary, CustomField, DeletedObject, Entry, EntryId, GroupId, Timestamps, Vault,
     };
     use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
     use keepass_merge::{ConflictKind, ConflictResolution, add_conflict_resolution};
@@ -3729,11 +3729,11 @@ mod ingest_peer_tests {
     #[test]
     fn folded_history_is_trimmed_to_the_converged_cap_with_tombstones() {
         // Each side holds a snapshot the other lacks; the union (3) exceeds the
-        // peer's cap of 2, which wins the min-of-caps meta merge. The oldest is
-        // trimmed AND tombstoned, so the next pull can't fold it back in.
+        // cap of 2 both sides hold. The oldest is trimmed AND tombstoned, so
+        // the next pull can't fold it back in.
         let id = Uuid::new_v4();
         let s1 = snap(id, "T", "s1", 1000);
-        let local = vault_of(vec![live(
+        let mut local = vault_of(vec![live(
             id,
             "T",
             "p",
@@ -3747,6 +3747,7 @@ mod ingest_peer_tests {
             4000,
             vec![s1, snap(id, "T", "s3", 3000)],
         )]);
+        local.meta.history_max_items = 2;
         peer.meta.history_max_items = 2;
         let (conn, outcome) = run(&local, "peerB", &peer);
         assert_eq!(outcome.history_pruned, vec![id]);
@@ -3754,6 +3755,58 @@ mod ingest_peer_tests {
         assert!(
             has_history_tombstone_row(&conn, id),
             "the trimmed snapshot must leave a quota_trim tombstone"
+        );
+    }
+
+    #[test]
+    fn a_peer_history_cap_of_zero_does_not_trim_local_history() {
+        // Another client wrote "no history" (both caps 0) into the peer copy.
+        // The merged cap is the more generous one, so the fold keeps every
+        // snapshot and trims (and tombstones) nothing.
+        let id = Uuid::new_v4();
+        let history = vec![snap(id, "T", "s1", 1000), snap(id, "T", "s2", 2000)];
+        let local = vault_of(vec![live(id, "T", "p", 4000, history.clone())]);
+        let mut peer = vault_of(vec![live(id, "T", "p", 4000, history)]);
+        peer.meta.history_max_items = 0;
+        peer.meta.history_max_size = 0;
+        let (conn, outcome) = run(&local, "peerB", &peer);
+        assert!(
+            outcome.history_pruned.is_empty(),
+            "got {:?}",
+            outcome.history_pruned
+        );
+        assert_eq!(history_rows(&conn, id), 2);
+        assert!(!has_history_tombstone_row(&conn, id));
+    }
+
+    #[test]
+    fn a_peer_history_ref_that_addresses_nothing_does_not_pick_up_a_local_attachment() {
+        // The peer's history record names binary 0, but the peer's pool is
+        // empty. Folded unrebound, that ref would address the local pool's
+        // binary 0: another entry's attachment, stored against this history.
+        let id = Uuid::new_v4();
+        let mut other = snap(Uuid::new_v4(), "Other", "o", 1000);
+        other.attachments = vec![Attachment::new("secret.txt", 0)];
+        let mut local = vault_of(vec![live(id, "T", "p", 4000, vec![]), other]);
+        local.binaries = vec![Binary::new(b"LOCAL-SECRET".to_vec(), false)];
+
+        let mut dangling = snap(id, "T", "s1", 2000);
+        dangling.attachments = vec![Attachment::new("draft.txt", 0)];
+        let peer = vault_of(vec![live(id, "T", "p", 4000, vec![dangling])]);
+        let (conn, _) = run(&local, "peerB", &peer);
+
+        let json: String = conn
+            .query_row(
+                "SELECT snapshot_json FROM entry_history WHERE entry_uuid = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .expect("the peer's snapshot was folded in");
+        let snapshot: serde_json::Value = serde_json::from_str(&json).expect("snapshot json");
+        assert_eq!(
+            snapshot["attachments"],
+            serde_json::json!([]),
+            "got {snapshot}"
         );
     }
 
