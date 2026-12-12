@@ -1039,15 +1039,19 @@ async fn a_member_offline_until_the_old_document_is_let_go_takes_up_the_rekey() 
     );
 }
 
-/// Whether `peer` reads `count` seals for itself at `fleet_vault`'s
-/// current epoch.
+/// Whether `peer` reads `count` seals for itself at the re-key's epoch
+/// ([`NEW_EPOCH`]) of `fleet_vault`. The epoch is checked too: until the
+/// re-key reaches `peer`, its read still holds the vault at the epoch it
+/// was indexed at, where each member already has its seal, so a count
+/// alone would be met before the move or its seals have been read.
 fn sealed_to(peer: &Peer, fleet_vault: FleetVaultId, count: usize) -> bool {
     indexed(peer, fleet_vault).is_some_and(|vault| {
-        vault
-            .members
-            .iter()
-            .find(|member| member.device_id == peer.device.id().0)
-            .is_some_and(|member| member.sealed.len() == count)
+        vault.epoch == NEW_EPOCH
+            && vault
+                .members
+                .iter()
+                .find(|member| member.device_id == peer.device.id().0)
+                .is_some_and(|member| member.sealed.len() == count)
     })
 }
 
