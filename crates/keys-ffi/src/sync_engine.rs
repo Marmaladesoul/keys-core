@@ -188,11 +188,8 @@ impl VaultEngine for SyncVaultEngine {
         copy: &Path,
         key: &VaultKey,
     ) -> Result<IngestOutcome, IngestError> {
-        let composite = crate::keyfile::composite_for_engine(
-            &key.password,
-            key.keyfile.as_ref().map(|k| k.as_slice()),
-        )
-        .map_err(|_| IngestError::Failed(failure::KEY_UNUSABLE))?;
+        let composite = crate::keyfile::composite_for_engine(&key.password, key.keyfile.as_ref())
+            .map_err(|_| IngestError::Failed(failure::KEY_UNUSABLE))?;
         let owner = owner_id(owner);
         let merged = self
             .engine

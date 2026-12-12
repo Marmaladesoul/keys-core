@@ -25,6 +25,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::engine_error::EngineError;
 use crate::error::VaultError;
+use crate::keyfile::KeyfileBytes;
 use crate::protector::{VaultFieldProtector, bridge as bridge_protector};
 
 /// Create a fresh, empty KDBX4 vault file at `path`, keyed by `password`
@@ -87,6 +88,7 @@ pub async fn create_vault(
     field_protector: Option<Arc<dyn VaultFieldProtector>>,
     temp_dir: Option<String>,
 ) -> Result<(), EngineError> {
+    let keyfile = keyfile.map(KeyfileBytes::new);
     tokio::task::spawn_blocking(move || {
         mint_kdbx_file(
             path,
@@ -138,6 +140,7 @@ pub async fn create_vault_deterministic(
     uuid_seed: u64,
     clock_ms: i64,
 ) -> Result<(), EngineError> {
+    let keyfile = keyfile.map(KeyfileBytes::new);
     tokio::task::spawn_blocking(move || {
         mint_kdbx_file(
             path,
@@ -182,7 +185,7 @@ pub(crate) fn vault_err_to_engine_err(e: VaultError) -> EngineError {
 pub(crate) fn mint_kdbx_file(
     path: String,
     password: String,
-    keyfile: Option<Vec<u8>>,
+    keyfile: Option<KeyfileBytes>,
     database_name: String,
     field_protector: Option<Arc<dyn VaultFieldProtector>>,
     temp_dir: Option<String>,
@@ -193,11 +196,9 @@ pub(crate) fn mint_kdbx_file(
     // Password-only or password-plus-keyfile composite, per the standard
     // interoperable KDBX construction. A malformed keyfile fails closed
     // (no weak password-only vault is written in its place).
-    let composite = crate::keyfile::composite_from_factors(
-        secret.expose_secret().as_bytes(),
-        keyfile.as_deref(),
-    )
-    .map_err(|_| VaultError::WrongKey)?;
+    let composite =
+        crate::keyfile::composite_from_factors(secret.expose_secret().as_bytes(), keyfile.as_ref())
+            .map_err(|_| VaultError::WrongKey)?;
     let bridged = bridge_protector(field_protector);
 
     // Build the unlocked vault, derive the transformed key against the
