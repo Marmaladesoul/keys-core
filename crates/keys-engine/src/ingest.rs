@@ -1083,8 +1083,18 @@ pub(crate) fn ingest_peer(
                     // since → keep our value and leave the badge clear; the peer
                     // adopts our synced resolution record on its pull. Re-holding
                     // here would re-badge a conflict we already settled (the bug
-                    // that made resolve-on-one fail to clear-on-all). Local
-                    // unchanged → no save.
+                    // that made resolve-on-one fail to clear-on-all). The live
+                    // entry stays as it is. The peer's value can be one our
+                    // resolution never saw (an edit made after we parked), and
+                    // it loses here, so it is kept as a history record.
+                    if let Some(dropped) = live_snapshot_unless_recorded(
+                        (peer_entry, &peer.binaries),
+                        (local_entry, &local.binaries),
+                    ) {
+                        let mut record = peer_entry.clone();
+                        record.history = vec![dropped];
+                        history_base = HistoryBase::LocalKept(Box::new(record));
+                    }
                 } else if peer_resolved_at.is_some() && !local_supersedes_peer {
                     // The peer resolved this entry and we haven't (and our copy
                     // isn't a newer edit) → adopt the peer's chosen value:
@@ -1099,8 +1109,16 @@ pub(crate) fn ingest_peer(
                     )?;
                     // The live entry — history included — now holds the peer's
                     // copy, so the history pass must fold from the PEER's
-                    // history, not our stale local one.
-                    history_base = HistoryBase::Peer;
+                    // history, not our stale local one. Our live version can be
+                    // an edit the resolver never saw, and the adoption
+                    // overwrites it, so it rides into that fold as a history
+                    // record.
+                    let mut overwritten = Entry::clone(local_entry);
+                    overwritten.history.extend(live_snapshot_unless_recorded(
+                        (local_entry, &local.binaries),
+                        (peer_entry, &peer.binaries),
+                    ));
+                    history_base = HistoryBase::Peer(Box::new(overwritten));
                     outcome.auto_merged.push(uuid);
                 } else {
                     // Genuine unresolved conflict (or our edit superseded the
@@ -1201,11 +1219,17 @@ pub(crate) fn ingest_peer(
                 (merged.as_ref(), &local.binaries, &mut local_pool),
                 (peer_entry, &peer.binaries),
             )?,
-            HistoryBase::Peer => fold_entry_history_into_mirror(
+            HistoryBase::Peer(overwritten) => fold_entry_history_into_mirror(
                 &tx,
                 &history_fold,
                 (peer_entry, &peer.binaries, &mut peer_pool),
-                (local_entry, &local.binaries),
+                (overwritten.as_ref(), &local.binaries),
+            )?,
+            HistoryBase::LocalKept(dropped) => fold_entry_history_into_mirror(
+                &tx,
+                &history_fold,
+                (local_entry, &local.binaries, &mut local_pool),
+                (dropped.as_ref(), &peer.binaries),
             )?,
         };
         if history_changed {
@@ -2122,8 +2146,15 @@ enum HistoryBase {
     /// new version, local's pre-merge snapshot).
     AutoMerged(Box<Entry>),
     /// The conflict adopt-peer arm rebuilt the entry from the peer's copy:
-    /// the peer's history.
-    Peer,
+    /// the peer's history, folded with this entry: local, its history plus
+    /// the live version the adoption overwrote (unless already recorded).
+    Peer(Box<Entry>),
+    /// Our own conflict resolution held over the peer's value: local's
+    /// history, folded with this entry: the peer's dropped live version as
+    /// its only history record, carrying the peer's history tombstones. The
+    /// peer's other history stays out until the replicas agree, as for a held
+    /// conflict.
+    LocalKept(Box<Entry>),
 }
 
 /// What every history fold in one [`ingest_peer`] pass shares: the session key
@@ -2181,31 +2212,47 @@ fn with_advanced_mtime(mut merged: Entry, moves_local: bool, local: &Entry, peer
 /// Skipped when the merge doesn't move local to a new version (`moves_local`:
 /// no field or tag change, see [`same_version`], and no adopted attachment
 /// change — those ride beside `merged`, which keeps local's attachments) —
-/// and when either side's history already holds local's
-/// version under another mtime (e.g. local only changed the icon since the
-/// peer snapshotted it): the fold dedups by `(second, content)`, so that
-/// would land as a second copy of the same version. The fold drops the
-/// snapshot if a tombstone covers it.
+/// and when either side's history already holds local's version (e.g. local
+/// only changed the icon since the peer snapshotted it; see
+/// [`live_snapshot_unless_recorded`]). The fold drops the snapshot if a
+/// tombstone covers it.
 fn with_pre_merge_snapshot(
     mut merged: Entry,
     moves_local: bool,
     (local, local_binaries): (&Entry, &[Binary]),
     (peer, peer_binaries): (&Entry, &[Binary]),
 ) -> Entry {
-    let already_recorded = local
-        .history
-        .iter()
-        .any(|h| same_content((h, local_binaries), (local, local_binaries)))
-        || peer
-            .history
-            .iter()
-            .any(|h| same_content((h, peer_binaries), (local, local_binaries)));
-    if moves_local && !already_recorded {
-        let mut snapshot = local.clone();
-        snapshot.history.clear();
-        merged.history.push(snapshot);
+    if moves_local {
+        merged.history.extend(live_snapshot_unless_recorded(
+            (local, local_binaries),
+            (peer, peer_binaries),
+        ));
     }
     merged
+}
+
+/// `losing`'s live version as a history snapshot (its own history stripped:
+/// KDBX never nests history), for a reconcile that replaces or drops that
+/// version. `None` when either side's history already holds it, perhaps
+/// under another mtime: the fold dedups by `(second, content)`, so that
+/// would land as a second copy of the same version.
+fn live_snapshot_unless_recorded(
+    (losing, losing_binaries): (&Entry, &[Binary]),
+    (other, other_binaries): (&Entry, &[Binary]),
+) -> Option<Entry> {
+    let recorded = losing
+        .history
+        .iter()
+        .any(|h| same_content((h, losing_binaries), (losing, losing_binaries)))
+        || other
+            .history
+            .iter()
+            .any(|h| same_content((h, other_binaries), (losing, losing_binaries)));
+    (!recorded).then(|| {
+        let mut snapshot = losing.clone();
+        snapshot.history.clear();
+        snapshot
+    })
 }
 
 /// Are `a` and `b` the same *version* in what a history record's identity
@@ -3325,6 +3372,11 @@ mod ingest_peer_tests {
             "T-THEIRS",
             "local advanced to the peer's resolved value"
         );
+        assert_eq!(
+            history_rows(&conn, id),
+            2,
+            "the overwritten T-MINE is kept beside the shared base snapshot"
+        );
     }
 
     #[test]
@@ -3354,6 +3406,11 @@ mod ingest_peer_tests {
             local_title(&conn, id),
             "T-MINE",
             "local keeps its chosen value"
+        );
+        assert_eq!(
+            history_rows(&conn, id),
+            2,
+            "the dropped T-THEIRS is kept beside the shared base snapshot"
         );
     }
 

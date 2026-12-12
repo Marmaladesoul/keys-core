@@ -91,9 +91,10 @@ case " $ha " in
     *" bx "*) : ;;
     *) echo "FAIL: adopt-peer history clobbered — B's 'bx' snapshot lost on A (got [$ha]); reconcile based on stale local history?"; exit 1 ;;
 esac
-# B's resolve snapshotted A's parked value (afin) into history, so the adopted
-# set is {afin, bx, h0, h2} with h1 scrubbed.
-[ "$ha" = "afin bx h0 h2" ] || { echo "FAIL: A's history after adoption is not {afin,bx,h0,h2} (got [$ha])"; exit 1; }
+# B's resolve snapshotted A's parked value (afin) into history, and the
+# adoption keeps A's own overwritten live value (a2, which B never saw) as a
+# record, so the adopted set is {a2, afin, bx, h0, h2} with h1 scrubbed.
+[ "$ha" = "a2 afin bx h0 h2" ] || { echo "FAIL: A's history after adoption is not {a2,afin,bx,h0,h2} (got [$ha])"; exit 1; }
 
 # Converge: B adopts nothing new, both agree on the surviving history set.
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
