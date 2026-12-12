@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::error::{EngineError, ProjectionError};
 use crate::kdf_cost::KdfCost;
+use crate::util::sql::clamp_ms_to_kdbx_range;
 
 // ─────────────────────── setting keys ───────────────────────
 
@@ -923,8 +924,11 @@ fn get_optional_timestamp(
     Ok(get_i64(conn, key)?.and_then(ms_to_dt))
 }
 
+/// Mirror millis → `DateTime`, clamped into the range a KDBX file can hold
+/// ([`clamp_ms_to_kdbx_range`]) so the projected meta always saves.
 fn ms_to_dt(ms: i64) -> Option<DateTime<Utc>> {
-    Utc.timestamp_millis_opt(ms).single()
+    Utc.timestamp_millis_opt(clamp_ms_to_kdbx_range(ms))
+        .single()
 }
 
 const MP_TITLE: u8 = 0b0000_0001;
@@ -1001,6 +1005,17 @@ fn deserialise_unknown_xml(json: &str) -> Result<Vec<UnknownElement>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As `projection::ms_to_dt`: a meta time outside KDBX's range projects
+    /// to the range's nearest end.
+    #[test]
+    fn ms_to_dt_projects_out_of_range_times_to_the_kdbx_bounds() {
+        use keepass_core::model::is_in_kdbx_range;
+        for ms in [i64::MIN, -62_135_596_800_001, 253_402_300_800_000, i64::MAX] {
+            let dt = ms_to_dt(ms).expect("every ms projects");
+            assert!(is_in_kdbx_range(dt), "{ms} projected to {dt}");
+        }
+    }
 
     #[test]
     fn memory_protection_round_trips() {
