@@ -252,6 +252,8 @@ impl Engine {
     ///
     /// - [`EngineError::NotFound`] (`entity = "group"`) if `group_uuid`
     ///   is Some but no matching group row exists.
+    /// - [`EngineError::CycleDetected`] if `group_uuid` is the root group:
+    ///   the root can't be the bin.
     /// - [`EngineError::Sqlite`] on write failure.
     pub fn set_recycle_bin(
         &mut self,

@@ -254,6 +254,10 @@ enum Command {
         /// its contents (tombstoned, propagates to peers).
         #[arg(long)]
         delete_bin_contents: bool,
+        /// With `on`: designate this existing group (a UUID from
+        /// `list-groups`) as the bin, instead of making one.
+        #[arg(long)]
+        group: Option<String>,
     },
     /// Permanently purge the recycle bin's contents — hard-delete every
     /// entry and subgroup sitting in the bin (each tombstoned, so the
@@ -691,6 +695,25 @@ enum Command {
         /// AES-KDF rounds (AES-KDF vaults only).
         #[arg(long)]
         aes_rounds: Option<u64>,
+    },
+    /// Write a copy of a vault whose group tree or recycle-bin pointer is
+    /// damaged the way a hostile or broken replica's could be, for a
+    /// scenario to offer as a peer copy or open as a vault file. Not a
+    /// client capability, so it bypasses the seam and edits the vault with
+    /// keepass-core directly. Each damage is stamped at the global `--at`
+    /// (or now), so a scenario can make it the newest change.
+    ForgeTree {
+        /// Path to the .kdbx vault to copy.
+        vault: PathBuf,
+        /// Where to write the forged copy.
+        out: PathBuf,
+        /// Point the recycle bin at the root group.
+        #[arg(long)]
+        bin_at_root: bool,
+        /// Give this group (a UUID from `list-groups`) the root group's
+        /// UUID, as a moved group.
+        #[arg(long)]
+        root_uuid_on: Option<String>,
     },
     /// Print the hex SHA-256 digest of the vault's user-visible
     /// content (fields, locations, icons, group tree, recycle-bin
@@ -2054,14 +2077,19 @@ async fn main() -> Result<()> {
             vault,
             state,
             delete_bin_contents,
+            group,
         } => {
             anyhow::ensure!(
                 !(state == "on" && delete_bin_contents),
                 "--delete-bin-contents only applies with `off`"
             );
+            anyhow::ensure!(
+                state == "on" || group.is_none(),
+                "--group only applies with `on`"
+            );
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.set_bin(state == "on", delete_bin_contents)?;
+            session.set_bin(state == "on", delete_bin_contents, group)?;
             session.finish().await?;
         }
         Command::EmptyBin { vault } => {
@@ -2337,6 +2365,19 @@ async fn main() -> Result<()> {
                 aes_rounds,
             )?;
         }
+        Command::ForgeTree {
+            vault,
+            out,
+            bin_at_root,
+            root_uuid_on,
+        } => forge_tree(
+            &vault,
+            &out,
+            &password,
+            clock_ms,
+            bin_at_root,
+            root_uuid_on.as_deref(),
+        )?,
         Command::Digest { vault } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -3029,11 +3070,16 @@ impl Session {
     /// uses); disable = clear the designation, optionally hard-deleting
     /// the old bin group + contents first (tombstoned). The old group
     /// otherwise survives as an ordinary group.
-    fn set_bin(&self, enable: bool, delete_contents: bool) -> Result<()> {
+    fn set_bin(&self, enable: bool, delete_contents: bool, group: Option<String>) -> Result<()> {
         if enable {
+            let designated = group.is_some();
             self.engine
-                .set_recycle_bin(true, None)
+                .set_recycle_bin(true, group)
                 .map_err(|e| anyhow::anyhow!("set_recycle_bin: {e:?}"))?;
+            if designated {
+                println!("recycle bin designated and saved");
+                return Ok(());
+            }
             let bin = self
                 .engine
                 .ensure_recycle_bin()
@@ -4135,6 +4181,61 @@ fn purge_vault(vault: &Path) -> Result<()> {
     println!("db-key-deleted: {key_deleted}");
     println!("sidecars-removed: {sidecars_removed}");
     println!("purged local data for {}", vault.display());
+    Ok(())
+}
+
+/// See `Command::ForgeTree`.
+fn forge_tree(
+    vault: &Path,
+    out: &Path,
+    password: &str,
+    clock_ms: Option<i64>,
+    bin_at_root: bool,
+    root_uuid_on: Option<&str>,
+) -> Result<()> {
+    use keepass_core::CompositeKey;
+    use keepass_core::kdbx::Kdbx;
+    use keepass_core::model::Group;
+
+    fn find_mut(group: &mut Group, id: uuid::Uuid) -> Option<&mut Group> {
+        if group.id.0 == id {
+            return Some(group);
+        }
+        group.groups.iter_mut().find_map(|g| find_mut(g, id))
+    }
+
+    anyhow::ensure!(
+        bin_at_root || root_uuid_on.is_some(),
+        "name at least one damage to forge"
+    );
+    let at = match clock_ms {
+        Some(ms) => chrono::DateTime::from_timestamp_millis(ms).context("--at is out of range")?,
+        None => chrono::Utc::now(),
+    };
+    let mut kdbx = Kdbx::open(vault)
+        .with_context(|| format!("open {}", vault.display()))?
+        .read_header()
+        .context("read outer header")?
+        .unlock(&CompositeKey::from_password(password.as_bytes()))
+        .context("unlock")?;
+    let mut forged = kdbx.vault().clone();
+    let root = forged.root.id;
+    if bin_at_root {
+        forged.meta.recycle_bin_enabled = true;
+        forged.meta.recycle_bin_uuid = Some(root);
+        forged.meta.recycle_bin_changed = Some(at);
+    }
+    if let Some(target) = root_uuid_on {
+        let target = uuid::Uuid::parse_str(target).context("--root-uuid-on is not a UUID")?;
+        anyhow::ensure!(target != root.0, "--root-uuid-on names the root itself");
+        let group = find_mut(&mut forged.root, target).context("no group with that UUID")?;
+        group.id = root;
+        group.times.location_changed = Some(at);
+    }
+    kdbx.replace_vault(forged);
+    let bytes = kdbx.save_to_bytes().context("save")?;
+    std::fs::write(out, bytes).with_context(|| format!("write {}", out.display()))?;
+    println!("forged {} from {}", out.display(), vault.display());
     Ok(())
 }
 
