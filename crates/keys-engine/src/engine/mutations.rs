@@ -43,7 +43,8 @@ impl Engine {
     /// # Errors
     ///
     /// - [`EngineError::ReservedFieldName`] if a custom field takes a
-    ///   standard field's name; nothing is written.
+    ///   standard field's name or one a KDBX file can't hold; nothing is
+    ///   written.
     /// - [`EngineError::NotFound`] (`entity = "group"`) if no group with
     ///   `group_uuid` exists.
     /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`] on wrap
@@ -217,7 +218,8 @@ impl Engine {
     /// # Errors
     ///
     /// - [`EngineError::ReservedFieldName`] if a custom field takes a
-    ///   standard field's name; nothing is written.
+    ///   standard field's name or one a KDBX file can't hold; nothing is
+    ///   written.
     /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
     /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`] on wrap
     ///   failure.
@@ -362,7 +364,8 @@ impl Engine {
     /// # Errors
     ///
     /// - [`EngineError::ReservedFieldName`] for `Title`, `UserName`, `URL`
-    ///   or `Notes`, which are not protected custom fields.
+    ///   or `Notes`, which are not protected custom fields, or a name a KDBX
+    ///   file can't hold.
     /// - [`EngineError::NotFound`] (`entity = "entry"`).
     /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`].
     pub fn set_protected_field(
@@ -394,7 +397,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// - [`EngineError::ReservedFieldName`] for a standard field's name.
+    /// - [`EngineError::ReservedFieldName`] for a standard field's name or
+    ///   one a KDBX file can't hold.
     /// - [`EngineError::NotFound`] (`entity = "entry"`).
     /// - [`EngineError::Sqlite`].
     pub fn set_non_protected_custom_field(

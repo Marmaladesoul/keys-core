@@ -233,6 +233,14 @@ pub(crate) fn project(
 
     vault.deleted_objects = meta::read_deleted_objects(conn)?;
 
+    // The mirror can hold text a KDBX file can't (a control character a
+    // client handed the engine, or one an older decoder let through), and
+    // the encoder leaves it out. Project the text as a saved file will hold
+    // it, so a merge compares the mirror with a peer's decoded vault like
+    // for like instead of parking a conflict over an invisible character.
+    // Protected values are untouched: they hold any character.
+    vault.retain_kdbx_text();
+
     Ok(vault)
 }
 

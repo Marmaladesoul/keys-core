@@ -225,15 +225,19 @@ pub enum EngineError {
     #[error("the password or keyfile doesn't open this vault file, or the file is corrupt")]
     VaultKeyRefused,
 
-    /// A custom field was given the name of a standard KeePass field
-    /// (`Title`, `UserName`, `Password`, `URL`, `Notes`), which would replace
-    /// the real field when the vault file is next read: nothing written. The
-    /// entry's own password is still set under `Password` through
-    /// `set_protected_field`. Last in the enum so no earlier variant's wire
-    /// index moves.
+    /// A custom field was given a name it can't take: the name of a standard
+    /// KeePass field (`Title`, `UserName`, `Password`, `URL`, `Notes`), which
+    /// would replace the real field when the vault file is next read, or a
+    /// name holding a character a vault file can't (most control
+    /// characters, such as a pasted vertical tab or carriage return):
+    /// nothing written. The entry's own password is still set under `Password`
+    /// through `set_protected_field`. Last in the enum so no earlier
+    /// variant's wire index moves.
     ///
     /// Contract: ask the user for a different name.
-    #[error("\"{name}\" is a standard field name and can't be used for a custom field")]
+    #[error(
+        "{name:?} can't be used for a custom field: it is a standard field name or holds characters a vault file can't"
+    )]
     ReservedFieldName {
         /// The refused field name.
         name: String,
