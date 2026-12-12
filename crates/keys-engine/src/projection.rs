@@ -836,6 +836,28 @@ fn build_times(
 mod tests {
     use super::*;
 
+    /// A mirror time outside KDBX's range projects to the range's nearest
+    /// end, so a mirror that holds one (ingested before the decoder
+    /// clamped) still projects a vault the encoder accepts.
+    #[test]
+    fn ms_to_dt_projects_out_of_range_times_to_the_kdbx_bounds() {
+        use keepass_core::model::{
+            KDBX_TIMESTAMP_MAX_UNIX_SECS, KDBX_TIMESTAMP_MIN_UNIX_SECS, is_in_kdbx_range,
+        };
+        for ms in [i64::MIN, -62_135_596_800_001, 253_402_300_800_000, i64::MAX] {
+            let dt = ms_to_dt(ms).expect("every ms projects");
+            assert!(is_in_kdbx_range(dt), "{ms} projected to {dt}");
+        }
+        assert_eq!(
+            ms_to_dt(i64::MAX).map(|d| d.timestamp()),
+            Some(KDBX_TIMESTAMP_MAX_UNIX_SECS)
+        );
+        assert_eq!(
+            ms_to_dt(i64::MIN).map(|d| d.timestamp()),
+            Some(KDBX_TIMESTAMP_MIN_UNIX_SECS)
+        );
+    }
+
     #[test]
     fn build_times_marks_expires_when_expires_at_set() {
         let t = build_times(1_000, 2_000, 3_000, Some(4_000), None);

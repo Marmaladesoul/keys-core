@@ -1006,6 +1006,17 @@ fn deserialise_unknown_xml(json: &str) -> Result<Vec<UnknownElement>, String> {
 mod tests {
     use super::*;
 
+    /// As `projection::ms_to_dt`: a meta time outside KDBX's range projects
+    /// to the range's nearest end.
+    #[test]
+    fn ms_to_dt_projects_out_of_range_times_to_the_kdbx_bounds() {
+        use keepass_core::model::is_in_kdbx_range;
+        for ms in [i64::MIN, -62_135_596_800_001, 253_402_300_800_000, i64::MAX] {
+            let dt = ms_to_dt(ms).expect("every ms projects");
+            assert!(is_in_kdbx_range(dt), "{ms} projected to {dt}");
+        }
+    }
+
     #[test]
     fn memory_protection_round_trips() {
         // `MemoryProtection` is `#[non_exhaustive]`; mutate from
