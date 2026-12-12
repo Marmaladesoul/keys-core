@@ -37,7 +37,9 @@ use crate::strength;
 use crate::totp;
 use crate::util::PASSWORD_FIELD;
 use crate::util::codec::{b64_decode, b64_encode, bytes_to_hex, hex_to_bytes};
-use crate::util::sql::{entry_exists, group_exists, parse_host, tombstone_exists, upsert_tag};
+use crate::util::sql::{
+    clamp_ms_to_kdbx_range, entry_exists, group_exists, parse_host, tombstone_exists, upsert_tag,
+};
 
 /// Outcome of [`delete_entry`] — carries the pre-delete group so the
 /// engine can populate an [`crate::events::EntryDeletionInfo`].
@@ -740,7 +742,7 @@ pub(crate) fn update_entry(
     if let Some(expiry) = update.expires_at {
         tx.execute(
             "UPDATE entry SET expires_at = ?1 WHERE uuid = ?2",
-            params![expiry, uuid_str],
+            params![expiry.map(clamp_ms_to_kdbx_range), uuid_str],
         )?;
     }
 
@@ -851,7 +853,7 @@ pub(crate) fn save_entry(
             save.notes,
             icon_index,
             icon_custom_uuid,
-            save.expires_at,
+            save.expires_at.map(clamp_ms_to_kdbx_range),
             i64::from(bucket),
             entropy,
             fp_param,
@@ -2523,7 +2525,7 @@ pub(crate) fn update_group(
     if let Some(expiry) = update.expires_at {
         tx.execute(
             "UPDATE \"group\" SET expires_at = ?1 WHERE uuid = ?2",
-            params![expiry, uuid_str],
+            params![expiry.map(clamp_ms_to_kdbx_range), uuid_str],
         )?;
     }
     tx.execute(

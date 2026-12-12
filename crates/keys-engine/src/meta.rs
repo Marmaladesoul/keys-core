@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::error::{EngineError, ProjectionError};
 use crate::kdf_cost::KdfCost;
+use crate::util::sql::clamp_ms_to_kdbx_range;
 
 // ─────────────────────── setting keys ───────────────────────
 
@@ -923,8 +924,11 @@ fn get_optional_timestamp(
     Ok(get_i64(conn, key)?.and_then(ms_to_dt))
 }
 
+/// Mirror millis → `DateTime`, clamped into the range a KDBX file can hold
+/// ([`clamp_ms_to_kdbx_range`]) so the projected meta always saves.
 fn ms_to_dt(ms: i64) -> Option<DateTime<Utc>> {
-    Utc.timestamp_millis_opt(ms).single()
+    Utc.timestamp_millis_opt(clamp_ms_to_kdbx_range(ms))
+        .single()
 }
 
 const MP_TITLE: u8 = 0b0000_0001;
