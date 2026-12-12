@@ -616,11 +616,13 @@ impl Engine {
     /// 1. Same host (`www.` ignored on either side).
     /// 2. Same site: the entry's host is the identifier's registrable
     ///    domain or a subdomain of it. A hosted tenant (`a.github.io`)
-    ///    never matches another; an IP literal, a single-label host
-    ///    and a public suffix match on the same host only.
+    ///    never matches another; an IP literal, a single-label host,
+    ///    a public suffix and an entry whose URL is not `http`/`https`
+    ///    match on the same host only.
     ///
     /// An entry whose stored URL has no scheme (empty `url_host`) is
-    /// matched by reading that URL as a bare host. There is no
+    /// matched by reading that URL as a bare host (one carrying
+    /// user-info, such as `mailto:`, names no site). There is no
     /// substring match.
     ///
     /// Recycled entries are excluded by bin-subtree membership — the
@@ -630,7 +632,7 @@ impl Engine {
     /// filtered. Results sort by tier, then `last_used_at` desc, then
     /// `modified_at` desc. Capped at `limit` rows.
     ///
-    /// An identifier with no host and `limit = 0` return an empty
+    /// An identifier with no host, or `limit = 0`, returns an empty
     /// `Vec` without touching the database.
     ///
     /// # Errors

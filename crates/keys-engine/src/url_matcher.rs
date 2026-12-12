@@ -143,9 +143,7 @@ pub fn origin(service_identifier: &str) -> Option<String> {
 /// A site as the AutoFill lookup matches it: its host and, when it has
 /// one, the registrable domain its subdomains share.
 pub(crate) struct Site {
-    /// Lower-cased, `www.` stripped. An IP literal is spelt as the
-    /// `url` crate's `host_str` spells it (IPv6 bracketed), which is
-    /// how the mirror's `url_host` column stores it.
+    /// See [`bare_host`].
     pub(crate) host: String,
     /// The PSL registrable domain. `None` for an IP literal, a
     /// single-label host and a public suffix itself: those match their
@@ -154,21 +152,56 @@ pub(crate) struct Site {
     pub(crate) registrable: Option<String>,
 }
 
-/// The [`Site`] `s` names: a service identifier, or a stored URL that
-/// may lack a scheme. `None` when [`domain_candidates`] would find no
-/// host.
-pub(crate) fn site(s: &str) -> Option<Site> {
-    let parsed = parse_with_default_scheme(s)?;
-    match site_host(&parsed)? {
-        Host::Ip(_) => Some(Site {
-            host: parsed.host_str()?.to_owned(),
+/// The [`Site`] a service identifier names. `None` as for
+/// [`bare_host`].
+pub(crate) fn site(identifier: &str) -> Option<Site> {
+    Some(match lookup_host(identifier)? {
+        Host::Ip(host) => Site {
+            host,
             registrable: None,
-        }),
+        },
         Host::Domain(host) => {
             let registrable = registrable_domain(&host);
-            Some(Site { host, registrable })
+            Site { host, registrable }
         }
+    })
+}
+
+/// The host a service identifier, or a stored URL that may lack a
+/// scheme, names, spelt as the mirror's `url_host` column after
+/// [`site_name`]: lower-cased, `www.` stripped, an IP literal as the
+/// `url` crate's `host_str` gives it (IPv6 bracketed). `None` when
+/// [`domain_candidates`] would find no host, or when a string with no
+/// scheme carries user-info: `mailto:help@example.com` read with a
+/// default scheme would otherwise name `example.com`.
+pub(crate) fn bare_host(s: &str) -> Option<String> {
+    match lookup_host(s)? {
+        Host::Ip(host) | Host::Domain(host) => Some(host),
     }
+}
+
+/// The site spelling of an already-parsed, lower-cased domain host:
+/// `www.` stripped. `None` when a label is empty (`example..com`, a
+/// trailing dot, a bare `www.`): none of those names a site, and a
+/// public-suffix lookup on them yields `.com` or ``.
+pub(crate) fn site_name(host: &str) -> Option<&str> {
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.is_empty() || host.split('.').any(str::is_empty) {
+        return None;
+    }
+    Some(host)
+}
+
+fn lookup_host(s: &str) -> Option<Host> {
+    let parsed = parse_with_default_scheme(s)?;
+    let bare = !s.contains("://");
+    if bare && (!parsed.username().is_empty() || parsed.password().is_some()) {
+        return None;
+    }
+    Some(match site_host(&parsed)? {
+        Host::Ip(_) => Host::Ip(parsed.host_str()?.to_owned()),
+        domain @ Host::Domain(_) => domain,
+    })
 }
 
 /// A normalised service-identifier host. IP literals are kept apart
@@ -196,13 +229,7 @@ fn site_host(parsed: &Url) -> Option<Host> {
         }
         url::Host::Domain(domain) => domain.to_lowercase(),
     };
-    let host = host.strip_prefix("www.").unwrap_or(&host);
-    // `url` accepts `example..com` and a bare `www.`; neither names a
-    // site, and a public-suffix lookup on them yields `.com` or ``.
-    if host.is_empty() || host.split('.').any(str::is_empty) {
-        return None;
-    }
-    Some(Host::Domain(host.to_owned()))
+    site_name(&host).map(|host| Host::Domain(host.to_owned()))
 }
 
 /// Parse a service identifier as a URL, reading a bare host

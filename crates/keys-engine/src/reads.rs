@@ -32,6 +32,8 @@
 //! [`Pagination::all()`]: crate::Pagination::all
 //! [`EntryFull::custom_fields`]: crate::EntryFull::custom_fields
 
+use std::cmp::Reverse;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -609,13 +611,15 @@ pub(crate) fn search(
 ///    saved as `google.com` and vice versa, while one hosted tenant
 ///    (`alice.github.io`) never finds another's (`bob.github.io`). An IP
 ///    literal, a single-label host and a public suffix have no
-///    registrable domain, so they match on the same host only.
+///    registrable domain, so they match on the same host only, as does
+///    an entry whose URL is not `http`/`https` (`androidapp://…`).
 ///
 /// An entry's host is its indexed `url_host`. When that is empty
 /// because the stored URL has no scheme (`example.com/login`), the
-/// stored URL is read as a bare host by the same normalisation. Nothing
-/// matches on a substring of the URL, and an identifier with no host
-/// matches nothing.
+/// stored URL is read as a bare host by the same normalisation, unless
+/// it carries user-info (`mailto:help@example.com` names no site).
+/// Nothing matches on a substring of the URL, and an identifier with no
+/// host matches nothing.
 ///
 /// Recycled entries are excluded — by bin-subtree **membership**, not
 /// the per-entry `is_recycled` flag, and only while the recycle bin is
@@ -655,10 +659,11 @@ pub(crate) fn search_by_service(
     // The WHERE clause only narrows the candidates on the indexed
     // `url_host` column; `service_tier` makes the match. A stored URL
     // with no scheme has an empty `url_host` and can only be judged
-    // there, so every such row is a candidate. A stored `www.` host is
-    // the same host, and `%.<domain>` catches subdomains (`www.`
-    // included); the domain comes from a parsed host, but escape it
-    // anyway as defence in depth.
+    // there, so every such row is a candidate, which is why this scan
+    // reads only the columns the match and the ordering need. A stored
+    // `www.` host is the same host, and `%.<domain>` catches subdomains
+    // (`www.` included); the domain comes from a parsed host, but
+    // escape it anyway as defence in depth.
     let mut host_params = vec![site.host.clone(), format!("www.{}", site.host)];
     let domain_clause = if let Some(domain) = &site.registrable {
         host_params.push(domain.clone());
@@ -668,29 +673,39 @@ pub(crate) fn search_by_service(
         ""
     };
     let sql = format!(
-        "{cte}SELECT {SUMMARY_COLUMNS} FROM entry \
+        "{cte}SELECT entry.uuid, entry.url_host, entry.url, entry.last_used_at, \
+                entry.modified_at \
+         FROM entry \
          WHERE (entry.url_host = ?1 OR entry.url_host = ?2 {domain_clause} \
                 OR (entry.url_host = '' AND entry.url <> '')){bin_clause}"
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let mut ranked = stmt
-        .query_map(rusqlite::params_from_iter(&host_params), row_to_summary)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter_map(|e| service_tier(&site, &e).map(|tier| (tier, e)))
-        .collect::<Vec<_>>();
-    // `Option`'s order puts `None` first, so comparing `b` to `a` gives
-    // most recently used first and never-used last.
-    ranked.sort_by(|(tier_a, a), (tier_b, b)| {
-        tier_a
-            .cmp(tier_b)
-            .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-            .then_with(|| b.modified_at.cmp(&a.modified_at))
-            .then_with(|| a.uuid.cmp(&b.uuid))
+    let mut rows = stmt.query(rusqlite::params_from_iter(&host_params))?;
+    let mut ranked = Vec::new();
+    while let Some(r) = rows.next()? {
+        let url_host: String = r.get(1)?;
+        let url: String = r.get(2)?;
+        if let Some(tier) = service_tier(&site, &url_host, &url) {
+            let last_used_at: Option<i64> = r.get(3)?;
+            let modified_at: i64 = r.get(4)?;
+            ranked.push((tier, last_used_at, modified_at, parse_uuid_col(r, 0)?));
+        }
+    }
+    // `Reverse` of an `Option` puts `None` last: most recently used
+    // first, never used last.
+    ranked.sort_by_key(|&(tier, last_used_at, modified_at, uuid)| {
+        (tier, Reverse(last_used_at), Reverse(modified_at), uuid)
     });
     ranked.truncate(limit);
-    Ok(ranked.into_iter().map(|(_, e)| e).collect())
+
+    let mut summary = conn.prepare(&format!(
+        "SELECT {SUMMARY_COLUMNS} FROM entry WHERE uuid = ?1"
+    ))?;
+    ranked
+        .into_iter()
+        .map(|(.., uuid)| Ok(summary.query_row(params![uuid.to_string()], row_to_summary)?))
+        .collect()
 }
 
 /// How closely an entry matches a service identifier's site, best
@@ -701,29 +716,31 @@ enum ServiceTier {
     SameSite,
 }
 
-/// The tier at which `entry` matches `site`, or `None`.
-fn service_tier(site: &url_matcher::Site, entry: &EntrySummary) -> Option<ServiceTier> {
-    let host = if entry.url_host.is_empty() {
-        url_matcher::site(&entry.url)?.host
+/// Schemes whose hosts are web sites. An entry under any other scheme
+/// (`androidapp://com.example.app`, `ssh://`) is matched on its exact
+/// host only: its host is not a web domain, so "a subdomain of the
+/// page's site" means nothing for it.
+const WEB_SCHEMES: [&str; 2] = ["http", "https"];
+
+/// The tier at which an entry with `url_host` and `url` matches
+/// `site`, or `None`. A scheme-less `url` (empty `url_host`) is read as
+/// a web host.
+fn service_tier(site: &url_matcher::Site, url_host: &str, url: &str) -> Option<ServiceTier> {
+    let (host, web) = if url_host.is_empty() {
+        (url_matcher::bare_host(url)?, true)
     } else {
-        strip_www(&entry.url_host).to_owned()
+        let web = url::Url::parse(url).is_ok_and(|u| WEB_SCHEMES.contains(&u.scheme()));
+        (url_matcher::site_name(url_host)?.to_owned(), web)
     };
     if host == site.host {
         return Some(ServiceTier::SameHost);
     }
-    let domain = site.registrable.as_deref()?;
+    let domain = site.registrable.as_deref().filter(|_| web)?;
     let in_domain = host == domain
         || host
             .strip_suffix(domain)
             .is_some_and(|sub| sub.ends_with('.'));
     in_domain.then_some(ServiceTier::SameSite)
-}
-
-/// Strip a leading `www.` from a host. Only the literal `www.`
-/// prefix — subdomains like `www2.` are left alone. Returns a
-/// borrowed slice when no prefix is present.
-fn strip_www(host: &str) -> &str {
-    host.strip_prefix("www.").unwrap_or(host)
 }
 
 /// Escape a string for use in a `LIKE` pattern with `ESCAPE '\\'`.
@@ -1320,15 +1337,6 @@ mod tests {
         assert_eq!(escape_like("50%"), "50\\%");
         assert_eq!(escape_like("a_b"), "a\\_b");
         assert_eq!(escape_like("c\\d"), "c\\\\d");
-    }
-
-    #[test]
-    fn strip_www_only_strips_literal_prefix() {
-        assert_eq!(strip_www("www.example.com"), "example.com");
-        assert_eq!(strip_www("example.com"), "example.com");
-        // Not the literal `www.` prefix — leave alone.
-        assert_eq!(strip_www("www2.example.com"), "www2.example.com");
-        assert_eq!(strip_www("api.www.example.com"), "api.www.example.com");
     }
 
     #[test]

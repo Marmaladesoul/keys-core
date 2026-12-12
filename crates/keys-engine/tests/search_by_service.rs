@@ -262,7 +262,7 @@ fn search_by_service_reads_a_scheme_less_url_as_a_host() {
 }
 
 #[test]
-fn search_by_service_keeps_hosted_tenants_and_ips_apart() {
+fn search_by_service_keeps_tenants_ips_and_non_web_urls_apart() {
     let (engine, _dir) = engine_with(|kdbx| {
         let root = kdbx.vault().root.id;
         for (title, url) in [
@@ -270,6 +270,8 @@ fn search_by_service_keeps_hosted_tenants_and_ips_apart() {
             ("bob", "https://bob.github.io"),
             ("router", "http://10.0.1.1/"),
             ("loopback6", "http://[::1]:8080/"),
+            ("support-mail", "mailto:help@example.com"),
+            ("bank-app", "androidapp://com.mybank.app"),
         ] {
             kdbx.add_entry(root, NewEntry::new(title).url(url))
                 .expect("add");
@@ -289,6 +291,11 @@ fn search_by_service_keeps_hosted_tenants_and_ips_apart() {
     assert_eq!(titles("192.168.1.1"), [] as [&str; 0]);
     assert_eq!(titles("http://10.0.1.1:8443/"), ["router"]);
     assert_eq!(titles("http://[::1]/"), ["loopback6"]);
+    // A `mailto:` URL names no site; an app package is no subdomain of
+    // the web domain it reverses into.
+    assert_eq!(titles("example.com"), [] as [&str; 0]);
+    assert_eq!(titles("https://mybank.app"), [] as [&str; 0]);
+    assert_eq!(titles("com.mybank.app"), ["bank-app"]);
 }
 
 /// A stored `www.` host is the page's own site whichever way the

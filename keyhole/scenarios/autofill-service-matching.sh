@@ -13,7 +13,9 @@
 #   2. IP literals match exactly: a `10.0.1.1` entry is not offered on a
 #      `192.168.1.1` page (both end in `.1.1`).
 #   3. No unanchored substring match: `pal.com` is not offered PayPal's
-#      entry.
+#      entry, nor `my-service-marker` an entry whose URL merely contains
+#      it. A `mailto:` URL names no site, and an app URL
+#      (`androidapp://com.mybank.app`) is no subdomain of `mybank.app`.
 #   4. A stored URL with no scheme (`example.net/login`) is read as a
 #      bare host, so its own site and subdomains still find it, and a
 #      look-alike host does not.
@@ -43,6 +45,9 @@ ENTRIES=(
     "PayPal|https://www.paypal.com/signin"
     "Bare|example.net/login"
     "Google|https://google.com"
+    "Marker|notes-about-my-service-marker-here"
+    "SupportMail|mailto:help@paypal.com"
+    "BankApp|androidapp://com.mybank.app"
 )
 
 for e in "${ENTRIES[@]}"; do
@@ -80,6 +85,7 @@ CASES=(
     "accounts.google.com|Google"
     "google.com:443|Google"
     "my-service-marker|"
+    "https://mybank.app/|"
 )
 
 for c in "${CASES[@]}"; do
