@@ -1,7 +1,7 @@
 //! Integration tests for [`Engine::search_by_service`] (task 7.2).
 //!
-//! Exercises the three matching tiers (exact host, eTLD+1, substring),
-//! recycle-bin exclusion, dedupe by uuid, and ranking by recency.
+//! Exercises the two matching tiers (same host, same PSL site), scheme-less
+//! stored URLs, recycle-bin exclusion, and ranking by recency.
 
 use std::sync::Arc;
 
@@ -187,14 +187,11 @@ fn search_by_service_etld1_handles_two_label_suffix() {
 }
 
 #[test]
-fn search_by_service_substring_fallback() {
-    // Tier 3 — url has no parseable host (the engine ingests an
-    // empty url_host), so only the substring tier can match. We
-    // store the identifier inside the `url` column.
+fn search_by_service_matches_a_custom_scheme_host_exactly() {
+    // A non-special scheme still carries a host (`url_host` is
+    // `my-service-marker`), and a single-label host matches exactly.
     let (engine, _dir) = engine_with(|kdbx| {
         let root = kdbx.vault().root.id;
-        // Bare string with no scheme — url::Url::parse will fail,
-        // so url_host stays empty.
         kdbx.add_entry(
             root,
             NewEntry::new("legacy").url("legacy-app-id://my-service-marker/x"),
@@ -207,37 +204,98 @@ fn search_by_service_substring_fallback() {
         .expect("search");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].title, "legacy");
+    let rows = engine
+        .search_by_service("service-marker", 10)
+        .expect("search");
+    assert_eq!(rows.len(), 0, "got {rows:?}");
 }
 
 #[test]
 fn search_by_service_ranks_tiers_in_order() {
-    // All three tiers fire for "google.com". Verify ordering: exact
-    // host < eTLD+1 < substring.
+    // Same host ranks ahead of same site; text that merely contains
+    // the identifier is no match at all.
     let (engine, _dir) = engine_with(|kdbx| {
         let root = kdbx.vault().root.id;
-        // Tier 3 — substring only. url unparseable so host extraction
-        // fails and exact/eTLD+1 tiers cannot fire.
         kdbx.add_entry(
             root,
             NewEntry::new("substr").url("notes-about-google.com-here"),
         )
         .expect("add");
-        // Tier 2 — eTLD+1 (subdomain).
+        kdbx.add_entry(
+            root,
+            NewEntry::new("lookalike").url("https://notgoogle.com"),
+        )
+        .expect("add");
         kdbx.add_entry(
             root,
             NewEntry::new("etld1").url("https://accounts.google.com"),
         )
         .expect("add");
-        // Tier 1 — exact host match.
         kdbx.add_entry(root, NewEntry::new("exact").url("https://google.com"))
             .expect("add");
     });
 
     let rows = engine.search_by_service("google.com", 10).expect("search");
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].title, "exact");
-    assert_eq!(rows[1].title, "etld1");
-    assert_eq!(rows[2].title, "substr");
+    let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(titles, ["exact", "etld1"]);
+}
+
+#[test]
+fn search_by_service_reads_a_scheme_less_url_as_a_host() {
+    // No scheme, so `url_host` is empty; the stored URL is read as a
+    // bare host under the same rules as the identifier.
+    let (engine, _dir) = engine_with(|kdbx| {
+        let root = kdbx.vault().root.id;
+        kdbx.add_entry(root, NewEntry::new("bare").url("example.net/login"))
+            .expect("add");
+    });
+
+    for identifier in ["example.net", "https://accounts.example.net/x"] {
+        let rows = engine.search_by_service(identifier, 10).expect("search");
+        assert_eq!(rows.len(), 1, "{identifier}");
+        assert_eq!(rows[0].title, "bare", "{identifier}");
+    }
+    for identifier in ["net", "notexample.net", "pal.example.org"] {
+        let rows = engine.search_by_service(identifier, 10).expect("search");
+        assert_eq!(rows.len(), 0, "{identifier}: got {rows:?}");
+    }
+}
+
+#[test]
+fn search_by_service_keeps_tenants_ips_and_non_web_urls_apart() {
+    let (engine, _dir) = engine_with(|kdbx| {
+        let root = kdbx.vault().root.id;
+        for (title, url) in [
+            ("alice", "https://alice.github.io"),
+            ("bob", "https://bob.github.io"),
+            ("router", "http://10.0.1.1/"),
+            ("loopback6", "http://[::1]:8080/"),
+            ("support-mail", "mailto:help@example.com"),
+            ("bank-app", "androidapp://com.mybank.app"),
+        ] {
+            kdbx.add_entry(root, NewEntry::new(title).url(url))
+                .expect("add");
+        }
+    });
+
+    let titles = |identifier: &str| -> Vec<String> {
+        engine
+            .search_by_service(identifier, 10)
+            .expect("search")
+            .into_iter()
+            .map(|r| r.title)
+            .collect()
+    };
+    assert_eq!(titles("https://docs.alice.github.io/"), ["alice"]);
+    assert_eq!(titles("github.io"), [] as [&str; 0]);
+    assert_eq!(titles("192.168.1.1"), [] as [&str; 0]);
+    assert_eq!(titles("http://10.0.1.1:8443/"), ["router"]);
+    assert_eq!(titles("http://[::1]/"), ["loopback6"]);
+    // A `mailto:` URL names no site; an app package is no subdomain of
+    // the web domain it reverses into.
+    assert_eq!(titles("example.com"), [] as [&str; 0]);
+    assert_eq!(titles("https://mybank.app"), [] as [&str; 0]);
+    assert_eq!(titles("com.mybank.app"), ["bank-app"]);
 }
 
 /// A stored `www.` host is the page's own site whichever way the
@@ -406,24 +464,6 @@ fn search_by_service_with_bin_disabled_treats_every_entry_as_live() {
 
     let rows = engine.search_by_service("google.com", 10).expect("bin off");
     assert_eq!(rows.len(), 2);
-}
-
-#[test]
-fn search_by_service_dedupes_by_uuid() {
-    // A single entry matching both tier 1 (exact host) and tier 3
-    // (url substring) must appear exactly once, ranked by its best
-    // tier (1).
-    let (engine, _dir) = engine_with(|kdbx| {
-        let root = kdbx.vault().root.id;
-        // url_host = google.com, url = https://google.com — matches
-        // tier 1 (exact host) AND tier 3 (substring "google.com" in
-        // url). The dedupe must leave a single row.
-        kdbx.add_entry(root, NewEntry::new("g").url("https://google.com"))
-            .expect("add");
-    });
-
-    let rows = engine.search_by_service("google.com", 10).expect("search");
-    assert_eq!(rows.len(), 1);
 }
 
 #[test]

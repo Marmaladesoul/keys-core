@@ -303,37 +303,14 @@ noise — and the integer form survives any JSON consumer.
 
 ## `search_by_service` matching tiers
 
-Backs the AutoFill extension's per-domain lookup. Given a service
-identifier (bare host like `google.com`, or a full URL like
-`https://accounts.google.com/signin?...`), the engine extracts a host
-candidate and matches entries in three tiers, most-specific first:
+Backs the AutoFill extension's per-domain lookup. Given a service identifier (a bare host like `google.com`, a `host:port`, or a full URL like `https://accounts.google.com/signin?...`), the engine normalises it with `url_matcher` (the same host normalisation and Public Suffix List lookup behind `url_credential_domain`) and matches entries in two tiers, most-specific first:
 
-1. **Exact host** — case-insensitive equality with `entry.url_host`
-   (which is lowercased at ingest).
-2. **eTLD+1** — the identifier's host is reduced to its registrable
-   domain (e.g. `accounts.google.com` → `google.com`,
-   `news.bbc.co.uk` → `bbc.co.uk`). Entries whose `url_host` either
-   equals that domain or ends in `.<domain>` match. Catches both the
-   "saved at apex, identifier is subdomain" and "saved on subdomain,
-   identifier is apex" cases.
-3. **Substring** — the identifier appears anywhere inside
-   `entry.url` (case-insensitive `LIKE %id%`). Last-resort tier for
-   entries whose URL didn't parse and therefore have an empty
-   `url_host`.
+1. **Same host**: the entry's host equals the identifier's, `www.` ignored on either side.
+2. **Same site**: the entry's host is the identifier's registrable domain or a subdomain of it, so `accounts.google.com` finds an entry saved as `google.com` and vice versa. Hosted tenants are separate sites (`alice.github.io` never finds `bob.github.io`). An IP literal, a single-label host and a public suffix have no registrable domain and match on the same host only, as does an entry whose URL is not `http`/`https` (`androidapp://com.example.app` is not a subdomain of anything).
 
-Recycled entries are excluded. Results are deduplicated by entry uuid
-(best tier wins), ordered by tier ascending, then `last_used_at DESC
-NULLS LAST`, then `modified_at DESC`. The caller-supplied `limit`
-caps the row count.
+An entry's host is its `url_host` (lowercased at ingest). A stored URL with no scheme (`example.com/login`) has an empty `url_host`, so the engine reads that URL as a bare host by the same normalisation at search time; one carrying user-info (`mailto:help@example.com`) names no site. Nothing matches on a substring of the URL, and an identifier with no host matches nothing.
 
-The eTLD+1 reduction is intentionally **not** backed by the full
-Public Suffix List in v1 — a hand-curated list of two-label suffixes
-(`co.uk`, `com.au`, `co.nz`, …) covers the common AutoFill cases
-without the 200 KB `publicsuffix` dependency. The fallback when a
-suffix isn't listed is a too-aggressive eTLD+1 (e.g. `co.uk` itself);
-the exact-host tier and substring tier still function, so the worst
-case is "an irrelevant entry gets ranked below the relevant one"
-rather than "nothing matches".
+Recycled entries are excluded. Results are ordered by tier ascending, then `last_used_at DESC NULLS LAST`, then `modified_at DESC`, then `uuid`. The caller-supplied `limit` caps the row count. The keyhole scenario `autofill-service-matching.sh` pins the tenant, IP, substring and scheme-less cases across a fresh ingest.
 
 ## Decisions deferred to later tasks
 

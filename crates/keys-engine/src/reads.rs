@@ -32,6 +32,8 @@
 //! [`Pagination::all()`]: crate::Pagination::all
 //! [`EntryFull::custom_fields`]: crate::EntryFull::custom_fields
 
+use std::cmp::Reverse;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -41,6 +43,7 @@ use crate::model::{
     AttachmentRef, CustomFieldRef, EntryFull, EntrySummary, GroupNode, HistoricEntry, IconRef,
     Pagination, RecycleBinFilter, SearchScope, StrengthBucket,
 };
+use crate::url_matcher;
 use crate::util::codec::hex_to_bytes;
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
 
@@ -594,20 +597,29 @@ pub(crate) fn search(
 
 /// Find entries matching an `AutoFill` service identifier.
 ///
-/// The identifier can be a bare host (`google.com`), a full URL
-/// (`https://accounts.google.com/signin?...`), or anything in between.
-/// We parse out a host if we can, then match against the indexed
-/// `entry.url_host` column in three tiers (most-specific first):
+/// The identifier can be a bare host (`google.com`), a `host:port`, a
+/// full URL (`https://accounts.google.com/signin?...`), or anything in
+/// between. It is reduced to a [`url_matcher::Site`], the same host
+/// normalisation and Public Suffix List lookup behind
+/// [`url_matcher::credential_domain`], and each entry's stored host is
+/// matched against it in two tiers, most specific first:
 ///
-/// 1. **Exact host match** — case-insensitive equality with `url_host`.
-/// 2. **eTLD+1 match** — strip a leading `www.` and reduce to the
-///    registrable domain via [`registrable_domain`]; match entries
-///    whose `url_host` either equals that domain or ends in
-///    `.<domain>`. Catches `accounts.google.com` finding entries
-///    saved as `google.com` and vice versa.
-/// 3. **Substring match** — the original identifier appears anywhere
-///    inside `entry.url` (LIKE `%id%`). Last-resort tier for entries
-///    that don't have a parseable URL.
+/// 1. **Same host**: the entry's host, `www.` stripped, equals the
+///    identifier's.
+/// 2. **Same site**: the entry's host is the identifier's registrable
+///    domain or a subdomain of it. `accounts.google.com` finds an entry
+///    saved as `google.com` and vice versa, while one hosted tenant
+///    (`alice.github.io`) never finds another's (`bob.github.io`). An IP
+///    literal, a single-label host and a public suffix have no
+///    registrable domain, so they match on the same host only, as does
+///    an entry whose URL is not `http`/`https` (`androidapp://…`).
+///
+/// An entry's host is its indexed `url_host`. When that is empty
+/// because the stored URL has no scheme (`example.com/login`), the
+/// stored URL is read as a bare host by the same normalisation, unless
+/// it carries user-info (`mailto:help@example.com` names no site).
+/// Nothing matches on a substring of the URL, and an identifier with no
+/// host matches nothing.
 ///
 /// Recycled entries are excluded — by bin-subtree **membership**, not
 /// the per-entry `is_recycled` flag, and only while the recycle bin is
@@ -617,173 +629,119 @@ pub(crate) fn search(
 /// until the next ingest re-derives the flag from ancestry — exactly
 /// the in-session state a client fills from right after the mutation.
 ///
-/// Results are deduplicated by entry uuid (keeping the best tier),
-/// ordered by tier ascending, then `last_used_at DESC NULLS LAST`,
-/// then `modified_at DESC`, then `uuid ASC` for determinism. Capped
+/// Results are ordered by tier, then `last_used_at DESC NULLS LAST`,
+/// then `modified_at DESC`, then `uuid ASC` for determinism, and capped
 /// at `limit` rows.
-///
-/// # Why no Public Suffix List
-///
-/// For v1 we use a tiny right-to-left algorithm with a hand-rolled
-/// list of two-label public suffixes (`co.uk`, `com.au`, etc.). This
-/// covers the common `AutoFill` cases without pulling in the 200 KB
-/// `publicsuffix` crate. A full PSL can land later if real-world
-/// usage shows gaps.
 pub(crate) fn search_by_service(
     conn: &Connection,
     identifier: &str,
     limit: usize,
 ) -> Result<Vec<EntrySummary>, EngineError> {
-    let trimmed = identifier.trim();
-    if trimmed.is_empty() || limit == 0 {
+    let Some(site) = url_matcher::site(identifier) else {
+        return Ok(Vec::new());
+    };
+    if limit == 0 {
         return Ok(Vec::new());
     }
 
-    // Try to pull a host out of the identifier. URL parsing handles
-    // the full-URL case; bare hosts (no scheme) fail to parse, so we
-    // fall back to treating the trimmed input as a host candidate.
-    let raw_host = url::Url::parse(trimmed)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .unwrap_or_else(|| trimmed.to_ascii_lowercase());
-
-    let exact_host = strip_www(&raw_host).to_owned();
-    // The identifier's `www.` is stripped above, but a stored URL keeps
-    // its own: an entry saved as `https://www.example.com` is the same
-    // site as the page, so it ranks as an exact match, not alongside
-    // every other subdomain in the eTLD+1 tier.
-    let www_host = format!("www.{exact_host}");
-    let etld1 = registrable_domain(&exact_host);
-
-    // The substring tier matches against the raw `url` column, which
-    // is stored verbatim from ingest (mixed case). Use NOCASE
-    // collation in the LIKE for case-insensitive matching, escape
-    // SQL wildcards in user input.
-    let url_like = format!("%{}%", escape_like(trimmed));
-
-    // `etld_suffix_like` matches any url_host ending in `.<etld1>`
-    // (a subdomain of the registrable domain). Wildcards in the
-    // domain are not possible because etld1 is derived from a parsed
-    // host, but escape anyway as defence in depth.
-    let etld_suffix_like = format!("%.{}", escape_like(&etld1));
-
     // Bin exclusion is by subtree membership, spliced in as a leading
-    // CTE ahead of `ranked` (the statement opens its own WITH clause,
-    // so the const supplies the `WITH RECURSIVE` when it applies).
-    // With the bin disabled there is nothing to exclude — every
+    // CTE. With the bin disabled there is nothing to exclude — every
     // surviving entry is live. `NOT IN` an empty subtree (bin enabled
     // but not yet lazily created) is true for every row — correct:
     // nothing is recycled yet.
     let bin_enabled = crate::meta::read_recycle_bin_enabled(conn)?;
-    let (with_clause, bin_clause) = if bin_enabled {
-        (format!("{BIN_SUBTREE_CTE},"), BIN_MEMBER_EXCLUDE_CLAUSE)
+    let (cte, bin_clause) = if bin_enabled {
+        (BIN_SUBTREE_CTE, BIN_MEMBER_EXCLUDE_CLAUSE)
     } else {
-        ("WITH".to_owned(), "")
+        ("", "")
     };
 
-    // SQL strategy: pull every candidate row, tag it with the best
-    // tier it satisfies, dedupe by uuid taking MIN(tier), then sort
-    // by tier + recency. The CASE expression encodes tier priority
-    // (1 = exact host, `www.` or not, 2 = eTLD+1, 3 = substring). The candidate set
-    // is bounded by the WHERE clause: any row that matches at least
-    // one tier.
+    // The WHERE clause only narrows the candidates on the indexed
+    // `url_host` column; `service_tier` makes the match. A stored URL
+    // with no scheme has an empty `url_host` and can only be judged
+    // there, so every such row is a candidate, which is why this scan
+    // reads only the columns the match and the ordering need. A stored
+    // `www.` host is the same host, and `%.<domain>` catches subdomains
+    // (`www.` included); the domain comes from a parsed host, but
+    // escape it anyway as defence in depth.
+    let mut host_params = vec![site.host.clone(), format!("www.{}", site.host)];
+    let domain_clause = if let Some(domain) = &site.registrable {
+        host_params.push(domain.clone());
+        host_params.push(format!("%.{}", escape_like(domain)));
+        "OR entry.url_host = ?3 OR entry.url_host LIKE ?4 ESCAPE '\\'"
+    } else {
+        ""
+    };
     let sql = format!(
-        "{with_clause} ranked AS ( \
-             SELECT entry.uuid AS uuid, \
-                    CASE \
-                        WHEN entry.url_host = ?1 OR entry.url_host = ?5 THEN 1 \
-                        WHEN entry.url_host = ?2 OR entry.url_host LIKE ?3 ESCAPE '\\' \
-                            THEN 2 \
-                        WHEN entry.url LIKE ?4 ESCAPE '\\' COLLATE NOCASE THEN 3 \
-                        ELSE 99 \
-                    END AS tier \
-             FROM entry \
-             WHERE ( \
-                   entry.url_host = ?1 \
-                   OR entry.url_host = ?5 \
-                   OR entry.url_host = ?2 \
-                   OR entry.url_host LIKE ?3 ESCAPE '\\' \
-                   OR entry.url LIKE ?4 ESCAPE '\\' COLLATE NOCASE \
-               ){bin_clause} \
-         ), \
-         best AS ( \
-             SELECT uuid AS best_uuid, MIN(tier) AS best_tier \
-             FROM ranked GROUP BY uuid \
-         ) \
-         SELECT {SUMMARY_COLUMNS} \
+        "{cte}SELECT entry.uuid, entry.url_host, entry.url, entry.last_used_at, \
+                entry.modified_at \
          FROM entry \
-         JOIN best ON best.best_uuid = entry.uuid \
-         ORDER BY best.best_tier ASC, \
-                  (entry.last_used_at IS NULL) ASC, \
-                  entry.last_used_at DESC, \
-                  entry.modified_at DESC, \
-                  entry.uuid ASC \
-         LIMIT ?6"
+         WHERE (entry.url_host = ?1 OR entry.url_host = ?2 {domain_clause} \
+                OR (entry.url_host = '' AND entry.url <> '')){bin_clause}"
     );
 
-    // Cap limit at i64::MAX (well above any realistic AutoFill limit).
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(
-            params![
-                exact_host,
-                etld1,
-                etld_suffix_like,
-                url_like,
-                www_host,
-                limit_i64
-            ],
-            row_to_summary,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-/// Strip a leading `www.` from a host. Only the literal `www.`
-/// prefix — subdomains like `www2.` are left alone. Returns a
-/// borrowed slice when no prefix is present.
-fn strip_www(host: &str) -> &str {
-    host.strip_prefix("www.").unwrap_or(host)
-}
-
-/// Reduce a hostname to its registrable domain (a coarse "eTLD+1").
-///
-/// Algorithm: split on `.`, peel labels from the right. If the last
-/// two labels are a known two-label public suffix (`co.uk`,
-/// `com.au`, …), the registrable domain is the last three labels;
-/// otherwise it's the last two. Inputs with fewer than two labels
-/// (IP addresses, single-label hostnames) are returned unchanged.
-///
-/// This is intentionally not a full Public Suffix List — see the
-/// rationale on [`search_by_service`].
-fn registrable_domain(host: &str) -> String {
-    let host = strip_www(host);
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 {
-        return host.to_owned();
+    let mut rows = stmt.query(rusqlite::params_from_iter(&host_params))?;
+    let mut ranked = Vec::new();
+    while let Some(r) = rows.next()? {
+        let url_host: String = r.get(1)?;
+        let url: String = r.get(2)?;
+        if let Some(tier) = service_tier(&site, &url_host, &url) {
+            let last_used_at: Option<i64> = r.get(3)?;
+            let modified_at: i64 = r.get(4)?;
+            ranked.push((tier, last_used_at, modified_at, parse_uuid_col(r, 0)?));
+        }
     }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if labels.len() >= 3 && TWO_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
-        format!("{}.{}", labels[labels.len() - 3], last_two)
+    // `Reverse` of an `Option` puts `None` last: most recently used
+    // first, never used last.
+    ranked.sort_by_key(|&(tier, last_used_at, modified_at, uuid)| {
+        (tier, Reverse(last_used_at), Reverse(modified_at), uuid)
+    });
+    ranked.truncate(limit);
+
+    let mut summary = conn.prepare(&format!(
+        "SELECT {SUMMARY_COLUMNS} FROM entry WHERE uuid = ?1"
+    ))?;
+    ranked
+        .into_iter()
+        .map(|(.., uuid)| Ok(summary.query_row(params![uuid.to_string()], row_to_summary)?))
+        .collect()
+}
+
+/// How closely an entry matches a service identifier's site, best
+/// first. See [`search_by_service`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ServiceTier {
+    SameHost,
+    SameSite,
+}
+
+/// Schemes whose hosts are web sites. An entry under any other scheme
+/// (`androidapp://com.example.app`, `ssh://`) is matched on its exact
+/// host only: its host is not a web domain, so "a subdomain of the
+/// page's site" means nothing for it.
+const WEB_SCHEMES: [&str; 2] = ["http", "https"];
+
+/// The tier at which an entry with `url_host` and `url` matches
+/// `site`, or `None`. A scheme-less `url` (empty `url_host`) is read as
+/// a web host.
+fn service_tier(site: &url_matcher::Site, url_host: &str, url: &str) -> Option<ServiceTier> {
+    let (host, web) = if url_host.is_empty() {
+        (url_matcher::bare_host(url)?, true)
     } else {
-        last_two
+        let web = url::Url::parse(url).is_ok_and(|u| WEB_SCHEMES.contains(&u.scheme()));
+        (url_matcher::site_name(url_host)?.to_owned(), web)
+    };
+    if host == site.host {
+        return Some(ServiceTier::SameHost);
     }
+    let domain = site.registrable.as_deref().filter(|_| web)?;
+    let in_domain = host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|sub| sub.ends_with('.'));
+    in_domain.then_some(ServiceTier::SameSite)
 }
-
-/// Hand-curated list of common two-label public suffixes. Covers the
-/// usual `AutoFill` country-coded TLDs (`co.uk`, `com.au`, …) without
-/// the bulk of a full PSL. If real-world `AutoFill` hits a suffix not
-/// listed here, the eTLD+1 tier degrades to a too-aggressive match
-/// (e.g. `co.uk` itself), but the exact-host tier still works and
-/// the substring tier picks up the slack.
-const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "com.au", "net.au", "org.au",
-    "edu.au", "gov.au", "id.au", "co.nz", "net.nz", "org.nz", "co.jp", "ne.jp", "or.jp", "ac.jp",
-    "go.jp", "co.kr", "or.kr", "co.za", "org.za", "com.br", "net.br", "org.br", "com.mx", "com.ar",
-    "com.sg", "com.hk", "com.tw", "com.tr", "co.in", "co.id", "co.il",
-];
 
 /// Escape a string for use in a `LIKE` pattern with `ESCAPE '\\'`.
 /// `%` and `_` are LIKE-wildcards; `\` is the chosen escape character.
@@ -1379,49 +1337,6 @@ mod tests {
         assert_eq!(escape_like("50%"), "50\\%");
         assert_eq!(escape_like("a_b"), "a\\_b");
         assert_eq!(escape_like("c\\d"), "c\\\\d");
-    }
-
-    #[test]
-    fn strip_www_only_strips_literal_prefix() {
-        assert_eq!(strip_www("www.example.com"), "example.com");
-        assert_eq!(strip_www("example.com"), "example.com");
-        // Not the literal `www.` prefix — leave alone.
-        assert_eq!(strip_www("www2.example.com"), "www2.example.com");
-        assert_eq!(strip_www("api.www.example.com"), "api.www.example.com");
-    }
-
-    #[test]
-    fn registrable_domain_basic_two_label() {
-        assert_eq!(registrable_domain("example.com"), "example.com");
-        assert_eq!(registrable_domain("accounts.google.com"), "google.com");
-        assert_eq!(
-            registrable_domain("api.v2.accounts.google.com"),
-            "google.com"
-        );
-    }
-
-    #[test]
-    fn registrable_domain_two_label_public_suffix() {
-        assert_eq!(registrable_domain("bbc.co.uk"), "bbc.co.uk");
-        assert_eq!(registrable_domain("news.bbc.co.uk"), "bbc.co.uk");
-        assert_eq!(registrable_domain("shop.example.com.au"), "example.com.au");
-    }
-
-    #[test]
-    fn registrable_domain_strips_www() {
-        assert_eq!(registrable_domain("www.example.com"), "example.com");
-        assert_eq!(registrable_domain("www.news.bbc.co.uk"), "bbc.co.uk");
-    }
-
-    #[test]
-    fn registrable_domain_handles_short_inputs() {
-        assert_eq!(registrable_domain(""), "");
-        assert_eq!(registrable_domain("localhost"), "localhost");
-        assert_eq!(registrable_domain("com"), "com");
-        // IPv4 — we don't have a notion of registrable for IPs, so
-        // the raw "last two labels" semantics is fine; AutoFill is
-        // very unlikely to match against raw IPs anyway.
-        assert_eq!(registrable_domain("192.168.1.1"), "1.1");
     }
 
     #[test]

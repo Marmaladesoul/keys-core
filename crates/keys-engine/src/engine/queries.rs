@@ -609,23 +609,30 @@ impl Engine {
     ///
     /// # Matching tiers
     ///
-    /// 1. Exact `url_host` match (case-insensitive).
-    /// 2. eTLD+1 match — covers `accounts.google.com` finding
-    ///    entries saved as `google.com` and vice versa. Uses a
-    ///    hand-rolled two-label suffix list (no Public Suffix List
-    ///    dependency in v1).
-    /// 3. Substring match — the identifier appears anywhere inside
-    ///    `entry.url`. Last-resort tier for unparseable URLs.
+    /// The identifier is normalised to a host and its Public Suffix
+    /// List registrable domain, exactly as [`crate::url_matcher`]
+    /// does for `credential_domain`.
+    ///
+    /// 1. Same host (`www.` ignored on either side).
+    /// 2. Same site: the entry's host is the identifier's registrable
+    ///    domain or a subdomain of it. A hosted tenant (`a.github.io`)
+    ///    never matches another; an IP literal, a single-label host,
+    ///    a public suffix and an entry whose URL is not `http`/`https`
+    ///    match on the same host only.
+    ///
+    /// An entry whose stored URL has no scheme (empty `url_host`) is
+    /// matched by reading that URL as a bare host (one carrying
+    /// user-info, such as `mailto:`, names no site). There is no
+    /// substring match.
     ///
     /// Recycled entries are excluded by bin-subtree membership — the
     /// same warm-mirror-safe rule as [`Engine::search`] with
     /// [`crate::RecycleBinFilter::ExcludeRecycled`]; with the recycle
     /// bin disabled every surviving entry is live and nothing is
-    /// filtered. Results dedupe by uuid (best tier wins) and sort by
-    /// tier, then `last_used_at` desc, then `modified_at` desc. Capped
-    /// at `limit` rows.
+    /// filtered. Results sort by tier, then `last_used_at` desc, then
+    /// `modified_at` desc. Capped at `limit` rows.
     ///
-    /// Empty / whitespace identifiers and `limit = 0` return an empty
+    /// An identifier with no host, or `limit = 0`, returns an empty
     /// `Vec` without touching the database.
     ///
     /// # Errors
