@@ -130,7 +130,9 @@ grep -q "$REFUSAL" "$TMP/rekey.err" || { cat "$TMP/rekey.err"; fail "the re-key 
 cmp -s "$FIX_B" "$BOUND" || fail "a refused write changed the other vault's file"
 
 swap_in "$FIX_A" "$BOUND"
-flushed="$(KEYHOLE_SKIP_OPEN_SYNC=1 "$KEYHOLE" flush "$BOUND")" || fail "the original file no longer takes the owed stamp"
+# Opened with its sync: the file put back is a new file to the mirror, which a
+# save only replaces once a reconcile has taken it in.
+flushed="$("$KEYHOLE" flush "$BOUND")" || fail "the original file no longer takes the owed stamp"
 [ "$flushed" = "flushed" ] || fail "the owed stamp did not survive the refusals (got: $flushed)"
 [ "$(file_identity "$BOUND" "$STAMP")" = "match" ] || fail "the original file did not take the stamp"
 

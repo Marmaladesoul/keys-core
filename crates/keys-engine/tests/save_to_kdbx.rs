@@ -378,3 +378,51 @@ fn save_with_explicit_temp_dir_routes_tempfile_to_override() {
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
         .expect("save with None must still succeed");
 }
+
+/// A save refuses to replace a vault file the mirror hasn't absorbed: here
+/// one whose stat moved on after the mirror wrote it, standing in for
+/// another writer's file. The file is left as it was. Once a reconcile has
+/// taken the file in — even one that adopts nothing — the save goes ahead.
+#[test]
+fn save_refuses_a_file_the_mirror_has_not_absorbed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("keys.db");
+    let kdbx_path = dir.path().join("vault.kdbx");
+
+    let mut kdbx = fresh_kdbx();
+    let mut engine = open_engine(&db_path);
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+    // An unsigned mirror's first save: it makes the file its own.
+    engine
+        .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+        .expect("first save");
+
+    // The file moves on behind the mirror (a fixed mtime well away from now).
+    let moved_on = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&kdbx_path)
+        .expect("open vault file")
+        .set_modified(moved_on)
+        .expect("set mtime");
+    let before = std::fs::read(&kdbx_path).expect("read vault file");
+
+    let refused = engine.save_to_kdbx(&kdbx_path, &mut kdbx, None);
+    assert!(
+        matches!(refused, Err(keys_engine::EngineError::VaultFileChanged)),
+        "a save over a file the mirror never absorbed must be refused, got {refused:?}",
+    );
+    assert_eq!(
+        std::fs::read(&kdbx_path).expect("read vault file"),
+        before,
+        "a refused save must leave the file as it was",
+    );
+
+    let composite = CompositeKey::from_password(COMPOSITE_PW);
+    engine
+        .reconcile_with_disk_park_conflicts(&kdbx_path, &composite, chrono::Utc::now())
+        .expect("reconcile");
+    engine
+        .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+        .expect("a save after the reconcile absorbed the file");
+}
