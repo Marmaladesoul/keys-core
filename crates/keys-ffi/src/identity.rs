@@ -80,7 +80,7 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use crate::error::VaultError;
-use crate::keyfile::composite_from_factors;
+use crate::keyfile::{KeyfileBytes, composite_from_factors};
 
 /// The outcome of comparing a picked KDBX file against an expected vault
 /// identity. See the module-level docs for why `Undecryptable` is distinct
@@ -151,14 +151,14 @@ pub fn verify_vault_identity(
     expected_root_uuid: String,
     approved_kdf: Option<crate::KdfSettings>,
 ) -> Result<VaultIdentityVerdict, VaultError> {
+    let keyfile = keyfile.map(KeyfileBytes::new);
     let approved = crate::kdf::approved_cost(approved_kdf)
         .map_err(|e| VaultError::Unexpected(e.to_string()))?;
     let secret = SecretString::from(password);
     // Same composite construction as create / open / re-key, so a
     // keyfile-keyed vault verifies under exactly the key material that opens
     // it. A malformed keyfile is key material that doesn't open the file.
-    let Ok(composite) =
-        composite_from_factors(secret.expose_secret().as_bytes(), keyfile.as_deref())
+    let Ok(composite) = composite_from_factors(secret.expose_secret().as_bytes(), keyfile.as_ref())
     else {
         return Ok(VaultIdentityVerdict::Undecryptable);
     };
