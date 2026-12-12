@@ -1501,10 +1501,14 @@ fn plain_group(name: &str) -> NewGroupFields {
 
 /// A group row the root can't reach (a detached two-group loop, the shape an
 /// unchecked group move used to leave) makes projection refuse, so a save
-/// can't write a vault that silently lacks that subtree.
+/// can't write a vault that silently lacks that subtree; and a move into the
+/// loop is refused rather than walking its ancestors for ever.
 #[test]
-fn projection_refuses_rows_unreachable_from_the_root() {
+fn a_detached_group_loop_is_refused_not_dropped_or_walked() {
     let (mut engine, root, dir) = engine_with_empty_vault();
+    let outside = engine
+        .create_group(root, plain_group("Outside"))
+        .expect("outside");
     let a = engine.create_group(root, plain_group("A")).expect("a");
     let b = engine.create_group(a, plain_group("B")).expect("b");
     engine
@@ -1522,15 +1526,18 @@ fn projection_refuses_rows_unreachable_from_the_root() {
     .expect("detach A and B into a loop");
     drop(raw);
 
-    let engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("reopen");
-    let err = engine.project_to_vault().unwrap_err();
-    assert!(
+    let mut engine =
+        Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("reopen");
+    let is_schema_invariant = |err: &keys_engine::EngineError| {
         matches!(
             err,
             keys_engine::EngineError::Projection(keys_engine::ProjectionError::SchemaInvariant(_))
-        ),
-        "{err:?}"
-    );
+        )
+    };
+    let err = engine.project_to_vault().unwrap_err();
+    assert!(is_schema_invariant(&err), "{err:?}");
+    let err = engine.move_group(outside, a).unwrap_err();
+    assert!(is_schema_invariant(&err), "{err:?}");
 }
 
 /// A peer copy that gives a nested group the root's UUID is refused whole,

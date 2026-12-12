@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::error::{EngineError, RevealError};
+use crate::error::{EngineError, ProjectionError, RevealError};
 use crate::fingerprint;
 use crate::history_snapshot::{
     HistoryAttachmentIo, HistoryCustomDataItemIo, HistoryCustomFieldIo, HistorySnapshotIo,
@@ -1248,8 +1248,18 @@ pub(crate) fn set_recycle_bin(
     let tx = conn.transaction()?;
     if let Some(uuid) = group_uuid {
         let uuid_str = uuid.to_string();
-        if !group_exists(&tx, &uuid_str)? {
-            return Err(EngineError::NotFound { entity: "group" });
+        let parent: Option<String> = tx
+            .query_row(
+                "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
+                params![uuid_str],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(EngineError::NotFound { entity: "group" })?;
+        if parent.is_none() {
+            // The root can't be the bin: every group, the bin's own place
+            // included, is under it.
+            return Err(EngineError::CycleDetected);
         }
         crate::meta::write_recycle_bin_group(&tx, &uuid_str)?;
     } else {
@@ -2774,11 +2784,19 @@ fn reparent_group(
     let from_parent = Uuid::parse_str(&previous_parent_str)
         .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
 
-    // Walk up from new_parent; if we hit `uuid`, it's a cycle.
+    // Walk up from new_parent; if we hit `uuid`, it's a cycle. A group seen
+    // twice means the ancestors loop without reaching the root: the mirror's
+    // tree is already damaged, so refuse rather than walk for ever.
     let mut cursor: Option<String> = Some(new_parent_str.clone());
+    let mut seen: HashSet<String> = HashSet::new();
     while let Some(cur) = cursor {
         if cur == uuid_str {
             return Err(EngineError::CycleDetected);
+        }
+        if !seen.insert(cur.clone()) {
+            return Err(EngineError::Projection(ProjectionError::SchemaInvariant(
+                format!("group {cur} is in a parent loop unreachable from the root"),
+            )));
         }
         cursor = tx
             .query_row(

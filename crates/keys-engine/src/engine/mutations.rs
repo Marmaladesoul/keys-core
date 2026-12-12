@@ -577,8 +577,12 @@ impl Engine {
     ///
     /// - [`EngineError::NotFound`] (`entity = "group"` or
     ///   `"recycle_bin"`).
-    /// - [`EngineError::CycleDetected`] if the caller passes the bin's
-    ///   own uuid.
+    /// - [`EngineError::CycleDetected`] for the bin itself, the root, or
+    ///   any group that contains the bin: a recycle is a
+    ///   [`Engine::move_group`] into the bin, under the same rules, and is
+    ///   stamped as a move (`location_changed_at`) the same way.
+    /// - [`EngineError::Projection`] (`SchemaInvariant`) if the bin's
+    ///   ancestors loop without reaching the root (a damaged mirror).
     /// - [`EngineError::Sqlite`].
     pub fn recycle_group(&mut self, uuid: Uuid) -> Result<(), EngineError> {
         let now = self.now_ms();
@@ -730,12 +734,16 @@ impl Engine {
     }
 
     /// Move a group to a new parent. Rejects cycles: the new parent
-    /// cannot be the group itself or any descendant.
+    /// cannot be the group itself or any descendant, and the root can't
+    /// move.
     ///
     /// # Errors
     ///
     /// - [`EngineError::NotFound`] (`entity = "group"`).
     /// - [`EngineError::CycleDetected`].
+    /// - [`EngineError::Projection`] (`SchemaInvariant`) if the new
+    ///   parent's ancestors loop without reaching the root (a damaged
+    ///   mirror).
     /// - [`EngineError::Sqlite`].
     pub fn move_group(&mut self, uuid: Uuid, new_parent_uuid: Uuid) -> Result<(), EngineError> {
         let now = self.now_ms();

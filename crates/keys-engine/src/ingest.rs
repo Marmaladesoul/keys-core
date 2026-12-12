@@ -10,6 +10,7 @@
 //! round-trip. Mutation semantics — single-row edits without rewriting
 //! every table — land in Phase 4.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -261,8 +262,8 @@ fn replace_vault(
         return Ok(Replaced::Refused(state));
     }
 
-    // The root can't be the bin (see `keep_local_bin_over_root`): a file
-    // naming it has no bin until one is made.
+    // The root can't be the bin (see `meta_without_root_bin`): a file naming
+    // it has no bin until one is made.
     let recycle_bin_uuid = vault
         .meta
         .recycle_bin_uuid
@@ -281,7 +282,7 @@ fn replace_vault(
     // Persist the full `Meta` block and `Vault::deleted_objects`. After
     // this, SQLite is a complete representation of the vault — the save
     // path no longer has to splice anything from a live `Kdbx` handle.
-    meta::write_meta(&tx, &vault.meta)?;
+    meta::write_meta(&tx, &meta_without_root_bin(&vault.meta, vault.root.id))?;
     meta::write_deleted_objects(&tx, &vault.deleted_objects)?;
 
     // Persist the three outer-header facts the engine's
@@ -1310,6 +1311,20 @@ fn refuse_repeated_group_ids(root: &Group) -> Result<(), EngineError> {
         pending.extend(&group.groups);
     }
     Ok(())
+}
+
+/// `meta` as a file's first ingest records it. A bin pointer naming the root
+/// (see [`keep_local_bin_over_root`]) is dropped together with its
+/// `recycle_bin_changed` stamp: kept, that stamp would let this replica's
+/// binless facet win the merge on every peer and clear their real bin.
+fn meta_without_root_bin(meta: &Meta, root: GroupId) -> Cow<'_, Meta> {
+    if meta.recycle_bin_uuid != Some(root) {
+        return Cow::Borrowed(meta);
+    }
+    let mut kept = meta.clone();
+    kept.recycle_bin_uuid = None;
+    kept.recycle_bin_changed = None;
+    Cow::Owned(kept)
 }
 
 /// The bin can't be the root: that would put the whole vault in the bin, out

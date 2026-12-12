@@ -254,6 +254,10 @@ enum Command {
         /// its contents (tombstoned, propagates to peers).
         #[arg(long)]
         delete_bin_contents: bool,
+        /// With `on`: designate this existing group (a UUID from
+        /// `list-groups`) as the bin, instead of making one.
+        #[arg(long)]
+        group: Option<String>,
     },
     /// Permanently purge the recycle bin's contents — hard-delete every
     /// entry and subgroup sitting in the bin (each tombstoned, so the
@@ -2073,14 +2077,19 @@ async fn main() -> Result<()> {
             vault,
             state,
             delete_bin_contents,
+            group,
         } => {
             anyhow::ensure!(
                 !(state == "on" && delete_bin_contents),
                 "--delete-bin-contents only applies with `off`"
             );
+            anyhow::ensure!(
+                state == "on" || group.is_none(),
+                "--group only applies with `on`"
+            );
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.set_bin(state == "on", delete_bin_contents)?;
+            session.set_bin(state == "on", delete_bin_contents, group)?;
             session.finish().await?;
         }
         Command::EmptyBin { vault } => {
@@ -3061,11 +3070,16 @@ impl Session {
     /// uses); disable = clear the designation, optionally hard-deleting
     /// the old bin group + contents first (tombstoned). The old group
     /// otherwise survives as an ordinary group.
-    fn set_bin(&self, enable: bool, delete_contents: bool) -> Result<()> {
+    fn set_bin(&self, enable: bool, delete_contents: bool, group: Option<String>) -> Result<()> {
         if enable {
+            let designated = group.is_some();
             self.engine
-                .set_recycle_bin(true, None)
+                .set_recycle_bin(true, group)
                 .map_err(|e| anyhow::anyhow!("set_recycle_bin: {e:?}"))?;
+            if designated {
+                println!("recycle bin designated and saved");
+                return Ok(());
+            }
             let bin = self
                 .engine
                 .ensure_recycle_bin()
@@ -4170,11 +4184,6 @@ fn purge_vault(vault: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The `forge-kdf` verb: copy `vault` to `out` with the outer header's KDF
-/// work parameters replaced and a KDBX4 header's unkeyed SHA-256 recomputed
-/// to match; everything else — salt, payload, header HMAC — byte-for-byte.
-/// Refuses an override for the other KDF family, so a typo can't produce a
-/// copy that differs in nothing.
 /// See `Command::ForgeTree`.
 fn forge_tree(
     vault: &Path,
@@ -4230,6 +4239,11 @@ fn forge_tree(
     Ok(())
 }
 
+/// The `forge-kdf` verb: copy `vault` to `out` with the outer header's KDF
+/// work parameters replaced and a KDBX4 header's unkeyed SHA-256 recomputed
+/// to match; everything else — salt, payload, header HMAC — byte-for-byte.
+/// Refuses an override for the other KDF family, so a typo can't produce a
+/// copy that differs in nothing.
 fn forge_kdf(
     vault: &Path,
     out: &Path,

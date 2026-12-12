@@ -11,6 +11,10 @@
 #      merge keeps the local bin rather than adopt the root.
 #   2. Vault file: a file opened fresh whose bin pointer names the root. The
 #      root is not flagged as the bin; the vault has no bin until one is made.
+#      Nor does the dropped pointer's (newest) stamp survive the next save, or
+#      that replica's empty bin facet would win the merge on every peer and
+#      clear their real bin.
+#   3. A caller designating the root as the bin is refused.
 #
 # Every assertion re-reads the KDBX from disk (mirror removed first).
 
@@ -49,13 +53,24 @@ got="$(field "$A" 'bin uuid')"
 
 # --- 2. a vault file pointing the bin at the root ---------------------------
 F="$TMP/file.kdbx"
-"$KEYHOLE" create "$F" >/dev/null
-"$KEYHOLE" create-entry "$F" "Live" >/dev/null
-"$KEYHOLE" forge-tree "$F" "$F" --bin-at-root >/dev/null
+"$KEYHOLE" --at "$LATER" forge-tree "$A" "$F" --bin-at-root >/dev/null
 got="$(field "$F" 'bin uuid')"
 [ "$got" = none ] \
     || { echo "FAIL(file): the root was flagged as the bin ($got)"; exit 1; }
 [ "$(field "$F" 'live entries')" = 1 ] \
     || { echo "FAIL(file): the live entry counts as recycled"; exit 1; }
+# Save that replica through the engine, then merge it into A.
+"$KEYHOLE" create-entry "$F" "Second" >/dev/null
+"$KEYHOLE" ingest-peer "$A" "$F" --owner device-f >/dev/null
+got="$(field "$A" 'bin uuid')"
+[ "$got" = "$bin" ] \
+    || { echo "FAIL(file): the opened file's dropped pointer cleared A's bin ($got)"; exit 1; }
 
-echo "PASS: a bin pointer naming the root is refused, from a peer copy and from a vault file"
+# --- 3. a caller designating the root as the bin ----------------------------
+if "$KEYHOLE" set-bin "$A" on --group "$root" >/dev/null 2>&1; then
+    echo "FAIL(designate): the root was accepted as the bin"; exit 1
+fi
+got="$(field "$A" 'bin uuid')"
+[ "$got" = "$bin" ] || { echo "FAIL(designate): the bin moved to $got"; exit 1; }
+
+echo "PASS: the root is never the bin: not from a peer copy, a vault file, or a caller"
