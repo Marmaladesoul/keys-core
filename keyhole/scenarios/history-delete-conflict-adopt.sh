@@ -96,7 +96,8 @@ esac
 # record, so the adopted set is {a2, afin, bx, h0, h2} with h1 scrubbed.
 [ "$ha" = "a2 afin bx h0 h2" ] || { echo "FAIL: A's history after adoption is not {a2,afin,bx,h0,h2} (got [$ha])"; exit 1; }
 
-# Converge: B adopts nothing new, both agree on the surviving history set.
+# Converge: B's live value doesn't move (it folds in A's a2), and both agree on
+# the surviving history set.
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
 rm -rf "$B.mirror"
 hb="$(hist_users "$B" "$uuid")"
