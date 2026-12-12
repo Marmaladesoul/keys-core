@@ -24,9 +24,10 @@ use crate::engine_error::EngineError;
 /// The UniFFI entry points still take `keyfile: Option<Vec<u8>>`, because a
 /// plain byte buffer is all the binding can lift; each wraps the `Vec` it is
 /// handed on entry (a move, not a copy), so Rust's copy is wiped when it is
-/// done with. The binding's own
-/// buffer and the caller's copy are outside Rust's reach — a known boundary
-/// limitation, recorded in `KNOWN-SECURITY-LIMITATIONS.md` §3.
+/// done with. [`composite_from_factors`] and [`composite_for_engine`] take
+/// only this type, so an entry point that forgot to wrap would not compile.
+/// The binding's own buffer and the caller's copy are outside Rust's reach —
+/// a known boundary limitation, recorded in `KNOWN-SECURITY-LIMITATIONS.md` §3.
 pub(crate) type KeyfileBytes = zeroize::Zeroizing<Vec<u8>>;
 
 /// Build the KDBX composite key from a password and an optional keyfile.
@@ -46,7 +47,7 @@ pub(crate) type KeyfileBytes = zeroize::Zeroizing<Vec<u8>>;
 /// version, …) — a fail-closed signal the caller maps onto its own error type.
 pub(crate) fn composite_from_factors(
     password: &[u8],
-    keyfile: Option<&[u8]>,
+    keyfile: Option<&KeyfileBytes>,
 ) -> Result<CompositeKey, KeyFileError> {
     match keyfile {
         None => Ok(CompositeKey::from_password(password)),
@@ -69,7 +70,7 @@ pub(crate) fn composite_from_factors(
 /// [`EngineError::Internal`] if the keyfile cannot be reduced to 32 bytes.
 pub(crate) fn composite_for_engine(
     password: &[u8],
-    keyfile: Option<&[u8]>,
+    keyfile: Option<&KeyfileBytes>,
 ) -> Result<CompositeKey, EngineError> {
     composite_from_factors(password, keyfile)
         .map_err(|e| EngineError::Internal(format!("keyfile: {e}")))

@@ -103,10 +103,9 @@ struct KdbxOpener;
 
 impl ks::CopyOpener for KdbxOpener {
     fn open(&self, copy: &[u8], key: &ks::VaultKey) -> ks::CopyOpens {
-        let Ok(composite) = crate::keyfile::composite_from_factors(
-            &key.password,
-            key.keyfile.as_deref().map(|k| &k[..]),
-        ) else {
+        let Ok(composite) =
+            crate::keyfile::composite_from_factors(&key.password, key.keyfile.as_ref())
+        else {
             return ks::CopyOpens::KeyFactorsUnusable;
         };
         let Ok(read) = Kdbx::open_from_bytes(copy.to_vec()).and_then(Kdbx::read_header) else {

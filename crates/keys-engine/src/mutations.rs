@@ -550,6 +550,22 @@ fn password_columns(plaintext: &str, fingerprint_key: &[u8; 32]) -> (u8, f64, Op
 
 // ── Entry mutations ────────────────────────────────────────────────────
 
+/// The KDBX names of the five standard entry strings. An entry keys these
+/// and its custom strings alike by name, and a reader keeps the last
+/// occurrence, so a custom field under one of them would replace the real
+/// field when the file is next read.
+const STANDARD_FIELDS: [&str; 5] = ["Title", "UserName", PASSWORD_FIELD, "URL", "Notes"];
+
+/// Refuse `name` as a custom field's name if it is a standard one.
+fn refuse_standard_field_name(name: &str) -> Result<(), EngineError> {
+    if STANDARD_FIELDS.contains(&name) {
+        return Err(EngineError::ReservedFieldName {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub(crate) fn create_entry(
     conn: &mut Connection,
@@ -560,6 +576,9 @@ pub(crate) fn create_entry(
     now: i64,
     new_uuid: Uuid,
 ) -> Result<Uuid, EngineError> {
+    for cf in &fields.custom_fields {
+        refuse_standard_field_name(&cf.name)?;
+    }
     let session = session_key(protector)?;
     let entry_uuid = new_uuid;
     let group_uuid_str = group_uuid.to_string();
@@ -622,11 +641,6 @@ pub(crate) fn create_entry(
 
     for cf in &fields.custom_fields {
         if cf.protected {
-            if cf.name == PASSWORD_FIELD {
-                // Avoid colliding with the canonical Password slot; same
-                // policy as ingest.
-                continue;
-            }
             let wrapped = wrap(&session, cf.value.expose_secret().as_bytes())?;
             tx.execute(
                 "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
@@ -802,6 +816,9 @@ pub(crate) fn save_entry(
     save: EntrySave,
     now: i64,
 ) -> Result<bool, EngineError> {
+    for cf in &save.custom_fields {
+        refuse_standard_field_name(&cf.name)?;
+    }
     let uuid_str = uuid.to_string();
     let session = session_key(protector)?;
     let tx = conn.transaction()?;
@@ -861,11 +878,6 @@ pub(crate) fn save_entry(
     )?;
     for cf in &save.custom_fields {
         if cf.protected {
-            if cf.name == PASSWORD_FIELD {
-                // Never shadow the canonical Password slot — matches the
-                // ingest / `create_entry` policy.
-                continue;
-            }
             let wrapped = wrap(&session, cf.value.expose_secret().as_bytes())?;
             tx.execute(
                 "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
@@ -1622,6 +1634,10 @@ pub(crate) fn set_protected_field(
     plaintext: SecretString,
     now: i64,
 ) -> Result<(), EngineError> {
+    // `Password` here is the entry's own password, not a custom field.
+    if field_name != PASSWORD_FIELD {
+        refuse_standard_field_name(field_name)?;
+    }
     let uuid_str = uuid.to_string();
     let session = session_key(protector)?;
     let wrapped = wrap(&session, plaintext.expose_secret().as_bytes())?;
@@ -1670,6 +1686,7 @@ pub(crate) fn set_non_protected_custom_field(
     value: &str,
     now: i64,
 ) -> Result<(), EngineError> {
+    refuse_standard_field_name(field_name)?;
     let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
     if !entry_exists(&tx, &uuid_str)? {
@@ -3197,6 +3214,57 @@ mod tests {
         };
         let uuid = Uuid::parse_str(entry).expect("valid uuid");
         save_entry(conn, &[0; 32], &FixedProtector([0x9c; 32]), uuid, save, 1).unwrap();
+    }
+
+    #[test]
+    fn standard_names_are_refused_as_custom_fields_but_the_password_stays_settable() {
+        let (mut conn, entry) = bare_db_with_entry();
+        let uuid = Uuid::parse_str(&entry).expect("valid uuid");
+        let protector = FixedProtector([0x9c; 32]);
+        assert!(matches!(
+            set_protected_field(
+                &mut conn,
+                &[0; 32],
+                &protector,
+                uuid,
+                "UserName",
+                SecretString::from("shadow".to_owned()),
+                1,
+            ),
+            Err(EngineError::ReservedFieldName { .. })
+        ));
+        assert!(matches!(
+            set_non_protected_custom_field(&mut conn, &protector, uuid, "Notes", "shadow", 1,),
+            Err(EngineError::ReservedFieldName { .. })
+        ));
+        let save = EntrySave {
+            title: String::new(),
+            username: String::new(),
+            url: String::new(),
+            notes: String::new(),
+            password: SecretString::from("pw".to_owned()),
+            icon: IconRef::Builtin(0),
+            expires_at: None,
+            custom_fields: vec![field("Password", "shadow", true)],
+            tags: Vec::new(),
+        };
+        assert!(matches!(
+            save_entry(&mut conn, &[0; 32], &protector, uuid, save, 1),
+            Err(EngineError::ReservedFieldName { .. })
+        ));
+        assert_eq!(history_len(&conn, &entry), 0, "a refusal writes nothing");
+
+        // The entry's own password is set under the same name, and must be.
+        set_protected_field(
+            &mut conn,
+            &[0; 32],
+            &protector,
+            uuid,
+            "Password",
+            SecretString::from("new-pw".to_owned()),
+            1,
+        )
+        .expect("the password itself stays settable");
     }
 
     #[test]

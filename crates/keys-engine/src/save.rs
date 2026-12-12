@@ -31,9 +31,12 @@
 //! atomicity; on darwin both iCloud Drive and `NSTemporaryDirectory()`
 //! live on the user's home volume. The parent directory is then opened
 //! and `sync_all`'d so the rename survives a power loss between the
-//! file sync and a hypothetical follow-up crash. After the rename we
-//! `stat` the destination to capture mtime + size for the self-write
-//! signature.
+//! file sync and a hypothetical follow-up crash. After the rename the
+//! save records the written file's mtime + size as its signatures
+//! (`written_signature`): from a stat of the destination when that is
+//! still the file it wrote, and from the written file's own handle when
+//! another file has been renamed over it, so that file is never recorded
+//! as the save's own.
 
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
@@ -340,10 +343,14 @@ fn save_inner(
     //    so the window for another writer to land unseen is the stat-to-
     //    rename gap rather than the whole projection.
     ensure_replaceable(engine, path)?;
-    let signature = atomic_write(path, &bytes, temp_dir)?;
+    let written_file = write_durably(path, &bytes, temp_dir, Existing::Replace)?;
+    let written_meta = written_signature(path, written_file)?;
 
     // 5. Record signature.
-    engine.set_last_self_write(signature);
+    engine.set_last_self_write(SelfWriteSignature {
+        mtime: written_meta.modified()?,
+        size: written_meta.len(),
+    });
 
     // 6. Record the kdbx-state signature so Keys-Mac can skip re-ingest
     //    on the next unlock if SQLite already matches the on-disk KDBX.
@@ -354,8 +361,9 @@ fn save_inner(
     //    watermark to the sequence snapshotted at step 0 — the file
     //    just written corresponds to the mirror as of save start, not
     //    as of now. The file is vouched for by the bytes just written;
-    //    the stat is only the hint that goes with them.
-    let written = VouchedFile::of(&bytes, KdbxStateSignature::from_path(path)?);
+    //    the stat is only the hint that goes with them, and it is of the
+    //    file this save wrote, whatever is at `path` now.
+    let written = VouchedFile::of(&bytes, KdbxStateSignature::from_metadata(&written_meta)?);
     engine.record_kdbx_correspondence(written, seq_at_start)?;
 
     // 7. Sweep the mirror's attachment blob pool — the mirror-side twin
@@ -406,20 +414,6 @@ pub(crate) fn ensure_absorbed(
     }
 }
 
-/// Write `bytes` to `path` atomically, then stat it for the self-write
-/// signature: [`write_atomically`] plus the stat a save records.
-fn atomic_write(
-    path: &Path,
-    bytes: &[u8],
-    temp_dir: Option<&Path>,
-) -> Result<SelfWriteSignature, EngineError> {
-    write_atomically(path, bytes, temp_dir)?;
-    let meta = std::fs::metadata(path)?;
-    let mtime = meta.modified()?;
-    let size = meta.len();
-    Ok(SelfWriteSignature { mtime, size })
-}
-
 /// Write `bytes` to `path` atomically.
 ///
 /// 1. Create a `NamedTempFile` in `temp_dir` (when supplied) or the
@@ -446,7 +440,7 @@ pub fn write_atomically(
     bytes: &[u8],
     temp_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
-    write_durably(path, bytes, temp_dir, Existing::Replace)
+    write_durably(path, bytes, temp_dir, Existing::Replace).map(drop)
 }
 
 /// [`write_atomically`], never over a file already at `path`: the rename
@@ -464,7 +458,7 @@ pub fn write_new_atomically(
     bytes: &[u8],
     temp_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
-    write_durably(path, bytes, temp_dir, Existing::Refuse)
+    write_durably(path, bytes, temp_dir, Existing::Refuse).map(drop)
 }
 
 /// What a durable write does with a file already at its path.
@@ -474,12 +468,37 @@ enum Existing {
     Refuse,
 }
 
+/// The stat a save records for the file it just wrote at `path`, whose
+/// handle is `written`.
+///
+/// The handle is closed first and `path` stat'd after, so a filesystem that
+/// stamps the modification time on close is seen as later reads will see
+/// it. That stat is used only if it is still the written file (same device
+/// and inode); if another writer has renamed a file over `path` since, its
+/// stat would mark that file as this save's, so the written file's own
+/// handle is used instead and the other file stays unabsorbed.
+fn written_signature(path: &Path, written: File) -> Result<Metadata, EngineError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let own = written.metadata()?;
+    drop(written);
+    let at_path = std::fs::metadata(path)?;
+    if (at_path.dev(), at_path.ino()) == (own.dev(), own.ino()) {
+        Ok(at_path)
+    } else {
+        Ok(own)
+    }
+}
+
+/// The durable write behind [`write_atomically`] and
+/// [`write_new_atomically`]. Returns the handle of the file it wrote, now
+/// at `path`.
 fn write_durably(
     path: &Path,
     bytes: &[u8],
     temp_dir: Option<&Path>,
     existing: Existing,
-) -> Result<(), EngineError> {
+) -> Result<File, EngineError> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -499,7 +518,7 @@ fn write_durably(
     // `persist` does an `fs::rename` under the hood, `persist_noclobber` a
     // rename that refuses an existing name; each returns the PersistError
     // on failure (which derefs to io::Error).
-    match existing {
+    let written = match existing {
         Existing::Replace => tmp.persist(path),
         Existing::Refuse => tmp.persist_noclobber(path),
     }
@@ -517,7 +536,7 @@ fn write_durably(
         let _ = dir.sync_all();
     }
 
-    Ok(())
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -541,5 +560,23 @@ mod tests {
 
         write_atomically(&path, b"replaced", None).expect("replacing write");
         assert_eq!(std::fs::read(&path).expect("read"), b"replaced");
+    }
+
+    #[test]
+    fn a_save_never_records_a_file_renamed_over_its_own() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("vault.kdbx");
+
+        // Nothing in between: the stat is the path's, of the written file.
+        let written = write_durably(&path, b"ours", None, Existing::Replace).expect("write");
+        assert_eq!(written_signature(&path, written).expect("stat").len(), 4);
+
+        // Another writer renames a different file over the path between the
+        // write and the stat: the signature is still the written file's.
+        let written = write_durably(&path, b"ours", None, Existing::Replace).expect("write");
+        let theirs = dir.path().join("theirs.tmp");
+        std::fs::write(&theirs, b"someone else's").expect("other file");
+        std::fs::rename(&theirs, &path).expect("rename over");
+        assert_eq!(written_signature(&path, written).expect("stat").len(), 4);
     }
 }

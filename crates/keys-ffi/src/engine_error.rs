@@ -224,6 +224,20 @@ pub enum EngineError {
     /// For a peer's copy, nothing a retry of the same bytes can fix.
     #[error("the password or keyfile doesn't open this vault file, or the file is corrupt")]
     VaultKeyRefused,
+
+    /// A custom field was given the name of a standard KeePass field
+    /// (`Title`, `UserName`, `Password`, `URL`, `Notes`), which would replace
+    /// the real field when the vault file is next read: nothing written. The
+    /// entry's own password is still set under `Password` through
+    /// `set_protected_field`. Last in the enum so no earlier variant's wire
+    /// index moves.
+    ///
+    /// Contract: ask the user for a different name.
+    #[error("\"{name}\" is a standard field name and can't be used for a custom field")]
+    ReservedFieldName {
+        /// The refused field name.
+        name: String,
+    },
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -267,6 +281,7 @@ impl From<keys_engine::EngineError> for EngineError {
                 peer: peer.to_string(),
             },
             E::VaultFileChanged => Self::VaultFileChanged,
+            E::ReservedFieldName { name } => Self::ReservedFieldName { name },
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on
