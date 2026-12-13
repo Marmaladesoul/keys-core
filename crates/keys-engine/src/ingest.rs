@@ -4130,7 +4130,7 @@ mod ingest_peer_tests {
         let mut peer = vault_of(vec![with_doc(live(id, "T", "p1", 2000, vec![base]))]);
         peer.binaries = doc_pool(true);
         let (conn, outcome) = run(&local, "peerB", &peer);
-        assert!(outcome.conflicted.is_empty(), "no conflict parked");
+        assert_eq!(outcome.conflicted, Vec::<Uuid>::new(), "no conflict parked");
         assert_eq!(conflict_rows_for(&conn, id), 0);
         assert_eq!(outcome.auto_merged, vec![id]);
         assert!(doc_blob_protected(&conn), "local's pool took the flag");
@@ -4146,7 +4146,7 @@ mod ingest_peer_tests {
         let mut peer = local.clone();
         peer.binaries = doc_pool(true);
         let (conn, outcome) = run(&local, "peerB", &peer);
-        assert!(outcome.conflicted.is_empty());
+        assert_eq!(outcome.conflicted, Vec::<Uuid>::new());
         assert_eq!(outcome.auto_merged, vec![id]);
         assert!(doc_blob_protected(&conn));
     }

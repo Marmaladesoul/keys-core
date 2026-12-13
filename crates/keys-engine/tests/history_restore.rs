@@ -408,7 +408,7 @@ fn restore_trims_oldest_when_history_max_items_exceeded() {
 }
 
 /// A restore brings back the snapshot's facets (colours, auto-type) along
-/// with its fields, as KeePass's restore does, and the version it replaced
+/// with its fields, as `KeePass`'s restore does, and the version it replaced
 /// keeps its own in history.
 #[test]
 fn restore_brings_back_the_snapshots_facets() {

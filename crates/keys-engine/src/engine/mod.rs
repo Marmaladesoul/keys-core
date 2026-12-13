@@ -623,13 +623,15 @@ impl Engine {
         projection::project(&self.conn, &*self.field_protector)
     }
 
-    /// SHA-256 digest of the vault's user-visible content, computed by
-    /// [`keepass_merge::vault_content_digest`] over the projected
-    /// vault. Two replicas that have genuinely converged produce equal
-    /// digests; any user-visible divergence (fields, location, icons,
-    /// group tree, recycle-bin state) produces different ones. History,
-    /// timestamps and tombstones are excluded — see the keepass-merge
-    /// module docs for the scope contract.
+    /// SHA-256 digest of the vault's user-visible content over the
+    /// projected vault: [`keepass_merge::vault_content_digest`] plus each
+    /// group's and entry's content facets (colours, auto-type, unknown
+    /// XML, ...), which the engine converges through its facet bundle.
+    /// Two replicas that have genuinely converged produce equal digests;
+    /// any user-visible divergence (fields, location, icons, group tree,
+    /// recycle-bin state, content facets) produces different ones.
+    /// History, timestamps, tombstones and usage/view state are excluded —
+    /// see the keepass-merge module docs for the rest of the contract.
     ///
     /// Deterministic per `keepass-merge` build, **not** stable across
     /// releases: compare digests from the same build, never persist
@@ -640,9 +642,7 @@ impl Engine {
     /// Propagates [`Self::project_to_vault`]'s errors — projection
     /// invariant violations and `SELECT` failures.
     pub fn content_digest(&self) -> Result<[u8; 32], EngineError> {
-        Ok(keepass_merge::vault_content_digest(
-            &self.project_to_vault()?,
-        ))
+        crate::facets::vault_digest(&self.project_to_vault()?)
     }
 
     /// Project the engine's `SQLite` mirror into a fresh

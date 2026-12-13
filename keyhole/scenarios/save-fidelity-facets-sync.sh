@@ -79,6 +79,8 @@ grep -q '#ABCDEF' <("$KEYHOLE" dump-xml "$B") \
     || { echo "FAIL(setup): edited fixture lacks its facet change"; exit 1; }
 grep -q '#ABCDEF' <("$KEYHOLE" dump-xml "$A") \
     && { echo "FAIL(setup): base fixture already has the edited facet"; exit 1; }
+[ "$("$KEYHOLE" digest "$A")" != "$("$KEYHOLE" digest "$B")" ] \
+    || { echo "FAIL(setup): the convergence digest can't see a facet-only difference"; exit 1; }
 
 "$KEYHOLE" ingest-peer "$A" "$B" --owner device-b >/dev/null
 "$KEYHOLE" list-conflicts "$A" | grep '(no held conflicts)' >/dev/null \

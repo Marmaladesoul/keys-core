@@ -668,6 +668,55 @@ pub(crate) fn unknown_xml_from_json(json: &str) -> Result<Vec<UnknownElement>, S
     unknown_from_io(&records)
 }
 
+// ───────────────────────── convergence digest ─────────────────────────
+
+/// Domain tag for [`vault_digest`], so its bytes can't be mistaken for
+/// keepass-merge's digest on its own.
+const DIGEST_DOMAIN: &[u8] = b"keys-engine vault digest v1";
+
+/// The engine's convergence digest: keepass-merge's
+/// [`keepass_merge::vault_content_digest`] (fields, locations, icons, the
+/// group tree, recycle-bin state), plus every group's and entry's content
+/// facets, the ones the engine converges through this bundle. keepass-merge
+/// leaves facets out because its own merge doesn't converge them; the
+/// engine does, so replicas that differ in one have not converged.
+///
+/// Usage and view state, and the tag order, stay out: they converge
+/// differently or not at all by design (see [`EntryFacets::settle`],
+/// [`GroupFacets::settle`]). Unknown XML counts byte for byte: two writers
+/// can spell one element differently, but the settle converges the bytes
+/// themselves. Deterministic per build, never persisted.
+pub(crate) fn vault_digest(vault: &keepass_core::model::Vault) -> Result<[u8; 32], EngineError> {
+    use sha2::{Digest, Sha256};
+    fn groups<'a>(g: &'a Group, out: &mut Vec<&'a Group>) {
+        out.push(g);
+        for child in &g.groups {
+            groups(child, out);
+        }
+    }
+    let mut all_groups = Vec::new();
+    groups(&vault.root, &mut all_groups);
+    all_groups.sort_by_key(|g| g.id.0);
+    let mut all_entries = crate::util::tree::collect_entries(&vault.root);
+    all_entries.sort_by_key(|e| e.id.0);
+
+    let mut hasher = Sha256::new();
+    hasher.update(DIGEST_DOMAIN);
+    hasher.update(keepass_merge::vault_content_digest(vault));
+    let mut part = |id: Uuid, json: &str| {
+        hasher.update(id.as_bytes());
+        hasher.update((json.len() as u64).to_le_bytes());
+        hasher.update(json.as_bytes());
+    };
+    for g in all_groups {
+        part(g.id.0, &json_key(&GroupFacets::from_group(g).content())?);
+    }
+    for e in all_entries {
+        part(e.id.0, &json_key(&EntryFacets::from_entry(e).content())?);
+    }
+    Ok(hasher.finalize().into())
+}
+
 // ───────────────────────── capture state ─────────────────────────
 
 /// The setting row recording that the bundle tables hold the facets of the
@@ -755,6 +804,48 @@ mod tests {
         let order = vec!["a".to_string(), "b".to_string(), "a".to_string()];
         let current = vec!["a".to_string(), "b".to_string()];
         assert_eq!(ordered_tags(&order, &current), vec!["a", "b"]);
+    }
+
+    fn one_entry_vault() -> keepass_core::model::Vault {
+        let mut v = keepass_core::model::Vault::empty(GroupId(Uuid::from_u128(1)));
+        let mut child = Group::empty(GroupId(Uuid::from_u128(2)));
+        let mut e = Entry::empty(keepass_core::model::EntryId(Uuid::from_u128(3)));
+        e.tags = vec!["a".into(), "b".into()];
+        child.entries.push(e);
+        v.root.groups.push(child);
+        v
+    }
+
+    fn digest(v: &keepass_core::model::Vault) -> [u8; 32] {
+        vault_digest(v).expect("digest")
+    }
+
+    /// A content facet the engine converges moves the digest, on entries and
+    /// on groups below the root.
+    #[test]
+    fn content_facets_move_the_digest() {
+        let base = one_entry_vault();
+        let mut coloured = base.clone();
+        coloured.root.groups[0].entries[0].foreground_color = "#FF0000".into();
+        assert_ne!(digest(&base), digest(&coloured));
+        let mut sequenced = base.clone();
+        sequenced.root.groups[0].default_auto_type_sequence = "{USERNAME}".into();
+        assert_ne!(digest(&base), digest(&sequenced));
+    }
+
+    /// Usage and view state, and the tag order, converge differently or not
+    /// at all, so they never make replicas read as unconverged.
+    #[test]
+    fn usage_view_and_tag_order_leave_the_digest_alone() {
+        let base = one_entry_vault();
+        let mut other = base.clone();
+        let group = &mut other.root.groups[0];
+        group.is_expanded = !group.is_expanded;
+        group.times.usage_count += 1;
+        group.last_top_visible_entry = Some(keepass_core::model::EntryId(Uuid::from_u128(3)));
+        group.entries[0].times.usage_count += 1;
+        group.entries[0].tags.reverse();
+        assert_eq!(digest(&base), digest(&other));
     }
 
     const T1: i64 = 1_700_000_000_000;
