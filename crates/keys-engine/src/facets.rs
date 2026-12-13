@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::error::{EngineError, ProjectionError};
 use crate::util::codec::{b64_decode, b64_encode};
+use crate::util::sql::clamp_ms_to_kdbx_range;
 
 // ───────────────────────── shared pieces ─────────────────────────
 
@@ -63,8 +64,12 @@ fn time_to_ms(t: Option<chrono::DateTime<chrono::Utc>>) -> Option<i64> {
     t.map(|d| d.timestamp_millis())
 }
 
+/// The inverse of [`time_to_ms`], clamped into the range a KDBX file can
+/// hold ([`clamp_ms_to_kdbx_range`]) like every other projected time, so a
+/// bundle can never make a save fail.
 fn ms_to_time(ms: Option<i64>) -> Option<chrono::DateTime<chrono::Utc>> {
-    ms.and_then(chrono::DateTime::from_timestamp_millis)
+    ms.map(clamp_ms_to_kdbx_range)
+        .and_then(chrono::DateTime::from_timestamp_millis)
 }
 
 /// The expiry date a KDBX carries while expiry is switched off. `KeePass`
@@ -526,6 +531,18 @@ pub(crate) fn capture_state(conn: &Connection) -> Result<FacetCapture, EngineErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bundle time outside KDBX's range (a disabled expiry, a group's
+    /// last access) projects to the range's nearest end, as every other
+    /// projected time does, so the save can't fail on it.
+    #[test]
+    fn bundle_times_project_inside_the_kdbx_range() {
+        use keepass_core::model::is_in_kdbx_range;
+        for ms in [i64::MIN, -62_135_596_800_001, 253_402_300_800_000, i64::MAX] {
+            let dt = ms_to_time(Some(ms)).expect("every ms projects");
+            assert!(is_in_kdbx_range(dt), "{ms} projected to {dt}");
+        }
+    }
 
     #[test]
     fn defaults_match_what_keys_creates() {
