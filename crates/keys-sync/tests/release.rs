@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, pair,
-    syncing, tunables, until, vault, wanted,
+    Account, Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol,
+    fleet_key, pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{FleetRecord, Holding, MemberState};
 use keys_sync::{
@@ -182,24 +182,45 @@ async fn only_another_current_device_holding_the_release_counts() {
         let v = v.clone();
         tokio::spawn(async move { a.service.release_and_remove(v).await })
     };
-    let mut saw_release = false;
     // A stranger and a itself holding it, and b holding other content: none
-    // of them is another current device holding the release.
+    // of them is another current device holding the release. Marked for as
+    // long as a waits, whenever the release lands.
     let stranger = NodeId([9; 32]);
     let own = NodeId(p.da.enrolment.endpoint_id());
     let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
     net.mark_held(b_endpoint, ContentHash::of(b"something else"));
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
-    while tokio::time::Instant::now() < deadline {
+    // Each of a's writes waits for its state to reach the disk first, so
+    // the wait runs from the latest one.
+    let mut marked = Vec::new();
+    let mut deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    while !asking.is_finished() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the release to give up"
+        );
         for author_hash in net.hashes_by(p.fleet, p.da.author) {
-            saw_release |= !before.contains(&author_hash);
-            net.mark_held(stranger, author_hash);
-            net.mark_held(own, author_hash);
+            if !marked.contains(&author_hash) {
+                net.mark_held(stranger, author_hash);
+                net.mark_held(own, author_hash);
+                marked.push(author_hash);
+                deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(asking.await.expect("joined"), Err(VerbError::ReleaseUnseen));
-    assert!(saw_release, "others held the release while it waited");
+    // a writes the switch-off and then the release before it asks anyone
+    // to hold it, and gave up only after asking for the whole deadline, so
+    // both were marked held while it waited.
+    let held_while_waiting = net
+        .hashes_by(p.fleet, p.da.author)
+        .into_iter()
+        .filter(|hash| !before.contains(hash) && marked.contains(hash))
+        .count();
+    assert!(
+        held_while_waiting >= 2,
+        "others held the switch-off and the release while it waited"
+    );
     let node = a.node().expect("node");
     assert!(net.is_open(node, doc));
 }

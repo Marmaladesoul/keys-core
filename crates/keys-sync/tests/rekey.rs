@@ -66,10 +66,13 @@ async fn indexed_on_both(p: &Pair, v: &VaultId) -> (DocId, FleetVaultId) {
     with_keyfile(p);
     let fleet_vault = index_alone(p, v, doc).await;
     naming(&p.b, v, doc, fleet_vault).await;
-    until("b to read the vault indexed", || {
-        indexed(&p.b, fleet_vault).is_some()
-    })
-    .await;
+    // Each acts on its own read next, and a's may trail its own write.
+    for peer in [&p.a, &p.b] {
+        until("each to read the vault indexed", || {
+            indexed(peer, fleet_vault).is_some()
+        })
+        .await;
+    }
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(p))).await,
         Ok(taken(vec![IndexedVault {
@@ -142,7 +145,8 @@ async fn each_member_a_rekey_keeps_takes_up_the_new_document() {
     );
 
     // b opens the new key, but takes up nothing while its vault still opens
-    // with the old keyfile.
+    // with the old keyfile. Its seal is written after the epoch.
+    until("b to read its seal", || sealed_to(&p.b, fleet_vault, 1)).await;
     let opened = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
         .await
         .expect("opened");
@@ -217,6 +221,7 @@ async fn a_rekey_is_not_taken_up_while_the_account_is_moving() {
         p.a.status(&v).publish == PublishStatus::MovedOn
     })
     .await;
+    until("a to read its seal", || sealed_to(&p.a, fleet_vault, 1)).await;
     once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)))
         .await
         .expect("opened before the move");
@@ -1007,6 +1012,7 @@ async fn a_member_offline_until_the_old_document_is_let_go_takes_up_the_rekey() 
         p.a.status(&v).publish == PublishStatus::MovedOn
     })
     .await;
+    until("a to read its seal", || sealed_to(&p.a, fleet_vault, 1)).await;
     once_read(|| p.a.service.rekeyed_keyfile(rekeyed(&p.a, &v)))
         .await
         .expect("opened");
@@ -1028,6 +1034,7 @@ async fn a_member_offline_until_the_old_document_is_let_go_takes_up_the_rekey() 
         p.b.status(&v).publish == PublishStatus::MovedOn
     })
     .await;
+    until("b to read its seal", || sealed_to(&p.b, fleet_vault, 1)).await;
     let opened = once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v)))
         .await
         .expect("opened");

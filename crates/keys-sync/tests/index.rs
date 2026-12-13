@@ -352,6 +352,10 @@ async fn taking_part_skips_a_vault_the_account_doesnt_index() {
     assert_eq!(read.view.vaults, Vec::new());
 }
 
+/// What a release asked on the device itself writes: its switch-off, then
+/// the released holding.
+const RELEASE_WRITES: usize = 2;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vault_being_let_go_keeps_its_released_holding() {
     let net = FakeNet::default();
@@ -373,13 +377,28 @@ async fn a_vault_being_let_go_keeps_its_released_holding() {
         let v = v.clone();
         tokio::spawn(async move { once_read(|| a.service.release_and_remove(v.clone())).await })
     };
-    // It goes over a's holding, in the same slot.
-    until("the release to be written", || {
+    // The switch-off lands first, in a slot of its own, then the release
+    // over a's holding, in the holding's slot. Each goes out only once its
+    // sequence is on disk, so each landing gets a wait of its own. The
+    // release stays in flight until the account is let go below, so its
+    // ending first is the failure, and its answer says why.
+    let landed = || {
         net.hashes_by(p.fleet, p.da.author)
             .iter()
-            .any(|h| !before.contains(h))
-    })
-    .await;
+            .filter(|hash| !before.contains(hash))
+            .count()
+    };
+    for writes in 1..=RELEASE_WRITES {
+        until("a's next release write to land", || {
+            releasing.is_finished() || landed() >= writes
+        })
+        .await;
+    }
+    assert!(
+        !releasing.is_finished(),
+        "the release ended before it landed: {:?}",
+        releasing.await.expect("joined")
+    );
     let released = net.hashes_by(p.fleet, p.da.author);
 
     // Taking part leaves the vault out rather than write a holding over
