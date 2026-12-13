@@ -67,7 +67,7 @@ fn ms_to_time(ms: Option<i64>) -> Option<chrono::DateTime<chrono::Utc>> {
     ms.and_then(chrono::DateTime::from_timestamp_millis)
 }
 
-/// The expiry date a KDBX carries while expiry is switched off. KeePass
+/// The expiry date a KDBX carries while expiry is switched off. `KeePass`
 /// always writes `<ExpiryTime>`; the mirror's `expires_at` column only holds
 /// it while `<Expires>` is true, so a date the user set and then disabled
 /// lives here.
@@ -251,7 +251,7 @@ pub(crate) struct GroupFacets {
     previous_parent_group: Option<Uuid>,
     custom_data: Vec<CustomDataItemIo>,
     unknown_xml: Vec<UnknownXmlIo>,
-    /// The file's order of this group's entries (KeePass lists them in file
+    /// The file's order of this group's entries (`KeePass` lists them in file
     /// order when the view is unsorted). The mirror keeps entries unordered.
     entry_order: Vec<Uuid>,
 }

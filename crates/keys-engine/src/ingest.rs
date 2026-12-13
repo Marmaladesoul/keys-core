@@ -2164,9 +2164,9 @@ fn settle_in_sync(
 
 /// Converge one shared entry's facet bundle once its fields have settled.
 ///
-/// The bundle (AutoType, colours, OverrideURL, unknown XML, ...) is left out
+/// The bundle (`AutoType`, colours, `OverrideURL`, unknown XML, ...) is left out
 /// of keepass-merge's field merge: it has no conflict UI, and a facet
-/// difference must never park a conflict. KeePass and KeePassXC only change
+/// difference must never park a conflict. `KeePass` and `KeePassXC` only change
 /// these facets through an edit that moves `LastModificationTime`, so the
 /// side with the later (whole-second) modification time carries the newer
 /// bundle and wins it, along with that time. Equal times fall to the larger
