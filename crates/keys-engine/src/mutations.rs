@@ -558,9 +558,13 @@ fn password_columns(plaintext: &str, fingerprint_key: &[u8; 32]) -> (u8, f64, Op
 /// field when the file is next read.
 const STANDARD_FIELDS: [&str; 5] = ["Title", "UserName", PASSWORD_FIELD, "URL", "Notes"];
 
-/// Refuse `name` as a custom field's name if it is a standard one.
-fn refuse_standard_field_name(name: &str) -> Result<(), EngineError> {
-    if STANDARD_FIELDS.contains(&name) {
+/// Refuse `name` as a custom field's name if it is a standard one, or if
+/// it holds a character a KDBX file can't (most C0 controls, a carriage
+/// return, U+FFFE, U+FFFF). keepass-core refuses to encode or decode such
+/// a key rather than clean it, since cleaning could turn it into another
+/// name, so taking it here would make every later save of the vault fail.
+fn refuse_reserved_field_name(name: &str) -> Result<(), EngineError> {
+    if STANDARD_FIELDS.contains(&name) || !keepass_core::model::is_kdbx_text(name) {
         return Err(EngineError::ReservedFieldName {
             name: name.to_owned(),
         });
@@ -579,7 +583,7 @@ pub(crate) fn create_entry(
     new_uuid: Uuid,
 ) -> Result<Uuid, EngineError> {
     for cf in &fields.custom_fields {
-        refuse_standard_field_name(&cf.name)?;
+        refuse_reserved_field_name(&cf.name)?;
     }
     let session = session_key(protector)?;
     let entry_uuid = new_uuid;
@@ -819,7 +823,7 @@ pub(crate) fn save_entry(
     now: i64,
 ) -> Result<bool, EngineError> {
     for cf in &save.custom_fields {
-        refuse_standard_field_name(&cf.name)?;
+        refuse_reserved_field_name(&cf.name)?;
     }
     let uuid_str = uuid.to_string();
     let session = session_key(protector)?;
@@ -1638,7 +1642,7 @@ pub(crate) fn set_protected_field(
 ) -> Result<(), EngineError> {
     // `Password` here is the entry's own password, not a custom field.
     if field_name != PASSWORD_FIELD {
-        refuse_standard_field_name(field_name)?;
+        refuse_reserved_field_name(field_name)?;
     }
     let uuid_str = uuid.to_string();
     let session = session_key(protector)?;
@@ -1688,7 +1692,7 @@ pub(crate) fn set_non_protected_custom_field(
     value: &str,
     now: i64,
 ) -> Result<(), EngineError> {
-    refuse_standard_field_name(field_name)?;
+    refuse_reserved_field_name(field_name)?;
     let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
     if !entry_exists(&tx, &uuid_str)? {
@@ -3254,6 +3258,16 @@ mod tests {
             save_entry(&mut conn, &[0; 32], &protector, uuid, save, 1),
             Err(EngineError::ReservedFieldName { .. })
         ));
+        // A name a KDBX file can't hold as written is refused too.
+        for name in ["A\u{B}B", "Pin\r", "\u{FFFF}"] {
+            assert!(
+                matches!(
+                    set_non_protected_custom_field(&mut conn, &protector, uuid, name, "v", 1),
+                    Err(EngineError::ReservedFieldName { .. })
+                ),
+                "{name:?}"
+            );
+        }
         assert_eq!(history_len(&conn, &entry), 0, "a refusal writes nothing");
 
         // The entry's own password is set under the same name, and must be.

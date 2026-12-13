@@ -322,13 +322,18 @@ pub enum EngineError {
         kdf: crate::kdf_cost::KdfCost,
     },
 
-    /// A custom field was given the name of one of the five standard KDBX
-    /// entry strings (`Title`, `UserName`, `Password`, `URL`, `Notes`). The KDBX
-    /// format keys standard and custom strings alike by name, so such a
-    /// field would replace the real one when the file is next read. Nothing
-    /// was written. (The entry's own password is set under `Password`
-    /// through [`crate::Engine::set_protected_field`], which stays allowed.)
-    #[error("\"{name}\" is a standard field name and can't be used for a custom field")]
+    /// A custom field was given a name it can't take. Either the name of one
+    /// of the five standard KDBX entry strings (`Title`, `UserName`,
+    /// `Password`, `URL`, `Notes`): the KDBX format keys standard and custom
+    /// strings alike by name, so such a field would replace the real one
+    /// when the file is next read. Or a name holding a character a KDBX file
+    /// can't (most C0 controls, a carriage return, U+FFFE, U+FFFF), which
+    /// keepass-core refuses to save. Nothing was written. (The entry's own
+    /// password is set under `Password` through
+    /// [`crate::Engine::set_protected_field`], which stays allowed.)
+    #[error(
+        "{name:?} can't be used for a custom field: it is a standard field name or holds characters a vault file can't"
+    )]
     ReservedFieldName {
         /// The refused field name.
         name: String,
