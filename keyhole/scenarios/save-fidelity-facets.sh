@@ -16,7 +16,9 @@
 #   * keepassxc-cli `export -f xml`: an independent reader and writer that
 #     shares none of our assumptions. It skips elements it doesn't model.
 #   * keyhole `dump-xml`: keepass-core's decode, re-encoded, which keeps every
-#     element it doesn't type verbatim, so unknown XML is checked too.
+#     element it doesn't type verbatim, so unknown XML is checked too; and
+#     `dump-xml --pool` for the binary pool's Protected flags, which KDBX 4
+#     keeps in the inner header, outside the XML.
 #
 # Everything except the new entry and the root group's own modification time
 # must be identical. Leg 2 repeats it for KDBX 3.1 (the fixture's contents
@@ -76,10 +78,15 @@ def is_unrelated(el):
             return True
     return False
 
+# KeePassXC's export stamps a `_LAST_MODIFIED` CustomData item with the
+# export instant; it is the reader's, not the file's.
+def is_reader_stamp(el):
+    return el.tag == "Item" and el.findtext("Key") == "_LAST_MODIFIED"
+
 def walk(el, path, out, root_group):
     seen = {}
     for child in el:
-        if is_unrelated(child):
+        if is_unrelated(child) or is_reader_stamp(child):
             continue
         k = key_of(child)
         n = seen.get(k, 0); seen[k] = n + 1
@@ -120,6 +127,7 @@ run_leg() { # <label> <vault>
     local label="$1" v="$2"
     xc_xml "$v" > "$TMP/$label-xc-before.xml"
     "$KEYHOLE" dump-xml "$v" > "$TMP/$label-kc-before.xml"
+    "$KEYHOLE" dump-xml --pool "$v" > "$TMP/$label-pool-before"
     # Self-check: the fixture really carries the facets (guards a vacuous pass
     # from a fixture that lost them).
     for needle in '<OverrideURL>cmd://facet-override-3</OverrideURL>' \
@@ -139,10 +147,24 @@ run_leg() { # <label> <vault>
 
     xc_xml "$v" > "$TMP/$label-xc-after.xml"
     "$KEYHOLE" dump-xml "$v" > "$TMP/$label-kc-after.xml"
+    "$KEYHOLE" dump-xml --pool "$v" > "$TMP/$label-pool-after"
     grep -q '<Value>Unrelated</Value>' "$TMP/$label-xc-after.xml" \
         || { echo "FAIL($label): the unrelated edit didn't reach the file"; exit 1; }
     check "$label keepassxc" "$TMP/$label-xc-before.xml" "$TMP/$label-xc-after.xml"
     check "$label keepass-core" "$TMP/$label-kc-before.xml" "$TMP/$label-kc-after.xml"
+    # The binary pool (KDBX 4: inner header, outside the XML): same bytes,
+    # same Protected flags.
+    if [ "$label" = kdbx4 ]; then
+        grep -q "	true$" "$TMP/$label-pool-before" \
+            || { echo "FAIL($label setup): fixture has no protected binary"; exit 1; }
+    fi
+    if ! diff -u "$TMP/$label-pool-before" "$TMP/$label-pool-after" > "$TMP/diff"; then
+        echo "FAIL($label pool): the save changed the binary pool:"
+        sed 's/^/    /' "$TMP/diff"
+        fail=1
+    else
+        echo "ok($label pool): binary pool identical"
+    fi
 }
 
 # --- leg 1: KDBX 4 ------------------------------------------------------------

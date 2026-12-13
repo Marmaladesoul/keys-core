@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::PersistenceState;
 use crate::conflict_rows;
 use crate::error::{EngineError, IngestError, ProjectionError};
+use crate::facets::{self, EntryFacets, GroupFacets};
 use crate::fingerprint;
 use crate::history_snapshot::HistorySnapshotIo;
 use crate::meta;
@@ -337,6 +338,7 @@ fn replace_vault(
         &binaries,
         &mut outcome,
     )?;
+    mark_protected_blobs(&tx, &vault.binaries)?;
 
     if let Source::InMemory { consumed, .. } = source {
         // `source.refuses` passed above, before any write.
@@ -426,6 +428,8 @@ fn walk_groups(
             group.times.location_changed.map(|d| d.timestamp_millis()),
         ],
     )?;
+
+    facets::write_group_facets(conn, &uuid_str, &GroupFacets::from_group(group))?;
 
     outcome.group_uuids.push(group.id.0);
     for (idx, child) in group.groups.iter().enumerate() {
@@ -573,6 +577,8 @@ fn insert_entry(
         ],
     )?;
 
+    facets::write_entry_facets(conn, &entry_uuid, &EntryFacets::from_entry(entry))?;
+
     // Canonical Password slot. Always written (even empty) so the
     // reveal path has a deterministic row to look up.
     let wrapped_password = seal_with_key(session_key, password_plain)
@@ -718,6 +724,23 @@ pub(crate) fn upsert_attachment_blob(
         params![sha.as_slice(), bytes, size_i64],
     )?;
     Ok(sha)
+}
+
+/// Flag every pooled blob whose bytes `binaries` marks protected (KDBX 4's
+/// per-binary inner-header flag). Only ever sets the flag: the same bytes
+/// protected on either side of a sync stay protected, so replicas converge.
+pub(crate) fn mark_protected_blobs(
+    conn: &Connection,
+    binaries: &[Binary],
+) -> Result<(), rusqlite::Error> {
+    for bin in binaries.iter().filter(|b| b.protected) {
+        let sha: [u8; 32] = Sha256::digest(&bin.data).into();
+        conn.execute(
+            "UPDATE attachment_blob SET protected = 1 WHERE sha256 = ?1",
+            params![sha.as_slice()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Persist a single non-protected custom field via the
@@ -1244,6 +1267,7 @@ pub(crate) fn ingest_peer(
     reconcile_peer_deletes(&tx, &local_by_uuid, &peer_uuids, &peer_tomb, &mut outcome)?;
     union_peer_tombstones(&tx, &peer_tomb)?;
     union_peer_custom_icons(&tx, &peer.meta.custom_icons)?;
+    mark_protected_blobs(&tx, &peer.binaries)?;
     materialize_group_tombstones(&tx, &mut outcome)?;
     // Vault-meta convergence: LWW the scalar Meta facets (recycle-bin config,
     // db name/description, history caps, …). Runs last so the recycle-bin
@@ -1693,6 +1717,7 @@ fn reconcile_peer_groups(
                 group.times.location_changed.map(|d| d.timestamp_millis()),
             ],
         )?;
+        facets::write_group_facets(tx, &group.id.0.to_string(), &GroupFacets::from_group(group))?;
         outcome.groups_added.push(group.id.0);
     }
 
@@ -1756,12 +1781,21 @@ fn reconcile_group_metadata(
     let peer_mod_floored = peer_mod - peer_mod.rem_euclid(1000);
     let local_mod_floored = local_mod - local_mod.rem_euclid(1000);
     let peer_custom = peer_group.custom_icon_uuid.map(|u| u.to_string());
+    // The facet bundle rides with the metadata generation, and its
+    // serialised form is the last tiebreak, so a same-second facet-only edit
+    // still converges.
+    let peer_facets = GroupFacets::from_group(peer_group);
+    let facets_key = |f: &GroupFacets| {
+        serde_json::to_string(f)
+            .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
+    };
     let local_tuple = (
         local_mod_floored,
         local_name,
         local_notes,
         local_icon,
         local_custom,
+        facets_key(&facets::read_group_facets(tx, &uuid_str)?)?,
     );
     let peer_tuple = (
         peer_mod_floored,
@@ -1769,6 +1803,7 @@ fn reconcile_group_metadata(
         peer_group.notes.clone(),
         i64::from(peer_group.icon_id),
         peer_custom.clone(),
+        facets_key(&peer_facets)?,
     );
     if peer_tuple <= local_tuple {
         return Ok(());
@@ -1786,6 +1821,7 @@ fn reconcile_group_metadata(
             uuid_str
         ],
     )?;
+    facets::write_group_facets(tx, &uuid_str, &peer_facets)?;
     outcome.groups_updated.push(peer_group.id.0);
     Ok(())
 }

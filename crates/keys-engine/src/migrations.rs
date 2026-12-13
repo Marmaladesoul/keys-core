@@ -102,6 +102,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "peer_applied_head",
         sql: include_str!("migrations/0014_peer_applied_head.sql"),
     },
+    Migration {
+        version: 15,
+        name: "facet_bundle",
+        sql: include_str!("migrations/0015_facet_bundle.sql"),
+    },
 ];
 
 /// Errors surfaced by the migration runner.

@@ -52,6 +52,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use uuid::Uuid;
 
 use crate::error::{EngineError, ProjectionError};
+use crate::facets::{self, GroupFacets};
 use crate::history_snapshot::HistorySnapshotIo;
 use crate::meta;
 use crate::util::PASSWORD_FIELD;
@@ -79,6 +80,7 @@ pub(crate) fn project(
     // 1. Groups: load all rows, build a tree.
     let group_rows = load_group_rows(conn)?;
     let (mut root, recycle_bin_uuid) = build_group_tree(group_rows)?;
+    apply_group_facets(&mut root, &facets::load_all_group_facets(conn)?)?;
 
     // 2. Entries: load every entry row with its derived columns.
     let entry_rows = load_entry_rows(conn)?;
@@ -91,6 +93,7 @@ pub(crate) fn project(
     let tags = load_tags(conn)?;
     let history = load_history(conn)?;
     let entry_custom_data = load_entry_custom_data(conn)?;
+    let entry_facets = facets::load_all_entry_facets(conn)?;
 
     // 4. Materialise the binary pool. We assign a fresh ref_id per
     //    distinct attachment blob, populated lazily as we walk entries
@@ -152,7 +155,7 @@ pub(crate) fn project(
                             "binary pool exceeded u32::MAX".into(),
                         ))
                     })?;
-                    binary_pool.push(Binary::new(att.bytes.clone(), false));
+                    binary_pool.push(Binary::new(att.bytes.clone(), att.protected));
                     sha_to_ref.insert(att.sha256, id);
                     id
                 };
@@ -178,6 +181,13 @@ pub(crate) fn project(
                     last_modified_ms.and_then(ms_to_dt),
                 ));
             }
+        }
+
+        // The facet bundle (migration 0015), after tags: it restores their
+        // file order.
+        if let Some(f) = entry_facets.get(&entry_uuid) {
+            f.apply_to(&mut entry)
+                .map_err(|e| facets_err("entry", entry_uuid, &e))?;
         }
 
         // History. Protected snapshot fields (password + protected
@@ -399,6 +409,27 @@ fn build_subtree(
     Ok(group)
 }
 
+/// Put each group's facet bundle (migration 0015) on it, throughout the tree.
+fn apply_group_facets(
+    group: &mut Group,
+    bundles: &HashMap<Uuid, GroupFacets>,
+) -> Result<(), EngineError> {
+    if let Some(f) = bundles.get(&group.id.0) {
+        f.apply_to(group)
+            .map_err(|e| facets_err("group", group.id.0, &e))?;
+    }
+    for child in &mut group.groups {
+        apply_group_facets(child, bundles)?;
+    }
+    Ok(())
+}
+
+fn facets_err(what: &str, uuid: Uuid, e: &str) -> EngineError {
+    EngineError::Projection(ProjectionError::SchemaInvariant(format!(
+        "{what} {uuid} facets: {e}"
+    )))
+}
+
 fn attach_entries_to_tree(group: &mut Group, entries_by_group: &mut HashMap<Uuid, Vec<Entry>>) {
     if let Some(es) = entries_by_group.remove(&group.id.0) {
         group.entries = es;
@@ -528,11 +559,13 @@ struct AttachmentRow {
     name: String,
     sha256: [u8; 32],
     bytes: Vec<u8>,
+    /// The pool's Protected flag for these bytes (migration 0015).
+    protected: bool,
 }
 
 fn load_attachments(conn: &Connection) -> Result<HashMap<Uuid, Vec<AttachmentRow>>, EngineError> {
     let mut stmt = conn.prepare(
-        "SELECT ea.entry_uuid, ea.attachment_name, ea.blob_sha256, ab.bytes \
+        "SELECT ea.entry_uuid, ea.attachment_name, ea.blob_sha256, ab.bytes, ab.protected \
          FROM entry_attachment ea \
          JOIN attachment_blob ab ON ab.sha256 = ea.blob_sha256 \
          ORDER BY ea.entry_uuid, ea.attachment_name",
@@ -543,10 +576,11 @@ fn load_attachments(conn: &Connection) -> Result<HashMap<Uuid, Vec<AttachmentRow
         let name: String = row.get(1)?;
         let sha_bytes: Vec<u8> = row.get(2)?;
         let bytes: Vec<u8> = row.get(3)?;
-        Ok((entry_uuid, name, sha_bytes, bytes))
+        let protected: bool = row.get::<_, i64>(4)? != 0;
+        Ok((entry_uuid, name, sha_bytes, bytes, protected))
     })?;
     for r in rows {
-        let (entry_uuid, name, sha_vec, bytes) = r?;
+        let (entry_uuid, name, sha_vec, bytes, protected) = r?;
         let sha: [u8; 32] = sha_vec.as_slice().try_into().map_err(|_| {
             EngineError::Projection(ProjectionError::SchemaInvariant(format!(
                 "attachment_blob.sha256 not 32 bytes for entry {entry_uuid}",
@@ -556,6 +590,7 @@ fn load_attachments(conn: &Connection) -> Result<HashMap<Uuid, Vec<AttachmentRow
             name,
             sha256: sha,
             bytes,
+            protected,
         });
     }
     Ok(out)
@@ -693,10 +728,21 @@ pub(crate) fn snapshot_to_entry(
         snap.modified_at,
         snap.accessed_at,
         snap.expires_at,
-        // History snapshots don't carry location_changed (a snapshot is
-        // a content revision, not a move); left None.
-        None,
+        // Snapshots record the file's LocationChanged since migration
+        // 0015; older ones have none.
+        snap.location_changed_at,
     );
+    e.previous_parent_group = snap
+        .previous_parent_uuid
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|err| {
+            EngineError::Projection(ProjectionError::SchemaInvariant(format!(
+                "entry {entry_uuid} snapshot previous_parent_uuid: {err}"
+            )))
+        })?
+        .map(GroupId);
     for (k, v) in &snap.custom_fields {
         let plaintext = if v.protected {
             unwrap_b64_field(entry_uuid, k, &v.value, session_key)?
@@ -740,14 +786,14 @@ pub(crate) fn snapshot_to_entry(
         let ref_id = if let Some(id) = sha_to_ref.get(&sha) {
             *id
         } else {
-            let bytes: Option<Vec<u8>> = conn
+            let blob: Option<(Vec<u8>, i64)> = conn
                 .query_row(
-                    "SELECT bytes FROM attachment_blob WHERE sha256 = ?1",
+                    "SELECT bytes, protected FROM attachment_blob WHERE sha256 = ?1",
                     rusqlite::params![sha_vec],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(bytes) = bytes else {
+            let Some((bytes, protected)) = blob else {
                 continue;
             };
             let id = u32::try_from(binary_pool.len()).map_err(|_| {
@@ -755,13 +801,17 @@ pub(crate) fn snapshot_to_entry(
                     "binary pool exceeded u32::MAX".into(),
                 ))
             })?;
-            binary_pool.push(Binary::new(bytes, false));
+            binary_pool.push(Binary::new(bytes, protected != 0));
             sha_to_ref.insert(sha, id);
             id
         };
         e.attachments
             .push(Attachment::new(att.name.clone(), ref_id));
     }
+    // The snapshot's facet bundle, after its tags.
+    snap.facets
+        .apply_to(&mut e)
+        .map_err(|err| facets_err("entry snapshot", entry_uuid, &err))?;
     // History entries carry no nested history.
     Ok(e)
 }

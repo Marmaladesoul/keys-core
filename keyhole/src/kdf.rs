@@ -259,8 +259,10 @@ pub fn envelope(vault: &Path) -> Result<()> {
 /// `password`), as keepass-core decodes and re-encodes it with protected
 /// values unwrapped. keepass-core keeps every element it doesn't type
 /// verbatim, so this shows what a save wrote, including unknown XML that
-/// an independent reader such as keepassxc-cli skips.
-pub fn dump_xml(vault: &Path, password: &str) -> Result<()> {
+/// an independent reader such as keepassxc-cli skips. With `pool`, prints
+/// the binary pool instead (`content-key<TAB>length<TAB>protected`, sorted), which KDBX 4
+/// keeps outside the XML.
+pub fn dump_xml(vault: &Path, password: &str, pool: bool) -> Result<()> {
     use keepass_core::CompositeKey;
     use keepass_core::kdbx::Kdbx;
 
@@ -274,6 +276,25 @@ pub fn dump_xml(vault: &Path, password: &str) -> Result<()> {
     let plain = opened
         .vault_with_unwrapped_protected()
         .context("unwrap protected values")?;
+    if pool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut lines: Vec<String> = plain
+            .binaries
+            .iter()
+            .map(|b| {
+                // A content key for comparing two dumps from the same
+                // keyhole build, not a stable or cryptographic digest.
+                let mut h = DefaultHasher::new();
+                b.data.hash(&mut h);
+                format!("{:016x}\t{}\t{}", h.finish(), b.data.len(), b.protected)
+            })
+            .collect();
+        lines.sort();
+        for line in lines {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     let xml = keepass_core::xml::encode_vault(&plain).context("encode XML")?;
     std::io::Write::write_all(&mut std::io::stdout(), &xml).context("write stdout")?;
     Ok(())

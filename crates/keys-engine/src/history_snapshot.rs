@@ -73,6 +73,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{EngineError, IngestError};
+use crate::facets::EntryFacets;
 use crate::strength;
 use crate::util::codec::{b64_encode, bytes_to_hex};
 use crate::util::sql::{dt_to_ms, expiry_ms, parse_host};
@@ -135,6 +136,18 @@ pub(crate) struct HistorySnapshotIo {
     /// metadata attached to a history snapshot.
     #[serde(default)]
     pub(crate) custom_data: Vec<HistoryCustomDataItemIo>,
+    /// `<Times><LocationChanged>` (ms). A snapshot records it as the file
+    /// had it; the live entry keeps its own in a column.
+    #[serde(default)]
+    pub(crate) location_changed_at: Option<i64>,
+    /// `<PreviousParentGroup>` as the snapshot had it.
+    #[serde(default)]
+    pub(crate) previous_parent_uuid: Option<String>,
+    /// The snapshot's facet bundle (migration 0015's shape): every facet
+    /// with no field above. Absent on snapshots written before it existed,
+    /// which decode as the defaults.
+    #[serde(default)]
+    pub(crate) facets: EntryFacets,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -262,6 +275,9 @@ impl HistorySnapshotIo {
                     last_modified_at: cd.last_modified.map(|d| d.timestamp_millis()),
                 })
                 .collect(),
+            location_changed_at: entry.times.location_changed.map(|d| d.timestamp_millis()),
+            previous_parent_uuid: entry.previous_parent_group.map(|g| g.0.to_string()),
+            facets: EntryFacets::from_entry(entry),
         })
     }
 }

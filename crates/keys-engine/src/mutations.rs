@@ -2359,6 +2359,12 @@ fn build_live_snapshot(
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
+    let (location_changed_at, previous_parent_uuid): (Option<i64>, Option<String>) = tx.query_row(
+        "SELECT location_changed_at, previous_parent_uuid FROM entry WHERE uuid = ?1",
+        params![uuid_str],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
     Ok(HistorySnapshotIo {
         title,
         username,
@@ -2379,6 +2385,9 @@ fn build_live_snapshot(
         attachments,
         custom_fields,
         custom_data,
+        location_changed_at,
+        previous_parent_uuid,
+        facets: crate::facets::read_entry_facets(tx, uuid_str)?,
     })
 }
 

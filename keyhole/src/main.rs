@@ -507,6 +507,11 @@ enum Command {
     DumpXml {
         /// Path to the .kdbx vault.
         vault: PathBuf,
+        /// Print the binary pool instead, one `content-key<TAB>length<TAB>
+        /// protected` line per binary, sorted: KDBX 4 keeps the pool in the
+        /// inner header, outside the XML.
+        #[arg(long)]
+        pool: bool,
     },
     /// List UUIDs of entries currently held in an unresolved sync
     /// conflict — the headless twin of the GUI's conflict badge. Read
@@ -2229,7 +2234,7 @@ async fn main() -> Result<()> {
             against,
         } => kdf::print(&vault, recorded, against.as_deref())?,
         Command::Envelope { vault } => kdf::envelope(&vault)?,
-        Command::DumpXml { vault } => kdf::dump_xml(&vault, &password)?,
+        Command::DumpXml { vault, pool } => kdf::dump_xml(&vault, &password, pool)?,
         Command::Rewrap {
             vault,
             template,
