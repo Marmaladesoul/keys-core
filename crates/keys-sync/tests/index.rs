@@ -352,6 +352,10 @@ async fn taking_part_skips_a_vault_the_account_doesnt_index() {
     assert_eq!(read.view.vaults, Vec::new());
 }
 
+/// What a release asked on the device itself writes: its switch-off, then
+/// the released holding.
+const RELEASE_WRITES: usize = 2;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vault_being_let_go_keeps_its_released_holding() {
     let net = FakeNet::default();
@@ -366,6 +370,7 @@ async fn a_vault_being_let_go_keeps_its_released_holding() {
     .await;
     // With b down, nobody says it holds a's release, which stays in flight.
     p.b.service.shutdown().await;
+    let before = net.hashes_by(p.fleet, p.da.author);
     let a = std::sync::Arc::new(p.a);
     let releasing = {
         let a = std::sync::Arc::clone(&a);
@@ -373,23 +378,25 @@ async fn a_vault_being_let_go_keeps_its_released_holding() {
         tokio::spawn(async move { once_read(|| a.service.release_and_remove(v.clone())).await })
     };
     // The switch-off lands first, in a slot of its own, then the release
-    // over a's holding, in the holding's slot: a new entry of a's may be
-    // the switch-off alone, so wait for a to read its holding released.
-    // The release stays in flight until the account is let go below, so
-    // its ending first is the failure, and its answer says why.
-    until("a to read its holding released", || {
-        releasing.is_finished()
-            || indexed(&a, fleet_vault).is_some_and(|vault| {
-                vault
-                    .holdings
-                    .iter()
-                    .any(|(holder, holding)| *holder == p.da.id().0 && holding.released)
-            })
-    })
-    .await;
+    // over a's holding, in the holding's slot. Each goes out only once its
+    // sequence is on disk, so each landing gets a wait of its own. The
+    // release stays in flight until the account is let go below, so its
+    // ending first is the failure, and its answer says why.
+    let landed = || {
+        net.hashes_by(p.fleet, p.da.author)
+            .iter()
+            .filter(|hash| !before.contains(hash))
+            .count()
+    };
+    for writes in 1..=RELEASE_WRITES {
+        until("a's next release write to land", || {
+            releasing.is_finished() || landed() >= writes
+        })
+        .await;
+    }
     assert!(
         !releasing.is_finished(),
-        "the release ended before a read it: {:?}",
+        "the release ended before it landed: {:?}",
         releasing.await.expect("joined")
     );
     let released = net.hashes_by(p.fleet, p.da.author);

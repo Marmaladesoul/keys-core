@@ -189,17 +189,22 @@ async fn only_another_current_device_holding_the_release_counts() {
     let own = NodeId(p.da.enrolment.endpoint_id());
     let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
     net.mark_held(b_endpoint, ContentHash::of(b"something else"));
+    // Each of a's writes waits for its state to reach the disk first, so
+    // the wait runs from the latest one.
     let mut marked = Vec::new();
-    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    let mut deadline = tokio::time::Instant::now() + WAIT_LIMIT;
     while !asking.is_finished() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for the release to give up"
         );
         for author_hash in net.hashes_by(p.fleet, p.da.author) {
-            net.mark_held(stranger, author_hash);
-            net.mark_held(own, author_hash);
-            marked.push(author_hash);
+            if !marked.contains(&author_hash) {
+                net.mark_held(stranger, author_hash);
+                net.mark_held(own, author_hash);
+                marked.push(author_hash);
+                deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
