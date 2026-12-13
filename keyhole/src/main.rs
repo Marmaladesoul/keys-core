@@ -231,6 +231,11 @@ enum Command {
         /// (test data).
         #[arg(long)]
         set_protected: Option<String>,
+        /// Set the entry's expiry, in ms since the Unix epoch. Accepts any
+        /// i64, so a scenario can hand the seam an expiry outside what a
+        /// KDBX file can hold.
+        #[arg(long, allow_hyphen_values = true)]
+        expires_at: Option<i64>,
     },
     /// Ensure the recycle bin group exists (create it if the bin is enabled
     /// but absent), then persist. Mirrors the hook the GUI should call when a
@@ -601,8 +606,9 @@ enum Command {
         field: String,
     },
     /// Print an entry's live `modified_at` (ms since the epoch) as
-    /// `modified_at=<ms>` — the read side for timestamp-convergence
-    /// assertions (the content digest excludes timestamps). A pure read.
+    /// `modified_at=<ms>`, then its expiry as `expires_at=<ms>` or
+    /// `expires_at=never` — the read side for timestamp assertions (the
+    /// content digest excludes timestamps). A pure read.
     Times {
         /// Path to the .kdbx vault.
         vault: PathBuf,
@@ -2054,6 +2060,7 @@ async fn main() -> Result<()> {
             uuid,
             username,
             set_protected,
+            expires_at,
         } => {
             let protected = set_protected
                 .map(|kv| {
@@ -2064,7 +2071,7 @@ async fn main() -> Result<()> {
                 .transpose()?;
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.save_entry(&uuid, username, protected)?;
+            session.save_entry(&uuid, username, protected, expires_at)?;
             session.finish().await?;
         }
         Command::EnsureBin { vault } => {
@@ -2986,6 +2993,7 @@ impl Session {
         uuid: &str,
         username: Option<String>,
         protected: Option<(String, String)>,
+        expires_at: Option<i64>,
     ) -> Result<()> {
         let e = self
             .engine
@@ -3029,7 +3037,7 @@ impl Session {
             notes: e.notes,
             password,
             icon: e.icon,
-            expires_at: e.expires_at,
+            expires_at: expires_at.or(e.expires_at),
             custom_fields,
             tags: e.tags,
         };
@@ -3408,6 +3416,10 @@ impl Session {
             .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
             .with_context(|| format!("no entry {entry}"))?;
         println!("modified_at={}", e.modified_at);
+        match e.expires_at {
+            Some(ms) => println!("expires_at={ms}"),
+            None => println!("expires_at=never"),
+        }
         Ok(())
     }
 

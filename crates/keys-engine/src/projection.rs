@@ -57,6 +57,7 @@ use crate::meta;
 use crate::util::PASSWORD_FIELD;
 use crate::util::codec::{b64_decode, hex_to_bytes};
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
+use crate::util::sql::clamp_ms_to_kdbx_range;
 
 /// Top-level projection entry point. Runs every read inside a single
 /// immediate transaction so the snapshot is consistent.
@@ -799,7 +800,12 @@ fn unwrap_b64_field(
 /// decisions must be pure functions of disk-serialised bytes, never of
 /// mirror-local precision a peer cannot see. The mirror's own ms
 /// columns are untouched — UI reads keep full resolution.
+///
+/// Clamped first into the range a KDBX file can hold
+/// ([`clamp_ms_to_kdbx_range`]), so a mirror that holds an out-of-range
+/// time still projects a vault that saves.
 fn ms_to_dt(ms: i64) -> Option<DateTime<Utc>> {
+    let ms = clamp_ms_to_kdbx_range(ms);
     Utc.timestamp_millis_opt(ms - ms.rem_euclid(1000)).single()
 }
 
@@ -829,6 +835,28 @@ fn build_times(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mirror time outside KDBX's range projects to the range's nearest
+    /// end, so a mirror that holds one (ingested before the decoder
+    /// clamped) still projects a vault the encoder accepts.
+    #[test]
+    fn ms_to_dt_projects_out_of_range_times_to_the_kdbx_bounds() {
+        use keepass_core::model::{
+            KDBX_TIMESTAMP_MAX_UNIX_SECS, KDBX_TIMESTAMP_MIN_UNIX_SECS, is_in_kdbx_range,
+        };
+        for ms in [i64::MIN, -62_135_596_800_001, 253_402_300_800_000, i64::MAX] {
+            let dt = ms_to_dt(ms).expect("every ms projects");
+            assert!(is_in_kdbx_range(dt), "{ms} projected to {dt}");
+        }
+        assert_eq!(
+            ms_to_dt(i64::MAX).map(|d| d.timestamp()),
+            Some(KDBX_TIMESTAMP_MAX_UNIX_SECS)
+        );
+        assert_eq!(
+            ms_to_dt(i64::MIN).map(|d| d.timestamp()),
+            Some(KDBX_TIMESTAMP_MIN_UNIX_SECS)
+        );
+    }
 
     #[test]
     fn build_times_marks_expires_when_expires_at_set() {
