@@ -1219,6 +1219,18 @@ pub(crate) fn ingest_peer(
         // drop+reinsert; touches only history rows + the tombstone custom_data
         // item, never the live entry. Loop-safe: idempotent once both sides
         // agree.
+        // The facet bundle has no field merge and no conflict UI, so a
+        // peer's facet-only edit settles as in sync above. Once the fields
+        // have settled, the later version's bundle wins (see
+        // `adopt_later_entry_facets`). A held conflict leaves it until the
+        // conflict resolves.
+        if !matches!(history_base, HistoryBase::Held)
+            && adopt_later_entry_facets(&tx, local_entry, peer_entry)?
+            && !outcome.auto_merged.contains(&uuid)
+        {
+            outcome.auto_merged.push(uuid);
+        }
+
         let history_changed = match &history_base {
             HistoryBase::Held => reconcile_entry_history_tombstones(
                 &tx,
@@ -2148,6 +2160,55 @@ fn settle_in_sync(
     conflict_rows::drop_conflict_rows_for_owner(tx, owner, uuid)?;
     outcome.in_sync += 1;
     Ok(HistoryBase::Local)
+}
+
+/// Converge one shared entry's facet bundle once its fields have settled.
+///
+/// The bundle (AutoType, colours, OverrideURL, unknown XML, ...) is left out
+/// of keepass-merge's field merge: it has no conflict UI, and a facet
+/// difference must never park a conflict. KeePass and KeePassXC only change
+/// these facets through an edit that moves `LastModificationTime`, so the
+/// side with the later (whole-second) modification time carries the newer
+/// bundle and wins it, along with that time. Equal times fall to the larger
+/// serialised bundle: arbitrary, but the same choice on both replicas, so
+/// they converge instead of each keeping its own.
+///
+/// Reads local's bundle from the mirror (the verdict arm may have just
+/// rewritten the row) and returns whether it adopted the peer's.
+fn adopt_later_entry_facets(
+    tx: &Connection,
+    local: &Entry,
+    peer: &Entry,
+) -> Result<bool, EngineError> {
+    let uuid_str = local.id.0.to_string();
+    let local_facets = facets::read_entry_facets(tx, &uuid_str)?;
+    let peer_facets = EntryFacets::from_entry(peer);
+    if local_facets == peer_facets {
+        return Ok(false);
+    }
+    let key = |f: &EntryFacets| {
+        serde_json::to_string(f)
+            .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
+    };
+    let local_mod: i64 = tx.query_row(
+        "SELECT modified_at FROM entry WHERE uuid = ?1",
+        params![uuid_str],
+        |r| r.get(0),
+    )?;
+    let floor = |ms: i64| ms - ms.rem_euclid(1000);
+    let peer_mod = dt_to_ms(peer.times.last_modification_time);
+    let peer_wins = (floor(peer_mod), key(&peer_facets)?) > (floor(local_mod), key(&local_facets)?);
+    if !peer_wins {
+        return Ok(false);
+    }
+    facets::write_entry_facets(tx, &uuid_str, &peer_facets)?;
+    if floor(peer_mod) > floor(local_mod) {
+        tx.execute(
+            "UPDATE entry SET modified_at = ?1 WHERE uuid = ?2",
+            params![peer_mod, uuid_str],
+        )?;
+    }
+    Ok(true)
 }
 
 /// Is `verdict` an auto-merge whose result is exactly `local`, with no adopted
