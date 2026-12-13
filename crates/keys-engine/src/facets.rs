@@ -62,9 +62,12 @@ fn unknown_from_io(records: &[UnknownXmlIo]) -> Result<Vec<UnknownElement>, Stri
         .collect()
 }
 
-/// A KDBX time as the mirror stores times: Unix milliseconds.
+/// A KDBX time as the bundle stores it: Unix milliseconds at the
+/// whole-second precision a KDBX file holds, so a vault read from memory
+/// and the same vault read back from its file give the same bundle (the
+/// sync settle and the digest compare these values).
 fn time_to_ms(t: Option<chrono::DateTime<chrono::Utc>>) -> Option<i64> {
-    t.map(|d| d.timestamp_millis())
+    t.map(|d| d.timestamp() * 1000)
 }
 
 /// The inverse of [`time_to_ms`], clamped into the range a KDBX file can
@@ -506,7 +509,14 @@ impl GroupFacets {
             out.unknown_xml.clone_from(&peer.unknown_xml);
         }
         out.usage_count = local.usage_count.max(peer.usage_count);
-        out.last_access_ms = local.last_access_ms.max(peer.last_access_ms);
+        // Local's last access is the modified time when it has none of its
+        // own (what projection writes), so only a later peer value is news.
+        let local_access = local.last_access_ms.unwrap_or(local_mod_ms);
+        if let Some(peer_access) = peer.last_access_ms
+            && whole_seconds(peer_access) > whole_seconds(local_access)
+        {
+            out.last_access_ms = Some(peer_access);
+        }
         Ok(out)
     }
 }
@@ -783,6 +793,14 @@ mod tests {
         }
     }
 
+    /// Sub-second precision never reaches the bundle: the file can't hold
+    /// it, so a bundle captured from memory must equal one read back.
+    #[test]
+    fn bundle_times_keep_whole_seconds() {
+        let t = chrono::DateTime::from_timestamp_millis(1_700_000_000_123);
+        assert_eq!(time_to_ms(t), Some(1_700_000_000_000));
+    }
+
     #[test]
     fn defaults_match_what_keys_creates() {
         let e = Entry::empty(keepass_core::model::EntryId(Uuid::new_v4()));
@@ -955,6 +973,16 @@ mod tests {
         assert!(out.is_expanded);
         assert_eq!(out.previous_parent_group, Some(Uuid::from_u128(1)));
         assert_eq!((out.usage_count, out.last_access_ms), (7, Some(T2)));
+
+        // A local group with no last access of its own (it stands in its
+        // modified time) takes no earlier or equal peer value as news.
+        let stand_in = GroupFacets::default();
+        let echoed = GroupFacets {
+            last_access_ms: Some(T1),
+            ..GroupFacets::default()
+        };
+        let out = GroupFacets::settle(&stand_in, &echoed, T1, T1).expect("settle");
+        assert_eq!(out, stand_in);
 
         // At a tie the expanded flag no longer decides anything.
         let out = GroupFacets::settle(&local, &peer, T1, T1).expect("settle");
