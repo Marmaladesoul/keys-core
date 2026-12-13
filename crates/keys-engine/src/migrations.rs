@@ -249,10 +249,12 @@ mod tests {
             "entry_attachment",
             "entry_custom_data",
             "entry_custom_field",
+            "entry_facets",
             "entry_history",
             "entry_protected",
             "entry_tag",
             "group",
+            "group_facets",
             "meta_custom_data",
             "meta_custom_icon",
             "meta_deleted_object",
@@ -304,8 +306,13 @@ mod tests {
                 );
             } else if MIRROR_LOCAL.contains(&table) {
                 // `setting` carries the three conditional meta.% triggers;
-                // every other mirror-local table carries none.
-                let want = if table == "setting" { 3 } else { 0 };
+                // `attachment_blob` one, for its projected Protected flag
+                // (migration 0015); every other mirror-local table none.
+                let want = match table {
+                    "setting" => 3,
+                    "attachment_blob" => 1,
+                    _ => 0,
+                };
                 assert_eq!(
                     trigger_count(table),
                     want,

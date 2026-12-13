@@ -299,6 +299,9 @@ mod tests {
             "attachments": [{"name": "doc.txt", "size": 12, "sha256_hex": "ab"}],
             "custom_fields": {"K": {"value": "v", "protected": true}},
             "custom_data": [{"key": "ck", "value": "cv", "last_modified_at": 7}],
+            "location_changed_at": 8,
+            "previous_parent_uuid": "parent-uuid",
+            "facets": serde_json::to_value(EntryFacets::default()).expect("facets"),
         })
     }
 
