@@ -255,6 +255,30 @@ pub fn envelope(vault: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Print the inner XML of the vault file at `vault` (opened under
+/// `password`), as keepass-core decodes and re-encodes it with protected
+/// values unwrapped. keepass-core keeps every element it doesn't type
+/// verbatim, so this shows what a save wrote, including unknown XML that
+/// an independent reader such as keepassxc-cli skips.
+pub fn dump_xml(vault: &Path, password: &str) -> Result<()> {
+    use keepass_core::CompositeKey;
+    use keepass_core::kdbx::Kdbx;
+
+    let key = CompositeKey::from_password(password.as_bytes());
+    let opened = Kdbx::open(vault)
+        .with_context(|| format!("open {}", vault.display()))?
+        .read_header()
+        .context("read vault header")?
+        .unlock(&key)
+        .context("unlock vault")?;
+    let plain = opened
+        .vault_with_unwrapped_protected()
+        .context("unwrap protected values")?;
+    let xml = keepass_core::xml::encode_vault(&plain).context("encode XML")?;
+    std::io::Write::write_all(&mut std::io::stdout(), &xml).context("write stdout")?;
+    Ok(())
+}
+
 /// Write the contents of the vault file at `vault` (opened under
 /// `password`) into the envelope of the file at `template` (opened under
 /// `template_password`) — its KDBX version, cipher and KDF — re-keyed to

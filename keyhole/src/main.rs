@@ -499,6 +499,15 @@ enum Command {
         #[arg(long, default_value = "KEYHOLE_TEMPLATE_PASSWORD")]
         template_password_env: String,
     },
+    /// Print a vault file's inner XML as keepass-core decodes and
+    /// re-encodes it, protected values in the clear: the whole-payload
+    /// view a fidelity check diffs, including elements no client types
+    /// (which keepass-core keeps verbatim). Not a client capability, so it
+    /// bypasses the seam (throwaway vaults only, password-only).
+    DumpXml {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+    },
     /// List UUIDs of entries currently held in an unresolved sync
     /// conflict — the headless twin of the GUI's conflict badge. Read
     /// from the persistent mirror, so it sees conflicts parked by
@@ -2220,6 +2229,7 @@ async fn main() -> Result<()> {
             against,
         } => kdf::print(&vault, recorded, against.as_deref())?,
         Command::Envelope { vault } => kdf::envelope(&vault)?,
+        Command::DumpXml { vault } => kdf::dump_xml(&vault, &password)?,
         Command::Rewrap {
             vault,
             template,
