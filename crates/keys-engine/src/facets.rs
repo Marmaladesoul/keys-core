@@ -251,6 +251,9 @@ pub(crate) struct GroupFacets {
     previous_parent_group: Option<Uuid>,
     custom_data: Vec<CustomDataItemIo>,
     unknown_xml: Vec<UnknownXmlIo>,
+    /// The file's order of this group's entries (KeePass lists them in file
+    /// order when the view is unsorted). The mirror keeps entries unordered.
+    entry_order: Vec<Uuid>,
 }
 
 impl Default for GroupFacets {
@@ -283,7 +286,20 @@ impl GroupFacets {
                 })
                 .collect(),
             unknown_xml: unknown_to_io(&group.unknown_xml),
+            entry_order: group.entries.iter().map(|e| e.id.0).collect(),
         }
+    }
+
+    /// Order `entries` (a group's, as projected) by the file's order: those
+    /// it lists first, in its order, then the rest as they were.
+    pub(crate) fn order_entries(&self, entries: &mut [Entry]) {
+        let rank = |e: &Entry| {
+            self.entry_order
+                .iter()
+                .position(|id| *id == e.id.0)
+                .unwrap_or(usize::MAX)
+        };
+        entries.sort_by_key(rank);
     }
 
     /// Put these facets on `group`, whose mirror-column fields are set.

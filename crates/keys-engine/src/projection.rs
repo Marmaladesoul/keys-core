@@ -80,7 +80,8 @@ pub(crate) fn project(
     // 1. Groups: load all rows, build a tree.
     let group_rows = load_group_rows(conn)?;
     let (mut root, recycle_bin_uuid) = build_group_tree(group_rows)?;
-    apply_group_facets(&mut root, &facets::load_all_group_facets(conn)?)?;
+    let group_facets = facets::load_all_group_facets(conn)?;
+    apply_group_facets(&mut root, &group_facets)?;
 
     // 2. Entries: load every entry row with its derived columns.
     let entry_rows = load_entry_rows(conn)?;
@@ -216,6 +217,7 @@ pub(crate) fn project(
     }
 
     attach_entries_to_tree(&mut root, &mut entries_by_group);
+    order_entries_in_tree(&mut root, &group_facets);
     // Every group is in the tree (`build_group_tree` checked), so an entry
     // left over names a group that has no row.
     if let Some(stray) = entries_by_group.keys().next() {
@@ -422,6 +424,17 @@ fn apply_group_facets(
         apply_group_facets(child, bundles)?;
     }
     Ok(())
+}
+
+/// Put every group's entries back in the file's order (its facet bundle's
+/// `entry_order`). Groups with no bundle keep the order rows load in.
+fn order_entries_in_tree(group: &mut Group, bundles: &HashMap<Uuid, GroupFacets>) {
+    if let Some(f) = bundles.get(&group.id.0) {
+        f.order_entries(&mut group.entries);
+    }
+    for child in &mut group.groups {
+        order_entries_in_tree(child, bundles);
+    }
 }
 
 fn facets_err(what: &str, uuid: Uuid, e: &str) -> EngineError {

@@ -14,6 +14,8 @@
 #   * A carries B's facet changes, and every other facet survives: A's whole
 #     payload equals B's (keepass-core's view, unknown XML included);
 #   * no conflict is parked (a facet difference must never raise a badge);
+#   * entries keep the file's order, though the peer's field edit to the
+#     middle entry is applied by re-inserting its row;
 #   * after B ingests A back, the replicas' convergence digests agree;
 #   * all of it survives a close and reopen from the KDBX alone.
 
@@ -44,6 +46,8 @@ def walk(el, path):
               f"{c.tag}[{k.text}]" if k is not None else c.tag
         n = seen.get(key, 0); seen[key] = n + 1
         p = f"{path}/{key}#{n}" if n else f"{path}/{key}"
+        if c.tag == "Group":
+            print(f"{p}/@entry-order\t" + ",".join(e.findtext("UUID") for e in c.findall("Entry")))
         t = (c.text or "").strip()
         if len(c) == 0 or t:
             print(f"{p}\t{t}" + "".join(f" @{a}={v}" for a, v in sorted(c.attrib.items())))

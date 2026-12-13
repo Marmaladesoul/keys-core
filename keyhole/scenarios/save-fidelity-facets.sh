@@ -56,7 +56,8 @@ xc_xml() { printf '%s\n' "$PW" | "$XC" export -q -f xml "$1" 2>/dev/null; }
 
 # Flatten an XML payload to "path<TAB>value" leaves. Groups and entries are
 # keyed by UUID, keyed items (String, Binary, CustomData Item) by their Key,
-# everything else by tag plus occurrence. The entry titled "Unrelated" (the
+# everything else by tag plus occurrence; each group's entry order is a leaf
+# of its own. The entry titled "Unrelated" (the
 # edit) and the root group's own LastModificationTime are left out.
 cat > "$TMP/flatten.py" <<'PY'
 import sys, xml.etree.ElementTree as ET
@@ -93,6 +94,9 @@ def walk(el, path, out, root_group):
         p = f"{path}/{k}#{n}" if n else f"{path}/{k}"
         if child is root_group:
             p = f"{path}/RootGroup"
+        if child.tag == "Group":
+            order = [e.findtext("UUID") for e in child.findall("Entry") if not is_unrelated(e)]
+            out.append(f"{p}/@entry-order\t{','.join(order)}")
         attrs = "".join(f" @{a}={v}" for a, v in sorted(child.attrib.items()))
         text = (child.text or "").strip()
         if len(child) == 0 or text:
