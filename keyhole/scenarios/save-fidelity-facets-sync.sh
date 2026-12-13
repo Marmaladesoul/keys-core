@@ -17,7 +17,13 @@
 #   * entries keep the file's order, though the peer's field edit to the
 #     middle entry is applied by re-inserting its row;
 #   * after B ingests A back, the replicas' convergence digests agree;
-#   * all of it survives a close and reopen from the KDBX alone.
+#   * all of it survives each device rebuilding its mirror from its file and
+#     saving again.
+#
+# Then a genuine two-sided edit of the entry whose facets B changed: A edits
+# its password (March), B its username (July, after its facet edit). The
+# merge stamps a new version on A, and B's facets must still win, because B
+# made the later edit before the sync touched anything.
 
 set -euo pipefail
 
@@ -83,8 +89,42 @@ expect_same_payload "A after ingesting B" "$A" "$B"
 [ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ] \
     || { echo "FAIL: replicas did not converge"; fail=1; }
 
+# Both devices rebuild their mirror from the file alone and save again (the
+# same unrelated edit, at the same time, on each), then still agree.
+OTHER_GROUP=face0000-0000-4000-8000-000000000020
 rm -rf "$A.mirror" "$B.mirror"
-expect_same_payload "A after reopen" "$A" "$B"
+for v in "$A" "$B"; do
+    "$KEYHOLE" --at 1700000000000 rename-group "$v" "$OTHER_GROUP" "Other, renamed" >/dev/null
+done
+expect_same_payload "A after both rebuilt and saved" "$A" "$B"
+
+# A facet change riding on a field edit, against a field edit on A.
+FACET_ENTRY=face0000-0000-4000-8000-000000000030
+MARCH_2025=1740787200000
+JULY_2025=1751328000000
+cp "$HERE/fixtures/facets-kdbx4.kdbx" "$A"
+cp "$HERE/fixtures/facets-kdbx4-edited.kdbx" "$B"
+rm -rf "$A.mirror" "$B.mirror"
+"$KEYHOLE" --at "$MARCH_2025" update-entry "$A" "$FACET_ENTRY" --entry-password changed-on-a >/dev/null
+"$KEYHOLE" --at "$JULY_2025" update-entry "$B" "$FACET_ENTRY" --username changed-on-b >/dev/null
+live_facets() { # the facet entry's live (not history) colour and auto-type sequence
+    flat "$1" | grep "/Entry\[$FACET_ENTRY\]/" | grep -v '/History/' \
+        | grep -E '/(ForegroundColor|AutoType/DefaultSequence)	'
+}
+"$KEYHOLE" ingest-peer "$A" "$B" --owner device-b >/dev/null
+"$KEYHOLE" list-conflicts "$A" | grep '(no held conflicts)' >/dev/null \
+    || { echo "FAIL(merge): the two-sided edit parked a conflict"; fail=1; }
+if [ "$(live_facets "$A")" = "$(live_facets "$B")" ]; then
+    echo "ok(merge): A took B's later facets through a merged edit"
+else
+    echo "FAIL(merge): A kept its own facets over B's later edit:"
+    diff <(live_facets "$B") <(live_facets "$A") | sed 's/^/    /'
+    fail=1
+fi
+"$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
+[ "$("$KEYHOLE" digest "$A")" = "$("$KEYHOLE" digest "$B")" ] \
+    && [ "$(live_facets "$A")" = "$(live_facets "$B")" ] \
+    || { echo "FAIL(merge): replicas did not converge"; fail=1; }
 
 if [ "$fail" -ne 0 ]; then
     exit 1

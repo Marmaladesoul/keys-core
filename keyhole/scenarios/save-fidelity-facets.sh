@@ -183,7 +183,35 @@ V3="$TMP/facets3.kdbx"
     || { echo "FAIL(kdbx3 setup): rewrapped fixture is not KDBX3"; exit 1; }
 run_leg kdbx3 "$V3"
 
+# --- leg 3: a group move records its previous parent ---------------------------
+# The bundle keeps the file's <PreviousParentGroup>; a move in Keys must
+# replace it with the parent the move left, as KeePass does, not keep the old.
+VM="$TMP/facets-move.kdbx"
+cp "$FIXTURE" "$VM"
+FACETS_GROUP=face0000-0000-4000-8000-000000000010
+OTHER_GROUP=face0000-0000-4000-8000-000000000020
+uuid_b64() { python3 -c 'import base64,sys,uuid; print(base64.b64encode(uuid.UUID(sys.argv[1]).bytes).decode())' "$1"; }
+prev_parent() { # <vault>: the Facets group's <PreviousParentGroup>, as the file holds it
+    "$KEYHOLE" dump-xml "$1" | python3 -c '
+import sys, xml.etree.ElementTree as ET
+for g in ET.parse(sys.stdin).getroot().iter("Group"):
+    if g.findtext("UUID") == sys.argv[1]:
+        print(g.findtext("PreviousParentGroup") or "")
+' "$(uuid_b64 "$FACETS_GROUP")"
+}
+ROOT_GROUP="$("$KEYHOLE" root-uuid "$VM")"
+before="$(prev_parent "$VM")"
+[ -n "$before" ] && [ "$before" != "$(uuid_b64 "$ROOT_GROUP")" ] \
+    || { echo "FAIL(move setup): fixture's group has no foreign previous parent"; exit 1; }
+"$KEYHOLE" move-group "$VM" "$FACETS_GROUP" --to "$OTHER_GROUP" >/dev/null
+if [ "$(prev_parent "$VM")" = "$(uuid_b64 "$ROOT_GROUP")" ]; then
+    echo "ok(move): the group's previous parent is the one the move left"
+else
+    echo "FAIL(move): previous parent is $(prev_parent "$VM"), expected the root ($ROOT_GROUP)"
+    fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
-echo "PASS: save-fidelity-facets — every facet survived an unrelated save (KDBX 4 and 3.1)"
+echo "PASS: save-fidelity-facets — every facet survived an unrelated save (KDBX 4 and 3.1), and a group move records its previous parent"

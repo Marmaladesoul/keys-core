@@ -2104,6 +2104,14 @@ pub(crate) fn restore_entry_from_history(
     )?;
     insert_tags(&tx, &uuid_str, &snap.tags)?;
 
+    // ── 8b. Restore the facet bundle (the running usage count stays) ──
+    let live_facets = crate::facets::read_entry_facets(&tx, &uuid_str)?;
+    crate::facets::write_entry_facets(
+        &tx,
+        &uuid_str,
+        &snap.facets.clone().with_usage_of(&live_facets),
+    )?;
+
     // ── 9. Recompute has_totp from the freshly restored state ────────
     recompute_has_totp(&tx, &uuid_str)?;
 
@@ -2858,6 +2866,11 @@ fn reparent_group(
          WHERE uuid = ?4",
         params![new_parent_str, next_sort_order, now, uuid_str],
     )?;
+    // `<PreviousParentGroup>`: the parent this move took the group from, as
+    // the entry moves record in `previous_parent_uuid`.
+    if from_parent != new_parent_uuid {
+        crate::facets::set_group_previous_parent(tx, &uuid_str, Some(from_parent))?;
+    }
     Ok(MoveGroupOutcome {
         from_parent,
         to_parent: new_parent_uuid,

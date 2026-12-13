@@ -21,6 +21,9 @@ use keepass_core::model::{
     AutoType, AutoTypeAssociation, CustomDataItem, Entry, Group, GroupId, Timestamps,
     UnknownElement,
 };
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -150,6 +153,56 @@ impl Default for AutoTypeIo {
     }
 }
 
+// ───────────────────────── sync settle ─────────────────────────
+
+/// Which replica's content facets a sync settles on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Winner {
+    Local,
+    Peer,
+}
+
+/// A modification time at the whole-second precision a KDBX file holds, so
+/// both replicas compare what the other can see.
+fn whole_seconds(ms: i64) -> i64 {
+    ms - ms.rem_euclid(1000)
+}
+
+fn json_key<C: Serialize>(content: &C) -> Result<String, EngineError> {
+    serde_json::to_string(content)
+        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
+}
+
+/// The content-facet rule shared by entries and groups. `KeePass` and
+/// `KeePassXC` move `LastModificationTime` on every content edit, so the
+/// later whole-second time wins. At the same second, content that is all
+/// default never beats content that isn't: that is a replica that never
+/// captured the facets, not an edit. Otherwise the larger serialised
+/// content wins, which is arbitrary but the same choice on both replicas.
+fn content_winner<C: Serialize + PartialEq>(
+    local: &C,
+    peer: &C,
+    default: &C,
+    local_mod_ms: i64,
+    peer_mod_ms: i64,
+) -> Result<Winner, EngineError> {
+    Ok(
+        match whole_seconds(peer_mod_ms).cmp(&whole_seconds(local_mod_ms)) {
+            Ordering::Greater => Winner::Peer,
+            Ordering::Less => Winner::Local,
+            Ordering::Equal if local == peer || peer == default => Winner::Local,
+            Ordering::Equal if local == default => Winner::Peer,
+            Ordering::Equal => {
+                if json_key(peer)? > json_key(local)? {
+                    Winner::Peer
+                } else {
+                    Winner::Local
+                }
+            }
+        },
+    )
+}
+
 // ───────────────────────── entry ─────────────────────────
 
 /// An entry's facets that have no mirror column.
@@ -211,17 +264,81 @@ impl EntryFacets {
     pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The facets other clients edit with a new modification time: what the
+    /// sync rule decides on.
+    fn content(&self) -> EntryContent<'_> {
+        EntryContent {
+            foreground_color: &self.foreground_color,
+            background_color: &self.background_color,
+            override_url: &self.override_url,
+            quality_check: self.quality_check,
+            disabled_expiry_ms: self.disabled_expiry_ms,
+            auto_type: &self.auto_type,
+            unknown_xml: &self.unknown_xml,
+        }
+    }
+
+    /// The bundle two replicas of one entry converge on. `local` is the
+    /// mirror's bundle now; the times are each side's modification time
+    /// before the sync touched either.
+    ///
+    /// Content facets follow [`content_winner`]. The usage count is a counter
+    /// other clients bump without a modification time, so the larger one
+    /// stands. The tag order moves only with a strictly later version: a
+    /// replica that never captured it still lists the tags, in its own order.
+    pub(crate) fn settle(
+        local: &Self,
+        peer: &Self,
+        local_mod_ms: i64,
+        peer_mod_ms: i64,
+    ) -> Result<(Self, Winner), EngineError> {
+        let winner = content_winner(
+            &local.content(),
+            &peer.content(),
+            &Self::default().content(),
+            local_mod_ms,
+            peer_mod_ms,
+        )?;
+        let mut out = match winner {
+            Winner::Local => local.clone(),
+            Winner::Peer => peer.clone(),
+        };
+        if whole_seconds(peer_mod_ms) <= whole_seconds(local_mod_ms) {
+            out.tag_order.clone_from(&local.tag_order);
+        }
+        out.usage_count = local.usage_count.max(peer.usage_count);
+        Ok((out, winner))
+    }
+
+    /// These facets with `live`'s usage count: a restored version brings back
+    /// the content, while the count of uses keeps running.
+    pub(crate) fn with_usage_of(mut self, live: &Self) -> Self {
+        self.usage_count = live.usage_count;
+        self
+    }
+}
+
+#[derive(Serialize, PartialEq)]
+struct EntryContent<'a> {
+    foreground_color: &'a str,
+    background_color: &'a str,
+    override_url: &'a str,
+    quality_check: bool,
+    disabled_expiry_ms: Option<i64>,
+    auto_type: &'a AutoTypeIo,
+    unknown_xml: &'a [UnknownXmlIo],
 }
 
 /// `current` (the mirror's tag set) in the file's order: tags from `order`
 /// still present, in that order, then any others in `current`'s order.
 fn ordered_tags(order: &[String], current: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = order
-        .iter()
-        .filter(|t| current.contains(t))
-        .cloned()
-        .collect();
-    out.dedup();
+    let mut out: Vec<String> = Vec::with_capacity(current.len());
+    for t in order {
+        if current.contains(t) && !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
     for t in current {
         if !out.contains(t) {
             out.push(t.clone());
@@ -298,13 +415,13 @@ impl GroupFacets {
     /// Order `entries` (a group's, as projected) by the file's order: those
     /// it lists first, in its order, then the rest as they were.
     pub(crate) fn order_entries(&self, entries: &mut [Entry]) {
-        let rank = |e: &Entry| {
-            self.entry_order
-                .iter()
-                .position(|id| *id == e.id.0)
-                .unwrap_or(usize::MAX)
-        };
-        entries.sort_by_key(rank);
+        let position: HashMap<Uuid, usize> = self
+            .entry_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        entries.sort_by_key(|e| position.get(&e.id.0).copied().unwrap_or(usize::MAX));
     }
 
     /// Put these facets on `group`, whose mirror-column fields are set.
@@ -344,6 +461,79 @@ impl GroupFacets {
     pub(crate) fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    fn content(&self) -> GroupContent<'_> {
+        GroupContent {
+            disabled_expiry_ms: self.disabled_expiry_ms,
+            default_auto_type_sequence: &self.default_auto_type_sequence,
+            enable_auto_type: self.enable_auto_type,
+            enable_searching: self.enable_searching,
+            custom_data: &self.custom_data,
+            unknown_xml: &self.unknown_xml,
+        }
+    }
+
+    /// The bundle two replicas of one group converge on. `local` is the
+    /// mirror's bundle now; the times are each side's metadata modification
+    /// time before the sync touched either.
+    ///
+    /// Content facets follow [`content_winner`]. Usage state other clients
+    /// change without a modification time converges on the larger value
+    /// (the usage count, the last access). View state (expanded, the top
+    /// visible entry, the entry order) is each replica's own and stays local,
+    /// as does the previous parent, which moves with the group's location.
+    pub(crate) fn settle(
+        local: &Self,
+        peer: &Self,
+        local_mod_ms: i64,
+        peer_mod_ms: i64,
+    ) -> Result<Self, EngineError> {
+        let mut out = local.clone();
+        let winner = content_winner(
+            &local.content(),
+            &peer.content(),
+            &Self::default().content(),
+            local_mod_ms,
+            peer_mod_ms,
+        )?;
+        if winner == Winner::Peer {
+            out.disabled_expiry_ms = peer.disabled_expiry_ms;
+            out.default_auto_type_sequence
+                .clone_from(&peer.default_auto_type_sequence);
+            out.enable_auto_type = peer.enable_auto_type;
+            out.enable_searching = peer.enable_searching;
+            out.custom_data.clone_from(&peer.custom_data);
+            out.unknown_xml.clone_from(&peer.unknown_xml);
+        }
+        out.usage_count = local.usage_count.max(peer.usage_count);
+        out.last_access_ms = local.last_access_ms.max(peer.last_access_ms);
+        Ok(out)
+    }
+}
+
+#[derive(Serialize, PartialEq)]
+struct GroupContent<'a> {
+    disabled_expiry_ms: Option<i64>,
+    default_auto_type_sequence: &'a str,
+    enable_auto_type: Option<bool>,
+    enable_searching: Option<bool>,
+    custom_data: &'a [CustomDataItemIo],
+    unknown_xml: &'a [UnknownXmlIo],
+}
+
+/// Record `previous` as group `uuid`'s `<PreviousParentGroup>`: the parent a
+/// move took it from, or the peer's when its location wins.
+pub(crate) fn set_group_previous_parent(
+    conn: &Connection,
+    uuid: &str,
+    previous: Option<Uuid>,
+) -> Result<(), EngineError> {
+    let mut facets = read_group_facets(conn, uuid)?;
+    if facets.previous_parent_group != previous {
+        facets.previous_parent_group = previous;
+        write_group_facets(conn, uuid, &facets)?;
+    }
+    Ok(())
 }
 
 // ───────────────────────── storage ─────────────────────────
@@ -558,5 +748,126 @@ mod tests {
         let order = vec!["zeta".to_string(), "alpha".to_string(), "gone".to_string()];
         let current = vec!["alpha".to_string(), "new".to_string(), "zeta".to_string()];
         assert_eq!(ordered_tags(&order, &current), vec!["zeta", "alpha", "new"]);
+    }
+
+    #[test]
+    fn tag_order_drops_a_repeat_that_is_not_adjacent() {
+        let order = vec!["a".to_string(), "b".to_string(), "a".to_string()];
+        let current = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(ordered_tags(&order, &current), vec!["a", "b"]);
+    }
+
+    const T1: i64 = 1_700_000_000_000;
+    const T2: i64 = T1 + 5_000;
+
+    fn coloured(colour: &str) -> EntryFacets {
+        EntryFacets {
+            foreground_color: colour.to_string(),
+            ..EntryFacets::default()
+        }
+    }
+
+    #[test]
+    fn the_later_entry_version_carries_its_content() {
+        let (local, peer) = (coloured("#111111"), coloured("#222222"));
+        let (out, w) = EntryFacets::settle(&local, &peer, T1, T2).expect("settle");
+        assert_eq!((out, w), (peer.clone(), Winner::Peer));
+        let (out, w) = EntryFacets::settle(&local, &peer, T2, T1).expect("settle");
+        assert_eq!((out, w), (local, Winner::Local));
+    }
+
+    /// At the same second, a bundle with default content is a replica that
+    /// never captured the facets: it loses, whichever side it is on, even
+    /// where its serialised form would sort higher (`null` above a number).
+    #[test]
+    fn default_content_never_wins_a_tie() {
+        let captured = EntryFacets {
+            disabled_expiry_ms: Some(T1),
+            quality_check: false,
+            ..EntryFacets::default()
+        };
+        let blank = EntryFacets::default();
+        let (out, _) = EntryFacets::settle(&captured, &blank, T1, T1).expect("settle");
+        assert_eq!(out, captured);
+        let (out, w) = EntryFacets::settle(&blank, &captured, T1, T1).expect("settle");
+        assert_eq!((out, w), (captured, Winner::Peer));
+    }
+
+    /// Two different captured bundles at the same second: both replicas
+    /// pick the same one.
+    #[test]
+    fn a_tie_between_captured_bundles_is_the_same_on_both_sides() {
+        let (a, b) = (coloured("#111111"), coloured("#222222"));
+        let (from_a, _) = EntryFacets::settle(&a, &b, T1, T1).expect("settle");
+        let (from_b, _) = EntryFacets::settle(&b, &a, T1, T1).expect("settle");
+        assert_eq!(from_a, from_b);
+    }
+
+    /// The usage count changes without a modification time: the larger
+    /// stands, never the larger string ("9" > "10").
+    #[test]
+    fn the_usage_count_converges_on_the_larger() {
+        let local = EntryFacets {
+            usage_count: 10,
+            ..EntryFacets::default()
+        };
+        let peer = EntryFacets {
+            usage_count: 9,
+            ..EntryFacets::default()
+        };
+        for (l, p) in [(&local, &peer), (&peer, &local)] {
+            let (out, _) = EntryFacets::settle(l, p, T1, T1).expect("settle");
+            assert_eq!(out.usage_count, 10);
+        }
+    }
+
+    /// A replica that never captured the tag order still lists the tags, so
+    /// only a strictly later version moves the order.
+    #[test]
+    fn the_tag_order_moves_only_with_a_later_version() {
+        let local = EntryFacets {
+            tag_order: vec!["b".into(), "a".into()],
+            ..EntryFacets::default()
+        };
+        let peer = EntryFacets {
+            tag_order: vec!["a".into(), "b".into()],
+            ..EntryFacets::default()
+        };
+        let (out, _) = EntryFacets::settle(&local, &peer, T1, T1).expect("settle");
+        assert_eq!(out.tag_order, local.tag_order);
+        let (out, _) = EntryFacets::settle(&local, &peer, T1, T2).expect("settle");
+        assert_eq!(out.tag_order, peer.tag_order);
+    }
+
+    /// Group view state stays each replica's own and the previous parent
+    /// moves with the location, while content follows the later version and
+    /// usage state the larger value.
+    #[test]
+    fn a_group_settles_content_usage_and_view_apart() {
+        let local = GroupFacets {
+            is_expanded: true,
+            usage_count: 3,
+            last_access_ms: Some(T2),
+            previous_parent_group: Some(Uuid::from_u128(1)),
+            ..GroupFacets::default()
+        };
+        let peer = GroupFacets {
+            is_expanded: false,
+            usage_count: 7,
+            last_access_ms: Some(T1),
+            default_auto_type_sequence: "{USERNAME}".into(),
+            previous_parent_group: Some(Uuid::from_u128(2)),
+            ..GroupFacets::default()
+        };
+        let out = GroupFacets::settle(&local, &peer, T1, T2).expect("settle");
+        assert_eq!(out.default_auto_type_sequence, "{USERNAME}");
+        assert!(out.is_expanded);
+        assert_eq!(out.previous_parent_group, Some(Uuid::from_u128(1)));
+        assert_eq!((out.usage_count, out.last_access_ms), (7, Some(T2)));
+
+        // At a tie the expanded flag no longer decides anything.
+        let out = GroupFacets::settle(&local, &peer, T1, T1).expect("settle");
+        assert_eq!(out.default_auto_type_sequence, "{USERNAME}");
+        assert!(out.is_expanded);
     }
 }

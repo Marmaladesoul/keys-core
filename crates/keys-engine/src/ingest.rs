@@ -883,6 +883,12 @@ pub(crate) fn ingest_peer(
         .acquire_session_key()
         .map_err(|e| EngineError::Ingest(IngestError::SessionKey(e.to_string())))?;
 
+    // A payload either side protects is protected on both before anything
+    // compares versions: the flag is part of an entry's content hash.
+    let (local, peer, raised) = share_protected_flags(local, peer);
+    let (local, peer): (&Vault, &Vault) = (&local, &peer);
+    let protection_raised = entries_using_binaries(&local.root, &raised);
+
     let local_by_uuid = index_entries(&local.root);
     let local_bin_refs: Vec<&[u8]> = local.binaries.iter().map(|b| b.data.as_slice()).collect();
     let peer_bin_refs: Vec<&[u8]> = peer.binaries.iter().map(|b| b.data.as_slice()).collect();
@@ -1282,6 +1288,12 @@ pub(crate) fn ingest_peer(
     union_peer_tombstones(&tx, &peer_tomb)?;
     union_peer_custom_icons(&tx, &peer.meta.custom_icons)?;
     mark_protected_blobs(&tx, &peer.binaries)?;
+    // Raising a pool flag changes what local's file holds for these entries.
+    for uuid in protection_raised {
+        if !outcome.auto_merged.contains(&uuid) && !outcome.deleted.contains(&uuid) {
+            outcome.auto_merged.push(uuid);
+        }
+    }
     materialize_group_tombstones(&tx, &mut outcome)?;
     // Vault-meta convergence: LWW the scalar Meta facets (recycle-bin config,
     // db name/description, history caps, …). Runs last so the recycle-bin
@@ -1795,21 +1807,12 @@ fn reconcile_group_metadata(
     let peer_mod_floored = peer_mod - peer_mod.rem_euclid(1000);
     let local_mod_floored = local_mod - local_mod.rem_euclid(1000);
     let peer_custom = peer_group.custom_icon_uuid.map(|u| u.to_string());
-    // The facet bundle rides with the metadata generation, and its
-    // serialised form is the last tiebreak, so a same-second facet-only edit
-    // still converges.
-    let peer_facets = GroupFacets::from_group(peer_group);
-    let facets_key = |f: &GroupFacets| {
-        serde_json::to_string(f)
-            .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
-    };
     let local_tuple = (
         local_mod_floored,
         local_name,
         local_notes,
         local_icon,
         local_custom,
-        facets_key(&facets::read_group_facets(tx, &uuid_str)?)?,
     );
     let peer_tuple = (
         peer_mod_floored,
@@ -1817,26 +1820,40 @@ fn reconcile_group_metadata(
         peer_group.notes.clone(),
         i64::from(peer_group.icon_id),
         peer_custom.clone(),
-        facets_key(&peer_facets)?,
     );
-    if peer_tuple <= local_tuple {
-        return Ok(());
+    let mut updated = false;
+    if peer_tuple > local_tuple {
+        tx.execute(
+            "UPDATE \"group\" SET name = ?1, notes = ?2, icon_index = ?3, \
+             icon_custom_uuid = ?4, modified_at = ?5 WHERE uuid = ?6",
+            params![
+                peer_group.name,
+                peer_group.notes,
+                i64::from(peer_group.icon_id),
+                peer_custom,
+                peer_mod,
+                uuid_str
+            ],
+        )?;
+        updated = true;
     }
 
-    tx.execute(
-        "UPDATE \"group\" SET name = ?1, notes = ?2, icon_index = ?3, \
-         icon_custom_uuid = ?4, modified_at = ?5 WHERE uuid = ?6",
-        params![
-            peer_group.name,
-            peer_group.notes,
-            i64::from(peer_group.icon_id),
-            peer_custom,
-            peer_mod,
-            uuid_str
-        ],
+    // The facet bundle settles on the times from before this pass (see
+    // `GroupFacets::settle`).
+    let current = facets::read_group_facets(tx, &uuid_str)?;
+    let settled = GroupFacets::settle(
+        &current,
+        &GroupFacets::from_group(peer_group),
+        local_mod,
+        peer_mod,
     )?;
-    facets::write_group_facets(tx, &uuid_str, &peer_facets)?;
-    outcome.groups_updated.push(peer_group.id.0);
+    if settled != current {
+        facets::write_group_facets(tx, &uuid_str, &settled)?;
+        updated = true;
+    }
+    if updated {
+        outcome.groups_updated.push(peer_group.id.0);
+    }
     Ok(())
 }
 
@@ -1901,6 +1918,13 @@ fn reconcile_group_location(
     tx.execute(
         "UPDATE \"group\" SET parent_uuid = ?1, location_changed_at = ?2 WHERE uuid = ?3",
         params![peer_parent_str, peer_loc, uuid_str],
+    )?;
+    // `<PreviousParentGroup>` belongs to the move that won, as entries'
+    // location triple does.
+    facets::set_group_previous_parent(
+        tx,
+        &uuid_str,
+        peer_group.previous_parent_group.map(|g| g.0),
     )?;
     outcome.groups_moved.push(peer_group.id.0);
     Ok(())
@@ -2168,45 +2192,34 @@ fn settle_in_sync(
 ///
 /// The bundle (`AutoType`, colours, `OverrideURL`, unknown XML, ...) is left out
 /// of keepass-merge's field merge: it has no conflict UI, and a facet
-/// difference must never park a conflict. `KeePass` and `KeePassXC` only change
-/// these facets through an edit that moves `LastModificationTime`, so the
-/// side with the later (whole-second) modification time carries the newer
-/// bundle and wins it, along with that time. Equal times fall to the larger
-/// serialised bundle: arbitrary, but the same choice on both replicas, so
-/// they converge instead of each keeping its own.
+/// difference must never park a conflict. [`EntryFacets::settle`] decides it
+/// on each side's modification time from BEFORE the verdict arm ran (an
+/// auto-merge restamps local's), against the bundle the arm left in the
+/// mirror. When the peer's content wins with a later time, local takes that
+/// time too, unless the arm already stamped a later one.
 ///
-/// Reads local's bundle from the mirror (the verdict arm may have just
-/// rewritten the row) and returns whether it adopted the peer's.
+/// Returns whether the mirror's bundle changed.
 fn adopt_later_entry_facets(
     tx: &Connection,
     local: &Entry,
     peer: &Entry,
 ) -> Result<bool, EngineError> {
     let uuid_str = local.id.0.to_string();
-    let local_facets = facets::read_entry_facets(tx, &uuid_str)?;
-    let peer_facets = EntryFacets::from_entry(peer);
-    if local_facets == peer_facets {
-        return Ok(false);
-    }
-    let key = |f: &EntryFacets| {
-        serde_json::to_string(f)
-            .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
-    };
-    let local_mod: i64 = tx.query_row(
-        "SELECT modified_at FROM entry WHERE uuid = ?1",
-        params![uuid_str],
-        |r| r.get(0),
-    )?;
-    let floor = |ms: i64| ms - ms.rem_euclid(1000);
+    let current = facets::read_entry_facets(tx, &uuid_str)?;
     let peer_mod = dt_to_ms(peer.times.last_modification_time);
-    let peer_wins = (floor(peer_mod), key(&peer_facets)?) > (floor(local_mod), key(&local_facets)?);
-    if !peer_wins {
+    let (settled, winner) = EntryFacets::settle(
+        &current,
+        &EntryFacets::from_entry(peer),
+        dt_to_ms(local.times.last_modification_time),
+        peer_mod,
+    )?;
+    if settled == current {
         return Ok(false);
     }
-    facets::write_entry_facets(tx, &uuid_str, &peer_facets)?;
-    if floor(peer_mod) > floor(local_mod) {
+    facets::write_entry_facets(tx, &uuid_str, &settled)?;
+    if winner == facets::Winner::Peer {
         tx.execute(
-            "UPDATE entry SET modified_at = ?1 WHERE uuid = ?2",
+            "UPDATE entry SET modified_at = ?1 WHERE uuid = ?2 AND modified_at < ?1",
             params![peer_mod, uuid_str],
         )?;
     }
@@ -2677,6 +2690,68 @@ fn debug_adoption_decision(
 
 /// `entry-uuid → &Entry` index for the local side, so the per-peer walk can
 /// pair each peer entry with our own in O(1).
+/// `local` and `peer` with every payload's `Protected` flag set when either
+/// side sets it for the same bytes, and the indexes into `local`'s pool whose
+/// flag that raised. Borrows both unchanged when no payload is protected or
+/// none differs, so the common pass hashes nothing.
+fn share_protected_flags<'a>(
+    local: &'a Vault,
+    peer: &'a Vault,
+) -> (Cow<'a, Vault>, Cow<'a, Vault>, HashSet<u32>) {
+    let sha = |b: &Binary| -> [u8; 32] { Sha256::digest(&b.data).into() };
+    let protected: HashSet<[u8; 32]> = local
+        .binaries
+        .iter()
+        .chain(&peer.binaries)
+        .filter(|b| b.protected)
+        .map(sha)
+        .collect();
+    let to_raise = |v: &Vault| -> Vec<usize> {
+        if protected.is_empty() {
+            return Vec::new();
+        }
+        v.binaries
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.protected && protected.contains(&sha(b)))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let raise = |v: &'a Vault, at: &[usize]| -> Cow<'a, Vault> {
+        if at.is_empty() {
+            return Cow::Borrowed(v);
+        }
+        let mut owned = v.clone();
+        for &i in at {
+            owned.binaries[i].protected = true;
+        }
+        Cow::Owned(owned)
+    };
+    let (local_at, peer_at) = (to_raise(local), to_raise(peer));
+    let raised = local_at
+        .iter()
+        .filter_map(|&i| u32::try_from(i).ok())
+        .collect();
+    (raise(local, &local_at), raise(peer, &peer_at), raised)
+}
+
+/// Entries under `root` whose live version or history references one of the
+/// pool indexes in `refs`.
+fn entries_using_binaries(root: &Group, refs: &HashSet<u32>) -> Vec<Uuid> {
+    if refs.is_empty() {
+        return Vec::new();
+    }
+    collect_entries(root)
+        .into_iter()
+        .filter(|e| {
+            std::iter::once(*e)
+                .chain(&e.history)
+                .any(|v| v.attachments.iter().any(|a| refs.contains(&a.ref_id)))
+        })
+        .map(|e| e.id.0)
+        .collect()
+}
+
 fn index_entries(root: &Group) -> HashMap<Uuid, &Entry> {
     collect_entries(root)
         .into_iter()
@@ -4012,6 +4087,68 @@ mod ingest_peer_tests {
             2,
             "base + local's pre-merge version"
         );
+    }
+
+    fn with_doc(mut e: Entry) -> Entry {
+        e.attachments = vec![keepass_core::model::Attachment::new("doc".to_string(), 0)];
+        e
+    }
+
+    fn doc_pool(protected: bool) -> Vec<keepass_core::model::Binary> {
+        vec![keepass_core::model::Binary::new(
+            b"doc-bytes".to_vec(),
+            protected,
+        )]
+    }
+
+    fn doc_blob_protected(conn: &Connection) -> bool {
+        let sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(b"doc-bytes").into();
+        conn.query_row(
+            "SELECT protected FROM attachment_blob WHERE sha256 = ?1",
+            params![sha.as_slice()],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect("doc blob")
+            == 1
+    }
+
+    /// The Protected flag is part of an entry's content hash. A replica
+    /// whose pool lacks it (its mirror predates the flag) must still find
+    /// the shared ancestor, so two one-sided edits merge rather than park.
+    #[test]
+    fn a_protected_flag_one_side_lacks_does_not_split_the_ancestor() {
+        let id = Uuid::new_v4();
+        let base = with_doc(snap(id, "T", "p0", 1000));
+        let mut local = vault_of(vec![with_doc(live(
+            id,
+            "T2",
+            "p0",
+            1500,
+            vec![base.clone()],
+        ))]);
+        local.binaries = doc_pool(false);
+        let mut peer = vault_of(vec![with_doc(live(id, "T", "p1", 2000, vec![base]))]);
+        peer.binaries = doc_pool(true);
+        let (conn, outcome) = run(&local, "peerB", &peer);
+        assert!(outcome.conflicted.is_empty(), "no conflict parked");
+        assert_eq!(conflict_rows_for(&conn, id), 0);
+        assert_eq!(outcome.auto_merged, vec![id]);
+        assert!(doc_blob_protected(&conn), "local's pool took the flag");
+    }
+
+    /// Raising a pool flag changes what local's file holds, so the pass
+    /// reports the entry for a save even when its version is in sync.
+    #[test]
+    fn raising_a_protected_flag_is_reported_as_a_local_change() {
+        let id = Uuid::new_v4();
+        let mut local = vault_of(vec![with_doc(live(id, "T", "p0", 1000, vec![]))]);
+        local.binaries = doc_pool(false);
+        let mut peer = local.clone();
+        peer.binaries = doc_pool(true);
+        let (conn, outcome) = run(&local, "peerB", &peer);
+        assert!(outcome.conflicted.is_empty());
+        assert_eq!(outcome.auto_merged, vec![id]);
+        assert!(doc_blob_protected(&conn));
     }
 
     fn mtime(e: &Entry) -> Option<chrono::DateTime<chrono::Utc>> {
