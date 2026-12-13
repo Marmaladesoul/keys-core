@@ -232,9 +232,9 @@ fn project_with_tags() {
         .iter()
         .find(|e| e.id == entry_id)
         .expect("entry");
-    // Projection sorts tags alphabetically — see `load_tags` in
-    // projection.rs for the rationale.
-    assert_eq!(entry.tags, vec!["banking", "email", "personal"]);
+    // The file's tag order survives (the facet bundle records it; the
+    // mirror itself keeps tags as a set).
+    assert_eq!(entry.tags, vec!["banking", "personal", "email"]);
 }
 
 #[test]

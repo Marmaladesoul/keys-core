@@ -597,9 +597,9 @@ fn load_attachments(conn: &Connection) -> Result<HashMap<Uuid, Vec<AttachmentRow
 }
 
 fn load_tags(conn: &Connection) -> Result<HashMap<Uuid, Vec<String>>, EngineError> {
-    // Order by tag.name so projection is deterministic. Ingest doesn't
-    // promise to preserve original tag order; sorted alphabetical is
-    // the only stable choice that survives upsert ordering.
+    // Order by tag.name so projection is deterministic. The file's own
+    // order is restored afterwards from the facet bundle (`tag_order`);
+    // alphabetical is what a tag set with no recorded order projects as.
     let mut stmt = conn.prepare(
         "SELECT et.entry_uuid, t.name FROM entry_tag et \
          JOIN tag t ON t.id = et.tag_id \
