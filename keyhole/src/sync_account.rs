@@ -132,17 +132,18 @@ pub fn make_device(dir: &Path) -> Result<()> {
 
 /// Names the device's account to the service, making or joining it first
 /// as `setup` says, then adds a device if asked. Once a pairing has run,
-/// waits until the service's read of the fleet holds the device at the
-/// other end of each.
+/// waits until the service's read of the fleet holds both devices, and
+/// keeps each pairing open, in the background, until the read holds the
+/// device at the other end of it.
 pub async fn set_up(
-    service: &SyncService,
+    service: &Arc<SyncService>,
     dir: &Path,
     setup: &AccountSetup,
     reach: Reach,
 ) -> Result<()> {
     // The pairings (their links, and a dialled side's listener) stay open
-    // until the fleet holds both devices, so neither side's session ends
-    // under the other.
+    // until the fleet holds the device at the other end, so neither side's
+    // session ends under the other.
     let mut links = Vec::new();
     match &setup.source {
         AccountSource::Stored => service.set_account(Some(stored(dir)?)).await?,
@@ -163,11 +164,8 @@ pub async fn set_up(
         links.extend(pair_sheet(service, dir, fresh, sheet, reach).await?);
     }
     if !links.is_empty() {
-        let partners: Vec<Vec<u8>> = links
-            .iter()
-            .map(|verified| verified.link.peer_endpoint_id())
-            .collect();
-        wait_for_pair(service, reach, &partners).await?;
+        wait_for_pair(service, reach).await?;
+        hold_until_read(Arc::clone(service), reach, links);
     }
     Ok(())
 }
@@ -442,20 +440,12 @@ fn side(fresh: Option<&str>) -> &'static str {
 
 /// Waits until the service's read of the fleet holds both paired devices,
 /// each with its name and what it says about itself: what each side wrote
-/// takes a moment to sync across. `partners`: the device at the other end
-/// of each pairing, by the endpoint it paired from (and enrolled under).
-/// Until the read holds it, the pairing stays open: a device joining an
-/// account that already had two finishes its side after it opens the
-/// bundle, and only then writes its own records.
-async fn wait_for_pair(service: &SyncService, reach: Reach, partners: &[Vec<u8>]) -> Result<()> {
+/// takes a moment to sync across.
+async fn wait_for_pair(service: &SyncService, reach: Reach) -> Result<()> {
     let deadline = tokio::time::Instant::now() + reach.wait();
     loop {
         let status = service.account_status();
-        if status
-            .read
-            .as_ref()
-            .is_some_and(|read| paired(read, partners))
-        {
+        if status.read.as_ref().is_some_and(paired) {
             println!("serve: account paired");
             return Ok(());
         }
@@ -469,20 +459,50 @@ async fn wait_for_pair(service: &SyncService, reach: Reach, partners: &[Vec<u8>]
     }
 }
 
-/// Every device the fleet lists has said its name and what it is, there
-/// are at least the two a pairing makes (a device paired into a larger
-/// account sees the others too), and each of `partners` is among them.
-fn paired(read: &FleetReadResult, partners: &[Vec<u8>]) -> bool {
+/// Every device the fleet lists has said its name and what it is, and
+/// there are at least the two a pairing makes: a device paired into a
+/// larger account sees the others too.
+fn paired(read: &FleetReadResult) -> bool {
     read.devices.len() >= PAIRED_FLEET_DEVICES
         && read
             .devices
             .iter()
             .all(|d| d.name.is_some() && d.info.is_some())
-        && partners.iter().all(|partner| {
-            read.devices
-                .iter()
-                .any(|d| d.enrolment.endpoint_id == *partner)
-        })
+}
+
+/// Keeps `links` open, while the service runs on, until its read of the
+/// fleet holds the device at the other end of each (by the endpoint it
+/// paired from, which it is enrolled under), or `reach`'s wait is up.
+/// [`paired`] can hold before then: a device added to an account that
+/// already had two finds the other two named at once. The device joining
+/// finishes its side of the session after it opens the bundle, and only
+/// then writes its records, so once the read holds them it is done; closed
+/// sooner, its session ends under it.
+fn hold_until_read(service: Arc<SyncService>, reach: Reach, links: Vec<Verified>) {
+    let partners: Vec<Vec<u8>> = links
+        .iter()
+        .map(|verified| verified.link.peer_endpoint_id())
+        .collect();
+    let deadline = tokio::time::Instant::now() + reach.wait();
+    tokio::spawn(async move {
+        let holds_partners = |read: &FleetReadResult| {
+            partners.iter().all(|partner| {
+                read.devices
+                    .iter()
+                    .any(|d| d.enrolment.endpoint_id == *partner)
+            })
+        };
+        while tokio::time::Instant::now() < deadline
+            && !service
+                .account_status()
+                .read
+                .as_ref()
+                .is_some_and(holds_partners)
+        {
+            tokio::time::sleep(SYNC_POLL).await;
+        }
+        drop(links);
+    });
 }
 
 /// The account's status as one greppable line: the phase, the devices the

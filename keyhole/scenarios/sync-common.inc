@@ -113,6 +113,9 @@ await_any() {
         for name in "$@"; do
             grep -qE -- "$pattern" "$WORK/$name.out" 2>/dev/null && return 0
             if ! kill -0 "$(cat "$WORK/$name.pid")" 2>/dev/null; then
+                # It may have written the line and exited since the read
+                # above: its output is whole now, so read it once more.
+                grep -qE -- "$pattern" "$WORK/$name.out" 2>/dev/null && return 0
                 echo "FAIL: $name exited before '$pattern'"; dump; exit 1
             fi
         done
