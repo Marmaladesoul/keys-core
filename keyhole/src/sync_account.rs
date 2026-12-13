@@ -472,7 +472,8 @@ fn paired(read: &FleetReadResult) -> bool {
 
 /// Keeps `links` open, while the service runs on, until its read of the
 /// fleet holds the device at the other end of each (by the endpoint it
-/// paired from, which it is enrolled under), or `reach`'s wait is up.
+/// paired from, which it is enrolled under), or another of `reach`'s waits
+/// is up, which it says.
 /// [`paired`] can hold before then: a device added to an account that
 /// already had two finds the other two named at once. The device joining
 /// finishes its side of the session after it opens the bundle, and only
@@ -500,6 +501,9 @@ fn hold_until_read(service: Arc<SyncService>, reach: Reach, links: Vec<Verified>
                 .is_some_and(holds_partners)
         {
             tokio::time::sleep(SYNC_POLL).await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            println!("serve: pairing hold expired");
         }
         drop(links);
     });

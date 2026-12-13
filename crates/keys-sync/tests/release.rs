@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, pair,
-    syncing, tunables, until, vault, wanted,
+    Account, Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol,
+    fleet_key, pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{FleetRecord, Holding, MemberState};
 use keys_sync::{
@@ -190,7 +190,12 @@ async fn only_another_current_device_holding_the_release_counts() {
     let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
     net.mark_held(b_endpoint, ContentHash::of(b"something else"));
     let mut marked = Vec::new();
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
     while !asking.is_finished() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the release to give up"
+        );
         for author_hash in net.hashes_by(p.fleet, p.da.author) {
             net.mark_held(stranger, author_hash);
             net.mark_held(own, author_hash);
@@ -199,17 +204,17 @@ async fn only_another_current_device_holding_the_release_counts() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(asking.await.expect("joined"), Err(VerbError::ReleaseUnseen));
-    // a gave up only after asking about its release, so the release is
-    // among what a wrote by now, and was marked held while a waited.
-    let written: Vec<_> = net
+    // a writes the switch-off and then the release before it asks anyone
+    // to hold it, and gave up only after asking for the whole deadline, so
+    // both were marked held while it waited.
+    let held_while_waiting = net
         .hashes_by(p.fleet, p.da.author)
         .into_iter()
-        .filter(|hash| !before.contains(hash))
-        .collect();
-    assert!(!written.is_empty(), "a wrote its release");
+        .filter(|hash| !before.contains(hash) && marked.contains(hash))
+        .count();
     assert!(
-        written.iter().all(|hash| marked.contains(hash)),
-        "others held the release while it waited"
+        held_while_waiting >= 2,
+        "others held the switch-off and the release while it waited"
     );
     let node = a.node().expect("node");
     assert!(net.is_open(node, doc));
