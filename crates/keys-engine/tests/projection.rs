@@ -329,3 +329,25 @@ fn project_preserves_group_hierarchy() {
     assert_eq!(d3.name, "d3");
     assert!(d3.groups.is_empty(), "got {:?}", d3.groups);
 }
+
+/// Only an ingest from the vault file marks the facet bundle captured: a
+/// mirror that has never taken in its file (as one built before the bundle
+/// existed) reads as predating it, and says so in its type.
+#[test]
+fn facet_capture_is_marked_by_a_file_ingest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("keys.db");
+    let mut engine = open_engine(&path);
+    assert_eq!(
+        engine.facet_capture().expect("read"),
+        keys_engine::FacetCapture::PredatesBundle
+    );
+    engine
+        .ingest_from_kdbx(&fresh_kdbx(protector()))
+        .expect("ingest");
+    assert_eq!(
+        engine.facet_capture().expect("read"),
+        keys_engine::FacetCapture::Captured
+    );
+    engine.close().expect("close");
+}

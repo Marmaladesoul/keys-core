@@ -473,6 +473,56 @@ pub(crate) fn unknown_xml_from_json(json: &str) -> Result<Vec<UnknownElement>, S
     unknown_from_io(&records)
 }
 
+// ───────────────────────── capture state ─────────────────────────
+
+/// The setting row recording that the bundle tables hold the facets of the
+/// file the mirror was last built from. Not under `meta.`, which every
+/// replace clears.
+const FACETS_CAPTURED_KEY: &str = "facets.captured";
+
+/// Whether this mirror's bundle tables were filled from its vault file.
+///
+/// A mirror built before the bundle existed has empty bundle tables that
+/// say nothing: "no row" there does not mean "default facets", because
+/// nothing ever looked. Only a replace from the vault file captures them, so
+/// only that writes the marker; a replace from the mirror's own projection
+/// leaves it as it was (that projection holds only what the mirror had).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacetCapture {
+    /// The bundle tables were filled from the vault file: a missing row
+    /// means default facets.
+    Captured,
+    /// The mirror predates the bundle: its tables are empty because nothing
+    /// was captured, and a save rebuilt from it would drop the file's facets.
+    PredatesBundle,
+}
+
+/// Record that the bundle tables now hold the vault file's facets.
+pub(crate) fn mark_captured(conn: &Connection) -> Result<(), EngineError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO setting(key, value) VALUES (?1, 1)",
+        params![FACETS_CAPTURED_KEY],
+    )?;
+    Ok(())
+}
+
+/// This mirror's [`FacetCapture`].
+pub(crate) fn capture_state(conn: &Connection) -> Result<FacetCapture, EngineError> {
+    let marked = conn
+        .query_row(
+            "SELECT 1 FROM setting WHERE key = ?1",
+            params![FACETS_CAPTURED_KEY],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(if marked {
+        FacetCapture::Captured
+    } else {
+        FacetCapture::PredatesBundle
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

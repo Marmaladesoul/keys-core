@@ -299,6 +299,8 @@ fn replace_vault(
     // ingest call) remain accurate.
     if let Source::VaultFile { header, .. } = source {
         meta::write_kdbx_outer_header_facts(&tx, header)?;
+        // The walks below fill the bundle tables from the file itself.
+        facets::mark_captured(&tx)?;
     }
 
     // Persist `Meta::recycle_bin_enabled` explicitly. The `is_recycle_bin`

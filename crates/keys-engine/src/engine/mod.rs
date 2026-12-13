@@ -1056,6 +1056,16 @@ impl Engine {
         }
     }
 
+    /// Whether this mirror's facet bundle was captured from its vault file
+    /// (see [`crate::FacetCapture`]).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the `SELECT`'s failure.
+    pub fn facet_capture(&self) -> Result<crate::FacetCapture, EngineError> {
+        crate::facets::capture_state(&self.conn)
+    }
+
     /// The persistence watermark pair — "does the KDBX still owe a
     /// write?", answered by the engine instead of per-call-site
     /// frontend convention. See [`crate::PersistenceState`] for the
