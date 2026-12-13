@@ -375,15 +375,23 @@ async fn a_vault_being_let_go_keeps_its_released_holding() {
     // The switch-off lands first, in a slot of its own, then the release
     // over a's holding, in the holding's slot: a new entry of a's may be
     // the switch-off alone, so wait for a to read its holding released.
+    // The release stays in flight until the account is let go below, so
+    // its ending first is the failure, and its answer says why.
     until("a to read its holding released", || {
-        indexed(&a, fleet_vault).is_some_and(|vault| {
-            vault
-                .holdings
-                .iter()
-                .any(|(holder, holding)| *holder == p.da.id().0 && holding.released)
-        })
+        releasing.is_finished()
+            || indexed(&a, fleet_vault).is_some_and(|vault| {
+                vault
+                    .holdings
+                    .iter()
+                    .any(|(holder, holding)| *holder == p.da.id().0 && holding.released)
+            })
     })
     .await;
+    assert!(
+        !releasing.is_finished(),
+        "the release ended before a read it: {:?}",
+        releasing.await.expect("joined")
+    );
     let released = net.hashes_by(p.fleet, p.da.author);
 
     // Taking part leaves the vault out rather than write a holding over
