@@ -618,6 +618,16 @@ enum Command {
         /// UUID of the entry whose tags to print.
         entry: String,
     },
+    /// Print an entry's custom fields as `name=value`, one per line in the
+    /// entry's order, protected values revealed (throwaway vaults only) —
+    /// the read side for field-name assertions. `(no fields)` when there
+    /// are none. A pure read.
+    Fields {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the entry whose fields to print.
+        entry: String,
+    },
     /// Print the TOTP code for one of an entry's custom fields as
     /// `code=<digits>`, composing the same FFI calls a client does: an
     /// `otpauth://` value goes through `totp_parse_uri`; a `TOTP Seed`
@@ -2339,6 +2349,12 @@ async fn main() -> Result<()> {
             session.set_tags(entry, &tags)?;
             session.finish().await?;
         }
+        Command::Fields { vault, entry } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.fields(&entry)?;
+            session.finish().await?;
+        }
         Command::Tags { vault, entry } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -3396,6 +3412,27 @@ impl Session {
         }
         for t in &tags {
             println!("{t}");
+        }
+        Ok(())
+    }
+
+    /// Print `entry`'s custom fields as `name=value`, in the entry's order.
+    /// A pure read.
+    fn fields(&self, entry: &str) -> Result<()> {
+        let full = self
+            .engine
+            .entry(entry.to_owned())
+            .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
+            .ok_or_else(|| anyhow::anyhow!("entry not found"))?;
+        if full.custom_fields.is_empty() {
+            println!("(no fields)");
+            return Ok(());
+        }
+        for field in &full.custom_fields {
+            let value = self
+                .custom_field_value(entry, &field.name)?
+                .with_context(|| format!("custom field {:?} vanished", field.name))?;
+            println!("{}={value}", field.name);
         }
         Ok(())
     }
