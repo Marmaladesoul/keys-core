@@ -383,6 +383,20 @@ enum Command {
         /// Path to the .kdbx vault.
         vault: PathBuf,
     },
+    /// Print whether the vault's mirror captured every facet of its file:
+    /// `facets=captured`, or `facets=needs-rebuild` for a mirror that
+    /// predates the bundle (and so refuses saves, write-backs and sync).
+    FacetCapture {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+    },
+    /// Scenario scaffolding: make the vault's mirror forget that it
+    /// captured its file's facets, standing in for a mirror built before
+    /// the bundle existed. Throwaway vaults only.
+    ForgetFacetCapture {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+    },
     /// Write the mirror back to the KDBX iff the engine says a write
     /// is owed (`dirty`), else do nothing. Prints `flushed` or `clean`
     /// — machine-greppable. This is the save-orchestrator primitive:
@@ -498,6 +512,20 @@ enum Command {
         /// Name of the environment variable holding the template's password.
         #[arg(long, default_value = "KEYHOLE_TEMPLATE_PASSWORD")]
         template_password_env: String,
+    },
+    /// Print a vault file's inner XML as keepass-core decodes and
+    /// re-encodes it, protected values in the clear: the whole-payload
+    /// view a fidelity check diffs, including elements no client types
+    /// (which keepass-core keeps verbatim). Not a client capability, so it
+    /// bypasses the seam (throwaway vaults only, password-only).
+    DumpXml {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// Print the binary pool instead, one `content-key<TAB>length<TAB>
+        /// protected` line per binary, sorted: KDBX 4 keeps the pool in the
+        /// inner header, outside the XML.
+        #[arg(long)]
+        pool: bool,
     },
     /// List UUIDs of entries currently held in an unresolved sync
     /// conflict — the headless twin of the GUI's conflict badge. Read
@@ -2171,6 +2199,26 @@ async fn main() -> Result<()> {
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
             session.persistence_state()?;
         }
+        Command::FacetCapture { vault } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            match session.engine.ensure_facets_captured() {
+                Ok(()) => println!("facets=captured"),
+                Err(keys_ffi::EngineError::MirrorNeedsRebuild) => {
+                    println!("facets=needs-rebuild");
+                }
+                Err(e) => anyhow::bail!("ensure_facets_captured: {e:?}"),
+            }
+        }
+        Command::ForgetFacetCapture { vault } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session
+                .engine
+                .forget_facet_capture()
+                .map_err(|e| anyhow::anyhow!("forget_facet_capture: {e:?}"))?;
+            println!("facets forgotten");
+        }
         Command::Flush { vault } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -2220,6 +2268,7 @@ async fn main() -> Result<()> {
             against,
         } => kdf::print(&vault, recorded, against.as_deref())?,
         Command::Envelope { vault } => kdf::envelope(&vault)?,
+        Command::DumpXml { vault, pool } => kdf::dump_xml(&vault, &password, pool)?,
         Command::Rewrap {
             vault,
             template,

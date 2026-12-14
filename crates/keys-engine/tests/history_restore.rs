@@ -406,3 +406,48 @@ fn restore_trims_oldest_when_history_max_items_exceeded() {
     // The pre-restore "v3" became the new tail snapshot.
     assert_eq!(after[2].title, "v3");
 }
+
+/// A restore brings back the snapshot's facets (colours, auto-type) along
+/// with its fields, as `KeePass`'s restore does, and the version it replaced
+/// keeps its own in history.
+#[test]
+fn restore_brings_back_the_snapshots_facets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("keys.db");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("now")).expect("add");
+    let mut vault = kdbx.vault().clone();
+    let entry = vault
+        .root
+        .entries
+        .iter_mut()
+        .find(|e| e.id == id)
+        .expect("entry");
+    let mut old = entry.clone();
+    old.title = "then".into();
+    old.foreground_color = "#111111".into();
+    old.auto_type.default_sequence = "{OLD}".into();
+    entry.foreground_color = "#222222".into();
+    entry.auto_type.default_sequence = "{NEW}".into();
+    entry.history = vec![old];
+    kdbx.replace_vault(vault);
+    let mut engine = open_engine(&path);
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+
+    engine.restore_entry_from_history(id.0, 0).expect("restore");
+
+    let projected = engine.project_to_vault().expect("project");
+    let live = projected
+        .root
+        .entries
+        .iter()
+        .find(|e| e.id == id)
+        .expect("entry");
+    assert_eq!(live.title, "then");
+    assert_eq!(live.foreground_color, "#111111");
+    assert_eq!(live.auto_type.default_sequence, "{OLD}");
+    let replaced = live.history.last().expect("pre-restore version");
+    assert_eq!(replaced.foreground_color, "#222222");
+    assert_eq!(replaced.auto_type.default_sequence, "{NEW}");
+}

@@ -234,6 +234,16 @@ impl Engine {
         self.with_engine(|e| Ok(e.persistence_state()?.into()))
     }
 
+    /// Refuses with [`EngineError::MirrorNeedsRebuild`] if the vault's
+    /// mirror was built before it kept every facet of the vault file. Every
+    /// save, write-back and sync attach makes the same check; call it as
+    /// the vault opens too, so the rebuild happens before any edit that no
+    /// save could write. See
+    /// [`keys_engine::Engine::ensure_facets_captured`].
+    pub fn ensure_facets_captured(&self) -> Result<(), EngineError> {
+        self.with_engine(|e| Ok(e.ensure_facets_captured()?))
+    }
+
     /// Hex-encoded SHA-256 digest of the vault's user-visible content
     /// (fields, locations, icons, group tree, recycle-bin state —
     /// history/timestamps/tombstones excluded). Equal digests ⇔
@@ -1317,6 +1327,12 @@ impl Engine {
     /// vault ([`EngineError::TestVaultMarkerMismatch`]); don't retry either —
     /// re-point the vault, or re-add it so its mirror is rebuilt.
     ///
+    /// A mirror built before it kept every facet of the vault file refuses
+    /// the write-back with [`EngineError::MirrorNeedsRebuild`], after the
+    /// reconcile has merged the file into the mirror (which the rebuild then
+    /// replaces). Call [`Self::ensure_facets_captured`] before this verb to
+    /// rebuild first; this verb only reports it where a write-back is due.
+    ///
     /// Both the fresh ingest and the reconcile derive the file only if its
     /// KDF settings pass the gate (see [`KdfSettings`]):
     /// [`EngineError::KdfApprovalRequired`] otherwise, until the call is
@@ -1863,6 +1879,22 @@ impl Engine {
             entity: "engine".to_owned(),
         })?;
         f(eng)
+    }
+}
+
+/// Test scaffolding for the headless driver (feature `mirror-test-hooks`);
+/// not exported to clients.
+#[cfg(feature = "mirror-test-hooks")]
+impl Engine {
+    /// Forget that the mirror captured its vault file's facets, so it
+    /// stands in for one built before the bundle existed
+    /// ([`keys_engine::Engine::forget_facet_capture`]).
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`] for a closed engine; the engine's errors.
+    pub fn forget_facet_capture(&self) -> Result<(), EngineError> {
+        self.with_engine_mut(|e| Ok(e.forget_facet_capture()?))
     }
 }
 

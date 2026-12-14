@@ -304,6 +304,10 @@ fn save_inner(
     temp_dir: Option<&Path>,
     rekey: Option<&CompositeKey>,
 ) -> Result<VouchedFile, EngineError> {
+    // A mirror that never captured its file's facets would write a file
+    // without them: refuse before anything is projected or written.
+    engine.ensure_facets_captured()?;
+
     // 0. Snapshot the mutation watermark BEFORE projecting. The bytes
     //    we are about to write represent the mirror as of this instant;
     //    any mutation that lands after this point (should the engine

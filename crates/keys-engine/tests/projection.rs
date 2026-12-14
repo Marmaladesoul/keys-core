@@ -232,9 +232,9 @@ fn project_with_tags() {
         .iter()
         .find(|e| e.id == entry_id)
         .expect("entry");
-    // Projection sorts tags alphabetically — see `load_tags` in
-    // projection.rs for the rationale.
-    assert_eq!(entry.tags, vec!["banking", "email", "personal"]);
+    // The file's tag order survives (the facet bundle records it; the
+    // mirror itself keeps tags as a set).
+    assert_eq!(entry.tags, vec!["banking", "personal", "email"]);
 }
 
 #[test]
@@ -328,4 +328,32 @@ fn project_preserves_group_hierarchy() {
     let d3 = &d2.groups[0];
     assert_eq!(d3.name, "d3");
     assert!(d3.groups.is_empty(), "got {:?}", d3.groups);
+}
+
+/// Only an ingest from the vault file marks the facet bundle captured: a
+/// mirror that has never taken in its file (as one built before the bundle
+/// existed) reads as predating it, says so in its type, and fails the check
+/// every save and sync attach makes.
+#[test]
+fn facet_capture_is_marked_by_a_file_ingest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("keys.db");
+    let mut engine = open_engine(&path);
+    assert_eq!(
+        engine.facet_capture().expect("read"),
+        keys_engine::FacetCapture::PredatesBundle
+    );
+    assert!(matches!(
+        engine.ensure_facets_captured(),
+        Err(keys_engine::EngineError::MirrorNeedsRebuild)
+    ));
+    engine
+        .ingest_from_kdbx(&fresh_kdbx(protector()))
+        .expect("ingest");
+    assert_eq!(
+        engine.facet_capture().expect("read"),
+        keys_engine::FacetCapture::Captured
+    );
+    engine.ensure_facets_captured().expect("captured");
+    engine.close().expect("close");
 }

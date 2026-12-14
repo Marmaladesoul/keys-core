@@ -198,10 +198,13 @@ pub(crate) fn write_deleted_objects(
 ) -> Result<(), rusqlite::Error> {
     for obj in deleted_objects {
         conn.execute(
-            "INSERT INTO meta_deleted_object (uuid, deleted_at) VALUES (?1, ?2)",
+            "INSERT INTO meta_deleted_object (uuid, deleted_at, unknown_xml_json) \
+             VALUES (?1, ?2, ?3)",
             params![
                 obj.uuid.to_string(),
                 obj.deleted_at.map(|d| d.timestamp_millis()),
+                crate::facets::unknown_xml_json(&obj.unknown_xml)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
             ],
         )?;
     }
@@ -727,24 +730,32 @@ pub(crate) fn read_meta_into(conn: &Connection, meta: &mut Meta) -> Result<(), E
 /// Read tombstones for `Vault::deleted_objects`. Separate from
 /// [`read_meta_into`] because the field lives on `Vault`.
 pub(crate) fn read_deleted_objects(conn: &Connection) -> Result<Vec<DeletedObject>, EngineError> {
-    let mut stmt =
-        conn.prepare("SELECT uuid, deleted_at FROM meta_deleted_object ORDER BY uuid")?;
+    let mut stmt = conn.prepare(
+        "SELECT uuid, deleted_at, unknown_xml_json FROM meta_deleted_object ORDER BY uuid",
+    )?;
     let rows = stmt
         .query_map([], |row| {
             let uuid_str: String = row.get(0)?;
             let deleted_at: Option<i64> = row.get(1)?;
-            Ok((uuid_str, deleted_at))
+            let unknown_json: String = row.get(2)?;
+            Ok((uuid_str, deleted_at, unknown_json))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (uuid_str, deleted_at_ms) in rows {
+    for (uuid_str, deleted_at_ms, unknown_json) in rows {
         let uuid = Uuid::parse_str(&uuid_str).map_err(|e| {
             EngineError::Projection(ProjectionError::SchemaInvariant(format!(
                 "meta_deleted_object.uuid not a UUID: {e}"
             )))
         })?;
-        out.push(DeletedObject::new(uuid, deleted_at_ms.and_then(ms_to_dt)));
+        let mut obj = DeletedObject::new(uuid, deleted_at_ms.and_then(ms_to_dt));
+        obj.unknown_xml = crate::facets::unknown_xml_from_json(&unknown_json).map_err(|e| {
+            EngineError::Projection(ProjectionError::SchemaInvariant(format!(
+                "meta_deleted_object {uuid_str} unknown_xml: {e}"
+            )))
+        })?;
+        out.push(obj);
     }
     Ok(out)
 }

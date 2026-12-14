@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::account::DeviceSyncKeys;
 use crate::engine::Engine;
+use crate::engine_error::EngineError;
 use crate::fleet::PeerHead;
 use crate::sync_engine::{SyncVaultEngine, failure};
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
@@ -633,6 +634,16 @@ pub enum SyncVerbError {
     SwitchOffRefused {
         reason: crate::sync_switch::SyncSwitchOffRefused,
     },
+    /// The vault's mirror was built before it kept every facet of the
+    /// vault file, so it can't serve the vault to peers; the engine wasn't
+    /// attached. Rebuild the mirror (see
+    /// [`crate::EngineError::MirrorNeedsRebuild`]), then attach again.
+    #[error("the vault's local data needs rebuilding before it can sync")]
+    MirrorNeedsRebuild,
+    /// The vault's mirror couldn't be read to check it before attaching;
+    /// the engine wasn't attached. `message` is the engine's error.
+    #[error("the vault's local data couldn't be read: {message}")]
+    MirrorUnreadable { message: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -993,17 +1004,30 @@ impl SyncService {
     /// Hands over the vault's unlocked engine, with its file at
     /// `vault_path`. Detach it when the vault locks.
     ///
+    /// An engine whose mirror predates facet capture is refused, since
+    /// the files it reports would be offered to peers
+    /// ([`Engine::ensure_facets_captured`]).
+    ///
     /// # Errors
-    /// [`SyncVerbError::InvalidId`].
+    /// [`SyncVerbError::InvalidId`]; [`SyncVerbError::MirrorNeedsRebuild`];
+    /// [`SyncVerbError::VaultLocked`] for an engine already closed;
+    /// [`SyncVerbError::MirrorUnreadable`].
     pub fn attach_engine(
         &self,
         vault_id: String,
         engine: Arc<Engine>,
         vault_path: String,
     ) -> Result<(), SyncVerbError> {
+        let vault_id = self::vault_id(vault_id)?;
+        engine.ensure_facets_captured().map_err(|e| match e {
+            EngineError::MirrorNeedsRebuild => SyncVerbError::MirrorNeedsRebuild,
+            EngineError::NotFound { .. } => SyncVerbError::VaultLocked,
+            other => SyncVerbError::MirrorUnreadable {
+                message: other.to_string(),
+            },
+        })?;
         let adapter = SyncVaultEngine::new(engine, PathBuf::from(vault_path), self.runtime.clone());
-        self.inner
-            .attach_engine(self::vault_id(vault_id)?, Arc::new(adapter));
+        self.inner.attach_engine(vault_id, Arc::new(adapter));
         Ok(())
     }
 

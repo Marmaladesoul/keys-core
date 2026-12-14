@@ -1087,7 +1087,7 @@ fn ingest_kdbx_as_owner(
             && outcome.conflicted.is_empty()
             && outcome.unrecognised.is_empty()
             && !engine.persistence_state()?.is_dirty()
-            && keepass_merge::vault_content_digest(&remote_vault) != engine.content_digest()?
+            && crate::facets::vault_digest(&remote_vault)? != engine.content_digest()?
         {
             return Ok(done(ParkConflictsResult::Applied {
                 applied: MergeStats::default(),
@@ -1128,7 +1128,7 @@ fn ingest_kdbx_as_owner(
     // over the file until resolved). Computed only on the Applied arm, so the
     // common NoChange path never pays for a projection.
     let needs_write_back =
-        keepass_merge::vault_content_digest(&remote_vault) != engine.content_digest()?;
+        crate::facets::vault_digest(&remote_vault)? != engine.content_digest()?;
 
     engine.emit(ChangeEvent::ExternalChangeMerged {
         applied: stats.clone(),

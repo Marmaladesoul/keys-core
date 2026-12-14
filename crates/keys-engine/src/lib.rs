@@ -4,6 +4,8 @@ pub mod eff_wordlist;
 pub mod engine;
 pub mod error;
 pub mod events;
+mod facets;
+pub use facets::FacetCapture;
 pub mod file_watcher;
 pub mod fingerprint;
 mod history_snapshot;
