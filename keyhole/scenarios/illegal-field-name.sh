@@ -65,7 +65,7 @@ out="$("$KEYHOLE" --at 1000000 update-entry "$V" "$uuid" --username edited 2>&1)
     || fail save "an unrelated edit failed to save: $out"
 got="$(fields_from_disk "$V" "$uuid")"
 [ "$got" = "$NAME=1234" ] || fail save "after reopen, fields read as '$got'"
-"$KEYHOLE" list "$V" | grep -q "Form Feed  <edited>" || fail save "the edit didn't persist"
+grep -q "Form Feed  <edited>" <<<"$("$KEYHOLE" list "$V")" || fail save "the edit didn't persist"
 
 # ── 4: the field can be edited under its read name ──
 out="$("$KEYHOLE" set-field "$V" "$uuid" "$NAME" "5678" 2>&1)" \

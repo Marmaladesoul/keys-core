@@ -621,7 +621,8 @@ enum Command {
     /// Print an entry's custom fields as `name=value`, one per line in the
     /// entry's order, protected values revealed (throwaway vaults only) —
     /// the read side for field-name assertions. `(no fields)` when there
-    /// are none. A pure read.
+    /// are none. Printed verbatim, so a name or value holding `=` or a
+    /// line break doesn't parse back apart. A pure read.
     Fields {
         /// Path to the .kdbx vault.
         vault: PathBuf,
@@ -3429,9 +3430,16 @@ impl Session {
             return Ok(());
         }
         for field in &full.custom_fields {
-            let value = self
-                .custom_field_value(entry, &field.name)?
-                .with_context(|| format!("custom field {:?} vanished", field.name))?;
+            let value = if field.is_protected {
+                self.engine
+                    .reveal_custom_field(entry.to_owned(), field.name.clone())
+                    .map_err(|e| anyhow::anyhow!("reveal_custom_field: {e:?}"))?
+            } else {
+                self.engine
+                    .non_protected_custom_field(entry.to_owned(), field.name.clone())
+                    .map_err(|e| anyhow::anyhow!("non_protected_custom_field: {e:?}"))?
+                    .with_context(|| format!("custom field {:?} vanished", field.name))?
+            };
             println!("{}={value}", field.name);
         }
         Ok(())
