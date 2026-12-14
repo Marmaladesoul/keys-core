@@ -61,10 +61,7 @@ SIBLING_FIXTURES_DIR="$ROOT/../KeepassCore/tests/fixtures"
 # Advisories cargo audit ignores. deny.toml carries the same list, with the
 # rationale and drop trigger for each:
 #   RUSTSEC-2026-0459  SQLite < 3.54 -wal page-size read (no patched SQLCipher build yet)
-#   RUSTSEC-2026-0620  curve25519-dalek AVX-512 backend, not built here
-AUDIT_IGNORES="RUSTSEC-2026-0459 RUSTSEC-2026-0620"
-# The fuzz lockfile carries only the second of those crates.
-AUDIT_FUZZ_IGNORES="RUSTSEC-2026-0620"
+AUDIT_IGNORES="RUSTSEC-2026-0459"
 
 # Patterns that must never appear in this public repo: secret-scan's
 # PII / private-marker denylist. Tune as the project evolves.
@@ -267,9 +264,7 @@ gate_audit() {
 
 gate_audit_fuzz() {
     require_cargo_tool cargo-audit
-    local args=() id
-    for id in $AUDIT_FUZZ_IGNORES; do args+=(--ignore "$id"); done
-    cargo audit --file "$FUZZ_LOCKFILE" "${args[@]}"
+    cargo audit --file "$FUZZ_LOCKFILE"
 }
 
 # Licence, source and banned-crate allowlists, and duplicate versions:

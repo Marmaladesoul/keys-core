@@ -25,6 +25,12 @@ criteria = "safe-to-deploy"
 delta = "1.8.5 -> 1.8.7"
 notes = "Two independent reviews of the published diff: drops the arrayref dependency (macros replaced with safe slice conversions, offsets checked), build.rs directive syntax only, mmap path rewrite behind the unused mmap feature. Hash output and constant-time Hash equality unchanged; package matches upstream tag 1.8.7."
 
+[[audits.blake3]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.8.7 -> 1.8.8"
+notes = "Two independent reviews of the published diff: branch-free hex encode/decode (same accepted character set), 64-byte alignment of internal block buffers, and an AVX-512 XOF early return for zero blocks. build.rs unchanged; hash output unchanged; constant_time_eq requirement raised to 0.6; package matches upstream tag 1.8.8."
+
 [[audits.cesu8]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -43,11 +49,29 @@ criteria = "safe-to-deploy"
 delta = "4.6.7 -> 4.6.9"
 notes = "Reviewed published diff: docs and pin bumps only, no code change; forbid(unsafe_code) retained; matches upstream tag."
 
+[[audits.clap]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "4.6.9 -> 4.6.10"
+notes = "Reviewed published diff: version and exact clap_builder pin bump plus a doc link only; matches upstream tag v4.6.10."
+
+[[audits.clap_builder]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "4.6.7 -> 4.6.10"
+notes = "Reviewed published diff: small parser refactors (override lookup, subcommand iteration, dead unreachable removed); forbid(unsafe_code) retained, no I/O or new dependencies; matches upstream tag v4.6.10."
+
 [[audits.clap_derive]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "4.6.7 -> 4.6.9"
 notes = "Reviewed published diff: generated code switches let-shadowing to a mut binding, semantics unchanged; no new deps, no build.rs; matches upstream tag."
+
+[[audits.constant_time_eq]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "0.4.2 -> 0.6.2"
+notes = "Two independent reviews of the published diff: inline-asm stability cfg list moved into a new build.rs (reads CARGO_CFG_TARGET_ARCH, emits cfgs only, rustversion build-dependency), doc-hidden classic module removed, AArch64 ILP32 word-size fix. Comparison paths (generic, SSE2, NEON, DIT) unchanged; no target loses its optimisation barrier; package matches upstream tag 0.6.2."
 
 [[audits.crossbeam-epoch]]
 who = "Marmalade Soul"
@@ -66,6 +90,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "5.0.0-pre.6 -> 5.0.0"
 notes = "Published package diff reviewed by two independent reviewers; all packaged files match upstream 07bef73 (tag curve25519-5.0.0). No change to arithmetic, decompression, validation, constant-time or zeroize code. The AVX-512 backend is renamed and no longer nightly-only; it is built only under an explicit backend cfg or with avx512ifma and avx512vl target features. No new unsafe, FFI or I/O."
+
+[[audits.curve25519-dalek]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "5.0.0 -> 5.1.0"
+notes = "Two independent reviews of the published diff (all packaged files match upstream release commit d0d2dd7, same publisher): AVX-512 IFMA negate bias raised from 16p to 32p (RUSTSEC-2026-0620 fix), additive API (stricter decompress variants, HalfWidthScalar, vartime triple-base multiply with independently recomputed 2^128 basepoint tables), and behaviour-preserving refactors of serial field square/sub. build.rs unchanged; no new unsafe, FFI or I/O; existing decompress and constant-time paths unchanged."
 
 [[audits.ed25519-dalek]]
 who = "Marmalade Soul"
@@ -360,6 +390,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.1.255 -> 2.1.261"
 notes = "Reviewed published diff: Public Suffix List data refresh (new private suffixes, retired xihuan TLD) and regenerated match tree; forbid(unsafe_code); matches upstream tag."
+
+[[audits.psl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.1.261 -> 2.1.268"
+notes = "Two independent reviews of the published diff: Public Suffix List data refresh (mostly private-section additions, a few removals) and the regenerated match tree only. No code, build script or dependency changes; package matches upstream commit; same publisher."
 
 [[audits.quick-xml]]
 who = "Marmalade Soul"
