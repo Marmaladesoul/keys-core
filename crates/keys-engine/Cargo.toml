@@ -11,6 +11,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test scaffolding for the headless driver: forget that a mirror captured
+# its file's facets, standing in for a mirror built before the bundle. Off
+# by default, so client builds don't carry it.
+test-hooks = []
+
 [dependencies]
 base64 = "0.22"
 # The content hash a vouched vault file is named by: the hash the document

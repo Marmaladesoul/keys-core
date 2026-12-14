@@ -311,6 +311,16 @@ pub enum EngineError {
     #[error("the vault file changed since this mirror was brought current with it")]
     VaultFileChanged,
 
+    /// This mirror was built before it kept every facet of its vault file
+    /// ([`crate::FacetCapture::PredatesBundle`]): what the file holds
+    /// beyond the mirror's own fields was never read into it, so a file
+    /// written from it would drop that. It refuses to write the vault file
+    /// and to serve the vault to sync peers; nothing was written. Rebuild
+    /// the mirror from the vault file ([`crate::Engine::rebuild_local_data`]),
+    /// which captures every facet.
+    #[error("this mirror predates facet capture; rebuild it from the vault file")]
+    MirrorNeedsRebuild,
+
     /// Approved KDF settings the vault file's format can't carry — Argon2
     /// for a KDBX3 file, whose outer header holds AES-KDF rounds only. An
     /// approval covers the KDF settings, not a change of format, so the

@@ -242,6 +242,22 @@ pub enum EngineError {
         /// The refused field name.
         name: String,
     },
+
+    /// The vault's mirror was built before it kept every facet of the
+    /// vault file, so writing the file from it would drop what other
+    /// KeePass clients stored there. Saves, write-backs and attaching the
+    /// vault to sync all refuse with this; nothing was written.
+    ///
+    /// Contract: tell the user the vault's local data needs rebuilding,
+    /// then rebuild it from the vault file ([`crate::rebuild_vault_local_data`],
+    /// or delete the mirror and open the vault again). Retrying without a
+    /// rebuild fails the same way. Edits made since the vault opened that
+    /// no save could write are lost by the rebuild, so check
+    /// `Engine::ensure_facets_captured` as the vault opens, before
+    /// `Engine::sync_with_disk` and any edit; `sync_with_disk` itself returns
+    /// this where its reconcile owes the file a write-back.
+    #[error("this vault's local data predates facet capture; rebuild it from the vault file")]
+    MirrorNeedsRebuild,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -286,6 +302,7 @@ impl From<keys_engine::EngineError> for EngineError {
             },
             E::VaultFileChanged => Self::VaultFileChanged,
             E::ReservedFieldName { name } => Self::ReservedFieldName { name },
+            E::MirrorNeedsRebuild => Self::MirrorNeedsRebuild,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

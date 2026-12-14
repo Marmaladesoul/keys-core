@@ -383,6 +383,20 @@ enum Command {
         /// Path to the .kdbx vault.
         vault: PathBuf,
     },
+    /// Print whether the vault's mirror captured every facet of its file:
+    /// `facets=captured`, or `facets=needs-rebuild` for a mirror that
+    /// predates the bundle (and so refuses saves, write-backs and sync).
+    FacetCapture {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+    },
+    /// Scenario scaffolding: make the vault's mirror forget that it
+    /// captured its file's facets, standing in for a mirror built before
+    /// the bundle existed. Throwaway vaults only.
+    ForgetFacetCapture {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+    },
     /// Write the mirror back to the KDBX iff the engine says a write
     /// is owed (`dirty`), else do nothing. Prints `flushed` or `clean`
     /// — machine-greppable. This is the save-orchestrator primitive:
@@ -2184,6 +2198,26 @@ async fn main() -> Result<()> {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
             session.persistence_state()?;
+        }
+        Command::FacetCapture { vault } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            match session.engine.ensure_facets_captured() {
+                Ok(()) => println!("facets=captured"),
+                Err(keys_ffi::EngineError::MirrorNeedsRebuild) => {
+                    println!("facets=needs-rebuild");
+                }
+                Err(e) => anyhow::bail!("ensure_facets_captured: {e:?}"),
+            }
+        }
+        Command::ForgetFacetCapture { vault } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session
+                .engine
+                .forget_facet_capture()
+                .map_err(|e| anyhow::anyhow!("forget_facet_capture: {e:?}"))?;
+            println!("facets forgotten");
         }
         Command::Flush { vault } => {
             let session =

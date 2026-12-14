@@ -713,6 +713,8 @@ impl Engine {
     ///
     /// # Errors
     ///
+    /// - [`EngineError::MirrorNeedsRebuild`] if the mirror predates facet
+    ///   capture ([`Self::ensure_facets_captured`]); nothing is written.
     /// - [`EngineError::VaultFileChanged`] if the file at `path` is not one
     ///   the mirror has absorbed (above).
     /// - [`EngineError::Projection`] if projection fails.
@@ -776,7 +778,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// - [`EngineError::VaultFileChanged`] as for [`Self::save_to_kdbx`].
+    /// - [`EngineError::MirrorNeedsRebuild`] and
+    ///   [`EngineError::VaultFileChanged`] as for [`Self::save_to_kdbx`].
     /// - [`EngineError::Projection`] if projecting the mirror fails.
     /// - [`EngineError::Serialise`] if the re-key KDF step or
     ///   `keepass-core`'s `save_to_bytes` rejects the vault.
@@ -1064,6 +1067,35 @@ impl Engine {
     /// Propagates the `SELECT`'s failure.
     pub fn facet_capture(&self) -> Result<crate::FacetCapture, EngineError> {
         crate::facets::capture_state(&self.conn)
+    }
+
+    /// Refuse with [`EngineError::MirrorNeedsRebuild`] unless this mirror's
+    /// facets were captured from its vault file. The one check made before
+    /// anything leaves the mirror: every write of the vault file (a save, a
+    /// re-key, a reconcile's write-back) and attaching the vault to sync,
+    /// which offers its file to peers.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::MirrorNeedsRebuild`] for a mirror predating the
+    /// bundle; [`Self::facet_capture`]'s errors.
+    pub fn ensure_facets_captured(&self) -> Result<(), EngineError> {
+        match self.facet_capture()? {
+            crate::FacetCapture::Captured => Ok(()),
+            crate::FacetCapture::PredatesBundle => Err(EngineError::MirrorNeedsRebuild),
+        }
+    }
+
+    /// Test scaffolding (feature `test-hooks`): forget that this mirror
+    /// captured its file's facets, so it reads as one built before the
+    /// bundle existed. Client builds don't carry it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the `DELETE`'s failure.
+    #[cfg(feature = "test-hooks")]
+    pub fn forget_facet_capture(&mut self) -> Result<(), EngineError> {
+        crate::facets::forget_captured(&self.conn)
     }
 
     /// The persistence watermark pair — "does the KDBX still owe a

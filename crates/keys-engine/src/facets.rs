@@ -760,6 +760,17 @@ pub(crate) fn mark_captured(conn: &Connection) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Forget the marker [`mark_captured`] wrote: test scaffolding standing in
+/// for a mirror built before the bundle.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn forget_captured(conn: &Connection) -> Result<(), EngineError> {
+    conn.execute(
+        "DELETE FROM setting WHERE key = ?1",
+        params![FACETS_CAPTURED_KEY],
+    )?;
+    Ok(())
+}
+
 /// This mirror's [`FacetCapture`].
 pub(crate) fn capture_state(conn: &Connection) -> Result<FacetCapture, EngineError> {
     let marked = conn
