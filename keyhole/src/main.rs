@@ -979,6 +979,25 @@ enum Command {
         #[arg(long)]
         new_keyfile: Option<PathBuf>,
     },
+    /// Write the vault's mirror to a NEW .kdbx at `new_path` — the recovery
+    /// for a vault whose file is gone, so it opens the mirror alone and
+    /// works with no file at `vault`. The new file is the same vault, keyed
+    /// by the password (and `--keyfile`) given. A file already at `new_path`
+    /// is refused.
+    ///
+    /// The password is NOT checked: with no file there is nothing to check
+    /// it against. A client verifies it first (see `save_to_new_kdbx`).
+    SaveAs {
+        /// Path the vault's mirror belongs to; the file itself may be gone.
+        vault: PathBuf,
+        /// Where to write the new .kdbx.
+        new_path: PathBuf,
+        /// Write a copy: the vault still belongs to its old file, and owes
+        /// it whatever it did. Without this the new file becomes the
+        /// vault's, so put it at `vault` (or drop the mirror) afterwards.
+        #[arg(long)]
+        copy: bool,
+    },
     /// Print the vault's stable identity — its root-group UUID (the
     /// parentless node of the group tree), read from the engine over the
     /// mirror. The root-group UUID is minted once at create and preserved
@@ -2616,6 +2635,13 @@ async fn main() -> Result<()> {
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
             session.rekey(new_password, new_keyfile).await?;
             session.finish().await?;
+        }
+        Command::SaveAs {
+            vault,
+            new_path,
+            copy,
+        } => {
+            save_as(&vault, &new_path, password, keyfile, !copy).await?;
         }
         Command::RootUuid { vault } => {
             let session =
@@ -4476,6 +4502,38 @@ fn ensure_keyfile(path: &Path) -> Result<Vec<u8>> {
             .with_context(|| format!("write keyfile {}", path.display()))?;
         Ok(bytes)
     }
+}
+
+/// Write the mirror of `vault`, whose own file may be gone, to a new .kdbx.
+/// Opens the mirror without [`Session`], which needs the file.
+async fn save_as(
+    vault: &Path,
+    new_path: &Path,
+    password: String,
+    keyfile: Option<Vec<u8>>,
+    becomes_vault_file: bool,
+) -> Result<()> {
+    let mirror_db = mirror_db_for(vault);
+    anyhow::ensure!(mirror_db.exists(), "no mirror for {}", vault.display());
+    let engine = Engine::open(
+        mirror_db.to_string_lossy().into_owned(),
+        Arc::new(FixedDbKey),
+        Arc::new(FixedProtector),
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("engine open: {e:?}"))?;
+    engine
+        .save_to_new_kdbx(
+            new_path.to_string_lossy().into_owned(),
+            password,
+            keyfile,
+            becomes_vault_file,
+            None,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("save_to_new_kdbx: {e:?}"))?;
+    println!("saved {} as {}", vault.display(), new_path.display());
+    engine.close().map_err(|e| anyhow::anyhow!("close: {e:?}"))
 }
 
 /// Verify a picked KDBX file against an `expected` root-group UUID — the

@@ -167,6 +167,13 @@ fn assert_identity_mismatch(
     expected: uuid::Uuid,
     found: uuid::Uuid,
 ) {
+    if let Err(e) = &result {
+        let message = e.to_string();
+        assert!(
+            !message.contains(&expected.to_string()),
+            "the message must not name the mirror's own root: {message}"
+        );
+    }
     match result {
         Err(EngineError::VaultIdentityMismatch {
             expected: e,

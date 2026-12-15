@@ -267,7 +267,73 @@ pub(crate) fn save(
     kdbx: &mut Kdbx<Unlocked>,
     temp_dir: Option<&Path>,
 ) -> Result<VouchedFile, EngineError> {
-    save_inner(engine, path, kdbx, temp_dir, None)
+    save_inner(engine, path, kdbx, temp_dir, None, Destination::VaultFile)
+}
+
+/// Save-as entry point. Called from
+/// [`Engine::save_to_new_kdbx`](crate::engine::Engine::save_to_new_kdbx).
+pub(crate) fn save_new(
+    engine: &mut Engine,
+    path: &Path,
+    envelope: &mut Kdbx<Unlocked>,
+    role: NewFileRole,
+    temp_dir: Option<&Path>,
+) -> Result<(), EngineError> {
+    let destination = match role {
+        NewFileRole::VaultFile => Destination::NewVaultFile,
+        NewFileRole::Copy => Destination::NewCopy,
+    };
+    let written = save_inner(engine, path, envelope, temp_dir, None, destination)?;
+    if role == NewFileRole::Copy {
+        return Ok(());
+    }
+    // The new envelope's facts become the recorded ones. They are mirror
+    // state, so settle the watermark past them, or the mirror would owe the
+    // file just written a rewrite — unless it already owes one, for a change
+    // another writer made to the mirror since the save read it.
+    let dirty = engine.persistence_state()?.is_dirty();
+    crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), envelope.outer_header())?;
+    if !dirty {
+        let settled = engine.persistence_state()?.mutation_seq;
+        engine.rerecord_kdbx_correspondence(&written, settled)?;
+    }
+    Ok(())
+}
+
+/// What a file written by
+/// [`Engine::save_to_new_kdbx`](crate::engine::Engine::save_to_new_kdbx) is
+/// to the mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewFileRole {
+    /// The vault's file from now on: the mirror corresponds to it, and owes
+    /// it nothing. The caller re-points the vault at it.
+    VaultFile,
+    /// A copy beside the vault's own file, wherever that is: what the mirror
+    /// corresponds to, and whatever it owes that file, are unchanged.
+    Copy,
+}
+
+/// The KDF settings a new envelope for this vault is minted at: those its
+/// mirror recorded, from
+/// [`Engine::new_envelope_settings`](crate::engine::Engine::new_envelope_settings).
+/// Detached from the engine so the derivation needn't hold it.
+pub struct NewEnvelopeSettings(pub(crate) keepass_core::format::KdfParams);
+
+impl NewEnvelopeSettings {
+    /// Mint an empty KDBX4 envelope keyed by `key`: AES-256-CBC, these KDF
+    /// settings, every seed fresh. Slow: it runs the key derivation.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Serialise`] if the OS random source or the derivation
+    /// fails.
+    pub fn mint(&self, key: &CompositeKey) -> Result<Kdbx<Unlocked>, EngineError> {
+        // The name is never written: a save replaces the empty vault's
+        // contents, name and root group included.
+        Kdbx::create_empty_v4(key, "")
+            .and_then(|mut kdbx| kdbx.rekey_with_kdf(key, &self.0).map(|()| kdbx))
+            .map_err(|e| EngineError::Serialise(format!("create a new vault envelope: {e}")))
+    }
 }
 
 /// Re-keying entry point. Called from
@@ -286,23 +352,31 @@ pub(crate) fn save_rekeyed(
     new_key: &CompositeKey,
     temp_dir: Option<&Path>,
 ) -> Result<VouchedFile, EngineError> {
-    save_inner(engine, path, kdbx, temp_dir, Some(new_key))
+    save_inner(
+        engine,
+        path,
+        kdbx,
+        temp_dir,
+        Some(new_key),
+        Destination::VaultFile,
+    )
 }
 
-/// Shared body of [`save`] and [`save_rekeyed`].
+/// Shared body of [`save`], [`save_rekeyed`] and [`save_new`].
 ///
-/// The only difference between a plain save and a re-key is *where the
-/// new ciphertext's key comes from*: a plain save re-encrypts under the
-/// envelope `kdbx` already carries; a re-key rotates that envelope to
-/// `rekey` first. Everything downstream — projection, atomic write,
-/// signatures, blob GC — is identical, so it lives here once rather
-/// than being copied into two near-identical functions.
+/// They differ in *where the new ciphertext's key comes from* — a plain
+/// save re-encrypts under the envelope `kdbx` already carries; a re-key
+/// rotates that envelope to `rekey` first — and in what `path` is to the
+/// vault (`destination`). Everything else — projection, atomic write,
+/// signatures, blob GC — is identical, so it lives here once rather than
+/// being copied into near-identical functions.
 fn save_inner(
     engine: &mut Engine,
     path: &Path,
     kdbx: &mut Kdbx<Unlocked>,
     temp_dir: Option<&Path>,
     rekey: Option<&CompositeKey>,
+    destination: Destination,
 ) -> Result<VouchedFile, EngineError> {
     // A mirror that never captured its file's facets would write a file
     // without them: refuse before anything is projected or written.
@@ -345,10 +419,24 @@ fn save_inner(
 
     // 4. Atomic write, over a file the mirror has absorbed. Checked last,
     //    so the window for another writer to land unseen is the stat-to-
-    //    rename gap rather than the whole projection.
-    ensure_replaceable(engine, path)?;
-    let written_file = write_durably(path, &bytes, temp_dir, Existing::Replace)?;
+    //    rename gap rather than the whole projection. A write that refuses
+    //    any file at the path has nothing to check.
+    let existing = match destination {
+        Destination::VaultFile => {
+            ensure_replaceable(engine, path)?;
+            Existing::Replace
+        }
+        Destination::NewVaultFile | Destination::NewCopy => Existing::Refuse,
+    };
+    let written_file = write_durably(path, &bytes, temp_dir, existing)?;
     let written_meta = written_signature(path, written_file)?;
+
+    let written = VouchedFile::of(&bytes, KdbxStateSignature::from_metadata(&written_meta)?);
+    // A copy isn't the file this mirror corresponds to, so nothing below
+    // concerns it.
+    if let Destination::NewCopy = destination {
+        return Ok(written);
+    }
 
     // 5. Record signature.
     engine.set_last_self_write(SelfWriteSignature {
@@ -367,7 +455,6 @@ fn save_inner(
     //    as of now. The file is vouched for by the bytes just written;
     //    the stat is only the hint that goes with them, and it is of the
     //    file this save wrote, whatever is at `path` now.
-    let written = VouchedFile::of(&bytes, KdbxStateSignature::from_metadata(&written_meta)?);
     engine.record_kdbx_correspondence(written, seq_at_start)?;
 
     // 7. Sweep the mirror's attachment blob pool — the mirror-side twin
@@ -463,6 +550,17 @@ pub fn write_new_atomically(
     temp_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
     write_durably(path, bytes, temp_dir, Existing::Refuse).map(drop)
+}
+
+/// What the path a save writes to is to the vault.
+#[derive(Clone, Copy)]
+enum Destination {
+    /// Its file: replaced, if it is one the mirror has absorbed.
+    VaultFile,
+    /// Its file from now on, which must not exist yet.
+    NewVaultFile,
+    /// A copy, which must not exist yet and records nothing.
+    NewCopy,
 }
 
 /// What a durable write does with a file already at its path.
