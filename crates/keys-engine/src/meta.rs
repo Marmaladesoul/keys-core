@@ -526,21 +526,36 @@ fn read_kdf_display(conn: &Connection) -> Result<String, EngineError> {
 /// the recorded KDBX4 parameters don't decode; [`EngineError::Sqlite`] /
 /// [`EngineError::Projection`] if the rows can't be read.
 pub(crate) fn read_kdf_cost(conn: &Connection) -> Result<KdfCost, EngineError> {
+    Ok(KdfCost::of(&read_kdf_params(conn)?))
+}
+
+/// The recorded KDF parameters [`read_kdf_cost`] takes the cost of, for
+/// minting a new envelope at that cost. The salt is the recorded file's (for
+/// KDBX3, whose transform seed isn't recorded, zeros): a re-key to these
+/// parameters replaces it with a fresh one of the same length.
+///
+/// # Errors
+///
+/// As [`read_kdf_cost`].
+pub(crate) fn read_kdf_params(
+    conn: &Connection,
+) -> Result<keepass_core::format::KdfParams, EngineError> {
     use keepass_core::format::KdfParams;
     use keepass_core::format::var_dictionary::VarDictionary;
 
     // KDBX4: VarDictionary in `meta.kdbx_kdf_parameters`.
     if let Some(blob) = get_blob(conn, KEY_KDBX_KDF_PARAMETERS)? {
         let dict = VarDictionary::parse(&blob).map_err(|_| EngineError::MirrorKdfUnknown)?;
-        let params =
-            KdfParams::from_var_dictionary(&dict).map_err(|_| EngineError::MirrorKdfUnknown)?;
-        return Ok(KdfCost::of(&params));
+        return KdfParams::from_var_dictionary(&dict).map_err(|_| EngineError::MirrorKdfUnknown);
     }
     // KDBX3: the AES-KDF round count, in its own outer-header field.
     if let Some(rounds_i64) = get_i64(conn, KEY_KDBX_TRANSFORM_ROUNDS)? {
         // We stored u64 as i64 bits; reinterpret the same way.
         #[allow(clippy::cast_sign_loss)]
-        return Ok(KdfCost::aes_kdf(rounds_i64 as u64));
+        return Ok(KdfParams::AesKdf {
+            seed: [0; 32],
+            rounds: rounds_i64 as u64,
+        });
     }
     Err(EngineError::MirrorKdfUnknown)
 }

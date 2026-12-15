@@ -798,6 +798,58 @@ impl Engine {
         Ok(())
     }
 
+    /// The settings to mint a new envelope for this vault with, for
+    /// [`Self::save_to_new_kdbx`]: the KDF settings this mirror recorded for
+    /// its vault file ([`Self::recorded_kdf_cost`]), so the new file costs
+    /// the same to open and the vault's peers still accept it.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::MirrorKdfUnknown`] if the mirror recorded none, and
+    /// [`EngineError::MirrorNeedsRebuild`] as for [`Self::save_to_kdbx`],
+    /// so neither costs a derivation.
+    pub fn new_envelope_settings(&self) -> Result<crate::save::NewEnvelopeSettings, EngineError> {
+        self.ensure_facets_captured()?;
+        Ok(crate::save::NewEnvelopeSettings(
+            crate::meta::read_kdf_params(&self.conn)?,
+        ))
+    }
+
+    /// Write this mirror to a **new** KDBX file at `path` in `envelope`
+    /// ([`crate::save::NewEnvelopeSettings::mint`]): the save for a vault
+    /// whose file is gone, which [`Self::save_to_kdbx`] can't serve because
+    /// its envelope comes from an existing file.
+    ///
+    /// The new file is the same vault: the projection carries the root
+    /// group's UUID, the Meta block, history and tombstones. `role` says
+    /// whether it is the vault's file from now on or a copy.
+    ///
+    /// A file already at `path` is never opened or replaced, whatever it is.
+    ///
+    /// The envelope's key is **not checked** against the key the vault had:
+    /// with no file there is nothing to check it against, and a mistyped
+    /// password produces a vault only that typo opens. A caller taking the
+    /// password from a user verifies it first.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] with [`std::io::ErrorKind::AlreadyExists`] if a
+    /// file is at `path`; nothing is written. Otherwise as
+    /// [`Self::save_to_kdbx`].
+    pub fn save_to_new_kdbx(
+        &mut self,
+        path: &Path,
+        envelope: &mut Kdbx<Unlocked>,
+        role: crate::save::NewFileRole,
+        temp_dir: Option<&Path>,
+    ) -> Result<(), EngineError> {
+        save::save_new(self, path, envelope, role, temp_dir)?;
+        if role == crate::save::NewFileRole::VaultFile {
+            self.emit(ChangeEvent::SaveCompleted);
+        }
+        Ok(())
+    }
+
     /// The `(mtime, size)` of the most recent KDBX file this engine
     /// wrote, or `None` if no save has happened yet on this handle.
     ///

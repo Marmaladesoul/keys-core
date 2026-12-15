@@ -118,13 +118,12 @@ pub enum EngineError {
     /// vault (e.g. a Locate flow gated on `verify_vault_identity`); don't
     /// retry. Saves to that path keep refusing until it is re-pointed, so
     /// the other vault's file can't be overwritten.
-    #[error(
-        "the vault file is a different vault (root group {found}, this vault \
-         is {expected}); refusing to touch it"
-    )]
+    ///
+    /// Carries the offered file's identity only. This vault's own root-group
+    /// UUID is deliberately absent: a frontend shows this message to whoever
+    /// picked the file, who need not have unlocked this vault.
+    #[error("the vault file is a different vault (root group {found}); refusing to touch it")]
     VaultIdentityMismatch {
-        /// This vault's root-group UUID (canonical hyphenated form).
-        expected: String,
         /// The root-group UUID of the file (or peer blob) offered.
         found: String,
     },
@@ -281,8 +280,7 @@ impl From<keys_engine::EngineError> for EngineError {
                 // still informative.
                 Self::Internal(err.to_string())
             }
-            E::VaultIdentityMismatch { expected, found } => Self::VaultIdentityMismatch {
-                expected: expected.to_string(),
+            E::VaultIdentityMismatch { expected: _, found } => Self::VaultIdentityMismatch {
                 found: found.to_string(),
             },
             E::TestVaultMarkerMismatch {

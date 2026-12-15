@@ -218,10 +218,11 @@ pub enum EngineError {
     /// Raised only after the file has decrypted under the supplied key
     /// factors — a wrong password or keyfile fails first, as
     /// [`Self::VaultKeyRefused`].
-    #[error(
-        "the vault file is a different vault (root group {found}, mirror holds \
-         {expected}); refusing to touch it"
-    )]
+    ///
+    /// The message names only the file's own root group. `expected` is this
+    /// vault's identity, which whoever offered the file need not know, so it
+    /// is never rendered: it is here for callers in this process to compare.
+    #[error("the vault file is a different vault (root group {found}); refusing to touch it")]
     VaultIdentityMismatch {
         /// The mirror's root-group UUID — the vault it was ingested from.
         expected: uuid::Uuid,

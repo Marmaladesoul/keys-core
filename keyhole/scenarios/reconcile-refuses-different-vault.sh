@@ -38,6 +38,9 @@
 #      (no open-time sync), a save and a re-key are refused and B's bytes
 #      are untouched; the owed edit stays in the mirror and lands on A's
 #      own file once it is back (across a fresh re-ingest).
+#   7. THE REFUSAL KEEPS A'S IDENTITY TO ITSELF → no refusal above (reconcile,
+#      peer ingest, save, re-key) names A's root-group UUID: whoever offered
+#      the file may not have unlocked A.
 #
 # Self-contained: keyhole's own create / create-entry / update-entry / list /
 # ingest-peer / rekey verbs (+ KEYHOLE_SKIP_OPEN_SYNC), throwaway vaults only.
@@ -182,5 +185,19 @@ rm -rf "$VAULT.mirror"
 "$KEYHOLE" list "$VAULT" >"$TMP/back-fresh.out" || fail "fresh re-ingest of A after the refused save"
 grep -q "Charlie Login" "$TMP/back-fresh.out" || fail "the owed edit never reached A's file"
 grep -q "Bravo Login" "$TMP/back-fresh.out" && fail "B's entry reached A's file"
+
+# --- 7: no refusal names the expected vault's identity -------------------
+expected_root="$("$KEYHOLE" root-uuid "$VAULT")" || fail "read A's root-group UUID"
+[ -n "$expected_root" ] || fail "A has no root-group UUID"
+for err in swap peer save rekey; do
+    # The refusal is the line under test, so it must be there to be silent.
+    grep -q "$REFUSAL" "$TMP/$err.err" || fail "no refusal recorded in $err.err"
+    grep -qiF "$expected_root" "$TMP/$err.err" \
+        && { cat "$TMP/$err.err"; fail "the $err refusal names this vault's root-group UUID"; }
+    grep -qiF "${expected_root//-/}" "$TMP/$err.err" \
+        && fail "the $err refusal names this vault's root-group UUID, unhyphenated"
+done
+
+echo "note: no refusal names the expected vault's root-group UUID"
 
 echo "PASS: a different vault at the bound path is refused by reconcile, peer-blob ingest, save and re-key — mirror and the other vault's file untouched — while a genuine external edit still reconciles and an owed edit lands on the right file"

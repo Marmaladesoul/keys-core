@@ -48,7 +48,7 @@
 // freely; backticking each instance would be noise.
 #![allow(clippy::doc_markdown)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use keepass_core::CompositeKey;
@@ -1118,6 +1118,64 @@ impl Engine {
             temp_dir,
         )
         .await
+    }
+
+    /// Write this vault to a **new** KDBX file at `kdbx_path` under
+    /// `password` plus `keyfile` (when present) — for a vault whose file is
+    /// gone, which [`Self::save_to_kdbx_with_keyfile`] can't write because it
+    /// opens the existing file first. The new file is the same vault:
+    /// identity, contents, history and KDF settings. See
+    /// [`keys_engine::Engine::save_to_new_kdbx`].
+    ///
+    /// `becomes_vault_file` says what the new file is. `true`: the vault's
+    /// file from now on, so the frontend re-points the vault at it. `false`:
+    /// a copy, and the vault still belongs to its old file, which is owed
+    /// whatever it was owed before.
+    ///
+    /// A file already at `kdbx_path` is refused ([`EngineError::Internal`]),
+    /// never opened or replaced: check the path first to say so in your own
+    /// words.
+    ///
+    /// Contract: **the factors are not checked.** Every other save proves
+    /// them by opening the vault's file; here there is none. A frontend
+    /// verifies a typed password against one it already proved before calling
+    /// this, and refuses if it can't — otherwise a typo becomes the vault's
+    /// password, and someone who never knew the password chooses it.
+    ///
+    /// `temp_dir` is as for [`Self::save_to_kdbx`].
+    pub async fn save_to_new_kdbx(
+        &self,
+        kdbx_path: String,
+        password: String,
+        keyfile: Option<Vec<u8>>,
+        becomes_vault_file: bool,
+        temp_dir: Option<String>,
+    ) -> Result<(), EngineError> {
+        let password = SecretString::from(password);
+        let keyfile = keyfile.map(Zeroizing::new);
+        let role = if becomes_vault_file {
+            eng::save::NewFileRole::VaultFile
+        } else {
+            eng::save::NewFileRole::Copy
+        };
+        let settings = self.with_engine(|e| Ok(e.new_envelope_settings()?))?;
+        let mut envelope = tokio::task::spawn_blocking(move || {
+            let key = crate::keyfile::composite_for_engine(
+                password.expose_secret().as_bytes(),
+                keyfile.as_ref(),
+            )?;
+            Ok::<_, EngineError>(settings.mint(&key)?)
+        })
+        .await
+        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
+        self.with_engine_mut(|e| {
+            Ok(e.save_to_new_kdbx(
+                Path::new(&kdbx_path),
+                &mut envelope,
+                role,
+                temp_dir.as_deref().map(Path::new),
+            )?)
+        })
     }
 
     /// Rotate the vault's key material and re-encrypt the KDBX at
