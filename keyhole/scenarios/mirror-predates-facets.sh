@@ -6,7 +6,8 @@
 # clients stored there, and a sync peer served from it would spread the loss.
 # Such a mirror refuses, with MirrorNeedsRebuild, to:
 #
-#   1. save to the vault file (and keeps refusing across a close and reopen);
+#   1. save to the vault file (and keeps refusing across a close and reopen),
+#      or to a new file, as the vault's own or as a copy;
 #   2. serve the vault to sync (attaching its engine to the sync service);
 #   3. write a reconcile's merge back to the file.
 #
@@ -72,6 +73,19 @@ refused "flush after reopen" "$KEYHOLE" flush "$V"
 [ "$(digest "$V")" = "$FILE_BEFORE" ] || { echo "FAIL(flush): the vault file changed"; exit 1; }
 capture_is "$V" needs-rebuild
 echo "ok: saves refused, across a close and reopen; the file is untouched"
+
+# The same with the vault's file gone, when this mirror may be all that's
+# left: no new file is written, and the mirror still holds the unsaved edit.
+NEW="$WORK/new.kdbx"
+mv "$V" "$WORK/away.kdbx"
+refused "save-as" "$KEYHOLE" save-as "$V" "$NEW"
+refused "save-as --copy" "$KEYHOLE" save-as "$V" "$NEW" --copy
+[ ! -e "$NEW" ] || { echo "FAIL(save-as): a file was written"; exit 1; }
+mv "$WORK/away.kdbx" "$V"
+run persistence-state "$V"
+grep -q "dirty=true" <<<"$OUT" || { echo "FAIL(save-as): the mirror no longer owes its unsaved edit:"; echo "$OUT"; exit 1; }
+capture_is "$V" needs-rebuild
+echo "ok: no new file is written either, and the mirror is kept"
 
 # ── 2. not a sync source ──────────────────────────────────────────────────
 A="$WORK/device-a"
