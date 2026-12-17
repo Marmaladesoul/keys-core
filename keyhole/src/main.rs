@@ -683,13 +683,25 @@ enum Command {
         /// Zero-based history index to delete (see `history`).
         index: u32,
     },
+    /// Make history snapshot `index` the live entry again, then persist. The
+    /// version it replaces is appended to history, which is then trimmed to the
+    /// vault's own cap; that trim is local only and must write no history
+    /// tombstone (see `set-history-max`).
+    RestoreHistory {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the entry.
+        entry: String,
+        /// Zero-based history index to restore (see `history`).
+        index: u32,
+    },
     /// Set the vault-wide history retention cap (`<HistoryMaxItems>`), then
     /// persist. A negative value means unlimited (the upstream convention). When a
     /// subsequent edit pushes an entry's history past this cap the oldest
-    /// snapshots are trimmed — and on the Engine path that trim must leave a
-    /// `quota_trim` history tombstone, or a peer still holding the trimmed
-    /// snapshot resurrects it on the next sync; this verb arms exactly that
-    /// path for a scenario.
+    /// snapshots are trimmed locally, with no history tombstone: the caps
+    /// converge on the more generous one, so only the trim in a merge with
+    /// another copy, at the merged cap, leaves a `quota_trim` tombstone.
+    /// This verb arms both trims for a scenario.
     SetHistoryMax {
         /// Path to the .kdbx vault.
         vault: PathBuf,
@@ -2413,6 +2425,16 @@ async fn main() -> Result<()> {
             session.delete_history(entry, index)?;
             session.finish().await?;
         }
+        Command::RestoreHistory {
+            vault,
+            entry,
+            index,
+        } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.restore_history(entry, index)?;
+            session.finish().await?;
+        }
         Command::SetHistoryMax { vault, items } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -3578,9 +3600,20 @@ impl Session {
         Ok(())
     }
 
+    /// Restore history snapshot `index` of `entry` as the live entry, then
+    /// persist.
+    fn restore_history(&self, entry: String, index: u32) -> Result<()> {
+        self.engine
+            .restore_entry_from_history(entry, index)
+            .map_err(|e| anyhow::anyhow!("restore_entry_from_history: {e:?}"))?;
+        println!("restored history snapshot {index} and saved to disk");
+        Ok(())
+    }
+
     /// Set the vault-wide `<HistoryMaxItems>` cap, then persist. Subsequent
-    /// edits trim each entry's history to this cap (oldest first); the Engine
-    /// path must tombstone what it trims so a peer can't resurrect it.
+    /// edits trim each entry's history to this cap (oldest first), locally;
+    /// a merge with another copy trims to the merged cap and tombstones what
+    /// it drops.
     fn set_history_max(&self, items: i32) -> Result<()> {
         self.engine
             .set_history_max_items(items)
