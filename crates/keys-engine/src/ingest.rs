@@ -2475,9 +2475,11 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// save path's own truncation silently drops, every pass — a save loop. Both
 /// replicas trim the same union by the same converged caps, so they drop the
 /// same records. A merge with this copy's own vault file trims without
-/// tombstones (see [`HistoryFoldContext::tombstone_trims`]): the save that
-/// follows writes the trimmed history to the file, so the next pass finds
-/// nothing to add back.
+/// tombstones (see [`HistoryFoldContext::tombstone_trims`]). That pass marks
+/// nothing dirty, so the file keeps its longer history until this copy's next
+/// save writes the trimmed one; until then each further external change to
+/// the file re-adds and re-trims the same records. Nothing is lost and nothing
+/// loops: the next save settles it.
 ///
 /// The fold **grows** the pool copy to import the other side's history
 /// attachment bytes, and the rewritten snapshots are sealed against the grown

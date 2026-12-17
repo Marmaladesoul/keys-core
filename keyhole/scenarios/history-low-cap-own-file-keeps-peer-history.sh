@@ -12,8 +12,9 @@
 # What we assert, across a fresh disk read: A lowers its cap to 1, another
 # client (keepassxc-cli) adds an entry to A's file, and A reconciles with the
 # file, trimming E's history locally. After A and B (cap 10) sync both ways, B
-# still holds every old version and A gets them back. A further open of A finds
-# nothing to reconcile (no save loop between the mirror and the file).
+# still holds every old version and A gets them back. A further open of A
+# doesn't reconcile again: the file's signature was recorded, so an unchanged
+# file isn't re-merged.
 
 set -euo pipefail
 
@@ -47,7 +48,7 @@ cp "$A" "$B"
 printf '%s\n' "$PW" | keepassxc-cli add -q --username x "$A" "From another client" >/dev/null
 [ "$(hist_users "$A" "$uuid")" = "v2" ] || { echo "FAIL(setup): A's reconcile at cap 1 left history [$(hist_users "$A" "$uuid")] (expected v2)"; exit 1; }
 
-# No save loop: once reconciled, A's file holds what its mirror does.
+# Once reconciled, an unchanged file isn't merged again on the next open.
 again="$("$KEYHOLE" list "$A" 2>&1 >/dev/null)"
 case "$again" in *"reconciled"*) echo "FAIL: A reconciled with its own file again — $again"; exit 1;; esac
 
