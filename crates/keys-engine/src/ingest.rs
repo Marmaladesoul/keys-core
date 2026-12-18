@@ -848,6 +848,14 @@ pub struct IngestPeerOutcome {
     /// this is reconciled out-of-band like the location pass. (The name
     /// predates the fold.) The local side changed → the caller must persist.
     pub history_pruned: Vec<Uuid>,
+    /// Shared entries whose `keys.history_tombstones.v1` list doesn't parse on
+    /// one side or both (damaged, or a shape this build can't read). Nothing
+    /// of such an entry is taken from the peer: local's entry (fields,
+    /// location, history, tombstone list) stays exactly as it is. A caller
+    /// must not treat the pass as proof the copy is merged, any more than for
+    /// `unrecognised`. A list unreadable on both sides (the same damaged value
+    /// on each) keeps the copy unsettled until one side is repaired.
+    pub tombstones_unreadable: Vec<Uuid>,
     /// Shared entries whose classify verdict this build doesn't know (the
     /// enum is `#[non_exhaustive]`). Left untouched locally; a caller must not
     /// treat the pass as proof the other side can be overwritten with local.
@@ -909,6 +917,9 @@ pub(crate) fn ingest_peer(
         session_key: &session_key,
         max_items: merged_meta.history_max_items,
         max_size: merged_meta.history_max_size,
+        // The vault file is this copy's own: the caps it converges on are
+        // still this copy's, so trimming to them deletes nothing elsewhere.
+        tombstone_trims: owner != crate::reconcile::FILE_OWNER,
         now,
     };
 
@@ -983,6 +994,16 @@ pub(crate) fn ingest_peer(
             outcome.added.push(uuid);
             continue;
         };
+        // A history tombstone list that doesn't parse, on either side, can't
+        // be unioned, and the verdict arms below can replace local's entry
+        // with a version whose history only that union would carry over. So
+        // nothing of this entry is taken from this peer: no field merge, no
+        // adoption, no move, no history; local's entry stays exactly as it
+        // is until a build (or a repaired copy) can read both lists.
+        if !history_tombstones_readable(local_entry) || !history_tombstones_readable(peer_entry) {
+            outcome.tombstones_unreadable.push(uuid);
+            continue;
+        }
         // Which history the verdict arm leaves in the mirror, and so what the
         // history pass below folds from. Held until an arm says otherwise —
         // the conservative default for a verdict this code doesn't know.
@@ -1290,7 +1311,10 @@ pub(crate) fn ingest_peer(
     mark_protected_blobs(&tx, &peer.binaries)?;
     // Raising a pool flag changes what local's file holds for these entries.
     for uuid in protection_raised {
-        if !outcome.auto_merged.contains(&uuid) && !outcome.deleted.contains(&uuid) {
+        if !outcome.auto_merged.contains(&uuid)
+            && !outcome.deleted.contains(&uuid)
+            && !outcome.tombstones_unreadable.contains(&uuid)
+        {
             outcome.auto_merged.push(uuid);
         }
     }
@@ -2120,6 +2144,11 @@ fn has_history_tombstone(entry: &Entry) -> bool {
         .any(|c| c.key == keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY)
 }
 
+/// Does `entry`'s `keys.history_tombstones.v1` list (if any) parse?
+fn history_tombstones_readable(entry: &Entry) -> bool {
+    keepass_merge::parse_tombstones(&entry.custom_data).is_ok()
+}
+
 /// Reconcile history-snapshot deletions for an entry held in conflict — the
 /// non-additive twin of [`fold_entry_history_into_mirror`], for the one case
 /// where folding the peer's snapshots in would be wrong (see the history pass
@@ -2257,12 +2286,17 @@ enum HistoryBase {
 
 /// What every history fold in one [`ingest_peer`] pass shares: the session key
 /// the rewritten snapshots are sealed under, the converged history caps the
-/// union is trimmed to, and the instant that stamps any `quota_trim`
-/// tombstone the trim writes.
+/// union is trimmed to, whether that trim tombstones what it drops, and the
+/// instant that stamps any `quota_trim` tombstone it writes.
 struct HistoryFoldContext<'a> {
     session_key: &'a SessionKey,
     max_items: i32,
     max_size: i64,
+    /// Only a merge with another copy tombstones its trim. History tombstones
+    /// are grow-only and every copy applies them whatever its own cap, so a
+    /// trim to caps that are only this copy's (its merge with its own vault
+    /// file) must stay local, like the edit-path trim.
+    tombstone_trims: bool,
     now: DateTime<Utc>,
 }
 
@@ -2434,13 +2468,22 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// would clobber the just-persisted history with a stale one.
 ///
 /// Delegates the union + tombstone CRDT to [`keepass_merge::fold_entry_history`]
-/// (so this can't drift from the disk-merge apply path), then the trim to
-/// [`keepass_merge::prune_history_with_tombstones`] (the same budget rule the
-/// save path applies), which tombstones every record it drops with reason
-/// `quota_trim`. Without those tombstones the union would re-add a record the
-/// save path's own truncation silently drops, every pass — a save loop. Both
+/// (so this can't drift from the disk-merge apply path), then trims the union
+/// by the save path's budget rule. In a merge with another copy, each dropped
+/// record this copy held is tombstoned with reason `quota_trim`, so a third
+/// copy that still holds it can't re-add it. A dropped record only the other
+/// side offered gets no tombstone: this copy never held it, and the other side
+/// drops it under the same merged cap when it merges with this copy. Both
 /// replicas trim the same union by the same converged caps, so they drop the
-/// same records.
+/// same records. A pass whose union the trim cuts back to exactly the history
+/// and tombstone list the mirror already held (what a copy that is merely
+/// behind offers) is no change and writes nothing. A merge with this copy's
+/// own vault file trims without
+/// tombstones (see [`HistoryFoldContext::tombstone_trims`]). That pass marks
+/// nothing dirty, so the file keeps its longer history until this copy's next
+/// save writes the trimmed one; until then each further external change to
+/// the file re-adds and re-trims the same records. Nothing is lost and nothing
+/// loops: the next save settles it.
 ///
 /// The fold **grows** the pool copy to import the other side's history
 /// attachment bytes, and the rewritten snapshots are sealed against the grown
@@ -2475,22 +2518,40 @@ fn fold_entry_history_into_mirror(
     let mut merged = base.clone();
     let folded = keepass_merge::fold_entry_history(&mut merged, other, pool, other_binaries)
         .map_err(|e| EngineError::Serialise(format!("fold_entry_history: {e}")))?;
-    let trimmed = keepass_merge::prune_history_with_tombstones(
-        &mut merged,
-        ctx.max_items,
-        ctx.max_size,
-        pool,
-        keepass_merge::TombstoneReason::QuotaTrim,
-        None,
-        ctx.now,
-    )
-    .map_err(|e| EngineError::Serialise(format!("prune_history_with_tombstones: {e}")))?;
+    // Trim the union to the converged caps (the same budget rule the save
+    // path applies). A version this copy held is tombstoned as it goes, in a
+    // merge with another copy. One only the other side offered is dropped
+    // without a tombstone: this copy already doesn't hold it, and the other
+    // side drops it at the same merged cap when it merges with this copy.
+    let drop_count = compute_history_drop_count(&merged.history, ctx.max_items, ctx.max_size);
+    let dropped: Vec<Entry> = merged.history.drain(..drop_count).collect();
+    if ctx.tombstone_trims {
+        for record in dropped.iter().filter(|r| {
+            base.history
+                .iter()
+                .any(|h| same_record((h, base_binaries), (r, pool)))
+        }) {
+            keepass_merge::add_history_tombstone(
+                &mut merged,
+                record,
+                pool,
+                keepass_merge::TombstoneReason::QuotaTrim,
+                None,
+                ctx.now,
+            )
+            .map_err(|e| EngineError::Serialise(format!("add_history_tombstone: {e}")))?;
+        }
+    }
     // `fold_entry_history` compares the record sequence, so a record added,
     // pruned, collapsed as a duplicate, or moved all read as changed. The
     // length check keeps a collapsed duplicate counted here whatever the fold
-    // reports.
-    let changed = folded || trimmed > 0 || merged.history.len() != base.history.len();
-    if !changed {
+    // reports. A union whose additions the trim dropped again, leaving the
+    // history and tombstone list just as the mirror held them, is no change
+    // (a copy that is merely behind offers exactly that).
+    let changed = folded || drop_count > 0 || merged.history.len() != base.history.len();
+    let unchanged = tombstone_slot_value(&merged) == tombstone_slot_value(base)
+        && histories_identical((&merged, pool), (base, base_binaries));
+    if !changed || unchanged {
         return Ok(false);
     }
     let pool_refs: Vec<&[u8]> = pool.iter().map(|b| b.data.as_slice()).collect();
@@ -2506,11 +2567,28 @@ fn fold_entry_history_into_mirror(
 /// as "different", which only costs running the fold.
 fn histories_identical(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
     a.0.history.len() == b.0.history.len()
-        && a.0.history.iter().zip(&b.0.history).all(|(x, y)| {
-            x.times.last_modification_time.map(floor_to_second)
-                == y.times.last_modification_time.map(floor_to_second)
-                && same_content((x, a.1), (y, b.1))
-        })
+        && a.0
+            .history
+            .iter()
+            .zip(&b.0.history)
+            .all(|(x, y)| same_record((x, a.1), (y, b.1)))
+}
+
+/// Are `a` and `b` the same history record: the same whole-second mtime and
+/// [`same_content`]? Conservative like [`same_content`].
+fn same_record(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
+    a.0.times.last_modification_time.map(floor_to_second)
+        == b.0.times.last_modification_time.map(floor_to_second)
+        && same_content(a, b)
+}
+
+/// `entry`'s `keys.history_tombstones.v1` value, if it has one.
+fn tombstone_slot_value(entry: &Entry) -> Option<&str> {
+    entry
+        .custom_data
+        .iter()
+        .find(|c| c.key == keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY)
+        .map(|c| c.value.as_str())
 }
 
 /// Persist `merged`'s history to the mirror: its `entry_history` rows and its
@@ -2939,7 +3017,7 @@ mod ingest_peer_tests {
     };
     use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
     use keepass_merge::{ConflictKind, ConflictResolution, add_conflict_resolution};
-    use rusqlite::{Connection, params};
+    use rusqlite::{Connection, OptionalExtension, params};
     use uuid::Uuid;
 
     const FP_KEY: [u8; 32] = [0x11; 32];
@@ -3951,6 +4029,125 @@ mod ingest_peer_tests {
         );
         assert_eq!(history_rows(&conn, id), 2);
         assert!(!has_history_tombstone_row(&conn, id));
+    }
+
+    /// A tombstone list no build can parse: JSON, but not a list.
+    const UNREADABLE_TOMBSTONES: &str = r#"{"not":"a tombstone list"}"#;
+
+    fn with_tombstone_slot(mut e: Entry, value: &str) -> Entry {
+        e.custom_data.push(keepass_core::model::CustomDataItem::new(
+            keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY.to_string(),
+            value.to_string(),
+            None,
+        ));
+        e
+    }
+
+    fn tombstone_slot(conn: &Connection, uuid: Uuid) -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM entry_custom_data WHERE entry_uuid = ?1 AND key = ?2",
+            params![uuid.to_string(), keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .expect("read tombstone slot")
+    }
+
+    #[test]
+    fn an_unreadable_local_tombstone_list_holds_back_only_that_entry() {
+        // `id`'s local tombstone list doesn't parse; the peer edited its title
+        // and holds a snapshot local lacks. `other` carries an ordinary peer
+        // edit in the same pass.
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let s1 = snap(id, "T", "s1", 1000);
+        let local = vault_of(vec![
+            with_tombstone_slot(
+                live(id, "T", "p", 4000, vec![s1.clone()]),
+                UNREADABLE_TOMBSTONES,
+            ),
+            live(other, "O", "o0", 1000, vec![]),
+        ]);
+        let peer = vault_of(vec![
+            live(
+                id,
+                "T-PEER",
+                "p",
+                5000,
+                vec![s1, snap(id, "T", "s2", 2000), snap(id, "T", "p", 4000)],
+            ),
+            live(other, "O", "o1", 2000, vec![snap(other, "O", "o0", 1000)]),
+        ]);
+        let (conn, outcome) = run(&local, "peerB", &peer);
+        assert_eq!(outcome.tombstones_unreadable, vec![id]);
+        assert!(!outcome.auto_merged.contains(&id), "{outcome:?}");
+        assert!(!outcome.history_pruned.contains(&id), "{outcome:?}");
+        assert_eq!(local_title(&conn, id), "T", "the peer's edit is not taken");
+        assert_eq!(history_rows(&conn, id), 1, "nor its snapshots");
+        assert_eq!(
+            tombstone_slot(&conn, id).as_deref(),
+            Some(UNREADABLE_TOMBSTONES),
+            "the slot is left exactly as it was"
+        );
+        assert_eq!(
+            outcome.auto_merged,
+            vec![other],
+            "the rest of the pass applies"
+        );
+        assert_eq!(
+            history_rows(&conn, other),
+            1,
+            "and folds the peer's history"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_peer_tombstone_list_leaves_the_local_entry_as_it_is() {
+        let id = Uuid::new_v4();
+        let s1 = snap(id, "T", "s1", 1000);
+        let local = vault_of(vec![live(id, "T", "p", 4000, vec![s1.clone()])]);
+        let peer = vault_of(vec![with_tombstone_slot(
+            live(
+                id,
+                "T-PEER",
+                "p",
+                5000,
+                vec![s1, snap(id, "T", "s2", 2000), snap(id, "T", "p", 4000)],
+            ),
+            UNREADABLE_TOMBSTONES,
+        )]);
+        let (conn, outcome) = run(&local, "peerB", &peer);
+        assert_eq!(outcome.tombstones_unreadable, vec![id]);
+        assert!(outcome.auto_merged.is_empty(), "{outcome:?}");
+        assert!(outcome.history_pruned.is_empty(), "{outcome:?}");
+        assert_eq!(local_title(&conn, id), "T");
+        assert_eq!(history_rows(&conn, id), 1);
+        assert_eq!(
+            tombstone_slot(&conn, id),
+            None,
+            "nothing written to the slot"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_tombstone_list_blocks_adopting_a_peer_resolution() {
+        // The peer resolved a title clash, so the adopt arm would replace
+        // local's entry, history included, with the peer's. With the peer's
+        // list unreadable nothing of the entry is taken: local's value and
+        // its history stay, and no conflict row is written.
+        let id = Uuid::new_v4();
+        let local = vault_of(vec![forked(id, ("T", "p0"), 1000, ("T-MINE", "p0"))]);
+        let mut peer_entry = forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0"));
+        peer_entry = with_tombstone_slot(peer_entry, UNREADABLE_TOMBSTONES);
+        let peer = with_resolution(vault_of(vec![peer_entry]), id, "Title", 2000);
+        let (conn, outcome) = run(&local, "peerB", &peer);
+        assert_eq!(outcome.tombstones_unreadable, vec![id]);
+        assert!(outcome.auto_merged.is_empty(), "{outcome:?}");
+        assert!(outcome.conflicted.is_empty(), "{outcome:?}");
+        assert_eq!(local_title(&conn, id), "T-MINE", "local's value stays");
+        assert_eq!(history_titles(&conn, id), vec!["T"], "and its history");
+        assert_eq!(conflict_rows_for(&conn, id), 0);
+        assert_eq!(tombstone_slot(&conn, id), None);
     }
 
     #[test]

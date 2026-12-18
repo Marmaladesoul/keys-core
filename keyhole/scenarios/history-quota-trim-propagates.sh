@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
 #
-# Quota-trim of an entry's history must PROPAGATE cross-peer as a deletion. When
-# an edit pushes history past the vault's `<HistoryMaxItems>` cap, the oldest
-# snapshot is dropped. Without a tombstone that drop is invisible to a peer: a
-# replica that still holds the trimmed snapshot keeps it forever, so a
-# quota-trimmed OLD SECRET silently lives on the other device — a privacy gap,
-# the exact analogue of the user "delete this version" gap.
-#
-# Like that delete (see history-delete-propagates.sh), the only thing that makes
-# a quota drop STICK cross-peer is a `keys.history_tombstones` record (reason
-# `quota_trim`) that ingest prunes against. The privacy-delete fix proved the
-# *user_delete* half on the Engine path; this pins the *quota_trim* half.
+# Quota-trim of an entry's history at the MERGED cap must PROPAGATE cross-peer as
+# a deletion. When an edit pushes history past the vault's `<HistoryMaxItems>`
+# cap, the oldest snapshot is dropped locally, with no tombstone (a copy's own
+# cap must not delete history on copies that keep more; see
+# history-low-cap-edit-keeps-peer-history.sh). Both copies here hold the same cap
+# of 2, so the merged cap is 2 too: the peer's merge folds the union back in and
+# trims it to 2, and that trim leaves the `keys.history_tombstones` record
+# (reason `quota_trim`) that makes the drop stick on every copy.
 #
 # What we assert: the trimmed snapshot (v0) is PURGED from the peer that held it
 # and never resurrects on the trimmer, and the replicas then agree: the history
@@ -46,12 +43,12 @@ uuid="$("$KEYHOLE" list "$A" | awk '/E/ && !seen++ {print $1}')"
 cp "$A" "$B"
 
 # One more edit on A pushes v2 onto history → [v0, v1, v2], over the cap of 2,
-# so the oldest (v0) is quota-trimmed. The Engine path must tombstone v0.
+# so the oldest (v0) is trimmed locally, without a tombstone.
 "$KEYHOLE" --at 4000000 update-entry "$A" "$uuid" --username v3 >/dev/null
 [ "$(hist_users "$A" "$uuid")" = "v1 v2" ] || { echo "FAIL(setup): A's quota trim didn't drop v0 (got [$(hist_users "$A" "$uuid")], expected v1 v2)"; exit 1; }
 
-# Sync both ways. The trim's tombstone must reach B (which still holds v0) and
-# prune v0 there; the trimmer A must not have v0 resurrected.
+# Sync both ways. B's merge with A trims the union [v0, v1, v2] to the merged
+# cap of 2 and tombstones v0; the tombstone then keeps v0 off A too.
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
 "$KEYHOLE" ingest-peer "$A" "$B" --owner device-b >/dev/null
 rm -rf "$A.mirror" "$B.mirror"   # honest disk read

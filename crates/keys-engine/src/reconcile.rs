@@ -53,7 +53,7 @@ use crate::util::tree::{contains_entry, find_entry};
 /// the sync layer through to [`Engine::ingest_peer`] instead of this single
 /// sentinel, so divergent values from peers B and C don't share one owner row.
 /// Out of scope for the Phase-4 switch.
-const FILE_OWNER: &str = "file";
+pub(crate) const FILE_OWNER: &str = "file";
 
 /// Aggregate counts of merge mutations applied to `SQLite`.
 ///
@@ -996,7 +996,8 @@ fn unlock_kdbx(
 ///
 /// A copy is unsettled when its merge held a conflict for the user (the
 /// peer's value lives only in the conflict rows, which dismissing the badge
-/// drops) or met a classify verdict this build doesn't know. A held
+/// drops), met a classify verdict this build doesn't know, or skipped an
+/// entry because a history tombstone list doesn't parse. A held
 /// conflict changes nothing else, so such a merge can answer
 /// [`ParkConflictsResult::NoChange`] and still leave its copy unsettled.
 #[derive(Debug, Clone)]
@@ -1008,11 +1009,12 @@ pub struct PeerCopyIngest {
 /// What [`ingest_kdbx_as_owner`] did with one copy.
 struct OwnerIngest {
     result: ParkConflictsResult,
-    /// The merge took everything the copy holds: it parked no conflict and
-    /// met no classify verdict this build doesn't know. Only then is the
-    /// copy done with ([`PeerHead`]): a parked peer value lives only in
-    /// conflict rows, which dismissing the badge drops, and an unrecognised
-    /// verdict leaves its entry for a build that understands it.
+    /// The merge took everything the copy holds: it parked no conflict, met
+    /// no classify verdict this build doesn't know, and read every history
+    /// tombstone list. Only then is the copy done with ([`PeerHead`]): a
+    /// parked peer value lives only in conflict rows, which dismissing the
+    /// badge drops, and an unrecognised verdict or unreadable tombstone list
+    /// leaves its entry for a build that can read it.
     fully_merged: bool,
 }
 
@@ -1043,7 +1045,9 @@ fn ingest_kdbx_as_owner(
     // on auto-merge and writes owner rows on a held conflict, committing its
     // own transaction.
     let outcome = engine.ingest_peer(owner, &remote_vault)?;
-    let fully_merged = outcome.conflicted.is_empty() && outcome.unrecognised.is_empty();
+    let fully_merged = outcome.conflicted.is_empty()
+        && outcome.unrecognised.is_empty()
+        && outcome.tombstones_unreadable.is_empty();
     let done = |result| OwnerIngest {
         result,
         fully_merged,
@@ -1084,8 +1088,7 @@ fn ingest_kdbx_as_owner(
         // pass that only parked conflicts keeps the park model's no-save rule
         // (see above).
         if owner == FILE_OWNER
-            && outcome.conflicted.is_empty()
-            && outcome.unrecognised.is_empty()
+            && fully_merged
             && !engine.persistence_state()?.is_dirty()
             && crate::facets::vault_digest(&remote_vault)? != engine.content_digest()?
         {

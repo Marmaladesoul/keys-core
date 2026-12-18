@@ -1121,17 +1121,17 @@ fn two_engine_history_delete_propagates() {
 }
 
 /// Engine twin of the keyhole `history-quota-trim-propagates.sh` scenario:
-/// a history snapshot dropped to satisfy the `HistoryMaxItems` quota must
-/// PROPAGATE cross-peer as a deletion (the `quota_trim` tombstone half of the
-/// history-tombstone story), exactly like the user-delete half above.
+/// a history snapshot dropped to satisfy the merged `HistoryMaxItems` quota
+/// PROPAGATES cross-peer as a deletion (the `quota_trim` tombstone half of the
+/// history-tombstone story), like the user-delete half above.
 ///
-/// With a cap of 2: A builds history [v0, v1] (live v2); B forks holding that
-/// at-cap history; A edits to v3, which pushes v2 onto history → [v0, v1, v2],
-/// over the cap, so the oldest (v0) is quota-trimmed and tombstoned. After a
-/// both-ways sync the trimmed v0 must live on NEITHER replica, and the replicas
-/// must agree: the lossless history fold unions A's post-fork v2 into B while
-/// the tombstone prunes v0. Both survive a fresh disk read on the receiving
-/// side.
+/// With a cap of 2 on both copies: A builds history [v0, v1] (live v2); B forks
+/// holding that at-cap history; A edits to v3, which pushes v2 onto history →
+/// [v0, v1, v2], over the cap, so A trims the oldest (v0) locally, with no
+/// tombstone. B's merge with A folds the union [v0, v1, v2] and trims it to the
+/// merged cap of 2: that trim drops v0 and tombstones it. After a both-ways
+/// sync v0 lives on NEITHER replica and the replicas agree on [v1, v2]. Both
+/// survive a fresh disk read on the receiving side.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn two_engine_history_quota_trim_propagates() {
@@ -1207,7 +1207,7 @@ fn two_engine_history_quota_trim_propagates() {
     );
 
     // One more edit on A pushes v2 onto history → [v0, v1, v2], over the cap of
-    // 2, so the oldest (v0) is quota-trimmed AND tombstoned.
+    // 2, so the oldest (v0) is trimmed locally (B's merge tombstones it).
     engine_a
         .update_entry(
             seed,
@@ -1275,6 +1275,72 @@ fn two_engine_history_quota_trim_propagates() {
         vec!["v1", "v2"],
         "the quota trim and the fold survive a fresh disk read of B's KDBX",
     );
+}
+
+/// Engine twin of the keyhole `ingest-ancestor-settles.sh` scenario's history
+/// half. A copy merely behind still holds a version this copy trimmed at its
+/// own cap (which wrote no tombstone). Pulling it re-adds that version to the
+/// union and the merged-cap trim drops it again: that is no change. It must not
+/// report a change, save, or tombstone a version this copy no longer holds.
+#[test]
+fn pulling_a_copy_behind_a_local_trim_is_no_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    kdbx.add_entry(root, NewEntry::new("E").username("v0"))
+        .expect("seed entry");
+    let kdbx_a = dir.path().join("a.kdbx");
+    let kdbx_b = dir.path().join("b.kdbx");
+    let mut engine_a = Engine::open(
+        &dir.path().join("a.db"),
+        &FixedKey(DB_KEY_BYTES),
+        protector(),
+        None,
+    )
+    .expect("open a");
+    engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
+    engine_a.set_history_max_items(2).expect("set cap");
+    let seed = engine_a
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    for u in ["v1", "v2"] {
+        set_username(&mut engine_a, seed, u);
+    }
+    engine_a
+        .save_to_kdbx(&kdbx_a, &mut kdbx, None)
+        .expect("a save");
+    // B is A's file as it stood: history [v0, v1], live v2.
+    std::fs::copy(&kdbx_a, &kdbx_b).expect("fork b");
+
+    // A moves on: v0 drops at A's own cap, with no tombstone.
+    set_username(&mut engine_a, seed, "v3");
+    engine_a
+        .save_to_kdbx(&kdbx_a, &mut reopen_kdbx(&kdbx_a), None)
+        .expect("a save 2");
+    let held: Vec<String> = engine_a
+        .history(seed)
+        .expect("history")
+        .into_iter()
+        .map(|h| h.username)
+        .collect();
+
+    let result = engine_a
+        .ingest_peer_from_kdbx(&kdbx_b, &composite(), "device-b")
+        .expect("a ingest b")
+        .result;
+    assert!(
+        matches!(result, ParkConflictsResult::NoChange),
+        "a copy merely behind is no change, got {result:?}",
+    );
+    let after: Vec<String> = engine_a
+        .history(seed)
+        .expect("history")
+        .into_iter()
+        .map(|h| h.username)
+        .collect();
+    assert_eq!(after, held, "the history is as it was");
+    assert_eq!(history_tombstone_slot(&engine_a, seed), None);
 }
 
 /// Engine twin of the keyhole `history-propagates-after-fork.sh` scenario:
@@ -2202,4 +2268,217 @@ fn delete_group_cascade_clears_parked_conflict_immediately() {
             .is_empty(),
         "delete_group must reconcile the cascade-deleted entry's parked conflict rows",
     );
+}
+
+// ── Local history trims write no tombstone; unreadable tombstone lists ──
+
+/// `entry`'s `keys.history_tombstones.v1` value in `engine`'s mirror, if any.
+fn history_tombstone_slot(engine: &Engine, entry: uuid::Uuid) -> Option<String> {
+    engine
+        .entry(entry)
+        .expect("entry")
+        .expect("present")
+        .custom_data
+        .into_iter()
+        .find(|c| c.key == keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY)
+        .map(|c| c.value)
+}
+
+/// A tombstone list no build can parse: JSON, but not a list.
+const UNREADABLE_TOMBSTONES: &str = r#"{"not":"a tombstone list"}"#;
+
+/// Edit `entry`'s username through `engine`.
+fn set_username(engine: &mut Engine, entry: uuid::Uuid, username: &str) {
+    engine
+        .update_entry(
+            entry,
+            keys_engine::EntryUpdate {
+                username: Some(username.to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("edit");
+}
+
+/// The fixture's seed entry with history [v0, v1, v2] (live v3).
+fn seed_with_history(f: &mut Fixture) -> uuid::Uuid {
+    let seed = f
+        .engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    for u in ["v0", "v1", "v2", "v3"] {
+        set_username(&mut f.engine, seed, u);
+    }
+    assert_eq!(f.engine.history(seed).expect("history").len(), 4);
+    seed
+}
+
+/// An edit that trims history to this copy's own cap writes no history
+/// tombstone: the caps converge on the more generous one, so a tombstone here
+/// would delete those versions on copies that keep more.
+#[test]
+fn an_edit_at_a_low_cap_trims_without_a_tombstone() {
+    let mut f = fixture();
+    let seed = seed_with_history(&mut f);
+    f.engine.set_history_max_items(1).expect("cap");
+    set_username(&mut f.engine, seed, "v4");
+    assert_eq!(f.engine.history(seed).expect("history").len(), 1);
+    assert_eq!(history_tombstone_slot(&f.engine, seed), None);
+}
+
+/// The restore twin of [`an_edit_at_a_low_cap_trims_without_a_tombstone`].
+#[test]
+fn a_restore_at_a_low_cap_trims_without_a_tombstone() {
+    let mut f = fixture();
+    let seed = seed_with_history(&mut f);
+    f.engine.set_history_max_items(1).expect("cap");
+    f.engine
+        .restore_entry_from_history(seed, 0)
+        .expect("restore");
+    assert_eq!(f.engine.history(seed).expect("history").len(), 1);
+    assert_eq!(history_tombstone_slot(&f.engine, seed), None);
+}
+
+/// Put `value` in the seed entry's tombstone slot of the fixture's vault file,
+/// with keepass-core's own editor, and re-ingest the file.
+fn write_tombstone_slot_to_file(f: &mut Fixture, seed: uuid::Uuid, value: &str) {
+    let mut file = reopen_kdbx(&f.kdbx_path);
+    file.edit_entry(
+        keepass_core::model::EntryId(seed),
+        keepass_core::model::HistoryPolicy::NoSnapshot,
+        |e| {
+            e.custom_data_mut()
+                .push(keepass_core::model::CustomDataItem::new(
+                    keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY.to_string(),
+                    value.to_string(),
+                    None,
+                ));
+        },
+    )
+    .expect("edit file");
+    std::fs::write(&f.kdbx_path, file.save_to_bytes().expect("save")).expect("write");
+}
+
+/// An entry whose tombstone list doesn't parse can still be edited at its cap;
+/// the trim leaves the slot exactly as it is.
+#[test]
+fn an_edit_at_the_cap_leaves_an_unreadable_tombstone_list_alone() {
+    let mut f = fixture();
+    let seed = seed_with_history(&mut f);
+    f.engine
+        .save_to_kdbx(&f.kdbx_path, &mut reopen_kdbx(&f.kdbx_path), None)
+        .expect("save history");
+    write_tombstone_slot_to_file(&mut f, seed, UNREADABLE_TOMBSTONES);
+    f.engine
+        .ingest_from_kdbx(&reopen_kdbx(&f.kdbx_path))
+        .expect("re-ingest");
+    f.engine.set_history_max_items(1).expect("cap");
+    set_username(&mut f.engine, seed, "v4");
+    assert_eq!(f.engine.history(seed).expect("history").len(), 1);
+    assert_eq!(
+        history_tombstone_slot(&f.engine, seed).as_deref(),
+        Some(UNREADABLE_TOMBSTONES),
+    );
+
+    // Saved and read back by a fresh engine, the slot is still as it was. The
+    // save needs the file reconciled first (it was written outside the
+    // engine); that pass skips the entry, whose list is unreadable on both
+    // sides.
+    f.engine
+        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
+        .expect("reconcile");
+    f.engine
+        .save_to_kdbx(&f.kdbx_path, &mut reopen_kdbx(&f.kdbx_path), None)
+        .expect("save the edit");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut fresh = Engine::open(
+        &dir.path().join("fresh.db"),
+        &FixedKey(DB_KEY_BYTES),
+        protector(),
+        None,
+    )
+    .expect("open fresh");
+    fresh
+        .ingest_from_kdbx(&reopen_kdbx(&f.kdbx_path))
+        .expect("fresh ingest");
+    assert_eq!(fresh.history(seed).expect("history").len(), 1);
+    assert_eq!(
+        history_tombstone_slot(&fresh, seed).as_deref(),
+        Some(UNREADABLE_TOMBSTONES),
+    );
+}
+
+/// A copy carrying an unreadable tombstone list on one entry still merges
+/// (the disk reconcile and a peer pull both succeed, and an ordinary change
+/// elsewhere in it applies), takes nothing of that entry, and is left
+/// unsettled so it is offered again.
+#[test]
+fn an_unreadable_tombstone_list_in_a_copy_leaves_it_unsettled() {
+    let mut f = fixture();
+    let seed = seed_with_history(&mut f);
+    f.engine
+        .save_to_kdbx(&f.kdbx_path, &mut reopen_kdbx(&f.kdbx_path), None)
+        .expect("save history");
+    // The copy: one more history version and an unreadable tombstone list on
+    // the seed, and an ordinary added entry.
+    let mut copy = reopen_kdbx(&f.kdbx_path);
+    copy.edit_entry(
+        keepass_core::model::EntryId(seed),
+        keepass_core::model::HistoryPolicy::Snapshot,
+        |e| {
+            e.set_username("v4");
+            e.custom_data_mut()
+                .push(keepass_core::model::CustomDataItem::new(
+                    keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY.to_string(),
+                    UNREADABLE_TOMBSTONES.to_string(),
+                    None,
+                ));
+        },
+    )
+    .expect("edit copy");
+    let root = copy.vault().root.id;
+    copy.add_entry(root, NewEntry::new("added-in-copy"))
+        .expect("add");
+    let copy_path = f.kdbx_path.with_file_name("copy.kdbx");
+    std::fs::write(&copy_path, copy.save_to_bytes().expect("save")).expect("write");
+
+    let history_before = f.engine.history(seed).expect("history").len();
+    let ingested = f
+        .engine
+        .ingest_peer_from_kdbx(&copy_path, &composite(), "device-b")
+        .expect("the pass succeeds");
+    assert!(!ingested.settled, "the copy must stay unsettled");
+    assert!(
+        matches!(ingested.result, ParkConflictsResult::Applied { .. }),
+        "the rest of the copy applies, got {:?}",
+        ingested.result,
+    );
+    assert!(
+        f.engine
+            .list_entries(None, keys_engine::Pagination::all())
+            .expect("list")
+            .iter()
+            .any(|e| e.title == "added-in-copy"),
+        "the copy's added entry arrived",
+    );
+    let username = |e: &Engine| e.entry(seed).expect("entry").expect("present").username;
+    assert_eq!(
+        username(&f.engine),
+        "v3",
+        "the copy's edit to the seed is not taken"
+    );
+    assert_eq!(
+        f.engine.history(seed).expect("history").len(),
+        history_before,
+        "nor its history",
+    );
+    assert_eq!(history_tombstone_slot(&f.engine, seed), None);
+
+    // The disk reconcile of a file carrying it succeeds too.
+    std::fs::copy(&copy_path, &f.kdbx_path).expect("copy over the vault file");
+    f.engine
+        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
+        .expect("the disk reconcile succeeds");
+    assert_eq!(username(&f.engine), "v3");
 }
