@@ -41,10 +41,12 @@ pub enum IngestError {
     #[error("history snapshot serialisation failed: {0}")]
     Json(#[from] serde_json::Error),
 
-    /// The vault (a file being opened, or a peer's copy being merged) gives
-    /// two groups the same UUID. Group UUIDs key the group tree, so a repeat
-    /// (a nested group carrying the root's UUID included) can't be mirrored
-    /// or merged faithfully: the vault is refused whole, before any write.
+    /// The vault gives two groups the same UUID. Group UUIDs key the group
+    /// tree, so a repeat (a nested group carrying the root's UUID included)
+    /// can't be mirrored or merged faithfully: the vault is refused whole,
+    /// before any write. The decoder already gives a repeat written in the
+    /// file a derived UUID, so from a file or peer copy this needs a root with
+    /// no UUID whose stamped one a nested group carries.
     #[error("vault repeats group uuid {0}")]
     DuplicateGroupId(uuid::Uuid),
 }

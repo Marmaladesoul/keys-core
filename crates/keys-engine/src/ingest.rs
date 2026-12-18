@@ -1389,6 +1389,15 @@ fn reconcile_peer_meta(
 /// UUIDs key the mirror's tree: a repeat collides on insert, and in a peer
 /// copy a nested group carrying the root's UUID would merge as a move of the
 /// local root under its own descendant.
+///
+/// keepass-core's decoder already makes every group UUID *written in a file*
+/// unique: each later holder of a repeat gets one derived from it and its
+/// occurrence, the same for every reader of those bytes, so such a file or
+/// peer copy merges with the repeat as a separate group. A repeat can still
+/// arrive here: a file whose root has no UUID takes one stamped from its
+/// master seed after decoding ([`crate::identity::assign_file_identity`]),
+/// and a nested group can carry that stamped UUID. This refuses such a file
+/// or peer copy, and any vault that reached the engine without the decoder.
 fn refuse_repeated_group_ids(root: &Group) -> Result<(), EngineError> {
     let mut seen = HashSet::new();
     let mut pending = vec![root];
@@ -2473,7 +2482,11 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// record this copy held is tombstoned with reason `quota_trim`, so a third
 /// copy that still holds it can't re-add it. A dropped record only the other
 /// side offered gets no tombstone: this copy never held it, and the other side
-/// drops it under the same merged cap when it merges with this copy. Both
+/// drops it under the same merged cap when it merges with this copy. "This
+/// copy held" means `base`'s history, the one the verdict arm just left in
+/// the mirror. After the adopt-peer arm that is the peer's history, so a
+/// dropped record that only this copy's overwritten version held is treated
+/// like one only the other side offered: dropped, not tombstoned. Both
 /// replicas trim the same union by the same converged caps, so they drop the
 /// same records. A pass whose union the trim cuts back to exactly the history
 /// and tombstone list the mirror already held (what a copy that is merely
@@ -2501,6 +2514,16 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// attachment bytes. A side that doesn't hold those bytes hashes the same
 /// record *without* them, so the prune no-ops there until the bytes arrive.
 /// The tombstone still propagates, so the scrub is delayed, never lost.
+///
+/// Known limitation (eventually-consistent): a peer copy this mirror has
+/// fully merged is skipped while its bytes are unchanged (the peer-head memo,
+/// `peer_applied_head`), so this fold never re-runs on it. A version that copy
+/// offered and the trim dropped (without a tombstone, as above) stays dropped
+/// in a warm mirror even once there is room for it (the caps rise, or a
+/// history record deleted here makes room under them), while a mirror rebuilt
+/// from the vault file has no memo, re-merges that copy, and takes the version
+/// back. The two agree again once the peer's bytes change and the warm mirror
+/// folds them anew.
 fn fold_entry_history_into_mirror(
     tx: &Connection,
     ctx: &HistoryFoldContext<'_>,
@@ -2523,8 +2546,8 @@ fn fold_entry_history_into_mirror(
     // merge with another copy. One only the other side offered is dropped
     // without a tombstone: this copy already doesn't hold it, and the other
     // side drops it at the same merged cap when it merges with this copy.
-    let drop_count = compute_history_drop_count(&merged.history, ctx.max_items, ctx.max_size);
-    let dropped: Vec<Entry> = merged.history.drain(..drop_count).collect();
+    let dropped =
+        keepass_merge::drain_history_over_budget(&mut merged.history, ctx.max_items, ctx.max_size);
     if ctx.tombstone_trims {
         for record in dropped.iter().filter(|r| {
             base.history
@@ -2548,7 +2571,7 @@ fn fold_entry_history_into_mirror(
     // reports. A union whose additions the trim dropped again, leaving the
     // history and tombstone list just as the mirror held them, is no change
     // (a copy that is merely behind offers exactly that).
-    let changed = folded || drop_count > 0 || merged.history.len() != base.history.len();
+    let changed = folded || !dropped.is_empty() || merged.history.len() != base.history.len();
     let unchanged = tombstone_slot_value(&merged) == tombstone_slot_value(base)
         && histories_identical((&merged, pool), (base, base_binaries));
     if !changed || unchanged {
