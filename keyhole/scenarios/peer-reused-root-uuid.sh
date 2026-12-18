@@ -80,7 +80,7 @@ set -e
 [ "$rc" -ne 142 ] || { echo "FAIL(file): opening hung (killed after ${HANG_LIMIT_SECS}s)"; exit 1; }
 [ "$rc" -eq 0 ] || { echo "FAIL(file): the vault file didn't open (rc $rc)"; cat "$TMP/open.out"; exit 1; }
 [ "$(root_of "$F")" = "$root" ] || { echo "FAIL(file): the root changed"; exit 1; }
-tree "$F" | awk '$2 == "Inner" {print $1}' | grep -qx "$derived" \
+[ "$(tree "$F" | awk '$2 == "Inner" {print $1}')" = "$derived" ] \
   || { echo "FAIL(file): the repeat's derived id differs from the merge's"; exit 1; }
 
 echo "PASS: a repeated group UUID merges and opens promptly, root intact, under one derived id"
