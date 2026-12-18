@@ -2475,8 +2475,9 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// side offered gets no tombstone: this copy never held it, and the other side
 /// drops it under the same merged cap when it merges with this copy. "This
 /// copy held" means `base`'s history, the one the verdict arm just left in
-/// the mirror; after the adopt-peer arm that is the peer's history (folded
-/// with this copy's), not the history this copy had before the pass. Both
+/// the mirror. After the adopt-peer arm that is the peer's history, so a
+/// dropped record that only this copy's overwritten version held is treated
+/// like one only the other side offered: dropped, not tombstoned. Both
 /// replicas trim the same union by the same converged caps, so they drop the
 /// same records. A pass whose union the trim cuts back to exactly the history
 /// and tombstone list the mirror already held (what a copy that is merely
@@ -2508,12 +2509,12 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// Known limitation (eventually-consistent): a peer copy this mirror has
 /// fully merged is skipped while its bytes are unchanged (the peer-head memo,
 /// `peer_applied_head`), so this fold never re-runs on it. A version that copy
-/// offered and the trim dropped (it held no tombstone, as above) stays dropped
+/// offered and the trim dropped (without a tombstone, as above) stays dropped
 /// in a warm mirror even once there is room for it (the caps rise, or a
 /// history record deleted here makes room under them), while a mirror rebuilt
 /// from the vault file has no memo, re-merges that copy, and takes the version
-/// back. The two agree
-/// again once the peer's bytes change and the warm mirror folds them anew.
+/// back. The two agree again once the peer's bytes change and the warm mirror
+/// folds them anew.
 fn fold_entry_history_into_mirror(
     tx: &Connection,
     ctx: &HistoryFoldContext<'_>,
