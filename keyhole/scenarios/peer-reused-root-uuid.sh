@@ -30,7 +30,13 @@ HANG_LIMIT_SECS=60
 # (perl ships on macOS and the CI image; coreutils `timeout` doesn't on macOS).
 bounded() { perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$HANG_LIMIT_SECS" "$@"; }
 
-tree() { rm -rf "$1.mirror"; bounded "$KEYHOLE" list-groups "$1" | grep -E '^[0-9a-f-]{36} ' | sort; }
+# "<uuid>  <name>", sorted. The entry counts are left off: which of the two
+# Inners ends up holding Kept turns on the merge's tie-break between their
+# UUIDs, one of them random, and isn't what this scenario pins.
+tree() {
+  rm -rf "$1.mirror"
+  bounded "$KEYHOLE" list-groups "$1" | grep -E '^[0-9a-f-]{36} ' | sed -E 's/  \([0-9]+ entries\).*$//' | sort
+}
 root_of() { rm -rf "$1.mirror"; bounded "$KEYHOLE" root-uuid "$1"; }
 
 LATER=$(( ($(date +%s) + 3600) * 1000 ))
