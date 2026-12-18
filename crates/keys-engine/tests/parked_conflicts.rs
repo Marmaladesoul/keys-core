@@ -1277,6 +1277,72 @@ fn two_engine_history_quota_trim_propagates() {
     );
 }
 
+/// Engine twin of the keyhole `ingest-ancestor-settles.sh` scenario's history
+/// half. A copy merely behind still holds a version this copy trimmed at its
+/// own cap (which wrote no tombstone). Pulling it re-adds that version to the
+/// union and the merged-cap trim drops it again: that is no change. It must not
+/// report a change, save, or tombstone a version this copy no longer holds.
+#[test]
+fn pulling_a_copy_behind_a_local_trim_is_no_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    kdbx.add_entry(root, NewEntry::new("E").username("v0"))
+        .expect("seed entry");
+    let kdbx_a = dir.path().join("a.kdbx");
+    let kdbx_b = dir.path().join("b.kdbx");
+    let mut engine_a = Engine::open(
+        &dir.path().join("a.db"),
+        &FixedKey(DB_KEY_BYTES),
+        protector(),
+        None,
+    )
+    .expect("open a");
+    engine_a.ingest_from_kdbx(&kdbx).expect("a ingest");
+    engine_a.set_history_max_items(2).expect("set cap");
+    let seed = engine_a
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    for u in ["v1", "v2"] {
+        set_username(&mut engine_a, seed, u);
+    }
+    engine_a
+        .save_to_kdbx(&kdbx_a, &mut kdbx, None)
+        .expect("a save");
+    // B is A's file as it stood: history [v0, v1], live v2.
+    std::fs::copy(&kdbx_a, &kdbx_b).expect("fork b");
+
+    // A moves on: v0 drops at A's own cap, with no tombstone.
+    set_username(&mut engine_a, seed, "v3");
+    engine_a
+        .save_to_kdbx(&kdbx_a, &mut reopen_kdbx(&kdbx_a), None)
+        .expect("a save 2");
+    let held: Vec<String> = engine_a
+        .history(seed)
+        .expect("history")
+        .into_iter()
+        .map(|h| h.username)
+        .collect();
+
+    let result = engine_a
+        .ingest_peer_from_kdbx(&kdbx_b, &composite(), "device-b")
+        .expect("a ingest b")
+        .result;
+    assert!(
+        matches!(result, ParkConflictsResult::NoChange),
+        "a copy merely behind is no change, got {result:?}",
+    );
+    let after: Vec<String> = engine_a
+        .history(seed)
+        .expect("history")
+        .into_iter()
+        .map(|h| h.username)
+        .collect();
+    assert_eq!(after, held, "the history is as it was");
+    assert_eq!(history_tombstone_slot(&engine_a, seed), None);
+}
+
 /// Engine twin of the keyhole `history-propagates-after-fork.sh` scenario:
 /// history born on one replica AFTER the fork must reach the other through
 /// `ingest_peer`. B forks holding the entry with no history; A edits twice

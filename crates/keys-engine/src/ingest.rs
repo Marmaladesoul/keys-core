@@ -2468,13 +2468,17 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 /// would clobber the just-persisted history with a stale one.
 ///
 /// Delegates the union + tombstone CRDT to [`keepass_merge::fold_entry_history`]
-/// (so this can't drift from the disk-merge apply path), then the trim to
-/// [`keepass_merge::prune_history_with_tombstones`] (the same budget rule the
-/// save path applies), which tombstones every record it drops with reason
-/// `quota_trim`. Without those tombstones the union would re-add a record the
-/// save path's own truncation silently drops, every pass — a save loop. Both
+/// (so this can't drift from the disk-merge apply path), then trims the union
+/// by the save path's budget rule. In a merge with another copy, each dropped
+/// record this copy held is tombstoned with reason `quota_trim`, so a third
+/// copy that still holds it can't re-add it. A dropped record only the other
+/// side offered gets no tombstone: this copy never held it, and the other side
+/// drops it under the same merged cap when it merges with this copy. Both
 /// replicas trim the same union by the same converged caps, so they drop the
-/// same records. A merge with this copy's own vault file trims without
+/// same records. A pass whose union the trim cuts back to exactly the history
+/// and tombstone list the mirror already held (what a copy that is merely
+/// behind offers) is no change and writes nothing. A merge with this copy's
+/// own vault file trims without
 /// tombstones (see [`HistoryFoldContext::tombstone_trims`]). That pass marks
 /// nothing dirty, so the file keeps its longer history until this copy's next
 /// save writes the trimmed one; until then each further external change to
@@ -2514,28 +2518,40 @@ fn fold_entry_history_into_mirror(
     let mut merged = base.clone();
     let folded = keepass_merge::fold_entry_history(&mut merged, other, pool, other_binaries)
         .map_err(|e| EngineError::Serialise(format!("fold_entry_history: {e}")))?;
-    let trimmed = if ctx.tombstone_trims {
-        keepass_merge::prune_history_with_tombstones(
-            &mut merged,
-            ctx.max_items,
-            ctx.max_size,
-            pool,
-            keepass_merge::TombstoneReason::QuotaTrim,
-            None,
-            ctx.now,
-        )
-        .map_err(|e| EngineError::Serialise(format!("prune_history_with_tombstones: {e}")))?
-    } else {
-        let dropped = compute_history_drop_count(&merged.history, ctx.max_items, ctx.max_size);
-        merged.history.drain(..dropped);
-        dropped
-    };
+    // Trim the union to the converged caps (the same budget rule the save
+    // path applies). A version this copy held is tombstoned as it goes, in a
+    // merge with another copy. One only the other side offered is dropped
+    // without a tombstone: this copy already doesn't hold it, and the other
+    // side drops it at the same merged cap when it merges with this copy.
+    let drop_count = compute_history_drop_count(&merged.history, ctx.max_items, ctx.max_size);
+    let dropped: Vec<Entry> = merged.history.drain(..drop_count).collect();
+    if ctx.tombstone_trims {
+        for record in dropped.iter().filter(|r| {
+            base.history
+                .iter()
+                .any(|h| same_record((h, base_binaries), (r, pool)))
+        }) {
+            keepass_merge::add_history_tombstone(
+                &mut merged,
+                record,
+                pool,
+                keepass_merge::TombstoneReason::QuotaTrim,
+                None,
+                ctx.now,
+            )
+            .map_err(|e| EngineError::Serialise(format!("add_history_tombstone: {e}")))?;
+        }
+    }
     // `fold_entry_history` compares the record sequence, so a record added,
     // pruned, collapsed as a duplicate, or moved all read as changed. The
     // length check keeps a collapsed duplicate counted here whatever the fold
-    // reports.
-    let changed = folded || trimmed > 0 || merged.history.len() != base.history.len();
-    if !changed {
+    // reports. A union whose additions the trim dropped again, leaving the
+    // history and tombstone list just as the mirror held them, is no change
+    // (a copy that is merely behind offers exactly that).
+    let changed = folded || drop_count > 0 || merged.history.len() != base.history.len();
+    let unchanged = tombstone_slot_value(&merged) == tombstone_slot_value(base)
+        && histories_identical((&merged, pool), (base, base_binaries));
+    if !changed || unchanged {
         return Ok(false);
     }
     let pool_refs: Vec<&[u8]> = pool.iter().map(|b| b.data.as_slice()).collect();
@@ -2551,11 +2567,28 @@ fn fold_entry_history_into_mirror(
 /// as "different", which only costs running the fold.
 fn histories_identical(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
     a.0.history.len() == b.0.history.len()
-        && a.0.history.iter().zip(&b.0.history).all(|(x, y)| {
-            x.times.last_modification_time.map(floor_to_second)
-                == y.times.last_modification_time.map(floor_to_second)
-                && same_content((x, a.1), (y, b.1))
-        })
+        && a.0
+            .history
+            .iter()
+            .zip(&b.0.history)
+            .all(|(x, y)| same_record((x, a.1), (y, b.1)))
+}
+
+/// Are `a` and `b` the same history record: the same whole-second mtime and
+/// [`same_content`]? Conservative like [`same_content`].
+fn same_record(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
+    a.0.times.last_modification_time.map(floor_to_second)
+        == b.0.times.last_modification_time.map(floor_to_second)
+        && same_content(a, b)
+}
+
+/// `entry`'s `keys.history_tombstones.v1` value, if it has one.
+fn tombstone_slot_value(entry: &Entry) -> Option<&str> {
+    entry
+        .custom_data
+        .iter()
+        .find(|c| c.key == keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY)
+        .map(|c| c.value.as_str())
 }
 
 /// Persist `merged`'s history to the mirror: its `entry_history` rows and its
