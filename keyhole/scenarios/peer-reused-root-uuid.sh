@@ -8,7 +8,7 @@
 #
 # keepass-core's decoder makes group UUIDs unique: every later holder of a
 # repeated UUID gets one derived deterministically from it and its occurrence,
-# so every device reading the same bytes mints the same id. The merge must
+# so every reader of the same bytes mints the same id. The merge must
 # therefore finish promptly, keep the root as the root, and take the repeat
 # as a separate group under that derived id, the same id a device opening the
 # copy as a vault file sees.
@@ -30,8 +30,8 @@ HANG_LIMIT_SECS=60
 # (perl ships on macOS and the CI image; coreutils `timeout` doesn't on macOS).
 bounded() { perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$HANG_LIMIT_SECS" "$@"; }
 
-tree() { rm -rf "$1.mirror"; "$KEYHOLE" list-groups "$1" | grep -E '^[0-9a-f-]{36} ' | sort; }
-root_of() { rm -rf "$1.mirror"; "$KEYHOLE" root-uuid "$1"; }
+tree() { rm -rf "$1.mirror"; bounded "$KEYHOLE" list-groups "$1" | grep -E '^[0-9a-f-]{36} ' | sort; }
+root_of() { rm -rf "$1.mirror"; bounded "$KEYHOLE" root-uuid "$1"; }
 
 LATER=$(( ($(date +%s) + 3600) * 1000 ))
 
@@ -66,7 +66,8 @@ derived="$(echo "$added" | awk '{print $1}')"
 [ "$(echo "$added" | awk '{print $2}')" = "Inner" ] || { echo "FAIL(peer): the added group isn't the repeat"; exit 1; }
 [ "$derived" != "$root" ] || { echo "FAIL(peer): the repeat kept the root's UUID"; exit 1; }
 rm -rf "$A.mirror"
-"$KEYHOLE" list "$A" | grep -q "Kept" || { echo "FAIL(peer): the entry was lost"; exit 1; }
+kept="$(bounded "$KEYHOLE" list "$A" | grep -c ' Kept$' || true)"
+[ "$kept" -eq 1 ] || { echo "FAIL(peer): expected the one entry, found $kept"; exit 1; }
 
 # --- 2. the same copy opened as a vault file ---------------------------------
 F="$TMP/file.kdbx"

@@ -44,9 +44,9 @@ pub enum IngestError {
     /// The vault gives two groups the same UUID. Group UUIDs key the group
     /// tree, so a repeat (a nested group carrying the root's UUID included)
     /// can't be mirrored or merged faithfully: the vault is refused whole,
-    /// before any write. A file or peer copy decoded from KDBX bytes can't
-    /// raise this, because the decoder already gives each repeat a derived
-    /// UUID.
+    /// before any write. The decoder already gives a repeat written in the
+    /// file a derived UUID, so from a file or peer copy this needs a root with
+    /// no UUID whose stamped one a nested group carries.
     #[error("vault repeats group uuid {0}")]
     DuplicateGroupId(uuid::Uuid),
 }
