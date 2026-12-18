@@ -1389,6 +1389,12 @@ fn reconcile_peer_meta(
 /// UUIDs key the mirror's tree: a repeat collides on insert, and in a peer
 /// copy a nested group carrying the root's UUID would merge as a move of the
 /// local root under its own descendant.
+///
+/// A vault decoded from KDBX bytes never trips this: keepass-core's decoder
+/// gives every later holder of a repeated group UUID one derived from it and
+/// its occurrence, the same on every device, so such a file or peer copy
+/// merges with the repeat as a separate group. This holds the precondition
+/// for a vault that reached the engine some other way.
 fn refuse_repeated_group_ids(root: &Group) -> Result<(), EngineError> {
     let mut seen = HashSet::new();
     let mut pending = vec![root];
