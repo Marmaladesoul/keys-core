@@ -753,12 +753,12 @@ enum Command {
         #[arg(long)]
         aes_rounds: Option<u64>,
     },
-    /// Write a copy of a vault whose group tree or recycle-bin pointer is
-    /// damaged the way a hostile or broken replica's could be, for a
-    /// scenario to offer as a peer copy or open as a vault file. Not a
-    /// client capability, so it bypasses the seam and edits the vault with
-    /// keepass-core directly. Each damage is stamped at the global `--at`
-    /// (or now), so a scenario can make it the newest change.
+    /// Write a copy of a vault whose group tree, recycle-bin pointer or
+    /// entry names are damaged the way a hostile or broken replica's could
+    /// be, for a scenario to offer as a peer copy or open as a vault file.
+    /// Not a client capability, so it bypasses the seam and edits the vault
+    /// with keepass-core directly. Each tree damage is stamped at the global
+    /// `--at` (or now), so a scenario can make it the newest change.
     ForgeTree {
         /// Path to the .kdbx vault to copy.
         vault: PathBuf,
@@ -771,6 +771,12 @@ enum Command {
         /// UUID, as a moved group.
         #[arg(long)]
         root_uuid_on: Option<String>,
+        /// On this entry (a UUID from `list`), which must hold at least two
+        /// custom fields and two attachments: give every custom field the
+        /// first one's name, protected, and every attachment the first
+        /// one's name. No mainstream writer makes such an entry.
+        #[arg(long)]
+        repeat_names_on: Option<String>,
     },
     /// Print the hex SHA-256 digest of the vault's user-visible
     /// content (fields, locations, icons, group tree, recycle-bin
@@ -2484,13 +2490,17 @@ async fn main() -> Result<()> {
             out,
             bin_at_root,
             root_uuid_on,
+            repeat_names_on,
         } => forge_tree(
             &vault,
             &out,
             &password,
             clock_ms,
-            bin_at_root,
-            root_uuid_on.as_deref(),
+            &TreeDamage {
+                bin_at_root,
+                root_uuid_on: root_uuid_on.as_deref(),
+                repeat_names_on: repeat_names_on.as_deref(),
+            },
         )?,
         Command::Digest { vault } => {
             let session =
@@ -4349,18 +4359,24 @@ fn purge_vault(vault: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The damages `forge-tree` applies; see `Command::ForgeTree`.
+struct TreeDamage<'a> {
+    bin_at_root: bool,
+    root_uuid_on: Option<&'a str>,
+    repeat_names_on: Option<&'a str>,
+}
+
 /// See `Command::ForgeTree`.
 fn forge_tree(
     vault: &Path,
     out: &Path,
     password: &str,
     clock_ms: Option<i64>,
-    bin_at_root: bool,
-    root_uuid_on: Option<&str>,
+    damage: &TreeDamage<'_>,
 ) -> Result<()> {
     use keepass_core::CompositeKey;
     use keepass_core::kdbx::Kdbx;
-    use keepass_core::model::Group;
+    use keepass_core::model::{Entry, Group};
 
     fn find_mut(group: &mut Group, id: uuid::Uuid) -> Option<&mut Group> {
         if group.id.0 == id {
@@ -4368,9 +4384,20 @@ fn forge_tree(
         }
         group.groups.iter_mut().find_map(|g| find_mut(g, id))
     }
+    fn find_entry_mut(group: &mut Group, id: uuid::Uuid) -> Option<&mut Entry> {
+        if let Some(entry) = group.entries.iter_mut().find(|e| e.id.0 == id) {
+            return Some(entry);
+        }
+        group.groups.iter_mut().find_map(|g| find_entry_mut(g, id))
+    }
 
+    let TreeDamage {
+        bin_at_root,
+        root_uuid_on,
+        repeat_names_on,
+    } = *damage;
     anyhow::ensure!(
-        bin_at_root || root_uuid_on.is_some(),
+        bin_at_root || root_uuid_on.is_some() || repeat_names_on.is_some(),
         "name at least one damage to forge"
     );
     let at = match clock_ms {
@@ -4396,6 +4423,23 @@ fn forge_tree(
         let group = find_mut(&mut forged.root, target).context("no group with that UUID")?;
         group.id = root;
         group.times.location_changed = Some(at);
+    }
+    if let Some(target) = repeat_names_on {
+        let target = uuid::Uuid::parse_str(target).context("--repeat-names-on is not a UUID")?;
+        let entry = find_entry_mut(&mut forged.root, target).context("no entry with that UUID")?;
+        anyhow::ensure!(
+            entry.custom_fields.len() >= 2 && entry.attachments.len() >= 2,
+            "--repeat-names-on needs an entry with two custom fields and two attachments"
+        );
+        let field_name = entry.custom_fields[0].key.clone();
+        for field in &mut entry.custom_fields {
+            field.key.clone_from(&field_name);
+            field.protected = true;
+        }
+        let attachment_name = entry.attachments[0].name.clone();
+        for attachment in &mut entry.attachments {
+            attachment.name.clone_from(&attachment_name);
+        }
     }
     kdbx.replace_vault(forged);
     let bytes = kdbx.save_to_bytes().context("save")?;

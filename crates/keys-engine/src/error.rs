@@ -183,6 +183,17 @@ pub enum EngineError {
     #[error("group move would create a cycle")]
     CycleDetected,
 
+    /// Creating or moving a group would nest groups deeper than a vault file
+    /// can hold: `max` levels, the root counting as the first
+    /// ([`keepass_core::xml::MAX_GROUP_DEPTH`]). Nothing was written.
+    /// (A peer merge never returns this: it re-roots what would nest too
+    /// deep instead.)
+    #[error("groups can nest at most {max} levels deep, counting the root")]
+    GroupTooDeep {
+        /// The deepest level a group may sit at.
+        max: u32,
+    },
+
     /// A [`FileWatcher`](crate::FileWatcher) failed to initialise or run.
     /// Only produced on the explicit `NotifyFileWatcher::new` path; the
     /// engine itself never instantiates a watcher.
@@ -557,6 +568,9 @@ mod tests {
             // Plain faults that must be surfaced.
             EngineError::NotEvaluable,
             EngineError::CycleDetected,
+            EngineError::GroupTooDeep {
+                max: keepass_core::xml::MAX_GROUP_DEPTH,
+            },
             EngineError::NotFound { entity: "password" },
         ];
         for err in &not_recoverable {

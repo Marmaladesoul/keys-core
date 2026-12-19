@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::collections::HashMap;
 
 use keepass_core::protector::{FieldProtector, SessionKey, open_with_key, seal_with_key};
+use keepass_core::xml::MAX_GROUP_DEPTH;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -2317,6 +2318,7 @@ pub(crate) fn create_group(
     if !group_exists(&tx, &parent_str)? {
         return Err(EngineError::NotFound { entity: "group" });
     }
+    refuse_past_max_depth(group_and_ancestors(&tx, &parent_str)?.len(), 1)?;
     // Append after the parent's existing children. `MAX(sort_order)`
     // is NULL on an empty parent — COALESCE-to-(-1) gives us 0 for
     // the first child and `max + 1` thereafter.
@@ -2344,6 +2346,66 @@ pub(crate) fn create_group(
     )?;
     tx.commit()?;
     Ok(new_uuid)
+}
+
+/// The group `uuid` and its ancestors, nearest first, ending at the root, so
+/// the list's length is `uuid`'s level (the root's is 1). A group seen twice
+/// means the ancestors loop without reaching the root: the mirror's tree is
+/// already damaged, so this refuses rather than walk for ever.
+fn group_and_ancestors(tx: &Connection, uuid: &str) -> Result<Vec<String>, EngineError> {
+    let mut path: Vec<String> = Vec::new();
+    let mut cursor = Some(uuid.to_owned());
+    while let Some(cur) = cursor {
+        if path.contains(&cur) {
+            return Err(EngineError::Projection(ProjectionError::SchemaInvariant(
+                format!("group {cur} is in a parent loop unreachable from the root"),
+            )));
+        }
+        cursor = tx
+            .query_row(
+                "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
+                params![cur],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        path.push(cur);
+    }
+    Ok(path)
+}
+
+/// The number of levels in the subtree topped by the group `uuid`, itself
+/// included: 1 for a group without subgroups. The walk never re-enters
+/// `uuid`: in a damaged tree where `uuid` is in a parent loop, a move breaks
+/// that loop, so the subtree it moves is the loop's other members. Counts no
+/// further than one level past [`MAX_GROUP_DEPTH`], which is all a depth
+/// check needs, and which bounds the walk through any other loop.
+fn subtree_height(tx: &Connection, uuid: &str) -> Result<usize, EngineError> {
+    let height: i64 = tx.query_row(
+        "WITH RECURSIVE below(uuid, height) AS (\
+            SELECT ?1, 1 \
+            UNION ALL \
+            SELECT g.uuid, below.height + 1 FROM \"group\" g \
+            JOIN below ON g.parent_uuid = below.uuid \
+            WHERE g.uuid <> ?1 AND below.height <= ?2\
+         ) SELECT MAX(height) FROM below",
+        params![uuid, MAX_GROUP_DEPTH],
+        |r| r.get(0),
+    )?;
+    usize::try_from(height)
+        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
+}
+
+/// Refuse ([`EngineError::GroupTooDeep`]) to put a subtree `height` levels
+/// tall under a group at level `parent_level`, if its deepest group would
+/// sit past [`MAX_GROUP_DEPTH`]: keepass-core can't save such a tree.
+fn refuse_past_max_depth(parent_level: usize, height: usize) -> Result<(), EngineError> {
+    if parent_level + height > MAX_GROUP_DEPTH as usize {
+        return Err(EngineError::GroupTooDeep {
+            max: MAX_GROUP_DEPTH,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn update_group(
@@ -2621,8 +2683,10 @@ pub(crate) fn move_group(
 
 /// Move group `uuid` under `new_parent_uuid`, at the end of its children,
 /// stamping the move. Refuses ([`EngineError::CycleDetected`]) a move under
-/// itself or a descendant, and any move of the root. The body shared by
-/// [`move_group`] and [`recycle_group`]; the caller owns the transaction.
+/// itself or a descendant, and any move of the root, and
+/// ([`EngineError::GroupTooDeep`]) a move that would nest the group's
+/// subtree past [`MAX_GROUP_DEPTH`]. The body shared by [`move_group`] and
+/// [`recycle_group`]; the caller owns the transaction.
 fn reparent_group(
     tx: &Connection,
     uuid: Uuid,
@@ -2657,29 +2721,12 @@ fn reparent_group(
     let from_parent = Uuid::parse_str(&previous_parent_str)
         .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
 
-    // Walk up from new_parent; if we hit `uuid`, it's a cycle. A group seen
-    // twice means the ancestors loop without reaching the root: the mirror's
-    // tree is already damaged, so refuse rather than walk for ever.
-    let mut cursor: Option<String> = Some(new_parent_str.clone());
-    let mut seen: HashSet<String> = HashSet::new();
-    while let Some(cur) = cursor {
-        if cur == uuid_str {
-            return Err(EngineError::CycleDetected);
-        }
-        if !seen.insert(cur.clone()) {
-            return Err(EngineError::Projection(ProjectionError::SchemaInvariant(
-                format!("group {cur} is in a parent loop unreachable from the root"),
-            )));
-        }
-        cursor = tx
-            .query_row(
-                "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
-                params![cur],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
+    // The new parent's ancestors holding `uuid` means a move under itself.
+    let new_parent_path = group_and_ancestors(tx, &new_parent_str)?;
+    if new_parent_path.contains(&uuid_str) {
+        return Err(EngineError::CycleDetected);
     }
+    refuse_past_max_depth(new_parent_path.len(), subtree_height(tx, &uuid_str)?)?;
 
     // Append at the end of the new parent's children. `MAX(sort_order)`
     // is NULL when the destination is empty; COALESCE-to-(-1) makes the
