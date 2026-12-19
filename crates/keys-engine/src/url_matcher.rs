@@ -103,12 +103,15 @@ pub fn domain_candidates(service_identifier: &str) -> Vec<String> {
 ///   and `shop.example.com.au` file under `example.com` and
 ///   `example.com.au`; a hosted tenant such as `blog.example.github.io`
 ///   under `example.github.io`, never the shared `github.io`);
-/// - an IP literal or a single-label host the list doesn't name
-///   (`192.168.1.1`, `localhost`, `nas`) → itself, since there is
-///   nothing coarser and no other site it could be confused with;
-/// - a public suffix the list names (`github.io`, `co.uk`, `com`) →
-///   `None`: a credential filed there would be offered to every site
-///   beneath it, so there is no safe domain to register;
+/// - an IP literal (`192.168.1.1`) → itself, since there is nothing
+///   coarser and no other site it could be confused with;
+/// - a host with no registrable domain → `None`: a public suffix
+///   (`github.io`, `co.uk`, `com`) or a single-label host (`localhost`,
+///   `nas`, `pg`). A domain registration covers every subdomain, so one
+///   filed there would be offered to every site beneath it, and the
+///   list can't tell an intranet name from a top-level domain it only
+///   names through wildcard rules (`*.pg`). A lookup still finds such
+///   an entry on its exact host;
 /// - a URL whose scheme is not `http`/`https` (`androidapp://…`,
 ///   `ftp://…`, `ssh://…`) → `None`: such an entry is offered on its own
 ///   scheme and host only, and a domain registration would offer it on
@@ -128,15 +131,7 @@ pub fn credential_domain(service_identifier: &str) -> Option<String> {
     }
     match site_host(&named.url, &named.scheme)? {
         Host::Ip(ip) => Some(ip),
-        Host::Domain(host) => {
-            if let Some(registrable) = registrable_domain(&host) {
-                Some(registrable)
-            } else if host.contains('.') || is_listed_suffix(&host) {
-                None
-            } else {
-                Some(host)
-            }
-        }
+        Host::Domain(host) => registrable_domain(&host),
     }
 }
 
@@ -258,15 +253,6 @@ fn site_name<'a>(host: &'a str, scheme: &Scheme) -> Option<&'a str> {
             && registrable_domain(host).is_some_and(|registrable| registrable != host)
     });
     Some(stripped.unwrap_or(host))
-}
-
-/// Whether `host` is itself a suffix the Public Suffix List names, as
-/// opposed to one only its default rule (`*`) makes a suffix, such as
-/// `nas` or `localhost`.
-fn is_listed_suffix(host: &str) -> bool {
-    psl::List
-        .suffix(host.as_bytes())
-        .is_some_and(|suffix| suffix.is_known() && suffix == host.as_bytes())
 }
 
 /// A service identifier or stored URL, parsed, with the kind of URL it
@@ -515,7 +501,6 @@ mod tests {
             "mybucket.s3.amazonaws.com",
             "forum.example.no",
             "192.168.1.1",
-            "localhost",
         ] {
             assert_eq!(
                 credential_domain(id),
@@ -541,10 +526,10 @@ mod tests {
         );
     }
 
-    /// IPs and single-label hosts are their own domain: there is no
-    /// coarser form, and nothing else they could be confused with.
+    /// IPs are their own domain: there is no coarser form, and nothing
+    /// else they could be confused with.
     #[test]
-    fn credential_domain_keeps_ips_and_single_labels_whole() {
+    fn credential_domain_keeps_ips_whole() {
         assert_eq!(
             credential_domain("https://192.168.1.1/admin").as_deref(),
             Some("192.168.1.1")
@@ -553,11 +538,6 @@ mod tests {
             credential_domain("https://[fe80::1]/").as_deref(),
             Some("fe80::1")
         );
-        assert_eq!(
-            credential_domain("localhost:8080").as_deref(),
-            Some("localhost")
-        );
-        assert_eq!(credential_domain("https://nas/").as_deref(), Some("nas"));
     }
 
     /// A multi-label public suffix has no registrable domain and would
@@ -663,13 +643,22 @@ mod tests {
         );
     }
 
-    /// A single label the list names is a public suffix like any other:
-    /// registering it would cover every site beneath it.
+    /// A single label has no registrable domain: a registration there
+    /// would cover every site beneath it, whether the list names it
+    /// (`com`), names it only through wildcard rules (`*.pg`), or not at
+    /// all (an intranet `nas`, which may yet become a top-level domain).
     #[test]
-    fn credential_domain_refuses_single_label_listed_suffixes() {
-        assert_eq!(credential_domain("https://com"), None);
-        assert_eq!(credential_domain("app"), None);
-        assert_eq!(credential_domain("localhost").as_deref(), Some("localhost"));
+    fn credential_domain_refuses_single_labels() {
+        for id in [
+            "https://com",
+            "app",
+            "http://pg/",
+            "np",
+            "localhost:8080",
+            "https://nas/",
+        ] {
+            assert_eq!(credential_domain(id), None, "{id}");
+        }
     }
 
     // ────────────────────────────────────────────────────────────

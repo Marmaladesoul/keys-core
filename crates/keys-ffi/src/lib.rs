@@ -252,9 +252,11 @@ pub fn url_domain_candidates(service_identifier: &str) -> Vec<String> {
 }
 
 /// The one domain a credential for `service_identifier` should be
-/// registered under — the registrable domain (eTLD+1), an IP literal or
-/// single-label host verbatim, or `None` when there is no host, the
-/// host is itself a multi-label public suffix (`github.io`), the URL's
+/// registered under — the registrable domain (eTLD+1) or an IP literal
+/// verbatim, or `None` when there is no host, the host has no
+/// registrable domain (a public suffix such as `github.io`, or a
+/// single-label host such as `localhost`, which the lookup still finds
+/// on its exact host), the URL's
 /// scheme is not `http`/`https` (`androidapp://…`, which `AutoFill`
 /// offers on its own scheme and host only), or a scheme-less string
 /// carries user-info (`mailto:help@example.com`). Always
