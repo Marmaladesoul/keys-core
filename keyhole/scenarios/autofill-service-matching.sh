@@ -20,7 +20,8 @@
 #      its package name spells, nor a web entry to an `androidapp://`
 #      identifier, and an opaque non-web host (`foo://1.1`) is no site
 #      an IP entry falls under. An app entry is found under its own
-#      scheme and host.
+#      scheme and host (`androidapp://<package>`, the identifier an
+#      Android client passes) and never by the bare package name.
 #   5. Same site means the same registrable domain: an S3 bucket's
 #      entry is not offered on `console.amazonaws.com`, and the tenant
 #      `www.github.io` keeps its `www.` (it is not `github.io`).
@@ -99,6 +100,8 @@ CASES=(
     "https://mybank.app/|"
     "https://com.squareup.cash/|"
     "androidapp://com.squareup.cash|CashApp"
+    "androidapp://com.mybank.app|BankApp"
+    "com.mybank.app|"
     "androidapp://login.paypal.com|"
     "foo://1.1|"
     "https://console.amazonaws.com|"
