@@ -856,6 +856,34 @@ fn a_replacement_signed_again_is_the_same_link() {
 }
 
 #[test]
+fn a_chain_that_comes_back_to_an_identity_key_is_refused() {
+    let a = account();
+    let recovery = a.keys.recovery_public_key();
+    let (after, by_code) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    // A link back to the bound identity key, signed by the one the code
+    // made: what a lost device holding that key could sign.
+    let back = replace_to(&after, &a.keys, ReplacementSigner::AccountKey(&after));
+    let honest = a
+        .record
+        .with_replacement(&by_code, &recovery)
+        .expect("vouched");
+    assert!(matches!(
+        honest.with_replacement(&back, &recovery),
+        Err(BackupKeyError::NotVouched)
+    ));
+    // Walking the code's one link twice would raise the generation to 2.
+    let replayed = BackupKeyRecord {
+        binding: a.record.binding.clone(),
+        chain: vec![by_code.clone(), back, by_code],
+    };
+    assert!(matches!(
+        replayed.chain(&recovery),
+        Err(BackupKeyError::NotVouched)
+    ));
+    assert!(!replayed.vouches_for(&a.keys));
+}
+
+#[test]
 fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_document() {
     let a = account();
     let recovery = a.keys.recovery_public_key();

@@ -14,8 +14,8 @@ use crate::fleet::{
 use crate::statement::DOC_ID_BYTES;
 use crate::{DeviceEnrolment, EnrolmentRequest};
 
-/// The stored forms' format version: 2, whose encryption keys are X-Wing
-/// seeds (version 1's were X25519 secrets).
+/// The stored forms' format version: 3, whose recovery keys are SLH-DSA
+/// (version 2's were Ed25519; version 1's encryption keys X25519 secrets).
 const STORED_FORMAT_VERSION: u8 = 3;
 
 /// A stored form of `kind` over `fields`, built by hand from the format.

@@ -38,7 +38,7 @@
 //!   `ek_T` is made fresh for the run (its decapsulation key is wiped once
 //!   the Share is decapsulated), so nothing about who is pairing travels
 //!   before the code is proved.
-//! - **ISK′** = `HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v2
+//! - **ISK′** = `HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v3
 //!   hybrid isk")`. Everything derived from the ISK (the confirmation key,
 //!   so both tags, and both directions' session keys) is derived from ISK′,
 //!   so it needs `ss` as well as `CPace`'s value. A recorder who later
@@ -124,10 +124,13 @@ use crate::wire::Reader;
 /// version outright, before reading the rest of it. There is no negotiation
 /// and no fallback: version 1, the exchange without X-Wing, is not read.
 /// The refusal goes one way only: a version-1 displaying side bounded an
-/// exchange message at 1,024 bytes, so a version-2 Hello is dropped by its
+/// exchange message at 1,024 bytes, so a later Hello is dropped by its
 /// transport unread, and the typing side's run times out instead of being
-/// refused as unsupported. Both ends need version 2.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// refused as unsupported. Version 2 carried an Ed25519 recovery key in a
+/// Person's key set, the same 32 bytes as version 3's SLH-DSA one, so the
+/// two are kept apart here rather than read as each other. Both ends need
+/// version 3.
+pub const PROTOCOL_VERSION: u8 = 3;
 /// Length of each side's sid contribution.
 pub const NONCE_BYTES: usize = 16;
 /// Length of a key-confirmation tag (HMAC-SHA-512).
@@ -174,7 +177,7 @@ const CPACE_MAC_LABEL: &[u8] = b"CPaceMac";
 /// HKDF's info for ISK′, the ISK with the X-Wing shared secret folded in.
 /// It names the protocol version, which a test holds to
 /// [`PROTOCOL_VERSION`]: a new version that changes the fold changes this.
-const HYBRID_ISK_LABEL: &[u8] = b"keys-pairing v2 hybrid isk";
+const HYBRID_ISK_LABEL: &[u8] = b"keys-pairing v3 hybrid isk";
 const SESSION_KEY_LABEL: &[u8] = b"keys-pairing session key";
 const DIRECTION_DISPLAY_TO_TYPE: &[u8] = b"display to type";
 const DIRECTION_TYPE_TO_DISPLAY: &[u8] = b"type to display";
@@ -601,7 +604,7 @@ impl DisplayingKeyExchange {
 
 type HmacSha512 = Hmac<Sha512>;
 
-/// ISK′: `HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v2 hybrid
+/// ISK′: `HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v3 hybrid
 /// isk")`, one 64-byte block. What the exchange derives from here on needs
 /// both `CPace`'s value and the X-Wing shared secret.
 fn hybrid_isk(isk: &Isk, shared: &[u8; KEM_SHARED_SECRET_BYTES]) -> Secret<ISK_BYTES> {
@@ -2157,61 +2160,61 @@ mod tests {
     const DEVICE_KNOWN_ANSWERS: &[(&str, &str)] = &[
         (
             "hello sha-256",
-            "f9f544c351ec4d2ea3e87321de29a35bc73fc666bbdee8326b159b8f663407a5",
+            "f1eda91cbc69ac05df609ac0048dca2a8dcd5f0868343c7dc5b031355e9644cf",
         ),
         (
             "share sha-256",
-            "8b0e0e9ee19aa1ddd19be4ba49476a1d9f66bb7621c4067c31ab67a09b9b0137",
+            "669534a4c8c7b1b07a17d806ed10d3643e3fe8404f7b52907489102c4f64f5e5",
         ),
         (
             "reply",
-            "03967e582af09aa87cc077e97302816b956d63b18123c33b0fe19b361a12ba8762dbb85f0a9ba608ab92276b1cf8d056bd36a4975a118689730404fbf49526eace36ac8ad2453e0213f7f3b7201fa1a9695b652b68c5f446ddbc09aaa9660301b2",
+            "03fa549a5f3a59936d7499352be15673808d6be6562f547a57c394caf6cf2aab4aef81f608994635907033d50014ef140a137966a0e8bbf6d729ebaf63a75869e355469d6bed9530f42d97de0d614180e44bf8998acce016d08bd6e1367afeb91a",
         ),
         (
             "confirm",
-            "0442f7bcca4f07b7ca02b77f59dc81faebfd241c111e5f9f6d70b5914db16c2dea50e7c7da52f583ccfa2917e6176308ffd4ac06b836c0cf422df9ba3ec7cf97d5",
+            "045d9ecef7f96b24a8ff5580ff09a8ad7d4aa0ffc01e251c04482d301b2658ed8fc28955bb6984c3cc88792851d62ec5616035b2ce706b447f32572b410fcce059",
         ),
         (
             "frame type to display",
-            "060000000000000000e494c903b4cb7c32957176d4470496279f2afb314573d8a3f648a14adb482ef98b091ce053",
+            "06000000000000000071cf3620835325e4f3edb7268f3a879b2ba3c06ca39377f5210d14c81588003398ae0d5872",
         ),
         (
             "frame display to type",
-            "06000000000000000041ca6183a86c88869abfd666a56d80e5ae634d4869cb2119228e3e2abc7dcbea71dd37d5c4075a93a4",
+            "0600000000000000005d0f9928407c92b627117a2773bae9867450b77e09c266aa6e6ec8fb86e7941aad1374ac67e86033a8",
         ),
     ];
     const PERSON_KNOWN_ANSWERS: &[(&str, &str)] = &[
         (
             "hello sha-256",
-            "1009afa9a3b55039395deee32c0bd1f198bd4c10fcc8fc3c63f404f31e7886fe",
+            "1931ae8e581c2d40f2a47fd6995e6c9cd163d02c2a3be83f870516cc0207b165",
         ),
         (
             "share sha-256",
-            "38824e92a72d024bec5b4b60d0bc43d11d3bdd67bb66449d2fcff732152f2d88",
+            "bcad29e78c5b21d8ad9ac88672aee85717b9848070fb3c217db40fec76eeb31a",
         ),
         (
             "reply",
-            "0344c856a4aa87a6b0f8c66856cf7fbf4835b41063b9b2f65ec19bfb61e9f255397af95a33de49a1c7fa82715cb31eb61a20172242feb98f674a4d3ac4e967f8fc00a064600a911dde171c68ec1a68be1a5c5ef5c0b8e08266c2a675f8a7663c72",
+            "03e623176da86581fa621489cec008c9478b491b3cc5492851585b0b66cd1c826043b30276516fc9dc837b55cc9991c6c2ab555102ee7dfba0e53f5e38c55ab4c7ee990688ebf477d7a6e9a9007d694d047bf99923ded2844f1d317e98bdbea3c9",
         ),
         (
             "confirm",
-            "04fa1fdabce21e89b9c12ec85f0b26c898a5fa765a3ee91dc5fbc8edb8a7a9bc5f981db279abfb4b92214b55037dc8b6cad915841ef7765311a7f8039678107465",
+            "046f9cced175561025aacb8a4ed96a71c06c0db42e4ff9e08ce6970b150b1ccc11a6b42a6afb5b186f502eb733079da362bfc9c121084b232033ed20720047e4f1",
         ),
         (
             "key set type to display sha-256",
-            "40b9b260dad0385b12011623869f0739e6dd41d9e7051ec420fda910139cacbd",
+            "0062f7c377dd17ff7502d85639831657ac89f62107c5d71f7ad84123f232d3ad",
         ),
         (
             "key set display to type sha-256",
-            "31dbbe9b9b44c4aca5461e5db9e3999b97473821aa2868dd5e99c4ad6a2a1128",
+            "fe618ef082b157ed8a4fd0be568ab44079cae160a62bb550629712a2b2773985",
         ),
         (
             "frame type to display",
-            "0600000000000000012696bb19caa3165b2cfa1b911c07ddee75c41b3e06559878b8c75f17405ed65c7c4a3d573a",
+            "060000000000000001e02db7da35dc23c4dfb87bc606c1876aecd18f7941ccb90ad5da3e37b62fa5ddc8eb330005",
         ),
         (
             "frame display to type",
-            "0600000000000000018b45f898690410015fbfe1bb43a14c01c42eb73dadc3ed11908f9c86bf71d09095c189156d9a46027a",
+            "060000000000000001fb3c50b8ebefd0e4791145cf5a79af197dc23b6df1bbd7cff904705812ec201d428d0064f158ee7898",
         ),
     ];
 

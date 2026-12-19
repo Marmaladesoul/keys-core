@@ -1,0 +1,13 @@
+(* Repeats: as built, but a chain may pass an identity key twice, as before
+   the no-repeat rule. For the broken-world witness that the rule is what
+   keeps a generation the code's own: forging a link back to the bound
+   identity key, the code's one link is walked twice. *)
+
+letfun kind = xwing.
+letfun suite = suite2.
+letfun recPub(k: sigkey) = rspk(k).
+letfun recSign(k: sigkey, m: bitstring) = rsign(k, m).
+letfun recVerify(p: spkey, m: bitstring, s: bitstring) = rverify(p, m, s).
+letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).
+(* Any identity key may come again. *)
+letfun fresh(a: spkey, b: spkey) = true.

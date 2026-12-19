@@ -108,10 +108,12 @@ const byKey: bitstring.
 fun replFields(bitstring, spkey, spkey): bitstring [data].
 fun link(bitstring, spkey, bitstring): bitstring [data].
 (* A record: the binding's fields and signature, then its chain: no link,
-   one, or two (enough for a lost device's link after the code's). *)
+   one, two (a lost device's link after the code's) or three (enough to
+   come back to an identity key and walk the code's link again). *)
 const nolinks: bitstring.
 fun one(bitstring): bitstring [data].
 fun two(bitstring, bitstring): bitstring [data].
+fun three(bitstring, bitstring, bitstring): bitstring [data].
 fun rec(bitstring, bitstring, bitstring): bitstring [data].
 
 (* ─── the classical break ─────────────────────────────────────────────── *)

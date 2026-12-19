@@ -13,7 +13,8 @@
 # only to a binding the recovery key signed; the recovery key is SLH-DSA).
 # The weakened ones: `nocheck` skips the device's binding check; `suite1` is
 # the deleted X25519-only suite; `edrecovery` has an Ed25519 recovery key,
-# as before it became hash-based.
+# as before it became hash-based; `repeats` lets a chain pass an identity
+# key twice.
 #
 # Each model runs one world, which its last line names: no break (secrecy,
 # authenticity), the classical break after everything (harvest), or the
@@ -43,6 +44,11 @@ broken        cloud current - true true true false false true true true true
 # The recovery key Ed25519 again: the break forges its bindings and links,
 # so 3 and 6 fall with 1 and 2.
 broken        cloud edrecovery - true true true false false false true true false
+
+# A chain may pass an identity key twice: the break forges a link back
+# to the bound identity key and the code's one link is walked again, so 6
+# falls (3 still holds: the binding is the code's).
+broken        cloud repeats - true true true false false true true true false
 
 # Suite 1 alone: the break after the fact gives the backup private key (the
 # third), and with it every file's vaults (the first). The code itself is

@@ -55,8 +55,9 @@ pub const PERSON_ID_BYTES: usize = 16;
 pub type PersonId = [u8; PERSON_ID_BYTES];
 
 /// The version of the fields the account identity key signs in a People
-/// record. Version 1 pinned an X25519 encryption key and isn't read.
-const ACCOUNT_FIELDS_VERSION: u8 = 2;
+/// record. Version 1 pinned an X25519 encryption key, version 2 an Ed25519
+/// recovery key (the same 32 bytes as the SLH-DSA one); neither is read.
+const ACCOUNT_FIELDS_VERSION: u8 = 3;
 const TIME_BYTES: usize = 8;
 /// An issued invite's flag: some endpoint has opened it.
 const OPENED: u8 = 1;

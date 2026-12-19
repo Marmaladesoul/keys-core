@@ -39,17 +39,29 @@ letfun step(rpk: spkey, cur: spkey, g: gen, lk: bitstring) =
     (if a = byKey then (if verify(cur, replFields(a, cur, nxt), s) = true then (nxt, g))).
 
 (* A record's chain from its binding: where it ends, and its generation.
-   Two links at most, as the honest records here have: enough for every
-   query, the highest of which asks about generation 2, two
-   recovery-signed links where the code made one. *)
+   No identity key may come twice (`fresh`, as the code refuses): every
+   replacement makes a fresh one. Three links at most, enough for a chain
+   that comes back to the bound identity key and walks the code's one
+   link again, to generation 2. *)
 letfun walk(rpk: spkey, id: spkey, g: gen, chain: bitstring) =
   if chain = nolinks then (id, g)
   else
-    (let one(l1) = chain in step(rpk, id, g, l1)
+    (let one(l1) = chain in
+       (let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
+        if fresh(w1, id) then (w1, g1))
      else
        (let two(l1, l2) = chain in
-        let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
-        step(rpk, w1, g1, l2))).
+          (let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
+           let (w2: spkey, g2: gen) = step(rpk, w1, g1, l2) in
+           if fresh(w1, id) && fresh(w2, id) && fresh(w2, w1) then (w2, g2))
+        else
+          (let three(l1, l2, l3) = chain in
+           let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
+           let (w2: spkey, g2: gen) = step(rpk, w1, g1, l2) in
+           let (w3: spkey, g3: gen) = step(rpk, w2, g2, l3) in
+           if fresh(w1, id) && fresh(w2, id) && fresh(w2, w1)
+              && fresh(w3, id) && fresh(w3, w1) && fresh(w3, w2)
+           then (w3, g3)))).
 
 (* A device writes a backup of `v` under record `r`, which vouches for its
    identity key `id`, to backup key `bpk`. *)

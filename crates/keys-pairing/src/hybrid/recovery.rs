@@ -105,7 +105,7 @@ impl std::fmt::Debug for RecoverySig {
 
 #[cfg(test)]
 mod tests {
-    use sha2::Sha256;
+    use sha2::{Digest as _, Sha256};
 
     use super::*;
     use crate::hybrid::test_support::{hex, on_platform_thread, records};
@@ -236,6 +236,36 @@ mod tests {
     const KNOWN_SEEDS: &str = "2d0ed628c1889e40e0db5a7d78ac6f8f8c8e190055132391870bc03ca1c98aaf\
                                9145f1b1ef659d7fb0d53925c2779526";
     const KNOWN_PUBLIC: &str = "9145f1b1ef659d7fb0d53925c2779526012fe341dbb1d97c6634826d7df6e17b";
+
+    /// The known secret's signature of a fixed message under a fixed
+    /// `opt_rand`, by SHA-256. The public key doesn't depend on SK.prf, so
+    /// only a signature pins where the derivation puts it. This
+    /// implementation's own output: it guards against drift.
+    #[test]
+    fn a_known_secret_signs_a_known_signature() {
+        on_platform_thread(|| {
+            let secret = RecoverySecret::from_bytes(&[
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
+            ]);
+            let key = RecoverySig::derive(&secret);
+            let signature = sign_with(&key.0, KNOWN_MESSAGE, CONTEXT, &KNOWN_OPT_RAND);
+            assert!(RecoverySig::verify(
+                &key.public_key(),
+                KNOWN_MESSAGE,
+                &signature
+            ));
+            assert_eq!(
+                Sha256::digest(signature).as_slice(),
+                hex(KNOWN_SIGNATURE_SHA256)
+            );
+        });
+    }
+
+    const KNOWN_MESSAGE: &[u8] = b"keys recovery known answer";
+    const KNOWN_OPT_RAND: [u8; N] = [0x5a; N];
+    const KNOWN_SIGNATURE_SHA256: &str =
+        "f0a74e70d70be75042fd889e5e6aad18b01a3a7481f3bd2bde7a68b614d9c719";
 
     #[test]
     fn a_signature_verifies_only_as_signed() {

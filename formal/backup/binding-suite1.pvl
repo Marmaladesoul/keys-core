@@ -7,3 +7,5 @@ letfun recPub(k: sigkey) = rspk(k).
 letfun recSign(k: sigkey, m: bitstring) = rsign(k, m).
 letfun recVerify(p: spkey, m: bitstring, s: bitstring) = rverify(p, m, s).
 letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).
+(* No identity key twice in a chain. *)
+letfun fresh(a: spkey, b: spkey) = if a = b then false else true.

@@ -91,7 +91,7 @@ fun encapsCt(bitstring, kcoins): bitstring.
 fun encapsSs(bitstring, kcoins): kss.
 fun rejectedSs(kemsk, bitstring): kss [private].
 
-(* ISK' = HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v2 hybrid
+(* ISK' = HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v3 hybrid
    isk"): everything the exchange derives (the tags and both session keys)
    is derived from ISK', so from both the CPace value and the KEM's. *)
 fun hybridIsk(isk, kss): isk.

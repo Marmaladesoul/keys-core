@@ -428,11 +428,14 @@ impl AccountReplacement {
         })
     }
 
-    /// Whether `other` is this replacement, whatever its signature's bytes:
-    /// the same everything its authority signs, under the same authority.
-    /// The recovery key signs hedged, so one replacement signed twice (a
-    /// Lost or Stolen run again after it stopped part way) has two
-    /// signatures; both are this replacement. A signature is only checked
+    /// Whether `other` is this replacement, whatever its authority's
+    /// signature's bytes: the same byte form with that signature left out,
+    /// under the same authority. The recovery key signs hedged, so one
+    /// replacement signed twice (a Lost or Stolen run again after it
+    /// stopped part way) has two signatures; both are this replacement. The
+    /// signatures it still compares (the remover's enrolment, the
+    /// successor's) are deterministic Ed25519; once they are hedged too,
+    /// this must compare only what each signs. A signature is only checked
     /// by [`Self::is_authorised`].
     #[must_use]
     pub fn is_same_as(&self, other: &Self) -> bool {

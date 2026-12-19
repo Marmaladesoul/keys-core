@@ -17,8 +17,8 @@
       account.
    6. No file reaches a generation the code didn't raise: the code made
       one recovery-signed link, so none is accepted at generation 2. Only
-      the recovery key raises a generation, so this rests on its signature
-      alone. *)
+      the recovery key raises a generation, and a chain may not pass an
+      identity key twice, so this rests on its signature and that rule. *)
 
 query r: spkey, r2: spkey, g: gen, w: spkey, w2: spkey, l: spkey, s: bitstring,
       k: kempk, v: bitstring, g2: gen, i: spkey;
