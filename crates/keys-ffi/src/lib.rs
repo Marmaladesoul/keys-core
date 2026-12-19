@@ -260,7 +260,11 @@ pub fn url_domain_candidates(service_identifier: &str) -> Vec<String> {
 /// carries user-info (`mailto:help@example.com`). Always
 /// equal to the last of [`url_domain_candidates`] when both are
 /// non-empty, so a lookup that walks the candidates reaches whatever a
-/// client registered here.
+/// client registered here. A domain registration is coarser than
+/// `search_by_service`: it covers every subdomain, including hosts the
+/// Public Suffix List puts under a further suffix beneath the domain
+/// (`li1.members.linode.com` beneath `linode.com`), which the lookup
+/// treats as other sites.
 #[uniffi::export]
 #[must_use]
 pub fn url_credential_domain(service_identifier: &str) -> Option<String> {

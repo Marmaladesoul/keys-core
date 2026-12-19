@@ -336,6 +336,8 @@ fn search_by_service_matches_scheme_kind_and_registrable_domain() {
     // An app entry is not offered on the web page its package reverses to.
     assert_eq!(titles("https://com.squareup.cash/"), none);
     assert_eq!(titles("androidapp://com.squareup.cash"), ["cash-app"]);
+    // A non-web host is exact: `www.` names another app.
+    assert_eq!(titles("androidapp://www.com.squareup.cash"), none);
     // A non-web identifier gets no web entry, and its opaque host is no
     // site an IP entry could fall under.
     assert_eq!(titles("androidapp://login.paypal.com"), none);

@@ -100,6 +100,7 @@ CASES=(
     "https://mybank.app/|"
     "https://com.squareup.cash/|"
     "androidapp://com.squareup.cash|CashApp"
+    "androidapp://www.com.squareup.cash|"
     "androidapp://com.mybank.app|BankApp"
     "com.mybank.app|"
     "androidapp://login.paypal.com|"

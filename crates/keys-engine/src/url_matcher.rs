@@ -43,8 +43,11 @@
 //!
 //! [`credential_domain`] is the registration-side twin of
 //! [`domain_candidates`]: the one domain a credential for the identifier
-//! should be filed under, so that a store keyed on it and a lookup that
-//! walks the candidates agree by construction. [`origin`] is the
+//! should be filed under, so that a lookup walking the candidates for any
+//! page on the site reaches it by construction. The converse doesn't
+//! hold: a domain registration covers every subdomain, which can include
+//! hosts the list puts under a further suffix (`*.members.linode.com`
+//! beneath `linode.com`) and that the lookup treats as other sites. [`origin`] is the
 //! save-side companion: the URL a credential saved from the identifier's
 //! page records, which keys on the same host.
 
@@ -63,7 +66,7 @@ pub fn domain_candidates(service_identifier: &str) -> Vec<String> {
     let Some(named) = parse_named(service_identifier) else {
         return Vec::new();
     };
-    let host = match site_host(&named.url) {
+    let host = match site_host(&named.url, &named.scheme) {
         None => return Vec::new(),
         Some(Host::Ip(ip)) => return vec![ip],
         Some(Host::Domain(host)) if named.scheme != Scheme::Web => return vec![host],
@@ -100,30 +103,35 @@ pub fn domain_candidates(service_identifier: &str) -> Vec<String> {
 ///   and `shop.example.com.au` file under `example.com` and
 ///   `example.com.au`; a hosted tenant such as `blog.example.github.io`
 ///   under `example.github.io`, never the shared `github.io`);
-/// - an IP literal or a single-label host (`192.168.1.1`, `localhost`,
-///   `nas`) → itself, since there is nothing coarser and no other site
-///   it could be confused with;
-/// - a multi-label public suffix (`github.io`, `co.uk`) → `None`: a
-///   credential filed there would be offered to every tenant beneath
-///   it, so there is no safe domain to register;
+/// - an IP literal or a single-label host the list doesn't name
+///   (`192.168.1.1`, `localhost`, `nas`) → itself, since there is
+///   nothing coarser and no other site it could be confused with;
+/// - a public suffix the list names (`github.io`, `co.uk`, `com`) →
+///   `None`: a credential filed there would be offered to every site
+///   beneath it, so there is no safe domain to register;
 /// - a URL whose scheme is not `http`/`https` (`androidapp://…`,
 ///   `ftp://…`, `ssh://…`) → `None`: such an entry is offered on its own
 ///   scheme and host only, and a domain registration would offer it on
 ///   the web site of that name and every subdomain;
 /// - anything with no derivable host, or a scheme-less string carrying
 ///   user-info (`mailto:help@example.com`) → `None`.
+///
+/// A domain registration is coarser than the lookup: it covers every
+/// subdomain, including hosts the list puts under a further suffix
+/// beneath the registrable domain (`li1.members.linode.com` beneath
+/// `linode.com`), which `search_by_service` treats as other sites.
 #[must_use]
 pub fn credential_domain(service_identifier: &str) -> Option<String> {
     let named = parse_named(service_identifier)?;
     if named.scheme != Scheme::Web {
         return None;
     }
-    match site_host(&named.url)? {
+    match site_host(&named.url, &named.scheme)? {
         Host::Ip(ip) => Some(ip),
         Host::Domain(host) => {
             if let Some(registrable) = registrable_domain(&host) {
                 Some(registrable)
-            } else if host.contains('.') {
+            } else if host.contains('.') || is_listed_suffix(&host) {
                 None
             } else {
                 Some(host)
@@ -153,7 +161,7 @@ pub fn credential_domain(service_identifier: &str) -> Option<String> {
 #[must_use]
 pub fn origin(service_identifier: &str) -> Option<String> {
     let named = parse_named(service_identifier)?;
-    site_host(&named.url)?;
+    site_host(&named.url, &named.scheme)?;
     let origin = named.url.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
@@ -208,7 +216,7 @@ pub(crate) fn stored_site(url_host: &str, url: &str) -> Option<Site> {
 
 fn site_of(named: &Named) -> Option<Site> {
     let scheme = named.scheme.clone();
-    Some(match site_host(&named.url)? {
+    Some(match site_host(&named.url, &named.scheme)? {
         Host::Ip(_) => Site {
             host: named.url.host_str()?.to_owned(),
             registrable: None,
@@ -229,20 +237,36 @@ fn site_of(named: &Named) -> Option<Site> {
     })
 }
 
-/// The site spelling of an already-parsed, lower-cased domain host:
-/// a leading `www.` stripped where it is a subdomain label, kept where
-/// it is the registrable label itself (`www.github.io` is one tenant of
-/// `github.io`, not GitHub's own site). `None` when a label is empty
-/// (`example..com`, a trailing dot, a bare `www.`): none of those names
-/// a site, and a public-suffix lookup on them yields `.com` or ``.
-fn site_name(host: &str) -> Option<&str> {
+/// The site spelling of an already-parsed, lower-cased domain host.
+/// `None` when a label is empty (`example..com`, a trailing dot, a bare
+/// `www.`): none of those names a site, and a public-suffix lookup on
+/// them yields `.com` or ``.
+///
+/// A web host drops a leading `www.` only where it is a subdomain label
+/// of a registrable domain (`www.example.com` is `example.com`). Where
+/// `www.X` is itself the registrable domain (`www.github.io`,
+/// `www.co.uk`, `www.ck`, `www.nas`) or a public suffix
+/// (`www.kawasaki.jp`), `www` is part of the site's own name. A non-web
+/// host is taken as written: `androidapp://www.example.app` names a
+/// different app from `androidapp://example.app`.
+fn site_name<'a>(host: &'a str, scheme: &Scheme) -> Option<&'a str> {
     if host.is_empty() || host.split('.').any(str::is_empty) {
         return None;
     }
-    match host.strip_prefix("www.") {
-        Some(rest) if registrable_domain(host).as_deref() != Some(host) => Some(rest),
-        _ => Some(host),
-    }
+    let stripped = host.strip_prefix("www.").filter(|_| {
+        *scheme == Scheme::Web
+            && registrable_domain(host).is_some_and(|registrable| registrable != host)
+    });
+    Some(stripped.unwrap_or(host))
+}
+
+/// Whether `host` is itself a suffix the Public Suffix List names, as
+/// opposed to one only its default rule (`*`) makes a suffix, such as
+/// `nas` or `localhost`.
+fn is_listed_suffix(host: &str) -> bool {
+    psl::List
+        .suffix(host.as_bytes())
+        .is_some_and(|suffix| suffix.is_known() && suffix == host.as_bytes())
 }
 
 /// A service identifier or stored URL, parsed, with the kind of URL it
@@ -285,7 +309,7 @@ enum Host {
 /// The site host of a parsed identifier: lower-cased, `www.` stripped
 /// as [`site_name`] does, IP literals kept whole; `None` when it names
 /// no site.
-fn site_host(parsed: &Url) -> Option<Host> {
+fn site_host(parsed: &Url, scheme: &Scheme) -> Option<Host> {
     let host = match parsed.host()? {
         url::Host::Ipv4(ip) => return Some(Host::Ip(ip.to_string())),
         url::Host::Ipv6(ip) => return Some(Host::Ip(ip.to_string())),
@@ -296,7 +320,7 @@ fn site_host(parsed: &Url) -> Option<Host> {
         }
         url::Host::Domain(domain) => domain.to_lowercase(),
     };
-    site_name(&host).map(|host| Host::Domain(host.to_owned()))
+    site_name(&host, scheme).map(|host| Host::Domain(host.to_owned()))
 }
 
 /// Parse a service identifier as a URL, reading a bare host
@@ -603,6 +627,40 @@ mod tests {
             domain_candidates("www.alice.github.io"),
             vec!["alice.github.io"]
         );
+    }
+
+    /// `www.` is stripped only as a subdomain label of a registrable
+    /// domain; where `www.X` is itself registrable or a public suffix it
+    /// is part of the name, so no suffix or TLD absorbs a `www.` site.
+    #[test]
+    fn www_is_stripped_only_as_a_subdomain_label() {
+        assert_eq!(domain_candidates("www.nas"), vec!["www.nas"]);
+        assert_eq!(domain_candidates("http://www.localhost/"), vec!["www.localhost"]);
+        assert_eq!(domain_candidates("www.com"), vec!["www.com"]);
+        assert_eq!(domain_candidates("www.kawasaki.jp"), vec!["www.kawasaki.jp"]);
+        assert_eq!(credential_domain("https://www.kawasaki.jp"), None);
+        assert_eq!(credential_domain("www.nas").as_deref(), Some("www.nas"));
+        // An exception rule (`!www.ck` under `*.ck`) makes `www.ck` a
+        // registrable domain, never the bare suffix `ck`.
+        assert_eq!(credential_domain("https://www.ck").as_deref(), Some("www.ck"));
+    }
+
+    /// A non-web host is its app's exact name: `www.` is not dropped.
+    #[test]
+    fn non_web_hosts_keep_www() {
+        assert_eq!(
+            domain_candidates("androidapp://www.example.app"),
+            vec!["www.example.app"]
+        );
+    }
+
+    /// A single label the list names is a public suffix like any other:
+    /// registering it would cover every site beneath it.
+    #[test]
+    fn credential_domain_refuses_single_label_listed_suffixes() {
+        assert_eq!(credential_domain("https://com"), None);
+        assert_eq!(credential_domain("app"), None);
+        assert_eq!(credential_domain("localhost").as_deref(), Some("localhost"));
     }
 
     // ────────────────────────────────────────────────────────────
