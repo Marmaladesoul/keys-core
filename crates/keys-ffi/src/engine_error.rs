@@ -270,6 +270,16 @@ pub enum EngineError {
         /// The deepest level a group may sit at.
         max: u32,
     },
+
+    /// A group delete (`Engine::discard_group`) found the Recycle Bin inside
+    /// the group: deleting it would delete the bin and everything in it.
+    /// Nothing was written. Last in the enum so no earlier variant's wire
+    /// index moves.
+    ///
+    /// Contract: tell the user the group holds the Recycle Bin, and that the
+    /// bin must be moved out of it before the group can be deleted.
+    #[error("the group holds the Recycle Bin; move the bin out of it before deleting the group")]
+    RecycleBinInsideGroup,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -315,6 +325,7 @@ impl From<keys_engine::EngineError> for EngineError {
             E::ReservedFieldName { name } => Self::ReservedFieldName { name },
             E::MirrorNeedsRebuild => Self::MirrorNeedsRebuild,
             E::GroupTooDeep { max } => Self::GroupTooDeep { max },
+            E::RecycleBinInsideGroup => Self::RecycleBinInsideGroup,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

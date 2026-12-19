@@ -6,8 +6,9 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, EntrySave, EntryUpdate, GroupUpdate, IconRef, KeyProvider, KeyProviderError,
-    NewCustomField, NewEntryFields, NewGroupFields, Pagination,
+    DbKey, Engine, EntrySave, EntryUpdate, GroupDiscardPlan, GroupEntriesFate, GroupUpdate,
+    IconRef, KeyProvider, KeyProviderError, NewCustomField, NewEntryFields, NewGroupFields,
+    Pagination,
 };
 use rusqlite::{Connection, params};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -398,6 +399,70 @@ fn recycle_entry_enabled_without_bin_lazy_creates_and_recycles() {
         engine.recycle_bin_uuid().unwrap().is_some(),
         "a recycle bin group was created on first recycle"
     );
+}
+
+#[test]
+fn discard_group_enabled_without_bin_mints_the_bin_and_recycles() {
+    // Bin enabled but no bin group: the group delete mints the bin, as the
+    // first recycle would, and the entries land in it, not deleted.
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine
+        .set_recycle_bin(true, None)
+        .expect("enable bin without choosing a group");
+    let group = engine
+        .create_group(
+            root,
+            NewGroupFields {
+                name: "G".into(),
+                notes: String::new(),
+                icon: IconRef::Builtin(0),
+            },
+        )
+        .expect("group");
+    let entry = engine
+        .create_entry(group, new_entry("x", "p"))
+        .expect("create");
+    let expected = GroupDiscardPlan {
+        entry_count: 1,
+        subgroup_count: 0,
+        entries: GroupEntriesFate::MovedToRecycleBin,
+    };
+    assert_eq!(engine.discard_group_plan(group).expect("plan"), expected);
+    assert!(
+        engine.recycle_bin_uuid().unwrap().is_none(),
+        "the plan minted no bin"
+    );
+
+    assert_eq!(engine.discard_group(group).expect("discard"), expected);
+    let bin = engine
+        .recycle_bin_uuid()
+        .unwrap()
+        .expect("a bin was minted");
+    let full = engine
+        .entry(entry)
+        .unwrap()
+        .expect("entry kept, in the bin");
+    assert!(full.is_recycled);
+    assert_eq!(full.group_uuid.to_string(), bin);
+}
+
+#[test]
+fn discard_group_with_no_entries_mints_no_bin() {
+    // Nothing to recycle, so nothing to put a bin in.
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let group = engine
+        .create_group(
+            root,
+            NewGroupFields {
+                name: "Empty".into(),
+                notes: String::new(),
+                icon: IconRef::Builtin(0),
+            },
+        )
+        .expect("group");
+    engine.discard_group(group).expect("discard");
+    assert!(engine.recycle_bin_uuid().unwrap().is_none());
 }
 
 // ── entry_count_excluding_recycle_bin (the "live" tile / All-Items count) ──

@@ -64,10 +64,10 @@ use crate::engine_observer::{BridgeObserver, VaultDataChangeObserver};
 use crate::engine_portable::EnginePortableEntry;
 use crate::engine_types::{
     AttachmentBlobStats, ConflictPayloadFfi, EngineDatabaseMetadata, EngineEntrySummary, EntryFull,
-    EntrySave, EntryUpdate, GroupNode, GroupUpdate, HistoricEntry, IconRef, KdbxStateSignatureFfi,
-    NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi, PersistenceStateFfi, Predicate,
-    RecycleBinFilter, SearchScope, SmartFolder, SyncWithDiskFfi, TagUsageCount, VaultState,
-    parse_uuid,
+    EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode, GroupUpdate, HistoricEntry, IconRef,
+    KdbxStateSignatureFfi, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
+    PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope, SmartFolder, SyncWithDiskFfi,
+    TagUsageCount, VaultState, parse_uuid,
 };
 use crate::kdf::{KdfSettings, KdfSummary};
 use crate::keyfile::KeyfileBytes;
@@ -989,6 +989,26 @@ impl Engine {
     pub fn delete_group(&self, uuid: String) -> Result<(), EngineError> {
         let u = parse_uuid(&uuid, "group")?;
         self.with_engine_mut(|e| Ok(e.delete_group(u)?))
+    }
+
+    /// What `discard_group` would do to the group, without doing it: how
+    /// many entries and subgroups go, and whether the entries go to the
+    /// Recycle Bin or are deleted permanently. For the delete's
+    /// confirmation. Fails as `discard_group` would.
+    pub fn discard_group_plan(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
+        let u = parse_uuid(&uuid, "group")?;
+        self.with_engine(|e| Ok(e.discard_group_plan(u)?.into()))
+    }
+
+    /// The user's delete of a group, in one step: the entries under it go
+    /// to the Recycle Bin (or, with no bin, or for a group already in the
+    /// bin, are deleted permanently), then the group and its subgroups are
+    /// deleted. All or nothing. Returns what it did. Refuses with
+    /// `RecycleBinInsideGroup` when the Recycle Bin is inside the group, and
+    /// `CycleDetected` for the root, writing nothing.
+    pub fn discard_group(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
+        let u = parse_uuid(&uuid, "group")?;
+        self.with_engine_mut(|e| Ok(e.discard_group(u)?.into()))
     }
 
     pub fn move_group(&self, uuid: String, new_parent_uuid: String) -> Result<(), EngineError> {

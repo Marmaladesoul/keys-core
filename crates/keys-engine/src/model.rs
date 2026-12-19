@@ -294,6 +294,32 @@ pub struct EntryFull {
     pub custom_data: Vec<CustomDataItemRef>,
 }
 
+/// What a user's delete of a group does to the entries under it (see
+/// [`crate::Engine::discard_group`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupEntriesFate {
+    /// Each entry moves to the Recycle Bin, as `recycle_entry` would move
+    /// it, and can be restored from there.
+    MovedToRecycleBin,
+    /// The entries are deleted permanently with the group: the vault has no
+    /// Recycle Bin and keeps none, or the group is already inside the bin.
+    DeletedPermanently,
+}
+
+/// What [`crate::Engine::discard_group`] will do (from
+/// [`crate::Engine::discard_group_plan`]) or did: enough for a client to word
+/// the confirmation without its own copy of the recycle rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDiscardPlan {
+    /// Entries in the group and every group under it.
+    pub entry_count: u64,
+    /// Groups under the group, at every level (the group itself not
+    /// counted). All of them are deleted with it.
+    pub subgroup_count: u64,
+    /// What happens to those entries.
+    pub entries: GroupEntriesFate,
+}
+
 /// Flat group-tree node. Tree shape is reconstructed by callers from
 /// `parent_uuid` references.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

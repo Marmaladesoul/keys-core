@@ -362,6 +362,13 @@ pub enum EngineError {
         /// The refused field name.
         name: String,
     },
+
+    /// A user's group delete ([`crate::Engine::discard_group`]) found the
+    /// Recycle Bin inside the group: deleting the group would delete the bin
+    /// and everything in it, including the entries the delete would have put
+    /// there. Nothing was written.
+    #[error("the group holds the Recycle Bin; move the bin out of it before deleting the group")]
+    RecycleBinInsideGroup,
 }
 
 /// True when a `keepass-core` unlock failed because the composite key

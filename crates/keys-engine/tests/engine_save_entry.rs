@@ -703,3 +703,49 @@ fn save_entry_unknown_entry_returns_not_found() {
         "expected NotFound for entry, got {msg}"
     );
 }
+
+// ─────────────────────── one kind per field name ───────────────────────
+
+/// A field is plain or protected, never both: a create or save whose list
+/// names a field twice, once of each kind, leaves ONE field of that name,
+/// the later one in the list.
+#[test]
+fn a_field_named_twice_in_a_list_keeps_the_later_one_only() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    let mut fields = new_entry_with_custom_fields("twice", 0);
+    fields.custom_fields = vec![protected("Pin", "1111"), plain("Pin", "2222")];
+    let entry = engine.create_entry(root, fields).expect("create");
+    let full = engine.entry(entry).expect("entry").expect("some");
+    assert_eq!(full.custom_fields.len(), 1, "{:?}", full.custom_fields);
+    assert!(!full.custom_fields[0].is_protected);
+    assert_eq!(
+        engine
+            .non_protected_custom_field(entry, "Pin")
+            .expect("read")
+            .as_deref(),
+        Some("2222")
+    );
+
+    let save = EntrySave {
+        title: "twice".into(),
+        username: "alice".into(),
+        url: String::new(),
+        notes: String::new(),
+        password: SecretString::from("pw"),
+        icon: IconRef::Builtin(0),
+        expires_at: None,
+        custom_fields: vec![plain("Pin", "3333"), protected("Pin", "4444")],
+        tags: Vec::new(),
+    };
+    engine.save_entry(entry, save).expect("save");
+    let full = engine.entry(entry).expect("entry").expect("some");
+    assert_eq!(full.custom_fields.len(), 1, "{:?}", full.custom_fields);
+    assert!(full.custom_fields[0].is_protected);
+    assert_eq!(
+        engine
+            .reveal_custom_field(entry, "Pin")
+            .expect("reveal")
+            .expose_secret(),
+        "4444"
+    );
+}

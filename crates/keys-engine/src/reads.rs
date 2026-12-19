@@ -1168,7 +1168,7 @@ fn load_custom_fields_for(
          UNION ALL \
          SELECT field_name, 0 AS is_protected FROM entry_custom_field \
          WHERE entry_uuid = ?1 \
-         ORDER BY field_name",
+         ORDER BY field_name, is_protected",
     )?;
     let rows = stmt
         .query_map(params![entry_uuid], |r| {
