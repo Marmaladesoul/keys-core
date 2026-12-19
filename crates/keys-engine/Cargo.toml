@@ -25,8 +25,8 @@ blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 getrandom = { version = "0.2", features = ["std"] }
 hmac = { version = "0.13", features = ["zeroize"] }
-keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core" }
-keepass-merge = { git = "https://github.com/Marmaladesoul/keepass-core" }
+keepass-core = { workspace = true }
+keepass-merge = { workspace = true }
 notify = "6"
 psl = "2"
 rand = "0.8"

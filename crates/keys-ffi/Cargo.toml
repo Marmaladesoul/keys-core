@@ -26,10 +26,9 @@ pairing-test-transport = ["keys-iroh-sync/test-hooks"]
 mirror-test-hooks = ["keys-engine/test-hooks"]
 
 [dependencies]
-# Git deps on the public keepass-core repo so a clean clone builds without a
-# side-by-side checkout. Flip to crates.io version deps once keepass-core ships there.
-keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core" }
-keepass-merge = { git = "https://github.com/Marmaladesoul/keepass-core" }
+# Git deps on the public keepass-core repo, pinned in the workspace manifest.
+keepass-core = { workspace = true }
+keepass-merge = { workspace = true }
 keys-engine = { path = "../keys-engine" }
 # Account identity (the recovery code, device enrolment), in `account.rs`.
 keys-account = { path = "../keys-account" }

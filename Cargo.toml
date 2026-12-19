@@ -15,6 +15,15 @@ members = [
 # one bindgen reads both, so every crate takes uniffi from here.
 [workspace.dependencies]
 uniffi = "0.29"
+# keepass-core and keepass-merge come from the public keepass-core repo as git
+# dependencies (until they publish to crates.io), pinned here by full rev so a
+# bump changes this reviewed file, not just a hash in Cargo.lock. cargo alone
+# would build a locked commit that differs from the rev; the keepass-pin gate
+# (scripts/gates.sh) checks the lockfiles lock exactly this rev and that it is
+# on keepass-core's main. To bump: put the new main commit in both revs, then
+#   cargo update -p keepass-core -p keepass-merge
+keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "f325082226e0df98cbd8d722c666b1c890d05556" }
+keepass-merge = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "f325082226e0df98cbd8d722c666b1c890d05556" }
 
 [workspace.package]
 version = "0.0.0"

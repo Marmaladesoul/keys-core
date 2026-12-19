@@ -24,9 +24,8 @@ keys-ffi = { path = "../crates/keys-ffi", features = ["pairing-test-clock", "pai
 
 # Only for the adversarial `forge-kdf` and `forge-tree` verbs, which edit a KDBX header's
 # bytes directly — a hostile file, not a client capability, so it can't go
-# through the seam. Same git source as keys-engine's, so it resolves to the
-# same locked revision.
-keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core" }
+# through the seam. The workspace's pinned revision, the one keys-engine uses.
+keepass-core = { workspace = true }
 # `forge-tree` edits a vault's group ids and stamps; the same versions
 # keys-engine already locks.
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

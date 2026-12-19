@@ -157,4 +157,6 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # keepass-core / keepass-merge are consumed as git deps on the public repo
 # until they publish to crates.io. Everything else must come from crates.io.
+# This allows the URL only; the keepass-pin gate in scripts/gates.sh checks
+# the locked commit is on keepass-core's main.
 allow-git = ["https://github.com/Marmaladesoul/keepass-core"]
