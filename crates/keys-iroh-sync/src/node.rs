@@ -173,9 +173,9 @@ const REDIAL_BACKOFF: [Duration; 3] = [
 const REDIAL_STEADY_INTERVAL: Duration = Duration::from_mins(5);
 
 /// How long a peer may go on answering rounds we dial by saying it isn't
-/// syncing the doc, from its first such answer since a round with it last
-/// succeeded, before [`watch_redial`] stops re-dialling it (see
-/// [`RedialSet::record_round`]).
+/// syncing the doc, from the first answer of an unbroken run of them (no
+/// round with it succeeding or failing to reach it meanwhile), before
+/// [`watch_redial`] stops re-dialling it (see [`RedialSet::record_round`]).
 ///
 /// Such a peer left or dropped the doc, which it doesn't announce, so
 /// without a limit it is re-dialled every [`REDIAL_STEADY_INTERVAL`] for as
@@ -404,8 +404,8 @@ impl JoinedDoc {
 ///
 /// A peer that is reached but answers that it isn't syncing the doc (it
 /// left or dropped it, which it doesn't announce) is forgotten the same
-/// way, with one log line, once it has answered so for
-/// [`NOT_HOSTED_GIVE_UP_AFTER`] since a round with it last succeeded. It
+/// way, with one log line, once it has answered so without a break for
+/// [`NOT_HOSTED_GIVE_UP_AFTER`]. It
 /// is reached again once it syncs the doc again, because a round with it
 /// that succeeds un-forgets it, and such a round comes without this watch:
 /// iroh-docs runs one with each new gossip neighbour in the doc, the
@@ -634,8 +634,10 @@ impl RedialSet {
     /// forgotten. If the peer answered, at `now`, that it isn't syncing the
     /// doc, and it first answered so [`NOT_HOSTED_GIVE_UP_AFTER`] or more
     /// before, with no round with it succeeding since, it is forgotten
-    /// instead, as by [`IrohNode::forget_peer`]. Failures to reach it
-    /// neither start that clock nor stop it.
+    /// instead, as by [`IrohNode::forget_peer`]. A failure to reach it
+    /// stops that clock, so only a continuous stretch of refusals counts:
+    /// a peer back from days away that refuses once while it resumes isn't
+    /// given up on.
     fn record_round(
         &mut self,
         peer: PublicKey,
@@ -651,6 +653,9 @@ impl RedialSet {
         }
         if matches!(origin, Origin::Accept) || self.forgotten.contains(&peer) {
             return RoundEffect::NothingOwed;
+        }
+        if outcome == RoundOutcome::Failed {
+            self.refusing_since.remove(&peer);
         }
         if outcome == RoundOutcome::NotHosted {
             let since = *self.refusing_since.entry(peer).or_insert(now);
@@ -1996,7 +2001,10 @@ impl IrohNode {
                 Ok((id.to_string(), events))
             }
             Err(e) if held => {
-                release_failed_attempt(&doc, was_joined).await;
+                // Read again: the doc may have been resumed while this join
+                // waited, and a resume relies on it syncing.
+                let joined_now = self.joined.lock().await.contains_key(&namespace);
+                release_failed_attempt(&doc, joined_now).await;
                 Err(e)
             }
             Err(e) => {
@@ -2675,10 +2683,10 @@ mod tests {
 
     /// However many refusals come at once (a burst of writes each dials),
     /// none gives up on the peer: only time since the first does. Failing
-    /// to reach the peer neither starts nor stops that clock, and a
-    /// refusal of a round the peer dialled doesn't start it.
+    /// to reach the peer stops that clock, and a refusal of a round the
+    /// peer dialled doesn't start it.
     #[test]
-    fn only_time_refusing_rounds_we_dialled_gives_up_on_a_peer() {
+    fn only_a_stretch_of_refusals_gives_up_on_a_peer() {
         let mut peers = RedialSet::default();
         let gone = peer();
         let first = tokio::time::Instant::now();
@@ -2690,12 +2698,20 @@ mod tests {
         }
         let later = first + NOT_HOSTED_GIVE_UP_AFTER;
         assert_eq!(
-            peers.record_round(gone, &DIALLED, RoundOutcome::Failed, later),
+            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted, later),
+            RoundEffect::GaveUp
+        );
+
+        let back = peer();
+        peers.record_round(back, &DIALLED, RoundOutcome::NotHosted, first);
+        assert_eq!(
+            peers.record_round(back, &DIALLED, RoundOutcome::Failed, first),
             RoundEffect::Owed
         );
         assert_eq!(
-            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted, later),
-            RoundEffect::GaveUp
+            peers.record_round(back, &DIALLED, RoundOutcome::NotHosted, later),
+            RoundEffect::Owed,
+            "a stretch away starts the clock again"
         );
 
         let other = peer();
