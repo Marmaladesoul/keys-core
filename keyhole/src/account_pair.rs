@@ -797,13 +797,17 @@ pub(crate) async fn hand_over(
         stream.send(session.send_opening()?).await?;
         println!("{who}: sent opening");
     }
-    let new_device = session.open_device_keys(peer, stream.receive(WAIT_MS).await?)?;
+    // Waited for as long as a client waits: a fresh device makes its keys
+    // (and stores them) before it sends them, which a slow device may not
+    // manage within the loopback WAIT_MS.
+    let wait = pairing_policy().run_timeout_ms;
+    let new_device = session.open_device_keys(peer, stream.receive(wait).await?)?;
     println!("{who}: opened device-keys");
     let sent = session.send_bundle(account, fleet_key, ticket, backup_key, new_device)?;
     stream.send(sent.frame).await?;
     // The session's last frame from this side: finished, so it arrives
     // whatever is closed next.
-    stream.finish(WAIT_MS).await?;
+    stream.finish(wait).await?;
     println!("{who}: sent bundle");
     Ok(sent.enrolment)
 }
