@@ -84,9 +84,10 @@ run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
 
 # The account won't sign for keys that can't be used. A device whose vault
-# key is its relay key would merge two protection classes into one:
+# key is its relay key would merge two protection classes into one (the
+# stored form's version and kind header kept, the key swapped):
 rm -rf "$WORK/merged" && cp -R "$WORK/new" "$WORK/merged"
-{ printf '\002V'; tail -c 32 "$WORK/new/device-sync.keys"; } >"$WORK/merged/device-vault.keys"
+{ head -c 2 "$WORK/new/device-vault.keys"; tail -c 32 "$WORK/new/device-sync.keys"; } >"$WORK/merged/device-vault.keys"
 run account-enrol "$WORK/account" --device "$WORK/merged" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/merged-enrolment"
 expect "refused: enrolment enrolment-unusable-key"
