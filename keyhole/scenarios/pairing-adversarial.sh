@@ -84,8 +84,10 @@ expect "session: display-sends-first refused"
 refute "display: verified"
 expect "result: not-verified"
 
-# 7. A version-1 Hello, and a version-2 one (whose Person key set carried
-#    an Ed25519 recovery key), before the genuine one.
+# 7. A version-1 Hello, and a version-2 one, before the genuine one. The
+#    version byte is refused before the kind is read, so a device Hello
+#    shows it here; version 2's Person key set carried an Ed25519 recovery
+#    key, and keys-pairing's unit tests refuse a version-2 Person Hello.
 sim --attack unusable-hello
 expect "display: unusable-hello no-run reason=unsupported"
 expect "display: unusable-hello-v2 no-run reason=unsupported"

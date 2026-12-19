@@ -1142,6 +1142,20 @@ enum Command {
         #[arg(long = "vault")]
         vaults: Vec<backup::VaultArg>,
     },
+    /// Write to `out` a backup by the device stored in `dir` whose record's
+    /// chain walks the code's one link twice: the code's link (signed with
+    /// the code typed into `code_file`), a link back signed by the new
+    /// identity key, the code's link again. A hostile file, around the
+    /// seam. Prints as `backup-write`.
+    BackupReplayChain {
+        dir: PathBuf,
+        code_file: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value = "keyhole")]
+        device_name: String,
+        #[arg(long = "vault")]
+        vaults: Vec<backup::VaultArg>,
+    },
     /// Open the backup `file` with the recovery code typed into `code_file`
     /// and write its vaults (each `.kdbx`, `.keyfile` and `.password`) and
     /// its account section's fleet key and document into `out_dir`, which
@@ -1777,6 +1791,13 @@ async fn main() -> Result<()> {
             device_name,
             vaults,
         } => return backup::pad_chain(dir, out, *links, device_name, vaults),
+        Command::BackupReplayChain {
+            dir,
+            code_file,
+            out,
+            device_name,
+            vaults,
+        } => return backup::replay_chain(dir, code_file, out, device_name, vaults),
         Command::BackupRestore {
             file,
             code_file,
@@ -2712,6 +2733,7 @@ async fn main() -> Result<()> {
         | Command::BackupWrite { .. }
         | Command::BackupForgeWriter { .. }
         | Command::BackupPadChain { .. }
+        | Command::BackupReplayChain { .. }
         | Command::BackupRestore { .. }
         | Command::BackupChoose { .. }
         | Command::AccountDeviceKeygen { .. }

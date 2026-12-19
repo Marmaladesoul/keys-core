@@ -106,6 +106,10 @@ const SUITE_1_FORMAT_VERSION: u16 = 1;
 /// recovery key signed with Ed25519; neither is read, and a later build's
 /// file reads as newer.
 pub const PAYLOAD_VERSION: u16 = 3;
+/// The payload whose record's binding the recovery key signed with
+/// Ed25519. Refused as a suite this build doesn't know, as suite 1 is: no
+/// reader is kept, but it isn't damage.
+const ED25519_RECOVERY_PAYLOAD_VERSION: u16 = 2;
 /// The plaintext in each chunk but the last. Each chunk is sealed and opened
 /// on its own; slice 1 still holds the whole payload and file in memory on
 /// both sides, so streaming is for the client slices to add.
@@ -267,6 +271,7 @@ impl BackupKeyRecord {
         replacement: &AccountReplacement,
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
     ) -> Result<Self, BackupKeyError> {
+        self.chain(recovery)?;
         if self.chain.len() >= MAX_CHAIN_LINKS {
             return Err(BackupKeyError::ChainTooLong);
         }
@@ -854,7 +859,8 @@ fn decode_payload(
     match u16::from_be_bytes(reader.array().map_err(malformed)?) {
         PAYLOAD_VERSION => {}
         newer if newer > PAYLOAD_VERSION => return Err(OpenError::NewerFormat),
-        // No format-2 file was written with an older payload.
+        ED25519_RECOVERY_PAYLOAD_VERSION => return Err(OpenError::UnknownSuite),
+        // No format-2 file was written with payload 1.
         _ => return Err(OpenError::Malformed),
     }
     let written_at = u64::from_be_bytes(reader.array().map_err(malformed)?);

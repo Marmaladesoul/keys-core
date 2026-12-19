@@ -182,6 +182,16 @@ run backup-restore "$FORGED" "$CODE" "$WORK/r-forged"
 expect "refused: backup writer-not-vouched"
 [ ! -e "$WORK/r-forged" ] || { echo "FAIL: a forged backup wrote something"; exit 1; }
 
+# A chain that walks the code's one link twice (the code's link, a link
+# back signed by the new identity key, the code's link again) would count
+# it twice; a chain may not pass an identity key twice, so it's refused.
+run backup-replay-chain "$DEV" "$CODE" "$WORK/replayed" --device-name MacBook \
+    --vault "$(original personal)"
+expect "backup: written"
+run backup-restore "$WORK/replayed" "$CODE" "$WORK/r-replayed"
+expect "refused: backup writer-not-vouched"
+[ ! -e "$WORK/r-replayed" ] || { echo "FAIL: a replayed chain wrote something"; exit 1; }
+
 # ── damage ───────────────────────────────────────────────────────────────────
 SIZE="$(wc -c <"$BACKUP" | tr -d ' ')"
 damaged() { # <label> <file>: restoring <file> is refused as damaged, writing nothing.

@@ -222,6 +222,33 @@ fn any_damage_refuses_the_whole_file() {
 }
 
 #[test]
+fn a_payload_of_the_ed25519_recovery_key_is_refused_by_name() {
+    let a = account();
+    let payload = encode_payload(
+        &writer(&a.keys, &a.record),
+        Some(&fleet_account()),
+        &[vault(1, b"personal")],
+    )
+    .expect("encodes");
+    let recovery = a.keys.recovery_public_key();
+    assert!(read_payload(&payload, &recovery).is_ok());
+    let version_at = |version: u16| {
+        let mut bytes = payload.to_vec();
+        bytes[..2].copy_from_slice(&version.to_be_bytes());
+        read_payload(&bytes, &recovery).err()
+    };
+    assert_eq!(
+        version_at(ED25519_RECOVERY_PAYLOAD_VERSION),
+        Some(OpenError::UnknownSuite)
+    );
+    assert_eq!(version_at(1), Some(OpenError::Malformed));
+    assert_eq!(
+        version_at(PAYLOAD_VERSION + 1),
+        Some(OpenError::NewerFormat)
+    );
+}
+
+#[test]
 fn header_fields_this_build_doesnt_write_are_refused_by_name() {
     let a = account();
     let file = sealed(&a, &[vault(1, b"personal")]);
