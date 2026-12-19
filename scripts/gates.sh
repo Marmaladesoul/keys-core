@@ -19,7 +19,7 @@
 # up-to-date stable toolchain (CI uses the latest stable, and a new release
 # can bring new clippy lints), the MSRV toolchain and the aarch64-apple-ios
 # and aarch64-linux-android targets; cargo-ndk and an Android NDK
-# (ANDROID_NDK_HOME); keepassxc-cli; ProVerif (on PATH or via $PROVERIF); gitleaks; and
+# (ANDROID_NDK_HOME); keepassxc-cli; jq; ProVerif (on PATH or via $PROVERIF); gitleaks; and
 # cargo-audit, cargo-deny and cargo-vet at the versions `--tool-version`
 # prints. The ios gate needs macOS. The vault tests read the keepass-core
 # fixture corpus from KEYS_TEST_FIXTURES_DIR, else from a sibling
@@ -53,6 +53,13 @@ FUZZ_RUSTFLAGS="--cfg fuzzing $RUSTFLAGS"
 
 FUZZ_MANIFEST="fuzz/Cargo.toml"
 FUZZ_LOCKFILE="fuzz/Cargo.lock"
+
+# For the keepass-pin gate: the one git source the workspaces may build from,
+# the branch whose history its pinned revision must be on, and crates.io's
+# source id as cargo metadata reports it.
+KEEPASS_CORE_URL="https://github.com/Marmaladesoul/keepass-core"
+CRATES_IO_SOURCE="registry+https://github.com/rust-lang/crates.io-index"
+KEEPASS_CORE_BRANCH="main"
 
 # The sibling keepass-core checkout the vault tests fall back to when
 # KEYS_TEST_FIXTURES_DIR is unset (see crates/keys-ffi/tests/common/mod.rs).
@@ -94,6 +101,7 @@ GATES=(
     audit-fuzz
     deny
     deny-fuzz
+    keepass-pin
     vet
     vet-fuzz
     formal
@@ -277,6 +285,68 @@ gate_deny() {
 gate_deny_fuzz() {
     require_cargo_tool cargo-deny
     cargo deny --log-level warn --manifest-path "$FUZZ_MANIFEST" --all-features --locked check
+}
+
+# keepass-core and keepass-merge are git dependencies, pinned by rev in the
+# workspace manifest. GitHub serves any commit in a repository's fork network
+# through that repository's URL, so a locked commit that fetches fine may exist
+# only in someone's fork. Asks cargo what each workspace resolves (not a read of
+# the lockfile's text, which cargo parses as TOML) and checks: no committed
+# cargo config, which could replace a source; every package comes from
+# crates.io or this repo, except keepass-core and keepass-merge; those two come
+# from keepass-core's URL, locked at exactly the manifest's full rev; and that
+# rev is on keepass-core's own main. Needs the network.
+gate_keepass_pin() {
+    require_command jq "install jq (it reads cargo metadata's JSON)"
+    local config tmp manifest metadata locked sources rev status
+    # By path component and ignoring case: a .cargo symlink, or .CARGO on a
+    # case-insensitive filesystem, loads as config too.
+    config="$(git ls-files | grep -iE '(^|/)\.cargo(/|$)' || true)"
+    if [ -n "$config" ]; then
+        echo "A committed cargo config can replace a dependency's source unseen by this gate; keep .cargo/ untracked:"
+        echo "$config"
+        return 1
+    fi
+
+    tmp="$(mktemp -d)"
+    # Expanded now: the trap runs after this function's locals are gone.
+    trap "rm -rf -- '$tmp'" EXIT
+    # cargo runs from the empty temp dir, so a developer's own (gitignored)
+    # .cargo/config.toml here, such as a paths override, can't change what is
+    # checked: the gate sees what CI and the release build resolve.
+    locked=""
+    for manifest in Cargo.toml "$FUZZ_MANIFEST"; do
+        metadata="$(cd "$tmp" && cargo metadata --locked --format-version 1 --manifest-path "$ROOT/$manifest")"
+        locked+="$(jq -r --arg registry "$CRATES_IO_SOURCE" '.packages[]
+            | select(.source != $registry)
+            | select(.source != null or (.name | startswith("keepass-")))
+            | "\(.name) \(.source)"' <<<"$metadata")"$'\n'
+    done
+    locked="$(sort -u <<<"$locked" | sed '/^$/d')"
+    sources="$(cut -d' ' -f2 <<<"$locked" | sort -u)"
+    rev="${sources##*#}"
+    if [ "$(cut -d' ' -f1 <<<"$locked")" != "$(printf 'keepass-core\nkeepass-merge')" ] ||
+        ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]] ||
+        [ "$sources" != "git+$KEEPASS_CORE_URL?rev=$rev#$rev" ]; then
+        echo "Only keepass-core and keepass-merge may come from outside crates.io and this repo, both from $KEEPASS_CORE_URL, locked at the full rev Cargo.toml pins. cargo resolves:"
+        echo "$locked"
+        return 1
+    fi
+
+    # Fetch main's commits only (no trees or blobs): enough to test ancestry.
+    # No lazy fetch, so a commit not on main stays missing rather than being
+    # fetched on demand from the fork network.
+    export GIT_NO_LAZY_FETCH=1
+    git init -q --bare "$tmp/keepass-core.git"
+    git --git-dir="$tmp/keepass-core.git" fetch -q --filter=tree:0 "$KEEPASS_CORE_URL" \
+        "+refs/heads/$KEEPASS_CORE_BRANCH:refs/heads/$KEEPASS_CORE_BRANCH"
+    status=0
+    git --git-dir="$tmp/keepass-core.git" merge-base --is-ancestor "$rev" "$KEEPASS_CORE_BRANCH" || status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "keepass-core rev $rev is not on $KEEPASS_CORE_URL's $KEEPASS_CORE_BRANCH (exit $status). Pin a commit from its $KEEPASS_CORE_BRANCH; if that branch was rewritten, move the pin to a current commit."
+        return 1
+    fi
+    echo "keepass-core and keepass-merge are locked at $rev, on keepass-core's $KEEPASS_CORE_BRANCH."
 }
 
 # --locked: use the imports recorded in supply-chain/imports.lock, so a

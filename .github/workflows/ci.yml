@@ -47,10 +47,11 @@ jobs:
       # checkout, located at runtime via KEYS_TEST_FIXTURES_DIR (set on the
       # test step below). Check that repo out under $GITHUB_WORKSPACE and point
       # the env var at its fixtures dir — no sibling-path juggling needed.
-      # Pinned to a keepass-core commit that carries the fixtures; bump this SHA
-      # when the fixtures the tests need change. (Deliberately a real branch
-      # commit, decoupled from the Cargo.lock library rev — that rev can point
-      # at a rewritten/orphaned commit that won't stay fetchable.)
+      # Pinned to a commit on keepass-core's main that carries the fixtures
+      # (not a PR or fork commit: GitHub serves those through this URL too);
+      # bump this SHA when the fixtures the tests need change. Deliberately
+      # decoupled from the library rev pinned in Cargo.toml, so a library bump
+      # needn't move the fixtures.
       - name: Check out keepass-core test fixtures
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -200,6 +201,7 @@ jobs:
     # Stricter than cargo audit: enforces a licence allowlist, a source
     # allowlist (crates.io + the keepass-core git repo), a banned-crates list
     # (native-tls), and surfaces duplicate versions. Config in deny.toml.
+    # Then checks the keepass-core commit itself (the keepass-pin gate).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -213,6 +215,12 @@ jobs:
       - name: Check fuzz/Cargo.lock
         if: success() || failure()
         run: scripts/gates.sh deny-fuzz
+      # deny allows keepass-core's URL but can't see which commit is locked,
+      # and GitHub serves fork-network commits through that URL. Check the
+      # pinned rev is on keepass-core's own main. Runs even if deny failed.
+      - name: keepass-core pin is on its main
+        if: success() || failure()
+        run: scripts/gates.sh keepass-pin
 
   vet:
     name: cargo vet

@@ -100,6 +100,13 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
 
+      # The same check as CI's: keepass-core is locked at the rev Cargo.toml
+      # pins, and that rev is on keepass-core's main. A tag needn't point at
+      # a commit CI passed, so check again here. Reads cargo metadata only, so
+      # it runs no dependency code.
+      - name: keepass-core pin is on its main
+        run: scripts/gates.sh keepass-pin
+
       # keepass-core is a git dependency, so cargo fetches it during the build
       # — no side-by-side checkout needed.
       - name: Build xcframeworks (release profile)
