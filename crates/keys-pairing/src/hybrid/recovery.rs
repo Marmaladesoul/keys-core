@@ -214,6 +214,29 @@ mod tests {
         );
     }
 
+    /// The recovery code `008J-4CT4-ANK7-F24S-NAXW-SQFE-ZWXR` (the secret
+    /// 00 11 22 … ff) derives this key, as keyhole's
+    /// `account-recovery-code.sh` checks through a typed code too. The seeds
+    /// were computed independently (RFC 5869 over Python's hmac); PK.seed,
+    /// the key's first half, is their last sixteen bytes, and PK.root is
+    /// the FIPS 205 key generation the ACVP vectors above pin.
+    #[test]
+    fn a_known_secret_derives_a_known_key() {
+        let secret = RecoverySecret::from_bytes(&[
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ]);
+        let seeds = hkdf_sha256::<SEEDS_BYTES>(DERIVATION_SALT, secret.as_bytes(), DERIVATION_INFO);
+        assert_eq!(seeds.as_slice(), hex(KNOWN_SEEDS));
+        let public = RecoverySig::derive(&secret).public_key();
+        assert_eq!(public.as_slice(), hex(KNOWN_PUBLIC));
+        assert_eq!(&public[..N], &seeds[2 * N..]);
+    }
+
+    const KNOWN_SEEDS: &str = "2d0ed628c1889e40e0db5a7d78ac6f8f8c8e190055132391870bc03ca1c98aaf\
+                               9145f1b1ef659d7fb0d53925c2779526";
+    const KNOWN_PUBLIC: &str = "9145f1b1ef659d7fb0d53925c2779526012fe341dbb1d97c6634826d7df6e17b";
+
     #[test]
     fn a_signature_verifies_only_as_signed() {
         on_platform_thread(|| {

@@ -594,13 +594,13 @@ fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
     // The remover is among the survivors, and enrolled by the old key.
     assert_eq!(
         sign(&w.alice.enrolment, vec![w.bob.id()]),
-        Err(RecordError::Invalid)
+        Err(RecordError::Invalid.into())
     );
     let (stranger, _) = AccountKeys::generate().expect("rng");
     let foreign = Device::new(&stranger);
     assert_eq!(
         sign(&foreign.enrolment, vec![foreign.id()]),
-        Err(RecordError::Invalid)
+        Err(RecordError::Invalid.into())
     );
 }
 
@@ -639,10 +639,14 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
         Ok(longest)
     );
 
-    assert_eq!(sign(MAX_SURVIVORS + 1), Err(RecordError::Invalid));
+    assert_eq!(sign(MAX_SURVIVORS + 1), Err(RecordError::Invalid.into()));
     // The longest form with one more usable survivor in its list, in
     // order.
-    let survivors_at = 32 + KEM_PUBLIC_BYTES + crate::enrolment::ENROLMENT_BYTES + 1 + 64;
+    let survivors_at = 32
+        + KEM_PUBLIC_BYTES
+        + crate::enrolment::ENROLMENT_BYTES
+        + 1
+        + keys_pairing::keys::RECOVERY_SIGNATURE_BYTES;
     let length = u16::from_be_bytes([bytes[survivors_at], bytes[survivors_at + 1]]);
     assert_eq!(usize::from(length), MAX_SURVIVORS * 32);
     let list = survivors_at + 2..survivors_at + 2 + usize::from(length);

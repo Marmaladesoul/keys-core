@@ -54,13 +54,17 @@
 
 use keys_pairing::fleet_key::SUCCESSOR_CHECK_BYTES;
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::keys::{
+    PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, SIGNATURE_BYTES,
+    ed25519_public_key_is_usable,
+};
 use keys_pairing::vault_seal::{SEALED_ACCOUNT_KEYS_BYTES, seal_account_keys};
 use keys_pairing::{
     AccountKeys, AccountPublicKeys, DeviceVaultKey, FleetKey, RecoverySecret, RecoveryStatement,
     SignedStatement,
 };
 
+use super::SealError;
 use super::carried::device_ids_are_canonical;
 use super::record::{DeviceId, EPOCH_BYTES, LENGTH_BYTES, Reader, RecordError, push_field};
 use super::secrets::SealSecretsError;
@@ -76,16 +80,23 @@ const REPLACEMENT_FIELDS_VERSION: u8 = 2;
 const AUTHORITY_RECOVERY: u8 = 1;
 /// The byte form of [`ReplacementAuthority::AccountKey`].
 const AUTHORITY_ACCOUNT_KEY: u8 = 2;
-/// A replacement's length besides its survivors: the new identity and
-/// encryption keys, the remover's enrolment, the authority and its
-/// signature, the
-/// survivors' length, and the successor (the document it leaves, its epoch,
-/// its check and the new identity key's signature).
+/// The longer of the two authorities' signatures: the recovery key's
+/// (SLH-DSA) or the old identity key's (Ed25519).
+const LONGEST_AUTHORITY_SIGNATURE_BYTES: usize = if RECOVERY_SIGNATURE_BYTES > SIGNATURE_BYTES {
+    RECOVERY_SIGNATURE_BYTES
+} else {
+    SIGNATURE_BYTES
+};
+/// A replacement's longest length besides its survivors: the new identity
+/// and encryption keys, the remover's enrolment, the authority and the
+/// longer of its signatures, the survivors' length, and the successor (the
+/// document it leaves, its epoch, its check and the new identity key's
+/// signature).
 const REPLACEMENT_FIXED_BYTES: usize = PUBLIC_KEY_BYTES
     + KEM_PUBLIC_BYTES
     + ENROLMENT_BYTES
     + 1
-    + SIGNATURE_BYTES
+    + LONGEST_AUTHORITY_SIGNATURE_BYTES
     + LENGTH_BYTES
     + DOC_ID_BYTES
     + EPOCH_BYTES
@@ -235,7 +246,7 @@ impl ReplacedBy {
     /// The new account's public keys, under the account's recovery key
     /// `recovery`, which no replacement changes.
     #[must_use]
-    pub fn account(&self, recovery: &[u8; PUBLIC_KEY_BYTES]) -> AccountPublicKeys {
+    pub fn account(&self, recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES]) -> AccountPublicKeys {
         AccountPublicKeys {
             identity: self.identity,
             recovery: *recovery,
@@ -253,6 +264,48 @@ pub enum ReplacementAuthority {
     AccountKey,
     /// The recovery key, which no device holds.
     Recovery,
+}
+
+/// A replacement's authority with its signature, which is as long as that
+/// authority's signatures are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Authorisation {
+    /// The recovery key's SLH-DSA signature.
+    Recovery(Box<[u8; RECOVERY_SIGNATURE_BYTES]>),
+    /// The replaced identity key's Ed25519 signature.
+    AccountKey([u8; SIGNATURE_BYTES]),
+}
+
+impl Authorisation {
+    fn authority(&self) -> ReplacementAuthority {
+        match self {
+            Self::Recovery(_) => ReplacementAuthority::Recovery,
+            Self::AccountKey(_) => ReplacementAuthority::AccountKey,
+        }
+    }
+
+    fn authority_byte(&self) -> u8 {
+        match self {
+            Self::Recovery(_) => AUTHORITY_RECOVERY,
+            Self::AccountKey(_) => AUTHORITY_ACCOUNT_KEY,
+        }
+    }
+
+    fn signature(&self) -> &[u8] {
+        match self {
+            Self::Recovery(signature) => &signature[..],
+            Self::AccountKey(signature) => signature,
+        }
+    }
+
+    /// Reads the authority byte, then a signature of its length.
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
+        Ok(match reader.array::<1>()?[0] {
+            AUTHORITY_RECOVERY => Self::Recovery(Box::new(reader.array()?)),
+            AUTHORITY_ACCOUNT_KEY => Self::AccountKey(reader.array()?),
+            _ => return Err(RecordError::Malformed),
+        })
+    }
 }
 
 /// The key that signs a replacement.
@@ -285,8 +338,7 @@ pub struct AccountReplacement {
     remover: DeviceEnrolment,
     survivors: Vec<DeviceId>,
     successor: FleetSuccessor,
-    authority: ReplacementAuthority,
-    signature: [u8; SIGNATURE_BYTES],
+    authorisation: Authorisation,
 }
 
 impl AccountReplacement {
@@ -298,17 +350,19 @@ impl AccountReplacement {
     /// them) remaining.
     ///
     /// # Errors
-    /// [`RecordError::Invalid`] if `signer` isn't the account's recovery key
-    /// or identity key, `new` isn't under `recovery` or has the identity key
-    /// it replaces, `remover` isn't enrolled under `old_identity`, the
-    /// survivors aren't one to [`MAX_SURVIVORS`] usable device ids with
-    /// `remover` among them, or the successor can't be signed
-    /// ([`FleetSuccessor::sign`]).
+    /// [`SealError::Record`] with [`RecordError::Invalid`] if `signer` isn't
+    /// the account's recovery key or identity key, `new` isn't under
+    /// `recovery` or has the identity key it replaces, `remover` isn't
+    /// enrolled under `old_identity`, the survivors aren't one to
+    /// [`MAX_SURVIVORS`] usable device ids with `remover` among them, or the
+    /// successor can't be signed ([`FleetSuccessor::sign`]);
+    /// [`SealError::Random`] if the system random source fails (the
+    /// recovery key's signatures are hedged).
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         signer: ReplacementSigner<'_>,
         old_identity: &[u8; PUBLIC_KEY_BYTES],
-        recovery: &[u8; PUBLIC_KEY_BYTES],
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
         new: &AccountKeys,
         previous: &[u8; DOC_ID_BYTES],
         epoch: u64,
@@ -316,7 +370,7 @@ impl AccountReplacement {
         doc_id: &[u8; DOC_ID_BYTES],
         remover: &DeviceEnrolment,
         survivors: impl IntoIterator<Item = DeviceId>,
-    ) -> Result<Self, RecordError> {
+    ) -> Result<Self, SealError> {
         let mut survivors: Vec<DeviceId> = survivors.into_iter().collect();
         survivors.sort_unstable();
         survivors.dedup();
@@ -331,7 +385,7 @@ impl AccountReplacement {
             || DeviceEnrolment::open(&remover.to_bytes(), old_identity).is_err()
             || !survivors_are_canonical(&survivors, &remover.device_id())
         {
-            return Err(RecordError::Invalid);
+            return Err(RecordError::Invalid.into());
         }
         let successor = FleetSuccessor::sign(new, previous, epoch, key, doc_id)?;
         let mut replacement = Self {
@@ -340,18 +394,19 @@ impl AccountReplacement {
             remover: remover.clone(),
             survivors,
             successor,
-            authority: signer.authority(),
-            signature: [0; SIGNATURE_BYTES],
+            // A stand-in until the fields are signed; never encoded.
+            authorisation: Authorisation::AccountKey([0; SIGNATURE_BYTES]),
         };
-        replacement.signature =
+        replacement.authorisation =
             replacement.with_signed_fields(old_identity, |fields| match signer {
-                ReplacementSigner::Recovery(secret) => {
-                    secret.sign_statement(RecoveryStatement::AccountReplaced, fields)
-                }
-                ReplacementSigner::AccountKey(keys) => {
-                    keys.sign_statement(SignedStatement::AccountReplaced, fields)
-                }
-            });
+                ReplacementSigner::Recovery(secret) => secret
+                    .sign_statement(RecoveryStatement::AccountReplaced, fields)
+                    .map(Authorisation::Recovery)
+                    .map_err(|_| SealError::Random),
+                ReplacementSigner::AccountKey(keys) => Ok(Authorisation::AccountKey(
+                    keys.sign_statement(SignedStatement::AccountReplaced, fields),
+                )),
+            })?;
         Ok(replacement)
     }
 
@@ -361,16 +416,27 @@ impl AccountReplacement {
     pub fn is_authorised(
         &self,
         old_identity: &[u8; PUBLIC_KEY_BYTES],
-        recovery: &[u8; PUBLIC_KEY_BYTES],
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
     ) -> bool {
-        self.with_signed_fields(old_identity, |fields| match self.authority {
-            ReplacementAuthority::Recovery => {
-                RecoveryStatement::AccountReplaced.verify(recovery, fields, &self.signature)
+        self.with_signed_fields(old_identity, |fields| match &self.authorisation {
+            Authorisation::Recovery(signature) => {
+                RecoveryStatement::AccountReplaced.verify(recovery, fields, signature)
             }
-            ReplacementAuthority::AccountKey => {
-                SignedStatement::AccountReplaced.verify(old_identity, fields, &self.signature)
+            Authorisation::AccountKey(signature) => {
+                SignedStatement::AccountReplaced.verify(old_identity, fields, signature)
             }
         })
+    }
+
+    /// Whether `other` is this replacement, whatever its signature's bytes:
+    /// the same everything its authority signs, under the same authority.
+    /// The recovery key signs hedged, so one replacement signed twice (a
+    /// Lost or Stolen run again after it stopped part way) has two
+    /// signatures; both are this replacement. A signature is only checked
+    /// by [`Self::is_authorised`].
+    #[must_use]
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        self.subject() == other.subject()
     }
 
     fn with_signed_fields<T>(
@@ -399,7 +465,7 @@ impl AccountReplacement {
     /// What authorised it.
     #[must_use]
     pub fn authority(&self) -> ReplacementAuthority {
-        self.authority
+        self.authorisation.authority()
     }
 
     /// The successor it is: signed by the new identity key.
@@ -458,13 +524,14 @@ impl AccountReplacement {
     /// count even where the old identity key has tombstoned the remover or
     /// the member: only under the recovery key.
     pub(super) fn reinstates(&self, sealer: &DeviceId, secrets: &SuccessorSecrets) -> bool {
-        self.authority == ReplacementAuthority::Recovery && self.sealed_by_remover(sealer, secrets)
+        self.authority() == ReplacementAuthority::Recovery
+            && self.sealed_by_remover(sealer, secrets)
     }
 
     /// Whether `secrets`, by whichever sealer, are for a device this
     /// replacement reinstates: only under the recovery key.
     pub(super) fn reinstates_member(&self, secrets: &SuccessorSecrets) -> bool {
-        self.authority == ReplacementAuthority::Recovery && self.for_named(secrets)
+        self.authority() == ReplacementAuthority::Recovery && self.for_named(secrets)
     }
 
     /// Whether `secrets` are for this replacement's successor and a device it
@@ -490,8 +557,8 @@ impl AccountReplacement {
         out.extend_from_slice(&self.identity);
         out.extend_from_slice(self.encryption.as_bytes());
         out.extend_from_slice(&self.remover.to_bytes());
-        out.push(self.authority_byte());
-        out.extend_from_slice(&self.signature);
+        out.push(self.authorisation.authority_byte());
+        out.extend_from_slice(self.authorisation.signature());
         push_field(out, &self.survivors.concat());
         self.successor.encode(out);
         Ok(())
@@ -502,7 +569,7 @@ impl AccountReplacement {
         out.extend_from_slice(&self.identity);
         out.extend_from_slice(self.encryption.as_bytes());
         out.extend_from_slice(&self.remover.to_bytes());
-        out.push(self.authority_byte());
+        out.push(self.authorisation.authority_byte());
         push_field(out, &self.survivors.concat());
         self.successor.encode(out);
     }
@@ -526,13 +593,6 @@ impl AccountReplacement {
         Ok(replacement)
     }
 
-    fn authority_byte(&self) -> u8 {
-        match self.authority {
-            ReplacementAuthority::Recovery => AUTHORITY_RECOVERY,
-            ReplacementAuthority::AccountKey => AUTHORITY_ACCOUNT_KEY,
-        }
-    }
-
     /// Reads a replacement of the account whose identity key is
     /// `old_identity`, checking the remover's enrolment under it and the new
     /// identity key's signature on the successor. The authority's is
@@ -546,12 +606,7 @@ impl AccountReplacement {
             .map_err(|_| RecordError::Malformed)?;
         let remover: [u8; ENROLMENT_BYTES] = reader.array()?;
         let remover = DeviceEnrolment::open(&remover, old_identity)?;
-        let authority = match reader.array::<1>()?[0] {
-            AUTHORITY_RECOVERY => ReplacementAuthority::Recovery,
-            AUTHORITY_ACCOUNT_KEY => ReplacementAuthority::AccountKey,
-            _ => return Err(RecordError::Malformed),
-        };
-        let signature = reader.array()?;
+        let authorisation = Authorisation::decode(reader)?;
         let (survivors, rest) = reader.field()?.as_chunks::<PUBLIC_KEY_BYTES>();
         if !rest.is_empty() {
             return Err(RecordError::Malformed);
@@ -570,8 +625,7 @@ impl AccountReplacement {
             remover,
             survivors,
             successor,
-            authority,
-            signature,
+            authorisation,
         })
     }
 }

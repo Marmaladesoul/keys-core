@@ -141,8 +141,9 @@ const ENC_AT: usize =
 /// Labels HPKE's `info`, so it reads as nothing else.
 const HPKE_INFO_LABEL: &[u8] = b"keys backup";
 /// The version of a [`BackupKeyRecord`]'s byte form. Version 1 held an
-/// X25519 binding and isn't read.
-const RECORD_VERSION: u8 = 2;
+/// X25519 binding, version 2 one the recovery key signed with Ed25519;
+/// neither is read.
+const RECORD_VERSION: u8 = 3;
 /// The version of the fields a writer signs.
 const SIGNED_FIELDS_VERSION: u8 = 1;
 /// When a payload was written: Unix seconds, a `u64`.
@@ -171,6 +172,10 @@ pub enum BackupKeyError {
     /// More than [`MAX_CHAIN_LINKS`] replacements.
     #[error("the backup key record's chain is too long")]
     ChainTooLong,
+    /// The system random source failed while the recovery key signed:
+    /// nothing was made.
+    #[error("the system random source failed")]
+    Random,
 }
 
 /// Where a record's chain leads, checked under a recovery key.
@@ -234,6 +239,7 @@ impl BackupKeyRecord {
         .map_err(|error| match error {
             BindingError::NotTheRecoveryKey => BackupKeyError::NotTheRecoveryKey,
             BindingError::Malformed => BackupKeyError::Malformed,
+            BindingError::Random => BackupKeyError::Random,
         })?;
         Ok(Self {
             binding,
@@ -306,8 +312,10 @@ impl BackupKeyRecord {
     }
 
     /// This record carried past `replacement` of the account's keys: the
-    /// record itself if its chain already holds it, so carrying it again is
-    /// harmless; otherwise `replacement` appended to the longest prefix of
+    /// record itself if its chain already holds it (by what its authority
+    /// signed, not its signature's bytes, which a hedged signer makes anew
+    /// each time: [`AccountReplacement::is_same_as`]), so carrying it again
+    /// is harmless; otherwise `replacement` appended to the longest prefix of
     /// the chain whose end it is authorised from. A device that carried past
     /// one replacement and then follows another from the same document that
     /// outranks it (the old identity key's twin, or a recovery-signed one)
@@ -326,7 +334,7 @@ impl BackupKeyRecord {
         recovery: &[u8; PUBLIC_KEY_BYTES],
     ) -> Result<Self, BackupKeyError> {
         let generation = self.chain(recovery)?.generation;
-        if self.chain.contains(replacement) {
+        if self.chain.iter().any(|link| link.is_same_as(replacement)) {
             return Ok(self.clone());
         }
         let by_recovery = replacement.authority() == ReplacementAuthority::Recovery;

@@ -1183,6 +1183,11 @@ enum Command {
         code_file: PathBuf,
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Also print `recovery-key <hex>`: the recovery public key the code
+        /// derives, for a known-answer check of the derivation. No client
+        /// needs a key from a code, so this goes around the seam.
+        #[arg(long)]
+        print_key: bool,
     },
     /// The account stored in `dir` enrols the device whose keys are stored
     /// in `--device`, writing the enrolment to `--out`. Needs no vault and no
@@ -1780,8 +1785,12 @@ async fn main() -> Result<()> {
         Command::BackupChoose { code_file, files } => return backup::choose(code_file, files),
         Command::AccountDeviceKeygen { dir } => return account::device_keygen(dir),
         Command::AccountShow { dir, locked } => return account::show(dir, *locked),
-        Command::AccountRecovery { code_file, dir } => {
-            return account::recovery(dir.as_deref(), code_file);
+        Command::AccountRecovery {
+            code_file,
+            dir,
+            print_key,
+        } => {
+            return account::recovery(dir.as_deref(), code_file, *print_key);
         }
         Command::AccountEnrol {
             dir,

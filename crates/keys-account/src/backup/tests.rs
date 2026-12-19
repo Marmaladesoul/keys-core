@@ -1,9 +1,11 @@
-use keys_pairing::FleetKey;
+use keys_pairing::keys::{RECOVERY_SIGNATURE_BYTES, SIGNATURE_BYTES};
+use keys_pairing::{DeviceKeys, FleetKey};
 
 use super::*;
 use crate::fleet::record::VAULT_ID_BYTES;
 use crate::fleet::replacement::ReplacementSigner;
-use crate::test_support::{padded_record, replace, replace_to, unhex};
+use crate::test_support::{padded_record, replace, replace_to, unhex, usable_ed25519};
+use crate::{DeviceEnrolment, EnrolmentRequest};
 
 const DEVICE: &str = "MacBook";
 const OLD_DOC: [u8; 32] = [1; 32];
@@ -275,10 +277,15 @@ fn header_fields_this_build_doesnt_write_are_refused_by_name() {
 #[test]
 fn a_maximal_writer_chain_writes_and_opens() {
     let a = account();
-    let (keys, record) = padded_record(&a.keys, &a.record, MAX_CHAIN_LINKS);
+    let (keys, record) = padded_record(&a.keys, &a.record, MAX_CHAIN_LINKS, None);
     let bytes = record.to_bytes();
-    // Every link as long as a replacement gets: the longest record there is.
-    assert_eq!(bytes.len(), MAX_RECORD_BYTES);
+    // Every link as long as one the old identity key signs gets: the
+    // longest a lost device can make, short of the longest record only by
+    // the recovery key's longer signatures.
+    assert_eq!(
+        bytes.len(),
+        MAX_RECORD_BYTES - MAX_CHAIN_LINKS * (RECOVERY_SIGNATURE_BYTES - SIGNATURE_BYTES)
+    );
     assert_eq!(BackupKeyRecord::from_bytes(&bytes).expect("reads"), record);
     let file = seal(
         &writer(&keys, &record),
@@ -302,6 +309,30 @@ fn a_maximal_writer_chain_writes_and_opens() {
         Err(BackupKeyError::ChainTooLong)
     );
     assert!(!record.vouches_for(&more));
+}
+
+/// The longest record there is: every link recovery-signed, each carrying an
+/// SLH-DSA signature. It writes, opens, and the code vouches for its writer
+/// at the generation each link raised.
+#[test]
+fn the_longest_record_is_recovery_signed_and_writes_and_opens() {
+    let a = account();
+    let (keys, record) = padded_record(&a.keys, &a.record, MAX_CHAIN_LINKS, Some(&a.recovery));
+    let bytes = record.to_bytes();
+    assert_eq!(bytes.len(), MAX_RECORD_BYTES);
+    assert_eq!(BackupKeyRecord::from_bytes(&bytes).expect("reads"), record);
+    let file = seal(
+        &writer(&keys, &record),
+        Some(&fleet_account()),
+        &[vault(1, b"personal")],
+    )
+    .expect("seals");
+    let opened = open(&file, &a.recovery).expect("opens");
+    assert_eq!(opened.record, record);
+    let links = u32::try_from(MAX_CHAIN_LINKS).expect("small");
+    assert_eq!(opened.chain.recovery_links, links);
+    assert!(opened.vouched_by_code());
+    assert_eq!(opened.standing().generation, links);
 }
 
 #[test]
@@ -778,6 +809,52 @@ fn a_record_carried_past_a_replacement_vouches_for_the_new_keys_and_again_is_the
     }
 }
 
+/// The recovery key signs hedged, so one replacement signed twice (a Lost
+/// or Stolen run again after it stopped part way) has two signatures. A
+/// record carried past one is carried past the other already: the same
+/// link, not a second one, and not a reason to drop the first.
+#[test]
+fn a_replacement_signed_again_is_the_same_link() {
+    let a = account();
+    let recovery = a.keys.recovery_public_key();
+    let new = a.keys.replaced().expect("rng");
+    let remover = DeviceEnrolment::sign(
+        &a.keys,
+        &EnrolmentRequest::sign(
+            &DeviceKeys::generate().expect("rng"),
+            usable_ed25519(),
+            usable_ed25519(),
+        ),
+    )
+    .expect("enrols");
+    let fleet_key = FleetKey::generate().expect("rng");
+    let sign = || {
+        AccountReplacement::sign(
+            ReplacementSigner::Recovery(&a.recovery),
+            &a.keys.identity_public_key(),
+            &recovery,
+            &new,
+            &OLD_DOC,
+            1,
+            &fleet_key,
+            &NEW_DOC,
+            &remover,
+            [remover.device_id()],
+        )
+        .expect("signs")
+    };
+    let (first, again) = (sign(), sign());
+    assert_ne!(first, again, "hedged: two signatures");
+    assert!(first.is_same_as(&again));
+    assert!(again.is_authorised(&a.keys.identity_public_key(), &recovery));
+    let carried = a.record.carried_past(&first, &recovery).expect("carries");
+    assert_eq!(
+        carried.carried_past(&again, &recovery).expect("carries"),
+        carried
+    );
+    assert_eq!(carried.chain(&recovery).expect("vouched").links, 1);
+}
+
 #[test]
 fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_document() {
     let a = account();
@@ -905,10 +982,12 @@ fn frozen_vault() -> BackupVault {
 
 /// Writes the frozen backup and prints the recovery secret and fleet key
 /// it was sealed with (test values), for `the_frozen_backup_opens`. Only
-/// for a deliberate format change, which also bumps [`FORMAT_VERSION`]:
-/// `REWRITE_FROZEN_BACKUP=1 cargo test -p keys-account --lib
+/// for a deliberate format change, which also bumps the version of what
+/// changed (the file's [`FORMAT_VERSION`], the payload's, or the record's
+/// inside it): `REWRITE_FROZEN_BACKUP=1 cargo test -p keys-account --lib
 /// write_the_frozen_backup -- --ignored --nocapture`, then rename the file
-/// for the new format and paste the two values below.
+/// if the file format changed and paste the two values below. The record
+/// went to version 3 (an SLH-DSA recovery signature) within file format 2.
 #[test]
 #[ignore = "writes testdata; run only for a deliberate format change"]
 fn write_the_frozen_backup() {
@@ -940,9 +1019,9 @@ fn write_the_frozen_backup() {
 
 /// The recovery secret and fleet key the frozen backup was sealed with:
 /// test values, printed by `write_the_frozen_backup`.
-const FROZEN_SECRET: &str = "e6478021652ed17a2bb35beb243b8c03";
+const FROZEN_SECRET: &str = "0316e849a868899508ef86551c5dac4f";
 const FROZEN_FLEET_KEY: &str =
-    "0246dec930507d4cc926d6cb077231ecd84166723b80fc17044f6a2f2177e5a18249";
+    "0346a4ca49fb0e0d5e3f7ec7551efdb5d9d39912406d271930730034fa05478ecf39";
 
 #[test]
 fn the_frozen_backup_opens() {

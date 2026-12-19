@@ -1730,13 +1730,6 @@ mod people {
                 },
                 device,
             ));
-            cases.push((
-                AccountPublicKeys {
-                    recovery: bad,
-                    ..good.clone()
-                },
-                device,
-            ));
             cases.push((good.clone(), bad));
         }
         for (keys, verified_by) in cases {
@@ -1744,6 +1737,15 @@ mod people {
                 PersonPin::sign(&fleet.account, &MUM, &keys, &verified_by, VERIFIED_AT),
                 Err(RecordError::Invalid)
             );
+        }
+        // Any 32 bytes are an SLH-DSA recovery key, so none is refused as
+        // unusable.
+        for recovery in [[0; 32], IDENTITY_POINT] {
+            let keys = AccountPublicKeys {
+                recovery,
+                ..good.clone()
+            };
+            assert!(PersonPin::sign(&fleet.account, &MUM, &keys, &device, VERIFIED_AT).is_ok());
         }
         // An encryption key that isn't a usable X-Wing key can't be held as
         // a key, so can't be pinned; one in a pin's bytes (here an ML-KEM

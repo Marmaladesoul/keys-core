@@ -1936,8 +1936,9 @@ mod tests {
             (good.identity, good.recovery, with_x25519(one)),
             (good.identity, good.recovery, with_x25519(two)),
             (good.identity, good.recovery, unreduced),
-            (good.identity, one, good.encryption.to_bytes()),
         ];
+        // The recovery key isn't on the list: it is an SLH-DSA key, and any
+        // 32 bytes are one, each with one spelling.
         for (identity, recovery, encryption) in unusable {
             let (display, mut typing) = person_exchanges(person(&b, None), person(&a, None));
             let transcript = copy_of(&typing.transcript);
@@ -2198,11 +2199,11 @@ mod tests {
         ),
         (
             "key set type to display sha-256",
-            "f70e01a89cd2db5adf27ce5e91b03360e6d8334898b036ac6624ac78ab6d4390",
+            "40b9b260dad0385b12011623869f0739e6dd41d9e7051ec420fda910139cacbd",
         ),
         (
             "key set display to type sha-256",
-            "03ed2f4952c1946db790f40e5da1b1861c2694f12eafc76dc55c07a1e392b7c8",
+            "31dbbe9b9b44c4aca5461e5db9e3999b97473821aa2868dd5e99c4ad6a2a1128",
         ),
         (
             "frame type to display",

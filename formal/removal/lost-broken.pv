@@ -2,7 +2,8 @@
    key, everything the lost device held, and the classical break, from the
    start. lost-secrecy.pv's queries, then lost-authenticity.pv's; all hold
    as they do there. Signatures are taken to hold (see primitives.pvl): the
-   recovery key's, which everything here rests on, is to be hash-based. *)
+   recovery key's, which everything here rests on, is SLH-DSA, so does;
+   the identity and device keys' are until they are composite. *)
 
 query k: bitstring, m: spkey; event(NewKey(k)) && attacker(k) ==> event(SyncLeaked(m)).
 query m: spkey; attacker(newCap) ==> event(SyncLeaked(m)).

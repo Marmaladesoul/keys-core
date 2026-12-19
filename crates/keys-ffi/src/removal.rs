@@ -108,6 +108,7 @@ impl From<RemovalRefused> for AccountFfiError {
             RemovalRefused::SurvivorNotEnrolled(_) => Self::RemovalSurvivorNotEnrolled,
             RemovalRefused::SurvivorRemoved(_) => Self::RemovalSurvivorRemoved,
             RemovalRefused::VaultEpochExhausted(_) => Self::RemovalVaultEpochExhausted,
+            RemovalRefused::Random => Self::Random,
             RemovalRefused::Seal(error) => error.into(),
             RemovalRefused::Record(error) => error.into(),
         }
@@ -693,7 +694,9 @@ impl FleetSuccession {
     /// [`AccountFfiError::RemovalSurvivorRemoved`] if, without the recovery
     /// code, a survivor was removed; [`AccountFfiError::RemovalMovedOn`] if
     /// the account's keys have been replaced from this document already by
-    /// the recovery key, or, without it, by anyone.
+    /// the recovery key, or, without it, by anyone;
+    /// [`AccountFfiError::Random`] if the system random source fails (the
+    /// recovery key signs hedged).
     #[allow(clippy::too_many_arguments)]
     pub fn plan_lost_or_stolen(
         &self,

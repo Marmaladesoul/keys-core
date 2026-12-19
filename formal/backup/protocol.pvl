@@ -34,11 +34,14 @@ event TwoLinks(spkey, spkey).
 letfun step(rpk: spkey, cur: spkey, g: gen, lk: bitstring) =
   let link(a, nxt, s) = lk in
   if a = byRecovery then
-    (if verify(rpk, replFields(a, cur, nxt), s) = true then (nxt, gnext(g)))
+    (if recVerify(rpk, replFields(a, cur, nxt), s) = true then (nxt, gnext(g)))
   else
     (if a = byKey then (if verify(cur, replFields(a, cur, nxt), s) = true then (nxt, g))).
 
-(* A record's chain from its binding: where it ends, and its generation. *)
+(* A record's chain from its binding: where it ends, and its generation.
+   Two links at most, as the honest records here have: enough for every
+   query, the highest of which asks about generation 2, two
+   recovery-signed links where the code made one. *)
 letfun walk(rpk: spkey, id: spkey, g: gen, chain: bitstring) =
   if chain = nolinks then (id, g)
   else
@@ -73,7 +76,7 @@ let Device(rpk: spkey) =
 
 (* Restore, with the code typed. *)
 let Restore(rs: rsecret) =
-  let rpk = spk(recoveryKey(rs)) in
+  let rpk = recPub(recoveryKey(rs)) in
   let bsk = backupKey(rs, kind) in
   let bpk = kempub(kind, bsk) in
   in(net, (h: bitstring, body: bitstring));
@@ -84,7 +87,7 @@ let Restore(rs: rsecret) =
   let (p: bitstring, wsig: bitstring) = adec(key, h, body) in
   let payload(r, v) = p in
   let rec(bindFields(bs, bg, bbpk, bid), bsig, chain) = r in
-  if verify(rpk, bindFields(bs, bg, bbpk, bid), bsig) = true then
+  if recVerify(rpk, bindFields(bs, bg, bbpk, bid), bsig) = true then
   if bbpk = bpk then
   if bs = s then
   let (w: spkey, g: gen) = walk(rpk, bid, bg, chain) in
@@ -96,7 +99,7 @@ let Restore(rs: rsecret) =
 let Account(lost: bool) =
   new rs: rsecret;
   let rsk = recoveryKey(rs) in
-  let rpk = spk(rsk) in
+  let rpk = recPub(rsk) in
   let bsk = backupKey(rs, kind) in
   let bpk = kempub(kind, bsk) in
   event AccountCode(rpk, rs);
@@ -106,8 +109,8 @@ let Account(lost: bool) =
   new id2: sigkey;
   let fields = bindFields(suite, g0, bpk, spk(id0)) in
   event Bound(rpk, suite, g0, bpk, spk(id0));
-  let bsig = sign(rsk, fields) in
-  let l1 = link(byRecovery, spk(id1), sign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
+  let bsig = recSign(rsk, fields) in
+  let l1 = link(byRecovery, spk(id1), recSign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
   let l2 = link(byKey, spk(id2), sign(id1, replFields(byKey, spk(id1), spk(id2)))) in
   let rec0 = rec(fields, bsig, nolinks) in
   let rec1 = rec(fields, bsig, one(l1)) in
@@ -132,8 +135,9 @@ let World = !Account(true) | !Account(false).
    is handed over in a second phase, after every backup is written and
    restored, to an attacker that kept every file. ClassicalBroken: the
    attacker holds the break from the start, and with it the Ed25519
-   recovery and identity keys, which is where things stand until the
-   recovery key is hash-based and identity signatures are composite. *)
+   identity keys, which is where things stand until identity signatures
+   are composite. The recovery key is SLH-DSA, which the break doesn't
+   give (but in the `edrecovery` variant). *)
 
 let ClassicalIntact = 0.
 

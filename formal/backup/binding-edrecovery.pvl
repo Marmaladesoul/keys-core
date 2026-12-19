@@ -1,0 +1,10 @@
+(* Replaced: as built, but the recovery key an Ed25519 key, as it was
+   before it became SLH-DSA, so the classical break gives it like any
+   other. For the broken-world witness of what the change bought. *)
+
+letfun kind = xwing.
+letfun suite = suite2.
+letfun recPub(k: sigkey) = spk(k).
+letfun recSign(k: sigkey, m: bitstring) = sign(k, m).
+letfun recVerify(p: spkey, m: bitstring, s: bitstring) = verify(p, m, s).
+letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).

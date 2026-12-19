@@ -665,10 +665,14 @@ fn anything_but_a_bundle_in_its_exact_form_is_refused() {
 #[test]
 fn a_bundle_carries_a_maximal_backup_key_record() {
     let trusted = trusted();
+    let (account, recovery) = AccountKeys::generate().unwrap();
+    let backup = BackupKeyRecord::set_up(&recovery, &account, None).unwrap();
+    // Every link recovery-signed, so as long as a replacement gets.
     let (account, record) = crate::test_support::padded_record(
-        &trusted.account,
-        &trusted.backup,
+        &account,
+        &backup,
         crate::backup::MAX_CHAIN_LINKS,
+        Some(&recovery),
     );
     assert_eq!(record.to_bytes().len(), crate::backup::MAX_RECORD_BYTES);
     let new = new_device();

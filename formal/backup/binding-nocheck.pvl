@@ -3,4 +3,8 @@
 
 letfun kind = xwing.
 letfun suite = suite2.
+(* The recovery key signs with SLH-DSA. *)
+letfun recPub(k: sigkey) = rspk(k).
+letfun recSign(k: sigkey, m: bitstring) = rsign(k, m).
+letfun recVerify(p: spkey, m: bitstring, s: bitstring) = rverify(p, m, s).
 letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = true.

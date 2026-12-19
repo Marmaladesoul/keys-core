@@ -2,7 +2,7 @@
 //! for adversarial tests and test drivers to show the backup handles it.
 //! Never what a client calls.
 
-use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, PairingError};
+use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, PairingError, RecoverySecret};
 
 use super::{BackupKeyError, BackupKeyRecord};
 use crate::fleet::record::RecordError;
@@ -36,11 +36,22 @@ impl From<PairingError> for PadError {
     }
 }
 
+impl From<crate::fleet::SealError> for PadError {
+    fn from(error: crate::fleet::SealError) -> Self {
+        match error {
+            crate::fleet::SealError::Record(error) => Self::Record(error),
+            crate::fleet::SealError::Random => Self::Random,
+        }
+    }
+}
+
 /// `record`, which vouches for `keys`, carried past `links` replacements of
-/// them, each signed by the identity key it replaces, run by a fresh device
-/// enrolled under it and naming the most survivors a replacement can: the
-/// longest chain a lost device holding the account's keys can pad a record
-/// with. The last keys, and the record.
+/// them, each run by a fresh device enrolled under the keys it replaces and
+/// naming the most survivors a replacement can. Each is signed by the
+/// identity key it replaces (the longest chain a lost device holding the
+/// account's keys can pad a record with) or, given the recovery secret, by
+/// the recovery key (the longest record there is, its links carrying
+/// SLH-DSA signatures). The last keys, and the record.
 ///
 /// # Errors
 /// [`PadError`]; [`PadError::BackupKey`] with
@@ -50,6 +61,7 @@ pub fn pad_record(
     mut keys: AccountKeys,
     record: &BackupKeyRecord,
     links: usize,
+    recovery_secret: Option<&RecoverySecret>,
 ) -> Result<(AccountKeys, BackupKeyRecord), PadError> {
     let recovery = keys.recovery_public_key();
     let mut record = record.clone();
@@ -67,8 +79,12 @@ pub fn pad_record(
         let others = (1..MAX_SURVIVORS)
             .map(|_| stand_in_id())
             .collect::<Result<Vec<_>, _>>()?;
+        let signer = match recovery_secret {
+            Some(secret) => ReplacementSigner::Recovery(secret),
+            None => ReplacementSigner::AccountKey(current),
+        };
         let link = AccountReplacement::sign(
-            ReplacementSigner::AccountKey(current),
+            signer,
             &current.identity_public_key(),
             &recovery,
             &next,

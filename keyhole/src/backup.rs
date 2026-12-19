@@ -172,9 +172,18 @@ pub async fn write(
     vaults: &VaultArgs<'_>,
 ) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let Some(key) = stored(dir)? else {
+    if !dir.join(BACKUP_KEY_FILE).exists() {
         println!("refused: backup-key not-set-up");
         return Ok(());
+    }
+    // A stored key that doesn't read back is a refusal, as a client reports
+    // it, not a crash.
+    let key = match BackupKey::from_stored(read(dir, BACKUP_KEY_FILE)?) {
+        Ok(key) => key,
+        Err(error) => {
+            refused("backup", &error);
+            return Ok(());
+        }
     };
     let device = Device::open(dir, "writer").await?;
     // The node shuts down however the write goes.
@@ -243,7 +252,7 @@ pub fn pad_chain(
     let account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
     let record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
     let recovery = account.recovery_public_key();
-    let (account, record) = match bk::adversarial::pad_record(account, &record, links) {
+    let (account, record) = match bk::adversarial::pad_record(account, &record, links, None) {
         Ok(padded) => padded,
         Err(bk::adversarial::PadError::BackupKey(bk::BackupKeyError::ChainTooLong)) => {
             println!("refused: backup-key chain-too-long");

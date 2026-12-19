@@ -252,6 +252,31 @@ expect "refused: backup not-a-backup"
 run backup-restore "$BACKUP" "$CODE" "$WORK/r-again"
 expect "backup: opened"
 
+# ── the recovery key's signature on the backup key ──────────────────────────
+# The stored backup key is its record: a version byte, the binding (suite,
+# generation, the X-Wing public key, the identity key, and the recovery key's
+# SLH-DSA-SHA2-128s signature, 7,856 bytes) and a chain of no links.
+SIG_AT=$((1 + 2 + 4 + 1216 + 32))
+[ "$(wc -c <"$DEV/backup.key" | tr -d ' ')" -eq $((SIG_AT + 7856 + 2)) ] \
+    || { echo "FAIL: the stored backup key isn't one SLH-DSA-signed binding"; exit 1; }
+# A damaged signature, anywhere in it, vouches for nothing: no backup is
+# written with it.
+for at in 0 3900 7855; do
+    BENT="$WORK/bent-$at"
+    cp -R "$DEV" "$BENT"
+    flip "$BENT/backup.key" $((SIG_AT + at))
+    run backup-write "$BENT" "$WORK/bent-$at.keysbackup" --vault "$(original personal)"
+    expect "refused: backup backup-key-not-vouched"
+    [ ! -e "$WORK/bent-$at.keysbackup" ] || { echo "FAIL: a backup was written under a damaged signature"; exit 1; }
+done
+# One the length of an Ed25519 signature is no binding at all.
+SHORT="$WORK/short-sig"
+cp -R "$DEV" "$SHORT"
+{ head -c $((SIG_AT + 64)) "$DEV/backup.key"; printf '\000\000'; } >"$SHORT/backup.key"
+run backup-write "$SHORT" "$WORK/short.keysbackup" --vault "$(original personal)"
+expect "refused: backup backup-key-damaged"
+echo "ok: the backup key is bound by an SLH-DSA signature, and a damaged one vouches for nothing"
+
 # ── an account made before backups: the code typed once sets the key up ─────
 OLD="$WORK/old-device"
 run account-fleet-create "$OLD" --name Old --without-backup-key
@@ -298,12 +323,15 @@ expect "backup choose preferred $WORK/lost.keysbackup"
 # A lost device holding the account's keys can replace them itself, as often
 # as the record allows, each link signed by the identity key it replaces.
 # The longest such record still writes and opens; the code vouches for none
-# of its links, so the file says so and gains no generation.
+# of its links, so the file says so and gains no generation. It is as long
+# as the format's longest but for each link's signature: the old identity
+# key's Ed25519 (64 bytes) where the longest record has the recovery key's
+# SLH-DSA (7,856), which a lost device can't make.
 run backup-pad-chain "$DEV" "$WORK/padded.keysbackup" --links 14 --device-name MacBook \
     --vault "$(original personal)"
 expect "backup chain-links 14"
-[ "$(field "backup record-bytes")" = "$(field "backup record-max-bytes")" ] \
-    || { echo "FAIL: the padded record isn't the longest the format has"; exit 1; }
+[ "$(field "backup record-bytes")" -eq $(( $(field "backup record-max-bytes") - 14 * (7856 - 64) )) ] \
+    || { echo "FAIL: the padded record isn't the longest a lost device can make"; exit 1; }
 expect "backup: written"
 run backup-restore "$WORK/padded.keysbackup" "$CODE" "$WORK/r-padded"
 expect "backup: opened"

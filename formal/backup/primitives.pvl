@@ -1,7 +1,7 @@
 (* Symbolic primitives for the backup models.
 
    Perfect cryptography, no lengths: the backup's KEM as an abstract KEM,
-   Ed25519 as a perfect signature, AES-256-GCM as a perfect AEAD, HPKE's
+   Ed25519 as a perfect signature, the recovery key's SLH-DSA as another, AES-256-GCM as a perfect AEAD, HPKE's
    base-mode key schedule and export as one perfect KDF over everything RFC
    9180 feeds it, and the derivations from the recovery secret as
    independent one-way functions. One chunk stands for the STREAM of chunks:
@@ -17,12 +17,24 @@ fun spk(sigkey): spkey.
 fun sign(sigkey, bitstring): bitstring.
 reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
 
+(* ─── SLH-DSA, the recovery key's signature ──────────────────────────── *)
+
+(* Hash-based (FIPS 205), so no break below gives its signing key. Its
+   public key has Ed25519's type, for the events' sake, but its own
+   constructor, so the break's `sigBreak` (over `spk`) never applies to it;
+   and its signatures verify only as its own, so neither kind of signature
+   passes as the other (they differ in length too: 7,856 bytes and 64). *)
+fun rspk(sigkey): spkey.
+fun rsign(sigkey, bitstring): bitstring.
+reduc forall k: sigkey, m: bitstring; rverify(rspk(k), m, rsign(k, m)) = true.
+
 (* ─── the recovery secret ─────────────────────────────────────────────── *)
 
-(* The 128-bit secret behind the paper code. The recovery signing key
-   (SHA-512 over a labelled encoding of it, until the recovery key is
-   hash-based) and the backup key's seed (HKDF-SHA256 under a label of its
-   own) are each derived from it one way, and neither gives the other. *)
+(* The 128-bit secret behind the paper code. The recovery signing key's
+   seeds and the backup key's seed (HKDF-SHA256, each under labels of its
+   own) are each derived from it one way, and neither gives the other.
+   Which signature the recovery key makes is the binding library's: SLH-DSA
+   as built, Ed25519 in the variant showing what that changed. *)
 type rsecret.
 fun recoveryKey(rsecret): sigkey.
 
@@ -107,8 +119,9 @@ fun rec(bitstring, bitstring, bitstring): bitstring [data].
 (* `classicalBreak` stands for discrete logarithms in the curve groups
    becoming computable. A world says whether the attacker holds it, and from
    when, by publishing it or not. It gives every Ed25519 signing key from its
-   public key (the recovery and identity keys are Ed25519 for now), and an
-   X25519-only KEM's private key from its public key. X-Wing's X25519 half
+   public key (the identity keys are Ed25519 until they are composite; the
+   recovery key is too in the `edrecovery` variant), and an X25519-only
+   KEM's private key from its public key. X-Wing's X25519 half
    falls too, which gives nothing while ML-KEM holds, so nothing here
    breaks X-Wing. *)
 const classicalBreak: bitstring [private].
