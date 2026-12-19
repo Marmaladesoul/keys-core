@@ -608,12 +608,17 @@ impl Engine {
     /// List registrable domain, exactly as [`crate::url_matcher`]
     /// does for `credential_domain`.
     ///
-    /// 1. Same host (`www.` ignored on either side).
-    /// 2. Same site: the entry's host is the identifier's registrable
-    ///    domain or a subdomain of it. A hosted tenant (`a.github.io`)
-    ///    never matches another; an IP literal, a single-label host,
-    ///    a public suffix and an entry whose URL is not `http`/`https`
-    ///    match on the same host only.
+    /// 1. Same host (`www.` ignored on either side where it is a
+    ///    subdomain label).
+    /// 2. Same site: the entry's host has the identifier's registrable
+    ///    domain. A hosted tenant (`a.github.io`) never matches another,
+    ///    nor the suffix's own host; an IP literal, a single-label host
+    ///    and a public suffix match on the same host only.
+    ///
+    /// A web identifier (`http`, `https`, or no scheme) never matches an
+    /// entry whose URL has another scheme (`androidapp://…`), nor the
+    /// reverse: such an entry is offered only to an identifier with its
+    /// own scheme and host.
     ///
     /// An entry whose stored URL has no scheme (empty `url_host`) is
     /// matched by reading that URL as a bare host (one carrying

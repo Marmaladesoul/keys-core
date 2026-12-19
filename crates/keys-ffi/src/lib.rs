@@ -241,8 +241,10 @@ pub fn syllable_estimate_entropy(options: SyllableOptions) -> f64 {
 /// Produce candidate domains for `AutoFill` matching from a service
 /// identifier (URL or bare host). Returns most-specific first, walking
 /// back to the registrable domain per the Mozilla Public Suffix List.
+/// A URL whose scheme is not `http`/`https` gives its host alone.
 ///
-/// Returns an empty vector for inputs that cannot be parsed.
+/// Returns an empty vector for inputs that cannot be parsed, and for a
+/// scheme-less string carrying user-info (`mailto:help@example.com`).
 #[uniffi::export]
 #[must_use]
 pub fn url_domain_candidates(service_identifier: &str) -> Vec<String> {
@@ -251,8 +253,11 @@ pub fn url_domain_candidates(service_identifier: &str) -> Vec<String> {
 
 /// The one domain a credential for `service_identifier` should be
 /// registered under — the registrable domain (eTLD+1), an IP literal or
-/// single-label host verbatim, or `None` when there is no host or the
-/// host is itself a multi-label public suffix (`github.io`). Always
+/// single-label host verbatim, or `None` when there is no host, the
+/// host is itself a multi-label public suffix (`github.io`), the URL's
+/// scheme is not `http`/`https` (`androidapp://…`, which `AutoFill`
+/// offers on its own scheme and host only), or a scheme-less string
+/// carries user-info (`mailto:help@example.com`). Always
 /// equal to the last of [`url_domain_candidates`] when both are
 /// non-empty, so a lookup that walks the candidates reaches whatever a
 /// client registered here.

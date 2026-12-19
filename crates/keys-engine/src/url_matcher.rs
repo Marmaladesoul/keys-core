@@ -27,8 +27,11 @@
 //! # Algorithm
 //!
 //! 1. Normalise the identifier to a host: parse as URL (adding
-//!    `https://` if missing), lowercase, strip a leading `www.`, and
-//!    reject hosts with an empty label (`example..com`, a bare `www.`).
+//!    `https://` if missing), lowercase, strip a leading `www.` where it
+//!    is a subdomain label, and reject hosts with an empty label
+//!    (`example..com`, a bare `www.`). A URL whose scheme is not
+//!    `http`/`https` names its host alone: steps 2 and 3 are for web
+//!    sites.
 //!    An IP literal is kept whole — the PSL's wildcard rule would
 //!    otherwise read the last octet as a TLD and peel `192.168.1.1`
 //!    down to `1.1`.
@@ -51,13 +54,19 @@ use url::Url;
 /// Produce candidate domains from most-specific to the registrable
 /// domain.
 ///
-/// Returns an empty vector for inputs that cannot be parsed to a host.
-/// An IP literal has no labels to walk and is returned alone.
+/// Returns an empty vector for inputs that cannot be parsed to a host,
+/// and for a scheme-less string carrying user-info. An IP literal has no
+/// labels to walk and is returned alone, as is the host of a non-web URL
+/// (`androidapp://com.example.app`), which matches its own host only.
 #[must_use]
 pub fn domain_candidates(service_identifier: &str) -> Vec<String> {
-    let host = match normalise_host(service_identifier) {
+    let Some(named) = parse_named(service_identifier) else {
+        return Vec::new();
+    };
+    let host = match site_host(&named.url) {
         None => return Vec::new(),
         Some(Host::Ip(ip)) => return vec![ip],
+        Some(Host::Domain(host)) if named.scheme != Scheme::Web => return vec![host],
         Some(Host::Domain(host)) => host,
     };
 
@@ -97,10 +106,19 @@ pub fn domain_candidates(service_identifier: &str) -> Vec<String> {
 /// - a multi-label public suffix (`github.io`, `co.uk`) → `None`: a
 ///   credential filed there would be offered to every tenant beneath
 ///   it, so there is no safe domain to register;
-/// - anything with no derivable host → `None`.
+/// - a URL whose scheme is not `http`/`https` (`androidapp://…`,
+///   `ftp://…`, `ssh://…`) → `None`: such an entry is offered on its own
+///   scheme and host only, and a domain registration would offer it on
+///   the web site of that name and every subdomain;
+/// - anything with no derivable host, or a scheme-less string carrying
+///   user-info (`mailto:help@example.com`) → `None`.
 #[must_use]
 pub fn credential_domain(service_identifier: &str) -> Option<String> {
-    match normalise_host(service_identifier)? {
+    let named = parse_named(service_identifier)?;
+    if named.scheme != Scheme::Web {
+        return None;
+    }
+    match site_host(&named.url)? {
         Host::Ip(ip) => Some(ip),
         Host::Domain(host) => {
             if let Some(registrable) = registrable_domain(&host) {
@@ -127,81 +145,133 @@ pub fn credential_domain(service_identifier: &str) -> Option<String> {
 /// punycode, IPv6 bracketed.
 ///
 /// `None` when [`domain_candidates`] would find no host (blank,
-/// unparseable, or an empty label such as a trailing dot), or when the
-/// scheme has no tuple origin (`file:`, custom schemes). By
-/// construction the origin keys on the same host as the identifier, so
-/// [`domain_candidates`] and [`credential_domain`] give the same answer
-/// for both.
+/// unparseable, an empty label such as a trailing dot, or a scheme-less
+/// string carrying user-info), or when the scheme has no tuple origin
+/// (`file:`, custom schemes). By construction the origin keys on the
+/// same host as the identifier, so [`domain_candidates`] and
+/// [`credential_domain`] give the same answer for both.
 #[must_use]
 pub fn origin(service_identifier: &str) -> Option<String> {
-    let parsed = parse_with_default_scheme(service_identifier)?;
-    site_host(&parsed)?;
-    let origin = parsed.origin();
+    let named = parse_named(service_identifier)?;
+    site_host(&named.url)?;
+    let origin = named.url.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+/// Schemes whose hosts are web sites. A string with no scheme reads as
+/// one of these.
+const WEB_SCHEMES: [&str; 2] = ["http", "https"];
+
+/// What kind of URL a site was named by. Sites of different kinds never
+/// match: an app package (`androidapp://com.example.app`) is no web site,
+/// even where its reversed name is also a web host someone else owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    /// `http`, `https`, or no scheme at all.
+    Web,
+    /// Any other scheme, lower-cased.
+    Other(String),
 }
 
 /// A site as the AutoFill lookup matches it: its host and, when it has
 /// one, the registrable domain its subdomains share.
 pub(crate) struct Site {
-    /// See [`bare_host`].
+    /// Lower-cased, `www.` stripped as [`site_name`] does, an IP literal
+    /// as the `url` crate's `host_str` gives it (IPv6 bracketed): the
+    /// spelling of the mirror's `url_host` column.
     pub(crate) host: String,
     /// The PSL registrable domain. `None` for an IP literal, a
-    /// single-label host and a public suffix itself: those match their
-    /// own host exactly and nothing else, as [`credential_domain`]
-    /// registers them.
+    /// single-label host, a public suffix itself and any non-web URL:
+    /// those match their own host exactly and nothing else.
     pub(crate) registrable: Option<String>,
+    pub(crate) scheme: Scheme,
 }
 
-/// The [`Site`] a service identifier names. `None` as for
-/// [`bare_host`].
+/// The [`Site`] a service identifier names. `None` when
+/// [`domain_candidates`] would find no host.
 pub(crate) fn site(identifier: &str) -> Option<Site> {
-    Some(match lookup_host(identifier)? {
-        Host::Ip(host) => Site {
-            host,
+    site_of(&parse_named(identifier)?)
+}
+
+/// The [`Site`] an entry's stored URL names, given its indexed
+/// `url_host`. A non-empty `url_host` means the stored URL parsed with
+/// that host under its own scheme; an empty one means it had none (a
+/// scheme-less `example.com/login`), so it is read as an identifier is.
+pub(crate) fn stored_site(url_host: &str, url: &str) -> Option<Site> {
+    if url_host.is_empty() {
+        return site(url);
+    }
+    let url = Url::parse(url).ok()?;
+    let scheme = scheme_of(&url, false);
+    site_of(&Named { url, scheme })
+}
+
+fn site_of(named: &Named) -> Option<Site> {
+    let scheme = named.scheme.clone();
+    Some(match site_host(&named.url)? {
+        Host::Ip(_) => Site {
+            host: named.url.host_str()?.to_owned(),
             registrable: None,
+            scheme,
         },
         Host::Domain(host) => {
-            let registrable = registrable_domain(&host);
-            Site { host, registrable }
+            let registrable = if scheme == Scheme::Web {
+                registrable_domain(&host)
+            } else {
+                None
+            };
+            Site {
+                host,
+                registrable,
+                scheme,
+            }
         }
     })
 }
 
-/// The host a service identifier, or a stored URL that may lack a
-/// scheme, names, spelt as the mirror's `url_host` column after
-/// [`site_name`]: lower-cased, `www.` stripped, an IP literal as the
-/// `url` crate's `host_str` gives it (IPv6 bracketed). `None` when
-/// [`domain_candidates`] would find no host, or when a string with no
-/// scheme carries user-info: `mailto:help@example.com` read with a
-/// default scheme would otherwise name `example.com`.
-pub(crate) fn bare_host(s: &str) -> Option<String> {
-    match lookup_host(s)? {
-        Host::Ip(host) | Host::Domain(host) => Some(host),
-    }
-}
-
 /// The site spelling of an already-parsed, lower-cased domain host:
-/// `www.` stripped. `None` when a label is empty (`example..com`, a
-/// trailing dot, a bare `www.`): none of those names a site, and a
-/// public-suffix lookup on them yields `.com` or ``.
-pub(crate) fn site_name(host: &str) -> Option<&str> {
-    let host = host.strip_prefix("www.").unwrap_or(host);
+/// a leading `www.` stripped where it is a subdomain label, kept where
+/// it is the registrable label itself (`www.github.io` is one tenant of
+/// `github.io`, not GitHub's own site). `None` when a label is empty
+/// (`example..com`, a trailing dot, a bare `www.`): none of those names
+/// a site, and a public-suffix lookup on them yields `.com` or ``.
+fn site_name(host: &str) -> Option<&str> {
     if host.is_empty() || host.split('.').any(str::is_empty) {
         return None;
     }
-    Some(host)
+    match host.strip_prefix("www.") {
+        Some(rest) if registrable_domain(host).as_deref() != Some(host) => Some(rest),
+        _ => Some(host),
+    }
 }
 
-fn lookup_host(s: &str) -> Option<Host> {
-    let parsed = parse_with_default_scheme(s)?;
+/// A service identifier or stored URL, parsed, with the kind of URL it
+/// is.
+struct Named {
+    url: Url,
+    scheme: Scheme,
+}
+
+/// Parse `s` as [`parse_with_default_scheme`] does. A string with no
+/// scheme of its own is a web host, and names nothing when it carries
+/// user-info: `mailto:help@example.com` read with a default scheme would
+/// otherwise name `example.com`.
+fn parse_named(s: &str) -> Option<Named> {
+    let url = parse_with_default_scheme(s)?;
     let bare = !s.contains("://");
-    if bare && (!parsed.username().is_empty() || parsed.password().is_some()) {
+    if bare && (!url.username().is_empty() || url.password().is_some()) {
         return None;
     }
-    Some(match site_host(&parsed)? {
-        Host::Ip(_) => Host::Ip(parsed.host_str()?.to_owned()),
-        domain @ Host::Domain(_) => domain,
-    })
+    let scheme = scheme_of(&url, bare);
+    Some(Named { url, scheme })
+}
+
+fn scheme_of(url: &Url, bare: bool) -> Scheme {
+    if bare || WEB_SCHEMES.contains(&url.scheme()) {
+        Scheme::Web
+    } else {
+        Scheme::Other(url.scheme().to_owned())
+    }
 }
 
 /// A normalised service-identifier host. IP literals are kept apart
@@ -212,12 +282,9 @@ enum Host {
     Ip(String),
 }
 
-fn normalise_host(s: &str) -> Option<Host> {
-    site_host(&parse_with_default_scheme(s)?)
-}
-
-/// The site host of a parsed identifier: lower-cased, `www.` stripped,
-/// IP literals kept whole; `None` when it names no site.
+/// The site host of a parsed identifier: lower-cased, `www.` stripped
+/// as [`site_name`] does, IP literals kept whole; `None` when it names
+/// no site.
 fn site_host(parsed: &Url) -> Option<Host> {
     let host = match parsed.host()? {
         url::Host::Ipv4(ip) => return Some(Host::Ip(ip.to_string())),
@@ -384,10 +451,6 @@ mod tests {
         assert_eq!(domain_candidates("https://[::1]:8443/"), vec!["::1"]);
         // Opaque host under a non-special scheme: still one IP.
         assert_eq!(domain_candidates("ssh://10.0.1.1"), vec!["10.0.1.1"]);
-        assert_eq!(
-            credential_domain("ssh://10.0.1.1").as_deref(),
-            Some("10.0.1.1")
-        );
     }
 
     /// `url` parses these, but no site has an empty label; a suffix
@@ -488,6 +551,58 @@ mod tests {
         assert_eq!(credential_domain("not a url"), None);
         assert_eq!(credential_domain("https://example..com"), None);
         assert_eq!(credential_domain("www."), None);
+    }
+
+    /// Only a web URL names a site to register: an app or other
+    /// non-web URL is offered on its own scheme and host alone, which a
+    /// `.domain` identity (offered on every subdomain) can't express,
+    /// and a scheme-less string carrying user-info names no site.
+    #[test]
+    fn credential_domain_is_none_for_non_web_urls_and_bare_user_info() {
+        for id in [
+            "androidapp://com.mybank.app",
+            "ftp://bank.com",
+            "ssh://10.0.1.1",
+            "mailto:help@example.com",
+            "foo:1234@bank.com",
+        ] {
+            assert_eq!(credential_domain(id), None, "{id}");
+        }
+        // User-info after an explicit web scheme still names the host.
+        assert_eq!(
+            credential_domain("https://user@login.bank.com").as_deref(),
+            Some("bank.com")
+        );
+    }
+
+    /// The lookup walk agrees: a non-web identifier is its host alone,
+    /// and a scheme-less one carrying user-info has no candidates.
+    #[test]
+    fn domain_candidates_of_non_web_urls_and_bare_user_info() {
+        assert_eq!(
+            domain_candidates("androidapp://com.mybank.app"),
+            vec!["com.mybank.app"]
+        );
+        let got = domain_candidates("mailto:help@example.com");
+        assert!(got.is_empty(), "got {got:?}");
+        assert_eq!(origin("foo:1234@bank.com"), None);
+    }
+
+    /// `www.` is stripped only as a subdomain label: where it is the
+    /// registrable label itself (a tenant of a public suffix), it is
+    /// part of the site's name.
+    #[test]
+    fn www_is_kept_when_it_is_the_registrable_label() {
+        assert_eq!(domain_candidates("www.github.io"), vec!["www.github.io"]);
+        assert_eq!(domain_candidates("https://www.co.uk/"), vec!["www.co.uk"]);
+        assert_eq!(
+            credential_domain("https://www.github.io").as_deref(),
+            Some("www.github.io")
+        );
+        assert_eq!(
+            domain_candidates("www.alice.github.io"),
+            vec!["alice.github.io"]
+        );
     }
 
     // ────────────────────────────────────────────────────────────

@@ -14,12 +14,20 @@
 #      `192.168.1.1` page (both end in `.1.1`).
 #   3. No unanchored substring match: `pal.com` is not offered PayPal's
 #      entry, nor `my-service-marker` an entry whose URL merely contains
-#      it. A `mailto:` URL names no site, and an app URL
-#      (`androidapp://com.mybank.app`) is no subdomain of `mybank.app`.
-#   4. A stored URL with no scheme (`example.net/login`) is read as a
+#      it. A `mailto:` URL names no site.
+#   4. Web and non-web URLs never match each other: an app URL
+#      (`androidapp://com.squareup.cash`) is not offered on the web host
+#      its package name spells, nor a web entry to an `androidapp://`
+#      identifier, and an opaque non-web host (`foo://1.1`) is no site
+#      an IP entry falls under. An app entry is found under its own
+#      scheme and host.
+#   5. Same site means the same registrable domain: an S3 bucket's
+#      entry is not offered on `console.amazonaws.com`, and the tenant
+#      `www.github.io` keeps its `www.` (it is not `github.io`).
+#   6. A stored URL with no scheme (`example.net/login`) is read as a
 #      bare host, so its own site and subdomains still find it, and a
 #      look-alike host does not.
-#   5. The ordinary cases keep working: subdomain ↔ apex, `www.`,
+#   7. The ordinary cases keep working: subdomain ↔ apex, `www.`,
 #      tenant subdomain → tenant, and a `host:port` identifier.
 
 set -euo pipefail
@@ -48,6 +56,9 @@ ENTRIES=(
     "Marker|notes-about-my-service-marker-here"
     "SupportMail|mailto:help@paypal.com"
     "BankApp|androidapp://com.mybank.app"
+    "CashApp|androidapp://com.squareup.cash"
+    "Bucket|https://mybucket.s3.amazonaws.com"
+    "WwwGh|https://www.github.io"
 )
 
 for e in "${ENTRIES[@]}"; do
@@ -86,6 +97,13 @@ CASES=(
     "google.com:443|Google"
     "my-service-marker|"
     "https://mybank.app/|"
+    "https://com.squareup.cash/|"
+    "androidapp://com.squareup.cash|CashApp"
+    "androidapp://login.paypal.com|"
+    "foo://1.1|"
+    "https://console.amazonaws.com|"
+    "https://mybucket.s3.amazonaws.com/x|Bucket"
+    "https://www.github.io/login|WwwGh"
 )
 
 for c in "${CASES[@]}"; do
@@ -94,4 +112,4 @@ for c in "${CASES[@]}"; do
     [ "$got" = "$want" ] || { echo "FAIL: service($ident) = '$got', want '$want'"; exit 1; }
 done
 
-echo "PASS: AutoFill lookup offers each entry only on its own PSL site, matches IPs exactly, has no substring tier, and still finds scheme-less URLs"
+echo "PASS: AutoFill lookup offers each entry only on its own PSL site and URL kind, matches IPs exactly, has no substring tier, and still finds scheme-less URLs"
