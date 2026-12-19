@@ -3452,14 +3452,17 @@ mod tests {
 
     #[test]
     fn protected_and_plain_fields_of_one_name_compare_apart() {
-        // A protected and a plain field may share a name (two tables). A
-        // change to the protected one alone is still a change.
+        // A mirror written before every write kept a field to one table can
+        // hold a protected and a plain field of one name. The two compare
+        // apart: a save that changes only the protected value archives the
+        // old state, and it leaves one field of that name.
         let (mut conn, entry) = bare_db_with_entry();
-        save_with(
-            &mut conn,
-            &entry,
-            vec![field("X", "a", true), field("X", "b", false)],
-        );
+        save_with(&mut conn, &entry, vec![field("X", "a", true)]);
+        conn.execute(
+            "INSERT INTO entry_custom_field (entry_uuid, field_name, value) VALUES (?1, 'X', 'b')",
+            params![entry],
+        )
+        .unwrap();
         let before = history_len(&conn, &entry);
         save_with(
             &mut conn,
@@ -3467,5 +3470,22 @@ mod tests {
             vec![field("X", "c", true), field("X", "b", false)],
         );
         assert_eq!(history_len(&conn, &entry), before + 1);
+        // The save collapses the pair to the later field in its list.
+        let plain: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_custom_field WHERE entry_uuid = ?1",
+                params![entry],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plain, 1);
+        let protected: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_protected WHERE entry_uuid = ?1 AND field_name = 'X'",
+                params![entry],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(protected, 0);
     }
 }
