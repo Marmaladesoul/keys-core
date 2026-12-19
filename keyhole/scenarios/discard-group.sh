@@ -30,8 +30,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 fail() { echo "FAIL($1): $2"; exit 1; }
 
-group_named() { "$KEYHOLE" list-groups "$1" | awk -v n="$2" '$2 == n {print $1; exit}'; }
-entry_named() { "$KEYHOLE" list "$1" | awk -v n="$2" '$2 == n {print $1; exit}'; }
+group_named() { "$KEYHOLE" list-groups "$1" | awk -v n="$2" '$2 == n && !seen++ {print $1}'; }
+entry_named() { "$KEYHOLE" list "$1" | awk -v n="$2" '$2 == n && !seen++ {print $1}'; }
 # A failed read fails the scenario rather than reading as "absent", and each
 # check greps a here-string, not a pipe: under pipefail a writer killed by
 # `grep -q`'s early exit would turn a match into a failed pipeline.
@@ -69,7 +69,7 @@ fresh() {
     "$KEYHOLE" create-entry "$v" e2 >/dev/null
     e2="$(entry_named "$v" e2)"
     "$KEYHOLE" move-entry "$v" "$e2" --to "$s" >/dev/null
-    bin="$("$KEYHOLE" list-groups "$v" | awk '/Recycle Bin/ {print $1; exit}')"
+    bin="$("$KEYHOLE" list-groups "$v" | awk '/Recycle Bin/ && !seen++ {print $1}')"
     [ -n "$bin" ] || fail "setup" "no Recycle Bin group"
     echo "$v $g $s $e1 $e2 $bin"
 }
