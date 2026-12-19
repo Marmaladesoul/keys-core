@@ -92,7 +92,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use keys_pairing::FleetKey;
 use keys_pairing::fleet_key::ENTRY_KEY_BYTES;
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES};
 
 use keys_pairing::invite::{InviteId, InviteRecord};
 
@@ -929,7 +929,7 @@ struct Opened {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountAnchor {
     pub identity: [u8; PUBLIC_KEY_BYTES],
-    pub recovery: [u8; PUBLIC_KEY_BYTES],
+    pub recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
 }
 
 /// Reads the fleet document `doc_id` of the account `account`, from what

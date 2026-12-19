@@ -10,9 +10,11 @@
 # holds, which the attacker reads and writes.
 #
 # binding: `current` is the backup as built (suite 2, X-Wing; a device seals
-# only to a binding the recovery key signed). The weakened ones: `nocheck`
-# skips the device's binding check; `suite1` is the deleted X25519-only
-# suite.
+# only to a binding the recovery key signed; the recovery key is SLH-DSA).
+# The weakened ones: `nocheck` skips the device's binding check; `suite1` is
+# the deleted X25519-only suite; `edrecovery` has an Ed25519 recovery key,
+# as before it became hash-based; `repeats` lets a chain pass an identity
+# key twice.
 #
 # Each model runs one world, which its last line names: no break (secrecy,
 # authenticity), the classical break after everything (harvest), or the
@@ -21,22 +23,38 @@
 #
 # Tracked, not yet modelled: the standalone backup's device certificate (not
 # built yet); chains holding links an old account key authorised once
-# that key's signatures can be forged (with composite identity signatures);
-# and setting the backup key up again (a second binding at a later
-# generation, which `BackupKeyRecord::set_up` makes and keys-account's tests
-# cover; every binding here is generation 0).
+# that key's signatures can be forged (with composite identity signatures).
+# Setting the backup key up again is modelled by again*.pv only; every
+# other binding here is generation 0.
 
 secrecy       cloud current - true true true
 
 # Sanity: every query false, so the results above aren't vacuous.
 witness       cloud current - false false false false false
 harvest       cloud current - true true true
-authenticity  cloud current - true true true true true
+authenticity  cloud current - true true true true true true
 
-# Broken: secrecy's three hold; authenticity's 1 to 3 are tracked (false)
-# until the recovery key is hash-based and identity signatures composite;
-# its 4 (pinned by the code, not a signature) and 5 hold.
-broken        cloud current - true true true false false false true true
+# Broken: secrecy's three hold; authenticity's 1 and 2 are tracked (false)
+# until identity signatures are composite; its 3 and 6 (the SLH-DSA
+# recovery key's signature alone), 4 (pinned by the code, not a signature)
+# and 5 hold.
+broken        cloud current - true true true false false true true true true
+
+# The recovery key Ed25519 again: the break forges its bindings and links,
+# so 3 and 6 fall with 1 and 2.
+broken        cloud edrecovery - true true true false false false true true false
+
+# Setting the backup key up again: no file passes the new binding's
+# generation while old identity keys hold (and one at its generation is
+# accepted: the second, a sanity check); tracked false in the broken
+# world (a forged link back past the binding re-walks a link it counted).
+again         cloud current - true false
+again-broken  cloud current - false
+
+# A chain may pass an identity key twice: the break forges a link back
+# to the bound identity key and the code's one link is walked again, so 6
+# falls (3 still holds: the binding is the code's).
+broken        cloud repeats - true true true false false true true true false
 
 # Suite 1 alone: the break after the fact gives the backup private key (the
 # third), and with it every file's vaults (the first). The code itself is
@@ -45,4 +63,4 @@ harvest       cloud suite1  - false true false
 
 # The binding check is what stops key substitution: without it a device
 # seals to a backup key the attacker picked (authenticity's 3).
-authenticity  cloud nocheck - true true false true true
+authenticity  cloud nocheck - true true false true true true

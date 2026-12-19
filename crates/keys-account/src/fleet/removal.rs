@@ -295,10 +295,22 @@ pub enum RemovalRefused {
     /// which only its holders have.
     #[error("a re-keyed vault's move isn't from an epoch the remover holds")]
     MoveUnproven(VaultId),
+    /// The system random source failed while signing: nothing was made.
+    #[error("the system random source failed")]
+    Random,
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
     #[error(transparent)]
     Record(#[from] RecordError),
+}
+
+impl From<super::SealError> for RemovalRefused {
+    fn from(error: super::SealError) -> Self {
+        match error {
+            super::SealError::Record(error) => Self::Record(error),
+            super::SealError::Random => Self::Random,
+        }
+    }
 }
 
 /// Whether `enrolment` is a removed device's that shares an id with a

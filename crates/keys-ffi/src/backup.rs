@@ -147,6 +147,7 @@ impl From<BackupKeyError> for BackupFfiError {
             BackupKeyError::Malformed | BackupKeyError::ChainTooLong => Self::BackupKeyDamaged,
             BackupKeyError::NotTheRecoveryKey => Self::NotThisAccount,
             BackupKeyError::NotVouched => Self::BackupKeyNotVouched,
+            BackupKeyError::Random => Self::Random,
         }
     }
 }
@@ -245,7 +246,8 @@ impl PairingRecoverySecret {
     ///
     /// # Errors
     /// [`BackupFfiError::NotThisAccount`] if `account` isn't this secret's
-    /// account.
+    /// account; [`BackupFfiError::Random`] if the system random source
+    /// fails (the recovery key signs hedged).
     pub fn backup_key(
         &self,
         account: Arc<PairingAccountKeys>,
@@ -266,7 +268,9 @@ impl PairingRecoverySecret {
 ///
 /// # Errors
 /// [`BackupFfiError::RecoveryCodeUnreadable`] for a code that doesn't read,
-/// [`BackupFfiError::NotThisAccount`] for another account's.
+/// [`BackupFfiError::NotThisAccount`] for another account's,
+/// [`BackupFfiError::Random`] if the system random source fails (the
+/// recovery key signs hedged).
 #[uniffi::export]
 pub fn set_up_backup_key(
     account: Arc<PairingAccountKeys>,

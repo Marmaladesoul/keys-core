@@ -23,7 +23,15 @@
 //! binding's signed generation plus the recovery-signed links after it.
 //! Only the code raises it, so a lost device's files, whatever date they
 //! claim, rank below every file written after the code replaced the
-//! account's keys or set the backup key up again. Files of that generation
+//! account's keys or set the backup key up again. That holds under one
+//! binding. One limit, tracked: a binding set up again counts the code's
+//! earlier links, which are still good signatures, so whoever holds the
+//! identity keys of several eras (at least two Lost or Stolen runs apart),
+//! or can forge them under a classical break of Ed25519, can chain the new
+//! binding back to an earlier identity key and count one of those links
+//! twice. It closes with the composite identity signatures, which also sign
+//! into each of the code's links the generation it raises. Files of that
+//! generation
 //! by one writer: the latest. By more than one: a lost device holding the
 //! same keys could have written any of them, so the code can't tell them
 //! apart, and the user chooses.
@@ -67,7 +75,7 @@ use keys_pairing::backup::{
     CODE_CHECK_SALT_BYTES, CODE_CHECK_TAG_BYTES, ENCAPPED_KEY_BYTES, PayloadKey, code_check,
     code_checks_match, seal_to,
 };
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 use keys_pairing::{AccountKeys, RecoverySecret, SignedStatement};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -97,8 +105,14 @@ pub const FORMAT_VERSION: u16 = 2;
 /// encapsulated key), which is deleted: refused as an unknown suite.
 const SUITE_1_FORMAT_VERSION: u16 = 1;
 /// The payload format this build writes and reads. Payload 1 carried the
-/// record under a 2-byte length and isn't read.
-pub const PAYLOAD_VERSION: u16 = 2;
+/// record under a 2-byte length, payload 2 a record whose binding the
+/// recovery key signed with Ed25519; neither is read, and a later build's
+/// file reads as newer.
+pub const PAYLOAD_VERSION: u16 = 3;
+/// The payload whose record's binding the recovery key signed with
+/// Ed25519. Refused as a suite this build doesn't know, as suite 1 is: no
+/// reader is kept, but it isn't damage.
+const ED25519_RECOVERY_PAYLOAD_VERSION: u16 = 2;
 /// The plaintext in each chunk but the last. Each chunk is sealed and opened
 /// on its own; slice 1 still holds the whole payload and file in memory on
 /// both sides, so streaming is for the client slices to add.
@@ -119,10 +133,10 @@ pub const HEADER_BYTES: usize = MAGIC.len()
 /// holding the account's keys can pad a chain with links the identity key
 /// signs (a restore sets the backup key up afresh rather than carrying such
 /// a chain on). It isn't set by a length field: the record travels under a
-/// 4-byte length in a file and in a pairing bundle. At today's sizes the
-/// longest record is just under 64 KiB, and composite post-quantum
-/// signatures take a replacement to tens of kilobytes, so a 2-byte length
-/// wouldn't last.
+/// 4-byte length in a file and in a pairing bundle. With the recovery key's
+/// SLH-DSA signature on every link the longest record is 182,013 bytes,
+/// past what a 2-byte length holds, and composite post-quantum identity
+/// signatures will add more.
 pub const MAX_CHAIN_LINKS: usize = 14;
 /// The longest a record's byte form can be: longer is refused as it is read.
 pub const MAX_RECORD_BYTES: usize =
@@ -141,8 +155,9 @@ const ENC_AT: usize =
 /// Labels HPKE's `info`, so it reads as nothing else.
 const HPKE_INFO_LABEL: &[u8] = b"keys backup";
 /// The version of a [`BackupKeyRecord`]'s byte form. Version 1 held an
-/// X25519 binding and isn't read.
-const RECORD_VERSION: u8 = 2;
+/// X25519 binding, version 2 one the recovery key signed with Ed25519;
+/// neither is read.
+const RECORD_VERSION: u8 = 3;
 /// The version of the fields a writer signs.
 const SIGNED_FIELDS_VERSION: u8 = 1;
 /// When a payload was written: Unix seconds, a `u64`.
@@ -171,6 +186,10 @@ pub enum BackupKeyError {
     /// More than [`MAX_CHAIN_LINKS`] replacements.
     #[error("the backup key record's chain is too long")]
     ChainTooLong,
+    /// The system random source failed while the recovery key signed:
+    /// nothing was made.
+    #[error("the system random source failed")]
+    Random,
 }
 
 /// Where a record's chain leads, checked under a recovery key.
@@ -234,6 +253,7 @@ impl BackupKeyRecord {
         .map_err(|error| match error {
             BindingError::NotTheRecoveryKey => BackupKeyError::NotTheRecoveryKey,
             BindingError::Malformed => BackupKeyError::Malformed,
+            BindingError::Random => BackupKeyError::Random,
         })?;
         Ok(Self {
             binding,
@@ -243,7 +263,8 @@ impl BackupKeyRecord {
 
     /// This record carried past `replacement` of the account's keys, which
     /// must be authorised, under `recovery`, from the identity key the
-    /// chain ends at now.
+    /// chain ends at now, and must not lead back to an identity key the
+    /// chain has already passed.
     ///
     /// # Errors
     /// [`BackupKeyError::NotVouched`] if this record or the replacement
@@ -251,26 +272,34 @@ impl BackupKeyRecord {
     pub fn with_replacement(
         &self,
         replacement: &AccountReplacement,
-        recovery: &[u8; PUBLIC_KEY_BYTES],
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
     ) -> Result<Self, BackupKeyError> {
-        let chain = self.chain(recovery)?;
+        self.chain(recovery)?;
         if self.chain.len() >= MAX_CHAIN_LINKS {
             return Err(BackupKeyError::ChainTooLong);
         }
-        if !replacement.is_authorised(&chain.writer, recovery) {
-            return Err(BackupKeyError::NotVouched);
-        }
         let mut extended = self.clone();
         extended.chain.push(replacement.clone());
+        extended.chain(recovery)?;
         Ok(extended)
     }
 
     /// Walks the chain under the recovery key `recovery`.
     ///
+    /// Every replacement makes a fresh identity key, so an honest chain
+    /// never passes the same identity key twice. One that does is refused:
+    /// otherwise a recovery-signed link could be walked again after a link
+    /// back to its old identity key (one an old or lost key signed), and
+    /// raise the generation past what the code itself raised.
+    ///
     /// # Errors
-    /// [`BackupKeyError::NotVouched`] if the binding isn't `recovery`'s or a
-    /// link isn't authorised.
-    pub fn chain(&self, recovery: &[u8; PUBLIC_KEY_BYTES]) -> Result<Chain, BackupKeyError> {
+    /// [`BackupKeyError::NotVouched`] if the binding isn't `recovery`'s, a
+    /// link isn't authorised, or a link returns to an identity key the chain
+    /// has already passed.
+    pub fn chain(
+        &self,
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
+    ) -> Result<Chain, BackupKeyError> {
         if !self.binding.is_signed_by(recovery) {
             return Err(BackupKeyError::NotVouched);
         }
@@ -280,10 +309,12 @@ impl BackupKeyRecord {
             recovery_links: 0,
             generation: self.binding.generation(),
         };
+        let mut passed = vec![chain.writer];
         for link in &self.chain {
-            if !link.is_authorised(&chain.writer, recovery) {
+            if !link.is_authorised(&chain.writer, recovery) || passed.contains(&link.identity()) {
                 return Err(BackupKeyError::NotVouched);
             }
+            passed.push(link.identity());
             chain.writer = link.identity();
             chain.links += 1;
             if link.authority() == ReplacementAuthority::Recovery {
@@ -306,8 +337,10 @@ impl BackupKeyRecord {
     }
 
     /// This record carried past `replacement` of the account's keys: the
-    /// record itself if its chain already holds it, so carrying it again is
-    /// harmless; otherwise `replacement` appended to the longest prefix of
+    /// record itself if its chain already holds it (by what its authority
+    /// signed, not its signature's bytes, which a hedged signer makes anew
+    /// each time: [`AccountReplacement::is_same_as`]) and `replacement`'s
+    /// own signature holds there, so carrying it again is harmless; otherwise `replacement` appended to the longest prefix of
     /// the chain whose end it is authorised from. A device that carried past
     /// one replacement and then follows another from the same document that
     /// outranks it (the old identity key's twin, or a recovery-signed one)
@@ -323,10 +356,21 @@ impl BackupKeyRecord {
     pub fn carried_past(
         &self,
         replacement: &AccountReplacement,
-        recovery: &[u8; PUBLIC_KEY_BYTES],
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
     ) -> Result<Self, BackupKeyError> {
         let generation = self.chain(recovery)?.generation;
-        if self.chain.contains(replacement) {
+        if let Some(held) = self
+            .chain
+            .iter()
+            .position(|link| link.is_same_as(replacement))
+        {
+            let prefix = Self {
+                binding: self.binding.clone(),
+                chain: self.chain[..held].to_vec(),
+            };
+            if !replacement.is_authorised(&prefix.chain(recovery)?.writer, recovery) {
+                return Err(BackupKeyError::NotVouched);
+            }
             return Ok(self.clone());
         }
         let by_recovery = replacement.authority() == ReplacementAuthority::Recovery;
@@ -804,21 +848,22 @@ pub fn read_account_section(bytes: &[u8]) -> Result<Option<BackupAccount>, OpenE
 #[doc(hidden)]
 pub fn read_payload(
     payload: &[u8],
-    recovery: &[u8; PUBLIC_KEY_BYTES],
+    recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
 ) -> Result<OpenedBackup, OpenError> {
     decode_payload(payload, recovery)
 }
 
 fn decode_payload(
     payload: &[u8],
-    recovery: &[u8; PUBLIC_KEY_BYTES],
+    recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
 ) -> Result<OpenedBackup, OpenError> {
     let malformed = |_: RecordError| OpenError::Malformed;
     let mut reader = Reader(payload);
     match u16::from_be_bytes(reader.array().map_err(malformed)?) {
         PAYLOAD_VERSION => {}
         newer if newer > PAYLOAD_VERSION => return Err(OpenError::NewerFormat),
-        // No format-2 file was written with an older payload.
+        ED25519_RECOVERY_PAYLOAD_VERSION => return Err(OpenError::UnknownSuite),
+        // No format-2 file was written with payload 1.
         _ => return Err(OpenError::Malformed),
     }
     let written_at = u64::from_be_bytes(reader.array().map_err(malformed)?);

@@ -9,6 +9,12 @@
 # hyphens or spaces instead, O for 0, I or L for 1. Where the account is to
 # hand, a well-formed code of another account is told apart; where it isn't
 # (a device with nothing yet), only the form is checked.
+#
+# The code derives the recovery key, an SLH-DSA-SHA2-128s key (FIPS 205):
+# HKDF-SHA256 of the 128-bit secret gives its three seeds. A known code
+# derives a known key, not the Ed25519 key the same code derived before, and
+# the code an account was made with derives the key the account holds, read
+# back by a fresh process.
 
 set -euo pipefail
 source "$(dirname "$0")/account-common.inc"
@@ -87,4 +93,24 @@ OTHER="$(cat "$WORK/other/recovery-code")"
 typed "$OTHER"; expect "recovery-code: valid"
 typed "$OTHER" --dir "$DEV"; expect "recovery-code: not-this-account"
 
-echo "PASS: recovery codes forgive spelling, point at a single typo's group, and catch two typos, swaps and other accounts' codes"
+# ── the key the code derives ─────────────────────────────────────────────────
+# The secret 00112233…ff, whose code recovery_code.rs pins.
+KAT_CODE="008J-4CT4-ANK7-F24S-NAXW-SQFE-ZWXR"
+KAT_PUBLIC="9145f1b1ef659d7fb0d53925c2779526012fe341dbb1d97c6634826d7df6e17b"
+# What the same code derived as an Ed25519 key, before: never again.
+ED25519_PUBLIC="09729c86321e977e456bee5b9c4614ed69f72a2248b5ec7faea68d3a031f28ae"
+typed "$KAT_CODE" --print-key
+expect "recovery-code: valid"
+expect "recovery-key $KAT_PUBLIC"
+refute_re "$ED25519_PUBLIC"
+
+# The code account-create wrote derives the key the account holds.
+run account-show "$DEV"
+HELD="$(field "account recovery")"
+[ "${#HELD}" -eq 64 ] || { echo "FAIL: the recovery key isn't 32 bytes: $HELD"; exit 1; }
+run account-recovery "$DEV/recovery-code" --dir "$DEV" --print-key
+expect "recovery-code: valid"
+expect "recovery-key $HELD"
+echo "ok: the code derives the SLH-DSA recovery key, the known one for a known code"
+
+echo "PASS: recovery codes forgive spelling, point at a single typo's group, and catch two typos, swaps and other accounts' codes, and derive the account's SLH-DSA recovery key"

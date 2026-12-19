@@ -1730,13 +1730,6 @@ mod people {
                 },
                 device,
             ));
-            cases.push((
-                AccountPublicKeys {
-                    recovery: bad,
-                    ..good.clone()
-                },
-                device,
-            ));
             cases.push((good.clone(), bad));
         }
         for (keys, verified_by) in cases {
@@ -1744,6 +1737,15 @@ mod people {
                 PersonPin::sign(&fleet.account, &MUM, &keys, &verified_by, VERIFIED_AT),
                 Err(RecordError::Invalid)
             );
+        }
+        // Any 32 bytes are an SLH-DSA recovery key, so none is refused as
+        // unusable.
+        for recovery in [[0; 32], IDENTITY_POINT] {
+            let keys = AccountPublicKeys {
+                recovery,
+                ..good.clone()
+            };
+            assert!(PersonPin::sign(&fleet.account, &MUM, &keys, &device, VERIFIED_AT).is_ok());
         }
         // An encryption key that isn't a usable X-Wing key can't be held as
         // a key, so can't be pinned; one in a pin's bytes (here an ML-KEM
@@ -1886,11 +1888,11 @@ mod people {
         "1adbfa304e119e37d8b5aeb04091615f7d6bd2d4e8eee83c32ea0c90f5cae1ca",
         "214b967b7b4fcca8d38b50884d94e2309ffae0a083a5c943c2504a7836402960",
         "69f347166b66c510133d22cfa963ea76d759793bbc13a2819a827c76adb6fba8",
-        "a49aee007f49f2d0992d99b825ad2c48000665172898800018ca144cbbf5f11e",
-        "5723e686c9fd6e2a5be20da300296bec2a59524c1837e54898d6886672b1a203",
-        "07c801197cf952dea228eb4497187f49daa28b7a4cf9fc03",
+        "a49aee007f49f2d0992d99b825ad2c480006651728988000a7d95e372fb58689",
+        "8fdc13f92fd0dd1f338cfc9312be500d3404ffe1c6663a970fadc50712394526",
+        "45120751c717b2de18dc3861db099a4cd82de15944809102",
     );
-    const KAT_PERSON_RETIRED: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e1f566a5fa6b2ea7626e88ab75ea5bc755517b2b73e8c1750ee9a6c72126a80deb0307e9c218334e113e1b1498151a837e9f7dba88d831fa24269edddf8a3d70a";
+    const KAT_PERSON_RETIRED: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9ed28d9208ad7b4715d47e696b69f8a69aac0e44b9c6c2c5a199ffc07f104b36ecd4fd549c61043b1fa2648f17cf162a9bca29af9a25ea8b76af9693705236340f";
 
     #[test]
     fn an_issued_invite_is_invited_until_opened_and_restores_only_on_its_issuer() {

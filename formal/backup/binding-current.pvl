@@ -1,6 +1,12 @@
 (* As built: suite 2, X-Wing; a device seals only to a backup key whose
-   binding the pinned recovery key signed. *)
+   binding the pinned recovery key signed; the recovery key is SLH-DSA. *)
 
 letfun kind = xwing.
 letfun suite = suite2.
-letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = verify(rpk, fields, s).
+(* The recovery key signs with SLH-DSA. *)
+letfun recPub(k: sigkey) = rspk(k).
+letfun recSign(k: sigkey, m: bitstring) = rsign(k, m).
+letfun recVerify(p: spkey, m: bitstring, s: bitstring) = rverify(p, m, s).
+letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).
+(* No identity key twice in a chain. *)
+letfun fresh(a: spkey, b: spkey) = if a = b then false else true.

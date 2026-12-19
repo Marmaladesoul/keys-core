@@ -19,6 +19,10 @@
 //!   over, each replacement signed by the key it replaces, its record
 //!   carried past each: the longest writer chain a lost device can make.
 //!   Around the seam too.
+//! - `backup-replay-chain`: a backup whose record walks the code's one link
+//!   twice (the code's link, a link back signed by the new identity key,
+//!   the code's link again), the chain a holder of both identity keys could
+//!   make to count the code's link twice. Around the seam.
 //!
 //! A vault is given as `name=kdbx:keyfile:password-file`. A local vault's,
 //! and a shared-in vault's, id is the name's bytes, zero-padded to 16 (so
@@ -172,9 +176,18 @@ pub async fn write(
     vaults: &VaultArgs<'_>,
 ) -> Result<()> {
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
-    let Some(key) = stored(dir)? else {
+    if !dir.join(BACKUP_KEY_FILE).exists() {
         println!("refused: backup-key not-set-up");
         return Ok(());
+    }
+    // A stored key that doesn't read back is a refusal, as a client reports
+    // it, not a crash.
+    let key = match BackupKey::from_stored(read(dir, BACKUP_KEY_FILE)?) {
+        Ok(key) => key,
+        Err(error) => {
+            refused("backup", &error);
+            return Ok(());
+        }
     };
     let device = Device::open(dir, "writer").await?;
     // The node shuts down however the write goes.
@@ -243,7 +256,7 @@ pub fn pad_chain(
     let account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
     let record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
     let recovery = account.recovery_public_key();
-    let (account, record) = match bk::adversarial::pad_record(account, &record, links) {
+    let (account, record) = match bk::adversarial::pad_record(account, &record, links, None) {
         Ok(padded) => padded,
         Err(bk::adversarial::PadError::BackupKey(bk::BackupKeyError::ChainTooLong)) => {
             println!("refused: backup-key chain-too-long");
@@ -267,6 +280,37 @@ pub fn pad_chain(
     // No account section: the chain is what's under test, and a hand-made
     // section's stand-in ticket would be refused on opening.
     let file = bk::seal(&writer, None, &local_backup_vaults(vaults)?)?;
+    written(out, &file)
+}
+
+/// `backup-replay-chain`: a backup of local `vaults` by the account of
+/// `dir`, its record's chain walking the code's one link twice
+/// (keys-account's `adversarial::replayed_record`), sealed with
+/// `seal_unvouched` since no honest seal takes such a record.
+pub fn replay_chain(
+    dir: &Path,
+    code_file: &Path,
+    out: &Path,
+    device_name: &str,
+    vaults: &[VaultArg],
+) -> Result<()> {
+    use keys_account::backup as bk;
+    let account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
+    let record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
+    let secret = keys_account::parse_recovery_code(&read_code(code_file)?)
+        .context("the recovery code doesn't read")?;
+    let (writer_keys, replayed) = bk::adversarial::replayed_record(&account, &record, &secret)?;
+    let writer = bk::BackupWriter {
+        account: &writer_keys,
+        record: &replayed,
+        device_id: crate::account_pair::device_public_keys(dir)?
+            .signing
+            .as_slice()
+            .try_into()?,
+        device_name,
+        written_at: now()?,
+    };
+    let file = bk::seal_unvouched(&writer, None, &local_backup_vaults(vaults)?)?;
     written(out, &file)
 }
 

@@ -274,8 +274,10 @@ impl From<RemovalRefused> for SyncVerbError {
             RemovalRefused::VaultTicketNotForDocument(id) => R::VaultTicketInvalid {
                 vault_id: id.to_vec(),
             },
-            // Sealing failed: no record was made.
-            RemovalRefused::Seal(_) | RemovalRefused::Record(_) => return Self::Unsealable,
+            // Sealing or signing failed: no record was made.
+            RemovalRefused::Seal(_) | RemovalRefused::Record(_) | RemovalRefused::Random => {
+                return Self::Unsealable;
+            }
         };
         Self::RemovalRefused { reason }
     }

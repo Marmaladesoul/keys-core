@@ -5,9 +5,10 @@
 //!   certifies its devices and its encryption key;
 //! - the **encryption key** (X-Wing, [`crate::hybrid`]): what People seal
 //!   envelopes to. Signing keys are never used for encryption;
-//! - the **recovery key** (Ed25519): the offline root. Its secret half exists
-//!   only as the recovery secret handed back once at generation, for the
-//!   person to record; an [`AccountKeys`] holds only its public half.
+//! - the **recovery key** (SLH-DSA-SHA2-128s, FIPS 205, [`crate::hybrid`]):
+//!   the offline root. Its secret half exists only as the recovery secret
+//!   handed back once at generation, for the person to record; an
+//!   [`AccountKeys`] holds only its public half.
 //!
 //! Device keys (one set per device and account, generated on the device; the
 //! private halves never leave it): a **signing key** (Ed25519) and two
@@ -26,7 +27,10 @@
 //! `lv_cat(label, fields...)` with labels of their own, none shared with
 //! [`SignedStatement`] or [`DeviceStatement`]. It signs two things: the
 //! account's keys replaced after a theft, and the account's backup public
-//! key.
+//! key. Its signatures are hedged (FIPS 205's default), so the same
+//! statement signed twice gives two different signatures: whether two
+//! recovery-signed records are the same is a question about what they sign,
+//! never about their bytes.
 //!
 //! **Stored forms.** Each key set has a byte form for the platform's secure
 //! storage, one per protection class, so nothing readable on a locked device
@@ -39,9 +43,11 @@
 //! A stored form is `[version, kind]` followed by the 32-byte secrets (and,
 //! for an account, the recovery public key): Ed25519 seeds and X-Wing seeds,
 //! each expanded on load. It is a secret: it is handed back wiped-on-drop,
-//! and the caller must not log it. Version 2 is the one with X-Wing
-//! encryption keys; a version-1 form (X25519 secrets in the same places) is
-//! refused, never read as the other.
+//! and the caller must not log it. Version 3 is the one whose account
+//! recovery public key is SLH-DSA; a version-2 form (an Ed25519 recovery key
+//! in the same place) or a version-1 form (X25519 secrets) is refused, never
+//! read as the other. Every kind carries the one version, so a store from
+//! before is refused whole rather than half read.
 //!
 //! This module only generates, holds and serialises keys. Where the stored
 //! forms are kept, and how the recovery secret is rendered for a person to
@@ -50,12 +56,11 @@
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
 use crate::PairingError;
 use crate::cpace::lv_cat;
-use crate::hybrid::{KemPublic, KemSecret};
+use crate::hybrid::{KemPublic, KemSecret, RecoverySig};
 use crate::secret::Secret;
 
 /// Length of a signing public key in these sets (Ed25519), and of an X25519
@@ -67,18 +72,18 @@ pub const ENCRYPTION_PUBLIC_KEY_BYTES: usize = crate::hybrid::KEM_PUBLIC_BYTES;
 pub const SIGNATURE_BYTES: usize = 64;
 /// Length of the recovery secret: 128 bits.
 pub const RECOVERY_SECRET_BYTES: usize = 16;
+/// Length of the recovery public key: an SLH-DSA-SHA2-128s key, PK.seed
+/// then PK.root.
+pub const RECOVERY_PUBLIC_KEY_BYTES: usize = crate::hybrid::RECOVERY_PUBLIC_BYTES;
+/// Length of a recovery signature: SLH-DSA-SHA2-128s.
+pub const RECOVERY_SIGNATURE_BYTES: usize = crate::hybrid::RECOVERY_SIG_BYTES;
 /// Length of a private scalar or seed (Ed25519 seed, X25519 secret).
 const SECRET_KEY_BYTES: usize = 32;
-/// Length of a SHA-512 output, the digest a recovery signing seed is cut
-/// from.
-const RECOVERY_DIGEST_BYTES: usize = 64;
-/// Domain separator for deriving the recovery signing key from the recovery
-/// secret.
-pub(crate) const RECOVERY_KEY_LABEL: &[u8] = b"keys recovery key v1";
 
-/// The version of every stored form. There is one, 2 (X-Wing encryption
-/// keys); a form of any other version is refused as damaged.
-const STORED_FORMAT_VERSION: u8 = 2;
+/// The version of every stored form. There is one, 3 (an SLH-DSA recovery
+/// public key in the account's); a form of any other version is refused as
+/// damaged.
+const STORED_FORMAT_VERSION: u8 = 3;
 /// What a stored form holds, so one kept in the wrong place is refused
 /// rather than read as another kind.
 const STORED_KIND_ACCOUNT: u8 = b'A';
@@ -93,6 +98,7 @@ pub const ACCOUNT_STORED_BYTES: usize = STORED_HEADER_BYTES + 3 * SECRET_KEY_BYT
 // A stored form's fields are all 32 bytes: seeds, and the account's
 // recovery public key.
 const _: () = assert!(PUBLIC_KEY_BYTES == SECRET_KEY_BYTES);
+const _: () = assert!(RECOVERY_PUBLIC_KEY_BYTES == SECRET_KEY_BYTES);
 const _: () = assert!(crate::hybrid::KEM_SECRET_BYTES == SECRET_KEY_BYTES);
 
 /// Why a stored form was refused. Neither means the stored item may be
@@ -207,16 +213,16 @@ impl RecoveryStatement {
         }
     }
 
-    /// Whether `signature` is the recovery key `recovery`'s signature of
-    /// this statement over `fields`, verified strictly.
+    /// Whether `signature` is the recovery key `recovery`'s SLH-DSA
+    /// signature of this statement over `fields`.
     #[must_use]
     pub fn verify(
         self,
-        recovery: &[u8; PUBLIC_KEY_BYTES],
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
         fields: &[&[u8]],
-        signature: &[u8; SIGNATURE_BYTES],
+        signature: &[u8; RECOVERY_SIGNATURE_BYTES],
     ) -> bool {
-        verify_signature(recovery, &labelled_message(self.label(), fields), signature)
+        RecoverySig::verify(recovery, &labelled_message(self.label(), fields), signature)
     }
 }
 
@@ -388,7 +394,7 @@ fn random_kem_secret() -> Result<KemSecret, PairingError> {
 }
 
 /// The recovery secret: 128 random bits from which the recovery signing key is
-/// derived. Handed back once, at account generation, and never kept by
+/// derived ([`RecoverySig::derive`]). Handed back once, at account generation, and never kept by
 /// [`AccountKeys`]. It lives in an allocation of its own, is wiped on drop,
 /// and is never printed by `Debug`.
 pub struct RecoverySecret(Secret<RECOVERY_SECRET_BYTES>);
@@ -408,33 +414,26 @@ impl RecoverySecret {
     }
 
     /// The recovery public key, which every device of the account holds.
+    /// Derives the key, so costs an SLH-DSA key generation.
     #[must_use]
-    pub fn public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
-        self.signing_key().verifying_key().to_bytes()
+    pub fn public_key(&self) -> [u8; RECOVERY_PUBLIC_KEY_BYTES] {
+        RecoverySig::derive(self).public_key()
     }
 
-    /// The recovery signing key: the Ed25519 seed is the first 32 bytes of
-    /// `SHA-512(lv_cat("keys recovery key v1", secret))`.
-    #[must_use]
-    pub fn signing_key(&self) -> Box<SigningKey> {
-        let input = Zeroizing::new(lv_cat(&[RECOVERY_KEY_LABEL, self.0.as_bytes()]));
-        let mut digest = Zeroizing::new([0u8; RECOVERY_DIGEST_BYTES]);
-        Sha512::new_with_prefix(input.as_slice()).finalize_into((&mut *digest).into());
-        let mut seed = Zeroizing::new([0u8; SECRET_KEY_BYTES]);
-        seed.copy_from_slice(&digest[..SECRET_KEY_BYTES]);
-        boxed_signing_key(&seed)
-    }
-
-    /// Signs `statement` over `fields` with the recovery signing key.
-    #[must_use]
+    /// Signs `statement` over `fields` with the recovery signing key,
+    /// hedged: the same statement signed twice gives two signatures.
+    ///
+    /// # Errors
+    /// [`PairingError::Random`] if the system random source fails.
     pub fn sign_statement(
         &self,
         statement: RecoveryStatement,
         fields: &[&[u8]],
-    ) -> [u8; SIGNATURE_BYTES] {
-        self.signing_key()
+    ) -> Result<Box<[u8; RECOVERY_SIGNATURE_BYTES]>, PairingError> {
+        RecoverySig::derive(self)
             .sign(&labelled_message(statement.label(), fields))
-            .to_bytes()
+            .map(Box::new)
+            .map_err(|_| PairingError::Random)
     }
 
     /// The recovery secret's raw bytes, for the caller to render as the
@@ -451,20 +450,22 @@ impl RecoverySecret {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPublicKeys {
     pub identity: [u8; PUBLIC_KEY_BYTES],
-    pub recovery: [u8; PUBLIC_KEY_BYTES],
+    pub recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
     pub encryption: KemPublic,
 }
 
 impl AccountPublicKeys {
-    /// Whether all three are usable keys: the identity and recovery keys
-    /// usable Ed25519 keys, each canonically encoded in the prime-order
-    /// subgroup ([`ed25519_public_key_is_usable`]), so no key here is a
-    /// small-order key or another spelling of a key. The encryption key is
-    /// usable by its type: it was checked as it was read. The identity
-    /// key's signature is checked separately, strictly.
+    /// Whether all three are usable keys: the identity key a usable
+    /// Ed25519 key, canonically encoded in the prime-order subgroup
+    /// ([`ed25519_public_key_is_usable`]), so not a small-order key or
+    /// another spelling of a key. The recovery key needs no check: any 32
+    /// bytes are an SLH-DSA public key (PK.seed, PK.root), each key with one
+    /// spelling. The encryption key is usable by its type: it was checked as
+    /// it was read. The identity key's signature is checked separately,
+    /// strictly.
     #[must_use]
     pub fn are_well_formed(&self) -> bool {
-        ed25519_public_key_is_usable(&self.identity) && ed25519_public_key_is_usable(&self.recovery)
+        ed25519_public_key_is_usable(&self.identity)
     }
 }
 
@@ -474,7 +475,7 @@ impl AccountPublicKeys {
 pub struct AccountKeys {
     identity: Box<SigningKey>,
     encryption: KemSecret,
-    recovery_public: [u8; PUBLIC_KEY_BYTES],
+    recovery_public: [u8; RECOVERY_PUBLIC_KEY_BYTES],
 }
 
 impl AccountKeys {
@@ -527,13 +528,9 @@ impl AccountKeys {
     /// `stored`.
     ///
     /// # Errors
-    /// [`StoredKeysError`] if `stored` isn't an account's stored form, or its
-    /// recovery public key isn't a usable key.
+    /// [`StoredKeysError`] if `stored` isn't an account's stored form.
     pub fn from_stored(stored: &[u8]) -> Result<Self, StoredKeysError> {
         let [identity, encryption, recovery_public] = stored_fields(stored, STORED_KIND_ACCOUNT)?;
-        if !ed25519_public_key_is_usable(recovery_public) {
-            return Err(StoredKeysError::Damaged);
-        }
         Ok(Self {
             identity: boxed_signing_key(identity),
             encryption: KemSecret::from_seed(encryption),
@@ -570,7 +567,7 @@ impl AccountKeys {
 
     /// The recovery public key, which is stored as it is.
     #[must_use]
-    pub fn recovery_public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn recovery_public_key(&self) -> [u8; RECOVERY_PUBLIC_KEY_BYTES] {
         self.recovery_public
     }
 
@@ -763,6 +760,8 @@ impl DeviceVaultKey {
 
 #[cfg(test)]
 mod tests {
+    use sha2::Digest as _;
+
     use super::*;
 
     #[test]
@@ -770,10 +769,7 @@ mod tests {
         let (keys, recovery) = AccountKeys::generate().expect("rng");
         let public = keys.public_keys();
         assert_ne!(public.identity, public.recovery);
-        assert_eq!(
-            recovery.signing_key().verifying_key().to_bytes(),
-            public.recovery
-        );
+        assert_eq!(RecoverySig::derive(&recovery).public_key(), public.recovery);
 
         let (other, _) = AccountKeys::generate().expect("rng");
         assert_ne!(other.public_keys(), public);
@@ -832,19 +828,39 @@ mod tests {
         let (keys, recovery) = AccountKeys::generate().expect("rng");
         let public = keys.public_keys();
         let statement = RecoveryStatement::AccountReplaced;
-        let signature = recovery.sign_statement(statement, &[b"message"]);
+        let signature = recovery
+            .sign_statement(statement, &[b"message"])
+            .expect("rng");
         assert!(statement.verify(&public.recovery, &[b"message"], &signature));
         assert!(!statement.verify(&public.recovery, &[b"messagf"], &signature));
         assert!(!statement.verify(&public.identity, &[b"message"], &signature));
-        // The identity key's signature over the same fields is no recovery
-        // signature, and the other way round.
+        // Under another label (the other recovery statement), it isn't.
+        assert!(!RecoveryStatement::BackupKey.verify(&public.recovery, &[b"message"], &signature));
+        // Hedged: signing again gives another signature, which verifies too.
+        let again = recovery
+            .sign_statement(statement, &[b"message"])
+            .expect("rng");
+        assert_ne!(again, signature);
+        assert!(statement.verify(&public.recovery, &[b"message"], &again));
+        // The identity key's signature (Ed25519, 64 bytes) is no recovery
+        // signature: the two differ even in length, so neither can be
+        // presented as the other.
         let by_identity = keys.sign_statement(SignedStatement::FleetSuccessor, &[b"message"]);
-        assert!(!statement.verify(&public.identity, &[b"message"], &by_identity));
-        assert!(!SignedStatement::FleetSuccessor.verify(
-            &public.recovery,
-            &[b"message"],
-            &signature
-        ));
+        assert_ne!(by_identity.len(), signature.len());
+    }
+
+    #[test]
+    fn a_failing_source_signs_nothing_for_the_recovery_key() {
+        let (_, recovery) = AccountKeys::generate().expect("rng");
+        crate::random::scripted::with_seed(b"failing", || {
+            crate::random::scripted::set_failing(true);
+            assert_eq!(
+                recovery
+                    .sign_statement(RecoveryStatement::BackupKey, &[b"m"])
+                    .err(),
+                Some(PairingError::Random)
+            );
+        });
     }
 
     #[test]
@@ -945,9 +961,9 @@ mod tests {
             AccountKeys::from_stored(&long).err(),
             Some(StoredKeysError::Damaged)
         );
-        // Another version (version 1's X25519 secrets among them), and an
-        // unknown kind.
-        for (index, value) in [(0, 1), (0, STORED_FORMAT_VERSION + 1), (1, b'?')] {
+        // Another version (version 1's X25519 secrets and version 2's
+        // Ed25519 recovery key among them), and an unknown kind.
+        for (index, value) in [(0, 1), (0, 2), (0, STORED_FORMAT_VERSION + 1), (1, b'?')] {
             let mut bad = form.to_vec();
             bad[index] = value;
             assert_eq!(
@@ -955,14 +971,6 @@ mod tests {
                 Some(StoredKeysError::Damaged)
             );
         }
-        // A recovery public key that isn't a usable key (the identity point).
-        let mut weak = form.to_vec();
-        let recovery = STORED_HEADER_BYTES + 2 * SECRET_KEY_BYTES;
-        weak[recovery..].copy_from_slice(&IDENTITY_POINT);
-        assert_eq!(
-            AccountKeys::from_stored(&weak).err(),
-            Some(StoredKeysError::Damaged)
-        );
     }
 
     #[test]
@@ -1120,7 +1128,7 @@ mod tests {
         point
     };
 
-    /// The stored forms' bytes, pinned with literal headers (version 2;
+    /// The stored forms' bytes, pinned with literal headers (version 3;
     /// kinds `A`, `S`, `V`) so a change to the format can't pass unnoticed:
     /// every existing device's keys would stop reading. Also pins the
     /// recovery key's derivation from its secret, and each X-Wing seed's
@@ -1130,7 +1138,7 @@ mod tests {
         let recovery = RecoverySecret::from_bytes(&[0x33; RECOVERY_SECRET_BYTES]);
         assert_eq!(hex(&recovery.public_key()), KAT_RECOVERY_PUBLIC);
 
-        let mut account_form = vec![0x02, 0x41];
+        let mut account_form = vec![0x03, 0x41];
         account_form.extend_from_slice(&[0x11; SECRET_KEY_BYTES]);
         account_form.extend_from_slice(&[0x22; SECRET_KEY_BYTES]);
         account_form.extend_from_slice(&recovery.public_key());
@@ -1140,7 +1148,7 @@ mod tests {
         assert_eq!(digest(&public.encryption), KAT_ENCRYPTION);
         assert_eq!(account.to_stored().as_slice(), account_form.as_slice());
 
-        let mut sync_form = vec![0x02, 0x53];
+        let mut sync_form = vec![0x03, 0x53];
         sync_form.extend_from_slice(&[0x44; SECRET_KEY_BYTES]);
         sync_form.extend_from_slice(&[0x55; SECRET_KEY_BYTES]);
         let sync = DeviceSyncKeys::from_stored(&sync_form).expect("pinned sync form");
@@ -1148,7 +1156,7 @@ mod tests {
         assert_eq!(digest(&sync.relay_public_key()), KAT_RELAY);
         assert_eq!(sync.to_stored().as_slice(), sync_form.as_slice());
 
-        let mut vault_form = vec![0x02, 0x56];
+        let mut vault_form = vec![0x03, 0x56];
         vault_form.extend_from_slice(&[0x66; SECRET_KEY_BYTES]);
         let vault = DeviceVaultKey::from_stored(&vault_form).expect("pinned vault form");
         assert_eq!(digest(&vault.public_key()), KAT_VAULT);
@@ -1156,7 +1164,7 @@ mod tests {
     }
 
     const KAT_RECOVERY_PUBLIC: &str =
-        "85dd34bca900fd4bc10106af65de65c60a810d87fb7ceccd7f1347059f053bf0";
+        "3a3a5073d01e443dac39802e8da242d239c91435f5bbf38a68ccc6f5a41c27b0";
     const KAT_IDENTITY: &str = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
     const KAT_ENCRYPTION: &str = "efa4292736dc4550e9e73c92b3736fbe48757cc0516d9b5468be59ce270227ad";
     const KAT_SIGNING: &str = "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48";

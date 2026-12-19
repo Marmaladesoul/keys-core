@@ -34,19 +34,34 @@ event TwoLinks(spkey, spkey).
 letfun step(rpk: spkey, cur: spkey, g: gen, lk: bitstring) =
   let link(a, nxt, s) = lk in
   if a = byRecovery then
-    (if verify(rpk, replFields(a, cur, nxt), s) = true then (nxt, gnext(g)))
+    (if recVerify(rpk, replFields(a, cur, nxt), s) = true then (nxt, gnext(g)))
   else
     (if a = byKey then (if verify(cur, replFields(a, cur, nxt), s) = true then (nxt, g))).
 
-(* A record's chain from its binding: where it ends, and its generation. *)
+(* A record's chain from its binding: where it ends, and its generation.
+   No identity key may come twice (`fresh`, as the code refuses): every
+   replacement makes a fresh one. Three links at most, enough for a chain
+   that comes back to the bound identity key and walks the code's one
+   link again, to generation 2. *)
 letfun walk(rpk: spkey, id: spkey, g: gen, chain: bitstring) =
   if chain = nolinks then (id, g)
   else
-    (let one(l1) = chain in step(rpk, id, g, l1)
+    (let one(l1) = chain in
+       (let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
+        if fresh(w1, id) then (w1, g1))
      else
        (let two(l1, l2) = chain in
-        let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
-        step(rpk, w1, g1, l2))).
+          (let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
+           let (w2: spkey, g2: gen) = step(rpk, w1, g1, l2) in
+           if fresh(w1, id) && fresh(w2, id) && fresh(w2, w1) then (w2, g2))
+        else
+          (let three(l1, l2, l3) = chain in
+           let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
+           let (w2: spkey, g2: gen) = step(rpk, w1, g1, l2) in
+           let (w3: spkey, g3: gen) = step(rpk, w2, g2, l3) in
+           if fresh(w1, id) && fresh(w2, id) && fresh(w2, w1)
+              && fresh(w3, id) && fresh(w3, w1) && fresh(w3, w2)
+           then (w3, g3)))).
 
 (* A device writes a backup of `v` under record `r`, which vouches for its
    identity key `id`, to backup key `bpk`. *)
@@ -73,7 +88,7 @@ let Device(rpk: spkey) =
 
 (* Restore, with the code typed. *)
 let Restore(rs: rsecret) =
-  let rpk = spk(recoveryKey(rs)) in
+  let rpk = recPub(recoveryKey(rs)) in
   let bsk = backupKey(rs, kind) in
   let bpk = kempub(kind, bsk) in
   in(net, (h: bitstring, body: bitstring));
@@ -84,7 +99,7 @@ let Restore(rs: rsecret) =
   let (p: bitstring, wsig: bitstring) = adec(key, h, body) in
   let payload(r, v) = p in
   let rec(bindFields(bs, bg, bbpk, bid), bsig, chain) = r in
-  if verify(rpk, bindFields(bs, bg, bbpk, bid), bsig) = true then
+  if recVerify(rpk, bindFields(bs, bg, bbpk, bid), bsig) = true then
   if bbpk = bpk then
   if bs = s then
   let (w: spkey, g: gen) = walk(rpk, bid, bg, chain) in
@@ -96,7 +111,7 @@ let Restore(rs: rsecret) =
 let Account(lost: bool) =
   new rs: rsecret;
   let rsk = recoveryKey(rs) in
-  let rpk = spk(rsk) in
+  let rpk = recPub(rsk) in
   let bsk = backupKey(rs, kind) in
   let bpk = kempub(kind, bsk) in
   event AccountCode(rpk, rs);
@@ -106,8 +121,8 @@ let Account(lost: bool) =
   new id2: sigkey;
   let fields = bindFields(suite, g0, bpk, spk(id0)) in
   event Bound(rpk, suite, g0, bpk, spk(id0));
-  let bsig = sign(rsk, fields) in
-  let l1 = link(byRecovery, spk(id1), sign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
+  let bsig = recSign(rsk, fields) in
+  let l1 = link(byRecovery, spk(id1), recSign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
   let l2 = link(byKey, spk(id2), sign(id1, replFields(byKey, spk(id1), spk(id2)))) in
   let rec0 = rec(fields, bsig, nolinks) in
   let rec1 = rec(fields, bsig, one(l1)) in
@@ -123,6 +138,30 @@ let Account(lost: bool) =
 
 let World = !Account(true) | !Account(false).
 
+(* An account whose code replaced its keys twice (id0 to id1 to id2) and
+   then set the backup key up again over that chain: a binding at
+   generation 3 for id2, which counts both links. Nothing is lost here;
+   it asks only whether a file reaches generation 4. *)
+let AccountAgain =
+  new rs: rsecret;
+  let rsk = recoveryKey(rs) in
+  let rpk = recPub(rsk) in
+  let bsk = backupKey(rs, kind) in
+  let bpk = kempub(kind, bsk) in
+  new id0: sigkey;
+  new id1: sigkey;
+  new id2: sigkey;
+  let f0 = bindFields(suite, g0, bpk, spk(id0)) in
+  let l1 = link(byRecovery, spk(id1), recSign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
+  let l2 = link(byRecovery, spk(id2), recSign(rsk, replFields(byRecovery, spk(id1), spk(id2)))) in
+  let f3 = bindFields(suite, gnext(gnext(gnext(g0))), bpk, spk(id2)) in
+  let rec2 = rec(f0, recSign(rsk, f0), two(l1, l2)) in
+  let rec3 = rec(f3, recSign(rsk, f3), nolinks) in
+  out(net, (rpk, spk(id0), spk(id1), spk(id2), bpk, rec2, rec3));
+  ( !Writer(rpk, bpk, id2, rec3) | !Restore(rs) ).
+
+let WorldAgain = !AccountAgain.
+
 (* ─── the worlds ──────────────────────────────────────────────────────────
 
    Every model runs exactly one of these beside World (run.sh checks), so
@@ -132,8 +171,9 @@ let World = !Account(true) | !Account(false).
    is handed over in a second phase, after every backup is written and
    restored, to an attacker that kept every file. ClassicalBroken: the
    attacker holds the break from the start, and with it the Ed25519
-   recovery and identity keys, which is where things stand until the
-   recovery key is hash-based and identity signatures are composite. *)
+   identity keys, which is where things stand until identity signatures
+   are composite. The recovery key is SLH-DSA, which the break doesn't
+   give (but in the `edrecovery` variant). *)
 
 let ClassicalIntact = 0.
 

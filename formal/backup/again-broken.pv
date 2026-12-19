@@ -1,0 +1,15 @@
+(* Setting the backup key up again, with the classical break from the
+   start (Ed25519 identity keys forgeable).
+
+   Tracked, expected false: a forged identity-signed link from the new
+   binding's identity key back to the first one lets the code's first
+   link be walked again under the new binding, which already counted
+   it, so a file reaches generation 4. No identity key repeats, so the
+   no-repeat rule doesn't stop it. It closes with the composite identity
+   signatures, which can't be forged and also sign into each of the
+   code's links the generation it raises. *)
+
+query r: spkey, w: spkey, s: bitstring, k: kempk, v: bitstring;
+  event(Accepted(r, gnext(gnext(gnext(gnext(g0)))), w, s, k, v)) ==> false.
+
+process ClassicalBroken | WorldAgain

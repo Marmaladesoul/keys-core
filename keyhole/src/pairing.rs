@@ -20,7 +20,7 @@ use keys_ffi::{
     PairingDisplayStatus, PairingOutcomeFfi, PairingSession, PairingTestClock, PairingTypeSheet,
     PairingTypeStatus, generate_pairing_account, pairing_policy,
 };
-use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, X25519_PUBLIC_BYTES};
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEM_SECRET_BYTES, KemSecret, X25519_PUBLIC_BYTES};
 
 use crate::pairing_frames::{Frames, sends};
 
@@ -53,6 +53,22 @@ const HELLO_OF_PROTOCOL_V1: [u8; 19] = {
     hello[2] = 1;
     hello
 };
+/// A well-formed Hello of protocol version 2, before the recovery key in a
+/// Person's key set became SLH-DSA: today's shape (type 1, version 2, kind 1
+/// (device), a 16-byte nonce, a valid encapsulation key), refused by its
+/// version alone, so neither kind of run is read across the change.
+fn hello_of_protocol_v2() -> Vec<u8> {
+    let mut hello = vec![1, 2, 1];
+    hello.extend_from_slice(&[0x55; HELLO_NONCE_BYTES]);
+    hello.extend_from_slice(
+        &KemSecret::from_seed(&[0x55; KEM_SECRET_BYTES])
+            .public_key()
+            .to_bytes(),
+    );
+    hello
+}
+/// A Hello's nonce length.
+const HELLO_NONCE_BYTES: usize = 16;
 /// A byte added to the end of a message that should end where it does.
 const TRAILING_BYTE: u8 = 0;
 /// How far inside the run timeout a "slow leg" lands, in milliseconds.
@@ -623,6 +639,11 @@ fn attempt(
             .display
             .handle(TYPING_ENDPOINT.to_vec(), HELLO_OF_PROTOCOL_V1.to_vec())?;
         println!("display: unusable-hello {}", describe(&refused.outcome));
+        report_code_kept(&parties.display, code)?;
+        let refused = parties
+            .display
+            .handle(TYPING_ENDPOINT.to_vec(), hello_of_protocol_v2())?;
+        println!("display: unusable-hello-v2 {}", describe(&refused.outcome));
         report_code_kept(&parties.display, code)?;
     }
     if first && script.reroll_then_type_stale {

@@ -1161,6 +1161,20 @@ enum Command {
         #[arg(long = "vault")]
         vaults: Vec<backup::VaultArg>,
     },
+    /// Write to `out` a backup by the device stored in `dir` whose record's
+    /// chain walks the code's one link twice: the code's link (signed with
+    /// the code typed into `code_file`), a link back signed by the new
+    /// identity key, the code's link again. A hostile file, around the
+    /// seam. Prints as `backup-write`.
+    BackupReplayChain {
+        dir: PathBuf,
+        code_file: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value = "keyhole")]
+        device_name: String,
+        #[arg(long = "vault")]
+        vaults: Vec<backup::VaultArg>,
+    },
     /// Open the backup `file` with the recovery code typed into `code_file`
     /// and write its vaults (each `.kdbx`, `.keyfile` and `.password`) and
     /// its account section's fleet key and document into `out_dir`, which
@@ -1202,6 +1216,11 @@ enum Command {
         code_file: PathBuf,
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Also print `recovery-key <hex>`: the recovery public key the code
+        /// derives, for a known-answer check of the derivation. No client
+        /// needs a key from a code, so this goes around the seam.
+        #[arg(long)]
+        print_key: bool,
     },
     /// The account stored in `dir` enrols the device whose keys are stored
     /// in `--device`, writing the enrolment to `--out`. Needs no vault and no
@@ -1791,6 +1810,13 @@ async fn main() -> Result<()> {
             device_name,
             vaults,
         } => return backup::pad_chain(dir, out, *links, device_name, vaults),
+        Command::BackupReplayChain {
+            dir,
+            code_file,
+            out,
+            device_name,
+            vaults,
+        } => return backup::replay_chain(dir, code_file, out, device_name, vaults),
         Command::BackupRestore {
             file,
             code_file,
@@ -1799,8 +1825,12 @@ async fn main() -> Result<()> {
         Command::BackupChoose { code_file, files } => return backup::choose(code_file, files),
         Command::AccountDeviceKeygen { dir } => return account::device_keygen(dir),
         Command::AccountShow { dir, locked } => return account::show(dir, *locked),
-        Command::AccountRecovery { code_file, dir } => {
-            return account::recovery(dir.as_deref(), code_file);
+        Command::AccountRecovery {
+            code_file,
+            dir,
+            print_key,
+        } => {
+            return account::recovery(dir.as_deref(), code_file, *print_key);
         }
         Command::AccountEnrol {
             dir,
@@ -2729,6 +2759,7 @@ async fn main() -> Result<()> {
         | Command::BackupWrite { .. }
         | Command::BackupForgeWriter { .. }
         | Command::BackupPadChain { .. }
+        | Command::BackupReplayChain { .. }
         | Command::BackupRestore { .. }
         | Command::BackupChoose { .. }
         | Command::AccountDeviceKeygen { .. }

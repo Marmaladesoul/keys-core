@@ -14,9 +14,9 @@ use crate::fleet::{
 use crate::statement::DOC_ID_BYTES;
 use crate::{DeviceEnrolment, EnrolmentRequest};
 
-/// The stored forms' format version: 2, whose encryption keys are X-Wing
-/// seeds (version 1's were X25519 secrets).
-const STORED_FORMAT_VERSION: u8 = 2;
+/// The stored forms' format version: 3, whose recovery keys are SLH-DSA
+/// (version 2's were Ed25519; version 1's encryption keys X25519 secrets).
+const STORED_FORMAT_VERSION: u8 = 3;
 
 /// A stored form of `kind` over `fields`, built by hand from the format.
 pub(crate) fn stored(kind: u8, fields: &[[u8; PUBLIC_KEY_BYTES]]) -> Vec<u8> {
@@ -135,13 +135,15 @@ pub(crate) fn replace_to(
     .expect("signs")
 }
 
-/// `record`, which vouches for `keys`, padded with `links` identity-signed
-/// replacements ([`crate::backup::adversarial::pad_record`]).
+/// `record`, which vouches for `keys`, padded with `links` replacements,
+/// signed by the recovery key given one, else each by the identity key it
+/// replaces ([`crate::backup::adversarial::pad_record`]).
 pub(crate) fn padded_record(
     keys: &AccountKeys,
     record: &BackupKeyRecord,
     links: usize,
+    recovery: Option<&RecoverySecret>,
 ) -> (AccountKeys, BackupKeyRecord) {
     let keys = AccountKeys::from_stored(&keys.to_stored()).expect("reads");
-    crate::backup::adversarial::pad_record(keys, record, links).expect("pads")
+    crate::backup::adversarial::pad_record(keys, record, links, recovery).expect("pads")
 }

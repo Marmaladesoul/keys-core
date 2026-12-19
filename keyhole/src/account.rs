@@ -14,7 +14,8 @@
 //! - `account-show`: the stored keys read back by a fresh process, as an
 //!   unlocked or a locked device can.
 //! - `account-recovery`: a typed recovery code, checked against the stored
-//!   account or for its form alone.
+//!   account or for its form alone; with `--print-key`, also the recovery
+//!   public key it derives (a known-answer check, around the seam).
 //! - `account-enrol`: the stored account signs another device's enrolment.
 //! - `account-open-enrolment`: an enrolment checked against an account.
 //!
@@ -122,21 +123,27 @@ pub fn show(dir: &Path, locked: bool) -> Result<()> {
 }
 
 /// `account-recovery`: check the recovery code in `code_file`, against the
-/// account stored in `dir` or, without one, for its form only.
-pub fn recovery(dir: Option<&Path>, code_file: &Path) -> Result<()> {
+/// account stored in `dir` or, without one, for its form only. With
+/// `print_key`, a code that reads also prints the recovery public key it
+/// derives. That goes around the seam (no client derives a key from a code
+/// outside a check), so a scenario can pin the derivation to a known answer.
+pub fn recovery(dir: Option<&Path>, code_file: &Path, print_key: bool) -> Result<()> {
     let typed = fs::read_to_string(code_file)
         .with_context(|| format!("reading {}", code_file.display()))?;
     let check = match dir {
         Some(dir) => match PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?) {
-            Ok(account) => account.check_recovery_code(typed),
+            Ok(account) => account.check_recovery_code(typed.clone()),
             Err(error) => {
                 refused(ACCOUNT_FILE, &error);
                 return Ok(());
             }
         },
-        None => read_recovery_code(typed),
+        None => read_recovery_code(typed.clone()),
     };
     println!("recovery-code: {}", describe_check(check));
+    if print_key && let Ok(secret) = keys_account::parse_recovery_code(&typed) {
+        println!("recovery-key {}", hex(&secret.public_key()));
+    }
     Ok(())
 }
 

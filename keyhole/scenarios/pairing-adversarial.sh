@@ -84,9 +84,13 @@ expect "session: display-sends-first refused"
 refute "display: verified"
 expect "result: not-verified"
 
-# 7. A version-1 Hello, before the genuine one.
+# 7. A version-1 Hello, and a version-2 one, before the genuine one. The
+#    version byte is refused before the kind is read, so a device Hello
+#    shows it here; version 2's Person key set carried an Ed25519 recovery
+#    key, and keys-pairing's unit tests refuse a version-2 Person Hello.
 sim --attack unusable-hello
 expect "display: unusable-hello no-run reason=unsupported"
+expect "display: unusable-hello-v2 no-run reason=unsupported"
 expect "display: code-kept yes"
 expect "result: verified"
 refute "display: showing reason=run-failed runs-left=2"
@@ -106,4 +110,4 @@ for tamper in hello-key-invalid hello-key-small-order; do
     expect "result: verified"
 done
 
-echo "PASS: forged refusals, strangers, replays, burnt codes, out-of-turn messages, a lost Confirm, a version-1 Hello and an invalid encapsulation key gain nothing"
+echo "PASS: forged refusals, strangers, replays, burnt codes, out-of-turn messages, a lost Confirm, version-1 and version-2 Hellos and an invalid encapsulation key gain nothing"

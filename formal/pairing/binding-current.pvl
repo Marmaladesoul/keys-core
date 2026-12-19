@@ -1,4 +1,4 @@
-(* What the key-set signature of protocol version 2 covers, besides its
+(* What the key-set signature of protocol version 3 covers, besides its
    label and the three public keys: the signer's role, CI (version, kind
    and both endpoint ids in their roles), sid, both CPace shares, the
    typing side's X-Wing encapsulation key and the displaying side's

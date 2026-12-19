@@ -2,7 +2,7 @@
 //! for adversarial tests and test drivers to show the backup handles it.
 //! Never what a client calls.
 
-use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, PairingError};
+use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, PairingError, RecoverySecret};
 
 use super::{BackupKeyError, BackupKeyRecord};
 use crate::fleet::record::RecordError;
@@ -28,6 +28,9 @@ pub enum PadError {
     /// the longest chain a record holds.
     #[error(transparent)]
     BackupKey(#[from] BackupKeyError),
+    /// A link couldn't be signed.
+    #[error(transparent)]
+    Seal(#[from] crate::fleet::SealError),
 }
 
 impl From<PairingError> for PadError {
@@ -37,10 +40,12 @@ impl From<PairingError> for PadError {
 }
 
 /// `record`, which vouches for `keys`, carried past `links` replacements of
-/// them, each signed by the identity key it replaces, run by a fresh device
-/// enrolled under it and naming the most survivors a replacement can: the
-/// longest chain a lost device holding the account's keys can pad a record
-/// with. The last keys, and the record.
+/// them, each run by a fresh device enrolled under the keys it replaces and
+/// naming the most survivors a replacement can. Each is signed by the
+/// identity key it replaces (the longest chain a lost device holding the
+/// account's keys can pad a record with) or, given the recovery secret, by
+/// the recovery key (the longest record there is, its links carrying
+/// SLH-DSA signatures). The last keys, and the record.
 ///
 /// # Errors
 /// [`PadError`]; [`PadError::BackupKey`] with
@@ -50,37 +55,89 @@ pub fn pad_record(
     mut keys: AccountKeys,
     record: &BackupKeyRecord,
     links: usize,
+    recovery_secret: Option<&RecoverySecret>,
 ) -> Result<(AccountKeys, BackupKeyRecord), PadError> {
     let recovery = keys.recovery_public_key();
     let mut record = record.clone();
     let fleet_key = FleetKey::generate()?;
-    let stand_in_id =
-        || -> Result<_, PadError> { Ok(DeviceKeys::generate()?.public_keys().signing) };
     for _ in 0..links {
-        let current = &keys;
-        let next = current.replaced()?;
-        let remover = DeviceEnrolment::sign(
-            current,
-            &EnrolmentRequest::sign(&DeviceKeys::generate()?, stand_in_id()?, stand_in_id()?),
-        )
-        .map_err(RecordError::from)?;
-        let others = (1..MAX_SURVIVORS)
-            .map(|_| stand_in_id())
-            .collect::<Result<Vec<_>, _>>()?;
-        let link = AccountReplacement::sign(
-            ReplacementSigner::AccountKey(current),
-            &current.identity_public_key(),
-            &recovery,
-            &next,
-            &STAND_IN_FROM_DOC,
-            STAND_IN_EPOCH,
-            &fleet_key,
-            &STAND_IN_TO_DOC,
-            &remover,
-            std::iter::once(remover.device_id()).chain(others),
-        )?;
+        let next = keys.replaced()?;
+        let signer = match recovery_secret {
+            Some(secret) => ReplacementSigner::Recovery(secret),
+            None => ReplacementSigner::AccountKey(&keys),
+        };
+        let link = stand_in_link(&keys, &next, signer, &fleet_key)?;
         record = record.with_replacement(&link, &recovery)?;
         keys = next;
     }
     Ok((keys, record))
+}
+
+/// The binding of `record`, which is `keys`', with a chain that walks the
+/// code's one link twice: the code replaces `keys`, the new identity key
+/// signs a link back to `keys`, and the code's link comes again. What a
+/// holder of both identity keys (or a forger of them) could make to count
+/// the code's link twice; [`BackupKeyRecord::chain`] refuses it, as a
+/// chain may not pass an identity key twice. Returns the keys at its end
+/// and the record, unwalked.
+///
+/// # Errors
+/// [`PadError`].
+pub fn replayed_record(
+    keys: &AccountKeys,
+    record: &BackupKeyRecord,
+    recovery_secret: &RecoverySecret,
+) -> Result<(AccountKeys, BackupKeyRecord), PadError> {
+    let fleet_key = FleetKey::generate()?;
+    let next = keys.replaced()?;
+    let by_code = stand_in_link(
+        keys,
+        &next,
+        ReplacementSigner::Recovery(recovery_secret),
+        &fleet_key,
+    )?;
+    let back = stand_in_link(
+        &next,
+        keys,
+        ReplacementSigner::AccountKey(&next),
+        &fleet_key,
+    )?;
+    let replayed = BackupKeyRecord {
+        binding: record.binding.clone(),
+        chain: vec![by_code.clone(), back, by_code],
+    };
+    Ok((next, replayed))
+}
+
+/// `current` replaced by `next`, signed by `signer`: run by a fresh device
+/// enrolled under `current`, naming the most survivors one can, between
+/// stand-in documents.
+fn stand_in_link(
+    current: &AccountKeys,
+    next: &AccountKeys,
+    signer: ReplacementSigner<'_>,
+    fleet_key: &FleetKey,
+) -> Result<AccountReplacement, PadError> {
+    let stand_in_id =
+        || -> Result<_, PadError> { Ok(DeviceKeys::generate()?.public_keys().signing) };
+    let remover = DeviceEnrolment::sign(
+        current,
+        &EnrolmentRequest::sign(&DeviceKeys::generate()?, stand_in_id()?, stand_in_id()?),
+    )
+    .map_err(RecordError::from)?;
+    let others = (1..MAX_SURVIVORS)
+        .map(|_| stand_in_id())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AccountReplacement::sign(
+        signer,
+        &current.identity_public_key(),
+        &current.recovery_public_key(),
+        next,
+        &STAND_IN_FROM_DOC,
+        STAND_IN_EPOCH,
+        fleet_key,
+        &STAND_IN_TO_DOC,
+        &remover,
+        std::iter::once(remover.device_id()).chain(others),
+    )?)
 }

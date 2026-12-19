@@ -152,11 +152,13 @@ fun docEntry(bitstring, bitstring): bitstring [data].
    Ed25519 keys and stay so). X-Wing's X25519 half falls too, which gives
    nothing while ML-KEM holds.
 
-   It leaves out the account's, the devices' and the recovery key's
-   Ed25519 signing keys, which fall to the same break until signatures are
-   composite (and the recovery key's hash-based): these worlds ask what
-   sealing, the successor's check, the commitment and the move proof give,
-   with signatures taken to hold. ../vault-secrets/broken-signatures.pv
-   shows what falls without them. *)
+   It leaves out the account's and the devices' Ed25519 signing keys,
+   which fall to the same break until signatures are composite: these
+   worlds ask what sealing, the successor's check, the commitment and the
+   move proof give, with signatures taken to hold.
+   ../vault-secrets/broken-signatures.pv shows what falls without them. The
+   recovery key's signature is SLH-DSA, hash-based, so the break doesn't
+   reach it; this suite still takes it to hold rather than modelling it
+   apart (../backup/ does, with its own constructor). *)
 const classicalBreak: bitstring [private].
 reduc forall cap: bitstring; nsBreak(classicalBreak, docOf(cap)) = cap.

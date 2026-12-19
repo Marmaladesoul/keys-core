@@ -53,8 +53,8 @@ use crate::hybrid::{
 };
 use crate::kdf::hkdf_sha256;
 use crate::keys::{
-    PUBLIC_KEY_BYTES, RecoverySecret, RecoveryStatement, SIGNATURE_BYTES,
-    ed25519_public_key_is_usable,
+    PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, RecoverySecret,
+    RecoveryStatement, ed25519_public_key_is_usable,
 };
 use crate::secret::Secret;
 
@@ -86,9 +86,9 @@ pub const SUITE_BYTES: usize = 2;
 /// Length of a binding's generation in its byte form.
 pub const GENERATION_BYTES: usize = 4;
 /// Length of a binding's byte form: suite, generation, backup public key,
-/// identity key, signature.
+/// identity key, the recovery key's SLH-DSA signature.
 pub const BINDING_BYTES: usize =
-    SUITE_BYTES + GENERATION_BYTES + KEM_PUBLIC_BYTES + PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
+    SUITE_BYTES + GENERATION_BYTES + KEM_PUBLIC_BYTES + PUBLIC_KEY_BYTES + RECOVERY_SIGNATURE_BYTES;
 /// The bytes of a chunk nonce before the index: zero, since every payload
 /// key is fresh.
 const NONCE_PREFIX_BYTES: usize = 7;
@@ -296,6 +296,10 @@ pub enum BindingError {
     /// The recovery code given isn't the account's.
     #[error("the recovery code isn't this account's")]
     NotTheRecoveryKey,
+    /// The system random source failed while signing (the recovery key's
+    /// signatures are hedged).
+    #[error("the system random source failed")]
+    Random,
 }
 
 /// The account's backup public key, signed by its recovery key with its
@@ -312,7 +316,7 @@ pub struct BackupKeyBinding {
     generation: u32,
     public: KemPublic,
     identity: [u8; PUBLIC_KEY_BYTES],
-    signature: [u8; SIGNATURE_BYTES],
+    signature: Box<[u8; RECOVERY_SIGNATURE_BYTES]>,
 }
 
 impl std::fmt::Debug for BackupKeyBinding {
@@ -334,11 +338,11 @@ impl BackupKeyBinding {
     /// [`BindingError::NotTheRecoveryKey`] if `secret` isn't the recovery
     /// key `recovery`, so nothing is signed by a mistyped code that happens
     /// to read; [`BindingError::Malformed`] if `identity` isn't a usable
-    /// key.
+    /// key; [`BindingError::Random`].
     pub fn sign(
         secret: &RecoverySecret,
         identity: &[u8; PUBLIC_KEY_BYTES],
-        recovery: &[u8; PUBLIC_KEY_BYTES],
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
         generation: u32,
     ) -> Result<Self, BindingError> {
         if secret.public_key() != *recovery {
@@ -352,17 +356,19 @@ impl BackupKeyBinding {
             generation,
             public: secret.backup_key().public_key(),
             identity: *identity,
-            signature: [0; SIGNATURE_BYTES],
+            signature: Box::new([0; RECOVERY_SIGNATURE_BYTES]),
         };
-        binding.signature = binding.with_signed_fields(|fields| {
-            secret.sign_statement(RecoveryStatement::BackupKey, fields)
-        });
+        binding.signature = binding
+            .with_signed_fields(|fields| {
+                secret.sign_statement(RecoveryStatement::BackupKey, fields)
+            })
+            .map_err(|_| BindingError::Random)?;
         Ok(binding)
     }
 
     /// Whether the recovery key `recovery` signed this binding.
     #[must_use]
-    pub fn is_signed_by(&self, recovery: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+    pub fn is_signed_by(&self, recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES]) -> bool {
         self.with_signed_fields(|fields| {
             RecoveryStatement::BackupKey.verify(recovery, fields, &self.signature)
         })
@@ -415,7 +421,7 @@ impl BackupKeyBinding {
             &self.generation.to_be_bytes(),
             self.public.as_bytes(),
             &self.identity,
-            &self.signature,
+            &self.signature[..],
         ] {
             out[at..at + field.len()].copy_from_slice(field);
             at += field.len();
@@ -459,9 +465,11 @@ impl BackupKeyBinding {
         let identity: [u8; PUBLIC_KEY_BYTES] = take(PUBLIC_KEY_BYTES)
             .try_into()
             .expect("the identity key's length");
-        let signature: [u8; SIGNATURE_BYTES] = take(SIGNATURE_BYTES)
-            .try_into()
-            .expect("the signature's length");
+        let signature: Box<[u8; RECOVERY_SIGNATURE_BYTES]> = Box::new(
+            take(RECOVERY_SIGNATURE_BYTES)
+                .try_into()
+                .expect("the signature's length"),
+        );
         if !ed25519_public_key_is_usable(&identity) {
             return Err(BindingError::Malformed);
         }
@@ -505,9 +513,8 @@ mod tests {
             crate::fleet_key::VALUE_KEY_LABEL,
             crate::fleet_key::VALUE_AAD_LABEL,
             crate::fleet_key::SUCCESSOR_CHECK_LABEL,
-            // The derivations that also take the recovery secret: the
-            // recovery key's, today's and the hash-based one's.
-            crate::keys::RECOVERY_KEY_LABEL,
+            // The other derivation that takes the recovery secret: the
+            // recovery key's.
             crate::hybrid::RECOVERY_DERIVATION_SALT,
             crate::hybrid::RECOVERY_DERIVATION_INFO,
         ];
@@ -547,7 +554,14 @@ mod tests {
     fn the_backup_key_is_independent_of_the_signing_key() {
         let secret = fixed_secret();
         let key = secret.backup_key();
-        assert_ne!(&key.seed()[..], &secret.signing_key().to_bytes()[..]);
+        let recovery_seeds = hkdf_sha256::<48>(
+            crate::hybrid::RECOVERY_DERIVATION_SALT,
+            secret.as_bytes(),
+            crate::hybrid::RECOVERY_DERIVATION_INFO,
+        );
+        for seed in recovery_seeds.chunks(16) {
+            assert!(!key.seed().windows(16).any(|window| window == seed));
+        }
         // Another secret, another key.
         let (_, other) = AccountKeys::generate().expect("rng");
         assert_ne!(other.backup_key().public_key(), key.public_key());
@@ -683,7 +697,7 @@ mod tests {
 
     #[test]
     fn a_binding_is_its_fields_and_signature_exactly() {
-        assert_eq!(BINDING_BYTES, 2 + 4 + 1216 + 32 + 64);
+        assert_eq!(BINDING_BYTES, 2 + 4 + 1216 + 32 + 7856);
         // Every field the recovery key signs is versioned, past the X25519
         // binding of version 1.
         assert_eq!(BINDING_FIELDS_VERSION, 2);

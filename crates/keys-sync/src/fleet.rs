@@ -57,7 +57,7 @@ use keys_account::fleet::{
     SealedRecord, fleet_entry_to_fetch, read_fleet, seal_record,
 };
 use keys_account::next_sequence;
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES};
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 
 use crate::ids::{AuthorId, ContentHash, DocId};
@@ -88,7 +88,7 @@ pub struct AccountConfig {
     /// key ([`AccountAnchor`]). A client keeps it beside the identity key,
     /// where it can be read while the app is locked, so a locked device
     /// still follows a replacement.
-    pub recovery: [u8; PUBLIC_KEY_BYTES],
+    pub recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
     /// The fleet key, which seals every record in the document.
     pub fleet_key: Arc<FleetKey>,
     /// The fleet document.
