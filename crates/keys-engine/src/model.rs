@@ -323,6 +323,32 @@ pub struct GroupDiscardPlan {
     pub fate: GroupDiscardFate,
 }
 
+/// Where [`crate::Engine::restore_group`] put a group, and why there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRestore {
+    /// The group's parent after the restore.
+    pub parent: Uuid,
+    /// Why the group is under `parent`.
+    pub placement: GroupRestorePlacement,
+}
+
+/// Why [`crate::Engine::restore_group`] put a group where it did (see
+/// [`GroupRestore`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupRestorePlacement {
+    /// Under the parent the caller chose.
+    ChosenParent,
+    /// Back under the group it was in before it went to the Recycle Bin (its
+    /// recorded `<PreviousParentGroup>`).
+    OriginalParent,
+    /// At the top level (under the root), because the group it came from no
+    /// longer exists, is itself in the Recycle Bin, or was never recorded.
+    TopLevelOriginalUnavailable,
+    /// Nowhere new: the group is not in the Recycle Bin, so with no parent
+    /// chosen it stays where it is. Nothing was written.
+    NotInBin,
+}
+
 /// Flat group-tree node. Tree shape is reconstructed by callers from
 /// `parent_uuid` references.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

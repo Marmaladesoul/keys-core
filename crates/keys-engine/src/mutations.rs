@@ -31,8 +31,8 @@ use crate::history_snapshot::{
     HistoryAttachmentIo, HistoryCustomDataItemIo, HistoryCustomFieldIo, HistorySnapshotIo,
 };
 use crate::model::{
-    EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupUpdate, IconRef,
-    NewEntryFields, NewGroupFields,
+    EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
+    GroupRestorePlacement, GroupUpdate, IconRef, NewEntryFields, NewGroupFields,
 };
 use crate::strength;
 use crate::totp;
@@ -2586,16 +2586,72 @@ pub(crate) fn recycle_group(
     Ok(())
 }
 
-/// Counterpart to [`recycle_group`]. Moves the group under
-/// `new_parent_uuid`. KDBX itself doesn't track the original location
-/// for restore, so the caller supplies a destination.
+/// Counterpart to [`recycle_group`], with `restore_entry`'s rule: moves
+/// the group, with its subtree, under `new_parent_uuid` when the caller
+/// chooses one. Otherwise it goes back under its recorded previous parent
+/// (KDBX 4.1 `<PreviousParentGroup>`, which the move into the bin stamped)
+/// when that group still exists outside the bin, else to the top level
+/// (under the root). With no parent chosen, a group not inside the bin (the
+/// bin itself included) stays where it is and nothing is written.
+///
+/// Errors as [`move_group`] does, and [`EngineError::CycleDetected`] for the
+/// root.
 pub(crate) fn restore_group(
     conn: &mut Connection,
     uuid: Uuid,
-    new_parent_uuid: Uuid,
+    new_parent_uuid: Option<Uuid>,
     now: i64,
-) -> Result<MoveGroupOutcome, EngineError> {
-    move_group(conn, uuid, new_parent_uuid, now)
+) -> Result<GroupRestore, EngineError> {
+    let uuid_str = uuid.to_string();
+    let tx = conn.transaction()?;
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
+            params![uuid_str],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(EngineError::NotFound { entity: "group" })?;
+    let current = parse_group_uuid(&current.ok_or(EngineError::CycleDetected)?)?;
+    let (parent, placement) = match new_parent_uuid {
+        Some(parent) => (parent, GroupRestorePlacement::ChosenParent),
+        None if recycle_bin_uuid(&tx)?.as_deref() == Some(uuid_str.as_str())
+            || !group_in_bin_subtree(&tx, &uuid_str)? =>
+        {
+            return Ok(GroupRestore {
+                parent: current,
+                placement: GroupRestorePlacement::NotInBin,
+            });
+        }
+        None => match crate::facets::group_previous_parent(&tx, &uuid_str)? {
+            Some(prev)
+                if group_exists(&tx, &prev.to_string())?
+                    && !group_in_bin_subtree(&tx, &prev.to_string())? =>
+            {
+                (prev, GroupRestorePlacement::OriginalParent)
+            }
+            _ => {
+                let root: String = tx.query_row(
+                    "SELECT uuid FROM \"group\" WHERE parent_uuid IS NULL LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                (
+                    parse_group_uuid(&root)?,
+                    GroupRestorePlacement::TopLevelOriginalUnavailable,
+                )
+            }
+        },
+    };
+    reparent_group(&tx, uuid, parent, now)?;
+    tx.commit()?;
+    Ok(GroupRestore { parent, placement })
+}
+
+/// A group uuid read from the mirror, which stores them as text.
+fn parse_group_uuid(s: &str) -> Result<Uuid, EngineError> {
+    Uuid::parse_str(s)
+        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
 }
 
 /// Hard-delete a group and every descendant group / entry.

@@ -23,6 +23,9 @@
 #   4. group already inside the bin: fate=deleted; e1 is gone with G, the bin
 #      stays.
 #   5. the root: refused, nothing written.
+#   6. restore where it came from: G inside P goes to the bin and back into
+#      P (placement=original). If P is in the bin, or deleted for good, G is
+#      restored to the top level and says so (placement=top-level).
 
 set -euo pipefail
 
@@ -139,7 +142,8 @@ service_out="$("$KEYHOLE" service "$V" "https://bilby.example/")" || fail "keyho
 grep -q "$E1" <<<"$service_out" && fail "1" "the AutoFill lookup offers a binned entry"
 [ "$("$KEYHOLE" live-count "$V")" = 0 ] || fail "1" "live count after: $("$KEYHOLE" live-count "$V")"
 
-"$KEYHOLE" restore-group "$V" "$G" --to "$ROOT" >/dev/null
+[ "$("$KEYHOLE" restore-group "$V" "$G")" = "parent=$ROOT placement=original" ] \
+    || fail "1 restore" "G did not go back where it came from"
 rm -rf "$V.mirror"
 child_of "$V" "$G" "$ROOT" || fail "1 restore" "G is not in ROOT"
 child_of "$V" "$S" "$G" || fail "1 restore" "S is not in G"
@@ -194,5 +198,36 @@ lists_entry "$V" "$E1|$E2" && fail "4" "an entry survived"
 read -r V G S E1 E2 BIN < <(fresh five)
 "$KEYHOLE" set-bin "$V" off --delete-bin-contents >/dev/null
 expect_refused "5: root" "$V" "$("$KEYHOLE" root-uuid "$V")" CycleDetected
+
+# ── 6. restore goes back where it came from, or says it can't ───────────────
+read -r V G S E1 E2 BIN < <(fresh six)
+ROOT="$("$KEYHOLE" root-uuid "$V")"
+"$KEYHOLE" create-group "$V" P >/dev/null
+P="$(group_named "$V" P)"
+"$KEYHOLE" move-group "$V" "$G" --to "$P" >/dev/null
+"$KEYHOLE" discard-group "$V" "$G" >/dev/null
+[ "$("$KEYHOLE" restore-group "$V" "$G")" = "parent=$P placement=original" ] \
+    || fail "6" "G did not go back into P"
+rm -rf "$V.mirror"
+child_of "$V" "$G" "$P" || fail "6" "G is not in P after a fresh read"
+child_of "$V" "$S" "$G" || fail "6" "S left G"
+
+"$KEYHOLE" discard-group "$V" "$G" >/dev/null
+"$KEYHOLE" discard-group "$V" "$P" >/dev/null
+[ "$("$KEYHOLE" restore-group "$V" "$G")" = "parent=$ROOT placement=top-level" ] \
+    || fail "6" "with P in the bin, G was not restored to the top level, said so"
+rm -rf "$V.mirror"
+child_of "$V" "$G" "$ROOT" || fail "6" "G is not at the top level after a fresh read"
+
+"$KEYHOLE" restore-group "$V" "$P" >/dev/null
+"$KEYHOLE" move-group "$V" "$G" --to "$P" >/dev/null
+"$KEYHOLE" discard-group "$V" "$G" >/dev/null
+"$KEYHOLE" delete-group "$V" "$P" >/dev/null
+[ "$("$KEYHOLE" restore-group "$V" "$G")" = "parent=$ROOT placement=top-level" ] \
+    || fail "6" "with P deleted, G was not restored to the top level, said so"
+rm -rf "$V.mirror"
+child_of "$V" "$G" "$ROOT" || fail "6" "G is not at the top level after P was deleted"
+[ "$(entries_in "$V" "$S")" = "$E2" ] || fail "6" "e2 left S"
+[ "$("$KEYHOLE" recycled "$V" "$E2")" = "recycled=false" ] || fail "6" "e2 still reads as recycled"
 
 echo "PASS: a group delete moves the group into the Recycle Bin whole (its entries reading as recycled everywhere, restorable with its structure) or deletes it permanently in one step, and refuses to take the Recycle Bin, survives a fresh disk read"

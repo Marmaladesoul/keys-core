@@ -881,16 +881,18 @@ enum Command {
         /// UUID of the group to recycle (see `list-groups`).
         uuid: String,
     },
-    /// Restore a group out of the recycle bin, with its subtree, under
-    /// `--to`, then persist.
+    /// Restore a group out of the recycle bin, with its subtree, then
+    /// persist: under `--to` when given, else back under the group it came
+    /// from (or the top level when that is gone or in the bin). Prints
+    /// `parent=<uuid> placement=<chosen|original|top-level|not-in-bin>`.
     RestoreGroup {
         /// Path to the .kdbx vault.
         vault: PathBuf,
         /// UUID of the group to restore (see `list-groups`).
         uuid: String,
-        /// Destination parent group UUID.
+        /// Destination parent group UUID; omit to restore where it came from.
         #[arg(long)]
-        to: String,
+        to: Option<String>,
     },
     /// Print the direct child groups of a parent, in sibling order
     /// (`sort_order`): UUID and name, one per line. The assertion
@@ -2650,7 +2652,7 @@ async fn main() -> Result<()> {
         Command::RestoreGroup { vault, uuid, to } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.restore_group(&uuid, &to)?;
+            session.restore_group(&uuid, to)?;
             session.finish().await?;
         }
         Command::ChildGroups { vault, parent } => {
@@ -3869,11 +3871,18 @@ impl Session {
         Ok(())
     }
 
-    fn restore_group(&self, uuid: &str, to: &str) -> Result<()> {
-        self.engine
-            .restore_group(uuid.to_owned(), to.to_owned())
+    fn restore_group(&self, uuid: &str, to: Option<String>) -> Result<()> {
+        let restore = self
+            .engine
+            .restore_group(uuid.to_owned(), to)
             .map_err(|e| anyhow::anyhow!("restore_group: {e:?}"))?;
-        println!("restored group {uuid} and saved to disk");
+        let placement = match restore.placement {
+            keys_ffi::GroupRestorePlacement::ChosenParent => "chosen",
+            keys_ffi::GroupRestorePlacement::OriginalParent => "original",
+            keys_ffi::GroupRestorePlacement::TopLevelOriginalUnavailable => "top-level",
+            keys_ffi::GroupRestorePlacement::NotInBin => "not-in-bin",
+        };
+        println!("parent={} placement={placement}", restore.parent_uuid);
         Ok(())
     }
 

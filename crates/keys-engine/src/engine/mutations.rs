@@ -11,8 +11,8 @@ use uuid::Uuid;
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, EntryDeletionInfo, EntryMove, GroupDeletionInfo, GroupMove};
 use crate::model::{
-    EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupUpdate, HistoricEntry,
-    NewEntryFields, NewGroupFields,
+    EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
+    GroupRestorePlacement, GroupUpdate, HistoricEntry, NewEntryFields, NewGroupFields,
 };
 use crate::mutations;
 use crate::portable::PortableEntry;
@@ -587,26 +587,42 @@ impl Engine {
         Ok(())
     }
 
-    /// Restore a recycled group by moving it to `new_parent_uuid`.
-    /// KDBX itself doesn't track the original location, so the caller
-    /// supplies the destination.
+    /// Restore a group, with its subtree, out of the Recycle Bin. Under
+    /// `new_parent_uuid` when the caller chooses one; otherwise, with
+    /// [`Engine::restore_entry`]'s rule, back under the group it came from
+    /// (its recorded KDBX 4.1 `<PreviousParentGroup>`) when that still exists
+    /// outside the bin, else at the top level. With no parent chosen, a group
+    /// not inside the bin (the bin itself included) stays where it is and
+    /// nothing is written.
+    ///
+    /// Returns where the group went and why, so a client can say so: in
+    /// particular [`GroupRestorePlacement::TopLevelOriginalUnavailable`] when
+    /// the original was gone or in the bin.
+    ///
+    /// Emits [`ChangeEvent::GroupsRestored`] unless nothing moved.
     ///
     /// # Errors
     ///
     /// - [`EngineError::NotFound`] (`entity = "group"`).
-    /// - [`EngineError::CycleDetected`] if the destination is the group
-    ///   itself or a descendant.
+    /// - [`EngineError::CycleDetected`] for the root, or if the destination
+    ///   is the group itself or a descendant.
     /// - [`EngineError::GroupTooDeep`] if the group's subtree under the
     ///   destination would nest deeper than a vault file can hold.
     /// - [`EngineError::Sqlite`].
-    pub fn restore_group(&mut self, uuid: Uuid, new_parent_uuid: Uuid) -> Result<(), EngineError> {
+    pub fn restore_group(
+        &mut self,
+        uuid: Uuid,
+        new_parent_uuid: Option<Uuid>,
+    ) -> Result<GroupRestore, EngineError> {
         let now = self.now_ms();
-        mutations::restore_group(&mut self.conn, uuid, new_parent_uuid, now)?;
+        let restore = mutations::restore_group(&mut self.conn, uuid, new_parent_uuid, now)?;
         // Same shape as recycle — emit only the group event. Descendant
         // recycle status is determined by ancestor walk, not a column,
         // so there's nothing to fan out per row.
-        self.emit(ChangeEvent::GroupsRestored(vec![uuid]));
-        Ok(())
+        if restore.placement != GroupRestorePlacement::NotInBin {
+            self.emit(ChangeEvent::GroupsRestored(vec![uuid]));
+        }
+        Ok(restore)
     }
 
     /// Hard-delete a group and every descendant group + entry.

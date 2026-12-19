@@ -533,6 +533,52 @@ impl From<eng::GroupDiscardPlan> for GroupDiscardPlan {
     }
 }
 
+/// Why `Engine::restore_group` put a group where it did.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupRestorePlacement {
+    /// Under the parent the caller chose.
+    ChosenParent,
+    /// Back under the group it was in before it went to the Recycle Bin.
+    OriginalParent,
+    /// At the top level, because the group it came from no longer exists,
+    /// is itself in the Recycle Bin, or was never recorded. Tell the user.
+    TopLevelOriginalUnavailable,
+    /// The group is not in the Recycle Bin, so with no parent chosen it
+    /// stays where it is. Nothing was written.
+    NotInBin,
+}
+
+impl From<eng::GroupRestorePlacement> for GroupRestorePlacement {
+    fn from(p: eng::GroupRestorePlacement) -> Self {
+        match p {
+            eng::GroupRestorePlacement::ChosenParent => Self::ChosenParent,
+            eng::GroupRestorePlacement::OriginalParent => Self::OriginalParent,
+            eng::GroupRestorePlacement::TopLevelOriginalUnavailable => {
+                Self::TopLevelOriginalUnavailable
+            }
+            eng::GroupRestorePlacement::NotInBin => Self::NotInBin,
+        }
+    }
+}
+
+/// Where `Engine::restore_group` put a group, and why there.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct GroupRestore {
+    /// The group's parent after the restore.
+    pub parent_uuid: String,
+    /// Why the group is under that parent.
+    pub placement: GroupRestorePlacement,
+}
+
+impl From<eng::GroupRestore> for GroupRestore {
+    fn from(r: eng::GroupRestore) -> Self {
+        Self {
+            parent_uuid: r.parent.to_string(),
+            placement: r.placement.into(),
+        }
+    }
+}
+
 /// Group-tree node. Reconstruct tree shape from `parent_uuid`.
 #[derive(uniffi::Record, Debug, Clone)]
 pub struct GroupNode {

@@ -7,8 +7,8 @@ use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
     DbKey, Engine, EngineError, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan,
-    GroupUpdate, IconRef, KeyProvider, KeyProviderError, NewCustomField, NewEntryFields,
-    NewGroupFields, Pagination, RecycleBinFilter, SearchScope,
+    GroupRestore, GroupRestorePlacement, GroupUpdate, IconRef, KeyProvider, KeyProviderError,
+    NewCustomField, NewEntryFields, NewGroupFields, Pagination, RecycleBinFilter, SearchScope,
 };
 use rusqlite::{Connection, params};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -1756,10 +1756,111 @@ fn restore_group_moves_to_new_parent() {
             },
         )
         .expect("b");
-    engine.restore_group(a, b).expect("restore");
+    let restore = engine.restore_group(a, Some(b)).expect("restore");
+    assert_eq!(
+        restore,
+        GroupRestore {
+            parent: b,
+            placement: GroupRestorePlacement::ChosenParent,
+        }
+    );
     let tree = engine.group_tree().expect("tree");
     let a_node = tree.iter().find(|n| n.uuid == a).expect("a");
     assert_eq!(a_node.parent_uuid, Some(b));
+}
+
+#[test]
+fn restore_group_goes_back_where_it_came_from() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let finance = engine
+        .create_group(root, group_fields("Finance"))
+        .expect("g");
+    let banking = engine
+        .create_group(finance, group_fields("Banking"))
+        .expect("g");
+    let cards = engine
+        .create_group(banking, group_fields("Cards"))
+        .expect("g");
+    let entry = engine.create_entry(cards, new_entry("x", "p")).expect("e");
+    engine.discard_group(banking).expect("to the bin");
+
+    let restore = engine.restore_group(banking, None).expect("restore");
+    assert_eq!(
+        restore,
+        GroupRestore {
+            parent: finance,
+            placement: GroupRestorePlacement::OriginalParent,
+        }
+    );
+    assert_eq!(parent_of(&engine, banking), Some(finance));
+    assert_eq!(parent_of(&engine, cards), Some(banking));
+    assert!(!engine.entry(entry).unwrap().unwrap().is_recycled);
+}
+
+#[test]
+fn restore_group_says_when_its_original_parent_is_unavailable() {
+    // The parent it came from is gone, or in the bin itself: the group goes
+    // to the top level, and the result says why.
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let top_level = GroupRestore {
+        parent: root,
+        placement: GroupRestorePlacement::TopLevelOriginalUnavailable,
+    };
+
+    let finance = engine
+        .create_group(root, group_fields("Finance"))
+        .expect("g");
+    let banking = engine
+        .create_group(finance, group_fields("Banking"))
+        .expect("g");
+    engine.discard_group(banking).expect("to the bin");
+    engine
+        .discard_group(finance)
+        .expect("Finance to the bin too");
+    assert_eq!(engine.restore_group(banking, None).unwrap(), top_level);
+    assert_eq!(parent_of(&engine, banking), Some(root));
+
+    let travel = engine
+        .create_group(root, group_fields("Travel"))
+        .expect("g");
+    let flights = engine
+        .create_group(travel, group_fields("Flights"))
+        .expect("g");
+    engine.discard_group(flights).expect("to the bin");
+    engine.delete_group(travel).expect("Travel gone");
+    assert_eq!(engine.restore_group(flights, None).unwrap(), top_level);
+    assert_eq!(parent_of(&engine, flights), Some(root));
+}
+
+#[test]
+fn restore_group_leaves_a_group_outside_the_bin_where_it_is() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let bin: Uuid = engine
+        .ensure_recycle_bin()
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let finance = engine
+        .create_group(root, group_fields("Finance"))
+        .expect("g");
+    let not_in_bin = |parent| GroupRestore {
+        parent,
+        placement: GroupRestorePlacement::NotInBin,
+    };
+    assert_eq!(
+        engine.restore_group(finance, None).unwrap(),
+        not_in_bin(root)
+    );
+    assert_eq!(engine.restore_group(bin, None).unwrap(), not_in_bin(root));
+    assert_eq!(parent_of(&engine, bin), Some(root), "the bin stays put");
+    assert!(matches!(
+        engine.restore_group(root, None).unwrap_err(),
+        EngineError::CycleDetected
+    ));
 }
 
 // ── perf ───────────────────────────────────────────────────────────────

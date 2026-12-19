@@ -64,8 +64,8 @@ use crate::engine_observer::{BridgeObserver, VaultDataChangeObserver};
 use crate::engine_portable::EnginePortableEntry;
 use crate::engine_types::{
     AttachmentBlobStats, ConflictPayloadFfi, EngineDatabaseMetadata, EngineEntrySummary, EntryFull,
-    EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode, GroupUpdate, HistoricEntry, IconRef,
-    KdbxStateSignatureFfi, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
+    EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode, GroupRestore, GroupUpdate, HistoricEntry,
+    IconRef, KdbxStateSignatureFfi, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
     PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope, SmartFolder, SyncWithDiskFfi,
     TagUsageCount, VaultState, parse_uuid,
 };
@@ -980,10 +980,22 @@ impl Engine {
         self.with_engine_mut(|e| Ok(e.recycle_group(u)?))
     }
 
-    pub fn restore_group(&self, uuid: String, new_parent_uuid: String) -> Result<(), EngineError> {
+    /// Restore a group, with its subtree, out of the Recycle Bin: under
+    /// `new_parent_uuid` when given, else back under the group it came from
+    /// when that still exists outside the bin, else at the top level. With
+    /// no parent given, a group not in the bin stays where it is. Returns
+    /// where it went and why; say so when the placement is
+    /// `TopLevelOriginalUnavailable`.
+    pub fn restore_group(
+        &self,
+        uuid: String,
+        new_parent_uuid: Option<String>,
+    ) -> Result<GroupRestore, EngineError> {
         let u = parse_uuid(&uuid, "group")?;
-        let p = parse_uuid(&new_parent_uuid, "group")?;
-        self.with_engine_mut(|e| Ok(e.restore_group(u, p)?))
+        let p = new_parent_uuid
+            .map(|p| parse_uuid(&p, "group"))
+            .transpose()?;
+        self.with_engine_mut(|e| Ok(e.restore_group(u, p)?.into()))
     }
 
     pub fn delete_group(&self, uuid: String) -> Result<(), EngineError> {

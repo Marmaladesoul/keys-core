@@ -283,7 +283,9 @@ fn group_mutations_emit_group_events() {
     };
     engine.update_group(a, upd).expect("update");
     engine.recycle_group(a).expect("recycle");
-    engine.restore_group(a, b).expect("restore (also a move)");
+    engine
+        .restore_group(a, Some(b))
+        .expect("restore (also a move)");
     engine.move_group(a, root).expect("move");
     let events = observer.snapshot();
     assert!(
