@@ -78,7 +78,7 @@ const REDACTED_TOKEN: &str = "…";
 /// [`REDACTED_TOKEN`], and the result is cut to
 /// [`SYNC_ERROR_MAX_CHARS`]. The failing peer travels in its own field,
 /// so nothing a caller needs is lost.
-fn redact_sync_error(reason: &str) -> String {
+pub(crate) fn redact_sync_error(reason: &str) -> String {
     fn push_token(token: &mut String, out: &mut String) {
         if token.len() >= REDACTED_TOKEN_MIN_CHARS {
             out.push_str(REDACTED_TOKEN);

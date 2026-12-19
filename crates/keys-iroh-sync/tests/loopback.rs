@@ -1441,21 +1441,16 @@ async fn a_new_peer_joins_through_a_fetch_only_peer_while_the_writer_is_offline(
         }
 
         let (stranded, _sb, _sd) = spin_up_node().await;
-        let joined = stranded
+        // Reaching nobody, the join times out: a failed round isn't a
+        // first round, however soon it fails.
+        let err = stranded
             .join_doc(writer_ticket, DownloadPolicy::Everything)
-            .await;
-        // Reaching nobody, the join times out, or ends on a failed round
-        // with nothing to come.
-        match joined {
-            Err(e) => assert!(
-                e.to_string().contains("initial sync timed out"),
-                "expected the join to time out, got: {e}"
-            ),
-            Ok(id) => assert!(
-                !wait_for_head(&stranded, &id, &key, &hash).await,
-                "a ticket naming only the offline writer delivered a head"
-            ),
-        }
+            .await
+            .expect_err("a ticket naming only the offline writer joined");
+        assert!(
+            err.to_string().contains("initial sync timed out"),
+            "expected the join to time out, got: {err}"
+        );
         stranded.shutdown().await.expect("shutdown");
         b.shutdown().await.expect("fetch-only peer shutdown");
     };
