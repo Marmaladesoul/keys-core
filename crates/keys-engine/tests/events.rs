@@ -366,6 +366,48 @@ fn delete_group_with_descendants_emits_combined() {
 }
 
 #[test]
+fn discard_group_emits_minted_bin_then_recycled_then_groups_deleted() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    // Bin enabled with no group: the discard mints one.
+    engine.set_recycle_bin(true, None).expect("enable bin");
+    let parent = engine.create_group(root, new_group("p")).expect("cg p");
+    let child = engine.create_group(parent, new_group("c")).expect("cg c");
+    let e1 = engine
+        .create_entry(parent, new_entry("e1", "p"))
+        .expect("ce1");
+    let e2 = engine
+        .create_entry(child, new_entry("e2", "p"))
+        .expect("ce2");
+    let observer = install_observer(&mut engine);
+    engine.discard_group(parent).expect("discard");
+    let bin: Uuid = engine
+        .recycle_bin_uuid()
+        .unwrap()
+        .expect("bin minted")
+        .parse()
+        .unwrap();
+    let events = observer.snapshot();
+    // The entries were recycled, not deleted, so no EntriesDeleted.
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(matches!(&events[0], ChangeEvent::GroupsAdded(v) if v == &vec![bin]));
+    match &events[1] {
+        ChangeEvent::EntriesRecycled(v) => {
+            assert_eq!(v.len(), 2);
+            assert!(v.contains(&e1) && v.contains(&e2), "got {v:?}");
+        }
+        other => panic!("expected EntriesRecycled, got {other:?}"),
+    }
+    match &events[2] {
+        ChangeEvent::GroupsDeleted(v) => {
+            let uuids: Vec<Uuid> = v.iter().map(|i| i.uuid).collect();
+            assert_eq!(uuids.len(), 2);
+            assert!(uuids.contains(&parent) && uuids.contains(&child));
+        }
+        other => panic!("expected GroupsDeleted, got {other:?}"),
+    }
+}
+
+#[test]
 fn no_observer_set_means_no_events_captured() {
     let (mut engine, root, _dir) = engine_with_empty_vault();
     // Don't install an observer; just exercise a mutation and assert

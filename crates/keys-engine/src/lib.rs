@@ -53,8 +53,9 @@ pub use meta::DatabaseMetadata;
 pub use migrations::MigrationError;
 pub use model::{
     AttachmentRef, CustomDataItemRef, CustomFieldRef, EntryFull, EntrySave, EntrySummary,
-    EntryUpdate, GroupNode, GroupUpdate, HistoricEntry, IconRef, NewCustomField, NewEntryFields,
-    NewGroupFields, Pagination, RecycleBinFilter, SearchScope, SmartFolder, StrengthBucket,
+    EntryUpdate, GroupDiscardPlan, GroupEntriesFate, GroupNode, GroupUpdate, HistoricEntry,
+    IconRef, NewCustomField, NewEntryFields, NewGroupFields, Pagination, RecycleBinFilter,
+    SearchScope, SmartFolder, StrengthBucket,
 };
 pub use portable::{PortableAttachment, PortableEntry};
 pub use predicate::Predicate;

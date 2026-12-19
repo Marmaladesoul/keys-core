@@ -11,7 +11,8 @@ use uuid::Uuid;
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, EntryDeletionInfo, EntryMove, GroupDeletionInfo, GroupMove};
 use crate::model::{
-    EntrySave, EntryUpdate, GroupUpdate, HistoricEntry, NewEntryFields, NewGroupFields,
+    EntrySave, EntryUpdate, GroupDiscardPlan, GroupUpdate, HistoricEntry, NewEntryFields,
+    NewGroupFields,
 };
 use crate::mutations;
 use crate::portable::PortableEntry;
@@ -627,72 +628,23 @@ impl Engine {
     pub fn delete_group(&mut self, uuid: Uuid) -> Result<(), EngineError> {
         let now = self.now_ms();
         let outcome = mutations::delete_group(&mut self.conn, uuid, now)?;
-        // Snapshot the cascade-deleted entry uuids before the outcome is
-        // consumed by the event builders — needed for the per-entry conflict
-        // reconcile after the events are emitted.
-        let purged_entries: Vec<Uuid> = outcome.deleted_entries.iter().map(|(u, _)| *u).collect();
-
-        // One combined `EntriesDeleted` and one combined `GroupsDeleted`
-        // covering the entire cascade. Order: entries first, then
-        // groups — leaves-up, mirroring the delete order inside the
-        // transaction. Frontends get all the info in two events.
-        if !outcome.deleted_entries.is_empty() {
-            let entries = outcome
-                .deleted_entries
-                .into_iter()
-                .map(|(uuid, previous_group)| EntryDeletionInfo {
-                    uuid,
-                    previous_group,
-                })
-                .collect();
-            self.emit(ChangeEvent::EntriesDeleted(entries));
-        }
-        let groups = outcome
-            .deleted_groups
-            .into_iter()
-            .map(|(uuid, previous_parent)| GroupDeletionInfo {
-                uuid,
-                previous_parent,
-            })
-            .collect();
-        self.emit(ChangeEvent::GroupsDeleted(groups));
-
         // Each cascade-deleted entry's parked conflict rows are now orphans;
         // drop them so the badge doesn't haunt a deleted entry (mirrors
         // `delete_entry` / `empty_recycle_bin`). Cheap when an entry has no
         // parked rows (the common case).
-        for uuid in purged_entries {
+        for uuid in self.emit_delete_cascade(outcome) {
             crate::reconcile::reconcile_conflict_rows(self, uuid)?;
         }
         Ok(())
     }
 
-    /// Permanently purge the recycle bin's contents — hard-delete every entry
-    /// and subgroup inside the bin, recording a `<DeletedObjects>` tombstone
-    /// for each so the purge propagates cross-peer exactly as the
-    /// permanent-delete path does, while keeping the bin group itself. A no-op
-    /// on a vault with no recycle bin group.
-    ///
-    /// Verb-only convenience: composes the existing tombstone+delete
-    /// primitives (`delete_entry` / the `delete_group` cascade), adding no new
-    /// merge or tombstone policy. Emits the same two-event shape as
-    /// [`Engine::delete_group`] (entries, then groups), and reconciles each
-    /// purged entry's parked conflict rows like [`Engine::delete_entry`] so a
-    /// now-orphaned conflict can't leave a ghost badge (Finding #11).
-    ///
-    /// # Errors
-    ///
-    /// - [`EngineError::Sqlite`] on delete failure.
-    pub fn empty_recycle_bin(&mut self) -> Result<(), EngineError> {
-        let now = self.now_ms();
-        let outcome = mutations::empty_recycle_bin(&mut self.conn, now)?;
-        // Snapshot the purged entry uuids before the outcome is consumed by
-        // the event builders — needed for the per-entry conflict reconcile.
+    /// Emit a group-delete cascade's events and return the deleted entries'
+    /// uuids. One combined `EntriesDeleted` and one combined `GroupsDeleted`
+    /// covering the whole cascade, each only when it has something: entries
+    /// first, then groups, leaves-up, mirroring the delete order inside the
+    /// transaction.
+    fn emit_delete_cascade(&mut self, outcome: mutations::DeleteGroupOutcome) -> Vec<Uuid> {
         let purged_entries: Vec<Uuid> = outcome.deleted_entries.iter().map(|(u, _)| *u).collect();
-
-        // Same two-event shape as `delete_group`: entries first, then groups.
-        // Both are guarded — an empty bin (or one of only entries) emits only
-        // the events it actually has.
         if !outcome.deleted_entries.is_empty() {
             let entries = outcome
                 .deleted_entries
@@ -715,11 +667,92 @@ impl Engine {
                 .collect();
             self.emit(ChangeEvent::GroupsDeleted(groups));
         }
+        purged_entries
+    }
 
+    /// What [`Engine::discard_group`] would do to group `uuid`, without
+    /// doing it: how many entries and subgroups go, and whether the entries
+    /// go to the Recycle Bin or are deleted permanently. For the
+    /// confirmation a client shows before the delete.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::discard_group`], from the same checks.
+    pub fn discard_group_plan(&self, uuid: Uuid) -> Result<GroupDiscardPlan, EngineError> {
+        mutations::discard_group_plan(&self.conn, uuid)
+    }
+
+    /// A user's delete of group `uuid`, as one transaction: every entry in
+    /// the group and its subgroups goes to the Recycle Bin (as
+    /// [`Engine::recycle_entry`] would move it, minting the bin when it is
+    /// enabled but has no group), then the group and its subgroups are
+    /// deleted as [`Engine::delete_group`] deletes them. With no bin and
+    /// none kept, or with the group already inside the bin, the entries are
+    /// deleted permanently with the group. Either all of it happens or none.
+    ///
+    /// Returns what it did, in [`Engine::discard_group_plan`]'s terms. A
+    /// client reads the plan for its confirmation, then calls this; the
+    /// result says what actually happened if the vault changed in between
+    /// (a sync, say).
+    ///
+    /// Emits `EntriesRecycled` for the recycled entries (after `GroupsAdded`
+    /// for a minted bin), then `delete_group`'s `EntriesDeleted` /
+    /// `GroupsDeleted` pair, and reconciles every moved or deleted entry's
+    /// parked conflict rows.
+    ///
+    /// # Errors
+    ///
+    /// Every error below but the last comes before anything is written. An
+    /// error reconciling parked conflict rows, after the delete has
+    /// committed, leaves the delete done.
+    /// - [`EngineError::RecycleBinInsideGroup`] if the group is the Recycle
+    ///   Bin or the bin sits inside it: the delete would take the bin and
+    ///   everything in it.
+    /// - [`EngineError::CycleDetected`] for the root group.
+    /// - [`EngineError::NotFound`] (`entity = "group"`).
+    /// - [`EngineError::Projection`] (`SchemaInvariant`) if the bin's
+    ///   ancestors loop without reaching the root (a damaged mirror).
+    /// - [`EngineError::Sqlite`].
+    /// - Any error from reconciling a moved or deleted entry's parked
+    ///   conflict rows, after the commit.
+    pub fn discard_group(&mut self, uuid: Uuid) -> Result<GroupDiscardPlan, EngineError> {
+        let bin_before = self.recycle_bin_uuid()?;
+        let now = self.now_ms();
+        let outcome = mutations::discard_group(&mut self.conn, uuid, now)?;
+        self.announce_minted_bin(bin_before.as_deref())?;
+        let mut touched = outcome.recycled_entries.clone();
+        if !outcome.recycled_entries.is_empty() {
+            self.emit(ChangeEvent::EntriesRecycled(outcome.recycled_entries));
+        }
+        touched.extend(self.emit_delete_cascade(outcome.deleted));
+        for entry in touched {
+            crate::reconcile::reconcile_conflict_rows(self, entry)?;
+        }
+        Ok(outcome.plan)
+    }
+
+    /// Permanently purge the recycle bin's contents — hard-delete every entry
+    /// and subgroup inside the bin, recording a `<DeletedObjects>` tombstone
+    /// for each so the purge propagates cross-peer exactly as the
+    /// permanent-delete path does, while keeping the bin group itself. A no-op
+    /// on a vault with no recycle bin group.
+    ///
+    /// Verb-only convenience: composes the existing tombstone+delete
+    /// primitives (`delete_entry` / the `delete_group` cascade), adding no new
+    /// merge or tombstone policy. Emits the same two-event shape as
+    /// [`Engine::delete_group`] (entries, then groups), and reconciles each
+    /// purged entry's parked conflict rows like [`Engine::delete_entry`] so a
+    /// now-orphaned conflict can't leave a ghost badge (Finding #11).
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::Sqlite`] on delete failure.
+    pub fn empty_recycle_bin(&mut self) -> Result<(), EngineError> {
+        let now = self.now_ms();
+        let outcome = mutations::empty_recycle_bin(&mut self.conn, now)?;
         // Each purged entry's parked conflict rows are now orphans; drop them
         // so the badge doesn't haunt a deleted entry (mirrors `delete_entry`).
-        // Cheap when an entry has no parked rows (the common case).
-        for uuid in purged_entries {
+        for uuid in self.emit_delete_cascade(outcome) {
             crate::reconcile::reconcile_conflict_rows(self, uuid)?;
         }
         Ok(())
