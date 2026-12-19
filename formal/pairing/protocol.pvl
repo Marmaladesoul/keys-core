@@ -6,7 +6,9 @@
      Reply   { Y_T, tag_T }                     -->
                                                 <--  Confirm { tag_D }
 
-   Protocol version 2: an X-Wing exchange is folded into CPace. `ek_T` is
+   Protocol version 3 (version 2's exchange; it changed only the recovery
+   key a Person's key set carries): an X-Wing exchange is folded into
+   CPace. `ek_T` is
    the typing side's CPace AD and `ct_D` the displaying side's, and the
    ISK is hashed with the KEM's shared secret into ISK', from which the
    tags and the session keys are derived. Loaded after primitives.pvl, one
@@ -61,13 +63,13 @@ let Display(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
   (* Hello, from whichever endpoint the transport reports. *)
   in(net, (typeEp: ep, m1: bitstring, a1: bitstring));
   if transportAccepts(typeEp, ownEp, m1, a1) = true then
-  let hello(=v2, =k, nT, ek) = m1 in
+  let hello(=v3, =k, nT, ek) = m1 in
   new nD[c, ownEsk, typeEp, nT]: nonce;
   new y[c, ownEsk, typeEp, nT]: scalar;
   (* Encapsulates to the typing side's key, whoever made it. *)
   new r[c, ownEsk, typeEp, nT, ek]: kcoins;
   let ct = encapsCt(ek, r) in
-  let ci = mkci(v2, k, ownEp, typeEp) in
+  let ci = mkci(v3, k, ownEp, typeEp) in
   let sessionId = mksid(nT, nD) in
   let yD = exp(h2c(c, ci, sessionId), y) in
   out(net, wrap(ownEsk, typeEp, share(nD, yD, ct)));
@@ -150,11 +152,11 @@ let Type(f: flow, c: code, ownEsk: esk, cred: bitstring, own: bitstring) =
   (* A fresh X-Wing key for this run alone. *)
   new dk[c, ownEsk, displayEp]: kemsk;
   let ek = kempub(dk) in
-  out(net, wrap(ownEsk, displayEp, hello(v2, k, nT, ek)));
+  out(net, wrap(ownEsk, displayEp, hello(v3, k, nT, ek)));
   in(net, (=displayEp, m2: bitstring, a2: bitstring));
   if transportAccepts(displayEp, ownEp, m2, a2) = true then
   let share(nD, yD, ct) = m2 in
-  let ci = mkci(v2, k, displayEp, ownEp) in
+  let ci = mkci(v3, k, displayEp, ownEp) in
   let sessionId = mksid(nT, nD) in
   new y[c, ownEsk, displayEp, nD, yD]: scalar;
   let yT = exp(h2c(c, ci, sessionId), y) in

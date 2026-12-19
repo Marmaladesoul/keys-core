@@ -76,6 +76,8 @@ use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
 /// The version of the fields a replacement's authority signs. Version 1
 /// named an X25519 encryption key and isn't read.
 const REPLACEMENT_FIELDS_VERSION: u8 = 2;
+/// Length of a replacement's authority byte.
+pub(crate) const AUTHORITY_BYTES: usize = 1;
 /// The byte form of [`ReplacementAuthority::Recovery`].
 const AUTHORITY_RECOVERY: u8 = 1;
 /// The byte form of [`ReplacementAuthority::AccountKey`].
@@ -95,7 +97,7 @@ const LONGEST_AUTHORITY_SIGNATURE_BYTES: usize = if RECOVERY_SIGNATURE_BYTES > S
 const REPLACEMENT_FIXED_BYTES: usize = PUBLIC_KEY_BYTES
     + KEM_PUBLIC_BYTES
     + ENROLMENT_BYTES
-    + 1
+    + AUTHORITY_BYTES
     + LONGEST_AUTHORITY_SIGNATURE_BYTES
     + LENGTH_BYTES
     + DOC_ID_BYTES

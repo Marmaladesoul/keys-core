@@ -97,8 +97,10 @@ pub const FORMAT_VERSION: u16 = 2;
 /// encapsulated key), which is deleted: refused as an unknown suite.
 const SUITE_1_FORMAT_VERSION: u16 = 1;
 /// The payload format this build writes and reads. Payload 1 carried the
-/// record under a 2-byte length and isn't read.
-pub const PAYLOAD_VERSION: u16 = 2;
+/// record under a 2-byte length, payload 2 a record whose binding the
+/// recovery key signed with Ed25519; neither is read, and a later build's
+/// file reads as newer.
+pub const PAYLOAD_VERSION: u16 = 3;
 /// The plaintext in each chunk but the last. Each chunk is sealed and opened
 /// on its own; slice 1 still holds the whole payload and file in memory on
 /// both sides, so streaming is for the client slices to add.

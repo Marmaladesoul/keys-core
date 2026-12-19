@@ -1,9 +1,10 @@
+use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
 use keys_pairing::keys::{RECOVERY_SIGNATURE_BYTES, SIGNATURE_BYTES};
 use keys_pairing::{DeviceKeys, FleetKey};
 
 use super::*;
 use crate::fleet::record::VAULT_ID_BYTES;
-use crate::fleet::replacement::ReplacementSigner;
+use crate::fleet::replacement::{AUTHORITY_BYTES, ReplacementSigner};
 use crate::test_support::{padded_record, replace, replace_to, unhex, usable_ed25519};
 use crate::{DeviceEnrolment, EnrolmentRequest};
 
@@ -853,6 +854,22 @@ fn a_replacement_signed_again_is_the_same_link() {
         carried
     );
     assert_eq!(carried.chain(&recovery).expect("vouched").links, 1);
+    // The same replacement with its recovery signature damaged: its twin by
+    // content, but not authorised, so not carried as held. The signature
+    // follows the identity key, the encryption key, the remover's enrolment
+    // and the authority byte.
+    let mut bytes = first.to_bytes().expect("encodes");
+    let signature_at =
+        PUBLIC_KEY_BYTES + KEM_PUBLIC_BYTES + remover.to_bytes().len() + AUTHORITY_BYTES;
+    bytes[signature_at] ^= 1;
+    let forged =
+        AccountReplacement::from_bytes(&bytes, &a.keys.identity_public_key()).expect("reads");
+    assert!(forged.is_same_as(&first));
+    assert!(!forged.is_authorised(&a.keys.identity_public_key(), &recovery));
+    assert!(matches!(
+        carried.carried_past(&forged, &recovery),
+        Err(BackupKeyError::NotVouched)
+    ));
 }
 
 #[test]
@@ -1014,8 +1031,9 @@ fn frozen_vault() -> BackupVault {
 /// changed (the file's [`FORMAT_VERSION`], the payload's, or the record's
 /// inside it): `REWRITE_FROZEN_BACKUP=1 cargo test -p keys-account --lib
 /// write_the_frozen_backup -- --ignored --nocapture`, then rename the file
-/// if the file format changed and paste the two values below. The record
-/// went to version 3 (an SLH-DSA recovery signature) within file format 2.
+/// if the file format changed and paste the two values below. The payload
+/// and the record inside it went to version 3 (an SLH-DSA recovery
+/// signature) within file format 2.
 #[test]
 #[ignore = "writes testdata; run only for a deliberate format change"]
 fn write_the_frozen_backup() {
@@ -1047,9 +1065,9 @@ fn write_the_frozen_backup() {
 
 /// The recovery secret and fleet key the frozen backup was sealed with:
 /// test values, printed by `write_the_frozen_backup`.
-const FROZEN_SECRET: &str = "0316e849a868899508ef86551c5dac4f";
+const FROZEN_SECRET: &str = "8963d86f68a462c1f6de7def2cf91376";
 const FROZEN_FLEET_KEY: &str =
-    "0346a4ca49fb0e0d5e3f7ec7551efdb5d9d39912406d271930730034fa05478ecf39";
+    "03467fd4e42e285279a60c32ecd41ff19a681d8f263e31f85a9f221250e504f7dd9d";
 
 #[test]
 fn the_frozen_backup_opens() {

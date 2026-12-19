@@ -1308,8 +1308,25 @@ mod tests {
             parse_hello(&newer, PairingKind::Device),
             Err(HelloRejection::Unsupported)
         ));
+        // Version 2's Person Hello has this version's shape, but its key
+        // set carried an Ed25519 recovery key in the same 32 bytes: refused
+        // by its version alone, never read as this one.
+        let (a, _) = AccountKeys::generate().unwrap();
+        let person = Credentials::Person {
+            account: Arc::new(a),
+            expected_peer_identity: None,
+        };
+        let (_, person_hello) =
+            type_hello(person, TYPING, DISPLAY, PairingCode::generate().unwrap()).unwrap();
+        assert!(parse_hello(&person_hello, PairingKind::Person).is_ok());
+        let mut version_two = person_hello.clone();
+        version_two[1] = 2;
+        assert!(matches!(
+            parse_hello(&version_two, PairingKind::Person),
+            Err(HelloRejection::Unsupported)
+        ));
         // Version 1's Hello (no encapsulation key) is another version, not
-        // a short version-2 one: refused as unsupported, never read.
+        // a short later one: refused as unsupported, never read.
         let mut version_one =
             hello[..TYPE_BYTES + VERSION_BYTES + KIND_BYTES + NONCE_BYTES].to_vec();
         version_one[1] = 1;

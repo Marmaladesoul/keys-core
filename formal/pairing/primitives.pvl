@@ -16,7 +16,7 @@ const go: bitstring.
 (* ─── protocol constants ──────────────────────────────────────────────── *)
 
 type version.
-const v2: version.
+const v3: version.
 
 type kind.
 const device: kind.
