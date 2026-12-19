@@ -229,8 +229,13 @@ enum Command {
         username: Option<String>,
         /// Set (add or replace) a PROTECTED custom field, as `NAME=VALUE`
         /// (test data).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "set_plain")]
         set_protected: Option<String>,
+        /// Set (add or replace) a NON-protected custom field, as `NAME=VALUE`
+        /// — on a field that is protected today, the editor's "unprotect"
+        /// (test data).
+        #[arg(long)]
+        set_plain: Option<String>,
         /// Set the entry's expiry, in ms since the Unix epoch. Accepts any
         /// i64, so a scenario can hand the seam an expiry outside what a
         /// KDBX file can hold.
@@ -2136,18 +2141,27 @@ async fn main() -> Result<()> {
             uuid,
             username,
             set_protected,
+            set_plain,
             expires_at,
         } => {
-            let protected = set_protected
-                .map(|kv| {
-                    kv.split_once('=')
-                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                        .context("--set-protected takes NAME=VALUE")
-                })
-                .transpose()?;
+            let field = match (set_protected, set_plain) {
+                (Some(kv), _) => Some((kv, true)),
+                (None, Some(kv)) => Some((kv, false)),
+                (None, None) => None,
+            }
+            .map(|(kv, protected)| {
+                kv.split_once('=')
+                    .map(|(k, v)| NewCustomField {
+                        name: k.to_owned(),
+                        value: v.to_owned(),
+                        protected,
+                    })
+                    .context("--set-protected / --set-plain take NAME=VALUE")
+            })
+            .transpose()?;
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.save_entry(&uuid, username, protected, expires_at)?;
+            session.save_entry(&uuid, username, field, expires_at)?;
             session.finish().await?;
         }
         Command::EnsureBin { vault } => {
@@ -3116,7 +3130,7 @@ impl Session {
         &self,
         uuid: &str,
         username: Option<String>,
-        protected: Option<(String, String)>,
+        field: Option<NewCustomField>,
         expires_at: Option<i64>,
     ) -> Result<()> {
         let e = self
@@ -3146,13 +3160,9 @@ impl Session {
                 protected: cf.is_protected,
             });
         }
-        if let Some((name, value)) = protected {
-            custom_fields.retain(|cf| cf.name != name);
-            custom_fields.push(NewCustomField {
-                name,
-                value,
-                protected: true,
-            });
+        if let Some(field) = field {
+            custom_fields.retain(|cf| cf.name != field.name);
+            custom_fields.push(field);
         }
         let save = EntrySave {
             title: e.title,
