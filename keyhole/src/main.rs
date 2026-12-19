@@ -601,6 +601,10 @@ enum Command {
         name: String,
         /// Custom field value.
         value: String,
+        /// Write the field protected (`set_protected_field`) instead of
+        /// plain (`set_non_protected_custom_field`).
+        #[arg(long)]
+        protected: bool,
     },
     /// Replace an entry's tag set, then persist. Tags reconcile cross-peer by
     /// 3-way SET semantics (union of adds, removals relative to the LCA win) —
@@ -820,6 +824,21 @@ enum Command {
         vault: PathBuf,
         /// UUID of the group to delete (see `list-groups`).
         uuid: String,
+    },
+    /// A user's delete of a group (`discard_group`), then persist: the
+    /// entries under it go to the Recycle Bin (or are deleted permanently
+    /// with no bin, or inside the bin), then the group and its subgroups go,
+    /// in one transaction. Prints what it did as `entries=N subgroups=M
+    /// fate=<recycled|deleted>`. Refuses with `RecycleBinInsideGroup` for the
+    /// bin or a group holding it.
+    DiscardGroup {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the group to delete (see `list-groups`).
+        uuid: String,
+        /// Print the plan (`discard_group_plan`) and change nothing.
+        #[arg(long)]
+        plan: bool,
     },
     /// Re-parent a group under another group, then persist. The
     /// divergence-maker for 5d group move (re-parent LWW).
@@ -2419,10 +2438,11 @@ async fn main() -> Result<()> {
             entry,
             name,
             value,
+            protected,
         } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.set_field(entry, &name, value)?;
+            session.set_field(entry, &name, value, protected)?;
             session.finish().await?;
         }
         Command::SetTags { vault, entry, tags } => {
@@ -2578,6 +2598,12 @@ async fn main() -> Result<()> {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
             session.delete_group(&uuid)?;
+            session.finish().await?;
+        }
+        Command::DiscardGroup { vault, uuid, plan } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.discard_group(&uuid, plan)?;
             session.finish().await?;
         }
         Command::ReorderGroup {
@@ -3472,11 +3498,18 @@ impl Session {
         Ok(())
     }
 
-    /// Set a non-protected custom (string) field on `entry`, then persist.
-    fn set_field(&self, entry: String, name: &str, value: String) -> Result<()> {
-        self.engine
-            .set_non_protected_custom_field(entry, name.to_owned(), value)
-            .map_err(|e| anyhow::anyhow!("set_non_protected_custom_field: {e:?}"))?;
+    /// Set a custom (string) field on `entry`, plain or protected, then
+    /// persist.
+    fn set_field(&self, entry: String, name: &str, value: String, protected: bool) -> Result<()> {
+        if protected {
+            self.engine
+                .set_protected_field(entry, name.to_owned(), value)
+                .map_err(|e| anyhow::anyhow!("set_protected_field: {e:?}"))?;
+        } else {
+            self.engine
+                .set_non_protected_custom_field(entry, name.to_owned(), value)
+                .map_err(|e| anyhow::anyhow!("set_non_protected_custom_field: {e:?}"))?;
+        }
         println!("set field {name:?} and saved to disk");
         Ok(())
     }
@@ -3825,6 +3858,28 @@ impl Session {
             .delete_group(uuid.to_owned())
             .map_err(|e| anyhow::anyhow!("delete_group: {e:?}"))?;
         println!("deleted group {uuid} and saved to disk");
+        Ok(())
+    }
+
+    /// A user's group delete, or with `plan_only` just its plan.
+    fn discard_group(&self, uuid: &str, plan_only: bool) -> Result<()> {
+        let plan = if plan_only {
+            self.engine
+                .discard_group_plan(uuid.to_owned())
+                .map_err(|e| anyhow::anyhow!("discard_group_plan: {e:?}"))?
+        } else {
+            self.engine
+                .discard_group(uuid.to_owned())
+                .map_err(|e| anyhow::anyhow!("discard_group: {e:?}"))?
+        };
+        let fate = match plan.entries {
+            keys_ffi::GroupEntriesFate::MovedToRecycleBin => "recycled",
+            keys_ffi::GroupEntriesFate::DeletedPermanently => "deleted",
+        };
+        println!(
+            "entries={} subgroups={} fate={fate}",
+            plan.entry_count, plan.subgroup_count
+        );
         Ok(())
     }
 

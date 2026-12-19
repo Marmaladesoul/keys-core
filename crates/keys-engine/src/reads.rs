@@ -1155,9 +1155,11 @@ fn load_attachments_for(
 /// * Non-protected slots from `entry_custom_field` (migration 0002)
 ///   with `is_protected = false`.
 ///
-/// Results are sorted by name ascending across both sources. Ingest
-/// puts a given field in exactly one of the two tables, so name
-/// collisions across the two are not expected.
+/// Results are sorted by name ascending across both sources. Every write
+/// keeps a field in one of the two tables, but a mirror written before that
+/// rule can hold a name in both: the plain row is listed first, so a client
+/// that saves the list back keeps the protected one (the later one wins),
+/// as a vault file reader names `Pin` the protected one too.
 fn load_custom_fields_for(
     conn: &Connection,
     entry_uuid: &str,
@@ -1168,7 +1170,7 @@ fn load_custom_fields_for(
          UNION ALL \
          SELECT field_name, 0 AS is_protected FROM entry_custom_field \
          WHERE entry_uuid = ?1 \
-         ORDER BY field_name",
+         ORDER BY field_name, is_protected",
     )?;
     let rows = stmt
         .query_map(params![entry_uuid], |r| {

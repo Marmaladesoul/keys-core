@@ -30,7 +30,10 @@ use crate::fingerprint;
 use crate::history_snapshot::{
     HistoryAttachmentIo, HistoryCustomDataItemIo, HistoryCustomFieldIo, HistorySnapshotIo,
 };
-use crate::model::{EntrySave, EntryUpdate, GroupUpdate, IconRef, NewEntryFields, NewGroupFields};
+use crate::model::{
+    EntrySave, EntryUpdate, GroupDiscardPlan, GroupEntriesFate, GroupUpdate, IconRef,
+    NewEntryFields, NewGroupFields,
+};
 use crate::strength;
 use crate::totp;
 use crate::util::PASSWORD_FIELD;
@@ -429,6 +432,77 @@ fn refuse_reserved_field_name(name: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// A custom field's value as the mirror stores it.
+#[derive(Clone, Copy)]
+enum StoredFieldValue<'a> {
+    /// Sealed under the session key, for `entry_protected`.
+    Protected(&'a [u8]),
+    /// Plaintext, for `entry_custom_field`.
+    Plain(&'a str),
+}
+
+/// Write custom field `name` on entry `entry_uuid`, replacing any field of
+/// that name of EITHER kind: a field is plain or protected, never both. The
+/// two kinds live in separate tables, so a write that touched only its own
+/// table would leave a same-named field in the other, and the vault file
+/// would be written with two fields of one name. Every path that writes a
+/// single custom field goes through here; in a create or save list holding
+/// one name twice (of either kind or the same one), the last one written
+/// wins.
+fn write_custom_field(
+    tx: &Transaction<'_>,
+    entry_uuid: &str,
+    name: &str,
+    value: StoredFieldValue<'_>,
+) -> Result<(), EngineError> {
+    match value {
+        StoredFieldValue::Protected(wrapped) => {
+            tx.execute(
+                "DELETE FROM entry_custom_field WHERE entry_uuid = ?1 AND field_name = ?2",
+                params![entry_uuid, name],
+            )?;
+            tx.execute(
+                "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(entry_uuid, field_name) DO UPDATE SET wrapped_blob = excluded.wrapped_blob",
+                params![entry_uuid, name, wrapped],
+            )?;
+        }
+        StoredFieldValue::Plain(value) => {
+            tx.execute(
+                "DELETE FROM entry_protected WHERE entry_uuid = ?1 AND field_name = ?2",
+                params![entry_uuid, name],
+            )?;
+            tx.execute(
+                "INSERT INTO entry_custom_field (entry_uuid, field_name, value) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(entry_uuid, field_name) DO UPDATE SET value = excluded.value",
+                params![entry_uuid, name, value],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Write a [`NewCustomField`]-shaped field (`name`, plaintext `value`,
+/// `protected`) through [`write_custom_field`], sealing a protected value
+/// under `session` first.
+fn write_new_custom_field(
+    tx: &Transaction<'_>,
+    session: &SessionKey,
+    entry_uuid: &str,
+    name: &str,
+    value: &str,
+    protected: bool,
+) -> Result<(), EngineError> {
+    if protected {
+        let wrapped = wrap(session, value.as_bytes())?;
+        write_custom_field(tx, entry_uuid, name, StoredFieldValue::Protected(&wrapped))
+    } else {
+        write_custom_field(tx, entry_uuid, name, StoredFieldValue::Plain(value))
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub(crate) fn create_entry(
     conn: &mut Connection,
@@ -503,20 +577,14 @@ pub(crate) fn create_entry(
     )?;
 
     for cf in &fields.custom_fields {
-        if cf.protected {
-            let wrapped = wrap(&session, cf.value.expose_secret().as_bytes())?;
-            tx.execute(
-                "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
-                 VALUES (?1, ?2, ?3)",
-                params![entry_uuid_str, cf.name, wrapped],
-            )?;
-        } else {
-            tx.execute(
-                "INSERT INTO entry_custom_field (entry_uuid, field_name, value) \
-                 VALUES (?1, ?2, ?3)",
-                params![entry_uuid_str, cf.name, cf.value.expose_secret()],
-            )?;
-        }
+        write_new_custom_field(
+            &tx,
+            &session,
+            &entry_uuid_str,
+            &cf.name,
+            cf.value.expose_secret(),
+            cf.protected,
+        )?;
     }
 
     insert_tags(&tx, &entry_uuid_str, &fields.tags)?;
@@ -740,22 +808,14 @@ pub(crate) fn save_entry(
         params![uuid_str, PASSWORD_FIELD, wrapped_pw],
     )?;
     for cf in &save.custom_fields {
-        if cf.protected {
-            let wrapped = wrap(&session, cf.value.expose_secret().as_bytes())?;
-            tx.execute(
-                "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
-                 VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(entry_uuid, field_name) DO UPDATE SET wrapped_blob = excluded.wrapped_blob",
-                params![uuid_str, cf.name, wrapped],
-            )?;
-        } else {
-            tx.execute(
-                "INSERT INTO entry_custom_field (entry_uuid, field_name, value) \
-                 VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(entry_uuid, field_name) DO UPDATE SET value = excluded.value",
-                params![uuid_str, cf.name, cf.value.expose_secret()],
-            )?;
-        }
+        write_new_custom_field(
+            &tx,
+            &session,
+            &uuid_str,
+            &cf.name,
+            cf.value.expose_secret(),
+            cf.protected,
+        )?;
     }
 
     // ── Tags: set-semantics ──
@@ -1181,21 +1241,8 @@ pub(crate) fn recycle_entry(
     // first recycle on any enabled-but-binless vault (a fresh vault, or
     // one created by keepassxc-cli) silently *permanently* deleted the
     // entry under a "Move to Trash" label.
-    let bin = match recycle_bin_uuid(&tx)? {
-        Some(bin) => Some(bin),
-        None if crate::meta::read_recycle_bin_enabled(&tx)? => Some(mint_recycle_bin(&tx, now)?),
-        None => None,
-    };
-
-    if let Some(bin) = bin {
-        // Record where the entry came from (KDBX 4.1
-        // <PreviousParentGroup>) so restore can put it back.
-        tx.execute(
-            "UPDATE entry SET is_recycled = 1, previous_parent_uuid = group_uuid, \
-             group_uuid = ?1, modified_at = ?2, location_changed_at = ?2 \
-             WHERE uuid = ?3",
-            params![bin, now, uuid_str],
-        )?;
+    if let Some(bin) = bin_for_recycling(&tx, now)? {
+        move_entry_to_bin(&tx, &uuid_str, &bin, now)?;
     } else {
         // Recycle bin genuinely disabled and none exists. KeePass semantics
         // make a delete here *permanent*: a soft `is_recycled` flag has no
@@ -1209,6 +1256,41 @@ pub(crate) fn recycle_entry(
         record_tombstone(&tx, &uuid_str, now)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// The bin group a recycle moves entries into: the designated bin (even
+/// with the enabled flag off, as a file from another client can carry), or
+/// one minted now when the bin is enabled but has no group. `None` when the
+/// vault has no bin and keeps none, where a recycle deletes permanently.
+fn bin_for_recycling(tx: &Transaction<'_>, now: i64) -> Result<Option<String>, EngineError> {
+    Ok(match recycle_bin_uuid(tx)? {
+        Some(bin) => Some(bin),
+        None if crate::meta::read_recycle_bin_enabled(tx)? => Some(mint_recycle_bin(tx, now)?),
+        None => None,
+    })
+}
+
+/// Whether a recycle keeps entries (moves them to a bin) rather than
+/// deleting them: [`bin_for_recycling`]'s answer, without minting the bin.
+fn recycling_keeps_entries(tx: &Connection) -> Result<bool, EngineError> {
+    Ok(recycle_bin_uuid(tx)?.is_some() || crate::meta::read_recycle_bin_enabled(tx)?)
+}
+
+/// Move entry `uuid_str` into `bin`, recording where it came from (KDBX 4.1
+/// `<PreviousParentGroup>`) so a restore can put it back.
+fn move_entry_to_bin(
+    tx: &Transaction<'_>,
+    uuid_str: &str,
+    bin: &str,
+    now: i64,
+) -> Result<(), EngineError> {
+    tx.execute(
+        "UPDATE entry SET is_recycled = 1, previous_parent_uuid = group_uuid, \
+         group_uuid = ?1, modified_at = ?2, location_changed_at = ?2 \
+         WHERE uuid = ?3",
+        params![bin, now, uuid_str],
+    )?;
     Ok(())
 }
 
@@ -1508,11 +1590,11 @@ pub(crate) fn set_protected_field(
         return Err(EngineError::NotFound { entity: "entry" });
     }
     push_history_snapshot(&tx, uuid)?;
-    tx.execute(
-        "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
-         VALUES (?1, ?2, ?3) \
-         ON CONFLICT(entry_uuid, field_name) DO UPDATE SET wrapped_blob = excluded.wrapped_blob",
-        params![uuid_str, field_name, wrapped],
+    write_custom_field(
+        &tx,
+        &uuid_str,
+        field_name,
+        StoredFieldValue::Protected(&wrapped),
     )?;
 
     if field_name == PASSWORD_FIELD {
@@ -1553,12 +1635,7 @@ pub(crate) fn set_non_protected_custom_field(
         return Err(EngineError::NotFound { entity: "entry" });
     }
     push_history_snapshot(&tx, uuid)?;
-    tx.execute(
-        "INSERT INTO entry_custom_field (entry_uuid, field_name, value) \
-         VALUES (?1, ?2, ?3) \
-         ON CONFLICT(entry_uuid, field_name) DO UPDATE SET value = excluded.value",
-        params![uuid_str, field_name, value],
-    )?;
+    write_custom_field(&tx, &uuid_str, field_name, StoredFieldValue::Plain(value))?;
     if totp::is_totp_field(field_name) {
         recompute_has_totp(&tx, &uuid_str)?;
     }
@@ -1914,17 +1991,9 @@ pub(crate) fn restore_entry_from_history(
             } else {
                 wrap(&session, cf.value.as_bytes())?
             };
-            tx.execute(
-                "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
-                 VALUES (?1, ?2, ?3)",
-                params![uuid_str, name, bytes],
-            )?;
+            write_custom_field(&tx, &uuid_str, name, StoredFieldValue::Protected(&bytes))?;
         } else {
-            tx.execute(
-                "INSERT INTO entry_custom_field (entry_uuid, field_name, value) \
-                 VALUES (?1, ?2, ?3)",
-                params![uuid_str, name, cf.value],
-            )?;
+            write_custom_field(&tx, &uuid_str, name, StoredFieldValue::Plain(&cf.value))?;
         }
     }
 
@@ -2575,6 +2644,153 @@ pub(crate) fn delete_group(
     gc_orphan_tags(&tx)?;
     tx.commit()?;
     Ok(outcome)
+}
+
+/// Outcome of [`discard_group`]: what it did, plus the entries it recycled
+/// and the cascade it deleted, for the engine's change events.
+#[derive(Debug)]
+pub(crate) struct DiscardGroupOutcome {
+    pub plan: GroupDiscardPlan,
+    /// Entries moved to the bin (empty when they were deleted).
+    pub recycled_entries: Vec<Uuid>,
+    /// The group delete's cascade.
+    pub deleted: DeleteGroupOutcome,
+}
+
+/// The group `uuid_str` and every group under it, the group first.
+/// `UNION` (not `UNION ALL`) ends the walk in a damaged tree with a parent
+/// loop.
+fn group_subtree(tx: &Connection, uuid_str: &str) -> Result<Vec<String>, EngineError> {
+    let mut stmt = tx.prepare(
+        "WITH RECURSIVE sub(uuid) AS (\
+            SELECT ?1 \
+            UNION \
+            SELECT g.uuid FROM \"group\" g JOIN sub ON g.parent_uuid = sub.uuid\
+         ) SELECT uuid FROM sub",
+    )?;
+    let groups = stmt
+        .query_map(params![uuid_str], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(groups)
+}
+
+/// What [`discard_group`] acts on, read inside the caller's transaction.
+struct DiscardScope {
+    plan: GroupDiscardPlan,
+    /// The group's parent.
+    parent: Uuid,
+    /// The entries in the group and its subgroups.
+    entries: Vec<String>,
+}
+
+/// Read [`DiscardScope`] for group `uuid_str`, refusing as [`discard_group`]
+/// documents.
+fn read_discard_scope(tx: &Connection, uuid_str: &str) -> Result<DiscardScope, EngineError> {
+    let parent: Option<String> = tx
+        .query_row(
+            "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
+            params![uuid_str],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(EngineError::NotFound { entity: "group" })?;
+    // The root holds every group, the bin's place included; it is never
+    // deleted (as it is never moved: `reparent_group`).
+    let parent = parent.ok_or(EngineError::CycleDetected)?;
+    let parent = Uuid::parse_str(&parent)
+        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
+    // The bin itself counts: deleting it takes everything in it.
+    if let Some(bin) = recycle_bin_uuid(tx)?
+        && group_and_ancestors(tx, &bin)?.iter().any(|g| g == uuid_str)
+    {
+        return Err(EngineError::RecycleBinInsideGroup);
+    }
+    let in_bin = group_in_bin_subtree(tx, uuid_str)?;
+    let groups = group_subtree(tx, uuid_str)?;
+    let mut entries = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT uuid FROM entry WHERE group_uuid = ?1")?;
+        for group in &groups {
+            for entry in stmt.query_map(params![group], |r| r.get::<_, String>(0))? {
+                entries.push(entry?);
+            }
+        }
+    }
+    let entries_fate = if !in_bin && recycling_keeps_entries(tx)? {
+        GroupEntriesFate::MovedToRecycleBin
+    } else {
+        GroupEntriesFate::DeletedPermanently
+    };
+    let plan = GroupDiscardPlan {
+        entry_count: entries.len() as u64,
+        subgroup_count: (groups.len() - 1) as u64,
+        entries: entries_fate,
+    };
+    Ok(DiscardScope {
+        plan,
+        parent,
+        entries,
+    })
+}
+
+/// What [`discard_group`] would do to group `uuid`, without doing it. Fails
+/// as [`discard_group`] would.
+pub(crate) fn discard_group_plan(
+    conn: &Connection,
+    uuid: Uuid,
+) -> Result<GroupDiscardPlan, EngineError> {
+    Ok(read_discard_scope(conn, &uuid.to_string())?.plan)
+}
+
+/// A user's delete of group `uuid`, in one transaction: every entry in the
+/// group and its subgroups goes to the Recycle Bin as [`recycle_entry`] would
+/// move it (minting the bin when it is enabled but has no group), then the
+/// group and its subgroups are deleted with tombstones, as [`delete_group`]
+/// does. With no bin and none kept, or with the group already inside the bin,
+/// the entries are deleted permanently with the group.
+///
+/// Refuses, writing nothing: [`EngineError::RecycleBinInsideGroup`] when the
+/// group is the bin or the bin sits inside it (the delete would take the bin
+/// and all it holds), and [`EngineError::CycleDetected`] for the root.
+///
+/// An entry's recorded previous parent is a group this delete removes, so
+/// restoring it from the bin puts it at the vault root, as for any entry
+/// whose old group is gone.
+pub(crate) fn discard_group(
+    conn: &mut Connection,
+    uuid: Uuid,
+    now: i64,
+) -> Result<DiscardGroupOutcome, EngineError> {
+    let uuid_str = uuid.to_string();
+    let tx = conn.transaction()?;
+    let DiscardScope {
+        plan,
+        parent,
+        entries,
+    } = read_discard_scope(&tx, &uuid_str)?;
+
+    let mut recycled_entries = Vec::new();
+    if plan.entries == GroupEntriesFate::MovedToRecycleBin && !entries.is_empty() {
+        let bin = bin_for_recycling(&tx, now)?.ok_or(EngineError::NotFound {
+            entity: "recycle_bin",
+        })?;
+        for entry in &entries {
+            move_entry_to_bin(&tx, entry, &bin, now)?;
+            recycled_entries.push(Uuid::parse_str(entry).map_err(|e| {
+                EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })?);
+        }
+    }
+
+    let mut deleted = DeleteGroupOutcome::default();
+    delete_group_recursive(&tx, &uuid_str, Some(parent), &mut deleted, now)?;
+    gc_orphan_tags(&tx)?;
+    tx.commit()?;
+    Ok(DiscardGroupOutcome {
+        plan,
+        recycled_entries,
+        deleted,
+    })
 }
 
 /// Permanently purge the recycle bin's CONTENTS — hard-delete every entry and
@@ -3236,14 +3452,17 @@ mod tests {
 
     #[test]
     fn protected_and_plain_fields_of_one_name_compare_apart() {
-        // A protected and a plain field may share a name (two tables). A
-        // change to the protected one alone is still a change.
+        // A mirror written before every write kept a field to one table can
+        // hold a protected and a plain field of one name. The two compare
+        // apart: a save that changes only the protected value archives the
+        // old state, and it leaves one field of that name.
         let (mut conn, entry) = bare_db_with_entry();
-        save_with(
-            &mut conn,
-            &entry,
-            vec![field("X", "a", true), field("X", "b", false)],
-        );
+        save_with(&mut conn, &entry, vec![field("X", "a", true)]);
+        conn.execute(
+            "INSERT INTO entry_custom_field (entry_uuid, field_name, value) VALUES (?1, 'X', 'b')",
+            params![entry],
+        )
+        .unwrap();
         let before = history_len(&conn, &entry);
         save_with(
             &mut conn,
@@ -3251,5 +3470,22 @@ mod tests {
             vec![field("X", "c", true), field("X", "b", false)],
         );
         assert_eq!(history_len(&conn, &entry), before + 1);
+        // The save collapses the pair to the later field in its list.
+        let plain: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_custom_field WHERE entry_uuid = ?1",
+                params![entry],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plain, 1);
+        let protected: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_protected WHERE entry_uuid = ?1 AND field_name = 'X'",
+                params![entry],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(protected, 0);
     }
 }
