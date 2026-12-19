@@ -635,14 +635,23 @@ mod tests {
     #[test]
     fn www_is_stripped_only_as_a_subdomain_label() {
         assert_eq!(domain_candidates("www.nas"), vec!["www.nas"]);
-        assert_eq!(domain_candidates("http://www.localhost/"), vec!["www.localhost"]);
+        assert_eq!(
+            domain_candidates("http://www.localhost/"),
+            vec!["www.localhost"]
+        );
         assert_eq!(domain_candidates("www.com"), vec!["www.com"]);
-        assert_eq!(domain_candidates("www.kawasaki.jp"), vec!["www.kawasaki.jp"]);
+        assert_eq!(
+            domain_candidates("www.kawasaki.jp"),
+            vec!["www.kawasaki.jp"]
+        );
         assert_eq!(credential_domain("https://www.kawasaki.jp"), None);
         assert_eq!(credential_domain("www.nas").as_deref(), Some("www.nas"));
         // An exception rule (`!www.ck` under `*.ck`) makes `www.ck` a
         // registrable domain, never the bare suffix `ck`.
-        assert_eq!(credential_domain("https://www.ck").as_deref(), Some("www.ck"));
+        assert_eq!(
+            credential_domain("https://www.ck").as_deref(),
+            Some("www.ck")
+        );
     }
 
     /// A non-web host is its app's exact name: `www.` is not dropped.
