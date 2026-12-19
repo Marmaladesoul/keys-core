@@ -172,17 +172,19 @@ const REDIAL_BACKOFF: [Duration; 3] = [
 /// the doc still owes a peer a round.
 const REDIAL_STEADY_INTERVAL: Duration = Duration::from_mins(5);
 
-/// How many times, since a round with it last succeeded, a peer may answer
-/// a round we dialled by saying it doesn't hold the doc before
-/// [`watch_redial`] stops re-dialling it (see [`RedialSet::record_round`]).
+/// How long a peer may go on answering rounds we dial by saying it isn't
+/// syncing the doc, from its first such answer since a round with it last
+/// succeeded, before [`watch_redial`] stops re-dialling it (see
+/// [`RedialSet::record_round`]).
 ///
 /// Such a peer left or dropped the doc, which it doesn't announce, so
 /// without a limit it is re-dialled every [`REDIAL_STEADY_INTERVAL`] for as
 /// long as the node runs, and its refusals bury real failures in the log.
-/// On the re-dial schedule, this many answers take about six minutes: a
-/// peer caught between binding its node and opening its docs at launch
-/// answers once or twice, then syncs.
-const NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP: u32 = 5;
+/// A time, not a count: a burst of local writes each runs a round, so a
+/// count could give up within seconds on a peer that is only between
+/// binding its node and resuming its docs. On the re-dial schedule this
+/// gives up at the first refusal after it, about six minutes in.
+const NOT_HOSTED_GIVE_UP_AFTER: Duration = Duration::from_mins(5);
 
 /// The delay before re-dial number `attempt` (counting from 0) of one
 /// owed stretch.
@@ -400,16 +402,17 @@ impl JoinedDoc {
 /// forgets it ([`IrohNode::forget_peer`]): a forgotten peer is never owed
 /// a round, until a round with it succeeds. See [`RedialSet`].
 ///
-/// A peer that is reached but answers that it doesn't hold the doc (it
+/// A peer that is reached but answers that it isn't syncing the doc (it
 /// left or dropped it, which it doesn't announce) is forgotten the same
-/// way once it has answered so [`NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP`]
-/// times since a round with it last succeeded, with one log line. It is
-/// reached again once it holds the doc again, because a round with it that
-/// succeeds un-forgets it, and such a round comes without this watch: the
-/// peer's resume of the doc runs one with each of its persisted peers
-/// (this node among them, since they synced before), iroh-docs runs one
-/// with each new gossip neighbour in the doc, and each local write and
-/// network change here runs one with each of this doc's persisted peers.
+/// way, with one log line, once it has answered so for
+/// [`NOT_HOSTED_GIVE_UP_AFTER`] since a round with it last succeeded. It
+/// is reached again once it syncs the doc again, because a round with it
+/// that succeeds un-forgets it, and such a round comes without this watch:
+/// iroh-docs runs one with each new gossip neighbour in the doc, the
+/// peer's resume of the doc runs one with each of its persisted peers, and
+/// each local write and network change here runs one with each of this
+/// doc's. iroh-docs persists only a doc's five most recent useful peers,
+/// so in a larger doc the last two may miss it, leaving the gossip round.
 ///
 /// Each delay runs from the latest failed round, not from the previous
 /// re-dial: a dial to an absent peer can take tens of seconds to fail,
@@ -521,15 +524,15 @@ async fn watch_redial<F>(
             event = events.next() => match event {
                 Some(Ok(LiveEvent::SyncFinished(sync))) => {
                     let outcome = RoundOutcome::of(&sync.result);
-                    match peers.record_round(sync.peer, &sync.origin, outcome) {
+                    let now = tokio::time::Instant::now();
+                    match peers.record_round(sync.peer, &sync.origin, outcome, now) {
                         RoundEffect::Owed => {
                             next_redial = Some(tokio::time::Instant::now() + redial_delay(attempt));
                         }
                         RoundEffect::GaveUp => tracing::info!(
                             doc = %doc_id,
                             peer = %sync.peer.fmt_short(),
-                            refusals = NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP,
-                            "no longer re-dialling a peer that keeps answering it doesn't hold the doc"
+                            "no longer re-dialling a peer that keeps answering it isn't syncing the doc"
                         ),
                         RoundEffect::NothingOwed => {}
                     }
@@ -561,8 +564,9 @@ async fn watch_redial<F>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RoundOutcome {
     Succeeded,
-    /// The peer was reached and answered that it doesn't hold the doc:
-    /// iroh-docs' `NotFound` abort, from a peer that left or dropped it.
+    /// The peer was reached and answered that it isn't syncing the doc:
+    /// iroh-docs' `NotFound` abort, from a peer that left or dropped it,
+    /// or hasn't resumed it yet.
     NotHosted,
     /// Any other failure, above all a peer that couldn't be reached.
     Failed,
@@ -593,8 +597,8 @@ enum RoundEffect {
     /// Nothing owed: the round succeeded, the peer dialled us, or the
     /// peer is forgotten.
     NothingOwed,
-    /// The peer has now answered [`NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP`]
-    /// times that it doesn't hold the doc, and is forgotten.
+    /// The peer has now answered for [`NOT_HOSTED_GIVE_UP_AFTER`] that it
+    /// isn't syncing the doc, and is forgotten.
     GaveUp,
 }
 
@@ -606,12 +610,12 @@ struct RedialSet {
     /// with each that succeeded.
     owed: HashSet<PublicKey>,
     /// Peers the caller has forgotten ([`IrohNode::forget_peer`]), or that
-    /// kept answering that they don't hold the doc, and no round has
+    /// kept answering that they aren't syncing the doc, and no round has
     /// reached since.
     forgotten: HashSet<PublicKey>,
-    /// For each peer, how many rounds we dialled it answered that it
-    /// doesn't hold the doc, since a round with it last succeeded.
-    refusals: HashMap<PublicKey, u32>,
+    /// For each peer, when it first answered a round we dialled that it
+    /// isn't syncing the doc, since a round with it last succeeded.
+    refusing_since: HashMap<PublicKey, tokio::time::Instant>,
     /// When the latest local write was in the store.
     latest_write: Option<SystemTime>,
     /// For each peer, the latest write a round with it was re-run for.
@@ -627,30 +631,30 @@ impl RedialSet {
     /// doc, so a later failure with it is worth re-dialling.
     ///
     /// A failed round we dialled owes the peer a round, unless it is
-    /// forgotten. If the peer answered that it doesn't hold the doc for
-    /// the [`NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP`]th time since a round with
-    /// it last succeeded, it is forgotten instead, as by
-    /// [`IrohNode::forget_peer`]. Failures to reach it neither count
-    /// towards that nor start the count again.
+    /// forgotten. If the peer answered, at `now`, that it isn't syncing the
+    /// doc, and it first answered so [`NOT_HOSTED_GIVE_UP_AFTER`] or more
+    /// before, with no round with it succeeding since, it is forgotten
+    /// instead, as by [`IrohNode::forget_peer`]. Failures to reach it
+    /// neither start that clock nor stop it.
     fn record_round(
         &mut self,
         peer: PublicKey,
         origin: &Origin,
         outcome: RoundOutcome,
+        now: tokio::time::Instant,
     ) -> RoundEffect {
         if outcome == RoundOutcome::Succeeded {
             self.owed.remove(&peer);
             self.forgotten.remove(&peer);
-            self.refusals.remove(&peer);
+            self.refusing_since.remove(&peer);
             return RoundEffect::NothingOwed;
         }
         if matches!(origin, Origin::Accept) || self.forgotten.contains(&peer) {
             return RoundEffect::NothingOwed;
         }
         if outcome == RoundOutcome::NotHosted {
-            let refusals = self.refusals.entry(peer).or_default();
-            *refusals += 1;
-            if *refusals >= NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP {
+            let since = *self.refusing_since.entry(peer).or_insert(now);
+            if now.duration_since(since) >= NOT_HOSTED_GIVE_UP_AFTER {
                 self.forget(peer);
                 return RoundEffect::GaveUp;
             }
@@ -664,7 +668,7 @@ impl RedialSet {
     fn forget(&mut self, peer: PublicKey) {
         self.owed.remove(&peer);
         self.rerun_for.remove(&peer);
-        self.refusals.remove(&peer);
+        self.refusing_since.remove(&peer);
         self.forgotten.insert(peer);
     }
 
@@ -757,11 +761,12 @@ impl IrohNode {
     /// Waits for a first sync round to succeed, so the entry log is
     /// actually populated before returning, and fails if none has within
     /// 30 seconds: a failed round, such as a dial of a ticket peer that is
-    /// offline, doesn't count. A failed join leaves no trace: the doc it
-    /// imported is dropped, capability and all, so trying the ticket again
-    /// starts afresh. A doc this node already holds (a re-join) returns
-    /// without waiting, as [`Self::open_existing_doc`] does, so a re-join
-    /// succeeds while its peers are offline. Returns the doc's namespace
+    /// offline, doesn't count. A failed join of a doc it imported leaves no
+    /// trace: the doc is dropped, capability and all, so trying the ticket
+    /// again starts afresh; a doc already in the store stays. A ticket
+    /// naming only this node, for a doc it holds, has no peer to wait for:
+    /// the join returns once the doc syncs, as [`Self::open_existing_doc`]
+    /// does. Returns the doc's namespace
     /// id as a hex string — callers use this to refer back to the doc
     /// on subsequent `list_entries` / `fetch_blob` / `subscribe` calls.
     ///
@@ -1532,7 +1537,7 @@ impl IrohNode {
     /// peer fails as before but leaves nothing owed. A round with the
     /// peer that succeeds, in either direction, un-forgets it.
     ///
-    /// A peer that keeps answering that it doesn't hold the doc is
+    /// A peer that keeps answering that it isn't syncing the doc is
     /// forgotten this way without the call (see `watch_redial`).
     ///
     /// Holds for this run of the node only: a caller that wants a peer to
@@ -1961,12 +1966,12 @@ impl IrohNode {
 
         let namespace = capability.id();
         let was_joined = self.joined.lock().await.contains_key(&namespace);
-        // A doc already in the store has its entries here, so its join,
-        // like a resume, doesn't wait for a round: that would fail a
-        // re-join while its peers are offline, or one whose ticket names
-        // only this node.
         let held = was_joined || self.holds_doc(namespace).await?;
-        let first_round_wait = (!held).then_some(deadline);
+        // With no other peer to dial (a ticket this node minted, for a doc
+        // it holds), there is no first round to wait for: the join only
+        // starts syncing the doc, as a resume does. Being in the store
+        // proves nothing: a join cut short leaves its import there.
+        let first_round_wait = (!held || !nodes.is_empty()).then_some(deadline);
         let doc = self
             .docs
             .api()
@@ -1982,7 +1987,8 @@ impl IrohNode {
                 let id = doc.id();
                 // A re-join replaces the entry; the doc handle the old
                 // entry held is closed, or it would stay open for good.
-                if let Some(old) = self.joined.lock().await.insert(id, joined)
+                let replaced = self.joined.lock().await.insert(id, joined);
+                if let Some(old) = replaced
                     && let Err(e) = old.doc.close().await
                 {
                     tracing::warn!(doc = %id.fmt_short(), error = ?e, "closing the replaced doc handle");
@@ -1998,8 +2004,11 @@ impl IrohNode {
                 // holds nothing a peer doesn't, and the caller still has
                 // the ticket, so its capability doesn't stay in the store
                 // and a join tried again starts afresh. The drop leaves
-                // the doc and closes this attempt's handle.
-                if let Err(drop) = self.docs.api().drop_doc(namespace).await {
+                // the doc and closes this attempt's handle. Not if another
+                // join of the doc has since succeeded: that one syncs it.
+                if self.joined.lock().await.contains_key(&namespace) {
+                    release_failed_attempt(&doc, true).await;
+                } else if let Err(drop) = self.docs.api().drop_doc(namespace).await {
                     tracing::warn!(doc = %namespace.fmt_short(), error = ?drop, "dropping a doc after a failed join");
                 }
                 Err(e)
@@ -2012,8 +2021,8 @@ impl IrohNode {
     /// `first_round_wait`, wait that long for a round to succeed. Also
     /// returns the doc's events from before its sync started. On error
     /// the caller releases what this opened; the re-dial watch has ended
-    /// by then, so none of its re-dials can start sync on the doc again
-    /// after the release has left it.
+    /// by then, and its re-dial in flight is aborted, so no later re-dial
+    /// starts sync on the doc again after the release has left it.
     async fn finish_join(
         &self,
         doc: &Doc,
@@ -2518,12 +2527,22 @@ mod tests {
         let mut peers = RedialSet::default();
         let p = peer();
         assert_eq!(
-            peers.record_round(p, &DIALLED, RoundOutcome::Failed),
+            peers.record_round(
+                p,
+                &DIALLED,
+                RoundOutcome::Failed,
+                tokio::time::Instant::now()
+            ),
             RoundEffect::Owed
         );
         assert!(peers.owed.contains(&p));
         assert_eq!(
-            peers.record_round(p, &Origin::Accept, RoundOutcome::Succeeded),
+            peers.record_round(
+                p,
+                &Origin::Accept,
+                RoundOutcome::Succeeded,
+                tokio::time::Instant::now()
+            ),
             RoundEffect::NothingOwed
         );
         assert!(peers.owed.is_empty());
@@ -2533,7 +2552,12 @@ mod tests {
     fn a_failed_round_the_peer_dialled_owes_nothing() {
         let mut peers = RedialSet::default();
         assert_eq!(
-            peers.record_round(peer(), &Origin::Accept, RoundOutcome::Failed),
+            peers.record_round(
+                peer(),
+                &Origin::Accept,
+                RoundOutcome::Failed,
+                tokio::time::Instant::now()
+            ),
             RoundEffect::NothingOwed
         );
         assert!(peers.owed.is_empty());
@@ -2544,13 +2568,28 @@ mod tests {
         let mut peers = RedialSet::default();
         let gone = peer();
         let other = peer();
-        peers.record_round(gone, &DIALLED, RoundOutcome::Failed);
-        peers.record_round(other, &DIALLED, RoundOutcome::Failed);
+        peers.record_round(
+            gone,
+            &DIALLED,
+            RoundOutcome::Failed,
+            tokio::time::Instant::now(),
+        );
+        peers.record_round(
+            other,
+            &DIALLED,
+            RoundOutcome::Failed,
+            tokio::time::Instant::now(),
+        );
 
         peers.forget(gone);
         assert_eq!(peers.owed, HashSet::from([other]));
         assert_eq!(
-            peers.record_round(gone, &DIALLED, RoundOutcome::Failed),
+            peers.record_round(
+                gone,
+                &DIALLED,
+                RoundOutcome::Failed,
+                tokio::time::Instant::now()
+            ),
             RoundEffect::NothingOwed
         );
         assert_eq!(peers.owed, HashSet::from([other]));
@@ -2561,9 +2600,19 @@ mod tests {
         let mut peers = RedialSet::default();
         let p = peer();
         peers.forget(p);
-        peers.record_round(p, &Origin::Accept, RoundOutcome::Succeeded);
+        peers.record_round(
+            p,
+            &Origin::Accept,
+            RoundOutcome::Succeeded,
+            tokio::time::Instant::now(),
+        );
         assert_eq!(
-            peers.record_round(p, &DIALLED, RoundOutcome::Failed),
+            peers.record_round(
+                p,
+                &DIALLED,
+                RoundOutcome::Failed,
+                tokio::time::Instant::now()
+            ),
             RoundEffect::Owed
         );
         assert!(peers.owed.contains(&p));
@@ -2597,78 +2646,93 @@ mod tests {
         }
     }
 
-    /// A peer that keeps answering that it doesn't hold the doc is owed a
-    /// round each time until the last allowed answer, which forgets it;
-    /// later answers owe nothing.
+    /// A peer that keeps answering it isn't syncing the doc is owed a
+    /// round each time until it has answered so for the give-up time, which
+    /// forgets it; later answers owe nothing.
     #[test]
     fn a_peer_that_keeps_refusing_the_doc_is_forgotten() {
         let mut peers = RedialSet::default();
         let gone = peer();
-        for _ in 1..NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP {
+        let first = tokio::time::Instant::now();
+        for since in [Duration::ZERO, NOT_HOSTED_GIVE_UP_AFTER / 2] {
             assert_eq!(
-                peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted),
+                peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted, first + since),
                 RoundEffect::Owed
             );
         }
+        let at_limit = first + NOT_HOSTED_GIVE_UP_AFTER;
         assert_eq!(
-            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted),
+            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted, at_limit),
             RoundEffect::GaveUp
         );
         assert!(peers.owed.is_empty());
         assert!(peers.forgotten.contains(&gone));
         assert_eq!(
-            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted),
+            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted, at_limit),
             RoundEffect::NothingOwed
         );
     }
 
-    /// Failing to reach a peer neither counts as a refusal nor starts the
-    /// count again; a refusal on a round the peer dialled counts nothing.
+    /// However many refusals come at once (a burst of writes each dials),
+    /// none gives up on the peer: only time since the first does. Failing
+    /// to reach the peer neither starts nor stops that clock, and a
+    /// refusal of a round the peer dialled doesn't start it.
     #[test]
-    fn only_refusals_of_rounds_we_dialled_count() {
+    fn only_time_refusing_rounds_we_dialled_gives_up_on_a_peer() {
         let mut peers = RedialSet::default();
         let gone = peer();
-        for _ in 1..NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP {
-            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted);
+        let first = tokio::time::Instant::now();
+        for _ in 0..100 {
             assert_eq!(
-                peers.record_round(gone, &DIALLED, RoundOutcome::Failed),
+                peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted, first),
                 RoundEffect::Owed
             );
-            assert_eq!(
-                peers.record_round(gone, &Origin::Accept, RoundOutcome::NotHosted),
-                RoundEffect::NothingOwed
-            );
         }
+        let later = first + NOT_HOSTED_GIVE_UP_AFTER;
         assert_eq!(
-            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted),
+            peers.record_round(gone, &DIALLED, RoundOutcome::Failed, later),
+            RoundEffect::Owed
+        );
+        assert_eq!(
+            peers.record_round(gone, &DIALLED, RoundOutcome::NotHosted, later),
             RoundEffect::GaveUp
+        );
+
+        let other = peer();
+        peers.record_round(other, &Origin::Accept, RoundOutcome::NotHosted, first);
+        peers.record_round(other, &DIALLED, RoundOutcome::Failed, first);
+        assert_eq!(
+            peers.record_round(other, &DIALLED, RoundOutcome::NotHosted, later),
+            RoundEffect::Owed,
+            "the clock starts at the first refusal of a round we dialled"
         );
     }
 
     /// A round that succeeds un-forgets a peer given up on and starts its
-    /// count of refusals again, before and after giving up alike.
+    /// clock again, before and after giving up alike.
     #[test]
     fn a_round_that_succeeds_starts_the_refusals_over() {
         let mut peers = RedialSet::default();
         let p = peer();
-        for _ in 0..NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP {
-            peers.record_round(p, &DIALLED, RoundOutcome::NotHosted);
-        }
+        let first = tokio::time::Instant::now();
+        let at_limit = first + NOT_HOSTED_GIVE_UP_AFTER;
+        peers.record_round(p, &DIALLED, RoundOutcome::NotHosted, first);
+        peers.record_round(p, &DIALLED, RoundOutcome::NotHosted, at_limit);
         assert!(peers.forgotten.contains(&p));
 
-        peers.record_round(p, &Origin::Accept, RoundOutcome::Succeeded);
+        peers.record_round(p, &Origin::Accept, RoundOutcome::Succeeded, at_limit);
         assert!(!peers.forgotten.contains(&p));
-        for _ in 1..NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP {
-            assert_eq!(
-                peers.record_round(p, &DIALLED, RoundOutcome::NotHosted),
-                RoundEffect::Owed
-            );
-        }
-        peers.record_round(p, &DIALLED, RoundOutcome::Succeeded);
+        peers.record_round(p, &DIALLED, RoundOutcome::NotHosted, at_limit);
+        peers.record_round(p, &DIALLED, RoundOutcome::Succeeded, at_limit);
         assert_eq!(
-            peers.record_round(p, &DIALLED, RoundOutcome::NotHosted),
+            peers.record_round(
+                p,
+                &DIALLED,
+                RoundOutcome::NotHosted,
+                at_limit + NOT_HOSTED_GIVE_UP_AFTER
+            ),
             RoundEffect::Owed,
-            "a success between refusals starts the count again"
+            "a success between refusals starts the clock again"
         );
     }
 
@@ -3020,14 +3084,19 @@ mod tests {
     }
 
     /// A peer that answers each re-dial by refusing the doc is re-dialled
-    /// on the schedule until its last allowed refusal, then no more, while
-    /// another owed peer goes on being re-dialled.
+    /// on the schedule until it has refused for the give-up time, then no
+    /// more, while another owed peer goes on being re-dialled.
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_keeps_refusing_the_doc_stops_being_redialled() {
         let mut watch = TestWatch::start();
         let (gone, away) = (peer(), peer());
-        for attempt in 0..usize::try_from(NOT_HOSTED_ROUNDS_BEFORE_GIVING_UP - 1).expect("small") {
+        let first = tokio::time::Instant::now();
+        let mut attempt = 0;
+        loop {
             watch.report(refused_dial(gone)).await;
+            if first.elapsed() >= NOT_HOSTED_GIVE_UP_AFTER {
+                break;
+            }
             tokio::time::sleep(redial_delay(attempt)).await;
             settle().await;
             assert_eq!(
@@ -3035,8 +3104,12 @@ mod tests {
                 [HashSet::from([gone])],
                 "refusal {attempt} is answered by a re-dial on the schedule"
             );
+            attempt += 1;
         }
-        watch.report(refused_dial(gone)).await;
+        assert!(
+            attempt > REDIAL_BACKOFF.len(),
+            "backed off before giving up"
+        );
         assert_eq!(watch.dials_over_the_schedule().await, []);
 
         watch.report(failed_dial(away)).await;
@@ -3404,6 +3477,10 @@ mod tests {
         subscriber.shutdown().await.expect("shutdown");
     }
 
+    /// Far longer than a round between local nodes takes to be refused, so
+    /// a join's wait ends with the refusal in it.
+    const REFUSED_JOIN_WAIT: Duration = Duration::from_secs(10);
+
     /// Far longer than a dial of this node by itself takes to fail.
     const SELF_DIAL_WAIT: Duration = Duration::from_secs(5);
 
@@ -3442,12 +3519,12 @@ mod tests {
         subscriber.shutdown().await.expect("shutdown");
     }
 
-    /// A doc already in the store is joined again without waiting for a
-    /// round, so a re-join succeeds while its only peer is gone, whether
-    /// the doc is syncing or was left, and so does a join by a ticket that
-    /// names only this node.
+    /// A doc already in the store, whose re-join fails because its only
+    /// peer is gone, stays as it was: still syncing if it was, still in the
+    /// store if it had been left. A join by a ticket naming only this node
+    /// has no peer to wait for, and doesn't dial this node itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_doc_already_held_is_joined_again_without_its_peers() {
+    async fn a_failed_rejoin_keeps_the_doc_and_an_own_ticket_joins_at_once() {
         let (publisher, _pb, _pd) = bind_test_node().await;
         let (subscriber, _sb, _sd) = bind_test_node().await;
         let body = async {
@@ -3466,37 +3543,94 @@ mod tests {
                 .expect("share");
             publisher.shutdown().await.expect("shutdown");
             let namespace: NamespaceId = doc_id.parse().expect("doc id");
+            // Minted while the doc syncs: a left doc has no ticket to give.
+            let own = subscriber
+                .share_doc(doc_id.clone(), true)
+                .await
+                .expect("share");
 
             for (state, leave_first) in [("syncing", false), ("left", true)] {
                 if leave_first {
                     subscriber.leave_doc(doc_id.clone()).await.expect("leave");
                 }
-                let rejoined = subscriber
-                    .join_doc_within(
-                        ticket.clone(),
-                        DownloadPolicy::Everything,
-                        ABSENT_PEER_JOIN_WAIT,
-                    )
-                    .await
-                    .unwrap_or_else(|e| panic!("re-join of a {state} doc failed: {e}"));
-                assert_eq!(rejoined, doc_id);
-                assert!(subscriber.joined_doc(namespace).await.is_some(), "{state}");
+                assert!(
+                    subscriber
+                        .join_doc_within(
+                            ticket.clone(),
+                            DownloadPolicy::Everything,
+                            ABSENT_PEER_JOIN_WAIT
+                        )
+                        .await
+                        .is_err(),
+                    "a re-join of a {state} doc with its only peer gone"
+                );
+                assert_eq!(
+                    subscriber.joined_doc(namespace).await.is_some(),
+                    !leave_first,
+                    "{state}"
+                );
+                assert!(
+                    subscriber.holds_doc(namespace).await.expect("list"),
+                    "{state}"
+                );
             }
 
-            let own = subscriber
-                .share_doc(doc_id.clone(), true)
-                .await
-                .expect("share");
             let (_, mut events) = subscriber
                 .join_doc_events(own, DownloadPolicy::Everything, ABSENT_PEER_JOIN_WAIT)
                 .await
                 .expect("a join by a ticket naming only this node");
+            assert!(subscriber.joined_doc(namespace).await.is_some());
             let me: PublicKey = subscriber.node_id().parse().expect("node id");
             assert_eq!(
                 next_round_with(&mut events, me, SELF_DIAL_WAIT).await,
                 None,
                 "the join dialled this node itself, which only fails and is re-dialled"
             );
+        };
+        tokio::time::timeout(Duration::from_secs(90), body)
+            .await
+            .expect("test finished in time");
+        subscriber.shutdown().await.expect("shutdown");
+    }
+
+    /// A doc imported by a join that never finished (the process stopped
+    /// mid-wait) is in the store with nothing synced. Joining it again with
+    /// its only peer gone fails rather than taking the store as proof of a
+    /// join, and leaves the doc where it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_cut_short_earlier_is_not_taken_as_joined() {
+        let (publisher, _pb, _pd) = bind_test_node().await;
+        let (subscriber, _sb, _sd) = bind_test_node().await;
+        let doc_id = publisher.create_doc().await.expect("create doc");
+        let ticket = publisher
+            .share_doc(doc_id.clone(), true)
+            .await
+            .expect("share");
+        publisher.shutdown().await.expect("shutdown");
+
+        let body = async {
+            let parsed: DocTicket = ticket.parse().expect("ticket");
+            subscriber
+                .docs
+                .api()
+                .import_namespace(parsed.capability)
+                .await
+                .expect("import")
+                .close()
+                .await
+                .expect("close");
+            let namespace: NamespaceId = doc_id.parse().expect("doc id");
+            assert!(subscriber.holds_doc(namespace).await.expect("list"));
+
+            assert!(
+                subscriber
+                    .join_doc_within(ticket, DownloadPolicy::Everything, ABSENT_PEER_JOIN_WAIT)
+                    .await
+                    .is_err(),
+                "a join with nothing synced and its only peer gone"
+            );
+            assert!(subscriber.joined_doc(namespace).await.is_none());
+            assert!(subscriber.holds_doc(namespace).await.expect("list"));
         };
         tokio::time::timeout(Duration::from_secs(90), body)
             .await
@@ -3520,7 +3654,7 @@ mod tests {
             publisher.leave_doc(doc_id.clone()).await.expect("leave");
 
             let err = subscriber
-                .join_doc_within(ticket, DownloadPolicy::Everything, LOCAL_ROUND_WAIT)
+                .join_doc_within(ticket, DownloadPolicy::Everything, REFUSED_JOIN_WAIT)
                 .await
                 .expect_err("a refused round isn't a first round");
             assert!(err.to_string().contains("NotFound"), "{err}");

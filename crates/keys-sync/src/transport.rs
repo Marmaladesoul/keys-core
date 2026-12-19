@@ -276,7 +276,9 @@ pub trait Transport: Send + Sync + 'static {
     /// Joins the document a ticket describes, with nothing downloaded by
     /// default, and returns its id once a first sync round has succeeded;
     /// fails if none does in time (a failed round, such as a dial of an
-    /// offline ticket peer, doesn't count).
+    /// offline ticket peer, doesn't count). A ticket naming only this node,
+    /// for a document it holds, has no peer to wait for: its join returns
+    /// once the document syncs.
     fn join_doc(
         &self,
         ticket: String,
