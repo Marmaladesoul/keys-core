@@ -274,7 +274,9 @@ pub trait Transport: Send + Sync + 'static {
     fn create_doc(&self) -> impl Future<Output = Result<DocId, TransportError>> + Send;
 
     /// Joins the document a ticket describes, with nothing downloaded by
-    /// default, and returns its id once the first sync round has run.
+    /// default, and returns its id once a first sync round has succeeded;
+    /// fails if none does in time (a failed round, such as a dial of an
+    /// offline ticket peer, doesn't count).
     fn join_doc(
         &self,
         ticket: String,
