@@ -888,7 +888,11 @@ impl Engine {
     /// `password_fingerprint`, `url_host`, `has_totp`) are recomputed
     /// from the restored content. Tags, attachments (resolved via the
     /// snapshot's `sha256_hex`), custom fields, and protected fields
-    /// are replaced wholesale.
+    /// are replaced wholesale, with one exception: a restore never
+    /// weakens protection. A restored custom field is protected if the
+    /// snapshot OR the live entry protects it at restore time (the
+    /// union), where keepass-core's own restore takes the snapshot's
+    /// flags as they are. The snapshot itself stays in history as it was.
     ///
     /// If the resulting history list exceeds the vault's
     /// `meta.history_max_items` budget, the oldest snapshots are

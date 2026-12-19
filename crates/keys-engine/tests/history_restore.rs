@@ -262,6 +262,97 @@ fn restore_protected_custom_field_round_trips() {
 }
 
 #[test]
+fn restore_keeps_a_field_protected_that_the_snapshot_held_plain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("keys.db");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("acct")).expect("add");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_custom_field("Token", CustomFieldValue::Plain("history-token".into()));
+    })
+    .expect("set plain token");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_custom_field(
+            "Token",
+            CustomFieldValue::Protected(SecretString::from("live-token")),
+        );
+    })
+    .expect("protect token");
+    let mut engine = open_engine(&path);
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+
+    // History order: [0] = no Token, [1] = plain "history-token".
+    engine.restore_entry_from_history(id.0, 1).expect("restore");
+
+    assert_eq!(
+        engine
+            .non_protected_custom_field(id.0, "Token")
+            .expect("plain read"),
+        None,
+        "the restore unprotected a field the live entry protected",
+    );
+    assert_eq!(
+        engine
+            .reveal_custom_field(id.0, "Token")
+            .expect("restored token")
+            .expose_secret(),
+        "history-token",
+    );
+}
+
+#[test]
+fn restore_raises_protection_only_where_either_side_protects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("keys.db");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("acct")).expect("add");
+    // Snapshot: Note plain, Token protected. Live: both plain.
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_custom_field("Note", CustomFieldValue::Plain("old-note".into()));
+        e.set_custom_field(
+            "Token",
+            CustomFieldValue::Protected(SecretString::from("old-token")),
+        );
+    })
+    .expect("set snapshot fields");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_custom_field("Note", CustomFieldValue::Plain("new-note".into()));
+        e.set_custom_field("Token", CustomFieldValue::Plain("new-token".into()));
+    })
+    .expect("set live fields");
+    let mut engine = open_engine(&path);
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+
+    // History order: [0] = no fields, [1] = Note plain + Token protected.
+    engine.restore_entry_from_history(id.0, 1).expect("restore");
+
+    assert_eq!(
+        engine
+            .non_protected_custom_field(id.0, "Note")
+            .expect("plain read")
+            .as_deref(),
+        Some("old-note"),
+        "a field plain on both sides must stay plain",
+    );
+    assert_eq!(
+        engine
+            .non_protected_custom_field(id.0, "Token")
+            .expect("plain read"),
+        None,
+        "a field the snapshot protects must come back protected",
+    );
+    assert_eq!(
+        engine
+            .reveal_custom_field(id.0, "Token")
+            .expect("restored token")
+            .expose_secret(),
+        "old-token",
+    );
+}
+
+#[test]
 fn restore_recomputes_password_strength_bucket() {
     // History snapshot carries a strong password; live entry carries a
     // weak one. After restore, `password_strength_bucket` should

@@ -1748,7 +1748,8 @@ pub(crate) fn delete_history_at(
 ///
 /// Mirrors the legacy `Vault::restore_entry_from_history` /
 /// `keepass_core::Kdbx::restore_entry_from_history` contract under
-/// `HistoryPolicy::Snapshot`:
+/// `HistoryPolicy::Snapshot`, except that protection is never weakened
+/// (below):
 ///
 /// * Snapshot at `history_index` is **cloned** out (not consumed); the
 ///   list grows by one and the targeted snapshot stays put.
@@ -1758,6 +1759,10 @@ pub(crate) fn delete_history_at(
 /// * The live `entry` row is overwritten field-by-field from the
 ///   snapshot (title, username, url, notes, icon, tags, attachments,
 ///   custom fields, protected fields, timestamps).
+/// * A restore never weakens protection: a custom field the snapshot
+///   holds is protected afterwards if the snapshot protects it OR the
+///   live entry protects it at restore time (the union). A field only
+///   the live entry holds goes, as before.
 /// * `modified_at` is bumped to `now()` — the restore is a real
 ///   content edit. `created_at`, `accessed_at`, `last_used_at`,
 ///   `expires_at` are restored verbatim from the snapshot.
@@ -1774,7 +1779,8 @@ pub(crate) fn delete_history_at(
 /// JSON: those blobs were sealed under the engine's session key at
 /// ingest time, and the current `entry_protected` rows are sealed
 /// under that same key, so a verbatim copy keeps the cipher chain
-/// intact. The password plaintext is briefly unwrapped (held in a
+/// intact. A plain snapshot value raised by the union is sealed under
+/// that key here. The password plaintext is briefly unwrapped (held in a
 /// `Zeroizing` buffer that wipes on drop) only to compute the new
 /// `password_fingerprint` HMAC, which needs plaintext bytes.
 ///
@@ -1870,7 +1876,11 @@ pub(crate) fn restore_entry_from_history(
         ],
     )?;
 
-    // ── 5. Replace entry_protected with the snapshot's set ───────────
+    // ── 5. Replace entry_protected: the snapshot's set, plus live's ──
+    // A restore never weakens protection: a field protected on the live
+    // entry now stays protected even when the snapshot predates that, so
+    // note which fields those are before the live rows go.
+    let live_protected = protected_field_names(&tx, &uuid_str)?;
     tx.execute(
         "DELETE FROM entry_protected WHERE entry_uuid = ?1",
         params![uuid_str],
@@ -1883,9 +1893,11 @@ pub(crate) fn restore_entry_from_history(
         params![uuid_str, PASSWORD_FIELD, wrapped_pw_bytes],
     )?;
     drop(pw_plain);
-    drop(session);
 
     // ── 6. Replace entry_custom_field + protected custom fields ──────
+    // Protected on either side means protected after (the union): a
+    // snapshot-protected value is copied sealed as it is; a plain snapshot
+    // value for a field the live entry protects is sealed here.
     tx.execute(
         "DELETE FROM entry_custom_field WHERE entry_uuid = ?1",
         params![uuid_str],
@@ -1896,9 +1908,12 @@ pub(crate) fn restore_entry_from_history(
             // canonical Password slot via a custom-field row.
             continue;
         }
-        if cf.protected {
-            let bytes =
-                b64_decode(&cf.value).map_err(|e| EngineError::Reveal(RevealError::Unwrap(e)))?;
+        if cf.protected || live_protected.contains(name) {
+            let bytes = if cf.protected {
+                b64_decode(&cf.value).map_err(|e| EngineError::Reveal(RevealError::Unwrap(e)))?
+            } else {
+                wrap(&session, cf.value.as_bytes())?
+            };
             tx.execute(
                 "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
                  VALUES (?1, ?2, ?3)",
@@ -1912,6 +1927,8 @@ pub(crate) fn restore_entry_from_history(
             )?;
         }
     }
+
+    drop(session);
 
     // ── 7. Replace entry_attachment links via sha256_hex resolution ──
     tx.execute(
@@ -2025,6 +2042,18 @@ pub(crate) fn restore_entry_from_history(
 
     tx.commit()?;
     Ok(())
+}
+
+/// The names of the fields the live entry `uuid_str` holds protected.
+fn protected_field_names(
+    tx: &Transaction<'_>,
+    uuid_str: &str,
+) -> Result<HashSet<String>, EngineError> {
+    let mut stmt = tx.prepare("SELECT field_name FROM entry_protected WHERE entry_uuid = ?1")?;
+    let names = stmt
+        .query_map(params![uuid_str], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(names)
 }
 
 /// Build a [`HistorySnapshotIo`] from the **current live** state of an
