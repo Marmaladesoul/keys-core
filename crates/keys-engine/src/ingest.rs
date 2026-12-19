@@ -1795,6 +1795,9 @@ fn reconcile_peer_groups(
     // same acyclic tree. `peer.root.id` == the local root: `Engine::ingest_peer`
     // refuses a peer of a different vault before this runs.
     break_group_cycles(tx, peer.root.id.0, outcome)?;
+    // Each side's tree fits a vault file, but the merged one can nest deeper:
+    // a group one side moved deep, under which the other built a chain.
+    reroot_past_max_depth(tx, peer.root.id.0, outcome)?;
     Ok(())
 }
 
@@ -2022,6 +2025,63 @@ fn break_group_cycles(
     Err(EngineError::Projection(ProjectionError::SchemaInvariant(
         "group cycles outlast the group count: the root has a parent".into(),
     )))
+}
+
+/// Re-root every group the merged tree puts past
+/// [`keepass_core::xml::MAX_GROUP_DEPTH`] levels (the root counting as the
+/// first), so the vault still saves: keepass-core refuses to write a deeper
+/// tree. Each group that would sit one level past the limit moves, with its
+/// subtree, to the top level, and the walk carries on beneath it from
+/// there, so a subtree still too tall re-roots again further down.
+///
+/// Like [`break_group_cycles`], whose acyclic tree this walks, it is a pure
+/// function of the merged parent map, so both sides of a merge re-root the
+/// same groups and land the same tree; and a re-rooted group keeps its
+/// `location_changed`, the winning stamp. (Across three or more replicas,
+/// whether a group ends at the top level can depend on the order the merges
+/// run in; every order still converges and loses nothing.) keepass-merge's
+/// move pass instead skips a move that would nest too deep, keeping the
+/// local position; that depends on which side is local, so here it would
+/// leave the replicas in different trees.
+fn reroot_past_max_depth(
+    tx: &Connection,
+    root_uuid: Uuid,
+    outcome: &mut IngestPeerOutcome,
+) -> Result<(), EngineError> {
+    const ROOT_LEVEL: usize = 1;
+    const TOP_LEVEL: usize = ROOT_LEVEL + 1;
+    let max_level = keepass_core::xml::MAX_GROUP_DEPTH as usize;
+    let root_str = root_uuid.to_string();
+    let mut children_of: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt =
+            tx.prepare("SELECT uuid, parent_uuid FROM \"group\" WHERE parent_uuid IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (uuid, parent) = row?;
+            children_of.entry(parent).or_default().push(uuid);
+        }
+    }
+    let mut pending: Vec<(String, usize)> = vec![(root_str.clone(), ROOT_LEVEL)];
+    while let Some((group, level)) = pending.pop() {
+        for child in children_of.remove(&group).unwrap_or_default() {
+            let mut child_level = level + 1;
+            if child_level > max_level {
+                tx.execute(
+                    "UPDATE \"group\" SET parent_uuid = ?1 WHERE uuid = ?2",
+                    params![root_str, child],
+                )?;
+                if let Ok(u) = Uuid::parse_str(&child)
+                    && !outcome.groups_moved.contains(&u)
+                {
+                    outcome.groups_moved.push(u);
+                }
+                child_level = TOP_LEVEL;
+            }
+            pending.push((child, child_level));
+        }
+    }
+    Ok(())
 }
 
 /// Return the members of one cycle in `parent_of` (uuid → parent uuid), or

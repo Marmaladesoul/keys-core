@@ -1502,7 +1502,8 @@ fn plain_group(name: &str) -> NewGroupFields {
 /// A group row the root can't reach (a detached two-group loop, the shape an
 /// unchecked group move used to leave) makes projection refuse, so a save
 /// can't write a vault that silently lacks that subtree; and a move into the
-/// loop is refused rather than walking its ancestors for ever.
+/// loop is refused rather than walking its ancestors for ever, while moving
+/// one of its members to the root repairs it.
 #[test]
 fn a_detached_group_loop_is_refused_not_dropped_or_walked() {
     let (mut engine, root, dir) = engine_with_empty_vault();
@@ -1538,6 +1539,15 @@ fn a_detached_group_loop_is_refused_not_dropped_or_walked() {
     assert!(is_schema_invariant(&err), "{err:?}");
     let err = engine.move_group(outside, a).unwrap_err();
     assert!(is_schema_invariant(&err), "{err:?}");
+
+    // Moving a member of the loop to the root breaks the loop; the depth
+    // check measures the subtree the move takes, not the loop round again.
+    engine
+        .move_group(a, root)
+        .expect("moving a loop member to the root repairs the tree");
+    engine
+        .project_to_vault()
+        .expect("the repaired tree projects");
 }
 
 /// A peer copy that gives a nested group the root's UUID is refused whole,
@@ -1568,4 +1578,109 @@ fn ingest_peer_refuses_a_repeated_group_uuid() {
     let tree = engine.group_tree().expect("tree");
     let a_node = tree.iter().find(|n| n.uuid == a).expect("A");
     assert_eq!(a_node.parent_uuid, Some(root), "the tree is untouched");
+}
+
+/// A file whose root has no UUID takes one stamped from its master seed after
+/// decoding, which the decoder's own repeat check can't see: a nested group
+/// carrying that stamped UUID reaches the engine as a repeat. The ingest is
+/// refused whole, and nothing reaches the mirror.
+#[test]
+fn ingest_refuses_a_nested_group_carrying_the_stamped_root_uuid() {
+    use keepass_core::model::GroupId;
+
+    let mut kdbx = fresh_kdbx(protector());
+    let stamped = keys_engine::identity::stamped_root_uuid(&kdbx.outer_header().master_seed.0);
+    let mut vault = kdbx.vault().clone();
+    vault.root.id = GroupId(Uuid::nil());
+    let mut nested = vault.root.clone();
+    nested.groups.clear();
+    nested.entries.clear();
+    nested.id = GroupId(stamped);
+    nested.name = "Nested".into();
+    vault.root.groups.push(nested);
+    kdbx.replace_vault(vault);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut engine = Engine::open(
+        &dir.path().join("keys.db"),
+        &FixedKey(DB_KEY_BYTES),
+        protector(),
+        None,
+    )
+    .expect("open");
+    let err = engine.ingest_from_kdbx(&kdbx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            keys_engine::EngineError::Ingest(keys_engine::IngestError::DuplicateGroupId(u))
+                if u == stamped
+        ),
+        "{err:?}"
+    );
+    assert!(
+        engine.group_tree().expect("tree").is_empty(),
+        "nothing was written"
+    );
+}
+
+/// Each copy's tree fits a vault file, but a merge can nest deeper. A peer
+/// copy built in memory (so no decoder bounds it) chains 130 groups under
+/// the root: every group that would land one level past the save limit moves,
+/// with its subtree, to the top level, so the vault still saves.
+#[test]
+fn ingest_peer_reroots_groups_past_the_save_limit() {
+    use keepass_core::model::GroupId;
+    use keepass_core::xml::MAX_GROUP_DEPTH;
+
+    const CHAIN: usize = 130;
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    let template = engine
+        .create_group(root, plain_group("Template"))
+        .expect("template");
+    let local = engine.project_to_vault().expect("project");
+    let mut peer = local.clone();
+    let template = peer
+        .root
+        .groups
+        .iter()
+        .find(|g| g.id.0 == template)
+        .expect("template in the peer")
+        .clone();
+    let ids: Vec<Uuid> = (0..CHAIN).map(|_| Uuid::new_v4()).collect();
+    let mut chain = None;
+    for (i, id) in ids.iter().enumerate().rev() {
+        let mut group = template.clone();
+        group.id = GroupId(*id);
+        group.name = format!("C{i}");
+        group.groups = chain.into_iter().collect();
+        chain = Some(group);
+    }
+    peer.root.groups.push(chain.expect("a chain"));
+
+    engine.ingest_peer("peer", &peer).expect("ingest peer");
+
+    // C0 is at level 2, so C62 sits at the limit and C63 would be one past
+    // it; re-rooted to level 2, its chain reaches the limit again at C125,
+    // and C126 re-roots.
+    let max = usize::try_from(MAX_GROUP_DEPTH).expect("fits");
+    let rerooted = [max - 1, 2 * max - 2];
+    let tree = engine.group_tree().expect("tree");
+    let parent_of = |id: Uuid| {
+        tree.iter()
+            .find(|n| n.uuid == id)
+            .expect("in the tree")
+            .parent_uuid
+    };
+    for (i, id) in ids.iter().enumerate() {
+        let expected = if i == 0 || rerooted.contains(&i) {
+            root
+        } else {
+            ids[i - 1]
+        };
+        assert_eq!(parent_of(*id), Some(expected), "C{i}'s parent");
+    }
+
+    let mut out = fresh_kdbx(protector());
+    out.replace_vault(engine.project_to_vault().expect("project"));
+    out.save_to_bytes().expect("the merged tree saves");
 }

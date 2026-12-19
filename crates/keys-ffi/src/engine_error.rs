@@ -257,6 +257,19 @@ pub enum EngineError {
     /// this where its reconcile owes the file a write-back.
     #[error("this vault's local data predates facet capture; rebuild it from the vault file")]
     MirrorNeedsRebuild,
+
+    /// Creating or moving a group would nest groups deeper than a vault
+    /// file can hold: `max` levels, the root counting as the first. Nothing
+    /// was written. Last in the enum so no earlier variant's wire index
+    /// moves.
+    ///
+    /// Contract: tell the user the group can't go that deep, and offer a
+    /// shallower place.
+    #[error("groups can nest at most {max} levels deep, counting the root")]
+    GroupTooDeep {
+        /// The deepest level a group may sit at.
+        max: u32,
+    },
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -301,6 +314,7 @@ impl From<keys_engine::EngineError> for EngineError {
             E::VaultFileChanged => Self::VaultFileChanged,
             E::ReservedFieldName { name } => Self::ReservedFieldName { name },
             E::MirrorNeedsRebuild => Self::MirrorNeedsRebuild,
+            E::GroupTooDeep { max } => Self::GroupTooDeep { max },
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

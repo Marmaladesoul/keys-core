@@ -519,6 +519,10 @@ impl Engine {
     ///
     /// - [`EngineError::NotFound`] (`entity = "group"`) if the parent
     ///   doesn't exist.
+    /// - [`EngineError::GroupTooDeep`] if the parent already sits at the
+    ///   deepest level a vault file can hold; nothing is written.
+    /// - [`EngineError::Projection`] (`SchemaInvariant`) if the parent's
+    ///   ancestors loop without reaching the root (a damaged mirror).
     /// - [`EngineError::Sqlite`].
     pub fn create_group(
         &mut self,
@@ -565,6 +569,8 @@ impl Engine {
     ///   any group that contains the bin: a recycle is a
     ///   [`Engine::move_group`] into the bin, under the same rules, and is
     ///   stamped as a move (`location_changed_at`) the same way.
+    /// - [`EngineError::GroupTooDeep`] if the group's subtree under the bin
+    ///   would nest deeper than a vault file can hold.
     /// - [`EngineError::Projection`] (`SchemaInvariant`) if the bin's
     ///   ancestors loop without reaching the root (a damaged mirror).
     /// - [`EngineError::Sqlite`].
@@ -589,6 +595,8 @@ impl Engine {
     /// - [`EngineError::NotFound`] (`entity = "group"`).
     /// - [`EngineError::CycleDetected`] if the destination is the group
     ///   itself or a descendant.
+    /// - [`EngineError::GroupTooDeep`] if the group's subtree under the
+    ///   destination would nest deeper than a vault file can hold.
     /// - [`EngineError::Sqlite`].
     pub fn restore_group(&mut self, uuid: Uuid, new_parent_uuid: Uuid) -> Result<(), EngineError> {
         let now = self.now_ms();
@@ -725,6 +733,9 @@ impl Engine {
     ///
     /// - [`EngineError::NotFound`] (`entity = "group"`).
     /// - [`EngineError::CycleDetected`].
+    /// - [`EngineError::GroupTooDeep`] if the group's subtree under the new
+    ///   parent would nest deeper than a vault file can hold; nothing is
+    ///   written.
     /// - [`EngineError::Projection`] (`SchemaInvariant`) if the new
     ///   parent's ancestors loop without reaching the root (a damaged
     ///   mirror).
