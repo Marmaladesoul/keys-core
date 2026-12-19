@@ -367,7 +367,9 @@ pub enum EngineError {
     /// delete the Recycle Bin or a group holding it: that would delete the
     /// bin and everything in it, including the entries the delete would have
     /// put there. Nothing was written.
-    #[error("the group holds the Recycle Bin; move the bin out of it before deleting the group")]
+    #[error(
+        "the group is or holds the Recycle Bin, so deleting it would delete the bin and everything in it"
+    )]
     RecycleBinInsideGroup,
 }
 

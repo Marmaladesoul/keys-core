@@ -280,7 +280,9 @@ pub enum EngineError {
     /// Contract: tell the user the group is or holds the Recycle Bin. A group
     /// holding it can be deleted once the bin is moved out; the bin itself is
     /// emptied, or turned off, instead.
-    #[error("the group holds the Recycle Bin; move the bin out of it before deleting the group")]
+    #[error(
+        "the group is or holds the Recycle Bin, so deleting it would delete the bin and everything in it"
+    )]
     RecycleBinInsideGroup,
 }
 
