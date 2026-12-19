@@ -138,6 +138,30 @@ let Account(lost: bool) =
 
 let World = !Account(true) | !Account(false).
 
+(* An account whose code replaced its keys twice (id0 to id1 to id2) and
+   then set the backup key up again over that chain: a binding at
+   generation 3 for id2, which counts both links. Nothing is lost here;
+   it asks only whether a file reaches generation 4. *)
+let AccountAgain =
+  new rs: rsecret;
+  let rsk = recoveryKey(rs) in
+  let rpk = recPub(rsk) in
+  let bsk = backupKey(rs, kind) in
+  let bpk = kempub(kind, bsk) in
+  new id0: sigkey;
+  new id1: sigkey;
+  new id2: sigkey;
+  let f0 = bindFields(suite, g0, bpk, spk(id0)) in
+  let l1 = link(byRecovery, spk(id1), recSign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
+  let l2 = link(byRecovery, spk(id2), recSign(rsk, replFields(byRecovery, spk(id1), spk(id2)))) in
+  let f3 = bindFields(suite, gnext(gnext(gnext(g0))), bpk, spk(id2)) in
+  let rec2 = rec(f0, recSign(rsk, f0), two(l1, l2)) in
+  let rec3 = rec(f3, recSign(rsk, f3), nolinks) in
+  out(net, (rpk, spk(id0), spk(id1), spk(id2), bpk, rec2, rec3));
+  ( !Writer(rpk, bpk, id2, rec3) | !Restore(rs) ).
+
+let WorldAgain = !AccountAgain.
+
 (* ─── the worlds ──────────────────────────────────────────────────────────
 
    Every model runs exactly one of these beside World (run.sh checks), so

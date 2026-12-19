@@ -23,7 +23,12 @@
 //! binding's signed generation plus the recovery-signed links after it.
 //! Only the code raises it, so a lost device's files, whatever date they
 //! claim, rank below every file written after the code replaced the
-//! account's keys or set the backup key up again. Files of that generation
+//! account's keys or set the backup key up again. One limit: a binding set
+//! up again counts the code's earlier links, which are still good
+//! signatures, so whoever holds the identity keys of each era (or can
+//! forge them) can chain the new binding back to an earlier identity key
+//! and count one of those links twice. That closes once the code's links
+//! sign the generation they raise. Files of that generation
 //! by one writer: the latest. By more than one: a lost device holding the
 //! same keys could have written any of them, so the code can't tell them
 //! apart, and the user chooses.

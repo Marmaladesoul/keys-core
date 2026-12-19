@@ -389,13 +389,14 @@ With the curves intact (`secrecy.pv`, `authenticity.pv`):
 - `suite1`: DHKEM(X25519) alone, the deleted suite, in the harvest world (above).
 - `edrecovery`: the recovery key Ed25519, as it was before it became SLH-DSA, in the broken world (above).
 - `repeats`: a chain may pass an identity key twice. In the broken world the attacker forges a link from the identity key the code made back to the one before it, then walks the code's one link again, so a file reaches generation 2 and the generation claim falls: the no-repeat rule is what keeps it.
+- `again.pv` and `again-broken.pv` set the backup key up again after the code replaced the keys twice, so the new binding is at generation 3 and counts both links. With the curves intact no file reaches generation 4 (and one at generation 3 is accepted, so that isn't vacuous). In the broken world it is **tracked, expected false**: a forged identity-signed link from the new binding's identity key back to the first one lets the code's first link be walked again, which the new binding already counted. No identity key repeats, so the no-repeat rule doesn't stop it. Without the break, holding the identity keys of each era does the same (not modelled). It closes once the code's links sign the generation they raise.
 
 ### Assumed or argued, not proven
 
 - **One chunk.** The STREAM construction's per-chunk nonce (index and last-chunk flag) is what refuses a reordered, dropped, repeated or truncated chunk; it is an AEAD property, covered by keys-account's tests, not modelled.
 - **The code is a strong secret here.** It is 128 bits, never guessed; Grover's square root against it is the plan's accepted residual, not modelled.
 - **Set up again.** A generation is raised here only by a recovery-signed replacement. Setting the backup key up again over the same identity key while a lost device still holds that key would let the lost device write at the new generation; the client must raise it together with a replacement, as `keys-account`'s backup notes say.
-- **Not yet modelled:** setting the backup key up again (a second binding at a later generation; every binding here is generation 0, and keys-account's tests cover `set_up`), the standalone backup's device certificate (not built yet), and chains holding links an old account key authorised, in a world where that key's signatures can be forged (with composite identity signatures).
+- **Not yet modelled:** setting the backup key up again beyond `again*.pv`'s one case (every other binding here is generation 0, and keys-account's tests cover `set_up`), the standalone backup's device certificate (not built yet), and chains holding links an old account key authorised, in a world where that key's signatures can be forged (with composite identity signatures).
 
 | File | What it holds |
 | --- | --- |

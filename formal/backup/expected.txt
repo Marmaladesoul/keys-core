@@ -23,10 +23,9 @@
 #
 # Tracked, not yet modelled: the standalone backup's device certificate (not
 # built yet); chains holding links an old account key authorised once
-# that key's signatures can be forged (with composite identity signatures);
-# and setting the backup key up again (a second binding at a later
-# generation, which `BackupKeyRecord::set_up` makes and keys-account's tests
-# cover; every binding here is generation 0).
+# that key's signatures can be forged (with composite identity signatures).
+# Setting the backup key up again is modelled by again*.pv only; every
+# other binding here is generation 0.
 
 secrecy       cloud current - true true true
 
@@ -44,6 +43,13 @@ broken        cloud current - true true true false false true true true true
 # The recovery key Ed25519 again: the break forges its bindings and links,
 # so 3 and 6 fall with 1 and 2.
 broken        cloud edrecovery - true true true false false false true true false
+
+# Setting the backup key up again: no file passes the new binding's
+# generation while old identity keys hold (and one at its generation is
+# accepted: the second, a sanity check); tracked false in the broken
+# world (a forged link back past the binding re-walks a link it counted).
+again         cloud current - true false
+again-broken  cloud current - false
 
 # A chain may pass an identity key twice: the break forges a link back
 # to the bound identity key and the code's one link is walked again, so 6
