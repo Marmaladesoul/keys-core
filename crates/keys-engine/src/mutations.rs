@@ -433,6 +433,7 @@ fn refuse_reserved_field_name(name: &str) -> Result<(), EngineError> {
 }
 
 /// A custom field's value as the mirror stores it.
+#[derive(Clone, Copy)]
 enum StoredFieldValue<'a> {
     /// Sealed under the session key, for `entry_protected`.
     Protected(&'a [u8]),
