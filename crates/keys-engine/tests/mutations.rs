@@ -6,9 +6,9 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, EntrySave, EntryUpdate, GroupDiscardPlan, GroupEntriesFate, GroupUpdate,
-    IconRef, KeyProvider, KeyProviderError, NewCustomField, NewEntryFields, NewGroupFields,
-    Pagination,
+    DbKey, Engine, EngineError, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan,
+    GroupUpdate, IconRef, KeyProvider, KeyProviderError, NewCustomField, NewEntryFields,
+    NewGroupFields, Pagination, RecycleBinFilter, SearchScope,
 };
 use rusqlite::{Connection, params};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -55,6 +55,20 @@ fn engine_with_empty_vault() -> (Engine, Uuid, tempfile::TempDir) {
     let mut engine = Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     (engine, root_uuid, dir)
+}
+
+/// An engine with `kdbx` ingested as it is.
+fn engine_with(kdbx: &Kdbx<Unlocked>) -> (Engine, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut engine = Engine::open(
+        &dir.path().join("keys.db"),
+        &FixedKey(DB_KEY_BYTES),
+        protector(),
+        None,
+    )
+    .expect("open");
+    engine.ingest_from_kdbx(kdbx).expect("ingest");
+    (engine, dir)
 }
 
 /// Trivial [`NewEntryFields`] for tests that don't care about most fields.
@@ -401,31 +415,43 @@ fn recycle_entry_enabled_without_bin_lazy_creates_and_recycles() {
     );
 }
 
+fn group_fields(name: &str) -> NewGroupFields {
+    NewGroupFields {
+        name: name.into(),
+        notes: String::new(),
+        icon: IconRef::Builtin(0),
+    }
+}
+
+fn parent_of(engine: &Engine, group: Uuid) -> Option<Uuid> {
+    engine.group_parent_uuid(group).expect("parent")
+}
+
+fn live_search(engine: &Engine, query: &str, bin: RecycleBinFilter) -> Vec<Uuid> {
+    engine
+        .search(query, SearchScope::AnyField, bin, Pagination::all())
+        .expect("search")
+        .into_iter()
+        .map(|s| s.uuid)
+        .collect()
+}
+
 #[test]
-fn discard_group_enabled_without_bin_mints_the_bin_and_recycles() {
-    // Bin enabled but no bin group: the group delete mints the bin, as the
-    // first recycle would, and the entries land in it, not deleted.
+fn discard_group_enabled_without_bin_mints_the_bin_and_moves_the_group_in() {
+    // Bin enabled but no bin group: the group delete mints the bin, and the
+    // group moves into it whole, its entry still inside it.
     let (mut engine, root, _dir) = engine_with_empty_vault();
     engine
         .set_recycle_bin(true, None)
         .expect("enable bin without choosing a group");
-    let group = engine
-        .create_group(
-            root,
-            NewGroupFields {
-                name: "G".into(),
-                notes: String::new(),
-                icon: IconRef::Builtin(0),
-            },
-        )
-        .expect("group");
+    let group = engine.create_group(root, group_fields("G")).expect("group");
     let entry = engine
         .create_entry(group, new_entry("x", "p"))
         .expect("create");
     let expected = GroupDiscardPlan {
         entry_count: 1,
         subgroup_count: 0,
-        entries: GroupEntriesFate::MovedToRecycleBin,
+        fate: GroupDiscardFate::MovedToRecycleBin,
     };
     assert_eq!(engine.discard_group_plan(group).expect("plan"), expected);
     assert!(
@@ -434,35 +460,238 @@ fn discard_group_enabled_without_bin_mints_the_bin_and_recycles() {
     );
 
     assert_eq!(engine.discard_group(group).expect("discard"), expected);
-    let bin = engine
+    let bin: Uuid = engine
         .recycle_bin_uuid()
         .unwrap()
-        .expect("a bin was minted");
+        .expect("a bin was minted")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        parent_of(&engine, group),
+        Some(bin),
+        "the group is in the bin"
+    );
     let full = engine
         .entry(entry)
         .unwrap()
-        .expect("entry kept, in the bin");
-    assert!(full.is_recycled);
-    assert_eq!(full.group_uuid.to_string(), bin);
+        .expect("entry kept, in its group");
+    assert_eq!(full.group_uuid, group, "the entry stays in its group");
+    assert!(
+        full.is_recycled,
+        "an entry under a binned group is recycled"
+    );
 }
 
 #[test]
-fn discard_group_with_no_entries_mints_no_bin() {
-    // Nothing to recycle, so nothing to put a bin in.
+fn discard_group_keeps_the_folder_structure_and_its_entries_read_as_recycled() {
+    // KeePass semantics: the whole subtree moves under the bin intact, and
+    // every read path treats what is under it as recycled, though only the
+    // group moved.
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let finance = engine
+        .create_group(root, group_fields("Finance"))
+        .expect("g");
+    let banking = engine
+        .create_group(finance, group_fields("Banking"))
+        .expect("g");
+    let cards = engine
+        .create_group(banking, group_fields("Cards"))
+        .expect("g");
+    let mut fields = new_entry("zebrabank", "p");
+    fields.url = "https://zebrabank.example/login".into();
+    let in_banking = engine.create_entry(banking, fields).expect("e");
+    let in_cards = engine
+        .create_entry(cards, new_entry("zebracard", "p"))
+        .expect("e");
+    let live = engine
+        .create_entry(finance, new_entry("zebralive", "p"))
+        .expect("e");
+    assert_eq!(engine.entry_count_excluding_recycle_bin().unwrap(), 3);
+
+    let plan = engine.discard_group(banking).expect("discard");
+    assert_eq!(
+        plan,
+        GroupDiscardPlan {
+            entry_count: 2,
+            subgroup_count: 1,
+            fate: GroupDiscardFate::MovedToRecycleBin,
+        }
+    );
+    let bin: Uuid = engine.recycle_bin_uuid().unwrap().unwrap().parse().unwrap();
+    assert_eq!(parent_of(&engine, banking), Some(bin));
+    assert_eq!(parent_of(&engine, cards), Some(banking), "subgroup kept");
+    assert_eq!(
+        engine.entry(in_banking).unwrap().unwrap().group_uuid,
+        banking
+    );
+    assert_eq!(engine.entry(in_cards).unwrap().unwrap().group_uuid, cards);
+
+    for uuid in [in_banking, in_cards] {
+        assert!(engine.entry(uuid).unwrap().unwrap().is_recycled);
+    }
+    assert!(!engine.entry(live).unwrap().unwrap().is_recycled);
+    assert_eq!(
+        live_search(&engine, "zebra", RecycleBinFilter::ExcludeRecycled),
+        vec![live]
+    );
+    let mut binned = live_search(&engine, "zebra", RecycleBinFilter::RecycledOnly);
+    binned.sort();
+    let mut want = vec![in_banking, in_cards];
+    want.sort();
+    assert_eq!(binned, want);
+    assert!(
+        engine
+            .search_by_service("https://zebrabank.example/", 10)
+            .unwrap()
+            .is_empty(),
+        "AutoFill never offers an entry in the bin"
+    );
+    assert_eq!(engine.entry_count_excluding_recycle_bin().unwrap(), 1);
+}
+
+#[test]
+fn discard_group_with_no_entries_still_moves_to_the_bin() {
+    // An empty folder is still the user's folder: it goes to the bin too.
     let (mut engine, root, _dir) = engine_with_empty_vault();
     engine.set_recycle_bin(true, None).expect("enable");
     let group = engine
-        .create_group(
-            root,
-            NewGroupFields {
-                name: "Empty".into(),
-                notes: String::new(),
-                icon: IconRef::Builtin(0),
-            },
-        )
+        .create_group(root, group_fields("Empty"))
         .expect("group");
     engine.discard_group(group).expect("discard");
-    assert!(engine.recycle_bin_uuid().unwrap().is_none());
+    let bin: Uuid = engine
+        .recycle_bin_uuid()
+        .unwrap()
+        .expect("minted")
+        .parse()
+        .unwrap();
+    assert_eq!(parent_of(&engine, group), Some(bin));
+}
+
+#[test]
+fn discard_group_without_a_bin_deletes_permanently() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(false, None).expect("disable");
+    let group = engine.create_group(root, group_fields("G")).expect("group");
+    let child = engine
+        .create_group(group, group_fields("C"))
+        .expect("group");
+    let entry = engine.create_entry(child, new_entry("x", "p")).expect("e");
+    let expected = GroupDiscardPlan {
+        entry_count: 1,
+        subgroup_count: 1,
+        fate: GroupDiscardFate::DeletedPermanently,
+    };
+    assert_eq!(engine.discard_group_plan(group).unwrap(), expected);
+    assert_eq!(engine.discard_group(group).unwrap(), expected);
+    assert!(
+        engine.recycle_bin_uuid().unwrap().is_none(),
+        "no bin minted"
+    );
+    assert!(engine.entry(entry).unwrap().is_none());
+    assert!(engine.group_parent_uuid(child).is_err(), "subgroup gone");
+}
+
+#[test]
+fn discard_group_already_in_the_bin_deletes_permanently() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let group = engine.create_group(root, group_fields("G")).expect("group");
+    let entry = engine.create_entry(group, new_entry("x", "p")).expect("e");
+    engine.discard_group(group).expect("to the bin");
+    assert_eq!(
+        engine.discard_group(group).unwrap().fate,
+        GroupDiscardFate::DeletedPermanently
+    );
+    assert!(engine.entry(entry).unwrap().is_none());
+    assert!(engine.group_parent_uuid(group).is_err());
+}
+
+#[test]
+fn discard_group_refuses_a_move_that_nests_too_deep_under_the_bin() {
+    // A chain that just fits at the root's level is one level too deep under
+    // the bin. The plan says so, and the discard writes nothing.
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let top = engine.create_group(root, group_fields("top")).expect("g");
+    let mut deepest = top;
+    // The root is level 1 and `top` level 2.
+    for level in 3..=keepass_core::xml::MAX_GROUP_DEPTH {
+        deepest = engine
+            .create_group(deepest, group_fields(&format!("l{level}")))
+            .expect("g");
+    }
+    let too_deep = |e: EngineError| matches!(e, EngineError::GroupTooDeep { .. });
+    assert!(too_deep(engine.discard_group_plan(top).unwrap_err()));
+    assert!(too_deep(engine.discard_group(top).unwrap_err()));
+    assert_eq!(parent_of(&engine, top), Some(root), "nothing moved");
+    assert!(
+        engine.recycle_bin_uuid().unwrap().is_none(),
+        "no bin minted"
+    );
+    assert!(engine.group_parent_uuid(deepest).is_ok());
+}
+
+#[test]
+fn a_designated_bin_counts_while_disabled() {
+    // A vault file may designate a bin with the bin disabled, as another
+    // KeePass client writes it. Deletes still move into that bin
+    // (`recycle_entry`'s rule), so every read must treat what is in it as
+    // recycled, enabled or not, as KeePassXC does.
+    let mut kdbx = fresh_kdbx(protector());
+    let root = kdbx.vault().root.id;
+    let bin = kdbx
+        .add_group(root, keepass_core::model::NewGroup::new("Recycle Bin"))
+        .expect("bin");
+    let folder = kdbx
+        .add_group(root, keepass_core::model::NewGroup::new("Folder"))
+        .expect("folder");
+    let entry = kdbx
+        .add_entry(folder, keepass_core::model::NewEntry::new("quokka"))
+        .expect("entry");
+    kdbx.set_recycle_bin(false, Some(bin));
+    let (mut engine, _dir) = engine_with(&kdbx);
+    assert!(!engine.recycle_bin_enabled().unwrap());
+
+    assert_eq!(
+        engine.discard_group(folder.0).unwrap().fate,
+        GroupDiscardFate::MovedToRecycleBin
+    );
+    assert_eq!(parent_of(&engine, folder.0), Some(bin.0));
+    assert!(engine.entry(entry.0).unwrap().unwrap().is_recycled);
+    assert_eq!(
+        live_search(&engine, "quokka", RecycleBinFilter::ExcludeRecycled),
+        Vec::<Uuid>::new()
+    );
+    assert_eq!(
+        live_search(&engine, "quokka", RecycleBinFilter::RecycledOnly),
+        vec![entry.0]
+    );
+    assert_eq!(engine.entry_count_excluding_recycle_bin().unwrap(), 0);
+}
+
+#[test]
+fn a_group_another_client_recycled_reads_as_recycled_after_ingest() {
+    // KeePass's own group delete: the group moves into the bin. Its entries
+    // come in recycled, as the reads decide it, whatever the file's flags.
+    let mut kdbx = fresh_kdbx(protector());
+    let root = kdbx.vault().root.id;
+    let folder = kdbx
+        .add_group(root, keepass_core::model::NewGroup::new("Folder"))
+        .expect("folder");
+    let entry = kdbx
+        .add_entry(folder, keepass_core::model::NewEntry::new("wombat"))
+        .expect("entry");
+    kdbx.set_recycle_bin(true, None);
+    kdbx.recycle_group(folder)
+        .expect("recycle")
+        .expect("into a bin");
+    let (engine, _dir) = engine_with(&kdbx);
+    assert!(engine.entry(entry.0).unwrap().unwrap().is_recycled);
+    assert_eq!(
+        live_search(&engine, "wombat", RecycleBinFilter::ExcludeRecycled),
+        Vec::<Uuid>::new()
+    );
 }
 
 // ── entry_count_excluding_recycle_bin (the "live" tile / All-Items count) ──
@@ -539,13 +768,13 @@ fn live_count_excludes_an_entry_buried_in_a_recycled_group() {
     engine.move_group(doomed, bin).expect("recycle the group");
 
     assert!(
-        !engine.entry(buried).unwrap().unwrap().is_recycled,
-        "group recycle leaves the descendant flag untouched in the live mirror"
+        engine.entry(buried).unwrap().unwrap().is_recycled,
+        "an entry under a group moved into the bin reads as recycled"
     );
     assert_eq!(
         engine.entry_count_excluding_recycle_bin().unwrap(),
         1,
-        "only alpha is live — buried is excluded by membership despite is_recycled = 0"
+        "only alpha is live — buried is excluded by membership"
     );
 }
 

@@ -68,7 +68,7 @@ pub use engine_portable::EnginePortableEntry;
 pub use engine_types::{
     AttachmentBlobStats, AttachmentRef as EngineAttachmentRef, ConflictPayloadFfi,
     CustomFieldRef as EngineCustomFieldRef, EngineEntrySummary, EntryFull, EntrySave,
-    EntryUpdate as EngineEntryUpdate, GroupDiscardPlan, GroupEntriesFate, GroupNode,
+    EntryUpdate as EngineEntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupNode,
     GroupUpdate as EngineGroupUpdate, HistoricEntry, IconRef, KdbxStateSignatureFfi, MergeStats,
     NewCustomField, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
     ParkedConflictsSummaryFfi, PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope,

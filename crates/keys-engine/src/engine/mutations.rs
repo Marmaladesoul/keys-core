@@ -11,8 +11,8 @@ use uuid::Uuid;
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, EntryDeletionInfo, EntryMove, GroupDeletionInfo, GroupMove};
 use crate::model::{
-    EntrySave, EntryUpdate, GroupDiscardPlan, GroupUpdate, HistoricEntry, NewEntryFields,
-    NewGroupFields,
+    EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupUpdate, HistoricEntry,
+    NewEntryFields, NewGroupFields,
 };
 use crate::mutations;
 use crate::portable::PortableEntry;
@@ -671,8 +671,8 @@ impl Engine {
     }
 
     /// What [`Engine::discard_group`] would do to group `uuid`, without
-    /// doing it: how many entries and subgroups go, and whether the entries
-    /// go to the Recycle Bin or are deleted permanently. For the
+    /// doing it: how many entries and subgroups go with it, and whether the
+    /// group moves to the Recycle Bin or is deleted permanently. For the
     /// confirmation a client shows before the delete.
     ///
     /// # Errors
@@ -682,23 +682,24 @@ impl Engine {
         mutations::discard_group_plan(&self.conn, uuid)
     }
 
-    /// A user's delete of group `uuid`, as one transaction: every entry in
-    /// the group and its subgroups goes to the Recycle Bin (as
-    /// [`Engine::recycle_entry`] would move it, minting the bin when it is
-    /// enabled but has no group), then the group and its subgroups are
-    /// deleted as [`Engine::delete_group`] deletes them. With no bin and
-    /// none kept, or with the group already inside the bin, the entries are
-    /// deleted permanently with the group. Either all of it happens or none.
+    /// A user's delete of group `uuid`, as one transaction, with `KeePass`'s
+    /// semantics: the group moves into the Recycle Bin whole, its subgroups
+    /// and entries still inside it, so the folder structure is kept (minting
+    /// the bin when it is enabled but has no group). Everything under it
+    /// then reads as recycled, by ancestry. With no bin and none kept, or
+    /// with the group already inside the bin, the group and everything under
+    /// it are deleted permanently as [`Engine::delete_group`] deletes them.
+    /// Either all of it happens or none.
     ///
     /// Returns what it did, in [`Engine::discard_group_plan`]'s terms. A
     /// client reads the plan for its confirmation, then calls this; the
     /// result says what actually happened if the vault changed in between
     /// (a sync, say).
     ///
-    /// Emits `EntriesRecycled` for the recycled entries (after `GroupsAdded`
-    /// for a minted bin), then `delete_group`'s `EntriesDeleted` /
-    /// `GroupsDeleted` pair, and reconciles every moved or deleted entry's
-    /// parked conflict rows.
+    /// A move to the bin emits `GroupsRecycled` (after `GroupsAdded` for a
+    /// minted bin), as [`Engine::recycle_group`] does. A permanent delete
+    /// emits `delete_group`'s `EntriesDeleted` / `GroupsDeleted` pair and
+    /// reconciles every deleted entry's parked conflict rows.
     ///
     /// # Errors
     ///
@@ -709,24 +710,28 @@ impl Engine {
     ///   Bin or the bin sits inside it: the delete would take the bin and
     ///   everything in it.
     /// - [`EngineError::CycleDetected`] for the root group.
+    /// - [`EngineError::GroupTooDeep`] if the group's subtree would nest
+    ///   deeper under the bin than a vault file can hold.
     /// - [`EngineError::NotFound`] (`entity = "group"`).
     /// - [`EngineError::Projection`] (`SchemaInvariant`) if the bin's
     ///   ancestors loop without reaching the root (a damaged mirror).
     /// - [`EngineError::Sqlite`].
-    /// - Any error from reconciling a moved or deleted entry's parked
-    ///   conflict rows, after the commit.
+    /// - Any error from reconciling a deleted entry's parked conflict rows,
+    ///   after the commit.
     pub fn discard_group(&mut self, uuid: Uuid) -> Result<GroupDiscardPlan, EngineError> {
         let bin_before = self.recycle_bin_uuid()?;
         let now = self.now_ms();
         let outcome = mutations::discard_group(&mut self.conn, uuid, now)?;
-        self.announce_minted_bin(bin_before.as_deref())?;
-        let mut touched = outcome.recycled_entries.clone();
-        if !outcome.recycled_entries.is_empty() {
-            self.emit(ChangeEvent::EntriesRecycled(outcome.recycled_entries));
-        }
-        touched.extend(self.emit_delete_cascade(outcome.deleted));
-        for entry in touched {
-            crate::reconcile::reconcile_conflict_rows(self, entry)?;
+        match outcome.plan.fate {
+            GroupDiscardFate::MovedToRecycleBin => {
+                self.announce_minted_bin(bin_before.as_deref())?;
+                self.emit(ChangeEvent::GroupsRecycled(vec![uuid]));
+            }
+            GroupDiscardFate::DeletedPermanently => {
+                for entry in self.emit_delete_cascade(outcome.deleted) {
+                    crate::reconcile::reconcile_conflict_rows(self, entry)?;
+                }
+            }
         }
         Ok(outcome.plan)
     }

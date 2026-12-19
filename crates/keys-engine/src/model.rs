@@ -264,7 +264,9 @@ pub struct EntryFull {
     pub last_used_at: Option<i64>,
     /// Expiry timestamp; `None` = no expiry.
     pub expires_at: Option<i64>,
-    /// `true` if the entry is in the recycle bin.
+    /// `true` if the entry is in the recycle bin: in the bin group or in a
+    /// group anywhere under it (a group deleted to the bin keeps its
+    /// entries inside it).
     pub is_recycled: bool,
     /// Password strength bucket; `None` if not yet computed.
     pub password_strength_bucket: Option<StrengthBucket>,
@@ -294,15 +296,16 @@ pub struct EntryFull {
     pub custom_data: Vec<CustomDataItemRef>,
 }
 
-/// What a user's delete of a group does to the entries under it (see
+/// What a user's delete of a group does to it (see
 /// [`crate::Engine::discard_group`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GroupEntriesFate {
-    /// Each entry moves to the Recycle Bin, as `recycle_entry` would move
-    /// it, and can be restored from there.
+pub enum GroupDiscardFate {
+    /// The group moves into the Recycle Bin whole, its subgroups and entries
+    /// still inside it, and can be restored from there.
     MovedToRecycleBin,
-    /// The entries are deleted permanently with the group: the vault has no
-    /// Recycle Bin and keeps none, or the group is already inside the bin.
+    /// The group, its subgroups and their entries are deleted permanently:
+    /// the vault has no Recycle Bin and keeps none, or the group is already
+    /// inside the bin.
     DeletedPermanently,
 }
 
@@ -314,10 +317,10 @@ pub struct GroupDiscardPlan {
     /// Entries in the group and every group under it.
     pub entry_count: u64,
     /// Groups under the group, at every level (the group itself not
-    /// counted). All of them are deleted with it.
+    /// counted). All of them go with it.
     pub subgroup_count: u64,
-    /// What happens to those entries.
-    pub entries: GroupEntriesFate,
+    /// What happens to the group, and so to everything under it.
+    pub fate: GroupDiscardFate,
 }
 
 /// Flat group-tree node. Tree shape is reconstructed by callers from

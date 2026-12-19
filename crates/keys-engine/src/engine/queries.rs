@@ -74,8 +74,7 @@ impl Engine {
     }
 
     /// Count of entries outside the recycle bin — the vault's "live"
-    /// entry count (bin-subtree membership excluded when the bin is
-    /// enabled). See `reads::entry_count_excluding_recycle_bin` for the
+    /// entry count (bin-subtree membership excluded). See `reads::entry_count_excluding_recycle_bin` for the
     /// membership-vs-flag rationale.
     ///
     /// # Errors
@@ -571,8 +570,8 @@ impl Engine {
     /// [`RecycleBinFilter::IncludeRecycled`] for no filtering.
     /// Membership is by bin-subtree ancestry, not the per-entry
     /// `is_recycled` flag, so entries buried in a just-recycled group
-    /// filter correctly on a warm mirror (see `reads::search`);
-    /// with the bin disabled every surviving entry is live, so
+    /// filter correctly on a warm mirror (see `reads::search`). The bin
+    /// is the designated bin group, enabled or not; with no bin group,
     /// `RecycledOnly` returns nothing and the other filters match
     /// everything.
     ///
@@ -622,9 +621,8 @@ impl Engine {
     ///
     /// Recycled entries are excluded by bin-subtree membership — the
     /// same warm-mirror-safe rule as [`Engine::search`] with
-    /// [`crate::RecycleBinFilter::ExcludeRecycled`]; with the recycle
-    /// bin disabled every surviving entry is live and nothing is
-    /// filtered. Results sort by tier, then `last_used_at` desc, then
+    /// [`crate::RecycleBinFilter::ExcludeRecycled`]; with no bin group
+    /// nothing is filtered. Results sort by tier, then `last_used_at` desc, then
     /// `modified_at` desc. Capped at `limit` rows.
     ///
     /// An identifier with no host, or `limit = 0`, returns an empty

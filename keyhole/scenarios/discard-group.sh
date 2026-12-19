@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 #
-# A user's group delete (`discard_group`) is one engine step: the entries
-# under the group go to the Recycle Bin (or, with no bin, or for a group
-# already inside the bin, are deleted permanently), then the group and its
-# subgroups go. Its plan (`discard_group_plan`) says beforehand exactly what
+# A user's group delete (`discard_group`) is one engine step, with KeePass's
+# semantics: the group moves into the Recycle Bin whole, its subgroups and
+# entries still inside it, so the folder structure survives (or, with no bin,
+# or for a group already inside the bin, the group and everything under it
+# are deleted permanently). Its plan (`discard_group_plan`) says beforehand exactly what
 # the delete will do, so a client's confirmation needs no copy of the recycle
 # rules. And it refuses, writing nothing, when the Recycle Bin sits inside the
 # group: deleting the group would delete the bin and everything in it.
@@ -11,7 +12,10 @@
 # What we assert, each across a fresh disk read (`rm -rf "$V.mirror"`):
 #   1. bin elsewhere: G (entry e1) with subgroup S (entry e2). The plan says
 #      entries=2 subgroups=1 fate=recycled and writes nothing; the delete says
-#      the same; G and S are gone, e1 and e2 are in the bin.
+#      the same; G sits in the bin, S still in G, e1 in G, e2 in S. Both
+#      entries read as recycled (the flag AutoFill gates on), are out of a
+#      live search, the AutoFill lookup and the live count, and are found
+#      inside the bin. Restoring G brings the subtree back, live again.
 #   2. bin inside the group, directly or two levels down, or the bin itself:
 #      plan and delete both refuse with RecycleBinInsideGroup; G, the bin and
 #      e1 are untouched.
@@ -50,6 +54,19 @@ has_bin() {
     out="$("$KEYHOLE" list-groups "$1")" || fail "keyhole" "list-groups failed"
     grep -q "\[bin\]" <<<"$out"
 }
+# Whether group $2 sits directly under group $3.
+child_of() {
+    local out
+    out="$("$KEYHOLE" child-groups "$1" --parent "$3")" || fail "keyhole" "child-groups failed"
+    grep -q "^$2 " <<<"$out"
+}
+# Uuids a search for "e" finds with bin filter $2, sorted, one per line.
+search_hits() {
+    local out
+    out="$("$KEYHOLE" search "$1" e --bin "$2")" || fail "keyhole" "search failed"
+    awk '$1 ~ /^[0-9a-f]+-[0-9a-f-]+$/ {print $1}' <<<"$out" | sort
+}
+lists_search() { grep -qE "$3" <<<"$(search_hits "$1" "$2")"; }
 # Entries directly in group $2, one uuid per line.
 entries_in() { "$KEYHOLE" list "$1" --group "$2" | awk '$1 ~ /^[0-9a-f]+-[0-9a-f-]+$/ {print $1}'; }
 
@@ -91,19 +108,48 @@ expect_refused() {
     [ "$("$KEYHOLE" digest "$v")" = "$before" ] || fail "$case" "a refused delete changed the vault"
 }
 
-# ── 1. bin elsewhere: entries recycled, groups gone ──────────────────────────
+# ── 1. bin elsewhere: the group moves into the bin whole ─────────────────────
 read -r V G S E1 E2 BIN < <(fresh one)
+"$KEYHOLE" update-entry "$V" "$E1" --url "https://bilby.example/login" >/dev/null
+ROOT="$("$KEYHOLE" root-uuid "$V")"
+[ "$("$KEYHOLE" live-count "$V")" = 2 ] || fail "1" "live count before: $("$KEYHOLE" live-count "$V")"
 before="$("$KEYHOLE" digest "$V")"
 [ "$("$KEYHOLE" discard-group "$V" "$G" --plan)" = "entries=2 subgroups=1 fate=recycled" ] \
     || fail "1" "plan: $("$KEYHOLE" discard-group "$V" "$G" --plan)"
 rm -rf "$V.mirror"
 [ "$("$KEYHOLE" digest "$V")" = "$before" ] || fail "1" "the plan changed the vault"
 [ "$("$KEYHOLE" discard-group "$V" "$G")" = "entries=2 subgroups=1 fate=recycled" ] || fail "1" "delete output"
+# Warm first: the mirror the delete wrote, before any re-read of the file.
+for e in "$E1" "$E2"; do
+    [ "$("$KEYHOLE" recycled "$V" "$e")" = "recycled=true" ] || fail "1 warm" "$e does not read as recycled"
+done
 rm -rf "$V.mirror"
-has_group "$V" "$G" && fail "1" "G survived"
-has_group "$V" "$S" && fail "1" "S survived"
-[ "$(entries_in "$V" "$BIN" | sort)" = "$(printf '%s\n%s' "$E1" "$E2" | sort)" ] \
-    || fail "1" "the bin holds [$(entries_in "$V" "$BIN" | tr '\n' ' ')], not e1 and e2"
+child_of "$V" "$G" "$BIN" || fail "1" "G is not in the bin"
+child_of "$V" "$S" "$G" || fail "1" "S is not in G"
+[ "$(entries_in "$V" "$G")" = "$E1" ] || fail "1" "e1 left G"
+[ "$(entries_in "$V" "$S")" = "$E2" ] || fail "1" "e2 left S"
+[ -z "$(entries_in "$V" "$BIN")" ] || fail "1" "entries were moved loose into the bin"
+for e in "$E1" "$E2"; do
+    [ "$("$KEYHOLE" recycled "$V" "$e")" = "recycled=true" ] || fail "1" "$e does not read as recycled"
+done
+lists_search "$V" exclude "$E1|$E2" && fail "1" "a live search finds a binned entry"
+[ "$(search_hits "$V" only)" = "$(printf '%s\n%s' "$E1" "$E2" | sort)" ] \
+    || fail "1" "a search inside the bin finds [$(search_hits "$V" only | tr '\n' ' ')]"
+service_out="$("$KEYHOLE" service "$V" "https://bilby.example/")" || fail "keyhole" "service failed"
+grep -q "$E1" <<<"$service_out" && fail "1" "the AutoFill lookup offers a binned entry"
+[ "$("$KEYHOLE" live-count "$V")" = 0 ] || fail "1" "live count after: $("$KEYHOLE" live-count "$V")"
+
+"$KEYHOLE" restore-group "$V" "$G" --to "$ROOT" >/dev/null
+rm -rf "$V.mirror"
+child_of "$V" "$G" "$ROOT" || fail "1 restore" "G is not in ROOT"
+child_of "$V" "$S" "$G" || fail "1 restore" "S is not in G"
+[ "$(entries_in "$V" "$S")" = "$E2" ] || fail "1 restore" "e2 left S"
+for e in "$E1" "$E2"; do
+    [ "$("$KEYHOLE" recycled "$V" "$e")" = "recycled=false" ] || fail "1 restore" "$e still reads as recycled"
+done
+grep -q "$E1" <<<"$("$KEYHOLE" service "$V" "https://bilby.example/")" \
+    || fail "1 restore" "the AutoFill lookup misses the restored entry"
+[ "$("$KEYHOLE" live-count "$V")" = 2 ] || fail "1 restore" "live count: $("$KEYHOLE" live-count "$V")"
 
 # ── 2. the bin inside the group: refused, nothing written ────────────────────
 read -r V G S E1 E2 BIN < <(fresh two)
@@ -149,4 +195,4 @@ read -r V G S E1 E2 BIN < <(fresh five)
 "$KEYHOLE" set-bin "$V" off --delete-bin-contents >/dev/null
 expect_refused "5: root" "$V" "$("$KEYHOLE" root-uuid "$V")" CycleDetected
 
-echo "PASS: a group delete recycles or deletes its entries in one step, and refuses to take the Recycle Bin, survives a fresh disk read"
+echo "PASS: a group delete moves the group into the Recycle Bin whole (its entries reading as recycled everywhere, restorable with its structure) or deletes it permanently in one step, and refuses to take the Recycle Bin, survives a fresh disk read"

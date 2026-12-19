@@ -992,20 +992,22 @@ impl Engine {
     }
 
     /// What `discard_group` would do to the group, without doing it: how
-    /// many entries and subgroups go, and whether the entries go to the
-    /// Recycle Bin or are deleted permanently. For the delete's
+    /// many entries and subgroups go with it, and whether the group moves to
+    /// the Recycle Bin or is deleted permanently. For the delete's
     /// confirmation. Fails as `discard_group` would.
     pub fn discard_group_plan(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
         let u = parse_uuid(&uuid, "group")?;
         self.with_engine(|e| Ok(e.discard_group_plan(u)?.into()))
     }
 
-    /// The user's delete of a group, in one step: the entries under it go
-    /// to the Recycle Bin (or, with no bin, or for a group already in the
-    /// bin, are deleted permanently), then the group and its subgroups are
-    /// deleted. All or nothing. Returns what it did. Refuses with
-    /// `RecycleBinInsideGroup` for the Recycle Bin or a group holding it, and
-    /// `CycleDetected` for the root, writing nothing.
+    /// The user's delete of a group, in one step, as `KeePass` does it: the
+    /// group moves into the Recycle Bin whole, its subgroups and entries
+    /// inside it, keeping the folder structure. With no bin, or for a group
+    /// already in the bin, the group and everything under it are deleted
+    /// permanently. All or nothing. Returns what it did. Refuses with
+    /// `RecycleBinInsideGroup` for the Recycle Bin or a group holding it,
+    /// `CycleDetected` for the root, and `GroupTooDeep` when the group would
+    /// nest too deep under the bin, writing nothing.
     pub fn discard_group(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
         let u = parse_uuid(&uuid, "group")?;
         self.with_engine_mut(|e| Ok(e.discard_group(u)?.into()))

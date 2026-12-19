@@ -53,7 +53,7 @@ pub use meta::DatabaseMetadata;
 pub use migrations::MigrationError;
 pub use model::{
     AttachmentRef, CustomDataItemRef, CustomFieldRef, EntryFull, EntrySave, EntrySummary,
-    EntryUpdate, GroupDiscardPlan, GroupEntriesFate, GroupNode, GroupUpdate, HistoricEntry,
+    EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupNode, GroupUpdate, HistoricEntry,
     IconRef, NewCustomField, NewEntryFields, NewGroupFields, Pagination, RecycleBinFilter,
     SearchScope, SmartFolder, StrengthBucket,
 };
