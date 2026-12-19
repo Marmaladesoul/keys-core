@@ -1004,7 +1004,7 @@ impl Engine {
     /// to the Recycle Bin (or, with no bin, or for a group already in the
     /// bin, are deleted permanently), then the group and its subgroups are
     /// deleted. All or nothing. Returns what it did. Refuses with
-    /// `RecycleBinInsideGroup` when the Recycle Bin is inside the group, and
+    /// `RecycleBinInsideGroup` for the Recycle Bin or a group holding it, and
     /// `CycleDetected` for the root, writing nothing.
     pub fn discard_group(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
         let u = parse_uuid(&uuid, "group")?;

@@ -702,15 +702,19 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Nothing is written on any error.
-    /// - [`EngineError::RecycleBinInsideGroup`] if the Recycle Bin sits
-    ///   inside the group: the delete would take the bin and everything in
-    ///   it.
+    /// Every error below but the last comes before anything is written. An
+    /// error reconciling parked conflict rows, after the delete has
+    /// committed, leaves the delete done.
+    /// - [`EngineError::RecycleBinInsideGroup`] if the group is the Recycle
+    ///   Bin or the bin sits inside it: the delete would take the bin and
+    ///   everything in it.
     /// - [`EngineError::CycleDetected`] for the root group.
     /// - [`EngineError::NotFound`] (`entity = "group"`).
     /// - [`EngineError::Projection`] (`SchemaInvariant`) if the bin's
     ///   ancestors loop without reaching the root (a damaged mirror).
     /// - [`EngineError::Sqlite`].
+    /// - Any error from reconciling a moved or deleted entry's parked
+    ///   conflict rows, after the commit.
     pub fn discard_group(&mut self, uuid: Uuid) -> Result<GroupDiscardPlan, EngineError> {
         let bin_before = self.recycle_bin_uuid()?;
         let now = self.now_ms();

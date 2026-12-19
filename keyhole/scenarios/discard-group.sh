@@ -12,8 +12,9 @@
 #   1. bin elsewhere: G (entry e1) with subgroup S (entry e2). The plan says
 #      entries=2 subgroups=1 fate=recycled and writes nothing; the delete says
 #      the same; G and S are gone, e1 and e2 are in the bin.
-#   2. bin inside the group, directly or two levels down: plan and delete both
-#      refuse with RecycleBinInsideGroup; G, the bin and e1 are untouched.
+#   2. bin inside the group, directly or two levels down, or the bin itself:
+#      plan and delete both refuse with RecycleBinInsideGroup; G, the bin and
+#      e1 are untouched.
 #   3. no bin, none kept: fate=deleted; e1 is gone with G, and no bin appears.
 #   4. group already inside the bin: fate=deleted; e1 is gone with G, the bin
 #      stays.
@@ -30,8 +31,25 @@ trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL($1): $2"; exit 1; }
 
 group_named() { "$KEYHOLE" list-groups "$1" | awk -v n="$2" '$2 == n {print $1; exit}'; }
-entry_named() { "$KEYHOLE" list "$1" | awk -v n="$2" '$0 ~ n {print $1; exit}'; }
-has_group() { "$KEYHOLE" list-groups "$1" | grep -q "^$2 "; }
+entry_named() { "$KEYHOLE" list "$1" | awk -v n="$2" '$2 == n {print $1; exit}'; }
+# A failed read fails the scenario rather than reading as "absent", and each
+# check greps a here-string, not a pipe: under pipefail a writer killed by
+# `grep -q`'s early exit would turn a match into a failed pipeline.
+has_group() {
+    local out
+    out="$("$KEYHOLE" list-groups "$1")" || fail "keyhole" "list-groups failed"
+    grep -q "^$2 " <<<"$out"
+}
+lists_entry() {
+    local out
+    out="$("$KEYHOLE" list "$1")" || fail "keyhole" "list failed"
+    grep -qE "$2" <<<"$out"
+}
+has_bin() {
+    local out
+    out="$("$KEYHOLE" list-groups "$1")" || fail "keyhole" "list-groups failed"
+    grep -q "\[bin\]" <<<"$out"
+}
 # Entries directly in group $2, one uuid per line.
 entries_in() { "$KEYHOLE" list "$1" --group "$2" | awk '$1 ~ /^[0-9a-f]+-[0-9a-f-]+$/ {print $1}'; }
 
@@ -99,6 +117,11 @@ read -r V G S E1 E2 BIN < <(fresh two-deep)
 expect_refused "2: bin two levels down" "$V" "$G" RecycleBinInsideGroup
 has_group "$V" "$BIN" || fail "2 deep" "the bin went"
 
+read -r V G S E1 E2 BIN < <(fresh two-bin)
+"$KEYHOLE" recycle "$V" "$E1" >/dev/null
+expect_refused "2: the bin itself" "$V" "$BIN" RecycleBinInsideGroup
+[ "$(entries_in "$V" "$BIN")" = "$E1" ] || fail "2 bin" "the bin lost e1"
+
 # ── 3. no bin, none kept: entries deleted with the group ─────────────────────
 read -r V G S E1 E2 BIN < <(fresh three)
 "$KEYHOLE" set-bin "$V" off --delete-bin-contents >/dev/null
@@ -107,8 +130,8 @@ read -r V G S E1 E2 BIN < <(fresh three)
 "$KEYHOLE" discard-group "$V" "$G" >/dev/null
 rm -rf "$V.mirror"
 has_group "$V" "$G" && fail "3" "G survived"
-"$KEYHOLE" list "$V" | grep -qE "$E1|$E2" && fail "3" "an entry survived"
-"$KEYHOLE" list-groups "$V" | grep -q "Recycle Bin" && fail "3" "a bin appeared"
+lists_entry "$V" "$E1|$E2" && fail "3" "an entry survived"
+has_bin "$V" && fail "3" "a bin appeared"
 
 # ── 4. the group already in the bin: entries deleted, the bin stays ──────────
 read -r V G S E1 E2 BIN < <(fresh four)
@@ -119,7 +142,7 @@ read -r V G S E1 E2 BIN < <(fresh four)
 rm -rf "$V.mirror"
 has_group "$V" "$G" && fail "4" "G survived"
 has_group "$V" "$BIN" || fail "4" "the bin went"
-"$KEYHOLE" list "$V" | grep -qE "$E1|$E2" && fail "4" "an entry survived"
+lists_entry "$V" "$E1|$E2" && fail "4" "an entry survived"
 
 # ── 5. the root: refused ─────────────────────────────────────────────────────
 read -r V G S E1 E2 BIN < <(fresh five)

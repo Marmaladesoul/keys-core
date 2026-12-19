@@ -445,8 +445,9 @@ enum StoredFieldValue<'a> {
 /// two kinds live in separate tables, so a write that touched only its own
 /// table would leave a same-named field in the other, and the vault file
 /// would be written with two fields of one name. Every path that writes a
-/// single custom field goes through here; in a list holding one name twice,
-/// the last one written wins.
+/// single custom field goes through here; in a create or save list holding
+/// one name twice (of either kind or the same one), the last one written
+/// wins.
 fn write_custom_field(
     tx: &Transaction<'_>,
     entry_uuid: &str,
@@ -2697,13 +2698,13 @@ fn read_discard_scope(tx: &Connection, uuid_str: &str) -> Result<DiscardScope, E
     let parent = parent.ok_or(EngineError::CycleDetected)?;
     let parent = Uuid::parse_str(&parent)
         .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
-    let in_bin = group_in_bin_subtree(tx, uuid_str)?;
-    if !in_bin
-        && let Some(bin) = recycle_bin_uuid(tx)?
+    // The bin itself counts: deleting it takes everything in it.
+    if let Some(bin) = recycle_bin_uuid(tx)?
         && group_and_ancestors(tx, &bin)?.iter().any(|g| g == uuid_str)
     {
         return Err(EngineError::RecycleBinInsideGroup);
     }
+    let in_bin = group_in_bin_subtree(tx, uuid_str)?;
     let groups = group_subtree(tx, uuid_str)?;
     let mut entries = Vec::new();
     {
@@ -2748,8 +2749,12 @@ pub(crate) fn discard_group_plan(
 /// the entries are deleted permanently with the group.
 ///
 /// Refuses, writing nothing: [`EngineError::RecycleBinInsideGroup`] when the
-/// bin sits inside the group (the delete would take the bin and all it
-/// holds), and [`EngineError::CycleDetected`] for the root.
+/// group is the bin or the bin sits inside it (the delete would take the bin
+/// and all it holds), and [`EngineError::CycleDetected`] for the root.
+///
+/// An entry's recorded previous parent is a group this delete removes, so
+/// restoring it from the bin puts it at the vault root, as for any entry
+/// whose old group is gone.
 pub(crate) fn discard_group(
     conn: &mut Connection,
     uuid: Uuid,

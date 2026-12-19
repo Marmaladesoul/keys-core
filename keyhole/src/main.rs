@@ -829,8 +829,8 @@ enum Command {
     /// entries under it go to the Recycle Bin (or are deleted permanently
     /// with no bin, or inside the bin), then the group and its subgroups go,
     /// in one transaction. Prints what it did as `entries=N subgroups=M
-    /// fate=<recycled|deleted>`. Refuses with `RecycleBinInsideGroup` when
-    /// the bin is inside the group.
+    /// fate=<recycled|deleted>`. Refuses with `RecycleBinInsideGroup` for the
+    /// bin or a group holding it.
     DiscardGroup {
         /// Path to the .kdbx vault.
         vault: PathBuf,

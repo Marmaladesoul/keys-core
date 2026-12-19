@@ -363,10 +363,10 @@ pub enum EngineError {
         name: String,
     },
 
-    /// A user's group delete ([`crate::Engine::discard_group`]) found the
-    /// Recycle Bin inside the group: deleting the group would delete the bin
-    /// and everything in it, including the entries the delete would have put
-    /// there. Nothing was written.
+    /// A user's group delete ([`crate::Engine::discard_group`]) was asked to
+    /// delete the Recycle Bin or a group holding it: that would delete the
+    /// bin and everything in it, including the entries the delete would have
+    /// put there. Nothing was written.
     #[error("the group holds the Recycle Bin; move the bin out of it before deleting the group")]
     RecycleBinInsideGroup,
 }

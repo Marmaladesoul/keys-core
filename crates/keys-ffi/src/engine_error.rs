@@ -271,13 +271,15 @@ pub enum EngineError {
         max: u32,
     },
 
-    /// A group delete (`Engine::discard_group`) found the Recycle Bin inside
-    /// the group: deleting it would delete the bin and everything in it.
+    /// A group delete (`Engine::discard_group`) was asked to delete the
+    /// Recycle Bin or a group holding it: that would delete the bin and
+    /// everything in it.
     /// Nothing was written. Last in the enum so no earlier variant's wire
     /// index moves.
     ///
-    /// Contract: tell the user the group holds the Recycle Bin, and that the
-    /// bin must be moved out of it before the group can be deleted.
+    /// Contract: tell the user the group is or holds the Recycle Bin. A group
+    /// holding it can be deleted once the bin is moved out; the bin itself is
+    /// emptied, or turned off, instead.
     #[error("the group holds the Recycle Bin; move the bin out of it before deleting the group")]
     RecycleBinInsideGroup,
 }
