@@ -31,11 +31,11 @@ the migration tracker.
 | `smart_folder_count(folder_id: i64) -> u64` | 3.8 | Badge-count variant. |
 | `reveal_password(uuid: Uuid) -> SecretString` | 3.4 | Fetches wrapped blob; AEAD-opens. |
 | `reveal_custom_field(uuid: Uuid, field_name: &str) -> SecretString` | 3.4 | Same path; arbitrary field name. |
-| `reveal_history_field(uuid: Uuid, history_index: u32, field_name: &str) -> SecretString` | 3.4 | Historic snapshot variant. |
+| `reveal_history_field(uuid: Uuid, version: &HistoryVersionId, field_name: &str) -> SecretString` | 3.4 | Historic snapshot variant. `HistoryVersionGone` if the entry no longer has that version. |
 | `attachment_bytes(uuid: Uuid, attachment_name: &str) -> Vec<u8>` | 3.1 | Raw blob fetch. |
-| `history(uuid: Uuid) -> Vec<HistoricEntry>` | 3.1 | Oldest-first ordering. |
-| `delete_history_at(entry_uuid: Uuid, history_index: u32) -> ()` | 6.17-H follow-up | Remove a single history snapshot. Renumbers surviving snapshots to stay dense (`0..N`). Does **not** bump `entry.modified_at` (bookkeeping, not a content edit). Emits `EntriesUpdated`. Mirrors legacy `Vault::delete_history_at` semantics. Refused with `HistoryTombstonesUnreadable`, nothing written, when the entry's history tombstone list can't be read. |
-| `restore_entry_from_history(entry_uuid: Uuid, history_index: u32) -> ()` | 6.17-I unblock | Restore the entry to the state captured at `history_index`, **preserving** the snapshot in the history list and appending the pre-restore live state as a new snapshot at the tail. Bumps `entry.modified_at = now()`; restores `created_at`/`accessed_at`/`last_used_at`/`expires_at` verbatim from the snapshot; recomputes derived columns (`password_strength_bucket`, `password_entropy`, `password_fingerprint`, `url_host`, `has_totp`). Replaces tags, attachments (via `sha256_hex`), custom fields, and protected fields wholesale, except that a restore never weakens protection: a restored custom field is protected if the snapshot or the live entry protects it (union; keepass-core's own restore takes the snapshot's flags as they are). Inline-trims oldest snapshots to honour `meta.history_max_items`. Emits `EntriesUpdated`. Mirrors legacy `Vault::restore_entry_from_history` under `HistoryPolicy::Snapshot`. |
+| `history(uuid: Uuid) -> Vec<HistoricEntry>` | 3.1 | Oldest-first ordering. Each version carries the `id` that the calls acting on one take. One session-key fetch when there are any versions, because identifying them means unwrapping them. |
+| `delete_history_version(entry_uuid: Uuid, version: &HistoryVersionId) -> ()` | 6.17-H follow-up | Remove an old version, and record its tombstone in the same transaction. Versions identical in content and modified second share an id, and all go. Renumbers surviving snapshots to stay dense (`0..N`). Does **not** bump `entry.modified_at` (bookkeeping, not a content edit). Emits `EntriesUpdated`. Refused, nothing written, with `HistoryVersionGone` when the entry no longer has that version and `HistoryTombstonesUnreadable` when the entry's history tombstone list can't be read. |
+| `restore_history_version(entry_uuid: Uuid, version: &HistoryVersionId) -> ()` | 6.17-I unblock | Restore the entry to the state captured in `version` (the newest, if several share the id; `HistoryVersionGone` if none does), **preserving** the snapshot in the history list and appending the pre-restore live state as a new snapshot at the tail. Bumps `entry.modified_at = now()`; restores `created_at`/`accessed_at`/`last_used_at`/`expires_at` verbatim from the snapshot; recomputes derived columns (`password_strength_bucket`, `password_entropy`, `password_fingerprint`, `url_host`, `has_totp`). Replaces tags, attachments (via `sha256_hex`), custom fields, and protected fields wholesale, except that a restore never weakens protection: a restored custom field is protected if the snapshot or the live entry protects it (union; keepass-core's own restore takes the snapshot's flags as they are). Inline-trims oldest snapshots to honour `meta.history_max_items`. Emits `EntriesUpdated`. Mirrors legacy `Vault::restore_entry_from_history` under `HistoryPolicy::Snapshot`. |
 | `export_entry(entry_uuid: Uuid) -> PortableEntry` | 6.17-F | Serialise an entry into an in-process carrier (every field, every protected slot revealed, every attachment's bytes, plus custom-icon PNG when present) suitable for cross-database move via `import_entry`. Read-only. |
 | `import_entry(portable: PortableEntry, target_group_uuid: Uuid) -> Uuid` | 6.17-F | Consume a carrier; insert as a brand new entry under `target_group_uuid` (fresh UUID + `now` timestamps). Rehomes custom icons via SHA-256 dedup into the target's pool. Emits `EntriesAdded`. |
 | `database_metadata() -> DatabaseMetadata` | 6.17-I-3c | Read-only Info-tab payload: `generator` (from `meta.generator`), `cipher_display` (from `meta.kdbx_cipher_oid`), `kdf_display` (from `meta.kdbx_kdf_parameters` / `meta.kdbx_transform_rounds`), `attachment_total_count` + `attachment_total_bytes` (from `attachment_blob`). Outer-header facts are written at ingest time; for engines created pre-6.17-I-3c, cipher / KDF render as `"Unknown"` / `"Unknown KDF"` until the next ingest refreshes them. Attachment pool stats match the legacy `Vault::attachmentPoolStats` (one row per distinct content-addressed payload). Backs the Keys-Mac `DatabaseEditorView` properties pane — final retirement of `DatabaseDocument.ffiVault`. |
@@ -124,12 +124,14 @@ through `ChangeEvent::GroupsMoved` via `move_group`.
 
 Mirrors `EntryFull`'s structural shape minus things that don't exist
 in a snapshot (`uuid`, `group_uuid`, `is_recycled`, `has_totp`,
-`history_count`) and minus protected-field plaintext. Protected values still come back
-via `reveal_history_field(uuid, history_index, field_name)`.
+`history_count`) and minus the plaintext of protected fields and
+login-code secrets, which still come back via
+`reveal_history_field(uuid, id, field_name)`. `Debug` shows no values and no id.
 
 | field | type | notes |
 |---|---|---|
-| `history_index` | `u32` | 0 = oldest |
+| `id` | `HistoryVersionId` | which version this is; stable across list changes, saves and devices; identical versions share one. Covers the password: don't log it or keep it outside the vault |
+| `history_index` | `u32` | 0 = oldest; where it was when read, for display only |
 | `title` | `String` | |
 | `username` | `String` | |
 | `url` | `String` | |
@@ -143,7 +145,7 @@ via `reveal_history_field(uuid, history_index, field_name)`.
 | `expires_at` | `Option<i64>` ms | |
 | `password_strength_bucket` | `Option<StrengthBucket>` | computed at ingest |
 | `password_entropy` | `Option<f64>` | bits |
-| `custom_fields` | `Vec<CustomFieldRef>` | name + `is_protected`, sorted by name |
+| `custom_fields` | `Vec<HistoricCustomField>` | `Plain { name, value }` or `Withheld { name, is_protected }`, sorted by name. Withheld if the live entry or any version protects the field, or if it is a login-code secret; `is_protected` is this version's own flag |
 | `tags` | `Vec<String>` | |
 | `attachments` | `Vec<AttachmentRef>` | metadata only; bytes via `attachment_bytes` |
 

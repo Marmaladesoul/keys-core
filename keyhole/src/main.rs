@@ -691,10 +691,15 @@ enum Command {
         /// Also print each snapshot's tag set, sorted, as a bracketed
         /// comma-joined list (`[]` when it has none) — the read side for
         /// tag fidelity in history.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ids")]
         tags: bool,
+        /// Print `<index>  <id>` instead: the id names the version to
+        /// `delete-history` and `restore-history`, wherever it is in the list
+        /// by then.
+        #[arg(long)]
+        ids: bool,
     },
-    /// Delete one history snapshot by index, then persist — the user
+    /// Delete one history snapshot by its id, then persist — the user
     /// "remove this old version" action (e.g. scrubbing a leaked password
     /// from history). For the deletion to PROPAGATE cross-peer it must write
     /// a history tombstone, or the lossless history merge resurrects it from
@@ -704,10 +709,10 @@ enum Command {
         vault: PathBuf,
         /// UUID of the entry.
         entry: String,
-        /// Zero-based history index to delete (see `history`).
-        index: u32,
+        /// The version's id (see `history --ids`).
+        version: String,
     },
-    /// Make history snapshot `index` the live entry again, then persist. The
+    /// Make history snapshot `version` the live entry again, then persist. The
     /// version it replaces is appended to history, which is then trimmed to the
     /// vault's own cap; that trim is local only and must write no history
     /// tombstone (see `set-history-max`).
@@ -716,8 +721,8 @@ enum Command {
         vault: PathBuf,
         /// UUID of the entry.
         entry: String,
-        /// Zero-based history index to restore (see `history`).
-        index: u32,
+        /// The version's id (see `history --ids`).
+        version: String,
     },
     /// Set the vault-wide history retention cap (`<HistoryMaxItems>`), then
     /// persist. A negative value means unlimited (the upstream convention). When a
@@ -2533,30 +2538,35 @@ async fn main() -> Result<()> {
             session.times(&entry)?;
             session.finish().await?;
         }
-        Command::History { vault, entry, tags } => {
+        Command::History {
+            vault,
+            entry,
+            tags,
+            ids,
+        } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.history(entry, tags)?;
+            session.history(entry, tags, ids)?;
             session.finish().await?;
         }
         Command::DeleteHistory {
             vault,
             entry,
-            index,
+            version,
         } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.delete_history(entry, index)?;
+            session.delete_history(entry, version)?;
             session.finish().await?;
         }
         Command::RestoreHistory {
             vault,
             entry,
-            index,
+            version,
         } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.restore_history(entry, index)?;
+            session.restore_history(entry, version)?;
             session.finish().await?;
         }
         Command::SetHistoryMax { vault, items } => {
@@ -3747,10 +3757,11 @@ impl Session {
     }
 
     /// Print `entry`'s history snapshots — `<index>  <username>` per line in
-    /// index order (plus `  [<tags>]` with `with_tags`), then a count. The
+    /// index order (plus `  [<tags>]` with `with_tags`; the version's id in
+    /// place of the username with `with_ids`), then a count. The
     /// history-convergence read oracle (the digest excludes history). A pure
     /// read.
-    fn history(&self, entry: String, with_tags: bool) -> Result<()> {
+    fn history(&self, entry: String, with_tags: bool, with_ids: bool) -> Result<()> {
         let hist = self
             .engine
             .history(entry)
@@ -3760,7 +3771,9 @@ impl Session {
             return Ok(());
         }
         for h in &hist {
-            if with_tags {
+            if with_ids {
+                println!("{}  {}", h.history_index, h.id);
+            } else if with_tags {
                 let mut tags = h.tags.clone();
                 tags.sort();
                 println!("{}  {}  [{}]", h.history_index, h.username, tags.join(","));
@@ -3772,22 +3785,22 @@ impl Session {
         Ok(())
     }
 
-    /// Delete history snapshot `index` from `entry`, then persist.
-    fn delete_history(&self, entry: String, index: u32) -> Result<()> {
+    /// Delete history snapshot `version` from `entry`, then persist.
+    fn delete_history(&self, entry: String, version: String) -> Result<()> {
         self.engine
-            .delete_history_at(entry, index)
-            .map_err(|e| anyhow::anyhow!("delete_history_at: {e:?}"))?;
-        println!("deleted history snapshot {index} and saved to disk");
+            .delete_history_version(entry, version)
+            .map_err(|e| anyhow::anyhow!("delete_history_version: {e:?}"))?;
+        println!("deleted the history snapshot and saved to disk");
         Ok(())
     }
 
-    /// Restore history snapshot `index` of `entry` as the live entry, then
+    /// Restore history snapshot `version` of `entry` as the live entry, then
     /// persist.
-    fn restore_history(&self, entry: String, index: u32) -> Result<()> {
+    fn restore_history(&self, entry: String, version: String) -> Result<()> {
         self.engine
-            .restore_entry_from_history(entry, index)
-            .map_err(|e| anyhow::anyhow!("restore_entry_from_history: {e:?}"))?;
-        println!("restored history snapshot {index} and saved to disk");
+            .restore_history_version(entry, version)
+            .map_err(|e| anyhow::anyhow!("restore_history_version: {e:?}"))?;
+        println!("restored the history snapshot and saved to disk");
         Ok(())
     }
 

@@ -612,14 +612,73 @@ impl From<eng::GroupNode> for GroupNode {
     }
 }
 
+/// A custom field of an old version.
+///
+/// A value is withheld if the live entry or any version protects the field,
+/// or if it is a login-code secret (`otp`, `TOTP`, `OTPAuth`, `TOTP Seed`),
+/// protected or not.
+#[derive(uniffi::Enum, Clone)]
+pub enum HistoricCustomField {
+    /// An unprotected field, with its value.
+    Plain { name: String, value: String },
+    /// A field whose value isn't included: mask it, and read it with
+    /// `reveal_history_field`. `is_protected` is whether this version itself
+    /// protects it, as the vault file has it; `false` is not a reason to
+    /// show the value.
+    Withheld { name: String, is_protected: bool },
+}
+
+impl From<eng::HistoricCustomField> for HistoricCustomField {
+    fn from(f: eng::HistoricCustomField) -> Self {
+        match f {
+            eng::HistoricCustomField::Plain { name, value } => Self::Plain { name, value },
+            eng::HistoricCustomField::Withheld { name, is_protected } => {
+                Self::Withheld { name, is_protected }
+            }
+        }
+    }
+}
+
+/// Shows no values.
+impl std::fmt::Debug for HistoricCustomField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain { name, value: _ } => f
+                .debug_struct("Plain")
+                .field("name", name)
+                .finish_non_exhaustive(),
+            Self::Withheld { name, is_protected } => f
+                .debug_struct("Withheld")
+                .field("name", name)
+                .field("is_protected", is_protected)
+                .finish(),
+        }
+    }
+}
+
 /// Historic snapshot of an entry.
 ///
 /// Mirrors `EntryFull`'s structural shape minus things that don't
 /// exist in a snapshot (`uuid`, `group_uuid`, `is_recycled`,
-/// `has_totp`, `history_count`) and minus protected-field plaintext
-/// (still fetched via `reveal_history_field`).
-#[derive(uniffi::Record, Debug, Clone)]
+/// `has_totp`, `history_count`) and minus the plaintext of protected
+/// fields and login-code secrets (still fetched via
+/// `reveal_history_field`).
+///
+/// Contract: never log, print or describe this record whole, or the
+/// `HistoricCustomField`s in it. Rust's `Debug` leaves out the values and the
+/// id, but what the generated bindings print (Swift's `print` and
+/// `String(describing:)`, Kotlin's `toString`) includes them all.
+#[derive(uniffi::Record, Clone)]
 pub struct HistoricEntry {
+    /// Which version this is: pass it to reveal from the version, restore it
+    /// or delete it. Opaque, and the same for this version on every device.
+    /// Versions with the same content, modified in the same second, share
+    /// one, so it can repeat within a listing: a list that needs unique keys
+    /// shows those as one, or adds `history_index`. Don't log it or keep it
+    /// outside the vault: it covers the password.
+    pub id: String,
+    /// Where the version was in the list when it was read: `0` is the
+    /// oldest. For display only; a merge, an edit or a deletion moves it.
     pub history_index: u32,
     pub title: String,
     pub username: String,
@@ -634,7 +693,7 @@ pub struct HistoricEntry {
     pub expires_at: Option<i64>,
     pub password_strength_bucket: Option<StrengthBucket>,
     pub password_entropy: Option<f64>,
-    pub custom_fields: Vec<CustomFieldRef>,
+    pub custom_fields: Vec<HistoricCustomField>,
     pub tags: Vec<String>,
     pub attachments: Vec<AttachmentRef>,
     /// Per-snapshot `<CustomData>` items. Carries the parked-conflict
@@ -643,9 +702,21 @@ pub struct HistoricEntry {
     pub custom_data: Vec<CustomDataItemFfi>,
 }
 
+/// Shows only what can't hold a secret.
+impl std::fmt::Debug for HistoricEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoricEntry")
+            .field("history_index", &self.history_index)
+            .field("modified_at", &self.modified_at)
+            .field("custom_fields", &self.custom_fields)
+            .finish_non_exhaustive()
+    }
+}
+
 impl From<eng::HistoricEntry> for HistoricEntry {
     fn from(h: eng::HistoricEntry) -> Self {
         Self {
+            id: h.id.as_str().to_owned(),
             history_index: h.history_index,
             title: h.title,
             username: h.username,

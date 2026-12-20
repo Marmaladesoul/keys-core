@@ -33,18 +33,20 @@
 //! [`EntryFull::custom_fields`]: crate::EntryFull::custom_fields
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
+use keepass_core::model::retain_kdbx_text;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::error::EngineError;
-use crate::history_snapshot::HistorySnapshotIo;
+use crate::history_version::HistoryVersion;
 use crate::model::{
-    AttachmentRef, CustomFieldRef, EntryFull, EntrySummary, GroupNode, HistoricEntry, IconRef,
-    Pagination, RecycleBinFilter, SearchScope, StrengthBucket,
+    AttachmentRef, CustomFieldRef, EntryFull, EntrySummary, GroupNode, HistoricCustomField,
+    HistoricEntry, IconRef, Pagination, RecycleBinFilter, SearchScope, StrengthBucket,
 };
+use crate::totp::is_totp_field;
 use crate::url_matcher;
-use crate::util::codec::hex_to_bytes;
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
 
 /// The text of [`BIN_SUBTREE_CTE`], as a macro so [`ENTRY_IN_BIN`] can
@@ -872,56 +874,77 @@ pub(crate) fn entry_count_excluding_recycle_bin(conn: &Connection) -> Result<u64
     Ok(u64_from_db_column(count, 0)?)
 }
 
-/// Return the historical snapshots of an entry, ordered oldest-first.
-///
-/// `EngineError::NotFound { entity: "entry" }` if the entry itself
-/// doesn't exist; `Ok(vec![])` if it exists but has no history rows.
-pub(crate) fn history(conn: &Connection, uuid: Uuid) -> Result<Vec<HistoricEntry>, EngineError> {
-    let uuid_str = uuid.to_string();
-
-    // Distinguish "entry doesn't exist" from "entry exists but has no
-    // history" — the bare history query can't tell us, and the FFI
-    // surface wants a NotFound for the missing-entry case.
-    let entry_exists: bool = conn
+/// An entry's `<CustomData>` item under `key`, if it has one.
+pub(crate) fn entry_custom_data_item(
+    conn: &Connection,
+    uuid: Uuid,
+    key: &str,
+) -> Result<Option<keepass_core::model::CustomDataItem>, EngineError> {
+    Ok(conn
         .query_row(
-            "SELECT 1 FROM entry WHERE uuid = ?1",
-            params![uuid_str],
-            |r| r.get::<_, i64>(0),
+            "SELECT value, last_modified_at FROM entry_custom_data \
+             WHERE entry_uuid = ?1 AND key = ?2",
+            params![uuid.to_string(), key],
+            |r| {
+                Ok(keepass_core::model::CustomDataItem::new(
+                    key.to_owned(),
+                    r.get(0)?,
+                    r.get::<_, Option<i64>>(1)?
+                        .and_then(chrono::DateTime::from_timestamp_millis),
+                ))
+            },
         )
-        .optional()?
-        .is_some();
-    if !entry_exists {
-        return Err(EngineError::NotFound { entity: "entry" });
+        .optional()?)
+}
+
+/// List an entry's old versions, oldest first, from its `versions`. Text is
+/// as a saved file holds it, so a name listed here is one a version can be
+/// asked for.
+pub(crate) fn history(
+    conn: &Connection,
+    uuid: Uuid,
+    versions: Vec<HistoryVersion>,
+) -> Result<Vec<HistoricEntry>, EngineError> {
+    // Protected anywhere withholds it everywhere: see `HistoricCustomField`.
+    let mut protected: HashSet<String> = load_custom_fields_for(conn, &uuid.to_string())?
+        .into_iter()
+        .filter(|f| f.is_protected)
+        .map(|f| f.name)
+        .collect();
+    for version in &versions {
+        let fields = version.record.custom_fields.iter();
+        protected.extend(fields.filter(|f| f.protected).map(|f| f.key.clone()));
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT history_index, snapshot_json FROM entry_history \
-         WHERE entry_uuid = ?1 \
-         ORDER BY history_index ASC",
-    )?;
-    let rows = stmt
-        .query_map(params![uuid_str], |r| {
-            let idx: i64 = r.get(0)?;
-            let json: String = r.get(1)?;
-            Ok((idx, json))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut out: Vec<HistoricEntry> = Vec::with_capacity(rows.len());
-    for (idx, json) in rows {
-        let snap: HistorySnapshotIo = serde_json::from_str(&json)
-            .map_err(|e| EngineError::Reveal(crate::error::RevealError::Json(e)))?;
-        // Build CustomFieldRef list sorted by name for deterministic
-        // ordering (matches EntryFull.custom_fields).
-        let mut custom_fields: Vec<CustomFieldRef> = snap
+    let mut out: Vec<HistoricEntry> = Vec::with_capacity(versions.len());
+    for version in versions {
+        let HistoryVersion {
+            index,
+            id,
+            record,
+            snapshot: snap,
+        } = version;
+        // Sorted by name for deterministic ordering (matches
+        // EntryFull.custom_fields).
+        let mut custom_fields: Vec<HistoricCustomField> = record
             .custom_fields
-            .into_iter()
-            .map(|(name, raw)| CustomFieldRef {
-                name,
-                is_protected: raw.protected,
+            .iter()
+            .map(|field| {
+                let name = field.key.clone();
+                if protected.contains(&name) || is_totp_field(&name) {
+                    HistoricCustomField::Withheld {
+                        name,
+                        is_protected: field.protected,
+                    }
+                } else {
+                    HistoricCustomField::Plain {
+                        name,
+                        value: field.value.clone(),
+                    }
+                }
             })
             .collect();
-        custom_fields.sort_by(|a, b| a.name.cmp(&b.name));
+        custom_fields.sort_by(|a, b| a.name().cmp(b.name()));
         let icon_custom_uuid = snap
             .icon_custom_uuid
             .as_deref()
@@ -930,9 +953,12 @@ pub(crate) fn history(conn: &Connection, uuid: Uuid) -> Result<Vec<HistoricEntry
         let attachments: Vec<AttachmentRef> = snap
             .attachments
             .into_iter()
-            .map(|a| AttachmentRef {
-                name: a.name,
-                size: a.size,
+            .map(|mut a| {
+                retain_kdbx_text(&mut a.name);
+                AttachmentRef {
+                    name: a.name,
+                    size: a.size,
+                }
             })
             .collect();
         let mut custom_data: Vec<crate::model::CustomDataItemRef> = snap
@@ -946,12 +972,13 @@ pub(crate) fn history(conn: &Connection, uuid: Uuid) -> Result<Vec<HistoricEntry
             .collect();
         custom_data.sort_by(|a, b| a.key.cmp(&b.key));
         out.push(HistoricEntry {
-            history_index: u32_from_db_column(idx, 0)?,
-            title: snap.title,
-            username: snap.username,
-            url: snap.url,
+            id,
+            history_index: index,
+            title: record.title.clone(),
+            username: record.username.clone(),
+            url: record.url.clone(),
             url_host: snap.url_host,
-            notes: snap.notes,
+            notes: record.notes.clone(),
             icon,
             created_at: snap.created_at,
             modified_at: snap.modified_at,
@@ -964,7 +991,7 @@ pub(crate) fn history(conn: &Connection, uuid: Uuid) -> Result<Vec<HistoricEntry
                 .and_then(strength_bucket_from_i64),
             password_entropy: snap.password_entropy,
             custom_fields,
-            tags: snap.tags,
+            tags: record.tags.clone(),
             attachments,
             custom_data,
         });
@@ -1003,74 +1030,6 @@ pub(crate) fn attachment_bytes(
              JOIN attachment_blob b ON b.sha256 = a.blob_sha256 \
              WHERE a.entry_uuid = ?1 AND a.attachment_name = ?2",
             params![uuid.to_string(), attachment_name],
-            |r| r.get::<_, Vec<u8>>(0),
-        )
-        .optional()?;
-    bytes.ok_or(EngineError::NotFound {
-        entity: "attachment",
-    })
-}
-
-/// Fetch the raw bytes of a named attachment as it existed in a
-/// specific history snapshot of an entry.
-///
-/// Resolution chain:
-///
-/// 1. Look up `entry_history.snapshot_json` for `(entry_uuid,
-///    history_index)`.
-/// 2. Deserialise its `attachments` list, find the named attachment,
-///    grab its `sha256_hex`.
-/// 3. Look up `attachment_blob` by that SHA-256 → bytes.
-///
-/// `EngineError::NotFound { entity: "attachment" }` for every miss
-/// along the chain — missing entry, missing history index, missing
-/// attachment name in the snapshot, empty `sha256_hex` (pre-widening
-/// snapshots), or a dangling blob reference. Callers don't need to
-/// distinguish; the UI surface treats all of them the same way.
-pub(crate) fn history_attachment_bytes(
-    conn: &Connection,
-    uuid: Uuid,
-    history_index: u32,
-    attachment_name: &str,
-) -> Result<Vec<u8>, EngineError> {
-    let json: Option<String> = conn
-        .query_row(
-            "SELECT snapshot_json FROM entry_history \
-             WHERE entry_uuid = ?1 AND history_index = ?2",
-            params![uuid.to_string(), i64::from(history_index)],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?;
-    let Some(json) = json else {
-        return Err(EngineError::NotFound {
-            entity: "attachment",
-        });
-    };
-    let snap: HistorySnapshotIo = serde_json::from_str(&json)
-        .map_err(|e| EngineError::Reveal(crate::error::RevealError::Json(e)))?;
-    let Some(att) = snap
-        .attachments
-        .into_iter()
-        .find(|a| a.name == attachment_name)
-    else {
-        return Err(EngineError::NotFound {
-            entity: "attachment",
-        });
-    };
-    if att.sha256_hex.is_empty() {
-        // Pre-widening snapshot — sha256 wasn't recorded, so the bytes
-        // can't be resolved deterministically. Treat as missing.
-        return Err(EngineError::NotFound {
-            entity: "attachment",
-        });
-    }
-    let sha_bytes = hex_to_bytes(&att.sha256_hex).ok_or(EngineError::NotFound {
-        entity: "attachment",
-    })?;
-    let bytes: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT bytes FROM attachment_blob WHERE sha256 = ?1",
-            params![sha_bytes],
             |r| r.get::<_, Vec<u8>>(0),
         )
         .optional()?;

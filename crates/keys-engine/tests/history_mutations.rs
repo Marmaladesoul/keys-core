@@ -1,5 +1,4 @@
-//! Integration tests for [`Engine::delete_history_at`] (6.17-H follow-up,
-//! unblocks the 6.17-I legacy-vault deletion slice on Keys-Mac).
+//! Integration tests for [`Engine::delete_history_version`].
 
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +8,8 @@ use keepass_core::model::{CustomDataItem, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY;
 use keys_engine::{
-    ChangeEvent, DataChangeObserver, DbKey, Engine, EngineError, KeyProvider, KeyProviderError,
+    ChangeEvent, DataChangeObserver, DbKey, Engine, EngineError, HistoricEntry, HistoryVersionId,
+    IconRef, KeyProvider, KeyProviderError,
 };
 use uuid::Uuid;
 
@@ -89,8 +89,18 @@ fn engine_with_history() -> (Engine, Uuid, tempfile::TempDir) {
 
 // ── tests ──────────────────────────────────────────────────────────────
 
+/// The identity of the version at `index` in the entry's history now.
+fn version(engine: &Engine, entry: Uuid, index: usize) -> HistoryVersionId {
+    engine.history(entry).expect("history")[index].id.clone()
+}
+
+/// An identity no version has.
+fn no_version() -> HistoryVersionId {
+    HistoryVersionId::from(String::from("no such version"))
+}
+
 #[test]
-fn delete_history_at_removes_only_named_snapshot() {
+fn delete_history_version_removes_only_named_snapshot() {
     let (mut engine, id, _dir) = engine_with_history();
 
     // Sanity: three snapshots, live entry is `v3`.
@@ -103,7 +113,9 @@ fn delete_history_at_removes_only_named_snapshot() {
     assert_eq!(live_before.title, "v3");
     let modified_before = live_before.modified_at;
 
-    engine.delete_history_at(id, 1).expect("delete");
+    engine
+        .delete_history_version(id, &version(&engine, id, 1))
+        .expect("delete");
 
     let after = engine.history(id).expect("history");
     assert_eq!(after.len(), 2);
@@ -124,12 +136,14 @@ fn delete_history_at_removes_only_named_snapshot() {
 }
 
 #[test]
-fn delete_history_at_emits_entries_updated() {
+fn delete_history_version_emits_entries_updated() {
     let (mut engine, id, _dir) = engine_with_history();
     let observer = Arc::new(CaptureObserver::default());
     engine.set_observer(observer.clone());
 
-    engine.delete_history_at(id, 0).expect("delete");
+    engine
+        .delete_history_version(id, &version(&engine, id, 0))
+        .expect("delete");
 
     let events = observer.snapshot();
     assert_eq!(
@@ -144,10 +158,10 @@ fn delete_history_at_emits_entries_updated() {
 }
 
 #[test]
-fn delete_history_at_unknown_entry_returns_not_found_entry() {
+fn delete_history_version_unknown_entry_returns_not_found_entry() {
     let (mut engine, _id, _dir) = engine_with_history();
     let err = engine
-        .delete_history_at(Uuid::new_v4(), 0)
+        .delete_history_version(Uuid::new_v4(), &no_version())
         .expect_err("missing entry should error");
     match err {
         EngineError::NotFound { entity } => assert_eq!(entity, "entry"),
@@ -156,22 +170,143 @@ fn delete_history_at_unknown_entry_returns_not_found_entry() {
 }
 
 #[test]
-fn delete_history_at_oob_index_returns_not_found_history_snapshot() {
+fn a_listed_version_is_the_same_one_after_the_list_moves() {
+    // The list can move between a caller reading it and acting on it. The
+    // id still names the version the caller saw, or nothing at all: never
+    // whichever version now sits where that one did.
     let (mut engine, id, _dir) = engine_with_history();
-    let err = engine
-        .delete_history_at(id, 99)
-        .expect_err("OOB index should error");
-    match err {
-        EngineError::NotFound { entity } => assert_eq!(entity, "history_snapshot"),
-        other => panic!("expected NotFound {{ entity: \"history_snapshot\" }}, got {other:?}"),
+    let listed = engine.history(id).expect("history");
+    let [v0, v1, v2] = &listed[..] else {
+        panic!("three versions, got {listed:?}");
+    };
+
+    engine
+        .delete_history_version(id, &v0.id)
+        .expect("delete v0");
+    engine
+        .delete_history_version(id, &v1.id)
+        .expect("delete v1");
+    let left = engine.history(id).expect("history");
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].title.as_str(), &left[0].id), ("v2", &v2.id));
+
+    let observer = Arc::new(CaptureObserver::default());
+    engine.set_observer(observer.clone());
+    for gone in [&v0.id, &v1.id, &no_version()] {
+        let err = engine
+            .delete_history_version(id, gone)
+            .expect_err("no such version");
+        assert!(
+            matches!(err, EngineError::HistoryVersionGone),
+            "got {err:?}"
+        );
     }
-    // The pre-existing snapshots are untouched after a failed delete.
-    let history = engine.history(id).expect("history");
-    assert_eq!(history.len(), 3);
+    assert_eq!(
+        engine.history(id).expect("history"),
+        left,
+        "nothing changed"
+    );
+    assert!(observer.snapshot().is_empty(), "nothing is announced");
 }
 
 #[test]
-fn delete_history_at_refuses_an_unreadable_tombstone_list() {
+fn identical_versions_share_an_id_and_go_together() {
+    // Same content, same second: one tombstone covers both on every other
+    // copy, so deleting one here deletes both here too. What isn't content
+    // (the icon) may differ, and a restore takes the newer's.
+    const OLDER_ICON: u32 = 11;
+    const NEWER_ICON: u32 = 22;
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("v0")).expect("add");
+    for title in ["v1", "v2"] {
+        kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+            e.set_title(title);
+        })
+        .expect("edit");
+    }
+    let mut vault = kdbx.vault().clone();
+    let history = &mut vault.root.entries[0].history;
+    history[0].icon_id = OLDER_ICON;
+    let mut twin = history[0].clone();
+    twin.icon_id = NEWER_ICON;
+    history.insert(1, twin);
+    kdbx.replace_vault(vault);
+
+    let open = |dir: &tempfile::TempDir| {
+        let mut engine = open_engine(&dir.path().join("keys.db"));
+        engine.ingest_from_kdbx(&kdbx).expect("ingest");
+        engine
+    };
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("tempdir"),
+        tempfile::tempdir().expect("tempdir"),
+    );
+
+    let mut engine = open(&dir_a);
+    let listed = engine.history(id.0).expect("history");
+    let titles = |h: &[HistoricEntry]| h.iter().map(|v| v.title.clone()).collect::<Vec<_>>();
+    assert_eq!(titles(&listed), ["v0", "v0", "v1"]);
+    assert_eq!(listed[0].id, listed[1].id);
+    assert_ne!(listed[0].id, listed[2].id);
+    engine
+        .delete_history_version(id.0, &listed[0].id)
+        .expect("delete");
+    let left = engine.history(id.0).expect("history");
+    assert_eq!(titles(&left), ["v1"]);
+    assert_eq!(left[0].history_index, 0);
+
+    let mut engine = open(&dir_b);
+    engine
+        .restore_history_version(id.0, &listed[0].id)
+        .expect("restore");
+    let entry = engine.entry(id.0).expect("entry").expect("present");
+    assert_eq!(entry.title, "v0");
+    assert_eq!(entry.icon, IconRef::Builtin(NEWER_ICON));
+}
+
+#[test]
+fn a_version_keeps_its_id_through_the_vault_file() {
+    // The file keeps whole seconds and normalises line endings; the mirror
+    // holds milliseconds and the text as typed. Both must give one id, or
+    // saving and reading back would strand every id a caller holds.
+    const EDITED_AT_MS: i64 = 1_700_000_000_123;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("v0")).expect("add");
+    let mut vault = kdbx.vault().clone();
+    let entry = &mut vault.root.entries[0];
+    entry.notes = "one\r\ntwo".to_owned();
+    entry.times.last_modification_time = chrono::DateTime::from_timestamp_millis(EDITED_AT_MS);
+    kdbx.replace_vault(vault);
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_title("v1");
+    })
+    .expect("edit");
+
+    let mut engine = open_engine(&dir.path().join("a.db"));
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+    let before = engine.history(id.0).expect("history");
+    assert_eq!(before[0].modified_at, EDITED_AT_MS, "the mirror keeps ms");
+
+    let file = dir.path().join("vault.kdbx");
+    engine.save_to_kdbx(&file, &mut kdbx, None).expect("save");
+    let reopened = Kdbx::open(&file)
+        .expect("open")
+        .read_header()
+        .expect("header")
+        .unlock_with_protector(&CompositeKey::from_password(b"pw"), Some(protector()))
+        .expect("unlock");
+    let mut fresh = open_engine(&dir.path().join("b.db"));
+    fresh.ingest_from_kdbx(&reopened).expect("ingest");
+    let after = fresh.history(id.0).expect("history");
+    assert_ne!(after[0].modified_at, EDITED_AT_MS, "the file doesn't");
+    assert_eq!(after[0].id, before[0].id);
+}
+
+#[test]
+fn delete_history_version_refuses_an_unreadable_tombstone_list() {
     // Without a tombstone the deletion would come back from any other copy,
     // and rewriting a list that can't be read would drop what it records. So
     // the delete is refused, and nothing changes.
@@ -198,7 +333,7 @@ fn delete_history_at_refuses_an_unreadable_tombstone_list() {
     engine.set_observer(observer.clone());
 
     let err = engine
-        .delete_history_at(id.0, 0)
+        .delete_history_version(id.0, &version(&engine, id.0, 0))
         .expect_err("an unreadable tombstone list must refuse the delete");
     assert!(
         matches!(err, EngineError::HistoryTombstonesUnreadable),
@@ -222,7 +357,7 @@ fn delete_history_at_refuses_an_unreadable_tombstone_list() {
 }
 
 #[test]
-fn delete_history_at_last_snapshot_leaves_empty_history() {
+fn delete_history_version_last_snapshot_leaves_empty_history() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("keys.db");
     let mut kdbx = fresh_kdbx();
@@ -236,7 +371,9 @@ fn delete_history_at_last_snapshot_leaves_empty_history() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     assert_eq!(engine.history(id.0).expect("history").len(), 1);
-    engine.delete_history_at(id.0, 0).expect("delete");
+    engine
+        .delete_history_version(id.0, &version(&engine, id.0, 0))
+        .expect("delete");
     let got = engine.history(id.0).expect("history");
     assert!(got.is_empty(), "got {got:?}");
 }

@@ -18,6 +18,7 @@ set -euo pipefail
 KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 PW="keyhole-scenario-pw"
 export KEYHOLE_PASSWORD="$PW"
+source "$(dirname "$0")/history-common.inc"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -72,7 +73,7 @@ expect_history setup "$damaged" "v0 v1"
 FILE_BEFORE="$(digest "$VAULT")"
 
 # The delete is refused, by name.
-if "$KEYHOLE" delete-history "$VAULT" "$damaged" 0 >"$TMP/out" 2>&1; then
+if "$KEYHOLE" delete-history "$VAULT" "$damaged" "$(version_at "$VAULT" "$damaged" 0)" >"$TMP/out" 2>&1; then
     echo "FAIL: deleting a version succeeded without a readable tombstone list"; exit 1
 fi
 grep -q "HistoryTombstonesUnreadable" "$TMP/out" \
@@ -86,7 +87,7 @@ expect_history "fresh disk read" "$damaged" "v0 v1"
 
 # The refusal is that entry's alone: the other entry's version deletes, and
 # the save that writes it carries the damaged list through unchanged.
-"$KEYHOLE" --at 4000000 delete-history "$VAULT" "$sound" 0 >/dev/null
+"$KEYHOLE" --at 4000000 delete-history "$VAULT" "$sound" "$(version_at "$VAULT" "$sound" 0)" >/dev/null
 rm -rf "$VAULT.mirror"
 expect_history "other entry" "$sound" "v1"
 expect_history "after a save" "$damaged" "v0 v1"

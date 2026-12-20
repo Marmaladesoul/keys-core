@@ -286,11 +286,11 @@ pub enum EngineError {
     RecycleBinInsideGroup,
 
     /// An old version of an entry can't be deleted
-    /// (`Engine::delete_history_at`) because the entry's record of deleted
+    /// (`Engine::delete_history_version`) because the entry's record of deleted
     /// versions can't be read: it is damaged, or a newer build wrote it in a
     /// form this one can't parse. The deletion must be recorded there, or
     /// another copy of the vault would bring the version back. Nothing was
-    /// written. Last in the enum so no earlier variant's wire index moves.
+    /// written.
     ///
     /// Contract: tell the user the version is still there, and that this
     /// build can't delete versions from this entry; a newer one may be able
@@ -299,6 +299,16 @@ pub enum EngineError {
         "the entry's record of deleted versions can't be read, so no version can be deleted from it"
     )]
     HistoryTombstonesUnreadable,
+
+    /// The entry has no version with the `id` asked for: it was deleted or
+    /// trimmed, here or by a sync, after the caller listed it. Nothing was
+    /// read or written. Last in the enum so no earlier variant's wire index
+    /// moves.
+    ///
+    /// Contract: for a delete, what the user asked for has happened. For
+    /// anything else, say the version is gone. Either way, list again.
+    #[error("the entry's history no longer has that version")]
+    HistoryVersionGone,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -346,6 +356,7 @@ impl From<keys_engine::EngineError> for EngineError {
             E::GroupTooDeep { max } => Self::GroupTooDeep { max },
             E::RecycleBinInsideGroup => Self::RecycleBinInsideGroup,
             E::HistoryTombstonesUnreadable => Self::HistoryTombstonesUnreadable,
+            E::HistoryVersionGone => Self::HistoryVersionGone,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

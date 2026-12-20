@@ -12,8 +12,8 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{CustomFieldValue, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, EngineError, KeyProvider, KeyProviderError};
-use secrecy::SecretString;
+use keys_engine::{DbKey, Engine, EngineError, HistoricCustomField, KeyProvider, KeyProviderError};
+use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 // ── test wiring (same shape as tests/history_wrap.rs) ──────────────────
@@ -166,23 +166,164 @@ fn history_does_not_include_protected_plaintext() {
     assert_eq!(history.len(), 1, "one history snapshot expected");
 
     let snap = &history[0];
-    let token = snap
-        .custom_fields
-        .iter()
-        .find(|cf| cf.name == "Token")
-        .unwrap_or_else(|| panic!("Token field should appear in custom_fields: {snap:?}"));
-    assert!(
-        token.is_protected,
-        "Token was Protected at snapshot time; flag should round-trip: {snap:?}"
-    );
+    // A withheld field has nowhere to put a value, and the listing has no
+    // password field.
+    assert_eq!(snap.custom_fields, [withheld("Token", true)]);
+}
 
-    // The `HistoricEntry` payload deliberately doesn't carry field
-    // values; only the names. Structural checks (above) are
-    // sufficient — CustomFieldRef has no value field, and
-    // HistoricEntry has no password field. (We don't serialise-and-
-    // scan because IconRef's internally-tagged newtype variant can't
-    // survive serde_json's tag-with-newtype constraint — orthogonal
-    // to plaintext safety.)
+fn plain(name: &str, value: &str) -> HistoricCustomField {
+    HistoricCustomField::Plain {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+fn withheld(name: &str, is_protected: bool) -> HistoricCustomField {
+    HistoricCustomField::Withheld {
+        name: name.to_owned(),
+        is_protected,
+    }
+}
+
+#[test]
+fn a_field_protected_anywhere_has_no_value_in_any_version() {
+    // `Pin` is plain in the first version, then protected in the live entry.
+    // `Code` is protected in the middle version only. Both were stored in
+    // the clear at some point, and neither value may be listed. `Site` was
+    // never protected, so its value is. The flag stays what each version's is.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("v0")).expect("add");
+    let clear = |v: &str| CustomFieldValue::Plain(v.to_owned());
+    let sealed = |v: &str| CustomFieldValue::Protected(SecretString::from(v.to_owned()));
+    kdbx.edit_entry(id, HistoryPolicy::NoSnapshot, |e| {
+        e.set_custom_field("Pin", clear("pin-in-the-clear"));
+        e.set_custom_field("Code", clear("code-in-the-clear"));
+        e.set_custom_field("Site", clear("site-a"));
+    })
+    .expect("seed");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_custom_field("Code", sealed("code-sealed"));
+        e.set_custom_field("Site", clear("site-b"));
+    })
+    .expect("protect Code");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_custom_field("Code", clear("code-live"));
+        e.set_custom_field("Pin", sealed("pin-sealed"));
+    })
+    .expect("protect Pin");
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+
+    let history = engine.history(id.0).expect("history");
+    let fields: Vec<_> = history.iter().map(|v| v.custom_fields.clone()).collect();
+    assert_eq!(
+        fields,
+        [
+            vec![
+                withheld("Code", false),
+                withheld("Pin", false),
+                plain("Site", "site-a"),
+            ],
+            vec![
+                withheld("Code", true),
+                withheld("Pin", false),
+                plain("Site", "site-b"),
+            ],
+        ]
+    );
+    // The value is still there for a caller that asks for it.
+    let pin = engine
+        .reveal_history_field(id.0, &history[0].id, "Pin")
+        .expect("reveal");
+    assert_eq!(pin.expose_secret(), "pin-in-the-clear");
+}
+
+#[test]
+fn an_unprotected_login_code_secret_is_withheld_and_nothing_prints_a_value() {
+    // Another client can store a login-code secret unprotected. The listing
+    // says so, and doesn't carry it; nor does `Debug` show any value.
+    const SEED: &str = "JBSWY3DPEHPK3PXP";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx
+        .add_entry(
+            root,
+            NewEntry::new("v0")
+                .username("user-in-v0")
+                .url(format!("otpauth://totp/x?secret={SEED}")),
+        )
+        .expect("add");
+    let clear = |v: &str| CustomFieldValue::Plain(v.to_owned());
+    kdbx.edit_entry(id, HistoryPolicy::NoSnapshot, |e| {
+        for name in ["OTPAuth", "TOTP", "TOTP Seed", "otp"] {
+            e.set_custom_field(name, clear(SEED));
+        }
+        e.set_custom_field("TOTP Settings", clear("30;6"));
+        e.set_notes("note-in-v0");
+    })
+    .expect("seed");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| e.set_title("v1"))
+        .expect("edit");
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+
+    let history = engine.history(id.0).expect("history");
+    assert_eq!(
+        history[0].custom_fields,
+        [
+            withheld("OTPAuth", false),
+            withheld("TOTP", false),
+            withheld("TOTP Seed", false),
+            plain("TOTP Settings", "30;6"),
+            withheld("otp", false),
+        ]
+    );
+    let seed = engine
+        .reveal_history_field(id.0, &history[0].id, "otp")
+        .expect("reveal");
+    assert_eq!(seed.expose_secret(), SEED);
+
+    let printed = format!("{history:?} {:?}", history[0].id);
+    assert!(printed.contains("TOTP Settings"), "names can show");
+    for hidden in [
+        SEED,
+        "30;6",
+        "user-in-v0",
+        "note-in-v0",
+        history[0].id.as_str(),
+    ] {
+        assert!(!printed.contains(hidden), "Debug shows {hidden}: {printed}");
+    }
+}
+
+#[test]
+fn a_listed_attachment_can_be_read_by_the_name_listed() {
+    // A vault file can't hold a vertical tab, so a saved file drops it. The
+    // listing and the read have to agree on that before a save too.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("v\u{b}0")).expect("add");
+    kdbx.edit_entry(id, HistoryPolicy::NoSnapshot, |e| {
+        e.attach("no\u{b}tes.txt", b"contents".to_vec(), false);
+    })
+    .expect("attach");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| e.set_title("v1"))
+        .expect("edit");
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+
+    let version = &engine.history(id.0).expect("history")[0];
+    assert_eq!(version.title, "v0");
+    let name = &version.attachments[0].name;
+    assert_eq!(name, "notes.txt");
+    let bytes = engine
+        .history_attachment_bytes(id.0, &version.id, name)
+        .expect("the listed name reads");
+    assert_eq!(bytes, b"contents");
 }
 
 #[test]

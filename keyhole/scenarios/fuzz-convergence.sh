@@ -26,6 +26,7 @@ set -euo pipefail
 KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 PW="keyhole-scenario-pw"
 export KEYHOLE_PASSWORD="$PW"
+source "$(dirname "$0")/history-common.inc"
 
 SEED="${FUZZ_SEED:-42}"
 ROUNDS="${FUZZ_ROUNDS:-6}"
@@ -227,14 +228,17 @@ mutate() { # $1=vault $2=device-prefix (unused since attachment names went share
            # Delete a history snapshot (the privacy fix, part 2): writes a
            # keys.history_tombstones.v1 record that the peer's ingest unions +
            # prunes against, so the deletion propagates cross-peer even though
-           # the live entry stays InSync. Index 0 (oldest) always exists when
-           # history is non-empty; an empty-history entry just no-ops (|| true).
-           # Deterministic: target via random_entry, fixed index 0, tombstone
+           # the live entry stays InSync. The oldest version, when the entry
+           # has any; one with no history is left alone.
+           # Deterministic: target via random_entry, always the oldest, tombstone
            # `at` stamped from the pinned $AT — no $RANDOM, so replay holds.
            # The digest excludes history + tombstones, so this can't perturb
            # the convergence oracle; it exercises the ingest history-reconcile
            # path under churn. Proven path: history-delete-propagates.sh.
-           if [ -n "$e" ]; then "$KEYHOLE" --at "$AT" delete-history "$v" "$e" 0 >/dev/null 2>&1 || true; fi ;;
+           if [ -n "$e" ]; then
+               old="$(version_at "$v" "$e" 0)"
+               if [ -n "$old" ]; then "$KEYHOLE" --at "$AT" delete-history "$v" "$e" "$old" >/dev/null; fi
+           fi ;;
     esac
 }
 

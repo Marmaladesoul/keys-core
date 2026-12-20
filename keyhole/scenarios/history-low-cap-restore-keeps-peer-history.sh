@@ -18,6 +18,7 @@ set -euo pipefail
 
 KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 export KEYHOLE_PASSWORD="keyhole-scenario-pw"
+source "$(dirname "$0")/history-common.inc"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -42,7 +43,7 @@ cp "$A" "$B"
 # A, at cap 1, restores v0 (index 0). The replaced v3 joins history and the
 # trim keeps only it.
 "$KEYHOLE" set-history-max "$A" 1 >/dev/null
-"$KEYHOLE" --at 5000000 restore-history "$A" "$uuid" 0 >/dev/null
+"$KEYHOLE" --at 5000000 restore-history "$A" "$uuid" "$(version_at "$A" "$uuid" 0)" >/dev/null
 [ "$(hist_users "$A" "$uuid")" = "v3" ] || { echo "FAIL(setup): A's restore at cap 1 left history [$(hist_users "$A" "$uuid")] (expected v3)"; exit 1; }
 
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
