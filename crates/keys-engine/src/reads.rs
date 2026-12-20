@@ -606,20 +606,27 @@ pub(crate) fn search(
 ///
 /// 1. **Same host**: the entry's host, `www.` stripped, equals the
 ///    identifier's.
-/// 2. **Same site**: the entry's host is the identifier's registrable
-///    domain or a subdomain of it. `accounts.google.com` finds an entry
-///    saved as `google.com` and vice versa, while one hosted tenant
-///    (`alice.github.io`) never finds another's (`bob.github.io`). An IP
-///    literal, a single-label host and a public suffix have no
-///    registrable domain, so they match on the same host only, as does
-///    an entry whose URL is not `http`/`https` (`androidapp://…`).
+/// 2. **Same site**: the entry's host has the identifier's registrable
+///    domain. `accounts.google.com` finds an entry saved as
+///    `google.com` and vice versa, while one hosted tenant
+///    (`alice.github.io`, `bucket.s3.amazonaws.com`) never finds
+///    another's, nor the suffix's own operator (`console.amazonaws.com`).
+///    An IP literal, a single-label host and a public suffix have no
+///    registrable domain, so they match on the same host only.
 ///
-/// An entry's host is its indexed `url_host`. When that is empty
-/// because the stored URL has no scheme (`example.com/login`), the
-/// stored URL is read as a bare host by the same normalisation, unless
-/// it carries user-info (`mailto:help@example.com` names no site).
-/// Nothing matches on a substring of the URL, and an identifier with no
-/// host matches nothing.
+/// Web URLs (`http`, `https`, or no scheme) and other URLs never match
+/// each other: an entry saved as `androidapp://com.example.app` is not
+/// offered on the web host `com.example.app`, which its app's owner need
+/// not own, and an `androidapp://` identifier gets no web entry. A
+/// non-web entry matches only an identifier with the same scheme and the
+/// same host.
+///
+/// An entry's host is its indexed `url_host`, under its stored URL's
+/// scheme. When that is empty because the stored URL has no scheme
+/// (`example.com/login`), the stored URL is read as a bare web host by
+/// the same normalisation, unless it carries user-info
+/// (`mailto:help@example.com` names no site). Nothing matches on a
+/// substring of the URL, and an identifier with no host matches nothing.
 ///
 /// Recycled entries are excluded — by bin-subtree **membership**, not
 /// the per-entry `is_recycled` flag, and only while the recycle bin is
@@ -716,31 +723,20 @@ enum ServiceTier {
     SameSite,
 }
 
-/// Schemes whose hosts are web sites. An entry under any other scheme
-/// (`androidapp://com.example.app`, `ssh://`) is matched on its exact
-/// host only: its host is not a web domain, so "a subdomain of the
-/// page's site" means nothing for it.
-const WEB_SCHEMES: [&str; 2] = ["http", "https"];
-
 /// The tier at which an entry with `url_host` and `url` matches
-/// `site`, or `None`. A scheme-less `url` (empty `url_host`) is read as
-/// a web host.
+/// `site`, or `None`. Sites named by different kinds of URL never match
+/// (see [`url_matcher::Scheme`]); a non-web site has no registrable
+/// domain, so it matches on the same host only.
 fn service_tier(site: &url_matcher::Site, url_host: &str, url: &str) -> Option<ServiceTier> {
-    let (host, web) = if url_host.is_empty() {
-        (url_matcher::bare_host(url)?, true)
-    } else {
-        let web = url::Url::parse(url).is_ok_and(|u| WEB_SCHEMES.contains(&u.scheme()));
-        (url_matcher::site_name(url_host)?.to_owned(), web)
-    };
-    if host == site.host {
+    let entry = url_matcher::stored_site(url_host, url)?;
+    if entry.scheme != site.scheme {
+        return None;
+    }
+    if entry.host == site.host {
         return Some(ServiceTier::SameHost);
     }
-    let domain = site.registrable.as_deref().filter(|_| web)?;
-    let in_domain = host == domain
-        || host
-            .strip_suffix(domain)
-            .is_some_and(|sub| sub.ends_with('.'));
-    in_domain.then_some(ServiceTier::SameSite)
+    let same_site = entry.registrable.is_some() && entry.registrable == site.registrable;
+    same_site.then_some(ServiceTier::SameSite)
 }
 
 /// Escape a string for use in a `LIKE` pattern with `ESCAPE '\\'`.

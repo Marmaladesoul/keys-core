@@ -189,7 +189,8 @@ fn search_by_service_etld1_handles_two_label_suffix() {
 #[test]
 fn search_by_service_matches_a_custom_scheme_host_exactly() {
     // A non-special scheme still carries a host (`url_host` is
-    // `my-service-marker`), and a single-label host matches exactly.
+    // `my-service-marker`), matched exactly under that scheme; a bare
+    // identifier is a web host, so it doesn't reach it.
     let (engine, _dir) = engine_with(|kdbx| {
         let root = kdbx.vault().root.id;
         kdbx.add_entry(
@@ -200,12 +201,16 @@ fn search_by_service_matches_a_custom_scheme_host_exactly() {
     });
 
     let rows = engine
-        .search_by_service("my-service-marker", 10)
+        .search_by_service("legacy-app-id://my-service-marker", 10)
         .expect("search");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].title, "legacy");
     let rows = engine
-        .search_by_service("service-marker", 10)
+        .search_by_service("my-service-marker", 10)
+        .expect("search");
+    assert_eq!(rows.len(), 0, "got {rows:?}");
+    let rows = engine
+        .search_by_service("legacy-app-id://service-marker", 10)
         .expect("search");
     assert_eq!(rows.len(), 0, "got {rows:?}");
 }
@@ -291,11 +296,58 @@ fn search_by_service_keeps_tenants_ips_and_non_web_urls_apart() {
     assert_eq!(titles("192.168.1.1"), [] as [&str; 0]);
     assert_eq!(titles("http://10.0.1.1:8443/"), ["router"]);
     assert_eq!(titles("http://[::1]/"), ["loopback6"]);
-    // A `mailto:` URL names no site; an app package is no subdomain of
-    // the web domain it reverses into.
+    // A `mailto:` URL names no site; an app package is no web host, not
+    // even the one its name spells, and is found under its own scheme.
     assert_eq!(titles("example.com"), [] as [&str; 0]);
     assert_eq!(titles("https://mybank.app"), [] as [&str; 0]);
-    assert_eq!(titles("com.mybank.app"), ["bank-app"]);
+    assert_eq!(titles("com.mybank.app"), [] as [&str; 0]);
+    assert_eq!(titles("androidapp://com.mybank.app"), ["bank-app"]);
+}
+
+/// A non-web entry is offered only to an identifier of its own scheme
+/// and host, and a non-web identifier gets no web entry; same-site means
+/// the same registrable domain, not a label suffix; and `www.` as a
+/// public-suffix tenant's own name is not stripped.
+#[test]
+fn search_by_service_matches_scheme_kind_and_registrable_domain() {
+    let (engine, _dir) = engine_with(|kdbx| {
+        let root = kdbx.vault().root.id;
+        for (title, url) in [
+            ("cash-app", "androidapp://com.squareup.cash"),
+            ("paypal", "https://www.paypal.com/signin"),
+            ("router", "http://10.0.1.1/"),
+            ("bucket", "https://mybucket.s3.amazonaws.com"),
+            ("www-tenant", "https://www.github.io"),
+        ] {
+            kdbx.add_entry(root, NewEntry::new(title).url(url))
+                .expect("add");
+        }
+    });
+
+    let titles = |identifier: &str| -> Vec<String> {
+        engine
+            .search_by_service(identifier, 10)
+            .expect("search")
+            .into_iter()
+            .map(|r| r.title)
+            .collect()
+    };
+    let none: [&str; 0] = [];
+    // An app entry is not offered on the web page its package reverses to.
+    assert_eq!(titles("https://com.squareup.cash/"), none);
+    assert_eq!(titles("androidapp://com.squareup.cash"), ["cash-app"]);
+    // A non-web host is exact: `www.` names another app.
+    assert_eq!(titles("androidapp://www.com.squareup.cash"), none);
+    // A non-web identifier gets no web entry, and its opaque host is no
+    // site an IP entry could fall under.
+    assert_eq!(titles("androidapp://login.paypal.com"), none);
+    assert_eq!(titles("foo://1.1"), none);
+    // One S3 bucket is its own site, not part of `amazonaws.com`.
+    assert_eq!(titles("https://console.amazonaws.com"), none);
+    assert_eq!(titles("https://mybucket.s3.amazonaws.com/x"), ["bucket"]);
+    // `www.github.io` is a tenant, not GitHub's own `github.io`.
+    assert_eq!(titles("https://github.io"), none);
+    assert_eq!(titles("https://www.github.io/login"), ["www-tenant"]);
 }
 
 /// A stored `www.` host is the page's own site whichever way the
