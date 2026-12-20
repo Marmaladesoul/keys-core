@@ -1,11 +1,13 @@
 use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
-use keys_pairing::keys::{RECOVERY_SIGNATURE_BYTES, SIGNATURE_BYTES};
+use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::{DeviceKeys, FleetKey};
 
 use super::*;
 use crate::fleet::record::VAULT_ID_BYTES;
 use crate::fleet::replacement::{AUTHORITY_BYTES, ReplacementSigner};
-use crate::test_support::{padded_record, replace, replace_to, unhex, usable_ed25519};
+use crate::test_support::{
+    FIRST_CODE_GENERATION, code_signs, padded_record, replace, replace_to, unhex, usable_ed25519,
+};
 use crate::{DeviceEnrolment, EnrolmentRequest};
 
 const DEVICE: &str = "MacBook";
@@ -222,7 +224,7 @@ fn any_damage_refuses_the_whole_file() {
 }
 
 #[test]
-fn a_payload_of_the_ed25519_recovery_key_is_refused_by_name() {
+fn a_payload_of_an_earlier_recovery_key_or_chain_is_refused_by_name() {
     let a = account();
     let payload = encode_payload(
         &writer(&a.keys, &a.record),
@@ -239,6 +241,10 @@ fn a_payload_of_the_ed25519_recovery_key_is_refused_by_name() {
     };
     assert_eq!(
         version_at(ED25519_RECOVERY_PAYLOAD_VERSION),
+        Some(OpenError::UnknownSuite)
+    );
+    assert_eq!(
+        version_at(UNSIGNED_GENERATION_PAYLOAD_VERSION),
         Some(OpenError::UnknownSuite)
     );
     assert_eq!(version_at(1), Some(OpenError::Malformed));
@@ -312,7 +318,9 @@ fn a_maximal_writer_chain_writes_and_opens() {
     // the recovery key's longer signatures.
     assert_eq!(
         bytes.len(),
-        MAX_RECORD_BYTES - MAX_CHAIN_LINKS * (RECOVERY_SIGNATURE_BYTES - SIGNATURE_BYTES)
+        MAX_RECORD_BYTES
+            - MAX_CHAIN_LINKS
+                * (crate::fleet::replacement::RECOVERY_AUTHORISATION_BYTES - SIGNATURE_BYTES)
     );
     assert_eq!(BackupKeyRecord::from_bytes(&bytes).expect("reads"), record);
     let file = seal(
@@ -415,7 +423,7 @@ fn a_writer_the_recovery_key_doesnt_vouch_for_is_refused() {
 fn the_chain_carries_the_writer_through_replacements() {
     let a = account();
     // Lost or Stolen with the code: the record carries the new keys.
-    let (after, by_code) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    let (after, by_code) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
     let recovery = a.keys.recovery_public_key();
     let record = a
         .record
@@ -477,14 +485,14 @@ fn the_chain_carries_the_writer_through_replacements() {
     );
 
     // A replacement from keys the chain doesn't end at isn't a link.
-    let (_, elsewhere) = replace(&after, ReplacementSigner::Recovery(&a.recovery));
+    let (_, elsewhere) = replace(&after, code_signs(&a.recovery, FIRST_CODE_GENERATION));
     assert_eq!(
         a.record.with_replacement(&elsewhere, &recovery),
         Err(BackupKeyError::NotVouched)
     );
     // Nor is one under another recovery key.
     let b = account();
-    let (_, theirs) = replace(&b.keys, ReplacementSigner::Recovery(&b.recovery));
+    let (_, theirs) = replace(&b.keys, code_signs(&b.recovery, FIRST_CODE_GENERATION));
     assert_eq!(
         b.record.with_replacement(&theirs, &recovery),
         Err(BackupKeyError::NotVouched)
@@ -499,7 +507,7 @@ fn a_record_is_set_up_only_with_the_accounts_code_and_reads_back() {
         BackupKeyRecord::set_up(&b.recovery, &a.keys, None),
         Err(BackupKeyError::NotTheRecoveryKey)
     );
-    let (after, link) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    let (after, link) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
     let record = a
         .record
         .with_replacement(&link, &a.keys.recovery_public_key())
@@ -539,7 +547,7 @@ fn a_record_set_up_again_outranks_every_file_under_the_one_before() {
     .expect("opens");
     // The code typed again, over the record the device holds, after the
     // account's keys were replaced: one generation on.
-    let (after, link) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    let (after, link) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
     let carried = a
         .record
         .with_replacement(&link, &a.keys.recovery_public_key())
@@ -802,7 +810,7 @@ fn a_record_carried_past_a_replacement_vouches_for_the_new_keys_and_again_is_the
     let a = account();
     let recovery = a.keys.recovery_public_key();
     for signer in [
-        ReplacementSigner::Recovery(&a.recovery),
+        code_signs(&a.recovery, FIRST_CODE_GENERATION),
         ReplacementSigner::AccountKey(&a.keys),
     ] {
         let (new, replacement) = replace(&a.keys, signer);
@@ -858,7 +866,7 @@ fn a_replacement_signed_again_is_the_same_link() {
     let fleet_key = FleetKey::generate().expect("rng");
     let sign = || {
         AccountReplacement::sign(
-            ReplacementSigner::Recovery(&a.recovery),
+            code_signs(&a.recovery, FIRST_CODE_GENERATION),
             &a.keys.identity_public_key(),
             &recovery,
             &new,
@@ -884,10 +892,13 @@ fn a_replacement_signed_again_is_the_same_link() {
     // The same replacement with its recovery signature damaged: its twin by
     // content, but not authorised, so not carried as held. The signature
     // follows the identity key, the encryption key, the remover's enrolment
-    // and the authority byte.
+    // the authority byte and the generation.
     let mut bytes = first.to_bytes().expect("encodes");
-    let signature_at =
-        PUBLIC_KEY_BYTES + KEM_PUBLIC_BYTES + remover.to_bytes().len() + AUTHORITY_BYTES;
+    let signature_at = PUBLIC_KEY_BYTES
+        + KEM_PUBLIC_BYTES
+        + remover.to_bytes().len()
+        + AUTHORITY_BYTES
+        + keys_pairing::backup::GENERATION_BYTES;
     bytes[signature_at] ^= 1;
     let forged =
         AccountReplacement::from_bytes(&bytes, &a.keys.identity_public_key()).expect("reads");
@@ -903,7 +914,7 @@ fn a_replacement_signed_again_is_the_same_link() {
 fn a_chain_that_comes_back_to_an_identity_key_is_refused() {
     let a = account();
     let recovery = a.keys.recovery_public_key();
-    let (after, by_code) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    let (after, by_code) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
     // A link back to the bound identity key, signed by the one the code
     // made: what a lost device holding that key could sign.
     let back = replace_to(&after, &a.keys, ReplacementSigner::AccountKey(&after));
@@ -928,6 +939,145 @@ fn a_chain_that_comes_back_to_an_identity_key_is_refused() {
 }
 
 #[test]
+fn a_code_link_counts_only_above_the_chains_generation() {
+    let a = account();
+    let recovery = a.keys.recovery_public_key();
+    assert_eq!(
+        BackupKeyRecord::code_link_generation(None, &a.keys),
+        Ok(FIRST_CODE_GENERATION)
+    );
+    assert_eq!(
+        BackupKeyRecord::code_link_generation(Some(&a.record), &a.keys),
+        Ok(FIRST_CODE_GENERATION)
+    );
+    let new = a.keys.replaced().expect("rng");
+    // The generation it signs is bound in: one no higher than the chain's
+    // doesn't walk.
+    let level = replace_to(&a.keys, &new, code_signs(&a.recovery, FIRST_GENERATION));
+    assert_eq!(level.generation(), Some(FIRST_GENERATION));
+    assert!(level.is_authorised(&a.keys.identity_public_key(), &recovery));
+    assert_eq!(
+        a.record.with_replacement(&level, &recovery),
+        Err(BackupKeyError::NotVouched)
+    );
+    // Any higher one walks, and the chain stands at it: a record behind
+    // the account's generation catches up.
+    for generation in [FIRST_CODE_GENERATION, FIRST_CODE_GENERATION + 1, u32::MAX] {
+        let link = replace_to(&a.keys, &new, code_signs(&a.recovery, generation));
+        let record = a.record.with_replacement(&link, &recovery).expect("walks");
+        assert_eq!(
+            record.chain(&recovery).expect("vouched").generation,
+            generation
+        );
+        assert_eq!(
+            a.record.carried_past(&link, &recovery).expect("carries"),
+            record
+        );
+        assert_eq!(
+            BackupKeyRecord::code_link_generation(Some(&record), &new),
+            generation
+                .checked_add(1)
+                .ok_or(BackupKeyError::ChainTooLong)
+        );
+        // A record that doesn't vouch for the keys being replaced isn't
+        // signed past: it may be behind.
+        assert_eq!(
+            BackupKeyRecord::code_link_generation(Some(&record), &a.keys),
+            Err(BackupKeyError::NotVouched)
+        );
+    }
+    let next = replace_to(
+        &a.keys,
+        &new,
+        code_signs(&a.recovery, FIRST_CODE_GENERATION),
+    );
+    let mut bytes = next.to_bytes().expect("encodes");
+    let generation_at =
+        PUBLIC_KEY_BYTES + KEM_PUBLIC_BYTES + next.remover().to_bytes().len() + AUTHORITY_BYTES;
+    bytes[generation_at + keys_pairing::backup::GENERATION_BYTES - 1] ^= 1;
+    let moved =
+        AccountReplacement::from_bytes(&bytes, &a.keys.identity_public_key()).expect("reads");
+    assert_eq!(moved.generation(), Some(FIRST_CODE_GENERATION ^ 1));
+    assert!(!moved.is_authorised(&a.keys.identity_public_key(), &recovery));
+    // One the identity key signed raises none.
+    let by_key = replace_to(&a.keys, &new, ReplacementSigner::AccountKey(&a.keys));
+    assert_eq!(by_key.generation(), None);
+}
+
+#[test]
+fn a_record_ahead_of_the_code_links_signer_is_set_up_again_from_the_code() {
+    let a = account();
+    let recovery = a.keys.recovery_public_key();
+    // Set up again on one device alone: generation 1 there.
+    let ahead = BackupKeyRecord::set_up(&a.recovery, &a.keys, Some(&a.record)).expect("sets up");
+    // Another device, still at generation 0, replaces the keys with the
+    // code: its link raises generation 1.
+    let (new_keys, link) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
+    let behind = a.record.carried_past(&link, &recovery).expect("carries");
+    assert!(behind.vouches_for(&new_keys));
+    // The device ahead can't count it, so its record doesn't carry past it,
+    // and says why; the code typed there sets it up again, for the new
+    // keys, past both.
+    assert_eq!(
+        ahead.carried_past(&link, &recovery),
+        Err(BackupKeyError::OutOfStep)
+    );
+    let again = BackupKeyRecord::set_up(&a.recovery, &new_keys, Some(&ahead)).expect("sets up");
+    assert!(again.vouches_for(&new_keys));
+    assert_eq!(
+        again.chain(&recovery).expect("vouched").generation,
+        FIRST_CODE_GENERATION + 1
+    );
+}
+
+#[test]
+fn a_code_link_that_would_lower_a_carried_record_is_out_of_step() {
+    let a = account();
+    let recovery = a.keys.recovery_public_key();
+    // Two devices replace the same keys with the code: one ahead, one with
+    // a lower generation. A record carried past the first can't swap it for
+    // the second, and says why.
+    let (_, higher) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION + 1));
+    let (_, lower) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
+    let carried = a.record.carried_past(&higher, &recovery).expect("carries");
+    assert_eq!(
+        carried.carried_past(&lower, &recovery),
+        Err(BackupKeyError::OutOfStep)
+    );
+    // The other way round it swaps.
+    let swapped = a
+        .record
+        .carried_past(&lower, &recovery)
+        .and_then(|record| record.carried_past(&higher, &recovery))
+        .expect("swaps");
+    assert_eq!(swapped, carried);
+}
+
+#[test]
+fn a_binding_set_up_again_cant_count_an_earlier_code_link_again() {
+    let a = account();
+    let (writer_keys, replayed) =
+        super::adversarial::replayed_after_set_up_again(&a.keys, &a.record, &a.recovery)
+            .expect("makes");
+    let recovery = a.keys.recovery_public_key();
+    // The binding is one past the code's link and the old key's: the link
+    // back and the code's first link again would reach one more.
+    assert_eq!(replayed.binding().generation(), FIRST_CODE_GENERATION + 1);
+    assert_eq!(replayed.chain(&recovery), Err(BackupKeyError::NotVouched));
+    assert!(!replayed.vouches_for(&writer_keys));
+    let file = seal_payload(
+        &writer(&writer_keys, &replayed),
+        None,
+        &[vault(1, b"replayed")],
+    )
+    .expect("seals");
+    assert_eq!(
+        open(&file, &a.recovery).err(),
+        Some(OpenError::WriterNotVouched)
+    );
+}
+
+#[test]
 fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_document() {
     let a = account();
     let recovery = a.keys.recovery_public_key();
@@ -938,7 +1088,7 @@ fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_do
     let after_thief = a.record.carried_past(&thiefs, &recovery).expect("carries");
     assert_eq!(generation(&after_thief), 0);
     // Then the owner's, with the code: the device follows it instead.
-    let (owners_keys, owners) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    let (owners_keys, owners) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
     let after_owner = after_thief
         .carried_past(&owners, &recovery)
         .expect("carries");
@@ -970,7 +1120,10 @@ fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_do
     // Nor does a stale recovery-signed one lower the generation: after a
     // second Lost or Stolen with the code, another replacement of the first
     // keys is refused.
-    let (second_keys, second) = replace(&owners_keys, ReplacementSigner::Recovery(&a.recovery));
+    let (second_keys, second) = replace(
+        &owners_keys,
+        code_signs(&a.recovery, FIRST_CODE_GENERATION + 1),
+    );
     let after_second = after_owner
         .carried_past(&second, &recovery)
         .expect("carries");
@@ -983,10 +1136,10 @@ fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_do
             .expect("carries"),
         after_second
     );
-    let (_, stale) = replace(&a.keys, ReplacementSigner::Recovery(&a.recovery));
+    let (_, stale) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
     assert_eq!(
         after_second.carried_past(&stale, &recovery).err(),
-        Some(BackupKeyError::NotVouched)
+        Some(BackupKeyError::OutOfStep)
     );
 }
 
@@ -1060,7 +1213,9 @@ fn frozen_vault() -> BackupVault {
 /// write_the_frozen_backup -- --ignored --nocapture`, then rename the file
 /// if the file format changed and paste the two values below. The payload
 /// and the record inside it went to version 3 (an SLH-DSA recovery
-/// signature) within file format 2.
+/// signature), then 4 (the code's links sign their generation), within file
+/// format 2. It was written once more at those versions when the fields the
+/// recovery key signs in the binding went to version 3.
 #[test]
 #[ignore = "writes testdata; run only for a deliberate format change"]
 fn write_the_frozen_backup() {
@@ -1092,9 +1247,9 @@ fn write_the_frozen_backup() {
 
 /// The recovery secret and fleet key the frozen backup was sealed with:
 /// test values, printed by `write_the_frozen_backup`.
-const FROZEN_SECRET: &str = "8963d86f68a462c1f6de7def2cf91376";
+const FROZEN_SECRET: &str = "600317801d0d28db1845412cabeffb7f";
 const FROZEN_FLEET_KEY: &str =
-    "03467fd4e42e285279a60c32ecd41ff19a681d8f263e31f85a9f221250e504f7dd9d";
+    "03460088b5e4c234be022a17321d32177971d68ea871641f27b5d63a2e861b2b7d06";
 
 #[test]
 fn the_frozen_backup_opens() {

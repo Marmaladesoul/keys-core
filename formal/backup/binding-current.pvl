@@ -10,3 +10,9 @@ letfun recVerify(p: spkey, m: bitstring, s: bitstring) = rverify(p, m, s).
 letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).
 (* No identity key twice in a chain. *)
 letfun fresh(a: spkey, b: spkey) = if a = b then false else true.
+(* The code's links sign the generation they raise the account to. *)
+letfun codeFields(cur: spkey, nxt: spkey, g: nat) = codeReplFields(cur, nxt, g).
+(* A code link counts only above the chain's generation, which takes the
+   link's; an identity-signed link leaves it where it was. *)
+letfun counts(gs: nat, g: nat) = gs > g.
+letfun afterKeyLink(g: nat, gs: nat) = g.

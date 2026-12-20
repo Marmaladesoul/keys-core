@@ -58,10 +58,10 @@ use std::sync::Arc;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
-    DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord, FollowedSuccessor,
-    MovedFrom, NewAccount, NewFleet, ReadCompleteness, RekeyedVault, RemovalRefused, Remover,
-    ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over, plan_lost_or_stolen,
-    plan_removal,
+    CodeAuthority, DeviceId as FleetDeviceId, FleetRead, FleetRecord as AccountRecord,
+    FollowedSuccessor, MovedFrom, NewAccount, NewFleet, ReadCompleteness, RekeyedVault,
+    RemovalRefused, Remover, ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
+    plan_lost_or_stolen, plan_removal,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
@@ -163,13 +163,32 @@ impl fmt::Debug for RemoveDevice {
     }
 }
 
+/// The recovery key from the code the user typed, and the backup generation
+/// its replacement raises the account to: one past the generation of the
+/// backup key record this device holds
+/// (`BackupKeyRecord::code_link_generation`).
+pub struct ByCode {
+    pub secret: Arc<RecoverySecret>,
+    pub generation: u32,
+}
+
+impl ByCode {
+    fn authority(&self) -> CodeAuthority<'_> {
+        CodeAuthority {
+            secret: &self.secret,
+            generation: self.generation,
+        }
+    }
+}
+
 /// What Lost or Stolen takes: the devices the user chose to remain (this
 /// one remains whether named or not), the account's keys and their
-/// replacement, the recovery key from the code the user typed (`None` for a
-/// user without it), this device's own enrolment as it stored it when it
-/// paired (a user-present act, so the app is unlocked), and the vaults it
-/// re-keys or writes off. Every other vault this device keeps
-/// as a device that follows the move does: once the move is named,
+/// replacement, the recovery key from the code the user typed with the
+/// generation it raises (`None` for a user without it), this device's own
+/// enrolment as it stored it when it paired (a user-present act, so the app
+/// is unlocked), and the vaults it re-keys or writes off. Every other vault
+/// this device keeps as a device that follows the move does: once the move
+/// is named,
 /// [`crate::SyncService::take_part`] seals it again to this device there.
 pub struct LostOrStolen {
     pub survivors: Vec<FleetDeviceId>,
@@ -178,7 +197,7 @@ pub struct LostOrStolen {
     /// client before calling: asking again with the same keys finishes the
     /// same replacement.
     pub new_account: Arc<AccountKeys>,
-    pub recovery: Option<Arc<RecoverySecret>>,
+    pub recovery: Option<ByCode>,
     pub my_enrolment: DeviceEnrolment,
     /// Every vault a removed device may hold and every vault this device
     /// holds, that isn't written off
@@ -758,7 +777,7 @@ fn plan_asked(
                 },
                 &NewAccount {
                     keys: &request.new_account,
-                    recovery: request.recovery.as_deref(),
+                    recovery: request.recovery.as_ref().map(ByCode::authority),
                 },
                 &request.survivors,
                 new_fleet,

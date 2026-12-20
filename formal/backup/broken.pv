@@ -7,10 +7,13 @@
    code's link, which a forged identity-signed link can move), so they are
    turned on when identity signatures are composite. Authenticity's 3 to 6
    hold (the last four): 3 rests on the recovery key's signature, which
-   is SLH-DSA and no break gives, and 6 on it and on a chain never passing
-   an identity key twice (without that rule, the `repeats` variant, a
-   forged link back to the identity key before the code's lets its one
-   link be walked again, and 6 fails); restore derives the backup
+   is SLH-DSA and no break gives, and 6 on it and on a code link counting
+   only above the chain's generation (a forged link back to the identity
+   key before the code's walks its one link again, but at no higher
+   generation; 6 holds even without the no-repeat rule, the `repeats`
+   variant, and fails if the code's links sign no generation, the
+   `unsignedgen` variant, or if a forged identity-signed link may raise
+   it, `keyraises`); restore derives the backup
    key from the code and reads only suite 2, so no forged binding moves 4;
    and restoring another account's vaults (5) would need them, and they
    stay secret. With the recovery key Ed25519 (the `edrecovery` variant), 3
@@ -21,16 +24,16 @@
    it: records reach a device only by local set-up or the pairing bundle,
    which is post-quantum already. *)
 
-query r: spkey, r2: spkey, g: gen, w: spkey, w2: spkey, l: spkey, s: bitstring,
-      k: kempk, v: bitstring, g2: gen, i: spkey, c: rsecret, bk: kemsk;
+query r: spkey, r2: spkey, g: nat, w: spkey, w2: spkey, l: spkey, s: bitstring,
+      k: kempk, v: bitstring, g2: nat, i: spkey, c: rsecret, bk: kemsk;
   attacker(v) && event(Wrote(r, w, v));
   attacker(c) && event(AccountCode(r, c));
   attacker(bk) && event(BackupKeyOf(r, bk));
   event(Accepted(r, g, w, s, k, v)) ==> event(Wrote(r, w, v)) || event(Leaked(r, l));
-  event(Accepted(r, gnext(g0), w, s, k, v)) ==> event(Wrote(r, w, v));
+  event(Accepted(r, 1, w, s, k, v)) ==> event(Wrote(r, w, v));
   event(SealedTo(r, k)) ==> event(Bound(r, s, g, k, i));
   event(Accepted(r, g, w, s, k, v)) ==> event(Bound(r, s, g2, k, i));
   event(Accepted(r, g, w, s, k, v)) && event(Wrote(r2, w2, v)) ==> r = r2;
-  event(Accepted(r, gnext(gnext(g0)), w, s, k, v)) ==> false.
+  event(Accepted(r, 2, w, s, k, v)) ==> false.
 
 process ClassicalBroken | World

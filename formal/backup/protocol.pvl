@@ -4,7 +4,8 @@
    backup key. The recovery key signs the binding: the suite, generation 0,
    the backup public key, and the account identity key of the moment. Later
    the recovery key replaces the account's keys (Lost or Stolen with the
-   code), a link that raises the generation by one, and a device then
+   code), a link that signs the generation it raises the account to, one
+   past the binding's, and a device then
    replaces them again with its identity key (Remove Device), a link that
    doesn't. Each account's devices
    write backups: a fresh encapsulation to the backup key, a header in the
@@ -19,46 +20,48 @@
    the identity key of before the replacement (the lost device's). It reads
    and writes the backup folder. It never holds the code. *)
 
-event Bound(spkey, bitstring, gen, kempk, spkey).
+event Bound(spkey, bitstring, nat, kempk, spkey).
 event Leaked(spkey, spkey).
 event Wrote(spkey, spkey, bitstring).
-event Accepted(spkey, gen, spkey, bitstring, kempk, bitstring).
+event Accepted(spkey, nat, spkey, bitstring, kempk, bitstring).
 event SealedTo(spkey, kempk).
 event AccountCode(spkey, rsecret).
 event BackupKeyOf(spkey, kemsk).
 event TwoLinks(spkey, spkey).
 
 (* One link of a chain, from identity `cur` at generation `g`: a
-   recovery-signed one raises the generation, an identity-signed one
-   doesn't. Fails unless its authority signed it. *)
-letfun step(rpk: spkey, cur: spkey, g: gen, lk: bitstring) =
-  let link(a, nxt, s) = lk in
+   recovery-signed one raises the generation to the one it signed
+   (`codeFields`), and counts only if that is higher (`counts`); an
+   identity-signed one leaves it where it was (`afterKeyLink`).
+   Fails unless its authority signed it. *)
+letfun step(rpk: spkey, cur: spkey, g: nat, lk: bitstring) =
+  let link(a, nxt, gs, s) = lk in
   if a = byRecovery then
-    (if recVerify(rpk, replFields(a, cur, nxt), s) = true then (nxt, gnext(g)))
+    (if counts(gs, g) then if recVerify(rpk, codeFields(cur, nxt, gs), s) = true then (nxt, gs))
   else
-    (if a = byKey then (if verify(cur, replFields(a, cur, nxt), s) = true then (nxt, g))).
+    (if a = byKey then (if verify(cur, replFields(a, cur, nxt), s) = true then (nxt, afterKeyLink(g, gs)))).
 
 (* A record's chain from its binding: where it ends, and its generation.
    No identity key may come twice (`fresh`, as the code refuses): every
    replacement makes a fresh one. Three links at most, enough for a chain
-   that comes back to the bound identity key and walks the code's one
-   link again, to generation 2. *)
-letfun walk(rpk: spkey, id: spkey, g: gen, chain: bitstring) =
+   that comes back to the bound identity key and tries the code's one
+   link again. *)
+letfun walk(rpk: spkey, id: spkey, g: nat, chain: bitstring) =
   if chain = nolinks then (id, g)
   else
     (let one(l1) = chain in
-       (let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
+       (let (w1: spkey, g1: nat) = step(rpk, id, g, l1) in
         if fresh(w1, id) then (w1, g1))
      else
        (let two(l1, l2) = chain in
-          (let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
-           let (w2: spkey, g2: gen) = step(rpk, w1, g1, l2) in
+          (let (w1: spkey, g1: nat) = step(rpk, id, g, l1) in
+           let (w2: spkey, g2: nat) = step(rpk, w1, g1, l2) in
            if fresh(w1, id) && fresh(w2, id) && fresh(w2, w1) then (w2, g2))
         else
           (let three(l1, l2, l3) = chain in
-           let (w1: spkey, g1: gen) = step(rpk, id, g, l1) in
-           let (w2: spkey, g2: gen) = step(rpk, w1, g1, l2) in
-           let (w3: spkey, g3: gen) = step(rpk, w2, g2, l3) in
+           let (w1: spkey, g1: nat) = step(rpk, id, g, l1) in
+           let (w2: spkey, g2: nat) = step(rpk, w1, g1, l2) in
+           let (w3: spkey, g3: nat) = step(rpk, w2, g2, l3) in
            if fresh(w1, id) && fresh(w2, id) && fresh(w2, w1)
               && fresh(w3, id) && fresh(w3, w1) && fresh(w3, w2)
            then (w3, g3)))).
@@ -102,7 +105,7 @@ let Restore(rs: rsecret) =
   if recVerify(rpk, bindFields(bs, bg, bbpk, bid), bsig) = true then
   if bbpk = bpk then
   if bs = s then
-  let (w: spkey, g: gen) = walk(rpk, bid, bg, chain) in
+  let (w: spkey, g: nat) = walk(rpk, bid, bg, chain) in
   if verify(w, writerFields(h, p), wsig) = true then
   event Accepted(rpk, g, w, s, bbpk, v).
 
@@ -119,11 +122,11 @@ let Account(lost: bool) =
   new id0: sigkey;
   new id1: sigkey;
   new id2: sigkey;
-  let fields = bindFields(suite, g0, bpk, spk(id0)) in
-  event Bound(rpk, suite, g0, bpk, spk(id0));
+  let fields = bindFields(suite, 0, bpk, spk(id0)) in
+  event Bound(rpk, suite, 0, bpk, spk(id0));
   let bsig = recSign(rsk, fields) in
-  let l1 = link(byRecovery, spk(id1), recSign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
-  let l2 = link(byKey, spk(id2), sign(id1, replFields(byKey, spk(id1), spk(id2)))) in
+  let l1 = link(byRecovery, spk(id1), 1, recSign(rsk, codeFields(spk(id0), spk(id1), 1))) in
+  let l2 = link(byKey, spk(id2), 0, sign(id1, replFields(byKey, spk(id1), spk(id2)))) in
   let rec0 = rec(fields, bsig, nolinks) in
   let rec1 = rec(fields, bsig, one(l1)) in
   let rec2 = rec(fields, bsig, two(l1, l2)) in
@@ -151,10 +154,10 @@ let AccountAgain =
   new id0: sigkey;
   new id1: sigkey;
   new id2: sigkey;
-  let f0 = bindFields(suite, g0, bpk, spk(id0)) in
-  let l1 = link(byRecovery, spk(id1), recSign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
-  let l2 = link(byRecovery, spk(id2), recSign(rsk, replFields(byRecovery, spk(id1), spk(id2)))) in
-  let f3 = bindFields(suite, gnext(gnext(gnext(g0))), bpk, spk(id2)) in
+  let f0 = bindFields(suite, 0, bpk, spk(id0)) in
+  let l1 = link(byRecovery, spk(id1), 1, recSign(rsk, codeFields(spk(id0), spk(id1), 1))) in
+  let l2 = link(byRecovery, spk(id2), 2, recSign(rsk, codeFields(spk(id1), spk(id2), 2))) in
+  let f3 = bindFields(suite, 3, bpk, spk(id2)) in
   let rec2 = rec(f0, recSign(rsk, f0), two(l1, l2)) in
   let rec3 = rec(f3, recSign(rsk, f3), nolinks) in
   out(net, (rpk, spk(id0), spk(id1), spk(id2), bpk, rec2, rec3));

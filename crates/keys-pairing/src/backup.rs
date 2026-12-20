@@ -68,8 +68,10 @@ const CODE_CHECK_INFO: &[u8] = b"keys backup check v1";
 /// HPKE's export context for the payload key.
 const PAYLOAD_KEY_CONTEXT: &[u8] = b"keys backup payload key";
 /// The version of the fields the recovery key signs in a binding. Version 1
-/// named an X25519 backup key and isn't read.
-const BINDING_FIELDS_VERSION: u8 = 2;
+/// named an X25519 backup key; version 2 counted code links that signed no
+/// generation, so its generation doesn't rank beside this version's.
+/// Neither is read.
+const BINDING_FIELDS_VERSION: u8 = 3;
 
 /// Length of the random salt a code check is made under.
 pub const CODE_CHECK_SALT_BYTES: usize = 16;
@@ -699,8 +701,9 @@ mod tests {
     fn a_binding_is_its_fields_and_signature_exactly() {
         assert_eq!(BINDING_BYTES, 2 + 4 + 1216 + 32 + 7856);
         // Every field the recovery key signs is versioned, past the X25519
-        // binding of version 1.
-        assert_eq!(BINDING_FIELDS_VERSION, 2);
+        // binding of version 1 and the one of version 2, whose generation
+        // counted code links that signed none.
+        assert_eq!(BINDING_FIELDS_VERSION, 3);
     }
 
     #[test]

@@ -10,10 +10,10 @@
       link of its own.
    5. A device seals to a backup key. *)
 
-query r: spkey, w: spkey, s: bitstring, k: kempk, v: bitstring, g: gen;
-  event(Accepted(r, g0, w, s, k, v)) && event(Wrote(r, w, v)) ==> false;
-  event(Accepted(r, gnext(g0), w, s, k, v)) && event(Wrote(r, w, v)) ==> false;
-  event(Accepted(r, gnext(g0), w, s, k, v)) && event(Wrote(r, w, v)) && event(TwoLinks(r, w)) ==> false;
+query r: spkey, w: spkey, s: bitstring, k: kempk, v: bitstring, g: nat;
+  event(Accepted(r, 0, w, s, k, v)) && event(Wrote(r, w, v)) ==> false;
+  event(Accepted(r, 1, w, s, k, v)) && event(Wrote(r, w, v)) ==> false;
+  event(Accepted(r, 1, w, s, k, v)) && event(Wrote(r, w, v)) && event(TwoLinks(r, w)) ==> false;
   event(Accepted(r, g, w, s, k, v)) ==> event(Wrote(r, w, v)) || event(Leaked(r, w));
   event(SealedTo(r, k)) ==> false.
 
