@@ -112,7 +112,8 @@ pub enum BackupFfiError {
     NoReplacementToFollow,
     /// The recovery code replaced the account's keys at a backup generation
     /// no higher than that of the backup key this device holds: it was set
-    /// up again here, apart from the device that ran the replacement. It
+    /// up again here, apart from the device that ran the replacement, or it
+    /// already carried past a higher replacement of the same keys. It
     /// doesn't vouch for the new keys: ask for the recovery code and set it
     /// up again ([`set_up_backup_key_again`] over it).
     #[error(
@@ -503,7 +504,10 @@ impl FleetLostOrStolenPlan {
     /// The backup key carried past this plan's replacement of the account's
     /// keys, under the account's recovery key `account_recovery`: store it
     /// in place of `previous` with the new account keys. Without it, every
-    /// later backup is refused as not vouched for.
+    /// later backup is refused as not vouched for. A run planned again after
+    /// the backup key was set up again can be out of step with its own
+    /// replacement: store the new account keys all the same, then set the
+    /// backup key up again from the code.
     ///
     /// # Errors
     /// [`BackupFfiError::InvalidKeyLength`];
@@ -511,9 +515,9 @@ impl FleetLostOrStolenPlan {
     /// account's under `account_recovery`;
     /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
     /// authorised from the keys `previous` ends at;
-    /// [`BackupFfiError::BackupKeyOutOfStep`] if it is, but the recovery
-    /// code signed it at a generation no higher than `previous`'s (ask for
-    /// the code and set the backup key up again over `previous`);
+    /// [`BackupFfiError::BackupKeyOutOfStep`] if the recovery code signed it
+    /// at a generation `previous` has reached or passed (ask for the code
+    /// and set the backup key up again over `previous`);
     /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
     pub fn carry_backup_key(
         &self,
@@ -544,9 +548,9 @@ impl FleetSuccession {
     /// account's under `account_recovery`;
     /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
     /// authorised from the keys `previous` ends at;
-    /// [`BackupFfiError::BackupKeyOutOfStep`] if it is, but the recovery
-    /// code signed it at a generation no higher than `previous`'s (ask for
-    /// the code and set the backup key up again over `previous`);
+    /// [`BackupFfiError::BackupKeyOutOfStep`] if the recovery code signed it
+    /// at a generation `previous` has reached or passed (ask for the code
+    /// and set the backup key up again over `previous`);
     /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
     pub fn carry_backup_key(
         &self,

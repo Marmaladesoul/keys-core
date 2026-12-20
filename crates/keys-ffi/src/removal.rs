@@ -681,10 +681,10 @@ impl FleetSuccession {
     /// one; ignored without the code), which must vouch for `account`. Pass
     /// the one it holds before this run, and store the carried one only with
     /// the new account keys: a run planned again needs one that vouches for
-    /// `account` too, and signs the generation its first plan signed. A device whose backup key is
-    /// behind catches up as it carries it past the replacement; one whose
-    /// backup key is at or past that generation (set up again on it alone)
-    /// can't, is told so ([`crate::backup::BackupFfiError::BackupKeyOutOfStep`]),
+    /// `account` too, and signs the generation its first plan signed. A
+    /// device whose backup key is behind catches up as it carries it past
+    /// the replacement; one whose backup key is at or past that generation
+    /// (set up again on it alone) can't, is told so ([`crate::backup::BackupFfiError::BackupKeyOutOfStep`]),
     /// and sets it up again from the code.
     ///
     /// **This device re-keys only vaults it holds**, as for

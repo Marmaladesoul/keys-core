@@ -199,8 +199,10 @@ pub enum BackupKeyError {
     /// The recovery key replaced the account's keys from where this
     /// record's chain ends, but at a generation no higher than this
     /// record's: the backup key was set up again on this device apart from
-    /// the one the replacement was signed from. It can't carry past the
-    /// replacement; set it up again from the recovery code.
+    /// the one the replacement was signed from. Or it replaced them from an
+    /// earlier point of the chain, and carrying past it would lower the
+    /// generation: the record already carried past a higher one. Either
+    /// way, set the backup key up again from the recovery code.
     #[error(
         "the backup key is out of step with the replacement: set it up again from the recovery code"
     )]
@@ -460,12 +462,10 @@ impl BackupKeyRecord {
                 return Err(BackupKeyError::OutOfStep);
             }
             let carried = prefix.with_replacement(replacement, recovery)?;
+            // Only the recovery key's gets here lower: an identity-signed
+            // one never drops a link that raised the generation.
             if carried.chain(recovery)?.generation < generation {
-                return Err(if by_recovery {
-                    BackupKeyError::OutOfStep
-                } else {
-                    BackupKeyError::NotVouched
-                });
+                return Err(BackupKeyError::OutOfStep);
             }
             return Ok(carried);
         }

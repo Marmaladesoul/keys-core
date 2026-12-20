@@ -319,8 +319,8 @@ refute_re "bob: backup-key carried"
 run backup-write "$ROOM/bob" "$WORK/apart-stranded.keysbackup" --device-name bob \
     --vault "notes=$NOTES.kdbx:$NOTES.keyfile:$NOTES.password"
 expect "refused: backup backup-key-not-vouched"
-# Nor can he run Lost or Stolen with the code: the generation it would sign
-# comes from a backup key that may be behind the account's.
+# Nor can he run Lost or Stolen with the code: his backup key doesn't vouch
+# for the account's keys, so there is no generation to sign one past.
 run account-lost-or-stolen "$ROOM/bob" --recovery-code "$ROOM/recovery-code" \
     --keep alice --keep dave --rendezvous "$WORK/apart-refused"
 expect "bob: removal refused reason=removal-backup-key-not-vouched"

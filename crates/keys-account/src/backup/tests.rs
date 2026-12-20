@@ -1214,7 +1214,8 @@ fn frozen_vault() -> BackupVault {
 /// if the file format changed and paste the two values below. The payload
 /// and the record inside it went to version 3 (an SLH-DSA recovery
 /// signature), then 4 (the code's links sign their generation), within file
-/// format 2.
+/// format 2. It was written once more at those versions when the fields the
+/// recovery key signs in the binding went to version 3.
 #[test]
 #[ignore = "writes testdata; run only for a deliberate format change"]
 fn write_the_frozen_backup() {
