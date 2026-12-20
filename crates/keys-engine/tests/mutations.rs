@@ -427,6 +427,19 @@ fn parent_of(engine: &Engine, group: Uuid) -> Option<Uuid> {
     engine.group_parent_uuid(group).expect("parent")
 }
 
+/// Every entry whose `list_entries` row reads as recycled, sorted.
+fn listed_as_recycled(engine: &Engine) -> Vec<Uuid> {
+    let mut uuids: Vec<Uuid> = engine
+        .list_entries(None, Pagination::all())
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.is_recycled)
+        .map(|e| e.uuid)
+        .collect();
+    uuids.sort();
+    uuids
+}
+
 fn live_search(engine: &Engine, query: &str, bin: RecycleBinFilter) -> Vec<Uuid> {
     engine
         .search(query, SearchScope::AnyField, bin, Pagination::all())
@@ -531,6 +544,9 @@ fn discard_group_keeps_the_folder_structure_and_its_entries_read_as_recycled() {
         assert!(engine.entry(uuid).unwrap().unwrap().is_recycled);
     }
     assert!(!engine.entry(live).unwrap().unwrap().is_recycled);
+    let mut binned = vec![in_banking, in_cards];
+    binned.sort();
+    assert_eq!(listed_as_recycled(&engine), binned, "the list rows agree");
     assert_eq!(
         live_search(&engine, "zebra", RecycleBinFilter::ExcludeRecycled),
         vec![live]
@@ -663,6 +679,11 @@ fn a_designated_bin_counts_while_disabled() {
     assert_eq!(parent_of(&engine, folder.0), Some(bin.0));
     assert!(engine.entry(entry.0).unwrap().unwrap().is_recycled);
     assert_eq!(
+        listed_as_recycled(&engine),
+        vec![entry.0],
+        "the list row agrees"
+    );
+    assert_eq!(
         live_search(&engine, "quokka", RecycleBinFilter::ExcludeRecycled),
         Vec::<Uuid>::new()
     );
@@ -699,6 +720,11 @@ fn a_group_another_client_recycled_reads_as_recycled_after_ingest() {
         .expect("into a bin");
     let (engine, _dir) = engine_with(&kdbx);
     assert!(engine.entry(entry.0).unwrap().unwrap().is_recycled);
+    assert_eq!(
+        listed_as_recycled(&engine),
+        vec![entry.0],
+        "the list row agrees"
+    );
     assert_eq!(
         live_search(&engine, "wombat", RecycleBinFilter::ExcludeRecycled),
         Vec::<Uuid>::new()
