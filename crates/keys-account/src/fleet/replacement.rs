@@ -56,7 +56,6 @@
 //! form ([`SEALED_ACCOUNT_KEYS_BYTES`] long).
 
 use keys_pairing::backup::GENERATION_BYTES;
-use keys_pairing::fleet_key::SUCCESSOR_CHECK_BYTES;
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
 use keys_pairing::keys::{
     PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, SIGNATURE_BYTES,
@@ -70,12 +69,12 @@ use keys_pairing::{
 
 use super::SealError;
 use super::carried::device_ids_are_canonical;
-use super::record::{DeviceId, EPOCH_BYTES, LENGTH_BYTES, Reader, RecordError, push_field};
+use super::record::{DeviceId, LENGTH_BYTES, Reader, RecordError, push_field};
 use super::secrets::SealSecretsError;
-use super::successor::{FleetSuccessor, SuccessorSecrets};
+use super::successor::{FleetSuccessor, SUCCESSOR_BYTES, SuccessorSecrets};
 use crate::DeviceEnrolment;
 use crate::enrolment::ENROLMENT_BYTES;
-use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
+use crate::statement::DOC_ID_BYTES;
 
 /// The version of the fields a replacement's authority signs. Version 1
 /// named an X25519 encryption key, version 2 had the recovery key sign no
@@ -108,22 +107,22 @@ const REPLACEMENT_FIXED_BYTES: usize = PUBLIC_KEY_BYTES
     + AUTHORITY_BYTES
     + LONGEST_AUTHORISATION_BYTES
     + LENGTH_BYTES
-    + DOC_ID_BYTES
-    + EPOCH_BYTES
-    + SUCCESSOR_CHECK_BYTES
-    + SIGNATURE_BYTES;
+    + SUCCESSOR_BYTES;
 /// The most devices a replacement can name as remaining.
 pub const MAX_SURVIVORS: usize = 14;
-/// The longest replacement: the longest record there is, so what sets
-/// [`MAX_PAYLOAD_BYTES`].
+/// The longest replacement: one the recovery key signed, naming the most
+/// survivors.
 pub(crate) const MAX_REPLACEMENT_BYTES: usize =
     REPLACEMENT_FIXED_BYTES + MAX_SURVIVORS * PUBLIC_KEY_BYTES;
-const _: () = assert!(MAX_REPLACEMENT_BYTES <= MAX_PAYLOAD_BYTES);
 
 /// Labels the associated data, so it reads as nothing else.
 const BINDING_LABEL: &[u8] = b"keys sealed account keys binding";
 /// Length of the associated data.
 const BINDING_BYTES: usize = BINDING_LABEL.len() + DOC_ID_BYTES + 3 * PUBLIC_KEY_BYTES;
+
+/// A sealed account keys record's byte form: the new identity key, the
+/// member and the sealed keys.
+pub(super) const SEALED_KEYS_RECORD_BYTES: usize = 2 * PUBLIC_KEY_BYTES + SEALED_ACCOUNT_KEYS_BYTES;
 
 /// The account's replacement keys, sealed by the device that replaced them
 /// for one member.

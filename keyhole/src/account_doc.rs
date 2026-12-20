@@ -52,6 +52,8 @@ pub enum HeadsCase {
     Replayed,
     /// Alice's head names a copy larger than Bob will fetch.
     Oversize,
+    /// The entry under Alice's head key is one byte longer than a head.
+    Bulky,
     /// Alice's newer head names a copy no entry offers yet, so Bob's fetch
     /// of it fails; then she writes the copy. Bob must read her entries
     /// after the failed one, and read the same head again once the copy is
@@ -349,6 +351,13 @@ async fn play(case: HeadsCase, world: &World, accepted: &mut HashMap<Vec<u8>, u6
                     COPY_CAP_BYTES + 1,
                 )
                 .await?;
+            bob.wait_for_head(doc, &alice.author, &hash).await?;
+        }
+        HeadsCase::Bulky => {
+            // A genuine head and a byte more.
+            let mut bulky = old_head.clone();
+            bulky.push(0);
+            let hash = alice.write_head(doc, &bulky).await?;
             bob.wait_for_head(doc, &alice.author, &hash).await?;
         }
         HeadsCase::Unserved => unserved(world, accepted).await?,

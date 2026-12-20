@@ -31,13 +31,24 @@ pub const DOC_ID_BYTES: usize = 32;
 const SEQUENCE_BYTES: usize = 8;
 /// Everything in a statement but its payload: version, kind, signer,
 /// sequence, signature.
-const STATEMENT_OVERHEAD_BYTES: usize = 2 + PUBLIC_KEY_BYTES + SEQUENCE_BYTES + SIGNATURE_BYTES;
-/// The longest payload a statement carries: the longest record's byte form
-/// (an account replacement naming the most survivors), computed from each
-/// record's layout ([`crate::fleet::LONGEST_RECORD_BYTES`]), never chosen.
+pub(crate) const STATEMENT_OVERHEAD_BYTES: usize =
+    2 + PUBLIC_KEY_BYTES + SEQUENCE_BYTES + SIGNATURE_BYTES;
+/// The longest payload any statement carries: the longest of each kind's
+/// ([`StatementKind::max_payload_bytes`]), computed, never chosen.
 /// Statements are records; anything bigger is content, which a statement
 /// names by hash.
-pub const MAX_PAYLOAD_BYTES: usize = crate::fleet::LONGEST_RECORD_BYTES;
+pub const MAX_PAYLOAD_BYTES: usize = {
+    let mut longest = StatementKind::VaultHead.max_payload_bytes();
+    let mut i = 0;
+    while i < FleetKind::ALL.len() {
+        let bytes = StatementKind::Fleet(FleetKind::ALL[i]).max_payload_bytes();
+        if bytes > longest {
+            longest = bytes;
+        }
+        i += 1;
+    }
+    longest
+};
 /// The longest statement: what a reader may fetch before checking it.
 pub const MAX_STATEMENT_BYTES: usize = STATEMENT_OVERHEAD_BYTES + MAX_PAYLOAD_BYTES;
 /// The longest entry key a statement may be placed under.
@@ -183,6 +194,16 @@ impl StatementKind {
         None
     }
 
+    /// The longest payload a statement of this kind carries, from its
+    /// record's layout: one longer is neither signed nor read.
+    #[must_use]
+    pub const fn max_payload_bytes(self) -> usize {
+        match self {
+            Self::VaultHead => crate::vault_head::VAULT_HEAD_PAYLOAD_BYTES,
+            Self::Fleet(kind) => crate::fleet::record::max_record_bytes(kind),
+        }
+    }
+
     const fn signed_as(self) -> DeviceStatement {
         match self {
             Self::VaultHead => DeviceStatement::VaultHead,
@@ -212,7 +233,8 @@ pub enum StatementError {
     /// forged, damaged, or moved from another document or entry key.
     #[error("the statement isn't signed by its device for this place")]
     NotSigned,
-    /// The payload or entry key is longer than a statement allows; nothing
+    /// The payload is longer than its kind allows, or the entry key than any
+    /// statement does; nothing
     /// is signed.
     #[error("the statement is too large")]
     TooLarge,
@@ -242,7 +264,7 @@ impl Statement {
         place: Placement<'_>,
         payload: &[u8],
     ) -> Result<Vec<u8>, StatementError> {
-        if payload.len() > MAX_PAYLOAD_BYTES || place.entry_key.len() > MAX_ENTRY_KEY_BYTES {
+        if payload.len() > kind.max_payload_bytes() || place.entry_key.len() > MAX_ENTRY_KEY_BYTES {
             return Err(StatementError::TooLarge);
         }
         Ok(Self::sign_within_limits(
@@ -259,7 +281,7 @@ impl Statement {
         place: Placement<'_>,
         payload: &[u8],
     ) -> Vec<u8> {
-        debug_assert!(payload.len() <= MAX_PAYLOAD_BYTES);
+        debug_assert!(payload.len() <= kind.max_payload_bytes());
         debug_assert!(place.entry_key.len() <= MAX_ENTRY_KEY_BYTES);
         let signer = keys.signing_public_key();
         let signature = with_signed_fields(kind, &signer, sequence, place, payload, |fields| {
@@ -302,7 +324,8 @@ impl Statement {
         let (payload, &signature) = rest
             .split_last_chunk::<SIGNATURE_BYTES>()
             .ok_or(StatementError::Malformed)?;
-        if !ed25519_public_key_is_usable(&signer) {
+        // Before the signature is checked, which hashes the payload.
+        if payload.len() > kind.max_payload_bytes() || !ed25519_public_key_is_usable(&signer) {
             return Err(StatementError::Malformed);
         }
         let sequence = u64::from_be_bytes(sequence);
@@ -540,12 +563,10 @@ mod tests {
                 payload,
             )
         };
-        let longest = sign(&[0; MAX_PAYLOAD_BYTES], &[0; MAX_ENTRY_KEY_BYTES]).expect("fits");
-        assert_eq!(longest.len(), MAX_STATEMENT_BYTES);
-        assert_eq!(
-            sign(&[0; MAX_PAYLOAD_BYTES + 1], KEY),
-            Err(StatementError::TooLarge)
-        );
+        let most = StatementKind::VaultHead.max_payload_bytes();
+        let longest = sign(&vec![0; most], &[0; MAX_ENTRY_KEY_BYTES]).expect("fits");
+        assert_eq!(longest.len(), STATEMENT_OVERHEAD_BYTES + most);
+        assert_eq!(sign(&vec![0; most + 1], KEY), Err(StatementError::TooLarge));
         assert_eq!(
             sign(b"", &[0; MAX_ENTRY_KEY_BYTES + 1]),
             Err(StatementError::TooLarge)

@@ -15,8 +15,7 @@
 
 use std::sync::OnceLock;
 
-use keys_account::statement::MAX_STATEMENT_BYTES;
-use keys_account::vault_head::VAULT_HEAD_KEY;
+use keys_account::vault_head::{VAULT_HEAD_BYTES, VAULT_HEAD_KEY};
 use keys_account::{
     DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, accept_vault_head, head_to_fetch,
     sign_vault_head,
@@ -157,7 +156,7 @@ fuzz_target!(|data: &[u8]| {
                     "a stranger's entry would be fetched"
                 );
                 assert!(
-                    size <= MAX_STATEMENT_BYTES as u64,
+                    size <= VAULT_HEAD_BYTES as u64,
                     "an oversize head would be fetched"
                 );
                 let bound = if author == fixture.authors[0] {

@@ -29,7 +29,7 @@ use keys_pairing::keys::PUBLIC_KEY_BYTES;
 
 use crate::enrolment::{DeviceEnrolment, EnrolmentError};
 use crate::statement::{
-    DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, StatementError, StatementKind,
+    DOC_ID_BYTES, Placement, STATEMENT_OVERHEAD_BYTES, Statement, StatementError, StatementKind,
 };
 
 /// The entry key every device writes its head record under.
@@ -41,7 +41,9 @@ pub const CONTENT_HASH_BYTES: usize = 32;
 /// Length of a copy's size on the wire.
 const SIZE_BYTES: usize = 8;
 /// A head's payload: the copy's content hash and its size, big-endian.
-const VAULT_HEAD_PAYLOAD_BYTES: usize = CONTENT_HASH_BYTES + SIZE_BYTES;
+pub(crate) const VAULT_HEAD_PAYLOAD_BYTES: usize = CONTENT_HASH_BYTES + SIZE_BYTES;
+/// A head statement's length: what a reader may fetch before checking one.
+pub const VAULT_HEAD_BYTES: usize = STATEMENT_OVERHEAD_BYTES + VAULT_HEAD_PAYLOAD_BYTES;
 
 /// What a head says about a device's copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +184,7 @@ pub fn head_to_fetch(
     let device = roster
         .device_by_author(author)
         .ok_or(HeadIgnored::UnboundAuthor)?;
-    if size_bytes > MAX_STATEMENT_BYTES as u64 {
+    if size_bytes > VAULT_HEAD_BYTES as u64 {
         return Err(HeadIgnored::TooLarge);
     }
     Ok(device.device_id())
@@ -290,8 +292,6 @@ fn head_place(doc_id: &[u8; DOC_ID_BYTES]) -> Placement<'_> {
     }
 }
 
-// A head always fits in a statement.
-const _: () = assert!(VAULT_HEAD_PAYLOAD_BYTES <= crate::statement::MAX_PAYLOAD_BYTES);
 const _: () = assert!(VAULT_HEAD_KEY.len() <= crate::statement::MAX_ENTRY_KEY_BYTES);
 
 #[cfg(test)]
@@ -444,34 +444,23 @@ mod tests {
     #[test]
     fn only_a_bound_author_s_head_sized_head_entry_is_fetched() {
         let (_, a, _, roster) = account();
+        // A real head's size, and the most that is fetched.
+        let size = a.head(1, HEAD).len() as u64;
+        assert_eq!(size, VAULT_HEAD_BYTES as u64);
         assert_eq!(
-            head_to_fetch(&roster, &a.author(), VAULT_HEAD_KEY, 200),
+            head_to_fetch(&roster, &a.author(), VAULT_HEAD_KEY, size),
             Ok(a.keys.public_keys().signing)
         );
         assert_eq!(
-            head_to_fetch(&roster, &a.author(), VAULT_COPY_KEY, 200),
+            head_to_fetch(&roster, &a.author(), VAULT_COPY_KEY, size),
             Err(HeadIgnored::NotAHead)
         );
         assert_eq!(
-            head_to_fetch(&roster, &usable_ed25519(), VAULT_HEAD_KEY, 200),
+            head_to_fetch(&roster, &usable_ed25519(), VAULT_HEAD_KEY, size),
             Err(HeadIgnored::UnboundAuthor)
         );
         assert_eq!(
-            head_to_fetch(
-                &roster,
-                &a.author(),
-                VAULT_HEAD_KEY,
-                MAX_STATEMENT_BYTES as u64
-            ),
-            Ok(a.keys.public_keys().signing)
-        );
-        assert_eq!(
-            head_to_fetch(
-                &roster,
-                &a.author(),
-                VAULT_HEAD_KEY,
-                MAX_STATEMENT_BYTES as u64 + 1
-            ),
+            head_to_fetch(&roster, &a.author(), VAULT_HEAD_KEY, size + 1),
             Err(HeadIgnored::TooLarge)
         );
     }
@@ -573,28 +562,37 @@ mod tests {
         );
     }
 
-    /// A head-kind statement whose payload isn't a head's shape is refused.
+    /// A head-kind statement whose payload is shorter than a head's is
+    /// refused. A longer one is never signed, nor read whoever signed it.
     #[test]
     fn a_head_statement_of_the_wrong_shape_is_refused() {
         let (_, a, _, roster) = account();
-        for payload in [
-            &[][..],
-            &[0; VAULT_HEAD_PAYLOAD_BYTES - 1],
-            &[0; VAULT_HEAD_PAYLOAD_BYTES + 1],
-        ] {
-            let bytes = Statement::sign(
+        let sign = |payload: &[u8]| {
+            Statement::sign(
                 a.keys.sync_keys(),
                 StatementKind::VaultHead,
                 1,
                 head_place(&DOC),
                 payload,
             )
-            .expect("signs");
+        };
+        for payload in [&[][..], &[0; VAULT_HEAD_PAYLOAD_BYTES - 1]] {
+            let bytes = sign(payload).expect("signs");
             assert_eq!(
                 accept_vault_head(&roster, &DOC, &a.author(), &bytes, None, CAP),
                 Err(HeadRefused::NotAHead)
             );
         }
+        assert_eq!(
+            sign(&[0; VAULT_HEAD_PAYLOAD_BYTES + 1]),
+            Err(StatementError::TooLarge)
+        );
+        let mut longer = a.head(1, HEAD);
+        longer.push(0);
+        assert_eq!(
+            accept_vault_head(&roster, &DOC, &a.author(), &longer, None, CAP),
+            Err(HeadRefused::Statement(StatementError::Malformed))
+        );
     }
 
     /// The known-answer device (signing seed `0x44`s), document id `0xd0`s,

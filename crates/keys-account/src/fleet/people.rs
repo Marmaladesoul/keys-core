@@ -36,7 +36,7 @@
 //! ([`keys_pairing::invite`]). A received invite's name and identity key
 //! were chosen by whoever made it: show them as a claim.
 
-use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
+use keys_pairing::address::{MAX_DISPLAY_NAME_BYTES, MAX_RELAY_URL_BYTES};
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
 use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
@@ -45,7 +45,7 @@ use keys_pairing::{
     sanitize_display_name,
 };
 
-use super::record::{DeviceId, Reader, RecordError, display_name, push_field};
+use super::record::{DeviceId, LENGTH_BYTES, Reader, RecordError, display_name, push_field};
 
 /// Length of a Person's id.
 pub const PERSON_ID_BYTES: usize = 16;
@@ -63,13 +63,31 @@ const TIME_BYTES: usize = 8;
 const OPENED: u8 = 1;
 /// A pin's byte form: the Person, the pinned keys, the verifier, when, and
 /// the account's signature.
-const PIN_BYTES: usize = PERSON_ID_BYTES
+pub(super) const PIN_BYTES: usize = PERSON_ID_BYTES
     + 2 * PUBLIC_KEY_BYTES
     + KEM_PUBLIC_BYTES
     + PUBLIC_KEY_BYTES
     + TIME_BYTES
     + SIGNATURE_BYTES;
-const _: () = assert!(PIN_BYTES <= crate::statement::MAX_PAYLOAD_BYTES);
+/// A retirement's byte form: the Person and the account's signature.
+pub(super) const RETIRED_BYTES: usize = PERSON_ID_BYTES + SIGNATURE_BYTES;
+/// The longest name record: the Person and the longest name.
+pub(super) const MAX_PERSON_NAME_BYTES: usize =
+    PERSON_ID_BYTES + LENGTH_BYTES + MAX_DISPLAY_NAME_BYTES;
+/// The longest invite in a record: the inviter, the endpoint, the invite's
+/// id and expiry, and the longest relay URL and name.
+const MAX_INVITE_BYTES: usize = 2 * PUBLIC_KEY_BYTES
+    + INVITE_ID_BYTES
+    + TIME_BYTES
+    + 2 * LENGTH_BYTES
+    + MAX_RELAY_URL_BYTES
+    + MAX_DISPLAY_NAME_BYTES;
+/// The longest issued invite: the Person, the flags, its opener and the
+/// invite.
+pub(super) const MAX_ISSUED_INVITE_BYTES: usize =
+    PERSON_ID_BYTES + 1 + PUBLIC_KEY_BYTES + MAX_INVITE_BYTES;
+/// The longest received invite: the Person, the knock and the invite.
+pub(super) const MAX_RECEIVED_INVITE_BYTES: usize = PERSON_ID_BYTES + 1 + MAX_INVITE_BYTES;
 
 /// The account public keys a verification pinned for a Person.
 #[derive(Debug, Clone, PartialEq, Eq)]

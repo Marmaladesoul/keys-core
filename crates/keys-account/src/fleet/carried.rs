@@ -44,7 +44,7 @@ use keys_pairing::{AccountKeys, SignedStatement};
 
 use super::record::{DeviceId, EPOCH_BYTES, Reader, RecordError, VaultId};
 use super::secrets::EpochBinding;
-use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
+use crate::statement::DOC_ID_BYTES;
 
 /// The version of the fields the account identity key signs.
 const CARRIED_FIELDS_VERSION: u8 = 1;
@@ -244,4 +244,3 @@ fn device_ids_are_usable(ids: &[DeviceId]) -> bool {
 }
 
 const _: () = assert!(MAX_CARRIED_MEMBERS <= u8::MAX as usize);
-const _: () = assert!(MAX_CARRIED_BYTES <= MAX_PAYLOAD_BYTES);

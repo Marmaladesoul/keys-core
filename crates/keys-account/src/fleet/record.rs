@@ -24,8 +24,7 @@
 //! left over. So two readers given the same bytes read the same record, and
 //! a writer can't make one record that readers read two ways.
 
-use keys_pairing::address::{MAX_DISPLAY_NAME_BYTES, MAX_RELAY_URL_BYTES};
-use keys_pairing::invite::INVITE_ID_BYTES;
+use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::vault_seal::{
     EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_PROOF_BYTES, VaultMove,
@@ -34,17 +33,15 @@ use keys_pairing::vault_seal::{
 use keys_pairing::{AccountKeys, SignedStatement, sanitize_display_name};
 
 use crate::enrolment::{DeviceEnrolment, ENROLMENT_BYTES, EnrolmentError};
-use crate::statement::{DOC_ID_BYTES, FleetKind, MAX_PAYLOAD_BYTES, StatementKind};
+use crate::statement::{DOC_ID_BYTES, FleetKind, StatementKind};
 use crate::vault_head::CONTENT_HASH_BYTES;
 
-use super::carried::CarriedMembers;
-use super::intent::SwitchIntent;
-use super::people::{
-    IssuedInvite, PERSON_ID_BYTES, PersonName, PersonPin, PersonRetired, ReceivedInvite,
-};
-use super::replacement::{AccountReplacement, SealedAccountKeys};
-use super::secrets::VaultSecrets;
-use super::successor::{FleetSuccessor, SuccessorSecrets};
+use super::carried::{self, CarriedMembers};
+use super::intent::{self, SwitchIntent};
+use super::people::{self, IssuedInvite, PersonName, PersonPin, PersonRetired, ReceivedInvite};
+use super::replacement::{self, AccountReplacement, SealedAccountKeys};
+use super::secrets::{self, VaultSecrets};
+use super::successor::{self, FleetSuccessor, SuccessorSecrets};
 
 /// A device's id in the account: its signing public key.
 pub type DeviceId = [u8; PUBLIC_KEY_BYTES];
@@ -55,8 +52,7 @@ pub type VaultId = [u8; VAULT_ID_BYTES];
 /// A head's hash ([`crate::vault_head`]).
 pub type HeadHash = [u8; CONTENT_HASH_BYTES];
 
-/// The most peers a holding statement lists: as many as fit in a statement
-/// beside the rest of the holding.
+/// The most peers a holding lists.
 pub const MAX_PEER_HEADS: usize = 14;
 /// The longest platform identifier.
 pub const MAX_PLATFORM_BYTES: usize = 16;
@@ -75,41 +71,63 @@ const RELEASED: u8 = 4;
 /// A variable field's length prefix.
 pub(crate) const LENGTH_BYTES: usize = 2;
 pub(super) const EPOCH_BYTES: usize = 8;
+/// Length of a time on the wire: Unix microseconds, a `u64`.
+const TIME_BYTES: usize = 8;
 const COLOUR_BYTES: usize = 3;
 
-// Every record's longest byte form fits in a statement.
-const _: () = assert!(
-    VAULT_ID_BYTES + COLOUR_BYTES + 2 * LENGTH_BYTES + MAX_ICON_BYTES + MAX_DISPLAY_NAME_BYTES
-        <= MAX_PAYLOAD_BYTES
-);
-const _: () = assert!(
-    VAULT_ID_BYTES
-        + EPOCH_BYTES
-        + DOC_ID_BYTES
-        + 1
-        + CONTENT_HASH_BYTES
-        + 1
-        + MAX_PEER_HEADS * (PUBLIC_KEY_BYTES + CONTENT_HASH_BYTES)
-        <= MAX_PAYLOAD_BYTES
-);
-const _: () = assert!(
-    2 * LENGTH_BYTES + MAX_SETTING_NAME_BYTES + MAX_SETTING_VALUE_BYTES <= MAX_PAYLOAD_BYTES
-);
-const _: () = assert!(ENROLMENT_BYTES <= MAX_PAYLOAD_BYTES);
-// The longest People record: a received or issued invite with the longest
-// relay URL and name (and an issued one's opener).
-const _: () = assert!(
-    PERSON_ID_BYTES
-        + 1
-        + 2 * PUBLIC_KEY_BYTES
-        + INVITE_ID_BYTES
-        + EPOCH_BYTES
-        + PUBLIC_KEY_BYTES
-        + 2 * LENGTH_BYTES
-        + MAX_RELAY_URL_BYTES
-        + MAX_DISPLAY_NAME_BYTES
-        <= MAX_PAYLOAD_BYTES
-);
+/// The longest byte form of a record of `kind`, from its layout. What a
+/// statement of that kind may carry
+/// ([`StatementKind::max_payload_bytes`]).
+pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
+    match kind {
+        FleetKind::Enrolment => ENROLMENT_BYTES,
+        FleetKind::Tombstone => PUBLIC_KEY_BYTES + SIGNATURE_BYTES,
+        // One that moved from an earlier epoch, with its proof.
+        FleetKind::VaultEpoch => {
+            VAULT_ID_BYTES
+                + DOC_ID_BYTES
+                + EPOCH_BYTES
+                + KEYFILE_COMMITMENT_BYTES
+                + 1
+                + DOC_ID_BYTES
+                + MOVE_PROOF_BYTES
+                + SIGNATURE_BYTES
+        }
+        FleetKind::DeviceInfo => 2 * TIME_BYTES + LENGTH_BYTES + MAX_PLATFORM_BYTES,
+        FleetKind::DeviceName => PUBLIC_KEY_BYTES + LENGTH_BYTES + MAX_DISPLAY_NAME_BYTES,
+        FleetKind::VaultLook => {
+            VAULT_ID_BYTES
+                + COLOUR_BYTES
+                + 2 * LENGTH_BYTES
+                + MAX_ICON_BYTES
+                + MAX_DISPLAY_NAME_BYTES
+        }
+        // One holding its own copy and knowing the most peers' heads.
+        FleetKind::Holding => {
+            VAULT_ID_BYTES
+                + EPOCH_BYTES
+                + DOC_ID_BYTES
+                + 1
+                + CONTENT_HASH_BYTES
+                + 1
+                + MAX_PEER_HEADS * (PUBLIC_KEY_BYTES + CONTENT_HASH_BYTES)
+        }
+        FleetKind::Setting => 2 * LENGTH_BYTES + MAX_SETTING_NAME_BYTES + MAX_SETTING_VALUE_BYTES,
+        FleetKind::PersonPin => people::PIN_BYTES,
+        FleetKind::PersonRetired => people::RETIRED_BYTES,
+        FleetKind::PersonName => people::MAX_PERSON_NAME_BYTES,
+        FleetKind::IssuedInvite => people::MAX_ISSUED_INVITE_BYTES,
+        FleetKind::ReceivedInvite => people::MAX_RECEIVED_INVITE_BYTES,
+        FleetKind::VaultSecrets => secrets::MAX_SECRETS_BYTES,
+        FleetKind::FleetSuccessor => successor::SUCCESSOR_BYTES,
+        FleetKind::SuccessorSecrets => successor::MAX_SUCCESSOR_SECRETS_BYTES,
+        FleetKind::CarriedMembers => carried::MAX_CARRIED_BYTES,
+        FleetKind::SealedAccountKeys => replacement::SEALED_KEYS_RECORD_BYTES,
+        FleetKind::AccountReplacement => replacement::MAX_REPLACEMENT_BYTES,
+        FleetKind::SwitchIntent => intent::SWITCH_INTENT_BYTES,
+    }
+}
+
 const _: () = assert!(MAX_PEER_HEADS <= u8::MAX as usize);
 
 /// Why a record was refused, or couldn't be made.
@@ -840,7 +858,7 @@ impl FleetRecord {
             Self::AccountReplacement(replacement) => replacement.encode(&mut out)?,
             Self::SwitchIntent(intent) => intent.encode(&mut out),
         }
-        debug_assert!(out.len() <= MAX_PAYLOAD_BYTES);
+        debug_assert!(out.len() <= max_record_bytes(self.kind()));
         Ok(out)
     }
 
