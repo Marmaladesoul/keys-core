@@ -1152,12 +1152,15 @@ type Script = Box<dyn Fn(&[u8]) -> Result<IngestOutcome, IngestError> + Send + S
 pub type Adoption = (DeviceId, Vec<u8>, keys_sync::KdfCostId, PathBuf);
 
 /// An unlocked vault. A merge adopts the peer's copy as the vault file and
-/// reports it, as a real engine's save would; a script can answer instead.
+/// reports it, as a real engine's save would, unless the vault has been at
+/// that copy before, which changes nothing; a script can answer instead.
 pub struct FakeEngine {
     vault: VaultId,
     files: Arc<FakeFiles>,
     tap: Mutex<Option<PersistenceTap>>,
     script: Mutex<Option<Script>>,
+    /// Every copy it has vouched for, so a peer offering one back is behind.
+    vouched: Mutex<BTreeSet<ContentHash>>,
     pub hang_ingest: AtomicBool,
     /// Taking its tap waits while set.
     pub hang_subscribe: AtomicBool,
@@ -1184,6 +1187,7 @@ impl FakeEngine {
             files: Arc::clone(files),
             tap: Mutex::new(None),
             script: Mutex::new(None),
+            vouched: Mutex::default(),
             hang_ingest: AtomicBool::new(false),
             hang_subscribe: AtomicBool::new(false),
             subscribe_calls: AtomicUsize::new(0),
@@ -1207,6 +1211,7 @@ impl FakeEngine {
     }
 
     fn report(&self, bytes: &[u8]) {
+        lock(&self.vouched).insert(ContentHash::of(bytes));
         if let Some(tap) = lock(&self.tap).as_ref() {
             tap.vouched(Vouched {
                 hash: ContentHash::of(bytes),
@@ -1257,7 +1262,11 @@ impl VaultEngine for FakeEngine {
         }
         let outcome = if let Some(script) = lock(&self.script).as_ref() {
             script(&bytes)
-        } else if self.files.get(&self.vault).as_deref() == Some(bytes.as_slice()) {
+        } else if self.files.get(&self.vault).as_deref() == Some(bytes.as_slice())
+            || lock(&self.vouched).contains(&ContentHash::of(&bytes))
+        {
+            // A real merge of a copy this vault has already moved on from
+            // changes nothing: taking it as the file would undo later saves.
             Ok(IngestOutcome::NoChange)
         } else {
             self.save(&bytes);

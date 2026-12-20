@@ -22,9 +22,9 @@ use keys_account::fleet::{
 };
 use keys_sync::{
     AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexOutcome, IndexVault,
-    IndexVaultError, IndexedVault, LostOrStolen, PublishStatus, RekeyRefused, RekeyedVault,
-    RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, Tunables, VaultId,
-    VaultSyncWanted, VerbError,
+    IndexVaultError, IndexedVault, IngestOutcome, LostOrStolen, PublishStatus, RekeyRefused,
+    RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport,
+    Tunables, VaultId, VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -361,7 +361,8 @@ async fn an_unfinished_removal_lets_go_of_its_rekeyed_document_when_the_account_
 
 /// An edit saved while a removal is under way, held back as the account
 /// moves, is published as soon as the removal is refused: not on the next
-/// safety tick.
+/// safety tick. Nor does it wait, or get lost, when the other device offers
+/// back an older copy of this one's meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_edit_held_back_by_a_refused_removal_is_published_at_once() {
     let net = FakeNet::default();
@@ -373,6 +374,15 @@ async fn an_edit_held_back_by_a_refused_removal_is_published_at_once() {
     let v = vault("v");
     let (doc, fleet_vault) = indexed_on_both(&p, &v).await;
     let engine_a = p.a.unlock(&v).await;
+    // b takes nothing from a: it offers its own file, then what the test has
+    // it save.
+    let engine_b = p.b.unlock(&v).await;
+    engine_b.script(|_| Ok(IngestOutcome::NoChange));
+    // a has moved on from `earlier`, so b offering it is b being behind.
+    for copy in [b"earlier".as_slice(), b"later"] {
+        engine_a.save(copy);
+        p.a.offers(doc, copy).await;
+    }
 
     p.a.faults().hang_pairing.store(true, Ordering::SeqCst);
     let (refused, ()) = tokio::join!(
@@ -391,6 +401,14 @@ async fn an_edit_held_back_by_a_refused_removal_is_published_at_once() {
             })
             .await;
             engine_a.save(b"saved while removing");
+            engine_b.save(b"earlier");
+            p.b.offers(doc, b"earlier").await;
+            until("a to merge b's older copy", || {
+                lock(&engine_a.ingested)
+                    .iter()
+                    .any(|(_, copy)| copy == b"earlier")
+            })
+            .await;
             tokio::time::sleep(SETTLE).await;
             assert!(!net.offers(doc, p.da.author, b"saved while removing"));
             p.a.faults().hang_pairing.store(false, Ordering::SeqCst);
