@@ -1202,6 +1202,10 @@ enum Command {
         device_name: String,
         #[arg(long = "vault")]
         vaults: Vec<backup::VaultArg>,
+        /// Walk the code's first link again under a backup key set up again
+        /// over it, repeating no identity key.
+        #[arg(long)]
+        after_set_up_again: bool,
     },
     /// Open the backup `file` with the recovery code typed into `code_file`
     /// and write its vaults (each `.kdbx`, `.keyfile` and `.password`) and
@@ -1844,7 +1848,17 @@ async fn main() -> Result<()> {
             out,
             device_name,
             vaults,
-        } => return backup::replay_chain(dir, code_file, out, device_name, vaults),
+            after_set_up_again,
+        } => {
+            return backup::replay_chain(
+                dir,
+                code_file,
+                out,
+                device_name,
+                vaults,
+                *after_set_up_again,
+            );
+        }
         Command::BackupRestore {
             file,
             code_file,

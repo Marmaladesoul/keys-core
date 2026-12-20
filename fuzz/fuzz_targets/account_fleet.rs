@@ -36,11 +36,12 @@
 use std::sync::OnceLock;
 
 use keys_account::fleet::{
-    AccountAnchor, AccountReplacement, CarriedMembers, CopyState, DeviceInfo, DeviceName,
-    EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetSuccessor, Holding, InviteKnock,
-    IssuedInvite, LastCopy, PersonId, PersonName, PersonPin, PersonRetired, PersonState,
-    ReceivedInvite, ReplacementAuthority, ReplacementSigner, SealedAccountKeys, Setting,
-    SuccessorSecrets, SwitchIntent, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
+    AccountAnchor, AccountReplacement, CarriedMembers, CodeAuthority, CopyState, DeviceInfo,
+    DeviceName, EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetSuccessor, Holding,
+    InviteKnock, IssuedInvite, LastCopy, PersonId, PersonName, PersonPin, PersonRetired,
+    PersonState, ReceivedInvite, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,
+    Setting, SuccessorSecrets, SwitchIntent, Tombstone, VaultEpoch, VaultSecrets, read_fleet,
+    seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_account::{DeviceEnrolment, EnrolmentRequest};
@@ -61,6 +62,9 @@ const REPLACED_TICKET: &[u8] = b"docaaaaticketforthereplaceddocument";
 const OLD_KEY_DOC: [u8; 32] = [0xf4; 32];
 /// Lost or Stolen's fleet epoch: above the plain successor's.
 const REPLACED_EPOCH: u64 = 2;
+/// The backup generation the recovery code signs into its replacement: the
+/// one after a first set-up's.
+const CODE_GENERATION: u32 = 1;
 const VAULT: [u8; 16] = [0x7a; 16];
 /// The vault's epoch, and the document it syncs through then.
 const VAULT_EPOCH: u64 = 4;
@@ -391,7 +395,10 @@ fn fixture() -> &'static Fixture {
         };
         let replaced_key = FleetKey::generate().expect("scripted random");
         let (replacement, new_keys) = replace(
-            ReplacementSigner::Recovery(&recovery),
+            ReplacementSigner::Recovery(CodeAuthority {
+                secret: &recovery,
+                generation: CODE_GENERATION,
+            }),
             REPLACED_DOC,
             &replaced_key,
         );

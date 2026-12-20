@@ -3,6 +3,7 @@
 //! old identity key included.
 
 use super::*;
+use crate::test_support::{FIRST_CODE_GENERATION, code, code_signs};
 use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
 use keys_pairing::{AccountPublicKeys, DevicePublicKeys};
 
@@ -29,7 +30,7 @@ impl World {
     fn new_account<'a>(&'a self, keys: &'a AccountKeys) -> NewAccount<'a> {
         NewAccount {
             keys,
-            recovery: Some(&self.recovery),
+            recovery: Some(code(&self.recovery, FIRST_CODE_GENERATION)),
         }
     }
 
@@ -57,7 +58,7 @@ impl World {
             &self.remover(),
             &NewAccount {
                 keys: replaced,
-                recovery,
+                recovery: recovery.map(|secret| code(secret, FIRST_CODE_GENERATION)),
             },
             &[self.bob.id()],
             &self.new_fleet(),
@@ -402,7 +403,7 @@ fn a_replacement_the_recovery_key_didnt_sign_is_refused() {
     let (stranger, stranger_recovery) = AccountKeys::generate().expect("rng");
     let forged_keys = stranger.replaced().expect("rng");
     let forged = AccountReplacement::sign(
-        ReplacementSigner::Recovery(&stranger_recovery),
+        code_signs(&stranger_recovery, FIRST_CODE_GENERATION),
         &w.identity(),
         &stranger_recovery.public_key(),
         &forged_keys,
@@ -443,6 +444,29 @@ fn lost_or_stolen_stopped_part_way_runs_again() {
     old.extend(plan.old_doc[..written].iter().map(|r| w.old(&w.alice, r)));
     let again = w.plan_lost(&old, &replaced).expect("plans again");
     assert_eq!(again.epoch, plan.epoch);
+    assert!(again.replacement.is_same_as(&plan.replacement));
+    // The device may have carried its backup key record past its own
+    // replacement since, so it gives a generation one higher: the run
+    // planned again signs the one its first plan signed, and the old
+    // document keeps one replacement.
+    let carried = plan_lost_or_stolen(
+        &w.read_old(&old).view,
+        0,
+        &w.remover(),
+        &NewAccount {
+            keys: &replaced,
+            recovery: Some(code(&w.recovery, FIRST_CODE_GENERATION + 1)),
+        },
+        &[w.bob.id()],
+        &w.new_fleet(),
+        &[w.rekeyed_shared(), w.rekeyed_mine()],
+        &[],
+        ReadCompleteness::Whole,
+        write_document,
+    )
+    .expect("plans again");
+    assert_eq!(plan.replacement.generation(), Some(FIRST_CODE_GENERATION));
+    assert!(carried.replacement.is_same_as(&plan.replacement));
 
     // Another replacement from here has moved the account on.
     let other = w.account.replaced().expect("rng");
@@ -497,7 +521,7 @@ fn lost_or_stolen_refuses_what_it_cant_stand_behind() {
     let (stranger, stranger_recovery) = AccountKeys::generate().expect("rng");
     let wrong_code = NewAccount {
         keys: &replaced,
-        recovery: Some(&stranger_recovery),
+        recovery: Some(code(&stranger_recovery, FIRST_CODE_GENERATION)),
     };
     assert_eq!(
         plan(&wrong_code, &[w.bob.id()], &both),
@@ -557,7 +581,7 @@ fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
     let replaced = w.account.replaced().expect("rng");
     let sign = |remover: &DeviceEnrolment, survivors: Vec<DeviceId>| {
         AccountReplacement::sign(
-            ReplacementSigner::Recovery(&w.recovery),
+            code_signs(&w.recovery, FIRST_CODE_GENERATION),
             &w.identity(),
             &w.account.recovery_public_key(),
             &replaced,
@@ -615,7 +639,7 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
     let replaced = w.account.replaced().expect("rng");
     let sign = |survivors: usize| {
         AccountReplacement::sign(
-            ReplacementSigner::Recovery(&w.recovery),
+            code_signs(&w.recovery, FIRST_CODE_GENERATION),
             &w.identity(),
             &w.account.recovery_public_key(),
             &replaced,
@@ -646,7 +670,7 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
         + KEM_PUBLIC_BYTES
         + crate::enrolment::ENROLMENT_BYTES
         + 1
-        + keys_pairing::keys::RECOVERY_SIGNATURE_BYTES;
+        + super::replacement::RECOVERY_AUTHORISATION_BYTES;
     let length = u16::from_be_bytes([bytes[survivors_at], bytes[survivors_at + 1]]);
     assert_eq!(usize::from(length), MAX_SURVIVORS * 32);
     let list = survivors_at + 2..survivors_at + 2 + usize::from(length);
@@ -865,7 +889,7 @@ fn a_vault_the_old_key_put_at_the_highest_epoch_is_written_off_not_rekeyed() {
                 &w.remover(),
                 &NewAccount {
                     keys: &replaced,
-                    recovery,
+                    recovery: recovery.map(|secret| code(secret, FIRST_CODE_GENERATION)),
                 },
                 &[w.bob.id()],
                 &w.new_fleet(),

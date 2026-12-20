@@ -1,0 +1,19 @@
+(* Key raises: as built, but an identity-signed link raises the chain to the
+   generation it carries, which no one signed. For the broken-world witness
+   that only the recovery key's links may raise the generation. *)
+
+letfun kind = xwing.
+letfun suite = suite2.
+(* The recovery key signs with SLH-DSA. *)
+letfun recPub(k: sigkey) = rspk(k).
+letfun recSign(k: sigkey, m: bitstring) = rsign(k, m).
+letfun recVerify(p: spkey, m: bitstring, s: bitstring) = rverify(p, m, s).
+letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).
+(* No identity key twice in a chain. *)
+letfun fresh(a: spkey, b: spkey) = if a = b then false else true.
+(* The code's links sign the generation they raise the account to. *)
+letfun codeFields(cur: spkey, nxt: spkey, g: nat) = codeReplFields(cur, nxt, g).
+(* A code link counts only above the chain's generation, which takes the
+   link's; an identity-signed link leaves it where it was. *)
+letfun counts(gs: nat, g: nat) = gs > g.
+letfun afterKeyLink(g: nat, gs: nat) = gs.

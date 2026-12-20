@@ -14,7 +14,8 @@
 # The weakened ones: `nocheck` skips the device's binding check; `suite1` is
 # the deleted X25519-only suite; `edrecovery` has an Ed25519 recovery key,
 # as before it became hash-based; `repeats` lets a chain pass an identity
-# key twice.
+# key twice; `unsignedgen` has the code's links sign no generation;
+# `keyraises` lets an identity-signed link raise the generation.
 #
 # Each model runs one world, which its last line names: no break (secrecy,
 # authenticity), the classical break after everything (harvest), or the
@@ -45,16 +46,27 @@ broken        cloud current - true true true false false true true true true
 broken        cloud edrecovery - true true true false false false true true false
 
 # Setting the backup key up again: no file passes the new binding's
-# generation while old identity keys hold (and one at its generation is
-# accepted: the second, a sanity check); tracked false in the broken
-# world (a forged link back past the binding re-walks a link it counted).
+# generation (and one at its generation is accepted: the second, a sanity
+# check), with or without the classical break: a forged link back past the
+# binding reaches a code link that signed the generation it raised.
 again         cloud current - true false
-again-broken  cloud current - false
+again-broken  cloud current - true
+# Without that generation in the code's links, the forged link back walks
+# the code's first link again, repeating no identity key; and if a link the
+# identity key signed could raise the generation, a forged one would raise
+# it past the binding's.
+again-broken  cloud unsignedgen - false
+again-broken  cloud keyraises - false
 
-# A chain may pass an identity key twice: the break forges a link back
-# to the bound identity key and the code's one link is walked again, so 6
-# falls (3 still holds: the binding is the code's).
-broken        cloud repeats - true true true false false true true true false
+# Under one binding, 6 holds without the no-repeat rule (`repeats`): a
+# code link counts only above the chain's generation, so walking the code's
+# one link again doesn't count. It falls if the code's links sign no
+# generation (`unsignedgen`: the generation a link raises to is then the
+# attacker's to pick), or if a forged identity-signed link may raise it
+# (`keyraises`).
+broken        cloud repeats - true true true false false true true true true
+broken        cloud unsignedgen - true true true false false true true true false
+broken        cloud keyraises - true true true false false true true true false
 
 # Suite 1 alone: the break after the fact gives the backup private key (the
 # third), and with it every file's vaults (the first). The code itself is
