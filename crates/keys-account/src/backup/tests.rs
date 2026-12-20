@@ -898,7 +898,7 @@ fn a_replacement_signed_again_is_the_same_link() {
         + KEM_PUBLIC_BYTES
         + remover.to_bytes().len()
         + AUTHORITY_BYTES
-        + crate::fleet::replacement::GENERATION_BYTES;
+        + keys_pairing::backup::GENERATION_BYTES;
     bytes[signature_at] ^= 1;
     let forged =
         AccountReplacement::from_bytes(&bytes, &a.keys.identity_public_key()).expect("reads");
@@ -994,7 +994,7 @@ fn a_code_link_counts_only_above_the_chains_generation() {
     let mut bytes = next.to_bytes().expect("encodes");
     let generation_at =
         PUBLIC_KEY_BYTES + KEM_PUBLIC_BYTES + next.remover().to_bytes().len() + AUTHORITY_BYTES;
-    bytes[generation_at + crate::fleet::replacement::GENERATION_BYTES - 1] ^= 1;
+    bytes[generation_at + keys_pairing::backup::GENERATION_BYTES - 1] ^= 1;
     let moved =
         AccountReplacement::from_bytes(&bytes, &a.keys.identity_public_key()).expect("reads");
     assert_eq!(moved.generation(), Some(FIRST_CODE_GENERATION ^ 1));
@@ -1028,6 +1028,29 @@ fn a_record_ahead_of_the_code_links_signer_is_set_up_again_from_the_code() {
         again.chain(&recovery).expect("vouched").generation,
         FIRST_CODE_GENERATION + 1
     );
+}
+
+#[test]
+fn a_code_link_that_would_lower_a_carried_record_is_out_of_step() {
+    let a = account();
+    let recovery = a.keys.recovery_public_key();
+    // Two devices replace the same keys with the code: one ahead, one with
+    // a lower generation. A record carried past the first can't swap it for
+    // the second, and says why.
+    let (_, higher) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION + 1));
+    let (_, lower) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
+    let carried = a.record.carried_past(&higher, &recovery).expect("carries");
+    assert_eq!(
+        carried.carried_past(&lower, &recovery),
+        Err(BackupKeyError::OutOfStep)
+    );
+    // The other way round it swaps.
+    let swapped = a
+        .record
+        .carried_past(&lower, &recovery)
+        .and_then(|record| record.carried_past(&higher, &recovery))
+        .expect("swaps");
+    assert_eq!(swapped, carried);
 }
 
 #[test]
@@ -1116,7 +1139,7 @@ fn a_record_carried_past_a_thiefs_replacement_follows_the_codes_from_the_same_do
     let (_, stale) = replace(&a.keys, code_signs(&a.recovery, FIRST_CODE_GENERATION));
     assert_eq!(
         after_second.carried_past(&stale, &recovery).err(),
-        Some(BackupKeyError::NotVouched)
+        Some(BackupKeyError::OutOfStep)
     );
 }
 
@@ -1223,9 +1246,9 @@ fn write_the_frozen_backup() {
 
 /// The recovery secret and fleet key the frozen backup was sealed with:
 /// test values, printed by `write_the_frozen_backup`.
-const FROZEN_SECRET: &str = "6bc966b384e731e32af83e66e3c35351";
+const FROZEN_SECRET: &str = "600317801d0d28db1845412cabeffb7f";
 const FROZEN_FLEET_KEY: &str =
-    "0346e5166f0eae2d5e98ee38ef0a8bd9073060d62bcbe14329e24e747917c6daf931";
+    "03460088b5e4c234be022a17321d32177971d68ea871641f27b5d63a2e861b2b7d06";
 
 #[test]
 fn the_frozen_backup_opens() {

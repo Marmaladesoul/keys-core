@@ -30,9 +30,15 @@
 //! links, can't count one of them again by chaining back to an earlier
 //! identity key, whoever holds or forges the identity keys of each era, and
 //! every generation a chain reaches is one the code signed. Files of that
-//! generation by one writer: the latest. By more than one: a lost device holding the
-//! same keys could have written any of them, so the code can't tell them
-//! apart, and the user chooses.
+//! generation by one writer: the latest. By more than one: a lost device
+//! holding the same keys could have written any of them, so the code can't
+//! tell them apart, and the user chooses.
+//!
+//! A replacement signs one past the generation of the device that runs it,
+//! which is the account's unless the backup key was set up again on another
+//! device alone. If that was the lost device, its files rank level with or
+//! above the new ones until the code sets the backup key up again past
+//! them.
 //!
 //! **The account record** ([`BackupKeyRecord`]) is that binding and chain, as
 //! a device keeps it beside the account keys and as a pairing bundle hands
@@ -136,7 +142,7 @@ pub const HEADER_BYTES: usize = MAGIC.len()
 /// signs (a restore sets the backup key up afresh rather than carrying such
 /// a chain on). It isn't set by a length field: the record travels under a
 /// 4-byte length in a file and in a pairing bundle. With the recovery key's
-/// SLH-DSA signature on every link the longest record is 182,013 bytes,
+/// SLH-DSA signature on every link the longest record is 182,069 bytes,
 /// past what a 2-byte length holds, and composite post-quantum identity
 /// signatures will add more.
 pub const MAX_CHAIN_LINKS: usize = 14;
@@ -407,7 +413,8 @@ impl BackupKeyRecord {
     /// [`BackupKeyError::NotVouched`] if this record isn't `recovery`'s, or
     /// no prefix of its chain authorises `replacement` as allowed;
     /// [`BackupKeyError::OutOfStep`] if one does but `replacement` is the
-    /// recovery key's at a generation no higher than that prefix's;
+    /// recovery key's at a generation no higher than that prefix's, or lower
+    /// than this record's;
     /// [`BackupKeyError::ChainTooLong`].
     pub fn carried_past(
         &self,
@@ -454,7 +461,11 @@ impl BackupKeyRecord {
             }
             let carried = prefix.with_replacement(replacement, recovery)?;
             if carried.chain(recovery)?.generation < generation {
-                return Err(BackupKeyError::NotVouched);
+                return Err(if by_recovery {
+                    BackupKeyError::OutOfStep
+                } else {
+                    BackupKeyError::NotVouched
+                });
             }
             return Ok(carried);
         }

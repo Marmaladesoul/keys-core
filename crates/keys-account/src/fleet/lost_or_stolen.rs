@@ -291,14 +291,14 @@ fn signer<'a>(
         }),
         None => ReplacementSigner::AccountKey(by.account),
     };
-    // A replacement naming this one's document is its own, from a write
-    // that stopped part way; any other as high has moved the account on
-    // already. One the old identity key signed is outranked by the
-    // recovery key's.
-    if old.replacing.as_ref().is_some_and(|r| {
-        r.authority() >= signer.authority()
-            && !r.successor().names(new_fleet.key, &new_fleet.doc_id)
-    }) {
+    // Any other replacement as high has moved the account on already. One
+    // the old identity key signed is outranked by the recovery key's.
+    if own.is_none()
+        && old
+            .replacing
+            .as_ref()
+            .is_some_and(|r| r.authority() >= signer.authority())
+    {
         return Err(RemovalRefused::MovedOn);
     }
     let by_id = by.enrolment.device_id();

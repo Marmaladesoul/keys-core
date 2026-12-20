@@ -44,8 +44,8 @@ letfun step(rpk: spkey, cur: spkey, g: nat, lk: bitstring) =
 (* A record's chain from its binding: where it ends, and its generation.
    No identity key may come twice (`fresh`, as the code refuses): every
    replacement makes a fresh one. Three links at most, enough for a chain
-   that comes back to the bound identity key and walks the code's one
-   link again, to generation 2. *)
+   that comes back to the bound identity key and tries the code's one
+   link again. *)
 letfun walk(rpk: spkey, id: spkey, g: nat, chain: bitstring) =
   if chain = nolinks then (id, g)
   else

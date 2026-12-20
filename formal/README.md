@@ -398,6 +398,7 @@ With the curves intact (`secrecy.pv`, `authenticity.pv`):
 - **One chunk.** The STREAM construction's per-chunk nonce (index and last-chunk flag) is what refuses a reordered, dropped, repeated or truncated chunk; it is an AEAD property, covered by keys-account's tests, not modelled.
 - **The code is a strong secret here.** It is 128 bits, never guessed; Grover's square root against it is the plan's accepted residual, not modelled.
 - **Set up again.** A generation is raised here only by a recovery-signed replacement. Setting the backup key up again over the same identity key while a lost device still holds that key would let the lost device write at the new generation; the client must raise it together with a replacement, as `keys-account`'s backup notes say.
+- **Not modelled:** a code link signed by a device whose backup key is missing or behind another's. If the lost device alone had set the backup key up again, its files rank level with or above the new ones until the code sets the key up past them; a remaining device that had is refused as out of step (keys-account's tests and `account-lost-or-stolen.sh`).
 - **Not yet modelled:** setting the backup key up again beyond `again*.pv`'s one case (every other binding here is generation 0, and keys-account's tests cover `set_up`), the standalone backup's device certificate (not built yet), and chains holding links an old account key authorised, in a world where that key's signatures can be forged (with composite identity signatures).
 
 | File | What it holds |

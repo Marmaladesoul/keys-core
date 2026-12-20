@@ -91,7 +91,8 @@ fun writerFields(bitstring, bitstring): bitstring [data].
 
 (* ─── the backup key record ───────────────────────────────────────────── *)
 
-(* Generations: the binding's, raised by one for each recovery-signed link. *)
+(* Generations: the binding's, raised by each recovery-signed link to the
+   one it signed. *)
 
 (* The binding's signed fields: suite, generation, backup public key, the
    account identity key of the moment (a statement of its own label). *)

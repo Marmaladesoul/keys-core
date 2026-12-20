@@ -55,6 +55,7 @@
 //! key (its device id), the sealed field an envelope of an account's stored
 //! form ([`SEALED_ACCOUNT_KEYS_BYTES`] long).
 
+use keys_pairing::backup::GENERATION_BYTES;
 use keys_pairing::fleet_key::SUCCESSOR_CHECK_BYTES;
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
 use keys_pairing::keys::{
@@ -80,9 +81,6 @@ use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
 /// named an X25519 encryption key, version 2 had the recovery key sign no
 /// backup generation; neither is read.
 const REPLACEMENT_FIELDS_VERSION: u8 = 3;
-/// Length of the backup generation a recovery-signed replacement raises the
-/// account to: a big-endian `u32`.
-pub(crate) const GENERATION_BYTES: usize = 4;
 /// Length of a replacement's authority byte.
 pub(crate) const AUTHORITY_BYTES: usize = 1;
 /// The byte form of [`ReplacementAuthority::Recovery`].
