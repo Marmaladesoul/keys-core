@@ -54,7 +54,7 @@ use crate::account::{
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, sequence, unhex};
 use crate::pairing::{hex, kebab, set_up_word};
-use crate::pairing_net::{RUN_START_WAIT, RunEnd, WAIT_MS, display_run, type_run};
+use crate::pairing_net::{RUN_START_WAIT, RunEnd, display_run, type_run};
 
 /// A device directory's files beyond the stored keys.
 pub(crate) const NODE_IDENTITY_FILE: &str = "node.identity";
@@ -797,13 +797,17 @@ pub(crate) async fn hand_over(
         stream.send(session.send_opening()?).await?;
         println!("{who}: sent opening");
     }
-    let new_device = session.open_device_keys(peer, stream.receive(WAIT_MS).await?)?;
+    // Waited for as long as a client waits: a fresh device makes its keys
+    // (and stores them) before it sends them, which a slow device may not
+    // manage within the loopback WAIT_MS.
+    let wait = pairing_policy().run_timeout_ms;
+    let new_device = session.open_device_keys(peer, stream.receive(wait).await?)?;
     println!("{who}: opened device-keys");
     let sent = session.send_bundle(account, fleet_key, ticket, backup_key, new_device)?;
     stream.send(sent.frame).await?;
     // The session's last frame from this side: finished, so it arrives
     // whatever is closed next.
-    stream.finish(WAIT_MS).await?;
+    stream.finish(wait).await?;
     println!("{who}: sent bundle");
     Ok(sent.enrolment)
 }
@@ -828,10 +832,10 @@ pub(crate) async fn receive_bundle(
         ..
     } = verified;
     stream.allow_session_frames();
+    // Waited for as long as a client waits: a fresh dialler makes the
+    // account before it opens, and the other side signs the bundle.
+    let wait = pairing_policy().run_timeout_ms;
     if shows_code {
-        // Waited for as long as a client waits: a fresh dialler makes the
-        // account before it opens.
-        let wait = pairing_policy().run_timeout_ms;
         session.open_opening(link.peer_endpoint_id(), stream.receive(wait).await?)?;
         println!("{who}: opened opening");
     }
@@ -841,13 +845,13 @@ pub(crate) async fn receive_bundle(
     println!("{who}: sent device-keys");
     let bundle = session.open_bundle(
         link.peer_endpoint_id(),
-        stream.receive(WAIT_MS).await?,
+        stream.receive(wait).await?,
         device.public_keys(),
         node.endpoint_id(),
         author,
     )?;
     println!("{who}: opened bundle");
-    stream.finish(WAIT_MS).await?;
+    stream.finish(wait).await?;
     Ok(bundle)
 }
 

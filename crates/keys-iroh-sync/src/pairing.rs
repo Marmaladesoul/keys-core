@@ -870,6 +870,11 @@ impl Inbox {
     }
 }
 
+/// Milliseconds since `started`, for the diagnostic log.
+fn elapsed_ms(started: std::time::Instant) -> u128 {
+    started.elapsed().as_millis()
+}
+
 /// Reads one message from a stream that is dropped if this doesn't finish.
 async fn read_one_message(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>> {
     let mut prefix = [0u8; LENGTH_PREFIX_BYTES];
@@ -895,6 +900,8 @@ async fn read_one_message(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>> 
 #[derive(uniffi::Object)]
 pub struct PairingRunStream {
     peer: [u8; 32],
+    /// The stream's connection, read only for the diagnostic log.
+    connection: Connection,
     send: tokio::sync::Mutex<SendStream>,
     inbox: tokio::sync::Mutex<Inbox>,
     closed: watch::Sender<bool>,
@@ -902,9 +909,10 @@ pub struct PairingRunStream {
 }
 
 impl PairingRunStream {
-    fn new(peer: [u8; 32], send: SendStream, inbox: Inbox) -> Arc<Self> {
+    fn new(peer: [u8; 32], connection: Connection, send: SendStream, inbox: Inbox) -> Arc<Self> {
         Arc::new(Self {
             peer,
+            connection,
             send: tokio::sync::Mutex::new(send),
             inbox: tokio::sync::Mutex::new(inbox),
             closed: watch::Sender::new(false),
@@ -923,6 +931,34 @@ impl PairingRunStream {
     #[cfg(test)]
     fn is_closed(&self) -> bool {
         *self.closed.borrow()
+    }
+
+    /// After a send, receive or finish that failed: what each of the
+    /// connection's paths has carried, for the diagnostic log, so a stall
+    /// shows whether data was lost on the path in use (lost packets, a
+    /// black hole, a shrunken MTU) or never sent at all. Counts only, and
+    /// only read when the log would take them.
+    fn trace_paths(&self) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let paths = self.connection.paths();
+        for path in paths.iter() {
+            let stats = path.stats();
+            tracing::debug!(
+                path = %path.id(),
+                relay = path.is_relay(),
+                selected = path.is_selected(),
+                rtt_ms = stats.rtt.as_millis(),
+                mtu = stats.current_mtu,
+                datagrams_sent = stats.udp_tx.datagrams,
+                datagrams_received = stats.udp_rx.datagrams,
+                lost_packets = stats.lost_packets,
+                lost_mtu_probes = stats.lost_plpmtud_probes,
+                black_holes = stats.black_holes_detected,
+                "pairing stream: path",
+            );
+        }
     }
 
     /// Runs `work` for at most `limit`, giving up at once if the stream is
@@ -958,11 +994,25 @@ impl PairingRunStream {
     /// within [`SEND_TIMEOUT`]; the stream is closed, since part of the
     /// message may have gone.
     pub async fn send(&self, message: Vec<u8>) -> Result<()> {
-        let sent = {
+        let started = std::time::Instant::now();
+        let (stream, sent) = {
             let mut send = self.send.lock().await;
-            self.unless_closed(SEND_TIMEOUT, write_message(&mut send, &message))
-                .await
+            let written = self
+                .unless_closed(SEND_TIMEOUT, write_message(&mut send, &message))
+                .await;
+            (send.id(), written)
         };
+        // Sizes and timings only: a message's content never reaches the log.
+        tracing::debug!(
+            stream = u64::from(stream),
+            bytes = message.len(),
+            elapsed_ms = elapsed_ms(started),
+            ?sent,
+            "pairing stream: sent"
+        );
+        if sent.is_err() {
+            self.trace_paths();
+        }
         if sent == Err(PairingTransportError::TimedOut) {
             self.close();
         }
@@ -975,10 +1025,25 @@ impl PairingRunStream {
     /// had arrived is kept for the next call.
     /// [`PairingTransportError::TooLarge`] doesn't: close the stream.
     pub async fn receive(&self, timeout_ms: u64) -> Result<Vec<u8>> {
+        let started = std::time::Instant::now();
         let mut inbox = self.inbox.lock().await;
         let limit = self.receive_limit();
-        self.unless_closed(Duration::from_millis(timeout_ms), inbox.next(limit))
-            .await
+        let received = self
+            .unless_closed(Duration::from_millis(timeout_ms), inbox.next(limit))
+            .await;
+        tracing::debug!(
+            stream = u64::from(inbox.recv.id()),
+            bytes = received.as_ref().map(Vec::len).ok(),
+            buffered = inbox.buffered.len(),
+            elapsed_ms = elapsed_ms(started),
+            error = ?received.as_ref().err(),
+            "pairing stream: received",
+        );
+        drop(inbox);
+        if received.is_err() {
+            self.trace_paths();
+        }
+        received
     }
 
     /// The pairing has verified: frames of up to
@@ -999,19 +1064,35 @@ impl PairingRunStream {
     /// closing discards whatever hasn't been delivered, the last message
     /// included.
     pub async fn finish(&self, timeout_ms: u64) -> Result<()> {
+        let started = std::time::Instant::now();
         let mut send = self.send.lock().await;
-        send.finish().map_err(|_| PairingTransportError::Closed)?;
-        let delivered = async {
-            match send.stopped().await {
-                // Everything sent has been received.
-                Ok(None) => Ok(()),
-                // The other side threw the stream away, read or not, or
-                // the connection went.
-                Ok(Some(_)) | Err(_) => Err(PairingTransportError::Closed),
-            }
+        let stream = send.id();
+        let finished = if send.finish().is_err() {
+            Err(PairingTransportError::Closed)
+        } else {
+            let delivered = async {
+                match send.stopped().await {
+                    // Everything sent has been received.
+                    Ok(None) => Ok(()),
+                    // The other side threw the stream away, read or not, or
+                    // the connection went.
+                    Ok(Some(_)) | Err(_) => Err(PairingTransportError::Closed),
+                }
+            };
+            self.unless_closed(Duration::from_millis(timeout_ms), delivered)
+                .await
         };
-        self.unless_closed(Duration::from_millis(timeout_ms), delivered)
-            .await
+        drop(send);
+        tracing::debug!(
+            stream = u64::from(stream),
+            elapsed_ms = elapsed_ms(started),
+            ?finished,
+            "pairing stream: finished"
+        );
+        if finished.is_err() {
+            self.trace_paths();
+        }
+        finished
     }
 
     /// Ends the stream at once. Anything waiting on it stops, and anything
@@ -1154,8 +1235,10 @@ impl PairingLink {
         })
         .await
         .unwrap_or(Err(PairingTransportError::TimedOut));
+        tracing::debug!(bytes = hello.len(), error = ?opened.as_ref().err(), "pairing stream: hello sent");
         let (send, recv) = opened?;
-        let stream = PairingRunStream::new(self.peer, send, Inbox::new(recv));
+        let stream =
+            PairingRunStream::new(self.peer, self.connection.clone(), send, Inbox::new(recv));
         self.replace_run(&stream);
         Ok(stream)
     }
@@ -1187,7 +1270,9 @@ impl PairingLink {
                 let hello =
                     tokio::time::timeout(GREETING_TIMEOUT, inbox.next(MAX_EXCHANGE_MESSAGE_BYTES));
                 if let Ok(Ok(hello)) = hello.await {
-                    let stream = PairingRunStream::new(self.peer, send, inbox);
+                    tracing::debug!(bytes = hello.len(), "pairing stream: hello received");
+                    let stream =
+                        PairingRunStream::new(self.peer, self.connection.clone(), send, inbox);
                     self.replace_run(&stream);
                     return Ok(PairingIncomingRun { stream, hello });
                 }
