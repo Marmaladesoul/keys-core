@@ -4,7 +4,8 @@
    backup key. The recovery key signs the binding: the suite, generation 0,
    the backup public key, and the account identity key of the moment. Later
    the recovery key replaces the account's keys (Lost or Stolen with the
-   code), a link that raises the generation by one, and a device then
+   code), a link that signs the generation it raises the account to, one
+   past the binding's, and a device then
    replaces them again with its identity key (Remove Device), a link that
    doesn't. Each account's devices
    write backups: a fresh encapsulation to the backup key, a header in the
@@ -29,12 +30,13 @@ event BackupKeyOf(spkey, kemsk).
 event TwoLinks(spkey, spkey).
 
 (* One link of a chain, from identity `cur` at generation `g`: a
-   recovery-signed one raises the generation, an identity-signed one
-   doesn't. Fails unless its authority signed it. *)
+   recovery-signed one raises the generation, and counts only if it signed
+   exactly the next one (`codeFields`); an identity-signed one doesn't.
+   Fails unless its authority signed it. *)
 letfun step(rpk: spkey, cur: spkey, g: gen, lk: bitstring) =
   let link(a, nxt, s) = lk in
   if a = byRecovery then
-    (if recVerify(rpk, replFields(a, cur, nxt), s) = true then (nxt, gnext(g)))
+    (if recVerify(rpk, codeFields(cur, nxt, gnext(g)), s) = true then (nxt, gnext(g)))
   else
     (if a = byKey then (if verify(cur, replFields(a, cur, nxt), s) = true then (nxt, g))).
 
@@ -122,7 +124,7 @@ let Account(lost: bool) =
   let fields = bindFields(suite, g0, bpk, spk(id0)) in
   event Bound(rpk, suite, g0, bpk, spk(id0));
   let bsig = recSign(rsk, fields) in
-  let l1 = link(byRecovery, spk(id1), recSign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
+  let l1 = link(byRecovery, spk(id1), recSign(rsk, codeFields(spk(id0), spk(id1), gnext(g0)))) in
   let l2 = link(byKey, spk(id2), sign(id1, replFields(byKey, spk(id1), spk(id2)))) in
   let rec0 = rec(fields, bsig, nolinks) in
   let rec1 = rec(fields, bsig, one(l1)) in
@@ -152,8 +154,8 @@ let AccountAgain =
   new id1: sigkey;
   new id2: sigkey;
   let f0 = bindFields(suite, g0, bpk, spk(id0)) in
-  let l1 = link(byRecovery, spk(id1), recSign(rsk, replFields(byRecovery, spk(id0), spk(id1)))) in
-  let l2 = link(byRecovery, spk(id2), recSign(rsk, replFields(byRecovery, spk(id1), spk(id2)))) in
+  let l1 = link(byRecovery, spk(id1), recSign(rsk, codeFields(spk(id0), spk(id1), gnext(g0)))) in
+  let l2 = link(byRecovery, spk(id2), recSign(rsk, codeFields(spk(id1), spk(id2), gnext(gnext(g0))))) in
   let f3 = bindFields(suite, gnext(gnext(gnext(g0))), bpk, spk(id2)) in
   let rec2 = rec(f0, recSign(rsk, f0), two(l1, l2)) in
   let rec3 = rec(f3, recSign(rsk, f3), nolinks) in

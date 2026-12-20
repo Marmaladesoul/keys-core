@@ -110,6 +110,15 @@ pub enum BackupFfiError {
     /// from the keys the backup key's chain ends at.
     #[error("no replacement of the account's keys the backup key can follow")]
     NoReplacementToFollow,
+    /// The recovery code replaced the account's keys at a backup generation
+    /// other than the next of the backup key this device holds: it was set
+    /// up again, here or on the device that ran the replacement, apart from
+    /// the other. It doesn't vouch for the new keys: ask for the recovery
+    /// code and set it up again ([`set_up_backup_key_again`] over it).
+    #[error(
+        "the backup key is out of step with the replacement: set it up again from the recovery code"
+    )]
+    BackupKeyOutOfStep,
     /// A device id or writer identity that isn't 32 bytes.
     #[error("a device id or writer identity must be 32 bytes")]
     InvalidKeyLength,
@@ -147,6 +156,7 @@ impl From<BackupKeyError> for BackupFfiError {
             BackupKeyError::Malformed | BackupKeyError::ChainTooLong => Self::BackupKeyDamaged,
             BackupKeyError::NotTheRecoveryKey => Self::NotThisAccount,
             BackupKeyError::NotVouched => Self::BackupKeyNotVouched,
+            BackupKeyError::OutOfStep => Self::BackupKeyOutOfStep,
             BackupKeyError::Random => Self::Random,
         }
     }
@@ -501,6 +511,9 @@ impl FleetLostOrStolenPlan {
     /// account's under `account_recovery`;
     /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
     /// authorised from the keys `previous` ends at;
+    /// [`BackupFfiError::BackupKeyOutOfStep`] if it is, but the recovery
+    /// code signed it at another generation than `previous`'s next (ask for
+    /// the code and set the backup key up again over `previous`);
     /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
     pub fn carry_backup_key(
         &self,
@@ -531,6 +544,9 @@ impl FleetSuccession {
     /// account's under `account_recovery`;
     /// [`BackupFfiError::NoReplacementToFollow`] if the replacement isn't
     /// authorised from the keys `previous` ends at;
+    /// [`BackupFfiError::BackupKeyOutOfStep`] if it is, but the recovery
+    /// code signed it at another generation than `previous`'s next (ask for
+    /// the code and set the backup key up again over `previous`);
     /// [`BackupFfiError::BackupKeyDamaged`] if its chain is full.
     pub fn carry_backup_key(
         &self,
@@ -543,6 +559,16 @@ impl FleetSuccession {
             .map(|replacement| carry(&previous, replacement, &account_recovery))
             .transpose()
     }
+}
+
+/// The backup generation a replacement the recovery key `recovery` signs
+/// raises the account to, run by a device holding `backup_key` (`None` for a
+/// device without one).
+pub(crate) fn code_link_generation(
+    backup_key: Option<&BackupKey>,
+    recovery: &[u8; keys_pairing::keys::RECOVERY_PUBLIC_KEY_BYTES],
+) -> Result<u32, BackupKeyError> {
+    BackupKeyRecord::code_link_generation(backup_key.map(BackupKey::inner), recovery)
 }
 
 /// `previous` carried past `replacement`, under `recovery`.

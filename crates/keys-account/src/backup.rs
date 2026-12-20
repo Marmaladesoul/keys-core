@@ -23,15 +23,12 @@
 //! binding's signed generation plus the recovery-signed links after it.
 //! Only the code raises it, so a lost device's files, whatever date they
 //! claim, rank below every file written after the code replaced the
-//! account's keys or set the backup key up again. That holds under one
-//! binding. One limit, tracked: a binding set up again counts the code's
-//! earlier links, which are still good signatures, so whoever holds the
-//! identity keys of several eras (at least two Lost or Stolen runs apart),
-//! or can forge them under a classical break of Ed25519, can chain the new
-//! binding back to an earlier identity key and count one of those links
-//! twice. It closes with the composite identity signatures, which also sign
-//! into each of the code's links the generation it raises. Files of that
-//! generation
+//! account's keys or set the backup key up again. Each of the code's links
+//! signs the generation it raises the account to, and the walk takes one
+//! only at exactly one past the generation before it: so a binding set up
+//! again, which already counts the code's earlier links, can't count one of
+//! them again by chaining back to an earlier identity key, whoever holds or
+//! forges the identity keys of each era. Files of that generation
 //! by one writer: the latest. By more than one: a lost device holding the
 //! same keys could have written any of them, so the code can't tell them
 //! apart, and the user chooses.
@@ -106,13 +103,17 @@ pub const FORMAT_VERSION: u16 = 2;
 const SUITE_1_FORMAT_VERSION: u16 = 1;
 /// The payload format this build writes and reads. Payload 1 carried the
 /// record under a 2-byte length, payload 2 a record whose binding the
-/// recovery key signed with Ed25519; neither is read, and a later build's
-/// file reads as newer.
-pub const PAYLOAD_VERSION: u16 = 3;
+/// recovery key signed with Ed25519, payload 3 a record whose code links
+/// signed no generation; none is read, and a later build's file reads as
+/// newer.
+pub const PAYLOAD_VERSION: u16 = 4;
 /// The payload whose record's binding the recovery key signed with
 /// Ed25519. Refused as a suite this build doesn't know, as suite 1 is: no
 /// reader is kept, but it isn't damage.
 const ED25519_RECOVERY_PAYLOAD_VERSION: u16 = 2;
+/// The payload whose record's code links signed no generation: refused as
+/// payload 2 is.
+const UNSIGNED_GENERATION_PAYLOAD_VERSION: u16 = 3;
 /// The plaintext in each chunk but the last. Each chunk is sealed and opened
 /// on its own; slice 1 still holds the whole payload and file in memory on
 /// both sides, so streaming is for the client slices to add.
@@ -155,9 +156,11 @@ const ENC_AT: usize =
 /// Labels HPKE's `info`, so it reads as nothing else.
 const HPKE_INFO_LABEL: &[u8] = b"keys backup";
 /// The version of a [`BackupKeyRecord`]'s byte form. Version 1 held an
-/// X25519 binding, version 2 one the recovery key signed with Ed25519;
-/// neither is read.
-const RECORD_VERSION: u8 = 3;
+/// X25519 binding, version 2 one the recovery key signed with Ed25519,
+/// version 3 code links that signed no generation; none is read.
+const RECORD_VERSION: u8 = 4;
+/// The generation of an account's first backup key.
+const FIRST_GENERATION: u32 = 0;
 /// The version of the fields a writer signs.
 const SIGNED_FIELDS_VERSION: u8 = 1;
 /// When a payload was written: Unix seconds, a `u64`.
@@ -186,6 +189,15 @@ pub enum BackupKeyError {
     /// More than [`MAX_CHAIN_LINKS`] replacements.
     #[error("the backup key record's chain is too long")]
     ChainTooLong,
+    /// The recovery key replaced the account's keys from where this
+    /// record's chain ends, but at a generation other than the next of this
+    /// record's: the backup key was set up again on this device or another
+    /// apart from the one the replacement was signed from. It can't carry
+    /// past the replacement; set it up again from the recovery code.
+    #[error(
+        "the backup key is out of step with the replacement: set it up again from the recovery code"
+    )]
+    OutOfStep,
     /// The system random source failed while the recovery key signed:
     /// nothing was made.
     #[error("the system random source failed")]
@@ -237,7 +249,7 @@ impl BackupKeyRecord {
             return Err(BackupKeyError::NotTheRecoveryKey);
         }
         let generation = match previous {
-            None => 0,
+            None => FIRST_GENERATION,
             Some(previous) => previous
                 .chain(&recovery)?
                 .generation
@@ -284,17 +296,41 @@ impl BackupKeyRecord {
         Ok(extended)
     }
 
+    /// The backup generation a replacement the recovery key signs raises the
+    /// account to, run by a device holding `record`: one past its
+    /// generation, or with none, one past where a first set-up puts it (an
+    /// account without a backup key never walks the link).
+    ///
+    /// # Errors
+    /// [`BackupKeyError::NotVouched`] if `record` isn't `recovery`'s;
+    /// [`BackupKeyError::ChainTooLong`] if its generation can't go higher.
+    pub fn code_link_generation(
+        record: Option<&Self>,
+        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
+    ) -> Result<u32, BackupKeyError> {
+        let held = match record {
+            Some(record) => record.chain(recovery)?.generation,
+            None => FIRST_GENERATION,
+        };
+        held.checked_add(1).ok_or(BackupKeyError::ChainTooLong)
+    }
+
     /// Walks the chain under the recovery key `recovery`.
     ///
+    /// A recovery-signed link counts only at the generation it signed,
+    /// which must be exactly one past the generation before it: so a link
+    /// the binding already counts (signed before the backup key was set up
+    /// again) can't be counted again, however the chain reaches it.
+    ///
     /// Every replacement makes a fresh identity key, so an honest chain
-    /// never passes the same identity key twice. One that does is refused:
-    /// otherwise a recovery-signed link could be walked again after a link
-    /// back to its old identity key (one an old or lost key signed), and
-    /// raise the generation past what the code itself raised.
+    /// never passes the same identity key twice. One that does is refused
+    /// too: a holder of both identity keys could otherwise pad a chain with
+    /// a loop back that writes nothing new.
     ///
     /// # Errors
     /// [`BackupKeyError::NotVouched`] if the binding isn't `recovery`'s, a
-    /// link isn't authorised, or a link returns to an identity key the chain
+    /// link isn't authorised, a recovery-signed link signed a generation
+    /// other than the next, or a link returns to an identity key the chain
     /// has already passed.
     pub fn chain(
         &self,
@@ -317,12 +353,12 @@ impl BackupKeyRecord {
             passed.push(link.identity());
             chain.writer = link.identity();
             chain.links += 1;
-            if link.authority() == ReplacementAuthority::Recovery {
+            if let Some(raised) = link.generation() {
+                if chain.generation.checked_add(1) != Some(raised) {
+                    return Err(BackupKeyError::NotVouched);
+                }
                 chain.recovery_links += 1;
-                chain.generation = chain
-                    .generation
-                    .checked_add(1)
-                    .ok_or(BackupKeyError::ChainTooLong)?;
+                chain.generation = raised;
             }
         }
         Ok(chain)
@@ -352,6 +388,8 @@ impl BackupKeyRecord {
     /// # Errors
     /// [`BackupKeyError::NotVouched`] if this record isn't `recovery`'s, or
     /// no prefix of its chain authorises `replacement` as allowed;
+    /// [`BackupKeyError::OutOfStep`] if one does but `replacement` is the
+    /// recovery key's at a generation other than that prefix's next;
     /// [`BackupKeyError::ChainTooLong`].
     pub fn carried_past(
         &self,
@@ -386,9 +424,15 @@ impl BackupKeyRecord {
                 binding: self.binding.clone(),
                 chain: self.chain[..keep].to_vec(),
             };
-            let end = prefix.chain(recovery)?.writer;
-            if !replacement.is_authorised(&end, recovery) {
+            let walked = prefix.chain(recovery)?;
+            if !replacement.is_authorised(&walked.writer, recovery) {
                 continue;
+            }
+            if replacement
+                .generation()
+                .is_some_and(|raised| walked.generation.checked_add(1) != Some(raised))
+            {
+                return Err(BackupKeyError::OutOfStep);
             }
             let carried = prefix.with_replacement(replacement, recovery)?;
             if carried.chain(recovery)?.generation < generation {
@@ -862,7 +906,9 @@ fn decode_payload(
     match u16::from_be_bytes(reader.array().map_err(malformed)?) {
         PAYLOAD_VERSION => {}
         newer if newer > PAYLOAD_VERSION => return Err(OpenError::NewerFormat),
-        ED25519_RECOVERY_PAYLOAD_VERSION => return Err(OpenError::UnknownSuite),
+        ED25519_RECOVERY_PAYLOAD_VERSION | UNSIGNED_GENERATION_PAYLOAD_VERSION => {
+            return Err(OpenError::UnknownSuite);
+        }
         // No format-2 file was written with payload 1.
         _ => return Err(OpenError::Malformed),
     }

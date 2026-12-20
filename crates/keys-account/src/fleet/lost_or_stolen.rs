@@ -52,7 +52,7 @@
 
 use std::collections::BTreeSet;
 
-use keys_pairing::{AccountKeys, RecoverySecret};
+use keys_pairing::AccountKeys;
 
 use super::read::FleetView;
 use super::record::{DeviceId, FleetRecord, RecordError, Tombstone, VaultId};
@@ -61,7 +61,7 @@ use super::removal::{
     carry_members, check_new_document, check_vaults, rekey, settable,
 };
 use super::replacement::{
-    AccountReplacement, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,
+    AccountReplacement, CodeAuthority, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,
 };
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::DeviceEnrolment;
@@ -70,10 +70,12 @@ use crate::statement::DOC_ID_BYTES;
 /// The account's new keys, and what authorises them.
 pub struct NewAccount<'a> {
     pub keys: &'a AccountKeys,
-    /// The recovery key, from the recovery code the user enters; `None` for
-    /// a user without it, and the identity key being replaced signs
-    /// ([`ReplacementAuthority::AccountKey`]).
-    pub recovery: Option<&'a RecoverySecret>,
+    /// The recovery key, from the recovery code the user enters, with the
+    /// backup generation it raises the account to; `None` for a user
+    /// without it, and the identity key being replaced signs
+    /// ([`ReplacementAuthority::AccountKey`]). A run planned again signs
+    /// the generation its first plan signed, whatever this says.
+    pub recovery: Option<CodeAuthority<'a>>,
 }
 
 /// What Lost or Stolen writes: into the old document, and into the new one,
@@ -266,14 +268,27 @@ fn signer<'a>(
     let recovery = by.account.recovery_public_key();
     if new_account
         .recovery
-        .is_some_and(|r| r.public_key() != recovery)
+        .is_some_and(|code| code.secret.public_key() != recovery)
         || new_account.keys.recovery_public_key() != recovery
         || new_account.keys.identity_public_key() == old_identity
     {
         return Err(RemovalRefused::NotTheRecoveryKey);
     }
+    // A replacement naming this one's document is its own, from a write
+    // that stopped part way: the device may have carried its backup key
+    // record past it since, so signing its generation again keeps the old
+    // document to one replacement rather than two that tie.
+    let own = old
+        .replacing
+        .as_ref()
+        .filter(|r| r.successor().names(new_fleet.key, &new_fleet.doc_id));
     let signer = match new_account.recovery {
-        Some(recovery) => ReplacementSigner::Recovery(recovery),
+        Some(code) => ReplacementSigner::Recovery(CodeAuthority {
+            generation: own
+                .and_then(AccountReplacement::generation)
+                .unwrap_or(code.generation),
+            ..code
+        }),
         None => ReplacementSigner::AccountKey(by.account),
     };
     // A replacement naming this one's document is its own, from a write

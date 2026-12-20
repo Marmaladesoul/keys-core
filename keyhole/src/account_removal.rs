@@ -951,6 +951,7 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
         read(dir, ENROLMENT_FILE)?,
         account,
         recovery_code,
+        crate::backup::stored(dir)?,
         new_account.clone(),
         survivors,
         new_key.clone(),
@@ -1251,14 +1252,24 @@ pub async fn follow(
         Some(identity) => {
             println!("{who}: follows new account keys");
             // Locked or not: the backup key follows the replacement, and
-            // vouches for the new keys once they are taken up.
-            if let Some(key) = crate::backup::stored(dir)?
-                && let Some(carried) = old_read
+            // vouches for the new keys once they are taken up. One out of
+            // step with the code's replacement stays as it is until the
+            // code sets it up again (`backup-setup`).
+            if let Some(key) = crate::backup::stored(dir)? {
+                match old_read
                     .succession
-                    .carry_backup_key(key, old.recovery.clone())?
-            {
-                write_whole(dir, crate::backup::BACKUP_KEY_FILE, &carried.stored_form())?;
-                println!("{who}: backup-key carried");
+                    .carry_backup_key(key, old.recovery.clone())
+                {
+                    Ok(Some(carried)) => {
+                        write_whole(dir, crate::backup::BACKUP_KEY_FILE, &carried.stored_form())?;
+                        println!("{who}: backup-key carried");
+                    }
+                    Ok(None) => {}
+                    Err(keys_ffi::BackupFfiError::BackupKeyOutOfStep) => {
+                        println!("{who}: backup-key out-of-step");
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             identity.clone()
         }

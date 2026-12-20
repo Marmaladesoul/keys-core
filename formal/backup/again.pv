@@ -1,16 +1,11 @@
 (* Setting the backup key up again, with the curves intact and no key lost.
 
    The new binding's generation (3) counts the code's two earlier links.
-   No file reaches generation 4: walking back to an identity key from
-   before the binding needs that key's signature.
-
-   Not covered here: an attacker holding the identity keys of each era
-   it walks through (id2, id0, id1, say one device's history) can chain
-   the binding back to id0 and walk the code's first link again, to
-   generation 4. again-broken.pv shows the same with keys forged under
-   the classical break. Both close with the composite identity
-   signatures, which also sign into each of the code's links the
-   generation it raises. *)
+   No file reaches generation 4: each of the code's links signed the
+   generation it raised, so walking back to an identity key from before
+   the binding reaches a link that counts only at that generation, whoever
+   holds the identity keys of each era it walks (again-broken.pv shows the
+   same with those keys forged under the classical break). *)
 
 query r: spkey, w: spkey, s: bitstring, k: kempk, v: bitstring;
   event(Accepted(r, gnext(gnext(gnext(gnext(g0)))), w, s, k, v)) ==> false;

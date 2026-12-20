@@ -10,7 +10,10 @@
 //! leaves, the new epoch and the check naming the new document and fleet
 //! key), the new encryption key, the enrolment of the device that ran the
 //! replacement and the devices that remain, and the authority's signature
-//! over all of that and the identity key it replaces. The remover's
+//! over all of that and the identity key it replaces; the recovery key also
+//! signs in the backup generation it raises the account to
+//! ([`AccountReplacement::generation`]), so a backup key record's chain
+//! counts each of its links once. The remover's
 //! enrolment travels in the replacement, under that signature, rather than
 //! being looked up in the document: the old identity key can sign an
 //! enrolment that clashes with any device's, which would leave a reader no
@@ -74,31 +77,38 @@ use crate::enrolment::ENROLMENT_BYTES;
 use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
 
 /// The version of the fields a replacement's authority signs. Version 1
-/// named an X25519 encryption key and isn't read.
-const REPLACEMENT_FIELDS_VERSION: u8 = 2;
+/// named an X25519 encryption key, version 2 had the recovery key sign no
+/// backup generation; neither is read.
+const REPLACEMENT_FIELDS_VERSION: u8 = 3;
+/// Length of the backup generation a recovery-signed replacement raises the
+/// account to: a big-endian `u32`.
+pub(crate) const GENERATION_BYTES: usize = 4;
 /// Length of a replacement's authority byte.
 pub(crate) const AUTHORITY_BYTES: usize = 1;
 /// The byte form of [`ReplacementAuthority::Recovery`].
 const AUTHORITY_RECOVERY: u8 = 1;
 /// The byte form of [`ReplacementAuthority::AccountKey`].
 const AUTHORITY_ACCOUNT_KEY: u8 = 2;
-/// The longer of the two authorities' signatures: the recovery key's
-/// (SLH-DSA) or the old identity key's (Ed25519).
-const LONGEST_AUTHORITY_SIGNATURE_BYTES: usize = if RECOVERY_SIGNATURE_BYTES > SIGNATURE_BYTES {
-    RECOVERY_SIGNATURE_BYTES
+/// The recovery key's authorisation: the generation it raises the account
+/// to and its SLH-DSA signature.
+pub(crate) const RECOVERY_AUTHORISATION_BYTES: usize = GENERATION_BYTES + RECOVERY_SIGNATURE_BYTES;
+/// The longer of the two authorisations after the authority byte: the
+/// recovery key's, or the old identity key's Ed25519 signature.
+const LONGEST_AUTHORISATION_BYTES: usize = if RECOVERY_AUTHORISATION_BYTES > SIGNATURE_BYTES {
+    RECOVERY_AUTHORISATION_BYTES
 } else {
     SIGNATURE_BYTES
 };
 /// A replacement's longest length besides its survivors: the new identity
 /// and encryption keys, the remover's enrolment, the authority and the
-/// longer of its signatures, the survivors' length, and the successor (the
+/// longer of its authorisations, the survivors' length, and the successor (the
 /// document it leaves, its epoch, its check and the new identity key's
 /// signature).
 const REPLACEMENT_FIXED_BYTES: usize = PUBLIC_KEY_BYTES
     + KEM_PUBLIC_BYTES
     + ENROLMENT_BYTES
     + AUTHORITY_BYTES
-    + LONGEST_AUTHORITY_SIGNATURE_BYTES
+    + LONGEST_AUTHORISATION_BYTES
     + LENGTH_BYTES
     + DOC_ID_BYTES
     + EPOCH_BYTES
@@ -268,12 +278,16 @@ pub enum ReplacementAuthority {
     Recovery,
 }
 
-/// A replacement's authority with its signature, which is as long as that
-/// authority's signatures are.
+/// A replacement's authority with what it signed into the replacement and
+/// its signature, which is as long as that authority's signatures are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Authorisation {
-    /// The recovery key's SLH-DSA signature.
-    Recovery(Box<[u8; RECOVERY_SIGNATURE_BYTES]>),
+    /// The recovery key: the backup generation it raises the account to,
+    /// and its SLH-DSA signature, over that too.
+    Recovery {
+        generation: u32,
+        signature: Box<[u8; RECOVERY_SIGNATURE_BYTES]>,
+    },
     /// The replaced identity key's Ed25519 signature.
     AccountKey([u8; SIGNATURE_BYTES]),
 }
@@ -281,40 +295,65 @@ enum Authorisation {
 impl Authorisation {
     fn authority(&self) -> ReplacementAuthority {
         match self {
-            Self::Recovery(_) => ReplacementAuthority::Recovery,
+            Self::Recovery { .. } => ReplacementAuthority::Recovery,
             Self::AccountKey(_) => ReplacementAuthority::AccountKey,
         }
     }
 
-    fn authority_byte(&self) -> u8 {
+    fn generation(&self) -> Option<u32> {
         match self {
-            Self::Recovery(_) => AUTHORITY_RECOVERY,
-            Self::AccountKey(_) => AUTHORITY_ACCOUNT_KEY,
+            Self::Recovery { generation, .. } => Some(*generation),
+            Self::AccountKey(_) => None,
         }
     }
 
     fn signature(&self) -> &[u8] {
         match self {
-            Self::Recovery(signature) => &signature[..],
+            Self::Recovery { signature, .. } => &signature[..],
             Self::AccountKey(signature) => signature,
         }
     }
 
-    /// Reads the authority byte, then a signature of its length.
+    /// The authority byte, then, for the recovery key, the generation.
+    fn encode_signed(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Recovery { generation, .. } => {
+                out.push(AUTHORITY_RECOVERY);
+                out.extend_from_slice(&generation.to_be_bytes());
+            }
+            Self::AccountKey(_) => out.push(AUTHORITY_ACCOUNT_KEY),
+        }
+    }
+
+    /// Reads [`Self::encode_signed`], then a signature of its authority's
+    /// length.
     fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
         Ok(match reader.array::<1>()?[0] {
-            AUTHORITY_RECOVERY => Self::Recovery(Box::new(reader.array()?)),
+            AUTHORITY_RECOVERY => Self::Recovery {
+                generation: u32::from_be_bytes(reader.array()?),
+                signature: Box::new(reader.array()?),
+            },
             AUTHORITY_ACCOUNT_KEY => Self::AccountKey(reader.array()?),
             _ => return Err(RecordError::Malformed),
         })
     }
 }
 
+/// The recovery key, from the code the user enters, and the backup
+/// generation its replacement raises the account to: one past the
+/// generation of the backup key record the device running it holds
+/// ([`crate::backup::BackupKeyRecord::code_link_generation`]).
+#[derive(Clone, Copy)]
+pub struct CodeAuthority<'a> {
+    pub secret: &'a RecoverySecret,
+    pub generation: u32,
+}
+
 /// The key that signs a replacement.
 #[derive(Clone, Copy)]
 pub enum ReplacementSigner<'a> {
-    /// The recovery key, from the code the user enters.
-    Recovery(&'a RecoverySecret),
+    /// The recovery key, which also signs the generation it raises.
+    Recovery(CodeAuthority<'a>),
     /// The account keys being replaced.
     AccountKey(&'a AccountKeys),
 }
@@ -326,6 +365,15 @@ impl ReplacementSigner<'_> {
         match self {
             Self::Recovery(_) => ReplacementAuthority::Recovery,
             Self::AccountKey(_) => ReplacementAuthority::AccountKey,
+        }
+    }
+
+    /// The backup generation a replacement it signs raises the account to:
+    /// only the recovery key raises one.
+    fn generation(self) -> Option<u32> {
+        match self {
+            Self::Recovery(code) => Some(code.generation),
+            Self::AccountKey(_) => None,
         }
     }
 }
@@ -378,7 +426,7 @@ impl AccountReplacement {
         survivors.dedup();
         let public = new.public_keys();
         let signer_is_the_accounts = match signer {
-            ReplacementSigner::Recovery(secret) => secret.public_key() == *recovery,
+            ReplacementSigner::Recovery(code) => code.secret.public_key() == *recovery,
             ReplacementSigner::AccountKey(keys) => keys.identity_public_key() == *old_identity,
         };
         if !signer_is_the_accounts
@@ -399,16 +447,23 @@ impl AccountReplacement {
             // A stand-in until the fields are signed; never encoded.
             authorisation: Authorisation::AccountKey([0; SIGNATURE_BYTES]),
         };
-        replacement.authorisation =
-            replacement.with_signed_fields(old_identity, |fields| match signer {
-                ReplacementSigner::Recovery(secret) => secret
+        replacement.authorisation = replacement.with_signed_fields(
+            old_identity,
+            signer.generation(),
+            |fields| match signer {
+                ReplacementSigner::Recovery(code) => code
+                    .secret
                     .sign_statement(RecoveryStatement::AccountReplaced, fields)
-                    .map(Authorisation::Recovery)
+                    .map(|signature| Authorisation::Recovery {
+                        generation: code.generation,
+                        signature,
+                    })
                     .map_err(|_| SealError::Random),
                 ReplacementSigner::AccountKey(keys) => Ok(Authorisation::AccountKey(
                     keys.sign_statement(SignedStatement::AccountReplaced, fields),
                 )),
-            })?;
+            },
+        )?;
         Ok(replacement)
     }
 
@@ -420,12 +475,15 @@ impl AccountReplacement {
         old_identity: &[u8; PUBLIC_KEY_BYTES],
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
     ) -> bool {
-        self.with_signed_fields(old_identity, |fields| match &self.authorisation {
-            Authorisation::Recovery(signature) => {
-                RecoveryStatement::AccountReplaced.verify(recovery, fields, signature)
-            }
-            Authorisation::AccountKey(signature) => {
-                SignedStatement::AccountReplaced.verify(old_identity, fields, signature)
+        let generation = self.authorisation.generation();
+        self.with_signed_fields(old_identity, generation, |fields| {
+            match &self.authorisation {
+                Authorisation::Recovery { signature, .. } => {
+                    RecoveryStatement::AccountReplaced.verify(recovery, fields, signature)
+                }
+                Authorisation::AccountKey(signature) => {
+                    SignedStatement::AccountReplaced.verify(old_identity, fields, signature)
+                }
             }
         })
     }
@@ -444,9 +502,12 @@ impl AccountReplacement {
         self.subject() == other.subject()
     }
 
+    /// The fields its authority signs, the backup `generation` it raises
+    /// the account to last (the recovery key's only).
     fn with_signed_fields<T>(
         &self,
         old_identity: &[u8; PUBLIC_KEY_BYTES],
+        generation: Option<u32>,
         with: impl FnOnce(&[&[u8]]) -> T,
     ) -> T {
         let epoch = self.successor.epoch().to_be_bytes();
@@ -454,7 +515,8 @@ impl AccountReplacement {
         let previous = self.successor.previous();
         let survivors = self.survivors.concat();
         let remover = self.remover.to_bytes();
-        with(&[
+        let generation = generation.map(u32::to_be_bytes);
+        let mut fields: Vec<&[u8]> = vec![
             &[REPLACEMENT_FIELDS_VERSION],
             old_identity,
             &self.identity,
@@ -464,13 +526,23 @@ impl AccountReplacement {
             &epoch,
             &check,
             &survivors,
-        ])
+        ];
+        fields.extend(generation.as_ref().map(<[u8; GENERATION_BYTES]>::as_slice));
+        with(&fields)
     }
 
     /// What authorised it.
     #[must_use]
     pub fn authority(&self) -> ReplacementAuthority {
         self.authorisation.authority()
+    }
+
+    /// The backup generation the recovery key signed into it, the one it
+    /// raises the account to; `None` for one the old identity key signed,
+    /// which raises none.
+    #[must_use]
+    pub fn generation(&self) -> Option<u32> {
+        self.authorisation.generation()
     }
 
     /// The successor it is: signed by the new identity key.
@@ -562,7 +634,7 @@ impl AccountReplacement {
         out.extend_from_slice(&self.identity);
         out.extend_from_slice(self.encryption.as_bytes());
         out.extend_from_slice(&self.remover.to_bytes());
-        out.push(self.authorisation.authority_byte());
+        self.authorisation.encode_signed(out);
         out.extend_from_slice(self.authorisation.signature());
         push_field(out, &self.survivors.concat());
         self.successor.encode(out);
@@ -574,7 +646,7 @@ impl AccountReplacement {
         out.extend_from_slice(&self.identity);
         out.extend_from_slice(self.encryption.as_bytes());
         out.extend_from_slice(&self.remover.to_bytes());
-        out.push(self.authorisation.authority_byte());
+        self.authorisation.encode_signed(out);
         push_field(out, &self.survivors.concat());
         self.successor.encode(out);
     }

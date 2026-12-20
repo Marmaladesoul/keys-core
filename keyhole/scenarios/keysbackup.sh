@@ -192,6 +192,19 @@ run backup-restore "$WORK/replayed" "$CODE" "$WORK/r-replayed"
 expect "refused: backup writer-not-vouched"
 [ ! -e "$WORK/r-replayed" ] || { echo "FAIL: a replayed chain wrote something"; exit 1; }
 
+# The same count twice without repeating an identity key: the code replaces
+# the keys, they replace themselves without it, the backup key is set up
+# again (one past both), and the new record's chain links back to the first
+# identity key and walks the code's first link again. Each of the code's
+# links signs the generation it raises, so that link reads as raising the
+# first generation, not one past the new binding's: refused.
+run backup-replay-chain "$DEV" "$CODE" "$WORK/replayed-again" --device-name MacBook \
+    --vault "$(original personal)" --after-set-up-again
+expect "backup: written"
+run backup-restore "$WORK/replayed-again" "$CODE" "$WORK/r-replayed-again"
+expect "refused: backup writer-not-vouched"
+[ ! -e "$WORK/r-replayed-again" ] || { echo "FAIL: a replayed set-up-again chain wrote something"; exit 1; }
+
 # ── damage ───────────────────────────────────────────────────────────────────
 SIZE="$(wc -c <"$BACKUP" | tr -d ' ')"
 damaged() { # <label> <file>: restoring <file> is refused as damaged, writing nothing.
@@ -334,13 +347,14 @@ expect "backup choose preferred $WORK/lost.keysbackup"
 # as the record allows, each link signed by the identity key it replaces.
 # The longest such record still writes and opens; the code vouches for none
 # of its links, so the file says so and gains no generation. It is as long
-# as the format's longest but for each link's signature: the old identity
-# key's Ed25519 (64 bytes) where the longest record has the recovery key's
-# SLH-DSA (7,856), which a lost device can't make.
+# as the format's longest but for each link's authorisation: the old identity
+# key's Ed25519 signature (64 bytes) where the longest record has the
+# recovery key's 4-byte generation and SLH-DSA signature (7,856), which a lost
+# device can't make.
 run backup-pad-chain "$DEV" "$WORK/padded.keysbackup" --links 14 --device-name MacBook \
     --vault "$(original personal)"
 expect "backup chain-links 14"
-[ "$(field "backup record-bytes")" -eq $(( $(field "backup record-max-bytes") - 14 * (7856 - 64) )) ] \
+[ "$(field "backup record-bytes")" -eq $(( $(field "backup record-max-bytes") - 14 * (4 + 7856 - 64) )) ] \
     || { echo "FAIL: the padded record isn't the longest a lost device can make"; exit 1; }
 expect "backup: written"
 run backup-restore "$WORK/padded.keysbackup" "$CODE" "$WORK/r-padded"

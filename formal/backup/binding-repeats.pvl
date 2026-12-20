@@ -11,3 +11,5 @@ letfun recVerify(p: spkey, m: bitstring, s: bitstring) = rverify(p, m, s).
 letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).
 (* Any identity key may come again. *)
 letfun fresh(a: spkey, b: spkey) = true.
+(* The code's links sign the generation they raise the account to. *)
+letfun codeFields(cur: spkey, nxt: spkey, g: gen) = codeReplFields(cur, nxt, g).

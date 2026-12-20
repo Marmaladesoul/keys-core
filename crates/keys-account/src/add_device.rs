@@ -82,8 +82,9 @@ use crate::fleet::record::{Reader, push_long_field};
 /// The version of both payload formats. Version 1 carried no enrolment
 /// request, version 2 no backup key, version 3 X25519 relay and vault keys,
 /// version 4 an X25519 backup key record under a 2-byte length, version 5
-/// an Ed25519 recovery key; none is read.
-pub const PAYLOAD_VERSION: u8 = 6;
+/// an Ed25519 recovery key, version 6 a backup key record whose code links
+/// signed no generation; none is read.
+pub const PAYLOAD_VERSION: u8 = 7;
 /// A bundle's byte saying whether a backup key record follows.
 const BACKUP_KEY_ABSENT: u8 = 0;
 const BACKUP_KEY_PRESENT: u8 = 1;

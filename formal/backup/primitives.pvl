@@ -106,6 +106,10 @@ fun bindFields(bitstring, gen, kempk, spkey): bitstring [data].
 const byRecovery: bitstring.
 const byKey: bitstring.
 fun replFields(bitstring, spkey, spkey): bitstring [data].
+(* What the recovery key signs into a replacement besides those: the
+   generation it raises the account to. The binding library says whether it
+   is bound in (`codeFields`). *)
+fun codeReplFields(spkey, spkey, gen): bitstring [data].
 fun link(bitstring, spkey, bitstring): bitstring [data].
 (* A record: the binding's fields and signature, then its chain: no link,
    one, two (a lost device's link after the code's) or three (enough to

@@ -6,7 +6,7 @@ use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, PairingError, RecoverySecr
 
 use super::{BackupKeyError, BackupKeyRecord};
 use crate::fleet::record::RecordError;
-use crate::fleet::{AccountReplacement, MAX_SURVIVORS, ReplacementSigner};
+use crate::fleet::{AccountReplacement, CodeAuthority, MAX_SURVIVORS, ReplacementSigner};
 use crate::statement::DOC_ID_BYTES;
 use crate::{DeviceEnrolment, EnrolmentRequest};
 
@@ -63,7 +63,10 @@ pub fn pad_record(
     for _ in 0..links {
         let next = keys.replaced()?;
         let signer = match recovery_secret {
-            Some(secret) => ReplacementSigner::Recovery(secret),
+            Some(secret) => ReplacementSigner::Recovery(CodeAuthority {
+                secret,
+                generation: BackupKeyRecord::code_link_generation(Some(&record), &recovery)?,
+            }),
             None => ReplacementSigner::AccountKey(&keys),
         };
         let link = stand_in_link(&keys, &next, signer, &fleet_key)?;
@@ -93,7 +96,7 @@ pub fn replayed_record(
     let by_code = stand_in_link(
         keys,
         &next,
-        ReplacementSigner::Recovery(recovery_secret),
+        code_signer(record, recovery_secret)?,
         &fleet_key,
     )?;
     let back = stand_in_link(
@@ -107,6 +110,69 @@ pub fn replayed_record(
         chain: vec![by_code.clone(), back, by_code],
     };
     Ok((next, replayed))
+}
+
+/// A record set up again over `record` (which is `keys`') whose chain
+/// walks one of the code's earlier links again: the code replaces `keys`
+/// (generation 1), that identity key replaces itself without the code, the
+/// backup key is set up again for the last keys (generation 2), and the
+/// new record's chain is a link back to `keys`, signed by the last identity
+/// key, then the code's first link. No identity key repeats; only the
+/// generation the code signed into its link tells the walk that the link
+/// raised generation 1, not 3. What a holder of the identity keys of each
+/// era (or a forger of them) could make. Returns the keys at its end (the
+/// first link's) and the record, unwalked.
+///
+/// # Errors
+/// [`PadError`].
+pub fn replayed_after_set_up_again(
+    keys: &AccountKeys,
+    record: &BackupKeyRecord,
+    recovery_secret: &RecoverySecret,
+) -> Result<(AccountKeys, BackupKeyRecord), PadError> {
+    let recovery = keys.recovery_public_key();
+    let fleet_key = FleetKey::generate()?;
+    let by_code_keys = keys.replaced()?;
+    let by_code = stand_in_link(
+        keys,
+        &by_code_keys,
+        code_signer(record, recovery_secret)?,
+        &fleet_key,
+    )?;
+    let without_code_keys = by_code_keys.replaced()?;
+    let without_code = stand_in_link(
+        &by_code_keys,
+        &without_code_keys,
+        ReplacementSigner::AccountKey(&by_code_keys),
+        &fleet_key,
+    )?;
+    let walked = record
+        .with_replacement(&by_code, &recovery)?
+        .with_replacement(&without_code, &recovery)?;
+    let again = BackupKeyRecord::set_up(recovery_secret, &without_code_keys, Some(&walked))?;
+    let back = stand_in_link(
+        &without_code_keys,
+        keys,
+        ReplacementSigner::AccountKey(&without_code_keys),
+        &fleet_key,
+    )?;
+    let replayed = BackupKeyRecord {
+        binding: again.binding,
+        chain: vec![back, by_code],
+    };
+    Ok((by_code_keys, replayed))
+}
+
+/// The recovery key replacing the keys `record` vouches for: one generation
+/// past it.
+fn code_signer<'a>(
+    record: &BackupKeyRecord,
+    secret: &'a RecoverySecret,
+) -> Result<ReplacementSigner<'a>, PadError> {
+    Ok(ReplacementSigner::Recovery(CodeAuthority {
+        secret,
+        generation: BackupKeyRecord::code_link_generation(Some(record), &secret.public_key())?,
+    }))
 }
 
 /// `current` replaced by `next`, signed by `signer`: run by a fresh device

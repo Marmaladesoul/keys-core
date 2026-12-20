@@ -9,7 +9,8 @@ use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, RecoverySecret};
 
 use crate::backup::BackupKeyRecord;
 use crate::fleet::{
-    AccountReplacement, MovedFrom, RekeyProof, ReplacementSigner, VaultEpoch, VaultId,
+    AccountReplacement, CodeAuthority, MovedFrom, RekeyProof, ReplacementSigner, VaultEpoch,
+    VaultId,
 };
 use crate::statement::DOC_ID_BYTES;
 use crate::{DeviceEnrolment, EnrolmentRequest};
@@ -95,6 +96,22 @@ pub(crate) fn commitment(
             doc_id: new_doc,
         },
     )
+}
+
+/// The backup generation a replacement the code signs raises an account
+/// whose backup key was set up once to.
+pub(crate) const FIRST_CODE_GENERATION: u32 = 1;
+
+/// The recovery key `secret`, raising the account to backup generation
+/// `generation`.
+pub(crate) fn code(secret: &RecoverySecret, generation: u32) -> CodeAuthority<'_> {
+    CodeAuthority { secret, generation }
+}
+
+/// The recovery key `secret` signing a replacement that raises the account
+/// to backup generation `generation`.
+pub(crate) fn code_signs(secret: &RecoverySecret, generation: u32) -> ReplacementSigner<'_> {
+    ReplacementSigner::Recovery(code(secret, generation))
 }
 
 /// The account's keys replaced, signed by `signer`, from `old`.
