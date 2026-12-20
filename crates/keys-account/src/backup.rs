@@ -29,8 +29,8 @@
 //! so a binding set up again, which already counts the code's earlier
 //! links, can't count one of them again by chaining back to an earlier
 //! identity key, whoever holds or forges the identity keys of each era, and
-//! every generation a chain reaches is one the code signed. Files of that generation
-//! by one writer: the latest. By more than one: a lost device holding the
+//! every generation a chain reaches is one the code signed. Files of that
+//! generation by one writer: the latest. By more than one: a lost device holding the
 //! same keys could have written any of them, so the code can't tell them
 //! apart, and the user chooses.
 //!

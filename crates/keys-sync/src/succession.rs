@@ -184,9 +184,9 @@ impl ByCode {
 /// What Lost or Stolen takes: the devices the user chose to remain (this
 /// one remains whether named or not), the account's keys and their
 /// replacement, the recovery key from the code the user typed with the
-/// generation it raises (`None` for a user without it), this device's own enrolment as it stored it when it
-/// paired (a user-present act, so the app is unlocked), and the vaults it
-/// re-keys or writes off. Every other vault this device keeps
+/// generation it raises (`None` for a user without it), this device's own
+/// enrolment as it stored it when it paired (a user-present act, so the app
+/// is unlocked), and the vaults it re-keys or writes off. Every other vault this device keeps
 /// as a device that follows the move does: once the move is named,
 /// [`crate::SyncService::take_part`] seals it again to this device there.
 pub struct LostOrStolen {

@@ -275,9 +275,9 @@ fn signer<'a>(
         return Err(RemovalRefused::NotTheRecoveryKey);
     }
     // A replacement naming this one's document is its own, from a write
-    // that stopped part way: the device may have carried its backup key
-    // record past it since, so signing its generation again keeps the old
-    // document to one replacement rather than two that tie.
+    // that stopped part way. The device's backup key may have been set up
+    // again since, so signing that replacement's generation again keeps the
+    // old document to one replacement rather than two that tie.
     let own = old
         .replacing
         .as_ref()

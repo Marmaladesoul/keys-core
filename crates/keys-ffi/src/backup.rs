@@ -112,8 +112,9 @@ pub enum BackupFfiError {
     NoReplacementToFollow,
     /// The recovery code replaced the account's keys at a backup generation
     /// no higher than that of the backup key this device holds: it was set
-    /// up again here, apart from the device that ran the replacement. It doesn't vouch for the new keys: ask for the recovery
-    /// code and set it up again ([`set_up_backup_key_again`] over it).
+    /// up again here, apart from the device that ran the replacement. It
+    /// doesn't vouch for the new keys: ask for the recovery code and set it
+    /// up again ([`set_up_backup_key_again`] over it).
     #[error(
         "the backup key is out of step with the replacement: set it up again from the recovery code"
     )]

@@ -319,6 +319,11 @@ refute_re "bob: backup-key carried"
 run backup-write "$ROOM/bob" "$WORK/apart-stranded.keysbackup" --device-name bob \
     --vault "notes=$NOTES.kdbx:$NOTES.keyfile:$NOTES.password"
 expect "refused: backup backup-key-not-vouched"
+# Nor can he run Lost or Stolen with the code: the generation it would sign
+# comes from a backup key that may be behind the account's.
+run account-lost-or-stolen "$ROOM/bob" --recovery-code "$ROOM/recovery-code" \
+    --keep alice --keep dave --rendezvous "$WORK/apart-refused"
+expect "bob: removal refused reason=removal-backup-key-not-vouched"
 run backup-setup "$ROOM/bob" "$ROOM/recovery-code"
 expect "backup-key: set"
 backed_up apart bob 2 yes
@@ -344,4 +349,4 @@ for who in bob dave; do
 done
 echo "ok: a backup key behind catches up"
 
-echo "PASS: Lost or Stolen replaces the account's identity and encryption keys under the recovery code; every vault the lost device may hold and every vault the device running it holds is re-keyed; the remaining devices follow the recovery-signed replacement to a new fleet document read as the new identity's, locked or not, and take the new account keys up once unlocked, across a close and reopen; the lost device is removed and can't follow; devices a thief tombstoned with the old identity key first are reinstated by the replacement that names them, which without the recovery code is refused; and without the code the old identity key signs a replacement the remaining devices follow just the same; and every remaining device's backup key follows the replacement, so each keeps writing backups the code opens, ranked above the lost device's; one set up again apart from the device that ran it says it is out of step, and the code sets it up again; and one behind the device that ran it catches up"
+echo "PASS: Lost or Stolen replaces the account's identity and encryption keys under the recovery code; every vault the lost device may hold and every vault the device running it holds is re-keyed; the remaining devices follow the recovery-signed replacement to a new fleet document read as the new identity's, locked or not, and take the new account keys up once unlocked, across a close and reopen; the lost device is removed and can't follow; devices a thief tombstoned with the old identity key first are reinstated by the replacement that names them, which without the recovery code is refused; and without the code the old identity key signs a replacement the remaining devices follow just the same; and every remaining device's backup key follows the replacement, so each keeps writing backups the code opens, ranked above the lost device's; one set up again apart from the device that ran it says it is out of step and can't run Lost or Stolen with the code until the code sets it up again; and one behind the device that ran it catches up"
