@@ -1273,7 +1273,7 @@ fn bin_for_recycling(tx: &Transaction<'_>, now: i64) -> Result<Option<String>, E
 
 /// Whether a recycle keeps entries (moves them to a bin) rather than
 /// deleting them: [`bin_for_recycling`]'s answer, without minting the bin.
-fn recycling_keeps_entries(tx: &Connection) -> Result<bool, EngineError> {
+pub(crate) fn recycling_keeps_entries(tx: &Connection) -> Result<bool, EngineError> {
     Ok(recycle_bin_uuid(tx)?.is_some() || crate::meta::read_recycle_bin_enabled(tx)?)
 }
 

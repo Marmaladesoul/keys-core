@@ -661,6 +661,13 @@ enum Command {
         /// UUID of the entry (see `list`).
         entry: String,
     },
+    /// Print the UUID of every entry whose list row reads as recycled (the
+    /// `is_recycled` on `list_entries`' summaries), one per line, sorted. A
+    /// pure read.
+    RecycledEntries {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+    },
     /// Print an entry's live `modified_at` (ms since the epoch) as
     /// `modified_at=<ms>`, then its expiry as `expires_at=<ms>` or
     /// `expires_at=never` — the read side for timestamp assertions (the
@@ -2514,6 +2521,12 @@ async fn main() -> Result<()> {
             session.recycled(&entry)?;
             session.finish().await?;
         }
+        Command::RecycledEntries { vault } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.recycled_entries()?;
+            session.finish().await?;
+        }
         Command::Times { vault, entry } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -3146,6 +3159,10 @@ impl Session {
             .recycle_bin_uuid()
             .map_err(|e| anyhow::anyhow!("recycle_bin_uuid: {e:?}"))?;
         let bin_present = bin_uuid.is_some();
+        let keeps = self
+            .engine
+            .recycling_keeps_entries()
+            .map_err(|e| anyhow::anyhow!("recycling_keeps_entries: {e:?}"))?;
         let recycled = self.recycled_count()?;
         let pool = self
             .engine
@@ -3162,6 +3179,7 @@ impl Session {
             if bin_present { "present" } else { "absent" }
         );
         println!("bin uuid:     {}", bin_uuid.as_deref().unwrap_or("none"));
+        println!("recycle keeps: {}", if keeps { "yes" } else { "no" });
         println!("recycled:     {recycled}");
         println!(
             "blob pool:    {} blob(s), {} byte(s)",
@@ -3690,6 +3708,26 @@ impl Session {
             .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
             .with_context(|| format!("no entry {entry}"))?;
         println!("recycled={}", e.is_recycled);
+        Ok(())
+    }
+
+    fn recycled_entries(&self) -> Result<()> {
+        let page = Page {
+            offset: 0,
+            limit: u64::MAX,
+        };
+        let mut uuids: Vec<String> = self
+            .engine
+            .list_entries(None, page)
+            .map_err(|e| anyhow::anyhow!("list_entries: {e:?}"))?
+            .into_iter()
+            .filter(|e| e.is_recycled)
+            .map(|e| e.uuid)
+            .collect();
+        uuids.sort();
+        for uuid in uuids {
+            println!("{uuid}");
+        }
         Ok(())
     }
 

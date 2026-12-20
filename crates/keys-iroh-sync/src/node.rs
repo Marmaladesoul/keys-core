@@ -715,7 +715,31 @@ impl RedialSet {
 /// N0 has brought both since iroh 1.x stable, and
 /// `endpoint_resolves_peers_over_https_as_well_as_dns` keeps it so.
 fn endpoint_builder(secret: SecretKey) -> iroh::endpoint::Builder {
-    Endpoint::builder(presets::N0).secret_key(secret)
+    Endpoint::builder(presets::N0)
+        .secret_key(secret)
+        .transport_config(transport_config())
+}
+
+/// The QUIC transport settings every node's endpoint binds with: iroh's
+/// defaults, but with UDP segmentation offload (GSO) off.
+///
+/// With GSO on, a send of more than one packet goes to the kernel as one
+/// batch for the NIC to split. Some paths silently lose those batches while
+/// single packets pass, as observed on virtualised NICs: a frame of two
+/// packets or more never arrives, while keep-alives keep the direct path
+/// looking healthy, so QUIC neither detects a black hole nor falls back to
+/// the relay. Upstream: iroh #4647 (a direct path dies under upload with GSO
+/// on; turning it off fixes it), #4681 (a virtual NIC silently drops GSO
+/// batches) and #4555, fixed by #4645, which stops GSO only once a send
+/// fails with an error, so not when batches vanish silently.
+///
+/// The cost is a little more CPU per packet on bulk sends; ours are tens of
+/// kilobytes. Apple platforms already send without GSO, so this changes
+/// only the others.
+fn transport_config() -> iroh::endpoint::QuicTransportConfig {
+    iroh::endpoint::QuicTransportConfig::builder()
+        .enable_segmentation_offload(false)
+        .build()
 }
 
 /// Short display forms of a doc's persisted peer ids, for logging.
@@ -2205,6 +2229,7 @@ fn loopback_endpoint_builder(secret: SecretKey) -> Result<iroh::endpoint::Builde
         .relay_mode(RelayMode::Disabled)
         .address_lookup(loopback_lookup().clone())
         .secret_key(secret)
+        .transport_config(transport_config())
         .clear_ip_transports()
         .bind_addr(LOOPBACK_BIND_ADDR)
         .map_err(|e| SyncError::Generic(format!("loopback bind address: {e}")))

@@ -381,6 +381,10 @@ pub struct EngineEntrySummary {
     /// AutoFill OTP-picker mode filters on this without per-row
     /// field-name inspection.
     pub has_totp: bool,
+    /// `true` when the entry is in the Recycle Bin or any group under it
+    /// (the designated bin, enabled or not), as `EntryFull` has it.
+    /// Filter on this rather than re-deriving bin membership client-side.
+    pub is_recycled: bool,
 }
 
 impl From<eng::EntrySummary> for EngineEntrySummary {
@@ -402,6 +406,7 @@ impl From<eng::EntrySummary> for EngineEntrySummary {
             attachment_count: e.attachment_count,
             icon: e.icon.into(),
             has_totp: e.has_totp,
+            is_recycled: e.is_recycled,
         }
     }
 }

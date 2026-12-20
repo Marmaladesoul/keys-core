@@ -232,6 +232,10 @@ pub struct EntrySummary {
     /// OTP-picker hot path can filter without per-row field-name
     /// inspection. Engine-internal — does not round-trip to KDBX.
     pub has_totp: bool,
+    /// `true` when the entry is in the Recycle Bin or any group under it,
+    /// as [`EntryFull::is_recycled`] decides it: by the designated bin
+    /// group's subtree, whether or not the bin is enabled.
+    pub is_recycled: bool,
 }
 
 /// Full entry row for the detail pane.
