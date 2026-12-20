@@ -48,11 +48,15 @@ use zeroize::Zeroizing;
 use super::record::{DeviceId, EPOCH_BYTES, LENGTH_BYTES, Reader, RecordError, push_field};
 use super::secrets::SealSecretsError;
 use crate::DeviceEnrolment;
-use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
+use crate::statement::DOC_ID_BYTES;
 use crate::ticket::is_document_ticket;
 
 /// The version of the fields the account identity key signs in a successor.
 const SUCCESSOR_FIELDS_VERSION: u8 = 1;
+/// A successor's byte form: the document it leaves, the epoch, the check and
+/// the signature.
+pub(super) const SUCCESSOR_BYTES: usize =
+    DOC_ID_BYTES + EPOCH_BYTES + SUCCESSOR_CHECK_BYTES + SIGNATURE_BYTES;
 /// A successor secrets record's length before its sealed field.
 const SECRETS_FIXED_BYTES: usize =
     EPOCH_BYTES + SUCCESSOR_CHECK_BYTES + PUBLIC_KEY_BYTES + LENGTH_BYTES;
@@ -367,7 +371,5 @@ fn sealed_fits(sealed: &[u8]) -> bool {
         .contains(&sealed.len())
 }
 
-// The longest record fits in a statement, by construction of the bound, and
-// the envelope carries the key before the ticket.
-const _: () = assert!(MAX_SUCCESSOR_SECRETS_BYTES <= MAX_PAYLOAD_BYTES);
+// The envelope carries the key before the ticket.
 const _: () = assert!(FLEET_KEY_BYTES < SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES);

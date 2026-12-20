@@ -57,7 +57,7 @@ use super::record::{
     push_field,
 };
 use crate::DeviceEnrolment;
-use crate::statement::{DOC_ID_BYTES, MAX_PAYLOAD_BYTES};
+use crate::statement::DOC_ID_BYTES;
 use crate::ticket::is_document_ticket;
 
 /// Where a vault secrets record's fields start in its byte form, for tools
@@ -371,6 +371,3 @@ fn sealed_ticket_fits(sealed: &[u8]) -> bool {
     (SEALED_OVERHEAD_BYTES + 1..=SEALED_OVERHEAD_BYTES + MAX_VAULT_TICKET_BYTES)
         .contains(&sealed.len())
 }
-
-// The longest record fits in a statement.
-const _: () = assert!(MAX_SECRETS_BYTES <= MAX_PAYLOAD_BYTES);

@@ -8,8 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{Account, Device, FakeEngine, FakeNet, Peer, SETTLE, until, vault, wanted};
-use keys_account::statement::MAX_STATEMENT_BYTES;
-use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
+use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_BYTES, VAULT_HEAD_KEY};
 use keys_account::{VaultHead, sign_vault_head};
 use keys_sync::state_file::{Loaded, MAX_VAULTS, load};
 use keys_sync::{
@@ -758,7 +757,7 @@ async fn a_head_naming_an_oversize_copy_is_refused_unfetched() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversize_head_entry_is_refused_unfetched() {
     let t = two().await;
-    let big = vec![0; MAX_STATEMENT_BYTES + 1];
+    let big = vec![0; VAULT_HEAD_BYTES + 1];
     let hash = t.net.write(t.doc, t.other.author, VAULT_HEAD_KEY, big);
     until("the head to be refused", || {
         t.refused(RefusalKind::TooLarge)

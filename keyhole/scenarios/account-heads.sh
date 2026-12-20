@@ -23,6 +23,7 @@
 #  - Alice's genuine head for another document is written into this one;
 #  - an older head of Alice's is put back after Bob accepted a newer one;
 #  - a head names a copy larger than Bob will fetch;
+#  - the entry under a device's head key is longer than a head;
 #  - a head names a copy no entry offers yet: Bob's fetch of it fails, he
 #    still reads Alice's later entries, and once she offers the copy he
 #    accepts the same head again (its sequence was not recorded).
@@ -78,6 +79,11 @@ heads oversize
 expect "bob: refused head author=alice reason=copy-too-large"
 refute_re "^bob: fetch copy"
 
+# An entry longer than a head is: ignored from its size alone, not fetched.
+heads bulky
+expect "bob: ignored author=alice entry=keys/v1/vault/head reason=too-large"
+refute_re "^bob: fetch"
+
 # A head whose copy isn't offered yet: the failure is that entry's alone,
 # and the head isn't spent until its copy arrives.
 heads unserved
@@ -86,4 +92,4 @@ refute_re "reason=not-newer"
 grep -A1 '^bob: failed author=alice' <<<"$OUT" | grep '^bob: ignored author=alice entry=zz-after-head' >/dev/null \
     || { echo "FAIL: Bob stopped reading at the failed fetch:"; echo "$OUT"; exit 1; }
 
-echo "PASS: a reader asks for a copy only once its head is signed by the device its author is bound to, for this document, newer than the last accepted and within the cap, and spends a head only once its copy arrives; it never asks for strangers' entries"
+echo "PASS: a reader asks for a copy only once its head is signed by the device its author is bound to, for this document, newer than the last accepted and within the cap, and spends a head only once its copy arrives; it never asks for strangers' entries, nor for a head entry longer than a head"

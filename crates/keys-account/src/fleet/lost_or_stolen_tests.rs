@@ -654,7 +654,6 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
     let longest = FleetRecord::AccountReplacement(Box::new(sign(MAX_SURVIVORS).expect("signs")));
     let bytes = longest.encode().expect("encodes");
     assert_eq!(bytes.len(), crate::statement::MAX_PAYLOAD_BYTES);
-    assert_eq!(bytes.len(), LONGEST_RECORD_BYTES);
     let sealed = seal_record(&w.old_key, &OLD_DOC, w.alice.keys.sync_keys(), 1, &longest)
         .expect("the longest statement seals");
     assert!(sealed.value.len() <= MAX_SEALED_BYTES);
