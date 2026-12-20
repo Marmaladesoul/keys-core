@@ -573,6 +573,16 @@ impl Engine {
     }
 
     /// See [`keys_engine::Engine::search_by_service`].
+    ///
+    /// The identifier's scheme is part of the contract. A web page or a
+    /// web-associated app passes its URL or bare host (`http`, `https`
+    /// or no scheme), and is offered only entries saved under web URLs.
+    /// A native app passes its own scheme: an Android app passes
+    /// `androidapp://<package>` (`androidapp://com.example.app`), which
+    /// finds entries saved under exactly that URL's scheme and host. A
+    /// bare package name is read as a web host and finds no app entry,
+    /// so a web site whose name spells a package is never offered that
+    /// app's credentials.
     pub fn search_by_service(
         &self,
         identifier: String,

@@ -52,11 +52,14 @@ keyfile() {
 # serve <name> <device dir> <vault> [sync-serve flags...]: start a run in the
 # background. Its output goes to $WORK/<name>.out and the transport's own
 # log to $WORK/<name>.diag (fresh files per run), its pid to
-# $WORK/<name>.pid.
+# $WORK/<name>.pid. On loopback through $PEERS, or on the public network
+# when SERVE_PUBLIC_NETWORK=1.
 serve() {
     local name="$1" dir="$2" vault="$3"; shift 3
+    local network=(--peers "$PEERS")
+    [ "${SERVE_PUBLIC_NETWORK:-}" = 1 ] && network=(--public-network)
     rm -f "$WORK/$name.stop" "$WORK/$name.out" "$WORK/$name.diag"
-    "$KEYHOLE" sync-serve "$dir" --vault "$vault" --peers "$PEERS" \
+    "$KEYHOLE" sync-serve "$dir" --vault "$vault" "${network[@]}" \
         --stop-file "$WORK/$name.stop" --diagnostic-log "$WORK/$name.diag" \
         $(keyfile) "$@" >"$WORK/$name.out" 2>&1 &
     echo $! >"$WORK/$name.pid"
