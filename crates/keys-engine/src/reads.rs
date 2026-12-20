@@ -63,10 +63,12 @@ pub(crate) const SUMMARY_COLUMNS: &str = "\
 /// `is_recycle_bin` group and all its descendants). Bin membership is
 /// decided against this — entry ancestry — never the per-entry
 /// `is_recycled` flag; see [`entry_count_excluding_recycle_bin`] for
-/// why the flag is stale on a warm mirror after a group recycle.
+/// why the flag is stale on a warm mirror after a group recycle. `UNION`
+/// (not `UNION ALL`) ends the walk in a damaged tree with a parent loop,
+/// as [`SUBTREE_GROUPS_CTE`] does.
 pub(crate) const BIN_SUBTREE_CTE: &str = "WITH RECURSIVE bin_subtree(uuid) AS ( \
      SELECT uuid FROM \"group\" WHERE is_recycle_bin = 1 \
-     UNION ALL \
+     UNION \
      SELECT g.uuid FROM \"group\" g \
          JOIN bin_subtree b ON g.parent_uuid = b.uuid \
  ) ";

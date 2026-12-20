@@ -3667,7 +3667,8 @@ impl Session {
         Ok(())
     }
 
-    /// Print `entry`'s live `modified_at`. A pure read.
+    /// Print whether `entry` reads as recycled (`EntryFull::is_recycled`).
+    /// A pure read.
     fn recycled(&self, entry: &str) -> Result<()> {
         let e = self
             .engine
@@ -3678,6 +3679,7 @@ impl Session {
         Ok(())
     }
 
+    /// Print `entry`'s live `modified_at`. A pure read.
     fn times(&self, entry: &str) -> Result<()> {
         let e = self
             .engine

@@ -2588,10 +2588,13 @@ pub(crate) fn recycle_group(
 
 /// Counterpart to [`recycle_group`], with `restore_entry`'s rule: moves
 /// the group, with its subtree, under `new_parent_uuid` when the caller
-/// chooses one. Otherwise it goes back under its recorded previous parent
-/// (KDBX 4.1 `<PreviousParentGroup>`, which the move into the bin stamped)
-/// when that group still exists outside the bin, else to the top level
-/// (under the root). With no parent chosen, a group not inside the bin (the
+/// chooses one. Otherwise a group directly in the bin goes back under its
+/// recorded previous parent (KDBX 4.1 `<PreviousParentGroup>`, which the
+/// move into the bin stamped) when that group still exists outside the bin;
+/// anything else, including a group restored out of a deleted group (it
+/// came from that group, still in the bin), goes to the top level (under the
+/// root). A destination too deep for a vault file is refused
+/// ([`EngineError::GroupTooDeep`]), never swapped for another. With no parent chosen, a group not inside the bin (the
 /// bin itself included) stays where it is and nothing is written.
 ///
 /// Errors as [`move_group`] does, and [`EngineError::CycleDetected`] for the
@@ -2623,7 +2626,9 @@ pub(crate) fn restore_group(
                 placement: GroupRestorePlacement::NotInBin,
             });
         }
-        None => match crate::facets::group_previous_parent(&tx, &uuid_str)? {
+        None => match recorded_origin(&tx, &current.to_string(), || {
+            crate::facets::group_previous_parent(&tx, &uuid_str)
+        })? {
             Some(prev)
                 if group_exists(&tx, &prev.to_string())?
                     && !group_in_bin_subtree(&tx, &prev.to_string())? =>
@@ -2646,6 +2651,25 @@ pub(crate) fn restore_group(
     reparent_group(&tx, uuid, parent, now)?;
     tx.commit()?;
     Ok(GroupRestore { parent, placement })
+}
+
+/// Where a group now under `current_parent` in the bin came from, for a
+/// restore: its recorded `<PreviousParentGroup>` (`recorded`) when it sits
+/// directly in the bin, as a delete puts what it moves there. A group under
+/// another group in the bin went in with it (or was moved there inside the
+/// bin, which records a group in the bin), so it came from a group in the
+/// bin; its own recorded previous parent may be from some earlier move and
+/// is not where it was deleted from. `None` then.
+fn recorded_origin(
+    tx: &Connection,
+    current_parent: &str,
+    recorded: impl FnOnce() -> Result<Option<Uuid>, EngineError>,
+) -> Result<Option<Uuid>, EngineError> {
+    if recycle_bin_uuid(tx)?.as_deref() == Some(current_parent) {
+        recorded()
+    } else {
+        Ok(None)
+    }
 }
 
 /// A group uuid read from the mirror, which stores them as text.
@@ -2822,10 +2846,7 @@ pub(crate) fn discard_group(
             let bin = bin_for_recycling(&tx, now)?.ok_or(EngineError::NotFound {
                 entity: "recycle_bin",
             })?;
-            let bin = Uuid::parse_str(&bin).map_err(|e| {
-                EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-            })?;
-            reparent_group(&tx, uuid, bin, now)?;
+            reparent_group(&tx, uuid, parse_group_uuid(&bin)?, now)?;
         }
         GroupDiscardFate::DeletedPermanently => {
             let parent: String = tx.query_row(
@@ -2833,9 +2854,7 @@ pub(crate) fn discard_group(
                 params![uuid_str],
                 |r| r.get(0),
             )?;
-            let parent = Uuid::parse_str(&parent).map_err(|e| {
-                EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-            })?;
+            let parent = parse_group_uuid(&parent)?;
             delete_group_recursive(&tx, &uuid_str, Some(parent), &mut deleted, now)?;
             gc_orphan_tags(&tx)?;
         }

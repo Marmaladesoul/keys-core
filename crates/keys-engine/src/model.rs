@@ -339,10 +339,11 @@ pub enum GroupRestorePlacement {
     /// Under the parent the caller chose.
     ChosenParent,
     /// Back under the group it was in before it went to the Recycle Bin (its
-    /// recorded `<PreviousParentGroup>`).
+    /// recorded `<PreviousParentGroup>`, for a group directly in the bin).
     OriginalParent,
     /// At the top level (under the root), because the group it came from no
-    /// longer exists, is itself in the Recycle Bin, or was never recorded.
+    /// longer exists, is itself in the Recycle Bin (as for a group restored
+    /// out of a deleted group), or was never recorded.
     TopLevelOriginalUnavailable,
     /// Nowhere new: the group is not in the Recycle Bin, so with no parent
     /// chosen it stays where it is. Nothing was written.

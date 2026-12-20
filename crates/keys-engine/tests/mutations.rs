@@ -647,7 +647,10 @@ fn a_designated_bin_counts_while_disabled() {
         .add_group(root, keepass_core::model::NewGroup::new("Folder"))
         .expect("folder");
     let entry = kdbx
-        .add_entry(folder, keepass_core::model::NewEntry::new("quokka"))
+        .add_entry(
+            folder,
+            keepass_core::model::NewEntry::new("quokka").url("https://quokka.example/"),
+        )
         .expect("entry");
     kdbx.set_recycle_bin(false, Some(bin));
     let (mut engine, _dir) = engine_with(&kdbx);
@@ -668,6 +671,14 @@ fn a_designated_bin_counts_while_disabled() {
         vec![entry.0]
     );
     assert_eq!(engine.entry_count_excluding_recycle_bin().unwrap(), 0);
+    assert_eq!(
+        engine
+            .search_by_service("https://quokka.example/", 10)
+            .unwrap()
+            .len(),
+        0,
+        "AutoFill never offers an entry in a disabled but designated bin"
+    );
 }
 
 #[test]
@@ -1832,6 +1843,34 @@ fn restore_group_says_when_its_original_parent_is_unavailable() {
     engine.delete_group(travel).expect("Travel gone");
     assert_eq!(engine.restore_group(flights, None).unwrap(), top_level);
     assert_eq!(parent_of(&engine, flights), Some(root));
+}
+
+#[test]
+fn restoring_a_group_from_inside_a_deleted_group_goes_to_the_top_level() {
+    // A group carried into the bin by its deleted parent came from that
+    // parent, still in the bin. Its own recorded previous parent is from an
+    // earlier, unrelated move: never restore there.
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let elsewhere = engine
+        .create_group(root, group_fields("Elsewhere"))
+        .expect("g");
+    let g = engine.create_group(root, group_fields("G")).expect("g");
+    let s = engine
+        .create_group(elsewhere, group_fields("S"))
+        .expect("g");
+    engine
+        .move_group(s, g)
+        .expect("S moved from Elsewhere into G");
+    engine.discard_group(g).expect("G to the bin");
+
+    assert_eq!(
+        engine.restore_group(s, None).unwrap(),
+        GroupRestore {
+            parent: root,
+            placement: GroupRestorePlacement::TopLevelOriginalUnavailable,
+        }
+    );
 }
 
 #[test]

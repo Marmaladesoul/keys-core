@@ -541,7 +541,8 @@ pub enum GroupRestorePlacement {
     /// Back under the group it was in before it went to the Recycle Bin.
     OriginalParent,
     /// At the top level, because the group it came from no longer exists,
-    /// is itself in the Recycle Bin, or was never recorded. Tell the user.
+    /// is itself in the Recycle Bin (as for a group restored out of a
+    /// deleted group), or was never recorded. Tell the user.
     TopLevelOriginalUnavailable,
     /// The group is not in the Recycle Bin, so with no parent chosen it
     /// stays where it is. Nothing was written.
