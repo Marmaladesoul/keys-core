@@ -149,8 +149,9 @@ impl Engine {
         crate::meta::read_recycle_bin_enabled(&self.conn)
     }
 
-    /// Whether recycling an entry or group outside the bin keeps it, by
-    /// moving it into the Recycle Bin, rather than deleting it permanently.
+    /// Whether recycling an entry, or discarding a group, outside the bin
+    /// keeps it, by moving it into the Recycle Bin, rather than deleting it
+    /// permanently.
     /// True when a bin group is designated (recycling uses it even with the
     /// bin setting off) or the bin is enabled (recycling mints one). This is
     /// the rule [`Engine::recycle_entry`] and [`Engine::discard_group`]

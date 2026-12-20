@@ -55,6 +55,7 @@ rm -rf "$VAULT.mirror"
 "$KEYHOLE" set-bin "$VAULT" on >/dev/null
 [ "$(field 'recycle bin')" = "enabled" ] || { echo "FAIL: enable did not persist"; exit 1; }
 [ "$(field 'bin group')" = "present" ] || { echo "FAIL: enable did not auto-create/designate a bin"; exit 1; }
+[ "$(field 'recycle keeps')" = "yes" ] || { echo "FAIL: a re-enabled bin should keep what is recycled"; exit 1; }
 
 v2="$("$KEYHOLE" list "$VAULT" | awk '/victim-two/ && !seen++ {print $1}')"
 "$KEYHOLE" recycle "$VAULT" "$v2" >/dev/null
