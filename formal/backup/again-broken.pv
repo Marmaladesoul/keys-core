@@ -4,12 +4,13 @@
    No file reaches generation 4: a forged identity-signed link from the new
    binding's identity key back to the first one reaches the code's first
    link again, but that link signed the generation it raised (1), and the
-   walk takes it only at one past the new binding's (3). With the
-   `unsignedgen` binding, where the code's links sign no generation, it is
-   false: the link is walked again and a file reaches generation 4 without
-   repeating an identity key, which is why the code signs it. *)
+   walk takes a code link only above where the chain stands (3). With the
+   `unsignedgen` binding, where the code's links sign no generation, or
+   `keyraises`, where an identity-signed link may raise it, it is false: a
+   file reaches generation 4 without repeating an identity key, which is
+   why the code signs the generation and only its links raise it. *)
 
 query r: spkey, w: spkey, s: bitstring, k: kempk, v: bitstring;
-  event(Accepted(r, gnext(gnext(gnext(gnext(g0)))), w, s, k, v)) ==> false.
+  event(Accepted(r, 4, w, s, k, v)) ==> false.
 
 process ClassicalBroken | WorldAgain

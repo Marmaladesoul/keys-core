@@ -65,7 +65,7 @@ pub fn pad_record(
         let signer = match recovery_secret {
             Some(secret) => ReplacementSigner::Recovery(CodeAuthority {
                 secret,
-                generation: BackupKeyRecord::code_link_generation(Some(&record), &recovery)?,
+                generation: BackupKeyRecord::code_link_generation(Some(&record), &keys)?,
             }),
             None => ReplacementSigner::AccountKey(&keys),
         };
@@ -96,7 +96,7 @@ pub fn replayed_record(
     let by_code = stand_in_link(
         keys,
         &next,
-        code_signer(record, recovery_secret)?,
+        code_signer(record, keys, recovery_secret)?,
         &fleet_key,
     )?;
     let back = stand_in_link(
@@ -136,7 +136,7 @@ pub fn replayed_after_set_up_again(
     let by_code = stand_in_link(
         keys,
         &by_code_keys,
-        code_signer(record, recovery_secret)?,
+        code_signer(record, keys, recovery_secret)?,
         &fleet_key,
     )?;
     let without_code_keys = by_code_keys.replaced()?;
@@ -163,15 +163,16 @@ pub fn replayed_after_set_up_again(
     Ok((by_code_keys, replayed))
 }
 
-/// The recovery key replacing the keys `record` vouches for: one generation
-/// past it.
+/// The recovery key replacing `keys`, which `record` vouches for: one
+/// generation past it.
 fn code_signer<'a>(
     record: &BackupKeyRecord,
+    keys: &AccountKeys,
     secret: &'a RecoverySecret,
 ) -> Result<ReplacementSigner<'a>, PadError> {
     Ok(ReplacementSigner::Recovery(CodeAuthority {
         secret,
-        generation: BackupKeyRecord::code_link_generation(Some(record), &secret.public_key())?,
+        generation: BackupKeyRecord::code_link_generation(Some(record), keys)?,
     }))
 }
 

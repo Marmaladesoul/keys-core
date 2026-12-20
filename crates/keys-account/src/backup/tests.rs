@@ -939,26 +939,50 @@ fn a_chain_that_comes_back_to_an_identity_key_is_refused() {
 }
 
 #[test]
-fn a_code_link_counts_only_at_the_next_generation() {
+fn a_code_link_counts_only_above_the_chains_generation() {
     let a = account();
     let recovery = a.keys.recovery_public_key();
     assert_eq!(
-        BackupKeyRecord::code_link_generation(None, &recovery),
+        BackupKeyRecord::code_link_generation(None, &a.keys),
         Ok(FIRST_CODE_GENERATION)
     );
     assert_eq!(
-        BackupKeyRecord::code_link_generation(Some(&a.record), &recovery),
+        BackupKeyRecord::code_link_generation(Some(&a.record), &a.keys),
         Ok(FIRST_CODE_GENERATION)
     );
     let new = a.keys.replaced().expect("rng");
-    // The generation it signs is bound in: the next one walks, any other
-    // doesn't, and neither does the next one's signature on another.
-    for generation in [0, FIRST_CODE_GENERATION + 1, u32::MAX] {
-        let off = replace_to(&a.keys, &new, code_signs(&a.recovery, generation));
-        assert_eq!(off.generation(), Some(generation));
-        assert!(off.is_authorised(&a.keys.identity_public_key(), &recovery));
+    // The generation it signs is bound in: one no higher than the chain's
+    // doesn't walk.
+    let level = replace_to(&a.keys, &new, code_signs(&a.recovery, FIRST_GENERATION));
+    assert_eq!(level.generation(), Some(FIRST_GENERATION));
+    assert!(level.is_authorised(&a.keys.identity_public_key(), &recovery));
+    assert_eq!(
+        a.record.with_replacement(&level, &recovery),
+        Err(BackupKeyError::NotVouched)
+    );
+    // Any higher one walks, and the chain stands at it: a record behind
+    // the account's generation catches up.
+    for generation in [FIRST_CODE_GENERATION, FIRST_CODE_GENERATION + 1, u32::MAX] {
+        let link = replace_to(&a.keys, &new, code_signs(&a.recovery, generation));
+        let record = a.record.with_replacement(&link, &recovery).expect("walks");
         assert_eq!(
-            a.record.with_replacement(&off, &recovery),
+            record.chain(&recovery).expect("vouched").generation,
+            generation
+        );
+        assert_eq!(
+            a.record.carried_past(&link, &recovery).expect("carries"),
+            record
+        );
+        assert_eq!(
+            BackupKeyRecord::code_link_generation(Some(&record), &new),
+            generation
+                .checked_add(1)
+                .ok_or(BackupKeyError::ChainTooLong)
+        );
+        // A record that doesn't vouch for the keys being replaced isn't
+        // signed past: it may be behind.
+        assert_eq!(
+            BackupKeyRecord::code_link_generation(Some(&record), &a.keys),
             Err(BackupKeyError::NotVouched)
         );
     }
@@ -966,15 +990,6 @@ fn a_code_link_counts_only_at_the_next_generation() {
         &a.keys,
         &new,
         code_signs(&a.recovery, FIRST_CODE_GENERATION),
-    );
-    let record = a.record.with_replacement(&next, &recovery).expect("walks");
-    assert_eq!(
-        record.chain(&recovery).expect("vouched").generation,
-        FIRST_CODE_GENERATION
-    );
-    assert_eq!(
-        BackupKeyRecord::code_link_generation(Some(&record), &recovery),
-        Ok(FIRST_CODE_GENERATION + 1)
     );
     let mut bytes = next.to_bytes().expect("encodes");
     let generation_at =

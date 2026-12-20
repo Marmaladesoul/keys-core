@@ -208,9 +208,9 @@ pub enum SyncRemovalRefused {
     MemberNotCurrent { device_id: Vec<u8> },
     /// Lost or Stolen: the recovery key isn't the account's.
     NotTheRecoveryKey,
-    /// Lost or Stolen with the recovery code: the backup key given isn't
-    /// the account's under its recovery key, or its generation can't go
-    /// higher.
+    /// Lost or Stolen with the recovery code: the backup key given doesn't
+    /// vouch for the account's keys as they stand (set it up again from the
+    /// code first), or its generation can't go higher.
     BackupKeyNotVouched,
     /// Lost or Stolen: a device chosen to remain isn't enrolled.
     SurvivorNotEnrolled { device_id: Vec<u8> },
@@ -410,7 +410,7 @@ impl SyncService {
     /// read as a recovery code or isn't this account's (check it first with
     /// [`PairingAccountKeys::check_recovery_code`] to tell the two apart);
     /// [`SyncRemovalRefused::BackupKeyNotVouched`] if, with it, `backup_key`
-    /// isn't this account's;
+    /// doesn't vouch for `account` (set it up again from the code first);
     /// [`SyncRemovalRefused::NotTheAccount`] if `account` isn't the account
     /// as named; [`SyncRemovalRefused::NotHeldByRemover`] for a re-keyed
     /// vault this device doesn't sync on a document the move can be proven
@@ -438,7 +438,7 @@ impl SyncService {
                 let code = zeroize::Zeroizing::new(code);
                 let secret = keys_account::check_recovery_code(&code, &account_recovery)
                     .map_err(|_| refused(SyncRemovalRefused::NotTheRecoveryKey))?;
-                let generation = code_link_generation(backup_key.as_deref(), &account_recovery)
+                let generation = code_link_generation(backup_key.as_deref(), &account)
                     .map_err(|_| refused(SyncRemovalRefused::BackupKeyNotVouched))?;
                 Ok::<_, SyncVerbError>(ks::ByCode {
                     secret: Arc::new(secret),

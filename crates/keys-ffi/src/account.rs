@@ -222,10 +222,10 @@ pub enum AccountFfiError {
     /// account keys aren't new keys under it.
     #[error("the recovery code isn't this account's")]
     RemovalNotTheRecoveryKey,
-    /// Lost or Stolen with the recovery code: the backup key given isn't
-    /// this account's under its recovery key, or its generation can't go
-    /// higher.
-    #[error("the backup key given isn't this account's")]
+    /// Lost or Stolen with the recovery code: the backup key given doesn't
+    /// vouch for the account's keys as they stand (set it up again from the
+    /// code first), or its generation can't go higher.
+    #[error("the backup key given doesn't vouch for this account's keys")]
     RemovalBackupKeyNotVouched,
     /// Lost or Stolen: a device chosen to remain isn't enrolled in the read,
     /// or its enrolment clashes with another: it pairs again instead.

@@ -3,14 +3,14 @@
    The new binding's generation (3) counts the code's two earlier links.
    No file reaches generation 4: each of the code's links signed the
    generation it raised, so walking back to an identity key from before
-   the binding reaches a link that counts only at that generation, whoever
+   the binding reaches a link that counts only below that generation, whoever
    holds the identity keys of each era it walks (again-broken.pv shows the
    same with those keys forged under the classical break). *)
 
 query r: spkey, w: spkey, s: bitstring, k: kempk, v: bitstring;
-  event(Accepted(r, gnext(gnext(gnext(gnext(g0)))), w, s, k, v)) ==> false;
+  event(Accepted(r, 4, w, s, k, v)) ==> false;
   (* Sanity, expected false: a file at the binding's generation 3 is
      accepted, so the first isn't vacuous. *)
-  event(Accepted(r, gnext(gnext(gnext(g0))), w, s, k, v)) ==> false.
+  event(Accepted(r, 3, w, s, k, v)) ==> false.
 
 process ClassicalIntact | WorldAgain

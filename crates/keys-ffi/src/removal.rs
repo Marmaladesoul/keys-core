@@ -678,11 +678,13 @@ impl FleetSuccession {
     /// **With the recovery code, the replacement signs the backup
     /// generation it raises the account to**: one past that of the backup
     /// key this device holds, `backup_key` (`None` for a device without
-    /// one; ignored without the code). Pass the one it holds before this
-    /// run; a run planned again signs what its first plan signed whatever
-    /// is passed. A device whose backup key is ahead of this one's (set up
-    /// again on it alone) can't carry its own past the replacement, and
-    /// sets it up again from the code.
+    /// one; ignored without the code), which must vouch for `account`. Pass
+    /// the one it holds before this run; a run planned again signs what its
+    /// first plan signed whatever is passed. A device whose backup key is
+    /// behind catches up as it carries it past the replacement; one whose
+    /// backup key is at or past that generation (set up again on it alone)
+    /// can't, is told so ([`crate::backup::BackupFfiError::BackupKeyOutOfStep`]),
+    /// and sets it up again from the code.
     ///
     /// **This device re-keys only vaults it holds**, as for
     /// [`Self::plan_removal`], but the read can't check it: the old identity
@@ -698,7 +700,8 @@ impl FleetSuccession {
     /// [`AccountFfiError::RemovalNotTheRecoveryKey`] if `recovery_code`
     /// isn't this account's or `new_account` isn't new keys under it;
     /// [`AccountFfiError::RemovalBackupKeyNotVouched`] if, with it,
-    /// `backup_key` isn't this account's;
+    /// `backup_key` doesn't vouch for `account` (set it up again from the
+    /// code first);
     /// [`AccountFfiError::RemovalSurvivorNotEnrolled`] if a survivor isn't
     /// enrolled in this read; [`AccountFfiError::DeviceUnknown`] if
     /// `my_enrolment` isn't this device's under the account identity key,
@@ -732,7 +735,7 @@ impl FleetSuccession {
                 let code = Zeroizing::new(code);
                 let secret = keys_account::check_recovery_code(&code, &account_recovery)
                     .map_err(|_| AccountFfiError::RemovalNotTheRecoveryKey)?;
-                let generation = code_link_generation(backup_key.as_deref(), &account_recovery)
+                let generation = code_link_generation(backup_key.as_deref(), &account)
                     .map_err(|_| AccountFfiError::RemovalBackupKeyNotVouched)?;
                 Ok::<_, AccountFfiError>((secret, generation))
             })

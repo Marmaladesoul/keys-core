@@ -19,16 +19,17 @@
 //! key signed (Lost or Stolen run without the code) is a link the code
 //! didn't vouch for: [`OpenedBackup::vouched_by_code`] says so.
 //!
-//! **Which backup to restore** ([`choose`]): the highest generation, the
-//! binding's signed generation plus the recovery-signed links after it.
-//! Only the code raises it, so a lost device's files, whatever date they
-//! claim, rank below every file written after the code replaced the
-//! account's keys or set the backup key up again. Each of the code's links
-//! signs the generation it raises the account to, and the walk takes one
-//! only at exactly one past the generation before it: so a binding set up
-//! again, which already counts the code's earlier links, can't count one of
-//! them again by chaining back to an earlier identity key, whoever holds or
-//! forges the identity keys of each era. Files of that generation
+//! **Which backup to restore** ([`choose`]): the highest generation: the
+//! binding's signed generation, raised by each recovery-signed link after
+//! it to the generation that link signed. Only the code raises it, so a
+//! lost device's files, whatever date they claim, rank below every file
+//! written after the code replaced the account's keys or set the backup key
+//! up again. Each of the code's links signs the generation it raises the
+//! account to, and the walk takes one only above the generation before it:
+//! so a binding set up again, which already counts the code's earlier
+//! links, can't count one of them again by chaining back to an earlier
+//! identity key, whoever holds or forges the identity keys of each era, and
+//! every generation a chain reaches is one the code signed. Files of that generation
 //! by one writer: the latest. By more than one: a lost device holding the
 //! same keys could have written any of them, so the code can't tell them
 //! apart, and the user chooses.
@@ -190,10 +191,10 @@ pub enum BackupKeyError {
     #[error("the backup key record's chain is too long")]
     ChainTooLong,
     /// The recovery key replaced the account's keys from where this
-    /// record's chain ends, but at a generation other than the next of this
-    /// record's: the backup key was set up again on this device or another
-    /// apart from the one the replacement was signed from. It can't carry
-    /// past the replacement; set it up again from the recovery code.
+    /// record's chain ends, but at a generation no higher than this
+    /// record's: the backup key was set up again on this device apart from
+    /// the one the replacement was signed from. It can't carry past the
+    /// replacement; set it up again from the recovery code.
     #[error(
         "the backup key is out of step with the replacement: set it up again from the recovery code"
     )]
@@ -213,8 +214,9 @@ pub struct Chain {
     pub links: u32,
     /// Of those, the ones the recovery key signed.
     pub recovery_links: u32,
-    /// The binding's generation plus [`Self::recovery_links`]: only the
-    /// code raises it.
+    /// The binding's generation, raised by each of the
+    /// [`Self::recovery_links`] to the generation it signed: only the code
+    /// raises it.
     pub generation: u32,
 }
 
@@ -297,19 +299,32 @@ impl BackupKeyRecord {
     }
 
     /// The backup generation a replacement the recovery key signs raises the
-    /// account to, run by a device holding `record`: one past its
-    /// generation, or with none, one past where a first set-up puts it (an
-    /// account without a backup key never walks the link).
+    /// account to, run by a device holding `record` for `account`, the keys
+    /// being replaced: one past its generation, or with none, one past where
+    /// a first set-up puts it (an account without a backup key never walks
+    /// the link; a device of an account set up past that, but without the
+    /// record, signs a generation the devices that hold one can't count, and
+    /// they set theirs up again from the code). A record that doesn't vouch
+    /// for `account` is refused rather than signed past: it may be behind
+    /// the account's generation, and the device couldn't carry it past its
+    /// own replacement; set it up again from the code first.
     ///
     /// # Errors
-    /// [`BackupKeyError::NotVouched`] if `record` isn't `recovery`'s;
-    /// [`BackupKeyError::ChainTooLong`] if its generation can't go higher.
+    /// [`BackupKeyError::NotVouched`] if `record` doesn't vouch for
+    /// `account`; [`BackupKeyError::ChainTooLong`] if its generation can't
+    /// go higher.
     pub fn code_link_generation(
         record: Option<&Self>,
-        recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
+        account: &AccountKeys,
     ) -> Result<u32, BackupKeyError> {
         let held = match record {
-            Some(record) => record.chain(recovery)?.generation,
+            Some(record) => {
+                let chain = record.chain(&account.recovery_public_key())?;
+                if chain.writer != account.identity_public_key() {
+                    return Err(BackupKeyError::NotVouched);
+                }
+                chain.generation
+            }
             None => FIRST_GENERATION,
         };
         held.checked_add(1).ok_or(BackupKeyError::ChainTooLong)
@@ -318,9 +333,12 @@ impl BackupKeyRecord {
     /// Walks the chain under the recovery key `recovery`.
     ///
     /// A recovery-signed link counts only at the generation it signed,
-    /// which must be exactly one past the generation before it: so a link
-    /// the binding already counts (signed before the backup key was set up
-    /// again) can't be counted again, however the chain reaches it.
+    /// which must be above the generation before it, and the chain then
+    /// stands at that generation: so a link the binding already counts
+    /// (signed before the backup key was set up again) can't be counted
+    /// again, however the chain reaches it, and a record behind the
+    /// account's generation (another device's backup key was set up again)
+    /// catches up with the code's next link.
     ///
     /// Every replacement makes a fresh identity key, so an honest chain
     /// never passes the same identity key twice. One that does is refused
@@ -329,9 +347,9 @@ impl BackupKeyRecord {
     ///
     /// # Errors
     /// [`BackupKeyError::NotVouched`] if the binding isn't `recovery`'s, a
-    /// link isn't authorised, a recovery-signed link signed a generation
-    /// other than the next, or a link returns to an identity key the chain
-    /// has already passed.
+    /// link isn't authorised, a recovery-signed link signed a generation no
+    /// higher than the chain's before it, or a link returns to an identity
+    /// key the chain has already passed.
     pub fn chain(
         &self,
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
@@ -354,7 +372,7 @@ impl BackupKeyRecord {
             chain.writer = link.identity();
             chain.links += 1;
             if let Some(raised) = link.generation() {
-                if chain.generation.checked_add(1) != Some(raised) {
+                if raised <= chain.generation {
                     return Err(BackupKeyError::NotVouched);
                 }
                 chain.recovery_links += 1;
@@ -389,7 +407,7 @@ impl BackupKeyRecord {
     /// [`BackupKeyError::NotVouched`] if this record isn't `recovery`'s, or
     /// no prefix of its chain authorises `replacement` as allowed;
     /// [`BackupKeyError::OutOfStep`] if one does but `replacement` is the
-    /// recovery key's at a generation other than that prefix's next;
+    /// recovery key's at a generation no higher than that prefix's;
     /// [`BackupKeyError::ChainTooLong`].
     pub fn carried_past(
         &self,
@@ -430,7 +448,7 @@ impl BackupKeyRecord {
             }
             if replacement
                 .generation()
-                .is_some_and(|raised| walked.generation.checked_add(1) != Some(raised))
+                .is_some_and(|raised| raised <= walked.generation)
             {
                 return Err(BackupKeyError::OutOfStep);
             }

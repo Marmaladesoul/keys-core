@@ -14,7 +14,8 @@
 # The weakened ones: `nocheck` skips the device's binding check; `suite1` is
 # the deleted X25519-only suite; `edrecovery` has an Ed25519 recovery key,
 # as before it became hash-based; `repeats` lets a chain pass an identity
-# key twice; `unsignedgen` has the code's links sign no generation.
+# key twice; `unsignedgen` has the code's links sign no generation;
+# `keyraises` lets an identity-signed link raise the generation.
 #
 # Each model runs one world, which its last line names: no break (secrecy,
 # authenticity), the classical break after everything (harvest), or the
@@ -51,15 +52,21 @@ broken        cloud edrecovery - true true true false false false true true fals
 again         cloud current - true false
 again-broken  cloud current - true
 # Without that generation in the code's links, the forged link back walks
-# the code's first link again, repeating no identity key.
+# the code's first link again, repeating no identity key; and if a link the
+# identity key signed could raise the generation, a forged one would raise
+# it past the binding's.
 again-broken  cloud unsignedgen - false
+again-broken  cloud keyraises - false
 
-# Under one binding, each rule alone keeps 6: a chain that passes an
-# identity key twice (`repeats`) walks the code's one link again at a
-# generation it didn't sign, and a code link that signs none
-# (`unsignedgen`) can't come round again without repeating an identity key.
+# Under one binding, 6 holds without the no-repeat rule (`repeats`): a
+# code link counts only above the chain's generation, so walking the code's
+# one link again doesn't count. It falls if the code's links sign no
+# generation (`unsignedgen`: the generation a link raises to is then the
+# attacker's to pick), or if a forged identity-signed link may raise it
+# (`keyraises`).
 broken        cloud repeats - true true true false false true true true true
-broken        cloud unsignedgen - true true true false false true true true true
+broken        cloud unsignedgen - true true true false false true true true false
+broken        cloud keyraises - true true true false false true true true false
 
 # Suite 1 alone: the break after the fact gives the backup private key (the
 # third), and with it every file's vaults (the first). The code itself is
