@@ -31,8 +31,8 @@ use crate::history_snapshot::{
     HistoryAttachmentIo, HistoryCustomDataItemIo, HistoryCustomFieldIo, HistorySnapshotIo,
 };
 use crate::model::{
-    EntrySave, EntryUpdate, GroupDiscardPlan, GroupEntriesFate, GroupUpdate, IconRef,
-    NewEntryFields, NewGroupFields,
+    EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
+    GroupRestorePlacement, GroupUpdate, IconRef, NewEntryFields, NewGroupFields,
 };
 use crate::strength;
 use crate::totp;
@@ -2557,11 +2557,10 @@ pub(crate) fn update_group(
 /// "recycle_bin"`) when the database has no bin yet — the engine
 /// deliberately does not auto-create a bin; that's a frontend decision.
 ///
-/// Direct child entries of the group remain untouched; they're
-/// implicitly recycled by sitting under a recycled-ancestor branch.
-/// Read paths that need to surface "is this row in the bin?" should
-/// walk ancestors or consult the entry's `is_recycled` column for
-/// entries moved into the bin directly.
+/// Entries under the group remain untouched; they're implicitly recycled
+/// by sitting under a recycled-ancestor branch. Every read path decides
+/// "is this row in the bin?" by that ancestry, never by the entry's
+/// stored `is_recycled` column, which a group move leaves as it was.
 ///
 /// A recycle is a move into the bin, under [`move_group`]'s rules: the bin
 /// itself, the root, and any group that contains the bin are refused with
@@ -2587,16 +2586,98 @@ pub(crate) fn recycle_group(
     Ok(())
 }
 
-/// Counterpart to [`recycle_group`]. Moves the group under
-/// `new_parent_uuid`. KDBX itself doesn't track the original location
-/// for restore, so the caller supplies a destination.
+/// Counterpart to [`recycle_group`], with `restore_entry`'s rule: moves
+/// the group, with its subtree, under `new_parent_uuid` when the caller
+/// chooses one. Otherwise a group directly in the bin goes back under its
+/// recorded previous parent (KDBX 4.1 `<PreviousParentGroup>`, which the
+/// move into the bin stamped) when that group still exists outside the bin;
+/// anything else, including a group restored out of a deleted group (it
+/// came from that group, still in the bin), goes to the top level (under the
+/// root). A destination too deep for a vault file is refused
+/// ([`EngineError::GroupTooDeep`]), never swapped for another. With no
+/// parent chosen, a group not inside the bin (the bin itself included)
+/// stays where it is and nothing is written.
+///
+/// Errors as [`move_group`] does, and [`EngineError::CycleDetected`] for the
+/// root.
 pub(crate) fn restore_group(
     conn: &mut Connection,
     uuid: Uuid,
-    new_parent_uuid: Uuid,
+    new_parent_uuid: Option<Uuid>,
     now: i64,
-) -> Result<MoveGroupOutcome, EngineError> {
-    move_group(conn, uuid, new_parent_uuid, now)
+) -> Result<GroupRestore, EngineError> {
+    let uuid_str = uuid.to_string();
+    let tx = conn.transaction()?;
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
+            params![uuid_str],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(EngineError::NotFound { entity: "group" })?;
+    let current = parse_group_uuid(&current.ok_or(EngineError::CycleDetected)?)?;
+    let (parent, placement) = match new_parent_uuid {
+        Some(parent) => (parent, GroupRestorePlacement::ChosenParent),
+        None if recycle_bin_uuid(&tx)?.as_deref() == Some(uuid_str.as_str())
+            || !group_in_bin_subtree(&tx, &uuid_str)? =>
+        {
+            return Ok(GroupRestore {
+                parent: current,
+                placement: GroupRestorePlacement::NotInBin,
+            });
+        }
+        None => match recorded_origin(&tx, &current.to_string(), || {
+            crate::facets::group_previous_parent(&tx, &uuid_str)
+        })? {
+            Some(prev)
+                if group_exists(&tx, &prev.to_string())?
+                    && !group_in_bin_subtree(&tx, &prev.to_string())? =>
+            {
+                (prev, GroupRestorePlacement::OriginalParent)
+            }
+            _ => {
+                let root: String = tx.query_row(
+                    "SELECT uuid FROM \"group\" WHERE parent_uuid IS NULL LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                (
+                    parse_group_uuid(&root)?,
+                    GroupRestorePlacement::TopLevelOriginalUnavailable,
+                )
+            }
+        },
+    };
+    reparent_group(&tx, uuid, parent, now)?;
+    tx.commit()?;
+    Ok(GroupRestore { parent, placement })
+}
+
+/// Where a group now under `current_parent` in the bin came from, for a
+/// restore: its recorded `<PreviousParentGroup>` (`recorded`) when it sits
+/// directly in the bin, as a delete puts what it moves there. A group under
+/// another group in the bin usually went in with it, so its own recorded
+/// previous parent is from some earlier move and not where it was deleted
+/// from. `None` then: the record alone can't tell that from a group moved
+/// straight under a binned group from outside the bin, which also goes to
+/// the top level (reported, never silent).
+fn recorded_origin(
+    tx: &Connection,
+    current_parent: &str,
+    recorded: impl FnOnce() -> Result<Option<Uuid>, EngineError>,
+) -> Result<Option<Uuid>, EngineError> {
+    if recycle_bin_uuid(tx)?.as_deref() == Some(current_parent) {
+        recorded()
+    } else {
+        Ok(None)
+    }
+}
+
+/// A group uuid read from the mirror, which stores them as text.
+fn parse_group_uuid(s: &str) -> Result<Uuid, EngineError> {
+    Uuid::parse_str(s)
+        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))
 }
 
 /// Hard-delete a group and every descendant group / entry.
@@ -2646,14 +2727,12 @@ pub(crate) fn delete_group(
     Ok(outcome)
 }
 
-/// Outcome of [`discard_group`]: what it did, plus the entries it recycled
-/// and the cascade it deleted, for the engine's change events.
+/// Outcome of [`discard_group`]: what it did, plus the cascade it deleted
+/// when the group went permanently, for the engine's change events.
 #[derive(Debug)]
 pub(crate) struct DiscardGroupOutcome {
     pub plan: GroupDiscardPlan,
-    /// Entries moved to the bin (empty when they were deleted).
-    pub recycled_entries: Vec<Uuid>,
-    /// The group delete's cascade.
+    /// The delete's cascade; empty when the group moved to the bin.
     pub deleted: DeleteGroupOutcome,
 }
 
@@ -2674,18 +2753,9 @@ fn group_subtree(tx: &Connection, uuid_str: &str) -> Result<Vec<String>, EngineE
     Ok(groups)
 }
 
-/// What [`discard_group`] acts on, read inside the caller's transaction.
-struct DiscardScope {
-    plan: GroupDiscardPlan,
-    /// The group's parent.
-    parent: Uuid,
-    /// The entries in the group and its subgroups.
-    entries: Vec<String>,
-}
-
-/// Read [`DiscardScope`] for group `uuid_str`, refusing as [`discard_group`]
-/// documents.
-fn read_discard_scope(tx: &Connection, uuid_str: &str) -> Result<DiscardScope, EngineError> {
+/// What [`discard_group`] would do to group `uuid_str`, read inside the
+/// caller's transaction, refusing as [`discard_group`] documents.
+fn read_discard_plan(tx: &Connection, uuid_str: &str) -> Result<GroupDiscardPlan, EngineError> {
     let parent: Option<String> = tx
         .query_row(
             "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
@@ -2696,42 +2766,47 @@ fn read_discard_scope(tx: &Connection, uuid_str: &str) -> Result<DiscardScope, E
         .ok_or(EngineError::NotFound { entity: "group" })?;
     // The root holds every group, the bin's place included; it is never
     // deleted (as it is never moved: `reparent_group`).
-    let parent = parent.ok_or(EngineError::CycleDetected)?;
-    let parent = Uuid::parse_str(&parent)
-        .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
+    if parent.is_none() {
+        return Err(EngineError::CycleDetected);
+    }
     // The bin itself counts: deleting it takes everything in it.
-    if let Some(bin) = recycle_bin_uuid(tx)?
-        && group_and_ancestors(tx, &bin)?.iter().any(|g| g == uuid_str)
+    let bin = recycle_bin_uuid(tx)?;
+    if let Some(bin) = &bin
+        && group_and_ancestors(tx, bin)?.iter().any(|g| g == uuid_str)
     {
         return Err(EngineError::RecycleBinInsideGroup);
     }
-    let in_bin = group_in_bin_subtree(tx, uuid_str)?;
     let groups = group_subtree(tx, uuid_str)?;
-    let mut entries = Vec::new();
+    let mut entry_count = 0;
     {
-        let mut stmt = tx.prepare("SELECT uuid FROM entry WHERE group_uuid = ?1")?;
+        let mut stmt = tx.prepare("SELECT COUNT(*) FROM entry WHERE group_uuid = ?1")?;
         for group in &groups {
-            for entry in stmt.query_map(params![group], |r| r.get::<_, String>(0))? {
-                entries.push(entry?);
-            }
+            let n: i64 = stmt.query_row(params![group], |r| r.get(0))?;
+            entry_count += crate::reads::u64_from_db_column(n, 0)?;
         }
     }
-    let entries_fate = if !in_bin && recycling_keeps_entries(tx)? {
-        GroupEntriesFate::MovedToRecycleBin
+    let fate = if !group_in_bin_subtree(tx, uuid_str)? && recycling_keeps_entries(tx)? {
+        // The move must fit a vault file, as any group move must. A bin yet
+        // to be minted sits directly under the root.
+        let bin_level = match &bin {
+            Some(bin) => group_and_ancestors(tx, bin)?.len(),
+            None => MINTED_BIN_LEVEL,
+        };
+        refuse_past_max_depth(bin_level, subtree_height(tx, uuid_str)?)?;
+        GroupDiscardFate::MovedToRecycleBin
     } else {
-        GroupEntriesFate::DeletedPermanently
+        GroupDiscardFate::DeletedPermanently
     };
-    let plan = GroupDiscardPlan {
-        entry_count: entries.len() as u64,
+    Ok(GroupDiscardPlan {
+        entry_count,
         subgroup_count: (groups.len() - 1) as u64,
-        entries: entries_fate,
-    };
-    Ok(DiscardScope {
-        plan,
-        parent,
-        entries,
+        fate,
     })
 }
+
+/// The level ([`group_and_ancestors`]'s length) of a recycle bin
+/// [`mint_recycle_bin`] makes: a child of the root.
+const MINTED_BIN_LEVEL: usize = 2;
 
 /// What [`discard_group`] would do to group `uuid`, without doing it. Fails
 /// as [`discard_group`] would.
@@ -2739,23 +2814,26 @@ pub(crate) fn discard_group_plan(
     conn: &Connection,
     uuid: Uuid,
 ) -> Result<GroupDiscardPlan, EngineError> {
-    Ok(read_discard_scope(conn, &uuid.to_string())?.plan)
+    read_discard_plan(conn, &uuid.to_string())
 }
 
-/// A user's delete of group `uuid`, in one transaction: every entry in the
-/// group and its subgroups goes to the Recycle Bin as [`recycle_entry`] would
-/// move it (minting the bin when it is enabled but has no group), then the
-/// group and its subgroups are deleted with tombstones, as [`delete_group`]
-/// does. With no bin and none kept, or with the group already inside the bin,
-/// the entries are deleted permanently with the group.
+/// A user's delete of group `uuid`, in one transaction, with `KeePass`'s
+/// semantics: the group moves into the Recycle Bin whole, its subgroups and
+/// entries inside it, so the folder structure is kept and the group can be
+/// restored from there (minting the bin when it is enabled but has no group).
+/// The move is [`recycle_group`]'s, stamping the group's
+/// `<PreviousParentGroup>`. Everything under a group in the bin reads as
+/// recycled by ancestry, as for a file another `KeePass` client wrote.
+///
+/// With no bin and none kept, or with the group already inside the bin, the
+/// group, its subgroups and their entries are deleted permanently, with
+/// tombstones, as [`delete_group`] deletes them.
 ///
 /// Refuses, writing nothing: [`EngineError::RecycleBinInsideGroup`] when the
 /// group is the bin or the bin sits inside it (the delete would take the bin
-/// and all it holds), and [`EngineError::CycleDetected`] for the root.
-///
-/// An entry's recorded previous parent is a group this delete removes, so
-/// restoring it from the bin puts it at the vault root, as for any entry
-/// whose old group is gone.
+/// and all it holds), [`EngineError::CycleDetected`] for the root, and
+/// [`EngineError::GroupTooDeep`] when the group's subtree would nest too
+/// deep under the bin for a vault file.
 pub(crate) fn discard_group(
     conn: &mut Connection,
     uuid: Uuid,
@@ -2763,34 +2841,28 @@ pub(crate) fn discard_group(
 ) -> Result<DiscardGroupOutcome, EngineError> {
     let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
-    let DiscardScope {
-        plan,
-        parent,
-        entries,
-    } = read_discard_scope(&tx, &uuid_str)?;
-
-    let mut recycled_entries = Vec::new();
-    if plan.entries == GroupEntriesFate::MovedToRecycleBin && !entries.is_empty() {
-        let bin = bin_for_recycling(&tx, now)?.ok_or(EngineError::NotFound {
-            entity: "recycle_bin",
-        })?;
-        for entry in &entries {
-            move_entry_to_bin(&tx, entry, &bin, now)?;
-            recycled_entries.push(Uuid::parse_str(entry).map_err(|e| {
-                EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-            })?);
+    let plan = read_discard_plan(&tx, &uuid_str)?;
+    let mut deleted = DeleteGroupOutcome::default();
+    match plan.fate {
+        GroupDiscardFate::MovedToRecycleBin => {
+            let bin = bin_for_recycling(&tx, now)?.ok_or(EngineError::NotFound {
+                entity: "recycle_bin",
+            })?;
+            reparent_group(&tx, uuid, parse_group_uuid(&bin)?, now)?;
+        }
+        GroupDiscardFate::DeletedPermanently => {
+            let parent: String = tx.query_row(
+                "SELECT parent_uuid FROM \"group\" WHERE uuid = ?1",
+                params![uuid_str],
+                |r| r.get(0),
+            )?;
+            let parent = parse_group_uuid(&parent)?;
+            delete_group_recursive(&tx, &uuid_str, Some(parent), &mut deleted, now)?;
+            gc_orphan_tags(&tx)?;
         }
     }
-
-    let mut deleted = DeleteGroupOutcome::default();
-    delete_group_recursive(&tx, &uuid_str, Some(parent), &mut deleted, now)?;
-    gc_orphan_tags(&tx)?;
     tx.commit()?;
-    Ok(DiscardGroupOutcome {
-        plan,
-        recycled_entries,
-        deleted,
-    })
+    Ok(DiscardGroupOutcome { plan, deleted })
 }
 
 /// Permanently purge the recycle bin's CONTENTS — hard-delete every entry and

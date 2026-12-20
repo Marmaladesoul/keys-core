@@ -421,6 +421,8 @@ pub struct EntryFull {
     pub accessed_at: i64,
     pub last_used_at: Option<i64>,
     pub expires_at: Option<i64>,
+    /// `true` if the entry is in the Recycle Bin: in the bin group or in a
+    /// group anywhere under it.
     pub is_recycled: bool,
     pub password_strength_bucket: Option<StrengthBucket>,
     pub password_entropy: Option<f64>,
@@ -486,21 +488,23 @@ impl From<eng::EntryFull> for EntryFull {
     }
 }
 
-/// What a user's delete of a group does to the entries under it.
+/// What a user's delete of a group does to it.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupEntriesFate {
-    /// Each entry moves to the Recycle Bin and can be restored from there.
+pub enum GroupDiscardFate {
+    /// The group moves into the Recycle Bin whole, its subgroups and entries
+    /// still inside it, and can be restored from there.
     MovedToRecycleBin,
-    /// The entries are deleted permanently with the group: the vault has no
-    /// Recycle Bin and keeps none, or the group is already inside the bin.
+    /// The group, its subgroups and their entries are deleted permanently:
+    /// the vault has no Recycle Bin and keeps none, or the group is already
+    /// inside the bin.
     DeletedPermanently,
 }
 
-impl From<eng::GroupEntriesFate> for GroupEntriesFate {
-    fn from(f: eng::GroupEntriesFate) -> Self {
+impl From<eng::GroupDiscardFate> for GroupDiscardFate {
+    fn from(f: eng::GroupDiscardFate) -> Self {
         match f {
-            eng::GroupEntriesFate::MovedToRecycleBin => Self::MovedToRecycleBin,
-            eng::GroupEntriesFate::DeletedPermanently => Self::DeletedPermanently,
+            eng::GroupDiscardFate::MovedToRecycleBin => Self::MovedToRecycleBin,
+            eng::GroupDiscardFate::DeletedPermanently => Self::DeletedPermanently,
         }
     }
 }
@@ -513,10 +517,10 @@ pub struct GroupDiscardPlan {
     /// Entries in the group and every group under it.
     pub entry_count: u64,
     /// Groups under the group, at every level (the group itself not
-    /// counted). All of them are deleted with it.
+    /// counted). All of them go with it.
     pub subgroup_count: u64,
-    /// What happens to those entries.
-    pub entries: GroupEntriesFate,
+    /// What happens to the group, and so to everything under it.
+    pub fate: GroupDiscardFate,
 }
 
 impl From<eng::GroupDiscardPlan> for GroupDiscardPlan {
@@ -524,7 +528,54 @@ impl From<eng::GroupDiscardPlan> for GroupDiscardPlan {
         Self {
             entry_count: p.entry_count,
             subgroup_count: p.subgroup_count,
-            entries: p.entries.into(),
+            fate: p.fate.into(),
+        }
+    }
+}
+
+/// Why `Engine::restore_group` put a group where it did.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupRestorePlacement {
+    /// Under the parent the caller chose.
+    ChosenParent,
+    /// Back under the group it was in before it went to the Recycle Bin.
+    OriginalParent,
+    /// At the top level, because the group it came from no longer exists,
+    /// is itself in the Recycle Bin (as for a group restored out of a
+    /// deleted group), or was never recorded. Tell the user.
+    TopLevelOriginalUnavailable,
+    /// The group is not in the Recycle Bin, so with no parent chosen it
+    /// stays where it is. Nothing was written.
+    NotInBin,
+}
+
+impl From<eng::GroupRestorePlacement> for GroupRestorePlacement {
+    fn from(p: eng::GroupRestorePlacement) -> Self {
+        match p {
+            eng::GroupRestorePlacement::ChosenParent => Self::ChosenParent,
+            eng::GroupRestorePlacement::OriginalParent => Self::OriginalParent,
+            eng::GroupRestorePlacement::TopLevelOriginalUnavailable => {
+                Self::TopLevelOriginalUnavailable
+            }
+            eng::GroupRestorePlacement::NotInBin => Self::NotInBin,
+        }
+    }
+}
+
+/// Where `Engine::restore_group` put a group, and why there.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct GroupRestore {
+    /// The group's parent after the restore.
+    pub parent_uuid: String,
+    /// Why the group is under that parent.
+    pub placement: GroupRestorePlacement,
+}
+
+impl From<eng::GroupRestore> for GroupRestore {
+    fn from(r: eng::GroupRestore) -> Self {
+        Self {
+            parent_uuid: r.parent.to_string(),
+            placement: r.placement.into(),
         }
     }
 }

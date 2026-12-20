@@ -64,8 +64,8 @@ use crate::engine_observer::{BridgeObserver, VaultDataChangeObserver};
 use crate::engine_portable::EnginePortableEntry;
 use crate::engine_types::{
     AttachmentBlobStats, ConflictPayloadFfi, EngineDatabaseMetadata, EngineEntrySummary, EntryFull,
-    EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode, GroupUpdate, HistoricEntry, IconRef,
-    KdbxStateSignatureFfi, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
+    EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode, GroupRestore, GroupUpdate, HistoricEntry,
+    IconRef, KdbxStateSignatureFfi, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
     PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope, SmartFolder, SyncWithDiskFfi,
     TagUsageCount, VaultState, parse_uuid,
 };
@@ -990,10 +990,24 @@ impl Engine {
         self.with_engine_mut(|e| Ok(e.recycle_group(u)?))
     }
 
-    pub fn restore_group(&self, uuid: String, new_parent_uuid: String) -> Result<(), EngineError> {
+    /// Restore a group, with its subtree, out of the Recycle Bin: under
+    /// `new_parent_uuid` when given; else a group directly in the bin goes
+    /// back under the group it came from when that still exists outside the
+    /// bin, and anything else (a group nested under a deleted group
+    /// included) goes to the top level. With
+    /// no parent given, a group not in the bin stays where it is. Returns
+    /// where it went and why; say so when the placement is
+    /// `TopLevelOriginalUnavailable`.
+    pub fn restore_group(
+        &self,
+        uuid: String,
+        new_parent_uuid: Option<String>,
+    ) -> Result<GroupRestore, EngineError> {
         let u = parse_uuid(&uuid, "group")?;
-        let p = parse_uuid(&new_parent_uuid, "group")?;
-        self.with_engine_mut(|e| Ok(e.restore_group(u, p)?))
+        let p = new_parent_uuid
+            .map(|p| parse_uuid(&p, "group"))
+            .transpose()?;
+        self.with_engine_mut(|e| Ok(e.restore_group(u, p)?.into()))
     }
 
     pub fn delete_group(&self, uuid: String) -> Result<(), EngineError> {
@@ -1002,20 +1016,22 @@ impl Engine {
     }
 
     /// What `discard_group` would do to the group, without doing it: how
-    /// many entries and subgroups go, and whether the entries go to the
-    /// Recycle Bin or are deleted permanently. For the delete's
+    /// many entries and subgroups go with it, and whether the group moves to
+    /// the Recycle Bin or is deleted permanently. For the delete's
     /// confirmation. Fails as `discard_group` would.
     pub fn discard_group_plan(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
         let u = parse_uuid(&uuid, "group")?;
         self.with_engine(|e| Ok(e.discard_group_plan(u)?.into()))
     }
 
-    /// The user's delete of a group, in one step: the entries under it go
-    /// to the Recycle Bin (or, with no bin, or for a group already in the
-    /// bin, are deleted permanently), then the group and its subgroups are
-    /// deleted. All or nothing. Returns what it did. Refuses with
-    /// `RecycleBinInsideGroup` for the Recycle Bin or a group holding it, and
-    /// `CycleDetected` for the root, writing nothing.
+    /// The user's delete of a group, in one step, as `KeePass` does it: the
+    /// group moves into the Recycle Bin whole, its subgroups and entries
+    /// inside it, keeping the folder structure. With no bin, or for a group
+    /// already in the bin, the group and everything under it are deleted
+    /// permanently. All or nothing. Returns what it did. Refuses with
+    /// `RecycleBinInsideGroup` for the Recycle Bin or a group holding it,
+    /// `CycleDetected` for the root, and `GroupTooDeep` when the group would
+    /// nest too deep under the bin, writing nothing.
     pub fn discard_group(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
         let u = parse_uuid(&uuid, "group")?;
         self.with_engine_mut(|e| Ok(e.discard_group(u)?.into()))

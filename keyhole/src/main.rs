@@ -330,8 +330,7 @@ enum Command {
     /// caller's choice (a "Deleted items" view searches *inside* the
     /// bin), never an implicit policy. Membership is by bin-subtree
     /// ancestry, so an entry buried in a just-recycled group filters
-    /// correctly even before a re-ingest re-derives its `is_recycled`
-    /// flag.
+    /// correctly at once.
     Search {
         /// Path to the .kdbx vault.
         vault: PathBuf,
@@ -346,8 +345,7 @@ enum Command {
     /// match entries against a service identifier — a bare host, a full
     /// URL, or anything in between — via the engine's tiered host
     /// matching. Recycle-bin entries are excluded by subtree
-    /// membership, same as `search --bin exclude`; with the bin
-    /// disabled every entry is live.
+    /// membership, same as `search --bin exclude`.
     Service {
         /// Path to the .kdbx vault.
         vault: PathBuf,
@@ -653,6 +651,16 @@ enum Command {
         /// The custom field holding the TOTP secret or `otpauth://` URI.
         field: String,
     },
+    /// Print whether an entry reads as recycled, `recycled=true|false`: the
+    /// `is_recycled` an entry read carries, which `AutoFill` gates a fill
+    /// on. True for an entry in the bin or in a group anywhere under it. A
+    /// pure read.
+    Recycled {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the entry (see `list`).
+        entry: String,
+    },
     /// Print an entry's live `modified_at` (ms since the epoch) as
     /// `modified_at=<ms>`, then its expiry as `expires_at=<ms>` or
     /// `expires_at=never` — the read side for timestamp assertions (the
@@ -826,11 +834,11 @@ enum Command {
         uuid: String,
     },
     /// A user's delete of a group (`discard_group`), then persist: the
-    /// entries under it go to the Recycle Bin (or are deleted permanently
-    /// with no bin, or inside the bin), then the group and its subgroups go,
-    /// in one transaction. Prints what it did as `entries=N subgroups=M
-    /// fate=<recycled|deleted>`. Refuses with `RecycleBinInsideGroup` for the
-    /// bin or a group holding it.
+    /// group moves into the Recycle Bin whole, subgroups and entries inside
+    /// it (or, with no bin, or inside the bin, it and everything under it
+    /// are deleted permanently), in one transaction. Prints what it did as
+    /// `entries=N subgroups=M fate=<recycled|deleted>`. Refuses with
+    /// `RecycleBinInsideGroup` for the bin or a group holding it.
     DiscardGroup {
         /// Path to the .kdbx vault.
         vault: PathBuf,
@@ -873,6 +881,19 @@ enum Command {
         /// UUID of the group to recycle (see `list-groups`).
         uuid: String,
     },
+    /// Restore a group out of the recycle bin, with its subtree, then
+    /// persist: under `--to` when given, else back under the group it came
+    /// from (or the top level when that is gone or in the bin). Prints
+    /// `parent=<uuid> placement=<chosen|original|top-level|not-in-bin>`.
+    RestoreGroup {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the group to restore (see `list-groups`).
+        uuid: String,
+        /// Destination parent group UUID; omit to restore where it came from.
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Print the direct child groups of a parent, in sibling order
     /// (`sort_order`): UUID and name, one per line. The assertion
     /// surface for group ordering.
@@ -891,7 +912,7 @@ enum Command {
     },
     /// Print every group UUID in the subtree rooted at `uuid` (root
     /// included), one per line, then a count. Ancestry-derived, so it
-    /// reflects a warm group recycle before the `is_recycled` flag does.
+    /// reflects a group recycle at once.
     GroupsInSubtree {
         /// Path to the .kdbx vault.
         vault: PathBuf,
@@ -2473,6 +2494,12 @@ async fn main() -> Result<()> {
             session.totp(&entry, &field, clock_ms)?;
             session.finish().await?;
         }
+        Command::Recycled { vault, entry } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.recycled(&entry)?;
+            session.finish().await?;
+        }
         Command::Times { vault, entry } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -2620,6 +2647,12 @@ async fn main() -> Result<()> {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
             session.recycle_group(&uuid)?;
+            session.finish().await?;
+        }
+        Command::RestoreGroup { vault, uuid, to } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.restore_group(&uuid, to)?;
             session.finish().await?;
         }
         Command::ChildGroups { vault, parent } => {
@@ -3634,6 +3667,18 @@ impl Session {
         Ok(())
     }
 
+    /// Print whether `entry` reads as recycled (`EntryFull::is_recycled`).
+    /// A pure read.
+    fn recycled(&self, entry: &str) -> Result<()> {
+        let e = self
+            .engine
+            .entry(entry.to_owned())
+            .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
+            .with_context(|| format!("no entry {entry}"))?;
+        println!("recycled={}", e.is_recycled);
+        Ok(())
+    }
+
     /// Print `entry`'s live `modified_at`. A pure read.
     fn times(&self, entry: &str) -> Result<()> {
         let e = self
@@ -3828,6 +3873,21 @@ impl Session {
         Ok(())
     }
 
+    fn restore_group(&self, uuid: &str, to: Option<String>) -> Result<()> {
+        let restore = self
+            .engine
+            .restore_group(uuid.to_owned(), to)
+            .map_err(|e| anyhow::anyhow!("restore_group: {e:?}"))?;
+        let placement = match restore.placement {
+            keys_ffi::GroupRestorePlacement::ChosenParent => "chosen",
+            keys_ffi::GroupRestorePlacement::OriginalParent => "original",
+            keys_ffi::GroupRestorePlacement::TopLevelOriginalUnavailable => "top-level",
+            keys_ffi::GroupRestorePlacement::NotInBin => "not-in-bin",
+        };
+        println!("parent={} placement={placement}", restore.parent_uuid);
+        Ok(())
+    }
+
     /// Print `parent`'s (root if `None`) direct child groups in sibling
     /// order. `group_tree` is already ordered by `sort_order`, so a
     /// parent filter preserves the order.
@@ -3872,9 +3932,9 @@ impl Session {
                 .discard_group(uuid.to_owned())
                 .map_err(|e| anyhow::anyhow!("discard_group: {e:?}"))?
         };
-        let fate = match plan.entries {
-            keys_ffi::GroupEntriesFate::MovedToRecycleBin => "recycled",
-            keys_ffi::GroupEntriesFate::DeletedPermanently => "deleted",
+        let fate = match plan.fate {
+            keys_ffi::GroupDiscardFate::MovedToRecycleBin => "recycled",
+            keys_ffi::GroupDiscardFate::DeletedPermanently => "deleted",
         };
         println!(
             "entries={} subgroups={} fate={fate}",

@@ -63,10 +63,12 @@ pub(crate) const SUMMARY_COLUMNS: &str = "\
 /// `is_recycle_bin` group and all its descendants). Bin membership is
 /// decided against this — entry ancestry — never the per-entry
 /// `is_recycled` flag; see [`entry_count_excluding_recycle_bin`] for
-/// why the flag is stale on a warm mirror after a group recycle.
+/// why the flag is stale on a warm mirror after a group recycle. `UNION`
+/// (not `UNION ALL`) ends the walk in a damaged tree with a parent loop,
+/// as [`SUBTREE_GROUPS_CTE`] does.
 pub(crate) const BIN_SUBTREE_CTE: &str = "WITH RECURSIVE bin_subtree(uuid) AS ( \
      SELECT uuid FROM \"group\" WHERE is_recycle_bin = 1 \
-     UNION ALL \
+     UNION \
      SELECT g.uuid FROM \"group\" g \
          JOIN bin_subtree b ON g.parent_uuid = b.uuid \
  ) ";
@@ -114,13 +116,17 @@ pub(crate) fn list_entries(
 pub(crate) fn entry(conn: &Connection, uuid: Uuid) -> Result<Option<EntryFull>, EngineError> {
     let uuid_str = uuid.to_string();
 
-    let mut stmt = conn.prepare(
-        "SELECT uuid, group_uuid, title, username, url, url_host, notes, \
+    // Recycled is bin-subtree membership, as every other read decides it:
+    // the stored `is_recycled` column is not read, as a group moved into
+    // (or out of) the bin leaves its entries' columns as they were.
+    let mut stmt = conn.prepare(&format!(
+        "{BIN_SUBTREE_CTE}SELECT uuid, group_uuid, title, username, url, url_host, notes, \
                 created_at, modified_at, accessed_at, last_used_at, expires_at, \
-                is_recycled, password_strength_bucket, password_entropy, \
+                group_uuid IN (SELECT uuid FROM bin_subtree), \
+                password_strength_bucket, password_entropy, \
                 icon_index, icon_custom_uuid, has_totp \
-         FROM entry WHERE uuid = ?1",
-    )?;
+         FROM entry WHERE uuid = ?1"
+    ))?;
 
     let row = stmt
         .query_row(params![uuid_str], |r| {
@@ -479,8 +485,10 @@ pub(crate) fn entry_uuids_in_subtree(
 /// warm-mirror state a client searches right after the mutation (same
 /// rationale as [`entry_count_excluding_recycle_bin`]).
 ///
-/// With the bin **disabled** there is no live/binned distinction
-/// (recycling permanently deletes — see `mutations::recycle_entry`):
+/// The bin is the designated bin group whether or not the bin is enabled: a vault
+/// file may designate a bin with the bin disabled, recycles still move into
+/// it (`mutations::bin_for_recycling`), and `KeePassXC` counts its contents
+/// as recycled. With no bin group nothing is recycled:
 /// [`RecycleBinFilter::ExcludeRecycled`] and
 /// [`RecycleBinFilter::IncludeRecycled`] both match every entry, and
 /// [`RecycleBinFilter::RecycledOnly`] returns nothing.
@@ -508,15 +516,11 @@ pub(crate) fn search(
     }
 
     // Resolve the bin filter to a (CTE, extra WHERE clause) pair up
-    // front. `NOT IN` an empty subtree (bin enabled but not yet lazily
-    // created) is true for every row, and `IN` it is false — both
-    // correct: nothing is recycled yet.
-    let bin_enabled = crate::meta::read_recycle_bin_enabled(conn)?;
+    // front. `NOT IN` an empty subtree (no bin group) is true for every
+    // row, and `IN` it is false — both correct: nothing is recycled.
     let (cte, bin_clause) = match bin {
         RecycleBinFilter::IncludeRecycled => ("", ""),
-        RecycleBinFilter::ExcludeRecycled if !bin_enabled => ("", ""),
         RecycleBinFilter::ExcludeRecycled => (BIN_SUBTREE_CTE, BIN_MEMBER_EXCLUDE_CLAUSE),
-        RecycleBinFilter::RecycledOnly if !bin_enabled => return Ok(Vec::new()),
         RecycleBinFilter::RecycledOnly => (
             BIN_SUBTREE_CTE,
             " AND entry.group_uuid IN (SELECT uuid FROM bin_subtree)",
@@ -629,8 +633,8 @@ pub(crate) fn search(
 /// substring of the URL, and an identifier with no host matches nothing.
 ///
 /// Recycled entries are excluded — by bin-subtree **membership**, not
-/// the per-entry `is_recycled` flag, and only while the recycle bin is
-/// enabled (with it disabled every surviving entry is live). Same
+/// the per-entry `is_recycled` flag, the bin being the designated bin
+/// group whether or not the bin is enabled (see [`search`]). Same
 /// warm-mirror rationale as [`search`]'s recycle-bin notes: a flag
 /// filter would keep serving entries buried in a just-recycled group
 /// until the next ingest re-derives the flag from ancestry — exactly
@@ -652,16 +656,8 @@ pub(crate) fn search_by_service(
     }
 
     // Bin exclusion is by subtree membership, spliced in as a leading
-    // CTE. With the bin disabled there is nothing to exclude — every
-    // surviving entry is live. `NOT IN` an empty subtree (bin enabled
-    // but not yet lazily created) is true for every row — correct:
-    // nothing is recycled yet.
-    let bin_enabled = crate::meta::read_recycle_bin_enabled(conn)?;
-    let (cte, bin_clause) = if bin_enabled {
-        (BIN_SUBTREE_CTE, BIN_MEMBER_EXCLUDE_CLAUSE)
-    } else {
-        ("", "")
-    };
+    // CTE. `NOT IN` an empty subtree (no bin group) is true for every
+    // row — correct: nothing is recycled.
 
     // The WHERE clause only narrows the candidates on the indexed
     // `url_host` column; `service_tier` makes the match. A stored URL
@@ -680,11 +676,11 @@ pub(crate) fn search_by_service(
         ""
     };
     let sql = format!(
-        "{cte}SELECT entry.uuid, entry.url_host, entry.url, entry.last_used_at, \
+        "{BIN_SUBTREE_CTE}SELECT entry.uuid, entry.url_host, entry.url, entry.last_used_at, \
                 entry.modified_at \
          FROM entry \
          WHERE (entry.url_host = ?1 OR entry.url_host = ?2 {domain_clause} \
-                OR (entry.url_host = '' AND entry.url <> '')){bin_clause}"
+                OR (entry.url_host = '' AND entry.url <> '')){BIN_MEMBER_EXCLUDE_CLAUSE}"
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -829,17 +825,11 @@ pub(crate) fn entry_count(conn: &Connection, group: Option<Uuid>) -> Result<u64,
 /// descendants), so a tile count and the list it summarises never
 /// disagree.
 ///
-/// Gated on the bin being **enabled**: with it disabled there is no
-/// live/binned distinction (recycling permanently deletes — see
-/// `mutations::recycle_entry`), so every surviving entry is live and the
-/// plain total is returned.
+/// The bin is the designated bin group whether or not the bin is enabled
+/// (see [`search`]); with no bin group every entry is live.
 pub(crate) fn entry_count_excluding_recycle_bin(conn: &Connection) -> Result<u64, EngineError> {
-    if !crate::meta::read_recycle_bin_enabled(conn)? {
-        return entry_count(conn, None);
-    }
-    // `NOT IN` an empty subtree (bin enabled but not yet lazily created)
-    // is true for every row, so a binless-but-enabled vault counts all
-    // entries — correct, nothing is recycled yet.
+    // `NOT IN` an empty subtree (no bin group) is true for every row, so a
+    // binless vault counts all entries — correct, nothing is recycled.
     let count: i64 = conn.query_row(
         &format!(
             "{BIN_SUBTREE_CTE}SELECT COUNT(*) FROM entry \

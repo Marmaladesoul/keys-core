@@ -531,6 +531,15 @@ struct GroupContent<'a> {
     unknown_xml: &'a [UnknownXmlIo],
 }
 
+/// Group `uuid`'s `<PreviousParentGroup>`: the parent its last move took it
+/// from, if one is recorded.
+pub(crate) fn group_previous_parent(
+    conn: &Connection,
+    uuid: &str,
+) -> Result<Option<Uuid>, EngineError> {
+    Ok(read_group_facets(conn, uuid)?.previous_parent_group)
+}
+
 /// Record `previous` as group `uuid`'s `<PreviousParentGroup>`: the parent a
 /// move took it from, or the peer's when its location wins.
 pub(crate) fn set_group_previous_parent(
