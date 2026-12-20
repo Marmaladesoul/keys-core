@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
-use keepass_core::model::{HistoryPolicy, NewEntry};
+use keepass_core::model::{CustomDataItem, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
+use keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY;
 use keys_engine::{
     ChangeEvent, DataChangeObserver, DbKey, Engine, EngineError, KeyProvider, KeyProviderError,
 };
@@ -167,6 +168,57 @@ fn delete_history_at_oob_index_returns_not_found_history_snapshot() {
     // The pre-existing snapshots are untouched after a failed delete.
     let history = engine.history(id).expect("history");
     assert_eq!(history.len(), 3);
+}
+
+#[test]
+fn delete_history_at_refuses_an_unreadable_tombstone_list() {
+    // Without a tombstone the deletion would come back from any other copy,
+    // and rewriting a list that can't be read would drop what it records. So
+    // the delete is refused, and nothing changes.
+    const UNREADABLE: &str = "not a tombstone list";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("keys.db");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("v0")).expect("add");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_title("v1");
+    })
+    .expect("edit");
+    let mut vault = kdbx.vault().clone();
+    vault.root.entries[0].custom_data.push(CustomDataItem::new(
+        TOMBSTONE_CUSTOM_DATA_KEY.to_owned(),
+        UNREADABLE.to_owned(),
+        None,
+    ));
+    kdbx.replace_vault(vault);
+    let mut engine = open_engine(&path);
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+    let observer = Arc::new(CaptureObserver::default());
+    engine.set_observer(observer.clone());
+
+    let err = engine
+        .delete_history_at(id.0, 0)
+        .expect_err("an unreadable tombstone list must refuse the delete");
+    assert!(
+        matches!(err, EngineError::HistoryTombstonesUnreadable),
+        "got {err:?}"
+    );
+
+    assert_eq!(
+        engine.history(id.0).expect("history").len(),
+        1,
+        "the version stays"
+    );
+    let entry = engine.entry(id.0).expect("entry").expect("present");
+    let stored: Vec<&str> = entry
+        .custom_data
+        .iter()
+        .filter(|c| c.key == TOMBSTONE_CUSTOM_DATA_KEY)
+        .map(|c| c.value.as_str())
+        .collect();
+    assert_eq!(stored, [UNREADABLE], "the list is left as it was");
+    assert!(observer.snapshot().is_empty(), "nothing is announced");
 }
 
 #[test]

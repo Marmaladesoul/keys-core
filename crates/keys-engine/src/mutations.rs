@@ -49,6 +49,16 @@ pub(crate) struct DeleteEntryOutcome {
     pub previous_group: Uuid,
 }
 
+/// What [`recycle_entry`] did to the entry.
+#[derive(Debug)]
+pub(crate) enum RecycleEntryOutcome {
+    /// The entry is in the recycle bin: moved there now, or there already.
+    InRecycleBin,
+    /// The vault has no bin and keeps none, so the entry was deleted
+    /// permanently, as [`delete_entry`] deletes it.
+    DeletedPermanently(DeleteEntryOutcome),
+}
+
 /// Outcome of [`move_entry`] — carries both endpoints so the engine can
 /// populate an [`crate::events::EntryMove`].
 #[derive(Debug)]
@@ -1210,7 +1220,7 @@ pub(crate) fn recycle_entry(
     conn: &mut Connection,
     uuid: Uuid,
     now: i64,
-) -> Result<(), EngineError> {
+) -> Result<RecycleEntryOutcome, EngineError> {
     let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
     if !entry_exists(&tx, &uuid_str)? {
@@ -1229,7 +1239,7 @@ pub(crate) fn recycle_entry(
     )?;
     if group_in_bin_subtree(&tx, &current_group)? {
         tx.commit()?;
-        return Ok(());
+        return Ok(RecycleEntryOutcome::InRecycleBin);
     }
 
     // Resolve the bin group, lazily creating it when the vault has the
@@ -1241,8 +1251,9 @@ pub(crate) fn recycle_entry(
     // first recycle on any enabled-but-binless vault (a fresh vault, or
     // one created by keepassxc-cli) silently *permanently* deleted the
     // entry under a "Move to Trash" label.
-    if let Some(bin) = bin_for_recycling(&tx, now)? {
+    let outcome = if let Some(bin) = bin_for_recycling(&tx, now)? {
         move_entry_to_bin(&tx, &uuid_str, &bin, now)?;
+        RecycleEntryOutcome::InRecycleBin
     } else {
         // Recycle bin genuinely disabled and none exists. KeePass semantics
         // make a delete here *permanent*: a soft `is_recycled` flag has no
@@ -1251,12 +1262,10 @@ pub(crate) fn recycle_entry(
         // (deleted in the UI, untouched on disk + on peers). Hard-delete +
         // tombstone instead, so the removal persists and propagates to
         // peers (Phase 5b). Child rows cascade on entry delete.
-        tx.execute("DELETE FROM entry WHERE uuid = ?1", params![uuid_str])?;
-        gc_orphan_tags(&tx)?;
-        record_tombstone(&tx, &uuid_str, now)?;
-    }
+        RecycleEntryOutcome::DeletedPermanently(delete_entry_row(&tx, &uuid_str, now)?)
+    };
     tx.commit()?;
-    Ok(())
+    Ok(outcome)
 }
 
 /// The bin group a recycle moves entries into: the designated bin (even
@@ -1482,8 +1491,19 @@ pub(crate) fn delete_entry(
     uuid: Uuid,
     now: i64,
 ) -> Result<DeleteEntryOutcome, EngineError> {
-    let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
+    let outcome = delete_entry_row(&tx, &uuid.to_string(), now)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Delete entry `uuid_str` permanently inside the caller's transaction,
+/// recording its tombstone. Child rows cascade.
+fn delete_entry_row(
+    tx: &Transaction<'_>,
+    uuid_str: &str,
+    now: i64,
+) -> Result<DeleteEntryOutcome, EngineError> {
     let previous_group_str: String = match tx
         .query_row(
             "SELECT group_uuid FROM entry WHERE uuid = ?1",
@@ -1498,9 +1518,8 @@ pub(crate) fn delete_entry(
     let previous_group = Uuid::parse_str(&previous_group_str)
         .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
     tx.execute("DELETE FROM entry WHERE uuid = ?1", params![uuid_str])?;
-    gc_orphan_tags(&tx)?;
-    record_tombstone(&tx, &uuid_str, now)?;
-    tx.commit()?;
+    gc_orphan_tags(tx)?;
+    record_tombstone(tx, uuid_str, now)?;
     Ok(DeleteEntryOutcome { previous_group })
 }
 

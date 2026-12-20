@@ -180,6 +180,54 @@ fn first_recycle_on_a_binless_vault_announces_the_minted_bin() {
 }
 
 #[test]
+fn recycle_with_the_bin_disabled_announces_a_delete() {
+    // No bin and none kept: the recycle deletes the entry for good, so it
+    // must not be announced as one that can be restored.
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(false, None).expect("disable bin");
+    let group = engine.create_group(root, new_group("g")).expect("cg");
+    let uuid = engine.create_entry(group, new_entry("a", "p")).expect("ce");
+    let observer = install_observer(&mut engine);
+
+    engine.recycle_entry(uuid).expect("recycle");
+
+    assert!(
+        engine.entry(uuid).expect("entry").is_none(),
+        "the entry is gone"
+    );
+    let events = observer.snapshot();
+    assert_eq!(events.len(), 1, "events: {events:?}");
+    match &events[0] {
+        ChangeEvent::EntriesDeleted(v) => {
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].uuid, uuid);
+            assert_eq!(v[0].previous_group, group);
+        }
+        other => panic!("expected EntriesDeleted, got {other:?}"),
+    }
+}
+
+#[test]
+fn recycle_into_a_designated_but_disabled_bin_announces_a_recycle() {
+    // A designated bin is used even with the enabled flag off, so the entry
+    // is kept: the event follows what happened, not the flag.
+    let (mut engine, root, _dir) = vault_with_recycle_bin();
+    let bin = engine.recycle_bin_uuid().expect("bin").expect("designated");
+    let bin = Uuid::parse_str(&bin).expect("bin uuid");
+    engine
+        .set_recycle_bin(false, Some(bin))
+        .expect("disable bin");
+    let uuid = engine.create_entry(root, new_entry("a", "p")).expect("ce");
+    let observer = install_observer(&mut engine);
+
+    engine.recycle_entry(uuid).expect("recycle");
+
+    let events = observer.snapshot();
+    assert_eq!(events.len(), 1, "events: {events:?}");
+    assert!(matches!(events[0], ChangeEvent::EntriesRecycled(ref v) if v == &vec![uuid]));
+}
+
+#[test]
 fn delete_entry_emits_with_previous_group() {
     let (mut engine, root, _dir) = engine_with_empty_vault();
     let uuid = engine.create_entry(root, new_entry("a", "p")).expect("ce");
