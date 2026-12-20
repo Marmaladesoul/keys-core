@@ -14,7 +14,7 @@ use crate::model::{
     EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
     GroupRestorePlacement, GroupUpdate, HistoricEntry, NewEntryFields, NewGroupFields,
 };
-use crate::mutations;
+use crate::mutations::{self, RecycleEntryOutcome};
 use crate::portable::PortableEntry;
 
 use super::Engine;
@@ -248,6 +248,10 @@ impl Engine {
     /// [`ChangeEvent::GroupsAdded`] ahead of
     /// [`ChangeEvent::EntriesRecycled`].
     ///
+    /// With no bin and none kept, the entry is deleted permanently instead,
+    /// as [`Engine::delete_entry`] deletes it, and announced with
+    /// [`ChangeEvent::EntriesDeleted`].
+    ///
     /// # Errors
     ///
     /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
@@ -255,10 +259,20 @@ impl Engine {
     pub fn recycle_entry(&mut self, uuid: Uuid) -> Result<(), EngineError> {
         let bin_before = self.recycle_bin_uuid()?;
         let now = self.now_ms();
-        mutations::recycle_entry(&mut self.conn, uuid, now)?;
+        let outcome = mutations::recycle_entry(&mut self.conn, uuid, now)?;
         crate::reconcile::reconcile_conflict_rows(self, uuid)?;
-        self.announce_minted_bin(bin_before.as_deref())?;
-        self.emit(ChangeEvent::EntriesRecycled(vec![uuid]));
+        match outcome {
+            RecycleEntryOutcome::InRecycleBin => {
+                self.announce_minted_bin(bin_before.as_deref())?;
+                self.emit(ChangeEvent::EntriesRecycled(vec![uuid]));
+            }
+            RecycleEntryOutcome::DeletedPermanently(deleted) => {
+                self.emit(ChangeEvent::EntriesDeleted(vec![EntryDeletionInfo {
+                    uuid,
+                    previous_group: deleted.previous_group,
+                }]));
+            }
+        }
         Ok(())
     }
 
@@ -861,6 +875,8 @@ impl Engine {
     ///   with that uuid exists.
     /// - [`EngineError::NotFound`] (`entity = "history_snapshot"`) if
     ///   `history_index` is outside `0..N` for that entry's history.
+    /// - [`EngineError::HistoryTombstonesUnreadable`] if the entry's
+    ///   tombstone list can't be read. Nothing was written.
     /// - [`EngineError::Sqlite`] on storage failure.
     pub fn delete_history_at(
         &mut self,
@@ -897,7 +913,9 @@ impl Engine {
             None,
             now,
         )
-        .map_err(|e| EngineError::Serialise(format!("add_history_tombstone: {e}")))?;
+        .map_err(|keepass_merge::TombstoneError::Parse(_)| {
+            EngineError::HistoryTombstonesUnreadable
+        })?;
         // Persist the merged tombstone list onto the entry's custom_data so it
         // survives reconcile→project→save and is unioned on the peer's ingest.
         if let Some(item) = tomb_entry
