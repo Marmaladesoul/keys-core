@@ -730,6 +730,9 @@ pub(crate) fn search_by_service(
     });
     ranked.truncate(limit);
 
+    // One statement per hit, so the summary's bin walk runs per hit (at
+    // most `limit` times; indexed). It always reads false here, as the
+    // candidate scan above already left out everything in the bin.
     let mut summary = conn.prepare(&format!(
         "SELECT {SUMMARY_COLUMNS} FROM entry WHERE uuid = ?1"
     ))?;

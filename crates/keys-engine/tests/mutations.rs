@@ -556,6 +556,22 @@ fn discard_group_keeps_the_folder_structure_and_its_entries_read_as_recycled() {
     let mut want = vec![in_banking, in_cards];
     want.sort();
     assert_eq!(binned, want);
+    // Every summary read carries the flag, including a search whose
+    // statement declares the bin CTE itself, and a list by group.
+    for filter in [
+        RecycleBinFilter::ExcludeRecycled,
+        RecycleBinFilter::RecycledOnly,
+        RecycleBinFilter::IncludeRecycled,
+    ] {
+        for row in engine
+            .search("zebra", SearchScope::AnyField, filter, Pagination::all())
+            .unwrap()
+        {
+            assert_eq!(row.is_recycled, want.contains(&row.uuid), "{filter:?}");
+        }
+    }
+    let in_group = engine.list_entries(Some(cards), Pagination::all()).unwrap();
+    assert!(!in_group.is_empty() && in_group.iter().all(|e| e.is_recycled));
     assert!(
         engine
             .search_by_service("https://zebrabank.example/", 10)
