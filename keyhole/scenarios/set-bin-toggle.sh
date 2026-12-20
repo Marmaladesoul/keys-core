@@ -31,11 +31,13 @@ for t in keeper victim-one victim-two; do
     "$KEYHOLE" create-entry "$VAULT" "$t" --username u >/dev/null
 done
 [ "$(field 'recycle bin')" = "enabled" ] || { echo "FAIL: new vault should have bin enabled"; exit 1; }
+[ "$(field 'recycle keeps')" = "yes" ] || { echo "FAIL: an enabled bin should keep what is recycled"; exit 1; }
 
 # --- 1. disable, keeping the group --------------------------------------
 "$KEYHOLE" set-bin "$VAULT" off >/dev/null
 [ "$(field 'recycle bin')" = "disabled" ] || { echo "FAIL: disable did not persist"; exit 1; }
 [ "$(field 'bin group')" = "absent" ] || { echo "FAIL: designation not cleared"; exit 1; }
+[ "$(field 'recycle keeps')" = "no" ] || { echo "FAIL: with no bin and the bin off, a recycle should be permanent"; exit 1; }
 "$KEYHOLE" list-groups "$VAULT" | grep "Recycle Bin" >/dev/null \
     || { echo "FAIL: disable (keep) should leave the old group as an ordinary group"; exit 1; }
 "$KEYHOLE" list-groups "$VAULT" | grep "Recycle Bin" | grep '\[bin\]' >/dev/null \

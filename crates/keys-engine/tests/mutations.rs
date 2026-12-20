@@ -699,6 +699,10 @@ fn a_designated_bin_counts_while_disabled() {
         vec![entry.0],
         "the list row agrees"
     );
+    assert!(
+        engine.recycling_keeps_entries().unwrap(),
+        "a designated bin keeps what is recycled, with the setting off"
+    );
     assert_eq!(
         live_search(&engine, "quokka", RecycleBinFilter::ExcludeRecycled),
         Vec::<Uuid>::new()

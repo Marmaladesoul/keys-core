@@ -430,6 +430,13 @@ impl Engine {
         self.with_engine(|e| Ok(e.recycle_bin_enabled()?))
     }
 
+    /// See [`keys_engine::Engine::recycling_keeps_entries`]. Ask this, not
+    /// `recycle_bin_enabled`, before promising a delete is recoverable or
+    /// permanent: a designated bin is used even with the setting off.
+    pub fn recycling_keeps_entries(&self) -> Result<bool, EngineError> {
+        self.with_engine(|e| Ok(e.recycling_keeps_entries()?))
+    }
+
     /// See [`keys_engine::Engine::history_max_items`].
     pub fn history_max_items(&self) -> Result<i32, EngineError> {
         self.with_engine(|e| Ok(e.history_max_items()?))

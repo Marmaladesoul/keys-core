@@ -3145,6 +3145,10 @@ impl Session {
             .recycle_bin_uuid()
             .map_err(|e| anyhow::anyhow!("recycle_bin_uuid: {e:?}"))?;
         let bin_present = bin_uuid.is_some();
+        let keeps = self
+            .engine
+            .recycling_keeps_entries()
+            .map_err(|e| anyhow::anyhow!("recycling_keeps_entries: {e:?}"))?;
         let recycled = self.recycled_count()?;
         let pool = self
             .engine
@@ -3161,6 +3165,7 @@ impl Session {
             if bin_present { "present" } else { "absent" }
         );
         println!("bin uuid:     {}", bin_uuid.as_deref().unwrap_or("none"));
+        println!("recycle keeps: {}", if keeps { "yes" } else { "no" });
         println!("recycled:     {recycled}");
         println!(
             "blob pool:    {} blob(s), {} byte(s)",
