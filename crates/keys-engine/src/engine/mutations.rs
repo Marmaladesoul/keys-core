@@ -588,10 +588,11 @@ impl Engine {
     }
 
     /// Restore a group, with its subtree, out of the Recycle Bin. Under
-    /// `new_parent_uuid` when the caller chooses one; otherwise, with
-    /// [`Engine::restore_entry`]'s rule, back under the group it came from
-    /// (its recorded KDBX 4.1 `<PreviousParentGroup>`) when that still exists
-    /// outside the bin, else at the top level. With no parent chosen, a group
+    /// `new_parent_uuid` when the caller chooses one; otherwise a group
+    /// directly in the bin goes back under the group it came from (its
+    /// recorded KDBX 4.1 `<PreviousParentGroup>`) when that still exists
+    /// outside the bin, and anything else (a group nested under a deleted
+    /// group included) goes to the top level. With no parent chosen, a group
     /// not inside the bin (the bin itself included) stays where it is and
     /// nothing is written.
     ///

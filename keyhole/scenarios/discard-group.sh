@@ -219,7 +219,7 @@ child_of "$V" "$S" "$G" || fail "6" "S left G"
 "$KEYHOLE" discard-group "$V" "$G" >/dev/null
 "$KEYHOLE" discard-group "$V" "$P" >/dev/null
 [ "$("$KEYHOLE" restore-group "$V" "$G")" = "parent=$ROOT placement=top-level" ] \
-    || fail "6" "with P in the bin, G was not restored to the top level, said so"
+    || fail "6" "with P in the bin, G was not restored to the top level as TopLevelOriginalUnavailable"
 rm -rf "$V.mirror"
 child_of "$V" "$G" "$ROOT" || fail "6" "G is not at the top level after a fresh read"
 
@@ -228,7 +228,7 @@ child_of "$V" "$G" "$ROOT" || fail "6" "G is not at the top level after a fresh 
 "$KEYHOLE" discard-group "$V" "$G" >/dev/null
 "$KEYHOLE" delete-group "$V" "$P" >/dev/null
 [ "$("$KEYHOLE" restore-group "$V" "$G")" = "parent=$ROOT placement=top-level" ] \
-    || fail "6" "with P deleted, G was not restored to the top level, said so"
+    || fail "6" "with P deleted, G was not restored to the top level as TopLevelOriginalUnavailable"
 rm -rf "$V.mirror"
 child_of "$V" "$G" "$ROOT" || fail "6" "G is not at the top level after P was deleted"
 [ "$(entries_in "$V" "$S")" = "$E2" ] || fail "6" "e2 left S"
@@ -244,7 +244,7 @@ ELSEWHERE="$(group_named "$V" Elsewhere)"
 "$KEYHOLE" discard-group "$V" "$G" >/dev/null
 rm -rf "$V.mirror"
 [ "$("$KEYHOLE" restore-group "$V" "$S")" = "parent=$ROOT placement=top-level" ] \
-    || fail "7" "S was not restored to the top level, said so"
+    || fail "7" "S was not restored to the top level as TopLevelOriginalUnavailable"
 rm -rf "$V.mirror"
 child_of "$V" "$S" "$ROOT" || fail "7" "S is not at the top level after a fresh read"
 child_of "$V" "$G" "$BIN" || fail "7" "G left the bin"

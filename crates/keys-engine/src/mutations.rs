@@ -2594,8 +2594,9 @@ pub(crate) fn recycle_group(
 /// anything else, including a group restored out of a deleted group (it
 /// came from that group, still in the bin), goes to the top level (under the
 /// root). A destination too deep for a vault file is refused
-/// ([`EngineError::GroupTooDeep`]), never swapped for another. With no parent chosen, a group not inside the bin (the
-/// bin itself included) stays where it is and nothing is written.
+/// ([`EngineError::GroupTooDeep`]), never swapped for another. With no
+/// parent chosen, a group not inside the bin (the bin itself included)
+/// stays where it is and nothing is written.
 ///
 /// Errors as [`move_group`] does, and [`EngineError::CycleDetected`] for the
 /// root.
@@ -2656,10 +2657,11 @@ pub(crate) fn restore_group(
 /// Where a group now under `current_parent` in the bin came from, for a
 /// restore: its recorded `<PreviousParentGroup>` (`recorded`) when it sits
 /// directly in the bin, as a delete puts what it moves there. A group under
-/// another group in the bin went in with it (or was moved there inside the
-/// bin, which records a group in the bin), so it came from a group in the
-/// bin; its own recorded previous parent may be from some earlier move and
-/// is not where it was deleted from. `None` then.
+/// another group in the bin usually went in with it, so its own recorded
+/// previous parent is from some earlier move and not where it was deleted
+/// from. `None` then: the record alone can't tell that from a group moved
+/// straight under a binned group from outside the bin, which also goes to
+/// the top level (reported, never silent).
 fn recorded_origin(
     tx: &Connection,
     current_parent: &str,

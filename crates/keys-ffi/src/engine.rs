@@ -981,8 +981,10 @@ impl Engine {
     }
 
     /// Restore a group, with its subtree, out of the Recycle Bin: under
-    /// `new_parent_uuid` when given, else back under the group it came from
-    /// when that still exists outside the bin, else at the top level. With
+    /// `new_parent_uuid` when given; else a group directly in the bin goes
+    /// back under the group it came from when that still exists outside the
+    /// bin, and anything else (a group nested under a deleted group
+    /// included) goes to the top level. With
     /// no parent given, a group not in the bin stays where it is. Returns
     /// where it went and why; say so when the placement is
     /// `TopLevelOriginalUnavailable`.

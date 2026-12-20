@@ -1871,6 +1871,12 @@ fn restoring_a_group_from_inside_a_deleted_group_goes_to_the_top_level() {
             placement: GroupRestorePlacement::TopLevelOriginalUnavailable,
         }
     );
+    assert_eq!(parent_of(&engine, s), Some(root), "S is at the top level");
+    assert_eq!(
+        parent_of(&engine, g).map(|p| p.to_string()),
+        engine.recycle_bin_uuid().unwrap(),
+        "G stays in the bin"
+    );
 }
 
 #[test]
