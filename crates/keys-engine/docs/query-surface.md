@@ -305,12 +305,14 @@ noise — and the integer form survives any JSON consumer.
 
 Backs the AutoFill extension's per-domain lookup. Given a service identifier (a bare host like `google.com`, a `host:port`, or a full URL like `https://accounts.google.com/signin?...`), the engine normalises it with `url_matcher` (the same host normalisation and Public Suffix List lookup behind `url_credential_domain`) and matches entries in two tiers, most-specific first:
 
-1. **Same host**: the entry's host equals the identifier's, `www.` ignored on either side.
-2. **Same site**: the entry's host is the identifier's registrable domain or a subdomain of it, so `accounts.google.com` finds an entry saved as `google.com` and vice versa. Hosted tenants are separate sites (`alice.github.io` never finds `bob.github.io`). An IP literal, a single-label host and a public suffix have no registrable domain and match on the same host only, as does an entry whose URL is not `http`/`https` (`androidapp://com.example.app` is not a subdomain of anything).
+1. **Same host**: the entry's host equals the identifier's, a leading `www.` ignored on either side where it is a subdomain label (`www.github.io` is a tenant of its own, not `github.io`).
+2. **Same site**: the entry's host has the identifier's registrable domain, so `accounts.google.com` finds an entry saved as `google.com` and vice versa. Hosted tenants are separate sites (`alice.github.io` never finds `bob.github.io`, nor `bucket.s3.amazonaws.com` `console.amazonaws.com`). An IP literal, a single-label host and a public suffix have no registrable domain and match on the same host only.
 
-An entry's host is its `url_host` (lowercased at ingest). A stored URL with no scheme (`example.com/login`) has an empty `url_host`, so the engine reads that URL as a bare host by the same normalisation at search time; one carrying user-info (`mailto:help@example.com`) names no site. Nothing matches on a substring of the URL, and an identifier with no host matches nothing.
+Web URLs (`http`, `https`, or no scheme) and other URLs never match each other. A non-web entry (`androidapp://com.example.app`) matches only an identifier with the same scheme and exactly the same host, so an Android client passes `androidapp://<package>`; a bare package name is a web host and finds no app entry, and no web page whose host spells a package is offered that app's entry.
 
-Recycled entries are excluded. Results are ordered by tier ascending, then `last_used_at DESC NULLS LAST`, then `modified_at DESC`, then `uuid`. The caller-supplied `limit` caps the row count. The keyhole scenario `autofill-service-matching.sh` pins the tenant, IP, substring and scheme-less cases across a fresh ingest.
+An entry's host is its `url_host` (lowercased at ingest), under its stored URL's scheme. A stored URL with no scheme (`example.com/login`) has an empty `url_host`, so the engine reads that URL as a bare web host by the same normalisation at search time; one carrying user-info (`mailto:help@example.com`) names no site. Nothing matches on a substring of the URL, and an identifier with no host matches nothing.
+
+Recycled entries are excluded. Results are ordered by tier ascending, then `last_used_at DESC NULLS LAST`, then `modified_at DESC`, then `uuid`. The caller-supplied `limit` caps the row count. The keyhole scenario `autofill-service-matching.sh` pins the tenant, IP, substring, web/non-web and scheme-less cases across a fresh ingest.
 
 ## Decisions deferred to later tasks
 
