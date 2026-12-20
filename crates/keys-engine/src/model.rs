@@ -13,6 +13,8 @@
 //! All timestamps are `i64` milliseconds since the Unix epoch (UTC), per
 //! the schema doc's "timestamp convention" section.
 
+use std::fmt;
+
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -140,6 +142,61 @@ pub struct CustomFieldRef {
     pub name: String,
     /// Whether the value is `<Protected>true</Protected>` in KDBX.
     pub is_protected: bool,
+}
+
+/// A custom field of an old version, as [`crate::Engine::history`] lists it.
+///
+/// The listing withholds a value that the live entry or any version
+/// protects, so one that has since been protected isn't given away by an
+/// older version that stored it in the clear. That goes by the versions there
+/// are now: delete the only one that protected a field and nothing does. It
+/// also withholds a
+/// login-code secret (`otp`, `TOTP`, `OTPAuth`, `TOTP Seed`), protected or
+/// not. Its `Debug` shows no values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoricCustomField {
+    /// An unprotected field, with its value.
+    Plain {
+        /// Field name as it appears in the entry.
+        name: String,
+        /// Its value in this version.
+        value: String,
+    },
+    /// A field whose value isn't included: read it with
+    /// [`crate::Engine::reveal_history_field`].
+    Withheld {
+        /// Field name as it appears in the entry.
+        name: String,
+        /// Whether this version itself protects the field, as the vault
+        /// file has it. Not a reason to show the value when `false`.
+        is_protected: bool,
+    },
+}
+
+impl HistoricCustomField {
+    /// The field's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Plain { name, .. } | Self::Withheld { name, .. } => name,
+        }
+    }
+}
+
+impl fmt::Debug for HistoricCustomField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain { name, value: _ } => f
+                .debug_struct("Plain")
+                .field("name", name)
+                .finish_non_exhaustive(),
+            Self::Withheld { name, is_protected } => f
+                .debug_struct("Withheld")
+                .field("name", name)
+                .field("is_protected", is_protected)
+                .finish(),
+        }
+    }
 }
 
 /// One `<CustomData>` key/value pair on an entry or one of its
@@ -379,14 +436,18 @@ pub struct GroupNode {
 /// One historical snapshot of an entry, as exposed by
 /// [`crate::Engine::history`].
 ///
-/// Carries the non-protected snapshot fields plus the names of any
-/// custom fields that existed at that point, so callers know what to
-/// pass to [`crate::Engine::reveal_history_field`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Carries the non-protected snapshot fields, plus the names of the
+/// custom fields whose values it withholds, so callers know what to pass
+/// to [`crate::Engine::reveal_history_field`]. Its `Debug` shows only what
+/// can't hold a secret: a login-code secret can be in the URL or the notes.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoricEntry {
-    /// Index within the entry's history list. `0` is the oldest
-    /// snapshot; `history_count - 1` is the most recent. Stable
-    /// within a session; not guaranteed stable across ingest.
+    /// Which version this is: what to pass to reveal from it, restore it
+    /// or delete it. Versions with the same content, modified in the same
+    /// second, share one, so it can repeat within a listing.
+    pub id: crate::HistoryVersionId,
+    /// Where the version was in the list when it was read: `0` is the
+    /// oldest. For display only; a merge, an edit or a deletion moves it.
     pub history_index: u32,
     /// Title at the time of this snapshot.
     pub title: String,
@@ -418,9 +479,8 @@ pub struct HistoricEntry {
     pub password_strength_bucket: Option<StrengthBucket>,
     /// Password entropy bits at snapshot time; `None` when missing.
     pub password_entropy: Option<f64>,
-    /// Custom-field metadata at snapshot time. Values fetched via
-    /// [`crate::Engine::reveal_history_field`]. Sorted by `name`.
-    pub custom_fields: Vec<CustomFieldRef>,
+    /// Custom fields at snapshot time, sorted by name.
+    pub custom_fields: Vec<HistoricCustomField>,
     /// Tags applied at snapshot time.
     pub tags: Vec<String>,
     /// Attachment metadata at snapshot time. Bytes fetched via
@@ -432,6 +492,16 @@ pub struct HistoricEntry {
     /// the parked-conflict marker (`keys.field_conflict.v1`) for the
     /// resolver UI to key off.
     pub custom_data: Vec<CustomDataItemRef>,
+}
+
+impl fmt::Debug for HistoricEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HistoricEntry")
+            .field("history_index", &self.history_index)
+            .field("modified_at", &self.modified_at)
+            .field("custom_fields", &self.custom_fields)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A persisted smart-folder row from the `smart_folder` table.

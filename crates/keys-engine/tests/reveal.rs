@@ -14,7 +14,10 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{CustomFieldValue, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, EngineError, KeyProvider, KeyProviderError, RevealError};
+use keys_engine::{
+    DbKey, Engine, EngineError, HistoryVersionId, KeyProvider, KeyProviderError, ProjectionError,
+    RevealError,
+};
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
@@ -93,6 +96,16 @@ fn assert_not_found(err: &EngineError, expected_entity: &str) {
 }
 
 // ── reveal_password ────────────────────────────────────────────────────
+
+/// The identity of the version at `index` in the entry's history now.
+fn version(engine: &Engine, entry: Uuid, index: usize) -> HistoryVersionId {
+    engine.history(entry).expect("history")[index].id.clone()
+}
+
+/// An identity no version has.
+fn no_version() -> HistoryVersionId {
+    HistoryVersionId::from(String::from("no such version"))
+}
 
 #[test]
 fn reveal_password_round_trips() {
@@ -275,13 +288,13 @@ fn reveal_history_field_round_trips() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let revealed = engine
-        .reveal_history_field(id.0, 0, "Password")
+        .reveal_history_field(id.0, &version(&engine, id.0, 0), "Password")
         .expect("reveal history pw");
     assert_eq!(revealed.expose_secret(), "old-password");
 }
 
 #[test]
-fn reveal_history_field_returns_not_found_for_missing_history_index() {
+fn reveal_history_field_names_a_version_that_is_gone() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("keys.db");
     let mut kdbx = fresh_kdbx();
@@ -291,9 +304,12 @@ fn reveal_history_field_returns_not_found_for_missing_history_index() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let err = engine
-        .reveal_history_field(id.0, 42, "Password")
-        .expect_err("missing snap");
-    assert_not_found(&err, "history_snapshot");
+        .reveal_history_field(id.0, &no_version(), "Password")
+        .expect_err("no such version");
+    assert!(
+        matches!(err, EngineError::HistoryVersionGone),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -307,7 +323,7 @@ fn reveal_history_field_returns_not_found_for_missing_field_name() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let err = engine
-        .reveal_history_field(id.0, 0, "Nonexistent")
+        .reveal_history_field(id.0, &version(&engine, id.0, 0), "Nonexistent")
         .expect_err("missing field");
     assert_not_found(&err, "history_field");
 }
@@ -373,15 +389,80 @@ fn reveal_uses_freshly_acquired_session_key() {
 
         // History reveal of the password slot now unwraps under the
         // session key — exactly one fetch, matching the live path.
-        let _ = engine
-            .reveal_history_field(id.0, 0, "Password")
-            .expect("reveal history");
+        let version = version(&engine, id.0, 0);
         assert_eq!(
             counting.calls(),
             baseline + 3,
+            "listing history must acquire exactly one fresh session key"
+        );
+        let _ = engine
+            .reveal_history_field(id.0, &version, "Password")
+            .expect("reveal history");
+        assert_eq!(
+            counting.calls(),
+            baseline + 4,
             "reveal_history_field (protected) must acquire exactly one fresh session key"
         );
     }
+}
+
+/// Gives the key until it's told not to, and counts the asking.
+#[derive(Debug)]
+struct RevocableProtector {
+    inner: CountingFieldProtector,
+    revoked: std::sync::atomic::AtomicBool,
+}
+
+impl FieldProtector for RevocableProtector {
+    fn acquire_session_key(&self) -> Result<SessionKey, ProtectorError> {
+        let key = self.inner.acquire_session_key();
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(ProtectorError::KeyUnavailable("revoked".to_owned()));
+        }
+        key
+    }
+}
+
+#[test]
+fn listing_history_takes_the_key_once_and_fails_without_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("v0")).expect("add");
+    let bare = kdbx
+        .add_entry(root, NewEntry::new("no history"))
+        .expect("add");
+    for title in ["v1", "v2", "v3"] {
+        kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+            e.set_title(title);
+            e.set_custom_field("Site", CustomFieldValue::Plain(title.to_owned()));
+            e.set_custom_field(
+                "Token",
+                CustomFieldValue::Protected(SecretString::from(title.to_owned())),
+            );
+        })
+        .expect("edit");
+    }
+    let protector = Arc::new(RevocableProtector {
+        inner: CountingFieldProtector::new(SESSION_KEY_BYTES),
+        revoked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut engine = open_engine_with(&dir.path().join("keys.db"), protector.clone());
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+
+    let before = protector.inner.calls();
+    assert_eq!(engine.history(id.0).expect("history").len(), 3);
+    assert_eq!(protector.inner.calls(), before + 1, "one key for the lot");
+
+    // Without the key no version has an id, so there is no listing: not an
+    // empty one, and not one whose versions can't be acted on.
+    protector.revoked.store(true, Ordering::SeqCst);
+    let err = engine.history(id.0).expect_err("no key, no listing");
+    assert!(
+        matches!(err, EngineError::Projection(ProjectionError::SessionKey(_))),
+        "got {err:?}"
+    );
+    assert_eq!(engine.history(bare.0).expect("needs no key"), []);
 }
 
 // ── perf ───────────────────────────────────────────────────────────────

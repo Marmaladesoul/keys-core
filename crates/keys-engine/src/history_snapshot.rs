@@ -98,13 +98,10 @@ pub(crate) struct HistorySnapshotIo {
     /// Base64 of `seal_with_key(session_key, password_plaintext)`.
     ///
     /// Empty only for pre-widening snapshots that predate the canonical
-    /// password slot. Consumers differ deliberately on what that means:
-    /// the restore path copies the value verbatim into
-    /// `entry_protected`, so empty means "no password row" rather than
-    /// "the empty-string password" (sealing an empty string still
-    /// yields a non-empty blob). The projection path instead feeds it
-    /// to the unsealer and fails closed. Both are policy decisions
-    /// owned by the consumer — this module only carries the bytes.
+    /// password slot (sealing an empty string still yields a non-empty
+    /// blob). Nothing that reads a version guesses what that means: it
+    /// doesn't unseal, so listing the entry's versions, acting on one and
+    /// saving the vault all fail.
     #[serde(default)]
     pub(crate) password: String,
     #[serde(default)]

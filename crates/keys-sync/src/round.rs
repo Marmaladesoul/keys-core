@@ -37,8 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use keys_account::statement::MAX_STATEMENT_BYTES;
-use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
+use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_BYTES, VAULT_HEAD_KEY};
 use keys_account::{HeadIgnored, HeadRefused, Roster, VaultHead, accept_vault_head, head_to_fetch};
 use keys_pairing::DeviceSyncKeys;
 use tokio::sync::oneshot;
@@ -776,7 +775,7 @@ async fn pull<T: Transport>(
                     key: VAULT_HEAD_KEY.to_vec(),
                 },
                 head_entry.hash,
-                u64::try_from(MAX_STATEMENT_BYTES).unwrap_or(u64::MAX),
+                u64::try_from(VAULT_HEAD_BYTES).unwrap_or(u64::MAX),
             ),
         )
         .await

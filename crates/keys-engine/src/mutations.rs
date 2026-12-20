@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use std::collections::HashMap;
 
+use keepass_core::model::CustomDataItem;
 use keepass_core::protector::{FieldProtector, SessionKey, open_with_key, seal_with_key};
 use keepass_core::xml::MAX_GROUP_DEPTH;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -1785,55 +1786,50 @@ pub(crate) fn attach_file(
     Ok(())
 }
 
-/// Delete a single history snapshot from an entry.
+/// Delete the history snapshots at `indices` (ascending) from an entry and
+/// store `tombstones`, the custom data that records the deletion, in one
+/// transaction: neither may be kept without the other.
 ///
-/// Removes the row at `(entry_uuid, history_index)` from `entry_history`
-/// and re-numbers the surviving snapshots so `history_index` stays a
-/// dense `0..N` sequence (matching what [`crate::ingest`] writes on a
-/// fresh load and what the [`crate::reads::history`] reader expects).
+/// Re-numbers the surviving snapshots so `history_index` stays a dense
+/// `0..N` sequence (matching what [`crate::ingest`] writes on a fresh load
+/// and what the [`crate::reads::history`] reader expects).
 ///
 /// Deleting a history snapshot is bookkeeping, not a content edit on the
-/// live entry — `entry.modified_at` is **not** bumped, mirroring the
-/// legacy `Vault::delete_history_at` semantics
-/// (`HistoryPolicy::NoSnapshot` in `keepass_core`).
-///
-/// # Errors
-///
-/// - [`EngineError::NotFound`] (`entity = "entry"`) if the entry uuid
-///   isn't in `entry`.
-/// - [`EngineError::NotFound`] (`entity = "history_snapshot"`) if the
-///   index is outside `0..N` for that entry's history.
-pub(crate) fn delete_history_at(
+/// live entry — `entry.modified_at` is **not** bumped.
+pub(crate) fn delete_history_versions(
     conn: &mut Connection,
     uuid: Uuid,
-    history_index: u32,
+    indices: &[u32],
+    tombstones: &[CustomDataItem],
 ) -> Result<(), EngineError> {
     let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
-    if !entry_exists(&tx, &uuid_str)? {
-        return Err(EngineError::NotFound { entity: "entry" });
+    for item in tombstones {
+        tx.execute(
+            "INSERT OR REPLACE INTO entry_custom_data \
+             (entry_uuid, key, value, last_modified_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                uuid_str,
+                item.key,
+                item.value,
+                item.last_modified.map(|d| d.timestamp_millis()),
+            ],
+        )?;
     }
-    let removed = tx.execute(
-        "DELETE FROM entry_history \
-         WHERE entry_uuid = ?1 AND history_index = ?2",
-        params![uuid_str, i64::from(history_index)],
-    )?;
-    if removed == 0 {
-        return Err(EngineError::NotFound {
-            entity: "history_snapshot",
-        });
+    // Newest first, so the indices still to go don't move.
+    for index in indices.iter().rev() {
+        tx.execute(
+            "DELETE FROM entry_history \
+             WHERE entry_uuid = ?1 AND history_index = ?2",
+            params![uuid_str, i64::from(*index)],
+        )?;
+        tx.execute(
+            "UPDATE entry_history \
+             SET history_index = history_index - 1 \
+             WHERE entry_uuid = ?1 AND history_index > ?2",
+            params![uuid_str, i64::from(*index)],
+        )?;
     }
-    // Re-pack `history_index` so the remaining rows stay dense. Shift
-    // every row whose index sat above the deleted slot down by one. The
-    // PRIMARY KEY on `(entry_uuid, history_index)` makes this a no-op
-    // for empty-tail deletes (nothing matched the WHERE) and a
-    // single-pass renumber otherwise.
-    tx.execute(
-        "UPDATE entry_history \
-         SET history_index = history_index - 1 \
-         WHERE entry_uuid = ?1 AND history_index > ?2",
-        params![uuid_str, i64::from(history_index)],
-    )?;
     tx.commit()?;
     Ok(())
 }

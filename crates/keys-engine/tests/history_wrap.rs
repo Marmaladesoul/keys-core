@@ -14,7 +14,7 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{CustomFieldValue, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError};
+use keys_engine::{DbKey, Engine, HistoryVersionId, KeyProvider, KeyProviderError};
 use secrecy::{ExposeSecret, SecretString};
 
 // ── test wiring (same shape as tests/reveal.rs) ────────────────────────
@@ -86,6 +86,11 @@ fn b64_decode(s: &str) -> Vec<u8> {
 
 // ── tests ──────────────────────────────────────────────────────────────
 
+/// The identity of the version at `index` in the entry's history now.
+fn version(engine: &Engine, entry: uuid::Uuid, index: usize) -> HistoryVersionId {
+    engine.history(entry).expect("history")[index].id.clone()
+}
+
 #[test]
 fn history_snapshot_password_is_wrapped_in_json() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -148,7 +153,7 @@ fn reveal_history_field_unwraps_password() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let revealed = engine
-        .reveal_history_field(id.0, 0, "Password")
+        .reveal_history_field(id.0, &version(&engine, id.0, 0), "Password")
         .expect("reveal");
     assert_eq!(revealed.expose_secret(), "old-pw");
 }
@@ -182,7 +187,7 @@ fn reveal_history_field_unwraps_protected_custom_field() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let revealed = engine
-        .reveal_history_field(id.0, 0, "Token")
+        .reveal_history_field(id.0, &version(&engine, id.0, 0), "Token")
         .expect("reveal token");
     assert_eq!(revealed.expose_secret(), "old-token");
 }
@@ -207,7 +212,7 @@ fn reveal_history_field_returns_plaintext_for_non_protected() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let revealed = engine
-        .reveal_history_field(id.0, 0, "Website")
+        .reveal_history_field(id.0, &version(&engine, id.0, 0), "Website")
         .expect("reveal website");
     assert_eq!(revealed.expose_secret(), "example.com");
 }
@@ -251,7 +256,7 @@ fn history_round_trip_through_kdbx_preserves_protected_fields() {
     engine2.ingest_from_kdbx(&reopened).expect("re-ingest");
 
     let revealed = engine2
-        .reveal_history_field(id.0, 0, "Password")
+        .reveal_history_field(id.0, &version(&engine, id.0, 0), "Password")
         .expect("reveal history through round-trip");
     assert_eq!(revealed.expose_secret(), "ancient");
 }

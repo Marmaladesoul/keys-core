@@ -14,7 +14,7 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, EngineError, KeyProvider, KeyProviderError};
+use keys_engine::{DbKey, Engine, EngineError, HistoryVersionId, KeyProvider, KeyProviderError};
 use uuid::Uuid;
 
 // ── test wiring ────────────────────────────────────────────────────────
@@ -62,6 +62,16 @@ fn expect_not_found(err: EngineError, expected_entity: &str) {
 
 // ── tests ──────────────────────────────────────────────────────────────
 
+/// The identity of the version at `index` in the entry's history now.
+fn version(engine: &Engine, entry: Uuid, index: usize) -> HistoryVersionId {
+    engine.history(entry).expect("history")[index].id.clone()
+}
+
+/// An identity no version has.
+fn no_version() -> HistoryVersionId {
+    HistoryVersionId::from(String::from("no such version"))
+}
+
 #[test]
 fn history_attachment_bytes_returns_blob() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -90,7 +100,7 @@ fn history_attachment_bytes_returns_blob() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let read = engine
-        .history_attachment_bytes(id.0, 0, "logo.png")
+        .history_attachment_bytes(id.0, &version(&engine, id.0, 0), "logo.png")
         .expect("history_attachment_bytes");
     assert_eq!(read, bytes);
 }
@@ -115,13 +125,13 @@ fn history_attachment_bytes_returns_not_found_for_missing_attachment_in_snapshot
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let err = engine
-        .history_attachment_bytes(id.0, 0, "absent.bin")
+        .history_attachment_bytes(id.0, &version(&engine, id.0, 0), "absent.bin")
         .expect_err("missing name should NotFound");
     expect_not_found(err, "attachment");
 }
 
 #[test]
-fn history_attachment_bytes_returns_not_found_for_missing_history_index() {
+fn history_attachment_bytes_names_a_version_that_is_gone() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("keys.db");
     let mut kdbx = fresh_kdbx();
@@ -139,11 +149,13 @@ fn history_attachment_bytes_returns_not_found_for_missing_history_index() {
     let mut engine = open_engine(&path);
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
-    // Snapshot 0 exists; ask for a far-future index.
     let err = engine
-        .history_attachment_bytes(id.0, 99, "only.bin")
-        .expect_err("missing history index should NotFound");
-    expect_not_found(err, "attachment");
+        .history_attachment_bytes(id.0, &no_version(), "only.bin")
+        .expect_err("no such version");
+    assert!(
+        matches!(err, EngineError::HistoryVersionGone),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -156,16 +168,16 @@ fn history_attachment_bytes_returns_not_found_for_missing_entry() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     let err = engine
-        .history_attachment_bytes(Uuid::new_v4(), 0, "anything.bin")
+        .history_attachment_bytes(Uuid::new_v4(), &no_version(), "anything.bin")
         .expect_err("missing entry should NotFound");
-    expect_not_found(err, "attachment");
+    expect_not_found(err, "entry");
 }
 
 #[test]
 fn history_attachment_bytes_returns_not_found_for_legacy_snapshot_without_sha() {
-    // Simulate a pre-widening snapshot row by writing a snapshot_json
-    // that has the attachment ref but omits `sha256_hex`. The read path
-    // must surface NotFound rather than guessing by name.
+    // A pre-widening snapshot row has the attachment ref but no
+    // `sha256_hex`. The read path must surface NotFound rather than
+    // guessing by name.
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("keys.db");
     let mut kdbx = fresh_kdbx();
@@ -177,12 +189,16 @@ fn history_attachment_bytes_returns_not_found_for_legacy_snapshot_without_sha() 
         e.attach("legacy.bin", b"alive".to_vec(), false);
     })
     .expect("attach");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_title("v1");
+    })
+    .expect("snapshot");
 
     let mut engine = open_engine(&path);
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
     engine.close().expect("close");
 
-    // Hand-stuff a legacy-shape snapshot_json row.
+    // Age the stored snapshot: only the hash goes.
     let mut hex = String::with_capacity(64);
     for b in DB_KEY_BYTES {
         write!(&mut hex, "{b:02x}").expect("hex");
@@ -190,39 +206,20 @@ fn history_attachment_bytes_returns_not_found_for_legacy_snapshot_without_sha() 
     let conn = rusqlite::Connection::open(&path).expect("open raw");
     conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\""))
         .expect("apply key");
-    let legacy_json = serde_json::json!({
-        "title": "v0",
-        "username": "",
-        "url": "",
-        "url_host": "",
-        "notes": "",
-        "password": "",
-        "tags": [],
-        "created_at": 0_i64,
-        "modified_at": 0_i64,
-        "accessed_at": 0_i64,
-        "last_used_at": null,
-        "expires_at": null,
-        "icon_index": 0,
-        "icon_custom_uuid": null,
-        "password_strength_bucket": null,
-        "password_entropy": null,
-        // Legacy shape: no sha256_hex on the attachment.
-        "attachments": [{ "name": "legacy.bin", "size": 5 }],
-        "custom_fields": {},
-    })
-    .to_string();
-    conn.execute(
-        "INSERT INTO entry_history (entry_uuid, history_index, snapshot_json) \
-         VALUES (?1, 0, ?2)",
-        rusqlite::params![id.0.to_string(), legacy_json],
-    )
-    .expect("insert legacy");
+    let aged = conn
+        .execute(
+            "UPDATE entry_history \
+             SET snapshot_json = json_remove(snapshot_json, '$.attachments[0].sha256_hex') \
+             WHERE entry_uuid = ?1 AND snapshot_json LIKE '%sha256_hex%'",
+            rusqlite::params![id.0.to_string()],
+        )
+        .expect("age the snapshot");
+    assert_eq!(aged, 1, "the snapshot recorded a hash to remove");
     drop(conn);
 
     let engine = open_engine(&path);
     let err = engine
-        .history_attachment_bytes(id.0, 0, "legacy.bin")
+        .history_attachment_bytes(id.0, &version(&engine, id.0, 0), "legacy.bin")
         .expect_err("legacy snapshot without sha should NotFound");
     expect_not_found(err, "attachment");
 }

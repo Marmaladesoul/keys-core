@@ -83,11 +83,6 @@ pub use switch::{
     SwitchIntentRefused, SwitchOn, SwitchRefused, plan_switch_intent, plan_switch_on, switched_on,
 };
 
-/// The longest record's byte form: an account replacement naming the most
-/// survivors. Every other record's longest form is asserted to fit beside
-/// it, so this is what sets a statement's payload bound.
-pub const LONGEST_RECORD_BYTES: usize = replacement::MAX_REPLACEMENT_BYTES;
-
 /// The longest fleet value: a sealed statement. A reader fetches nothing
 /// longer.
 pub const MAX_SEALED_BYTES: usize = SEALED_OVERHEAD_BYTES + MAX_STATEMENT_BYTES;

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, EntryDeletionInfo, EntryMove, GroupDeletionInfo, GroupMove};
+use crate::history_version::HistoryVersionId;
 use crate::model::{
     EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
     GroupRestorePlacement, GroupUpdate, HistoricEntry, NewEntryFields, NewGroupFields,
@@ -847,68 +848,77 @@ impl Engine {
     ///
     /// Ordered oldest-first (`history_index` ascending). Empty vector
     /// for entries that exist but have no history snapshots. Protected
-    /// field values are not included; fetch via
-    /// [`Engine::reveal_history_field`].
+    /// values and login-code secrets are not included
+    /// ([`crate::HistoricCustomField`]); fetch via
+    /// [`Engine::reveal_history_field`], with the snapshot's `id`.
+    ///
+    /// Identifying the snapshots means unwrapping them, so an entry that
+    /// has any costs one session-key fetch, however many it has. Without the
+    /// key there are no ids, and so no listing.
     ///
     /// # Errors
     ///
     /// - [`EngineError::NotFound`] (`entity = "entry"`) if no entry
     ///   with that UUID exists.
+    /// - [`EngineError::Projection`] if the session key can't be had, or a
+    ///   snapshot can't be read or unwrapped.
     /// - [`EngineError::Sqlite`] for query failure.
     pub fn history(&self, uuid: Uuid) -> Result<Vec<HistoricEntry>, EngineError> {
-        crate::reads::history(&self.conn, uuid)
+        let versions = self.history_versions(uuid)?.versions;
+        crate::reads::history(&self.conn, uuid, versions)
     }
 
-    /// Delete a single history snapshot from an entry without touching
-    /// the live entry. Surviving snapshots are renumbered so
+    /// Delete an old version of an entry without touching the live entry,
+    /// and record the deletion so that it reaches every other copy of the
+    /// vault: a merge keeps every version it isn't told was deleted.
+    ///
+    /// If several versions share `version`'s identity, all of them go, as
+    /// they will on every other copy. Surviving versions are renumbered so
     /// `history_index` stays a dense `0..N` sequence.
     ///
-    /// Mirrors the legacy `Vault::delete_history_at` contract: the live
-    /// entry's `modified_at` is **not** bumped (deleting a history
+    /// The live entry's `modified_at` is **not** bumped (deleting a history
     /// record is metadata, not a content edit). Emits
     /// [`ChangeEvent::EntriesUpdated`] so detail views re-pull the
     /// history listing.
     ///
     /// # Errors
     ///
+    /// Nothing is written on any of them.
+    ///
     /// - [`EngineError::NotFound`] (`entity = "entry"`) if no entry
     ///   with that uuid exists.
-    /// - [`EngineError::NotFound`] (`entity = "history_snapshot"`) if
-    ///   `history_index` is outside `0..N` for that entry's history.
+    /// - [`EngineError::HistoryVersionGone`] if the entry no longer has
+    ///   `version`.
     /// - [`EngineError::HistoryTombstonesUnreadable`] if the entry's
-    ///   tombstone list can't be read. Nothing was written.
+    ///   tombstone list can't be read.
+    /// - [`EngineError::Projection`] if the session key can't be had, or a
+    ///   version can't be read or unwrapped.
     /// - [`EngineError::Sqlite`] on storage failure.
-    pub fn delete_history_at(
+    pub fn delete_history_version(
         &mut self,
         entry_uuid: Uuid,
-        history_index: u32,
+        version: &HistoryVersionId,
     ) -> Result<(), EngineError> {
-        // Write a history tombstone BEFORE dropping the row, so the deletion
-        // PROPAGATES cross-peer. The cross-peer history merge is lossless (it
-        // unions histories), so a bare local DELETE either resurrects from the
-        // peer or diverges forever — only a `keys.history_tombstones.v1` record
-        // (which the merge prunes against) makes a "remove this old version"
-        // stick on every device (a privacy obligation). Reuses keepass-merge's
-        // canonical tombstone construction — keyed by the record's
-        // content-hash + mtime — via a one-entry projection.
-        let vault = self.project_to_vault()?;
-        let entry = vault
-            .iter_entries()
-            .find(|e| e.id == keepass_core::model::EntryId(entry_uuid))
-            .ok_or(EngineError::NotFound { entity: "entry" })?;
-        let record = entry
-            .history
-            .get(history_index as usize)
-            .ok_or(EngineError::NotFound {
-                entity: "history_snapshot",
-            })?;
+        let versions = self.history_versions(entry_uuid)?;
+        let record = &versions.newest(version)?.record;
+        let indices: Vec<u32> = versions.matching(version).iter().map(|v| v.index).collect();
+
         let now =
             chrono::DateTime::from_timestamp_millis(self.now_ms()).unwrap_or_else(chrono::Utc::now);
-        let mut tomb_entry = entry.clone();
+        // Holds only the entry's tombstone list, for the merge crate to add
+        // to.
+        let mut holder = keepass_core::model::Entry::empty(record.id);
+        holder
+            .custom_data
+            .extend(crate::reads::entry_custom_data_item(
+                &self.conn,
+                entry_uuid,
+                keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY,
+            )?);
         keepass_merge::add_history_tombstone(
-            &mut tomb_entry,
+            &mut holder,
             record,
-            &vault.binaries,
+            &versions.binaries,
             keepass_merge::TombstoneReason::UserDelete,
             None,
             now,
@@ -916,26 +926,12 @@ impl Engine {
         .map_err(|keepass_merge::TombstoneError::Parse(_)| {
             EngineError::HistoryTombstonesUnreadable
         })?;
-        // Persist the merged tombstone list onto the entry's custom_data so it
-        // survives reconcile→project→save and is unioned on the peer's ingest.
-        if let Some(item) = tomb_entry
-            .custom_data
-            .iter()
-            .find(|c| c.key == keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY)
-        {
-            self.conn.execute(
-                "INSERT OR REPLACE INTO entry_custom_data \
-                 (entry_uuid, key, value, last_modified_at) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![
-                    entry_uuid.to_string(),
-                    item.key,
-                    item.value,
-                    item.last_modified.map(|d| d.timestamp_millis()),
-                ],
-            )?;
-        }
-        // Drop the local row + repack indices (the pre-existing behaviour).
-        mutations::delete_history_at(&mut self.conn, entry_uuid, history_index)?;
+        mutations::delete_history_versions(
+            &mut self.conn,
+            entry_uuid,
+            &indices,
+            &holder.custom_data,
+        )?;
         self.emit(ChangeEvent::EntriesUpdated(vec![entry_uuid]));
         Ok(())
     }
@@ -948,11 +944,12 @@ impl Engine {
     /// Semantics match the legacy
     /// `Vault::restore_entry_from_history` /
     /// `keepass_core::Kdbx::restore_entry_from_history` contract under
-    /// `HistoryPolicy::Snapshot`: the snapshot at `history_index` is
+    /// `HistoryPolicy::Snapshot`: the snapshot `version` names is
     /// **not consumed** — the entry's history grows by one record, the
     /// targeted snapshot stays at its original index, and a fresh
     /// snapshot of the pre-restore live state is appended so the
-    /// restore is itself reversible via a subsequent call.
+    /// restore is itself reversible via a subsequent call. If several
+    /// snapshots share `version`'s identity, the newest is restored.
     ///
     /// `entry.modified_at` is bumped to `now()` (the restore is a real
     /// content edit). `created_at`, `accessed_at`, `last_used_at`, and
@@ -979,16 +976,17 @@ impl Engine {
     ///
     /// - [`EngineError::NotFound`] (`entity = "entry"`) if no entry
     ///   with that uuid exists.
-    /// - [`EngineError::NotFound`] (`entity = "history_snapshot"`) if
-    ///   `history_index` is outside `0..N` for that entry's history.
-    /// - [`EngineError::Reveal`] / [`EngineError::Wrap`] /
+    /// - [`EngineError::HistoryVersionGone`] if the entry no longer has
+    ///   `version`. Nothing was written.
+    /// - [`EngineError::Projection`] / [`EngineError::Reveal`] / [`EngineError::Wrap`] /
     ///   [`EngineError::SessionKey`] on protector failure.
     /// - [`EngineError::Sqlite`] on storage failure.
-    pub fn restore_entry_from_history(
+    pub fn restore_history_version(
         &mut self,
         entry_uuid: Uuid,
-        history_index: u32,
+        version: &HistoryVersionId,
     ) -> Result<(), EngineError> {
+        let history_index = self.history_versions(entry_uuid)?.newest(version)?.index;
         let max_items = crate::meta::read_history_max_items(&self.conn)?;
         let now = self.now_ms();
         mutations::restore_entry_from_history(

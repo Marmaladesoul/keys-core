@@ -1,17 +1,21 @@
 //! Tests of the fleet document: the records' byte forms, sealing, and the
 //! reader's rules.
 
+use keys_pairing::address::{MAX_DISPLAY_NAME_CHARS, MAX_RELAY_URL_BYTES};
+use keys_pairing::invite::INVITE_ID_BYTES;
 use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
-use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey};
+use keys_pairing::{
+    AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey, Invite, PairingAddress, RecoverySecret,
+};
 
 use super::read::FleetRefused;
 use super::record::MAX_PEER_HEADS;
 use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
-use crate::statement::{FleetKind, Placement, Statement, StatementKind};
+use crate::statement::{FleetKind, Placement, Statement, StatementError, StatementKind};
 use crate::test_support::{
-    commitment, kat_account, kat_device_sync, rekey_proof, unhex, usable_ed25519,
+    code_signs, commitment, kat_account, kat_device_sync, rekey_proof, unhex, usable_ed25519,
 };
 
 const DOC: [u8; 32] = [0xf1; 32];
@@ -861,6 +865,210 @@ fn every_record_round_trips_through_its_byte_form() {
                 );
             }
         }
+    }
+}
+
+/// The longest real record of `kind`, made as a device makes it.
+#[allow(clippy::too_many_lines)] // One arm per kind.
+fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> FleetRecord {
+    const PERSON: PersonId = [0x9e; 16];
+    let alice = fleet.alice.enrolment.device_id();
+    let bob = &fleet.bob.enrolment;
+    // Every character at its widest in UTF-8.
+    let name = "\u{1f34e}".repeat(MAX_DISPLAY_NAME_CHARS);
+    let at = EpochBinding {
+        vault_id: VAULT,
+        doc_id: VAULT_DOC,
+        epoch: u64::MAX,
+    };
+    let successor = || {
+        FleetSuccessor::sign(&fleet.account, &DOC, u64::MAX, &fleet.key, &VAULT_DOC)
+            .expect("a successor")
+    };
+    let invite = |inviter_identity, endpoint| {
+        let host = "https://relay.example./";
+        let relay = format!("{host}{}", "r".repeat(MAX_RELAY_URL_BYTES - host.len()));
+        Invite {
+            inviter_identity,
+            address: PairingAddress::new(endpoint, Some(relay)).expect("the longest relay"),
+            invite_id: [0x1d; INVITE_ID_BYTES],
+            expires_at: u64::MAX,
+            inviter_name: name.clone(),
+        }
+    };
+    match kind {
+        FleetKind::Enrolment => FleetRecord::Enrolment(bob.clone()),
+        FleetKind::Tombstone => {
+            FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &alice).expect("usable id"))
+        }
+        FleetKind::VaultEpoch => FleetRecord::VaultEpoch(VaultEpoch::sign(
+            &fleet.account,
+            &VAULT,
+            &VAULT_DOC,
+            u64::MAX,
+            &KEYFILE_KEY,
+            Some(&MovedFrom {
+                doc_id: DOC,
+                keyfile_key: &[0x6b; KEYFILE_KEY_BYTES],
+            }),
+        )),
+        FleetKind::DeviceInfo => FleetRecord::DeviceInfo(DeviceInfo {
+            platform: "p".repeat(record::MAX_PLATFORM_BYTES),
+            paired_at: u64::MAX,
+            last_seen: u64::MAX,
+        }),
+        FleetKind::DeviceName => FleetRecord::DeviceName(DeviceName {
+            device_id: alice,
+            name: name.clone(),
+        }),
+        FleetKind::VaultLook => FleetRecord::VaultLook(VaultLook {
+            vault_id: VAULT,
+            name: name.clone(),
+            icon: "i".repeat(record::MAX_ICON_BYTES),
+            colour: [1, 2, 3],
+        }),
+        FleetKind::Holding => FleetRecord::Holding(Holding {
+            vault_id: VAULT,
+            epoch: u64::MAX,
+            doc_id: VAULT_DOC,
+            has_secrets: true,
+            own_head: Some([9; 32]),
+            peer_heads: sorted((0..MAX_PEER_HEADS).map(|_| usable_ed25519()).collect())
+                .into_iter()
+                .map(|peer| (peer, [7; 32]))
+                .collect(),
+            released: false,
+        }),
+        FleetKind::Setting => FleetRecord::Setting(Setting {
+            name: "s".repeat(record::MAX_SETTING_NAME_BYTES),
+            value: vec![0; record::MAX_SETTING_VALUE_BYTES],
+        }),
+        FleetKind::PersonPin => {
+            let (theirs, _) = AccountKeys::generate().expect("rng");
+            let keys = theirs.public_keys();
+            FleetRecord::PersonPin(
+                PersonPin::sign(&fleet.account, &PERSON, &keys, &alice, u64::MAX)
+                    .expect("usable keys"),
+            )
+        }
+        FleetKind::PersonRetired => {
+            FleetRecord::PersonRetired(PersonRetired::sign(&fleet.account, &PERSON))
+        }
+        FleetKind::PersonName => FleetRecord::PersonName(PersonName {
+            person_id: PERSON,
+            name: name.clone(),
+        }),
+        FleetKind::IssuedInvite => FleetRecord::IssuedInvite(IssuedInvite {
+            person_id: PERSON,
+            invite: invite(fleet.identity(), fleet.alice.enrolment.endpoint_id()),
+            opened_by: Some(usable_ed25519()),
+        }),
+        FleetKind::ReceivedInvite => FleetRecord::ReceivedInvite(ReceivedInvite {
+            person_id: PERSON,
+            invite: invite(usable_ed25519(), usable_ed25519()),
+            knock: InviteKnock::Opened,
+        }),
+        FleetKind::VaultSecrets => FleetRecord::VaultSecrets(
+            VaultSecrets::seal(
+                &alice,
+                &at,
+                &commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, u64::MAX),
+                bob,
+                &[b't'; MAX_VAULT_TICKET_BYTES],
+                &KEYFILE_KEY,
+            )
+            .expect("seals"),
+        ),
+        FleetKind::FleetSuccessor => FleetRecord::FleetSuccessor(successor()),
+        FleetKind::SuccessorSecrets => FleetRecord::SuccessorSecrets(
+            SuccessorSecrets::seal(
+                &DOC,
+                &successor(),
+                &alice,
+                bob,
+                &fleet.key,
+                &[b't'; MAX_FLEET_TICKET_BYTES],
+            )
+            .expect("seals"),
+        ),
+        FleetKind::CarriedMembers => FleetRecord::CarriedMembers(
+            CarriedMembers::sign(
+                &fleet.account,
+                &at,
+                (0..carried::MAX_CARRIED_MEMBERS).map(|_| usable_ed25519()),
+            )
+            .expect("signs"),
+        ),
+        FleetKind::SealedAccountKeys => FleetRecord::SealedAccountKeys(
+            SealedAccountKeys::seal(&DOC, &fleet.account, &alice, bob).expect("seals"),
+        ),
+        FleetKind::AccountReplacement => FleetRecord::AccountReplacement(Box::new(
+            AccountReplacement::sign(
+                code_signs(recovery, u32::MAX),
+                &fleet.identity(),
+                &fleet.account.recovery_public_key(),
+                &fleet.account.replaced().expect("rng"),
+                &DOC,
+                u64::MAX,
+                &fleet.key,
+                &VAULT_DOC,
+                &fleet.alice.enrolment,
+                std::iter::once(alice).chain((1..MAX_SURVIVORS).map(|_| usable_ed25519())),
+            )
+            .expect("signs"),
+        )),
+        FleetKind::SwitchIntent => FleetRecord::SwitchIntent(SwitchIntent {
+            vault_id: VAULT,
+            device_id: alice,
+            on: true,
+        }),
+    }
+}
+
+/// Each kind's cap is exactly its longest real record: every record a
+/// device can make is signed and read, and a statement one byte longer than
+/// its kind's longest is neither, though another kind's may be longer.
+#[test]
+fn every_kinds_cap_is_its_longest_real_record() {
+    let mut fleet = Fleet::new();
+    let (account, recovery) = AccountKeys::generate().expect("rng");
+    fleet.alice = Fleet::device(&account);
+    fleet.bob = Fleet::device(&account);
+    fleet.account = account;
+    let place = Placement {
+        doc_id: &DOC,
+        entry_key: b"slot",
+    };
+    let keys = fleet.alice.keys.sync_keys();
+    for kind in FleetKind::ALL {
+        let record = longest_record(&fleet, &recovery, kind);
+        assert_eq!(record.kind(), kind);
+        let payload = record.encode().expect("encodes");
+        let statement = StatementKind::Fleet(kind);
+        assert_eq!(payload.len(), statement.max_payload_bytes(), "{kind:?}");
+        assert_eq!(
+            FleetRecord::decode(kind, &payload, &fleet.identity()),
+            Ok(record)
+        );
+        let bytes = Statement::sign(keys, statement, 1, place, &payload).expect("fits");
+        assert_eq!(
+            Statement::open(&bytes, place).expect("reads").payload(),
+            payload
+        );
+        let mut over = payload;
+        over.push(0);
+        assert_eq!(
+            Statement::sign(keys, statement, 1, place, &over),
+            Err(StatementError::TooLarge),
+            "{kind:?}"
+        );
+        let mut longer = bytes;
+        longer.insert(longer.len() - SIGNATURE_BYTES, 0);
+        assert_eq!(
+            Statement::open(&longer, place).err(),
+            Some(StatementError::Malformed),
+            "{kind:?}"
+        );
     }
 }
 

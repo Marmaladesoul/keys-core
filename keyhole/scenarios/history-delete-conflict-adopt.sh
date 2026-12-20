@@ -31,6 +31,7 @@ set -euo pipefail
 
 KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 export KEYHOLE_PASSWORD="keyhole-scenario-pw"
+source "$(dirname "$0")/history-common.inc"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -70,7 +71,7 @@ cp "$A" "$B"   # B forks with history {h0, h1} (live h2)
 # next sync carries a FRESH tombstone A hasn't seen + a resolution record. The
 # resolve snapshots A's parked value (afin) into B's history. B's resolution at
 # 6000000 post-dates A's re-edit (5500000), so A adopts (design §5.3).
-"$KEYHOLE" --at 6000000 delete-history "$B" "$uuid" 1 >/dev/null   # drop h1 from B's {h0,h1,h2,bx}
+"$KEYHOLE" --at 6000000 delete-history "$B" "$uuid" "$(version_at "$B" "$uuid" 1)" >/dev/null   # drop h1 from B's {h0,h1,h2,bx}
 "$KEYHOLE" --at 6000000 resolve "$B" --entry "$uuid" --choose local >/dev/null
 
 # A ingests B: adopts B's resolved value (adopt-peer arm) AND learns the

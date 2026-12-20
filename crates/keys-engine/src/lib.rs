@@ -9,6 +9,8 @@ pub use facets::FacetCapture;
 pub mod file_watcher;
 pub mod fingerprint;
 mod history_snapshot;
+mod history_version;
+pub use history_version::HistoryVersionId;
 pub mod identity;
 pub mod ingest;
 pub mod kdf_cost;
@@ -54,8 +56,9 @@ pub use migrations::MigrationError;
 pub use model::{
     AttachmentRef, CustomDataItemRef, CustomFieldRef, EntryFull, EntrySave, EntrySummary,
     EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupNode, GroupRestore,
-    GroupRestorePlacement, GroupUpdate, HistoricEntry, IconRef, NewCustomField, NewEntryFields,
-    NewGroupFields, Pagination, RecycleBinFilter, SearchScope, SmartFolder, StrengthBucket,
+    GroupRestorePlacement, GroupUpdate, HistoricCustomField, HistoricEntry, IconRef,
+    NewCustomField, NewEntryFields, NewGroupFields, Pagination, RecycleBinFilter, SearchScope,
+    SmartFolder, StrengthBucket,
 };
 pub use portable::{PortableAttachment, PortableEntry};
 pub use predicate::Predicate;

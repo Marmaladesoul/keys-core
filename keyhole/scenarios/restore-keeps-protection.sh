@@ -23,6 +23,7 @@ set -euo pipefail
 
 KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 export KEYHOLE_PASSWORD="keyhole-scenario-pw"
+source "$(dirname "$0")/history-common.inc"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -61,7 +62,7 @@ read -r V uuid < <(fresh one)
 "$KEYHOLE" --at 3000000 save-entry "$V" "$uuid" --set-protected Pin=2222 >/dev/null
 [ -n "$(live_field_xml "$V" Pin | grep 'Protected="True"')" ] || { echo "FAIL(setup 1): Pin is not protected before the restore"; exit 1; }
 # History: 0 = before Pin, 1 = Pin 1111. A wrong index fails the value check.
-"$KEYHOLE" --at 4000000 restore-history "$V" "$uuid" 1 >/dev/null
+"$KEYHOLE" --at 4000000 restore-history "$V" "$uuid" "$(version_at "$V" "$uuid" 1)" >/dev/null
 expect_field "$V" Pin "$PROTECTED_1111" "1: restoring a pre-protection version unprotected the field"
 
 # ── 2. snapshot protected, live plain → protected ────────────────────────────
@@ -71,7 +72,7 @@ read -r V uuid < <(fresh two)
 [ "$(live_field_xml "$V" Pin)" = '<String><Key>Pin</Key><Value>2222</Value></String>' ] \
     || { echo "FAIL(setup 2): Pin is not plain 2222 before the restore: [$(live_field_xml "$V" Pin)]"; exit 1; }
 # History: 0 = before Pin, 1 = Pin 1111. A wrong index fails the value check.
-"$KEYHOLE" --at 4000000 restore-history "$V" "$uuid" 1 >/dev/null
+"$KEYHOLE" --at 4000000 restore-history "$V" "$uuid" "$(version_at "$V" "$uuid" 1)" >/dev/null
 expect_field "$V" Pin "$PROTECTED_1111" "2: restoring a protected version left the field plain"
 
 # ── 3. union raises only shared fields' flags ────────────────────────────────
@@ -80,7 +81,7 @@ read -r V uuid < <(fresh three)
 "$KEYHOLE" --at 3000000 set-field "$V" "$uuid" Note b >/dev/null
 "$KEYHOLE" --at 4000000 save-entry "$V" "$uuid" --set-protected Late=s >/dev/null
 # History: 0 = before Note, 1 = Note a, 2 = Note b (before Late).
-"$KEYHOLE" --at 5000000 restore-history "$V" "$uuid" 1 >/dev/null
+"$KEYHOLE" --at 5000000 restore-history "$V" "$uuid" "$(version_at "$V" "$uuid" 1)" >/dev/null
 expect_field "$V" Note '<String><Key>Note</Key><Value>a</Value></String>' "3: a field plain on both sides came back changed"
 expect_field "$V" Late '' "3: a field only the live entry had survived the restore"
 
@@ -93,7 +94,7 @@ B="$TMP/four-b.kdbx"
 cp "$A" "$B"
 "$KEYHOLE" --at 3000000 save-entry "$A" "$uuid" --set-protected Pin=2222 >/dev/null
 "$KEYHOLE" --at 4000000 ingest-peer "$B" "$A" --owner device-a >/dev/null
-"$KEYHOLE" --at 5000000 restore-history "$B" "$uuid" 1 >/dev/null
+"$KEYHOLE" --at 5000000 restore-history "$B" "$uuid" "$(version_at "$B" "$uuid" 1)" >/dev/null
 "$KEYHOLE" --at 6000000 ingest-peer "$A" "$B" --owner device-b >/dev/null
 expect_field "$B" Pin "$PROTECTED_1111" "4: restoring a peer-adopted pre-protection version unprotected the field"
 expect_field "$A" Pin "$PROTECTED_1111" "4: the restore synced back to A unprotected"

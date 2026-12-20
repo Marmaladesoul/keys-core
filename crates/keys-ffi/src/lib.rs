@@ -69,9 +69,9 @@ pub use engine_types::{
     AttachmentBlobStats, AttachmentRef as EngineAttachmentRef, ConflictPayloadFfi,
     CustomFieldRef as EngineCustomFieldRef, EngineEntrySummary, EntryFull, EntrySave,
     EntryUpdate as EngineEntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupNode, GroupRestore,
-    GroupRestorePlacement, GroupUpdate as EngineGroupUpdate, HistoricEntry, IconRef,
-    KdbxStateSignatureFfi, MergeStats, NewCustomField, NewEntryFields, NewGroupFields, Page,
-    ParkConflictsResultFfi, ParkedConflictsSummaryFfi, PersistenceStateFfi, Predicate,
+    GroupRestorePlacement, GroupUpdate as EngineGroupUpdate, HistoricCustomField, HistoricEntry,
+    IconRef, KdbxStateSignatureFfi, MergeStats, NewCustomField, NewEntryFields, NewGroupFields,
+    Page, ParkConflictsResultFfi, ParkedConflictsSummaryFfi, PersistenceStateFfi, Predicate,
     RecycleBinFilter, SearchScope, SmartFolder, Strength, StrengthBucket, SyncWithDiskFfi,
     TagUsageCount, VaultState,
 };

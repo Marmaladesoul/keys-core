@@ -718,16 +718,17 @@ impl Engine {
         self.with_engine(|e| Ok(e.non_protected_custom_field(u, &field_name)?))
     }
 
-    /// Reveal a field on a historical snapshot.
+    /// Reveal a field on a historical snapshot, named by its
+    /// [`HistoricEntry::id`].
     pub fn reveal_history_field(
         &self,
         uuid: String,
-        history_index: u32,
+        version_id: String,
         field_name: String,
     ) -> Result<String, EngineError> {
         let u = parse_uuid(&uuid, "entry")?;
         self.with_engine(|e| {
-            Ok(e.reveal_history_field(u, history_index, &field_name)?
+            Ok(e.reveal_history_field(u, &version_id.into(), &field_name)?
                 .expose_secret()
                 .to_owned())
         })
@@ -806,11 +807,13 @@ impl Engine {
     pub fn history_attachment_bytes(
         &self,
         uuid: String,
-        history_index: u32,
+        version_id: String,
         attachment_name: String,
     ) -> Result<Vec<u8>, EngineError> {
         let u = parse_uuid(&uuid, "entry")?;
-        self.with_engine(|e| Ok(e.history_attachment_bytes(u, history_index, &attachment_name)?))
+        self.with_engine(|e| {
+            Ok(e.history_attachment_bytes(u, &version_id.into(), &attachment_name)?)
+        })
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -926,24 +929,24 @@ impl Engine {
         self.with_engine_mut(|e| Ok(e.remove_attachment(u, &name)?))
     }
 
-    /// See [`keys_engine::Engine::delete_history_at`].
-    pub fn delete_history_at(
+    /// See [`keys_engine::Engine::delete_history_version`].
+    pub fn delete_history_version(
         &self,
         entry_uuid: String,
-        history_index: u32,
+        version_id: String,
     ) -> Result<(), EngineError> {
         let u = parse_uuid(&entry_uuid, "entry")?;
-        self.with_engine_mut(|e| Ok(e.delete_history_at(u, history_index)?))
+        self.with_engine_mut(|e| Ok(e.delete_history_version(u, &version_id.into())?))
     }
 
-    /// See [`keys_engine::Engine::restore_entry_from_history`].
-    pub fn restore_entry_from_history(
+    /// See [`keys_engine::Engine::restore_history_version`].
+    pub fn restore_history_version(
         &self,
         entry_uuid: String,
-        history_index: u32,
+        version_id: String,
     ) -> Result<(), EngineError> {
         let u = parse_uuid(&entry_uuid, "entry")?;
-        self.with_engine_mut(|e| Ok(e.restore_entry_from_history(u, history_index)?))
+        self.with_engine_mut(|e| Ok(e.restore_history_version(u, &version_id.into())?))
     }
 
     /// See [`keys_engine::Engine::export_entry`]. Returns an opaque
