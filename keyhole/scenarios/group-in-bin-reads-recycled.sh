@@ -4,8 +4,8 @@
 # flags may say otherwise: KeePass deletes a folder by moving the group into
 # the bin whole, and only the group moves. Every read the engine serves must
 # treat such an entry as recycled: the `is_recycled` an entry read carries
-# (which AutoFill gates a fill on), a live search, the AutoFill lookup, and
-# the live count.
+# (which AutoFill gates a fill on), the `is_recycled` on every entry list row,
+# a live search, the AutoFill lookup, and the live count.
 #
 # What we assert, warm and again across a fresh disk read
 # (`rm -rf "$V.mirror"`):
@@ -72,6 +72,9 @@ expect_binned() {
                 || fail "keyhole" "search failed"
             grep -q "$e" <<<"$out" || fail "$case $pass" "a search inside the bin misses $e"
         done
+        out="$("$KEYHOLE" recycled-entries "$v")" || fail "keyhole" "recycled-entries failed"
+        [ "$out" = "$(printf '%s\n' "$@" | sort)" ] \
+            || fail "$case $pass" "list rows read as recycled: [$out], want exactly [$*]"
         out="$("$KEYHOLE" service "$v" "$url")" || fail "keyhole" "service failed"
         for e in "$@"; do
             grep -q "$e" <<<"$out" && fail "$case $pass" "the AutoFill lookup offers $e"

@@ -47,17 +47,18 @@ use crate::url_matcher;
 use crate::util::codec::hex_to_bytes;
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
 
-/// SQL fragment listing the columns `EntrySummary` needs, plus the
-/// correlated attachment-count subquery. Kept as a constant so the
-/// `group = None` and `group = Some(_)` variants stay in lock-step.
-pub(crate) const SUMMARY_COLUMNS: &str = "\
-    uuid, group_uuid, title, username, url, url_host, notes, \
-    created_at, modified_at, accessed_at, last_used_at, \
-    password_strength_bucket, password_entropy, \
-    icon_index, icon_custom_uuid, \
-    (SELECT COUNT(*) FROM entry_attachment ea WHERE ea.entry_uuid = entry.uuid) \
-        AS attachment_count, \
-    has_totp";
+/// The text of [`BIN_SUBTREE_CTE`], as a macro so [`ENTRY_IN_BIN`] can
+/// `concat!` the same walk rather than restate it.
+macro_rules! bin_subtree_cte {
+    () => {
+        "WITH RECURSIVE bin_subtree(uuid) AS ( \
+             SELECT uuid FROM \"group\" WHERE is_recycle_bin = 1 \
+             UNION \
+             SELECT g.uuid FROM \"group\" g \
+                 JOIN bin_subtree b ON g.parent_uuid = b.uuid \
+         ) "
+    };
+}
 
 /// Recursive CTE naming every group in the recycle-bin subtree (the
 /// `is_recycle_bin` group and all its descendants). Bin membership is
@@ -66,12 +67,39 @@ pub(crate) const SUMMARY_COLUMNS: &str = "\
 /// why the flag is stale on a warm mirror after a group recycle. `UNION`
 /// (not `UNION ALL`) ends the walk in a damaged tree with a parent loop,
 /// as [`SUBTREE_GROUPS_CTE`] does.
-pub(crate) const BIN_SUBTREE_CTE: &str = "WITH RECURSIVE bin_subtree(uuid) AS ( \
-     SELECT uuid FROM \"group\" WHERE is_recycle_bin = 1 \
-     UNION \
-     SELECT g.uuid FROM \"group\" g \
-         JOIN bin_subtree b ON g.parent_uuid = b.uuid \
- ) ";
+pub(crate) const BIN_SUBTREE_CTE: &str = bin_subtree_cte!();
+
+/// The text of [`ENTRY_IN_BIN`], as a macro so [`SUMMARY_COLUMNS`] can
+/// `concat!` it.
+macro_rules! entry_in_bin {
+    () => {
+        concat!(
+            "(entry.group_uuid IN (",
+            bin_subtree_cte!(),
+            "SELECT uuid FROM bin_subtree))"
+        )
+    };
+}
+
+/// SQL expression, true when the row's `entry` sits in the Recycle Bin or
+/// any group under it: [`BIN_SUBTREE_CTE`] as a self-contained subquery,
+/// so a select list carries it without its statement declaring the CTE.
+/// SQLite evaluates the uncorrelated subquery once per statement.
+pub(crate) const ENTRY_IN_BIN: &str = entry_in_bin!();
+
+/// SQL fragment listing the columns `EntrySummary` needs, plus the
+/// correlated attachment-count subquery and [`ENTRY_IN_BIN`]. Kept as a
+/// constant so every summary read stays in lock-step.
+pub(crate) const SUMMARY_COLUMNS: &str = concat!(
+    "uuid, group_uuid, title, username, url, url_host, notes, \
+    created_at, modified_at, accessed_at, last_used_at, \
+    password_strength_bucket, password_entropy, \
+    icon_index, icon_custom_uuid, \
+    (SELECT COUNT(*) FROM entry_attachment ea WHERE ea.entry_uuid = entry.uuid) \
+        AS attachment_count, \
+    has_totp, ",
+    entry_in_bin!()
+);
 
 /// WHERE fragment excluding entries whose group sits in the
 /// [`BIN_SUBTREE_CTE`] subtree. Kept beside the CTE so the clause and
@@ -120,9 +148,9 @@ pub(crate) fn entry(conn: &Connection, uuid: Uuid) -> Result<Option<EntryFull>, 
     // the stored `is_recycled` column is not read, as a group moved into
     // (or out of) the bin leaves its entries' columns as they were.
     let mut stmt = conn.prepare(&format!(
-        "{BIN_SUBTREE_CTE}SELECT uuid, group_uuid, title, username, url, url_host, notes, \
+        "SELECT uuid, group_uuid, title, username, url, url_host, notes, \
                 created_at, modified_at, accessed_at, last_used_at, expires_at, \
-                group_uuid IN (SELECT uuid FROM bin_subtree), \
+                {ENTRY_IN_BIN}, \
                 password_strength_bucket, password_entropy, \
                 icon_index, icon_custom_uuid, has_totp \
          FROM entry WHERE uuid = ?1"
@@ -702,6 +730,9 @@ pub(crate) fn search_by_service(
     });
     ranked.truncate(limit);
 
+    // One statement per hit, so the summary's bin walk runs per hit (at
+    // most `limit` times; indexed). It always reads false here, as the
+    // candidate scan above already left out everything in the bin.
     let mut summary = conn.prepare(&format!(
         "SELECT {SUMMARY_COLUMNS} FROM entry WHERE uuid = ?1"
     ))?;
@@ -1074,6 +1105,7 @@ struct EntryFullRow {
 pub(crate) fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntrySummary> {
     let attachment_count_i64: i64 = r.get(15)?;
     let has_totp_i64: i64 = r.get(16)?;
+    let is_recycled_i64: i64 = r.get(17)?;
     Ok(EntrySummary {
         uuid: parse_uuid_col(r, 0)?,
         group_uuid: parse_uuid_col(r, 1)?,
@@ -1093,6 +1125,7 @@ pub(crate) fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntrySum
         icon: icon_ref_from(r.get(13)?, parse_optional_uuid_col(r, 14)?),
         attachment_count: u32_from_db_column(attachment_count_i64, 15)?,
         has_totp: has_totp_i64 != 0,
+        is_recycled: is_recycled_i64 != 0,
     })
 }
 

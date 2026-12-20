@@ -149,6 +149,22 @@ impl Engine {
         crate::meta::read_recycle_bin_enabled(&self.conn)
     }
 
+    /// Whether recycling an entry, or discarding a group, outside the bin
+    /// keeps it, by moving it into the Recycle Bin, rather than deleting it
+    /// permanently.
+    /// True when a bin group is designated (recycling uses it even with the
+    /// bin setting off) or the bin is enabled (recycling mints one). This is
+    /// the rule [`Engine::recycle_entry`] and [`Engine::discard_group`]
+    /// follow, so a confirmation can promise what the delete will do. Inside
+    /// the bin, a recycle does nothing and a delete is always permanent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::Sqlite`] on query failure.
+    pub fn recycling_keeps_entries(&self) -> Result<bool, EngineError> {
+        crate::mutations::recycling_keeps_entries(&self.conn)
+    }
+
     /// Read-only facts about the encrypted database envelope and the
     /// content-addressed attachment pool, packaged for the frontend's
     /// "database properties" Info-tab.
