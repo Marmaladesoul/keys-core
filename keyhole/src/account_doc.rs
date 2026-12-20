@@ -222,6 +222,12 @@ impl Device {
             .iter()
             .find(|e| e.author == own && e.key == vault_head_entry_key())
             .context("no head under this device's author")?;
+        // One longer than a head is none this device signed: not fetched.
+        if let VaultHeadFetch::Ignore { .. } =
+            roster.head_to_fetch(self.author.clone(), head.key.clone(), head.size_bytes)?
+        {
+            return Ok(false);
+        }
         let bytes = self
             .node
             .fetch_checked_blob(doc.to_owned(), head.hash_hex.clone(), head.size_bytes)

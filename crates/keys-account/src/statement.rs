@@ -234,8 +234,7 @@ pub enum StatementError {
     #[error("the statement isn't signed by its device for this place")]
     NotSigned,
     /// The payload is longer than its kind allows, or the entry key than any
-    /// statement does; nothing
-    /// is signed.
+    /// statement allows; nothing is signed.
     #[error("the statement is too large")]
     TooLarge,
 }

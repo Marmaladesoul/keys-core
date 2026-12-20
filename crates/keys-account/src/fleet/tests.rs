@@ -869,6 +869,7 @@ fn every_record_round_trips_through_its_byte_form() {
 }
 
 /// The longest real record of `kind`, made as a device makes it.
+#[allow(clippy::too_many_lines)] // One arm per kind.
 fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> FleetRecord {
     const PERSON: PersonId = [0x9e; 16];
     let alice = fleet.alice.enrolment.device_id();

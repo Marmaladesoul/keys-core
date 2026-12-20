@@ -275,7 +275,8 @@ pub fn sign_vault_head(
     sequence: u64,
     head: VaultHead,
 ) -> Vec<u8> {
-    // Within the limits: see the assertions at the end of this module.
+    // Within the limits: the payload is its kind's cap by its type, and the
+    // entry key is asserted to fit at the end of this module.
     Statement::sign_within_limits(
         keys,
         StatementKind::VaultHead,
