@@ -9,6 +9,8 @@ use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::error::EngineError;
+use crate::history_version::{HistoryVersionId, HistoryVersions};
+use crate::util::PASSWORD_FIELD;
 
 use super::Engine;
 
@@ -79,46 +81,43 @@ impl Engine {
         crate::reads::non_protected_custom_field(&self.conn, uuid, field_name)
     }
 
-    /// Reveal the cleartext value of a field in a historic snapshot of
-    /// an entry.
+    /// Reveal a field from one of an entry's old versions.
     ///
-    /// **Symmetric with the live-reveal paths.** Protected fields
-    /// inside a history snapshot (the canonical `password` slot and any
-    /// custom field with `protected: true`) are AES-GCM-sealed under
-    /// the same session key as the live `entry_protected.wrapped_blob`
-    /// rows, then base64-encoded into the snapshot JSON. This method
-    /// deserialises the JSON, base64-decodes the wrapped bytes for the
-    /// requested field, acquires a fresh session key via the
-    /// [`keepass_core::protector::FieldProtector`], and AES-GCM-opens.
-    /// Non-protected custom fields (`protected: false`) skip the unwrap
-    /// and return the plaintext from the JSON directly — no session-key
-    /// fetch in that case.
-    ///
-    /// `field_name = "Password"` reads the historic password;
-    /// any other name reads from the snapshot's `custom_fields` map.
+    /// `field_name = "Password"` reads the version's password; any other
+    /// name reads one of its custom fields. Text comes back as a saved file
+    /// holds it. Fetches the session key once.
     ///
     /// # Errors
     ///
-    /// - [`EngineError::NotFound`] (`entity = "history_snapshot"` or
-    ///   `"history_field"`) if the snapshot or named field is missing.
-    /// - [`EngineError::Reveal`] for session-key acquisition failure,
-    ///   base64-decode failure, or AES-GCM unwrap failure; or wrapping
-    ///   [`RevealError::Json`](crate::RevealError::Json) if the
-    ///   `snapshot_json` is malformed.
+    /// - [`EngineError::HistoryVersionGone`] if the entry no longer has
+    ///   `version`.
+    /// - [`EngineError::NotFound`] (`entity = "entry"` or
+    ///   `"history_field"`) if the entry, or the field in that version, is
+    ///   missing.
+    /// - [`EngineError::Projection`] if the session key can't be had, or a
+    ///   version can't be read or unwrapped.
     /// - [`EngineError::Sqlite`] for query failure.
     pub fn reveal_history_field(
         &self,
         uuid: Uuid,
-        history_index: u32,
+        version: &HistoryVersionId,
         field_name: &str,
     ) -> Result<SecretString, EngineError> {
-        crate::reveal::reveal_history_field(
-            &self.conn,
-            &*self.field_protector,
-            uuid,
-            history_index,
-            field_name,
-        )
+        let versions = self.history_versions(uuid)?;
+        let record = &versions.newest(version)?.record;
+        let value = if field_name == PASSWORD_FIELD {
+            &record.password
+        } else {
+            &record
+                .custom_fields
+                .iter()
+                .find(|f| f.key == field_name)
+                .ok_or(EngineError::NotFound {
+                    entity: "history_field",
+                })?
+                .value
+        };
+        Ok(SecretString::from(value.as_str()))
     }
 
     /// Fetch the bytes of an entry attachment by attachment name.
@@ -152,31 +151,45 @@ impl Engine {
         crate::reads::attachment_blob_stats(&self.conn)
     }
 
-    /// Fetch the bytes of an attachment as it existed in a specific
-    /// history snapshot of an entry.
+    /// Fetch the bytes of an attachment as it was in one of an entry's old
+    /// versions.
     ///
-    /// Resolves the snapshot's `attachments` list to find the named
-    /// attachment's content-addressed SHA-256, then joins through
-    /// `attachment_blob` for the raw bytes. The blob row survives even
-    /// if later edits to the live entry replace or drop the attachment,
-    /// so a snapshot's bytes remain retrievable as long as some entry
-    /// (live or historical) still references that SHA.
+    /// They stay readable if later edits replace or drop the attachment, as
+    /// long as some version, live or old, still refers to them.
     ///
     /// # Errors
     ///
-    /// - [`EngineError::NotFound`] (`entity = "attachment"`) for every
-    ///   miss along the chain: missing entry, missing history index,
-    ///   missing attachment name in the snapshot, pre-widening snapshot
-    ///   that didn't record the SHA-256, or dangling blob reference.
+    /// - [`EngineError::HistoryVersionGone`] if the entry no longer has
+    ///   `version`.
+    /// - [`EngineError::NotFound`] (`entity = "entry"`) if there is no such
+    ///   entry, or (`entity = "attachment"`) if the version has no
+    ///   attachment by that name, or its bytes can't be found (a version
+    ///   stored before they were tracked).
+    /// - [`EngineError::Projection`] if the session key can't be had, or a
+    ///   version can't be read or unwrapped.
     /// - [`EngineError::Sqlite`] for query failure.
-    /// - [`EngineError::Reveal`] (`Json`) if the snapshot JSON fails
-    ///   to deserialise — shouldn't happen for engine-written rows.
     pub fn history_attachment_bytes(
         &self,
         uuid: Uuid,
-        history_index: u32,
+        version: &HistoryVersionId,
         attachment_name: &str,
     ) -> Result<Vec<u8>, EngineError> {
-        crate::reads::history_attachment_bytes(&self.conn, uuid, history_index, attachment_name)
+        let versions = self.history_versions(uuid)?;
+        versions
+            .newest(version)?
+            .record
+            .attachments
+            .iter()
+            .find(|a| a.name == attachment_name)
+            .and_then(|a| versions.binaries.get(a.ref_id as usize))
+            .map(|b| b.data.clone())
+            .ok_or(EngineError::NotFound {
+                entity: "attachment",
+            })
+    }
+
+    /// An entry's old versions, each with its identity.
+    pub(super) fn history_versions(&self, uuid: Uuid) -> Result<HistoryVersions, EngineError> {
+        HistoryVersions::load(&self.conn, &*self.field_protector, uuid)
     }
 }

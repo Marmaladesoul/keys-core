@@ -133,12 +133,12 @@ pub enum EngineError {
     #[error("reveal failed: {0}")]
     Reveal(#[from] RevealError),
 
-    /// The requested entity (entry, field, history snapshot, …) does
+    /// The requested entity (entry, field, attachment, …) does
     /// not exist. Used by reveal paths and other lookup methods that
     /// have a "not found" failure mode distinct from a SQL-level error.
     ///
     /// `entity` is a short static label like `"password"`,
-    /// `"custom_field"`, `"history_snapshot"`, or `"history_field"`
+    /// `"custom_field"`, `"attachment"`, or `"history_field"`
     /// — useful for telemetry / debug messages but not intended as a
     /// machine-readable taxonomy.
     #[error("not found: {entity}")]
@@ -373,7 +373,7 @@ pub enum EngineError {
     RecycleBinInsideGroup,
 
     /// An old version of an entry can't be deleted
-    /// ([`crate::Engine::delete_history_at`]) because the entry's list of
+    /// ([`crate::Engine::delete_history_version`]) because the entry's list of
     /// deleted versions ([`keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY`]) can't
     /// be read. The deletion must be recorded there, or another copy of the
     /// vault would bring the version back, and replacing the list would drop
@@ -383,6 +383,12 @@ pub enum EngineError {
         "the entry's record of deleted versions can't be read, so no version can be deleted from it"
     )]
     HistoryTombstonesUnreadable,
+
+    /// The entry has no version with the [`crate::HistoryVersionId`] asked
+    /// for: it was deleted or trimmed, here or by a merge, after the caller
+    /// listed it. Nothing was read or written.
+    #[error("the entry's history no longer has that version")]
+    HistoryVersionGone,
 }
 
 /// True when a `keepass-core` unlock failed because the composite key

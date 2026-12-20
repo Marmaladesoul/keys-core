@@ -30,7 +30,7 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{CustomFieldValue, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError};
+use keys_engine::{DbKey, Engine, HistoryVersionId, KeyProvider, KeyProviderError};
 use secrecy::{ExposeSecret, SecretString};
 
 // ── test wiring (same shape as tests/history_wrap.rs) ──────────────────
@@ -181,6 +181,11 @@ fn age_the_snapshot(path: &std::path::Path, id: uuid::Uuid) -> serde_json::Value
 
 // ── tests ──────────────────────────────────────────────────────────────
 
+/// The identity of the version at `index` in the entry's history now.
+fn version(engine: &Engine, entry: uuid::Uuid, index: usize) -> HistoryVersionId {
+    engine.history(entry).expect("history")[index].id.clone()
+}
+
 #[test]
 fn the_aged_fixture_really_is_missing_the_later_fields() {
     // Guards the other tests: if the writer ever stops emitting one of
@@ -269,7 +274,7 @@ fn reveal_reads_the_password_out_of_an_aged_snapshot() {
 
     let engine = open_engine(&path);
     let revealed = engine
-        .reveal_history_field(id, 0, "Password")
+        .reveal_history_field(id, &version(&engine, id, 0), "Password")
         .expect("reveal must read an aged row");
 
     assert_eq!(
@@ -287,7 +292,7 @@ fn restore_from_an_aged_snapshot_applies_its_fields() {
 
     let mut engine = open_engine(&path);
     engine
-        .restore_entry_from_history(id, 0)
+        .restore_history_version(id, &version(&engine, id, 0))
         .expect("restore must read an aged row");
 
     let entry = engine.entry(id).expect("entry").expect("entry exists");
@@ -317,12 +322,12 @@ fn a_modern_snapshot_still_round_trips_through_every_reader() {
     assert_eq!(history[0].username, "old-user");
 
     let revealed = engine
-        .reveal_history_field(id, 0, "Password")
+        .reveal_history_field(id, &version(&engine, id, 0), "Password")
         .expect("reveal the snapshotted password");
     assert_eq!(revealed.expose_secret(), "ancient-pw");
 
     let token = engine
-        .reveal_history_field(id, 0, "Token")
+        .reveal_history_field(id, &version(&engine, id, 0), "Token")
         .expect("reveal the snapshotted protected custom field");
     assert_eq!(token.expose_secret(), "t0ken");
 

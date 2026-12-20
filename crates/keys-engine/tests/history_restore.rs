@@ -1,4 +1,4 @@
-//! Integration tests for [`Engine::restore_entry_from_history`]
+//! Integration tests for [`Engine::restore_history_version`]
 //! (6.17-I final unblock — preservation semantics matching legacy
 //! `Vault::restore_entry_from_history` under `HistoryPolicy::Snapshot`).
 
@@ -9,8 +9,8 @@ use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{CustomFieldValue, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    ChangeEvent, DataChangeObserver, DbKey, Engine, EngineError, KeyProvider, KeyProviderError,
-    Pagination, StrengthBucket,
+    ChangeEvent, DataChangeObserver, DbKey, Engine, EngineError, HistoryVersionId, KeyProvider,
+    KeyProviderError, Pagination, StrengthBucket,
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
@@ -90,6 +90,16 @@ fn engine_with_history() -> (Engine, Uuid, tempfile::TempDir) {
 
 // ── tests ──────────────────────────────────────────────────────────────
 
+/// The identity of the version at `index` in the entry's history now.
+fn version(engine: &Engine, entry: Uuid, index: usize) -> HistoryVersionId {
+    engine.history(entry).expect("history")[index].id.clone()
+}
+
+/// An identity no version has.
+fn no_version() -> HistoryVersionId {
+    HistoryVersionId::from(String::from("no such version"))
+}
+
 #[test]
 fn restore_clones_snapshot_and_pushes_pre_restore_to_tail() {
     let (mut engine, id, _dir) = engine_with_history();
@@ -108,7 +118,9 @@ fn restore_clones_snapshot_and_pushes_pre_restore_to_tail() {
     // even on coarse-resolution clocks.
     std::thread::sleep(std::time::Duration::from_millis(2));
 
-    engine.restore_entry_from_history(id, 0).expect("restore");
+    engine
+        .restore_history_version(id, &version(&engine, id, 0))
+        .expect("restore");
 
     // Live entry now reflects snap 0 ("v0").
     let live_after = engine.entry(id).expect("entry").expect("present");
@@ -143,7 +155,9 @@ fn restore_emits_entries_updated() {
     let observer = Arc::new(CaptureObserver::default());
     engine.set_observer(observer.clone());
 
-    engine.restore_entry_from_history(id, 1).expect("restore");
+    engine
+        .restore_history_version(id, &version(&engine, id, 1))
+        .expect("restore");
 
     let events = observer.snapshot();
     assert_eq!(events.len(), 1, "expected one event, got {events:?}");
@@ -157,7 +171,7 @@ fn restore_emits_entries_updated() {
 fn restore_unknown_entry_returns_not_found_entry() {
     let (mut engine, _id, _dir) = engine_with_history();
     let err = engine
-        .restore_entry_from_history(Uuid::new_v4(), 0)
+        .restore_history_version(Uuid::new_v4(), &no_version())
         .expect_err("missing entry should error");
     match err {
         EngineError::NotFound { entity } => assert_eq!(entity, "entry"),
@@ -166,15 +180,15 @@ fn restore_unknown_entry_returns_not_found_entry() {
 }
 
 #[test]
-fn restore_oob_index_returns_not_found_history_snapshot() {
+fn restore_names_a_version_that_is_gone() {
     let (mut engine, id, _dir) = engine_with_history();
     let err = engine
-        .restore_entry_from_history(id, 99)
-        .expect_err("OOB index should error");
-    match err {
-        EngineError::NotFound { entity } => assert_eq!(entity, "history_snapshot"),
-        other => panic!("expected NotFound history_snapshot, got {other:?}"),
-    }
+        .restore_history_version(id, &no_version())
+        .expect_err("no such version");
+    assert!(
+        matches!(err, EngineError::HistoryVersionGone),
+        "got {err:?}"
+    );
     // History is untouched after the failed restore.
     let history = engine.history(id).expect("history");
     assert_eq!(history.len(), 3);
@@ -207,7 +221,9 @@ fn restore_unwraps_protected_password_field() {
     let live_pw = engine.reveal_password(id.0).expect("reveal live");
     assert_eq!(live_pw.expose_secret(), "live-secret");
 
-    engine.restore_entry_from_history(id.0, 0).expect("restore");
+    engine
+        .restore_history_version(id.0, &version(&engine, id.0, 0))
+        .expect("restore");
 
     let restored_pw = engine.reveal_password(id.0).expect("reveal restored");
     assert_eq!(restored_pw.expose_secret(), "history-secret");
@@ -250,7 +266,9 @@ fn restore_protected_custom_field_round_trips() {
     );
 
     // History order: [0] = no Token, [1] = "history-token".
-    engine.restore_entry_from_history(id.0, 1).expect("restore");
+    engine
+        .restore_history_version(id.0, &version(&engine, id.0, 1))
+        .expect("restore");
 
     assert_eq!(
         engine
@@ -283,7 +301,9 @@ fn restore_keeps_a_field_protected_that_the_snapshot_held_plain() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     // History order: [0] = no Token, [1] = plain "history-token".
-    engine.restore_entry_from_history(id.0, 1).expect("restore");
+    engine
+        .restore_history_version(id.0, &version(&engine, id.0, 1))
+        .expect("restore");
 
     assert_eq!(
         engine
@@ -326,7 +346,9 @@ fn restore_raises_protection_only_where_either_side_protects() {
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
     // History order: [0] = no fields, [1] = Note plain + Token protected.
-    engine.restore_entry_from_history(id.0, 1).expect("restore");
+    engine
+        .restore_history_version(id.0, &version(&engine, id.0, 1))
+        .expect("restore");
 
     assert_eq!(
         engine
@@ -385,7 +407,9 @@ fn restore_recomputes_password_strength_bucket() {
         "weak password expected in low buckets, got {weak_bucket:?}",
     );
 
-    engine.restore_entry_from_history(id.0, 0).expect("restore");
+    engine
+        .restore_history_version(id.0, &version(&engine, id.0, 0))
+        .expect("restore");
 
     let live_after = engine.entry(id.0).expect("entry").expect("present");
     let strong_bucket = live_after.password_strength_bucket.expect("bucket present");
@@ -440,7 +464,9 @@ fn restore_flips_has_totp_when_snapshot_carries_totp_field() {
     assert!(!live_before.has_totp, "live entry must not carry TOTP");
 
     // Restore the otp-bearing snapshot (history index 1).
-    engine.restore_entry_from_history(id.0, 1).expect("restore");
+    engine
+        .restore_history_version(id.0, &version(&engine, id.0, 1))
+        .expect("restore");
 
     let live_after = engine
         .list_entries(None, Pagination::all())
@@ -465,7 +491,9 @@ fn restore_preserves_targeted_snapshot_in_list() {
     let target = before[1].clone();
     assert_eq!(target.title, "v1");
 
-    engine.restore_entry_from_history(id, 1).expect("restore");
+    engine
+        .restore_history_version(id, &version(&engine, id, 1))
+        .expect("restore");
 
     let after = engine.history(id).expect("history");
     // Index 1 is still "v1" — the snapshot was cloned out, not consumed.
@@ -480,7 +508,9 @@ fn restore_trims_oldest_when_history_max_items_exceeded() {
     // cap of 3 so the oldest (the original snap 0 = "v0") is trimmed.
     engine.set_history_max_items(3).expect("cap");
 
-    engine.restore_entry_from_history(id, 2).expect("restore");
+    engine
+        .restore_history_version(id, &version(&engine, id, 2))
+        .expect("restore");
 
     let after = engine.history(id).expect("history");
     assert_eq!(
@@ -526,7 +556,9 @@ fn restore_brings_back_the_snapshots_facets() {
     let mut engine = open_engine(&path);
     engine.ingest_from_kdbx(&kdbx).expect("ingest");
 
-    engine.restore_entry_from_history(id.0, 0).expect("restore");
+    engine
+        .restore_history_version(id.0, &version(&engine, id.0, 0))
+        .expect("restore");
 
     let projected = engine.project_to_vault().expect("project");
     let live = projected

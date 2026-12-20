@@ -19,6 +19,7 @@ set -euo pipefail
 
 KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
 export KEYHOLE_PASSWORD="keyhole-scenario-pw"
+source "$(dirname "$0")/history-common.inc"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -39,7 +40,7 @@ cp "$A" "$B"   # B forks with the full history {v0,v1,v2}
 [ "$(hist_users "$A" "$uuid")" = "v0 v1 v2" ] || { echo "FAIL(setup): unexpected base history [$(hist_users "$A" "$uuid")]"; exit 1; }
 
 # A scrubs the middle snapshot (v1).
-"$KEYHOLE" --at 5000000 delete-history "$A" "$uuid" 1 >/dev/null
+"$KEYHOLE" --at 5000000 delete-history "$A" "$uuid" "$(version_at "$A" "$uuid" 1)" >/dev/null
 [ "$(hist_users "$A" "$uuid")" = "v0 v2" ] || { echo "FAIL(setup): A's local delete didn't drop v1 (got [$(hist_users "$A" "$uuid")])"; exit 1; }
 
 # Sync both ways. The deletion must propagate to B, and the replicas must

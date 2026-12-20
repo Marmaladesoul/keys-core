@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, KeyProvider, KeyProviderError, Pagination, RecycleBinFilter, SearchScope,
+    DbKey, Engine, HistoryVersionId, KeyProvider, KeyProviderError, Pagination, RecycleBinFilter,
+    SearchScope,
 };
 use uuid::Uuid;
 
@@ -34,6 +35,11 @@ impl FieldProtector for TestProtector {
 
 fn protector() -> Arc<dyn FieldProtector> {
     Arc::new(TestProtector([0x5a; 32]))
+}
+
+/// The identity of the version at `index` in the entry's history now.
+fn version(engine: &Engine, entry: Uuid, index: usize) -> HistoryVersionId {
+    engine.history(entry).expect("history")[index].id.clone()
 }
 
 #[test]
@@ -80,7 +86,8 @@ fn surface_methods_compile_against_real_engine() {
         let _: Result<_, _> = engine.smart_folder_count(0);
         let _: Result<_, _> = engine.reveal_password(uuid);
         let _: Result<_, _> = engine.reveal_custom_field(uuid, "Token");
-        let _: Result<_, _> = engine.reveal_history_field(uuid, 0, "Password");
+        let _: Result<_, _> =
+            engine.reveal_history_field(uuid, &version(engine, uuid, 0), "Password");
         let _: Result<_, _> = engine.attachment_bytes(uuid, "att.pdf");
         let _: Result<_, _> = engine.history(uuid);
     }

@@ -1099,26 +1099,85 @@ async fn engine_history_attachment_bytes_via_ffi() {
     // Happy path — the v0 snapshot recorded the attachment, so the
     // history-bytes lookup must return the same bytes the live entry
     // surfaced before the rename.
+    let version = engine.history(uuid.clone()).expect("history")[0].id.clone();
     let read = engine
-        .history_attachment_bytes(uuid.clone(), 0, "doc.txt".to_owned())
+        .history_attachment_bytes(uuid.clone(), version.clone(), "doc.txt".to_owned())
         .expect("history_attachment_bytes via FFI");
     assert_eq!(read, expected_bytes);
 
     // NotFound for a name that's not in this snapshot.
     let err = engine
-        .history_attachment_bytes(uuid.clone(), 0, "missing.bin".to_owned())
+        .history_attachment_bytes(uuid.clone(), version, "missing.bin".to_owned())
         .expect_err("missing attachment name should NotFound");
     matches!(err, EngineError::NotFound { ref entity } if entity == "attachment")
         .then_some(())
         .expect("NotFound attachment for missing name");
 
-    // NotFound for a history index that doesn't exist.
-    let err = engine
-        .history_attachment_bytes(uuid, 99, "doc.txt".to_owned())
-        .expect_err("missing history index should NotFound");
-    matches!(err, EngineError::NotFound { ref entity } if entity == "attachment")
-        .then_some(())
-        .expect("NotFound attachment for missing history index");
+    // A version the entry doesn't have is named as such, by every call that
+    // takes one.
+    let gone = || "no such version".to_owned();
+    for err in [
+        engine
+            .history_attachment_bytes(uuid.clone(), gone(), "doc.txt".to_owned())
+            .err(),
+        engine
+            .reveal_history_field(uuid.clone(), gone(), "Password".to_owned())
+            .err(),
+        engine.restore_history_version(uuid.clone(), gone()).err(),
+        engine.delete_history_version(uuid, gone()).err(),
+    ] {
+        assert!(
+            matches!(err, Some(EngineError::HistoryVersionGone)),
+            "got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn printing_a_listed_version_shows_no_value_or_id() {
+    let seed = "JBSWY3DPEHPK3PXP";
+    let version = keys_ffi::HistoricEntry {
+        id: "the-id".to_owned(),
+        history_index: 0,
+        title: "the-title".to_owned(),
+        username: "the-username".to_owned(),
+        url: format!("otpauth://totp/x?secret={seed}"),
+        url_host: String::new(),
+        notes: "the-notes".to_owned(),
+        icon: IconRef::Builtin { index: 0 },
+        created_at: 0,
+        modified_at: 0,
+        accessed_at: 0,
+        last_used_at: None,
+        expires_at: None,
+        password_strength_bucket: None,
+        password_entropy: None,
+        custom_fields: vec![
+            keys_ffi::HistoricCustomField::Plain {
+                name: "Site".to_owned(),
+                value: "the-value".to_owned(),
+            },
+            keys_ffi::HistoricCustomField::Withheld {
+                name: "otp".to_owned(),
+                is_protected: false,
+            },
+        ],
+        tags: Vec::new(),
+        attachments: Vec::new(),
+        custom_data: Vec::new(),
+    };
+    let printed = format!("{version:?}");
+    assert!(printed.contains("\"Site\"") && printed.contains("\"otp\""));
+    for hidden in [
+        seed,
+        "the-id",
+        "the-title",
+        "the-username",
+        "the-notes",
+        "the-value",
+    ] {
+        assert!(!printed.contains(hidden), "Debug shows {hidden}: {printed}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

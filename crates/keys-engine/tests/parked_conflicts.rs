@@ -20,7 +20,9 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{NewEntry, NewGroup};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError, ParkConflictsResult};
+use keys_engine::{
+    DbKey, Engine, HistoryVersionId, KeyProvider, KeyProviderError, ParkConflictsResult,
+};
 
 // ── Fixtures (duplicated from external_change_merge.rs intentionally —
 //    `tests/` files can't share helpers without a shared `common` mod,
@@ -104,6 +106,11 @@ fn fixture() -> Fixture {
 
 /// Trivial sanity: a clean reconcile with no actual divergence
 /// returns `NoChange` from the park-conflicts surface too.
+/// The identity of the version at `index` in the entry's history now.
+fn version(engine: &Engine, entry: uuid::Uuid, index: usize) -> HistoryVersionId {
+    engine.history(entry).expect("history")[index].id.clone()
+}
+
 #[test]
 fn park_conflicts_no_change_when_in_sync() {
     let mut f = fixture();
@@ -982,7 +989,7 @@ fn two_engine_move_reconciles_and_converges() {
 /// (the "scrub this old/leaked version" action) must PROPAGATE cross-peer.
 /// The deletion leaves the LIVE entry untouched, so classify verdicts the
 /// entry `InSync` and the per-entry history-tombstone reconcile is what
-/// carries it — `delete_history_at` writes a `keys.history_tombstones.v1`
+/// carries it — `delete_history_version` writes a `keys.history_tombstones.v1`
 /// record (part 1), and `ingest_peer` unions + prunes against it (part 2).
 ///
 /// A builds history [v0, v1, v2] (live v3); B forks with the full history;
@@ -1063,7 +1070,7 @@ fn two_engine_history_delete_propagates() {
 
     // A scrubs the middle snapshot (v1, index 1 in oldest-first [v0, v1, v2]).
     engine_a
-        .delete_history_at(seed, 1)
+        .delete_history_version(seed, &version(&engine_a, seed, 1))
         .expect("a delete history");
     assert_eq!(
         hist_usernames(&engine_a, seed),
@@ -2334,7 +2341,7 @@ fn a_restore_at_a_low_cap_trims_without_a_tombstone() {
     let seed = seed_with_history(&mut f);
     f.engine.set_history_max_items(1).expect("cap");
     f.engine
-        .restore_entry_from_history(seed, 0)
+        .restore_history_version(seed, &version(&f.engine, seed, 0))
         .expect("restore");
     assert_eq!(f.engine.history(seed).expect("history").len(), 1);
     assert_eq!(history_tombstone_slot(&f.engine, seed), None);
