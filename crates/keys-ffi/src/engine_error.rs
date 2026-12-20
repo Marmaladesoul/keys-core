@@ -284,6 +284,21 @@ pub enum EngineError {
         "the group is or holds the Recycle Bin, so deleting it would delete the bin and everything in it"
     )]
     RecycleBinInsideGroup,
+
+    /// An old version of an entry can't be deleted
+    /// (`Engine::delete_history_at`) because the entry's record of deleted
+    /// versions can't be read: it is damaged, or a newer build wrote it in a
+    /// form this one can't parse. The deletion must be recorded there, or
+    /// another copy of the vault would bring the version back. Nothing was
+    /// written. Last in the enum so no earlier variant's wire index moves.
+    ///
+    /// Contract: tell the user the version is still there, and that this
+    /// build can't delete versions from this entry; a newer one may be able
+    /// to. Retrying fails the same way.
+    #[error(
+        "the entry's record of deleted versions can't be read, so no version can be deleted from it"
+    )]
+    HistoryTombstonesUnreadable,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -330,6 +345,7 @@ impl From<keys_engine::EngineError> for EngineError {
             E::MirrorNeedsRebuild => Self::MirrorNeedsRebuild,
             E::GroupTooDeep { max } => Self::GroupTooDeep { max },
             E::RecycleBinInsideGroup => Self::RecycleBinInsideGroup,
+            E::HistoryTombstonesUnreadable => Self::HistoryTombstonesUnreadable,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

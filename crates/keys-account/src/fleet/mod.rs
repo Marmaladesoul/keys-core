@@ -74,8 +74,8 @@ pub use removal::{
     RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,
 };
 pub use replacement::{
-    AccountReplacement, MAX_SURVIVORS, ReplacedBy, ReplacementAuthority, ReplacementSigner,
-    SealedAccountKeys,
+    AccountReplacement, CodeAuthority, MAX_SURVIVORS, ReplacedBy, ReplacementAuthority,
+    ReplacementSigner, SealedAccountKeys,
 };
 pub use secrets::{EpochBinding, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
 pub use successor::{FleetSuccessor, MAX_FLEET_TICKET_BYTES, SuccessorSecrets};

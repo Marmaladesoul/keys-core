@@ -371,6 +371,18 @@ pub enum EngineError {
         "the group is or holds the Recycle Bin, so deleting it would delete the bin and everything in it"
     )]
     RecycleBinInsideGroup,
+
+    /// An old version of an entry can't be deleted
+    /// ([`crate::Engine::delete_history_at`]) because the entry's list of
+    /// deleted versions ([`keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY`]) can't
+    /// be read. The deletion must be recorded there, or another copy of the
+    /// vault would bring the version back, and replacing the list would drop
+    /// the deletions it records. Nothing was written. The message carries
+    /// nothing from the list, whose contents are unknown.
+    #[error(
+        "the entry's record of deleted versions can't be read, so no version can be deleted from it"
+    )]
+    HistoryTombstonesUnreadable,
 }
 
 /// True when a `keepass-core` unlock failed because the composite key

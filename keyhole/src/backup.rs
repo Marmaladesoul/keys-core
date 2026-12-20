@@ -22,7 +22,11 @@
 //! - `backup-replay-chain`: a backup whose record walks the code's one link
 //!   twice (the code's link, a link back signed by the new identity key,
 //!   the code's link again), the chain a holder of both identity keys could
-//!   make to count the code's link twice. Around the seam.
+//!   make to count the code's link twice. With `--after-set-up-again`, a
+//!   backup key set up again whose chain walks back to the first identity
+//!   key and counts the code's first link again, repeating no identity key
+//!   (what a holder of each era's identity keys could make). Around the
+//!   seam.
 //!
 //! A vault is given as `name=kdbx:keyfile:password-file`. A local vault's,
 //! and a shared-in vault's, id is the name's bytes, zero-padded to 16 (so
@@ -285,7 +289,9 @@ pub fn pad_chain(
 
 /// `backup-replay-chain`: a backup of local `vaults` by the account of
 /// `dir`, its record's chain walking the code's one link twice
-/// (keys-account's `adversarial::replayed_record`), sealed with
+/// (keys-account's `adversarial::replayed_record`), or, `after_set_up_again`,
+/// walking it again under a binding set up again that already counts it
+/// (`adversarial::replayed_after_set_up_again`), sealed with
 /// `seal_unvouched` since no honest seal takes such a record.
 pub fn replay_chain(
     dir: &Path,
@@ -293,13 +299,18 @@ pub fn replay_chain(
     out: &Path,
     device_name: &str,
     vaults: &[VaultArg],
+    after_set_up_again: bool,
 ) -> Result<()> {
     use keys_account::backup as bk;
     let account = keys_pairing::AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
     let record = bk::BackupKeyRecord::from_bytes(&read(dir, BACKUP_KEY_FILE)?)?;
     let secret = keys_account::parse_recovery_code(&read_code(code_file)?)
         .context("the recovery code doesn't read")?;
-    let (writer_keys, replayed) = bk::adversarial::replayed_record(&account, &record, &secret)?;
+    let (writer_keys, replayed) = if after_set_up_again {
+        bk::adversarial::replayed_after_set_up_again(&account, &record, &secret)?
+    } else {
+        bk::adversarial::replayed_record(&account, &record, &secret)?
+    };
     let writer = bk::BackupWriter {
         account: &writer_keys,
         record: &replayed,

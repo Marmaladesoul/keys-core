@@ -21,13 +21,13 @@
       identity key twice, so this rests on its signature and that rule.
       Under one binding: setting the backup key up again is again*.pv. *)
 
-query r: spkey, r2: spkey, g: gen, w: spkey, w2: spkey, l: spkey, s: bitstring,
-      k: kempk, v: bitstring, g2: gen, i: spkey;
+query r: spkey, r2: spkey, g: nat, w: spkey, w2: spkey, l: spkey, s: bitstring,
+      k: kempk, v: bitstring, g2: nat, i: spkey;
   event(Accepted(r, g, w, s, k, v)) ==> event(Wrote(r, w, v)) || event(Leaked(r, l));
-  event(Accepted(r, gnext(g0), w, s, k, v)) ==> event(Wrote(r, w, v));
+  event(Accepted(r, 1, w, s, k, v)) ==> event(Wrote(r, w, v));
   event(SealedTo(r, k)) ==> event(Bound(r, s, g, k, i));
   event(Accepted(r, g, w, s, k, v)) ==> event(Bound(r, s, g2, k, i));
   event(Accepted(r, g, w, s, k, v)) && event(Wrote(r2, w2, v)) ==> r = r2;
-  event(Accepted(r, gnext(gnext(g0)), w, s, k, v)) ==> false.
+  event(Accepted(r, 2, w, s, k, v)) ==> false.
 
 process ClassicalIntact | World

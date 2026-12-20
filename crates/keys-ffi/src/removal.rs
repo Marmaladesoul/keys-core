@@ -67,9 +67,9 @@
 use std::sync::Arc;
 
 use keys_account::fleet::{
-    self, CarriedOver, FleetRecord, FleetView, HeldVault, LostOrStolenPlan, MAX_FLEET_TICKET_BYTES,
-    MovedFrom, NewAccount, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
-    RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
+    self, CarriedOver, CodeAuthority, FleetRecord, FleetView, HeldVault, LostOrStolenPlan,
+    MAX_FLEET_TICKET_BYTES, MovedFrom, NewAccount, NewFleet, NotTheOldDocument, ReadCompleteness,
+    RekeyedVault, RemovalPlan, RemovalRaced, RemovalRefused, Remover, SuccessorRefused, VaultId,
 };
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::{DeviceEnrolment, next_sequence};
@@ -78,6 +78,7 @@ use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use zeroize::Zeroizing;
 
 use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, key32};
+use crate::backup::{BackupKey, code_link_generation};
 #[cfg(doc)]
 use crate::fleet::FleetReplacementAuthority;
 use crate::fleet::{FleetKey, SealedFleetEntry, vault_id};
@@ -674,6 +675,18 @@ impl FleetSuccession {
     /// successor that sets it; so pass a read of the document this device is
     /// at.
     ///
+    /// **With the recovery code, the replacement signs the backup
+    /// generation it raises the account to**: one past that of the backup
+    /// key this device holds, `backup_key` (`None` for a device without
+    /// one; ignored without the code), which must vouch for `account`. Pass
+    /// the one it holds before this run, and store the carried one only with
+    /// the new account keys: a run planned again needs one that vouches for
+    /// `account` too, and signs the generation its first plan signed. A
+    /// device whose backup key is behind catches up as it carries it past
+    /// the replacement; one whose backup key is at or past that generation
+    /// (set up again on it alone) can't, is told so ([`crate::backup::BackupFfiError::BackupKeyOutOfStep`]),
+    /// and sets it up again from the code.
+    ///
     /// **This device re-keys only vaults it holds**, as for
     /// [`Self::plan_removal`], but the read can't check it: the old identity
     /// key can make the read show this device holding nothing. Switch a
@@ -687,6 +700,9 @@ impl FleetSuccession {
     /// [`AccountFfiError::RemovalNotHeldByRemover`], and
     /// [`AccountFfiError::RemovalNotTheRecoveryKey`] if `recovery_code`
     /// isn't this account's or `new_account` isn't new keys under it;
+    /// [`AccountFfiError::RemovalBackupKeyNotVouched`] if, with it,
+    /// `backup_key` doesn't vouch for `account` (set it up again from the
+    /// code first);
     /// [`AccountFfiError::RemovalSurvivorNotEnrolled`] if a survivor isn't
     /// enrolled in this read; [`AccountFfiError::DeviceUnknown`] if
     /// `my_enrolment` isn't this device's under the account identity key,
@@ -705,6 +721,7 @@ impl FleetSuccession {
         my_enrolment: Vec<u8>,
         account: Arc<PairingAccountKeys>,
         recovery_code: Option<String>,
+        backup_key: Option<Arc<BackupKey>>,
         new_account: Arc<PairingAccountKeys>,
         survivors: Vec<Vec<u8>>,
         new_key: Arc<FleetKey>,
@@ -713,11 +730,15 @@ impl FleetSuccession {
         written_off: Vec<Vec<u8>>,
         read: FleetReadCompleteness,
     ) -> Result<Arc<FleetLostOrStolenPlan>, AccountFfiError> {
+        let account_recovery = account.inner.recovery_public_key();
         let recovery = recovery_code
             .map(|code| {
                 let code = Zeroizing::new(code);
-                keys_account::check_recovery_code(&code, &account.inner.recovery_public_key())
-                    .map_err(|_| AccountFfiError::RemovalNotTheRecoveryKey)
+                let secret = keys_account::check_recovery_code(&code, &account_recovery)
+                    .map_err(|_| AccountFfiError::RemovalNotTheRecoveryKey)?;
+                let generation = code_link_generation(backup_key.as_deref(), &account)
+                    .map_err(|_| AccountFfiError::RemovalBackupKeyNotVouched)?;
+                Ok::<_, AccountFfiError>((secret, generation))
             })
             .transpose()?;
         let my_enrolment = own_enrolment(
@@ -736,7 +757,10 @@ impl FleetSuccession {
             },
             &NewAccount {
                 keys: &new_account.inner,
-                recovery: recovery.as_ref(),
+                recovery: recovery.as_ref().map(|(secret, generation)| CodeAuthority {
+                    secret,
+                    generation: *generation,
+                }),
             },
             &survivors,
             &inputs.new_fleet(&new_key),

@@ -215,6 +215,9 @@ pub async fn lost_or_stolen(
         })
         .transpose()?;
     let my_enrolment = read(dir, ENROLMENT_FILE)?;
+    // The backup key held before the run: its generation is the one the
+    // code raises.
+    let backup_key = crate::backup::stored(dir)?;
     // Minted once, so asking again finishes the same replacement.
     let keyfile = new_keyfile()?;
     loop {
@@ -224,6 +227,7 @@ pub async fn lost_or_stolen(
                 Arc::clone(&account),
                 Arc::clone(&new_account),
                 recovery_code.clone(),
+                backup_key.clone(),
                 my_enrolment.clone(),
                 rekeyed_vaults(rekeyed.as_ref(), &keyfile, &listed),
                 Vec::new(),

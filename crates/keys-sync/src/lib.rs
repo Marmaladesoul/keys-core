@@ -111,7 +111,9 @@ pub use status::{
     FileProblem, MergeFailure, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerKdfChange,
     PeerPresence, Phase, PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
-pub use succession::{FleetMove, LostOrStolen, RekeyedVaultInput, RemoveDevice, RemoveDeviceError};
+pub use succession::{
+    ByCode, FleetMove, LostOrStolen, RekeyedVaultInput, RemoveDevice, RemoveDeviceError,
+};
 pub use switch::{
     SwitchOffRefused, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused,
 };
