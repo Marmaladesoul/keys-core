@@ -31,6 +31,12 @@ criteria = "safe-to-deploy"
 delta = "1.8.7 -> 1.8.8"
 notes = "Two independent reviews of the published diff: branch-free hex encode/decode (same accepted character set), 64-byte alignment of internal block buffers, and an AVX-512 XOF early return for zero blocks. build.rs unchanged; hash output unchanged; constant_time_eq requirement raised to 0.6; package matches upstream tag 1.8.8."
 
+[[audits.blake3]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.8.8 -> 1.8.9"
+notes = "Two independent reviews of the published diff: AVX2/AVX-512 assembly loads narrowed from ymm/zmm to xmm to stop over-reading past the input block (upper lanes were always overwritten, so output is unchanged), two constant-foldable asserts in the hidden hash_many, and a test-only guard-page test with libc/windows-sys dev-dependencies. build.rs and normal dependencies unchanged; package matches upstream tag 1.8.9; same sole publisher."
+
 [[audits.cesu8]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
@@ -396,6 +402,12 @@ who = "Marmalade Soul"
 criteria = "safe-to-deploy"
 delta = "2.1.261 -> 2.1.268"
 notes = "Two independent reviews of the published diff: Public Suffix List data refresh (mostly private-section additions, a few removals) and the regenerated match tree only. No code, build script or dependency changes; package matches upstream commit; same publisher."
+
+[[audits.psl]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "2.1.268 -> 2.1.274"
+notes = "Two independent reviews of the published diff: Public Suffix List data refresh (49 private-section rules added, 2 removed, ICANN section unchanged, all traced to upstream publicsuffix/list) and the regenerated match tree, statically shown to encode exactly data/rules.txt. No code, build script or dependency changes; forbid(unsafe_code); package matches upstream tag v2.1.274; same publisher."
 
 [[audits.quick-xml]]
 who = "Marmalade Soul"
