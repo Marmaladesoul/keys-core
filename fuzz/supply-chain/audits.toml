@@ -13,6 +13,12 @@ criteria = "safe-to-deploy"
 delta = "1.8.7 -> 1.8.8"
 notes = "Two independent reviews of the published diff: branch-free hex encode/decode (same accepted character set), 64-byte alignment of internal block buffers, and an AVX-512 XOF early return for zero blocks. build.rs unchanged; hash output unchanged; constant_time_eq requirement raised to 0.6; package matches upstream tag 1.8.8."
 
+[[audits.blake3]]
+who = "Marmalade Soul"
+criteria = "safe-to-deploy"
+delta = "1.8.8 -> 1.8.9"
+notes = "Two independent reviews of the published diff: AVX2/AVX-512 assembly loads narrowed to stop over-reading past the input block (output unchanged), constant-foldable asserts in hash_many, test-only guard-page test. build.rs and normal dependencies unchanged; package matches upstream tag 1.8.9."
+
 [[audits.constant_time_eq]]
 who = "Marmalade Soul"
 criteria = "safe-to-deploy"
