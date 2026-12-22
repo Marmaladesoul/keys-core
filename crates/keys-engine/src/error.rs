@@ -133,6 +133,12 @@ pub enum EngineError {
     #[error("reveal failed: {0}")]
     Reveal(#[from] RevealError),
 
+    /// A save started from a state of the entry that is no longer
+    /// current: the entry changed after the caller read it (another
+    /// device's edit synced in, say). Nothing was written.
+    #[error("the entry changed since this save's state was read")]
+    EntryChangedSinceRead,
+
     /// The requested entity (entry, field, attachment, …) does
     /// not exist. Used by reveal paths and other lookup methods that
     /// have a "not found" failure mode distinct from a SQL-level error.

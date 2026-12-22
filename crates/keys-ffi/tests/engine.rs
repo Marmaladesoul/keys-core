@@ -20,10 +20,10 @@
 use std::sync::{Arc, Mutex};
 
 use keys_ffi::{
-    ChangeEvent, Engine, EngineError, FileWatcherEvent, IconRef, NewEntryFields, NewGroupFields,
-    Page, Predicate, SidecarRebuildReason, VaultDataChangeObserver, VaultDbKeyProvider,
-    VaultDbKeyProviderError, VaultFieldProtector, VaultFileWatcher, VaultFileWatcherObserver,
-    VaultProtectorError,
+    ChangeEvent, Engine, EngineError, EntrySave, FileWatcherEvent, IconRef, NewEntryFields,
+    NewGroupFields, Page, Predicate, SidecarRebuildReason, VaultDataChangeObserver,
+    VaultDbKeyProvider, VaultDbKeyProviderError, VaultFieldProtector, VaultFileWatcher,
+    VaultFileWatcherObserver, VaultProtectorError,
 };
 
 const DB_KEY: [u8; 32] = [0x42; 32];
@@ -624,6 +624,67 @@ fn engine_create_entry_returns_uuid_string() {
     let (_, entry_uuid) = make_group_and_entry(&engine);
     let parsed = uuid::Uuid::parse_str(&entry_uuid).expect("returned uuid parses");
     assert!(!parsed.is_nil());
+}
+
+/// The engine side of `save_entry`'s revision check is tested in
+/// keys-engine; this is the seam's own part: a `base_revision` that isn't
+/// one is refused by name, and a stale one surfaces as
+/// `EntryChangedSinceRead`, with nothing written either way.
+#[test]
+fn engine_save_entry_names_a_malformed_or_stale_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("keys.db");
+    let kdbx_path = dir.path().join("vault.kdbx");
+    seed_kdbx(&kdbx_path);
+    let engine = open_fresh_engine(&db_path);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        engine
+            .ingest_from_kdbx(
+                kdbx_path.to_string_lossy().into_owned(),
+                KDBX_PASSWORD.to_owned(),
+            )
+            .await
+            .expect("ingest");
+    });
+    let (_, entry_uuid) = make_group_and_entry(&engine);
+    let save = |base_revision: Vec<u8>| EntrySave {
+        title: "Title".into(),
+        username: "mine".into(),
+        url: String::new(),
+        notes: String::new(),
+        password: "p".into(),
+        icon: IconRef::Builtin { index: 0 },
+        expires_at: None,
+        custom_fields: vec![],
+        tags: vec![],
+        base_revision,
+    };
+    let read = engine.entry_revision(entry_uuid.clone()).expect("revision");
+    assert_eq!(read.len(), 32);
+
+    assert!(matches!(
+        engine.save_entry(entry_uuid.clone(), save(read[..31].to_vec())),
+        Err(EngineError::InvalidEntryRevision)
+    ));
+    let mut stale = read.clone();
+    stale[0] ^= 1;
+    assert!(matches!(
+        engine.save_entry(entry_uuid.clone(), save(stale)),
+        Err(EngineError::EntryChangedSinceRead)
+    ));
+    assert_eq!(
+        engine.entry_revision(entry_uuid.clone()).expect("revision"),
+        read,
+        "refused saves wrote nothing"
+    );
+    engine
+        .save_entry(entry_uuid.clone(), save(read.clone()))
+        .expect("a save from the current revision");
+    assert_ne!(engine.entry_revision(entry_uuid).expect("revision"), read);
 }
 
 #[derive(Default)]

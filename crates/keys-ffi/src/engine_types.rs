@@ -938,6 +938,12 @@ pub struct EntrySave {
     /// Full custom-field set (replace-all). Excludes Password.
     pub custom_fields: Vec<NewCustomField>,
     pub tags: Vec<String>,
+    /// The entry's revision when the state this save starts from was read
+    /// (`entry_revision`). If the entry has changed since, the save is
+    /// refused (`EntryChangedSinceRead`) and nothing is written. To keep
+    /// the user's version over a newer one, pass the revision just shown
+    /// to them.
+    pub base_revision: Vec<u8>,
 }
 
 impl TryFrom<EntrySave> for eng::EntrySave {
@@ -954,6 +960,11 @@ impl TryFrom<EntrySave> for eng::EntrySave {
             expires_at: s.expires_at,
             custom_fields: s.custom_fields.into_iter().map(Into::into).collect(),
             tags: s.tags,
+            base_revision: eng::EntryRevision(
+                s.base_revision
+                    .try_into()
+                    .map_err(|_| EngineError::InvalidEntryRevision)?,
+            ),
         })
     }
 }
