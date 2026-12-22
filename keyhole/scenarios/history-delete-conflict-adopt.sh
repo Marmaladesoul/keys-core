@@ -8,18 +8,18 @@
 # Reaching the adopt-peer arm takes care: if B simply resolves a clash, the
 # resolution snapshots A's losing value into B's history, so A's live value
 # becomes a shared ancestor and the next ingest is an AutoMerge (which keeps
-# A's own history), NOT an adopt. To get a genuine Conflict-with-peer-resolution
-# at adopt time, A must RE-EDIT after parking to a value B never sees — then
-# classify still sees a clash, and because A's re-edit predates B's resolution,
-# A adopts B's resolved value (design §5.3).
+# A's own history), NOT an adopt. So B deletes that snapshot too: classify
+# then has no such ancestor and sees a clash, but B's tombstone still names
+# A's version, which says B's resolution covered it, and A adopts.
 #
 # Sequence: A and B fork from a shared base; B grows a B-only history snapshot
 # ("bx") A never sees; both edit the SAME field to distinct values (a genuine
-# clash) and sync → both PARK. A re-edits ("a2"). Then B scrubs an old snapshot
-# ("h1") AND resolves the clash to its own value — so B's pull carries a FRESH
-# tombstone + a resolution record. A then ingests B: A adopts B's resolved value
-# (the adopt-peer arm rebuilds A's entry, history and all, from B's copy), and
-# the history-tombstone reconcile must run against THAT adopted (peer) history.
+# clash) and sync → both PARK. Then B resolves the clash to its own value and
+# scrubs an old snapshot ("h1") and the losing one ("afin") — so B's next pull
+# carries FRESH tombstones + a resolution record. A then ingests B: A adopts
+# B's resolved value (the adopt-peer arm rebuilds A's entry, history and all,
+# from B's copy), and the history-tombstone reconcile must run against THAT
+# adopted (peer) history.
 #
 # Teeth: if the reconcile bases on A's stale local history instead, it overwrites
 # the just-adopted B history — dropping B's legitimate "bx" snapshot (silent
@@ -62,17 +62,14 @@ cp "$A" "$B"   # B forks with history {h0, h1} (live h2)
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
 "$KEYHOLE" list-conflicts "$A" | grep "$uuid" >/dev/null || { echo "FAIL(setup): A did not park the clash"; exit 1; }
 
-# A re-edits to a value B never sees, so the entry stays a genuine Conflict at
-# adopt time (not an AutoMerge against a resolution-snapshot ancestor).
-"$KEYHOLE" --at 5500000 update-entry "$A" "$uuid" --username a2 >/dev/null
-"$KEYHOLE" list-conflicts "$A" | grep "$uuid" >/dev/null || { echo "FAIL(setup): A's re-edit dissolved the clash"; exit 1; }
-
-# B scrubs an OLD snapshot (h1) AND resolves the clash to its own value. So B's
-# next sync carries a FRESH tombstone A hasn't seen + a resolution record. The
-# resolve snapshots A's parked value (afin) into B's history. B's resolution at
-# 6000000 post-dates A's re-edit (5500000), so A adopts (design §5.3).
-"$KEYHOLE" --at 6000000 delete-history "$B" "$uuid" "$(version_at "$B" "$uuid" 1)" >/dev/null   # drop h1 from B's {h0,h1,h2,bx}
+# B resolves the clash to its own value, which snapshots A's parked value
+# (afin) into B's history, then deletes an OLD snapshot (h1) AND that losing
+# one. So B's next sync carries tombstones A hasn't seen + a resolution record.
+index_of() { "$KEYHOLE" history "$B" "$uuid" | awk -v u="$1" '$2==u {print $1}'; }
 "$KEYHOLE" --at 6000000 resolve "$B" --entry "$uuid" --choose local >/dev/null
+"$KEYHOLE" --at 6000000 delete-history "$B" "$uuid" "$(version_at "$B" "$uuid" "$(index_of h1)")" >/dev/null
+"$KEYHOLE" --at 6000000 delete-history "$B" "$uuid" "$(version_at "$B" "$uuid" "$(index_of afin)")" >/dev/null
+[ "$(hist_users "$B" "$uuid")" = "bx h0 h2" ] || { echo "FAIL(setup): B history after the scrubs [$(hist_users "$B" "$uuid")]"; exit 1; }
 
 # A ingests B: adopts B's resolved value (adopt-peer arm) AND learns the
 # tombstone in the same pull — the history reconcile must run over the adopted
@@ -92,12 +89,10 @@ case " $ha " in
     *" bx "*) : ;;
     *) echo "FAIL: adopt-peer history clobbered — B's 'bx' snapshot lost on A (got [$ha]); reconcile based on stale local history?"; exit 1 ;;
 esac
-# B's resolve snapshotted A's parked value (afin) into history, and the
-# adoption keeps A's own overwritten live value (a2, which B never saw) as a
-# record, so the adopted set is {a2, afin, bx, h0, h2} with h1 scrubbed.
-[ "$ha" = "a2 afin bx h0 h2" ] || { echo "FAIL: A's history after adoption is not {a2,afin,bx,h0,h2} (got [$ha])"; exit 1; }
+# A's own live value (afin) was one B deleted, so it isn't kept as a record.
+[ "$ha" = "bx h0 h2" ] || { echo "FAIL: A's history after adoption is not {bx,h0,h2} (got [$ha])"; exit 1; }
 
-# Converge: B's live value doesn't move (it folds in A's a2), and both agree on
+# Converge: B's live value doesn't move, and both agree on
 # the surviving history set.
 "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
 rm -rf "$B.mirror"

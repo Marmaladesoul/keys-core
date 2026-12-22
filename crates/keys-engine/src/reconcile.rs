@@ -782,7 +782,7 @@ pub(crate) fn ingest_peer_from_kdbx(
     ensure_same_kdf_cost(engine, &peer)?;
     let peer = unlock_kdbx(engine, peer, composite_key)?;
     let ingested = ingest_kdbx_as_owner(engine, &peer, owner)?;
-    if ingested.fully_merged {
+    if ingested.settled {
         head.record(engine)?;
     }
     Ok(ingested.into())
@@ -791,7 +791,7 @@ pub(crate) fn ingest_peer_from_kdbx(
 /// A peer's copy as this mirror remembers merging it: the owner it came
 /// from and the SHA-256 of its exact bytes (`peer_applied_head`, one row
 /// per owner, migration 0014). Recorded once a merge of those bytes
-/// takes all they hold ([`OwnerIngest::fully_merged`]), so merging them
+/// takes all they hold ([`OwnerIngest::settled`]), so merging them
 /// again would change nothing; a refused or failed ingest, or one that
 /// parked a conflict, records nothing. The row lives in the mirror it
 /// describes: a mirror rebuilt from its vault file has none and merges
@@ -963,7 +963,7 @@ pub(crate) fn adopt_peer_kdf(
     let settled = engine.persistence_state()?.mutation_seq;
     engine.rerecord_kdbx_correspondence(&written, settled)?;
     // Only now, so a failed save leaves this copy to be asked about again.
-    if ingested.fully_merged {
+    if ingested.settled {
         head.record(engine)?;
     }
     engine.emit(ChangeEvent::SaveCompleted);
@@ -996,10 +996,14 @@ fn unlock_kdbx(
 ///
 /// A copy is unsettled when its merge held a conflict for the user (the
 /// peer's value lives only in the conflict rows, which dismissing the badge
-/// drops), met a classify verdict this build doesn't know, or skipped an
-/// entry because a history tombstone list doesn't parse. A held
-/// conflict changes nothing else, so such a merge can answer
-/// [`ParkConflictsResult::NoChange`] and still leave its copy unsettled.
+/// drops), met a classify verdict this build doesn't know, skipped an
+/// entry because a history tombstone list doesn't parse, or left some of an
+/// entry's history with a peer that has yet to take our version of it. None
+/// of these changes anything here, so such a merge can answer
+/// [`ParkConflictsResult::NoChange`] and still leave its copy unsettled. So
+/// an unsettled copy doesn't always have a badge to show. A peer that never
+/// takes ours is merged again, at the cost of a key derivation, each time its
+/// copy is offered (over document sync, after the next unlock).
 #[derive(Debug, Clone)]
 pub struct PeerCopyIngest {
     pub result: ParkConflictsResult,
@@ -1010,19 +1014,21 @@ pub struct PeerCopyIngest {
 struct OwnerIngest {
     result: ParkConflictsResult,
     /// The merge took everything the copy holds: it parked no conflict, met
-    /// no classify verdict this build doesn't know, and read every history
-    /// tombstone list. Only then is the copy done with ([`PeerHead`]): a
-    /// parked peer value lives only in conflict rows, which dismissing the
-    /// badge drops, and an unrecognised verdict or unreadable tombstone list
-    /// leaves its entry for a build that can read it.
-    fully_merged: bool,
+    /// no classify verdict this build doesn't know, read every history
+    /// tombstone list, and left nothing for the peer to take our version
+    /// first. Only then is the copy done with ([`PeerHead`]): a parked peer
+    /// value lives only in conflict rows, which dismissing the badge drops, an
+    /// unrecognised verdict or unreadable tombstone list leaves its entry for
+    /// a build that can read it, and what was left behind is taken from the
+    /// same bytes if only our side has changed since.
+    settled: bool,
 }
 
 impl From<OwnerIngest> for PeerCopyIngest {
     fn from(ingested: OwnerIngest) -> Self {
         Self {
             result: ingested.result,
-            settled: ingested.fully_merged,
+            settled: ingested.settled,
         }
     }
 }
@@ -1045,13 +1051,11 @@ fn ingest_kdbx_as_owner(
     // on auto-merge and writes owner rows on a held conflict, committing its
     // own transaction.
     let outcome = engine.ingest_peer(owner, &remote_vault)?;
-    let fully_merged = outcome.conflicted.is_empty()
+    let versions_settled = outcome.conflicted.is_empty()
         && outcome.unrecognised.is_empty()
         && outcome.tombstones_unreadable.is_empty();
-    let done = |result| OwnerIngest {
-        result,
-        fully_merged,
-    };
+    let settled = versions_settled && outcome.left_for_peer.is_empty();
+    let done = |result| OwnerIngest { result, settled };
 
     // Loop-safety discriminator: only an advanced local side (a non-empty
     // `auto_merged`, `added`, `deleted`, `moved`, or `history_pruned`) is
@@ -1086,9 +1090,12 @@ fn ingest_kdbx_as_owner(
         // a dirty one already owes the file a write, which stays the save
         // orchestrator's to flush (and a re-ingest refuses it meanwhile). A
         // pass that only parked conflicts keeps the park model's no-save rule
-        // (see above).
+        // (see above). An entry left for the peer (`left_for_peer`) doesn't
+        // stop the write: another device on this file reads our version from
+        // it, over the history we decided by. Old versions only the replaced
+        // file held go with it, if no device that wrote it is still there.
         if owner == FILE_OWNER
-            && fully_merged
+            && versions_settled
             && !engine.persistence_state()?.is_dirty()
             && crate::facets::vault_digest(&remote_vault)? != engine.content_digest()?
         {
