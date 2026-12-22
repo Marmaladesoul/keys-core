@@ -51,6 +51,7 @@ use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
 use crate::redact;
+use crate::rekey::RekeyVault;
 use crate::round::{
     self, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo,
     RoundReport,
@@ -79,6 +80,7 @@ mod take_up;
 
 use indexing::{HeldToTake, IndexReply};
 use moving::{LetGo, Moving, RemovalReply};
+use rekey::{RekeyDoc, RekeyReply};
 use switch::SwitchReply;
 pub(crate) use take_up::TakeUpRequest;
 
@@ -173,6 +175,17 @@ pub(crate) enum Input<T> {
         request: Box<TakeUpRequest>,
         keyfile_key: Option<KeyfileKey>,
         reply: Reply<DocId>,
+    },
+    /// Re-keys one vault on its own.
+    RekeyVault {
+        request: Box<RekeyVault>,
+        reply: RekeyReply,
+    },
+    /// The document made for a vault being re-keyed, to plan with.
+    RekeyVaultDoc {
+        request: Box<RekeyVault>,
+        made: Box<RekeyDoc<T>>,
+        reply: RekeyReply,
     },
     /// Switches a vault on for another of the account's devices.
     SwitchOn {
@@ -1211,6 +1224,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::SwitchOn { reply, .. } => {
                 let _ = reply.send(Err(unavailable.into()));
             }
+            Input::RekeyVault { reply, .. } => {
+                let _ = reply.send(Err(unavailable.into()));
+            }
             input => return Some(input),
         }
         None
@@ -1426,6 +1442,12 @@ impl<B: TransportBinder> Actor<B> {
                 keyfile_key,
                 reply,
             } => self.take_up_keyfile(&request, keyfile_key.as_ref(), reply),
+            Input::RekeyVault { request, reply } => self.rekey_vault(*request, reply),
+            Input::RekeyVaultDoc {
+                request,
+                made,
+                reply,
+            } => self.rekey_vault_into(&request, *made, reply),
             Input::SwitchOn { request, reply } => self.switch_on(*request, reply),
             Input::SwitchOnTicket {
                 request,

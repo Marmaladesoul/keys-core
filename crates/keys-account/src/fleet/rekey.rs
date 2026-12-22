@@ -1,0 +1,173 @@
+//! Re-keying one vault of the account on its own, with no device removed: to
+//! leave out a device the user took the vault off, or to change who holds it.
+//!
+//! The vault moves to a new document under a new keyfile, as a removal moves
+//! the ones it re-keys ([`super::plan_removal`]), but the account stays in
+//! its fleet document. A device left out keeps what it had, and is sealed
+//! nothing at the new epoch.
+//!
+//! **The epoch proves the move from each of the last documents the vault
+//! left**, not only the one it is on ([`super::MAX_MOVE_PROOFS`]), so a
+//! member that was away for a few re-keys takes the latest one up by itself.
+//! The proofs for the earlier ones are made under their move keys, which
+//! travel in each member's sealed secrets
+//! ([`super::FleetVault::left_documents`]). A member checks only the proof
+//! made under the keyfile key it holds, so this gives nobody a way to move a
+//! device that is already past a document.
+//!
+//! **Two re-keys at once**, each made before the other reaches it, sign two
+//! epochs of one number: every reader takes the same one. The device that
+//! made the other, and any that took it up, are on a document the winning
+//! epoch doesn't name, so they refuse it and are given the vault again.
+//! Letting them follow would mean taking a proof from a document they have
+//! left, and so from a device since left out of the vault.
+//!
+//! Pure, like the other planners.
+
+use keys_pairing::{AccountKeys, DeviceVaultKey};
+
+use super::index::is_current;
+use super::intent::SwitchIntent;
+use super::read::FleetView;
+use super::record::{DeviceId, FleetRecord, LeftDocument};
+use super::removal::{RekeyedVault, moved_epoch, next_epoch};
+use super::secrets::SealSecretsError;
+use crate::DeviceEnrolment;
+use crate::statement::DOC_ID_BYTES;
+
+/// Why a vault can't be re-keyed as asked. Nothing is planned.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VaultRekeyRefused {
+    /// The account keys given aren't the ones that enrolled this device.
+    #[error("the account keys aren't the ones that enrolled this device")]
+    NotTheAccount,
+    /// This device isn't a current device of the account.
+    #[error("this device isn't a current device of the account")]
+    NotCurrent,
+    /// The account doesn't index the vault on the document this device moves
+    /// it from: a re-key this device hasn't taken up, or a vault the account
+    /// doesn't index.
+    #[error("the vault isn't indexed on the document this device holds it on")]
+    NotIndexedHere,
+    /// The keyfile key the vault opens with here isn't the one the account
+    /// committed to for the vault's current epoch.
+    #[error("the vault's keyfile key isn't the one the account committed to")]
+    KeyfileDiffers,
+    /// This device isn't among the members chosen: whoever re-keys a vault
+    /// stays a member of it.
+    #[error("this device isn't among the members chosen")]
+    LeavesItselfOut,
+    /// A member chosen isn't a current device of the account.
+    #[error("a member chosen isn't a current device of the account")]
+    MemberNotCurrent(DeviceId),
+    /// The new document is one the vault is on or left, or its ticket isn't
+    /// its write ticket.
+    #[error("the new document isn't a new one with its write ticket")]
+    NotANewDocument,
+    /// The new keyfile key is the one the vault opens with now: whoever has
+    /// it would open the vault at the new epoch too.
+    #[error("the new keyfile is the vault's present one")]
+    SameKeyfile,
+    /// The vault's epoch is already the highest there is (only the account
+    /// identity key can sign one there): take it out of the account and add
+    /// it again.
+    #[error("the vault's epoch can't go any higher")]
+    EpochExhausted,
+    #[error(transparent)]
+    Seal(#[from] SealSecretsError),
+}
+
+/// The records that re-key `vault`, by this device (`me`, vault key
+/// `vault_key`), as read in `view`, in the order to write them: a switch
+/// intent for each member whose latest one says it shouldn't sync the vault,
+/// or it would never be offered what it is sealed; the vault's secrets at its
+/// next epoch sealed to each member, this device's own after the others';
+/// and last the epoch, signed by `account`, which is what moves the vault.
+///
+/// `vault.keyfile_key` must be newly minted for each call
+/// ([`keys_pairing::vault_seal::mint_keyfile_key`]), a call repeated after a
+/// failure included. A key used before may be held by a device this re-key
+/// leaves out: one left out since, or one sealed it by the call that failed.
+/// Nothing here can tell.
+///
+/// `write_document` reads a ticket: the document it gives write access to,
+/// if any.
+///
+/// Cut short before the epoch is in, nothing has moved, and asking again
+/// plans another new document above it. A device's seals to one member share
+/// a slot, though, so once this device's own is in, the one it replaces is
+/// gone, and with it the move keys of the documents the vault left before
+/// (unless another device sealed it them): the next re-key then proves its
+/// move from the vault's present document alone. The epoch is written
+/// straight after for that reason. In the same way a member that hasn't
+/// taken up the present epoch yet, and was sealed it by this device alone,
+/// has nothing for it until the re-key is asked again. Once the epoch is in, the re-key is done: this
+/// device takes it up as every member does, from the secrets sealed to it,
+/// so there is nothing else to keep.
+///
+/// # Errors
+/// [`VaultRekeyRefused`].
+pub fn plan_vault_rekey(
+    view: &FleetView,
+    account: &AccountKeys,
+    me: &DeviceEnrolment,
+    vault_key: &DeviceVaultKey,
+    vault: &RekeyedVault<'_>,
+    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+) -> Result<Vec<FleetRecord>, VaultRekeyRefused> {
+    if DeviceEnrolment::open(&me.to_bytes(), &account.identity_public_key()).is_err() {
+        return Err(VaultRekeyRefused::NotTheAccount);
+    }
+    if !is_current(view, me) {
+        return Err(VaultRekeyRefused::NotCurrent);
+    }
+    let me_id = me.device_id();
+    let current = view
+        .vaults
+        .iter()
+        .find(|v| v.vault_id == vault.vault_id && v.doc_id == vault.from.doc_id)
+        .ok_or(VaultRekeyRefused::NotIndexedHere)?;
+    if !current.commits_to(vault.from.keyfile_key) {
+        return Err(VaultRekeyRefused::KeyfileDiffers);
+    }
+    if vault.doc_id == current.doc_id
+        || current.claims_moved_from(&vault.doc_id)
+        || write_document(vault.ticket) != Some(vault.doc_id)
+    {
+        return Err(VaultRekeyRefused::NotANewDocument);
+    }
+    if vault.keyfile_key == vault.from.keyfile_key {
+        return Err(VaultRekeyRefused::SameKeyfile);
+    }
+    if !vault.members.contains(&me_id) {
+        return Err(VaultRekeyRefused::LeavesItselfOut);
+    }
+    let others = vault.members.iter().filter(|member| **member != me_id);
+    let members = others
+        .chain(std::iter::once(&me_id))
+        .map(|member| {
+            view.devices
+                .iter()
+                .map(|device| &device.enrolment)
+                .find(|enrolment| enrolment.device_id() == *member)
+                .ok_or(VaultRekeyRefused::MemberNotCurrent(*member))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let next = next_epoch(view, current).ok_or(VaultRekeyRefused::EpochExhausted)?;
+    let mut left = vec![LeftDocument::from(&vault.from)];
+    left.extend(current.left_documents(&view.devices, &me_id, vault_key));
+    left.truncate(super::MAX_MOVE_PROOFS);
+    let (epoch, secrets) = moved_epoch(account, &me_id, vault, next, &left, &members)?;
+    let switched_on = vault
+        .members
+        .iter()
+        .filter(|member| current.switched_off_for(member))
+        .map(|member| {
+            FleetRecord::SwitchIntent(SwitchIntent {
+                vault_id: vault.vault_id,
+                device_id: *member,
+                on: true,
+            })
+        });
+    Ok(switched_on.chain(secrets).chain([epoch]).collect())
+}

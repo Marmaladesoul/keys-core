@@ -45,10 +45,6 @@ KEYFILE="$WORK/b.keyfile"
 "$KEYHOLE" create-entry "$VB" "Made on B" $(keyfile) >/dev/null
 cp "$WORK/b.keyfile" "$WORK/b.keyfile.before"
 
-# as <name>: what `serve` and keyhole's verbs take as that device's
-# keyfile.
-as() { KEYFILE="$WORK/$1.keyfile"; }
-
 # ── A syncs and indexes the vault ────────────────────────────────────────────
 as a; serve a "$A" "$VA" --create "$WORK/ticket" --index-vault
 await a "^serve: vault indexed$"

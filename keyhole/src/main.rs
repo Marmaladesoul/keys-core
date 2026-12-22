@@ -1691,6 +1691,19 @@ enum Command {
         /// keyfile, for every remaining device.
         #[arg(long, requires = "moving")]
         rekey: bool,
+        /// Re-key the vault the account indexes on its own, under a newly
+        /// minted keyfile, for every device the fleet lists but those
+        /// `--leave-out` names; no device leaves the account.
+        #[arg(long, conflicts_with_all = ["moving", "move_vault_unproven", "exhaust_vault_epoch"])]
+        rekey_vault: bool,
+        /// With `--rekey-vault`: a device to leave out, by its directory or
+        /// a file holding its id.
+        #[arg(long, requires = "rekey_vault")]
+        leave_out: Vec<PathBuf>,
+        /// Act as a client killed after a re-key changed its copy to the new
+        /// keyfile and before it joined the new document: end the run there.
+        #[arg(long, conflicts_with = "unrecorded")]
+        unjoined: bool,
         /// With `--remove-device`: write off the vault the account indexes,
         /// by its id kept here.
         #[arg(long, requires = "remove_device", conflicts_with = "rekey")]
@@ -2093,6 +2106,9 @@ async fn main() -> Result<()> {
             dials,
             remove_device,
             rekey,
+            rekey_vault,
+            leave_out,
+            unjoined,
             write_off,
             lost_or_stolen,
             keep,
@@ -2159,6 +2175,8 @@ async fn main() -> Result<()> {
                     recovery_code,
                     rekey,
                 }),
+                rekey_vault: rekey_vault.then_some(sync_succession::RekeyVaultArgs { leave_out }),
+                unjoined,
                 never_fetch_from,
                 previous_doc_window: serve_window_secs.map(std::time::Duration::from_secs),
                 forget_account,

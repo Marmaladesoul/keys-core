@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 
-use keys_account::fleet::{FleetRecord, MovedFrom, VaultEpoch};
+use keys_account::fleet::{FleetRecord, LeftDocument, MovedFrom, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, sign_vault_head};
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
@@ -194,7 +194,7 @@ impl Account {
     /// The account's statement that `vault`'s epoch `epoch` syncs through
     /// `doc`, under the keyfile whose key is [`index::KEYFILE_KEY`].
     pub fn vault_epoch(&self, vault: [u8; 16], doc: DocId, epoch: u64) -> VaultEpoch {
-        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch, &index::KEYFILE_KEY, None)
+        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch, &index::KEYFILE_KEY, &[])
     }
 
     /// The account's statement that `vault` moved to `doc` at `epoch`, under
@@ -213,7 +213,10 @@ impl Account {
             &doc.0,
             epoch,
             &rekey::NEW_KEYFILE_KEY,
-            moved_from,
+            &moved_from
+                .map(LeftDocument::from)
+                .into_iter()
+                .collect::<Vec<_>>(),
         )
     }
 

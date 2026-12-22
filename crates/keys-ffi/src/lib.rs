@@ -128,7 +128,7 @@ pub use sync_account::{
 };
 pub use sync_first_copy::{SyncCopiesSkipped, SyncFirstCopyRefused};
 pub use sync_index::{SyncIndexOutcome, SyncIndexRefused, SyncIndexedVault, SyncTakenPart};
-pub use sync_rekey::SyncRekeyRefused;
+pub use sync_rekey::{SyncRekeyRefused, SyncRekeyVaultRefused};
 pub use sync_service::{
     SyncActivity, SyncActivityKind, SyncDirs, SyncFileProblem, SyncIdKind, SyncIdentityError,
     SyncIdentityStore, SyncIngestOutcome, SyncMergeFailure, SyncMergeStatus, SyncNodePhase,

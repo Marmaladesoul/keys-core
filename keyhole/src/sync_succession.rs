@@ -115,17 +115,7 @@ pub async fn remove_device(
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     // Minted once, so asking again finishes the same removal.
     let keyfile = new_keyfile()?;
-    let members: Vec<Vec<u8>> = service
-        .account_status()
-        .read
-        .map(|read| {
-            read.devices
-                .into_iter()
-                .map(|device| device.enrolment.device_id)
-                .filter(|device| *device != removed)
-                .collect()
-        })
-        .unwrap_or_default();
+    let members = listed_but(service, std::slice::from_ref(&removed));
     loop {
         match service
             .remove_device(
@@ -146,6 +136,72 @@ pub async fn remove_device(
             Err(error) => bail!("removal refused ({error:?})"),
         }
     }
+}
+
+/// What `--rekey-vault` was asked.
+pub struct RekeyVaultArgs {
+    /// The devices to leave out: each its directory, or a file holding its
+    /// id.
+    pub leave_out: Vec<PathBuf>,
+}
+
+/// Re-keys the vault `vault_id` on its own, once the service's read lists
+/// this device and every device to leave out, asking again while the fleet
+/// hasn't been read enough. Its members are every other device listed. Any
+/// other refusal ends the run.
+pub async fn rekey_vault(
+    service: &SyncService,
+    dir: &Path,
+    vault_id: &str,
+    args: &RekeyVaultArgs,
+) -> Result<()> {
+    let left_out = args
+        .leave_out
+        .iter()
+        .map(|device| device_id_at(device))
+        .collect::<Result<Vec<_>>>()?;
+    let me = device_public_keys(dir)?.signing;
+    let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    let listed: Vec<Vec<u8>> = left_out.iter().cloned().chain([me]).collect();
+    wait_until_listed(service, &listed, deadline).await?;
+    let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
+    let my_key = DeviceVaultKey::from_stored(read(dir, DEVICE_VAULT_FILE)?)?;
+    let members = listed_but(service, &left_out);
+    loop {
+        match service
+            .rekey_vault(
+                vault_id.to_owned(),
+                Arc::clone(&account),
+                members.clone(),
+                Arc::clone(&my_key),
+            )
+            .await
+        {
+            Ok(()) => {
+                println!("serve: re-keyed the vault members={}", members.len());
+                return Ok(());
+            }
+            Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(SYNC_POLL).await;
+            }
+            Err(error) => bail!("re-keying the vault refused ({error:?})"),
+        }
+    }
+}
+
+/// The devices the service's read lists, but for those in `left_out`.
+fn listed_but(service: &SyncService, left_out: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    service
+        .account_status()
+        .read
+        .map(|read| {
+            read.devices
+                .into_iter()
+                .map(|device| device.enrolment.device_id)
+                .filter(|device| !left_out.contains(device))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A keyfile for the vaults a move re-keys.

@@ -567,7 +567,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Seals `records` in order at this device's next sequences.
-    fn seal_all(
+    pub(super) fn seal_all(
         &mut self,
         records: &[keys_account::fleet::FleetRecord],
     ) -> Result<Vec<SealedFleetWrite>, VerbError> {

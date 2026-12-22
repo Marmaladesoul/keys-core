@@ -26,7 +26,7 @@ use crate::fleet::{AccountConfig, AccountStatus};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
-use crate::rekey::{RekeyRefused, RekeyedVault};
+use crate::rekey::{RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault};
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{Asked, FleetMove, LostOrStolen, RemoveDevice, RemoveDeviceError};
 use crate::switch::{
@@ -829,6 +829,12 @@ impl<B: TransportBinder> SyncService<B> {
     /// up. As for [`Self::join`], a client that lost the document it
     /// returns finds it with [`Self::doc_of`].
     ///
+    /// A join that fails leaves the vault where it was. Start again from
+    /// [`Self::rekeyed_keyfile`], not only when the vault's status changes:
+    /// the read may have shown an older re-key, whose document the other
+    /// members have left, and a newer one is the same
+    /// [`crate::PublishStatus::MovedOn`].
+    ///
     /// # Errors
     /// [`VerbError::Rekey`] (as for [`Self::rekeyed_keyfile`], and
     /// [`RekeyRefused::KeyfileNotRekeyed`] while the key provider gives
@@ -843,6 +849,46 @@ impl<B: TransportBinder> SyncService<B> {
             reply,
         })
         .await
+    }
+
+    /// Re-keys `request.vault` on its own ([`crate::rekey`]): makes the
+    /// vault a new document, seals its ticket and the key of a keyfile minted
+    /// for this to each of `request.members`, and moves the vault there. A device not among them keeps the copy it has
+    /// and gets nothing newer; it stays in the account. Every member, this
+    /// device included, then takes the re-key up once its status says
+    /// [`crate::PublishStatus::MovedOn`] ([`Self::rekeyed_keyfile`],
+    /// [`Self::take_up_rekey`], [`Self::take_part`]).
+    ///
+    /// Name each member by its device id as the client knows it from outside
+    /// the fleet: the rule, "Whom to seal to", is in
+    /// KNOWN-SECURITY-LIMITATIONS.md §5.
+    ///
+    /// A member that doesn't sync the vault yet finds it switched on for it
+    /// instead ([`Self::switched_on`]).
+    ///
+    /// Asked again after a failure, for the same members or others, it
+    /// re-keys the vault if the first ask hadn't moved it, and is refused
+    /// `NotIndexedHere` if it had: the re-key is then taken up. Do ask again,
+    /// the app having stopped part-way included, if the vault hasn't moved
+    /// on: until then a member that hadn't taken the vault's last re-key up
+    /// may be refused it (`NotSealedHere`).
+    ///
+    /// # Errors
+    /// [`RekeyVaultError::Refused`]
+    /// ([`keys_account::fleet::VaultRekeyRefused`]: `NotIndexedHere` also
+    /// where the list doesn't name the vault by its id on the document the
+    /// account indexes it on, `KeyfileDiffers` also where the vault opens
+    /// without a keyfile here); else [`RekeyVaultError::Verb`], as for
+    /// [`Self::switch_on`], or a document's creation.
+    pub async fn rekey_vault(&self, request: RekeyVault) -> Result<(), RekeyVaultError> {
+        let (reply, answer) = oneshot::channel();
+        self.inputs
+            .send(Input::RekeyVault {
+                request: Box::new(request),
+                reply,
+            })
+            .map_err(|_| VerbError::ShutDown)?;
+        answer.await.unwrap_or(Err(VerbError::ShutDown.into()))
     }
 
     /// Switches `request.vault` on for `request.member`, another of the

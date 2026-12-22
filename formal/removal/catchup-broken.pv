@@ -1,0 +1,11 @@
+(* catchup-authenticity.pv's three queries with the classical break in the
+   attacker's hands from the start, and so every document's namespace secret
+   from its id. The proofs are under move keys, which the break doesn't
+   give. *)
+
+query d: bitstring, e: bitstring, k: bitstring;
+  event(CaughtUp(d, e, k)) ==> event(HolderMoved(d, e, k));
+  event(CaughtUpPartWay(d, e, k)) ==> event(HolderMoved(d, e, k));
+  event(TookUpPast(d, e, k)) ==> event(HolderMoved(d, e, k)).
+
+process ClassicalBroken | CatchUpWorld | LeftOutCaptured
