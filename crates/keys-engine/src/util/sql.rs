@@ -70,6 +70,36 @@ pub(crate) fn clamp_ms_to_kdbx_range(ms: i64) -> i64 {
     )
 }
 
+/// The stamp for a local change made at `now` over a value stamped
+/// `replaced` (`None`: never stamped): `now`, unless `replaced` is later
+/// than that, and then one second (KDBX's time resolution) past `replaced`.
+///
+/// Last-writer-wins compares stamps, and a peer's stamp is adopted as it is,
+/// however far ahead that peer's clock ran. Stamped with a bare `now`, a
+/// change made here to a value dated in the future would lose to the value
+/// it replaced on every replica: a deleted entry would come back, a rename
+/// would be undone. So the modified, location and deletion times of entries
+/// and groups, and the recycle bin's changed time, go through here.
+///
+/// A value that isn't ahead of `now` never moves the stamp, so quick changes
+/// on a good clock don't drift into the future and beat a change made later
+/// elsewhere. A change over a future-dated value does take a future stamp:
+/// it has to, and until that time comes it also beats a change made by a
+/// replica that saw neither.
+///
+/// Inbound stamps are never clamped to `now` instead: each replica would
+/// clamp to its own clock, and they would stop agreeing.
+///
+/// Held to the KDBX range ([`clamp_ms_to_kdbx_range`]), so a change over a
+/// value stamped at its last second ties with it: a delete still wins the
+/// tie, anything else falls to the merge's tie-break.
+pub(crate) fn stamp_over(now: i64, replaced: Option<i64>) -> i64 {
+    clamp_ms_to_kdbx_range(match replaced {
+        Some(at) if at > now => at.saturating_add(MS_PER_SECOND),
+        _ => now,
+    })
+}
+
 /// The expiry timestamp of `times`, or `None` when the record doesn't
 /// expire.
 ///
@@ -162,6 +192,26 @@ mod tests {
             (i64::MAX, max),
         ] {
             assert_eq!(clamp_ms_to_kdbx_range(ms), expected, "{ms}");
+        }
+    }
+
+    #[test]
+    fn stamp_over_passes_a_future_stamp_and_is_otherwise_now() {
+        let max = KDBX_TIMESTAMP_MAX_UNIX_SECS * MS_PER_SECOND;
+        for (now, replaced, expected) in [
+            (5_000, None, 5_000),
+            (5_000, Some(1_000), 5_000),
+            // Quick changes on one clock don't push each other ahead of it.
+            (5_000, Some(5_000), 5_000),
+            (5_400, Some(5_000), 5_400),
+            // Ahead of now: a whole second past it.
+            (5_000, Some(5_001), 6_001),
+            (5_000, Some(9_000), 10_000),
+            // No later stamp fits in a file.
+            (5_000, Some(max), max),
+            (5_000, Some(i64::MAX), max),
+        ] {
+            assert_eq!(stamp_over(now, replaced), expected, "{now} {replaced:?}");
         }
     }
 

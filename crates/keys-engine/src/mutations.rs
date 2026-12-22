@@ -40,7 +40,8 @@ use crate::totp;
 use crate::util::PASSWORD_FIELD;
 use crate::util::codec::{b64_decode, b64_encode, bytes_to_hex, hex_to_bytes};
 use crate::util::sql::{
-    clamp_ms_to_kdbx_range, entry_exists, group_exists, parse_host, tombstone_exists, upsert_tag,
+    clamp_ms_to_kdbx_range, entry_exists, group_exists, parse_host, stamp_over, tombstone_exists,
+    upsert_tag,
 };
 
 /// Outcome of [`delete_entry`] — carries the pre-delete group so the
@@ -235,13 +236,59 @@ fn hex_decode32(hex: &str) -> Option<[u8; 32]> {
 /// next owner-rows ingest. `INSERT OR REPLACE` stays idempotent (a live object
 /// shouldn't already carry a tombstone, but re-deletion mustn't error). Shared
 /// by `delete_entry` and the `delete_group` cascade so *every* removed entry
-/// and group leaves a tombstone.
-fn record_tombstone(tx: &Connection, uuid: &str, now: i64) -> Result<(), rusqlite::Error> {
+/// and group leaves a tombstone. `deleted_at` is the object's
+/// [`ChangeStamps::modified`], read before its row goes.
+fn record_tombstone(tx: &Connection, uuid: &str, deleted_at: i64) -> Result<(), rusqlite::Error> {
     tx.execute(
         "INSERT OR REPLACE INTO meta_deleted_object (uuid, deleted_at) VALUES (?1, ?2)",
-        params![uuid, now],
+        params![uuid, deleted_at],
     )?;
     Ok(())
+}
+
+/// The stamps a local change to an entry or a group takes, each past the one
+/// it replaces ([`stamp_over`]). Two, because a merge settles an object's
+/// content and its location on separate stamps.
+struct ChangeStamps {
+    modified: i64,
+    location: i64,
+}
+
+impl ChangeStamps {
+    fn over((modified, location): (i64, Option<i64>), now: i64) -> Self {
+        Self {
+            modified: stamp_over(now, Some(modified)),
+            location: stamp_over(now, location),
+        }
+    }
+}
+
+/// The [`ChangeStamps`] for a change made at `now` to entry `uuid`.
+fn entry_change_stamps(
+    tx: &Connection,
+    uuid: &str,
+    now: i64,
+) -> Result<ChangeStamps, rusqlite::Error> {
+    let replaced = tx.query_row(
+        "SELECT modified_at, location_changed_at FROM entry WHERE uuid = ?1",
+        params![uuid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(ChangeStamps::over(replaced, now))
+}
+
+/// The [`ChangeStamps`] for a change made at `now` to group `uuid`.
+fn group_change_stamps(
+    tx: &Connection,
+    uuid: &str,
+    now: i64,
+) -> Result<ChangeStamps, rusqlite::Error> {
+    let replaced = tx.query_row(
+        "SELECT modified_at, location_changed_at FROM \"group\" WHERE uuid = ?1",
+        params![uuid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(ChangeStamps::over(replaced, now))
 }
 
 /// Push a snapshot of the **current live** state of `uuid_str` onto
@@ -254,7 +301,7 @@ fn record_tombstone(tx: &Connection, uuid: &str, now: i64) -> Result<(), rusqlit
 /// the mutation's transaction, before any UPDATE/DELETE/INSERT touches
 /// the entry" — that way the captured snapshot's `modified_at` is the
 /// pre-edit value, and the mutation that follows is free to bump
-/// `modified_at` to now via [`bump_modified`].
+/// `modified_at` via [`bump_modified`].
 ///
 /// A whole-entry save that may turn out to change nothing uses
 /// [`finish_entry_edit`] instead, which captures the same pre-edit
@@ -657,14 +704,12 @@ pub(crate) fn update_entry(
             params![username, uuid_str],
         )?;
     }
-    let mut url_changed = false;
     if let Some(url) = update.url {
         let host = parse_host(&url);
         tx.execute(
             "UPDATE entry SET url = ?1, url_host = ?2 WHERE uuid = ?3",
             params![url, host, uuid_str],
         )?;
-        url_changed = true;
     }
     if let Some(notes) = update.notes {
         tx.execute(
@@ -708,9 +753,6 @@ pub(crate) fn update_entry(
         )?;
     }
 
-    if url_changed {
-        recompute_has_totp(&tx, &uuid_str)?;
-    }
     finish_entry_edit(tx, uuid, &start, &session, now)
 }
 
@@ -837,8 +879,7 @@ pub(crate) fn save_entry(
     insert_tags(&tx, &uuid_str, &save.tags)?;
     gc_orphan_tags(&tx)?;
 
-    // ── Derived bit, then archive + stamp (or roll back a no-op) ──
-    recompute_has_totp(&tx, &uuid_str)?;
+    // ── Archive + stamp (or roll back a no-op) ──
     finish_entry_edit(tx, uuid, &start, &session, now)
 }
 
@@ -872,7 +913,7 @@ fn begin_entry_edit(
 /// untouched (its triggers fire inside `tx`). Derived columns the writes
 /// recomputed roll back with it; every content-changing write and every
 /// ingest recomputes them. Otherwise `start.snapshot` is archived as ONE
-/// history snapshot, `modified_at` is bumped to `now`, and the edit
+/// history snapshot, `modified_at` is bumped ([`stamp_over`]), and the edit
 /// commits.
 fn finish_entry_edit(
     tx: Transaction<'_>,
@@ -1024,19 +1065,30 @@ fn read_entry_content(
     })
 }
 
+/// Date an edit to entry `uuid`, and bring its derived `has_totp` up to date
+/// with what the edit left. Call once the edit's writes are done.
 fn bump_modified(tx: &Transaction<'_>, uuid: &str, now: i64) -> Result<(), EngineError> {
+    recompute_has_totp(tx, uuid)?;
     tx.execute(
         "UPDATE entry SET modified_at = ?1 WHERE uuid = ?2",
-        params![now, uuid],
+        params![entry_change_stamps(tx, uuid, now)?.modified, uuid],
+    )?;
+    Ok(())
+}
+
+fn bump_group_modified(tx: &Transaction<'_>, uuid: &str, now: i64) -> Result<(), EngineError> {
+    tx.execute(
+        "UPDATE \"group\" SET modified_at = ?1 WHERE uuid = ?2",
+        params![group_change_stamps(tx, uuid, now)?.modified, uuid],
     )?;
     Ok(())
 }
 
 /// Recompute `entry.has_totp` for a single entry from its current
-/// URL and custom-field set. Call after any mutation that can flip
-/// the bit: protected-field add/remove, non-protected-field
-/// add/remove, or URL change. See [`crate::totp`] for the detection
-/// convention.
+/// URL and custom-field set. Every edit of its content does
+/// ([`bump_modified`]), not only one that can flip the bit: a row written
+/// before a field name was recognised holds the older answer. See
+/// [`crate::totp`] for the detection convention.
 fn recompute_has_totp(tx: &Transaction<'_>, uuid: &str) -> Result<(), EngineError> {
     // Read current URL + field names, then write the recomputed bit
     // in one UPDATE. Doing it Rust-side (rather than a compound SQL
@@ -1295,11 +1347,12 @@ fn move_entry_to_bin(
     bin: &str,
     now: i64,
 ) -> Result<(), EngineError> {
+    let stamps = entry_change_stamps(tx, uuid_str, now)?;
     tx.execute(
         "UPDATE entry SET is_recycled = 1, previous_parent_uuid = group_uuid, \
-         group_uuid = ?1, modified_at = ?2, location_changed_at = ?2 \
-         WHERE uuid = ?3",
-        params![bin, now, uuid_str],
+         group_uuid = ?1, modified_at = ?2, location_changed_at = ?3 \
+         WHERE uuid = ?4",
+        params![bin, stamps.modified, stamps.location, uuid_str],
     )?;
     Ok(())
 }
@@ -1452,10 +1505,11 @@ pub(crate) fn restore_entry(
             |r| r.get(0),
         )?,
     };
+    let stamps = entry_change_stamps(&tx, &uuid_str, now)?;
     tx.execute(
         "UPDATE entry SET is_recycled = 0, previous_parent_uuid = group_uuid, \
-         group_uuid = ?1, modified_at = ?2, location_changed_at = ?2 WHERE uuid = ?3",
-        params![destination, now, uuid_str],
+         group_uuid = ?1, modified_at = ?2, location_changed_at = ?3 WHERE uuid = ?4",
+        params![destination, stamps.modified, stamps.location, uuid_str],
     )?;
     tx.commit()?;
     Ok(())
@@ -1518,9 +1572,10 @@ fn delete_entry_row(
     };
     let previous_group = Uuid::parse_str(&previous_group_str)
         .map_err(|e| EngineError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e))))?;
+    let deleted_at = entry_change_stamps(tx, uuid_str, now)?.modified;
     tx.execute("DELETE FROM entry WHERE uuid = ?1", params![uuid_str])?;
     gc_orphan_tags(tx)?;
-    record_tombstone(tx, uuid_str, now)?;
+    record_tombstone(tx, uuid_str, deleted_at)?;
     Ok(DeleteEntryOutcome { previous_group })
 }
 
@@ -1567,15 +1622,17 @@ pub(crate) fn move_entry(
     // event, distinct from a content edit. `modified_at` is also
     // bumped (pre-existing behaviour); the content hash is unchanged by
     // a pure move, so field merge is unaffected either way.
+    let stamps = entry_change_stamps(&tx, &uuid_str, now)?;
     tx.execute(
         "UPDATE entry SET \
-         previous_parent_uuid = CASE WHEN ?5 THEN previous_parent_uuid ELSE group_uuid END, \
-         group_uuid = ?1, is_recycled = ?2, modified_at = ?3, location_changed_at = ?3 \
-         WHERE uuid = ?4",
+         previous_parent_uuid = CASE WHEN ?6 THEN previous_parent_uuid ELSE group_uuid END, \
+         group_uuid = ?1, is_recycled = ?2, modified_at = ?3, location_changed_at = ?4 \
+         WHERE uuid = ?5",
         params![
             group_str,
             i64::from(dest_in_bin),
-            now,
+            stamps.modified,
+            stamps.location,
             uuid_str,
             keep_origin
         ],
@@ -1629,11 +1686,6 @@ pub(crate) fn set_protected_field(
              WHERE uuid = ?4",
             params![i64::from(bucket), entropy, fp_param, uuid_str],
         )?;
-    } else if totp::is_totp_field(field_name) {
-        // Adding/replacing a recognised TOTP-bearing protected field
-        // flips `has_totp` on. Recompute rather than blindly setting
-        // to 1 so the helper stays the single source of truth.
-        recompute_has_totp(&tx, &uuid_str)?;
     }
 
     bump_modified(&tx, &uuid_str, now)?;
@@ -1656,9 +1708,6 @@ pub(crate) fn set_non_protected_custom_field(
     }
     push_history_snapshot(&tx, uuid)?;
     write_custom_field(&tx, &uuid_str, field_name, StoredFieldValue::Plain(value))?;
-    if totp::is_totp_field(field_name) {
-        recompute_has_totp(&tx, &uuid_str)?;
-    }
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
     Ok(())
@@ -1693,9 +1742,6 @@ pub(crate) fn remove_custom_field(
         "DELETE FROM entry_custom_field WHERE entry_uuid = ?1 AND field_name = ?2",
         params![uuid_str, field_name],
     )?;
-    if totp::is_totp_field(field_name) {
-        recompute_has_totp(&tx, &uuid_str)?;
-    }
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
     Ok(())
@@ -1855,7 +1901,7 @@ pub(crate) fn delete_history_versions(
 ///   holds is protected afterwards if the snapshot protects it OR the
 ///   live entry protects it at restore time (the union). A field only
 ///   the live entry holds goes, as before.
-/// * `modified_at` is bumped to `now()` — the restore is a real
+/// * `modified_at` is bumped ([`stamp_over`]) — the restore is a real
 ///   content edit. `created_at`, `accessed_at`, `last_used_at`,
 ///   `expires_at` are restored verbatim from the snapshot.
 /// * Derived columns are recomputed from the restored content:
@@ -1940,6 +1986,7 @@ pub(crate) fn restore_entry_from_history(
     // ── 4. Overwrite the live entry row ──────────────────────────────
     let url_host = parse_host(&snap.url);
     let icon_index_i64 = snap.icon_index.map(i64::from);
+    let modified_at = entry_change_stamps(&tx, &uuid_str, now)?.modified;
     tx.execute(
         "UPDATE entry SET \
             title = ?1, username = ?2, url = ?3, url_host = ?4, notes = ?5, \
@@ -1957,7 +2004,7 @@ pub(crate) fn restore_entry_from_history(
             icon_index_i64,
             snap.icon_custom_uuid,
             snap.created_at,
-            now,
+            modified_at,
             snap.accessed_at,
             snap.last_used_at,
             snap.expires_at,
@@ -2557,10 +2604,7 @@ pub(crate) fn update_group(
             params![expiry.map(clamp_ms_to_kdbx_range), uuid_str],
         )?;
     }
-    tx.execute(
-        "UPDATE \"group\" SET modified_at = ?1 WHERE uuid = ?2",
-        params![now, uuid_str],
-    )?;
+    bump_group_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
     Ok(())
 }
@@ -2959,7 +3003,8 @@ fn delete_direct_child_entries(
         outcome
             .deleted_entries
             .push((entry_uuid, attributed_parent));
-        record_tombstone(tx, &entry_uuid_str, now)?;
+        let deleted_at = entry_change_stamps(tx, &entry_uuid_str, now)?.modified;
+        record_tombstone(tx, &entry_uuid_str, deleted_at)?;
     }
     tx.execute(
         "DELETE FROM entry WHERE group_uuid = ?1",
@@ -2991,13 +3036,14 @@ fn delete_group_recursive(
     // Direct child entries (tombstoned + recorded, attributed to this group).
     delete_direct_child_entries(tx, uuid, self_uuid, outcome, now)?;
 
+    let deleted_at = group_change_stamps(tx, uuid, now)?.modified;
     tx.execute("DELETE FROM \"group\" WHERE uuid = ?1", params![uuid])?;
     outcome.deleted_groups.push((self_uuid, parent_uuid));
     // Tombstone the group itself too (kdbx-native `<DeletedObjects>` covers
     // entries *and* groups — sync-merge-strategies §4). Consuming group
     // tombstones to remove a peer's live group is Phase 5d; recording them now
     // is forward-compatible and stops the group resurrecting later.
-    record_tombstone(tx, uuid, now)?;
+    record_tombstone(tx, uuid, deleted_at)?;
     Ok(())
 }
 
@@ -3072,11 +3118,18 @@ fn reparent_group(
     // modified_at — a move is a location event distinct from a metadata
     // edit, so the two facets carry independent LWW stamps (mirrors
     // entry move).
+    let stamps = group_change_stamps(tx, &uuid_str, now)?;
     tx.execute(
         "UPDATE \"group\" \
-         SET parent_uuid = ?1, sort_order = ?2, modified_at = ?3, location_changed_at = ?3 \
-         WHERE uuid = ?4",
-        params![new_parent_str, next_sort_order, now, uuid_str],
+         SET parent_uuid = ?1, sort_order = ?2, modified_at = ?3, location_changed_at = ?4 \
+         WHERE uuid = ?5",
+        params![
+            new_parent_str,
+            next_sort_order,
+            stamps.modified,
+            stamps.location,
+            uuid_str
+        ],
     )?;
     // `<PreviousParentGroup>`: the parent this move took the group from, as
     // the entry moves record in `previous_parent_uuid`.
@@ -3177,10 +3230,7 @@ pub(crate) fn reorder_group(
     // Bump modified_at only on the row the user actually moved; the
     // other siblings keep their original modified_at because their
     // logical contents didn't change.
-    tx.execute(
-        "UPDATE \"group\" SET modified_at = ?1 WHERE uuid = ?2",
-        params![now, uuid_str],
-    )?;
+    bump_group_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
 
     let siblings_in_order = siblings

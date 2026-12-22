@@ -244,7 +244,8 @@ pub struct Faults {
     pub fail_set_entry_in: Mutex<BTreeSet<DocId>>,
     /// Writes to this document fail once this many more have landed.
     pub fail_set_entry_in_after: Mutex<Option<(DocId, usize)>>,
-    pub open_failures: AtomicUsize,
+    /// Opens fail while set.
+    pub fail_open: AtomicBool,
     /// Creates and joins wait while set.
     pub hang_pairing: AtomicBool,
     /// Listings wait while set.
@@ -719,9 +720,7 @@ impl Transport for FakeTransport {
         self.up()?;
         lock(&self.net.0).opens.push((self.node, doc));
         hang_while(&self.faults.hang_open).await;
-        // One opener per node at a time, so no race between the two.
-        if self.faults.open_failures.load(Ordering::SeqCst) > 0 {
-            self.faults.open_failures.fetch_sub(1, Ordering::SeqCst);
+        if self.faults.fail_open.load(Ordering::SeqCst) {
             return Err(TransportError::Failed);
         }
         self.up()?;

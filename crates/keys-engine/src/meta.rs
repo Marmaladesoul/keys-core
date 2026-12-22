@@ -38,7 +38,7 @@ use uuid::Uuid;
 
 use crate::error::{EngineError, ProjectionError};
 use crate::kdf_cost::KdfCost;
-use crate::util::sql::clamp_ms_to_kdbx_range;
+use crate::util::sql::{clamp_ms_to_kdbx_range, stamp_over};
 
 // ─────────────────────── setting keys ───────────────────────
 
@@ -301,12 +301,11 @@ pub(crate) fn write_recycle_bin_enabled(
 /// recycle-bin facet (the enabled flag and bin-group pointer move together
 /// under it). Written on every toggle so cross-peer sync can pick a winner;
 /// without it both peers carry a `None` timestamp and a divergent toggle never
-/// converges.
-pub(crate) fn write_recycle_bin_changed(
-    conn: &Connection,
-    ts_ms: i64,
-) -> Result<(), rusqlite::Error> {
-    set_i64(conn, KEY_RECYCLE_BIN_CHANGED, ts_ms)
+/// converges. The stamp is past the one it replaces ([`stamp_over`]).
+pub(crate) fn write_recycle_bin_changed(conn: &Connection, now: i64) -> Result<(), EngineError> {
+    let replaced = get_i64(conn, KEY_RECYCLE_BIN_CHANGED)?;
+    set_i64(conn, KEY_RECYCLE_BIN_CHANGED, stamp_over(now, replaced))?;
+    Ok(())
 }
 
 /// Designate the group with `uuid` as the vault's recycle bin. Sets

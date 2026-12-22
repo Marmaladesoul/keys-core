@@ -3,6 +3,8 @@
 //! Thin wrapper over [`keys_engine::totp`]. Translates the FFI-friendly
 //! `TotpParams` record into the engine's native struct and forwards.
 
+use std::collections::HashMap;
+
 use keys_engine as eng;
 
 /// HMAC algorithm used by the HOTP/TOTP construction.
@@ -137,6 +139,20 @@ pub fn totp_parse_keepassxc(seed: &str, settings: Option<String>) -> Option<Totp
     eng::totp_parse_keepassxc(seed, settings.as_deref()).map(Into::into)
 }
 
+/// Parse `KeePass` 2's own TOTP fields into [`TotpParams`]. Pass every custom
+/// field of the entry whose name starts with `TimeOtp-`, revealed, by name:
+/// which one is the secret when there are several, and what a missing setting
+/// means, is decided here. `None` when no secret decodes or a setting can't
+/// be followed. See [`keys_engine::totp::parse_keepass`].
+// An owned map for the reason `totp_parse_keepassxc` gives, and of one hasher
+// because an exported function can't be generic.
+#[allow(clippy::needless_pass_by_value, clippy::implicit_hasher)]
+#[uniffi::export]
+#[must_use]
+pub fn totp_parse_keepass(fields: HashMap<String, String>) -> Option<TotpParams> {
+    eng::totp_parse_keepass(&fields).map(Into::into)
+}
+
 /// Decode a base32 string (RFC 4648).
 #[uniffi::export]
 #[must_use]
@@ -188,6 +204,27 @@ mod tests {
         assert!(totp_parse_keepassxc("MZXW6", Some("30;32".into())).is_none());
         let p = totp_parse_keepassxc("MZXW6", Some("60;8".into())).unwrap();
         assert_eq!((p.period, p.digits), (60, 8));
+    }
+
+    #[test]
+    fn ffi_parse_keepass_reads_the_fields_by_name() {
+        let fields = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+                .collect::<HashMap<_, _>>()
+        };
+        let p = totp_parse_keepass(fields(&[
+            ("TimeOtp-Secret-Base32", "MZXW6"),
+            ("TimeOtp-Length", "8"),
+            ("TimeOtp-Period", "60"),
+            ("TimeOtp-Algorithm", "HMAC-SHA-512"),
+        ]))
+        .unwrap();
+        assert_eq!(p.secret, b"foo");
+        assert_eq!((p.digits, p.period), (8, 60));
+        assert_eq!(p.algorithm, TotpAlgorithm::Sha512);
+        assert!(totp_parse_keepass(fields(&[("HmacOtp-Secret", "s")])).is_none());
     }
 
     #[test]

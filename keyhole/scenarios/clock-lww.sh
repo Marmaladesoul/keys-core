@@ -32,7 +32,8 @@ A="$TMP/device-a.kdbx"
 B="$TMP/device-b.kdbx"
 
 "$KEYHOLE" create "$A" >/dev/null
-"$KEYHOLE" create-group "$A" "Shared" >/dev/null
+# Created before the renames: a change is never stamped earlier than what it replaces.
+"$KEYHOLE" --at 1000 create-group "$A" "Shared" >/dev/null
 g="$("$KEYHOLE" list-groups "$A" | awk '/Shared/ {print $1}' | sed -n 1p)"
 cp "$A" "$B"
 

@@ -258,7 +258,14 @@ fn an_unprotected_login_code_secret_is_withheld_and_nothing_prints_a_value() {
         .expect("add");
     let clear = |v: &str| CustomFieldValue::Plain(v.to_owned());
     kdbx.edit_entry(id, HistoryPolicy::NoSnapshot, |e| {
-        for name in ["OTPAuth", "TOTP", "TOTP Seed", "otp"] {
+        for name in [
+            "HmacOtp-Secret-Hex",
+            "OTPAuth",
+            "TOTP",
+            "TOTP Seed",
+            "TimeOtp-Secret-Base32",
+            "otp",
+        ] {
             e.set_custom_field(name, clear(SEED));
         }
         e.set_custom_field("TOTP Settings", clear("30;6"));
@@ -274,10 +281,12 @@ fn an_unprotected_login_code_secret_is_withheld_and_nothing_prints_a_value() {
     assert_eq!(
         history[0].custom_fields,
         [
+            withheld("HmacOtp-Secret-Hex", false),
             withheld("OTPAuth", false),
             withheld("TOTP", false),
             withheld("TOTP Seed", false),
             plain("TOTP Settings", "30;6"),
+            withheld("TimeOtp-Secret-Base32", false),
             withheld("otp", false),
         ]
     );

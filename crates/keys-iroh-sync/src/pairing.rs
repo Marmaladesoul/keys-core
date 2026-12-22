@@ -52,10 +52,14 @@
 //!
 //! **Limits.** A greeting must arrive within [`GREETING_TIMEOUT`], and every
 //! write is given a bounded time for the other side to take it, so a peer
-//! that stops reading can't hold a place open. At most
-//! [`MAX_INBOUND_CONNECTIONS`] pairing connections are served at once. A
-//! message is at most [`MAX_EXCHANGE_MESSAGE_BYTES`] until the client says
-//! the pairing has verified ([`PairingRunStream::allow_session_frames`]),
+//! that stops reading can't hold a place open. A link a listener accepted has
+//! [`FIRST_RUN_DEADLINE`] to get a run going, or it is closed, taken or not,
+//! so a caller that connects and then says nothing doesn't keep its place.
+//! That bounds each connection, not a caller: nothing stops one that was
+//! closed from calling again.
+//! At most [`MAX_INBOUND_CONNECTIONS`] pairing connections are served at
+//! once. A message is at most [`MAX_EXCHANGE_MESSAGE_BYTES`] until the client
+//! says the pairing has verified ([`PairingRunStream::allow_session_frames`]),
 //! then at most [`MAX_SESSION_FRAME_BYTES`]. Those caps bound what this
 //! module buffers. They don't bound what the QUIC layer underneath will
 //! buffer for a connection's peer on streams nobody reads: that is set by
@@ -74,6 +78,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, TransportAddr};
 use keys_pairing::greeting::MAX_GREETING_BYTES;
+use keys_pairing::sheet::{CODE_LIFETIME, RUN_TIMEOUT};
 use keys_pairing::{
     DeviceClaims, DeviceKind, DeviceLink, Greeting, InviteBook, InviteId, InviteRecord,
     KnockAnswer, KnockOutcome, MeetingAnswer, PairingAddress, PairingKind,
@@ -97,6 +102,14 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// it. The other side sets how much it will accept; one that accepts nothing
 /// would otherwise hold the sender for good.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a link a listener accepted has to get its first run going. A
+/// person reads the code and types it in this time. It covers the code on
+/// show as the link was accepted and the whole life of the one that replaces
+/// it, for a person who was too slow for the first, and then a run started at
+/// the last moment. Past it the link is closed at both ends, and pairing
+/// takes a new call.
+pub const FIRST_RUN_DEADLINE: Duration =
+    CODE_LIFETIME.saturating_mul(2).saturating_add(RUN_TIMEOUT);
 /// Pairing connections served at once, across knocks and links.
 pub const MAX_INBOUND_CONNECTIONS: usize = 16;
 /// Links a displaying listener holds at once. The displaying sheet itself
@@ -628,6 +641,8 @@ struct HubState {
     next_listener_id: AtomicU64,
     /// Seconds added to the wall clock. Only test scaffolding moves it.
     clock_offset_secs: AtomicU64,
+    /// [`FIRST_RUN_DEADLINE`]. Only test scaffolding shortens it.
+    first_run_deadline: Mutex<Duration>,
 }
 
 /// A node's pairing state and the handler for its pairing ALPN.
@@ -648,6 +663,7 @@ impl PairingHub {
             inbound: Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS)),
             next_listener_id: AtomicU64::new(0),
             clock_offset_secs: AtomicU64::new(0),
+            first_run_deadline: Mutex::new(FIRST_RUN_DEADLINE),
         }))
     }
 
@@ -663,6 +679,11 @@ impl PairingHub {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn advance_clock(&self, secs: u64) {
         self.0.clock_offset_secs.fetch_add(secs, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn shorten_first_run_deadline(&self, deadline: Duration) {
+        *lock(&self.0.first_run_deadline) = deadline;
     }
 
     /// Serves one inbound connection: reads its greeting and acts on it.
@@ -746,7 +767,11 @@ impl PairingHub {
                     connection.close(CLOSE_PROTOCOL, b"");
                     return;
                 }
-                let link = PairingLink::start(connection, peer, role, vec![slot, inbound]);
+                let accepted = AcceptedPlace {
+                    _permits: [slot, inbound],
+                    first_run_deadline: *lock(&self.0.first_run_deadline),
+                };
+                let link = PairingLink::start(connection, peer, role, Some(accepted));
                 // The listener may have closed while the answer went out.
                 // It hands the link over only if it is still the one
                 // listening, and under the lock its close takes, so a link
@@ -906,17 +931,25 @@ pub struct PairingRunStream {
     inbox: tokio::sync::Mutex<Inbox>,
     closed: watch::Sender<bool>,
     session_frames: AtomicBool,
+    /// Whether the other side has sent a message on this run.
+    heard_from_peer: AtomicBool,
+    /// The link's [`PairingLink::run_underway`].
+    run_underway: Arc<AtomicBool>,
 }
 
 impl PairingRunStream {
-    fn new(peer: [u8; 32], connection: Connection, send: SendStream, inbox: Inbox) -> Arc<Self> {
+    /// `hello_received` on the end that accepted the run, which has had the
+    /// other side's first message already.
+    fn new(link: &PairingLink, send: SendStream, inbox: Inbox, hello_received: bool) -> Arc<Self> {
         Arc::new(Self {
-            peer,
-            connection,
+            peer: link.peer,
+            connection: link.connection.clone(),
             send: tokio::sync::Mutex::new(send),
             inbox: tokio::sync::Mutex::new(inbox),
             closed: watch::Sender::new(false),
             session_frames: AtomicBool::new(false),
+            heard_from_peer: AtomicBool::new(hello_received),
+            run_underway: Arc::clone(&link.run_underway),
         })
     }
 
@@ -1040,7 +1073,11 @@ impl PairingRunStream {
             "pairing stream: received",
         );
         drop(inbox);
-        if received.is_err() {
+        if received.is_ok() {
+            if self.heard_from_peer.swap(true, Ordering::Relaxed) {
+                self.run_underway.store(true, Ordering::Relaxed);
+            }
+        } else {
             self.trace_paths();
         }
         received
@@ -1132,21 +1169,36 @@ pub struct PairingLink {
     /// One accept at a time.
     accepting: tokio::sync::Mutex<()>,
     closed: watch::Sender<bool>,
-    /// Places held until the link closes: the listener's slot and the
-    /// node's inbound-connection count, on the accepting end.
-    held: Mutex<Vec<OwnedSemaphorePermit>>,
+    /// Whether a run has got going on this link: the other side has sent two
+    /// messages on one run. One isn't enough, because it can cost the sender
+    /// nothing: a Hello the sheet can't read, or a refusal in answer to a
+    /// Hello, ends the run with no code spent. A client waits for the second
+    /// only once its sheet has spent a code, or a guess at one, on the run.
+    run_underway: Arc<AtomicBool>,
+    /// What the link holds until it closes, on the accepting end.
+    held: Mutex<Option<AcceptedPlace>>,
+}
+
+/// The place a link takes up at the listener that accepted it.
+struct AcceptedPlace {
+    /// The listener's slot and the node's inbound-connection count.
+    _permits: [OwnedSemaphorePermit; 2],
+    /// How long the link may keep the place without a run getting going.
+    first_run_deadline: Duration,
 }
 
 impl PairingLink {
     /// Makes the link and starts watching its connection, so that a link
-    /// whose peer has gone closes and gives up its places without anyone
-    /// having to use it first.
+    /// whose peer has gone closes and gives up its place without anyone
+    /// having to use it first. An accepted link also closes, and gives up
+    /// its place, if no run gets going on it in time.
     fn start(
         connection: Connection,
         peer: [u8; 32],
         role: PairingRole,
-        held: Vec<OwnedSemaphorePermit>,
+        place: Option<AcceptedPlace>,
     ) -> Arc<Self> {
+        let first_run_deadline = place.as_ref().map(|place| place.first_run_deadline);
         let link = Arc::new(Self {
             connection: connection.clone(),
             peer,
@@ -1154,10 +1206,22 @@ impl PairingLink {
             current_run: Mutex::new(None),
             accepting: tokio::sync::Mutex::new(()),
             closed: watch::Sender::new(false),
-            held: Mutex::new(held),
+            run_underway: Arc::new(AtomicBool::new(false)),
+            held: Mutex::new(place),
         });
         let watched = Arc::downgrade(&link);
         tokio::spawn(async move {
+            if let Some(deadline) = first_run_deadline {
+                let ended = tokio::time::timeout(deadline, connection.closed()).await;
+                if ended.is_err()
+                    && let Some(link) = watched.upgrade()
+                    && !link.run_underway.load(Ordering::Relaxed)
+                {
+                    tracing::debug!("pairing link: closed, no run got going in time");
+                    link.close();
+                    return;
+                }
+            }
             connection.closed().await;
             if let Some(link) = watched.upgrade() {
                 link.connection_ended();
@@ -1167,11 +1231,11 @@ impl PairingLink {
     }
 
     /// The connection is over, whoever ended it: the link is closed and
-    /// gives up its places. The run's stream is left as it is, so that
+    /// gives up its place. The run's stream is left as it is, so that
     /// what the other side sent before it closed can still be received;
     /// after that the stream reports the connection's end itself.
     fn connection_ended(&self) {
-        lock(&self.held).clear();
+        lock(&self.held).take();
         self.closed.send_replace(true);
     }
 
@@ -1237,8 +1301,7 @@ impl PairingLink {
         .unwrap_or(Err(PairingTransportError::TimedOut));
         tracing::debug!(bytes = hello.len(), error = ?opened.as_ref().err(), "pairing stream: hello sent");
         let (send, recv) = opened?;
-        let stream =
-            PairingRunStream::new(self.peer, self.connection.clone(), send, Inbox::new(recv));
+        let stream = PairingRunStream::new(self, send, Inbox::new(recv), false);
         self.replace_run(&stream);
         Ok(stream)
     }
@@ -1248,10 +1311,11 @@ impl PairingLink {
     ///
     /// [`PairingTransportError::TimedOut`] means no run started in time and
     /// the link is still good (a Hello still arriving when the time runs out
-    /// is lost with its stream, so allow more than a moment); [`PairingTransportError::Closed`] means the
-    /// link is gone. A stream the other side opens and then abandons,
-    /// stalls on or overfills before a whole first message is no run, and
-    /// is passed over.
+    /// is lost with its stream, so allow more than a moment);
+    /// [`PairingTransportError::Closed`] means the link is gone, which it is
+    /// about ten minutes after it was accepted if no run got going. A stream
+    /// the other side opens and then abandons, stalls on or overfills before
+    /// a whole first message is no run, and is passed over.
     pub async fn accept_run(&self, timeout_ms: u64) -> Result<PairingIncomingRun> {
         if self.role != PairingRole::Display {
             return Err(PairingTransportError::WrongState);
@@ -1271,8 +1335,7 @@ impl PairingLink {
                     tokio::time::timeout(GREETING_TIMEOUT, inbox.next(MAX_EXCHANGE_MESSAGE_BYTES));
                 if let Ok(Ok(hello)) = hello.await {
                     tracing::debug!(bytes = hello.len(), "pairing stream: hello received");
-                    let stream =
-                        PairingRunStream::new(self.peer, self.connection.clone(), send, inbox);
+                    let stream = PairingRunStream::new(self, send, inbox, true);
                     self.replace_run(&stream);
                     return Ok(PairingIncomingRun { stream, hello });
                 }
@@ -1282,7 +1345,7 @@ impl PairingLink {
         .map_err(|_| PairingTransportError::TimedOut)?
     }
 
-    /// Ends the link and its run at once, and gives up the places it held.
+    /// Ends the link and its run at once, and gives up the place it held.
     /// Anything sent but not yet delivered is discarded (see
     /// [`PairingRunStream::finish`]), and so is anything received on the
     /// run's stream but not yet taken.
@@ -1442,7 +1505,7 @@ async fn meet(
     let refusal = match MeetingAnswer::decode(&answer) {
         Some(MeetingAnswer::Accepted) => {
             let peer = *connection.remote_id().as_bytes();
-            return Ok(PairingLink::start(connection, peer, own_role, Vec::new()));
+            return Ok(PairingLink::start(connection, peer, own_role, None));
         }
         Some(MeetingAnswer::NotListening) => PairingTransportError::NotListening,
         Some(MeetingAnswer::Busy) => PairingTransportError::Busy,
@@ -1716,13 +1779,20 @@ impl IrohNode {
     }
 }
 
-/// Test scaffolding: moves this node's pairing wall clock forward, so an
-/// invite's expiry can be reached without waiting for it.
+/// Test scaffolding: an invite's expiry and a silent link's end can be
+/// reached without waiting for them.
 #[cfg(feature = "test-hooks")]
 #[uniffi::export]
 impl IrohNode {
     pub fn pairing_test_advance_clock(&self, secs: u64) {
         self.pairing_hub().advance_clock(secs);
+    }
+
+    /// Gives links accepted from here on `deadline_ms` to get a run going,
+    /// in place of the usual ten minutes or so.
+    pub fn pairing_test_shorten_first_run_deadline(&self, deadline_ms: u64) {
+        self.pairing_hub()
+            .shorten_first_run_deadline(Duration::from_millis(deadline_ms));
     }
 }
 
@@ -3155,6 +3225,132 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The deadline the tests below give a link, and longer than it.
+    const SHORT_DEADLINE: Duration = Duration::from_secs(3);
+    const PAST_THE_DEADLINE: Duration = Duration::from_secs(4);
+
+    /// Callers that take every place and start no run lose them at the
+    /// deadline, whether or not anyone has taken their links, and so does
+    /// one whose Hello no sheet could read.
+    #[tokio::test]
+    async fn callers_that_start_no_run_lose_their_places() {
+        let displaying = TestNode::bind().await;
+        let honest = TestNode::bind().await;
+        let silent = TestNode::bind().await;
+        displaying
+            .node
+            .pairing_hub()
+            .shorten_first_run_deadline(SHORT_DEADLINE);
+        let listener = displaying
+            .node
+            .pairing_listen(PairingRole::Display, PairingTransportKind::Device)
+            .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_DISPLAY_LINKS {
+            held.push(
+                silent
+                    .node
+                    .pairing_call(displaying.target(), PairingTransportKind::Device)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let taken = listener.next_link().await.unwrap();
+        let _unreadable = held[0].open_run(b"not a hello".to_vec()).await.unwrap();
+        taken.accept_run(WAIT_MS).await.unwrap();
+        assert_eq!(
+            honest
+                .node
+                .pairing_call(displaying.target(), PairingTransportKind::Device)
+                .await
+                .err(),
+            Some(PairingTransportError::Busy)
+        );
+
+        for link in &held {
+            tokio::time::timeout(Duration::from_millis(WAIT_MS), link.closed())
+                .await
+                .expect("a link with no run is closed at the deadline");
+        }
+        assert!(taken.is_closed());
+        let _link = honest
+            .node
+            .pairing_call(displaying.target(), PairingTransportKind::Device)
+            .await
+            .expect("the places are free again");
+        assert_eq!(
+            listener.next_link().await.unwrap().peer_endpoint_id(),
+            honest.id()
+        );
+    }
+
+    /// A stranger that approaches a typing sheet and turns its Hello away
+    /// loses its place too: refusing costs it nothing.
+    #[tokio::test]
+    async fn an_approach_that_only_refuses_loses_its_place() {
+        let typing = TestNode::bind().await;
+        let stranger = TestNode::bind().await;
+        typing
+            .node
+            .pairing_hub()
+            .shorten_first_run_deadline(SHORT_DEADLINE);
+        let kind = PairingTransportKind::Device;
+        let listener = typing.node.pairing_listen(PairingRole::Type, kind).unwrap();
+        let held = stranger
+            .node
+            .pairing_approach(typing.target(), kind)
+            .await
+            .unwrap();
+        let accepted = listener.next_link().await.unwrap();
+        let typed = accepted.open_run(b"hello".to_vec()).await.unwrap();
+        let refusing = held.accept_run(WAIT_MS).await.unwrap().stream;
+        refusing.send(b"refused".to_vec()).await.unwrap();
+        typed.receive(WAIT_MS).await.unwrap();
+
+        tokio::time::timeout(Duration::from_millis(WAIT_MS), held.closed())
+            .await
+            .expect("a link with no run is closed at the deadline");
+        assert!(accepted.is_closed());
+    }
+
+    /// A link whose run got going is left alone, however long the session
+    /// after it takes, on a listener of either role.
+    #[tokio::test]
+    async fn a_link_with_a_run_outlives_the_deadline() {
+        for role in [PairingRole::Display, PairingRole::Type] {
+            let waiting = TestNode::bind().await;
+            let caller = TestNode::bind().await;
+            waiting
+                .node
+                .pairing_hub()
+                .shorten_first_run_deadline(SHORT_DEADLINE);
+            let kind = PairingTransportKind::Device;
+            let listener = waiting.node.pairing_listen(role, kind).unwrap();
+            let dialled = match role {
+                PairingRole::Display => caller.node.pairing_call(waiting.target(), kind).await,
+                PairingRole::Type => caller.node.pairing_approach(waiting.target(), kind).await,
+            }
+            .unwrap();
+            let accepted = listener.next_link().await.unwrap();
+            let (typing, displaying) = match role {
+                PairingRole::Display => (&dialled, &accepted),
+                PairingRole::Type => (&accepted, &dialled),
+            };
+            let typed = typing.open_run(b"hello".to_vec()).await.unwrap();
+            let shown = displaying.accept_run(WAIT_MS).await.unwrap().stream;
+            shown.send(b"share".to_vec()).await.unwrap();
+            typed.receive(WAIT_MS).await.unwrap();
+            typed.send(b"reply".to_vec()).await.unwrap();
+            shown.receive(WAIT_MS).await.unwrap();
+            shown.send(b"confirm".to_vec()).await.unwrap();
+            typed.receive(WAIT_MS).await.unwrap();
+
+            tokio::time::sleep(PAST_THE_DEADLINE).await;
+            assert!(!accepted.is_closed(), "{role:?}");
+            assert!(!dialled.is_closed(), "{role:?}");
+        }
     }
 
     #[tokio::test]
