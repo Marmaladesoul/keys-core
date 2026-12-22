@@ -29,6 +29,7 @@
 //! setting, a switch intent), the latest sequence wins.
 
 pub mod carried;
+pub mod friendship_link;
 pub mod index;
 pub mod intent;
 pub mod last_copy;
@@ -46,9 +47,11 @@ pub mod switch;
 use keys_pairing::DeviceSyncKeys;
 use keys_pairing::FleetKey;
 use keys_pairing::fleet_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
+use zeroize::Zeroizing;
 
 use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, StatementKind};
 pub use carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
+pub use friendship_link::FriendshipLink;
 pub use index::{
     FIRST_VAULT_EPOCH, Heads, IndexRefused, TakenPart, VaultToIndex, moved_off, plan_index,
     plan_take_part,
@@ -57,8 +60,8 @@ pub use intent::{DeviceSwitch, SwitchIntent};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
 pub use lost_or_stolen::{LostOrStolenPlan, NewAccount, plan_lost_or_stolen};
 pub use people::{
-    InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRetired,
-    ReceivedInvite,
+    InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRemoved,
+    PersonRetired, ReceivedInvite,
 };
 pub use read::{
     AccountAnchor, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting,
@@ -134,9 +137,10 @@ pub fn seal_record(
     {
         return Err(RecordError::Invalid.into());
     }
-    let payload = record.encode()?;
+    // A friendship's link carries its key in the clear until it is sealed.
+    let payload = Zeroizing::new(record.encode()?);
     let key = fleet_key.entry_key(&record.slot());
-    let statement = Statement::sign_within_limits(
+    let statement = Zeroizing::new(Statement::sign_within_limits(
         keys,
         StatementKind::Fleet(record.kind()),
         sequence,
@@ -145,7 +149,7 @@ pub fn seal_record(
             entry_key: &key,
         },
         &payload,
-    );
+    ));
     let value = fleet_key
         .seal(&[doc_id, &key], &statement)
         .map_err(|_| SealError::Random)?;

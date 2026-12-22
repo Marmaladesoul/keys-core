@@ -25,6 +25,8 @@
 //! - [`fleet`]: the account's fleet document, sealed under the fleet key:
 //!   the roster, tombstones, vault index, holdings and settings, and how a
 //!   reader reduces its entries to one view of the account.
+//! - [`friendship`]: the document two accounts share once their people have
+//!   verified each other, and what each tells the other there.
 
 // The adversarial hooks forge what a client must refuse; a release build
 // with them in is a mistake, never a configuration.
@@ -35,6 +37,7 @@ pub mod add_device;
 pub mod backup;
 pub mod enrolment;
 pub mod fleet;
+pub mod friendship;
 pub mod recovery_code;
 pub mod statement;
 mod ticket;

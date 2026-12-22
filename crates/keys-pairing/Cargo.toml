@@ -47,11 +47,11 @@ ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "r
 # `pkcs8/alloc` (its DER encoders assume both).
 slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 getrandom = { version = "0.2", features = ["std"] }
+# Constant-time comparison of friendship keys, and of codes in the tests.
+subtle = "2"
 thiserror = "2"
 zeroize = "1"
 
 [dev-dependencies]
-# Constant-time comparison of codes in the tests.
-subtle = "2"
 # An independent HKDF to check the backup key's own against.
 hkdf = "0.13"

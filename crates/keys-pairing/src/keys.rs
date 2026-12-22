@@ -153,6 +153,15 @@ pub enum SignedStatement {
     /// A disaster-recovery backup, by the device that wrote it: the file's
     /// header and a hash of its payload ([`crate::backup`]).
     Backup,
+    /// The end of a verified Person, and of the account's friendship with
+    /// them, which no pin of theirs outranks.
+    PersonRemoved,
+    /// The document the account shares with one of its People, and the key
+    /// to it.
+    FriendshipLink,
+    /// A record in a friendship's document, from one of its two accounts to
+    /// the other. Which record it is, is part of what the signature covers.
+    FriendshipRecord,
 }
 
 impl SignedStatement {
@@ -168,11 +177,14 @@ impl SignedStatement {
             Self::VaultCarriedMembers => b"keys account vault carried members",
             Self::AccountReplaced => b"keys account replaced",
             Self::Backup => b"keys account backup",
+            Self::PersonRemoved => b"keys account person removed",
+            Self::FriendshipLink => b"keys account friendship link",
+            Self::FriendshipRecord => b"keys account friendship record",
         }
     }
 
     /// The bytes signed for this statement over `fields`.
-    fn message(self, fields: &[&[u8]]) -> Vec<u8> {
+    fn message(self, fields: &[&[u8]]) -> Zeroizing<Vec<u8>> {
         labelled_message(self.label(), fields)
     }
 
@@ -267,12 +279,13 @@ impl DeviceStatement {
     }
 }
 
-/// `lv_cat(label, fields...)`: the bytes a statement's signature covers.
-fn labelled_message(label: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+/// `lv_cat(label, fields...)`: the bytes a statement's signature covers,
+/// wiped after, as a friendship link's hold a key.
+fn labelled_message(label: &[u8], fields: &[&[u8]]) -> Zeroizing<Vec<u8>> {
     let mut parts = Vec::with_capacity(fields.len() + 1);
     parts.push(label);
     parts.extend_from_slice(fields);
-    lv_cat(&parts)
+    Zeroizing::new(lv_cat(&parts))
 }
 
 /// Whether `key` is a usable Ed25519 public key: the canonical encoding of a
@@ -842,6 +855,9 @@ mod tests {
             SignedStatement::VaultCarriedMembers.label(),
             SignedStatement::AccountReplaced.label(),
             SignedStatement::Backup.label(),
+            SignedStatement::PersonRemoved.label(),
+            SignedStatement::FriendshipLink.label(),
+            SignedStatement::FriendshipRecord.label(),
             RecoveryStatement::AccountReplaced.label(),
             RecoveryStatement::BackupKey.label(),
         ];

@@ -422,6 +422,7 @@ dependencies = [
  "ml-dsa",
  "sha2",
  "slh-dsa",
+ "subtle",
  "thiserror",
  "zeroize",
 ]

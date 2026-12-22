@@ -9,19 +9,13 @@
 //! device's first unlock, like the device's sync keys: a locked device still
 //! reads the fleet document to know which authors its vault documents bind.
 //!
-//! **Entry keys.** A record's entry key is `HMAC-SHA-256(K, lv_cat(label,
-//! slot))`, where the slot is what the record is about. The same slot gives
-//! the same key on every device, so a device rewriting a record replaces it,
-//! and the key says nothing about the slot to anyone without `K`.
-//!
-//! **Sealing.** Each value gets a fresh 32-byte salt and a key of its own,
-//! `HMAC-SHA-256(K, lv_cat(label, salt))`, used once with AES-256-GCM under
-//! the all-zero nonce. With a key per value there is no nonce to repeat, and
-//! no limit on how many values one fleet key seals. The associated data is
-//! `lv_cat(label, version, bound...)`, where the caller binds the value to
-//! its place (the document id and entry key), so a sealed value moved
-//! anywhere else no longer opens. The byte form is `version ‖ salt ‖
-//! ciphertext ‖ tag`.
+//! **Entry keys.** A record's entry key is a MAC under the key of what the
+//! record is about, so a device rewriting a record replaces it, and the key
+//! says nothing about the record to anyone without the key. **Sealing.**
+//! Each value is sealed with AES-256-GCM under a key of its own, derived
+//! from a fresh salt, for one place (the document id and entry key), so a
+//! sealed value moved anywhere else no longer opens. Both are set out byte
+//! for byte in this crate's `doc_key` module.
 //!
 //! **Successor checks.** When an account's fleet document is replaced (a
 //! device removed), the account signs a check naming the new document and
@@ -30,47 +24,41 @@
 //! whether they are the ones the account signed for; whoever holds only the
 //! old fleet key learns neither from it.
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::PairingError;
 use crate::cpace::lv_cat;
+use crate::doc_key::{DOC_KEY_BYTES, DocKey, DocKeyLabels};
+pub use crate::doc_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 use crate::keys::{
-    STORED_HEADER_BYTES, STORED_KIND_FLEET, StoredKeysError, random_secret, stored_fields,
-    stored_form,
+    STORED_HEADER_BYTES, STORED_KIND_FLEET, StoredKeysError, stored_fields, stored_form,
 };
-use crate::secret::Secret;
 
 /// Length of the fleet key.
-pub const FLEET_KEY_BYTES: usize = 32;
+pub const FLEET_KEY_BYTES: usize = DOC_KEY_BYTES;
 /// Length of the fleet key's stored form: the header and the key.
 pub const FLEET_KEY_STORED_BYTES: usize = STORED_HEADER_BYTES + FLEET_KEY_BYTES;
-/// Length of an entry key the fleet key names.
-pub const ENTRY_KEY_BYTES: usize = 32;
-/// The version of the sealed form. There is one.
-const SEALED_VERSION: u8 = 1;
-/// Length of the salt each sealed value's key is derived from.
-const SALT_BYTES: usize = 32;
-/// Length of the AES-GCM tag.
-const TAG_BYTES: usize = 16;
-/// What sealing adds to a value: the version, the salt and the tag.
-pub const SEALED_OVERHEAD_BYTES: usize = 1 + SALT_BYTES + TAG_BYTES;
 
 pub(crate) const ENTRY_KEY_LABEL: &[u8] = b"keys fleet entry key";
 pub(crate) const VALUE_KEY_LABEL: &[u8] = b"keys fleet value key";
 pub(crate) const VALUE_AAD_LABEL: &[u8] = b"keys fleet value";
+const LABELS: DocKeyLabels = DocKeyLabels {
+    entry_key: ENTRY_KEY_LABEL,
+    value_key: VALUE_KEY_LABEL,
+    value: VALUE_AAD_LABEL,
+};
 pub(crate) const SUCCESSOR_CHECK_LABEL: &[u8] = b"keys fleet successor check";
 /// Length of a successor check.
 pub const SUCCESSOR_CHECK_BYTES: usize = 32;
 
-type HmacSha256 = Hmac<Sha256>;
-
 /// An account's fleet key. Wiped on drop.
-#[derive(Debug)]
-pub struct FleetKey(Secret<FLEET_KEY_BYTES>);
+pub struct FleetKey(DocKey);
+
+impl std::fmt::Debug for FleetKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FleetKey(<redacted>)")
+    }
+}
 
 impl FleetKey {
     /// A fresh fleet key.
@@ -78,8 +66,7 @@ impl FleetKey {
     /// # Errors
     /// [`PairingError::Random`] if the system random source fails.
     pub fn generate() -> Result<Self, PairingError> {
-        let key = random_secret()?;
-        Ok(Self(Secret::copy_of(&key)))
+        DocKey::generate(&LABELS).map(Self)
     }
 
     /// The stored form: a version, a kind and the key.
@@ -94,20 +81,20 @@ impl FleetKey {
     /// [`StoredKeysError`] if it isn't a fleet key's stored form.
     pub fn from_stored(stored: &[u8]) -> Result<Self, StoredKeysError> {
         let [key] = stored_fields(stored, STORED_KIND_FLEET)?;
-        Ok(Self(Secret::copy_of(key)))
+        Ok(Self::copy_of(key))
     }
 
     /// The entry key for `slot`.
     #[must_use]
     pub fn entry_key(&self, slot: &[u8]) -> [u8; ENTRY_KEY_BYTES] {
-        *self.mac(&lv_cat(&[ENTRY_KEY_LABEL, slot]))
+        self.0.entry_key(slot)
     }
 
     /// The check naming document `doc_id` as this key's: what the account
     /// signs when its fleet document moves to `doc_id` under this key.
     #[must_use]
     pub fn successor_check(&self, doc_id: &[u8]) -> [u8; SUCCESSOR_CHECK_BYTES] {
-        *self.mac(&lv_cat(&[SUCCESSOR_CHECK_LABEL, doc_id]))
+        *self.0.mac(&lv_cat(&[SUCCESSOR_CHECK_LABEL, doc_id]))
     }
 
     /// The key itself, for sealing it to a device.
@@ -118,7 +105,7 @@ impl FleetKey {
     /// The fleet key with these bytes, as opened from an envelope. The
     /// caller still owns, and must wipe, `bytes`.
     pub(crate) fn copy_of(bytes: &[u8; FLEET_KEY_BYTES]) -> Self {
-        Self(Secret::copy_of(bytes))
+        Self(DocKey::copy_of(bytes, &LABELS))
     }
 
     /// Seals `plaintext` for the place `bound` names.
@@ -129,23 +116,7 @@ impl FleetKey {
     /// # Panics
     /// If `plaintext` is longer than AES-GCM allows (64 GiB).
     pub fn seal(&self, bound: &[&[u8]], plaintext: &[u8]) -> Result<Vec<u8>, PairingError> {
-        let mut salt = [0u8; SALT_BYTES];
-        crate::random::fill(&mut salt).map_err(|_| PairingError::Random)?;
-        let ciphertext = self
-            .value_cipher(&salt)
-            .encrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: plaintext,
-                    aad: &value_aad(bound),
-                },
-            )
-            .expect("a fleet value is far below AES-GCM's length limit");
-        let mut out = Vec::with_capacity(1 + SALT_BYTES + ciphertext.len());
-        out.push(SEALED_VERSION);
-        out.extend_from_slice(&salt);
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
+        self.0.seal(bound, plaintext)
     }
 
     /// Opens a value sealed for the place `bound` names. `None` if it isn't
@@ -153,57 +124,20 @@ impl FleetKey {
     /// another place. The plaintext is wiped when the caller drops it.
     #[must_use]
     pub fn open(&self, bound: &[&[u8]], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        let (&[version], rest) = sealed.split_first_chunk::<1>()?;
-        if version != SEALED_VERSION {
-            return None;
-        }
-        let (salt, ciphertext) = rest.split_first_chunk::<SALT_BYTES>()?;
-        self.value_cipher(salt)
-            .decrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: ciphertext,
-                    aad: &value_aad(bound),
-                },
-            )
-            .ok()
-            .map(Zeroizing::new)
+        self.0.open(bound, sealed)
     }
-
-    fn mac(&self, message: &[u8]) -> Zeroizing<[u8; 32]> {
-        let mut mac =
-            HmacSha256::new_from_slice(self.0.as_bytes()).expect("HMAC accepts any key length");
-        mac.update(message);
-        let mut out = Zeroizing::new([0u8; 32]);
-        hmac::digest::FixedOutput::finalize_into(mac, (&mut *out).into());
-        out
-    }
-
-    /// The cipher for one value, keyed from its salt. Built, used and
-    /// dropped within one call.
-    fn value_cipher(&self, salt: &[u8; SALT_BYTES]) -> Aes256Gcm {
-        let key = self.mac(&lv_cat(&[VALUE_KEY_LABEL, salt]));
-        Aes256Gcm::new_from_slice(&*key).expect("a 32-byte key")
-    }
-}
-
-fn value_aad(bound: &[&[u8]]) -> Vec<u8> {
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(bound.len() + 2);
-    parts.push(VALUE_AAD_LABEL);
-    parts.push(&[SEALED_VERSION]);
-    parts.extend_from_slice(bound);
-    lv_cat(&parts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doc_key::SALT_BYTES;
     use crate::random::scripted;
 
     const PLACE: [&[u8]; 2] = [b"doc", b"entry"];
 
     fn key() -> FleetKey {
-        FleetKey(Secret::copy_of(&[0x4b; FLEET_KEY_BYTES]))
+        FleetKey::copy_of(&[0x4b; FLEET_KEY_BYTES])
     }
 
     #[test]
