@@ -26,9 +26,11 @@ kill_run() {
     rm -f "$WORK/$1.pid"
 }
 
+KEYFILE="$WORK/vault.keyfile"
+
 # vault <name>: a throwaway vault for device <name>.
 vault() {
-    "$KEYHOLE" create "$WORK/$1.kdbx" >/dev/null
+    "$KEYHOLE" create "$WORK/$1.kdbx" $(keyfile) >/dev/null
     echo "$WORK/$1.kdbx"
 }
 
@@ -41,7 +43,7 @@ room() {
 # ── 1. two fresh devices: the dialler makes the account after the code ─────
 ROOM="$(room room-1)"
 VA="$(vault a)"
-"$KEYHOLE" create-entry "$VA" "Made on A" >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made on A" >/dev/null
 cp "$VA" "$WORK/b.kdbx"
 serve b "$WORK/device-b" "$WORK/b.kdbx" --fresh Device-B --sheet "$ROOM" --join "$WORK/ticket-1"
 serve a "$WORK/device-a" "$VA" --fresh Device-A --sheet "$ROOM" --dials --create "$WORK/ticket-1"

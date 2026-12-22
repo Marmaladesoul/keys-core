@@ -17,12 +17,11 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use super::{Actor, Input, Reply, SealedFleetWrite, answer};
-use crate::foreign::{Called, Gate, Trait};
-use crate::host::{KeyError, VaultKeyProvider};
 use crate::ids::{DocId, VaultId};
 use crate::index::{
     IndexOutcome, IndexVault, IndexVaultError, IndexedVault, KeyfileKey, TakePart, TakenPart,
 };
+use crate::keyfile::KeyfileKeys;
 use crate::service::VerbError;
 use crate::succession::RemovalSet;
 use crate::transport::{Transport, TransportBinder};
@@ -585,38 +584,6 @@ fn indexed_as(read: &FleetRead, doc: DocId) -> Option<FleetVaultId> {
         .iter()
         .find(|v| v.doc_id == doc.0)
         .map(|v| v.vault_id)
-}
-
-/// Asks the key provider for vaults' keyfile keys, through the gate that
-/// bounds every call out of the core.
-pub(super) struct KeyfileKeys {
-    keys: Arc<dyn VaultKeyProvider>,
-    gate: Gate,
-    timeout: std::time::Duration,
-}
-
-impl KeyfileKeys {
-    /// `vault`'s keyfile key, or `None` if it opens without a keyfile.
-    pub(super) async fn of(&self, vault: &VaultId) -> Result<Option<KeyfileKey>, VerbError> {
-        let keys = Arc::clone(&self.keys);
-        let asked = vault.clone();
-        match self
-            .gate
-            .call_when_free(Some(vault), Trait::Keys, self.timeout, move || {
-                keys.keyfile_key(&asked)
-            })
-            .await
-        {
-            Called::Done(Ok(key)) => Ok(key),
-            Called::Done(Err(KeyError::NotFound | KeyError::Failed(_))) => {
-                Err(VerbError::KeyFactorsUnusable)
-            }
-            Called::Done(Err(KeyError::Locked))
-            | Called::TimedOut
-            | Called::Busy
-            | Called::Panicked => Err(VerbError::KeyUnavailable),
-        }
-    }
 }
 
 /// Writes `writes` in the order they were sealed.

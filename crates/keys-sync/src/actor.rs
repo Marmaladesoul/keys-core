@@ -50,6 +50,7 @@ use crate::foreign::{Called, Gate, Trait};
 use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
+use crate::keyfile::KeyfileKeys;
 use crate::redact;
 use crate::round::{
     self, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo,
@@ -3215,6 +3216,7 @@ impl<B: TransportBinder> Actor<B> {
             } => Self::spawn_pairing(
                 me,
                 timeout,
+                self.keyfile_keys(),
                 async move { transport.create_doc().await },
                 vault,
                 Arrival::Created,
@@ -3230,22 +3232,14 @@ impl<B: TransportBinder> Actor<B> {
             } => Self::spawn_pairing(
                 me,
                 timeout,
+                self.keyfile_keys(),
                 async move { transport.join_doc(ticket).await },
                 vault,
                 Arrival::Joined(joined_for),
                 pairing,
                 reply,
             ),
-            Request::Share { vault, reply } => match self.shareable_doc(&vault) {
-                Ok(doc) => {
-                    tokio::spawn(async move {
-                        let _ = reply.send(answer(timeout, transport.share_ticket(doc)).await);
-                    });
-                }
-                Err(refused) => {
-                    let _ = reply.send(Err(refused));
-                }
-            },
+            Request::Share { vault, reply } => self.share(transport, vault, reply),
             Request::Orphans { reply } => {
                 // A move's new document may not be named here yet: not while
                 // one is under way, nor before a complete read says none is.
@@ -3301,6 +3295,27 @@ impl<B: TransportBinder> Actor<B> {
                 reply,
             } => self.release(transport, vault, asked, reply),
         }
+    }
+
+    /// Answers with a ticket for the vault's document, once the vault is
+    /// known to open with a keyfile.
+    fn share(&self, transport: Arc<B::Transport>, vault: VaultId, reply: Reply<String>) {
+        let doc = match self.shareable_doc(&vault) {
+            Ok(doc) => doc,
+            Err(refused) => {
+                let _ = reply.send(Err(refused));
+                return;
+            }
+        };
+        let keyfiles = self.keyfile_keys();
+        let timeout = self.config.tunables.transport_call_timeout;
+        tokio::spawn(async move {
+            let ticket = match keyfiles.require_one(&vault).await {
+                Ok(()) => answer(timeout, transport.share_ticket(doc)).await,
+                Err(refused) => Err(refused),
+            };
+            let _ = reply.send(ticket);
+        });
     }
 
     /// Seals and writes a record of this device's to the fleet document, at
@@ -3697,6 +3712,7 @@ impl<B: TransportBinder> Actor<B> {
     fn spawn_pairing(
         me: mpsc::WeakUnboundedSender<Input<B::Transport>>,
         timeout: std::time::Duration,
+        keyfiles: KeyfileKeys,
         call: impl Future<Output = Result<DocId, TransportError>> + Send + 'static,
         vault: VaultId,
         arrival: Arrival,
@@ -3704,10 +3720,13 @@ impl<B: TransportBinder> Actor<B> {
         reply: Reply<DocId>,
     ) {
         tokio::spawn(async move {
-            let result = tokio::time::timeout(timeout, call)
-                .await
-                .unwrap_or(Err(TransportError::Failed))
-                .map_err(VerbError::Transport);
+            let result = match keyfiles.refuse_without_one(&vault).await {
+                Ok(()) => tokio::time::timeout(timeout, call)
+                    .await
+                    .unwrap_or(Err(TransportError::Failed))
+                    .map_err(VerbError::Transport),
+                Err(refused) => Err(refused),
+            };
             Self::send(
                 &me,
                 Input::Paired {

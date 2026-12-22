@@ -4,10 +4,11 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{Account, FakeNet, Peer, SETTLE, until, vault, wanted};
+use common::index::KEYFILE_KEY;
+use common::{Account, FakeNet, Peer, SETTLE, pair, syncing, tunables, until, vault, wanted};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{VaultHead, sign_vault_head};
 use keys_sync::state_file::{
@@ -15,8 +16,9 @@ use keys_sync::state_file::{
     load, store,
 };
 use keys_sync::{
-    ContentHash, MergeStatus, NodePhase, NodeProblem, Phase, PublishStatus, Removal, SyncHint,
-    Tunables, VaultSyncWanted, VerbError, WaitReason,
+    ContentHash, KeyError, MergeStatus, NodePhase, NodeProblem, Phase, PublishStatus, Removal,
+    SyncHint, SyncProblem, Tunables, VaultId, VaultSyncStatus, VaultSyncWanted, VerbError,
+    WaitReason,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -681,4 +683,148 @@ async fn at_the_cap_a_vouch_before_any_list_takes_no_record() {
     };
     assert_eq!(after.vaults.len(), MAX_VAULTS);
     assert!(!after.vaults.contains_key(&stranger));
+}
+
+/// A vault that opens with its password alone is given no document, joined
+/// to none and shared with no one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_without_a_keyfile_gets_no_document_and_no_ticket() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let shared = vault("shared");
+    syncing(&p, &shared, None).await;
+    let ticket = p.a.service.share_ticket(shared.clone()).await;
+    let ticket = ticket.expect("a vault with a keyfile is shared");
+    let docs_made = net.docs_made();
+
+    p.a.keys.set_keyfile_key(None);
+    p.b.keys.set_keyfile_key(None);
+    let v = vault("v");
+    assert_eq!(
+        p.a.service.create_doc(v.clone()).await,
+        Err(VerbError::KeyfileRequired)
+    );
+    assert_eq!(
+        p.b.service.join(v.clone(), ticket).await,
+        Err(VerbError::KeyfileRequired)
+    );
+    assert_eq!(
+        p.a.service.share_ticket(shared).await,
+        Err(VerbError::KeyfileRequired)
+    );
+    assert_eq!(net.docs_made(), docs_made);
+    assert_eq!(p.a.service.doc_of(v.clone()).await, Ok(None));
+
+    // The refusal ends the pairing: with a keyfile, asking again works.
+    p.a.keys.set_keyfile_key(Some(KEYFILE_KEY));
+    p.a.service.create_doc(v).await.expect("create");
+}
+
+/// A synced vault that loses its keyfile publishes nothing more until it
+/// has one again, and still merges what reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_that_lost_its_keyfile_publishes_nothing_until_it_has_one() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    let engine_a = p.a.unlock(&v).await;
+    let engine_b = p.b.unlock(&v).await;
+
+    p.a.keys.set_keyfile_key(None);
+    engine_a.save(b"password alone");
+    until("the vault to need a keyfile", || {
+        p.a.status(&v).publish == PublishStatus::KeyfileRequired
+    })
+    .await;
+    engine_b.save(b"from b");
+    p.b.offers(doc, b"from b").await;
+    until("a to merge b's copy", || {
+        p.a.files.get(&v).as_deref() == Some(&b"from b"[..])
+    })
+    .await;
+    engine_a.save(b"password alone, again");
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(p.a.status(&v).publish, PublishStatus::KeyfileRequired);
+    for unpublished in [&b"password alone"[..], b"password alone, again"] {
+        assert!(
+            !net.hashes_by(doc, p.da.author)
+                .contains(&ContentHash::of(unpublished))
+        );
+    }
+
+    p.a.keys.set_keyfile_key(Some(KEYFILE_KEY));
+    engine_a.save(b"keyed again");
+    p.a.offers(doc, b"keyed again").await;
+}
+
+/// A publish that finds the vault's keyfile doesn't hide that a merge can't
+/// have the vault's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_leaves_a_merges_missing_key_reported() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    let engine_a = p.a.unlock(&v).await;
+    let engine_b = p.b.unlock(&v).await;
+    let missing =
+        |status: &VaultSyncStatus| status.problems.contains(&SyncProblem::VaultKeyUnavailable);
+
+    *p.a.keys.vault_key_refused.lock().expect("lock") = Some(KeyError::NotFound);
+    engine_b.save(b"from b");
+    until("a to miss the vault's key", || missing(&p.a.status(&v))).await;
+
+    let hidden = Arc::new(AtomicBool::new(false));
+    p.a.observer.on_change({
+        let (service, v, hidden) = (Arc::clone(&p.a.service), v.clone(), Arc::clone(&hidden));
+        move || {
+            if !missing(&service.status(&v)) {
+                hidden.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    engine_a.save(b"from a");
+    p.a.offers(doc, b"from a").await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(!hidden.load(Ordering::SeqCst));
+    assert!(missing(&p.a.status(&v)));
+}
+
+/// While the key provider can't say whether the vault has a keyfile,
+/// nothing is published, the publish stays owed and no ticket is given; it
+/// goes once it can. A document can be made meanwhile, with nothing in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_waits_until_the_keyfile_can_be_told() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    let engine_a = p.a.unlock(&v).await;
+
+    let refuse = |vault: &VaultId, refused| {
+        p.a.keys
+            .keyfile_refused
+            .lock()
+            .expect("lock")
+            .insert(vault.clone(), refused)
+    };
+    for (refused, error) in [
+        (KeyError::Locked, VerbError::KeyUnavailable),
+        (KeyError::NotFound, VerbError::KeyFactorsUnusable),
+    ] {
+        refuse(&v, refused);
+        assert_eq!(p.a.service.share_ticket(v.clone()).await, Err(error));
+        engine_a.save(b"while it can't be told");
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(p.a.status(&v).publish, PublishStatus::Owed);
+        assert!(!net.offers(doc, p.da.author, b"while it can't be told"));
+    }
+    let w = vault("w");
+    refuse(&w, KeyError::Locked);
+    p.a.service.create_doc(w).await.expect("create");
+    p.a.keys.keyfile_refused.lock().expect("lock").clear();
+    p.a.service.hint(SyncHint::ScreenUnlocked);
+    p.a.offers(doc, b"while it can't be told").await;
+    until("no problem left", || p.a.status(&v).problems.is_empty()).await;
 }

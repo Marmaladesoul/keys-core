@@ -6,7 +6,7 @@ mod common;
 
 use common::index::{
     KEYFILE_KEY, index_alone, index_named, index_request, indexed, naming, once_read,
-    take_part_request, taken, with_keyfile,
+    take_part_request, taken,
 };
 use common::{
     FakeNet, SETTLE, also_syncing, config, pair, syncing, tunables, until, vault, wanted,
@@ -24,7 +24,6 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
-    with_keyfile(&p);
 
     // Nothing is written until a's list names the vault by the id the
     // first ask gives; the second writes under it.
@@ -149,8 +148,7 @@ async fn indexing_is_refused_where_it_would_mislead() {
     .await;
 
     // Named instead by the id this device hands out, a vault that opens
-    // without a keyfile isn't indexed, but isn't stopped either: it
-    // publishes as it did unnamed.
+    // without a keyfile isn't indexed under it.
     p.a.service
         .set_desired(vec![wanted(&v, Some(doc))])
         .await
@@ -161,15 +159,17 @@ async fn indexing_is_refused_where_it_would_mislead() {
         panic!("an id to name");
     };
     naming(&p.a, &v, doc, fleet_vault).await;
+    p.a.keys.set_keyfile_key(None);
     assert_eq!(
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await,
         Err(IndexVaultError::Verb(VerbError::KeyfileRequired))
     );
+    // With its keyfile back it publishes, named and not indexed yet.
+    p.a.keys.set_keyfile_key(Some(KEYFILE_KEY));
     let engine_a = p.a.unlock(&v).await;
     engine_a.save(b"named, not indexed");
     p.a.offers(doc, b"named, not indexed").await;
     assert_ne!(p.a.status(&v).publish, PublishStatus::NotIndexed);
-    with_keyfile(&p);
     // A key store that can't give the keyfile now is asked again; one with
     // no key for the vault needs the user.
     for (refused, error) in [
@@ -221,7 +221,6 @@ async fn a_document_another_device_indexed_first_gives_its_id_to_name() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
-    with_keyfile(&p);
     let Ok(IndexOutcome::ToName(fleet_vault)) =
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
     else {
@@ -309,7 +308,6 @@ async fn an_id_handed_out_is_kept_until_the_vault_is_indexed_under_it() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
-    with_keyfile(&p);
     let Ok(IndexOutcome::ToName(given)) =
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
     else {
@@ -342,7 +340,6 @@ async fn taking_part_skips_a_vault_the_account_doesnt_index() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     syncing(&p, &v, None).await;
-    with_keyfile(&p);
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(taken(vec![]))
@@ -362,7 +359,6 @@ async fn a_vault_being_let_go_keeps_its_released_holding() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
-    with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
     until("b to read the vault indexed", || {
         indexed(&p.b, fleet_vault).is_some()
@@ -431,7 +427,6 @@ async fn a_vault_named_by_its_id_is_found_by_it_beside_another_on_its_document()
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
-    with_keyfile(&p);
     // a names the vault by the id it hands out: the index keeps that id.
     let Ok(IndexOutcome::ToName(named)) =
         once_read(|| p.a.service.index_vault(index_request(&p, &v))).await
@@ -480,7 +475,7 @@ async fn taking_part_lists_an_indexed_vault_that_opens_without_a_keyfile_here() 
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
     // Only a's key provider gives the vault a keyfile.
-    *p.a.keys.keyfile_key.lock().expect("lock") = Some(KEYFILE_KEY);
+    p.b.keys.set_keyfile_key(None);
     let fleet_vault = index_alone(&p, &v, doc).await;
     until("b to read the vault indexed", || {
         indexed(&p.b, fleet_vault).is_some()
@@ -509,7 +504,6 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
     let (v, w) = (vault("v"), vault("w"));
     let v_doc = syncing(&p, &v, None).await;
     let w_doc = also_syncing(&p, &w, &[wanted(&v, Some(v_doc))]).await;
-    with_keyfile(&p);
     let v_id = index_named(
         &p,
         &v,
@@ -608,7 +602,6 @@ async fn a_vault_renamed_while_its_ticket_is_fetched_is_left_alone() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
-    with_keyfile(&p);
     let own_take_part = || TakePart {
         vault_key: p.da.vault_key(),
     };

@@ -31,8 +31,9 @@ mkdir -m 700 "$ROOM_B" "$ROOM_C"
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
 VC="$WORK/c.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made before sync" >/dev/null
 cp "$VA" "$VB"
 cp "$VA" "$VC"
 
@@ -85,7 +86,7 @@ done
 echo "ok: A removed C, B followed, both named the move"
 
 # ── restart on the new document: A edits while both are down ────────────────
-"$KEYHOLE" create-entry "$VA" "Added on A after the removal" >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Added on A after the removal" >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 for who in a b; do

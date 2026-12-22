@@ -28,6 +28,7 @@ PUBLIC_JOINS="${KEYHOLE_PUBLIC_PAIRING_JOINS:-10}"
 JOIN_WAIT_SECS=120
 POLL_SECS=0.2
 REPORT="$WORK/report"
+KEYFILE="$WORK/vault.keyfile"
 : >"$REPORT"
 
 # alive <name>: whether <name>'s run is still going.
@@ -65,7 +66,7 @@ join() {
     local network="$1" n="$2" t="t-$1-$2" d="d-$1-$2"
     local room="$WORK/room-$network-$n"
     mkdir -m 700 "$room"
-    "$KEYHOLE" create "$WORK/$t.kdbx" >/dev/null
+    "$KEYHOLE" create "$WORK/$t.kdbx" $(keyfile) >/dev/null
     cp "$WORK/$t.kdbx" "$WORK/$d.kdbx"
     local public=0
     [ "$network" = public ] && public=1

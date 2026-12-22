@@ -29,8 +29,9 @@ NO_PUBLISH_WINDOW_SECS=5
 pair_devices
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made before sync" >/dev/null
 cp "$VA" "$VB"
 
 # ── first run: A creates with its vault locked, B joins ───────────────────
@@ -48,7 +49,7 @@ echo "ok: created and joined, nothing published"
 
 # ── A's state is lost: the document stays, its proof goes ───────────────────
 rm -rf "$A/sync-state"
-"$KEYHOLE" create-entry "$VA" "Added on A" >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Added on A" >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 await_met a b
@@ -79,7 +80,7 @@ on_disk "$VB" "Added on A"
 echo "ok: once A established the document, its edit reached B's file"
 
 # ── a later run keeps syncing with no flag ──────────────────────────────────
-"$KEYHOLE" create-entry "$VA" "Added on A again" >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Added on A again" >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 await a "^activity: Published( |$)"

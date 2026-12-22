@@ -476,9 +476,9 @@ enum Command {
         against: Option<PathBuf>,
     },
     /// Change a vault file's KDF settings in place, as another client
-    /// would: re-key it under the same password with the overridden
-    /// parameters (or exactly `--kdf`'s). Not a client capability of Keys,
-    /// so it bypasses the seam (password-only vaults).
+    /// would: re-key it under the same password (and `--keyfile`) with the
+    /// overridden parameters (or exactly `--kdf`'s). Not a client
+    /// capability of Keys, so it bypasses the seam.
     SetKdf {
         /// Path to the .kdbx vault to change.
         vault: PathBuf,
@@ -523,7 +523,7 @@ enum Command {
     /// re-encodes it, protected values in the clear: the whole-payload
     /// view a fidelity check diffs, including elements no client types
     /// (which keepass-core keeps verbatim). Not a client capability, so it
-    /// bypasses the seam (throwaway vaults only, password-only).
+    /// bypasses the seam (throwaway vaults only).
     DumpXml {
         /// Path to the .kdbx vault.
         vault: PathBuf,
@@ -2445,7 +2445,9 @@ async fn main() -> Result<()> {
             against,
         } => kdf::print(&vault, recorded, against.as_deref())?,
         Command::Envelope { vault } => kdf::envelope(&vault)?,
-        Command::DumpXml { vault, pool } => kdf::dump_xml(&vault, &password, pool)?,
+        Command::DumpXml { vault, pool } => {
+            kdf::dump_xml(&vault, &password, keyfile.as_deref(), pool)?;
+        }
         Command::Rewrap {
             vault,
             template,
@@ -2464,6 +2466,7 @@ async fn main() -> Result<()> {
         } => kdf::set_kdf(
             &vault,
             &password,
+            keyfile.as_deref(),
             kdf.as_deref(),
             argon2_memory_mib,
             argon2_iterations,

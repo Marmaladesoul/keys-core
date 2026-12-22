@@ -29,8 +29,9 @@ ROOM_B="$WORK/room-b"
 mkdir -m 700 "$ROOM_B"
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made before sync" >/dev/null
 cp "$VA" "$VB"
 
 REMOVED="^serve: removed from the account successor_epoch=1$"

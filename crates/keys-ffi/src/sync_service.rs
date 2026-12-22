@@ -82,7 +82,9 @@ pub enum SyncVaultKeyError {
 }
 
 /// Where the core gets a vault's key factors, to merge a peer's copy into
-/// an unlocked vault.
+/// an unlocked vault and to tell whether the vault has a keyfile: only a
+/// vault with one is synced. Take a keyfile away only by answering without
+/// it from before the vault's file is saved without it.
 #[uniffi::export(with_foreign)]
 pub trait SyncVaultKeys: Send + Sync {
     /// The key factors of the vault with id `vault_id`.
@@ -295,6 +297,12 @@ pub enum SyncPublishStatus {
     /// itself: a read that indexes the id again lifts it, so a read of a fleet document that hasn't all
     /// arrived yet (just after naming a move, say) can show it for a while.
     NotIndexed,
+    /// The vault opens without a keyfile, so its newest file isn't
+    /// published (a synced copy would rest on the password alone). The core
+    /// goes on merging the copies that open. A vault whose newest file was
+    /// published before reports `Current` until its next save. Give the
+    /// vault a keyfile: the save that does so publishes.
+    KeyfileRequired,
 }
 
 /// A peer's copy whose KDF settings wait for the user to adopt or decline.
@@ -529,7 +537,7 @@ pub enum SyncVerbError {
     #[error("the vault's key factors can't be used")]
     KeyFactorsUnusable,
     /// The vault opens without a keyfile, and only a vault with one is
-    /// indexed: add a keyfile to the vault first.
+    /// synced: add a keyfile to the vault first.
     #[error("the vault has no keyfile")]
     KeyfileRequired,
     #[error("the vault isn't syncing")]
@@ -1397,6 +1405,7 @@ impl From<ks::PublishStatus> for SyncPublishStatus {
             ks::PublishStatus::MovedOn => Self::MovedOn,
             ks::PublishStatus::AwaitingFleetRead => Self::AwaitingFleetRead,
             ks::PublishStatus::NotIndexed => Self::NotIndexed,
+            ks::PublishStatus::KeyfileRequired => Self::KeyfileRequired,
         }
     }
 }

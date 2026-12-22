@@ -9,7 +9,6 @@ use std::sync::atomic::Ordering;
 
 use common::index::{
     KEYFILE_KEY, index_alone, index_named, indexed, naming, once_read, take_part_request, taken,
-    with_keyfile,
 };
 use common::rekey::{MoveProof, NEW_EPOCH, NEW_KEYFILE_KEY, rekey_by};
 use common::{
@@ -63,7 +62,6 @@ fn refused_once_made(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
 /// on both, and taken part in by b.
 async fn indexed_on_both(p: &Pair, v: &VaultId) -> (DocId, FleetVaultId) {
     let doc = syncing(p, v, None).await;
-    with_keyfile(p);
     let fleet_vault = index_alone(p, v, doc).await;
     naming(&p.b, v, doc, fleet_vault).await;
     // Each acts on its own read next, and a's may trail its own write.
@@ -830,7 +828,6 @@ async fn a_handed_out_vault_on_a_document_a_rekey_moved_off_is_given_the_moved_i
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing(&p, &v, None).await;
-    with_keyfile(&p);
     let index = || {
         p.b.service.index_vault(IndexVault {
             vault: v.clone(),

@@ -30,21 +30,22 @@ source "$(dirname "$0")/sync-common.inc"
 pair_devices
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made before sync" >/dev/null
 cp "$VA" "$VB"
 
 # kdf_of <vault>: the settings the vault's file demands, read by a fresh
 # process from its header.
 kdf_of() {
     rm -rf "$1.mirror"
-    "$KEYHOLE" kdf "$1" | cut -f1
+    "$KEYHOLE" kdf "$1" $(keyfile) | cut -f1
 }
 
 # a_sets <set-kdf flags...>: A changes its file's KDF settings while down,
 # and its mirror is rebuilt from the file at its next run.
 a_sets() {
-    "$KEYHOLE" set-kdf "$VA" "$@" >/dev/null
+    "$KEYHOLE" set-kdf "$VA" $(keyfile) "$@" >/dev/null
     rm -rf "$VA.mirror"
 }
 
@@ -127,8 +128,8 @@ echo "ok: settings AutoFill can't open wait for the user"
 
 # ── stronger, but the copy doesn't open: one try, then the user ─────────────
 NEW_PW="keyhole-sync-lifecycle-other-pw"
-KEYHOLE_NEW_PASSWORD="$NEW_PW" "$KEYHOLE" rekey "$VA" >/dev/null
-KEYHOLE_PASSWORD="$NEW_PW" "$KEYHOLE" set-kdf "$VA" --argon2-memory-mib 64 --argon2-iterations 4 \
+KEYHOLE_NEW_PASSWORD="$NEW_PW" "$KEYHOLE" rekey "$VA" $(keyfile) --new-keyfile "$KEYFILE" >/dev/null
+KEYHOLE_PASSWORD="$NEW_PW" "$KEYHOLE" set-kdf "$VA" $(keyfile) --argon2-memory-mib 64 --argon2-iterations 4 \
     >/dev/null
 rm -rf "$VA.mirror"
 KEYHOLE_PASSWORD="$NEW_PW" serve a "$A" "$VA"

@@ -76,7 +76,7 @@ The crown jewels are **vault contents**: usernames, passwords, notes, attachment
 
 Vault contents rest on the first of three layers. The other two protect the keys and the channel around it:
 
-1. **KDBX.** A vault travels and rests only as KDBX (KeePass) ciphertext, through `keepass-core`. A vault indexed in an account must have a keyfile: `keys-sync` refuses to index one without. The keyfile's key goes into the standard KDBX composite key beside the master password, so with a random keyfile (every re-key mints one) a copy of the ciphertext can't be attacked by guessing the password. A keyfile the user picked is only as strong as that file until the vault's first re-key. A vault synced without being indexed may open with its password alone, and then rests on that password alone.
+1. **KDBX.** A vault travels and rests only as KDBX (KeePass) ciphertext, through `keepass-core`. Only a vault with a keyfile syncs: `keys-sync` publishes, shares and indexes none that the client says opens without one. The keyfile's key goes into the standard KDBX composite key beside the master password, so with a random keyfile (every re-key mints one) a copy of the ciphertext can't be attacked by guessing the password. A keyfile the user picked is only as strong as that file until the vault's first re-key. The core takes the client's word that the vault's file uses its keyfile, and a copy an earlier version published without one stays until a newer copy replaces it (section 5 of `KNOWN-SECURITY-LIMITATIONS.md`).
 2. **Sealing to member devices.** A vault's keyfile reaches each device the user made a member of that vault, sealed to that device's own key: HPKE (RFC 9180) base mode with the X-Wing KEM (X25519 + ML-KEM-768), HKDF-SHA256 and AES-256-GCM, bound to the vault, its epoch and document, the sealer and the recipient. The account signs a commitment to each epoch's keyfile, and a device takes only a keyfile that matches it.
 3. **The transport.** Every connection is QUIC with TLS 1.3, authenticated to each end's endpoint key. Nothing secret relies on this layer alone: what it carries is already KDBX ciphertext, sealed values, or the inside of a pairing session with keys of its own.
 
@@ -88,7 +88,7 @@ The account's own **fleet document** (its devices, its vaults, each vault's seal
 
 Anyone who can see or change the traffic or the documents but holds none of an enrolled device's keys: an on-path observer, the relay or discovery operator, anyone who learns a document's id or obtains its write ticket, anyone who copies a device's sync store without its platform secure storage (from a backup, say, or another user account on the machine), and anyone who steals a vault file.
 
-**They can't read** the contents of a vault that has a random keyfile (point 1 above covers the others), its keyfile, master passwords, or anything in the fleet document.
+**They can't read** the contents of a vault that has a random keyfile (point 1 above covers the exceptions), its keyfile, master passwords, or anything in the fleet document.
 
 **They can't forge.** A device's statements are signed, the list of devices comes from enrolments the account identity key signed, and a keyfile counts only under the account's commitment. So they can't add a device, write as one, swap a contact's pinned key or plant a keyfile.
 
