@@ -684,3 +684,37 @@ async fn a_first_copy_tries_a_bounded_number_of_copies_one_call_at_a_time_moving
     let first = take(all_but_c).await.expect("a first copy");
     assert_eq!(Some(first.copy), net.copy_of(doc, p.da.author));
 }
+
+/// Another account's copy is tried after every one of the account's own,
+/// whatever sequence its device picked.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_copy_starts_from_an_own_devices_before_another_accounts() {
+    let net = FakeNet::default();
+    let (p, v, doc) = b_with_no_copy(&net, tunables(), Heads::Accepted).await;
+    let them = common::Account::new();
+    let theirs = them.device();
+    // A device two accounts list is due once.
+    let listings = [
+        them.listing(&[&theirs]),
+        common::Account::new().listing(&[&theirs]),
+    ];
+    p.b.service
+        .set_other_accounts_for_testing(v.clone(), common::others(listings));
+    net.publish_as(&theirs, doc, u64::MAX - 1, b"theirs");
+    until("their copy to be due too", || {
+        p.b.status(&v).merge == MergeStatus::PendingUnlock { heads: 3 }
+    })
+    .await;
+    let take = |opens| p.b.service.first_copy(v.clone(), opener(opens));
+    let first = take(|_| CopyOpens::Opens).await.expect("a first copy");
+    assert_eq!(first.copy, C_COPY);
+    // Theirs is still there to start from where no own one opens.
+    let first = take(|copy| match copy {
+        b"theirs" => CopyOpens::Opens,
+        _ => CopyOpens::KeyRefused,
+    })
+    .await
+    .expect("a first copy");
+    assert_eq!(first.copy, b"theirs");
+}

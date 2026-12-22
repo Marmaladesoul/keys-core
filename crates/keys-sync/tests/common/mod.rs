@@ -23,7 +23,10 @@ use ed25519_dalek::SigningKey;
 
 use keys_account::fleet::{FleetRecord, MovedFrom, VaultEpoch};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_KEY};
-use keys_account::{DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, sign_vault_head};
+use keys_account::{
+    AccountIdentity, DeviceEnrolment, EnrolmentRequest, OtherAccounts, Roster, VaultHead,
+    sign_vault_head,
+};
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{
     AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey, RecoverySecret,
@@ -63,6 +66,7 @@ pub fn tunables() -> Tunables {
         network_debounce: Duration::from_millis(10),
         derive_burst: 3,
         derive_refill: Duration::from_secs(600),
+        others_turn_free: Duration::from_secs(1),
         rounds_failing_after: Duration::from_millis(50),
         fleet_read_deadline: Duration::from_secs(1),
         fleet_read_interval: Duration::from_millis(20),
@@ -168,16 +172,20 @@ impl Account {
     }
 
     pub fn device(&self) -> Arc<Device> {
+        self.device_writing_under(AuthorId(usable_key()))
+    }
+
+    /// A device claiming the author id `author`, whoever writes under it.
+    pub fn device_writing_under(&self, author: AuthorId) -> Arc<Device> {
         let keys = DeviceKeys::generate().expect("rng");
-        let author = usable_key();
         let enrolment = DeviceEnrolment::sign(
             &self.keys,
-            &EnrolmentRequest::sign(&keys, usable_key(), author),
+            &EnrolmentRequest::sign(&keys, usable_key(), author.0),
         )
         .expect("enrols");
         Arc::new(Device {
             keys,
-            author: AuthorId(author),
+            author,
             enrolment,
         })
     }
@@ -218,16 +226,52 @@ impl Account {
     }
 
     pub fn roster(&self, devices: &[&Arc<Device>]) -> Roster {
-        let forms: Vec<[u8; keys_account::enrolment::ENROLMENT_BYTES]> =
-            devices.iter().map(|d| d.enrolment.to_bytes()).collect();
+        self.roster_of(devices.iter().map(|d| d.enrolment.clone()))
+    }
+
+    /// The account as one of the others that write a vault, listing
+    /// `devices`: its own, or someone else's just as they enrolled
+    /// themselves, which is the most it can say of them.
+    pub fn listing(&self, devices: &[&Arc<Device>]) -> (AccountIdentity, Roster) {
+        let roster =
+            self.roster_of(devices.iter().map(|d| {
+                DeviceEnrolment::sign(&self.keys, &d.enrolment.request()).expect("enrols")
+            }));
+        (self.identity(), roster)
+    }
+
+    fn roster_of(&self, enrolments: impl Iterator<Item = DeviceEnrolment>) -> Roster {
+        let forms: Vec<_> = enrolments.map(|enrolment| enrolment.to_bytes()).collect();
         Roster::open(
-            &self.keys.public_keys().identity,
+            &self.identity(),
             forms
                 .iter()
                 .map(<[u8; keys_account::enrolment::ENROLMENT_BYTES]>::as_slice),
         )
         .expect("roster")
     }
+}
+
+/// Two accounts, the first of which comes first where accounts are taken in
+/// turn: that one is the hostile one in a test of what it can do to the
+/// other. Which of two comes first is chance.
+pub fn hostile_then_honest() -> (Account, Account) {
+    let (one, two) = (Account::new(), Account::new());
+    if one.identity() < two.identity() {
+        (one, two)
+    } else {
+        (two, one)
+    }
+}
+
+/// The other accounts that write a vault, from what each lists
+/// ([`Account::listing`]).
+pub fn others<const N: usize>(listings: [(AccountIdentity, Roster); N]) -> OtherAccounts {
+    let mut accounts = OtherAccounts::default();
+    for (account, roster) in listings {
+        accounts.insert(account, roster).expect("few enough");
+    }
+    accounts
 }
 
 // ---- the network --------------------------------------------------------

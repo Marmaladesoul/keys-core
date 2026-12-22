@@ -1022,6 +1022,7 @@ GUI) instead of one — short-term effort bought for compounding payoff.
   `is_recycled` but doesn't appear to move the entry out of the bin group
   — worth a look when `restore` is wired.
 - **Done (2026-12-21, an old version is named by identity, not position):** `history` returns an `id` for each version, and `delete_history_version`, `restore_history_version`, `reveal_history_field` and `history_attachment_bytes` take it; the calls that took a position are gone. `history --ids` prints them, and `delete-history` / `restore-history` take one. Scenario: [history-version-survives-merge.sh](scenarios/history-version-survives-merge.sh). See Findings.
+- **Done (2026-12-22, a vault two accounts write):** the sync core reads a vault's copies from the devices of other accounts that write it, kept apart from the account's own: each account is held to its own list and limited as one (a budget of merges, a turn in each round, one waiting KDF question), its KDF settings always wait for the user, and a head is taken only from the device that signed it. Nothing in a client names another account yet, so `sync-serve --also-reads <device dir>` does it through a hook only test drivers have. Scenario: [sync-lifecycle-two-accounts.sh](scenarios/sync-lifecycle-two-accounts.sh). The bounds against a hostile account's list are `keys-sync`'s own tests.
 
 ## Findings (surfaced by keyhole)
 
