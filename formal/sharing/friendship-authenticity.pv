@@ -1,0 +1,25 @@
+(* One: a friend follows only a replacement the account it pinned made for
+   that friendship, for it, leaving that document at that epoch. Two: and an
+   account can't pass off another's replacement as its own, so a friend is
+   never led into a document it shares with somebody else, unless that
+   document's other side was the attacker's and could tell it. Three: a
+   device is taken for an account's only if that account enrolled it, with
+   that relay key, and lists it for that friendship. Four: a re-key is run
+   only on a request the recipient made, for that share and epoch. Five: a
+   device is only ever seen with its own relay key, even by the word of an
+   account whose keys the attacker holds. *)
+
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  event(FriendFollowed(b, a, f, left, n, cap, key)) ==> event(FriendReplaced(a, b, f, left, n, cap, key)) || event(Compromised(a)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring,
+      a1: spkey, b1: spkey, f1: bitstring, left1: bitstring, n1: bitstring, cap1: bitstring;
+  event(FriendFollowed(b, a, f, left, n, cap, key)) && event(FriendReplaced(a1, b1, f1, left1, n1, cap1, key)) ==>
+    event(FriendReplaced(a, b, f, left, n, cap, key)) || event(Compromised(b1)).
+query a: spkey, b: spkey, f: bitstring, d: spkey, relay: kempk;
+  event(SawDevice(b, a, f, d, relay)) ==> (event(Listed(a, f, d)) && event(Enrolled(a, d, relay))) || event(Compromised(a)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, e: bitstring;
+  event(RekeyHeeded(o, r, f, s, e)) ==> event(RekeyAsked(r, o, f, s, e)) || event(Compromised(r)).
+query a: spkey, b: spkey, f: bitstring, d: spkey, relay: kempk, a1: spkey, relay1: kempk;
+  event(SawDevice(b, a, f, d, relay)) && event(Enrolled(a1, d, relay1)) ==> relay = relay1.
+
+process ClassicalIntact | FriendWorld

@@ -1,0 +1,36 @@
+(* A changed identity, against a thief that holds the old one and attackers a
+   friend also knows. One: a friend takes a new identity for that account
+   only if the account made it, with that encryption key. Two: nobody else
+   the friend knows can take that new identity as theirs. Three: after that
+   the friend follows the friendship document only where the new identity
+   leads. Four to seven: what the account and the friend then seal to each
+   other, a friendship document's key and ticket, stays secret, but
+   for what the account seals to a friend whose keys the attacker holds.
+   Eight and nine: three and seven again, for whatever identity the friend
+   took as the account's, made by the account or not. The last
+   two must be false: a friend does take a change, and does follow the new
+   identity. *)
+
+query b: spkey, id: spkey, enc: kempk; event(TookChange(b, spk(oldIdentity), id, enc)) ==> event(Changed(id, enc)).
+query b: spkey, x: spkey, id: spkey, enc: kempk, enc1: kempk;
+  event(TookChange(b, x, id, enc)) && event(Changed(id, enc1)) ==> x = spk(oldIdentity) && enc = enc1.
+query b: spkey, id: spkey, enc: kempk, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  event(FriendFollowed(b, id, f, left, n, cap, key)) && event(Changed(id, enc)) ==> event(FriendReplaced(id, b, f, left, n, cap, key)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring, enc: kempk;
+  attacker(key) && event(FriendReplaced(a, b, f, left, n, cap, key)) && event(Changed(a, enc)) ==> event(Compromised(b)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring, enc: kempk;
+  attacker(cap) && event(FriendReplaced(a, b, f, left, n, cap, key)) && event(Changed(a, enc)) ==> event(Compromised(b)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring, enc: kempk;
+  attacker(key) && event(FriendReplaced(a, b, f, left, n, cap, key)) && event(Changed(b, enc)) ==> false.
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring, enc: kempk;
+  attacker(cap) && event(FriendReplaced(a, b, f, left, n, cap, key)) && event(Changed(b, enc)) ==> false.
+query b: spkey, id: spkey, enc: kempk, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  event(FriendFollowed(b, id, f, left, n, cap, key)) && event(TookChange(b, spk(oldIdentity), id, enc)) ==>
+    event(FriendReplaced(id, b, f, left, n, cap, key)).
+query b: spkey, id: spkey, enc: kempk, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(key) && event(FriendReplaced(b, id, f, left, n, cap, key)) && event(TookChange(b, spk(oldIdentity), id, enc)) ==> false.
+query b: spkey, id: spkey, enc: kempk; event(TookChange(b, spk(oldIdentity), id, enc)) ==> false.
+query b: spkey, id: spkey, enc: kempk, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  event(FriendFollowed(b, id, f, left, n, cap, key)) && event(Changed(id, enc)) ==> false.
+
+process ClassicalIntact | IdentityWorld

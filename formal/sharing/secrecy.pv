@@ -1,0 +1,34 @@
+(* An epoch's write ticket (its document's namespace secret), its keyfile key
+   and the vault's password stay secret unless the owner sealed them for an
+   account whose keys the attacker holds, or takes later, and they were
+   delivered to it or somebody showed the attacker what was parked. So a
+   person is given nothing by an offer. A person whose share ended, however
+   their keys leak afterwards, learns nothing of an epoch that was never
+   sealed for them. A password is the vault's and not the epoch's: whoever
+   took it at one epoch knows it at the next.
+
+   The owner's own keys are no exception: a device removed from the owner's
+   account holds them, and they open nothing the owner seals. The attacker
+   reads the whole friendship document throughout. *)
+
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(k) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(ParkedSeen(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(ParkedSeen(o, r, f, s, v, h, e))).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(cap) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(ParkedSeen(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(ParkedSeen(o, r, f, s, v, h, e))).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring,
+      e2: bitstring, cap2: bitstring, k2: bitstring;
+  attacker(p) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(Compromised(r)) && event(Delivered(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(Compromised(r)) && event(ParkedSeen(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(LeakedLater(r)) && event(Delivered(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(LeakedLater(r)) && event(ParkedSeen(o, r, f, s, v, h, e2))).
+
+process ClassicalIntact | ShareWorld

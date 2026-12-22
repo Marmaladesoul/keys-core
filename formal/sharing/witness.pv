@@ -1,0 +1,41 @@
+(* Sanity: what the other share models speak of does happen. A recipient
+   does take a share; a delivery is made to an honest recipient; the
+   attacker learns a keyfile key sealed for an account of its own once it is
+   delivered, and once it is seen parked, and one sealed for an account
+   whose keys it takes later. Every query must be false.
+
+   The last four are what is left open. A recipient knows the password
+   afterwards, so an epoch whose secrets were never sealed for it still has
+   a password it knows, unless the owner changes it. And a recipient that is
+   the attacker's can make another account take the owner's secrets as a
+   share of its own: it knows them, so it can seal them itself. And a
+   recipient can take a share its owner only ever recorded as ended, from
+   somebody who saw the delivery parked: the custodian asks for the owner's
+   record, and the recipient can't. And whoever holds the owner's keys can
+   have delivered what the owner never offered: it signs as the owner. *)
+
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) && event(Sealed(o, r, f, s, v, h, e, cap, k, p)) ==> false.
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring;
+  event(Delivered(o, r, f, s, v, h, e)) && event(Accepted(r, o, f, s, v, h)) ==> false.
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(k) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    event(ParkedSeen(o, r, f, s, v, h, e)) || event(LeakedLater(r)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(k) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    event(Delivered(o, r, f, s, v, h, e)) || event(LeakedLater(r)).
+query o: spkey, r: spkey, v: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(k) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==> event(Compromised(r)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(p) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==> event(Sealed(o, r, f, s, v, h, e, cap, k, p)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring,
+      o1: spkey, v1: bitstring, e1: bitstring, cap1: bitstring, p1: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) && event(EpochSecrets(o1, v1, e1, cap1, k, p1)) ==>
+    event(Sealed(o, r, f, s, v, h, e, cap, k, p)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) ==>
+    event(Recorded(o, r, f, s, v, h, granted)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, x: bitstring;
+  event(Delivered(o, r, f, s, v, h, e)) ==> event(Recorded(o, r, f, s, v, h, x)).
+
+process ClassicalIntact | ShareWorld

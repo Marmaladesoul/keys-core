@@ -1,6 +1,6 @@
 # Formal models
 
-Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are four suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 3), under `pairing/`; a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records and the keyfile commitment in a vault's epoch), under `vault-secrets/`; and removing a device from an account (`keys-account`'s `fleet::removal` and `fleet::successor`), Lost or Stolen, which also replaces the account's keys (`fleet::lost_or_stolen`, `fleet::replacement`), and taking up a re-key with its move proof (`keys-sync`'s take-up), under `removal/`; and the disaster-recovery backup (`keys-pairing`'s `backup`, `keys-account`'s `backup`), under `backup/`. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or those crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
+Machine-checked symbolic models of this workspace's protocols, written for [ProVerif](https://proverif.inria.fr/). There are five suites: the code-authenticated pairing protocol of the `keys-pairing` crate (protocol version 3), under `pairing/`; a vault's secrets sealed from one of an account's devices to another (`keys-pairing`'s `vault_seal`, `keys-account`'s vault secrets records and the keyfile commitment in a vault's epoch), under `vault-secrets/`; and removing a device from an account (`keys-account`'s `fleet::removal` and `fleet::successor`), Lost or Stolen, which also replaces the account's keys (`fleet::lost_or_stolen`, `fleet::replacement`), and taking up a re-key with its move proof (`keys-sync`'s take-up), under `removal/`; and the disaster-recovery backup (`keys-pairing`'s `backup`, `keys-account`'s `backup`), under `backup/`; and sharing a vault with another account, under `sharing/`, which models a design these crates don't implement yet. The models are written from the protocols' definitions and stand on their own. CI re-runs the proofs whenever the models or those crates' sources change. Nothing checks that the Rust code conforms to the model: keeping the two in step is the job of review, and where they disagree, one of them has a bug.
 
 A symbolic model treats cryptography as perfect and asks whether the protocol's logic holds against an attacker who controls the network. It finds and rules out logical attacks: relays, replays, reflections, mix-ups between runs, kinds and roles, misbound identities. It says nothing about the strength of a primitive, about side channels, or about whether the Rust code matches the model. Those need other tools.
 
@@ -12,7 +12,7 @@ formal/run.sh
 
 `run.sh` takes ProVerif from `$PROVERIF`, or `proverif` on `PATH`. It runs every model of every suite in every configuration listed in that suite's `expected.txt` and compares each query's result with the one the file declares. It exits non-zero if any query differs: one expected to hold that doesn't, an attack witness expected to fail that doesn't, a query ProVerif can't decide, a missing or extra query, or a ProVerif error. It also refuses a manifest that is missing or empty, that repeats a run, that lists a run with no expected results, or that leaves out any model of a suite under any of the suite's transports, and a model that doesn't name exactly one of its suite's worlds.
 
-The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 36 runs and the heaviest of the four: with the KEM folded in, its largest models take a minute or two each where version 1's took seconds. On a four-core CI runner the four suites take five to six minutes together, and no model needs more than 4 GB. The vault secrets suite is 11 runs and the removal suite 28; each of those takes under a second and about 30 MB, in every world. The backup suite is 15 runs.
+The models were written against ProVerif 2.05. The runs are independent and go in parallel (`JOBS`, by default one per CPU). The pairing suite is 36 runs and the heaviest: with the KEM folded in, its largest models take a minute or two each where version 1's took seconds. On a four-core CI runner the pairing, vault secrets, removal and backup suites take five to six minutes together, and no model needs more than 4 GB. The vault secrets suite is 11 runs and the removal suite 28; each of those takes under a second and about 30 MB, in every world. The backup suite is 15 runs. The sharing suite is 29 runs of a few seconds each at most.
 
 To run one model by hand, from `formal/pairing/`:
 
@@ -415,6 +415,57 @@ With the curves intact (`secrecy.pv`, `authenticity.pv`):
 - **Not modelled:** a code link signed by a device whose backup key is missing or behind another's. If the lost device alone had set the backup key up again, its files rank level with or above the new ones until the code sets the key up past them; a remaining device that had is refused as out of step (keys-account's tests and `account-lost-or-stolen.sh`).
 - **Not yet modelled:** setting the backup key up again beyond `again*.pv`'s one case (every other binding here is generation 0, and keys-account's tests cover `set_up`), the standalone backup's device certificate (not built yet), and chains holding links an old account key authorised, in a world where that key's signatures can be forged (with composite identity signatures).
 
+## Sharing a vault, as modelled
+
+`sharing/` models sharing a vault with another person's account, and the document the two accounts keep between them. **It is a design, not code: nothing in these crates implements it yet.** The model came first because it settles what each signature and each envelope has to cover.
+
+Two accounts are friends once they have verified each other (`pairing/`): each holds the other's identity and encryption keys, and they share a random friendship id. Every statement below is signed by an account's identity key. An offer, a replacement, a device list and a re-key request each name the friendship by that id, never by its document, so they stand when the document is replaced and can't be lifted into another friendship.
+
+- **Sharing.** The owner signs an offer, which holds no secret, and its own record of the share. It seals the vault's write ticket, keyfile key and password to the recipient's account encryption key, under a signed header (friendship, both accounts, share, vault, the offer's hash, epoch, document) that is also the envelope's associated data, and parks that. The recipient signs an acceptance naming the offer by its hash. A custodian, any of the owner's devices, which needs no key for it and may be locked, copies the parked delivery across once it has the acceptance and the owner's record that the share is live. The recipient takes it if the owner signed it for the offer it accepted.
+- **Replacing the friendship document.** An account that removes a device makes a new document and key, sealed to the friend's account encryption key in a statement it signs. The same document carries each account's list of its devices, with an enrolment for each, and a recipient's requests that a vault be re-keyed.
+- **A changed identity.** After Lost or Stolen, the account's recovery key signs its new identity and encryption keys, as the new identity key does, and a friend that pinned the recovery key takes them.
+
+The attacker reads and writes every document throughout, as a removed device does until each is replaced. It has any number of accounts of its own (a malicious owner, a malicious recipient, another person), and may be pinned with an honest account's encryption key as its own. It also holds the keys of any number of accounts that go on acting honestly: every device holds its account's keys, and removing one doesn't change them. It picks share ids, vault ids, epochs and which document a replacement leaves, so nothing rests on those being fresh or in order. It can be shown what is parked, can park deliveries of its own for a custodian to copy, and takes the keys of honest accounts at the end.
+
+### What is proven
+
+`witness.pv`, `friendship-witness.pv` and the last two queries of `identity.pv` first show none of it is vacuous. "Unless the attacker holds its keys" below covers its own accounts and an honest one whose removed device it has.
+
+With the curves intact:
+- A vault epoch's write ticket and keyfile key stay secret unless the owner sealed them for an account whose keys the attacker holds or takes later, and they were delivered or their parked copy was seen. So an offer gives its recipient nothing, and someone whose share ended learns nothing of an epoch that was never sealed for them, however their keys leak. The owner's own keys open nothing it seals.
+- The password stays secret on the same terms, but it is the vault's and not the epoch's: whoever took it at one epoch knows it at the next, until the owner changes it.
+- A delivery is made only for a share the owner records as live, unless the attacker holds the owner's keys, and only after the recipient accepted that very offer, unless it holds the recipient's. Nothing is delivered that the owner never offered, unless the attacker holds the owner's keys: a device removed from the owner's account signs as the owner, so it can offer, grant again what had ended, and have a delivery of its own making copied across to a recipient that accepts.
+- What a recipient takes is what that owner sealed for that friendship, share, vault, offer and epoch, unless the attacker holds the owner's keys, and an account can't pass another's envelope off as its own.
+- A friend follows only a replacement that the account it pinned made for it, for that friendship. The new document's key, ticket and id are secret from a device removed from the account that replaced it. They are not secret from one removed from the friend's account, which holds the key they are sealed to: that account has to replace the document itself.
+- A device is taken for an account's only if the account lists it, and only with the device's own relay key. A re-key request is the recipient's own.
+- A thief that holds an account's old identity can't change the account to an identity of its own, or read what the account and its friends seal to each other after the change, but for what the account seals to a friend whose keys the attacker holds. Nor can anyone else a friend knows take the account's new identity as theirs.
+
+**Harvest** (`harvest.pv`, `friendship-harvest.pv`): keyfile keys and passwords hold, and so does everything about a replaced friendship document, whose id is only ever sealed. A vault's write ticket falls with its document's public id, as elsewhere. **Broken** (`broken.pv`, `friendship-broken.pv`, `identity-broken.pv`): with signatures taken to hold, all of the rest holds too.
+
+### Weakened bindings
+
+- `noaad`: nothing bound as associated data. An account re-signs an honest owner's envelope, or a replacement document's, as its own.
+- `nohash`: statements name the share and not the offer. Of two offers under one share id, the record or acceptance of one has the other delivered, and nothing the owner signed says which offer a delivery is for. An honest owner draws share ids at random, so this guards against an id used twice and nothing else.
+- `noaccept`: the acceptance's signature isn't checked. A share is delivered unasked.
+- `norecord`: the custodian doesn't ask for the owner's record that the share is live, and an ended share is delivered. This is why a share's end must be read from the owner's own document: a missing withdrawal proves nothing, since anyone able to write the friendship document may have kept it back.
+- `nodeliverysig`, `nosuccessor`: a delivery, or a replacement, taken on its envelope alone. An envelope names no sender, so the recipient takes secrets, or follows a document, of the attacker's choosing.
+- `noself`: a device's own signature on its enrolment isn't checked. Whoever holds the account's keys gives the device a relay key of their own.
+- `oldidentity`: a changed identity taken on the old identity's word. The thief changes the account.
+- `nopossession`: a changed identity taken without the new identity key's signature. Somebody else the friend knows, with a recovery key of their own, takes the account's new identity as theirs with an encryption key of their own.
+
+The header's fields beside the offer's hash (friendship, accounts, share, vault), and the same in the record and the acceptance, repeat what the hash already covers: they are there for the reader. The account's signature on an enrolment adds nothing to its signed list. The check that a ticket writes the document its header names rests on no claim here: it refuses a malformed delivery early.
+
+### Assumed or argued, not proven
+
+- **Order.** Which of several genuine statements stands: that an ended share outranks a live one, that the highest epoch wins, that two accounts replacing one document at once settle, that a repeated re-key request is met once, and that of two changed identities the higher generation stands. A reader shown only old statements can't tell, here or in fact.
+- **A delivery's signature says it was parked, not that the share is live.** Someone who reads the owner's fleet document can pass a parked delivery to a recipient that accepted, though the owner has ended the share since (`witness.pv`'s last query but one).
+- **What an account's devices tell each other.** Whom an account has pinned, what it has offered and what it has accepted are its own to know here: the attacker can't add to them, even holding the account's keys. That a recipient takes only what it accepted is so by construction, not proven, and secrecy rests on it for the owner: a device that learned a friend's key, or an offer to seal for, from its account's fleet document alone would take a removed device's word for it, as that device can still write there with the account's keys, and could seal a vault to someone of its choosing. So a device must seal only for a friend and a share it knows by more than the account's signature, and the code that shares a vault has to say how.
+- **A device's enrolment names no account**, so an account can list another's device as its own (`friendship-witness.pv`'s last query). A device signs nothing here but its enrolment, so this lets the account say nothing in that device's name: it is a wrong line in a list.
+- **Before a friend has seen a changed identity**, the thief is the account as far as that friend can tell.
+- **Nothing takes back what was read.** A recipient keeps what it took, and anyone holding an account's encryption key can open every envelope ever sealed to it: there is no forward secrecy for the account's key.
+- **Sharing and replacing a document are modelled apart.** That a share's statements don't lift into a replaced document's follows from each naming the friendship and carrying a label of its own.
+- **Not modelled:** the first key and ticket of a friendship's document travel in the pairing session, as `pairing/payload.pv`'s payloads do; and how either account passes a password or a friendship's key to its own other devices.
+
 | File | What it holds |
 | --- | --- |
 | `run.sh` | Runs every suite and checks each against its manifest |
@@ -442,3 +493,9 @@ With the curves intact (`secrecy.pv`, `authenticity.pv`):
 | `backup/binding-*.pvl` | The backup as built (`current`), five weakenings (one lets a chain pass an identity key twice, one has the code's links sign no generation, one lets an identity-signed link raise it) and the Ed25519 recovery key of before; exactly one is loaded |
 | `backup/protocol.pvl` | Writing, the device's binding check, restore, the account and the break worlds |
 | `backup/*.pv` | One group of queries each |
+| `sharing/expected.txt` | The sharing suite's manifest |
+| `sharing/primitives.pvl` | X-Wing, signatures, HPKE's base-mode key schedule and AEAD, a hash, write tickets, the signed formats and the classical break |
+| `sharing/transport-docs.pvl` | The friendship and fleet documents, which the attacker reads and writes |
+| `sharing/binding-*.pvl` | The design as it stands (`current`) and nine weakenings; exactly one is loaded |
+| `sharing/protocol.pvl` | The accounts; sharing a vault; the friendship document; a changed identity; a world for each, and the break worlds |
+| `sharing/*.pv` | One group of queries each |
