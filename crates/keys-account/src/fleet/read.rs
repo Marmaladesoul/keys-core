@@ -100,10 +100,10 @@ use super::MAX_SEALED_BYTES;
 use super::intent::DeviceSwitch;
 use super::people::{IssuedInvite, PersonId, PersonPin, ReceivedInvite};
 use super::record::{
-    DeviceId, DeviceInfo, FleetRecord, Holding, RecordError, RekeyProof, VaultEpoch, VaultId,
-    VaultLook,
+    DeviceId, DeviceInfo, FleetRecord, Holding, LeftDocument, RecordError, RekeyProof, VaultEpoch,
+    VaultId, VaultLook,
 };
-use keys_pairing::vault_seal::{KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES};
+use keys_pairing::vault_seal::{KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MoveKey};
 use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
@@ -197,9 +197,10 @@ pub struct FleetVault {
     /// The account's commitment to the epoch's keyfile key
     /// ([`VaultEpoch::commits_to`]).
     pub keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
-    /// The holder's proof of the move to that document, as the epoch
-    /// carries it; none for the vault's first epoch.
-    pub moved_from: Option<RekeyProof>,
+    /// The proofs of the move to that document from each of the last ones it
+    /// left, the latest first, as the epoch carries them; none for the
+    /// vault's first epoch.
+    pub moved_from: Vec<RekeyProof>,
     pub look: Option<VaultLook>,
     /// What each current device says it holds, in ascending order of
     /// device id: its claim, so its epoch (number or document) may differ
@@ -258,35 +259,94 @@ pub enum KeyfileKeyRefused {
 
 impl FleetVault {
     /// Whether the account says the vault moved off `doc` to its epoch's
-    /// document: the epoch names `doc` as where it moved from. Needs no key,
+    /// document: the epoch names `doc` among those it left. Needs no key,
     /// so proves nothing about who moved it; enough only to stop publishing
     /// or sharing `doc`, which fails safe.
     #[must_use]
     pub fn claims_moved_from(&self, doc: &[u8; DOC_ID_BYTES]) -> bool {
-        self.moved_from.is_some_and(|proof| proof.claims_from(doc))
+        self.moved_from.iter().any(|proof| proof.claims_from(doc))
     }
 
-    /// Whether the vault moved to its epoch's document from `doc` on the
-    /// word of a holder there: the epoch carries a move proof from `doc`
-    /// under `from_key`, the keyfile key of the epoch at `doc`
-    /// ([`RekeyProof::proves`]). What a device must see before acting on a
-    /// move.
+    /// Whether the vault moved off `doc` to its epoch's document on the word
+    /// of somebody a holder of `held_key` gave its move key: the epoch names
+    /// `doc` among the documents it left, and one of its proofs is made
+    /// under `held_key`'s move key ([`RekeyProof::proves`]). What a device
+    /// syncing on `doc`, its copy under `held_key`, must see before acting
+    /// on a move.
+    ///
+    /// That proof is usually the one from `doc`. It is another's where the
+    /// device had already changed its copy to a re-key's keyfile, and the
+    /// vault was re-keyed again before it joined that re-key's document:
+    /// `held_key` is then that document's. The key is what decides, as a key
+    /// belongs to one document.
     #[must_use]
     pub fn move_proven_from(
         &self,
         doc: &[u8; DOC_ID_BYTES],
-        from_key: &[u8; KEYFILE_KEY_BYTES],
+        held_key: &[u8; KEYFILE_KEY_BYTES],
     ) -> bool {
-        self.moved_from.is_some_and(|proof| {
-            proof.claims_from(doc)
-                && proof.proves(
-                    from_key,
-                    &self.vault_id,
-                    &self.doc_id,
-                    self.epoch,
-                    &self.keyfile_commitment,
-                )
-        })
+        let move_key = MoveKey::of(held_key);
+        self.claims_moved_from(doc)
+            && self
+                .moved_from
+                .iter()
+                .any(|proof| self.proven_by(proof, &move_key))
+    }
+
+    /// Whether `proof` proves the vault's move to its epoch's document under
+    /// `move_key`.
+    fn proven_by(&self, proof: &RekeyProof, move_key: &MoveKey) -> bool {
+        proof.proves(
+            move_key,
+            &self.vault_id,
+            &self.doc_id,
+            self.epoch,
+            &self.keyfile_commitment,
+        )
+    }
+
+    /// The secrets `device` sealed itself at the vault's epoch, if it did.
+    pub(super) fn sealed_by_itself(&self, device: &DeviceId) -> Option<&VaultSecrets> {
+        let member = self.members.iter().find(|m| m.device_id == *device)?;
+        let own = member.sealed.iter().find(|(sealer, _)| sealer == device);
+        own.map(|(_, secrets)| secrets)
+    }
+
+    /// The documents the vault left, the latest first, each with the move
+    /// key that proves the vault's next move to a device still on it, as
+    /// sealed for this device, `me` with vault key `my_key`, at the current
+    /// epoch by one of `devices`, the current devices. None if nothing
+    /// sealed for it holds them (a vault never re-keyed, or a seal made by a
+    /// device without them): the next re-key then proves its move from the
+    /// vault's present document alone. Each key counts only as the one that
+    /// made the epoch's own proof from its document, so one a device made up
+    /// is dropped, with the rest of its record's.
+    #[must_use]
+    pub fn left_documents(
+        &self,
+        devices: &[FleetDevice],
+        me: &DeviceId,
+        my_key: &DeviceVaultKey,
+    ) -> Vec<LeftDocument> {
+        let binding = self.binding();
+        self.sealed_for(devices, me)
+            .filter_map(|(sealer, secrets)| secrets.open_move_keys(me, my_key, sealer, &binding))
+            .find(|keys| {
+                keys.len() == self.moved_from.len()
+                    && self
+                        .moved_from
+                        .iter()
+                        .zip(keys)
+                        .all(|(proof, key)| self.proven_by(proof, key))
+            })
+            .into_iter()
+            .flatten()
+            .zip(&self.moved_from)
+            .map(|(move_key, proof)| LeftDocument {
+                doc_id: proof.from_doc,
+                move_key,
+            })
+            .collect()
     }
 
     /// Whether `keyfile_key` is the one the account committed to for the
@@ -1405,9 +1465,11 @@ fn highest_epochs(kept: &[Opened]) -> BTreeMap<VaultId, VaultEpoch> {
     let mut epochs: BTreeMap<VaultId, VaultEpoch> = BTreeMap::new();
     for o in kept {
         if let FleetRecord::VaultEpoch(epoch) = &o.record {
-            let highest = epochs.entry(epoch.vault_id()).or_insert(*epoch);
+            let highest = epochs
+                .entry(epoch.vault_id())
+                .or_insert_with(|| epoch.clone());
             if (epoch.epoch(), epoch.doc_id()) > (highest.epoch(), highest.doc_id()) {
-                *highest = *epoch;
+                highest.clone_from(epoch);
             }
         }
     }
@@ -1558,7 +1620,7 @@ fn view(
                 epoch: epoch.epoch(),
                 doc_id: epoch.doc_id(),
                 keyfile_commitment: epoch.keyfile_commitment(),
-                moved_from: epoch.moved_from().copied(),
+                moved_from: epoch.moved_from().to_vec(),
                 look: latest(kept.iter().filter_map(|o| match &o.record {
                     FleetRecord::VaultLook(look) if look.vault_id == id => Some((o, look.clone())),
                     _ => None,

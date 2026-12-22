@@ -1,0 +1,9 @@
+(* What a device left out later gains from the move keys it was sealed, once
+   it is the attacker's: with them, signing as the account, it moves a
+   member still on a document from before it was a member. The query must be
+   false; KNOWN-SECURITY-LIMITATIONS.md §5 says so. *)
+
+query d: bitstring, e: bitstring, k: bitstring;
+  event(CaughtUpLate(d)) ==> event(HolderMoved(d, e, k)).
+
+process ClassicalIntact | CatchUpWorld | LeftOutLaterCaptured

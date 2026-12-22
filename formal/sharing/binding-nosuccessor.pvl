@@ -1,0 +1,14 @@
+(* Weakened: a replaced friendship document is followed on its envelope
+   alone, which names no sender. *)
+
+letfun shareAad(header: bitstring) = header.
+letfun friendAad(bound: bitstring) = bound.
+letfun offerNamed(offer: bitstring) = hash(offer).
+
+letfun acceptHolds(r: spkey, statement: bitstring, sig: bitstring) = verify(r, statement, sig).
+letfun recordHolds(o: spkey, statement: bitstring, sig: bitstring) = verify(o, statement, sig).
+letfun deliveryHolds(o: spkey, statement: bitstring, sig: bitstring) = verify(o, statement, sig).
+letfun successorHolds(a: spkey, statement: bitstring, sig: bitstring) = true.
+letfun changeAuthority(recovery: spkey, identity: spkey) = recovery.
+letfun holdsNew(newIdentity: spkey, statement: bitstring, sig: bitstring) = verify(newIdentity, statement, sig).
+letfun deviceSigned(device: spkey, cert: bitstring, sig: bitstring) = verify(device, cert, sig).

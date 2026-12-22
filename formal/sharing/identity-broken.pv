@@ -1,0 +1,23 @@
+(* The classical break from the start, with signatures taken to hold:
+   identity.pv's first nine queries. All hold. *)
+
+query b: spkey, id: spkey, enc: kempk; event(TookChange(b, spk(oldIdentity), id, enc)) ==> event(Changed(id, enc)).
+query b: spkey, x: spkey, id: spkey, enc: kempk, enc1: kempk;
+  event(TookChange(b, x, id, enc)) && event(Changed(id, enc1)) ==> x = spk(oldIdentity) && enc = enc1.
+query b: spkey, id: spkey, enc: kempk, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  event(FriendFollowed(b, id, f, left, n, cap, key)) && event(Changed(id, enc)) ==> event(FriendReplaced(id, b, f, left, n, cap, key)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring, enc: kempk;
+  attacker(key) && event(FriendReplaced(a, b, f, left, n, cap, key)) && event(Changed(a, enc)) ==> event(Compromised(b)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring, enc: kempk;
+  attacker(cap) && event(FriendReplaced(a, b, f, left, n, cap, key)) && event(Changed(a, enc)) ==> event(Compromised(b)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring, enc: kempk;
+  attacker(key) && event(FriendReplaced(a, b, f, left, n, cap, key)) && event(Changed(b, enc)) ==> false.
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring, enc: kempk;
+  attacker(cap) && event(FriendReplaced(a, b, f, left, n, cap, key)) && event(Changed(b, enc)) ==> false.
+query b: spkey, id: spkey, enc: kempk, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  event(FriendFollowed(b, id, f, left, n, cap, key)) && event(TookChange(b, spk(oldIdentity), id, enc)) ==>
+    event(FriendReplaced(id, b, f, left, n, cap, key)).
+query b: spkey, id: spkey, enc: kempk, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(key) && event(FriendReplaced(b, id, f, left, n, cap, key)) && event(TookChange(b, spk(oldIdentity), id, enc)) ==> false.
+
+process ClassicalBroken | IdentityWorld

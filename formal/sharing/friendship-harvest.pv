@@ -1,0 +1,13 @@
+(* friendship-secrecy.pv's queries with the classical break handed over
+   afterwards (phase 2). All hold, the write ticket's too: the new
+   document's id is only ever inside the envelope, so the break has nothing
+   to start from. *)
+
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(key) phase 2 && event(FriendReplaced(a, b, f, left, n, cap, key)) ==> event(Compromised(b)) || event(LeakedLater(b)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(cap) phase 2 && event(FriendReplaced(a, b, f, left, n, cap, key)) ==> event(Compromised(b)) || event(LeakedLater(b)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(docOf(cap)) phase 2 && event(FriendReplaced(a, b, f, left, n, cap, key)) ==> event(Compromised(b)) || event(LeakedLater(b)).
+
+process ClassicalBrokenAfterUse | FriendWorld

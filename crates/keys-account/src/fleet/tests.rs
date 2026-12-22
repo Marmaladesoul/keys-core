@@ -4,7 +4,7 @@
 use keys_pairing::address::{MAX_DISPLAY_NAME_CHARS, MAX_RELAY_URL_BYTES};
 use keys_pairing::invite::INVITE_ID_BYTES;
 use keys_pairing::keys::SIGNATURE_BYTES;
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, MoveKey};
 use keys_pairing::{
     AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey, Invite, PairingAddress, RecoverySecret,
 };
@@ -15,7 +15,7 @@ use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::{FleetKind, Placement, Statement, StatementError, StatementKind};
 use crate::test_support::{
-    code_signs, commitment, kat_account, kat_device_sync, rekey_proof, unhex, usable_ed25519,
+    code_signs, commitment, kat_account, kat_device_sync, left, rekey_proof, unhex, usable_ed25519,
 };
 
 const DOC: [u8; 32] = [0xf1; 32];
@@ -135,7 +135,7 @@ impl Fleet {
             &doc,
             epoch,
             &KEYFILE_KEY,
-            None,
+            &[],
         ))
     }
 }
@@ -422,7 +422,7 @@ fn account_records_not_signed_by_this_account_are_refused() {
                 &VAULT_DOC,
                 1,
                 &KEYFILE_KEY,
-                None,
+                &[],
             )),
         ),
     ];
@@ -769,11 +769,9 @@ fn every_record_round_trips_through_its_byte_form() {
     let identity = account.identity_public_key();
     let device = usable_ed25519();
     let from_key = [0x6b; KEYFILE_KEY_BYTES];
-    let proof = MovedFrom {
-        doc_id: DOC,
-        keyfile_key: &from_key,
-    };
-    let epoch = |moved_from| {
+    let from = left(&DOC, &from_key);
+    let most = vec![from.clone(); MAX_MOVE_PROOFS];
+    let epoch = |moved_from: &[LeftDocument]| {
         FleetRecord::VaultEpoch(VaultEpoch::sign(
             &account,
             &VAULT,
@@ -783,7 +781,7 @@ fn every_record_round_trips_through_its_byte_form() {
             moved_from,
         ))
     };
-    let records = [
+    let records = vec![
         FleetRecord::Enrolment(
             DeviceEnrolment::sign(
                 &account,
@@ -796,8 +794,9 @@ fn every_record_round_trips_through_its_byte_form() {
             .expect("usable keys"),
         ),
         FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id")),
-        epoch(None),
-        epoch(Some(&proof)),
+        epoch(&[]),
+        epoch(&[from]),
+        epoch(&most),
         info(5),
         FleetRecord::DeviceName(DeviceName {
             device_id: device,
@@ -907,10 +906,7 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             &VAULT_DOC,
             u64::MAX,
             &KEYFILE_KEY,
-            Some(&MovedFrom {
-                doc_id: DOC,
-                keyfile_key: &[0x6b; KEYFILE_KEY_BYTES],
-            }),
+            &vec![left(&DOC, &[0x6b; KEYFILE_KEY_BYTES]); MAX_MOVE_PROOFS],
         )),
         FleetKind::DeviceInfo => FleetRecord::DeviceInfo(DeviceInfo {
             platform: "p".repeat(record::MAX_PLATFORM_BYTES),
@@ -976,6 +972,7 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
                 bob,
                 &[b't'; MAX_VAULT_TICKET_BYTES],
                 &KEYFILE_KEY,
+                &vec![MoveKey::of(&KEYFILE_KEY); MAX_MOVE_PROOFS],
             )
             .expect("seals"),
         ),
@@ -1107,7 +1104,7 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
             &VAULT_DOC,
             3,
             &KEYFILE_KEY,
-            None,
+            &[],
         )),
         FleetRecord::PersonPin(
             PersonPin::sign(&account, &person, &other, &device, 7).expect("usable keys"),
@@ -1153,12 +1150,10 @@ fn an_epoch_signed_again_keeps_its_commitment_and_proof_exactly() {
     let account = kat_account();
     let replaced = account.replaced().expect("rng");
     let from_key = [0x6b; KEYFILE_KEY_BYTES];
-    let proof = MovedFrom {
-        doc_id: DOC,
-        keyfile_key: &from_key,
-    };
-    for moved_from in [None, Some(&proof)] {
+    let from = [left(&DOC, &from_key), left(&KAT_FROM_DOC, &[0x6c; 32])];
+    for moved_from in [&from[..0], &from[..1], &from[..]] {
         let epoch = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, moved_from);
+        assert_eq!(epoch.moved_from().len(), moved_from.len());
         let again = epoch.signed_again(&replaced);
         assert_eq!(again.keyfile_commitment(), epoch.keyfile_commitment());
         assert_eq!(again.moved_from(), epoch.moved_from());
@@ -1365,27 +1360,36 @@ fn account_records_known_answer() {
         &VAULT_DOC,
         3,
         &KEYFILE_KEY,
-        None,
+        &[],
     ))
     .encode()
     .expect("encodes");
     assert_eq!(epoch, unhex(KAT_VAULT_EPOCH));
-    let from = MovedFrom {
-        doc_id: KAT_FROM_DOC,
-        keyfile_key: &KAT_FROM_KEYFILE_KEY,
-    };
-    let moved = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, Some(&from));
-    let proof = *moved.moved_from().expect("moved");
+    let from = left(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY);
+    let moved = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, &[from]);
+    let proof = moved.moved_from()[0];
     let committed = commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
     let bytes = FleetRecord::VaultEpoch(moved).encode().expect("encodes");
     assert_eq!(bytes, unhex(KAT_MOVED_VAULT_EPOCH));
     let identity = account.public_keys().identity;
     let opened = VaultEpoch::open(&bytes, &identity).expect("opens");
-    assert_eq!(opened.moved_from(), Some(&proof));
+    assert_eq!(opened.moved_from(), [proof]);
     assert!(opened.commits_to(&KEYFILE_KEY));
     assert!(!opened.commits_to(&KAT_FROM_KEYFILE_KEY));
-    assert!(proof.proves(&KAT_FROM_KEYFILE_KEY, &VAULT, &VAULT_DOC, 3, &committed));
-    assert!(!proof.proves(&KAT_FROM_KEYFILE_KEY, &VAULT, &[0xd3; 32], 3, &committed));
+    assert!(proof.proves(
+        &MoveKey::of(&KAT_FROM_KEYFILE_KEY),
+        &VAULT,
+        &VAULT_DOC,
+        3,
+        &committed
+    ));
+    assert!(!proof.proves(
+        &MoveKey::of(&KAT_FROM_KEYFILE_KEY),
+        &VAULT,
+        &[0xd3; 32],
+        3,
+        &committed
+    ));
     // The account signs the commitment and the proof with the rest: a
     // different one fails it.
     for at in [VAULT_EPOCH_FLAG - 1, bytes.len() - SIGNATURE_BYTES - 1] {
@@ -1416,7 +1420,7 @@ fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
         &KEYFILE_KEY,
     );
     let committed = commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
-    assert!(proof.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
+    assert!(proof.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 3, &committed));
     assert!(proof.claims_from(&KAT_FROM_DOC));
     assert!(!proof.claims_from(&VAULT_DOC));
     // The new epoch's own key, or any other, proves nothing.
@@ -1425,21 +1429,27 @@ fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
         [0; KEYFILE_KEY_BYTES],
         [0x6c; KEYFILE_KEY_BYTES],
     ] {
-        assert!(!proof.proves(&key, &VAULT, &VAULT_DOC, 3, &committed));
+        assert!(!proof.proves(&MoveKey::of(&key), &VAULT, &VAULT_DOC, 3, &committed));
     }
     // Another vault, new document, new epoch or new keyfile.
-    assert!(!proof.proves(&from_key, &[0x7b; 16], &VAULT_DOC, 3, &committed));
-    assert!(!proof.proves(&from_key, &VAULT, &[0xd3; 32], 3, &committed));
-    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 4, &committed));
-    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 2, &committed));
+    assert!(!proof.proves(
+        &MoveKey::of(&from_key),
+        &[0x7b; 16],
+        &VAULT_DOC,
+        3,
+        &committed
+    ));
+    assert!(!proof.proves(&MoveKey::of(&from_key), &VAULT, &[0xd3; 32], 3, &committed));
+    assert!(!proof.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 4, &committed));
+    assert!(!proof.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 2, &committed));
     let other_key = commitment(&[0x6c; KEYFILE_KEY_BYTES], &VAULT, &VAULT_DOC, 3);
-    assert!(!proof.proves(&from_key, &VAULT, &VAULT_DOC, 3, &other_key));
+    assert!(!proof.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 3, &other_key));
     // The same MAC, claiming another document moved from.
     let other_doc = RekeyProof {
         from_doc: [0x98; 32],
         ..proof
     };
-    assert!(!other_doc.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
+    assert!(!other_doc.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 3, &committed));
     // Made under another key, for the same move: proves only under that
     // key.
     let planted = rekey_proof(
@@ -1451,7 +1461,7 @@ fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
         &KEYFILE_KEY,
     );
     assert_ne!(planted.mac, proof.mac);
-    assert!(!planted.proves(&from_key, &VAULT, &VAULT_DOC, 3, &committed));
+    assert!(!planted.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 3, &committed));
 }
 
 /// Whoever holds the account identity key can re-sign a moved epoch, but
@@ -1461,18 +1471,8 @@ fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
 #[test]
 fn a_moved_epoch_resigned_with_another_commitment_is_unproven() {
     let fleet = Fleet::new();
-    let from = MovedFrom {
-        doc_id: KAT_FROM_DOC,
-        keyfile_key: &KAT_FROM_KEYFILE_KEY,
-    };
-    let honest = VaultEpoch::sign(
-        &fleet.account,
-        &VAULT,
-        &VAULT_DOC,
-        3,
-        &KEYFILE_KEY,
-        Some(&from),
-    );
+    let from = left(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY);
+    let honest = VaultEpoch::sign(&fleet.account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, &[from]);
     let planted_key = [0x6c; KEYFILE_KEY_BYTES];
     let swapped = VaultEpoch::sign_committed(
         &fleet.account,
@@ -1480,7 +1480,7 @@ fn a_moved_epoch_resigned_with_another_commitment_is_unproven() {
         &VAULT_DOC,
         3,
         &commitment(&planted_key, &VAULT, &VAULT_DOC, 3),
-        honest.moved_from().copied(),
+        honest.moved_from().to_vec(),
     );
     let read = |epoch: VaultEpoch| {
         let mut entries = fleet.enrolled();
@@ -1494,21 +1494,29 @@ fn a_moved_epoch_resigned_with_another_commitment_is_unproven() {
     assert!(!swapped.move_proven_from(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY));
 }
 
-/// A vault epoch's byte form is exact: an unknown form, a moved epoch cut
-/// short or padded, and the form from before epochs carried a flag (no
-/// flag byte) are each refused unread.
+/// A vault epoch's byte form is exact: a count of proofs that aren't there
+/// or are too many, a moved epoch cut
+/// short or padded, and the form from before epochs carried the count are
+/// each refused unread.
 #[test]
-fn a_vault_epoch_not_in_either_form_is_malformed() {
+fn a_vault_epoch_not_in_its_exact_form_is_malformed() {
     let identity = kat_account().public_keys().identity;
     let first = unhex(KAT_VAULT_EPOCH);
     let moved = unhex(KAT_MOVED_VAULT_EPOCH);
     let mut unknown = first.clone();
     unknown[VAULT_EPOCH_FLAG] = 2;
+    // More proofs than an epoch may carry, though all are there.
+    let proof = &moved[VAULT_EPOCH_FLAG + 1..moved.len() - SIGNATURE_BYTES];
+    let mut too_many = first[..=VAULT_EPOCH_FLAG].to_vec();
+    too_many[VAULT_EPOCH_FLAG] = u8::try_from(MAX_MOVE_PROOFS + 1).expect("a small count");
+    too_many.extend(proof.repeat(MAX_MOVE_PROOFS + 1));
+    too_many.extend_from_slice(&first[VAULT_EPOCH_FLAG + 1..]);
     let mut padded = moved.clone();
     padded.push(0);
     let mut flagless = first.clone();
     flagless.remove(VAULT_EPOCH_FLAG);
-    for bytes in [unknown, moved[..moved.len() - 1].to_vec(), padded, flagless] {
+    let cut = moved[..moved.len() - 1].to_vec();
+    for bytes in [unknown, too_many, cut, padded, flagless] {
         assert_eq!(
             VaultEpoch::open(&bytes, &identity),
             Err(RecordError::Malformed)
@@ -1516,7 +1524,7 @@ fn a_vault_epoch_not_in_either_form_is_malformed() {
     }
 }
 
-/// Where a vault epoch's form flag sits: after the vault id, document,
+/// Where a vault epoch's count of proofs sits: after the vault id, document,
 /// epoch and keyfile commitment.
 const VAULT_EPOCH_FLAG: usize = 16 + 32 + 8 + 32;
 
@@ -2873,7 +2881,7 @@ mod vault_secrets {
         const OTHER_DOCUMENT_TICKET: &[u8] = b"docaaaaticketforanotherdocument";
 
         fn epoch(fleet: &Fleet, vault: &VaultId, doc: &[u8; 32], number: u64) -> VaultEpoch {
-            VaultEpoch::sign(&fleet.account, vault, doc, number, &KEYFILE_KEY, None)
+            VaultEpoch::sign(&fleet.account, vault, doc, number, &KEYFILE_KEY, &[])
         }
 
         fn sealed_for(fleet: &Fleet, member: &Device, ticket: &[u8]) -> VaultSecrets {
@@ -2910,6 +2918,7 @@ mod vault_secrets {
                 &member.enrolment,
                 ticket,
                 keyfile_key,
+                &[],
             )
             .expect("seals")
         }
@@ -3036,6 +3045,7 @@ mod vault_secrets {
                         &fleet.bob.enrolment,
                         TICKET,
                         &key,
+                        &[],
                     ),
                     Err(SealSecretsError::NotCommitted)
                 );
@@ -3180,6 +3190,7 @@ mod vault_secrets {
                         &fleet.bob.enrolment,
                         ticket,
                         &KEYFILE_KEY,
+                        &[],
                     ),
                     Err(SealSecretsError::Ticket),
                     "{ticket:?}"
@@ -4055,7 +4066,7 @@ mod index {
             &VAULT_DOC,
             FIRST_VAULT_EPOCH,
             &KEYFILE_KEY,
-            None,
+            &[],
         ));
         let beside = written(
             &fleet,
@@ -4278,6 +4289,7 @@ mod index {
             &fleet.bob.enrolment,
             TICKET,
             &PLANTED_KEY,
+            &[],
         )
         .expect("seals");
         let with_planted = written(

@@ -38,23 +38,31 @@
 //! only for the epoch it was sealed for, even where two epochs of one
 //! vault share a number.
 //!
+//! **The move keys of the documents the vault left** ([`MoveKey`]) come
+//! after them once it has been re-keyed, sealed to the member's vault key:
+//! one for each proof the epoch carries, in the same order. With them the
+//! member that re-keys the vault next proves that move to a device still on
+//! any of those documents. They count only where each made its proof
+//! ([`super::FleetVault::left_documents`]), so a planted one is dropped.
+//!
 //! The byte form ([`layout`]): `vault id ‖ document ‖ member ‖ epoch ‖
-//! sealed keyfile key ‖ length ‖ sealed ticket`, the member a usable Ed25519
+//! sealed keyfile key ‖ length ‖ sealed ticket`, then, if it holds any,
+//! `length ‖ sealed move keys`; the member a usable Ed25519
 //! key (its device id), each sealed field an envelope of its plaintext's
 //! length.
 
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::vault_seal::{
-    EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, SEALED_KEYFILE_KEY_BYTES,
-    SEALED_OVERHEAD_BYTES, VaultSealError, keyfile_commitment_matches, seal_keyfile_key,
-    seal_ticket,
+    EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_KEY_BYTES, MoveKey,
+    SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES, VaultSealError, keyfile_commitment_matches,
+    seal_keyfile_key, seal_move_keys, seal_ticket,
 };
 use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
 
 use super::record::{
-    DeviceId, EPOCH_BYTES, LENGTH_BYTES, Reader, RecordError, VAULT_ID_BYTES, VaultEpoch, VaultId,
-    push_field,
+    DeviceId, EPOCH_BYTES, LENGTH_BYTES, MAX_MOVE_PROOFS, Reader, RecordError, VAULT_ID_BYTES,
+    VaultEpoch, VaultId, push_field,
 };
 use crate::DeviceEnrolment;
 use crate::statement::DOC_ID_BYTES;
@@ -85,8 +93,12 @@ const SECRETS_FIXED_BYTES: usize = layout::SEALED_TICKET_AT;
 /// share one too long to seal, and sealing it is refused.
 pub const MAX_VAULT_TICKET_BYTES: usize = 806;
 /// The longest vault secrets record.
-pub(crate) const MAX_SECRETS_BYTES: usize =
-    SECRETS_FIXED_BYTES + SEALED_OVERHEAD_BYTES + MAX_VAULT_TICKET_BYTES;
+pub(crate) const MAX_SECRETS_BYTES: usize = SECRETS_FIXED_BYTES
+    + SEALED_OVERHEAD_BYTES
+    + MAX_VAULT_TICKET_BYTES
+    + LENGTH_BYTES
+    + SEALED_OVERHEAD_BYTES
+    + MAX_MOVE_PROOFS * MOVE_KEY_BYTES;
 
 /// Labels the associated data, so it reads as nothing else.
 const BINDING_LABEL: &[u8] = b"keys vault secrets binding";
@@ -180,6 +192,8 @@ pub struct VaultSecrets {
     epoch: u64,
     sealed_keyfile_key: [u8; SEALED_KEYFILE_KEY_BYTES],
     sealed_ticket: Vec<u8>,
+    /// The move keys of the documents the vault left, if it was sealed any.
+    sealed_move_keys: Option<Vec<u8>>,
 }
 
 impl VaultSecrets {
@@ -187,7 +201,8 @@ impl VaultSecrets {
     /// keyfile key, sealed by this device (`sealer`) for `member`. `epoch`
     /// is one the account signed, as a fleet read gives it, with the
     /// keyfile commitment it carries: a key it doesn't commit to is never
-    /// sealed.
+    /// sealed. `move_keys` are those of the documents the epoch proves its
+    /// move from, in its order, or none where this device doesn't have them.
     ///
     /// Sealing to a device gives it the vault. Seal only to a device the user
     /// chose, by its device id as the client knows it from outside the fleet,
@@ -207,6 +222,7 @@ impl VaultSecrets {
         member: &DeviceEnrolment,
         ticket: &[u8],
         keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+        move_keys: &[MoveKey],
     ) -> Result<Self, SealSecretsError> {
         if !is_document_ticket(ticket, MAX_VAULT_TICKET_BYTES) {
             return Err(SealSecretsError::Ticket);
@@ -219,6 +235,11 @@ impl VaultSecrets {
         let aad = binding(epoch, sealer, &member_id);
         let sealed_keyfile_key = seal_keyfile_key(keys, &aad, keyfile_key)?;
         let sealed_ticket = seal_ticket(keys, &aad, ticket)?;
+        let sealed_move_keys = if move_keys.is_empty() {
+            None
+        } else {
+            Some(seal_move_keys(keys, &aad, move_keys)?)
+        };
         Ok(Self {
             vault_id: epoch.vault_id,
             doc_id: epoch.doc_id,
@@ -226,6 +247,7 @@ impl VaultSecrets {
             epoch: epoch.epoch,
             sealed_keyfile_key,
             sealed_ticket,
+            sealed_move_keys,
         })
     }
 
@@ -264,6 +286,39 @@ impl VaultSecrets {
         my_key
             .open_keyfile_key(&aad, &self.sealed_keyfile_key)
             .filter(|key| epoch.commits_to(key, commitment))
+    }
+
+    /// The move keys of the documents the vault left, for this device, `me`
+    /// with vault key `my_key`, at `epoch`, from the record `sealer` signed,
+    /// in the order they were sealed. `None` if it holds none, or they don't
+    /// open for exactly this. Anyone could have sealed them: the caller takes
+    /// only the ones that made the epoch's proofs.
+    pub(super) fn open_move_keys(
+        &self,
+        me: &DeviceId,
+        my_key: &DeviceVaultKey,
+        sealer: &DeviceId,
+        epoch: &EpochBinding,
+    ) -> Option<Vec<MoveKey>> {
+        let aad = self.binding_for(sealer, me, epoch)?;
+        my_key.open_move_keys(&aad, self.sealed_move_keys.as_ref()?)
+    }
+
+    /// Whether any move keys are sealed with these secrets.
+    pub(super) fn holds_move_keys(&self) -> bool {
+        self.sealed_move_keys.is_some()
+    }
+
+    /// These secrets with the move keys `earlier` holds, still sealed: for a
+    /// device that seals again what it sealed before without its vault key,
+    /// which opens them. `earlier` is one by the same sealer for the same
+    /// member at the same epoch, or its move keys won't open here.
+    #[must_use]
+    pub(super) fn with_move_keys_of(self, earlier: &Self) -> Self {
+        Self {
+            sealed_move_keys: earlier.sealed_move_keys.clone(),
+            ..self
+        }
     }
 
     /// The associated data to open with, as sealed by `sealer`, if this
@@ -312,7 +367,12 @@ impl VaultSecrets {
     }
 
     pub(super) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecordError> {
-        if !sealed_ticket_fits(&self.sealed_ticket) {
+        if !sealed_ticket_fits(&self.sealed_ticket)
+            || !self
+                .sealed_move_keys
+                .as_deref()
+                .is_none_or(sealed_move_keys_fit)
+        {
             return Err(RecordError::Invalid);
         }
         out.extend_from_slice(&self.vault_id);
@@ -321,6 +381,9 @@ impl VaultSecrets {
         out.extend_from_slice(&self.epoch.to_be_bytes());
         out.extend_from_slice(&self.sealed_keyfile_key);
         push_field(out, &self.sealed_ticket);
+        if let Some(sealed) = &self.sealed_move_keys {
+            push_field(out, sealed);
+        }
         Ok(())
     }
 
@@ -332,10 +395,19 @@ impl VaultSecrets {
             epoch: reader.u64()?,
             sealed_keyfile_key: reader.array()?,
             sealed_ticket: reader.field()?.to_vec(),
+            sealed_move_keys: if reader.0.is_empty() {
+                None
+            } else {
+                Some(reader.field()?.to_vec())
+            },
         };
         reader.finish()?;
         // The member is a device id, so one device has one spelling here.
         if !sealed_ticket_fits(&secrets.sealed_ticket)
+            || !secrets
+                .sealed_move_keys
+                .as_deref()
+                .is_none_or(sealed_move_keys_fit)
             || !ed25519_public_key_is_usable(&secrets.member)
         {
             return Err(RecordError::Malformed);
@@ -361,6 +433,7 @@ impl VaultSecrets {
             epoch,
             sealed_keyfile_key: *sealed_keyfile_key,
             sealed_ticket,
+            sealed_move_keys: None,
         }
     }
 }
@@ -370,4 +443,16 @@ impl VaultSecrets {
 fn sealed_ticket_fits(sealed: &[u8]) -> bool {
     (SEALED_OVERHEAD_BYTES + 1..=SEALED_OVERHEAD_BYTES + MAX_VAULT_TICKET_BYTES)
         .contains(&sealed.len())
+}
+
+/// Whether sealed move keys are an envelope of one to [`MAX_MOVE_PROOFS`] of
+/// them.
+fn sealed_move_keys_fit(sealed: &[u8]) -> bool {
+    sealed
+        .len()
+        .checked_sub(SEALED_OVERHEAD_BYTES)
+        .is_some_and(|keys| {
+            keys.is_multiple_of(MOVE_KEY_BYTES)
+                && (1..=MAX_MOVE_PROOFS).contains(&(keys / MOVE_KEY_BYTES))
+        })
 }

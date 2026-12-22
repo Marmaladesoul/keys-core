@@ -1,0 +1,29 @@
+(* Harvest: every offer, delivery and later leak happens with the curves
+   intact, and the classical break is handed over afterwards (phase 2) to an
+   attacker that recorded it all. secrecy.pv's queries, at that last phase.
+
+   The keyfile key and the password stay secret, with secrecy.pv's
+   exceptions and no other. The last is expected to fail: a document's id is
+   public, and the break gives its write ticket. *)
+
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(k) phase 2 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(ParkedSeen(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(ParkedSeen(o, r, f, s, v, h, e))).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring,
+      e2: bitstring, cap2: bitstring, k2: bitstring;
+  attacker(p) phase 2 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(Compromised(r)) && event(Delivered(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(Compromised(r)) && event(ParkedSeen(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(LeakedLater(r)) && event(Delivered(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(LeakedLater(r)) && event(ParkedSeen(o, r, f, s, v, h, e2))).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(cap) phase 2 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(ParkedSeen(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(ParkedSeen(o, r, f, s, v, h, e))).
+
+process ClassicalBrokenAfterUse | ShareWorld

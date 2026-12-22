@@ -33,7 +33,7 @@ use keys_pairing::{AccountKeys, DeviceVaultKey};
 use super::intent::SwitchIntent;
 use super::read::{FleetDevice, FleetVault, FleetView};
 use super::record::{
-    DeviceId, FleetRecord, HeadHash, Holding, MAX_PEER_HEADS, VaultEpoch, VaultId,
+    DeviceId, FleetRecord, HeadHash, Holding, MAX_PEER_HEADS, VaultEpoch, VaultId, move_keys,
 };
 use super::removal::HeldVault;
 use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
@@ -176,7 +176,7 @@ pub fn plan_index(
                 &vault.doc_id,
                 FIRST_VAULT_EPOCH,
                 vault.keyfile_key,
-                None,
+                &[],
             );
             let binding = EpochBinding::from(&epoch);
             let commitment = epoch.keyfile_commitment();
@@ -201,7 +201,8 @@ pub fn plan_index(
 /// ([`FleetVault::claims_moved_from`]). Needs no key, so a locked or
 /// relay-only device can ask it too, and proves nothing about who moved
 /// it: enough only to stop publishing or sharing `doc`, which fails safe.
-/// Only the latest hop is known, as only the current epoch's proof is kept.
+/// Only the last few documents a vault left are known, as only the current
+/// epoch's proofs are kept ([`super::MAX_MOVE_PROOFS`]).
 #[must_use]
 pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> {
     view.vaults
@@ -380,6 +381,9 @@ fn seal_and_hold(
     // doesn't is sealed over.
     let sealers = committed_sealers(current, devices, binding, commitment, &me_id, vault_key);
     if !sealers.contains(&me_id) {
+        let left = current.map_or_else(Vec::new, |vault| {
+            vault.left_documents(devices, &me_id, vault_key)
+        });
         records.push(FleetRecord::VaultSecrets(VaultSecrets::seal(
             &me_id,
             binding,
@@ -387,6 +391,7 @@ fn seal_and_hold(
             me,
             held.ticket,
             held.keyfile_key,
+            &move_keys(&left),
         )?));
     }
     let said = current.and_then(|vault| {

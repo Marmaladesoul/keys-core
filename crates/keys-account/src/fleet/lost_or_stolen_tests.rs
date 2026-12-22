@@ -991,7 +991,7 @@ const FORGED_DOC: [u8; 32] = [0xf6; 32];
 #[test]
 fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
     let w = World::new();
-    let forged = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, None);
+    let forged = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, &[]);
     let binding = EpochBinding::from(&forged);
     let replaced = w.account.replaced().expect("rng");
     let lost = |old: &[FleetEntry], written_off: &[VaultId]| {
@@ -1021,7 +1021,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
         )
     };
     let mut base = w.before();
-    base.push(w.old(&w.carol, &FleetRecord::VaultEpoch(forged)));
+    base.push(w.old(&w.carol, &FleetRecord::VaultEpoch(forged.clone())));
     // Carried members, which the old identity key signs, naming everyone.
     let mut carried = base.clone();
     carried.push(
@@ -1039,7 +1039,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
     );
     // Seals Carol makes to Alice and Bob, at the epoch and above it.
     let mut sealed = base.clone();
-    let ahead = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 2, &OLD_KEYFILE_KEY, None);
+    let ahead = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 2, &OLD_KEYFILE_KEY, &[]);
     for member in [&w.alice, &w.bob, &w.carol] {
         for epoch in [&forged, &ahead] {
             sealed.push(w.old(
@@ -1078,7 +1078,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
 #[test]
 fn lost_or_stolen_lets_a_vault_only_removed_devices_name_drop_out_of_the_index() {
     let w = World::new();
-    let unindexed = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, None);
+    let unindexed = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, &[]);
     let replaced = w.account.replaced().expect("rng");
     let lost = |old: &[FleetEntry]| {
         plan_lost_or_stolen(
@@ -1128,8 +1128,8 @@ fn a_read_missing_entries_makes_every_vault_one_to_rekey_or_write_off() {
     let w = World::new();
     // A vault only Bob, who remains, holds.
     let mut old = w.before();
-    let bobs = VaultEpoch::sign(&w.account, &BOBS, &BOBS_DOC, 1, &OLD_KEYFILE_KEY, None);
-    old.push(w.old(&w.alice, &FleetRecord::VaultEpoch(bobs)));
+    let bobs = VaultEpoch::sign(&w.account, &BOBS, &BOBS_DOC, 1, &OLD_KEYFILE_KEY, &[]);
+    old.push(w.old(&w.alice, &FleetRecord::VaultEpoch(bobs.clone())));
     old.push(w.old(
         &w.bob,
         &World::secrets(&w.bob, &w.bob, &bobs, MINE_TICKET, &OLD_KEYFILE_KEY),
@@ -1181,7 +1181,7 @@ fn lost_or_stolen_rekeys_from_below_an_epoch_only_the_old_key_signed() {
         &NOBODY_SYNCS_DOC,
         1,
         &OLD_KEYFILE_KEY,
-        None,
+        &[],
     );
     let lost_seals = || {
         vec![

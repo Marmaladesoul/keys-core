@@ -1,0 +1,15 @@
+(* A replaced friendship document: its key, its write ticket and its very id
+   stay secret from everyone who could read and write the one it replaces.
+   That includes a device removed from the account replacing it, which holds
+   that account's keys. The exception is the other account's keys: a device
+   removed from the friend's account opens what is sealed to the friend, so a
+   friend that removed one must replace the document itself. *)
+
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(key) phase 1 && event(FriendReplaced(a, b, f, left, n, cap, key)) ==> event(Compromised(b)) || event(LeakedLater(b)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(cap) phase 1 && event(FriendReplaced(a, b, f, left, n, cap, key)) ==> event(Compromised(b)) || event(LeakedLater(b)).
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(docOf(cap)) phase 1 && event(FriendReplaced(a, b, f, left, n, cap, key)) ==> event(Compromised(b)) || event(LeakedLater(b)).
+
+process ClassicalIntact | FriendWorld

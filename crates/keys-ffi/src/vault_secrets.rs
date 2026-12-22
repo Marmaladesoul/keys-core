@@ -95,6 +95,11 @@ impl FleetVaultSecrets {
     /// that seem to be this device's own, names, device details): the rule,
     /// "Whom to seal to", is in KNOWN-SECURITY-LIMITATIONS.md §5.
     ///
+    /// The move keys of the documents the vault left aren't sealed with
+    /// them ([`crate::SyncService::switch_on`] does), so a re-key made from
+    /// this record alone proves its move from the vault's present document
+    /// only.
+    ///
     /// # Errors
     /// [`AccountFfiError::InvalidVaultIdLength`],
     /// [`AccountFfiError::InvalidKeyLength`];
@@ -135,6 +140,7 @@ impl FleetVaultSecrets {
             &member.enrolment,
             &ticket,
             &keyfile_key,
+            &[],
         )?;
         Ok(FleetRecord::VaultSecrets(secrets).encode()?)
     }

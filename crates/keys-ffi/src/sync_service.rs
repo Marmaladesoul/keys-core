@@ -615,6 +615,11 @@ pub enum SyncVerbError {
     RekeyRefused {
         reason: crate::sync_rekey::SyncRekeyRefused,
     },
+    /// A vault can't be re-keyed as asked; nothing was written.
+    #[error("re-keying the vault was refused: {reason:?}")]
+    RekeyVaultRefused {
+        reason: crate::sync_rekey::SyncRekeyVaultRefused,
+    },
     /// A vault can't be switched on for a device as asked; nothing was
     /// written.
     #[error("switching the vault on was refused: {reason:?}")]

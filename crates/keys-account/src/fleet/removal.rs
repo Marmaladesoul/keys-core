@@ -52,8 +52,8 @@ use super::intent::SwitchIntent;
 use super::people::PersonName;
 use super::read::{FleetVault, FleetView, PersonState, UnindexedVault};
 use super::record::{
-    DeviceId, DeviceName, FleetRecord, MovedFrom, RecordError, Setting, Tombstone, VaultEpoch,
-    VaultId,
+    DeviceId, DeviceName, FleetRecord, LeftDocument, MovedFrom, RecordError, Setting, Tombstone,
+    VaultEpoch, VaultId, move_keys,
 };
 use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
@@ -835,7 +835,7 @@ fn may_hold_at_epoch(
 /// about. A seal is a device's own word, so only one a plausible step ahead
 /// counts here: a far-off one (up to `u64::MAX`) would otherwise choose the
 /// epoch the account signs, or leave none to sign.
-fn next_epoch(old: &FleetView, vault: &FleetVault) -> Option<u64> {
+pub(super) fn next_epoch(old: &FleetView, vault: &FleetVault) -> Option<u64> {
     let in_reach = vault.epoch.saturating_add(SEALED_AHEAD_REACH);
     vault
         .sealed_ahead
@@ -878,7 +878,7 @@ pub(super) fn rekey(
         .ok_or(RemovalRefused::UnknownVault(vault.vault_id))?;
     // A document and its keyfile key belong to one epoch: each re-key moves
     // to a document the transport has just made, under a keyfile just
-    // minted. The move proof (`keys_pairing::vault_seal::move_proof`)
+    // minted. The move proof (`keys_pairing::vault_seal::VaultMove`)
     // carries no epoch of the document it moves from, so these checks keep
     // a re-key from reusing the current or moved-from document or key; an
     // older epoch's could only be reused by a holder of it, and the proof
@@ -905,32 +905,69 @@ pub(super) fn rekey(
     )?;
     let next =
         next_epoch(old, current).ok_or(RemovalRefused::VaultEpochExhausted(vault.vault_id))?;
+    let members = vault
+        .members
+        .iter()
+        .map(|member| {
+            remaining
+                .iter()
+                .copied()
+                .find(|e| e.device_id() == *member)
+                .ok_or(RemovalRefused::MemberNotCurrent(*member))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Proven from the document it moves from alone: the move keys of any
+    // before it are sealed to this device's vault key, which a removal isn't
+    // given.
+    let (epoch, secrets) = moved_epoch(
+        account,
+        &by.enrolment.device_id(),
+        vault,
+        next,
+        &[LeftDocument::from(&vault.from)],
+        &members,
+    )?;
+    Ok(std::iter::once(epoch).chain(secrets).collect())
+}
+
+/// `vault`'s epoch `next`, signed by `account` and proven from each of
+/// `left`, and its secrets sealed by `sealer` to each of `members`, with the
+/// move keys of `left`.
+pub(super) fn moved_epoch(
+    account: &AccountKeys,
+    sealer: &DeviceId,
+    vault: &RekeyedVault<'_>,
+    next: u64,
+    left: &[LeftDocument],
+    members: &[&DeviceEnrolment],
+) -> Result<(FleetRecord, Vec<FleetRecord>), SealSecretsError> {
     let epoch = VaultEpoch::sign(
         account,
         &vault.vault_id,
         &vault.doc_id,
         next,
         vault.keyfile_key,
-        Some(&vault.from),
+        left,
     );
     let binding = EpochBinding::from(&epoch);
     let commitment = epoch.keyfile_commitment();
-    let mut records = vec![FleetRecord::VaultEpoch(epoch)];
-    for member in &vault.members {
-        let enrolment = remaining
-            .iter()
-            .find(|e| e.device_id() == *member)
-            .ok_or(RemovalRefused::MemberNotCurrent(*member))?;
-        records.push(FleetRecord::VaultSecrets(VaultSecrets::seal(
-            &by.enrolment.device_id(),
-            &binding,
-            &commitment,
-            enrolment,
-            vault.ticket,
-            vault.keyfile_key,
-        )?));
-    }
-    Ok(records)
+    let move_keys = move_keys(left);
+    let secrets = members
+        .iter()
+        .map(|member| {
+            VaultSecrets::seal(
+                sealer,
+                &binding,
+                &commitment,
+                member,
+                vault.ticket,
+                vault.keyfile_key,
+                &move_keys,
+            )
+            .map(FleetRecord::VaultSecrets)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((FleetRecord::VaultEpoch(epoch), secrets))
 }
 
 /// A vault not re-keyed: the account's statement, for the new document, of
@@ -1021,7 +1058,10 @@ pub struct CarriedOver {
 /// document, the invites it issued or opened, and the secrets of each vault
 /// it holds (`held`, given once the app is unlocked, as the keyfile keys are
 /// behind it) at the vault's current epoch in the new document, sealed to
-/// itself, where the account committed to the keyfile key it holds there.
+/// itself, where the account committed to the keyfile key it holds there,
+/// with the move keys of the documents the vault left that its own earlier
+/// seal holds (`held` doesn't give them: where another device alone sealed
+/// it them, they come over with that device's word).
 /// `write_document` reads a ticket: the document it gives write access to,
 /// if any.
 ///
@@ -1096,14 +1136,31 @@ pub fn carry_over(
         // key differs never passes it on.
         match current.filter(|current| current.commits_to(vault.keyfile_key)) {
             Some(current) => {
-                records.push(FleetRecord::VaultSecrets(VaultSecrets::seal(
+                let sealed = VaultSecrets::seal(
                     &me_id,
                     &current.binding(),
                     &current.keyfile_commitment,
                     me,
                     vault.ticket,
                     vault.keyfile_key,
-                )?));
+                    &[],
+                )?;
+                // It takes the place of the one this device sealed itself
+                // before, in either document, so it keeps the move keys of
+                // whichever holds them.
+                let there = old
+                    .vaults
+                    .iter()
+                    .find(|v| v.vault_id == vault.vault_id && v.binding() == current.binding());
+                let earlier = there
+                    .into_iter()
+                    .chain([current])
+                    .filter_map(|v| v.sealed_by_itself(&me_id))
+                    .find(|secrets| secrets.holds_move_keys());
+                records.push(FleetRecord::VaultSecrets(match earlier {
+                    Some(earlier) => sealed.with_move_keys_of(earlier),
+                    None => sealed,
+                }));
             }
             None => not_resealed.push(vault.vault_id),
         }

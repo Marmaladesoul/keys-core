@@ -1,0 +1,8 @@
+(* The friendship document and both accounts' fleet documents are the
+   network: a device that was removed, or anyone with a device's store,
+   goes on reading and writing them, so the attacker reads and writes
+   everything. What sealing them under the friendship's key or the fleet key
+   adds isn't counted. The one thing held back is a parked delivery, which a
+   model hands over itself (protocol.pvl, SeenParked). *)
+
+free net: channel.

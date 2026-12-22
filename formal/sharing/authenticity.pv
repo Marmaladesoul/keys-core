@@ -1,0 +1,48 @@
+(* Who may cause what.
+
+   One: a delivery is made only on the owner's record that this share is
+   live, for this recipient, vault and offer. Two: and only after the
+   recipient accepted that very offer (whose vault is in it: whoever holds
+   the owner's keys can sign a delivery for that offer that names another
+   vault, which the recipient refuses). Three: a recipient accepts only an
+   offer the pinned owner made it, whatever became of it. Four: what a
+   recipient takes is what the owner sealed for it: the same friendship,
+   share, vault, offer, epoch, ticket, keyfile key and password. Five: and it
+   takes only what it accepted. Six: secrets a recipient takes from anyone
+   are the ones that account sealed for it, or were already the attacker's to
+   give: an account can't pass an honest owner's envelope off as its own to
+   have a recipient take one vault for another. Seven: and it takes them only
+   once they were delivered, or once somebody who saw them parked passed them
+   on, which witness.pv shows is all it can tell.
+
+   Eight: nothing is delivered that the owner never offered, which its
+   signature on the delivery is enough for, without its record.
+
+   Each holds but for an account whose keys the attacker holds, which signs
+   as that account. Five holds by construction and checks nothing: a
+   recipient takes for the shares it knows it accepted, which the models
+   don't let the attacker add to. *)
+
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring;
+  event(Delivered(o, r, f, s, v, h, e)) ==> event(Recorded(o, r, f, s, v, h, granted)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, w: bitstring;
+  event(Delivered(o, r, f, s, v, h, e)) ==> event(Accepted(r, o, f, s, w, h)) || event(Compromised(r)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, x: bitstring;
+  event(Accepted(r, o, f, s, v, h)) ==> event(Recorded(o, r, f, s, v, h, x)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) ==> event(Sealed(o, r, f, s, v, h, e, cap, k, p)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) ==> event(Accepted(r, o, f, s, v, h)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring,
+      o1: spkey, v1: bitstring, e1: bitstring, cap1: bitstring, p1: bitstring,
+      x: spkey, fx: bitstring, sx: bitstring, hx: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) && event(EpochSecrets(o1, v1, e1, cap1, k, p1)) ==>
+    event(Sealed(o, r, f, s, v, h, e, cap, k, p))
+    || (event(Sealed(o1, x, fx, sx, v1, hx, e1, cap1, k, p1)) && event(Compromised(x))).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) ==>
+    event(Delivered(o, r, f, s, v, h, e)) || event(ParkedSeen(o, r, f, s, v, h, e)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, x: bitstring;
+  event(Delivered(o, r, f, s, v, h, e)) ==> event(Recorded(o, r, f, s, v, h, x)) || event(Compromised(o)).
+
+process ClassicalIntact | ShareWorld

@@ -41,10 +41,6 @@ for who in a b c; do
     cp "$KEYFILE" "$WORK/$who.keyfile"
 done
 
-# as <name>: what `serve` and keyhole's verbs take as that device's
-# keyfile.
-as() { KEYFILE="$WORK/$1.keyfile"; }
-
 # ── A adds B, then C; C's join goes unrecorded ──────────────────────────────
 as a; serve a "$A" "$VA" --new-account Device-A --add-device "$ROOM_B" --create "$WORK/ticket"
 as b; serve b "$B" "$VB" --join-account "$ROOM_B" --name Device-B --join "$WORK/ticket"

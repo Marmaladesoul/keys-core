@@ -44,7 +44,7 @@ use keys_pairing::DeviceVaultKey;
 use super::index::{committed_sealers, is_current};
 use super::intent::SwitchIntent;
 use super::read::FleetView;
-use super::record::{DeviceId, FleetRecord, VaultId};
+use super::record::{DeviceId, FleetRecord, VaultId, move_keys};
 use super::removal::HeldVault;
 use super::secrets::{SealSecretsError, VaultSecrets};
 use crate::DeviceEnrolment;
@@ -159,6 +159,7 @@ pub fn plan_switch_on(
             &member_enrolment,
             held.ticket,
             held.keyfile_key,
+            &move_keys(&vault.left_documents(&view.devices, &me_id, vault_key)),
         )?)))
     };
     Ok(SwitchOn {

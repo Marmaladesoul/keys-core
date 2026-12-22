@@ -31,6 +31,11 @@
 //! device takes them up only once the app is next unlocked on it
 //! ([`seal_account_keys`], [`DeviceVaultKey::open_account_keys`]).
 //!
+//! A fifth once a vault has been re-keyed: the move keys ([`MoveKey`]) of
+//! the documents it left, to the vault key, so whoever re-keys it next can
+//! prove that move to a device still on one of them ([`seal_move_keys`],
+//! [`DeviceVaultKey::open_move_keys`]).
+//!
 //! An envelope is `suite ‖ encapsulation ‖ ciphertext ‖ tag`,
 //! [`SEALED_OVERHEAD_BYTES`] longer than the plaintext.
 //!
@@ -42,9 +47,10 @@
 //!   only if it matches, so a device whose sync keys leaked can't plant a
 //!   keyfile key of its own, and no device adopts a different key within an
 //!   epoch.
-//! - [`move_proof`]: a vault moved to a new document carries a MAC under the
-//!   keyfile key of the epoch it moved from, so only a holder of the vault
-//!   there can move it, whoever holds the account identity key.
+//! - [`MoveKey::proof`]: a vault moved to a new document carries a MAC under
+//!   the move key of a document it moved from, which derives from the keyfile
+//!   key there, so only somebody the vault's holders gave it to can move it,
+//!   whoever holds the account identity key.
 //!
 //! Each is `HMAC-SHA256(HKDF-SHA256(salt = "", ikm = keyfile key, info =
 //! label), lv_cat(fields))`: the keyfile key goes through HKDF first, so it
@@ -79,8 +85,10 @@ pub const SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES: usize = SEALED_OVERHEAD_BYTES +
 pub const SEALED_ACCOUNT_KEYS_BYTES: usize = SEALED_OVERHEAD_BYTES + ACCOUNT_STORED_BYTES;
 /// Length of a keyfile commitment ([`keyfile_commitment`]).
 pub const KEYFILE_COMMITMENT_BYTES: usize = 32;
-/// Length of a move proof ([`move_proof`]).
+/// Length of a move proof ([`MoveKey::proof`]).
 pub const MOVE_PROOF_BYTES: usize = 32;
+/// Length of a move key ([`MoveKey`]).
+pub const MOVE_KEY_BYTES: usize = 32;
 
 /// The HKDF label a keyfile commitment's MAC key is derived under.
 const COMMITMENT_LABEL: &[u8] = b"keys vault keyfile commitment v1";
@@ -100,6 +108,9 @@ enum SealedSecret {
     FleetSuccessor,
     /// Replacement account keys' stored form, to the recipient's vault key.
     AccountKeys,
+    /// The move keys of the documents a vault left, to the recipient's vault
+    /// key.
+    MoveKeys,
 }
 
 impl SealedSecret {
@@ -111,6 +122,7 @@ impl SealedSecret {
             Self::KeyfileKey => b"keys vault keyfile key",
             Self::FleetSuccessor => b"keys fleet successor",
             Self::AccountKeys => b"keys account keys",
+            Self::MoveKeys => b"keys vault move keys",
         }
     }
 
@@ -118,7 +130,7 @@ impl SealedSecret {
     fn recipient_key(self, recipient: &DevicePublicKeys) -> &KemPublic {
         match self {
             Self::Ticket | Self::FleetSuccessor => &recipient.relay,
-            Self::KeyfileKey | Self::AccountKeys => &recipient.vault,
+            Self::KeyfileKey | Self::AccountKeys | Self::MoveKeys => &recipient.vault,
         }
     }
 
@@ -151,6 +163,17 @@ pub enum VaultSealError {
     /// caller's plaintext comes near).
     #[error("the envelope could not be sealed")]
     Seal,
+}
+
+/// A new keyfile's key, from the system random source: what a vault is
+/// re-keyed to.
+///
+/// # Errors
+/// [`VaultSealError::Random`] if the system random source fails.
+pub fn mint_keyfile_key() -> Result<Zeroizing<[u8; KEYFILE_KEY_BYTES]>, VaultSealError> {
+    let mut key = Zeroizing::new([0; KEYFILE_KEY_BYTES]);
+    crate::random::fill(&mut *key).map_err(|_| VaultSealError::Random)?;
+    Ok(key)
 }
 
 /// Seals a vault document's write ticket to `recipient`'s relay key,
@@ -210,7 +233,37 @@ pub fn seal_account_keys(
     Ok(fixed_length(sealed))
 }
 
+/// Seals the move keys of the documents a vault left to `recipient`'s vault
+/// key, binding `aad`, in the order given.
+///
+/// # Errors
+/// [`VaultSealError::Random`] if the system random source fails.
+pub fn seal_move_keys(
+    recipient: &DevicePublicKeys,
+    aad: &[u8],
+    move_keys: &[MoveKey],
+) -> Result<Vec<u8>, VaultSealError> {
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(move_keys.len() * MOVE_KEY_BYTES));
+    for key in move_keys {
+        plaintext.extend_from_slice(&*key.0);
+    }
+    SealedSecret::MoveKeys.seal(recipient, aad, &plaintext)
+}
+
 impl DeviceVaultKey {
+    /// Opens move keys sealed to this device, binding `aad`, in the order
+    /// they were sealed. `None` if it doesn't open (any other recipient,
+    /// `aad` or purpose, any change to the envelope), or what it holds isn't
+    /// move keys. Whoever sealed them is unknown: check each against the
+    /// proof the epoch carries from its document ([`MoveKey::proves`]).
+    #[must_use]
+    pub fn open_move_keys(&self, aad: &[u8], sealed: &[u8]) -> Option<Vec<MoveKey>> {
+        let opened = SealedSecret::MoveKeys.open(self.secret(), aad, sealed)?;
+        let (keys, rest) = opened.as_chunks::<MOVE_KEY_BYTES>();
+        rest.is_empty()
+            .then(|| keys.iter().map(MoveKey::copy_of).collect())
+    }
+
     /// Opens a keyfile key sealed to this device, binding `aad`. `None` if
     /// it doesn't open: any other recipient, `aad` or purpose, any change
     /// to the envelope, or a plaintext that isn't a keyfile key. Whoever
@@ -295,8 +348,12 @@ fn keyfile_mac(
     label: &[u8],
     fields: &[&[u8]],
 ) -> Hmac<Sha256> {
-    let mac_key = hkdf_sha256::<32>(&[], keyfile_key, label);
-    let mut mac = Hmac::<Sha256>::new_from_slice(&*mac_key).expect("HMAC accepts any key length");
+    mac_over(&hkdf_sha256::<32>(&[], keyfile_key, label), fields)
+}
+
+/// The MAC under `mac_key` over `lv_cat(fields)`.
+fn mac_over(mac_key: &[u8; 32], fields: &[&[u8]]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(mac_key).expect("HMAC accepts any key length");
     mac.update(&lv_cat(fields));
     mac
 }
@@ -343,6 +400,26 @@ fn commitment_mac(keyfile_key: &[u8; KEYFILE_KEY_BYTES], place: &EpochPlace<'_>)
 
 /// A vault's move from one epoch's document to another's, as its proof
 /// names it. `from` and `to` are of the same vault.
+///
+/// The proof that somebody the vault's holders at `from_doc` gave its move
+/// key ([`MoveKey`]) moved it: `HMAC-SHA256(move key, lv_cat(vault,
+/// from_doc, new_doc, new_epoch, new_commitment))`, where the move key
+/// derives from `K`, the keyfile key of the epoch whose document is
+/// `from_doc`. That is the holders of `K` themselves and, for a few epochs
+/// after it, the vault's members there. Once the vault has been re-keyed,
+/// `K` was minted and only its holders have it, but a keyfile the user
+/// picked may be held outside the vault until its first re-key. It vouches
+/// for the new epoch's keyfile too: whoever holds the account identity key can't re-sign the epoch with
+/// a commitment to a keyfile of its own under a holder's proof.
+///
+/// It names no epoch for `from_doc`: a document and its keyfile key belong
+/// to one epoch only (each re-key makes a new document and mints a new
+/// keyfile, and `keys_account::fleet`'s planners, `plan_removal` and
+/// `plan_vault_rekey`, refuse one that keeps the current or moved-from
+/// document or key), so `from_doc` and `K` already fix it, and a remover may sync a
+/// document without knowing its epoch (one the account tombstoned, running
+/// Lost or Stolen). Anyone who could replay a proof into another epoch holds
+/// the move key, and with it could make that proof anyway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VaultMove<'a> {
     pub vault_id: &'a [u8],
@@ -354,56 +431,63 @@ pub struct VaultMove<'a> {
     pub new_commitment: &'a [u8; KEYFILE_COMMITMENT_BYTES],
 }
 
-/// The proof that a holder of the vault at `from_doc` moved it:
-/// `HMAC-SHA256(HKDF-SHA256(K, "keys vault move v1"), lv_cat(vault,
-/// from_doc, new_doc, new_epoch, new_commitment))`, where `K` is the keyfile
-/// key of the epoch whose document is `from_doc`. Only a holder of `K` can
-/// make it: once the vault has been re-keyed, `K` was minted and only its
-/// holders have it, but a keyfile the user picked may be held outside the
-/// vault until its first re-key. It vouches for the new epoch's keyfile
-/// too: whoever holds the account identity key can't re-sign the epoch with
-/// a commitment to a keyfile of its own under a holder's proof.
-///
-/// It names no epoch for `from_doc`: a document and its keyfile key belong
-/// to one epoch only (each re-key makes a new document and mints a new
-/// keyfile, and the account's removal plan, `keys_account::fleet`'s
-/// `rekey`, refuses one that keeps the current or moved-from document or
-/// key), so `from_doc` and `K` already fix it, and a remover may sync a
-/// document without knowing its epoch (one the account tombstoned, running
-/// Lost or Stolen). Anyone who could replay a proof into another epoch holds
-/// `K`, and with it could make that proof anyway.
-#[must_use]
-pub fn move_proof(
-    from_key: &[u8; KEYFILE_KEY_BYTES],
-    moved: &VaultMove<'_>,
-) -> [u8; MOVE_PROOF_BYTES] {
-    move_mac(from_key, moved).finalize().into_bytes().into()
+/// What proves a vault's moves off one document: `HKDF-SHA256(K, "keys
+/// vault move v1")`, where `K` is the keyfile key of the epoch that syncs
+/// through it. The vault's later members are given it ([`seal_move_keys`]),
+/// so a device that missed a re-key can be shown a proof it can check. It
+/// opens no vault: `K` can't be had from it.
+#[derive(Clone)]
+pub struct MoveKey(Zeroizing<[u8; MOVE_KEY_BYTES]>);
+
+impl MoveKey {
+    /// The move key of the document whose epoch's keyfile key is
+    /// `keyfile_key`.
+    #[must_use]
+    pub fn of(keyfile_key: &[u8; KEYFILE_KEY_BYTES]) -> Self {
+        Self(hkdf_sha256(&[], keyfile_key, MOVE_LABEL))
+    }
+
+    /// Copied straight into its wiped home, never through a local.
+    fn copy_of(bytes: &[u8; MOVE_KEY_BYTES]) -> Self {
+        let mut key = Zeroizing::new([0; MOVE_KEY_BYTES]);
+        key.copy_from_slice(bytes);
+        Self(key)
+    }
+
+    /// The proof of `moved` under this key; [`VaultMove`] says what it
+    /// covers.
+    #[must_use]
+    pub fn proof(&self, moved: &VaultMove<'_>) -> [u8; MOVE_PROOF_BYTES] {
+        self.mac(moved).finalize().into_bytes().into()
+    }
+
+    /// Whether `proof` is the proof of `moved` under this key, compared in
+    /// constant time.
+    #[must_use]
+    pub fn proves(&self, moved: &VaultMove<'_>, proof: &[u8; MOVE_PROOF_BYTES]) -> bool {
+        self.mac(moved).verify_slice(proof).is_ok()
+    }
+
+    fn mac(&self, moved: &VaultMove<'_>) -> Hmac<Sha256> {
+        let new_epoch = moved.new_epoch.to_be_bytes();
+        mac_over(
+            &self.0,
+            &[
+                moved.vault_id,
+                moved.from_doc,
+                moved.new_doc,
+                &new_epoch,
+                moved.new_commitment,
+            ],
+        )
+    }
 }
 
-/// Whether `proof` is the move proof of `moved` under `from_key`, compared
-/// in constant time.
-#[must_use]
-pub fn move_proof_matches(
-    from_key: &[u8; KEYFILE_KEY_BYTES],
-    moved: &VaultMove<'_>,
-    proof: &[u8; MOVE_PROOF_BYTES],
-) -> bool {
-    move_mac(from_key, moved).verify_slice(proof).is_ok()
-}
-
-fn move_mac(from_key: &[u8; KEYFILE_KEY_BYTES], moved: &VaultMove<'_>) -> Hmac<Sha256> {
-    let new_epoch = moved.new_epoch.to_be_bytes();
-    keyfile_mac(
-        from_key,
-        MOVE_LABEL,
-        &[
-            moved.vault_id,
-            moved.from_doc,
-            moved.new_doc,
-            &new_epoch,
-            moved.new_commitment,
-        ],
-    )
+/// Names no key material.
+impl std::fmt::Debug for MoveKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MoveKey(..)")
+    }
 }
 
 #[cfg(test)]
@@ -614,6 +698,7 @@ mod tests {
             SealedSecret::KeyfileKey.info(),
             SealedSecret::FleetSuccessor.info(),
             SealedSecret::AccountKeys.info(),
+            SealedSecret::MoveKeys.info(),
         ];
         for (index, info) in infos.iter().enumerate() {
             assert!(!infos[index + 1..].contains(info), "{info:?} twice");
@@ -651,6 +736,50 @@ mod tests {
                 .open_keyfile_key(CONTEXT, &sealed)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn move_keys_open_in_order_for_their_member_alone() {
+        let w = World::new();
+        let keys = [MoveKey::of(&KEYFILE_KEY), MoveKey::of(&[0x5b; 32])];
+        let sealed = seal_move_keys(&w.bob.public_keys(), CONTEXT, &keys).expect("seals");
+        assert_eq!(sealed.len(), SEALED_OVERHEAD_BYTES + 2 * MOVE_KEY_BYTES);
+        let bob = w.bob.vault_key();
+        let opened = bob.open_move_keys(CONTEXT, &sealed).expect("opens");
+        assert_eq!(opened.len(), keys.len());
+        for (opened, key) in opened.iter().zip(&keys) {
+            assert_eq!(*opened.0, *key.0);
+        }
+        // Not for another member or context, nor as a keyfile key, which one
+        // move key is as long as; nor a keyfile key as one.
+        assert!(
+            w.carol
+                .vault_key()
+                .open_move_keys(CONTEXT, &sealed)
+                .is_none()
+        );
+        assert!(bob.open_move_keys(b"elsewhere", &sealed).is_none());
+        let one = seal_move_keys(&w.bob.public_keys(), CONTEXT, &keys[..1]).expect("seals");
+        assert!(!keyfile_key_opens(&w.bob, CONTEXT, &one));
+        let keyfile = keyfile_key_to(&w.bob);
+        assert!(bob.open_move_keys(CONTEXT, &keyfile).is_none());
+        // Nor with half a key.
+        let short = SealedSecret::MoveKeys
+            .seal(&w.bob.public_keys(), CONTEXT, &[1; MOVE_KEY_BYTES + 1])
+            .expect("seals");
+        assert!(bob.open_move_keys(CONTEXT, &short).is_none());
+    }
+
+    /// Giving a vault's later members the move key gives them no way back
+    /// into its earlier epoch: it isn't the keyfile key, nor what the
+    /// epoch's commitment is made under.
+    #[test]
+    fn a_move_key_is_neither_the_keyfile_key_nor_its_commitment_key() {
+        let key = MoveKey::of(&KEYFILE_KEY);
+        assert_ne!(*key.0, KEYFILE_KEY);
+        let commitment = keyfile_commitment(&KEYFILE_KEY, &PLACE);
+        assert!(!keyfile_commitment_matches(&key.0, &PLACE, &commitment));
+        assert_eq!(format!("{key:?}"), "MoveKey(..)");
     }
 
     const PLACE: EpochPlace<'static> = EpochPlace {
@@ -704,9 +833,9 @@ mod tests {
 
     #[test]
     fn a_move_proof_holds_only_under_the_old_key_for_its_move() {
-        let proof = move_proof(&KEYFILE_KEY, &MOVE);
-        assert!(move_proof_matches(&KEYFILE_KEY, &MOVE, &proof));
-        assert!(!move_proof_matches(&[0x5b; 32], &MOVE, &proof));
+        let proof = MoveKey::of(&KEYFILE_KEY).proof(&MOVE);
+        assert!(MoveKey::of(&KEYFILE_KEY).proves(&MOVE, &proof));
+        assert!(!MoveKey::of(&[0x5b; 32]).proves(&MOVE, &proof));
         for moved in [
             VaultMove {
                 vault_id: &[0x7b; 16],
@@ -729,7 +858,7 @@ mod tests {
                 ..MOVE
             },
         ] {
-            assert!(!move_proof_matches(&KEYFILE_KEY, &moved, &proof));
+            assert!(!MoveKey::of(&KEYFILE_KEY).proves(&moved, &proof));
         }
     }
 
@@ -759,7 +888,7 @@ mod tests {
             KAT_COMMITMENT
         );
         assert_eq!(
-            crate::hex::encode(&move_proof(&KEYFILE_KEY, &MOVE)),
+            crate::hex::encode(&MoveKey::of(&KEYFILE_KEY).proof(&MOVE)),
             KAT_MOVE_PROOF
         );
     }
