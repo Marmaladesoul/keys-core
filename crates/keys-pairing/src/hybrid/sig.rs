@@ -304,7 +304,7 @@ mod tests {
             assert!(!public.verify(&message, &ed25519_only));
             // Each half valid, but over different messages.
             let secret = SigSecret::from_seeds(&hex(&vector["sk"]).try_into().expect("64 bytes"));
-            let other = secret.sign(b"another message").expect("signs");
+            let other = secret.sign(b"another message");
             let mut spliced = valid.clone();
             spliced[MLDSA_SIG_BYTES..].copy_from_slice(&other[MLDSA_SIG_BYTES..]);
             assert!(!public.verify(&message, &spliced));
@@ -326,7 +326,7 @@ mod tests {
         ];
         on_platform_thread(|| {
             let secret = SigSecret::generate().expect("rng");
-            let mut signature = secret.sign(b"m").expect("signs");
+            let mut signature = secret.sign(b"m");
             let s = &mut signature[MLDSA_SIG_BYTES + 32..];
             let mut carry = 0u16;
             for (byte, l) in s.iter_mut().zip(L) {
@@ -493,7 +493,7 @@ mod tests {
         let (mldsa_seed, ed25519_seed) = secret.as_seeds().split_at(MLDSA_SEED_BYTES);
         crate::heap_watch::register(mldsa_seed);
         crate::heap_watch::register(ed25519_seed);
-        let signature = secret.sign(b"m").expect("signs");
+        let signature = secret.sign(b"m");
         assert!(secret.public_key().verify(b"m", &signature));
         drop(secret);
         assert_eq!(
