@@ -30,6 +30,7 @@
 use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId, KeyRole};
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 use keys_pairing::{DeviceStatement, DeviceSyncKeys};
+use zeroize::Zeroizing;
 
 use crate::fleet::DeviceId;
 
@@ -129,11 +130,16 @@ pub enum FleetKind {
     /// Whether a device should sync a vault, which any device of the
     /// account may set.
     SwitchIntent,
+    /// The end of a verified Person, signed by the account identity key.
+    PersonRemoved,
+    /// The document the account shares with a Person, and the key to it,
+    /// signed by the account identity key.
+    FriendshipLink,
 }
 
 impl FleetKind {
     /// Every fleet record kind, in wire order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::Enrolment,
         Self::Tombstone,
         Self::VaultEpoch,
@@ -154,11 +160,13 @@ impl FleetKind {
         Self::SealedAccountKeys,
         Self::AccountReplacement,
         Self::SwitchIntent,
+        Self::PersonRemoved,
+        Self::FriendshipLink,
     ];
 }
 
 impl StatementKind {
-    /// The wire byte: 1 for a vault head, 2 to 21 for the fleet records in
+    /// The wire byte: 1 for a vault head, 2 to 23 for the fleet records in
     /// [`FleetKind::ALL`]'s order.
     pub(crate) const fn wire(self) -> u8 {
         match self {
@@ -184,6 +192,8 @@ impl StatementKind {
                 FleetKind::SealedAccountKeys => 19,
                 FleetKind::AccountReplacement => 20,
                 FleetKind::SwitchIntent => 21,
+                FleetKind::PersonRemoved => 22,
+                FleetKind::FriendshipLink => 23,
             },
         }
     }
@@ -256,6 +266,17 @@ pub enum StatementError {
     TooLarge,
 }
 
+/// A statement's payload, which may carry a key: cleared when dropped, and
+/// printed as its length only.
+#[derive(Clone, PartialEq, Eq)]
+struct Payload(Zeroizing<Vec<u8>>);
+
+impl std::fmt::Debug for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
 /// A statement that has been checked: signed by `signer` for the place it
 /// was opened against.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,7 +284,7 @@ pub struct Statement {
     kind: StatementKind,
     signer: DeviceId,
     sequence: u64,
-    payload: Vec<u8>,
+    payload: Payload,
 }
 
 /// A statement's byte form, parsed but not checked: its kind and the id of
@@ -274,7 +295,7 @@ pub struct UncheckedStatement {
     kind: StatementKind,
     signer: DeviceId,
     sequence: u64,
-    payload: Vec<u8>,
+    payload: Payload,
     signature: [u8; SIGNATURE_BYTES],
     doc_id: [u8; DOC_ID_BYTES],
     entry_key: Vec<u8>,
@@ -298,7 +319,7 @@ impl UncheckedStatement {
     /// device's signing key, and a key is the right one for an id whatever
     /// carried it, since the id is the key's hash.
     pub(crate) fn claimed_payload(&self) -> &[u8] {
-        &self.payload
+        &self.payload.0
     }
 
     /// Checks the statement against `signing_key`, the signer's device
@@ -323,7 +344,7 @@ impl UncheckedStatement {
             &self.signer,
             self.sequence,
             place,
-            &self.payload,
+            &self.payload.0,
             |fields| {
                 self.kind
                     .signed_as()
@@ -422,7 +443,7 @@ impl Statement {
             kind,
             signer: KeyId::from_bytes(signer),
             sequence: u64::from_be_bytes(sequence),
-            payload: payload.to_vec(),
+            payload: Payload(Zeroizing::new(payload.to_vec())),
             signature,
             doc_id: *place.doc_id,
             entry_key: place.entry_key.to_vec(),
@@ -467,7 +488,7 @@ impl Statement {
 
     #[must_use]
     pub fn payload(&self) -> &[u8] {
-        &self.payload
+        &self.payload.0
     }
 }
 
@@ -534,7 +555,7 @@ mod tests {
             );
         }
         assert_eq!(StatementKind::from_wire(0), None);
-        assert_eq!(StatementKind::from_wire(22), None);
+        assert_eq!(StatementKind::from_wire(24), None);
     }
 
     fn place() -> Placement<'static> {

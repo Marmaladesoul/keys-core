@@ -44,7 +44,9 @@ pub mod backup;
 pub mod code;
 mod cpace;
 mod device;
+mod doc_key;
 pub mod fleet_key;
+pub mod friendship_key;
 pub mod greeting;
 #[cfg(test)]
 mod heap_watch;
@@ -67,6 +69,7 @@ pub use code::PairingCode;
 pub use cpace::CPACE_DRAFT;
 pub use device::{DeviceClaims, DeviceKind};
 pub use fleet_key::FleetKey;
+pub use friendship_key::FriendshipKey;
 pub use greeting::{Greeting, KnockAnswer, MeetingAnswer};
 pub use invite::{
     Invite, InviteBook, InviteError, InviteId, InviteRecord, IssueError, KnockOutcome,

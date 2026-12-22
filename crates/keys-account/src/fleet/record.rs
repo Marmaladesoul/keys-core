@@ -38,8 +38,11 @@ use crate::statement::{DOC_ID_BYTES, FleetKind, StatementKind};
 use crate::vault_head::CONTENT_HASH_BYTES;
 
 use super::carried::{self, CarriedMembers};
+use super::friendship_link::{self, FriendshipLink};
 use super::intent::{self, SwitchIntent};
-use super::people::{self, IssuedInvite, PersonName, PersonPin, PersonRetired, ReceivedInvite};
+use super::people::{
+    self, IssuedInvite, PersonName, PersonPin, PersonRemoved, PersonRetired, ReceivedInvite,
+};
 use super::replacement::{self, AccountReplacement, SealedAccountKeys};
 use super::secrets::{self, VaultSecrets};
 use super::successor::{self, FleetSuccessor, SuccessorSecrets};
@@ -77,7 +80,7 @@ const HAS_OWN_HEAD: u8 = 2;
 const RELEASED: u8 = 4;
 /// A variable field's length prefix.
 pub(crate) const LENGTH_BYTES: usize = 2;
-pub(super) const EPOCH_BYTES: usize = 8;
+pub(crate) const EPOCH_BYTES: usize = 8;
 /// Length of a time on the wire: Unix microseconds, a `u64`.
 const TIME_BYTES: usize = 8;
 const COLOUR_BYTES: usize = 3;
@@ -131,6 +134,8 @@ pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
         FleetKind::SealedAccountKeys => replacement::SEALED_KEYS_RECORD_BYTES,
         FleetKind::AccountReplacement => replacement::MAX_REPLACEMENT_BYTES,
         FleetKind::SwitchIntent => intent::SWITCH_INTENT_BYTES,
+        FleetKind::PersonRemoved => people::REMOVED_BYTES,
+        FleetKind::FriendshipLink => friendship_link::MAX_LINK_BYTES,
     }
 }
 
@@ -670,6 +675,8 @@ pub enum FleetRecord {
     SealedAccountKeys(SealedAccountKeys),
     AccountReplacement(Box<AccountReplacement>),
     SwitchIntent(SwitchIntent),
+    PersonRemoved(PersonRemoved),
+    FriendshipLink(FriendshipLink),
 }
 
 impl FleetRecord {
@@ -696,6 +703,8 @@ impl FleetRecord {
             Self::SealedAccountKeys(_) => FleetKind::SealedAccountKeys,
             Self::AccountReplacement(_) => FleetKind::AccountReplacement,
             Self::SwitchIntent(_) => FleetKind::SwitchIntent,
+            Self::PersonRemoved(_) => FleetKind::PersonRemoved,
+            Self::FriendshipLink(_) => FleetKind::FriendshipLink,
         }
     }
 
@@ -716,6 +725,8 @@ impl FleetRecord {
                 | Self::FleetSuccessor(_)
                 | Self::CarriedMembers(_)
                 | Self::AccountReplacement(_)
+                | Self::PersonRemoved(_)
+                | Self::FriendshipLink(_)
         )
     }
 
@@ -752,6 +763,14 @@ impl FleetRecord {
                 account,
                 &carried.binding(),
                 carried.members().iter().copied(),
+            )?),
+            Self::PersonRemoved(removed) => {
+                Self::PersonRemoved(PersonRemoved::sign(account, &removed.person_id()))
+            }
+            Self::FriendshipLink(link) => Self::FriendshipLink(FriendshipLink::sign(
+                account,
+                &link.person_id(),
+                link.place().clone(),
             )?),
             Self::FleetSuccessor(_)
             | Self::AccountReplacement(_)
@@ -830,6 +849,8 @@ impl FleetRecord {
                     slot.extend_from_slice(part);
                 }
             }
+            Self::PersonRemoved(removed) => slot.extend_from_slice(&removed.person_id()),
+            Self::FriendshipLink(link) => slot.extend_from_slice(&link.person_id()),
         }
         slot
     }
@@ -890,6 +911,8 @@ impl FleetRecord {
             Self::SealedAccountKeys(sealed) => sealed.encode(&mut out),
             Self::AccountReplacement(replacement) => replacement.encode(&mut out)?,
             Self::SwitchIntent(intent) => intent.encode(&mut out),
+            Self::PersonRemoved(removed) => removed.encode(&mut out),
+            Self::FriendshipLink(link) => link.encode(&mut out)?,
         }
         debug_assert!(out.len() <= max_record_bytes(self.kind()));
         Ok(out)
@@ -998,6 +1021,12 @@ impl FleetRecord {
                 AccountReplacement::decode(&mut reader, identity)?,
             )),
             FleetKind::SwitchIntent => Self::SwitchIntent(SwitchIntent::decode(&mut reader)?),
+            FleetKind::PersonRemoved => {
+                Self::PersonRemoved(PersonRemoved::decode(&mut reader, identity)?)
+            }
+            FleetKind::FriendshipLink => {
+                Self::FriendshipLink(FriendshipLink::decode(&mut reader, identity)?)
+            }
         };
         Ok(record)
     }
@@ -1134,7 +1163,13 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {
-        let (&array, rest) = self
+        self.array_ref().copied()
+    }
+
+    /// The next `N` bytes, borrowed: for a secret, which the caller copies
+    /// once, into its own wiped home.
+    pub(crate) fn array_ref<const N: usize>(&mut self) -> Result<&'a [u8; N], RecordError> {
+        let (array, rest) = self
             .0
             .split_first_chunk::<N>()
             .ok_or(RecordError::Malformed)?;
@@ -1142,7 +1177,7 @@ impl<'a> Reader<'a> {
         Ok(array)
     }
 
-    pub(super) fn u64(&mut self) -> Result<u64, RecordError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, RecordError> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
@@ -1167,11 +1202,11 @@ impl<'a> Reader<'a> {
         Ok(field)
     }
 
-    pub(super) fn text(&mut self) -> Result<&'a str, RecordError> {
+    pub(crate) fn text(&mut self) -> Result<&'a str, RecordError> {
         std::str::from_utf8(self.field()?).map_err(|_| RecordError::Malformed)
     }
 
-    pub(super) fn display_name(&mut self) -> Result<String, RecordError> {
+    pub(crate) fn display_name(&mut self) -> Result<String, RecordError> {
         let name = self.text()?;
         display_name(name).map_err(|_| RecordError::Malformed)?;
         Ok(name.to_owned())

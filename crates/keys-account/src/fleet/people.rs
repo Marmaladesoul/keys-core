@@ -3,7 +3,7 @@
 //!
 //! A Person is one of the account's contacts, named by a random
 //! [`PersonId`] minted when an invite is issued or opened, long before
-//! anyone is verified. Five records are about a Person, each in a slot of
+//! anyone is verified. Six records here are about a Person, each in a slot of
 //! its own named by that id, split by who may write it:
 //!
 //! - **The pin** ([`PersonPin`]), made by the account identity key: the
@@ -16,6 +16,10 @@
 //!   key: the end of a Person who was never verified (an invite cancelled or
 //!   declined, or a verification that ended on the dead end). Final: a
 //!   Person retired stays retired, so trying again is a new Person.
+//! - **The removal** ([`PersonRemoved`]), made by the account identity key:
+//!   the end of a verified Person, and of the friendship with them. It
+//!   outranks every pin of theirs, and is final too: connecting with them
+//!   again is a new Person.
 //! - **The name** ([`PersonName`]): the account's own name for them, which
 //!   any current device may set; the latest wins. It is never shown to them.
 //! - **An issued invite** ([`IssuedInvite`]): an invite this device issued,
@@ -26,9 +30,9 @@
 //!   word, since the inviter dials the endpoint that knocked.
 //!
 //! **A Person's connection state is not a field.** It follows from which of
-//! these records exist ([`super::read`]): pinned is connected, whatever else
-//! is there; retired is gone; an issued invite some endpoint opened is
-//! awaiting verification, one nobody has is invited; a received invite is
+//! these records exist ([`super::read`]): removed is gone; otherwise pinned
+//! is connected, whatever else is there; retired is gone; an issued invite
+//! some endpoint opened is awaiting verification, one nobody has is invited; a received invite is
 //! "they invited". So no state can be written that the records don't
 //! support.
 //!
@@ -72,6 +76,8 @@ pub(super) const PIN_BYTES: usize = PERSON_ID_BYTES
     + SIGNATURE_BYTES;
 /// A retirement's byte form: the Person and the account's signature.
 pub(super) const RETIRED_BYTES: usize = PERSON_ID_BYTES + SIGNATURE_BYTES;
+/// A removal's byte form: the Person and the account's signature.
+pub(super) const REMOVED_BYTES: usize = PERSON_ID_BYTES + SIGNATURE_BYTES;
 /// The longest name record: the Person and the longest name.
 pub(super) const MAX_PERSON_NAME_BYTES: usize =
     PERSON_ID_BYTES + LENGTH_BYTES + MAX_DISPLAY_NAME_BYTES;
@@ -232,55 +238,112 @@ fn with_pin_fields<R>(
 
 /// The end of a Person who was never verified. A pin outranks it: a
 /// verification that completed is a fact on both sides, and ending a
-/// verified Person is its own act, with the friendship it ends.
+/// verified Person is its own act ([`PersonRemoved`]), with the friendship
+/// it ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PersonRetired {
-    person_id: PersonId,
-    signature: [u8; SIGNATURE_BYTES],
-}
+pub struct PersonRetired(PersonEnd);
 
 impl PersonRetired {
     /// The account's retirement of the Person `person_id`.
     #[must_use]
     pub fn sign(account: &AccountKeys, person_id: &PersonId) -> Self {
-        Self {
-            person_id: *person_id,
-            signature: account
-                .sign_statement(SignedStatement::PersonRetired, &retired_fields(person_id)),
-        }
+        Self(PersonEnd::sign(
+            SignedStatement::PersonRetired,
+            account,
+            person_id,
+        ))
     }
 
     #[must_use]
     pub fn person_id(&self) -> PersonId {
-        self.person_id
+        self.0.person_id
     }
 
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.person_id);
-        out.extend_from_slice(&self.signature);
+        self.0.encode(out);
     }
 
     pub(super) fn decode(
         reader: &mut Reader<'_>,
         identity: &[u8; PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
-        let retired = Self {
+        PersonEnd::decode(SignedStatement::PersonRetired, reader, identity).map(Self)
+    }
+}
+
+/// The end of a verified Person, and of the account's friendship with them.
+/// It outranks every pin of theirs, whenever made, so a pin written by a
+/// device that hadn't seen the removal doesn't bring them back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersonRemoved(PersonEnd);
+
+impl PersonRemoved {
+    /// The account's removal of the Person `person_id`.
+    #[must_use]
+    pub fn sign(account: &AccountKeys, person_id: &PersonId) -> Self {
+        Self(PersonEnd::sign(
+            SignedStatement::PersonRemoved,
+            account,
+            person_id,
+        ))
+    }
+
+    #[must_use]
+    pub fn person_id(&self) -> PersonId {
+        self.0.person_id
+    }
+
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+
+    pub(super) fn decode(
+        reader: &mut Reader<'_>,
+        identity: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, RecordError> {
+        PersonEnd::decode(SignedStatement::PersonRemoved, reader, identity).map(Self)
+    }
+}
+
+/// What a retirement and a removal both are: a Person's id, signed by the
+/// account under that record's own label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PersonEnd {
+    person_id: PersonId,
+    signature: [u8; SIGNATURE_BYTES],
+}
+
+impl PersonEnd {
+    fn sign(statement: SignedStatement, account: &AccountKeys, person_id: &PersonId) -> Self {
+        Self {
+            person_id: *person_id,
+            signature: account.sign_statement(statement, &end_fields(person_id)),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.person_id);
+        out.extend_from_slice(&self.signature);
+    }
+
+    fn decode(
+        statement: SignedStatement,
+        reader: &mut Reader<'_>,
+        identity: &[u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Self, RecordError> {
+        let end = Self {
             person_id: reader.array()?,
             signature: reader.array()?,
         };
         reader.finish()?;
-        if !SignedStatement::PersonRetired.verify(
-            identity,
-            &retired_fields(&retired.person_id),
-            &retired.signature,
-        ) {
+        if !statement.verify(identity, &end_fields(&end.person_id), &end.signature) {
             return Err(RecordError::NotAccountSigned);
         }
-        Ok(retired)
+        Ok(end)
     }
 }
 
-fn retired_fields(person_id: &PersonId) -> [&[u8]; 2] {
+fn end_fields(person_id: &PersonId) -> [&[u8]; 2] {
     [&[ACCOUNT_FIELDS_VERSION], person_id]
 }
 

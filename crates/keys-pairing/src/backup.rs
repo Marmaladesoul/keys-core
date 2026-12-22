@@ -515,6 +515,9 @@ mod tests {
             crate::fleet_key::VALUE_KEY_LABEL,
             crate::fleet_key::VALUE_AAD_LABEL,
             crate::fleet_key::SUCCESSOR_CHECK_LABEL,
+            crate::friendship_key::ENTRY_KEY_LABEL,
+            crate::friendship_key::VALUE_KEY_LABEL,
+            crate::friendship_key::VALUE_AAD_LABEL,
             // The other derivation that takes the recovery secret: the
             // recovery key's.
             crate::hybrid::RECOVERY_DERIVATION_SALT,

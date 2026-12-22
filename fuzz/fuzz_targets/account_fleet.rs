@@ -6,8 +6,9 @@
 //! how much a reader keeps. The fixture is an account with two current
 //! devices and a removed one, and a genuine set of records, People among
 //! them (one connected, whose invite is moot and whose later pin outranks
-//! an earlier one and a cancel, one awaiting verification, one who invited
-//! the account, and one retired), a vault's secrets sealed for a member,
+//! an earlier one and a cancel, with the friendship's place at two epochs,
+//! one awaiting verification, one who invited the account, one retired, and
+//! one removed for good, whose pin a later removal outranks), a vault's secrets sealed for a member,
 //! that member's holding of Alice's present copy, the account's successor
 //! record with the next document's key and ticket sealed for Bob, the
 //! account's carried members for the vault (Alice, Bob and the removed
@@ -38,15 +39,16 @@ use std::sync::OnceLock;
 use keys_account::fleet::{
     AccountAnchor, AccountReplacement, CarriedMembers, CodeAuthority, CopyState, DeviceId,
     DeviceInfo, DeviceName, EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetRefused,
-    FleetSuccessor, Holding, InviteKnock, IssuedInvite, LastCopy, LeftDocument, PersonId,
-    PersonName, PersonPin, PersonRetired, PersonState, ReceivedInvite, ReplacementAuthority,
-    ReplacementSigner, SealedAccountKeys, Setting, SuccessorSecrets, SwitchIntent, Tombstone,
-    VaultEpoch, VaultSecrets, read_fleet, seal_record,
+    FleetSuccessor, FriendshipLink, Holding, InviteKnock, IssuedInvite, LastCopy, LeftDocument,
+    PersonId, PersonName, PersonPin, PersonRemoved, PersonRetired, PersonState, ReceivedInvite,
+    ReplacementAuthority, ReplacementSigner, SealedAccountKeys, Setting, SuccessorSecrets,
+    SwitchIntent, Tombstone, VaultEpoch, VaultSecrets, read_fleet, seal_record,
 };
+use keys_account::friendship::FriendshipPlace;
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_account::{DeviceEnrolment, EnrolmentRequest};
 use keys_pairing::vault_seal::MoveKey;
-use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, Invite, PairingAddress};
+use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, FriendshipKey, Invite, PairingAddress};
 use libfuzzer_sys::fuzz_target;
 
 /// Seed for the scripted random stream, so the account, the devices, the
@@ -78,11 +80,15 @@ const LEFT_KEYFILE_KEY: [u8; 32] = [0x43; 32];
 /// The fuzzer's choices that come before its bytes.
 const MODES: u8 = 5;
 /// The People: connected, awaiting verification, who invited the account,
-/// and retired.
+/// retired, and removed for good.
 const CONNECTED: PersonId = [0xc0; 16];
 const AWAITING: PersonId = [0xa0; 16];
 const INVITING: PersonId = [0xb0; 16];
 const RETIRED: PersonId = [0xd0; 16];
+const REMOVED: PersonId = [0xe0; 16];
+/// The epoch of the friendship document the connected Person's later link
+/// names.
+const FRIENDSHIP_EPOCH: u64 = 1;
 /// When the invites run out and the pin was made: any fixed time does.
 const EXPIRES_AT: u64 = 1_800_000_000;
 const VERIFIED_AT: u64 = 1_800_000_000_000_000;
@@ -216,6 +222,37 @@ fn fixture() -> &'static Fixture {
                 .expect("a canonical list"),
             ),
         ];
+        let link = |epoch| {
+            let place = FriendshipPlace {
+                friendship_id: [0x1d; 16],
+                epoch,
+                doc_id: [0xf5; 32],
+                key: FriendshipKey::generate().expect("scripted random"),
+                ticket: b"docaaaaticketforthefriendship".to_vec().into(),
+            };
+            FleetRecord::FriendshipLink(
+                FriendshipLink::sign(&account, &CONNECTED, place).expect("a ticket"),
+            )
+        };
+        let people_records = [
+            link(FRIENDSHIP_EPOCH),
+            link(FRIENDSHIP_EPOCH - 1),
+            FleetRecord::PersonRemoved(PersonRemoved::sign(&account, &REMOVED)),
+            FleetRecord::PersonPin(
+                PersonPin::sign(
+                    &account,
+                    &REMOVED,
+                    &AccountKeys::generate()
+                        .expect("scripted random")
+                        .0
+                        .public_keys(),
+                    &alice.public_keys().device_id(),
+                    VERIFIED_AT,
+                )
+                .expect("usable keys"),
+            ),
+        ];
+        account_records.extend(people_records.iter().cloned());
         let issued = |person, invite_id, opened_by| {
             FleetRecord::IssuedInvite(IssuedInvite {
                 person_id: person,
@@ -435,6 +472,9 @@ fn fixture() -> &'static Fixture {
         ])) {
             genuine.push(write(&alice, authors[0], sequence, record));
         }
+        for (sequence, record) in (17..).zip(&people_records) {
+            genuine.push(write(&alice, authors[0], sequence, record));
+        }
         let anchor = AccountAnchor {
             identity,
             recovery: recovery.public_key(),
@@ -522,7 +562,7 @@ fn fixture() -> &'static Fixture {
         assert_eq!(
             read.view.people.people.len(),
             3,
-            "connected, awaiting and inviting; the retired Person is gone"
+            "connected, awaiting and inviting; the retired and the removed are gone"
         );
         assert_eq!(
             read.view.people.spent_invites.len(),
@@ -536,8 +576,12 @@ fn fixture() -> &'static Fixture {
                 .iter()
                 .any(|person| person.person_id == CONNECTED
                     && matches!(&person.state, PersonState::Connected(pin)
-                    if pin.verified_by() == bob.public_keys().device_id())),
-            "the later pin counts, over the earlier one and the cancel"
+                    if pin.verified_by() == bob.public_keys().device_id())
+                    && person
+                        .friendship
+                        .as_ref()
+                        .is_some_and(|link| link.place().epoch == FRIENDSHIP_EPOCH)),
+            "the later pin counts, over the earlier one and the cancel, and the later link"
         );
         Fixture {
             account: anchor,

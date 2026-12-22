@@ -7,13 +7,16 @@ use keys_pairing::invite::INVITE_ID_BYTES;
 use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, MoveKey};
 use keys_pairing::{
-    AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey, Invite, PairingAddress, RecoverySecret,
+    AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey, FriendshipKey, Invite, PairingAddress,
+    RecoverySecret,
 };
+use zeroize::Zeroizing;
 
 use super::read::FleetRefused;
 use super::record::MAX_PEER_HEADS;
 use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
+use crate::friendship::{FriendshipPlace, MAX_FRIENDSHIP_TICKET_BYTES};
 use crate::statement::{FleetKind, Placement, Statement, StatementError, StatementKind};
 use crate::test_support::{
     code_signs, commitment, kat_account, kat_device_sync, left, rekey_proof, stand_in_device_id,
@@ -1113,7 +1116,33 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             device_id: alice,
             on: true,
         }),
+        FleetKind::PersonRemoved => {
+            FleetRecord::PersonRemoved(PersonRemoved::sign(&fleet.account, &PERSON))
+        }
+        FleetKind::FriendshipLink => friendship_link(
+            &fleet.account,
+            PERSON,
+            u64::MAX,
+            &[b't'; MAX_FRIENDSHIP_TICKET_BYTES],
+        ),
     }
+}
+
+/// The account's link from `person` to a friendship at `epoch`.
+fn friendship_link(
+    account: &AccountKeys,
+    person: PersonId,
+    epoch: u64,
+    ticket: &[u8],
+) -> FleetRecord {
+    let place = FriendshipPlace {
+        friendship_id: [0x1d; 16],
+        epoch,
+        doc_id: DOC,
+        key: FriendshipKey::generate().expect("rng"),
+        ticket: Zeroizing::new(ticket.to_vec()),
+    };
+    FleetRecord::FriendshipLink(FriendshipLink::sign(account, &person, place).expect("a ticket"))
 }
 
 /// Each kind's cap is exactly its longest real record: every record a
@@ -1206,6 +1235,8 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
             PersonPin::sign(&account, &person, &other, &device, 7).expect("usable keys"),
         ),
         FleetRecord::PersonRetired(PersonRetired::sign(&account, &person)),
+        FleetRecord::PersonRemoved(PersonRemoved::sign(&account, &person)),
+        friendship_link(&account, person, 2, b"ticket"),
         FleetRecord::CarriedMembers(
             CarriedMembers::sign(&account, &binding, [device]).expect("usable member"),
         ),
@@ -2210,6 +2241,10 @@ mod people {
         FleetRecord::PersonRetired(PersonRetired::sign(&fleet.account, &person))
     }
 
+    fn removed(fleet: &Fleet, person: PersonId) -> FleetRecord {
+        FleetRecord::PersonRemoved(PersonRemoved::sign(&fleet.account, &person))
+    }
+
     fn person_name(person: PersonId, name: &str) -> FleetRecord {
         FleetRecord::PersonName(PersonName {
             person_id: person,
@@ -2228,6 +2263,8 @@ mod people {
         let records = [
             pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
             retired(&fleet, MUM),
+            removed(&fleet, MUM),
+            friendship_link(&fleet.account, MUM, 1, b"ticket"),
             person_name(MUM, "Mum"),
             issued(&fleet, &fleet.alice, MUM),
             opened(issued(&fleet, &fleet.alice, MUM), usable_ed25519()),
@@ -2823,6 +2860,111 @@ mod people {
                 Some("Mum"),
                 "a retirement doesn't take a connected Person's name"
             );
+        }
+    }
+
+    /// Ending a verified Person is for good: no pin of theirs, however late,
+    /// brings them back, and nothing else of them is kept, their
+    /// friendship's key least of all.
+    #[test]
+    fn a_removal_outranks_every_pin_and_leaves_only_itself() {
+        let fleet = Fleet::new();
+        let keys = their_keys();
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &issued(&fleet, &fleet.alice, MUM)));
+        entries.push(fleet.own(&fleet.alice, 3, &pin(&fleet, MUM, &keys, VERIFIED_AT)));
+        entries.push(fleet.own(&fleet.alice, 4, &person_name(MUM, "Mum")));
+        let link = friendship_link(&fleet.account, MUM, 0, b"ticket");
+        entries.push(fleet.own(&fleet.alice, 5, &link));
+        let before = fleet.read(entries.clone());
+        assert!(matches!(
+            state(&before, &MUM),
+            Some(PersonState::Connected(_))
+        ));
+
+        let removal = fleet.own(&fleet.bob, 2, &removed(&fleet, MUM));
+        entries.push(removal.clone());
+        let read = fleet.read(entries.clone());
+        assert_eq!(reasons(&read), []);
+        assert_eq!(state(&read, &MUM), None);
+        assert_eq!(read.view.people.people, []);
+        assert_eq!(
+            read.view
+                .people
+                .invites_to_retire(&fleet.alice.enrolment.device_id()),
+            [INVITE_ID]
+        );
+        let kept_of_mum = |read: &FleetRead| {
+            let slots = [
+                pin(&fleet, MUM, &keys, VERIFIED_AT),
+                person_name(MUM, "Mum"),
+                link.clone(),
+                issued(&fleet, &fleet.alice, MUM),
+                removed(&fleet, MUM),
+            ]
+            .map(|record| fleet.key.entry_key(&record.slot()));
+            slots.map(|key| read.kept.iter().any(|entry| entry.key == key))
+        };
+        assert_eq!(kept_of_mum(&before), [true, true, true, false, false]);
+        assert_eq!(kept_of_mum(&read), [false, false, false, false, true]);
+
+        // A device that hadn't seen it verifies her again, later.
+        let late = fleet.own(&fleet.alice, 9, &pin(&fleet, MUM, &keys, u64::MAX));
+        let again = fleet.read(read.kept.into_iter().chain([late]));
+        assert_eq!(state(&again, &MUM), None);
+        assert_eq!(
+            again
+                .view
+                .account_records
+                .iter()
+                .filter(|record| matches!(record.kind(), FleetKind::PersonPin))
+                .count(),
+            0,
+            "a device that moves the fleet document carries no pin of hers"
+        );
+        assert!(again.view.account_records.contains(&removed(&fleet, MUM)));
+    }
+
+    #[test]
+    fn the_highest_epochs_link_counts_once_the_person_is_pinned() {
+        for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
+            let fleet = Fleet::new();
+            let [first, second] =
+                [0, 1].map(|epoch| friendship_link(&fleet.account, MUM, epoch, b"ticket"));
+            let mut entries = fleet.enrolled();
+            // The older link is written later, by a device that hadn't seen
+            // the newer.
+            entries.push(fleet.own(&fleet.alice, 2, &second));
+            entries.push(fleet.own(&fleet.bob, 9, &first));
+            let read = fleet.read(entries.clone());
+            assert_eq!(read.view.people.people, [], "a link alone is no Person");
+
+            let pinned = fleet.own(
+                &fleet.alice,
+                3,
+                &pin(&fleet, MUM, &their_keys(), VERIFIED_AT),
+            );
+            let read = fleet.read(read.kept.into_iter().chain([pinned]));
+            let mum = read.view.people.person(&MUM).expect("pinned");
+            assert_eq!(
+                mum.friendship.clone().map(FleetRecord::FriendshipLink),
+                Some(second.clone())
+            );
+            let again = fleet.read(
+                read.kept
+                    .iter()
+                    .cloned()
+                    .chain([fleet.own(&fleet.bob, 9, &first)]),
+            );
+            assert_eq!(again.view.people, read.view.people);
+            assert_eq!(again.kept, read.kept);
+            let carried: Vec<_> = again
+                .view
+                .account_records
+                .iter()
+                .filter(|record| record.kind() == FleetKind::FriendshipLink)
+                .collect();
+            assert_eq!(carried, [&second], "a new fleet document carries it");
         }
     }
 

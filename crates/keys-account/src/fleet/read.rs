@@ -77,9 +77,9 @@
 //! - **A removed device's successor secrets aren't kept.**
 //!
 //! And the People index's ([`super::people`]):
-//! - **A Person's state follows from their records**, in this order: a pin
-//!   makes them connected, whatever else there is (of two pins, the later
-//!   `verified_at` counts); otherwise a retirement ends them; otherwise an
+//! - **A Person's state follows from their records**, in this order: a
+//!   removal ends them for good; otherwise a pin makes them connected,
+//!   whatever else there is (of two pins, the later `verified_at` counts); otherwise a retirement ends them; otherwise an
 //!   issued invite makes them awaiting verification if any endpoint opened
 //!   one, invited if not; otherwise a received invite is "they invited". A
 //!   name alone is no Person.
@@ -88,7 +88,11 @@
 //!   are, so the state can't go back, and so is a retired Person's name,
 //!   since a pin may yet arrive and outrank the retirement. An issued
 //!   invite made moot this way is listed in [`PeopleIndex::spent_invites`],
-//!   for its issuing device to retire from its invite book.
+//!   for its issuing device to retire from its invite book. Nothing of a
+//!   removed Person is kept but the removal: their pin, name and invites
+//!   go, and the link to the friendship's document with its key.
+//! - **Of several links to a Person's friendship, the highest epoch
+//!   counts** ([`super::friendship_link`]).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,6 +104,7 @@ use keys_pairing::keys::{PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES};
 use keys_pairing::invite::{InviteId, InviteRecord};
 
 use super::MAX_SEALED_BYTES;
+use super::friendship_link::FriendshipLink;
 use super::intent::DeviceSwitch;
 use super::people::{IssuedInvite, PersonId, PersonPin, ReceivedInvite};
 use super::record::{
@@ -685,6 +690,9 @@ pub struct FleetPerson {
     /// The account's name for them, if any device has set one.
     pub name: Option<String>,
     pub state: PersonState,
+    /// The document the account shares with them, once they are connected
+    /// and some device has made or joined one.
+    pub friendship: Option<FriendshipLink>,
 }
 
 /// Where a connection with a Person stands.
@@ -707,8 +715,8 @@ pub enum PersonState {
     TheyInvited(Vec<(DeviceId, ReceivedInvite)>),
 }
 
-/// An invite a Person's state has made moot (they are connected, or
-/// retired): its issuing device retires it from its invite book.
+/// An invite a Person's state has made moot (they are connected, retired
+/// or removed): its issuing device retires it from its invite book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SpentInvite {
     pub issued_by: DeviceId,
@@ -788,7 +796,7 @@ pub struct FleetView {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeopleIndex {
     /// In ascending order of id: everyone with a pin or an invite that
-    /// counts, and not retired.
+    /// counts, and neither retired nor removed.
     pub people: Vec<FleetPerson>,
     /// Current devices' issued invites that a Person's state has made moot,
     /// ascending.
@@ -925,8 +933,8 @@ impl PeopleIndex {
     }
 
     /// The invites `device` issued that it should retire from its invite
-    /// book: their Person is connected or retired. Retiring one already
-    /// gone does nothing. Only a current device's invites are listed: a
+    /// book: their Person is connected, retired or removed. Retiring one
+    /// already gone does nothing. Only a current device's invites are listed: a
     /// device that finds itself removed retires every invite in its book.
     #[must_use]
     pub fn invites_to_retire(&self, device: &DeviceId) -> Vec<InviteId> {
@@ -1601,6 +1609,24 @@ fn signed_within(lists: &mut [&mut Vec<Opened>], refused: &mut Vec<Refusal>) {
     }
 }
 
+/// Keeps `o`, whose record comes `order` in its kind's own order (a time, an
+/// epoch), if it outranks what `highest` has at its entry key: by that
+/// order, then one byte form over another, so every reader agrees, then the
+/// least entry of copies of one record.
+fn keep_highest(highest: &mut BTreeMap<Vec<u8>, (u64, Opened)>, order: u64, o: Opened) {
+    let bytes = |o: &Opened| Zeroizing::new(o.record.encode().expect("a decoded record encodes"));
+    let outranks = |(best_order, best): &(u64, Opened)| {
+        order
+            .cmp(best_order)
+            .then_with(|| bytes(&o).as_slice().cmp(bytes(best).as_slice()))
+            .then_with(|| best.entry.cmp(&o.entry))
+            .is_gt()
+    };
+    if highest.get(&o.entry.key).is_none_or(outranks) {
+        highest.insert(o.entry.key.clone(), (order, o));
+    }
+}
+
 /// What a reader keeps: for a device's word, the newest statement per
 /// signer and slot (highest sequence, then the greater entry, so every
 /// reader keeps the same one); for an enrolment, a tombstone or a
@@ -1608,12 +1634,13 @@ fn signed_within(lists: &mut [&mut Vec<Opened>], refused: &mut Vec<Refusal>) {
 /// likewise), since any copy carries the same record and a copier mustn't
 /// be able to make a reader keep more; for each vault, the one entry
 /// carrying its highest epoch wherever it sits; and for each Person, the
-/// one entry carrying their latest pin.
+/// one entry carrying their latest pin, and the one carrying the highest
+/// epoch's link to their friendship.
 fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
     type CarrierRank = (u64, [u8; DOC_ID_BYTES], Reverse<FleetEntry>);
-    type PinRank = (u64, Vec<u8>, Reverse<FleetEntry>);
     let mut newest: BTreeMap<(DeviceId, Vec<u8>), Opened> = BTreeMap::new();
-    let mut pins: BTreeMap<PersonId, (PinRank, Opened)> = BTreeMap::new();
+    // By entry key: a Person's pin and their link each have one.
+    let mut of_people: BTreeMap<Vec<u8>, (u64, Opened)> = BTreeMap::new();
     let mut accounts: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
     let mut carriers: BTreeMap<VaultId, (CarrierRank, Opened)> = BTreeMap::new();
     for o in counting {
@@ -1627,21 +1654,14 @@ fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
                     }
                 }
             }
+            // Of two pins of one Person, the later verification.
             FleetRecord::PersonPin(pin) => {
-                // Of two pins of one Person, the later verification; then
-                // one byte form over another, so every reader agrees; then
-                // the least entry of copies of one pin.
-                let rank = (
-                    pin.verified_at(),
-                    o.record.encode().expect("a decoded record encodes"),
-                    Reverse(o.entry.clone()),
-                );
-                match pins.get(&pin.person_id()) {
-                    Some((best, _)) if *best >= rank => {}
-                    _ => {
-                        pins.insert(pin.person_id(), (rank, o));
-                    }
-                }
+                let order = pin.verified_at();
+                keep_highest(&mut of_people, order, o);
+            }
+            FleetRecord::FriendshipLink(link) => {
+                let order = link.place().epoch;
+                keep_highest(&mut of_people, order, o);
             }
             record if record.is_the_accounts() => match accounts.get(&o.entry.key) {
                 Some(current) if current.entry <= o.entry => {}
@@ -1665,7 +1685,7 @@ fn kept_entries(counting: Vec<Opened>) -> Vec<Opened> {
         .into_values()
         .chain(accounts.into_values())
         .chain(carriers.into_values().map(|(_, carrier)| carrier))
-        .chain(pins.into_values().map(|(_, pin)| pin))
+        .chain(of_people.into_values().map(|(_, latest)| latest))
         .collect();
     kept.sort_by(|a, b| a.entry.cmp(&b.entry));
     kept
@@ -2023,8 +2043,8 @@ impl Moot {
         }
     }
 
-    /// Whether a record is moot: a settled Person's invite (see
-    /// [`MootPeople::makes_moot`]), a vault's secrets below its epoch or for
+    /// Whether a record is moot: a settled Person's invite, or anything of a
+    /// removed one (see [`MootPeople::makes_moot`]), a vault's secrets below its epoch or for
     /// a removed device, a removed device's successor secrets (unless a recovery-signed
     /// replacement here names it) or sealed account keys, or a vault's carried members below
     /// its epoch. Secrets and carried members above
@@ -2147,19 +2167,24 @@ fn carried(
         .collect()
 }
 
-/// Which People a pin or a retirement settles, from the entries that
-/// count: what else is about them is moot.
+/// Which People a pin, a retirement or a removal settles, from the entries
+/// that count: what else is about them is moot.
 struct MootPeople {
+    removed: BTreeSet<PersonId>,
     pinned: BTreeSet<PersonId>,
     retired: BTreeSet<PersonId>,
 }
 
 impl MootPeople {
     fn of(counting: &[Opened]) -> Self {
+        let mut removed = BTreeSet::new();
         let mut pinned = BTreeSet::new();
         let mut retired = BTreeSet::new();
         for o in counting {
             match &o.record {
+                FleetRecord::PersonRemoved(person) => {
+                    removed.insert(person.person_id());
+                }
                 FleetRecord::PersonPin(pin) => {
                     pinned.insert(pin.person_id());
                 }
@@ -2169,18 +2194,29 @@ impl MootPeople {
                 _ => {}
             }
         }
-        Self { pinned, retired }
+        Self {
+            removed,
+            pinned,
+            retired,
+        }
     }
 
     fn is_settled(&self, person: &PersonId) -> bool {
-        self.pinned.contains(person) || self.retired.contains(person)
+        [&self.removed, &self.pinned, &self.retired]
+            .iter()
+            .any(|settled| settled.contains(person))
     }
 
     /// Whether a record is moot: any settled Person's invite. A retired
     /// Person's name isn't: a pin outranks a retirement and may yet arrive,
-    /// and a name kept is a name no older copy can replace.
+    /// and a name kept is a name no older copy can replace. A removal is
+    /// final, so everything else of a removed Person is.
     fn makes_moot(&self, record: &FleetRecord) -> bool {
         match record {
+            FleetRecord::PersonPin(pin) => self.removed.contains(&pin.person_id()),
+            FleetRecord::PersonRetired(person) => self.removed.contains(&person.person_id()),
+            FleetRecord::PersonName(name) => self.removed.contains(&name.person_id),
+            FleetRecord::FriendshipLink(link) => self.removed.contains(&link.person_id()),
             FleetRecord::IssuedInvite(issued) => self.is_settled(&issued.person_id),
             FleetRecord::ReceivedInvite(received) => self.is_settled(&received.person_id),
             _ => false,
@@ -2210,10 +2246,15 @@ fn people(kept: &[Opened]) -> Vec<FleetPerson> {
     let mut ids: BTreeSet<PersonId> = BTreeSet::new();
     let mut retired: BTreeSet<PersonId> = BTreeSet::new();
     let mut pins: BTreeMap<PersonId, PersonPin> = BTreeMap::new();
+    let mut links: BTreeMap<PersonId, FriendshipLink> = BTreeMap::new();
     let mut issued: BTreeMap<PersonId, Vec<(DeviceId, IssuedInvite)>> = BTreeMap::new();
     let mut received: BTreeMap<PersonId, Vec<(DeviceId, ReceivedInvite)>> = BTreeMap::new();
     for o in kept {
         match &o.record {
+            // Kept holds one link per Person: the highest epoch's.
+            FleetRecord::FriendshipLink(link) => {
+                links.insert(link.person_id(), link.clone());
+            }
             // Kept holds one pin per Person: the latest.
             FleetRecord::PersonPin(pin) => {
                 ids.insert(pin.person_id());
@@ -2241,7 +2282,9 @@ fn people(kept: &[Opened]) -> Vec<FleetPerson> {
     }
     ids.into_iter()
         .filter_map(|id| {
+            let mut friendship = None;
             let state = if let Some(pin) = pins.remove(&id) {
+                friendship = links.remove(&id);
                 PersonState::Connected(pin)
             } else if retired.contains(&id) {
                 return None;
@@ -2266,6 +2309,7 @@ fn people(kept: &[Opened]) -> Vec<FleetPerson> {
                     _ => None,
                 })),
                 state,
+                friendship,
             })
         })
         .collect()

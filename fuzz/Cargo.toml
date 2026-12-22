@@ -176,3 +176,10 @@ path = "fuzz_targets/account_carried.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "account_friendship"
+path = "fuzz_targets/account_friendship.rs"
+test = false
+doc = false
+bench = false
