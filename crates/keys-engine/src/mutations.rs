@@ -43,6 +43,7 @@ use crate::util::sql::{
     clamp_ms_to_kdbx_range, entry_exists, group_exists, parse_host, stamp_over, tombstone_exists,
     upsert_tag,
 };
+use hmac::{KeyInit, Mac};
 
 /// Outcome of [`delete_entry`] — carries the pre-delete group so the
 /// engine can populate an [`crate::events::EntryDeletionInfo`].
@@ -966,68 +967,66 @@ struct EntryContent {
     custom_data: BTreeSet<(String, String)>,
 }
 
-/// Separates an entry revision's MAC from the password fingerprints made
-/// with the same key.
-const ENTRY_REVISION_DOMAIN: &[u8] = b"keys-engine entry revision v1";
+/// Opens every entry revision's MAC input. Password fingerprints use the
+/// same key over a password's bytes, which are UTF-8; the leading `0xFF`
+/// never appears in UTF-8, so no password's input is a revision's.
+const ENTRY_REVISION_DOMAIN: &[u8] = b"\xffkeys-engine entry revision v1";
 
 impl EntryContent {
     /// The content's [`EntryRevision`]: a MAC over an unambiguous encoding
     /// of every part (each length-prefixed, the collections in their
-    /// sorted order), so different content can't share one.
+    /// sorted order), so different content can't share one. Fed straight
+    /// into the MAC, so no copy of the content is left behind.
     fn revision(&self, fingerprint_key: &[u8; 32]) -> EntryRevision {
-        let mut bytes = Zeroizing::new(ENTRY_REVISION_DOMAIN.to_vec());
-        let put = |bytes: &mut Vec<u8>, part: &[u8]| {
-            bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(part);
+        let mut mac = fingerprint::HmacSha256::new_from_slice(fingerprint_key)
+            .expect("HMAC accepts any key length");
+        mac.update(ENTRY_REVISION_DOMAIN);
+        let mut put = |part: &[u8]| {
+            mac.update(&(part.len() as u64).to_le_bytes());
+            mac.update(part);
         };
-        let put_opt_i64 = |bytes: &mut Vec<u8>, value: Option<i64>| match value {
-            None => put(bytes, &[]),
-            Some(v) => put(bytes, &v.to_le_bytes()),
-        };
+        let count = |n: usize| (n as u64).to_le_bytes();
         for text in [&self.title, &self.username, &self.url, &self.notes] {
-            put(&mut bytes, text.as_bytes());
+            put(text.as_bytes());
         }
-        put_opt_i64(&mut bytes, self.icon_index);
-        put(
-            &mut bytes,
-            self.icon_custom_uuid.as_deref().unwrap_or("").as_bytes(),
-        );
-        put(&mut bytes, &[u8::from(self.icon_custom_uuid.is_some())]);
-        put_opt_i64(&mut bytes, self.expires_at);
-        put(
-            &mut bytes,
-            &self
-                .password
-                .as_ref()
-                .map_or_else(Vec::new, SealedValue::revision_part),
-        );
-        put(&mut bytes, &(self.protected.len() as u64).to_le_bytes());
+        let icon_index = self.icon_index.map(i64::to_le_bytes);
+        put(icon_index.as_ref().map_or(&[][..], |b| &b[..]));
+        put(self.icon_custom_uuid.as_deref().unwrap_or("").as_bytes());
+        put(&[u8::from(self.icon_custom_uuid.is_some())]);
+        let expires_at = self.expires_at.map(i64::to_le_bytes);
+        put(expires_at.as_ref().map_or(&[][..], |b| &b[..]));
+        let password = self.password.as_ref().map(SealedValue::revision_part);
+        put(password.as_ref().map_or(&[][..], |b| &b[..]));
+        put(&count(self.protected.len()));
         for (name, value) in &self.protected {
-            put(&mut bytes, name.as_bytes());
-            put(&mut bytes, &value.revision_part());
+            put(name.as_bytes());
+            put(&value.revision_part());
         }
-        put(&mut bytes, &(self.plain.len() as u64).to_le_bytes());
+        put(&count(self.plain.len()));
         for (name, value) in &self.plain {
-            put(&mut bytes, name.as_bytes());
-            put(&mut bytes, value.as_bytes());
+            put(name.as_bytes());
+            put(value.as_bytes());
         }
-        put(&mut bytes, &(self.tags.len() as u64).to_le_bytes());
+        put(&count(self.tags.len()));
         for tag in &self.tags {
-            put(&mut bytes, tag.as_bytes());
+            put(tag.as_bytes());
         }
-        put(&mut bytes, &(self.attachments.len() as u64).to_le_bytes());
+        put(&count(self.attachments.len()));
         for (name, sha) in &self.attachments {
-            put(&mut bytes, name.as_bytes());
-            put(&mut bytes, sha);
+            put(name.as_bytes());
+            put(sha);
         }
-        put(&mut bytes, &(self.custom_data.len() as u64).to_le_bytes());
+        put(&count(self.custom_data.len()));
         for (key, value) in &self.custom_data {
-            put(&mut bytes, key.as_bytes());
-            put(&mut bytes, value.as_bytes());
+            put(key.as_bytes());
+            put(value.as_bytes());
         }
-        EntryRevision(fingerprint::fingerprint(fingerprint_key, &bytes))
+        EntryRevision(mac.finalize().into_bytes().into())
     }
 }
+
+/// A [`SealedValue`]'s part of a revision: a tag byte and a digest.
+const SEALED_PART_LEN: usize = 33;
 
 /// A protected value, reduced to what equality needs.
 enum SealedValue {
@@ -1061,13 +1060,14 @@ impl SealedValue {
 
     /// The value's part of a revision: tagged, so a readable value and an
     /// unreadable one never encode alike.
-    fn revision_part(&self) -> Vec<u8> {
+    fn revision_part(&self) -> [u8; SEALED_PART_LEN] {
         let (tag, digest) = match self {
             Self::Digest(d) => (0u8, d),
             Self::Unreadable(d) => (1u8, d),
         };
-        let mut part = vec![tag];
-        part.extend_from_slice(digest);
+        let mut part = [0; SEALED_PART_LEN];
+        part[0] = tag;
+        part[1..].copy_from_slice(digest);
         part
     }
 }

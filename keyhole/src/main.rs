@@ -3349,12 +3349,15 @@ impl Session {
             field,
             expires_at,
         } = edits;
+        // The revision before the state it vouches for: a change landing
+        // between the two reads then only gets the save refused, where the
+        // other order would let it overwrite that change.
+        let base_revision = self.entry_revision(uuid)?;
         let e = self
             .engine
             .entry(uuid.to_owned())
             .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
             .with_context(|| format!("no entry {uuid}"))?;
-        let base_revision = self.entry_revision(uuid)?;
         let password = self
             .engine
             .reveal_password(uuid.to_owned())
