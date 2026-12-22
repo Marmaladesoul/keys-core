@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
-use keepass_core::model::{CustomDataItem, HistoryPolicy, NewEntry};
+use keepass_core::model::{Attachment, Binary, CustomDataItem, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY;
 use keys_engine::{
@@ -207,6 +207,38 @@ fn a_listed_version_is_the_same_one_after_the_list_moves() {
         "nothing changed"
     );
     assert!(observer.snapshot().is_empty(), "nothing is announced");
+}
+
+#[test]
+fn largest_attachments_names_identical_versions_once() {
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let id = kdbx.add_entry(root, NewEntry::new("v0")).expect("add");
+    kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+        e.set_title("v1");
+    })
+    .expect("edit");
+    let mut vault = kdbx.vault().clone();
+    vault.binaries.push(Binary::new(b"scan".to_vec(), false));
+    let history = &mut vault.root.entries[0].history;
+    history[0].attachments.push(Attachment::new("scan.png", 0));
+    let twin = history[0].clone();
+    history.push(twin);
+    kdbx.replace_vault(vault);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+    assert_eq!(engine.history(id.0).expect("history").len(), 2);
+
+    let largest = engine.largest_attachments(1).expect("list");
+    let [version] = &largest[0].holders[0].versions[..] else {
+        panic!("one identity, got {largest:?}");
+    };
+    engine
+        .delete_history_version(id.0, version)
+        .expect("delete");
+    assert_eq!(engine.largest_attachments(1).expect("list").len(), 0);
 }
 
 #[test]

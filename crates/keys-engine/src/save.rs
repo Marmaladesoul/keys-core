@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use keepass_core::CompositeKey;
+use keepass_core::crypto::compression::DEFAULT_LIMIT_BYTES;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use rusqlite::Connection;
 
@@ -382,6 +383,12 @@ fn save_inner(
     // without them: refuse before anything is projected or written.
     engine.ensure_facets_captured()?;
 
+    // Attachments that alone are more than a file can hold: refuse now.
+    // `save_to_bytes` would refuse too, but only once the vault has been
+    // copied several times over to build the file, which a phone may not
+    // have the memory for.
+    crate::mutations::ensure_attachments_fit(engine.conn(), kdbx.version(), DEFAULT_LIMIT_BYTES)?;
+
     // 0. Snapshot the mutation watermark BEFORE projecting. The bytes
     //    we are about to write represent the mirror as of this instant;
     //    any mutation that lands after this point (should the engine
@@ -415,7 +422,7 @@ fn save_inner(
     // 3. Serialise.
     let bytes = kdbx
         .save_to_bytes()
-        .map_err(|e| EngineError::Serialise(e.to_string()))?;
+        .map_err(|e| crate::error::save_failure(&e))?;
 
     // 4. Atomic write, over a file the mirror has absorbed. Checked last,
     //    so the window for another writer to land unseen is the stat-to-

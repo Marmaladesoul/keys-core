@@ -389,6 +389,17 @@ pub enum EngineError {
     /// listed it. Nothing was read or written.
     #[error("the entry's history no longer has that version")]
     HistoryVersionGone,
+
+    /// The vault holds more than its file can: `keepass-core` reads no
+    /// larger file, so none is written. From a save, the file is as it was
+    /// and the mirror keeps every change, still owed to it; every later save
+    /// is refused too until enough is removed. From adding an attachment,
+    /// nothing was written.
+    ///
+    /// Attachments are the likely cause, and an old version keeps those it
+    /// had: removing one from its entry frees no room while history holds it.
+    #[error("the vault is too large to save: {0}")]
+    VaultTooLarge(#[from] keepass_core::error::SaveTooLarge),
 }
 
 /// True when a `keepass-core` unlock failed because the composite key
@@ -412,6 +423,15 @@ pub(crate) fn unlock_failure(context: &str, err: &keepass_core::Error) -> Engine
         EngineError::VaultKeyRefused
     } else {
         EngineError::Serialise(format!("{context}: {err}"))
+    }
+}
+
+/// What a failed `save_to_bytes` means: [`EngineError::VaultTooLarge`] when
+/// the vault has outgrown its file, otherwise [`EngineError::Serialise`].
+pub(crate) fn save_failure(err: &keepass_core::Error) -> EngineError {
+    match err {
+        keepass_core::Error::SaveTooLarge(too_large) => (*too_large).into(),
+        other => EngineError::Serialise(other.to_string()),
     }
 }
 
@@ -599,6 +619,7 @@ mod tests {
                 max: keepass_core::xml::MAX_GROUP_DEPTH,
             },
             EngineError::NotFound { entity: "password" },
+            EngineError::VaultTooLarge(keepass_core::error::SaveTooLarge::Structure { limit: 1 }),
         ];
         for err in &not_recoverable {
             assert!(
@@ -626,5 +647,19 @@ mod tests {
             panic!("a KDF failure must stay a Serialise error");
         };
         assert!(msg.starts_with("unlock disk kdbx: "), "{msg}");
+    }
+
+    #[test]
+    fn a_save_too_large_stays_typed() {
+        use keepass_core::error::SaveTooLarge;
+        let too_large = SaveTooLarge::Structure { limit: 1 };
+        assert!(matches!(
+            save_failure(&too_large.into()),
+            EngineError::VaultTooLarge(e) if e == too_large
+        ));
+        assert!(matches!(
+            save_failure(&std::io::Error::other("disk").into()),
+            EngineError::Serialise(_)
+        ));
     }
 }

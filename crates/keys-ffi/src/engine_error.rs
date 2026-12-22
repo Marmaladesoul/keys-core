@@ -309,6 +309,22 @@ pub enum EngineError {
     /// anything else, say the version is gone. Either way, list again.
     #[error("the entry's history no longer has that version")]
     HistoryVersionGone,
+
+    /// The vault holds more than a vault file can, attachments above all.
+    /// The message says by how much where that is known. Last in the enum so no earlier variant's
+    /// wire index moves.
+    ///
+    /// Contract: from adding an attachment, or an entry with some, nothing
+    /// was written: say the vault has no room for it. From a save, the file
+    /// is as it was and every change is safe in the mirror, but each later
+    /// save is refused too until enough is removed: say so, and that an
+    /// entry's old versions keep the attachments they had, so removing one
+    /// from the entry isn't enough.
+    #[error("the vault is too large to save: {detail}")]
+    VaultTooLarge {
+        /// Which limit the vault is over, and its size where known.
+        detail: String,
+    },
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -357,6 +373,9 @@ impl From<keys_engine::EngineError> for EngineError {
             E::RecycleBinInsideGroup => Self::RecycleBinInsideGroup,
             E::HistoryTombstonesUnreadable => Self::HistoryTombstonesUnreadable,
             E::HistoryVersionGone => Self::HistoryVersionGone,
+            E::VaultTooLarge(too_large) => Self::VaultTooLarge {
+                detail: too_large.to_string(),
+            },
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

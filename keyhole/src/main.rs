@@ -995,8 +995,23 @@ enum Command {
         /// same name).
         name: String,
         /// Attachment content as a literal string (test data).
+        #[arg(long, required_unless_present = "file", conflicts_with = "file")]
+        text: Option<String>,
+        /// Read the content from this file instead, for one too large for a
+        /// command line.
         #[arg(long)]
-        text: String,
+        file: Option<PathBuf>,
+    },
+    /// List the largest attachments in the vault file, largest first. For
+    /// each place that holds one, `<bytes>  <entry>  <name>  live|history`,
+    /// then a `version <id>` line per old version that has it (the id is
+    /// what `delete-history` takes).
+    LargestAttachments {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// How many attachments to list.
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
     },
     /// Print an attachment's bytes to stdout (raw — pipe or compare;
     /// test data only, like everything keyhole touches).
@@ -2796,11 +2811,24 @@ async fn main() -> Result<()> {
             uuid,
             name,
             text,
+            file,
         } => {
+            let bytes = match (text, file) {
+                (Some(text), None) => text.into_bytes(),
+                (None, Some(file)) => {
+                    std::fs::read(&file).with_context(|| format!("read {}", file.display()))?
+                }
+                _ => unreachable!("clap requires exactly one of --text and --file"),
+            };
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.set_attachment(&uuid, &name, text.into_bytes())?;
+            session.set_attachment(&uuid, &name, bytes)?;
             session.finish().await?;
+        }
+        Command::LargestAttachments { vault, limit } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.largest_attachments(limit)?;
         }
         Command::CatAttachment { vault, uuid, name } => {
             let session =
@@ -3139,8 +3167,9 @@ impl Session {
     /// the watermark itself when a reconcile's digest-equal adoption
     /// proves the file already current — a flush after that is a
     /// no-op, not byte churn. Exemptions: `persistence-state` (the
-    /// observer must not collapse what it reads) and
-    /// `recycle --no-save` (the negative-control lever). Quiet on
+    /// observer must not collapse what it reads), `largest-attachments`
+    /// (it is for a vault that is over its limit, where a save is
+    /// refused) and `recycle --no-save` (the negative-control lever). Quiet on
     /// stdout (that belongs to the verbs); the loud twin is `flush`.
     pub(crate) async fn finish(&self) -> Result<()> {
         if self.owes_write()? {
@@ -4204,6 +4233,29 @@ impl Session {
             .set_attachment(uuid.to_owned(), name.to_owned(), bytes)
             .map_err(|e| anyhow::anyhow!("set_attachment: {e:?}"))?;
         println!("set attachment {name:?} on {uuid} and saved to disk");
+        Ok(())
+    }
+
+    /// Print the largest attachments and what holds them. Read-only.
+    fn largest_attachments(&self, limit: u32) -> Result<()> {
+        let largest = self
+            .engine
+            .largest_attachments(limit)
+            .map_err(|e| anyhow::anyhow!("largest_attachments: {e:?}"))?;
+        for attachment in largest {
+            for holder in attachment.holders {
+                println!(
+                    "{}  {}  {}  {}",
+                    attachment.size,
+                    holder.entry_uuid,
+                    holder.name,
+                    if holder.on_entry { "live" } else { "history" },
+                );
+                for id in holder.version_ids {
+                    println!("version {id}");
+                }
+            }
+        }
         Ok(())
     }
 

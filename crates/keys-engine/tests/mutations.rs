@@ -2170,3 +2170,65 @@ fn ingest_peer_reroots_groups_past_the_save_limit() {
     out.replace_vault(engine.project_to_vault().expect("project"));
     out.save_to_bytes().expect("the merged tree saves");
 }
+
+// ── largest_attachments ────────────────────────────────────────────────
+
+#[test]
+fn largest_attachments_names_everything_that_holds_each() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let first = engine
+        .create_entry(root, new_entry("First", "p"))
+        .expect("create");
+    let second = engine
+        .create_entry(root, new_entry("Second", "p"))
+        .expect("create");
+    engine
+        .attach_file(first, "small.txt", b"small".to_vec())
+        .expect("attach");
+    engine
+        .attach_file(first, "scan.png", b"a large scan".to_vec())
+        .expect("attach");
+    engine
+        .attach_file(second, "copy.png", b"a large scan".to_vec())
+        .expect("attach");
+    engine.remove_attachment(first, "scan.png").expect("remove");
+    engine.recycle_entry(second).expect("recycle");
+
+    let largest = engine.largest_attachments(10).expect("list");
+    let sizes: Vec<u64> = largest.iter().map(|a| a.size).collect();
+    assert_eq!(sizes, [12, 5], "largest first, a shared one once");
+    let holder = |attachment: usize, entry: Uuid| {
+        largest[attachment]
+            .holders
+            .iter()
+            .find(|h| h.entry_uuid == entry)
+            .expect("a holder")
+            .clone()
+    };
+    assert_eq!(largest[0].holders.len(), 2);
+
+    let old = holder(0, first);
+    assert_eq!(
+        (old.name.as_str(), old.entry_title.as_str()),
+        ("scan.png", "First")
+    );
+    assert!(!old.on_entry && !old.is_recycled);
+    assert_eq!(old.versions.len(), 1, "the version before the removal");
+
+    let binned = holder(0, second);
+    assert_eq!(binned.name, "copy.png");
+    assert!(binned.on_entry && binned.is_recycled);
+
+    assert!(holder(1, first).on_entry);
+    assert_eq!(engine.largest_attachments(1).expect("list").len(), 1);
+
+    // What it names is what frees the room.
+    engine
+        .delete_history_version(first, &old.versions[0])
+        .expect("delete the version");
+    engine.delete_entry(second).expect("delete");
+    let left = engine.largest_attachments(10).expect("list");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].size, 5);
+}

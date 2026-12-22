@@ -151,6 +151,24 @@ impl Engine {
         crate::reads::attachment_blob_stats(&self.conn)
     }
 
+    /// The `limit` largest attachments in the vault file, largest first,
+    /// each with every entry and old version that holds it: what to let go
+    /// of to make room in a vault that has outgrown its file
+    /// ([`EngineError::VaultTooLarge`]). The file keeps an attachment until
+    /// every one of its holders has let it go.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::Projection`] if the session key can't be had, or a
+    ///   version can't be read or unwrapped.
+    /// - [`EngineError::Sqlite`] for query failure.
+    pub fn largest_attachments(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<crate::StoredAttachment>, EngineError> {
+        crate::attachment_space::largest_attachments(&self.conn, &*self.field_protector, limit)
+    }
+
     /// Fetch the bytes of an attachment as it was in one of an entry's old
     /// versions.
     ///
