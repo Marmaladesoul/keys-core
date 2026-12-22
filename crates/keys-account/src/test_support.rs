@@ -47,6 +47,14 @@ pub(crate) fn usable_ed25519() -> [u8; PUBLIC_KEY_BYTES] {
     DeviceKeys::generate().expect("rng").public_keys().signing
 }
 
+/// A fresh device id that is no enrolled device's.
+pub(crate) fn stand_in_device_id() -> crate::fleet::DeviceId {
+    DeviceKeys::generate()
+        .expect("rng")
+        .public_keys()
+        .device_id()
+}
+
 pub(crate) fn unhex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)

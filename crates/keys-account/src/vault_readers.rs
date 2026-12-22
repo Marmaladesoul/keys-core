@@ -31,6 +31,7 @@ use std::sync::Arc;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 
 use crate::enrolment::DeviceEnrolment;
+use crate::fleet::DeviceId;
 use crate::vault_head::Roster;
 
 /// An account, by its identity key.
@@ -141,13 +142,13 @@ impl VaultReaders {
 
     /// Whether `device` is one of the account's own.
     #[must_use]
-    pub fn is_own(&self, device: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+    pub fn is_own(&self, device: &DeviceId) -> bool {
         lists(&self.own, device)
     }
 
     /// Whether any account lists `device`.
     #[must_use]
-    pub fn names(&self, device: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+    pub fn names(&self, device: &DeviceId) -> bool {
         self.rosters().any(|roster| lists(roster, device))
     }
 
@@ -163,7 +164,7 @@ impl VaultReaders {
     /// is bound only by the account's own list, whatever author another
     /// account lists it under.
     #[must_use]
-    pub fn binds(&self, author: &[u8; PUBLIC_KEY_BYTES], device: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+    pub fn binds(&self, author: &[u8; PUBLIC_KEY_BYTES], device: &DeviceId) -> bool {
         let bound = |roster: &Roster| {
             roster
                 .device_by_author(author)
@@ -182,7 +183,7 @@ impl VaultReaders {
     }
 }
 
-fn lists(roster: &Roster, device: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+fn lists(roster: &Roster, device: &DeviceId) -> bool {
     roster.devices().iter().any(|d| d.device_id() == *device)
 }
 
@@ -195,7 +196,7 @@ mod tests {
 
     struct Device {
         request: EnrolmentRequest,
-        id: [u8; PUBLIC_KEY_BYTES],
+        id: DeviceId,
         author: [u8; PUBLIC_KEY_BYTES],
     }
 
@@ -207,7 +208,7 @@ mod tests {
         fn of(keys: &DeviceKeys, author: [u8; PUBLIC_KEY_BYTES]) -> Self {
             Self {
                 request: EnrolmentRequest::sign(keys, usable_ed25519(), author),
-                id: keys.public_keys().signing,
+                id: keys.public_keys().device_id(),
                 author,
             }
         }

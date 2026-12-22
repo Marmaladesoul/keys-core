@@ -1,4 +1,4 @@
-use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES};
 use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::{DeviceKeys, FleetKey};
 
@@ -59,7 +59,7 @@ fn writer<'a>(keys: &'a AccountKeys, record: &'a BackupKeyRecord) -> BackupWrite
     BackupWriter {
         account: keys,
         record,
-        device_id: [9; PUBLIC_KEY_BYTES],
+        device_id: DeviceId::from_bytes([9; KEY_ID_BYTES]),
         device_name: DEVICE,
         written_at: 1_765_000_000,
     }
@@ -92,7 +92,7 @@ fn a_backup_opens_with_the_recovery_code_and_gives_back_every_vault() {
     );
     let opened = open(&file, &a.recovery).expect("opens");
     assert_eq!(opened.device_name, DEVICE);
-    assert_eq!(opened.device_id, [9; PUBLIC_KEY_BYTES]);
+    assert_eq!(opened.device_id, DeviceId::from_bytes([9; KEY_ID_BYTES]));
     assert_eq!(opened.written_at, 1_765_000_000);
     assert_eq!(opened.chain.writer, a.keys.identity_public_key());
     assert_eq!((opened.chain.links, opened.chain.recovery_links), (0, 0));
@@ -1215,7 +1215,8 @@ fn frozen_vault() -> BackupVault {
 /// and the record inside it went to version 3 (an SLH-DSA recovery
 /// signature), then 4 (the code's links sign their generation), within file
 /// format 2. It was written once more at those versions when the fields the
-/// recovery key signs in the binding went to version 3.
+/// recovery key signs in the binding went to version 3, and at 5 when the
+/// writer came to be named by its key id.
 #[test]
 #[ignore = "writes testdata; run only for a deliberate format change"]
 fn write_the_frozen_backup() {
@@ -1247,9 +1248,9 @@ fn write_the_frozen_backup() {
 
 /// The recovery secret and fleet key the frozen backup was sealed with:
 /// test values, printed by `write_the_frozen_backup`.
-const FROZEN_SECRET: &str = "600317801d0d28db1845412cabeffb7f";
+const FROZEN_SECRET: &str = "2a1ed2f45eda94d4dbac3be325409430";
 const FROZEN_FLEET_KEY: &str =
-    "03460088b5e4c234be022a17321d32177971d68ea871641f27b5d63a2e861b2b7d06";
+    "0346ea0f938a0cd3d2867a2240796af149ab1f03746d27dad2cf1d11cadfeb9afe34";
 
 #[test]
 fn the_frozen_backup_opens() {
@@ -1258,7 +1259,7 @@ fn the_frozen_backup_opens() {
     let opened = open(&file, &RecoverySecret::from_bytes(&secret)).expect("opens");
     let (account, vault) = (frozen_account(&unhex(FROZEN_FLEET_KEY)), frozen_vault());
     assert_eq!(opened.device_name, DEVICE);
-    assert_eq!(opened.device_id, [9; PUBLIC_KEY_BYTES]);
+    assert_eq!(opened.device_id, DeviceId::from_bytes([9; KEY_ID_BYTES]));
     assert_eq!(opened.written_at, 1_765_000_000);
     assert_eq!(opened.standing().generation, 0);
     assert!(opened.vouched_by_code());

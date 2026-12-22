@@ -32,8 +32,8 @@
 //!    own, and only the recovery code then outranks that.
 //! 4. **The new document is the new identity key's**: the successor that
 //!    names it, every enrolment the old document holds that doesn't clash
-//!    with another, and the remover's (so the removed devices' ids stay
-//!    spent), a tombstone of every device not remaining,
+//!    with another (the removed devices' among them) and the remover's, a
+//!    tombstone of every device not remaining,
 //!    the vaults' epochs, carried members and the People's pins and
 //!    retirements signed again, the re-keyed vaults, the vaults' remaining
 //!    holders, the new account keys sealed to each remaining device
@@ -232,7 +232,7 @@ pub fn plan_lost_or_stolen(
         replacement.clone(),
     )));
     for device in &removed {
-        old_doc.push(FleetRecord::Tombstone(Tombstone::sign(by.account, device)?));
+        old_doc.push(FleetRecord::Tombstone(Tombstone::sign(by.account, device)));
     }
 
     let new_doc = new_document(
@@ -377,7 +377,7 @@ fn new_document(
         new_doc.extend(record.signed_again(new_keys)?);
     }
     for device in &not_remaining {
-        new_doc.push(FleetRecord::Tombstone(Tombstone::sign(new_keys, device)?));
+        new_doc.push(FleetRecord::Tombstone(Tombstone::sign(new_keys, device)));
     }
     for vault in rekeyed {
         new_doc.extend(rekey(

@@ -37,10 +37,11 @@
 //!
 //! Byte forms: the successor is `previous ‖ epoch ‖ check ‖ signature`,
 //! signed over `version ‖ previous ‖ epoch ‖ check`; the secrets are `epoch ‖ check ‖ member ‖
-//! length ‖ sealed`, the member a usable Ed25519 key (its device id).
+//! length ‖ sealed`, the member a device id.
 
 use keys_pairing::fleet_key::{FLEET_KEY_BYTES, SUCCESSOR_CHECK_BYTES};
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::hybrid::KEY_ID_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 use keys_pairing::vault_seal::{SEALED_FLEET_SUCCESSOR_OVERHEAD_BYTES, seal_fleet_successor};
 use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey, SignedStatement};
 use zeroize::Zeroizing;
@@ -59,7 +60,7 @@ pub(super) const SUCCESSOR_BYTES: usize =
     DOC_ID_BYTES + EPOCH_BYTES + SUCCESSOR_CHECK_BYTES + SIGNATURE_BYTES;
 /// A successor secrets record's length before its sealed field.
 const SECRETS_FIXED_BYTES: usize =
-    EPOCH_BYTES + SUCCESSOR_CHECK_BYTES + PUBLIC_KEY_BYTES + LENGTH_BYTES;
+    EPOCH_BYTES + SUCCESSOR_CHECK_BYTES + KEY_ID_BYTES + LENGTH_BYTES;
 /// The longest fleet document ticket a device can be sealed. A ticket is
 /// the document's write secret and the relay and direct addresses of the
 /// device that shared it, so a device with many network interfaces can
@@ -73,7 +74,7 @@ pub(crate) const MAX_SUCCESSOR_SECRETS_BYTES: usize =
 const BINDING_LABEL: &[u8] = b"keys fleet successor binding";
 /// Length of the associated data.
 const BINDING_BYTES: usize =
-    BINDING_LABEL.len() + DOC_ID_BYTES + EPOCH_BYTES + SUCCESSOR_CHECK_BYTES + 2 * PUBLIC_KEY_BYTES;
+    BINDING_LABEL.len() + DOC_ID_BYTES + EPOCH_BYTES + SUCCESSOR_CHECK_BYTES + 2 * KEY_ID_BYTES;
 
 /// The account's statement that its fleet document `previous` moves on: to
 /// the document and fleet key `check` names, at `epoch`. Made by the account
@@ -256,7 +257,7 @@ impl SuccessorSecrets {
         me: &DeviceSyncKeys,
         sealer: &DeviceId,
     ) -> Option<(FleetKey, Zeroizing<Vec<u8>>)> {
-        let me_id = me.signing_public_key();
+        let me_id = me.device_id();
         if self.member != me_id || !self.is_for(successor) {
             return None;
         }
@@ -285,7 +286,7 @@ impl SuccessorSecrets {
     /// The record's subject within its kind: the successor's check, then the
     /// member.
     pub(super) fn subject(&self) -> [&[u8]; 2] {
-        [&self.check, &self.member]
+        [&self.check, self.member.as_bytes()]
     }
 
     pub(super) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecordError> {
@@ -294,7 +295,7 @@ impl SuccessorSecrets {
         }
         out.extend_from_slice(&self.epoch.to_be_bytes());
         out.extend_from_slice(&self.check);
-        out.extend_from_slice(&self.member);
+        out.extend_from_slice(self.member.as_bytes());
         push_field(out, &self.sealed);
         Ok(())
     }
@@ -303,15 +304,11 @@ impl SuccessorSecrets {
         let secrets = Self {
             epoch: reader.u64()?,
             check: reader.array()?,
-            member: reader.array()?,
+            member: reader.device_id()?,
             sealed: reader.field()?.to_vec(),
         };
         reader.finish()?;
-        // The member is a device id, so one device has one spelling here.
-        if secrets.epoch == 0
-            || !sealed_fits(&secrets.sealed)
-            || !ed25519_public_key_is_usable(&secrets.member)
-        {
+        if secrets.epoch == 0 || !sealed_fits(&secrets.sealed) {
             return Err(RecordError::Malformed);
         }
         Ok(secrets)
@@ -352,8 +349,8 @@ fn binding(
         old_doc_id,
         &epoch,
         &successor.check,
-        sealer,
-        member,
+        sealer.as_bytes(),
+        member.as_bytes(),
     ];
     let mut at = 0;
     for field in fields {

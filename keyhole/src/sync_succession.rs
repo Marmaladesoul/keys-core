@@ -55,9 +55,7 @@ use crate::account::{
     write_secret,
 };
 use crate::account_net::{SYNC_POLL, SYNC_WAIT};
-use crate::account_pair::{
-    FLEET_DOC_FILE, FLEET_KEY_FILE, device_id_at, device_public_keys, write_whole,
-};
+use crate::account_pair::{FLEET_DOC_FILE, FLEET_KEY_FILE, device_id_at, device_keys, write_whole};
 use crate::pairing::hex;
 
 /// The account keys Lost or Stolen replaces the account's with, kept from
@@ -160,7 +158,7 @@ pub async fn rekey_vault(
         .iter()
         .map(|device| device_id_at(device))
         .collect::<Result<Vec<_>>>()?;
-    let me = device_public_keys(dir)?.signing;
+    let me = device_keys(dir)?.device_id();
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = left_out.iter().cloned().chain([me]).collect();
     wait_until_listed(service, &listed, deadline).await?;
@@ -250,7 +248,7 @@ pub async fn lost_or_stolen(
         .iter()
         .map(|kept| device_id_at(kept))
         .collect::<Result<Vec<_>>>()?;
-    let me = device_public_keys(dir)?.signing;
+    let me = device_keys(dir)?.device_id();
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = survivors.iter().cloned().chain([me]).collect();
     wait_until_listed(service, &listed, deadline).await?;

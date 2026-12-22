@@ -17,6 +17,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
+use keys_pairing::hybrid::KeyId;
 use keys_pairing::invite::{
     InviteBook, InviteRecord, MAX_INVITE_LIFETIME_SECS, MAX_OUTSTANDING_INVITES,
 };
@@ -29,7 +30,7 @@ const HOUR: u64 = 60 * 60;
 const LIFETIME_STEP_HOURS: u64 = 4;
 const _: () = assert!(255 * LIFETIME_STEP_HOURS * HOUR > MAX_INVITE_LIFETIME_SECS);
 const ISSUER: [u8; 32] = [0x15; 32];
-const IDENTITY: [u8; 32] = [0xa1; 32];
+const IDENTITY: KeyId = KeyId::from_bytes([0xa1; 32]);
 /// How many endpoints knock. Few, so they collide on invites.
 const KNOCKERS: u8 = 3;
 /// An id no book issued (the scripted stream never produces a constant).

@@ -53,7 +53,7 @@ pub fn credentials(selector: u8) -> (Credentials, Credentials) {
         0 => (Credentials::Device, Credentials::Device),
         pin => {
             let (display, typing) = accounts();
-            let expected = (pin == 2).then(|| display.public_keys().identity);
+            let expected = (pin == 2).then(|| display.public_keys().identity_id());
             (
                 Credentials::Person {
                     account: display,

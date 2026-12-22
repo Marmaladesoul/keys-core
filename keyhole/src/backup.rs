@@ -52,6 +52,8 @@ use keys_ffi::{
     set_up_backup_key, set_up_backup_key_again, write_backup,
 };
 
+use keys_account::fleet::DeviceId;
+
 use crate::account::{ACCOUNT_FILE, describe_check, read, write_secret};
 use crate::account_pair::{Device, FLEET_DOC_FILE, FLEET_KEY_FILE, Fleet, write_whole};
 use crate::pairing::{hex, kebab};
@@ -274,10 +276,12 @@ pub fn pad_chain(
     let writer = bk::BackupWriter {
         account: &account,
         record: &record,
-        device_id: crate::account_pair::device_public_keys(dir)?
-            .signing
-            .as_slice()
-            .try_into()?,
+        device_id: DeviceId::from_bytes(
+            crate::account_pair::device_keys(dir)?
+                .device_id()
+                .as_slice()
+                .try_into()?,
+        ),
         device_name,
         written_at: now()?,
     };
@@ -314,10 +318,12 @@ pub fn replay_chain(
     let writer = bk::BackupWriter {
         account: &writer_keys,
         record: &replayed,
-        device_id: crate::account_pair::device_public_keys(dir)?
-            .signing
-            .as_slice()
-            .try_into()?,
+        device_id: DeviceId::from_bytes(
+            crate::account_pair::device_keys(dir)?
+                .device_id()
+                .as_slice()
+                .try_into()?,
+        ),
         device_name,
         written_at: now()?,
     };
@@ -345,10 +351,12 @@ pub fn forge_writer(dir: &Path, out: &Path, device_name: &str, vaults: &[VaultAr
     let writer = bk::BackupWriter {
         account: &unlinked,
         record: &record,
-        device_id: crate::account_pair::device_public_keys(dir)?
-            .signing
-            .as_slice()
-            .try_into()?,
+        device_id: DeviceId::from_bytes(
+            crate::account_pair::device_keys(dir)?
+                .device_id()
+                .as_slice()
+                .try_into()?,
+        ),
         device_name,
         written_at: now()?,
     };

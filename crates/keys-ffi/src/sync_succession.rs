@@ -55,8 +55,8 @@
 //! place of the old account keys. Until then this device syncs but can't
 //! act as the account (add a device, remove one).
 //!
-//! **Forgetting.** [`SyncService::forget_account`] gives the node new ids, as
-//! a removed device's stay spent: the client then deletes the account's keys
+//! **Forgetting.** [`SyncService::forget_account`] gives the node new ids, so
+//! a device paired again is a new device: the client then deletes the account's keys
 //! and this device's sync keys, as it does to leave an account.
 
 // uniffi exports take owned arguments.
@@ -64,10 +64,10 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::RemovalRefused;
+use keys_account::fleet::{DeviceId, RemovalRefused};
 use keys_sync as ks;
 
-use crate::account::key32;
+use crate::account::id32;
 use crate::backup::{BackupKey, code_link_generation};
 use crate::fleet::{FleetKey, vault_id};
 use crate::pairing::PairingAccountKeys;
@@ -87,11 +87,11 @@ pub struct SyncRekeyedVault {
     pub members: Vec<Vec<u8>>,
 }
 
-/// Device ids as a client gives them, each 32 bytes.
-pub(crate) fn device_ids(ids: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, SyncVerbError> {
+/// Device ids as a client gives them.
+pub(crate) fn device_ids(ids: &[Vec<u8>]) -> Result<Vec<DeviceId>, SyncVerbError> {
     ids.iter()
         .map(|id| {
-            key32(id).map_err(|_| SyncVerbError::InvalidId {
+            id32(id).map_err(|_| SyncVerbError::InvalidId {
                 kind: SyncIdKind::Device,
             })
         })
@@ -269,14 +269,14 @@ impl From<RemovalRefused> for SyncVerbError {
                 vault_id: id.to_vec(),
             },
             RemovalRefused::MemberNotCurrent(id) => R::MemberNotCurrent {
-                device_id: id.to_vec(),
+                device_id: id.as_bytes().to_vec(),
             },
             RemovalRefused::NotTheRecoveryKey => R::NotTheRecoveryKey,
             RemovalRefused::SurvivorNotEnrolled(id) => R::SurvivorNotEnrolled {
-                device_id: id.to_vec(),
+                device_id: id.as_bytes().to_vec(),
             },
             RemovalRefused::SurvivorRemoved(id) => R::SurvivorRemoved {
-                device_id: id.to_vec(),
+                device_id: id.as_bytes().to_vec(),
             },
             RemovalRefused::FleetTicketNotForDocument => R::FleetTicketInvalid,
             RemovalRefused::VaultTicketNotForDocument(id) => R::VaultTicketInvalid {
@@ -345,7 +345,7 @@ impl SyncService {
         written_off: Vec<Vec<u8>>,
     ) -> Result<SyncFleetMove, SyncVerbError> {
         let request = ks::RemoveDevice {
-            removed: key32(&removed).map_err(|_| SyncVerbError::InvalidId {
+            removed: id32(&removed).map_err(|_| SyncVerbError::InvalidId {
                 kind: SyncIdKind::Device,
             })?,
             account: Arc::clone(&account.inner),
@@ -456,14 +456,7 @@ impl SyncService {
         )
         .map_err(|_| SyncVerbError::NotEnrolled)?;
         let request = ks::LostOrStolen {
-            survivors: survivors
-                .iter()
-                .map(|id| {
-                    key32(id).map_err(|_| SyncVerbError::InvalidId {
-                        kind: SyncIdKind::Device,
-                    })
-                })
-                .collect::<Result<_, _>>()?,
+            survivors: device_ids(&survivors)?,
             account: Arc::clone(&account.inner),
             new_account: Arc::clone(&new_account.inner),
             recovery,

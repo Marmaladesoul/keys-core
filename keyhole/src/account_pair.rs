@@ -43,9 +43,8 @@ use keys_ffi::keys_iroh_sync::{
 use keys_ffi::{
     BackupKey, DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadCompleteness, FleetReadResult,
     FleetRecordInput, PairingAccountKeys, PairingCredentials, PairingDeviceKeys,
-    PairingDevicePublicKeys, PairingDisplaySheet, PairingSession, PairingTypeSheet,
-    fleet_entry_max_bytes, fleet_entry_to_fetch, generate_pairing_account, pairing_policy,
-    read_fleet,
+    PairingDisplaySheet, PairingSession, PairingTypeSheet, fleet_entry_max_bytes,
+    fleet_entry_to_fetch, generate_pairing_account, pairing_policy, read_fleet,
 };
 
 use crate::account::{
@@ -164,7 +163,8 @@ pub(crate) struct Device {
     pub(crate) name: &'static str,
     pub(crate) node: Arc<IrohNode>,
     pub(crate) sync_keys: Arc<DeviceSyncKeys>,
-    pub(crate) public_keys: PairingDevicePublicKeys,
+    /// The device's id in the account: its signing key's id.
+    pub(crate) id: Vec<u8>,
     pub(crate) author: Vec<u8>,
 }
 
@@ -185,7 +185,6 @@ impl Device {
     /// The device stored in `dir`, as a fresh process finds it.
     pub(crate) async fn open(dir: &Path, name: &'static str) -> Result<Self> {
         let sync_keys = DeviceSyncKeys::from_stored(read(dir, DEVICE_SYNC_FILE)?)?;
-        let public_keys = device_public_keys(dir)?;
         let node = bind_local_node_for_testing(NodeConfig {
             identity: Identity {
                 secret_key_bytes: read(dir, NODE_IDENTITY_FILE)?,
@@ -196,18 +195,19 @@ impl Device {
         })
         .await?;
         let author = unhex(&node.author_id().await?)?;
+        let id = sync_keys.device_id();
         Ok(Self {
             dir: dir.to_owned(),
+            id,
             name,
             node,
             sync_keys,
-            public_keys,
             author,
         })
     }
 
     pub(crate) fn device_id(&self) -> &[u8] {
-        &self.public_keys.signing
+        &self.id
     }
 }
 
@@ -219,22 +219,17 @@ pub(crate) fn device_keys(dir: &Path) -> Result<Arc<PairingDeviceKeys>> {
     )?)
 }
 
-/// The public keys of the device stored in `dir`.
-pub(crate) fn device_public_keys(dir: &Path) -> Result<PairingDevicePublicKeys> {
-    Ok(device_keys(dir)?.public_keys())
-}
-
 /// The id of the device `at` names: a device directory, or a file holding
 /// the device's id in hex as `keyhole device-id` prints it, for a device
 /// whose directory is on another machine.
 pub(crate) fn device_id_at(at: &Path) -> Result<Vec<u8>> {
     if at.is_dir() {
-        return Ok(device_public_keys(at)?.signing);
+        return Ok(device_keys(at)?.device_id());
     }
     let text = fs::read_to_string(at).with_context(|| format!("reading {}", at.display()))?;
     let id = unhex(text.trim()).with_context(|| format!("a device id in {}", at.display()))?;
     ensure!(
-        id.len() == keys_pairing::keys::PUBLIC_KEY_BYTES,
+        id.len() == keys_pairing::hybrid::KEY_ID_BYTES,
         "{} holds {} bytes, not a device id",
         at.display(),
         id.len()

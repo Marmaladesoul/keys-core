@@ -108,8 +108,11 @@ for who in alice-mac alice-phone; do
 done
 refute_re "refused author="
 
+# A name signed by a key that is no device's: no enrolment gives its key,
+# so it is undecided; a pin another account signed; an invite naming the
+# wrong endpoint.
 people forged
-expect "alice-mac: refused author=alice-mac reason=unbound"
+expect "alice-mac: refused author=alice-mac reason=unknown-signer"
 expect "alice-mac: refused author=alice-phone reason=not-signed-by-account"
 expect "alice-mac: refused author=alice-phone reason=foreign-invite"
 forged="$(after "alice-phone: status verified")"

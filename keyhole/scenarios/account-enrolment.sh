@@ -26,15 +26,16 @@ STRANGER="$(field "account identity")"
 # A new device, before pairing: keys only.
 run account-device-keygen "$WORK/new"
 NEW_ID="$(field "device id")"
+NEW_SIGNING="$(field "device signing")"
 NEW_RELAY="$(field "device relay")"
 NEW_VAULT="$(field "device vault")"
 
 # The transport's endpoint and author ids are Ed25519 keys; other devices'
 # signing keys stand in for them.
 run account-device-keygen "$WORK/endpoint"
-ENDPOINT="$(field "device id")"
+ENDPOINT="$(field "device signing")"
 run account-device-keygen "$WORK/author"
-AUTHOR="$(field "device id")"
+AUTHOR="$(field "device signing")"
 run account-enrol "$WORK/account" --device "$WORK/new" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/enrolment"
 expect "enrolment: signed"
@@ -46,7 +47,7 @@ expect "enrolment: signed"
 run account-open-enrolment "$WORK/enrolment" --identity "$IDENTITY"
 expect "enrolment: valid"
 expect "device id $NEW_ID"
-expect "device signing $NEW_ID"
+expect "device signing $NEW_SIGNING"
 expect "device relay $NEW_RELAY"
 expect "device vault $NEW_VAULT"
 expect "device endpoint $ENDPOINT"
@@ -92,9 +93,9 @@ run account-enrol "$WORK/account" --device "$WORK/merged" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/merged-enrolment"
 expect "refused: enrolment enrolment-unusable-key"
 [ ! -e "$WORK/merged-enrolment" ] || { echo "FAIL: an unusable enrolment was written"; exit 1; }
-# Nor for one key in two roles (the device's own id, or the account's
-# identity key, as its endpoint id), or an endpoint id that isn't a key.
-for endpoint in "$NEW_ID" "$IDENTITY" "$(printf '00%.0s' {1..32})"; do
+# Nor for one key in two roles (the device's own signing key, or the
+# account's identity key, as its endpoint id), or an endpoint id that isn't a key.
+for endpoint in "$NEW_SIGNING" "$IDENTITY" "$(printf '00%.0s' {1..32})"; do
     rm -f "$WORK/unusable"
     run account-enrol "$WORK/account" --device "$WORK/new" \
         --endpoint "$endpoint" --author "$AUTHOR" --out "$WORK/unusable"

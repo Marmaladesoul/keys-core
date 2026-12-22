@@ -1,7 +1,8 @@
 //! Person invites, and the book of the ones a device has issued.
 //!
 //! An invite is how one person's device tells another's where to find it. It
-//! carries public values only: the inviter's account identity key, the
+//! carries public values only: the inviter's account id (its identity key's
+//! [`KeyId`]), the
 //! issuing device's [`PairingAddress`], a single-use invite id, an expiry
 //! and the inviter's own name for themself. It holds no key that opens
 //! anything and is not authenticated: whoever carries it can change it. What
@@ -26,7 +27,7 @@
 //!   the invite.
 //!
 //! **Nothing in an invite is confirmed by the pairing that follows.** The
-//! exchange doesn't cover the invite. Its identity key narrows what the
+//! exchange doesn't cover the invite. Its account id narrows what the
 //! opener's sheet accepts; its name, expiry and address are as
 //! unauthenticated after a successful pairing as before. Don't keep an
 //! invite's name as the verified contact's name.
@@ -41,7 +42,7 @@
 //! it is whether a knock is recorded.
 
 use crate::address::{PairingAddress, sanitize_display_name};
-use crate::keys::PUBLIC_KEY_BYTES;
+use crate::hybrid::KeyId;
 use crate::{EndpointId, PairingError};
 
 /// Length of an invite id.
@@ -59,10 +60,10 @@ pub type InviteId = [u8; INVITE_ID_BYTES];
 /// An invite to pair as People.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invite {
-    /// The account identity key the inviter says is theirs. Unverified
-    /// until the pairing: the opener's sheet expects this key and refuses
-    /// any other.
-    pub inviter_identity: [u8; PUBLIC_KEY_BYTES],
+    /// The account id (its identity key's [`KeyId`]) the inviter says is
+    /// theirs. Unverified until the pairing: the opener's sheet expects an
+    /// identity key with this id and refuses any other.
+    pub inviter_identity: KeyId,
     /// The device that issued the invite, and hears its knock.
     pub address: PairingAddress,
     pub invite_id: InviteId,
@@ -145,8 +146,8 @@ impl InviteBook {
             .position(|record| &record.invite_id == invite_id)
     }
 
-    /// Issues an invite from the account whose identity key is
-    /// `inviter_identity`, to be answered at `address`, lasting
+    /// Issues an invite from the account whose id is `inviter_identity`, to
+    /// be answered at `address`, lasting
     /// `lifetime_secs` from `now`.
     ///
     /// # Errors
@@ -155,7 +156,7 @@ impl InviteBook {
     /// fails. Nothing is added to the book on an error.
     pub fn issue(
         &mut self,
-        inviter_identity: [u8; PUBLIC_KEY_BYTES],
+        inviter_identity: KeyId,
         address: PairingAddress,
         inviter_name: &str,
         lifetime_secs: u64,
@@ -277,7 +278,7 @@ mod tests {
     use super::*;
     use crate::random::scripted;
 
-    const IDENTITY: [u8; PUBLIC_KEY_BYTES] = [0xa1; PUBLIC_KEY_BYTES];
+    const IDENTITY: KeyId = KeyId::from_bytes([0xa1; crate::hybrid::KEY_ID_BYTES]);
     const ISSUER: EndpointId = [0x15; 32];
     const OPENER: EndpointId = [0x0b; 32];
     const OTHER: EndpointId = [0x0c; 32];

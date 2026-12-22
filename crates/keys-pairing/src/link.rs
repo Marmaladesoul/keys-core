@@ -15,7 +15,8 @@
 //! case, and a QR code can hold it compactly): a version byte, the fields,
 //! and a four-byte checksum. Each kind of link has its own version: a
 //! device link is at version 2, which added the claims (version 1 links
-//! still read, as stating none); an invite is at version 1. The checksum catches a link damaged in
+//! still read, as stating none); an invite is at version 2, which names the
+//! inviter by its identity key's id. The checksum catches a link damaged in
 //! copying; it is not authentication, and anyone can make a valid link.
 //! Parsing is strict (one encoding of each field, nothing after the last)
 //! with one exception: an invite's name is sanitised on the way in, not
@@ -29,14 +30,16 @@ use crate::address::{MAX_RELAY_URL_BYTES, PairingAddress, sanitize_display_name}
 use crate::cpace::push_prepend_len;
 use crate::device::{DeviceClaims, DeviceKind};
 use crate::hex::{self, HEX_CHARS_PER_BYTE};
+use crate::hybrid::{KEY_ID_BYTES, KeyId};
 use crate::invite::{INVITE_ID_BYTES, Invite};
-use crate::keys::PUBLIC_KEY_BYTES;
 use crate::wire::Reader;
 
 /// The device link format's version.
 pub const DEVICE_LINK_VERSION: u8 = 2;
-/// The invite link format's version.
-pub const PERSON_LINK_VERSION: u8 = 1;
+/// The invite link format's version. Version 1 carried the inviter's
+/// identity key where version 2 carries its id, in the same 32 bytes, so it
+/// isn't read.
+pub const PERSON_LINK_VERSION: u8 = 2;
 /// The first device link version, which carries the address alone.
 const DEVICE_LINK_VERSION_WITHOUT_CLAIMS: u8 = 1;
 /// The first version of either kind: there was none before it.
@@ -61,7 +64,7 @@ const LENGTH_PREFIX_MAX_BYTES: usize = 2;
 /// The longest body this version produces: an invite with the longest relay
 /// URL and the longest name.
 const MAX_BODY_BYTES: usize = 1
-    + PUBLIC_KEY_BYTES
+    + KEY_ID_BYTES
     + ENDPOINT_BYTES
     + INVITE_ID_BYTES
     + EXPIRY_BYTES
@@ -219,7 +222,7 @@ impl PairingLink {
             }
             Self::Person(invite) => {
                 let mut fields = vec![LinkKind::Person.version()];
-                fields.extend_from_slice(&invite.inviter_identity);
+                fields.extend_from_slice(invite.inviter_identity.as_bytes());
                 fields.extend_from_slice(&invite.invite_id);
                 fields.extend_from_slice(&invite.expires_at.to_be_bytes());
                 push_address(&mut fields, &invite.address);
@@ -274,6 +277,11 @@ impl PairingLink {
         }
         let link = match kind {
             LinkKind::Device => Self::Device(read_device(&mut reader, version)?),
+            // Only from a build before ids: its identity key would read as
+            // an id that no account has.
+            LinkKind::Person if version != PERSON_LINK_VERSION => {
+                return Err(LinkError::Malformed);
+            }
             LinkKind::Person => Self::Person(read_invite(&mut reader)?),
         };
         reader.finish().map_err(|_| LinkError::Malformed)?;
@@ -306,9 +314,11 @@ fn read_device(reader: &mut Reader<'_>, version: u8) -> Result<DeviceLink, LinkE
 }
 
 fn read_invite(reader: &mut Reader<'_>) -> Result<Invite, LinkError> {
-    let inviter_identity = reader
-        .array::<PUBLIC_KEY_BYTES>()
-        .map_err(|_| LinkError::Malformed)?;
+    let inviter_identity = KeyId::from_bytes(
+        reader
+            .array::<KEY_ID_BYTES>()
+            .map_err(|_| LinkError::Malformed)?,
+    );
     let invite_id = reader
         .array::<INVITE_ID_BYTES>()
         .map_err(|_| LinkError::Malformed)?;
@@ -345,7 +355,7 @@ mod tests {
     use crate::device::{DeviceClaims, DeviceKind};
 
     const ENDPOINT: EndpointId = [0xe1; 32];
-    const IDENTITY: [u8; PUBLIC_KEY_BYTES] = [0xa1; PUBLIC_KEY_BYTES];
+    const IDENTITY: KeyId = KeyId::from_bytes([0xa1; KEY_ID_BYTES]);
     const INVITE_ID: [u8; INVITE_ID_BYTES] = [0x1d; INVITE_ID_BYTES];
     const RELAY: &str = "https://relay.example./";
 
@@ -417,7 +427,7 @@ mod tests {
 
         let person = PairingLink::Person(invite());
         let person_text = format!(
-            "keys://pair/person/01{}{}000000006b49d200{}17{}044a656666fe89ff80",
+            "keys://pair/person/02{}{}000000006b49d200{}17{}044a65666635e16f7f",
             "a1".repeat(32),
             "1d".repeat(16),
             "e1".repeat(32),
@@ -425,6 +435,20 @@ mod tests {
         );
         assert_eq!(person.to_text(), person_text);
         assert_eq!(PairingLink::parse(&person_text), Ok(person));
+
+        // A version 1 invite, which named the inviter by its identity key,
+        // doesn't read.
+        let old_person_text = format!(
+            "keys://pair/person/01{}{}000000006b49d200{}17{}044a656666fe89ff80",
+            "a1".repeat(32),
+            "1d".repeat(16),
+            "e1".repeat(32),
+            hex::encode(RELAY.as_bytes()),
+        );
+        assert_eq!(
+            PairingLink::parse(&old_person_text),
+            Err(LinkError::Malformed)
+        );
     }
 
     #[test]
@@ -661,7 +685,7 @@ mod tests {
 
     fn invite_fields(name: &[u8]) -> Vec<u8> {
         let mut fields = vec![PERSON_LINK_VERSION];
-        fields.extend_from_slice(&IDENTITY);
+        fields.extend_from_slice(IDENTITY.as_bytes());
         fields.extend_from_slice(&INVITE_ID);
         fields.extend_from_slice(&1_800_000_000u64.to_be_bytes());
         push_address(&mut fields, &address());

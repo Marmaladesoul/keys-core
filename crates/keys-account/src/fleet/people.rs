@@ -33,11 +33,11 @@
 //! support.
 //!
 //! **Nothing in an invite is verified**, before or after the pairing
-//! ([`keys_pairing::invite`]). A received invite's name and identity key
+//! ([`keys_pairing::invite`]). A received invite's name and account id
 //! were chosen by whoever made it: show them as a claim.
 
 use keys_pairing::address::{MAX_DISPLAY_NAME_BYTES, MAX_RELAY_URL_BYTES};
-use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic, KeyId, KeyRole};
 use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::{
@@ -56,8 +56,9 @@ pub type PersonId = [u8; PERSON_ID_BYTES];
 
 /// The version of the fields the account identity key signs in a People
 /// record. Version 1 pinned an X25519 encryption key, version 2 an Ed25519
-/// recovery key (the same 32 bytes as the SLH-DSA one); neither is read.
-const ACCOUNT_FIELDS_VERSION: u8 = 3;
+/// recovery key (the same 32 bytes as the SLH-DSA one), version 3 a
+/// verifying device's signing key where its id now stands; none is read.
+const ACCOUNT_FIELDS_VERSION: u8 = 4;
 const TIME_BYTES: usize = 8;
 /// An issued invite's flag: some endpoint has opened it.
 const OPENED: u8 = 1;
@@ -107,9 +108,8 @@ impl PersonPin {
     ///
     /// # Errors
     /// [`RecordError::Invalid`] if a key in `keys` isn't usable
-    /// ([`AccountPublicKeys::are_well_formed`]), `keys` is this account's
-    /// own, or `verified_by` isn't a usable Ed25519 key, so isn't any
-    /// device's id.
+    /// ([`AccountPublicKeys::are_well_formed`]) or `keys` is this account's
+    /// own.
     pub fn sign(
         account: &AccountKeys,
         person_id: &PersonId,
@@ -117,7 +117,7 @@ impl PersonPin {
         verified_by: &DeviceId,
         verified_at: u64,
     ) -> Result<Self, RecordError> {
-        if !pin_keys_are_usable(keys, &account.identity_public_key(), verified_by) {
+        if !pin_keys_are_usable(keys, &account.identity_public_key()) {
             return Err(RecordError::Invalid);
         }
         let signature = with_pin_fields(person_id, keys, verified_by, verified_at, |fields| {
@@ -171,7 +171,7 @@ impl PersonPin {
         out.extend_from_slice(&self.keys.identity);
         out.extend_from_slice(&self.keys.recovery);
         out.extend_from_slice(self.keys.encryption.as_bytes());
-        out.extend_from_slice(&self.verified_by);
+        out.extend_from_slice(self.verified_by.as_bytes());
         out.extend_from_slice(&self.verified_at.to_be_bytes());
         out.extend_from_slice(&self.signature);
     }
@@ -192,12 +192,12 @@ impl PersonPin {
                 recovery,
                 encryption,
             },
-            verified_by: reader.array()?,
+            verified_by: reader.device_id()?,
             verified_at: reader.u64()?,
             signature: reader.array()?,
         };
         reader.finish()?;
-        if !pin_keys_are_usable(&pin.keys, identity, &pin.verified_by) {
+        if !pin_keys_are_usable(&pin.keys, identity) {
             return Err(RecordError::Malformed);
         }
         if !pin.verify(identity) {
@@ -207,16 +207,9 @@ impl PersonPin {
     }
 }
 
-/// Whether a pin's keys are another account's usable keys and its verifier
-/// a usable device id.
-fn pin_keys_are_usable(
-    keys: &AccountPublicKeys,
-    own_identity: &[u8; PUBLIC_KEY_BYTES],
-    verified_by: &DeviceId,
-) -> bool {
-    keys.identity != *own_identity
-        && keys.are_well_formed()
-        && ed25519_public_key_is_usable(verified_by)
+/// Whether a pin's keys are another account's usable keys.
+fn pin_keys_are_usable(keys: &AccountPublicKeys, own_identity: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+    keys.identity != *own_identity && keys.are_well_formed()
 }
 
 fn with_pin_fields<R>(
@@ -232,7 +225,7 @@ fn with_pin_fields<R>(
         &keys.identity,
         &keys.recovery,
         keys.encryption.as_bytes(),
-        verified_by,
+        verified_by.as_bytes(),
         &verified_at.to_be_bytes(),
     ])
 }
@@ -320,7 +313,7 @@ impl PersonName {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuedInvite {
     pub person_id: PersonId,
-    /// The invite as issued. Its identity key is this account's, and its
+    /// The invite as issued. Its account id is this account's, and its
     /// address names the issuing device's endpoint.
     pub invite: Invite,
     /// The endpoint that opened it, once one has: where to dial for the
@@ -377,7 +370,7 @@ impl IssuedInvite {
         if opened_by
             .as_ref()
             .is_some_and(|opener| !ed25519_public_key_is_usable(opener))
-            || invite.inviter_identity != *identity
+            || invite.inviter_identity != KeyId::of_ed25519(KeyRole::AccountIdentity, identity)
         {
             return Err(RecordError::Malformed);
         }
@@ -424,9 +417,9 @@ impl InviteKnock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedInvite {
     pub person_id: PersonId,
-    /// The invite as its link carried it. Unverified: its name and identity
-    /// key were chosen by whoever made it. Its identity key is a usable key
-    /// and not this account's.
+    /// The invite as its link carried it. Unverified: its name and account
+    /// id were chosen by whoever made it. Its account id isn't this
+    /// account's.
     pub invite: Invite,
     pub knock: InviteKnock,
 }
@@ -449,9 +442,7 @@ impl ReceivedInvite {
         let knock = InviteKnock::from_wire(knock)?;
         let invite = decode_invite(reader)?;
         reader.finish()?;
-        if invite.inviter_identity == *identity
-            || !ed25519_public_key_is_usable(&invite.inviter_identity)
-        {
+        if invite.inviter_identity == KeyId::of_ed25519(KeyRole::AccountIdentity, identity) {
             return Err(RecordError::Malformed);
         }
         Ok(Self {
@@ -462,7 +453,7 @@ impl ReceivedInvite {
     }
 }
 
-/// An invite's fields: identity key, endpoint id, invite id, expiry, then
+/// An invite's fields: account id, endpoint id, invite id, expiry, then
 /// the relay URL (empty for none) and the inviter's name, each with a
 /// length.
 fn encode_invite(out: &mut Vec<u8>, invite: &Invite) -> Result<(), RecordError> {
@@ -471,7 +462,7 @@ fn encode_invite(out: &mut Vec<u8>, invite: &Invite) -> Result<(), RecordError> 
     {
         return Err(RecordError::Invalid);
     }
-    out.extend_from_slice(&invite.inviter_identity);
+    out.extend_from_slice(invite.inviter_identity.as_bytes());
     out.extend_from_slice(invite.address.endpoint());
     out.extend_from_slice(&invite.invite_id);
     out.extend_from_slice(&invite.expires_at.to_be_bytes());
@@ -484,7 +475,7 @@ fn encode_invite(out: &mut Vec<u8>, invite: &Invite) -> Result<(), RecordError> 
 }
 
 fn decode_invite(reader: &mut Reader<'_>) -> Result<Invite, RecordError> {
-    let inviter_identity = reader.array()?;
+    let inviter_identity = KeyId::from_bytes(reader.array()?);
     let endpoint = reader.array()?;
     if !ed25519_public_key_is_usable(&endpoint) {
         return Err(RecordError::Malformed);

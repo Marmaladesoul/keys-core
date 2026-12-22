@@ -58,6 +58,16 @@ letfun hpkeOpen(k: kemsk, info: bitstring, aad: bitstring, enc: bitstring, ct: b
 const infoTicket: bitstring.
 const infoKeyfile: bitstring.
 
+(* ─── key ids ─────────────────────────────────────────────────────────── *)
+
+(* A device's id is its signing key's id: SHA-256 of the role's label and
+   the key (keys-pairing hybrid::KeyId), a perfect hash here. Anyone can
+   compute it from the key; nothing gives the key back, and two keys never
+   share one. Records and statements name a device by it; a reader takes
+   the key from an enrolment and checks it has the id the statement names
+   before checking the signature. *)
+fun keyid(spkey): bitstring.
+
 (* ─── documents and write tickets ─────────────────────────────────────── *)
 
 (* A document's id is the one-way public half of its namespace secret. A
@@ -83,16 +93,16 @@ letfun commitment(k: bitstring, v: bitstring, e: bitstring, doc: bitstring) =
 (* ─── what the account and its devices sign ───────────────────────────── *)
 
 (* Each is a statement of its own label, so none reads as another. An
-   enrolment: the device's id (its signing key), relay key and vault key. *)
+   enrolment: the device's signing key, relay key and vault key. *)
 fun enrolment(spkey, kempk, kempk): bitstring [data].
 (* A vault epoch: vault, document, epoch, the commitment to its keyfile
    key. *)
 fun epochOf(bitstring, bitstring, bitstring, bitstring): bitstring [data].
-(* vault, document, member, epoch, then the two envelopes. *)
-fun secretsRecord(bitstring, bitstring, spkey, bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
+(* vault, document, member (by id), epoch, then the two envelopes. *)
+fun secretsRecord(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 (* The associated data an envelope binds: vault, document, epoch, sealer,
-   member. *)
-fun boundTo(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
+   member (both by id). *)
+fun boundTo(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 const nothingBound: bitstring.
 
 (* ─── the classical break ─────────────────────────────────────────────── *)

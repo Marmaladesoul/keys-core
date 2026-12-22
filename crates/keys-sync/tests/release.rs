@@ -66,7 +66,7 @@ fn state_of(peer: &Peer, device: &Device) -> Option<MemberState> {
     vault
         .holdings
         .iter()
-        .find(|(holder, _)| *holder == device.id().0)
+        .find(|(holder, _)| *holder == device.fleet_id())
         .map(|(_, holding)| {
             if holding.released {
                 MemberState::Released
@@ -110,7 +110,7 @@ async fn a_release_is_heard_before_the_vault_goes() {
     let (_, release) = vault
         .holdings
         .iter()
-        .find(|(holder, _)| *holder == p.da.id().0)
+        .find(|(holder, _)| *holder == p.da.fleet_id())
         .expect("a's holding");
     assert_eq!((release.epoch, release.doc_id), (1, doc.0));
     assert!(!release.has_secrets && release.own_head.is_none() && release.peer_heads.is_empty());

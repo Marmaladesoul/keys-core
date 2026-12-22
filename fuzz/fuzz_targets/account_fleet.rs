@@ -36,12 +36,12 @@
 use std::sync::OnceLock;
 
 use keys_account::fleet::{
-    AccountAnchor, AccountReplacement, CarriedMembers, CodeAuthority, CopyState, DeviceInfo,
-    DeviceName, EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetSuccessor, Holding,
-    InviteKnock, IssuedInvite, LastCopy, LeftDocument, PersonId, PersonName, PersonPin,
-    PersonRetired, PersonState, ReceivedInvite, ReplacementAuthority, ReplacementSigner,
-    SealedAccountKeys, Setting, SuccessorSecrets, SwitchIntent, Tombstone, VaultEpoch,
-    VaultSecrets, read_fleet, seal_record,
+    AccountAnchor, AccountReplacement, CarriedMembers, CodeAuthority, CopyState, DeviceId,
+    DeviceInfo, DeviceName, EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetRefused,
+    FleetSuccessor, Holding, InviteKnock, IssuedInvite, LastCopy, LeftDocument, PersonId,
+    PersonName, PersonPin, PersonRetired, PersonState, ReceivedInvite, ReplacementAuthority,
+    ReplacementSigner, SealedAccountKeys, Setting, SuccessorSecrets, SwitchIntent, Tombstone,
+    VaultEpoch, VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_account::{DeviceEnrolment, EnrolmentRequest};
@@ -106,7 +106,7 @@ struct Fixture {
     account_records: Vec<FleetRecord>,
     read: FleetRead,
     /// Alice's device id, who asks the last-copy guard.
-    alice: [u8; 32],
+    alice: DeviceId,
     /// What the guard tells her, of her present copy and of a later one.
     last_copy: [LastCopy; 2],
     /// The genuine entries without Bob's switch-off, so the guard counts
@@ -166,9 +166,7 @@ fn fixture() -> &'static Fixture {
             enrol(&alice, alice_endpoint, authors[0]),
             enrol(&bob, usable_key(), authors[1]),
             enrol(&carol, usable_key(), authors[2]),
-            FleetRecord::Tombstone(
-                Tombstone::sign(&account, &carol.public_keys().signing).expect("usable id"),
-            ),
+            FleetRecord::Tombstone(Tombstone::sign(&account, &carol.public_keys().device_id())),
             FleetRecord::VaultEpoch(VaultEpoch::sign(
                 &account,
                 &VAULT,
@@ -185,7 +183,7 @@ fn fixture() -> &'static Fixture {
                     &account,
                     &CONNECTED,
                     &them.public_keys(),
-                    &bob.public_keys().signing,
+                    &bob.public_keys().device_id(),
                     VERIFIED_AT,
                 )
                 .expect("usable keys"),
@@ -198,7 +196,7 @@ fn fixture() -> &'static Fixture {
                     &account,
                     &CONNECTED,
                     &them.public_keys(),
-                    &alice.public_keys().signing,
+                    &alice.public_keys().device_id(),
                     VERIFIED_AT - 1,
                 )
                 .expect("usable keys"),
@@ -213,15 +211,15 @@ fn fixture() -> &'static Fixture {
                         doc_id: VAULT_DOC,
                         epoch: VAULT_EPOCH,
                     },
-                    [&alice, &bob, &carol].map(|device| device.public_keys().signing),
+                    [&alice, &bob, &carol].map(|device| device.public_keys().device_id()),
                 )
-                .expect("usable ids"),
+                .expect("a canonical list"),
             ),
         ];
         let issued = |person, invite_id, opened_by| {
             FleetRecord::IssuedInvite(IssuedInvite {
                 person_id: person,
-                invite: invite(identity, alice_endpoint, invite_id),
+                invite: invite(account.identity_id(), alice_endpoint, invite_id),
                 opened_by,
             })
         };
@@ -242,7 +240,7 @@ fn fixture() -> &'static Fixture {
                 authors[0],
                 4,
                 &FleetRecord::DeviceName(DeviceName {
-                    device_id: alice.public_keys().signing,
+                    device_id: alice.public_keys().device_id(),
                     name: "Alice".to_owned(),
                 }),
             ),
@@ -294,7 +292,7 @@ fn fixture() -> &'static Fixture {
                 6,
                 &FleetRecord::ReceivedInvite(ReceivedInvite {
                     person_id: INVITING,
-                    invite: invite(them.identity_public_key(), usable_key(), [0x1b; 16]),
+                    invite: invite(them.identity_id(), usable_key(), [0x1b; 16]),
                     knock: InviteKnock::Opened,
                 }),
             ),
@@ -490,7 +488,7 @@ fn fixture() -> &'static Fixture {
             1,
             "Bob is the vault's member"
         );
-        let mut carried = [&alice, &bob].map(|device| device.public_keys().signing);
+        let mut carried = [&alice, &bob].map(|device| device.public_keys().device_id());
         carried.sort_unstable();
         assert_eq!(
             read.view.vaults[0].carried, carried,
@@ -538,7 +536,7 @@ fn fixture() -> &'static Fixture {
                 .iter()
                 .any(|person| person.person_id == CONNECTED
                     && matches!(&person.state, PersonState::Connected(pin)
-                    if pin.verified_by() == bob.public_keys().signing)),
+                    if pin.verified_by() == bob.public_keys().device_id())),
             "the later pin counts, over the earlier one and the cancel"
         );
         Fixture {
@@ -560,7 +558,7 @@ fn fixture() -> &'static Fixture {
 
 /// What the last-copy guard tells `me` of the vault, as `read` has it, of
 /// its present copy and of a later one.
-fn guard(read: &FleetRead, me: &[u8; 32]) -> [LastCopy; 2] {
+fn guard(read: &FleetRead, me: &DeviceId) -> [LastCopy; 2] {
     [PRESENT, LATER].map(|head| read.view.vaults[0].last_copy(&read.view.devices, me, &head))
 }
 
@@ -741,5 +739,12 @@ fuzz_target!(|data: &[u8]| {
     assert!(
         same_view(&again, &read),
         "what was kept doesn't read back as what was read"
+    );
+    assert!(
+        again
+            .refused
+            .iter()
+            .all(|r| matches!(r.reason, FleetRefused::Removed | FleetRefused::Clashing)),
+        "what was kept doesn't open on its own"
     );
 });

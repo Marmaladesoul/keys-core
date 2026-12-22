@@ -72,7 +72,7 @@ pub fn create(dir: &Path, endpoint: &str, author: &str, without_backup_key: bool
     }
     print_account(&account.keys);
     let public = device.public_keys();
-    print_device(&public.signing, &public.relay);
+    print_device(&device.device_id(), &public.signing, &public.relay);
     println!("device vault {}", hex(&public.vault));
     Ok(())
 }
@@ -83,7 +83,7 @@ pub fn device_keygen(dir: &Path) -> Result<()> {
     let device = PairingDeviceKeys::generate()?;
     store_device(dir, &device)?;
     let public = device.public_keys();
-    print_device(&public.signing, &public.relay);
+    print_device(&device.device_id(), &public.signing, &public.relay);
     println!("device vault {}", hex(&public.vault));
     Ok(())
 }
@@ -100,7 +100,11 @@ pub fn show(dir: &Path, locked: bool) -> Result<()> {
             return Ok(());
         }
     };
-    print_device(&sync.signing_public_key(), &sync.relay_public_key());
+    print_device(
+        &sync.device_id(),
+        &sync.signing_public_key(),
+        &sync.relay_public_key(),
+    );
     if locked {
         println!("account: locked");
         return Ok(());
@@ -231,9 +235,10 @@ pub(crate) fn print_account(account: &PairingAccountKeys) {
     println!("account encryption {}", hex(&keys.encryption));
 }
 
-/// A device's id is its signing public key.
-fn print_device(signing: &[u8], relay: &[u8]) {
-    println!("device id {}", hex(signing));
+/// A device's id (its signing key's id), then its signing and relay keys.
+fn print_device(id: &[u8], signing: &[u8], relay: &[u8]) {
+    println!("device id {}", hex(id));
+    println!("device signing {}", hex(signing));
     println!("device relay {}", hex(relay));
 }
 

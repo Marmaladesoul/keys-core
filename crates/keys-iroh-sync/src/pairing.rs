@@ -78,6 +78,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, TransportAddr};
 use keys_pairing::greeting::MAX_GREETING_BYTES;
+use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId};
 use keys_pairing::sheet::{CODE_LIFETIME, RUN_TIMEOUT};
 use keys_pairing::{
     DeviceClaims, DeviceKind, DeviceLink, Greeting, InviteBook, InviteId, InviteRecord,
@@ -257,9 +258,9 @@ impl PairingTarget {
 /// An invite as a link carried it. Nothing in it is verified.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PairingInvite {
-    /// The account identity key the inviter claims. Open the displaying
-    /// sheet expecting it.
-    pub inviter_identity: Vec<u8>,
+    /// The id of the account identity key the inviter claims. Open the
+    /// displaying sheet expecting it.
+    pub inviter_identity_id: Vec<u8>,
     /// The issuing device: where the knock goes.
     pub target: PairingTarget,
     pub invite_id: Vec<u8>,
@@ -413,7 +414,7 @@ pub fn pairing_parse_link(text: String) -> Result<PairingParsedLink> {
         },
         ParsedLink::Person(invite) => PairingParsedLink::Person {
             invite: PairingInvite {
-                inviter_identity: invite.inviter_identity.to_vec(),
+                inviter_identity_id: invite.inviter_identity.as_bytes().to_vec(),
                 target: PairingTarget::from_address(&invite.address),
                 invite_id: invite.invite_id.to_vec(),
                 expires_at_unix: invite.expires_at,
@@ -1681,21 +1682,24 @@ impl IrohNode {
         Ok(left_out)
     }
 
-    /// Issues an invite from the account whose identity public key is
-    /// `inviter_identity`, answered by this node, lasting `lifetime_secs`.
+    /// Issues an invite from the account whose identity key's id is
+    /// `inviter_identity_id`, answered by this node, lasting `lifetime_secs`.
     /// The link carries public values only.
     ///
     /// [`PairingTransportError::WrongState`] until the invite book is open.
     pub fn pairing_issue_invite(
         &self,
-        inviter_identity: Vec<u8>,
+        inviter_identity_id: Vec<u8>,
         inviter_name: String,
         lifetime_secs: u64,
     ) -> Result<PairingIssuedInvite> {
-        let inviter_identity: [u8; 32] = inviter_identity
-            .as_slice()
-            .try_into()
-            .map_err(|_| PairingTransportError::Invite("an identity key is 32 bytes".into()))?;
+        let inviter_identity: [u8; KEY_ID_BYTES] =
+            inviter_identity_id.as_slice().try_into().map_err(|_| {
+                PairingTransportError::Invite(format!(
+                    "an identity key's id is {KEY_ID_BYTES} bytes"
+                ))
+            })?;
+        let inviter_identity = KeyId::from_bytes(inviter_identity);
         let address = self.pairing_address()?;
         let invite = self.pairing_hub().with_invites(|book, now| {
             book.issue(inviter_identity, address, &inviter_name, lifetime_secs, now)
@@ -2017,7 +2021,7 @@ mod tests {
         else {
             panic!("an invite link");
         };
-        assert_eq!(invite.inviter_identity, IDENTITY);
+        assert_eq!(invite.inviter_identity_id, IDENTITY);
         assert_eq!(invite.inviter_name, "Jeff");
         assert_eq!(invite.invite_id, handed_out.invite_id);
         assert_eq!(invite.expires_at_unix, handed_out.expires_at_unix);

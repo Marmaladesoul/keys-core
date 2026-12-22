@@ -1009,8 +1009,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// moves left behind stay closed in the store) and the core's record of
     /// them, and gives the node a new author and a new identity
     /// (stored through the identity store), binding it again, so the device
-    /// can be added to an account again under ids no account has seen (a
-    /// removed device's stay spent). The client deletes the account's keys
+    /// can be added to an account again under ids no account has seen. The client deletes the account's keys
     /// and this device's sync keys itself; vault documents are its list's
     /// to remove. A move's new document waiting to be named is closed, not
     /// deleted: other devices may need this device's copy.

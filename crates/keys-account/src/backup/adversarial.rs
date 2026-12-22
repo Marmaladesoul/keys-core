@@ -193,7 +193,7 @@ fn stand_in_link(
     )
     .map_err(RecordError::from)?;
     let others = (1..MAX_SURVIVORS)
-        .map(|_| stand_in_id())
+        .map(|_| -> Result<_, PadError> { Ok(DeviceKeys::generate()?.public_keys().device_id()) })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(AccountReplacement::sign(
         signer,

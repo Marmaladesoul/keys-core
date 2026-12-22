@@ -2,6 +2,7 @@
 //! reader's rules.
 
 use keys_pairing::address::{MAX_DISPLAY_NAME_CHARS, MAX_RELAY_URL_BYTES};
+use keys_pairing::hybrid::{KeyId, KeyRole};
 use keys_pairing::invite::INVITE_ID_BYTES;
 use keys_pairing::keys::SIGNATURE_BYTES;
 use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, MoveKey};
@@ -15,7 +16,8 @@ use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::{FleetKind, Placement, Statement, StatementError, StatementKind};
 use crate::test_support::{
-    code_signs, commitment, kat_account, kat_device_sync, left, rekey_proof, unhex, usable_ed25519,
+    code_signs, commitment, kat_account, kat_device_sync, left, rekey_proof, stand_in_device_id,
+    unhex, usable_ed25519,
 };
 
 const DOC: [u8; 32] = [0xf1; 32];
@@ -364,10 +366,17 @@ fn a_devices_word_counts_only_from_a_current_device_under_its_own_author() {
         2,
         &name(&fleet.alice, "Stolen"),
     ));
-    // A key that is no device's, under Alice's author.
+    // A key that is no device's, under Alice's author: no enrolment gives
+    // its key, so its statement is undecided.
     entries.push(fleet.entry(&outsider, fleet.alice.author, 2, &info(1)));
     let read = fleet.read(entries);
-    assert_eq!(reasons(&read), [FleetRefused::Unbound; 2]);
+    assert_eq!(
+        reasons(&read),
+        [
+            FleetRefused::Statement(StatementError::UnknownSigner),
+            FleetRefused::Unbound
+        ]
+    );
     assert!(
         read.view
             .devices
@@ -377,21 +386,41 @@ fn a_devices_word_counts_only_from_a_current_device_under_its_own_author() {
 }
 
 #[test]
-fn the_accounts_records_count_whoever_writes_them() {
+fn the_accounts_records_count_whichever_enrolled_device_writes_them() {
     let fleet = Fleet::new();
     // Bob copies Alice's enrolment and the vault's epoch record, under his
     // own author.
-    let entries = vec![
+    let copies = vec![
         fleet.own(
             &fleet.bob,
-            1,
+            2,
             &FleetRecord::Enrolment(fleet.alice.enrolment.clone()),
         ),
-        fleet.own(&fleet.bob, 2, &fleet.epoch(1, VAULT_DOC)),
+        fleet.own(&fleet.bob, 3, &fleet.epoch(1, VAULT_DOC)),
     ];
-    let read = fleet.read(entries);
+    // Until Bob's own enrolment is read, nothing gives his key: his
+    // statements are undecided, whatever the account signed inside them.
+    let read = fleet.read(copies.clone());
+    assert_eq!(
+        reasons(&read),
+        [FleetRefused::Statement(StatementError::UnknownSigner); 2]
+    );
+    assert_eq!(read.view.devices, Vec::<FleetDevice>::new());
+    let bob = fleet.own(
+        &fleet.bob,
+        1,
+        &FleetRecord::Enrolment(fleet.bob.enrolment.clone()),
+    );
+    let read = fleet.read(copies.into_iter().chain([bob]));
     assert!(reasons(&read).is_empty(), "{:?}", read.refused);
-    assert_eq!(device_ids(&read), [fleet.alice.enrolment.device_id()]);
+    let mut both = [
+        fleet.alice.enrolment.device_id(),
+        fleet.bob.enrolment.device_id(),
+    ];
+    both.sort_unstable();
+    let mut ids = device_ids(&read);
+    ids.sort_unstable();
+    assert_eq!(ids, both);
     assert_eq!(read.view.vaults.len(), 1);
 }
 
@@ -399,23 +428,24 @@ fn the_accounts_records_count_whoever_writes_them() {
 fn account_records_not_signed_by_this_account_are_refused() {
     let fleet = Fleet::new();
     let other = Fleet::new();
-    let entries = vec![
+    let mut entries = fleet.enrolled();
+    entries.extend([
         fleet.own(
             &fleet.alice,
-            1,
+            2,
             &FleetRecord::Enrolment(other.alice.enrolment.clone()),
         ),
         fleet.own(
             &fleet.alice,
-            2,
-            &FleetRecord::Tombstone(
-                Tombstone::sign(&other.account, &fleet.alice.enrolment.device_id())
-                    .expect("usable id"),
-            ),
+            3,
+            &FleetRecord::Tombstone(Tombstone::sign(
+                &other.account,
+                &fleet.alice.enrolment.device_id(),
+            )),
         ),
         fleet.own(
             &fleet.alice,
-            3,
+            4,
             &FleetRecord::VaultEpoch(VaultEpoch::sign(
                 &other.account,
                 &VAULT,
@@ -425,7 +455,7 @@ fn account_records_not_signed_by_this_account_are_refused() {
                 &[],
             )),
         ),
-    ];
+    ]);
     let read = fleet.read(entries);
     assert_eq!(
         reasons(&read),
@@ -445,7 +475,7 @@ fn a_tombstone_outranks_every_enrolment_and_word_of_its_device() {
     entries.push(fleet.own(
         &fleet.alice,
         5,
-        &FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &bob).expect("usable id")),
+        &FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &bob)),
     ));
     // Bob, removed, writes his enrolment back with a later sequence, and
     // goes on writing.
@@ -512,7 +542,7 @@ fn an_enrolment_its_device_didnt_sign_is_refused_and_clashes_with_nothing() {
 }
 
 #[test]
-fn clashing_enrolments_are_both_refused() {
+fn clashing_enrolments_of_two_devices_are_both_refused() {
     let fleet = Fleet::new();
     // Another enrolment of Bob's keys, binding a different author.
     let again = DeviceEnrolment::sign(
@@ -528,11 +558,77 @@ fn clashing_enrolments_are_both_refused() {
     )
     .expect("usable keys");
     let mut entries = fleet.enrolled();
-    entries.push(fleet.own(&fleet.bob, 2, &FleetRecord::Enrolment(again)));
+    let bobs_again = fleet.own(&fleet.bob, 2, &FleetRecord::Enrolment(again.clone()));
+    entries.push(bobs_again.clone());
     entries.push(fleet.own(&fleet.alice, 2, &FleetRecord::Enrolment(squatter)));
-    let read = fleet.read(entries);
-    assert_eq!(read.view.devices, Vec::<FleetDevice>::new());
-    assert_eq!(reasons(&read), [FleetRefused::Clashing; 4]);
+    let read = fleet.read(entries.clone());
+    // Alice and the squatter clash for good; Bob's two enrolments share his
+    // slot, and the read takes the least entry's, as it keeps, so Bob stays.
+    assert_eq!(device_ids(&read), [fleet.bob.enrolment.device_id()]);
+    assert_eq!(reasons(&read), [FleetRefused::Clashing; 3]);
+    let bobs_first = &entries[1];
+    let least = if *bobs_first < bobs_again {
+        fleet.bob.enrolment.clone()
+    } else {
+        again
+    };
+    assert_eq!(read.view.devices[0].enrolment, least);
+    assert_reads_back(&fleet, &read, &entries);
+}
+
+#[test]
+fn a_removed_devices_several_enrolments_read_as_the_least_entry() {
+    let fleet = Fleet::new();
+    // A removed device enrolled twice, under two authors (only its own
+    // signing key can make the second): `enrolled` names the one kept.
+    let removed = device_on(&fleet, usable_ed25519(), usable_ed25519());
+    let other_author = usable_ed25519();
+    let again = DeviceEnrolment::sign(
+        &fleet.account,
+        &EnrolmentRequest::sign(&removed.keys, removed.enrolment.endpoint_id(), other_author),
+    )
+    .expect("usable keys");
+    let first = fleet.own(
+        &removed,
+        1,
+        &FleetRecord::Enrolment(removed.enrolment.clone()),
+    );
+    let second = fleet.entry(
+        &removed,
+        other_author,
+        1,
+        &FleetRecord::Enrolment(again.clone()),
+    );
+    let mut entries = fleet.enrolled();
+    entries.extend([first.clone(), second.clone()]);
+    entries.push(fleet.own(
+        &fleet.bob,
+        2,
+        &FleetRecord::Tombstone(Tombstone::sign(
+            &fleet.account,
+            &removed.enrolment.device_id(),
+        )),
+    ));
+    let read = fleet.read(entries.clone());
+    let (least, its) = if first < second {
+        (first, removed.enrolment.clone())
+    } else {
+        (second, again)
+    };
+    let enrolled: Vec<&DeviceEnrolment> = read
+        .view
+        .enrolled
+        .iter()
+        .filter(|e| e.device_id() == removed.enrolment.device_id())
+        .collect();
+    assert_eq!(enrolled, [&its]);
+    assert!(read.kept.contains(&least));
+    assert!(
+        read.view
+            .account_records
+            .contains(&FleetRecord::Enrolment(its))
+    );
+    assert_reads_back(&fleet, &read, &entries);
 }
 
 #[test]
@@ -648,7 +744,7 @@ fn a_devices_switch_for_a_vault_is_the_latest_any_device_set() {
         7,
         &FleetRecord::SwitchIntent(SwitchIntent {
             vault_id: VAULT,
-            device_id: usable_ed25519(),
+            device_id: stand_in_device_id(),
             on: true,
         }),
     ));
@@ -767,7 +863,7 @@ fn a_holding_counts_only_from_its_device_and_never_lists_itself() {
 fn every_record_round_trips_through_its_byte_form() {
     let account = kat_account();
     let identity = account.identity_public_key();
-    let device = usable_ed25519();
+    let device = stand_in_device_id();
     let from_key = [0x6b; KEYFILE_KEY_BYTES];
     let from = left(&DOC, &from_key);
     let most = vec![from.clone(); MAX_MOVE_PROOFS];
@@ -793,7 +889,7 @@ fn every_record_round_trips_through_its_byte_form() {
             )
             .expect("usable keys"),
         ),
-        FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id")),
+        FleetRecord::Tombstone(Tombstone::sign(&account, &device)),
         epoch(&[]),
         epoch(&[from]),
         epoch(&most),
@@ -814,7 +910,7 @@ fn every_record_round_trips_through_its_byte_form() {
             doc_id: VAULT_DOC,
             has_secrets: true,
             own_head: Some([9; 32]),
-            peer_heads: sorted((0..MAX_PEER_HEADS).map(|_| usable_ed25519()).collect())
+            peer_heads: sorted((0..MAX_PEER_HEADS).map(|_| stand_in_device_id()).collect())
                 .into_iter()
                 .map(|peer| (peer, [7; 32]))
                 .collect(),
@@ -884,11 +980,11 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
         FleetSuccessor::sign(&fleet.account, &DOC, u64::MAX, &fleet.key, &VAULT_DOC)
             .expect("a successor")
     };
-    let invite = |inviter_identity, endpoint| {
+    let invite = |identity_key: [u8; 32], endpoint| {
         let host = "https://relay.example./";
         let relay = format!("{host}{}", "r".repeat(MAX_RELAY_URL_BYTES - host.len()));
         Invite {
-            inviter_identity,
+            inviter_identity: KeyId::of_ed25519(KeyRole::AccountIdentity, &identity_key),
             address: PairingAddress::new(endpoint, Some(relay)).expect("the longest relay"),
             invite_id: [0x1d; INVITE_ID_BYTES],
             expires_at: u64::MAX,
@@ -897,9 +993,7 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
     };
     match kind {
         FleetKind::Enrolment => FleetRecord::Enrolment(bob.clone()),
-        FleetKind::Tombstone => {
-            FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &alice).expect("usable id"))
-        }
+        FleetKind::Tombstone => FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &alice)),
         FleetKind::VaultEpoch => FleetRecord::VaultEpoch(VaultEpoch::sign(
             &fleet.account,
             &VAULT,
@@ -929,7 +1023,7 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             doc_id: VAULT_DOC,
             has_secrets: true,
             own_head: Some([9; 32]),
-            peer_heads: sorted((0..MAX_PEER_HEADS).map(|_| usable_ed25519()).collect())
+            peer_heads: sorted((0..MAX_PEER_HEADS).map(|_| stand_in_device_id()).collect())
                 .into_iter()
                 .map(|peer| (peer, [7; 32]))
                 .collect(),
@@ -992,7 +1086,7 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             CarriedMembers::sign(
                 &fleet.account,
                 &at,
-                (0..carried::MAX_CARRIED_MEMBERS).map(|_| usable_ed25519()),
+                (0..carried::MAX_CARRIED_MEMBERS).map(|_| stand_in_device_id()),
             )
             .expect("signs"),
         ),
@@ -1010,7 +1104,7 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
                 &fleet.key,
                 &VAULT_DOC,
                 &fleet.alice.enrolment,
-                std::iter::once(alice).chain((1..MAX_SURVIVORS).map(|_| usable_ed25519())),
+                std::iter::once(alice).chain((1..MAX_SURVIVORS).map(|_| stand_in_device_id())),
             )
             .expect("signs"),
         )),
@@ -1049,7 +1143,9 @@ fn every_kinds_cap_is_its_longest_real_record() {
         );
         let bytes = Statement::sign(keys, statement, 1, place, &payload).expect("fits");
         assert_eq!(
-            Statement::open(&bytes, place).expect("reads").payload(),
+            Statement::open(&bytes, place, |_| Some(keys.signing_public_key()))
+                .expect("reads")
+                .payload(),
             payload
         );
         let mut over = payload;
@@ -1062,7 +1158,7 @@ fn every_kinds_cap_is_its_longest_real_record() {
         let mut longer = bytes;
         longer.insert(longer.len() - SIGNATURE_BYTES, 0);
         assert_eq!(
-            Statement::open(&longer, place).err(),
+            Statement::open(&longer, place, |_| Some(keys.signing_public_key())).err(),
             Some(StatementError::Malformed),
             "{kind:?}"
         );
@@ -1077,7 +1173,7 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
         account.identity_public_key(),
         replaced.identity_public_key(),
     );
-    let device = usable_ed25519();
+    let device = stand_in_device_id();
     let person = [0x5a; PERSON_ID_BYTES];
     let other = AccountKeys::generate().expect("rng").0.public_keys();
     let binding = EpochBinding {
@@ -1097,7 +1193,7 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
             )
             .expect("usable keys"),
         ),
-        FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id")),
+        FleetRecord::Tombstone(Tombstone::sign(&account, &device)),
         FleetRecord::VaultEpoch(VaultEpoch::sign(
             &account,
             &VAULT,
@@ -1188,15 +1284,15 @@ fn only_canonical_records_are_written_or_read() {
         info(0).clone_with_platform(""),
         info(0).clone_with_platform(&"a".repeat(record::MAX_PLATFORM_BYTES + 1)),
         FleetRecord::DeviceName(DeviceName {
-            device_id: [1; 32],
+            device_id: DeviceId::from_bytes([1; 32]),
             name: " padded ".to_owned(),
         }),
         FleetRecord::DeviceName(DeviceName {
-            device_id: [1; 32],
+            device_id: DeviceId::from_bytes([1; 32]),
             name: "\u{202e}reversed".to_owned(),
         }),
         FleetRecord::DeviceName(DeviceName {
-            device_id: [1; 32],
+            device_id: DeviceId::from_bytes([1; 32]),
             name: String::new(),
         }),
         FleetRecord::Holding(Holding {
@@ -1205,7 +1301,10 @@ fn only_canonical_records_are_written_or_read() {
             doc_id: VAULT_DOC,
             has_secrets: false,
             own_head: None,
-            peer_heads: vec![([2; 32], [0; 32]), ([1; 32], [0; 32])],
+            peer_heads: vec![
+                (DeviceId::from_bytes([2; 32]), [0; 32]),
+                (DeviceId::from_bytes([1; 32]), [0; 32]),
+            ],
             released: false,
         }),
         FleetRecord::Holding(Holding {
@@ -1215,7 +1314,12 @@ fn only_canonical_records_are_written_or_read() {
             has_secrets: false,
             own_head: None,
             peer_heads: (0..=MAX_PEER_HEADS)
-                .map(|i| ([u8::try_from(i).expect("small"); 32], [0; 32]))
+                .map(|i| {
+                    (
+                        DeviceId::from_bytes([u8::try_from(i).expect("small"); 32]),
+                        [0; 32],
+                    )
+                })
                 .collect(),
             released: false,
         }),
@@ -1293,7 +1397,7 @@ fn a_released_holding_names_nothing() {
             ..released_holding(true)
         },
         Holding {
-            peer_heads: vec![(usable_ed25519(), [0; 32])],
+            peer_heads: vec![(stand_in_device_id(), [0; 32])],
             ..released_holding(true)
         },
     ];
@@ -1349,8 +1453,8 @@ fn only_entries_small_enough_to_be_records_are_fetched() {
 #[test]
 fn account_records_known_answer() {
     let account = kat_account();
-    let device = kat_device_sync().signing_public_key();
-    let tombstone = FleetRecord::Tombstone(Tombstone::sign(&account, &device).expect("usable id"))
+    let device = kat_device_sync().device_id();
+    let tombstone = FleetRecord::Tombstone(Tombstone::sign(&account, &device))
         .encode()
         .expect("encodes");
     assert_eq!(tombstone, unhex(KAT_TOMBSTONE));
@@ -1534,15 +1638,16 @@ const KAT_FROM_DOC: [u8; 32] = [0x99; 32];
 const KAT_FROM_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
 const KAT_MOVED_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983eb5d8857870df09663341b49de1fbf5811ec15b99c250b81019999999999999999999999999999999999999999999999999999999999999999197c8cc626066a3cbf255327f38e4bed987df259db3b09b75674370377c9c0381067137947bfe5341d5820f53fc14e9d19ac4397bd37c540abf2f402a06438bd8fada5bf789eccd4ee0db00c599b9a21087be4a269a1a83de8eb565415691303";
 
-const KAT_TOMBSTONE: &str = "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48bb2c196262a58e767280f73aca41a1de81fc9513265eaacf47aede3b0e8b49511093086508b34ae49cb2f527c5ee154005056d42abe262ccc01b074a0031640b";
+const KAT_TOMBSTONE: &str = "111bfd3a60882a68b35d9c58db91bfb30528639ae2fb6e757d703a470c1cb8f370681ca39f2b63a20151cd694305108f683d6ed67c9ede44a8f6a5573ce082cfc3f950b526d742dd03db8814021913c71664fbf7d33fc0388aaadcb3e8ea4908";
 const KAT_VAULT_EPOCH: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983eb5d8857870df09663341b49de1fbf5811ec15b99c250b810098b95e76c379c097ee3ed0ba440442e4bf58c9be9a60435910ba883f526bb609849481f59c6750e31b95ac193fbc77128d0dc8c6be9d7ef8655d8b9e12b09306";
 
 #[test]
 fn copies_of_the_accounts_records_are_kept_once_whoever_copies_them() {
     let fleet = Fleet::new();
-    let tombstone = FleetRecord::Tombstone(
-        Tombstone::sign(&fleet.account, &fleet.bob.enrolment.device_id()).expect("usable id"),
-    );
+    let tombstone = FleetRecord::Tombstone(Tombstone::sign(
+        &fleet.account,
+        &fleet.bob.enrolment.device_id(),
+    ));
     let mut entries = fleet.enrolled();
     entries.push(fleet.own(&fleet.alice, 2, &tombstone));
     entries.push(fleet.own(&fleet.alice, 3, &fleet.epoch(1, VAULT_DOC)));
@@ -1563,7 +1668,11 @@ fn copies_of_the_accounts_records_are_kept_once_whoever_copies_them() {
     let copied = fleet.read(entries);
     assert_eq!(seen(&copied), seen(&honest));
     assert_eq!(copied.kept.len(), honest.kept.len());
-    assert_eq!(reasons(&copied), reasons(&honest));
+    // A throwaway key's statement is no enrolled device's: undecided, so
+    // it changes nothing.
+    let mut expected = reasons(&honest);
+    expected.extend([FleetRefused::Statement(StatementError::UnknownSigner); 24]);
+    assert_eq!(reasons(&copied), expected);
 }
 
 #[test]
@@ -1595,6 +1704,299 @@ fn a_read_is_the_same_in_any_order_and_its_kept_entries_read_back_as_it() {
 }
 
 #[test]
+fn what_a_read_keeps_reads_back_on_its_own() {
+    let fleet = Fleet::new();
+    let keys = DeviceKeys::generate().expect("rng");
+    let squatter = DeviceEnrolment::sign(
+        &fleet.account,
+        &EnrolmentRequest::sign(&keys, fleet.alice.enrolment.endpoint_id(), usable_ed25519()),
+    )
+    .expect("usable keys");
+    let carol = Device {
+        author: usable_ed25519(),
+        enrolment: squatter.clone(),
+        keys,
+    };
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(squatter)));
+    // Carol wraps the only copy of the vault's epoch. Her enrolment clashes
+    // with alice's and nothing pinned wins, so both count for nothing but are
+    // kept: her key is hers whatever her enrolment's standing, so her copy
+    // counts, and opens again when the kept entries are read.
+    entries.push(fleet.own(&carol, 2, &fleet.epoch(1, VAULT_DOC)));
+    let read = fleet.read(entries.clone());
+    assert_eq!(read.view.vaults.len(), 1);
+    assert!(!reasons(&read).contains(&FleetRefused::Statement(StatementError::UnknownSigner)));
+    // Neither clashing device is on the roster: carol is a key, not a member.
+    assert_eq!(
+        reasons(&read),
+        [FleetRefused::Clashing, FleetRefused::Clashing]
+    );
+    assert_eq!(device_ids(&read), [fleet.bob.enrolment.device_id()]);
+    assert_reads_back(&fleet, &read, &entries);
+
+    // A reader that kept alice first: she wins, carol is beaten and isn't
+    // kept, and nor is what only carol wrapped.
+    let pinned = fleet.read(fleet.enrolled()).kept;
+    let read = read_fleet(&fleet.anchor(), &fleet.key, &DOC, pinned, entries.clone());
+    assert_eq!(read.view.vaults.len(), 0);
+    let mut got = device_ids(&read);
+    got.sort();
+    let mut want = vec![
+        fleet.alice.enrolment.device_id(),
+        fleet.bob.enrolment.device_id(),
+    ];
+    want.sort();
+    assert_eq!(got, want);
+    assert!(read.kept.iter().all(|kept| kept.author != carol.author));
+    assert_reads_back(&fleet, &read, &entries);
+}
+
+/// What `read` keeps, read back as its reader reads it (every kept enrolment
+/// pinned), alone and with what it was read from fetched again, gives the
+/// same view and keeps the same entries.
+fn assert_reads_back(fleet: &Fleet, read: &FleetRead, fetched: &[FleetEntry]) {
+    for again in [
+        read_fleet(
+            &fleet.anchor(),
+            &fleet.key,
+            &DOC,
+            read.kept.clone(),
+            Vec::new(),
+        ),
+        read_fleet(
+            &fleet.anchor(),
+            &fleet.key,
+            &DOC,
+            read.kept.clone(),
+            fetched.to_vec(),
+        ),
+    ] {
+        assert_eq!(seen(&again), seen(read));
+        assert_eq!(again.kept, read.kept);
+    }
+}
+
+/// A device enrolled under the account on `endpoint` and `author`.
+fn device_on(fleet: &Fleet, endpoint: [u8; 32], author: [u8; 32]) -> Device {
+    let keys = DeviceKeys::generate().expect("rng");
+    let enrolment = DeviceEnrolment::sign(
+        &fleet.account,
+        &EnrolmentRequest::sign(&keys, endpoint, author),
+    )
+    .expect("usable keys");
+    Device {
+        keys,
+        author,
+        enrolment,
+    }
+}
+
+#[test]
+fn a_removed_devices_enrolment_doesnt_knock_out_a_current_one() {
+    let fleet = Fleet::new();
+    // A throwaway on alice's endpoint, removed, and an epoch only alice
+    // wrapped. Nothing was kept: alice stays, and so does what she wrapped.
+    let throwaway = device_on(
+        &fleet,
+        fleet.alice.enrolment.endpoint_id(),
+        usable_ed25519(),
+    );
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(
+        &throwaway,
+        1,
+        &FleetRecord::Enrolment(throwaway.enrolment.clone()),
+    ));
+    entries.push(fleet.own(
+        &fleet.bob,
+        2,
+        &FleetRecord::Tombstone(Tombstone::sign(
+            &fleet.account,
+            &throwaway.enrolment.device_id(),
+        )),
+    ));
+    entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+    let read = fleet.read(entries.clone());
+    let mut got = device_ids(&read);
+    got.sort();
+    let mut want = vec![
+        fleet.alice.enrolment.device_id(),
+        fleet.bob.enrolment.device_id(),
+    ];
+    want.sort();
+    assert_eq!(got, want);
+    assert_eq!(read.view.vaults.len(), 1);
+    assert_eq!(read.view.removed, [throwaway.enrolment.device_id()]);
+    assert_reads_back(&fleet, &read, &entries);
+}
+
+#[test]
+fn a_device_on_a_removed_devices_ids_isnt_given_what_it_wrote() {
+    let fleet = Fleet::new();
+    // A device writes its word, then is removed; the account enrols another
+    // on its endpoint and author, which writes its own.
+    let removed = device_on(&fleet, usable_ed25519(), usable_ed25519());
+    let after = device_on(&fleet, removed.enrolment.endpoint_id(), removed.author);
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(
+        &removed,
+        1,
+        &FleetRecord::Enrolment(removed.enrolment.clone()),
+    ));
+    entries.push(fleet.own(&removed, 2, &info(10)));
+    entries.push(fleet.own(
+        &fleet.bob,
+        2,
+        &FleetRecord::Tombstone(Tombstone::sign(
+            &fleet.account,
+            &removed.enrolment.device_id(),
+        )),
+    ));
+    let read = fleet.read(entries.clone());
+    assert!(
+        read.refused
+            .iter()
+            .any(|r| r.reason == FleetRefused::Removed)
+    );
+    entries.push(fleet.own(&after, 1, &FleetRecord::Enrolment(after.enrolment.clone())));
+    let read = fleet.read(entries.clone());
+    let device = |id| {
+        read.view
+            .devices
+            .iter()
+            .find(|d| d.enrolment.device_id() == id)
+    };
+    assert!(device(removed.enrolment.device_id()).is_none());
+    // The removed device's word, under the author they share, is still
+    // the removed device's, and counts for nothing.
+    assert_eq!(
+        device(after.enrolment.device_id()).map(|d| d.info.clone()),
+        Some(None)
+    );
+    entries.push(fleet.own(&after, 2, &info(20)));
+    let read = fleet.read(entries.clone());
+    assert_eq!(
+        read.view
+            .devices
+            .iter()
+            .find(|d| d.enrolment.device_id() == after.enrolment.device_id())
+            .and_then(|d| d.info.as_ref())
+            .map(|info| info.last_seen),
+        Some(20)
+    );
+    assert_reads_back(&fleet, &read, &entries);
+}
+
+#[test]
+fn one_beaten_elsewhere_settles_its_other_clash_in_the_same_read() {
+    let fleet = Fleet::new();
+    let pinned = fleet.read(fleet.enrolled()).kept;
+    // `beaten` shares alice's endpoint (alice is pinned, so it loses) and
+    // `other`'s author (nothing pinned there). What this read keeps of the
+    // two is `other` alone, so `other` wins now, not on the next read.
+    let shared_author = usable_ed25519();
+    let beaten = device_on(&fleet, fleet.alice.enrolment.endpoint_id(), shared_author);
+    let other = device_on(&fleet, usable_ed25519(), shared_author);
+    let mut entries = fleet.enrolled();
+    for device in [&beaten, &other] {
+        entries.push(fleet.own(device, 1, &FleetRecord::Enrolment(device.enrolment.clone())));
+    }
+    let read = read_fleet(&fleet.anchor(), &fleet.key, &DOC, pinned, entries.clone());
+    let mut got = device_ids(&read);
+    got.sort();
+    let mut want = vec![
+        fleet.alice.enrolment.device_id(),
+        fleet.bob.enrolment.device_id(),
+        other.enrolment.device_id(),
+    ];
+    want.sort();
+    assert_eq!(got, want);
+    assert_reads_back(&fleet, &read, &entries);
+}
+
+/// A device on alice's endpoint, removed by a tombstone that a device on
+/// bob's author id wraps, then wrapping an epoch. Both clash with the pinned
+/// honest devices, so their enrolments give keys that nothing counting does.
+fn squatter_removed_by_a_stranger(fleet: &Fleet) -> Vec<FleetEntry> {
+    let device = |endpoint, author| {
+        let keys = DeviceKeys::generate().expect("rng");
+        let enrolment = DeviceEnrolment::sign(
+            &fleet.account,
+            &EnrolmentRequest::sign(&keys, endpoint, author),
+        )
+        .expect("usable keys");
+        Device {
+            keys,
+            author,
+            enrolment,
+        }
+    };
+    let squatter = device(fleet.alice.enrolment.endpoint_id(), usable_ed25519());
+    let stranger = device(usable_ed25519(), fleet.bob.author);
+    let mut entries = fleet.enrolled();
+    entries.push(fleet.own(
+        &squatter,
+        1,
+        &FleetRecord::Enrolment(squatter.enrolment.clone()),
+    ));
+    entries.push(fleet.own(
+        &stranger,
+        1,
+        &FleetRecord::Enrolment(stranger.enrolment.clone()),
+    ));
+    entries.push(fleet.own(
+        &stranger,
+        2,
+        &FleetRecord::Tombstone(Tombstone::sign(
+            &fleet.account,
+            &squatter.enrolment.device_id(),
+        )),
+    ));
+    entries.push(fleet.own(&squatter, 2, &fleet.epoch(1, VAULT_DOC)));
+    entries
+}
+
+#[test]
+fn a_record_nothing_counting_signed_for_takes_no_effect() {
+    let fleet = Fleet::new();
+    let pinned = fleet.read(fleet.enrolled()).kept;
+    let read = read_fleet(
+        &fleet.anchor(),
+        &fleet.key,
+        &DOC,
+        pinned,
+        squatter_removed_by_a_stranger(&fleet),
+    );
+    // The stranger's tombstone opens but nothing counting gives its key, so
+    // it removes no one: the squatter only clashes, and the epoch it wrapped
+    // doesn't count.
+    assert!(read.view.removed.is_empty(), "{:?}", read.view.removed);
+    assert_eq!(read.view.vaults.len(), 0);
+    let mut got = reasons(&read);
+    got.sort_by_key(|r| format!("{r:?}"));
+    assert_eq!(
+        got,
+        [
+            FleetRefused::Clashing,
+            FleetRefused::Clashing,
+            FleetRefused::Statement(StatementError::UnknownSigner),
+            FleetRefused::Statement(StatementError::UnknownSigner),
+        ]
+    );
+    let again = fleet.read(read.kept.clone());
+    assert!(
+        again
+            .refused
+            .iter()
+            .all(|r| matches!(r.reason, FleetRefused::Removed | FleetRefused::Clashing)),
+        "{:?}",
+        again.refused
+    );
+    assert_eq!(device_ids(&again), device_ids(&read));
+}
+
+#[test]
 fn an_enrolment_sharing_an_endpoint_clashes() {
     let fleet = Fleet::new();
     let carol = DeviceKeys::generate().expect("rng");
@@ -1615,13 +2017,14 @@ fn an_enrolment_sharing_an_endpoint_clashes() {
 }
 
 #[test]
-fn a_removed_devices_ids_are_never_enrolled_again() {
+fn an_enrolment_on_a_removed_devices_author_counts_for_its_own_device() {
     let fleet = Fleet::new();
-    let bob_removed = FleetRecord::Tombstone(
-        Tombstone::sign(&fleet.account, &fleet.bob.enrolment.device_id()).expect("usable id"),
-    );
-    // Carol, enrolled with the author Bob had: Bob still holds that author's
-    // key, so the enrolment is refused rather than handed to him.
+    let bob_removed = FleetRecord::Tombstone(Tombstone::sign(
+        &fleet.account,
+        &fleet.bob.enrolment.device_id(),
+    ));
+    // Carol, enrolled with the author Bob had: a removed device's enrolment
+    // takes no part in clashes, so she counts; what Bob wrote stays his.
     let carol = DeviceKeys::generate().expect("rng");
     let on_bobs_author = DeviceEnrolment::sign(
         &fleet.account,
@@ -1630,59 +2033,21 @@ fn a_removed_devices_ids_are_never_enrolled_again() {
     .expect("usable keys");
     let mut entries = fleet.enrolled();
     entries.push(fleet.own(&fleet.alice, 2, &bob_removed));
-    entries.push(fleet.own(&fleet.alice, 3, &FleetRecord::Enrolment(on_bobs_author)));
-    let read = fleet.read(entries);
-    assert_eq!(device_ids(&read), [fleet.alice.enrolment.device_id()]);
-    assert_eq!(
-        reasons(&read),
-        [FleetRefused::Clashing, FleetRefused::Removed]
-    );
-    // Enrolled with ids of her own, she counts.
-    let fresh = DeviceEnrolment::sign(
-        &fleet.account,
-        &EnrolmentRequest::sign(&carol, usable_ed25519(), usable_ed25519()),
-    )
-    .expect("usable keys");
-    let mut entries = fleet.enrolled();
-    entries.push(fleet.own(&fleet.alice, 2, &bob_removed));
-    entries.push(fleet.own(&fleet.alice, 3, &FleetRecord::Enrolment(fresh.clone())));
-    let read = fleet.read(entries);
-    assert_eq!(
-        device_ids(&read),
-        sorted(vec![fleet.alice.enrolment.device_id(), fresh.device_id()])
-    );
-    assert_eq!(reasons(&read), [FleetRefused::Removed]);
-}
-
-#[test]
-fn a_removed_devices_ids_stay_spent_once_its_enrolment_is_gone() {
-    let fleet = Fleet::new();
-    let mut entries = fleet.enrolled();
     entries.push(fleet.own(
         &fleet.alice,
-        2,
-        &FleetRecord::Tombstone(
-            Tombstone::sign(&fleet.account, &fleet.bob.enrolment.device_id()).expect("usable id"),
-        ),
+        3,
+        &FleetRecord::Enrolment(on_bobs_author.clone()),
     ));
-    let first = fleet.read(entries);
-    // Bob overwrites his own enrolment, and the account then enrols Carol
-    // on his author by mistake: a reader that kept the first read still
-    // refuses her.
-    let carol = DeviceKeys::generate().expect("rng");
-    let on_bobs_author = DeviceEnrolment::sign(
-        &fleet.account,
-        &EnrolmentRequest::sign(&carol, usable_ed25519(), fleet.bob.author),
-    )
-    .expect("usable keys");
-    let mut later = first.kept.clone();
-    later.push(fleet.own(&fleet.alice, 3, &FleetRecord::Enrolment(on_bobs_author)));
-    let read = fleet.read(later);
-    assert_eq!(device_ids(&read), [fleet.alice.enrolment.device_id()]);
+    let read = fleet.read(entries.clone());
     assert_eq!(
-        reasons(&read),
-        [FleetRefused::Clashing, FleetRefused::Removed]
+        device_ids(&read),
+        sorted(vec![
+            fleet.alice.enrolment.device_id(),
+            on_bobs_author.device_id()
+        ])
     );
+    assert_eq!(reasons(&read), [FleetRefused::Removed]);
+    assert_reads_back(&fleet, &read, &entries);
 }
 
 #[test]
@@ -1745,10 +2110,10 @@ fn an_entry_too_large_to_be_a_record_is_refused_unopened() {
 }
 
 #[test]
-fn a_peer_is_a_usable_key_and_only_current_devices_are_shown() {
+fn only_current_devices_are_shown_as_peers() {
     let fleet = Fleet::new();
     let bob = fleet.bob.enrolment.device_id();
-    let stranger = usable_ed25519();
+    let stranger = stand_in_device_id();
     let holding = |peers: Vec<(DeviceId, HeadHash)>| {
         FleetRecord::Holding(Holding {
             vault_id: VAULT,
@@ -1760,10 +2125,6 @@ fn a_peer_is_a_usable_key_and_only_current_devices_are_shown() {
             released: false,
         })
     };
-    assert_eq!(
-        holding(vec![(IDENTITY_POINT, [1; 32])]).encode(),
-        Err(RecordError::Invalid)
-    );
     let mut peers = vec![(bob, [1; 32]), (stranger, [2; 32])];
     peers.sort_unstable();
     let mut entries = fleet.enrolled();
@@ -1772,15 +2133,6 @@ fn a_peer_is_a_usable_key_and_only_current_devices_are_shown() {
     let read = fleet.read(entries);
     let (_, shown) = &read.view.vaults[0].holdings[0];
     assert_eq!(shown.peer_heads, [(bob, [1; 32])]);
-}
-
-#[test]
-fn a_tombstone_names_a_usable_key() {
-    let fleet = Fleet::new();
-    assert_eq!(
-        Tombstone::sign(&fleet.account, &IDENTITY_POINT).map(|_| ()),
-        Err(RecordError::Invalid)
-    );
 }
 
 /// The People index: its records and the reader's rules for them.
@@ -1805,9 +2157,10 @@ mod people {
         theirs.public_keys()
     }
 
-    fn invite(inviter_identity: [u8; 32], endpoint: [u8; 32], invite_id: [u8; 16]) -> Invite {
+    /// An invite from the account whose identity key is `identity_key`.
+    fn invite(identity_key: [u8; 32], endpoint: [u8; 32], invite_id: [u8; 16]) -> Invite {
         Invite {
-            inviter_identity,
+            inviter_identity: KeyId::of_ed25519(KeyRole::AccountIdentity, &identity_key),
             address: PairingAddress::new(endpoint, Some(RELAY.to_owned())).expect("relay"),
             invite_id,
             expires_at: EXPIRES,
@@ -1933,7 +2286,7 @@ mod people {
     }
 
     #[test]
-    fn a_pin_names_another_accounts_usable_keys_and_a_device() {
+    fn a_pin_names_another_accounts_usable_keys() {
         let fleet = Fleet::new();
         let device = fleet.alice.enrolment.device_id();
         let mut cases = vec![(fleet.account.public_keys(), device)];
@@ -1946,7 +2299,6 @@ mod people {
                 },
                 device,
             ));
-            cases.push((good.clone(), bad));
         }
         for (keys, verified_by) in cases {
             assert_eq!(
@@ -2025,17 +2377,14 @@ mod people {
             FleetRecord::decode(FleetKind::IssuedInvite, &bytes, &fleet.identity()),
             Err(RecordError::Malformed)
         );
-        // A received invite from this account itself, or from no one's key,
-        // isn't one it receives.
-        for inviter in [fleet.identity(), IDENTITY_POINT] {
-            let bytes = received(MUM, inviter, InviteKnock::Opened)
-                .encode()
-                .expect("encodes");
-            assert_eq!(
-                FleetRecord::decode(FleetKind::ReceivedInvite, &bytes, &fleet.identity()),
-                Err(RecordError::Malformed)
-            );
-        }
+        // A received invite from this account itself isn't one it receives.
+        let bytes = received(MUM, fleet.identity(), InviteKnock::Opened)
+            .encode()
+            .expect("encodes");
+        assert_eq!(
+            FleetRecord::decode(FleetKind::ReceivedInvite, &bytes, &fleet.identity()),
+            Err(RecordError::Malformed)
+        );
     }
 
     #[test]
@@ -2050,7 +2399,7 @@ mod people {
             recovery: recovery.signing_public_key(),
             encryption: person.relay_public_key(),
         };
-        let verifier = kat_device_sync().signing_public_key();
+        let verifier = kat_device_sync().device_id();
         let pin = FleetRecord::PersonPin(
             PersonPin::sign(&account, &MUM, &keys, &verifier, VERIFIED_AT).expect("usable keys"),
         );
@@ -2103,12 +2452,12 @@ mod people {
         "11f15ecd05bf35253b07d7371b5a82fbf37e0ef697256146e8f649a44aabc1e8",
         "1adbfa304e119e37d8b5aeb04091615f7d6bd2d4e8eee83c32ea0c90f5cae1ca",
         "214b967b7b4fcca8d38b50884d94e2309ffae0a083a5c943c2504a7836402960",
-        "69f347166b66c510133d22cfa963ea76d759793bbc13a2819a827c76adb6fba8",
-        "a49aee007f49f2d0992d99b825ad2c480006651728988000a7d95e372fb58689",
-        "8fdc13f92fd0dd1f338cfc9312be500d3404ffe1c6663a970fadc50712394526",
-        "45120751c717b2de18dc3861db099a4cd82de15944809102",
+        "69f347166b66c510133d22cfa963ea76111bfd3a60882a68b35d9c58db91bfb3",
+        "0528639ae2fb6e757d703a470c1cb8f30006651728988000474d36f29b5ca5f4",
+        "19b89cd418898ef742c340f1ee23af18d0a8358ab22742fb4efd04c7224c296a",
+        "48493e7aeed1df59a219e4b4915060908b6fcd256e33860b",
     );
-    const KAT_PERSON_RETIRED: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9ed28d9208ad7b4715d47e696b69f8a69aac0e44b9c6c2c5a199ffc07f104b36ecd4fd549c61043b1fa2648f17cf162a9bca29af9a25ea8b76af9693705236340f";
+    const KAT_PERSON_RETIRED: &str = "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e2d14c0c62bc2b3ffe6e810e1bb0be15b9c03f38de29227f9e1325b6f67a934642429a83ed15a705e4cc9012e3d458c73885ac0944a3a9fb78833a5aa7ff92204";
 
     #[test]
     fn an_issued_invite_is_invited_until_opened_and_restores_only_on_its_issuer() {
@@ -2276,9 +2625,10 @@ mod people {
         entries.push(fleet.own(&fleet.bob, 2, &issued(&fleet, &fleet.bob, MUM)));
         entries.push(fleet.own(&fleet.alice, 2, &person_name(MUM, "Mum")));
         assert!(state(&fleet.read(entries.clone()), &MUM).is_some());
-        let tombstone = FleetRecord::Tombstone(
-            Tombstone::sign(&fleet.account, &fleet.bob.enrolment.device_id()).expect("usable id"),
-        );
+        let tombstone = FleetRecord::Tombstone(Tombstone::sign(
+            &fleet.account,
+            &fleet.bob.enrolment.device_id(),
+        ));
         entries.push(fleet.own(&fleet.alice, 3, &tombstone));
         let read = fleet.read(entries);
         assert_eq!(read.view.people.people, [], "a name alone is no Person");
@@ -2551,7 +2901,7 @@ mod vault_secrets {
     use keys_pairing::vault_seal::{SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 
     use super::*;
-    use crate::fleet::secrets::layout::{MEMBER_AT, SEALED_TICKET_LENGTH_AT};
+    use crate::fleet::secrets::layout::SEALED_TICKET_LENGTH_AT;
 
     /// A ticket's length for the tests that don't care.
     const TICKET_BYTES: usize = 200;
@@ -2617,7 +2967,7 @@ mod vault_secrets {
     fn a_vault_secrets_record_round_trips_at_both_ticket_bounds() {
         let identity = kat_account().identity_public_key();
         for ticket in [1, MAX_VAULT_TICKET_BYTES] {
-            let record = secrets_of_ticket(usable_ed25519(), 4, ticket);
+            let record = secrets_of_ticket(stand_in_device_id(), 4, ticket);
             let bytes = record.encode().expect("encodes");
             assert!(bytes.len() <= crate::statement::MAX_PAYLOAD_BYTES);
             assert_eq!(
@@ -2632,24 +2982,14 @@ mod vault_secrets {
         let identity = kat_account().identity_public_key();
         for ticket in [0, MAX_VAULT_TICKET_BYTES + 1] {
             assert_eq!(
-                secrets_of_ticket(usable_ed25519(), 1, ticket).encode(),
+                secrets_of_ticket(stand_in_device_id(), 1, ticket).encode(),
                 Err(RecordError::Invalid),
                 "a ticket of {ticket} bytes"
             );
         }
-        // A member that isn't a usable key is no device: refused on read,
-        // so one device has one spelling.
-        let mut bytes = secrets_of_ticket(usable_ed25519(), 1, TICKET_BYTES)
-            .encode()
-            .expect("encodes");
-        bytes[MEMBER_AT..MEMBER_AT + 32].copy_from_slice(&IDENTITY_POINT);
-        assert_eq!(
-            FleetRecord::decode(FleetKind::VaultSecrets, &bytes, &identity),
-            Err(RecordError::Malformed)
-        );
         // An empty ticket's envelope, written past the writer's check.
         let fixed = SEALED_TICKET_LENGTH_AT;
-        let honest = secrets_of_ticket(usable_ed25519(), 1, 1)
+        let honest = secrets_of_ticket(stand_in_device_id(), 1, 1)
             .encode()
             .expect("encodes");
         assert!(FleetRecord::decode(FleetKind::VaultSecrets, &honest, &identity).is_ok());
@@ -2769,7 +3109,9 @@ mod vault_secrets {
     /// The record an entry carries, opened as a reader would.
     fn record_of(fleet: &Fleet, entry: &FleetEntry) -> Option<FleetRecord> {
         let plaintext = fleet.key.open(&[&DOC, &entry.key], &entry.value)?;
-        let statement = Statement::open(
+        // These tests read back only their own devices' entries: the
+        // signature isn't what is under test here.
+        let statement = Statement::read(
             &plaintext,
             Placement {
                 doc_id: &DOC,
@@ -2780,7 +3122,7 @@ mod vault_secrets {
         let StatementKind::Fleet(kind) = statement.kind() else {
             return None;
         };
-        FleetRecord::decode(kind, statement.payload(), &fleet.identity()).ok()
+        FleetRecord::decode(kind, statement.claimed_payload(), &fleet.identity()).ok()
     }
 
     #[test]
@@ -2791,8 +3133,7 @@ mod vault_secrets {
         entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
         entries.push(fleet.own(&fleet.alice, 3, &secrets_for(&fleet.bob, 1)));
         entries.push(fleet.own(&fleet.bob, 4, &secrets_for(&fleet.alice, 1)));
-        let tombstone =
-            FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &bob).expect("usable"));
+        let tombstone = FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &bob));
         entries.push(fleet.own(&fleet.alice, 5, &tombstone));
         let read = fleet.read(entries);
         assert!(member_ids(&read).is_empty(), "{:?}", member_ids(&read));
@@ -2821,12 +3162,16 @@ mod vault_secrets {
             3,
             &secrets_for(&fleet.bob, 1),
         ));
+        // Another account's device: no enrolment here gives its key.
         entries.push(fleet.own(&stranger.alice, 3, &secrets_for(&fleet.bob, 1)));
         let read = fleet.read(entries);
         assert_eq!(member_ids(&read), Vec::<DeviceId>::new());
         assert_eq!(
             reasons(&read),
-            [FleetRefused::Unbound, FleetRefused::Unbound]
+            [
+                FleetRefused::Statement(StatementError::UnknownSigner),
+                FleetRefused::Unbound
+            ]
         );
     }
 
@@ -3090,7 +3435,7 @@ mod vault_secrets {
             // Bob's record rewritten to name Carol, as a device holding the
             // fleet key and a device key of the account could write it.
             let mut bytes = bytes_of(&secrets);
-            bytes[MEMBER_AT..EPOCH_AT].copy_from_slice(&carol.enrolment.device_id());
+            bytes[MEMBER_AT..EPOCH_AT].copy_from_slice(carol.enrolment.device_id().as_bytes());
             let renamed = record_of(&fleet, &bytes);
             assert_eq!(opened(&renamed, &carol, &fleet.alice, &at), (None, None));
             assert_eq!(
@@ -3855,16 +4200,14 @@ mod vault_secrets {
             let alice = fleet.alice.enrolment.device_id();
             let mut entries = vault_with(&fleet, &[], &[&fleet.alice, &fleet.bob]);
             entries.push(fleet.own(&fleet.bob, 20, &holds(true, None, vec![(alice, PRESENT)])));
-            entries.push(
-                fleet.own(
-                    &fleet.alice,
-                    21,
-                    &FleetRecord::Tombstone(
-                        Tombstone::sign(&fleet.account, &fleet.bob.enrolment.device_id())
-                            .expect("usable id"),
-                    ),
-                ),
-            );
+            entries.push(fleet.own(
+                &fleet.alice,
+                21,
+                &FleetRecord::Tombstone(Tombstone::sign(
+                    &fleet.account,
+                    &fleet.bob.enrolment.device_id(),
+                )),
+            ));
             let read = fleet.read(entries);
             let report = read.view.vaults[0].last_copy(&read.view.devices, &alice, &PRESENT);
             assert_eq!(report, LastCopy::OnlyHere);
@@ -4176,7 +4519,7 @@ mod index {
         let read = fleet.read(fleet.enrolled());
         let alice = fleet.alice.enrolment.device_id();
         let mut peers: Vec<(DeviceId, HeadHash)> = (0..=MAX_PEER_HEADS)
-            .map(|_| (usable_ed25519(), HEAD))
+            .map(|_| (stand_in_device_id(), HEAD))
             .collect();
         peers.push((alice, HEAD));
         let records = plan_index(
@@ -4571,9 +4914,10 @@ mod index {
             &indexed,
             &fleet.alice,
             5,
-            &[FleetRecord::Tombstone(
-                Tombstone::sign(&fleet.account, &bob).expect("usable id"),
-            )],
+            &[FleetRecord::Tombstone(Tombstone::sign(
+                &fleet.account,
+                &bob,
+            ))],
         );
         assert_eq!(
             refused(&tombstoned, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),

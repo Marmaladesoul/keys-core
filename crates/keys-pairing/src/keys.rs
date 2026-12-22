@@ -60,7 +60,7 @@ use zeroize::Zeroizing;
 
 use crate::PairingError;
 use crate::cpace::lv_cat;
-use crate::hybrid::{KemPublic, KemSecret, RecoverySig};
+use crate::hybrid::{KemPublic, KemSecret, KeyId, KeyRole, RecoverySig};
 use crate::secret::Secret;
 
 /// Length of a signing public key in these sets (Ed25519), and of an X25519
@@ -467,6 +467,12 @@ impl AccountPublicKeys {
     pub fn are_well_formed(&self) -> bool {
         ed25519_public_key_is_usable(&self.identity)
     }
+
+    /// The account's id: its identity key's [`KeyId`].
+    #[must_use]
+    pub fn identity_id(&self) -> KeyId {
+        KeyId::of_ed25519(KeyRole::AccountIdentity, &self.identity)
+    }
 }
 
 /// An account's keys as a device holds them: identity and encryption private
@@ -565,6 +571,12 @@ impl AccountKeys {
         self.identity.verifying_key().to_bytes()
     }
 
+    /// The account's id: its identity key's [`KeyId`].
+    #[must_use]
+    pub fn identity_id(&self) -> KeyId {
+        KeyId::of_ed25519(KeyRole::AccountIdentity, &self.identity_public_key())
+    }
+
     /// The recovery public key, which is stored as it is.
     #[must_use]
     pub fn recovery_public_key(&self) -> [u8; RECOVERY_PUBLIC_KEY_BYTES] {
@@ -603,6 +615,14 @@ pub struct DevicePublicKeys {
     pub signing: [u8; PUBLIC_KEY_BYTES],
     pub relay: KemPublic,
     pub vault: KemPublic,
+}
+
+impl DevicePublicKeys {
+    /// The device's id in the account: its signing key's [`KeyId`].
+    #[must_use]
+    pub fn device_id(&self) -> KeyId {
+        KeyId::of_ed25519(KeyRole::Device, &self.signing)
+    }
 }
 
 /// One device's keys, as generated. Private halves are wiped on drop.
@@ -664,10 +684,17 @@ pub struct DeviceSyncKeys {
 }
 
 impl DeviceSyncKeys {
-    /// The signing public key, which is also the device's id in the account.
+    /// The signing public key, which a device's enrolment carries and its
+    /// statements are verified against.
     #[must_use]
     pub fn signing_public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
         self.signing.verifying_key().to_bytes()
+    }
+
+    /// The device's id in the account: its signing key's [`KeyId`].
+    #[must_use]
+    pub fn device_id(&self) -> KeyId {
+        KeyId::of_ed25519(KeyRole::Device, &self.signing_public_key())
     }
 
     #[must_use]

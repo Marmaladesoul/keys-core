@@ -15,6 +15,16 @@ fun spk(sigkey): spkey.
 fun sign(sigkey, bitstring): bitstring.
 reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
 
+(* ─── key ids ─────────────────────────────────────────────────────────── *)
+
+(* A device's id is its signing key's id: SHA-256 of the role's label and
+   the key (keys-pairing hybrid::KeyId), a perfect hash here. Anyone can
+   compute it from the key; nothing gives the key back, and two keys never
+   share one. Records and statements name a device by it; a reader takes
+   the key from an enrolment and checks it has the id the statement names
+   before checking the signature. *)
+fun keyid(spkey): bitstring.
+
 (* ─── X-Wing ──────────────────────────────────────────────────────────── *)
 
 (* `kempub(k)` is the encapsulation key; an encapsulation to it with fresh
@@ -105,24 +115,25 @@ fun moveFieldsBare(bitstring, bitstring, bitstring, bitstring): bitstring [data]
    gives no ticket. *)
 fun writeTicket(bitstring): bitstring [data].
 fun docOf(bitstring): bitstring.
-(* An enrolment's fields: the device's id (its signing key), relay key and
-   vault key. The device signs them (its enrolment request), and the
-   account identity key signs them with the device's signature. *)
+(* An enrolment's fields: the device's signing key, relay key and vault
+   key. The device signs them (its enrolment request), and the account
+   identity key signs them with the device's signature. A tombstone names
+   the device by id. *)
 fun enrolment(spkey, kempk, kempk): bitstring [data].
-fun tombstone(spkey): bitstring [data].
+fun tombstone(bitstring): bitstring [data].
 (* The account's successor: the document it leaves, the new fleet epoch
    and the check naming the new document under the new key. *)
 fun successor(bitstring, bitstring, bitstring): bitstring [data].
-(* The new key and ticket sealed for one member: epoch, check, member, then
-   the envelope. *)
-fun successorRecord(bitstring, bitstring, spkey, bitstring, bitstring): bitstring [data].
+(* The new key and ticket sealed for one member: epoch, check, member (by
+   id), then the envelope. *)
+fun successorRecord(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 fun keyAndTicket(bitstring, bitstring): bitstring [data].
 (* The associated data a successor envelope binds: the old document, the
-   epoch, the check, the sealer and the member. *)
-fun successorBound(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
+   epoch, the check, the sealer and the member (by id). *)
+fun successorBound(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 (* The associated data a vault envelope binds: vault, document, epoch,
-   sealer, member. *)
-fun vaultBound(bitstring, bitstring, bitstring, spkey, spkey): bitstring [data].
+   sealer, member (by id). *)
+fun vaultBound(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 const nothingBound: bitstring.
 (* Lost or Stolen's replacement, signed by the recovery key: the document
    it leaves, the new fleet epoch, the check, the new account identity and
@@ -132,8 +143,8 @@ fun replacement(bitstring, bitstring, bitstring, spkey, kempk, bitstring): bitst
    the recovery key it is under. *)
 fun accountKeys(sigkey, kemsk, spkey): bitstring [data].
 (* The associated data the sealed account keys bind: the new document, the
-   new identity, the sealer and the member. *)
-fun accountBound(bitstring, spkey, spkey, spkey): bitstring [data].
+   new identity, the sealer and the member (by id). *)
+fun accountBound(bitstring, spkey, bitstring, bitstring): bitstring [data].
 (* A vault epoch that moved: vault, new document, epoch, the commitment to
    its keyfile key, the document it moved from and the move's proof. *)
 fun movedEpoch(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].

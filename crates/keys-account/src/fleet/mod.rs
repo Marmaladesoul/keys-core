@@ -130,7 +130,7 @@ pub fn seal_record(
         && holding
             .peer_heads
             .iter()
-            .any(|(peer, _)| *peer == keys.signing_public_key())
+            .any(|(peer, _)| *peer == keys.device_id())
     {
         return Err(RecordError::Invalid.into());
     }

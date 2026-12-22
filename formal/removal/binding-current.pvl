@@ -5,7 +5,7 @@
    MAC under the keyfile key of the epoch it moved from, which covers the
    new epoch's keyfile commitment. *)
 
-letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: bitstring, m: bitstring) =
   successorBound(old, e, c, s, m).
 
 letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).

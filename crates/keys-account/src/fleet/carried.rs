@@ -35,25 +35,27 @@
 //! re-keys, with names that were true when signed.
 //!
 //! Byte form: `vault_id ‖ doc_id ‖ epoch ‖ count ‖ members ‖ signature`,
-//! the members usable Ed25519 keys (device ids) in strictly ascending order,
+//! the members device ids in strictly ascending order,
 //! at least one and at most [`MAX_CARRIED_MEMBERS`]; signed over `version ‖
 //! vault_id ‖ doc_id ‖ epoch ‖ count ‖ members`.
 
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::hybrid::KEY_ID_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 use keys_pairing::{AccountKeys, SignedStatement};
 
 use super::record::{DeviceId, EPOCH_BYTES, Reader, RecordError, VaultId};
 use super::secrets::EpochBinding;
 use crate::statement::DOC_ID_BYTES;
 
-/// The version of the fields the account identity key signs.
-const CARRIED_FIELDS_VERSION: u8 = 1;
+/// The version of the fields the account identity key signs. Version 1
+/// named the members by their signing keys, in the same 32 bytes.
+const CARRIED_FIELDS_VERSION: u8 = 2;
 /// The record's length but for its members.
 const FIXED_BYTES: usize = size_of::<VaultId>() + DOC_ID_BYTES + EPOCH_BYTES + 1 + SIGNATURE_BYTES;
 /// The most members one statement names.
 pub const MAX_CARRIED_MEMBERS: usize = 28;
 /// The longest carried-members record.
-pub(crate) const MAX_CARRIED_BYTES: usize = FIXED_BYTES + MAX_CARRIED_MEMBERS * PUBLIC_KEY_BYTES;
+pub(crate) const MAX_CARRIED_BYTES: usize = FIXED_BYTES + MAX_CARRIED_MEMBERS * KEY_ID_BYTES;
 
 /// The account's statement that `members` may hold vault `vault_id`'s
 /// secrets at `epoch`, whose document is `doc_id`. Made by the account
@@ -73,7 +75,7 @@ impl CarriedMembers {
     ///
     /// # Errors
     /// [`RecordError::Invalid`] if there are none, more than
-    /// [`MAX_CARRIED_MEMBERS`], or one isn't a usable device id.
+    /// [`MAX_CARRIED_MEMBERS`], or they aren't in strictly ascending order.
     pub fn sign(
         account: &AccountKeys,
         binding: &EpochBinding,
@@ -164,7 +166,7 @@ impl CarriedMembers {
         }
         let mut members = Vec::with_capacity(count);
         for _ in 0..count {
-            members.push(reader.array()?);
+            members.push(reader.device_id()?);
         }
         let carried = Self {
             vault_id,
@@ -174,8 +176,7 @@ impl CarriedMembers {
             signature: reader.array()?,
         };
         reader.finish()?;
-        // The count and order first, then the signature, and only then the
-        // key checks, so unsigned bytes cost one signature check at most.
+        // The count and order first, then the signature.
         if !members_are_ordered(&carried.members) {
             return Err(RecordError::Malformed);
         }
@@ -185,9 +186,6 @@ impl CarriedMembers {
             &carried.signature,
         ) {
             return Err(RecordError::NotAccountSigned);
-        }
-        if !device_ids_are_usable(&carried.members) {
-            return Err(RecordError::Malformed);
         }
         Ok(carried)
     }
@@ -199,13 +197,13 @@ impl CarriedMembers {
         out.extend_from_slice(&self.epoch.to_be_bytes());
         out.push(self.count());
         for member in &self.members {
-            out.extend_from_slice(member);
+            out.extend_from_slice(member.as_bytes());
         }
     }
 
     /// The fields after the version, as one buffer.
     fn fields(&self) -> Vec<u8> {
-        let mut fields = Vec::with_capacity(FIXED_BYTES + self.members.len() * PUBLIC_KEY_BYTES);
+        let mut fields = Vec::with_capacity(FIXED_BYTES + self.members.len() * KEY_ID_BYTES);
         self.encode_fields(&mut fields);
         fields
     }
@@ -216,8 +214,8 @@ impl CarriedMembers {
     }
 }
 
-/// At least one and at most [`MAX_CARRIED_MEMBERS`], each a usable Ed25519
-/// key (so one device has one id here), in strictly ascending order.
+/// At least one and at most [`MAX_CARRIED_MEMBERS`], in strictly ascending
+/// order.
 fn members_are_canonical(members: &[DeviceId]) -> bool {
     device_ids_are_canonical(members, MAX_CARRIED_MEMBERS)
 }
@@ -226,21 +224,14 @@ fn members_are_ordered(members: &[DeviceId]) -> bool {
     device_ids_are_ordered(members, MAX_CARRIED_MEMBERS)
 }
 
-/// At least one and at most `max` device ids, each a usable Ed25519 key
-/// (so one device has one id here), in strictly ascending order.
+/// At least one and at most `max` device ids, in strictly ascending order.
 pub(super) fn device_ids_are_canonical(ids: &[DeviceId], max: usize) -> bool {
-    // The cheap checks first: each key check costs a scalar multiplication.
-    device_ids_are_ordered(ids, max) && device_ids_are_usable(ids)
+    device_ids_are_ordered(ids, max)
 }
 
 /// At least one and at most `max`, in strictly ascending order.
 fn device_ids_are_ordered(ids: &[DeviceId], max: usize) -> bool {
     (1..=max).contains(&ids.len()) && ids.windows(2).all(|pair| pair[0] < pair[1])
-}
-
-/// Each a usable Ed25519 key.
-fn device_ids_are_usable(ids: &[DeviceId]) -> bool {
-    ids.iter().all(ed25519_public_key_is_usable)
 }
 
 const _: () = assert!(MAX_CARRIED_MEMBERS <= u8::MAX as usize);

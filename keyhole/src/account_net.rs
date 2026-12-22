@@ -134,7 +134,7 @@ impl Names {
         Self(
             devices
                 .iter()
-                .map(|d| (d.name, d.author.clone(), d.keys.public_keys().signing))
+                .map(|d| (d.name, d.author.clone(), d.keys.device_id()))
                 .collect(),
         )
     }

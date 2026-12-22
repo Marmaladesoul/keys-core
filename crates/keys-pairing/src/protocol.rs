@@ -106,7 +106,7 @@ use crate::EndpointId;
 use crate::code::PairingCode;
 use crate::cpace::{CpaceParty, CpaceRole, ISK_BYTES, Isk, SHARE_BYTES, lv_cat, prepend_len_size};
 use crate::hybrid::{
-    KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, KEM_SHARED_SECRET_BYTES, KemPublic, KemSecret,
+    KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, KEM_SHARED_SECRET_BYTES, KemPublic, KemSecret, KeyId,
     pairing_kem,
 };
 use crate::keys::{
@@ -219,11 +219,11 @@ pub enum Credentials {
     Device,
     /// A Person pairing: this account's keys, whose public halves go to the
     /// other side with a signature once the code is proved, and optionally
-    /// the identity key this side expects the other account to have (from
-    /// an invite it holds).
+    /// the account id (its identity key's [`KeyId`]) this side expects the
+    /// other account to have (from an invite it holds).
     Person {
         account: Arc<AccountKeys>,
-        expected_peer_identity: Option<[u8; PUBLIC_KEY_BYTES]>,
+        expected_peer_identity: Option<KeyId>,
     },
 }
 
@@ -460,7 +460,7 @@ pub(crate) enum DisplayingStep {
 struct PersonKeyExchange {
     session: VerifiedSession,
     account: Arc<AccountKeys>,
-    expected_peer_identity: Option<[u8; PUBLIC_KEY_BYTES]>,
+    expected_peer_identity: Option<KeyId>,
     transcript: Transcript,
 }
 
@@ -525,7 +525,7 @@ fn check_key_set(
     key_set: &[u8],
     signer_role: SessionRole,
     transcript: &Transcript,
-    expected_identity: Option<[u8; PUBLIC_KEY_BYTES]>,
+    expected_identity: Option<KeyId>,
 ) -> Result<AccountPublicKeys, RunFailure> {
     let mut reader = Reader::new(key_set);
     let identity = reader.lv_array::<PUBLIC_KEY_BYTES>()?;
@@ -547,7 +547,7 @@ fn check_key_set(
     {
         return Err(RunFailure::InvalidPeerKeys);
     }
-    if expected_identity.is_some_and(|expected| expected != keys.identity) {
+    if expected_identity.is_some_and(|expected| expected != keys.identity_id()) {
         return Err(RunFailure::UnexpectedPeerIdentity);
     }
     Ok(keys)
@@ -1096,7 +1096,7 @@ mod tests {
     /// Seed of the scripted random stream behind the known-answer tests.
     const KNOWN_ANSWER_SEED: &[u8] = b"keys-pairing known-answer test v1";
 
-    fn person(account: &Arc<AccountKeys>, expected: Option<[u8; 32]>) -> Credentials {
+    fn person(account: &Arc<AccountKeys>, expected: Option<KeyId>) -> Credentials {
         Credentials::Person {
             account: Arc::clone(account),
             expected_peer_identity: expected,
@@ -1348,7 +1348,7 @@ mod tests {
         let code = PairingCode::generate().unwrap();
         // The displaying side (the invite's opener) pins the inviter's identity.
         let (display, typing) = run(
-            person(&b, Some(a.public_keys().identity)),
+            person(&b, Some(a.identity_id())),
             person(&a, None),
             &code,
             &code,
@@ -1366,7 +1366,7 @@ mod tests {
         let (a, b, impostor) = (Arc::new(a), Arc::new(b), Arc::new(impostor));
         let code = PairingCode::generate().unwrap();
         let (display, _) = run(
-            person(&b, Some(a.public_keys().identity)),
+            person(&b, Some(a.identity_id())),
             person(&impostor, None),
             &code,
             &code,
@@ -1667,7 +1667,7 @@ mod tests {
         let (someone_else, _) = two_accounts();
         let (display, typing) = run(
             person(&b, None),
-            person(&a, Some(someone_else.public_keys().identity)),
+            person(&a, Some(someone_else.identity_id())),
             &PairingCode::parse("314159").unwrap(),
             &PairingCode::parse("314159").unwrap(),
             TYPING,
@@ -2094,7 +2094,7 @@ mod tests {
             let (display_credentials, typing_credentials) = if person_pairing {
                 let display = Arc::new(AccountKeys::generate().unwrap().0);
                 let typing = Arc::new(AccountKeys::generate().unwrap().0);
-                let pin = display.public_keys().identity;
+                let pin = display.identity_id();
                 (person(&display, None), person(&typing, Some(pin)))
             } else {
                 (Credentials::Device, Credentials::Device)

@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::{FleetPerson, FleetRecord};
+use keys_account::fleet::{DeviceId, FleetPerson, FleetRecord};
 use keys_account::fleet::{
     InviteKnock, IssuedInvite, PERSON_ID_BYTES, PeopleIndex, PersonId, PersonPin, PersonRetired,
     PersonState, ReceivedInvite,
@@ -41,7 +41,7 @@ use keys_account::fleet::{
 use keys_pairing as kp;
 use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
 
-use crate::account::{AccountFfiError, key32};
+use crate::account::{AccountFfiError, id32, key32};
 use crate::pairing::{PairingAccountKeys, PairingAccountPublicKeys, PairingSession};
 
 // A Person id is a UUID's bytes.
@@ -83,8 +83,8 @@ impl PairingAccountKeys {
     /// pairing; [`AccountFfiError::PairingNotConfirmed`] if the other side
     /// hasn't confirmed it; [`AccountFfiError::InvalidPersonIdLength`];
     /// [`AccountFfiError::InvalidKeyLength`]; or
-    /// [`AccountFfiError::FleetRecordInvalid`] if `verified_by` isn't a
-    /// usable device id or the session's keys are this account's own.
+    /// [`AccountFfiError::FleetRecordInvalid`] if the session's keys are
+    /// this account's own.
     pub fn sign_person_pin(
         &self,
         person_id: Vec<u8>,
@@ -102,7 +102,7 @@ impl PairingAccountKeys {
             &self.inner,
             &self::person_id(&person_id)?,
             &keys,
-            &key32(&verified_by)?,
+            &id32(&verified_by)?,
             verified_at,
         )?;
         Ok(FleetRecord::PersonPin(pin).encode()?)
@@ -273,8 +273,9 @@ pub struct FleetReceivedInvite {
     pub invite_id: Vec<u8>,
     /// Seconds since the Unix epoch.
     pub expires_at_unix: u64,
-    /// The identity key the inviter claims; the display sheet expects it.
-    pub inviter_identity: Vec<u8>,
+    /// The id of the identity key the inviter claims; the display sheet
+    /// expects it.
+    pub inviter_identity_id: Vec<u8>,
     /// The inviter's name for themself, sanitised. A claim.
     pub inviter_name: String,
     /// The link it came in, to knock again (`pairing_parse_link`).
@@ -324,9 +325,9 @@ impl From<InviteRecord> for FleetInviteBookRecord {
     }
 }
 
-fn issued_record(device: &[u8; 32], issued: &IssuedInvite) -> FleetIssuedInvite {
+fn issued_record(device: &DeviceId, issued: &IssuedInvite) -> FleetIssuedInvite {
     FleetIssuedInvite {
-        issued_by: device.to_vec(),
+        issued_by: device.as_bytes().to_vec(),
         invite_id: issued.invite.invite_id.to_vec(),
         expires_at_unix: issued.invite.expires_at,
         link: link(&issued.invite),
@@ -335,7 +336,7 @@ fn issued_record(device: &[u8; 32], issued: &IssuedInvite) -> FleetIssuedInvite 
 }
 
 fn person_record(person: &FleetPerson) -> FleetPersonRecord {
-    let issued = |invites: &[([u8; 32], IssuedInvite)]| {
+    let issued = |invites: &[(DeviceId, IssuedInvite)]| {
         invites
             .iter()
             .map(|(device, issued)| issued_record(device, issued))
@@ -345,7 +346,7 @@ fn person_record(person: &FleetPerson) -> FleetPersonRecord {
         PersonState::Connected(pin) => FleetPersonState::Connected {
             pin: FleetPersonPin {
                 keys: pin.keys().into(),
-                verified_by: pin.verified_by().to_vec(),
+                verified_by: pin.verified_by().as_bytes().to_vec(),
                 verified_at: pin.verified_at(),
             },
         },
@@ -359,10 +360,10 @@ fn person_record(person: &FleetPerson) -> FleetPersonRecord {
             invites: invites
                 .iter()
                 .map(|(device, received)| FleetReceivedInvite {
-                    received_by: device.to_vec(),
+                    received_by: device.as_bytes().to_vec(),
                     invite_id: received.invite.invite_id.to_vec(),
                     expires_at_unix: received.invite.expires_at,
-                    inviter_identity: received.invite.inviter_identity.to_vec(),
+                    inviter_identity_id: received.invite.inviter_identity.as_bytes().to_vec(),
                     inviter_name: received.invite.inviter_name.clone(),
                     link: link(&received.invite),
                     knock: received.knock.into(),
@@ -419,7 +420,7 @@ impl FleetPeople {
     ) -> Result<Vec<FleetInviteBookRecord>, AccountFfiError> {
         Ok(self
             .inner
-            .invites_to_restore(&key32(&device_id)?)
+            .invites_to_restore(&id32(&device_id)?)
             .into_iter()
             .map(Into::into)
             .collect())
@@ -433,7 +434,7 @@ impl FleetPeople {
     pub fn invites_to_retire(&self, device_id: Vec<u8>) -> Result<Vec<Vec<u8>>, AccountFfiError> {
         Ok(self
             .inner
-            .invites_to_retire(&key32(&device_id)?)
+            .invites_to_retire(&id32(&device_id)?)
             .iter()
             .map(|id| id.to_vec())
             .collect())
@@ -453,7 +454,7 @@ impl FleetPeople {
     ) -> Result<Option<Vec<u8>>, AccountFfiError> {
         Ok(self
             .inner
-            .issued_invite(&key32(&device_id)?, &self::invite_id(&invite_id)?)
+            .issued_invite(&id32(&device_id)?, &self::invite_id(&invite_id)?)
             .map(|(person, _)| person.person_id.to_vec()))
     }
 }
