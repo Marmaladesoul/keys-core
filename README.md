@@ -1,8 +1,8 @@
 # keys-core
 
 The open-source Rust core of the **Keys** password manager: the vault
-engine, the FFI surface its client applications build on, and the
-device-to-device sync transport.
+engine, device pairing and account identity, device-to-device sync, and
+the FFI surface its client applications build on.
 
 It builds on the public
 [`keepass-core`](https://github.com/Marmaladesoul/keepass-core) KDBX
@@ -16,9 +16,14 @@ keys-core/
 ├── crates/
 │   ├── keys-engine/        vault model + SQLCipher-backed query/mutation engine
 │   ├── keys-ffi/           uniffi FFI facade consumed by the Keys clients
+│   ├── keys-pairing/       code-authenticated pairing, key sets, and sealing to devices
+│   ├── keys-account/       account identity: enrolment, device removal, recovery, backup
+│   ├── keys-sync/          per-vault sync session lifecycle
 │   ├── keys-iroh-sync/     iroh-based device-to-device sync transport
 │   └── uniffi-bindgen-swift/  uniffi Swift binding generator
 ├── keyhole/                headless test driver for the FFI seam
+├── formal/                 ProVerif models of the pairing, sealing, removal and backup protocols
+├── fuzz/                   cargo-fuzz targets
 └── bindgen/                binding-regeneration scripts
 ```
 
