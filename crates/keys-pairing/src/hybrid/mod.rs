@@ -36,9 +36,11 @@
 //!   [`SigPublic`].
 //! - A composite signature verifies only when both halves do, each
 //!   strictly (Ed25519's `verify_strict`, ML-DSA's canonical decoding).
-//! - Signing is hedged: ML-DSA and SLH-DSA draw fresh randomness for every
-//!   signature (FIPS 204 and 205's default), so signatures are not
-//!   byte-for-byte reproducible. Ed25519 stays deterministic (RFC 8032).
+//! - The composite signs deterministically: ML-DSA by FIPS 204's
+//!   deterministic variant (section 3.4), Ed25519 as RFC 8032 does, so one
+//!   key signing one message gives the same bytes. SLH-DSA (the recovery
+//!   key) signs hedged, drawing fresh randomness for every signature, so its
+//!   signatures are not byte-for-byte reproducible.
 //! - Randomness comes through the crate's one random door, drawn as one
 //!   block per operation of exactly the size the pinned crate draws.
 
@@ -75,8 +77,4 @@ pub enum HybridError {
     /// limit).
     #[error("the envelope could not be sealed")]
     Seal,
-    /// A signature could not be made (ML-DSA's rejection sampling gave up,
-    /// which FIPS 204 bounds as negligible).
-    #[error("the signature could not be made")]
-    Sign,
 }
