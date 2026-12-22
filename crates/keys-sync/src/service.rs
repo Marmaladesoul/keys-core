@@ -147,10 +147,13 @@ pub enum VerbError {
     SequenceExhausted,
     /// The account's latest fleet read, a complete one, signs no epoch on
     /// this vault's document for the vault the client's list names it as
-    /// ([`VaultSyncWanted::fleet_vault`]). From a release: if the account
-    /// indexes it, name it by the id [`SyncService::take_part`] returns
-    /// first; if not, no device's guard counts a holding of it, so
-    /// [`SyncService::remove`] is the verb. From
+    /// ([`VaultSyncWanted::fleet_vault`]). From a release, that read is from
+    /// after this device's latest fleet write (one that timed out may still
+    /// land later), and the account isn't known to have moved the vault to
+    /// another document ([`Self::MovedOn`]): if the account indexes it, name
+    /// it by the id [`SyncService::take_part`] returns first; if not, no
+    /// device's guard counts a holding of it, so [`SyncService::remove`] is
+    /// the verb. From
     /// [`SyncService::share_ticket`]: the vault left the account
     /// ([`crate::PublishStatus::NotIndexed`]), so its document is shared
     /// with no one.
@@ -165,7 +168,10 @@ pub enum VerbError {
     FleetUnread,
     /// The account has moved the vault to another document (a re-key), so
     /// nothing more goes to the one it syncs on here: take the re-key up
-    /// ([`SyncService::rekeyed_keyfile`]) first.
+    /// ([`SyncService::rekeyed_keyfile`]) first. If it can't be (this device
+    /// was left out of it, or nobody syncs the new document),
+    /// [`SyncService::remove`] lets the vault go: no guard counts a holding
+    /// of an earlier epoch.
     #[error("the account has moved the vault to another document")]
     MovedOn,
     /// The account has no other current device to hear a release.
@@ -501,7 +507,7 @@ impl<B: TransportBinder> SyncService<B> {
     /// # Errors
     /// [`VerbError::NoAccount`], [`VerbError::NotEnrolled`],
     /// [`VerbError::NoDoc`], [`VerbError::FleetUnread`],
-    /// [`VerbError::NotInFleet`],
+    /// [`VerbError::NotInFleet`], [`VerbError::MovedOn`],
     /// [`VerbError::NoOtherDevice`], [`VerbError::TooManyRemovals`],
     /// [`VerbError::ReleaseInFlight`], [`VerbError::ReleaseUnseen`],
     /// [`VerbError::MoveInFlight`] as for [`Self::write_fleet`], [`VerbError::Superseded`] (the vault was removed or moved to another

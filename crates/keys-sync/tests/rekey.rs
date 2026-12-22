@@ -313,6 +313,11 @@ async fn a_document_a_rekey_moved_a_vault_off_isnt_shared() {
         p.b.service.share_ticket(v.clone()).await,
         Err(VerbError::MovedOn)
     ));
+    // Nor is it let go as one the account doesn't index.
+    assert_eq!(
+        once_read(|| p.b.service.release_and_remove(v.clone())).await,
+        Err(VerbError::MovedOn)
+    );
     // Nor by a list that names the vault by no id: the move is proven
     // from the document all the same.
     p.b.service

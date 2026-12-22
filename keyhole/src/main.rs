@@ -1689,8 +1689,8 @@ enum Command {
         /// epoch.
         #[arg(long)]
         index_vault: bool,
-        /// Let the vault go once it runs and the fleet indexes it, then
-        /// delete the copy and end the run.
+        /// Let the vault go once it runs and the fleet indexes it (with
+        /// --index-vault, at once), then delete the copy and end the run.
         #[arg(long)]
         release: bool,
         /// With the account identity key alone, sign the vault the account

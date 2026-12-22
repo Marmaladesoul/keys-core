@@ -66,7 +66,7 @@ use crate::status::{
     MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerPresence, Phase,
     PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
 };
-use crate::succession::{Asked, Followed, NewDocWritten, RemoveDeviceError};
+use crate::succession::{Asked, Followed, NewDocWritten, RemovalSet, RemoveDeviceError};
 use crate::switch::{SwitchOffRefused, SwitchOn};
 use crate::transport::{
     DocEvent, EventSink, EventSource, NodeSecret, Transport, TransportBinder, TransportError,
@@ -3060,6 +3060,16 @@ impl<B: TransportBinder> Actor<B> {
             .unwrap_or_default()
     }
 
+    /// Whether `read` says the account moved `vault` off `doc`: it indexes
+    /// the vault, by the id the client's list names, on another document,
+    /// or, whether or not the list names it, a re-key claims a move from
+    /// `doc`. The claim alone, unproven, fails safe: the document is shared
+    /// with no one, and the vault isn't let go as one nobody indexes.
+    fn moved_elsewhere(&self, read: &FleetRead, vault: &VaultId, doc: DocId) -> bool {
+        self.indexed_elsewhere(read, vault, doc).is_some()
+            || moved_off(&read.view, &doc.0).is_some()
+    }
+
     /// The vault `read` indexes, by the id the client's list names `vault`
     /// by, on a document other than `doc`.
     fn indexed_elsewhere<'r>(
@@ -3225,11 +3235,8 @@ impl<B: TransportBinder> Actor<B> {
                 _ => None,
             })
             .ok_or(VerbError::NoDoc)?;
-        // A document the account says a re-key moved a vault off is shared
-        // with no one, whether or not the list names the vault by its id:
-        // the claim alone, unproven, fails safe.
         let read = self.account.as_ref().and_then(|a| a.read.as_ref());
-        if read.is_some_and(|(read, _)| moved_off(&read.view, &doc.0).is_some()) {
+        if read.is_some_and(|(read, _)| self.moved_elsewhere(read, vault, doc)) {
             return Err(VerbError::MovedOn);
         }
         match self.index_says(vault, doc) {
@@ -3469,7 +3476,8 @@ impl<B: TransportBinder> Actor<B> {
 
     /// The released holding of `vault`'s current epoch, sealed: the epoch
     /// the account's latest complete fleet read signs on the vault's
-    /// document, its sync switched on or off. Asked here, this device's
+    /// document, its sync switched on or off. The read must be from after
+    /// this device's own latest fleet write. Asked here, this device's
     /// switch-off of itself is sealed before it; asked by another device's
     /// switch-off, the stricter guard must allow it first
     /// ([`FleetVault::switched_off_copies`]).
@@ -3481,14 +3489,24 @@ impl<B: TransportBinder> Actor<B> {
         let (_, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
         self.account.as_ref().ok_or(VerbError::NoAccount)?;
         let doc = self.vault_doc(vault).ok_or(VerbError::NoDoc)?;
-        let read = self.complete_read().ok_or(VerbError::FleetUnread)?;
+        // One that may miss a write of this device's own could be from before
+        // it indexed or re-keyed the vault, or switched itself back on.
+        let read = self.read_to_move_from(RemovalSet::Nobody)?;
         let fleet_vault = self.wanted_fleet_vault(vault);
         let epoch = read
             .view
             .vaults
             .iter()
             .find(|v| v.doc_id == doc.0 && Some(v.vault_id) == fleet_vault)
-            .ok_or(VerbError::NotInFleet)?;
+            .ok_or_else(|| {
+                // The account still indexes a vault it moved, so removing it
+                // unheard isn't the answer.
+                if self.moved_elsewhere(&read, vault, doc) {
+                    VerbError::MovedOn
+                } else {
+                    VerbError::NotInFleet
+                }
+            })?;
         let peers: Vec<NodeId> = self.other_endpoints(&device).into_iter().collect();
         if peers.is_empty() {
             return Err(VerbError::NoOtherDevice);

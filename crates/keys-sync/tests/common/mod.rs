@@ -417,8 +417,9 @@ impl FakeNet {
         lock(&self.0).held.insert((endpoint, hash));
     }
 
-    /// Makes every fetch of content `author` wrote wait forever, so a peer
-    /// that is up holds none of what `author` writes from now on.
+    /// Makes every other node's fetch of content `author` wrote wait
+    /// forever, so a peer that is up holds none of what `author` writes from
+    /// now on.
     pub fn stall_fetches_by(&self, author: AuthorId) {
         lock(&self.0).stalled.insert(author);
     }
@@ -894,9 +895,11 @@ impl Transport for FakeTransport {
         max_bytes: u64,
     ) -> Result<Vec<u8>, TransportError> {
         self.up()?;
-        if lock(&self.net.0).hung.contains(&hash)
-            || lock(&self.net.0).stalled.contains(&entry.author)
-        {
+        // A node's own content is in its own store, so reading it back waits
+        // on nobody.
+        let stalled =
+            entry.author != self.author && lock(&self.net.0).stalled.contains(&entry.author);
+        if stalled || lock(&self.net.0).hung.contains(&hash) {
             std::future::pending::<()>().await;
         }
         let mut blob = {
