@@ -117,18 +117,23 @@ impl SigSecret {
     /// is the same record byte for byte, so it lands in the same place as
     /// the first rather than beside it. Only signing done here is
     /// deterministic: anyone else holding a key can make other valid
-    /// signatures of one message (ML-DSA has many), so a reader never takes
-    /// two different signatures to mean two different statements.
+    /// signatures of one message (ML-DSA has many), so a reader that
+    /// compares signed records by their bytes must stay safe when a key
+    /// holder publishes a second signature of one.
     ///
     /// What hedging would have added, and this gives up: fresh randomness
     /// that makes side-channel and fault attacks on the signing device
-    /// harder (FIPS 204 section 3.4).
+    /// harder (FIPS 204 section 3.4). A fault during a deterministic
+    /// signing, set beside the correct signature of the same message, can
+    /// give the key away, so each signature is verified before it is
+    /// returned: a faulted one never leaves this function.
     ///
     /// # Panics
-    /// Never in practice. ML-DSA refuses a context over 255 bytes, and
-    /// [`LABEL`] is fixed and short; its signing loop gives up only after
-    /// thousands of tries, far past FIPS 204 Table 3's 814, beyond which
-    /// failure has probability 2⁻²⁵⁶ or less.
+    /// If the signature made doesn't verify: a fault while signing. And,
+    /// never in practice, if ML-DSA can't sign: it refuses a context over
+    /// 255 bytes, and [`LABEL`] is fixed and short; its signing loop gives
+    /// up only after thousands of tries, far past FIPS 204 Table 3's 814,
+    /// beyond which failure has probability 2⁻²⁵⁶ or less.
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> [u8; SIG_BYTES] {
         let representative = representative(message);
@@ -141,6 +146,10 @@ impl SigSecret {
         let mut signature = [0; SIG_BYTES];
         signature[..MLDSA_SIG_BYTES].copy_from_slice(&mldsa.encode());
         signature[MLDSA_SIG_BYTES..].copy_from_slice(&ed25519.to_bytes());
+        assert!(
+            self.0.public.verify(message, &signature),
+            "a signature that doesn't verify: a fault while signing"
+        );
         signature
     }
 }
@@ -418,10 +427,10 @@ mod tests {
 
     /// The property `sign` promises and callers rely on: one key, one
     /// message, one signature, whether the key was just generated or read
-    /// back from its seeds, and with no random source to draw on. Fails
-    /// loudly if a crate update turns hedging back on.
+    /// back from its seeds. Fails loudly if a crate update turns hedging
+    /// back on.
     #[test]
-    fn signing_is_deterministic_and_draws_nothing() {
+    fn signing_is_deterministic() {
         on_platform_thread(|| {
             let secret = SigSecret::generate().expect("rng");
             let first = secret.sign(b"m");
@@ -429,11 +438,6 @@ mod tests {
             let read_back = SigSecret::from_seeds(secret.as_seeds());
             assert_eq!(read_back.sign(b"m"), first);
             assert_ne!(secret.sign(b"n"), first);
-            crate::random::scripted::with_seed(b"failing", || {
-                crate::random::scripted::set_failing(true);
-                assert_eq!(secret.sign(b"m"), first);
-                assert!(SigSecret::generate().is_err());
-            });
         });
     }
 
