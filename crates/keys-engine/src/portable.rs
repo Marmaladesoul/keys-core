@@ -234,7 +234,7 @@ pub(crate) fn export_entry(
 /// Reuses [`crate::mutations::create_entry`] for the row write +
 /// protected-field seal under the target's [`FieldProtector`] (so the
 /// session-key boundary stays clean across the move), then writes each
-/// attachment through the existing [`crate::mutations::attach_file`]
+/// attachment through the existing [`crate::mutations::set_attachment`]
 /// content-addressed-dedup path.
 ///
 /// **Icon rehoming.** If the carrier has `custom_icon_png` bytes, they
@@ -250,6 +250,7 @@ pub(crate) fn export_entry(
 /// existing semantics — the carrier's source-side timestamps are
 /// retained on the struct for future preservation paths but not used.
 /// `expires_at` *is* preserved via a post-create `update_entry` patch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn import_entry(
     conn: &mut Connection,
     fingerprint_key: &[u8; 32],
@@ -258,7 +259,16 @@ pub(crate) fn import_entry(
     portable: PortableEntry,
     now: i64,
     entry_uuid: Uuid,
+    limit: usize,
 ) -> Result<(Uuid, bool), EngineError> {
+    // All the attachments at once, before anything is written: refused one
+    // at a time, the entry could arrive with only some of them.
+    let attachments: Vec<&[u8]> = portable
+        .attachments
+        .iter()
+        .map(|att| att.bytes.as_slice())
+        .collect();
+    mutations::ensure_room_for(conn, &attachments, limit)?;
     // Custom-icon rehoming runs *before* the create-entry transaction
     // so the resulting UUID is available to thread through
     // `NewEntryFields.icon`. `add_custom_icon_dedup` is single-statement
@@ -333,11 +343,11 @@ pub(crate) fn import_entry(
         mutations::update_entry(conn, fingerprint_key, protector, new_uuid, patch, now)?;
     }
 
-    // Replay attachments through the regular `attach_file` path so the
+    // Replay attachments through the regular `set_attachment` path so the
     // content-addressed pool dedup runs (bytes shared with other entries
     // in the target won't be re-inserted).
     for att in portable.attachments {
-        mutations::attach_file(conn, new_uuid, &att.name, att.bytes, now)?;
+        mutations::set_attachment(conn, new_uuid, &att.name, &att.bytes, now, limit)?;
     }
 
     Ok((new_uuid, icon_inserted))

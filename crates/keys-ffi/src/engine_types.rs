@@ -114,6 +114,70 @@ pub struct AttachmentBlobStats {
     pub bytes: u64,
 }
 
+/// An attachment the vault file holds, once however many places refer to
+/// it. See [`crate::Engine::largest_attachments`].
+#[derive(uniffi::Record, Debug, Clone)]
+pub struct StoredAttachment {
+    /// Its size in bytes.
+    pub size: u64,
+    /// Every place that holds it. The file keeps it until all of them have
+    /// let it go.
+    pub holders: Vec<AttachmentHolder>,
+}
+
+/// One entry that holds an attachment under one name, now or in an old
+/// version.
+#[derive(uniffi::Record, Clone)]
+pub struct AttachmentHolder {
+    pub entry_uuid: String,
+    /// The entry's title now.
+    pub entry_title: String,
+    /// Whether the entry is in the Recycle Bin, or in a group that is.
+    pub is_recycled: bool,
+    /// The attachment's name.
+    pub name: String,
+    /// Whether the entry has it now, not only in old versions. Taking it off
+    /// the entry makes one more old version that has it.
+    pub on_entry: bool,
+    /// The old versions that have it, oldest first, each as
+    /// [`HistoricEntry::id`]: what `delete_history_version` takes. Like that
+    /// one, don't log them or keep them outside the vault.
+    pub version_ids: Vec<String>,
+}
+
+/// Leaves out the version ids, which cover passwords.
+impl std::fmt::Debug for AttachmentHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentHolder")
+            .field("entry_uuid", &self.entry_uuid)
+            .field("on_entry", &self.on_entry)
+            .field("versions", &self.version_ids.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<eng::StoredAttachment> for StoredAttachment {
+    fn from(a: eng::StoredAttachment) -> Self {
+        Self {
+            size: a.size,
+            holders: a.holders.into_iter().map(AttachmentHolder::from).collect(),
+        }
+    }
+}
+
+impl From<eng::AttachmentHolder> for AttachmentHolder {
+    fn from(h: eng::AttachmentHolder) -> Self {
+        Self {
+            entry_uuid: h.entry_uuid.to_string(),
+            entry_title: h.entry_title,
+            is_recycled: h.is_recycled,
+            name: h.name,
+            on_entry: h.on_entry,
+            version_ids: h.versions.iter().map(|v| v.as_str().to_owned()).collect(),
+        }
+    }
+}
+
 /// `(tag_name, count)` pair returned by
 /// [`crate::Engine::tag_usage_counts`]. Uniffi can't return a tuple
 /// from a method elegantly, so this is the FFI carrier.

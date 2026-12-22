@@ -66,14 +66,14 @@ pub use engine_observer::{
 };
 pub use engine_portable::EnginePortableEntry;
 pub use engine_types::{
-    AttachmentBlobStats, AttachmentRef as EngineAttachmentRef, ConflictPayloadFfi,
-    CustomFieldRef as EngineCustomFieldRef, EngineEntrySummary, EntryFull, EntrySave,
-    EntryUpdate as EngineEntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupNode, GroupRestore,
-    GroupRestorePlacement, GroupUpdate as EngineGroupUpdate, HistoricCustomField, HistoricEntry,
-    IconRef, KdbxStateSignatureFfi, MergeStats, NewCustomField, NewEntryFields, NewGroupFields,
-    Page, ParkConflictsResultFfi, ParkedConflictsSummaryFfi, PersistenceStateFfi, Predicate,
-    RecycleBinFilter, SearchScope, SmartFolder, Strength, StrengthBucket, SyncWithDiskFfi,
-    TagUsageCount, VaultState,
+    AttachmentBlobStats, AttachmentHolder, AttachmentRef as EngineAttachmentRef,
+    ConflictPayloadFfi, CustomFieldRef as EngineCustomFieldRef, EngineEntrySummary, EntryFull,
+    EntrySave, EntryUpdate as EngineEntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupNode,
+    GroupRestore, GroupRestorePlacement, GroupUpdate as EngineGroupUpdate, HistoricCustomField,
+    HistoricEntry, IconRef, KdbxStateSignatureFfi, MergeStats, NewCustomField, NewEntryFields,
+    NewGroupFields, Page, ParkConflictsResultFfi, ParkedConflictsSummaryFfi, PersistenceStateFfi,
+    Predicate, RecycleBinFilter, SearchScope, SmartFolder, StoredAttachment, Strength,
+    StrengthBucket, SyncWithDiskFfi, TagUsageCount, VaultState,
 };
 pub use error::VaultError;
 pub use fleet::{
