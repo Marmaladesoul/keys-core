@@ -67,8 +67,9 @@
 //! none. The id to index under came after version 3's other fields, as a
 //! flag bit a version-3 file never sets, so a file written before it still
 //! parses. The time a move was taken up came after them too, as a fleet
-//! flag bit such a file never sets (it wrote 0 or 1 there). The fleet
-//! document is never a vault's.
+//! flag bit such a file never sets (it wrote 0 or 1 there). The accepted
+//! and declined lists held at most 32 devices at first, so a file written
+//! then still parses too. The fleet document is never a vault's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -77,6 +78,7 @@ use std::path::{Path, PathBuf};
 
 use keys_account::fleet::{FleetEntry, MAX_SEALED_BYTES, VaultId as FleetVaultId};
 use keys_account::statement::MAX_ENTRY_KEY_BYTES;
+use keys_account::{MAX_DEVICES_PER_OTHER_ACCOUNT, MAX_OTHER_ACCOUNTS};
 
 use crate::engine::{KdfCostId, Vouched};
 use crate::ids::{ContentHash, DeviceId, DocId, MAX_VAULT_ID_BYTES, NodeId, VaultId};
@@ -92,8 +94,13 @@ const VERSION: u8 = 3;
 
 /// The most vaults the file records.
 pub const MAX_VAULTS: usize = 256;
+/// The most of the account's own devices whose last accepted head one vault
+/// records.
+pub const MAX_ACCEPTED_OWN: usize = 32;
+/// The most of other accounts' devices: every one that can be read.
+pub const MAX_ACCEPTED_FROM_OTHERS: usize = MAX_OTHER_ACCOUNTS * MAX_DEVICES_PER_OTHER_ACCOUNT;
 /// The most devices whose last accepted head one vault records.
-pub const MAX_ACCEPTED: usize = 32;
+pub const MAX_ACCEPTED: usize = MAX_ACCEPTED_OWN + MAX_ACCEPTED_FROM_OTHERS;
 /// The most forgotten peers, and the most last-seen peers, one vault
 /// records.
 pub const MAX_PEERS: usize = 32;
@@ -1140,12 +1147,12 @@ mod tests {
             };
             for i in 0..MAX_PEERS {
                 let i = u8::try_from(i).unwrap();
-                record.accepted.insert(DeviceId([i; 32]), 0);
                 record.forgotten.insert(NodeId([i; 32]));
                 record.last_seen.insert(NodeId([i; 32]), 0);
             }
             for i in 0..MAX_ACCEPTED {
                 let i = u8::try_from(i).unwrap();
+                record.accepted.insert(DeviceId([i; 32]), 0);
                 record
                     .declined
                     .insert(DeviceId([i; 32]), KdfCostId([i; 32]));

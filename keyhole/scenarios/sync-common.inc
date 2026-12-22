@@ -130,6 +130,19 @@ await_any() {
     done
 }
 
+# await_status <name> <regex>: wait until <name>'s latest status line
+# matches (an earlier one that matched doesn't count).
+await_status() {
+    local waited=0
+    until grep "^status: " "$WORK/$1.out" 2>/dev/null | tail -n 1 | grep -E -- "$2" >/dev/null; do
+        if [ "$waited" -ge $((SYNC_WAIT_SECS * 10)) ]; then
+            echo "FAIL: $1's status never came to '$2'"; dump; exit 1
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+}
+
 # A run that has merged what it was offered and published its file. The
 # peer count is left out: a device can sync with its peer while its gossip
 # view never gains that peer (keyhole/DESIGN.md, Findings: "a joiner can

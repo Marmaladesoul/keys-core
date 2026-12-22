@@ -9,8 +9,9 @@ use crate::ids::{ContentHash, DeviceId, NodeId};
 
 /// The most problems one vault's status lists; past it, the oldest go.
 pub const MAX_PROBLEMS_PER_VAULT: usize = 16;
-/// The most pending KDF changes one vault's status lists (one per device
-/// at most, the latest).
+/// The most pending KDF changes of the account's own devices one vault's
+/// status lists (one per device at most, the latest). Each other account
+/// that writes the vault has one more at most.
 pub const MAX_KDF_CHANGES_PER_VAULT: usize = 4;
 
 /// Why a vault (or the node) is wanted but not running, which is also what
@@ -271,8 +272,8 @@ pub struct VaultSyncStatus {
     pub publish: PublishStatus,
     pub kdf_changes: Vec<PeerKdfChange>,
     pub problems: Vec<SyncProblem>,
-    /// When a round last completed without a problem, in milliseconds since
-    /// the Unix epoch.
+    /// When a round last completed without a problem but those of other
+    /// accounts' devices, in milliseconds since the Unix epoch.
     pub last_round_ok_at_ms: Option<u64>,
     /// When a peer's copy last merged.
     pub last_merged_at_ms: Option<u64>,

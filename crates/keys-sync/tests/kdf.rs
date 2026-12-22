@@ -17,6 +17,9 @@ use keys_sync::{
     ContentHash, DocId, IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, PeerKdfChange,
     RefusalKind, SyncHint, SyncProblem, VaultId, VerbError,
 };
+// Only the tests behind `testing` name it.
+#[cfg(feature = "testing")]
+use keys_sync::status::MAX_KDF_CHANGES_PER_VAULT;
 
 /// The settings a copy demands, by its first byte: `a…` one setting, `b…`
 /// another, anything else none (it merges).
@@ -519,4 +522,154 @@ async fn an_unasked_adoption_the_vault_has_since_outgrown_waits_for_the_user() {
     .await;
     let again = &t.me.status(&t.v).kdf_changes[0];
     assert!(!again.adopt_without_asking);
+}
+
+// ---- another account's devices ------------------------------------------
+
+/// Another account's device's copy is never marked to adopt without asking,
+/// however much stronger its settings; and a change one of the account's own
+/// devices proposed stops being, once that device is only another account's.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_accounts_stronger_settings_always_wait_for_the_user() {
+    let t = two().await;
+    t.engine.script(kdf_by_strength);
+    let them = Account::new();
+    let theirs = them.device();
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), common::others([them.listing(&[&theirs])]));
+    t.net.publish_as(&theirs, t.doc, 1, b"s-stronger");
+    let change = t.asked().await;
+    assert_eq!(change.owner, theirs.id());
+    assert!(!change.adopt_without_asking);
+    // The user can still say yes.
+    t.me.service
+        .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+        .await
+        .expect("adopted");
+
+    let t = two().await;
+    t.engine.script(kdf_by_strength);
+    t.net.publish_as(&t.other, t.doc, 1, b"s-stronger");
+    assert!(t.asked().await.adopt_without_asking);
+    // The device leaves the account, and another account lists it as its own.
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), common::others([them.listing(&[&t.other])]));
+    t.me.service.set_roster(t.account.roster(&[&t.mine]));
+    until("the change to wait for the user", || {
+        t.me.status(&t.v)
+            .kdf_changes
+            .iter()
+            .any(|change| !change.adopt_without_asking)
+    })
+    .await;
+}
+
+/// However many questions another account's devices raise, one of the
+/// account's own devices' is still asked.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_accounts_questions_do_not_crowd_out_an_own_devices() {
+    let t = two().await;
+    t.engine.script(kdf_by_strength);
+    // One account each: an account's devices share one budget of merges.
+    let theirs: Vec<_> = (0..MAX_KDF_CHANGES_PER_VAULT)
+        .map(|_| {
+            let account = Account::new();
+            let device = account.device();
+            (account, device)
+        })
+        .collect();
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others(std::array::from_fn::<_, MAX_KDF_CHANGES_PER_VAULT, _>(
+            |i| theirs[i].0.listing(&[&theirs[i].1]),
+        )),
+    );
+    for (_, device) in &theirs {
+        t.net.publish_as(device, t.doc, 1, b"w-weaker");
+    }
+    until("their questions", || {
+        t.me.status(&t.v).kdf_changes.len() == MAX_KDF_CHANGES_PER_VAULT
+    })
+    .await;
+    t.net.publish_as(&t.other, t.doc, 1, b"s-stronger");
+    until("the own device's question", || {
+        t.me.status(&t.v)
+            .kdf_changes
+            .iter()
+            .any(|change| change.owner == t.other.id() && change.adopt_without_asking)
+    })
+    .await;
+}
+
+/// However many devices another account asks a question from, one waits at a
+/// time, so a third account's is still asked.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_accounts_questions_do_not_crowd_out_a_third_accounts() {
+    let t = two().await;
+    t.engine.script(kdf_by_strength);
+    let (many, one) = common::hostile_then_honest();
+    let asking: Vec<_> = (0..common::tunables().derive_burst)
+        .map(|_| many.device())
+        .collect();
+    let honest = one.device();
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([
+            many.listing(&asking.iter().collect::<Vec<_>>()),
+            one.listing(&[&honest]),
+        ]),
+    );
+    for device in &asking {
+        t.net.publish_as(device, t.doc, 1, b"w-weaker");
+    }
+    until("their budget to run dry", || {
+        t.engine.ingest_count() == asking.len()
+    })
+    .await;
+    t.net.publish_as(&honest, t.doc, 1, b"s-stronger");
+    until("the third account's question", || {
+        t.me.status(&t.v)
+            .kdf_changes
+            .iter()
+            .any(|change| change.owner == honest.id())
+    })
+    .await;
+    assert_eq!(t.me.status(&t.v).kdf_changes.len(), 2, "one each");
+}
+
+/// Settings declined from one of another account's devices aren't asked
+/// about again from another of them.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_accounts_declined_settings_are_not_asked_about_from_its_next_device() {
+    let t = two().await;
+    t.engine.script(kdf_by_strength);
+    let them = Account::new();
+    let (first, next) = (them.device(), them.device());
+    let listed = || common::others([them.listing(&[&first, &next])]);
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), listed());
+    t.net.publish_as(&first, t.doc, 1, b"w-weaker");
+    let change = t.asked().await;
+    t.me.service
+        .decline_peer_kdf(t.v.clone(), change.owner, change.hash)
+        .await
+        .expect("declined");
+    t.net.publish_as(&next, t.doc, 1, b"w-weaker still");
+    let refused = SyncProblem::PeerCopyRefused {
+        owner: next.id(),
+        kind: RefusalKind::KdfDeclined,
+    };
+    until("the next device's to be refused", || {
+        t.me.status(&t.v).problems.contains(&refused)
+    })
+    .await;
+    assert_eq!(t.me.status(&t.v).kdf_changes, []);
+
+    // One of the account's own devices is still asked about.
+    t.net.publish_as(&t.other, t.doc, 1, b"w-weaker too");
+    assert_eq!(t.asked().await.owner, t.other.id());
 }

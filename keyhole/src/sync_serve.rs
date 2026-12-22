@@ -95,6 +95,12 @@
 //! it recoverable until the user discards it), drops the mirror and the ids it kept, and ends
 //! the run.
 //!
+//! `--also-reads <device dir>` (as often as needed) tells the core that the
+//! device whose directory that is, one of another account, writes the vault
+//! too, so its copies are read: what each account says of its devices is
+//! taken from their own enrolments. The core is told through a hook only
+//! test drivers have.
+//!
 //! `--unrecorded` acts as a client killed after `--join`, `--switched-on`
 //! or a re-key taken up put the vault on a document, and before it kept
 //! what the verb returned: the run keeps nothing and ends. Every run asks
@@ -110,13 +116,14 @@
 //! tells its user, and runs on: forgetting the account is a run of its own
 //! (`--forget-account`), as the user's answer to that is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use keys_account::{AccountIdentity, OtherAccounts, Roster};
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetMemberState, FleetRecordInput, PairingAccountKeys,
     SyncActivity, SyncCopiesSkipped, SyncDirs, SyncFirstCopyRefused, SyncIdentityError,
@@ -247,6 +254,9 @@ pub struct Serve {
     pub add_back: bool,
     /// What the run does with a document a verb put the vault on.
     pub recording: Recording,
+    /// Devices of other accounts that write the vault, whose copies the run
+    /// reads too.
+    pub also_reads: Vec<PathBuf>,
 }
 
 /// Where the run's node reaches its peers.
@@ -346,6 +356,11 @@ pub async fn run(serve: Serve) -> Result<()> {
         }
     }
 
+    if !serve.also_reads.is_empty() {
+        let accounts = other_accounts(&serve.also_reads)?;
+        println!("serve: reading other accounts {}", accounts.len());
+        service.set_other_accounts(VAULT_ID.to_owned(), accounts)?;
+    }
     if serve.index_vault {
         index_vault(&serve, &service).await?;
     }
@@ -437,6 +452,29 @@ async fn end_unrecorded(service: &SyncService) -> Result<()> {
     service.shutdown().await;
     println!("serve: stopped");
     Ok(())
+}
+
+/// The accounts of the devices whose directories are `devices`, each listing
+/// those of them that are its own, from their enrolments.
+fn other_accounts(devices: &[PathBuf]) -> Result<OtherAccounts> {
+    let mut enrolments: BTreeMap<AccountIdentity, Vec<Vec<u8>>> = BTreeMap::new();
+    for dir in devices {
+        let identity = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?
+            .public_keys()
+            .identity;
+        let identity = AccountIdentity::try_from(identity.as_slice())
+            .context("an account identity that isn't 32 bytes")?;
+        enrolments
+            .entry(identity)
+            .or_default()
+            .push(read(dir, ENROLMENT_FILE)?);
+    }
+    let mut accounts = OtherAccounts::default();
+    for (identity, enrolments) in enrolments {
+        let roster = Roster::open(&identity, enrolments.iter().map(Vec::as_slice))?;
+        accounts.insert(identity, roster)?;
+    }
+    Ok(accounts)
 }
 
 /// The document authors of the devices whose directories are `devices`, as

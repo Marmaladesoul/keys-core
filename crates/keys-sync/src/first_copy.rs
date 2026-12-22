@@ -9,10 +9,11 @@
 //! copies it found due: those whose signed head it accepted and whose copy
 //! the document offers, from devices the roster still names. A first copy
 //! tries them newest head first (a head's sequence is a signing-time
-//! counter, so roughly comparable across devices), those from devices an
-//! earlier call skipped after the rest, so the copy kept may not be the
-//! newest: the rounds that follow merge any newer one. It fetches the copy, checks it against the size and hash its
-//! head signs, and asks the client's [`CopyOpener`] whether it opens with
+//! counter, so roughly comparable across devices), another account's after
+//! the account's own, and those from devices an earlier call skipped after
+//! the rest, so the copy kept may not be the newest: the rounds that follow
+//! merge any newer one. It fetches the copy, checks it against the size and
+//! hash its head signs, and asks the client's [`CopyOpener`] whether it opens with
 //! the vault's key factors from the key provider (the password the user
 //! gave and the keyfile sealed to this device). The first that opens is
 //! handed back for the client to keep as its vault file. One that doesn't
@@ -24,6 +25,7 @@
 //! from (the vault doesn't change) like any peer's copy, and that merge is
 //! what lets this device publish (KNOWN-SECURITY-LIMITATIONS.md §5).
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -33,8 +35,8 @@ use std::sync::{Mutex, PoisonError};
 use crate::config::Tunables;
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{KeyError, VaultKey, VaultKeyProvider};
-use crate::ids::{ContentHash, DeviceId, DocId, VaultId};
-use crate::round::{DueCopy, bounded};
+use crate::ids::{ContentHash, DocId, VaultId};
+use crate::round::{DueCopy, Source, bounded};
 use crate::service::VerbError;
 use crate::transport::{EntryRef, Transport, TransportError};
 use keys_account::vault_head::VAULT_COPY_KEY;
@@ -125,11 +127,13 @@ pub enum FirstCopyRefused {
 /// It also remembers the devices whose copies earlier calls skipped, so a
 /// call tries theirs last: the per-call bound then moves on through every
 /// device offering a copy rather than retrying the same newest ones, even
-/// where those devices publish new copies between calls.
+/// where those devices publish new copies between calls. Another account's
+/// devices are remembered as that account, which can list new ones between
+/// calls.
 #[derive(Debug, Default)]
 pub(crate) struct InFlight {
     running: Arc<AtomicBool>,
-    skipped: Arc<Mutex<BTreeSet<DeviceId>>>,
+    skipped: Arc<Mutex<BTreeSet<Source>>>,
 }
 
 impl InFlight {
@@ -145,12 +149,12 @@ impl InFlight {
 /// A claimed first copy, released when dropped.
 pub(crate) struct Claimed {
     running: Arc<AtomicBool>,
-    skipped: Arc<Mutex<BTreeSet<DeviceId>>>,
+    skipped: Arc<Mutex<BTreeSet<Source>>>,
 }
 
 impl Claimed {
-    /// The devices whose copies earlier calls skipped.
-    fn skipped(&self) -> std::sync::MutexGuard<'_, BTreeSet<DeviceId>> {
+    /// Whose copies earlier calls skipped.
+    fn skipped(&self) -> std::sync::MutexGuard<'_, BTreeSet<Source>> {
         self.skipped.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -209,26 +213,28 @@ pub(crate) async fn take<T: Transport>(mut taking: Taking<T>) -> Result<FirstCop
     if taking.due.is_empty() {
         return Err(FirstCopyRefused::NoneOffered.into());
     }
-    // Devices whose copies an earlier call skipped go last; then newest
-    // first, for the freshest start; a tie goes by device, so the order is
-    // the same each time. Once every device offering a copy has been
+    // Those whose copies an earlier call skipped go last; then the account's
+    // own devices first, as another account picks its own sequences; then
+    // newest first, for the freshest start; a tie goes by device, so the
+    // order is the same each time. Once everyone offering a copy has been
     // skipped, a new pass starts, so none is left untried for good (a copy
     // refused when the password was mistyped is reached again).
     let skipped_before = {
         let mut skipped = taking.claimed.skipped();
         let due = &taking.due;
-        skipped.retain(|device| due.iter().any(|d| d.device == *device));
-        if due.iter().all(|d| skipped.contains(&d.device)) {
+        skipped.retain(|source| due.iter().any(|d| d.source == *source));
+        if due.iter().all(|d| skipped.contains(&d.source)) {
             skipped.clear();
         }
         skipped.clone()
     };
-    taking.due.sort_by(|a, b| {
-        skipped_before
-            .contains(&a.device)
-            .cmp(&skipped_before.contains(&b.device))
-            .then_with(|| b.sequence.cmp(&a.sequence))
-            .then_with(|| a.device.cmp(&b.device))
+    taking.due.sort_by_key(|due| {
+        (
+            skipped_before.contains(&due.source),
+            matches!(due.source, Source::Account(_)),
+            Reverse(due.sequence),
+            due.device,
+        )
     });
     let mut skipped = CopiesSkipped::default();
     for (tried, due) in taking.due.iter().enumerate() {
@@ -240,11 +246,11 @@ pub(crate) async fn take<T: Transport>(mut taking: Taking<T>) -> Result<FirstCop
         match try_copy(&taking, due).await? {
             Tried::Opens(copy) => {
                 // Should keeping it fail, its device comes first again.
-                taking.claimed.skipped().remove(&due.device);
+                taking.claimed.skipped().remove(&due.source);
                 return Ok(FirstCopy { copy, skipped });
             }
             Tried::Skipped(skip) => {
-                taking.claimed.skipped().insert(due.device);
+                taking.claimed.skipped().insert(due.source);
                 skipped.count(skip);
             }
         }

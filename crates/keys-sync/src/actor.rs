@@ -23,12 +23,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use keys_account::Roster;
 use keys_account::fleet::{
     CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
     FleetVault, HeadHash, Holding, LastCopy, SealedRecord, SwitchIntent, VaultId as FleetVaultId,
     moved_off,
 };
+use keys_account::{OtherAccounts, Roster, VaultReaders};
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 use tokio::sync::{mpsc, oneshot};
@@ -59,12 +59,12 @@ use crate::round::{
 };
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
-    self, FleetRecord, Loaded, MAX_ACCEPTED, MAX_PEERS, MAX_TOMBSTONES, MAX_VAULTS, PersistedState,
-    Proof, Tombstone, VaultRecord,
+    self, FleetRecord, Loaded, MAX_ACCEPTED, MAX_ACCEPTED_FROM_OTHERS, MAX_ACCEPTED_OWN, MAX_PEERS,
+    MAX_TOMBSTONES, MAX_VAULTS, PersistedState, Proof, Tombstone, VaultRecord,
 };
 use crate::status::{
-    MAX_KDF_CHANGES_PER_VAULT, MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem,
-    NodeStatus, PeerPresence, Phase, PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
+    MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerPresence, Phase,
+    PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
 };
 use crate::succession::{Asked, Followed, NewDocWritten, RemoveDeviceError};
 use crate::switch::{SwitchOffRefused, SwitchOn};
@@ -100,6 +100,12 @@ pub(crate) enum Input<T> {
         reply: Reply<()>,
     },
     SetRoster(Arc<Roster>),
+    /// The other accounts that write `vault`, and their devices.
+    #[cfg(feature = "testing")]
+    SetOtherAccounts {
+        vault: VaultId,
+        accounts: Arc<OtherAccounts>,
+    },
     SetAccount {
         account: Option<AccountConfig>,
         reply: Reply<()>,
@@ -557,11 +563,11 @@ impl Slot {
         }
     }
 
-    fn raise(&mut self, key: ProblemKey, problem: SyncProblem) {
+    /// Adds a problem in place of any other under its key.
+    fn raise(&mut self, key: ProblemKey, problem: SyncProblem, readers: Option<&VaultReaders>) {
         self.problems.retain(|(k, _)| *k != key);
         self.problems.push((key, problem));
-        let excess = self.problems.len().saturating_sub(MAX_PROBLEMS_PER_VAULT);
-        self.problems.drain(..excess);
+        cap_problems(&mut self.problems, readers);
     }
 
     fn clear(&mut self, key: ProblemKey) {
@@ -924,7 +930,11 @@ struct Actor<B: TransportBinder> {
     pending_source: Option<(u64, EventSource)>,
     new_source: Option<EventSource>,
     drop_source: bool,
+    /// The account's own devices.
     roster: Option<Arc<Roster>>,
+    /// The other accounts that write each vault, and their devices. A vault
+    /// not here is the account's alone. In memory only.
+    others: BTreeMap<VaultId, Arc<OtherAccounts>>,
     account: Option<AccountSlot>,
     /// Bumped whenever the account's status may have changed.
     account_version: u64,
@@ -991,6 +1001,7 @@ impl<B: TransportBinder> Actor<B> {
             new_source: None,
             drop_source: false,
             roster: None,
+            others: BTreeMap::new(),
             account: None,
             account_version: 0,
             node_waiters: Vec::new(),
@@ -1376,6 +1387,11 @@ impl<B: TransportBinder> Actor<B> {
         match input {
             Input::SetDesired { wanted, reply } => {
                 let _ = reply.send(self.set_desired(wanted));
+            }
+            #[cfg(feature = "testing")]
+            Input::SetOtherAccounts { vault, accounts } => {
+                self.others.insert(vault.clone(), accounts);
+                self.slot(&vault).dirty = true;
             }
             // With an account named, the roster is the fleet document's
             // alone.
@@ -1780,6 +1796,7 @@ impl<B: TransportBinder> Actor<B> {
                 .unwrap_or_default();
             self.account = None;
             self.roster = None;
+            self.others.clear();
             // A release was written to the account it leaves, and is heard
             // only by that account's devices.
             for (_, pending) in std::mem::take(&mut self.releases) {
@@ -3912,11 +3929,17 @@ impl<B: TransportBinder> Actor<B> {
         let Some((doc, due, in_flight)) =
             self.slots.get(&vault).and_then(|slot| match slot.phase {
                 SlotPhase::Running(doc) => {
-                    // Only copies from devices the roster still names: one
-                    // removed since the round can't be merged from.
-                    let roster = self.roster.as_deref();
+                    // Only copies from devices still read, as whose they
+                    // were: one removed since the round can't be merged
+                    // from, and another account's isn't an own one's.
+                    let readers = self.readers(&vault);
                     let due: Vec<_> = (slot.memo.due.iter())
-                        .filter(|d| crate::round::still_bound(roster, d.author, d.device))
+                        .filter(|d| {
+                            readers.as_ref().is_some_and(|readers| {
+                                readers.binds(&d.author.0, &d.device.0)
+                                    && d.source.answers_for(&d.device, readers)
+                            })
+                        })
                         .copied()
                         .collect();
                     Some((doc, due, &slot.first_copy))
@@ -4093,7 +4116,7 @@ impl<B: TransportBinder> Actor<B> {
             doc,
             transport,
             device,
-            roster: self.roster.clone(),
+            readers: self.readers(vault),
             engine,
             record,
             standing,
@@ -4207,6 +4230,7 @@ impl<B: TransportBinder> Actor<B> {
                     .map(|s| s.removals)
                     .unwrap_or_default();
                 self.state.vaults.remove(vault);
+                self.others.remove(vault);
                 self.state.tombstones.retain(|t| &t.vault != vault);
                 self.state_changed();
                 self.board.clear_vault(vault);
@@ -4252,20 +4276,25 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// Whose copies of `vault` are read, once the account's own devices are
+    /// known.
+    fn readers(&self, vault: &VaultId) -> Option<VaultReaders> {
+        let own = self.roster.clone()?;
+        let others = self.others.get(vault).cloned().unwrap_or_default();
+        Some(VaultReaders::new(own, others))
+    }
+
     /// Records what a round did to the document and to this device's
     /// standing in it: copies merged, the proof, the head it wrote.
     fn keep_round_effects(&mut self, vault: &VaultId, doc: DocId, report: &RoundReport) {
+        let readers = self.readers(vault);
         if let Some(record) = self.state.vaults.get_mut(vault)
             && record.doc == Some(doc)
         {
             let mut changed = false;
             for (device, sequence) in &report.accepted {
-                if !record.accepted.contains_key(device) && record.accepted.len() >= MAX_ACCEPTED {
-                    make_room(&mut record.accepted, self.roster.as_deref());
-                    changed = true;
-                    if record.accepted.len() >= MAX_ACCEPTED {
-                        continue;
-                    }
+                if !make_room(&mut record.accepted, device, readers.as_ref()) {
+                    continue;
                 }
                 let last = record.accepted.entry(*device).or_insert(0);
                 if *sequence > *last {
@@ -4277,13 +4306,9 @@ impl<B: TransportBinder> Actor<B> {
                 changed |= record.declined.remove(device).is_some();
             }
             for (device, cost) in &report.declined {
-                if !record.declined.contains_key(device) && record.declined.len() >= MAX_ACCEPTED {
-                    // Without room, the decline lasts only this run.
-                    make_room(&mut record.declined, self.roster.as_deref());
-                    changed = true;
-                    if record.declined.len() >= MAX_ACCEPTED {
-                        continue;
-                    }
+                if !make_room(&mut record.declined, device, readers.as_ref()) {
+                    // The decline lasts only this run.
+                    continue;
                 }
                 if record.declined.insert(*device, *cost) != Some(*cost) {
                     changed = true;
@@ -4329,6 +4354,7 @@ impl<B: TransportBinder> Actor<B> {
     fn round_done(&mut self, vault: &VaultId, doc: DocId, report: RoundReport) {
         let now_ms = self.now_ms();
         self.keep_round_effects(vault, doc, &report);
+        let readers = self.readers(vault);
         let lines = report.lines;
         let slot = self.slot(vault);
         slot.memo = report.memo;
@@ -4351,9 +4377,12 @@ impl<B: TransportBinder> Actor<B> {
         for key in report.cleared {
             slot.clear(key);
         }
-        let clean = report.raised.is_empty() && report.failed.is_none();
+        // Another account's device could keep a problem raised for good.
+        let clean = report.failed.is_none()
+            && (report.raised.iter())
+                .all(|(key, _)| others_device(key, readers.as_ref()).is_some());
         for (key, problem) in report.raised {
-            slot.raise(key, problem);
+            slot.raise(key, problem, readers.as_ref());
         }
         if let Some(at) = report.merged_at_ms {
             slot.last_merged_at_ms = Some(at);
@@ -4480,7 +4509,7 @@ impl<B: TransportBinder> Actor<B> {
         } else {
             MergeStatus::UpToDate
         };
-        let mut problems: Vec<SyncProblem> = slot.problems.iter().map(|(_, p)| p.clone()).collect();
+        let mut problems = slot.problems.clone();
         let now = Instant::now();
         let tunables = &self.config.tunables;
         for (node, peer) in &slot.peers {
@@ -4489,14 +4518,14 @@ impl<B: TransportBinder> Actor<B> {
                 && peer.failures >= tunables.rounds_failing_min_failures
                 && now.saturating_duration_since(since) >= tunables.rounds_failing_after
             {
-                problems.push(SyncProblem::RoundsFailing {
+                let failing = SyncProblem::RoundsFailing {
                     peer: *node,
                     since_ms,
-                });
+                };
+                problems.push((ProblemKey::RoundsFailing(*node), failing));
             }
         }
-        let excess = problems.len().saturating_sub(MAX_PROBLEMS_PER_VAULT);
-        problems.drain(..excess);
+        cap_problems(&mut problems, self.readers(vault).as_ref());
         VaultSyncStatus {
             phase,
             merge,
@@ -4506,13 +4535,15 @@ impl<B: TransportBinder> Actor<B> {
                 .kdf_pending
                 .values()
                 .map(|pending| pending.change.clone())
-                .take(MAX_KDF_CHANGES_PER_VAULT)
                 .collect(),
-            problems,
+            problems: problems.into_iter().map(|(_, problem)| problem).collect(),
             last_round_ok_at_ms: slot.last_round_ok_at_ms,
             last_merged_at_ms: slot.last_merged_at_ms,
             own_copy: record.and_then(|r| r.own_head.as_ref()).map(|own| own.copy),
             // Nothing is claimed while a merge waits for the engine's save.
+            // Only the account's own devices' copies: the client counts them
+            // to tell whether a device's copy can go, and another account's
+            // is no copy of this one's.
             merged_copies: slot.hold.is_none().then(|| {
                 slot.memo
                     .merged_copies
@@ -4653,19 +4684,191 @@ async fn bind<B: TransportBinder>(
     }
 }
 
-/// Makes room in a per-device record by dropping devices no longer in the
-/// account. With no roster, no device is known to have left, so nothing
-/// goes.
-fn make_room<V>(record: &mut BTreeMap<DeviceId, V>, roster: Option<&Roster>) {
-    let Some(roster) = roster else {
-        return;
+/// The device a problem is about, if it is another account's.
+fn others_device(key: &ProblemKey, readers: Option<&VaultReaders>) -> Option<DeviceId> {
+    match key {
+        ProblemKey::Owner(device) if readers.is_some_and(|r| !r.is_own(&device.0)) => Some(*device),
+        _ => None,
+    }
+}
+
+/// Drops problems past the cap: those of other accounts' devices before any
+/// of this account's, from whichever account has the most of them, and the
+/// oldest first. So however many devices an account lists, it hides nobody
+/// else's.
+fn cap_problems(problems: &mut Vec<(ProblemKey, SyncProblem)>, readers: Option<&VaultReaders>) {
+    while problems.len() > MAX_PROBLEMS_PER_VAULT {
+        let theirs: Vec<(usize, DeviceId)> = problems
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (key, _))| Some((i, others_device(key, readers)?)))
+            .collect();
+        // A device several accounts list counts with the one with fewest, so
+        // listing someone else's doesn't make its problem go sooner. One no
+        // account lists any more goes first.
+        let crowd = |device: &DeviceId| {
+            let listing = |roster: &Roster, device: &DeviceId| {
+                (roster.devices().iter()).any(|d| d.device_id() == device.0)
+            };
+            readers
+                .into_iter()
+                .flat_map(|readers| readers.others().iter())
+                .filter(|(_, roster)| listing(roster, device))
+                .map(|(_, roster)| theirs.iter().filter(|(_, d)| listing(roster, d)).count())
+                .min()
+                .unwrap_or(usize::MAX)
+        };
+        let goes = theirs
+            .iter()
+            .min_by_key(|(i, device)| (std::cmp::Reverse(crowd(device)), *i))
+            .map_or(0, |(i, _)| *i);
+        problems.remove(goes);
+    }
+}
+
+/// Whether a vault's per-device `record` has a place for `device`, dropping
+/// devices whose copies are no longer read if it is full. The account's own
+/// devices and other accounts' have places of their own, so neither takes
+/// the others'. Until the account's devices are known, none is known to
+/// have left, so nothing goes.
+fn make_room<V>(
+    record: &mut BTreeMap<DeviceId, V>,
+    device: &DeviceId,
+    readers: Option<&VaultReaders>,
+) -> bool {
+    if record.contains_key(device) {
+        return true;
+    }
+    let is_own = |device: &DeviceId| readers.is_none_or(|readers| readers.is_own(&device.0));
+    let has_place = |record: &BTreeMap<DeviceId, V>| {
+        let share = if is_own(device) {
+            MAX_ACCEPTED_OWN
+        } else {
+            MAX_ACCEPTED_FROM_OTHERS
+        };
+        let taken = record.keys().filter(|d| is_own(d) == is_own(device));
+        taken.count() < share && record.len() < MAX_ACCEPTED
     };
-    record.retain(|d, _| roster.devices().iter().any(|e| e.device_id() == d.0));
+    if has_place(record) {
+        return true;
+    }
+    if let Some(readers) = readers {
+        record.retain(|d, _| readers.names(&d.0));
+    }
+    has_place(record)
 }
 
 #[cfg(test)]
 mod tests {
+    use keys_account::enrolment::ENROLMENT_BYTES;
+    use keys_account::{DeviceEnrolment, EnrolmentRequest};
+    use keys_pairing::{AccountKeys, DeviceKeys};
+
     use super::*;
+
+    /// A new account listing `count` new devices, with their ids.
+    fn listing(count: usize) -> (keys_account::AccountIdentity, Roster, Vec<DeviceId>) {
+        let key = || DeviceKeys::generate().expect("rng").public_keys().signing;
+        let (account, _) = AccountKeys::generate().expect("rng");
+        let identity = account.public_keys().identity;
+        let enrolments: Vec<_> = (0..count)
+            .map(|_| {
+                let device = DeviceKeys::generate().expect("rng");
+                let request = EnrolmentRequest::sign(&device, key(), key());
+                DeviceEnrolment::sign(&account, &request).expect("enrols")
+            })
+            .collect();
+        let ids = enrolments.iter().map(|e| DeviceId(e.device_id())).collect();
+        let forms: Vec<_> = enrolments.iter().map(DeviceEnrolment::to_bytes).collect();
+        let roster = Roster::open(
+            &identity,
+            forms.iter().map(<[u8; ENROLMENT_BYTES]>::as_slice),
+        )
+        .expect("roster");
+        (identity, roster, ids)
+    }
+
+    #[test]
+    fn other_accounts_devices_leave_room_for_the_accounts_own() {
+        let (_, own, mine) = listing(1);
+        let (them, theirs, listed) = listing(2);
+        let mut others = OtherAccounts::default();
+        others.insert(them, theirs).expect("few enough");
+        let readers = VaultReaders::new(Arc::new(own), Arc::new(others));
+        let readers = Some(&readers);
+        // Their devices' places all taken, but for one, by ones they still
+        // list or did.
+        let mut record: BTreeMap<_, _> = (0..MAX_ACCEPTED_FROM_OTHERS - 1)
+            .map(|i| (DeviceId([u8::try_from(i).expect("fits"); 32]), 0u64))
+            .collect();
+        assert!(make_room(&mut record, &listed[0], readers));
+        record.insert(listed[0], 0);
+        assert!(make_room(&mut record, &mine[0], readers), "an own place");
+        assert_eq!(record.len(), MAX_ACCEPTED_FROM_OTHERS);
+
+        // One more of theirs drops the ones no longer listed, and only then.
+        assert!(make_room(&mut record, &listed[1], readers));
+        assert_eq!(record.keys().collect::<Vec<_>>(), [&listed[0]]);
+    }
+
+    #[test]
+    fn other_accounts_problems_hide_none_of_the_accounts_own() {
+        let (_, own, mine) = listing(1);
+        let readers = VaultReaders::new(Arc::new(own), Arc::default());
+        let failed = |owner: DeviceId| SyncProblem::MergeFailed {
+            owner,
+            reason: crate::status::MergeFailure::NotServed,
+        };
+        let mut slot = Slot::new();
+        slot.raise(ProblemKey::Owner(mine[0]), failed(mine[0]), Some(&readers));
+        for i in 0..=MAX_PROBLEMS_PER_VAULT {
+            let theirs = DeviceId([u8::try_from(i).expect("fits"); 32]);
+            slot.raise(ProblemKey::Owner(theirs), failed(theirs), Some(&readers));
+        }
+        assert_eq!(slot.problems.len(), MAX_PROBLEMS_PER_VAULT);
+        assert_eq!(slot.problems[0].1, failed(mine[0]));
+    }
+
+    #[test]
+    fn one_accounts_problems_hide_none_of_a_third_accounts() {
+        let (_, own, _) = listing(1);
+        let (hostile, theirs, many) = listing(MAX_PROBLEMS_PER_VAULT);
+        let (honest, few, one) = listing(1);
+        let mut others = OtherAccounts::default();
+        others.insert(hostile, theirs).expect("few enough");
+        others.insert(honest, few).expect("few enough");
+        let readers = VaultReaders::new(Arc::new(own), Arc::new(others));
+        let refused = |owner: DeviceId| SyncProblem::MergeFailed {
+            owner,
+            reason: crate::status::MergeFailure::NotServed,
+        };
+        let mut slot = Slot::new();
+        for device in one.iter().chain(&many).chain(&many) {
+            slot.raise(ProblemKey::Owner(*device), refused(*device), Some(&readers));
+        }
+        assert_eq!(slot.problems.len(), MAX_PROBLEMS_PER_VAULT);
+        assert_eq!(slot.problems[0].1, refused(one[0]));
+    }
+
+    #[test]
+    fn a_full_own_share_leaves_other_accounts_theirs() {
+        let (_, own, mine) = listing(MAX_ACCEPTED_OWN + 1);
+        let (them, theirs, listed) = listing(1);
+        let mut others = OtherAccounts::default();
+        others.insert(them, theirs).expect("few enough");
+        let readers = VaultReaders::new(Arc::new(own), Arc::new(others));
+        let mut record: BTreeMap<_, _> = mine[..MAX_ACCEPTED_OWN]
+            .iter()
+            .map(|d| (*d, 0u64))
+            .collect();
+        assert!(!make_room(
+            &mut record,
+            &mine[MAX_ACCEPTED_OWN],
+            Some(&readers)
+        ));
+        assert!(make_room(&mut record, &listed[0], Some(&readers)));
+        assert_eq!(record.len(), MAX_ACCEPTED_OWN, "nobody lost a place");
+    }
 
     #[test]
     fn the_persister_writes_only_the_newest_snapshot() {
