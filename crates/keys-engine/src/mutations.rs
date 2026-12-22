@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use std::collections::HashMap;
 
+use keepass_core::error::SaveTooLarge;
+use keepass_core::format::Version;
 use keepass_core::model::CustomDataItem;
 use keepass_core::protector::{FieldProtector, SessionKey, open_with_key, seal_with_key};
 use keepass_core::xml::MAX_GROUP_DEPTH;
@@ -163,7 +165,29 @@ fn gc_orphan_tags(tx: &Transaction<'_>) -> Result<(), EngineError> {
 /// Runs at save time ([`crate::save::save`]), transactionally, so the
 /// collected set can never desync from the state being serialised.
 pub(crate) fn gc_attachment_blobs(conn: &mut Connection) -> Result<u64, EngineError> {
-    /// The one slice of `snapshot_json` the GC needs; serde ignores the
+    let tx = conn.transaction()?;
+    collect_file_attachments(&tx)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO attachment_roots \
+             SELECT blob_sha256 FROM conflict_entry_blob_ref",
+        [],
+    )?;
+
+    let removed = tx.execute(
+        "DELETE FROM attachment_blob \
+         WHERE sha256 NOT IN (SELECT sha FROM attachment_roots)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(removed as u64)
+}
+
+/// Fill the temporary table `attachment_roots` with the SHA-256 of every
+/// attachment a save writes to the vault file: those a live entry or a
+/// history version refers to. A parked conflict's bytes aren't among them,
+/// as they stay in the mirror.
+fn collect_file_attachments(conn: &Connection) -> Result<(), EngineError> {
+    /// The one slice of `snapshot_json` needed here; serde ignores the
     /// snapshot's other fields.
     #[derive(Deserialize)]
     struct SnapshotAttachmentsOnly {
@@ -171,48 +195,132 @@ pub(crate) fn gc_attachment_blobs(conn: &mut Connection) -> Result<u64, EngineEr
         attachments: Vec<HistoryAttachmentIo>,
     }
 
-    let tx = conn.transaction()?;
-    tx.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS gc_attachment_roots (sha BLOB PRIMARY KEY); \
-         DELETE FROM gc_attachment_roots;",
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS attachment_roots (sha BLOB PRIMARY KEY); \
+         DELETE FROM attachment_roots; \
+         INSERT OR IGNORE INTO attachment_roots SELECT blob_sha256 FROM entry_attachment;",
     )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO gc_attachment_roots \
-             SELECT blob_sha256 FROM entry_attachment",
-        [],
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO gc_attachment_roots \
-             SELECT blob_sha256 FROM conflict_entry_blob_ref",
-        [],
-    )?;
-
-    // History roots. Only the attachment list is needed; serde ignores
-    // the snapshot's other fields.
-    {
-        let mut read = tx.prepare("SELECT snapshot_json FROM entry_history")?;
-        let mut write =
-            tx.prepare("INSERT OR IGNORE INTO gc_attachment_roots (sha) VALUES (?1)")?;
-        let rows = read.query_map([], |r| r.get::<_, String>(0))?;
-        for json in rows {
-            let Ok(snap) = serde_json::from_str::<SnapshotAttachmentsOnly>(&json?) else {
-                continue;
-            };
-            for att in snap.attachments {
-                if let Some(sha) = hex_decode32(&att.sha256_hex) {
-                    write.execute(params![sha.as_slice()])?;
-                }
+    let mut read = conn.prepare("SELECT snapshot_json FROM entry_history")?;
+    let mut write = conn.prepare("INSERT OR IGNORE INTO attachment_roots (sha) VALUES (?1)")?;
+    let rows = read.query_map([], |r| r.get::<_, String>(0))?;
+    for json in rows {
+        let Ok(snap) = serde_json::from_str::<SnapshotAttachmentsOnly>(&json?) else {
+            continue;
+        };
+        for att in snap.attachments {
+            if let Some(sha) = hex_decode32(&att.sha256_hex) {
+                write.execute(params![sha.as_slice()])?;
             }
         }
     }
+    Ok(())
+}
 
-    let removed = tx.execute(
-        "DELETE FROM attachment_blob \
-         WHERE sha256 NOT IN (SELECT sha FROM gc_attachment_roots)",
-        [],
-    )?;
-    tx.commit()?;
-    Ok(removed as u64)
+/// The room an attachment of `len` bytes takes in a vault file: its own size
+/// in KDBX4, a third more in KDBX3, which holds it as base64.
+fn room_in_file(len: usize, version: Version) -> usize {
+    /// Base64 writes each group of 3 bytes, the last one padded, as 4.
+    const BASE64_GROUP: (usize, usize) = (3, 4);
+    if version == Version::V3 {
+        len.div_ceil(BASE64_GROUP.0).saturating_mul(BASE64_GROUP.1)
+    } else {
+        len
+    }
+}
+
+/// The room every row of the attachment pool takes in a vault file, which is
+/// the most the file could hold: the pool also keeps rows no save writes.
+fn room_for_pool(conn: &Connection, version: Version) -> Result<usize, EngineError> {
+    sum_room(conn, "SELECT length(bytes) FROM attachment_blob", version)
+}
+
+/// The room the attachments a save writes take in a vault file, each distinct
+/// one once however many entries and history versions refer to it. Slower
+/// than [`room_for_pool`], as it reads every history version. Leaves
+/// `attachment_roots` holding what [`collect_file_attachments`] put there.
+fn room_for_file_attachments(conn: &Connection, version: Version) -> Result<usize, EngineError> {
+    collect_file_attachments(conn)?;
+    sum_room(
+        conn,
+        "SELECT length(bytes) FROM attachment_blob \
+         WHERE sha256 IN (SELECT sha FROM attachment_roots)",
+        version,
+    )
+}
+
+/// Add up [`room_in_file`] over the lengths `lengths_sql` selects. They are
+/// `length(bytes)`, not `size`: `SQLite` reads a blob's length from the row's
+/// header, but has to read through the blob to reach the column after it.
+fn sum_room(conn: &Connection, lengths_sql: &str, version: Version) -> Result<usize, EngineError> {
+    let mut lengths = conn.prepare(lengths_sql)?;
+    let mut total = 0_usize;
+    for len in lengths.query_map([], |r| r.get::<_, i64>(0))? {
+        let len = usize::try_from(len?).unwrap_or(usize::MAX);
+        total = total.saturating_add(room_in_file(len, version));
+    }
+    Ok(total)
+}
+
+/// Refuse ([`EngineError::VaultTooLarge`]) if the attachments a save would
+/// write to a `version` file come to more than `limit` by themselves.
+pub(crate) fn ensure_attachments_fit(
+    conn: &Connection,
+    version: Version,
+    limit: usize,
+) -> Result<(), EngineError> {
+    if room_for_pool(conn, version)? <= limit {
+        return Ok(());
+    }
+    let size = room_for_file_attachments(conn, version)?;
+    if size > limit {
+        return Err(SaveTooLarge::Payload { size, limit }.into());
+    }
+    Ok(())
+}
+
+/// Room kept for everything in a vault file but its attachments when one is
+/// added: the entries, their history and the framing. 5,000 entries come to
+/// about 4 MB. A vault that needs more than this is still held to the limit
+/// when it's saved.
+const XML_ALLOWANCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Refuse ([`EngineError::VaultTooLarge`]) if adding the attachments `adding`
+/// would leave the vault more than its file can hold: `limit` bytes, less
+/// [`XML_ALLOWANCE_BYTES`], which the size in the error includes.
+///
+/// Attachments the file holds already take no more room, so they are never
+/// refused, even in a vault over the limit. One that `adding` is to replace
+/// still counts, because the version before the change keeps it.
+pub(crate) fn ensure_room_for(
+    conn: &Connection,
+    adding: &[&[u8]],
+    limit: usize,
+) -> Result<(), EngineError> {
+    let version = crate::meta::read_kdbx_version(conn)?;
+    let most_added = adding.iter().fold(0_usize, |sum, bytes| {
+        sum.saturating_add(room_in_file(bytes.len(), version))
+    });
+    let with_allowance = |held: usize, added: usize| {
+        held.saturating_add(added)
+            .saturating_add(XML_ALLOWANCE_BYTES)
+    };
+    if with_allowance(room_for_pool(conn, version)?, most_added) <= limit {
+        return Ok(());
+    }
+
+    let held = room_for_file_attachments(conn, version)?;
+    let mut newly = conn.prepare("INSERT OR IGNORE INTO attachment_roots (sha) VALUES (?1)")?;
+    let mut added = 0_usize;
+    for bytes in adding {
+        if newly.execute(params![Sha256::digest(bytes).as_slice()])? > 0 {
+            added = added.saturating_add(room_in_file(bytes.len(), version));
+        }
+    }
+    let size = with_allowance(held, added);
+    if added > 0 && size > limit {
+        return Err(SaveTooLarge::Payload { size, limit }.into());
+    }
+    Ok(())
 }
 
 /// Decode a 64-char lowercase/uppercase hex string into 32 bytes.
@@ -1751,41 +1859,6 @@ pub(crate) fn set_tags(
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value)]
-pub(crate) fn attach_file(
-    conn: &mut Connection,
-    uuid: Uuid,
-    name: &str,
-    bytes: Vec<u8>,
-    now: i64,
-) -> Result<(), EngineError> {
-    let uuid_str = uuid.to_string();
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let sha = hasher.finalize();
-    let sha_bytes: &[u8] = sha.as_slice();
-    let size_i64 = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-
-    let tx = conn.transaction()?;
-    if !entry_exists(&tx, &uuid_str)? {
-        return Err(EngineError::NotFound { entity: "entry" });
-    }
-    push_history_snapshot(&tx, uuid)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO attachment_blob (sha256, bytes, size) VALUES (?1, ?2, ?3)",
-        params![sha_bytes, bytes, size_i64],
-    )?;
-    tx.execute(
-        "INSERT INTO entry_attachment (entry_uuid, attachment_name, blob_sha256) \
-         VALUES (?1, ?2, ?3) \
-         ON CONFLICT(entry_uuid, attachment_name) DO UPDATE SET blob_sha256 = excluded.blob_sha256",
-        params![uuid_str, name, sha_bytes],
-    )?;
-    bump_modified(&tx, &uuid_str, now)?;
-    tx.commit()?;
-    Ok(())
-}
-
 /// Delete the history snapshots at `indices` (ascending) from an entry and
 /// store `tombstones`, the custom data that records the deletion, in one
 /// transaction: neither may be kept without the other.
@@ -2354,18 +2427,23 @@ fn build_live_snapshot(
 /// name. History snapshots before the change, like every entry
 /// mutation. Blob GC stays a separate concern, mirroring
 /// [`remove_attachment`].
+///
+/// Refused, with nothing written, if the vault's attachments would then be
+/// too much for a file that holds `limit` bytes; see [`ensure_room_for`].
 pub(crate) fn set_attachment(
     conn: &mut Connection,
     uuid: Uuid,
     name: &str,
     bytes: &[u8],
     now: i64,
+    limit: usize,
 ) -> Result<(), EngineError> {
     let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
     if !entry_exists(&tx, &uuid_str)? {
         return Err(EngineError::NotFound { entity: "entry" });
     }
+    ensure_room_for(&tx, &[bytes], limit)?;
     push_history_snapshot(&tx, uuid)?;
 
     let mut hasher = Sha256::new();
@@ -3574,5 +3652,194 @@ mod tests {
             )
             .unwrap();
         assert_eq!(protected, 0);
+    }
+
+    /// A limit that leaves `room` bytes for attachments once the allowance
+    /// for everything else is taken off.
+    fn limit_with_room(room: usize) -> usize {
+        XML_ALLOWANCE_BYTES + room
+    }
+
+    /// Attach `bytes` to `entry` under `name` in a file with `room` bytes for
+    /// attachments.
+    fn attach(
+        conn: &mut Connection,
+        entry: &str,
+        name: &str,
+        bytes: &[u8],
+        room: usize,
+    ) -> Result<(), EngineError> {
+        let uuid = Uuid::parse_str(entry).expect("valid uuid");
+        set_attachment(conn, uuid, name, bytes, 1, limit_with_room(room))
+    }
+
+    /// Assert `result` is the refusal of a vault whose attachments come to
+    /// `held` bytes, in a file with `room` for them.
+    fn assert_refused(result: Result<(), EngineError>, held: usize, room: usize) {
+        match result {
+            Err(EngineError::VaultTooLarge(too_large)) => assert_eq!(
+                too_large,
+                SaveTooLarge::Payload {
+                    size: limit_with_room(held),
+                    limit: limit_with_room(room),
+                }
+            ),
+            other => panic!("expected VaultTooLarge, got {other:?}"),
+        }
+    }
+
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_attachment_is_refused_once_the_file_has_no_room_for_it() {
+        const ROOM: usize = 10;
+        let (mut conn, entry) = bare_db_with_entry();
+        attach(&mut conn, &entry, "a", b"1234", ROOM).expect("fits");
+        attach(&mut conn, &entry, "b", b"1234", ROOM).expect("the same bytes take no more room");
+        attach(&mut conn, &entry, "a", b"567890", ROOM).expect("fills the file exactly");
+
+        let before = ["attachment_blob", "entry_attachment", "entry_history"]
+            .map(|table| count(&conn, table));
+        assert_refused(attach(&mut conn, &entry, "c", b"x", ROOM), 11, ROOM);
+        let after = ["attachment_blob", "entry_attachment", "entry_history"]
+            .map(|table| count(&conn, table));
+        assert_eq!(after, before, "a refused attachment writes nothing");
+
+        // Off the entry, but the versions before still hold both.
+        let uuid = Uuid::parse_str(&entry).unwrap();
+        remove_attachment(&mut conn, uuid, "a", 2).expect("remove");
+        remove_attachment(&mut conn, uuid, "b", 3).expect("remove");
+        assert_refused(attach(&mut conn, &entry, "c", b"x", ROOM), 11, ROOM);
+
+        // With those versions gone no save writes the bytes, though the pool
+        // keeps them until the next one.
+        conn.execute("DELETE FROM entry_history", []).unwrap();
+        assert_eq!(count(&conn, "attachment_blob"), 2);
+        attach(&mut conn, &entry, "c", b"x", ROOM).expect("there is room again");
+    }
+
+    #[test]
+    fn bytes_the_file_holds_already_are_never_refused() {
+        let (mut conn, entry) = bare_db_with_entry();
+        attach(&mut conn, &entry, "a", b"1234", 4).expect("fits");
+        // As after a merge, the vault is now over the limit.
+        attach(&mut conn, &entry, "b", b"1234", 3).expect("takes no more room");
+        assert_refused(attach(&mut conn, &entry, "c", b"5", 3), 5, 3);
+        ensure_room_for(&conn, &[], limit_with_room(3)).expect("adding nothing");
+    }
+
+    #[test]
+    fn a_parked_conflicts_bytes_take_no_room_until_attached() {
+        let (mut conn, entry) = bare_db_with_entry();
+        conn.execute(
+            "INSERT INTO attachment_blob (sha256, bytes, size) VALUES (?1, ?2, 4)",
+            params![Sha256::digest(b"1234").as_slice(), b"1234"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conflict_entry (owner, entry_uuid, entry_json) VALUES ('peer', ?1, '{}')",
+            params![entry],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conflict_entry_blob_ref (owner, entry_uuid, blob_sha256) \
+             VALUES ('peer', ?1, ?2)",
+            params![entry, Sha256::digest(b"1234").as_slice()],
+        )
+        .unwrap();
+        ensure_attachments_fit(&conn, Version::V4, 0).expect("the file holds none of it");
+        assert_refused(attach(&mut conn, &entry, "a", b"1234", 3), 4, 3);
+        attach(&mut conn, &entry, "a", b"1234", 4).expect("fits");
+    }
+
+    #[test]
+    fn a_kdbx3_file_has_room_for_a_third_less() {
+        assert_eq!(room_in_file(0, Version::V3), 0);
+        assert_eq!(room_in_file(1, Version::V3), 4);
+        assert_eq!(room_in_file(3, Version::V3), 4);
+        assert_eq!(room_in_file(4, Version::V3), 8);
+        assert_eq!(room_in_file(4, Version::V4), 4);
+
+        let (mut conn, entry) = bare_db_with_entry();
+        conn.execute(
+            "INSERT INTO setting (key, value) VALUES (?1, ?2)",
+            params![
+                crate::meta::KEY_KDBX_TRANSFORM_ROUNDS,
+                60_000_i64.to_le_bytes().as_slice()
+            ],
+        )
+        .unwrap();
+        assert_refused(attach(&mut conn, &entry, "a", b"123", 3), 4, 3);
+        attach(&mut conn, &entry, "a", b"123", 4).expect("fits");
+    }
+
+    #[test]
+    fn a_save_is_refused_only_past_the_limit() {
+        let (mut conn, entry) = bare_db_with_entry();
+        attach(&mut conn, &entry, "a", b"1234", 4).expect("fits");
+        ensure_attachments_fit(&conn, Version::V4, 4).expect("at the limit");
+        for (version, size, limit) in [(Version::V4, 4, 3), (Version::V3, 8, 7)] {
+            let refused = ensure_attachments_fit(&conn, version, limit);
+            assert!(
+                matches!(
+                    refused,
+                    Err(EngineError::VaultTooLarge(e)) if e == SaveTooLarge::Payload { size, limit }
+                ),
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_whose_attachments_dont_all_fit_is_not_imported() {
+        const ROOM: usize = 10;
+        let (mut conn, _) = bare_db_with_entry();
+        let root: String = conn
+            .query_row("SELECT uuid FROM \"group\"", [], |r| r.get(0))
+            .unwrap();
+        let root = Uuid::parse_str(&root).unwrap();
+        let import = |conn: &mut Connection, second: &[u8]| {
+            let attachment = |name: &str, bytes: &[u8]| crate::portable::PortableAttachment {
+                name: name.to_owned(),
+                bytes: bytes.to_vec(),
+                mime: None,
+            };
+            let entry = crate::portable::PortableEntry {
+                title: "t".into(),
+                username: String::new(),
+                url: String::new(),
+                notes: String::new(),
+                icon: IconRef::Builtin(0),
+                tags: Vec::new(),
+                created_at: None,
+                modified_at: None,
+                accessed_at: None,
+                last_used_at: None,
+                expires_at: None,
+                custom_fields: Vec::new(),
+                password: SecretString::from("p"),
+                protected_fields: Vec::new(),
+                attachments: vec![attachment("a", b"123456"), attachment("b", second)],
+                custom_icon_png: None,
+            };
+            crate::portable::import_entry(
+                conn,
+                &[0; 32],
+                &FixedProtector([7; 32]),
+                root,
+                entry,
+                1,
+                Uuid::new_v4(),
+                limit_with_room(ROOM),
+            )
+            .map(|_| ())
+        };
+        assert_refused(import(&mut conn, b"abcde"), 11, ROOM);
+        assert_eq!(count(&conn, "entry"), 1, "nothing of the entry arrived");
+        import(&mut conn, b"abcd").expect("fits exactly");
+        assert_eq!(count(&conn, "entry_attachment"), 2);
     }
 }

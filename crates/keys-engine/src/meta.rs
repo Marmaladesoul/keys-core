@@ -28,7 +28,7 @@
 
 use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
-use keepass_core::format::{OuterHeader, VersionFields};
+use keepass_core::format::{OuterHeader, Version, VersionFields};
 use keepass_core::model::{
     CustomDataItem, CustomIcon, DeletedObject, MemoryProtection, Meta, UnknownElement,
 };
@@ -434,6 +434,16 @@ pub(crate) fn write_kdbx_outer_header_facts(
     };
     conn.execute("DELETE FROM setting WHERE key = ?1", params![stale_key])?;
     Ok(())
+}
+
+/// Which KDBX version the vault's own file is, by the KDF row its header left
+/// ([`write_kdbx_outer_header_facts`]). A mirror that records neither has no
+/// file yet, and a new file is KDBX4.
+pub(crate) fn read_kdbx_version(conn: &Connection) -> Result<Version, EngineError> {
+    Ok(match get_i64(conn, KEY_KDBX_TRANSFORM_ROUNDS)? {
+        Some(_) => Version::V3,
+        None => Version::V4,
+    })
 }
 
 /// Bring the outer-header fact rows in line with `header` — the vault's

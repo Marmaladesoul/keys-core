@@ -5,6 +5,7 @@
 //! [`ChangeEvent`] so observers see events only for successful
 //! mutations.
 
+use keepass_core::crypto::compression::DEFAULT_LIMIT_BYTES;
 use secrecy::SecretString;
 use uuid::Uuid;
 
@@ -133,6 +134,8 @@ impl Engine {
     ///   `target_group_uuid` doesn't match a group row in the target.
     /// - [`EngineError::NotFound`] (`entity = "custom_icon"`) if the
     ///   carrier promised a custom icon but didn't supply its bytes.
+    /// - [`EngineError::VaultTooLarge`] if its attachments don't fit;
+    ///   nothing is written.
     /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`] on wrap
     ///   failure.
     /// - [`EngineError::Sqlite`] on insert failure.
@@ -151,6 +154,7 @@ impl Engine {
             portable,
             now,
             entry_uuid,
+            DEFAULT_LIMIT_BYTES,
         )?;
         self.emit(ChangeEvent::EntriesAdded(vec![new_uuid]));
         if icon_inserted {
@@ -471,25 +475,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Attach a file. Bytes are SHA-256 hashed and stored
-    /// content-addressed in `attachment_blob`; the link row in
-    /// `entry_attachment` upserts on `(entry_uuid, attachment_name)`.
+    /// Attach a file: [`Self::set_attachment`], taking the bytes.
     ///
     /// # Errors
     ///
-    /// - [`EngineError::NotFound`] (`entity = "entry"`).
-    /// - [`EngineError::Sqlite`].
+    /// As [`Self::set_attachment`].
+    #[allow(clippy::needless_pass_by_value)]
     pub fn attach_file(
         &mut self,
         uuid: Uuid,
         name: &str,
         bytes: Vec<u8>,
     ) -> Result<(), EngineError> {
-        let now = self.now_ms();
-        mutations::attach_file(&mut self.conn, uuid, name, bytes, now)?;
-        crate::reconcile::reconcile_conflict_rows(self, uuid)?;
-        self.emit(ChangeEvent::AttachmentsChanged(vec![uuid]));
-        Ok(())
+        self.set_attachment(uuid, name, &bytes)
     }
 
     /// Add or replace an attachment by name. The blob lands in the
@@ -500,6 +498,9 @@ impl Engine {
     /// # Errors
     ///
     /// - [`EngineError::NotFound`] (`entity = "entry"`).
+    /// - [`EngineError::VaultTooLarge`] if the vault's attachments, those
+    ///   only old versions hold included, would be more than a vault file
+    ///   can hold. Nothing is written.
     /// - [`EngineError::Sqlite`].
     pub fn set_attachment(
         &mut self,
@@ -508,7 +509,7 @@ impl Engine {
         bytes: &[u8],
     ) -> Result<(), EngineError> {
         let now = self.now_ms();
-        mutations::set_attachment(&mut self.conn, uuid, name, bytes, now)?;
+        mutations::set_attachment(&mut self.conn, uuid, name, bytes, now, DEFAULT_LIMIT_BYTES)?;
         crate::reconcile::reconcile_conflict_rows(self, uuid)?;
         self.emit(ChangeEvent::AttachmentsChanged(vec![uuid]));
         Ok(())

@@ -976,8 +976,12 @@ enum Command {
         /// same name).
         name: String,
         /// Attachment content as a literal string (test data).
+        #[arg(long, required_unless_present = "file", conflicts_with = "file")]
+        text: Option<String>,
+        /// Read the content from this file instead, for one too large for a
+        /// command line.
         #[arg(long)]
-        text: String,
+        file: Option<PathBuf>,
     },
     /// Print an attachment's bytes to stdout (raw — pipe or compare;
     /// test data only, like everything keyhole touches).
@@ -2739,10 +2743,18 @@ async fn main() -> Result<()> {
             uuid,
             name,
             text,
+            file,
         } => {
+            let bytes = match (text, file) {
+                (Some(text), None) => text.into_bytes(),
+                (None, Some(file)) => {
+                    std::fs::read(&file).with_context(|| format!("read {}", file.display()))?
+                }
+                _ => unreachable!("clap requires exactly one of --text and --file"),
+            };
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.set_attachment(&uuid, &name, text.into_bytes())?;
+            session.set_attachment(&uuid, &name, bytes)?;
             session.finish().await?;
         }
         Command::CatAttachment { vault, uuid, name } => {
