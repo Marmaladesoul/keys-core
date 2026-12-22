@@ -12,7 +12,7 @@ use crate::error::EngineError;
 use crate::events::{ChangeEvent, EntryDeletionInfo, EntryMove, GroupDeletionInfo, GroupMove};
 use crate::history_version::HistoryVersionId;
 use crate::model::{
-    EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
+    EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
     GroupRestorePlacement, GroupUpdate, HistoricEntry, NewEntryFields, NewGroupFields,
 };
 use crate::mutations::{self, RecycleEntryOutcome};
@@ -222,6 +222,8 @@ impl Engine {
     /// - [`EngineError::ReservedFieldName`] if a custom field takes a
     ///   standard field's name or one a KDBX file can't hold; nothing is
     ///   written.
+    /// - [`EngineError::EntryChangedSinceRead`] if the entry's revision is
+    ///   no longer `save.base_revision`; nothing is written.
     /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
     /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`] on wrap
     ///   failure.
@@ -241,6 +243,22 @@ impl Engine {
             self.emit(ChangeEvent::EntriesUpdated(vec![uuid]));
         }
         Ok(())
+    }
+
+    /// The entry's current [`EntryRevision`]: read it with the state an
+    /// editor shows, and pass it as that save's `base_revision`.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
+    /// - [`EngineError::SessionKey`] / [`EngineError::Sqlite`] on failure.
+    pub fn entry_revision(&mut self, uuid: Uuid) -> Result<EntryRevision, EngineError> {
+        mutations::entry_revision(
+            &mut self.conn,
+            &self.fingerprint_key,
+            &*self.field_protector,
+            uuid,
+        )
     }
 
     /// Soft-delete an entry: set `is_recycled = 1` and move to the

@@ -23,11 +23,34 @@ use keepass_core::model::Clock;
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::uuid_source::RandomUuids;
 use keys_engine::{
-    ChangeEvent, DataChangeObserver, DbKey, Engine, EntrySave, IconRef, KeyProvider,
-    KeyProviderError, NewCustomField, NewEntryFields, StrengthBucket,
+    ChangeEvent, DataChangeObserver, DbKey, Engine, EngineError, EntryRevision, EntrySave,
+    EntryUpdate, IconRef, KeyProvider, KeyProviderError, NewCustomField, NewEntryFields,
+    StrengthBucket,
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
+
+/// Saves `save` from the entry's current revision: a caller that has just
+/// read the entry, which is what these tests mean by a save.
+trait SaveFromCurrent {
+    fn save_from_current(&mut self, uuid: Uuid, save: EntrySave) -> Result<(), EngineError>;
+}
+
+impl SaveFromCurrent for Engine {
+    fn save_from_current(&mut self, uuid: Uuid, save: EntrySave) -> Result<(), EngineError> {
+        let base_revision = self.entry_revision(uuid)?;
+        self.save_entry(
+            uuid,
+            EntrySave {
+                base_revision,
+                ..save
+            },
+        )
+    }
+}
+
+/// A revision no entry has: replaced by [`SaveFromCurrent`].
+const UNREAD: EntryRevision = EntryRevision([0; 32]);
 
 // ─────────────────────── infrastructure ───────────────────────
 
@@ -142,6 +165,7 @@ fn save_keeping_five_fields(icon: IconRef) -> EntrySave {
             .map(|i| plain(&format!("field-{i}"), &format!("value-{i}")))
             .collect(),
         tags: Vec::new(),
+        base_revision: UNREAD,
     }
 }
 
@@ -162,7 +186,7 @@ fn save_with_many_custom_fields_archives_exactly_one_history_record() {
     assert_eq!(before.custom_fields.len(), 5);
 
     engine
-        .save_entry(entry, save_keeping_five_fields(IconRef::Builtin(12)))
+        .save_from_current(entry, save_keeping_five_fields(IconRef::Builtin(12)))
         .expect("save");
 
     let after = engine.entry(entry).expect("entry").expect("some");
@@ -201,8 +225,9 @@ fn single_field_change_archives_one_correct_pre_state() {
         expires_at: None,
         custom_fields: vec![plain("field-0", "value-0")],
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, save).expect("save");
+    engine.save_from_current(entry, save).expect("save");
 
     let history = engine.history(entry).expect("history");
     assert_eq!(history.len(), 1, "exactly one snapshot");
@@ -237,8 +262,9 @@ fn save_lands_protected_and_non_protected_fields_and_password() {
             protected("Token", "secret-token"),
         ],
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, save).expect("save");
+    engine.save_from_current(entry, save).expect("save");
 
     let full = engine.entry(entry).expect("entry").expect("some");
     assert_eq!(full.custom_fields.len(), 2);
@@ -308,8 +334,9 @@ fn save_removes_custom_fields_absent_from_the_set() {
         expires_at: None,
         custom_fields: vec![plain("field-1", "kept")],
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, save).expect("save");
+    engine.save_from_current(entry, save).expect("save");
 
     let full = engine.entry(entry).expect("entry").expect("some");
     assert_eq!(full.custom_fields.len(), 1, "two fields were removed");
@@ -359,8 +386,11 @@ fn save_recomputes_has_totp() {
         expires_at: None,
         custom_fields: vec![protected("TOTP Seed", "JBSWY3DPEHPK3PXP")],
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, with_totp).expect("save totp");
+    engine
+        .save_from_current(entry, with_totp)
+        .expect("save totp");
     assert!(
         engine
             .list_entries(Some(root), keys_engine::Pagination::all())
@@ -383,8 +413,11 @@ fn save_recomputes_has_totp() {
         expires_at: None,
         custom_fields: Vec::new(),
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, no_totp).expect("save no totp");
+    engine
+        .save_from_current(entry, no_totp)
+        .expect("save no totp");
     assert!(
         !engine
             .list_entries(Some(root), keys_engine::Pagination::all())
@@ -414,8 +447,11 @@ fn save_recomputes_password_strength() {
         expires_at: None,
         custom_fields: Vec::new(),
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, strong).expect("save strong");
+    engine
+        .save_from_current(entry, strong)
+        .expect("save strong");
     let full = engine.entry(entry).expect("entry").expect("some");
     assert!(
         matches!(
@@ -446,8 +482,9 @@ fn save_applies_tags_with_set_semantics() {
         custom_fields: Vec::new(),
         // Duplicates + whitespace exercise the engine's trim + dedup.
         tags: vec!["work".into(), "  personal ".into(), "work".into()],
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, save).expect("save");
+    engine.save_from_current(entry, save).expect("save");
 
     let mut tags = engine.entry(entry).expect("entry").expect("some").tags;
     tags.sort();
@@ -475,8 +512,9 @@ fn save_applies_custom_icon() {
         expires_at: None,
         custom_fields: Vec::new(),
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, save).expect("save");
+    engine.save_from_current(entry, save).expect("save");
 
     let full = engine.entry(entry).expect("entry").expect("some");
     assert!(
@@ -536,17 +574,20 @@ fn resaving_identical_state_is_a_no_op() {
             protected("PIN", "2468"),
         ],
         tags: vec!["work".into()],
+        base_revision: UNREAD,
     };
 
     engine
-        .save_entry(entry, build("bob"))
+        .save_from_current(entry, build("bob"))
         .expect("changing save");
     let after_change = engine.entry(entry).expect("e").expect("s");
     assert_eq!(after_change.history_count, 1, "a real change archives one");
     let seq = engine.persistence_state().expect("state").mutation_seq;
 
     // Re-save the identical state.
-    engine.save_entry(entry, build("bob")).expect("no-op save");
+    engine
+        .save_from_current(entry, build("bob"))
+        .expect("no-op save");
     let after_noop = engine.entry(entry).expect("e").expect("s");
     assert_eq!(
         after_noop.history_count, 1,
@@ -563,7 +604,7 @@ fn resaving_identical_state_is_a_no_op() {
     let mut pin_change = build("bob");
     pin_change.custom_fields[2] = protected("PIN", "1357");
     engine
-        .save_entry(entry, pin_change)
+        .save_from_current(entry, pin_change)
         .expect("protected change");
     assert_eq!(engine.entry(entry).expect("e").expect("s").history_count, 2);
 }
@@ -597,8 +638,9 @@ fn save_entry_state_round_trips_through_kdbx() {
             protected("Token", "rt-secret"),
         ],
         tags: vec!["alpha".into(), "beta".into()],
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, save).expect("save");
+    engine.save_from_current(entry, save).expect("save");
 
     let mut kdbx = kdbx;
     engine
@@ -669,8 +711,9 @@ fn save_entry_emits_entries_updated() {
         expires_at: None,
         custom_fields: Vec::new(),
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, save).expect("save");
+    engine.save_from_current(entry, save).expect("save");
 
     let events = observer.snapshot();
     assert_eq!(events.len(), 1, "exactly one event");
@@ -693,9 +736,10 @@ fn save_entry_unknown_entry_returns_not_found() {
         expires_at: None,
         custom_fields: Vec::new(),
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
     let err = engine
-        .save_entry(Uuid::new_v4(), save)
+        .save_from_current(Uuid::new_v4(), save)
         .expect_err("should fail");
     let msg = format!("{err:?}");
     assert!(
@@ -736,8 +780,9 @@ fn a_field_named_twice_in_a_list_keeps_the_later_one_only() {
         expires_at: None,
         custom_fields: vec![plain("Pin", "3333"), protected("Pin", "4444")],
         tags: Vec::new(),
+        base_revision: UNREAD,
     };
-    engine.save_entry(entry, save).expect("save");
+    engine.save_from_current(entry, save).expect("save");
     let full = engine.entry(entry).expect("entry").expect("some");
     assert_eq!(full.custom_fields.len(), 1, "{:?}", full.custom_fields);
     assert!(full.custom_fields[0].is_protected);
@@ -747,5 +792,126 @@ fn a_field_named_twice_in_a_list_keeps_the_later_one_only() {
             .expect("reveal")
             .expose_secret(),
         "4444"
+    );
+}
+
+// ─────────────────────── saves from a stale read ───────────────────────
+
+/// A save that re-states `entry`'s plain state with `notes`, from `base`.
+fn notes_save(base: EntryRevision, notes: &str) -> EntrySave {
+    EntrySave {
+        title: "stale".into(),
+        username: String::new(),
+        url: String::new(),
+        notes: notes.into(),
+        password: SecretString::from("pw"),
+        icon: IconRef::Builtin(0),
+        expires_at: None,
+        custom_fields: Vec::new(),
+        tags: Vec::new(),
+        base_revision: base,
+    }
+}
+
+#[test]
+fn a_save_from_a_state_read_before_a_change_is_refused_and_writes_nothing() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    let entry = engine
+        .create_entry(root, new_entry_with_custom_fields("stale", 0))
+        .expect("create");
+    let read = engine.entry_revision(entry).expect("revision");
+
+    // Another device's change lands after the editor read the entry.
+    engine
+        .update_entry(
+            entry,
+            EntryUpdate {
+                username: Some("from-elsewhere".into()),
+                ..EntryUpdate::default()
+            },
+        )
+        .expect("update");
+    let before = engine.entry(entry).expect("e").expect("some");
+    let seq = engine.persistence_state().expect("state").mutation_seq;
+
+    assert!(matches!(
+        engine.save_entry(entry, notes_save(read, "mine")),
+        Err(EngineError::EntryChangedSinceRead)
+    ));
+    let after = engine.entry(entry).expect("e").expect("some");
+    assert_eq!(after.username, "from-elsewhere");
+    assert_eq!(after.notes, before.notes);
+    assert_eq!(
+        after.history_count, before.history_count,
+        "nothing archived"
+    );
+    assert_eq!(
+        engine.persistence_state().expect("state").mutation_seq,
+        seq,
+        "a refused save owes no write"
+    );
+
+    // Saving again from the revision now shown keeps the user's version,
+    // and the other one is in the history.
+    let shown = engine.entry_revision(entry).expect("revision");
+    engine
+        .save_entry(entry, notes_save(shown, "mine"))
+        .expect("save from the shown revision");
+    let kept = engine.entry(entry).expect("e").expect("some");
+    assert_eq!(kept.notes, "mine");
+    assert_eq!(kept.history_count, before.history_count + 1);
+}
+
+#[test]
+fn the_revision_holds_for_reads_and_no_op_saves_and_moves_for_a_change() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    let entry = engine
+        .create_entry(root, new_entry_with_custom_fields("steady", 3))
+        .expect("create");
+    let first = engine.entry_revision(entry).expect("revision");
+
+    engine.touch_entry(entry).expect("touch");
+    let _ = engine.reveal_password(entry).expect("reveal");
+    let _ = engine.entry(entry).expect("read");
+    assert_eq!(
+        engine.entry_revision(entry).expect("revision"),
+        first,
+        "reads"
+    );
+
+    let unchanged = EntrySave {
+        title: "steady".into(),
+        username: "alice".into(),
+        url: String::new(),
+        notes: String::new(),
+        password: SecretString::from("pw"),
+        icon: IconRef::Builtin(0),
+        expires_at: None,
+        custom_fields: (0..3)
+            .map(|i| plain(&format!("field-{i}"), &format!("value-{i}")))
+            .collect(),
+        tags: Vec::new(),
+        base_revision: first,
+    };
+    engine.save_entry(entry, unchanged).expect("no-op save");
+    assert_eq!(
+        engine.entry_revision(entry).expect("revision"),
+        first,
+        "a no-op save"
+    );
+
+    engine
+        .update_entry(
+            entry,
+            EntryUpdate {
+                notes: Some("changed".into()),
+                ..EntryUpdate::default()
+            },
+        )
+        .expect("update");
+    assert_ne!(
+        engine.entry_revision(entry).expect("revision"),
+        first,
+        "a change"
     );
 }

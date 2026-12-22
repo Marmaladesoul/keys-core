@@ -32,7 +32,7 @@ use crate::history_snapshot::{
     HistoryAttachmentIo, HistoryCustomDataItemIo, HistoryCustomFieldIo, HistorySnapshotIo,
 };
 use crate::model::{
-    EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
+    EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
     GroupRestorePlacement, GroupUpdate, IconRef, NewEntryFields, NewGroupFields,
 };
 use crate::strength;
@@ -813,6 +813,11 @@ pub(crate) fn save_entry(
     // The pre-save state, captured before any field mutates; archived
     // only if the save changes something — see [`finish_entry_edit`].
     let start = begin_entry_edit(&tx, &uuid_str, &session)?;
+    // A save from a state that's no longer current would write it back
+    // over the newer one; refused, and the transaction rolls back unused.
+    if start.content.revision(fingerprint_key) != save.base_revision {
+        return Err(EngineError::EntryChangedSinceRead);
+    }
 
     // ── Standard columns + derived password columns ──
     let url_host = parse_host(&save.url);
@@ -961,15 +966,80 @@ struct EntryContent {
     custom_data: BTreeSet<(String, String)>,
 }
 
+/// Separates an entry revision's MAC from the password fingerprints made
+/// with the same key.
+const ENTRY_REVISION_DOMAIN: &[u8] = b"keys-engine entry revision v1";
+
+impl EntryContent {
+    /// The content's [`EntryRevision`]: a MAC over an unambiguous encoding
+    /// of every part (each length-prefixed, the collections in their
+    /// sorted order), so different content can't share one.
+    fn revision(&self, fingerprint_key: &[u8; 32]) -> EntryRevision {
+        let mut bytes = Zeroizing::new(ENTRY_REVISION_DOMAIN.to_vec());
+        let put = |bytes: &mut Vec<u8>, part: &[u8]| {
+            bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(part);
+        };
+        let put_opt_i64 = |bytes: &mut Vec<u8>, value: Option<i64>| match value {
+            None => put(bytes, &[]),
+            Some(v) => put(bytes, &v.to_le_bytes()),
+        };
+        for text in [&self.title, &self.username, &self.url, &self.notes] {
+            put(&mut bytes, text.as_bytes());
+        }
+        put_opt_i64(&mut bytes, self.icon_index);
+        put(
+            &mut bytes,
+            self.icon_custom_uuid.as_deref().unwrap_or("").as_bytes(),
+        );
+        put(&mut bytes, &[u8::from(self.icon_custom_uuid.is_some())]);
+        put_opt_i64(&mut bytes, self.expires_at);
+        put(
+            &mut bytes,
+            &self
+                .password
+                .as_ref()
+                .map_or_else(Vec::new, SealedValue::revision_part),
+        );
+        put(&mut bytes, &(self.protected.len() as u64).to_le_bytes());
+        for (name, value) in &self.protected {
+            put(&mut bytes, name.as_bytes());
+            put(&mut bytes, &value.revision_part());
+        }
+        put(&mut bytes, &(self.plain.len() as u64).to_le_bytes());
+        for (name, value) in &self.plain {
+            put(&mut bytes, name.as_bytes());
+            put(&mut bytes, value.as_bytes());
+        }
+        put(&mut bytes, &(self.tags.len() as u64).to_le_bytes());
+        for tag in &self.tags {
+            put(&mut bytes, tag.as_bytes());
+        }
+        put(&mut bytes, &(self.attachments.len() as u64).to_le_bytes());
+        for (name, sha) in &self.attachments {
+            put(&mut bytes, name.as_bytes());
+            put(&mut bytes, sha);
+        }
+        put(&mut bytes, &(self.custom_data.len() as u64).to_le_bytes());
+        for (key, value) in &self.custom_data {
+            put(&mut bytes, key.as_bytes());
+            put(&mut bytes, value.as_bytes());
+        }
+        EntryRevision(fingerprint::fingerprint(fingerprint_key, &bytes))
+    }
+}
+
 /// A protected value, reduced to what equality needs.
 enum SealedValue {
     /// SHA-256 of the plaintext. Comparing digests keeps the comparison
     /// independent of how many leading plaintext bytes two values share.
     Digest([u8; 32]),
-    /// The blob doesn't open under the session key. Such a value can't be
-    /// shown equal to anything, so an edit touching it is never treated as
-    /// a no-op — a re-save is how a user replaces it.
-    Unreadable,
+    /// The blob doesn't open under the session key, with the blob's
+    /// SHA-256 (for the revision only, so a replaced blob still counts as
+    /// a change). Such a value can't be shown equal to anything, so an
+    /// edit touching it is never treated as a no-op — a re-save is how a
+    /// user replaces it.
+    Unreadable([u8; 32]),
 }
 
 impl PartialEq for SealedValue {
@@ -985,9 +1055,38 @@ impl SealedValue {
     fn of(blob: &[u8], session: &SessionKey) -> Self {
         match open_with_key(session, blob) {
             Ok(plain) => Self::Digest(Sha256::digest(Zeroizing::new(plain).as_slice()).into()),
-            Err(_) => Self::Unreadable,
+            Err(_) => Self::Unreadable(Sha256::digest(blob).into()),
         }
     }
+
+    /// The value's part of a revision: tagged, so a readable value and an
+    /// unreadable one never encode alike.
+    fn revision_part(&self) -> Vec<u8> {
+        let (tag, digest) = match self {
+            Self::Digest(d) => (0u8, d),
+            Self::Unreadable(d) => (1u8, d),
+        };
+        let mut part = vec![tag];
+        part.extend_from_slice(digest);
+        part
+    }
+}
+
+/// `uuid`'s current [`EntryRevision`], for a caller about to show the
+/// entry for editing (the `base_revision` its save then passes).
+pub(crate) fn entry_revision(
+    conn: &mut Connection,
+    fingerprint_key: &[u8; 32],
+    protector: &dyn FieldProtector,
+    uuid: Uuid,
+) -> Result<EntryRevision, EngineError> {
+    let uuid_str = uuid.to_string();
+    let session = session_key(protector)?;
+    let tx = conn.transaction()?;
+    if !entry_exists(&tx, &uuid_str)? {
+        return Err(EngineError::NotFound { entity: "entry" });
+    }
+    Ok(read_entry_content(&tx, &uuid_str, &session)?.revision(fingerprint_key))
 }
 
 /// Read `uuid_str`'s [`EntryContent`] from the mirror tables.
@@ -3497,9 +3596,15 @@ mod tests {
             expires_at: None,
             custom_fields: fields,
             tags: Vec::new(),
+            base_revision: EntryRevision([0; 32]),
         };
         let uuid = Uuid::parse_str(entry).expect("valid uuid");
-        save_entry(conn, &[0; 32], &FixedProtector([0x9c; 32]), uuid, save, 1).unwrap();
+        let protector = FixedProtector([0x9c; 32]);
+        let save = EntrySave {
+            base_revision: entry_revision(conn, &[0; 32], &protector, uuid).unwrap(),
+            ..save
+        };
+        save_entry(conn, &[0; 32], &protector, uuid, save, 1).unwrap();
     }
 
     #[test]
@@ -3533,6 +3638,7 @@ mod tests {
             expires_at: None,
             custom_fields: vec![field("Password", "shadow", true)],
             tags: Vec::new(),
+            base_revision: EntryRevision([0; 32]),
         };
         assert!(matches!(
             save_entry(&mut conn, &[0; 32], &protector, uuid, save, 1),

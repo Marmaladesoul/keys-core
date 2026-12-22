@@ -849,6 +849,13 @@ impl Engine {
         self.with_engine_mut(|e| Ok(e.save_entry(u, s)?))
     }
 
+    /// The entry's current revision: read it with the state an editor
+    /// shows, and pass it as `EntrySave.base_revision`.
+    pub fn entry_revision(&self, uuid: String) -> Result<Vec<u8>, EngineError> {
+        let u = parse_uuid(&uuid, "entry")?;
+        self.with_engine_mut(|e| Ok(e.entry_revision(u)?.0.to_vec()))
+    }
+
     pub fn recycle_entry(&self, uuid: String) -> Result<(), EngineError> {
         let u = parse_uuid(&uuid, "entry")?;
         self.with_engine_mut(|e| Ok(e.recycle_entry(u)?))

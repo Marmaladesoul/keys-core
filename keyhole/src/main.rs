@@ -244,6 +244,27 @@ enum Command {
         /// KDBX file can hold.
         #[arg(long, allow_hyphen_values = true)]
         expires_at: Option<i64>,
+        /// Set the entry's notes.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Merge this peer copy of the vault in after the entry is read and
+        /// before it's saved, as a sync can while an editor holds the entry
+        /// open: the save then starts from the state read before the merge.
+        #[arg(long, value_name = "PEER_KDBX")]
+        peer_arrives: Option<PathBuf>,
+        /// If the save is refused because the entry changed since it was
+        /// read, save the same state again from the entry's revision now:
+        /// the user, shown the change, keeping their version.
+        #[arg(long)]
+        save_anyway: bool,
+    },
+    /// Print an entry's revision as hex: what a save's `base_revision`
+    /// must match. A pure read.
+    EntryRevision {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the entry.
+        uuid: String,
     },
     /// Ensure the recycle bin group exists (create it if the bin is enabled
     /// but absent), then persist. Mirrors the hook the GUI should call when a
@@ -2258,6 +2279,9 @@ async fn main() -> Result<()> {
             set_protected,
             set_plain,
             expires_at,
+            notes,
+            peer_arrives,
+            save_anyway,
         } => {
             let field = match (set_protected, set_plain) {
                 (Some(kv), _) => Some((kv, true)),
@@ -2276,7 +2300,23 @@ async fn main() -> Result<()> {
             .transpose()?;
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.save_entry(&uuid, username, field, expires_at)?;
+            let edits = EditorEdits {
+                username,
+                notes,
+                field,
+                expires_at,
+            };
+            let peer = peer_arrives.map(|peer| (peer, password.clone()));
+            // A refused save still leaves the peer's merge to write back,
+            // as a client would keep it: finish, then report the refusal.
+            let saved = session.save_entry(&uuid, edits, peer, save_anyway).await;
+            session.finish().await?;
+            saved?;
+        }
+        Command::EntryRevision { vault, uuid } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            println!("{}", pairing::hex(&session.entry_revision(&uuid)?));
             session.finish().await?;
         }
         Command::EnsureBin { vault } => {
@@ -2895,6 +2935,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// What a `save-entry` changes in the state an editor read.
+struct EditorEdits {
+    username: Option<String>,
+    notes: Option<String>,
+    field: Option<NewCustomField>,
+    expires_at: Option<i64>,
+}
+
 /// An opened vault: the engine over the vault's *persistent* mirror
 /// (`<vault>.mirror/`). The mirror outlives the process — that is what
 /// carries held-conflict state between invocations. keyhole only ever
@@ -3288,18 +3336,25 @@ impl Session {
     /// editor does to populate its fields), apply the overrides, and
     /// `save_entry` it. The watermark tells a real save from a no-op, so
     /// stdout never claims a write the teardown won't perform.
-    fn save_entry(
+    async fn save_entry(
         &self,
         uuid: &str,
-        username: Option<String>,
-        field: Option<NewCustomField>,
-        expires_at: Option<i64>,
+        edits: EditorEdits,
+        peer_arrives: Option<(PathBuf, String)>,
+        save_anyway: bool,
     ) -> Result<()> {
+        let EditorEdits {
+            username,
+            notes,
+            field,
+            expires_at,
+        } = edits;
         let e = self
             .engine
             .entry(uuid.to_owned())
             .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
             .with_context(|| format!("no entry {uuid}"))?;
+        let base_revision = self.entry_revision(uuid)?;
         let password = self
             .engine
             .reveal_password(uuid.to_owned())
@@ -3326,26 +3381,48 @@ impl Session {
             custom_fields.retain(|cf| cf.name != field.name);
             custom_fields.push(field);
         }
+        if let Some((peer, peer_password)) = peer_arrives {
+            self.ingest_peer("keyhole-peer".to_owned(), &peer, peer_password)
+                .await?;
+        }
         let save = EntrySave {
             title: e.title,
             username: username.unwrap_or(e.username),
             url: e.url,
-            notes: e.notes,
+            notes: notes.unwrap_or(e.notes),
             password,
             icon: e.icon,
             expires_at: expires_at.or(e.expires_at),
             custom_fields,
             tags: e.tags,
+            base_revision,
         };
-        self.engine
-            .save_entry(uuid.to_owned(), save)
-            .map_err(|e| anyhow::anyhow!("save_entry: {e:?}"))?;
+        match self.engine.save_entry(uuid.to_owned(), save.clone()) {
+            Err(keys_ffi::EngineError::EntryChangedSinceRead) if save_anyway => {
+                println!("refused: {uuid} changed since it was read; saving anyway");
+                let shown = EntrySave {
+                    base_revision: self.entry_revision(uuid)?,
+                    ..save
+                };
+                self.engine
+                    .save_entry(uuid.to_owned(), shown)
+                    .map_err(|e| anyhow::anyhow!("save_entry: {e:?}"))?;
+            }
+            result => result.map_err(|e| anyhow::anyhow!("save_entry: {e:?}"))?,
+        }
         if self.owes_write()? {
             println!("saved {uuid} (changed — saved to disk)");
         } else {
             println!("saved {uuid} (no change — nothing to save)");
         }
         Ok(())
+    }
+
+    /// `uuid`'s current revision.
+    fn entry_revision(&self, uuid: &str) -> Result<Vec<u8>> {
+        self.engine
+            .entry_revision(uuid.to_owned())
+            .map_err(|e| anyhow::anyhow!("entry_revision: {e:?}"))
     }
 
     /// Ensure the recycle bin group exists. `ensure_recycle_bin` is a

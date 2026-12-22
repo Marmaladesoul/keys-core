@@ -6,13 +6,36 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, EngineError, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan,
-    GroupRestore, GroupRestorePlacement, GroupUpdate, IconRef, KeyProvider, KeyProviderError,
-    NewCustomField, NewEntryFields, NewGroupFields, Pagination, RecycleBinFilter, SearchScope,
+    DbKey, Engine, EngineError, EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate,
+    GroupDiscardPlan, GroupRestore, GroupRestorePlacement, GroupUpdate, IconRef, KeyProvider,
+    KeyProviderError, NewCustomField, NewEntryFields, NewGroupFields, Pagination, RecycleBinFilter,
+    SearchScope,
 };
 use rusqlite::{Connection, params};
 use secrecy::{ExposeSecret as _, SecretString};
 use uuid::Uuid;
+
+/// Saves `save` from the entry's current revision: a caller that has just
+/// read the entry, which is what these tests mean by a save.
+trait SaveFromCurrent {
+    fn save_from_current(&mut self, uuid: Uuid, save: EntrySave) -> Result<(), EngineError>;
+}
+
+impl SaveFromCurrent for Engine {
+    fn save_from_current(&mut self, uuid: Uuid, save: EntrySave) -> Result<(), EngineError> {
+        let base_revision = self.entry_revision(uuid)?;
+        self.save_entry(
+            uuid,
+            EntrySave {
+                base_revision,
+                ..save
+            },
+        )
+    }
+}
+
+/// A revision no entry has: replaced by [`SaveFromCurrent`].
+const UNREAD: EntryRevision = EntryRevision([0; 32]);
 
 #[derive(Debug)]
 struct FixedKey([u8; 32]);
@@ -315,7 +338,7 @@ fn edits_to_a_recycled_entry_apply_in_place_in_the_bin() {
     engine.recycle_entry(uuid).expect("recycle");
 
     engine
-        .save_entry(
+        .save_from_current(
             uuid,
             EntrySave {
                 title: "binned".into(),
@@ -327,6 +350,7 @@ fn edits_to_a_recycled_entry_apply_in_place_in_the_bin() {
                 expires_at: None,
                 custom_fields: Vec::new(),
                 tags: Vec::new(),
+                base_revision: UNREAD,
             },
         )
         .expect("save_entry");
