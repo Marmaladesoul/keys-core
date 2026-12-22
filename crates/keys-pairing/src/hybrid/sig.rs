@@ -11,7 +11,6 @@ use ml_dsa::{EncodedVerifyingKey, ExpandedSigningKey, MlDsa65};
 use sha2::{Digest, Sha512};
 
 use super::HybridError;
-use crate::random::OneBlock;
 use crate::secret::Secret;
 
 /// ML-DSA-65's seed ξ (FIPS 204 Algorithm 6).
@@ -43,9 +42,6 @@ const SHA512_DIGEST_BYTES: usize = 64;
 /// M′ = Prefix || Label || len(ctx) || ctx || SHA-512(M), with ctx empty.
 const REPRESENTATIVE_BYTES: usize =
     PREFIX.len() + LABEL.len() + CONTEXT_LENGTH_BYTES + SHA512_DIGEST_BYTES;
-/// ML-DSA's hedged signing draws one 32-byte `rnd` per signature (FIPS 204
-/// Algorithm 2).
-const MLDSA_RND_BYTES: usize = 32;
 
 /// A composite private key: both seeds, wiped on drop, with the keys
 /// expanded from them (also wiped on drop) on the heap. Never printed.
@@ -112,32 +108,69 @@ impl SigSecret {
         &self.0.public
     }
 
-    /// Signs `message`: RFC 10073's `Sign(sk, M, ctx)` with an empty ctx.
+    /// Signs `message`: RFC 10073's `Sign(sk, M, ctx)` with an empty ctx,
+    /// its ML-DSA half by FIPS 204's deterministic variant (`rnd` 32 zero
+    /// bytes, section 3.4), its Ed25519 half deterministic as Ed25519 is.
     ///
-    /// # Errors
-    /// [`HybridError::Random`] if the system random source fails,
-    /// [`HybridError::Sign`] if ML-DSA's rejection sampling gives up.
-    pub fn sign(&self, message: &[u8]) -> Result<[u8; SIG_BYTES], HybridError> {
-        let rng = OneBlock::draw().map_err(|_| HybridError::Random)?;
-        self.sign_with(message, rng)
+    /// **The same key signing the same message gives the same bytes, and
+    /// callers rely on it**: a record signed again (a run that is retried)
+    /// is the same record byte for byte, so it lands in the same place as
+    /// the first rather than beside it. Only signing done here is
+    /// deterministic: anyone else holding a key can make other valid
+    /// signatures of one message (ML-DSA has many), so a reader that
+    /// compares signed records by their bytes must stay safe when a key
+    /// holder publishes a second signature of one.
+    ///
+    /// What hedging would have added, and this gives up: fresh randomness
+    /// that makes side-channel and fault attacks on the signing device
+    /// harder (FIPS 204 section 3.4). A fault during a deterministic
+    /// signing, set beside the correct signature of the same message, can
+    /// give the key away. So the message is signed twice and the two must
+    /// be the same bytes, which a transient fault (in either half's nonce,
+    /// say) makes them not; and the signature must verify, which a fault in
+    /// the key or the arithmetic makes it not. Either way it never leaves
+    /// this function. Not caught: an identical fault in both runs that still
+    /// leaves a valid signature, or one that also skips both checks.
+    ///
+    /// # Panics
+    /// If the two signings differ or the signature doesn't verify: a fault
+    /// while signing. And, never in practice, if ML-DSA can't sign: it
+    /// refuses a context over 255 bytes, and the composite's label is fixed
+    /// and short; its signing loop gives up only after thousands of tries,
+    /// far past FIPS 204 Table 3's 814, beyond which failure has
+    /// probability 2⁻²⁵⁶ or less.
+    #[must_use]
+    pub fn sign(&self, message: &[u8]) -> [u8; SIG_BYTES] {
+        let signature = self.sign_once(message);
+        // Kept from being merged with the first; and `assert!`, not
+        // `assert_eq!`, which would print both signatures, the very pair a
+        // fault would leak the key through.
+        let again = core::hint::black_box(self).sign_once(core::hint::black_box(message));
+        assert!(
+            again == signature,
+            "two signings of one message differ: a fault while signing"
+        );
+        // Verified over `message`, not a representative reused from
+        // signing, so a fault in that is caught too.
+        assert!(
+            self.0.public.verify(message, &signature),
+            "a signature that doesn't verify: a fault while signing"
+        );
+        signature
     }
 
-    fn sign_with(
-        &self,
-        message: &[u8],
-        mut rng: OneBlock<MLDSA_RND_BYTES>,
-    ) -> Result<[u8; SIG_BYTES], HybridError> {
+    fn sign_once(&self, message: &[u8]) -> [u8; SIG_BYTES] {
         let representative = representative(message);
         let mldsa = self
             .0
             .mldsa
-            .sign_randomized(&representative, LABEL, &mut rng)
-            .map_err(|_| HybridError::Sign)?;
+            .sign_deterministic(&representative, LABEL)
+            .expect("ML-DSA signs: a short context, and a signing loop that ends");
         let ed25519 = self.0.ed25519.sign(&representative);
         let mut signature = [0; SIG_BYTES];
         signature[..MLDSA_SIG_BYTES].copy_from_slice(&mldsa.encode());
         signature[MLDSA_SIG_BYTES..].copy_from_slice(&ed25519.to_bytes());
-        Ok(signature)
+        signature
     }
 }
 
@@ -243,6 +276,11 @@ mod tests {
 
     use super::*;
     use crate::hybrid::test_support::{hex, on_platform_thread, records};
+    use crate::random::OneBlock;
+
+    /// ML-DSA's hedged signing draws one 32-byte `rnd` per signature (FIPS
+    /// 204 Algorithm 2).
+    const MLDSA_RND_BYTES: usize = 32;
 
     fn composite_vector() -> std::collections::HashMap<String, String> {
         records(include_str!("vectors/composite_mldsa65_ed25519.txt")).remove(0)
@@ -261,8 +299,9 @@ mod tests {
             assert!(public.verify(&message, &hex(&vector["s"])));
             // Signed over the appendix's non-empty context: not Keys'.
             assert!(!public.verify(&message, &hex(&vector["s_with_context"])));
-            let ours = secret.sign(&message).expect("signs");
+            let ours = secret.sign(&message);
             assert!(public.verify(&message, &ours));
+            assert_eq!(secret.sign(&message), ours);
             assert!(!public.verify(b"another message", &ours));
         });
     }
@@ -285,7 +324,7 @@ mod tests {
             assert!(!public.verify(&message, &ed25519_only));
             // Each half valid, but over different messages.
             let secret = SigSecret::from_seeds(&hex(&vector["sk"]).try_into().expect("64 bytes"));
-            let other = secret.sign(b"another message").expect("signs");
+            let other = secret.sign(b"another message");
             let mut spliced = valid.clone();
             spliced[MLDSA_SIG_BYTES..].copy_from_slice(&other[MLDSA_SIG_BYTES..]);
             assert!(!public.verify(&message, &spliced));
@@ -307,7 +346,7 @@ mod tests {
         ];
         on_platform_thread(|| {
             let secret = SigSecret::generate().expect("rng");
-            let mut signature = secret.sign(b"m").expect("signs");
+            let mut signature = secret.sign(b"m");
             let s = &mut signature[MLDSA_SIG_BYTES + 32..];
             let mut carry = 0u16;
             for (byte, l) in s.iter_mut().zip(L) {
@@ -406,18 +445,72 @@ mod tests {
         });
     }
 
+    /// The property `sign` promises and callers rely on: one key, one
+    /// message, one signature, whether the key was just generated or read
+    /// back from its seeds. Fails loudly if a crate update turns hedging
+    /// back on.
     #[test]
-    fn signing_is_hedged_and_draws_one_block() {
-        let secret = SigSecret::generate().expect("rng");
-        let first = secret.sign(b"m").expect("signs");
-        let second = secret.sign(b"m").expect("signs");
-        assert_ne!(first[..MLDSA_SIG_BYTES], second[..MLDSA_SIG_BYTES]);
-        // Ed25519 is deterministic.
-        assert_eq!(first[MLDSA_SIG_BYTES..], second[MLDSA_SIG_BYTES..]);
-        crate::random::scripted::with_seed(b"failing", || {
-            crate::random::scripted::set_failing(true);
-            assert_eq!(secret.sign(b"m").err(), Some(HybridError::Random));
-            assert!(SigSecret::generate().is_err());
+    fn signing_is_deterministic() {
+        on_platform_thread(|| {
+            let secret = SigSecret::generate().expect("rng");
+            let first = secret.sign(b"m");
+            assert_eq!(secret.sign(b"m"), first);
+            let read_back = SigSecret::from_seeds(secret.as_seeds());
+            assert_eq!(read_back.sign(b"m"), first);
+            assert_ne!(secret.sign(b"n"), first);
+        });
+    }
+
+    /// The SHA-256 of our signature of the RFC 10073 vector's message under
+    /// its key. The vector's own signature differs (it wasn't signed with a
+    /// zero `rnd`); this pins the bytes we sign, so a dependency update that
+    /// changes them fails here.
+    const KNOWN_SIGNATURE_SHA256: &str =
+        "15e1344fb8180408e0dd32b1dd16f71e056ab5ae2591b85856de47bee104f8a3";
+
+    #[test]
+    fn a_known_key_signs_a_known_signature() {
+        on_platform_thread(|| {
+            let vector = composite_vector();
+            let secret = SigSecret::from_seeds(&hex(&vector["sk"]).try_into().expect("64 bytes"));
+            let ours = secret.sign(&hex(&vector["message"]));
+            assert_eq!(
+                sha2::Sha256::digest(ours).as_slice(),
+                hex(KNOWN_SIGNATURE_SHA256).as_slice()
+            );
+            // The Ed25519 half is deterministic either way, so it is the
+            // vector's; the ML-DSA half isn't.
+            let theirs = hex(&vector["s"]);
+            assert_eq!(ours[MLDSA_SIG_BYTES..], theirs[MLDSA_SIG_BYTES..]);
+            assert_ne!(ours[..MLDSA_SIG_BYTES], theirs[..MLDSA_SIG_BYTES]);
+        });
+    }
+
+    /// The deterministic variant is the hedged one with `rnd` 32 zero bytes
+    /// (FIPS 204 Algorithm 2, line 5), so the hedged path the ACVP vectors
+    /// pin is the path our signatures take.
+    #[test]
+    #[allow(deprecated)] // `from_expanded`: ACVP gives the expanded key.
+    fn deterministic_signing_is_hedged_signing_with_a_zero_rnd() {
+        on_platform_thread(|| {
+            for vector in records(include_str!("vectors/mldsa65_siggen.txt")) {
+                let key = ExpandedSigningKey::<MlDsa65>::from_expanded(
+                    &hex(&vector["sk"]).as_slice().try_into().expect("length"),
+                );
+                let (message, context) = (hex(&vector["message"]), hex(&vector["context"]));
+                let mut zero =
+                    OneBlock::<MLDSA_RND_BYTES>::new(Zeroizing::new([0; MLDSA_RND_BYTES]));
+                let hedged = key
+                    .sign_randomized(&message, &context, &mut zero)
+                    .expect("signs");
+                let deterministic = key.sign_deterministic(&message, &context).expect("signs");
+                assert_eq!(
+                    deterministic.encode(),
+                    hedged.encode(),
+                    "tcId {}",
+                    vector["tcId"]
+                );
+            }
         });
     }
 
@@ -445,7 +538,7 @@ mod tests {
         let (mldsa_seed, ed25519_seed) = secret.as_seeds().split_at(MLDSA_SEED_BYTES);
         crate::heap_watch::register(mldsa_seed);
         crate::heap_watch::register(ed25519_seed);
-        let signature = secret.sign(b"m").expect("signs");
+        let signature = secret.sign(b"m");
         assert!(secret.public_key().verify(b"m", &signature));
         drop(secret);
         assert_eq!(

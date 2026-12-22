@@ -498,8 +498,10 @@ impl AccountReplacement {
     /// replacement signed twice (a Lost or Stolen run again after it
     /// stopped part way) has two signatures; both are this replacement. The
     /// signatures it still compares (the remover's enrolment, the
-    /// successor's) are deterministic Ed25519; once they are hedged too,
-    /// this must compare only what each signs. A signature is only checked
+    /// successor's) are deterministic as our keys sign them. A key holder's
+    /// second signature of either is not the same replacement here: it is a
+    /// distinct one with the same content, which that holder could have
+    /// made anyway. A signature is only checked
     /// by [`Self::is_authorised`].
     #[must_use]
     pub fn is_same_as(&self, other: &Self) -> bool {
