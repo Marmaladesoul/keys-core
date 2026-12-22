@@ -198,7 +198,7 @@ async fn create(service: &SyncService, dir: &Path, name: &str) -> Result<()> {
     write_secret(dir, FLEET_DOC_FILE, hex(&doc).as_bytes())?;
     let node = service.account_node().await?;
     let device = device_keys(dir)?;
-    let device_id = device.public_keys().signing;
+    let device_id = device.device_id();
     let enrolment = account
         .keys
         .enrol_device(device, node.endpoint_id(), node.author_id())?;
@@ -251,7 +251,7 @@ async fn join_from(
 ) -> Result<()> {
     let node = service.account_node().await?;
     let device = device_keys(dir)?;
-    let device_id = device.public_keys().signing;
+    let device_id = device.device_id();
     let bundle = receive_bundle(
         verified,
         node.as_ref(),

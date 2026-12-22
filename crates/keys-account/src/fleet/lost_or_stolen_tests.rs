@@ -3,7 +3,9 @@
 //! old identity key included.
 
 use super::*;
-use crate::test_support::{FIRST_CODE_GENERATION, code, code_signs};
+use crate::test_support::{
+    FIRST_CODE_GENERATION, code, code_signs, stand_in_device_id, usable_ed25519,
+};
 use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
 use keys_pairing::{AccountPublicKeys, DevicePublicKeys};
 
@@ -152,9 +154,7 @@ impl World {
         for device in [&self.alice, &self.bob] {
             old.push(self.old(
                 &self.carol,
-                &FleetRecord::Tombstone(
-                    Tombstone::sign(&self.account, &device.id()).expect("signs"),
-                ),
+                &FleetRecord::Tombstone(Tombstone::sign(&self.account, &device.id())),
             ));
         }
         old
@@ -312,6 +312,58 @@ fn a_clashing_enrolment_from_the_old_key_doesnt_stop_the_replacement() {
     );
 }
 
+#[test]
+fn lost_or_stolen_completes_past_a_tombstoned_throwaway_on_a_survivors_ids() {
+    let w = World::new();
+    let before = w.before();
+    let pinned = w.read_old(&before);
+    // Whoever has Carol enrols, with the old identity key, a throwaway
+    // device on Alice's endpoint and author, and tombstones it.
+    let throwaway = DeviceEnrolment::sign(
+        &w.account,
+        &EnrolmentRequest::sign(
+            &DeviceKeys::generate().expect("rng"),
+            w.alice.enrolment.endpoint_id(),
+            w.alice.enrolment.author_id(),
+        ),
+    )
+    .expect("usable keys");
+    let mut old = before;
+    old.push(w.old(&w.carol, &FleetRecord::Enrolment(throwaway.clone())));
+    old.push(w.old(
+        &w.carol,
+        &FleetRecord::Tombstone(Tombstone::sign(&w.account, &throwaway.device_id())),
+    ));
+    // A reader that pinned Alice first and one that kept nothing both read
+    // her as current, count the epochs she wrote, and plan the move.
+    let replaced = w.account.replaced().expect("rng");
+    for read in [w.read_old_after(&pinned, &old), w.read_old(&old)] {
+        assert!(
+            read.view
+                .devices
+                .iter()
+                .any(|d| d.enrolment == w.alice.enrolment)
+        );
+        assert_eq!(read.view.vaults.len(), 2);
+        plan_lost_or_stolen(
+            &read.view,
+            0,
+            &w.remover(),
+            &w.new_account(&replaced),
+            &[w.bob.id()],
+            &w.new_fleet(),
+            &[w.rekeyed_shared(), w.rekeyed_mine()],
+            &[],
+            ReadCompleteness::Whole,
+            write_document,
+        )
+        .expect("plans");
+    }
+    let (old, new) = w.lost(old, &replaced);
+    let followed = w.follow(&old, &w.bob, &replaced);
+    assert_moved(&w, new, &followed, &replaced);
+}
+
 /// An enrolment the old identity key signs naming `device`'s id with the
 /// thief's relay, vault, endpoint and author keys, signed by the thief's
 /// own device key rather than `device`'s.
@@ -363,7 +415,7 @@ fn lost_or_stolen_seals_only_to_keys_the_survivor_signed() {
         &w.carol,
         &FleetRecord::Enrolment(forged_enrolment(&w, &stranger)),
     ));
-    let stranger_id: DeviceId = stranger.signing;
+    let stranger_id: DeviceId = stranger.device_id();
     assert_eq!(
         plan_lost_or_stolen(
             &w.read_old(&old).view,
@@ -538,7 +590,7 @@ fn lost_or_stolen_refuses_what_it_cant_stand_behind() {
     );
 
     // A survivor the document doesn't enrol.
-    let stranger_device = usable_ed25519();
+    let stranger_device = stand_in_device_id();
     assert_eq!(
         plan(&w.new_account(&replaced), &[stranger_device], &both),
         RemovalRefused::SurvivorNotEnrolled(stranger_device)
@@ -648,7 +700,7 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
             &w.new_key,
             &NEW_DOC,
             &w.alice.enrolment,
-            std::iter::once(w.alice.id()).chain((1..survivors).map(|_| usable_ed25519())),
+            std::iter::once(w.alice.id()).chain((1..survivors).map(|_| stand_in_device_id())),
         )
     };
     let longest = FleetRecord::AccountReplacement(Box::new(sign(MAX_SURVIVORS).expect("signs")));
@@ -710,7 +762,7 @@ fn an_old_key_replacement_reinstates_nobody() {
     let tombstone = |device: &Device| {
         w.old(
             &w.carol,
-            &FleetRecord::Tombstone(Tombstone::sign(&w.account, &device.id()).expect("signs")),
+            &FleetRecord::Tombstone(Tombstone::sign(&w.account, &device.id())),
         )
     };
 
@@ -1193,7 +1245,7 @@ fn lost_or_stolen_rekeys_from_below_an_epoch_only_the_old_key_signed() {
         let mut extra = lost_seals();
         extra.push(w.old(
             &w.carol,
-            &FleetRecord::Tombstone(Tombstone::sign(&w.account, &w.alice.id()).expect("signs")),
+            &FleetRecord::Tombstone(Tombstone::sign(&w.account, &w.alice.id())),
         ));
         extra
     };

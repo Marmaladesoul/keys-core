@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use keys_account::fleet::{CopyState, FleetDevice, FleetVault, LastCopy};
 
-use crate::account::{AccountFfiError, key32};
+use crate::account::{AccountFfiError, id32, key32};
 use crate::fleet::vault_id;
 
 /// The content hash a copy of a vault is named by, from the vault file's
@@ -99,7 +99,7 @@ impl From<LastCopy> for FleetLastCopy {
                 copies: copies
                     .into_iter()
                     .map(|copy| FleetOtherCopy {
-                        device_id: copy.device_id.to_vec(),
+                        device_id: copy.device_id.as_bytes().to_vec(),
                         state: copy.state.into(),
                         last_seen: copy.last_seen,
                     })
@@ -145,7 +145,7 @@ impl FleetCopies {
         present_head: Vec<u8>,
     ) -> Result<FleetLastCopy, AccountFfiError> {
         let id = self::vault_id(&vault_id)?;
-        let me = key32(&me)?;
+        let me = id32(&me)?;
         let present_head = key32(&present_head)?;
         let vault = self
             .vaults

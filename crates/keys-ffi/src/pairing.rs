@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use keys_pairing as kp;
-use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES, KemPublic, KeyId};
 
 /// Errors from driving pairing objects. A run that fails is not one of these:
 /// it's a [`PairingOutcomeFfi`].
@@ -161,6 +161,13 @@ pub(crate) fn key32_or<E>(
     bytes.try_into().map_err(|_| wrong_length)
 }
 
+/// A key's id from the foreign side's bytes: `wrong_length` unless they are
+/// [`KEY_ID_BYTES`] long. Any such bytes are an id.
+pub(crate) fn key_id_or<E>(bytes: &[u8], wrong_length: E) -> Result<KeyId, E> {
+    let bytes: [u8; KEY_ID_BYTES] = bytes.try_into().map_err(|_| wrong_length)?;
+    Ok(KeyId::from_bytes(bytes))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -259,6 +266,14 @@ impl PairingAccountKeys {
     pub fn public_keys(&self) -> PairingAccountPublicKeys {
         (&self.inner.public_keys()).into()
     }
+
+    /// The id of the account's identity key, the hash of the key under its
+    /// role: what an invite names the inviting account by
+    /// (`pairing_issue_invite`).
+    #[must_use]
+    pub fn identity_id(&self) -> Vec<u8> {
+        self.inner.identity_id().as_bytes().to_vec()
+    }
 }
 
 /// The recovery secret, handed back once at account generation. It crosses
@@ -313,6 +328,14 @@ impl PairingDeviceKeys {
     pub fn public_keys(&self) -> PairingDevicePublicKeys {
         (&self.inner.public_keys()).into()
     }
+
+    /// The device's id in the account: its signing key's id, the hash of
+    /// the key under its role. Records and statements name the device by
+    /// it, never by the key.
+    #[must_use]
+    pub fn device_id(&self) -> Vec<u8> {
+        self.inner.public_keys().device_id().as_bytes().to_vec()
+    }
 }
 
 // ─── credentials, clock, outcomes ───────────────────────────────────────────
@@ -322,11 +345,12 @@ impl PairingDeviceKeys {
 pub enum PairingCredentials {
     /// Another of this account's devices.
     Device,
-    /// Another person's account. `expected_peer_identity` is the identity
-    /// key this side expects them to have (from an invite it holds), if any.
+    /// Another person's account. `expected_peer_identity_id` is the id of
+    /// the identity key this side expects them to have (from an invite it
+    /// holds), if any.
     Person {
         account: Arc<PairingAccountKeys>,
-        expected_peer_identity: Option<Vec<u8>>,
+        expected_peer_identity_id: Option<Vec<u8>>,
     },
 }
 
@@ -336,10 +360,13 @@ impl PairingCredentials {
             Self::Device => kp::Credentials::Device,
             Self::Person {
                 account,
-                expected_peer_identity,
+                expected_peer_identity_id,
             } => kp::Credentials::Person {
                 account: Arc::clone(&account.inner),
-                expected_peer_identity: expected_peer_identity.as_deref().map(key32).transpose()?,
+                expected_peer_identity: expected_peer_identity_id
+                    .as_deref()
+                    .map(|id| key_id_or(id, PairingFfiError::InvalidKeyLength))
+                    .transpose()?,
             },
         })
     }

@@ -120,7 +120,7 @@ out() { OUT="$(cat "$WORK/$1-$2.out")"; }
 # moved_on <prefix> [<device>]: the last output is <device>'s read of the
 # new document (its lines starting <prefix>, by default the device's name),
 # made as the new identity's: Alice current, Carol removed (the enrolment
-# Alice copies over so Carol's ids stay spent is refused as removed),
+# Alice copies over is refused as removed),
 # `shared` and `mine` re-keyed.
 moved_on() {
     local who="$1" device="${2:-$1}"

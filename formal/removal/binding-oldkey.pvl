@@ -3,7 +3,7 @@
    stronger against an attacker holding the old key, which signs whatever
    it likes under it. *)
 
-letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: bitstring, m: bitstring) =
   successorBound(old, e, c, s, m).
 
 letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).

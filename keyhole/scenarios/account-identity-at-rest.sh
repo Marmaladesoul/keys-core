@@ -23,14 +23,14 @@ expect "backup-key: set"
 CREATED="$(grep -v '^backup-key: ' <<<"$OUT")"
 IDENTITY="$(field "account identity")"
 DEVICE_ID="$(field "device id")"
-# Ed25519 keys are 32 bytes; the X-Wing encryption keys 1,216.
+# Ed25519 keys and key ids are 32 bytes; the X-Wing encryption keys 1,216.
 key_is() { # key_is <role> <hex digits>
     local key
     key="$(field "$1")"
     [[ "$key" =~ ^[0-9a-f]+$ ]] && [ "${#key}" -eq "$2" ] \
         || { echo "FAIL: no $1 in:"; echo "$OUT"; exit 1; }
 }
-for role in "account identity" "account recovery" "device id"; do key_is "$role" 64; done
+for role in "account identity" "account recovery" "device id" "device signing"; do key_is "$role" 64; done
 for role in "account encryption" "device relay" "device vault"; do key_is "$role" 2432; done
 
 # A fresh process, unlocked, reads back exactly the keys that were made.

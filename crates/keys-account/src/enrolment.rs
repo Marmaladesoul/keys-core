@@ -8,10 +8,11 @@
 //! counts and not who wrote it down, any device can copy an enrolment into a
 //! replacement document.
 //!
-//! A device's id in the account is its signing public key. Whatever else a
-//! device later asserts about itself (when it was last seen, which author it
-//! writes a given document under) it signs with that key, and the enrolment
-//! is what certifies the key.
+//! A device's id in the account is its signing key's [`KeyId`](keys_pairing::hybrid::KeyId). Whatever
+//! else a device later asserts about itself (when it was last seen, which
+//! author it writes a given document under) it signs with that key, names
+//! itself by that id, and the enrolment is what certifies the key and so
+//! gives a reader the key behind the id.
 //!
 //! The device signs first: an [`EnrolmentRequest`] is its signing key's
 //! [`DeviceStatement::Enrolment`] over the same fields the account signs,
@@ -41,6 +42,8 @@
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
 use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
 use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, DeviceStatement, SignedStatement};
+
+use crate::fleet::DeviceId;
 
 /// The version of the enrolment format. Version 1 had no device signature,
 /// version 2 X25519 relay and vault keys; neither is read.
@@ -160,9 +163,15 @@ impl EnrolmentRequest {
         }
     }
 
-    /// The device's id in the account: its signing public key.
+    /// The device's id in the account: its signing key's [`KeyId`](keys_pairing::hybrid::KeyId).
     #[must_use]
-    pub fn device_id(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn device_id(&self) -> DeviceId {
+        self.device.device_id()
+    }
+
+    /// The device's signing key, which its statements are checked against.
+    #[must_use]
+    pub fn signing_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
         self.device.signing
     }
 
@@ -320,10 +329,16 @@ impl DeviceEnrolment {
         self.request.clone()
     }
 
-    /// The device's id in the account: its signing public key.
+    /// The device's id in the account: its signing key's [`KeyId`](keys_pairing::hybrid::KeyId).
     #[must_use]
-    pub fn device_id(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn device_id(&self) -> DeviceId {
         self.request.device_id()
+    }
+
+    /// The device's signing key, which its statements are checked against.
+    #[must_use]
+    pub fn signing_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.request.signing_key()
     }
 
     #[must_use]
@@ -537,7 +552,7 @@ mod tests {
         let opened = DeviceEnrolment::open(&enrolment.to_bytes(), &account.public_keys().identity)
             .expect("opens");
         assert_eq!(opened, enrolment);
-        assert_eq!(opened.device_id(), device.signing);
+        assert_eq!(opened.device_id(), device.device_id());
         assert_eq!(*opened.device_keys(), device);
         assert_eq!(opened.endpoint_id(), enrolment.endpoint_id());
         assert_eq!(opened.author_id(), enrolment.author_id());

@@ -195,7 +195,7 @@ fn print_view(who: &str, read: &FleetReadResult, names: &Names, epochs: &Epochs)
 
 fn name_record(device: &Device, name: &str) -> FleetRecordInput {
     FleetRecordInput::DeviceName {
-        device_id: device.keys.public_keys().signing,
+        device_id: device.keys.device_id(),
         name: name.to_owned(),
     }
 }
@@ -292,7 +292,7 @@ async fn play(case: FleetCase, world: &World) -> Result<()> {
             bob.wait_for(fleet, &[written]).await?;
         }
         FleetCase::Removed => {
-            let tombstone = account.sign_device_tombstone(bob.device.keys.public_keys().signing)?;
+            let tombstone = account.sign_device_tombstone(bob.device.keys.device_id())?;
             let removal = alice
                 .write(fleet, FleetRecordInput::Tombstone { tombstone })
                 .await?;

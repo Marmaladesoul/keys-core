@@ -971,6 +971,7 @@ impl TypeSheet {
 mod tests {
     use super::*;
     use crate::FrameKind;
+    use crate::hybrid::KeyId;
     use crate::keys::{AccountKeys, AccountPublicKeys};
 
     const DISPLAY: EndpointId = [0xd1; 32];
@@ -1052,8 +1053,8 @@ mod tests {
     /// fresh accounts, with what each side expects of the other's identity.
     fn person_sheets(
         clock: &Arc<ManualClock>,
-        display_expects: impl FnOnce(&AccountPublicKeys) -> Option<[u8; 32]>,
-        typing_expects: impl FnOnce(&AccountPublicKeys) -> Option<[u8; 32]>,
+        display_expects: impl FnOnce(&AccountPublicKeys) -> Option<KeyId>,
+        typing_expects: impl FnOnce(&AccountPublicKeys) -> Option<KeyId>,
     ) -> (
         DisplaySheet,
         TypeSheet,
@@ -1864,7 +1865,7 @@ mod tests {
     fn a_person_pairing_verifies_through_the_sheets() {
         let clock = Arc::new(ManualClock::default());
         let (mut display, mut typing, display_keys, typing_keys) =
-            person_sheets(&clock, |typer| Some(typer.identity), |_| None);
+            person_sheets(&clock, |typer| Some(typer.identity_id()), |_| None);
         let (code, _) = shown_code(&mut display);
         let (d, t) = run(&mut display, &mut typing, code);
         let (Outcome::Verified(mut d), Outcome::Verified(mut t)) = (d, t) else {
@@ -1891,8 +1892,11 @@ mod tests {
         // typer doesn't have: its run fails when the typer's key set
         // arrives, and it sends no key set of its own.
         let clock = Arc::new(ManualClock::default());
-        let (mut display, mut typing, ..) =
-            person_sheets(&clock, |typer| Some(typer.recovery), |_| None);
+        let (mut display, mut typing, ..) = person_sheets(
+            &clock,
+            |typer| Some(KeyId::from_bytes(typer.recovery)),
+            |_| None,
+        );
         let typing_keys = person_run_to_typing_keys(&mut display, &mut typing);
         let refused = display.handle(TYPING, &typing_keys).unwrap();
         assert!(matches!(
@@ -1915,8 +1919,11 @@ mod tests {
         // displaying side has verified and waits, the typing side fails
         // its run, and the displaying side's session never gets to send.
         let clock = Arc::new(ManualClock::default());
-        let (mut display, mut typing, ..) =
-            person_sheets(&clock, |_| None, |displayer| Some(displayer.recovery));
+        let (mut display, mut typing, ..) = person_sheets(
+            &clock,
+            |_| None,
+            |displayer| Some(KeyId::from_bytes(displayer.recovery)),
+        );
         let typing_keys = person_run_to_typing_keys(&mut display, &mut typing);
         let accepted = display.handle(TYPING, &typing_keys).unwrap();
         let Outcome::Verified(mut display_session) = accepted.outcome else {

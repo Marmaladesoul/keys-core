@@ -47,11 +47,10 @@
 //!
 //! The byte form ([`layout`]): `vault id ‖ document ‖ member ‖ epoch ‖
 //! sealed keyfile key ‖ length ‖ sealed ticket`, then, if it holds any,
-//! `length ‖ sealed move keys`; the member a usable Ed25519
-//! key (its device id), each sealed field an envelope of its plaintext's
-//! length.
+//! `length ‖ sealed move keys`; the member a device id, each sealed field an
+//! envelope of its plaintext's length.
 
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::hybrid::KEY_ID_BYTES;
 use keys_pairing::vault_seal::{
     EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_KEY_BYTES, MoveKey,
     SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES, VaultSealError, keyfile_commitment_matches,
@@ -72,13 +71,13 @@ use crate::ticket::is_document_ticket;
 /// that take one apart.
 pub mod layout {
     use super::{
-        DOC_ID_BYTES, EPOCH_BYTES, LENGTH_BYTES, PUBLIC_KEY_BYTES, SEALED_KEYFILE_KEY_BYTES,
+        DOC_ID_BYTES, EPOCH_BYTES, KEY_ID_BYTES, LENGTH_BYTES, SEALED_KEYFILE_KEY_BYTES,
         VAULT_ID_BYTES,
     };
 
     pub const DOC_ID_AT: usize = VAULT_ID_BYTES;
     pub const MEMBER_AT: usize = DOC_ID_AT + DOC_ID_BYTES;
-    pub const EPOCH_AT: usize = MEMBER_AT + PUBLIC_KEY_BYTES;
+    pub const EPOCH_AT: usize = MEMBER_AT + KEY_ID_BYTES;
     pub const SEALED_KEYFILE_KEY_AT: usize = EPOCH_AT + EPOCH_BYTES;
     /// The sealed ticket's length, then the sealed ticket to the end.
     pub const SEALED_TICKET_LENGTH_AT: usize = SEALED_KEYFILE_KEY_AT + SEALED_KEYFILE_KEY_BYTES;
@@ -104,7 +103,7 @@ pub(crate) const MAX_SECRETS_BYTES: usize = SECRETS_FIXED_BYTES
 const BINDING_LABEL: &[u8] = b"keys vault secrets binding";
 /// Length of the associated data.
 const BINDING_BYTES: usize =
-    BINDING_LABEL.len() + VAULT_ID_BYTES + DOC_ID_BYTES + EPOCH_BYTES + 2 * PUBLIC_KEY_BYTES;
+    BINDING_LABEL.len() + VAULT_ID_BYTES + DOC_ID_BYTES + EPOCH_BYTES + 2 * KEY_ID_BYTES;
 
 /// A vault's epoch as its secrets bind it: the vault, the document the
 /// epoch syncs through, and the epoch.
@@ -156,8 +155,8 @@ fn binding(epoch: &EpochBinding, sealer: &DeviceId, member: &DeviceId) -> [u8; B
         &epoch.vault_id,
         &epoch.doc_id,
         &epoch.epoch.to_be_bytes(),
-        sealer,
-        member,
+        sealer.as_bytes(),
+        member.as_bytes(),
     ];
     let mut at = 0;
     for field in fields {
@@ -263,7 +262,7 @@ impl VaultSecrets {
         sealer: &DeviceId,
         epoch: &EpochBinding,
     ) -> Option<Zeroizing<Vec<u8>>> {
-        let aad = self.binding_for(sealer, &me.signing_public_key(), epoch)?;
+        let aad = self.binding_for(sealer, &me.device_id(), epoch)?;
         let ticket = me.open_ticket(&aad, &self.sealed_ticket)?;
         is_document_ticket(&ticket, MAX_VAULT_TICKET_BYTES).then_some(ticket)
     }
@@ -363,7 +362,7 @@ impl VaultSecrets {
 
     /// The record's subject within its kind: the vault, then the member.
     pub(super) fn subject(&self) -> [&[u8]; 2] {
-        [&self.vault_id, &self.member]
+        [&self.vault_id, self.member.as_bytes()]
     }
 
     pub(super) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecordError> {
@@ -377,7 +376,7 @@ impl VaultSecrets {
         }
         out.extend_from_slice(&self.vault_id);
         out.extend_from_slice(&self.doc_id);
-        out.extend_from_slice(&self.member);
+        out.extend_from_slice(self.member.as_bytes());
         out.extend_from_slice(&self.epoch.to_be_bytes());
         out.extend_from_slice(&self.sealed_keyfile_key);
         push_field(out, &self.sealed_ticket);
@@ -391,7 +390,7 @@ impl VaultSecrets {
         let secrets = Self {
             vault_id: reader.array()?,
             doc_id: reader.array()?,
-            member: reader.array()?,
+            member: reader.device_id()?,
             epoch: reader.u64()?,
             sealed_keyfile_key: reader.array()?,
             sealed_ticket: reader.field()?.to_vec(),
@@ -402,13 +401,11 @@ impl VaultSecrets {
             },
         };
         reader.finish()?;
-        // The member is a device id, so one device has one spelling here.
         if !sealed_ticket_fits(&secrets.sealed_ticket)
             || !secrets
                 .sealed_move_keys
                 .as_deref()
                 .is_none_or(sealed_move_keys_fit)
-            || !ed25519_public_key_is_usable(&secrets.member)
         {
             return Err(RecordError::Malformed);
         }

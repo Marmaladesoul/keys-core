@@ -4,6 +4,7 @@
 use std::fmt;
 
 use keys_account::statement::DOC_ID_BYTES;
+use keys_pairing::hybrid::KEY_ID_BYTES;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 
 /// Length of a content hash: the document layer's BLAKE3.
@@ -88,11 +89,30 @@ byte_id!(
     PUBLIC_KEY_BYTES
 );
 byte_id!(
-    /// A device in the account: its signing public key. The owner of a copy
-    /// is the device that signed its head record.
+    /// A device in the account: its signing key's id
+    /// ([`keys_account::fleet::DeviceId`]). The owner of a copy is the
+    /// device that signed its head record.
     DeviceId,
-    PUBLIC_KEY_BYTES
+    KEY_ID_BYTES
 );
+
+impl From<keys_account::fleet::DeviceId> for DeviceId {
+    fn from(id: keys_account::fleet::DeviceId) -> Self {
+        Self(*id.as_bytes())
+    }
+}
+
+impl From<DeviceId> for keys_account::fleet::DeviceId {
+    fn from(id: DeviceId) -> Self {
+        Self::from_bytes(id.0)
+    }
+}
+
+impl From<&DeviceId> for keys_account::fleet::DeviceId {
+    fn from(id: &DeviceId) -> Self {
+        Self::from_bytes(id.0)
+    }
+}
 byte_id!(
     /// A transport endpoint: a peer the node talks to.
     NodeId,

@@ -541,7 +541,7 @@ impl<B: TransportBinder> Actor<B> {
     /// This device's enrolment, as a current device in `read`.
     pub(super) fn enrolment_in(&self, read: &FleetRead) -> Option<DeviceEnrolment> {
         let (_, device) = self.enrolled()?;
-        let me = device.signing_public_key();
+        let me = device.device_id();
         read.view
             .devices
             .iter()
@@ -560,7 +560,7 @@ impl<B: TransportBinder> Actor<B> {
                 .merged_copies
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(device, copy)| (device.0, copy.0))
+                .map(|(device, copy)| (device.into(), copy.0))
                 .collect(),
         }
     }

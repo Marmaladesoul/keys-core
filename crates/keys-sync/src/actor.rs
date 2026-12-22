@@ -3509,11 +3509,7 @@ impl<B: TransportBinder> Actor<B> {
             ReleaseAsked::Here => peers,
             ReleaseAsked::SwitchedOff { present_head } => {
                 let copies = epoch
-                    .switched_off_copies(
-                        &read.view.devices,
-                        &device.signing_public_key(),
-                        &present_head,
-                    )
+                    .switched_off_copies(&read.view.devices, &device.device_id(), &present_head)
                     .ok_or(SwitchOffRefused::NotSwitchedOff)?;
                 let LastCopy::Elsewhere(copies) = copies else {
                     return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
@@ -3534,7 +3530,7 @@ impl<B: TransportBinder> Actor<B> {
         let switch_off = (asked == ReleaseAsked::Here).then(|| {
             AccountRecord::SwitchIntent(SwitchIntent {
                 vault_id: fleet_vault,
-                device_id: device.signing_public_key(),
+                device_id: device.device_id(),
                 on: false,
             })
         });
@@ -3575,7 +3571,7 @@ impl<B: TransportBinder> Actor<B> {
     /// The endpoints of the account's current devices other than `me`, by
     /// the roster the latest fleet read gave.
     fn other_endpoints(&self, me: &DeviceSyncKeys) -> BTreeSet<NodeId> {
-        let me = me.signing_public_key();
+        let me = me.device_id();
         self.roster
             .as_deref()
             .map(|roster| {
@@ -3936,7 +3932,7 @@ impl<B: TransportBinder> Actor<B> {
                     let due: Vec<_> = (slot.memo.due.iter())
                         .filter(|d| {
                             readers.as_ref().is_some_and(|readers| {
-                                readers.binds(&d.author.0, &d.device.0)
+                                readers.binds(&d.author.0, &d.device.into())
                                     && d.source.answers_for(&d.device, readers)
                             })
                         })
@@ -4549,9 +4545,9 @@ impl<B: TransportBinder> Actor<B> {
                     .merged_copies
                     .iter()
                     .filter(|(device, _)| {
-                        self.roster.as_deref().is_some_and(|roster| {
-                            roster.devices().iter().any(|d| d.device_id() == device.0)
-                        })
+                        self.roster
+                            .as_deref()
+                            .is_some_and(|roster| roster.contains(&(**device).into()))
                     })
                     .map(|(device, copy)| (*device, *copy))
                     .collect()
@@ -4687,7 +4683,9 @@ async fn bind<B: TransportBinder>(
 /// The device a problem is about, if it is another account's.
 fn others_device(key: &ProblemKey, readers: Option<&VaultReaders>) -> Option<DeviceId> {
     match key {
-        ProblemKey::Owner(device) if readers.is_some_and(|r| !r.is_own(&device.0)) => Some(*device),
+        ProblemKey::Owner(device) if readers.is_some_and(|r| !r.is_own(&device.into())) => {
+            Some(*device)
+        }
         _ => None,
     }
 }
@@ -4708,7 +4706,7 @@ fn cap_problems(problems: &mut Vec<(ProblemKey, SyncProblem)>, readers: Option<&
         // account lists any more goes first.
         let crowd = |device: &DeviceId| {
             let listing = |roster: &Roster, device: &DeviceId| {
-                (roster.devices().iter()).any(|d| d.device_id() == device.0)
+                (roster.devices().iter()).any(|d| d.device_id() == FleetDeviceId::from(device))
             };
             readers
                 .into_iter()
@@ -4739,7 +4737,7 @@ fn make_room<V>(
     if record.contains_key(device) {
         return true;
     }
-    let is_own = |device: &DeviceId| readers.is_none_or(|readers| readers.is_own(&device.0));
+    let is_own = |device: &DeviceId| readers.is_none_or(|readers| readers.is_own(&device.into()));
     let has_place = |record: &BTreeMap<DeviceId, V>| {
         let share = if is_own(device) {
             MAX_ACCEPTED_OWN
@@ -4753,7 +4751,7 @@ fn make_room<V>(
         return true;
     }
     if let Some(readers) = readers {
-        record.retain(|d, _| readers.names(&d.0));
+        record.retain(|d, _| readers.names(&d.into()));
     }
     has_place(record)
 }
@@ -4778,7 +4776,10 @@ mod tests {
                 DeviceEnrolment::sign(&account, &request).expect("enrols")
             })
             .collect();
-        let ids = enrolments.iter().map(|e| DeviceId(e.device_id())).collect();
+        let ids = enrolments
+            .iter()
+            .map(|e| DeviceId::from(e.device_id()))
+            .collect();
         let forms: Vec<_> = enrolments.iter().map(DeviceEnrolment::to_bytes).collect();
         let roster = Roster::open(
             &identity,

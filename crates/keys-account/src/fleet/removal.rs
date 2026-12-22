@@ -21,7 +21,7 @@
 //!    Nothing else is written to the old document from then on: the removed
 //!    device reads it.
 //! 4. **The new document starts with the account's own records** (every
-//!    enrolment, the removed devices' among them so their ids stay spent,
+//!    enrolment, the removed devices' among them,
 //!    every tombstone, every vault's epoch, the People's pins and
 //!    retirements, and the successor that names it), the re-keyed vaults'
 //!    new epochs and secrets, for each vault not re-keyed the devices that
@@ -313,23 +313,6 @@ impl From<super::SealError> for RemovalRefused {
     }
 }
 
-/// Whether `enrolment` is a removed device's that shares an id with a
-/// current device's. A reader that kept the current device's enrolment
-/// reads it in spite of the clash ([`super::read_fleet`]), but nobody has
-/// anything kept for a new document, so carried there the removed
-/// device's would knock the current one out for everyone. Its tombstone
-/// still goes over.
-fn spent_on_a_current_device(old: &FleetView, enrolment: &DeviceEnrolment) -> bool {
-    old.is_removed(&enrolment.device_id())
-        && old.devices.iter().any(|current| {
-            let current = &current.enrolment;
-            current != enrolment
-                && (current.device_id() == enrolment.device_id()
-                    || current.endpoint_id() == enrolment.endpoint_id()
-                    || current.author_id() == enrolment.author_id())
-        })
-}
-
 /// What removing `removed` from the account writes, run by the device `by`,
 /// which has accepted fleet epochs up to `accepted_epoch`, as read from the
 /// old document (`old`, a fresh read by the device running the removal),
@@ -413,7 +396,7 @@ pub fn plan_removal(
     // this one included (so it can follow too, should it lose them before
     // it has), then the successor, then the tombstone, which ends the
     // removal: until it is in, the removal can be planned and written again.
-    let tombstone = Tombstone::sign(by.account, removed)?;
+    let tombstone = Tombstone::sign(by.account, removed);
     let mut old_doc = remaining
         .iter()
         .map(|member| {
@@ -447,7 +430,6 @@ pub fn plan_removal(
                     !replaced(&carried.vault_id()) && ahead_of_index(old, carried)
                 }
                 FleetRecord::VaultEpoch(epoch) => !replaced(&epoch.vault_id()),
-                FleetRecord::Enrolment(enrolment) => !spent_on_a_current_device(old, enrolment),
                 _ => true,
             })
             .cloned(),

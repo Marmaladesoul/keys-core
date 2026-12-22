@@ -114,7 +114,12 @@ pub struct Device {
 
 impl Device {
     pub fn id(&self) -> DeviceId {
-        DeviceId(self.enrolment.device_id())
+        self.enrolment.device_id().into()
+    }
+
+    /// The device's id as the fleet's records name it.
+    pub fn fleet_id(&self) -> keys_account::fleet::DeviceId {
+        self.enrolment.device_id()
     }
 
     pub fn sync_keys(&self) -> Arc<DeviceSyncKeys> {

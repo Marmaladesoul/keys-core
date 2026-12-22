@@ -91,7 +91,7 @@ impl From<ks::RekeyVaultError> for SyncVerbError {
             V::KeyfileDiffers => R::KeyfileDiffers,
             V::LeavesItselfOut => R::LeavesItselfOut,
             V::MemberNotCurrent(device_id) => R::MemberNotCurrent {
-                device_id: device_id.to_vec(),
+                device_id: device_id.as_bytes().to_vec(),
             },
             V::EpochExhausted => R::EpochExhausted,
             // The service makes the document, its ticket and the keyfile key,

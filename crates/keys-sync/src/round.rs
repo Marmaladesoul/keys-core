@@ -111,11 +111,14 @@ impl Source {
     /// Whether it still answers for `device`, as `readers` lists it.
     pub(crate) fn answers_for(&self, device: &DeviceId, readers: &VaultReaders) -> bool {
         match self {
-            Self::Device(own) => own == device && readers.is_own(&device.0),
+            Self::Device(own) => own == device && readers.is_own(&device.into()),
             Self::Account(account) => {
-                !readers.is_own(&device.0)
+                !readers.is_own(&device.into())
                     && readers.others().get(account).is_some_and(|roster| {
-                        roster.devices().iter().any(|d| d.device_id() == device.0)
+                        roster
+                            .devices()
+                            .iter()
+                            .any(|d| d.device_id() == keys_account::fleet::DeviceId::from(device))
                     })
             }
         }
@@ -124,7 +127,7 @@ impl Source {
     /// Whether it is still there at all.
     fn is_read(&self, readers: &VaultReaders) -> bool {
         match self {
-            Self::Device(device) => readers.is_own(&device.0),
+            Self::Device(device) => readers.is_own(&device.into()),
             Self::Account(account) => readers.others().get(account).is_some(),
         }
     }
@@ -220,16 +223,19 @@ impl RoundMemo {
     /// still does: one from a device revoked since can't be adopted, and one
     /// whose device has left the account is asked afresh, as another's.
     fn keep_only(&mut self, readers: &VaultReaders) {
-        self.settled.retain(|device, _| readers.names(&device.0));
-        self.unserved.retain(|device, _| readers.names(&device.0));
+        self.settled
+            .retain(|device, _| readers.names(&device.into()));
+        self.unserved
+            .retain(|device, _| readers.names(&device.into()));
         self.resting
             .retain(|account, _| readers.others().get(account).is_some());
-        self.parked.retain(|device, _| readers.names(&device.0));
+        self.parked
+            .retain(|device, _| readers.names(&device.into()));
         self.merged_copies
-            .retain(|device, _| readers.names(&device.0));
+            .retain(|device, _| readers.names(&device.into()));
         self.budgets.retain(|source, _| source.is_read(readers));
         self.kdf_pending.retain(|device, pending| {
-            readers.binds(&pending.author.0, &device.0)
+            readers.binds(&pending.author.0, &device.into())
                 && pending.source.answers_for(device, readers)
         });
     }
@@ -715,7 +721,7 @@ impl Reading<'_> {
             return record.declined.get(&device).copied().into_iter().collect();
         }
         (record.declined.iter())
-            .filter(|(other, _)| !self.readers.is_own(&other.0))
+            .filter(|(other, _)| !self.readers.is_own(&(*other).into()))
             .map(|(_, cost)| *cost)
             .collect()
     }
@@ -727,7 +733,7 @@ impl Reading<'_> {
         let device = self.roster.device_by_author(&author.0)?.device_id();
         let claims_ours = self.account.is_some()
             && (self.readers.is_own_author(&author.0) || self.readers.is_own(&device));
-        (!claims_ours).then_some(DeviceId(device))
+        (!claims_ours).then_some(DeviceId::from(device))
     }
 }
 

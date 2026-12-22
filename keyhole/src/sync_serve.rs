@@ -138,7 +138,7 @@ use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
 use crate::account::{DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, SECRET_FILE_MODE, read};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
 use crate::account_pair::{
-    BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE, Reach, device_id_at, device_public_keys,
+    BLOB_DIR, DOC_DIR, NODE_IDENTITY_FILE, Reach, device_id_at, device_keys,
 };
 use crate::pairing::hex;
 use crate::sync_account::{
@@ -1387,7 +1387,7 @@ async fn add_back(
     service: &SyncService,
     retry: &impl Fn(&SyncVerbError) -> bool,
 ) -> Result<()> {
-    let me = device_public_keys(&serve.device)?.signing;
+    let me = device_keys(&serve.device)?.device_id();
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     loop {
         let switched_off = service.account_status().read.and_then(|read| {
@@ -1439,7 +1439,7 @@ fn switches(serve: &Serve, service: &SyncService) -> Result<Option<String>> {
     if vault.switches.is_empty() {
         return Ok(None);
     }
-    let me = device_public_keys(&serve.device)?.signing;
+    let me = device_keys(&serve.device)?.device_id();
     let off = vault.switches.iter().filter(|switch| !switch.on).count();
     let here = match vault.switches.iter().find(|switch| switch.device_id == me) {
         Some(switch) if switch.on => "on",

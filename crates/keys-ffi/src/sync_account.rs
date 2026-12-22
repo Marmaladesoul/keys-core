@@ -322,18 +322,19 @@ impl SyncAccountNode {
         self.node.pairing_open_invite_book(stored, listener)
     }
 
-    /// Issues an invite from `inviter_identity`.
+    /// Issues an invite from the account whose identity key's id is
+    /// `inviter_identity_id`.
     ///
     /// # Errors
     /// [`PairingTransportError`].
     pub fn pairing_issue_invite(
         &self,
-        inviter_identity: Vec<u8>,
+        inviter_identity_id: Vec<u8>,
         inviter_name: String,
         lifetime_secs: u64,
     ) -> PairingResult<PairingIssuedInvite> {
         self.node
-            .pairing_issue_invite(inviter_identity, inviter_name, lifetime_secs)
+            .pairing_issue_invite(inviter_identity_id, inviter_name, lifetime_secs)
     }
 
     /// Retires an invite; whether it was outstanding.

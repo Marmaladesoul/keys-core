@@ -241,7 +241,7 @@ impl Device {
         )?;
         Ok(matches!(
             check,
-            VaultHeadCheck::Accepted { device_id, .. } if device_id == self.keys.public_keys().signing
+            VaultHeadCheck::Accepted { device_id, .. } if device_id == self.keys.device_id()
         ))
     }
 }

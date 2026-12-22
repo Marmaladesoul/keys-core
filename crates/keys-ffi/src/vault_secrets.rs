@@ -30,7 +30,7 @@ use keys_account::fleet::{
 use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, VaultSealError};
 use zeroize::Zeroizing;
 
-use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, key32};
+use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, id32};
 use crate::fleet::vault_id;
 
 impl From<SealSecretsError> for AccountFfiError {
@@ -67,7 +67,7 @@ impl FleetVaultSecrets {
 
     /// The current device with id `device`.
     fn device(&self, device: &[u8]) -> Result<&FleetDevice, AccountFfiError> {
-        let id = key32(device)?;
+        let id = id32(device)?;
         self.devices
             .iter()
             .find(|candidate| candidate.enrolment.device_id() == id)
@@ -192,11 +192,7 @@ impl FleetVaultSecrets {
     ) -> Result<Vec<u8>, AccountFfiError> {
         let key: Zeroizing<[u8; KEYFILE_KEY_BYTES]> = self
             .vault(&vault_id)?
-            .open_keyfile_key(
-                &self.devices,
-                &me.inner.signing_public_key(),
-                my_key.inner(),
-            )
+            .open_keyfile_key(&self.devices, &me.inner.device_id(), my_key.inner())
             .map_err(|KeyfileKeyRefused::NothingOpens| AccountFfiError::VaultSecretsNotOpened)?;
         Ok(key.to_vec())
     }

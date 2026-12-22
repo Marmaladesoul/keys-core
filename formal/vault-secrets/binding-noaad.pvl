@@ -1,6 +1,6 @@
 (* Weakened: nothing bound as associated data. *)
 
-letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: spkey, m: spkey) = nothingBound.
+letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: bitstring, m: bitstring) = nothingBound.
 
 letfun committed(k: bitstring, v: bitstring, e: bitstring, doc: bitstring, c: bitstring) =
   (c = commitment(k, v, e, doc)).

@@ -42,18 +42,18 @@ pub struct SwitchIntent {
 impl SwitchIntent {
     /// What it is about: one slot per (vault, device) for each writer.
     pub(super) fn subject(&self) -> [&[u8]; 2] {
-        [&self.vault_id, &self.device_id]
+        [&self.vault_id, self.device_id.as_bytes()]
     }
 
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.vault_id);
-        out.extend_from_slice(&self.device_id);
+        out.extend_from_slice(self.device_id.as_bytes());
         out.push(if self.on { ON } else { 0 });
     }
 
     pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
         let vault_id = reader.array()?;
-        let device_id = reader.array()?;
+        let device_id = reader.device_id()?;
         let [flags] = reader.array()?;
         if flags & !ON != 0 {
             return Err(RecordError::Malformed);

@@ -124,7 +124,7 @@ remove_carol() {
 }
 
 # moved_on <who>: the last output is <who>'s read of the new document.
-# Carol's enrolment is there, copied by Dave so Carol's ids stay spent, and
+# Carol's enrolment is there, copied by Dave as every enrolment is, and
 # refused, as Carol is removed. `mine`'s carried members name Alice and Bob.
 moved_on() {
     local who="$1"
