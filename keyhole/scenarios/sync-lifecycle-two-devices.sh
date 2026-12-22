@@ -25,8 +25,9 @@ source "$(dirname "$0")/sync-common.inc"
 pair_devices
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made before sync" >/dev/null
 cp "$VA" "$VB"
 
 # ── first run: A creates, B joins ───────────────────────────────────────────
@@ -48,7 +49,7 @@ done
 echo "ok: created and joined"
 
 # ── A edits while both are down ─────────────────────────────────────────────
-"$KEYHOLE" create-entry "$VA" "Added on A" >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Added on A" >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 await a "^activity: Published( |$)"
@@ -64,7 +65,7 @@ on_disk "$VB" "Added on A"
 echo "ok: A's edit reached B's file"
 
 # ── B edits while both are down (B's mirror is fresh from the check) ────────
-"$KEYHOLE" create-entry "$VB" "Added on B" >/dev/null
+"$KEYHOLE" create-entry "$VB" $(keyfile) "Added on B" >/dev/null
 serve b "$B" "$VB"
 serve a "$A" "$VA"
 await b "^activity: Published( |$)"
@@ -82,7 +83,7 @@ echo "ok: B's edit reached A's file"
 # ── nothing new: no publish, no merge ───────────────────────────────────────
 # Both mirrors are warm (A's was rebuilt by the check above and saved; B's
 # saved its own merge), so each reopens up to date with its file.
-"$KEYHOLE" list "$VA" >/dev/null
+"$KEYHOLE" list "$VA" $(keyfile) >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 await_met a b

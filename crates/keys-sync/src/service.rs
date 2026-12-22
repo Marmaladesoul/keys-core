@@ -116,7 +116,9 @@ pub enum VerbError {
     #[error("the vault's key factors can't be used")]
     KeyFactorsUnusable,
     /// The vault opens without a keyfile, and only a vault with one is
-    /// indexed: its members are given the keyfile's key.
+    /// synced: it is given no document or ticket, isn't indexed, and
+    /// publishes nothing ([`crate::PublishStatus::KeyfileRequired`]). The
+    /// client gives it a keyfile first.
     #[error("the vault has no keyfile")]
     KeyfileRequired,
     /// The vault isn't syncing (its document isn't open), so nothing can be
@@ -407,7 +409,9 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// Creates a document for `vault` and starts syncing it; the client
     /// records the id it returns in its registry. A document this device
-    /// created publishes at once. It returns once the core has written its
+    /// created publishes at once. A vault that opens without a keyfile is
+    /// refused ([`VerbError::KeyfileRequired`]), as it is by [`Self::join`]
+    /// and [`Self::share_ticket`]. It returns once the core has written its
     /// own record of the document, as [`Self::join`] does.
     ///
     /// # Errors
@@ -440,7 +444,11 @@ impl<B: TransportBinder> SyncService<B> {
     /// account has moved the vault off ([`VerbError::MovedOn`]), one whose
     /// id in the account a complete read doesn't index at all
     /// ([`VerbError::NotInFleet`]: a move wrote it off), or one it can't
-    /// yet tell it hasn't ([`VerbError::FleetUnread`]).
+    /// yet tell it hasn't ([`VerbError::FleetUnread`]). Nor is one given
+    /// until the key provider says the vault has a keyfile
+    /// ([`VerbError::KeyfileRequired`] if it has none,
+    /// [`VerbError::KeyUnavailable`] or [`VerbError::KeyFactorsUnusable`]
+    /// while that can't be told).
     ///
     /// # Errors
     /// [`VerbError`].

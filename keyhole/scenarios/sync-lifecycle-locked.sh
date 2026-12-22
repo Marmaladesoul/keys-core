@@ -19,7 +19,8 @@ pair_devices
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
 LOCK="$WORK/b.lock"
-"$KEYHOLE" create "$VA" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
 cp "$VA" "$VB"
 
 serve a "$A" "$VA" --create "$WORK/ticket"
@@ -30,7 +31,7 @@ stop a
 stop b
 
 # ── A edits; B comes up locked ──────────────────────────────────────────────
-"$KEYHOLE" create-entry "$VA" "Added while B was locked" >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Added while B was locked" >/dev/null
 touch "$LOCK"
 serve b "$B" "$VB" --lock-file "$LOCK"
 serve a "$A" "$VA"

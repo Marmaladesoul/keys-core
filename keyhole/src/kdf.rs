@@ -116,24 +116,39 @@ fn render(s: &KdfSummary) -> String {
     )
 }
 
+/// The key a vault file opens with: the password, and the keyfile if it
+/// takes one.
+fn composite_key(password: &str, keyfile: Option<&[u8]>) -> Result<keepass_core::CompositeKey> {
+    use keepass_core::CompositeKey;
+
+    Ok(match keyfile {
+        None => CompositeKey::from_password(password.as_bytes()),
+        Some(bytes) => CompositeKey::from_password_and_keyfile_hash(
+            password.as_bytes(),
+            &keepass_core::keyfile_hash(bytes).context("read the keyfile")?,
+        ),
+    })
+}
+
 /// Change the KDF settings of the vault file at `vault` in place, as
-/// another client would: re-key it under the same password with the
-/// overridden parameters, or with exactly the settings `spec` names (which
-/// may switch family, variant or version). Not a client capability of
-/// Keys, so it bypasses the seam and uses keepass-core directly.
+/// another client would: re-key it under the same password (and keyfile,
+/// if it takes one) with the overridden parameters, or with exactly the
+/// settings `spec` names (which may switch family, variant or version). Not
+/// a client capability of Keys, so it bypasses the seam and uses
+/// keepass-core directly.
 pub fn set_kdf(
     vault: &Path,
     password: &str,
+    keyfile: Option<&[u8]>,
     spec: Option<&str>,
     argon2_memory_mib: Option<u64>,
     argon2_iterations: Option<u64>,
     aes_rounds: Option<u64>,
 ) -> Result<()> {
-    use keepass_core::CompositeKey;
     use keepass_core::format::KdfParams;
     use keepass_core::kdbx::Kdbx;
 
-    let key = CompositeKey::from_password(password.as_bytes());
+    let key = composite_key(password, keyfile)?;
     let mut kdbx = Kdbx::open(vault)
         .with_context(|| format!("open {}", vault.display()))?
         .read_header()
@@ -262,11 +277,10 @@ pub fn envelope(vault: &Path) -> Result<()> {
 /// an independent reader such as keepassxc-cli skips. With `pool`, prints
 /// the binary pool instead (`content-key<TAB>length<TAB>protected`, sorted), which KDBX 4
 /// keeps outside the XML.
-pub fn dump_xml(vault: &Path, password: &str, pool: bool) -> Result<()> {
-    use keepass_core::CompositeKey;
+pub fn dump_xml(vault: &Path, password: &str, keyfile: Option<&[u8]>, pool: bool) -> Result<()> {
     use keepass_core::kdbx::Kdbx;
 
-    let key = CompositeKey::from_password(password.as_bytes());
+    let key = composite_key(password, keyfile)?;
     let opened = Kdbx::open(vault)
         .with_context(|| format!("open {}", vault.display()))?
         .read_header()

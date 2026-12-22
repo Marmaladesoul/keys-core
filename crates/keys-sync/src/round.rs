@@ -49,6 +49,7 @@ use crate::engine::{IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, V
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{FileError, KeyError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, VaultId};
+use crate::keyfile::KeyfileKeys;
 use crate::redact;
 use crate::service::VerbError;
 use crate::state_file::{OwnHead, Proof, VaultRecord};
@@ -1291,6 +1292,9 @@ async fn publish<T: Transport>(
         return;
     }
     report.publish = PublishStatus::Owed;
+    if !has_keyfile(input, report).await {
+        return;
+    }
     let Some(bytes) = read_vault_file(input, report).await else {
         return;
     };
@@ -1351,6 +1355,38 @@ async fn publish<T: Transport>(
             });
         }
         Err(e) => publish_failed(e, report),
+    }
+}
+
+/// Whether the vault opens with a keyfile, so its copy may be published.
+/// One that opens without is reported so; where the key provider can't say
+/// now, the publish stays owed.
+async fn has_keyfile<T: Transport>(input: &RoundInput<T>, report: &mut RoundReport) -> bool {
+    let keyfiles = KeyfileKeys {
+        keys: Arc::clone(&input.host.keys),
+        gate: input.gate.clone(),
+        timeout: input.tunables.foreign_call_timeout,
+    };
+    match keyfiles.of(&input.vault).await {
+        Ok(keyfile) => {
+            // A merge that couldn't have the vault's key still can't.
+            if !report
+                .raised
+                .iter()
+                .any(|(k, _)| *k == ProblemKey::VaultKey)
+            {
+                report.clear(ProblemKey::VaultKey);
+            }
+            if keyfile.is_none() {
+                report.publish = PublishStatus::KeyfileRequired;
+            }
+            keyfile.is_some()
+        }
+        Err(VerbError::KeyFactorsUnusable) => {
+            report.raise(ProblemKey::VaultKey, SyncProblem::VaultKeyUnavailable);
+            false
+        }
+        Err(_) => false,
     }
 }
 

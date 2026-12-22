@@ -9,7 +9,7 @@
 source "$(dirname "$0")/account-common.inc"
 
 export KEYHOLE_PASSWORD="keyhole-sync-lifecycle-pw"
-# A scenario whose vault takes a keyfile sets KEYFILE to its path and
+# Only a vault with a keyfile syncs: a scenario sets KEYFILE to its path and
 # passes $(keyfile) to keyhole's own verbs; `serve` and `on_disk` pass it
 # themselves.
 # How long a run gets to show a line before the scenario gives up.

@@ -42,6 +42,11 @@
 //!   the vault file once, hashes that buffer and sends that same buffer,
 //!   only if its hash is the one the engine last reported; a file that
 //!   matches in size and age but not in bytes waits for an unlock.
+//! - **It publishes a vault only while the client says it opens with a
+//!   keyfile**, so no copy it publishes rests on a password alone. One known
+//!   to have none is given no document either, and a ticket for one's
+//!   document is given only while the client says so; while it can't say,
+//!   the publish waits.
 //! - **A document this device joined publishes nothing until a copy from
 //!   another device has merged into it**, so joining never overwrites the
 //!   document with a vault that hasn't seen it.
@@ -79,6 +84,7 @@ mod foreign;
 pub mod host;
 pub mod ids;
 pub mod index;
+mod keyfile;
 pub mod redact;
 pub mod rekey;
 mod round;

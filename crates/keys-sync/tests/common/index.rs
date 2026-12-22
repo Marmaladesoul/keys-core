@@ -67,13 +67,6 @@ pub fn taken(indexed: Vec<IndexedVault>) -> TakenPart {
     }
 }
 
-/// Both devices' vaults open with the keyfile whose key is [`KEYFILE_KEY`].
-pub fn with_keyfile(p: &Pair) {
-    for peer in [&p.a, &p.b] {
-        *peer.keys.keyfile_key.lock().expect("lock") = Some(KEYFILE_KEY);
-    }
-}
-
 /// `ask`'s answer once the fleet has been read since this device's latest
 /// write, as a client asks again on [`VerbError::FleetUnread`].
 pub async fn once_read<T, E, F>(mut ask: impl FnMut() -> F) -> Result<T, E>

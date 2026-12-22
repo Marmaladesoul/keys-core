@@ -11,11 +11,11 @@ use keys_account::fleet::{FleetRead, ReadCompleteness, RemovalRefused};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::indexing::KeyfileKeys;
 use super::{Actor, Input, Node, OwnWrites, Reply};
 use crate::foreign::{Called, Trait};
 use crate::ids::DocId;
 use crate::ids::VaultId;
+use crate::keyfile::KeyfileKeys;
 use crate::service::VerbError;
 use crate::state_file::FleetRecord;
 use crate::status::WaitReason;

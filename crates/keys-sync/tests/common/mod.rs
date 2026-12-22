@@ -1019,8 +1019,12 @@ pub struct FakeKeys {
     pub asked: AtomicUsize,
     /// Asks wait while set.
     pub hang: AtomicBool,
-    /// The vaults' keyfile key, if they open with a keyfile.
+    /// The vaults' keyfile key, [`index::KEYFILE_KEY`] unless a test changes
+    /// it; `None` for vaults that open without a keyfile.
     pub keyfile_key: Mutex<Option<[u8; KEYFILE_KEY_BYTES]>>,
+    /// Why the vaults' key factors are refused, while their keyfile key is
+    /// still given.
+    pub vault_key_refused: Mutex<Option<KeyError>>,
     /// Vaults whose keyfile key the provider refuses, and how.
     pub keyfile_refused: Mutex<BTreeMap<VaultId, KeyError>>,
 }
@@ -1031,9 +1035,16 @@ impl Default for FakeKeys {
             answer: Mutex::new(Ok(())),
             asked: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
-            keyfile_key: Mutex::new(None),
+            keyfile_key: Mutex::new(Some(index::KEYFILE_KEY)),
+            vault_key_refused: Mutex::new(None),
             keyfile_refused: Mutex::new(BTreeMap::new()),
         }
+    }
+}
+
+impl FakeKeys {
+    pub fn set_keyfile_key(&self, key: Option<[u8; KEYFILE_KEY_BYTES]>) {
+        *lock(&self.keyfile_key) = key;
     }
 }
 
@@ -1044,6 +1055,9 @@ impl VaultKeyProvider for FakeKeys {
             std::thread::sleep(POLL);
         }
         (*lock(&self.answer))?;
+        if let Some(refused) = *lock(&self.vault_key_refused) {
+            return Err(refused);
+        }
         Ok(VaultKey {
             password: Zeroizing::new(b"test-only".to_vec()),
             keyfile: None,

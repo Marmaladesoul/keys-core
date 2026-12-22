@@ -98,7 +98,8 @@ pub enum KeyError {
     Failed(FailureCode),
 }
 
-/// Hands the core a vault's key when a merge is about to run.
+/// Hands the core a vault's key when a merge is about to run, and says
+/// whether the vault has a keyfile, without which it isn't synced.
 pub trait VaultKeyProvider: Send + Sync {
     /// The vault's key factors. Must answer [`KeyError::Locked`] rather than
     /// show UI, so a sync step can never raise a prompt.
@@ -110,6 +111,11 @@ pub trait VaultKeyProvider: Send + Sync {
     /// The key the vault's keyfile gives (the 32 bytes a KDBX composite key
     /// takes from it), or `None` if the vault opens without a keyfile. The
     /// same factors as [`Self::vault_key`], under the same rule: never UI.
+    ///
+    /// The core publishes a vault only on `Some` here, and takes the answer
+    /// as describing the vault's file as it now is: it can't tell from the
+    /// file's bytes. So a client that takes a vault's keyfile away answers
+    /// `None` from before the file is saved without it.
     ///
     /// # Errors
     /// [`KeyError`]: [`KeyError::Failed`] for a keyfile that can't be read

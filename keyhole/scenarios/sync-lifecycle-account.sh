@@ -24,8 +24,9 @@ ROOM="$WORK/room"
 mkdir -m 700 "$ROOM"
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made before sync" >/dev/null
 cp "$VA" "$VB"
 
 # ── one run each: account, Add Device, then the vault ───────────────────────
@@ -78,7 +79,7 @@ await_now_settled() {
 }
 
 # ── restart on the stored account: A edits while both are down ──────────────
-"$KEYHOLE" create-entry "$VA" "Added on A" >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Added on A" >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 await a "^serve: roster 2$"

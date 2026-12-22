@@ -142,6 +142,13 @@ pub enum PublishStatus {
     /// of a fleet document that hasn't all arrived yet can show it for a
     /// while.
     NotIndexed,
+    /// The vault opens without a keyfile, so its newest file isn't
+    /// published: a synced copy would rest on the password alone. The core
+    /// goes on merging the copies that open, and copies published before
+    /// stay where they are: a vault whose newest file is already one of
+    /// them reports [`Self::Current`] until its next save. The client gives
+    /// the vault a keyfile, and the save that does so is published.
+    KeyfileRequired,
 }
 
 /// A peer's changed KDF settings waiting for the user.

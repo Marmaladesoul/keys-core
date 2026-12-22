@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::index::{KEYFILE_KEY, index_alone, indexed, naming, once_read, taken, with_keyfile};
+use common::index::{KEYFILE_KEY, index_alone, indexed, naming, once_read, taken};
 use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
 use std::sync::Arc;
 
@@ -71,7 +71,6 @@ async fn a_vault_switched_on_for_another_device_is_taken_up_there() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing_on_a(&p, &v).await;
-    with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
     let (a_id, b_id) = (p.da.id().0, p.db.id().0);
     assert_eq!(once_read(|| p.b.service.switched_on()).await, Ok(vec![]));
@@ -165,7 +164,6 @@ async fn switching_on_and_taking_up_are_refused_where_they_would_mislead() {
     let p = pair(&net, tunables()).await;
     let v = vault("v");
     let doc = syncing_on_a(&p, &v).await;
-    with_keyfile(&p);
     let b_id = p.db.id().0;
 
     // Not indexed yet: a's list names the vault by no id in the account.
@@ -255,7 +253,6 @@ async fn a_vault_taken_up_from_a_switch_on_publishes_only_once_a_copy_from_there
     let v = vault("v");
     let doc = syncing_on_a(&p, &v).await;
     p.a.offers(doc, b"one").await;
-    with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
     let b_id = p.db.id().0;
     assert_eq!(
@@ -339,7 +336,6 @@ async fn a_rekey_taken_up_before_a_copy_merged_still_waits_for_one() {
     let v = vault("v");
     let doc = syncing_on_a(&p, &v).await;
     p.a.offers(doc, b"one").await;
-    with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
     let b_id = p.db.id().0;
     assert_eq!(
@@ -453,7 +449,6 @@ async fn b_with_no_copy(net: &FakeNet, tuned: Tunables, heads: Heads) -> (Pair, 
     let v = vault("v");
     let doc = syncing_on_a(&p, &v).await;
     p.a.offers(doc, b"one").await;
-    with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
     let b_id = p.db.id().0;
     assert_eq!(

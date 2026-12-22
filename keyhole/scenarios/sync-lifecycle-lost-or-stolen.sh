@@ -37,8 +37,9 @@ mkdir -m 700 "$ROOM_B" "$ROOM_C"
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
 VC="$WORK/c.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made before sync" >/dev/null
 cp "$VA" "$VB"
 cp "$VA" "$VC"
 
@@ -123,7 +124,7 @@ same_new_keys "$keys_before"
 echo "ok: A replaced the account's keys with the code, B followed and took them up"
 
 # ── restart on the new identity: A edits while both are down ────────────────
-"$KEYHOLE" create-entry "$VA" "Added on A after the replacement" >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Added on A after the replacement" >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 for who in a b; do

@@ -29,12 +29,15 @@ export KEYHOLE_PASSWORD="keyhole-facets-pw"
 V="$WORK/vault.kdbx"
 P="$WORK/peer.kdbx"
 cp "$FIXTURE" "$V"
+# Only a vault with a keyfile syncs, and the fixture has none.
+KEYFILE="$WORK/vault.keyfile"
+KEYHOLE_NEW_PASSWORD="$KEYHOLE_PASSWORD" "$KEYHOLE" rekey "$V" --new-keyfile "$KEYFILE" >/dev/null
 
 digest() { shasum -a 256 "$1" | cut -d' ' -f1; }
 
 # facet_lines <vault>: how many facet elements the file's payload carries.
 facet_lines() {
-    "$KEYHOLE" dump-xml "$1" \
+    "$KEYHOLE" dump-xml "$1" $(keyfile) \
         | grep -cE '<(ForegroundColor|BackgroundColor|OverrideURL|AutoType|CustomData|QualityCheck)>' \
         || true
 }
@@ -52,24 +55,24 @@ refused() {
 
 # capture_is <vault> <state>
 capture_is() {
-    run facet-capture "$1"
+    run facet-capture "$1" $(keyfile)
     expect "facets=$2"
 }
 
 capture_is "$V" captured
 FACETS_BEFORE="$(facet_lines "$V")"
 [ "$FACETS_BEFORE" -gt 0 ] || { echo "FAIL(setup): the fixture carries no facets"; exit 1; }
-run forget-facet-capture "$V"
+run forget-facet-capture "$V" $(keyfile)
 capture_is "$V" needs-rebuild
 FILE_BEFORE="$(digest "$V")"
 echo "ok: a mirror standing in for one built before the bundle reads as needing a rebuild"
 
 # ── 1. no save, and none after a close and reopen ─────────────────────────
-refused "save" "$KEYHOLE" create-entry "$V" "Unsaved"
+refused "save" "$KEYHOLE" create-entry "$V" $(keyfile) "Unsaved"
 [ "$(digest "$V")" = "$FILE_BEFORE" ] || { echo "FAIL(save): the vault file changed"; exit 1; }
-run persistence-state "$V"
+run persistence-state "$V" $(keyfile)
 grep -q "dirty=true" <<<"$OUT" || { echo "FAIL(save): the refused edit should leave the mirror owing a write:"; echo "$OUT"; exit 1; }
-refused "flush after reopen" "$KEYHOLE" flush "$V"
+refused "flush after reopen" "$KEYHOLE" flush "$V" $(keyfile)
 [ "$(digest "$V")" = "$FILE_BEFORE" ] || { echo "FAIL(flush): the vault file changed"; exit 1; }
 capture_is "$V" needs-rebuild
 echo "ok: saves refused, across a close and reopen; the file is untouched"
@@ -78,11 +81,11 @@ echo "ok: saves refused, across a close and reopen; the file is untouched"
 # left: no new file is written, and the mirror still holds the unsaved edit.
 NEW="$WORK/new.kdbx"
 mv "$V" "$WORK/away.kdbx"
-refused "save-as" "$KEYHOLE" save-as "$V" "$NEW"
-refused "save-as --copy" "$KEYHOLE" save-as "$V" "$NEW" --copy
+refused "save-as" "$KEYHOLE" save-as "$V" $(keyfile) "$NEW"
+refused "save-as --copy" "$KEYHOLE" save-as "$V" $(keyfile) "$NEW" --copy
 [ ! -e "$NEW" ] || { echo "FAIL(save-as): a file was written"; exit 1; }
 mv "$WORK/away.kdbx" "$V"
-run persistence-state "$V"
+run persistence-state "$V" $(keyfile)
 grep -q "dirty=true" <<<"$OUT" || { echo "FAIL(save-as): the mirror no longer owes its unsaved edit:"; echo "$OUT"; exit 1; }
 capture_is "$V" needs-rebuild
 echo "ok: no new file is written either, and the mirror is kept"
@@ -120,17 +123,17 @@ echo "ok: the vault is refused as a sync source"
 # the file a write-back. That write is refused and the file stays as the
 # other client left it.
 cp "$V" "$P"
-run create-entry "$P" "From another client"
+run create-entry "$P" $(keyfile) "From another client"
 cp "$P" "$V"
 PEER_FILE="$(digest "$V")"
-refused "write-back" "$KEYHOLE" facet-capture "$V"
+refused "write-back" "$KEYHOLE" facet-capture "$V" $(keyfile)
 [ "$(digest "$V")" = "$PEER_FILE" ] || { echo "FAIL(write-back): the vault file was rewritten"; exit 1; }
 echo "ok: a reconcile's write-back refused; the file is as the other client left it"
 
 # ── 4. a rebuild clears it ────────────────────────────────────────────────
 rm -rf "$V.mirror"
 capture_is "$V" captured
-run create-entry "$V" "After the rebuild"
+run create-entry "$V" $(keyfile) "After the rebuild"
 [ "$(digest "$V")" != "$PEER_FILE" ] || { echo "FAIL(rebuild): the save wrote nothing"; exit 1; }
 FACETS_AFTER="$(facet_lines "$V")"
 [ "$FACETS_AFTER" = "$FACETS_BEFORE" ] \
@@ -142,11 +145,11 @@ await a "^serve: unlocked$"
 stop a
 echo "ok: after deleting the mirror and reopening, the vault saves with every facet and syncs"
 
-run forget-facet-capture "$V"
+run forget-facet-capture "$V" $(keyfile)
 capture_is "$V" needs-rebuild
-run rebuild "$V"
+run rebuild "$V" $(keyfile)
 capture_is "$V" captured
-run create-entry "$V" "After the engine's rebuild"
+run create-entry "$V" $(keyfile) "After the engine's rebuild"
 echo "ok: the engine's own rebuild clears it too"
 
 echo "PASS: mirror-predates-facets"

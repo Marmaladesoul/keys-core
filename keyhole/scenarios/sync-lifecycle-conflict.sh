@@ -22,9 +22,10 @@ source "$(dirname "$0")/sync-common.inc"
 pair_devices
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Shared Login" --username original >/dev/null
-uuid="$("$KEYHOLE" list "$VA" | awk '/Shared Login/ && !seen++ {print $1}')"
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Shared Login" --username original >/dev/null
+uuid="$("$KEYHOLE" list "$VA" $(keyfile) | awk '/Shared Login/ && !seen++ {print $1}')"
 [ -n "$uuid" ] || { echo "FAIL(setup): no seeded entry"; exit 1; }
 cp "$VA" "$VB"
 
@@ -52,18 +53,18 @@ held_on_both() {
     done
     for pair in "$VA:alice" "$VB:bob"; do
         vault="${pair%%:*}" name="${pair##*:}"
-        listed="$("$KEYHOLE" list-conflicts "$vault")"
+        listed="$("$KEYHOLE" list-conflicts "$vault" $(keyfile))"
         grep -qF -- "$uuid" <<<"$listed" \
             || { echo "FAIL($run): no held conflict on $uuid in $vault"; echo "$listed"; dump; exit 1; }
-        listed="$("$KEYHOLE" list "$vault")"
+        listed="$("$KEYHOLE" list "$vault" $(keyfile))"
         grep -qF -- "<$name>" <<<"$listed" \
             || { echo "FAIL($run): $vault lost its own edit"; echo "$listed"; dump; exit 1; }
     done
 }
 
 # ── both edit the same field while apart ────────────────────────────────────
-"$KEYHOLE" update-entry "$VA" "$uuid" --username alice >/dev/null
-"$KEYHOLE" update-entry "$VB" "$uuid" --username bob >/dev/null
+"$KEYHOLE" update-entry "$VA" $(keyfile) "$uuid" --username alice >/dev/null
+"$KEYHOLE" update-entry "$VB" $(keyfile) "$uuid" --username bob >/dev/null
 serve a "$A" "$VA"
 serve b "$B" "$VB"
 held_on_both first

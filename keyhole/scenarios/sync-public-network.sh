@@ -27,8 +27,9 @@ ROOM="$WORK/room-public"
 mkdir -m 700 "$ROOM"
 VA="$WORK/a.kdbx"
 VB="$WORK/b.kdbx"
-"$KEYHOLE" create "$VA" >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" >/dev/null
+KEYFILE="$WORK/vault.keyfile"
+"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+"$KEYHOLE" create-entry "$VA" $(keyfile) "Made before sync" >/dev/null
 cp "$VA" "$VB"
 
 # ── the command line ────────────────────────────────────────────────────────
@@ -72,7 +73,7 @@ serve_public() {
     rm -f "$WORK/$name.stop" "$WORK/$name.out" "$WORK/$name.diag"
     "$KEYHOLE" sync-serve "$dir" --vault "$vault" --public-network \
         --stop-file "$WORK/$name.stop" --diagnostic-log "$WORK/$name.diag" \
-        "$@" >"$WORK/$name.out" 2>&1 &
+        $(keyfile) "$@" >"$WORK/$name.out" 2>&1 &
     echo $! >"$WORK/$name.pid"
 }
 # Relays and address lookup take longer than loopback.
@@ -96,7 +97,7 @@ stop a
 echo "ok: A added B over the public network, by B's link, and both sync the vault"
 
 # ── an entry B makes reaches A ──────────────────────────────────────────────
-"$KEYHOLE" create-entry "$VB" "Made on B" >/dev/null
+"$KEYHOLE" create-entry "$VB" $(keyfile) "Made on B" >/dev/null
 serve_public a "$A" "$VA"
 serve_public b "$B" "$VB"
 await a "^activity: Merged( |$)"
