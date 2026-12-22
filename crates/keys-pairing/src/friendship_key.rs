@@ -16,19 +16,30 @@
 //! from a fresh salt, for one place (the document id and entry key), so a
 //! sealed value moved anywhere else no longer opens. Both are set out byte
 //! for byte in this crate's `doc_key` module.
+//!
+//! **Fingerprints.** What a device keeps outside its sealed stores to tell a
+//! friendship's place from another is `HMAC-SHA-256(K, lv_cat(label,
+//! bound...))`, under a label of its own. It reveals nothing about the key:
+//! the key is 32 random bytes, so there is no guessing it to check against
+//! one, and to anyone without it the MAC looks random, whatever else was
+//! named or sealed under the key.
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::PairingError;
+use crate::cpace::lv_cat;
 use crate::doc_key::{DOC_KEY_BYTES, DocKey, DocKeyLabels, ENTRY_KEY_BYTES};
 
 /// Length of the pairwise key.
 pub const FRIENDSHIP_KEY_BYTES: usize = DOC_KEY_BYTES;
+/// Length of a fingerprint.
+pub const FINGERPRINT_BYTES: usize = 32;
 
 pub(crate) const ENTRY_KEY_LABEL: &[u8] = b"keys friendship entry key";
 pub(crate) const VALUE_KEY_LABEL: &[u8] = b"keys friendship value key";
 pub(crate) const VALUE_AAD_LABEL: &[u8] = b"keys friendship value";
+pub(crate) const FINGERPRINT_LABEL: &[u8] = b"keys friendship fingerprint";
 const LABELS: DocKeyLabels = DocKeyLabels {
     entry_key: ENTRY_KEY_LABEL,
     value_key: VALUE_KEY_LABEL,
@@ -67,6 +78,15 @@ impl FriendshipKey {
     #[must_use]
     pub fn entry_key(&self, slot: &[u8]) -> [u8; ENTRY_KEY_BYTES] {
         self.0.entry_key(slot)
+    }
+
+    /// The fingerprint of this key with `bound`.
+    #[must_use]
+    pub fn fingerprint(&self, bound: &[&[u8]]) -> [u8; FINGERPRINT_BYTES] {
+        let parts: Vec<&[u8]> = std::iter::once(FINGERPRINT_LABEL)
+            .chain(bound.iter().copied())
+            .collect();
+        *self.0.mac(&lv_cat(&parts))
     }
 
     /// Seals `plaintext` for the place `bound` names.
@@ -137,6 +157,21 @@ mod tests {
         assert!(fleet.open(&PLACE, &sealed).is_none());
         let sealed = fleet.seal(&PLACE, b"value").expect("random");
         assert!(key.open(&PLACE, &sealed).is_none());
+    }
+
+    #[test]
+    fn a_fingerprint_is_of_the_key_and_all_it_is_bound_to() {
+        let key = FriendshipKey::copy_of(&[0x4b; FRIENDSHIP_KEY_BYTES]);
+        let print = key.fingerprint(&PLACE);
+        assert_eq!(print, key.fingerprint(&PLACE));
+        let other = FriendshipKey::copy_of(&[0x4c; FRIENDSHIP_KEY_BYTES]);
+        assert_ne!(print, other.fingerprint(&PLACE));
+        // Nor does moving a byte from one part to the next give the same.
+        assert_ne!(print, key.fingerprint(&[b"do", b"centry"]));
+        assert_ne!(print, key.fingerprint(&PLACE[..1]));
+        // It is no entry key, which the document shows to anyone.
+        assert_ne!(print, key.entry_key(&lv_cat(&PLACE)));
+        assert_ne!(key.fingerprint(&PLACE[..1]), key.entry_key(PLACE[0]));
     }
 
     #[test]

@@ -659,6 +659,14 @@ impl<B: TransportBinder> Actor<B> {
             last_sequence: moved.last_sequence,
             accepted_epoch: Some(moved.moved.epoch),
             took_up_at_ms: Some(self.now_ms()),
+            // The friendships move with the account, their documents as
+            // they are.
+            friendships: self
+                .state
+                .fleet
+                .take()
+                .map(|left| left.friendships)
+                .unwrap_or_default(),
             ..FleetRecord::new(moved.moved.doc)
         });
         self.state_changed();
@@ -777,7 +785,7 @@ impl<B: TransportBinder> Actor<B> {
 
     /// Whether the core still syncs `doc`: the account's, the one its fleet
     /// record is for, one served or moved to, or a vault's.
-    fn still_wanted(&self, doc: DocId) -> bool {
+    pub(super) fn still_wanted(&self, doc: DocId) -> bool {
         Some(doc) == self.fleet_doc()
             || self
                 .state
@@ -786,6 +794,7 @@ impl<B: TransportBinder> Actor<B> {
                 .is_some_and(|fleet| fleet.doc == doc)
             || self.serving == Some(doc)
             || self.account.as_ref().and_then(|a| a.moving.doc()) == Some(doc)
+            || self.is_a_friendships(doc)
             || self.holder_of(doc).is_some()
     }
 
@@ -883,6 +892,7 @@ impl<B: TransportBinder> Actor<B> {
             .fleet_doc()
             .into_iter()
             .chain(self.state.fleet.as_ref().map(|fleet| fleet.doc))
+            .chain(self.friendship_docs().collect::<Vec<_>>())
             .chain(self.serving.take())
             .collect();
         docs.sort_unstable();

@@ -138,10 +138,10 @@ pub struct NetScript {
 // ─── parties ────────────────────────────────────────────────────────────────
 
 /// A scratch directory for one party's stores, removed when the run ends.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> Result<Self> {
+    pub(crate) fn new(name: &str) -> Result<Self> {
         let path =
             std::env::temp_dir().join(format!("keyhole-pair-net-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&path)
@@ -620,41 +620,61 @@ async fn exchange_payload(
     typing: &Side<'_, PairingTypeSheet>,
     payload: &str,
 ) -> Result<()> {
-    paired.display_stream.allow_session_frames();
-    paired.type_stream.allow_session_frames();
-    let frame = paired
-        .type_session
-        .seal(PairingPayloadKind::Friendship, payload.as_bytes().to_vec())?;
-    paired.type_stream.send(frame).await?;
-    let frame = paired.display_stream.receive(WAIT_MS).await?;
-    let received = paired.display_session.open(
-        display.link.peer_endpoint_id(),
-        PairingPayloadKind::Friendship,
-        frame,
-    )?;
-    println!(
-        "session: type-to-display {}",
-        ok(received == payload.as_bytes())
-    );
-    let frame = paired
-        .display_session
-        .seal(PairingPayloadKind::Profile, payload.as_bytes().to_vec())?;
-    paired.display_stream.send(frame).await?;
-    // The session's last frame: finished, so it arrives whatever is closed
-    // next.
-    paired.display_stream.finish(WAIT_MS).await?;
-    let frame = paired.type_stream.receive(WAIT_MS).await?;
-    let received = paired.type_session.open(
-        typing.link.peer_endpoint_id(),
-        PairingPayloadKind::Profile,
-        frame,
-    )?;
-    println!(
-        "session: display-to-type {}",
-        ok(received == payload.as_bytes())
-    );
+    let sent = payload.as_bytes().to_vec();
+    let received = paired
+        .send_typed(display.link, PairingPayloadKind::Friendship, sent.clone())
+        .await?;
+    println!("session: type-to-display {}", ok(received == sent));
+    let received = paired
+        .send_shown(typing.link, PairingPayloadKind::Profile, sent.clone())
+        .await?;
+    println!("session: display-to-type {}", ok(received == sent));
     paired.type_stream.finish(WAIT_MS).await?;
     Ok(())
+}
+
+impl Paired {
+    /// Sends `payload` from the typing side down the session, and returns
+    /// what the displaying side, on `link`, opened.
+    pub(crate) async fn send_typed(
+        &self,
+        link: &PairingLink,
+        kind: PairingPayloadKind,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.allow_session_frames();
+        let frame = self.type_session.seal(kind, payload)?;
+        self.type_stream.send(frame).await?;
+        let frame = self.display_stream.receive(WAIT_MS).await?;
+        Ok(self
+            .display_session
+            .open(link.peer_endpoint_id(), kind, frame)?)
+    }
+
+    /// Sends `payload` from the displaying side as the session's last
+    /// frame, and returns what the typing side, on `link`, opened.
+    pub(crate) async fn send_shown(
+        &self,
+        link: &PairingLink,
+        kind: PairingPayloadKind,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.allow_session_frames();
+        let frame = self.display_session.seal(kind, payload)?;
+        self.display_stream.send(frame).await?;
+        // The session's last frame: finished, so it arrives whatever is
+        // closed next.
+        self.display_stream.finish(WAIT_MS).await?;
+        let frame = self.type_stream.receive(WAIT_MS).await?;
+        Ok(self
+            .type_session
+            .open(link.peer_endpoint_id(), kind, frame)?)
+    }
+
+    fn allow_session_frames(&self) {
+        self.display_stream.allow_session_frames();
+        self.type_stream.allow_session_frames();
+    }
 }
 
 fn report_result(paired: Option<&Paired>) {
@@ -762,7 +782,7 @@ fn discover_by_link(new_device: &Party) -> Result<PairingTarget> {
 /// The kind the new device states in its advertisement and link.
 const NEW_DEVICE_KIND: PairingDeviceKind = PairingDeviceKind::IPhone;
 
-fn yes(flag: bool) -> &'static str {
+pub(crate) fn yes(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
 }
 
@@ -957,30 +977,64 @@ pub(crate) async fn verify_person(
         return Ok(None);
     };
     let display_link = listener.next_link().await?;
-    let display_sheet = PairingDisplaySheet::open(
-        PairingCredentials::Person {
-            account: Arc::clone(display_account),
-            expected_peer_identity_id: expected_identity,
+    verify_over(
+        &PersonSide {
+            name: display_party.name,
+            endpoint_id: display_party.id(),
+            account: display_account,
+            expected_identity,
+            link: &display_link,
         },
-        display_party.id(),
-    )?;
+        &PersonSide {
+            name: type_party.name,
+            endpoint_id: type_party.id(),
+            account: type_account,
+            expected_identity: None,
+            link: &type_link,
+        },
+        typos,
+        payload,
+    )
+    .await
+}
+
+/// One side of a Person pairing, linked to the other.
+pub(crate) struct PersonSide<'a> {
+    pub(crate) name: &'static str,
+    pub(crate) endpoint_id: Vec<u8>,
+    pub(crate) account: &'a Arc<PairingAccountKeys>,
+    /// The account the other side claims to be, if it has said.
+    pub(crate) expected_identity: Option<Vec<u8>>,
+    pub(crate) link: &'a PairingLink,
+}
+
+/// [`verify_person`] over links already made.
+pub(crate) async fn verify_over(
+    display: &PersonSide<'_>,
+    typing: &PersonSide<'_>,
+    typos: u32,
+    payload: Option<&String>,
+) -> Result<Option<Paired>> {
+    let credentials = |side: &PersonSide<'_>| PairingCredentials::Person {
+        account: Arc::clone(side.account),
+        expected_peer_identity_id: side.expected_identity.clone(),
+    };
+    let display_sheet =
+        PairingDisplaySheet::open(credentials(display), display.endpoint_id.clone())?;
     let type_sheet = PairingTypeSheet::open(
-        PairingCredentials::Person {
-            account: Arc::clone(type_account),
-            expected_peer_identity_id: None,
-        },
-        type_party.id(),
-        type_link.peer_endpoint_id(),
+        credentials(typing),
+        typing.endpoint_id.clone(),
+        typing.link.peer_endpoint_id(),
     )?;
     let display_side = Side {
-        name: display_party.name,
+        name: display.name,
         sheet: &*display_sheet,
-        link: &display_link,
+        link: display.link,
     };
     let type_side = Side {
-        name: type_party.name,
+        name: typing.name,
         sheet: &*type_sheet,
-        link: &type_link,
+        link: typing.link,
     };
     let paired = pair(&display_side, &type_side, typos).await?;
     if let Some(paired) = &paired {
@@ -988,19 +1042,19 @@ pub(crate) async fn verify_person(
         let seen_by_type = paired.type_session.peer_account();
         println!(
             "{}: peer-keys-match={}",
-            display_party.name,
-            yes(seen_by_display == Some(type_account.public_keys()))
+            display.name,
+            yes(seen_by_display == Some(typing.account.public_keys()))
         );
         println!(
             "{}: peer-keys-match={}",
-            type_party.name,
-            yes(seen_by_type == Some(display_account.public_keys()))
+            typing.name,
+            yes(seen_by_type == Some(display.account.public_keys()))
         );
         if let Some(payload) = payload {
             exchange_payload(paired, &display_side, &type_side, payload).await?;
         }
     }
-    type_status(type_party.name, &type_sheet);
+    type_status(typing.name, &type_sheet);
     Ok(paired)
 }
 

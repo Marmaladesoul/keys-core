@@ -12,7 +12,28 @@ const NEXT_DOC: [u8; DOC_ID_BYTES] = [0xd1; DOC_ID_BYTES];
 struct Friends {
     alice: AccountKeys,
     bob: AccountKeys,
-    key: FriendshipKey,
+    place: FriendshipPlace,
+}
+
+/// The place of a friendship's first document, `DOC`, under a fresh key.
+fn first_place() -> FriendshipPlace {
+    FriendshipPlace {
+        friendship_id: ID,
+        epoch: 0,
+        doc_id: DOC,
+        key: FriendshipKey::generate().expect("rng"),
+        ticket: Zeroizing::new(Vec::new()),
+    }
+}
+
+/// `plaintext` sealed for `entry_key` at `place`, as whoever has the key can.
+fn sealed_at(place: &FriendshipPlace, entry_key: &[u8], plaintext: &[u8]) -> FriendEntry {
+    FriendEntry {
+        key: entry_key.to_vec(),
+        value: (place.key)
+            .seal(&[&place.doc_id, entry_key], plaintext)
+            .expect("random"),
+    }
 }
 
 impl Friends {
@@ -20,7 +41,7 @@ impl Friends {
         Self {
             alice: AccountKeys::generate().expect("rng").0,
             bob: AccountKeys::generate().expect("rng").0,
-            key: FriendshipKey::generate().expect("rng"),
+            place: first_place(),
         }
     }
 
@@ -29,16 +50,49 @@ impl Friends {
         let ours = account.identity_public_key();
         let [alice, bob] = [&self.alice, &self.bob].map(AccountKeys::identity_public_key);
         Friendship {
-            id: ID,
             ours,
             theirs: if ours == alice { bob } else { alice },
         }
     }
 
     fn write(&self, account: &AccountKeys, record: &FriendRecord) -> FriendEntry {
-        entry(
-            seal_friend_record(&self.seen_by(account), &self.key, &DOC, account, record)
-                .expect("seals"),
+        self.write_at(&self.place, account, record)
+    }
+
+    fn write_at(
+        &self,
+        place: &FriendshipPlace,
+        account: &AccountKeys,
+        record: &FriendRecord,
+    ) -> FriendEntry {
+        entry(seal_friend_record(&self.seen_by(account), place, account, record).expect("seals"))
+    }
+
+    /// `genuine`, a record of `account`'s at the friendship's place, sealed
+    /// again at `to` as a device of either account's could.
+    fn moved(
+        &self,
+        genuine: &FriendEntry,
+        to: &FriendshipPlace,
+        account: &AccountKeys,
+        record: &FriendRecord,
+    ) -> FriendEntry {
+        let slot = self.write_at(to, account, record).key;
+        sealed_at(to, &slot, &self.plaintext(genuine))
+    }
+
+    /// What Alice reads at `place`.
+    fn read_at(
+        &self,
+        place: &FriendshipPlace,
+        entries: impl IntoIterator<Item = FriendEntry>,
+    ) -> FriendshipRead {
+        read_friendship(
+            &self.seen_by(&self.alice),
+            place,
+            &BTreeSet::new(),
+            [],
+            entries,
         )
     }
 
@@ -64,8 +118,7 @@ impl Friends {
     ) -> FriendshipRead {
         read_friendship(
             &self.seen_by(&self.alice),
-            &self.key,
-            &DOC,
+            &self.place,
             &hers.iter().map(|device| device.device_id()).collect(),
             kept.iter().cloned(),
             entries,
@@ -74,17 +127,11 @@ impl Friends {
 
     /// `plaintext` sealed as either account's devices could, at `entry_key`.
     fn forge(&self, entry_key: &[u8], plaintext: &[u8]) -> FriendEntry {
-        FriendEntry {
-            key: entry_key.to_vec(),
-            value: self
-                .key
-                .seal(&[&DOC, entry_key], plaintext)
-                .expect("random"),
-        }
+        sealed_at(&self.place, entry_key, plaintext)
     }
 
     fn plaintext(&self, entry: &FriendEntry) -> Vec<u8> {
-        self.key
+        (self.place.key)
             .open(&[&DOC, &entry.key], &entry.value)
             .expect("opens")
             .to_vec()
@@ -167,8 +214,7 @@ fn each_account_reads_what_the_other_says_of_itself() {
     // Bob's side is the same read the other way round.
     let bobs = read_friendship(
         &friends.seen_by(&friends.bob),
-        &friends.key,
-        &DOC,
+        &friends.place,
         &BTreeSet::new(),
         [],
         entries,
@@ -183,40 +229,24 @@ fn a_record_counts_only_in_its_own_friendship_and_document() {
     let genuine = friends.write(&friends.bob, &profile(0, "Bob"));
 
     // Another friendship between the same accounts, even under one key.
-    let another = Friendship {
-        id: [0x2d; FRIENDSHIP_ID_BYTES],
-        ..friends.seen_by(&friends.bob)
+    let another = FriendshipPlace {
+        friendship_id: [0x2d; FRIENDSHIP_ID_BYTES],
+        ..friends.place.clone()
     };
-    let sealed = seal_friend_record(
-        &another,
-        &friends.key,
-        &DOC,
-        &friends.bob,
-        &profile(9, "Mallory"),
-    )
-    .expect("seals");
-    assert_eq!(
-        reasons(&friends.read([entry(sealed)])),
-        [FriendRefused::NotSigned]
-    );
+    let sealed = friends.write_at(&another, &friends.bob, &profile(9, "Mallory"));
+    assert_eq!(reasons(&friends.read([sealed])), [FriendRefused::NotSigned]);
 
     // Another document, another entry, another key.
-    let elsewhere = seal_friend_record(
-        &friends.seen_by(&friends.bob),
-        &friends.key,
-        &NEXT_DOC,
-        &friends.bob,
-        &profile(0, "Bob"),
-    )
-    .expect("seals");
+    let next = FriendshipPlace {
+        doc_id: NEXT_DOC,
+        ..friends.place.clone()
+    };
+    let elsewhere = friends.write_at(&next, &friends.bob, &profile(0, "Bob"));
     let mut moved = genuine.clone();
     moved.key[0] ^= 1;
-    let stranger = Friends {
-        key: FriendshipKey::generate().expect("rng"),
-        ..Friends::new()
-    };
+    let stranger = Friends::new();
     for bad in [
-        entry(elsewhere),
+        elsewhere,
         moved,
         stranger.write(&stranger.bob, &profile(0, "Bob")),
     ] {
@@ -263,12 +293,11 @@ fn neither_account_can_speak_for_the_other() {
     // From an account that is neither.
     let (carol, _) = AccountKeys::generate().expect("rng");
     let hers = Friendship {
-        id: ID,
         ours: carol.identity_public_key(),
         theirs: friends.alice.identity_public_key(),
     };
     let sealed =
-        seal_friend_record(&hers, &friends.key, &DOC, &carol, &FriendRecord::Ended).expect("seals");
+        seal_friend_record(&hers, &friends.place, &carol, &FriendRecord::Ended).expect("seals");
     assert_eq!(
         reasons(&friends.read([entry(sealed)])),
         [FriendRefused::NotSigned]
@@ -278,8 +307,7 @@ fn neither_account_can_speak_for_the_other() {
     assert_eq!(
         seal_friend_record(
             &friends.seen_by(&friends.bob),
-            &friends.key,
-            &DOC,
+            &friends.place,
             &friends.alice,
             &FriendRecord::Ended,
         ),
@@ -466,40 +494,130 @@ fn an_end_is_final_and_only_its_own_accounts() {
 
 /// A device removed from an account still holds its identity key, so what it
 /// signed for the document it could write must say nothing in the one that
-/// replaces it, whoever copies it there.
+/// replaces it. And it can sign a link giving this document another key or
+/// epoch, and seal the friend's genuine records again for that: a device the
+/// link leads there must read none of them.
 #[test]
-fn a_record_copied_into_the_document_that_replaces_this_one_doesnt_count() {
+fn a_genuine_record_moved_to_another_place_doesnt_count() {
     let friends = Friends::new();
-    let removed = device(&friends.bob);
-    let next_key = FriendshipKey::generate().expect("rng");
-    for record in [
-        list(u64::MAX, &[&removed]),
-        profile(u64::MAX, "Mallory"),
+    let here = &friends.place;
+    let elsewhere = [
+        (
+            "key",
+            FriendshipPlace {
+                key: FriendshipKey::generate().expect("rng"),
+                ..here.clone()
+            },
+        ),
+        (
+            "epoch",
+            FriendshipPlace {
+                epoch: 1,
+                ..here.clone()
+            },
+        ),
+        (
+            "document",
+            FriendshipPlace {
+                doc_id: NEXT_DOC,
+                ..here.clone()
+            },
+        ),
+        (
+            "all three",
+            FriendshipPlace {
+                epoch: 1,
+                doc_id: NEXT_DOC,
+                ..first_place()
+            },
+        ),
+    ];
+    let his = device(&friends.bob);
+    let enrolment = FriendRecord::Enrolment(Box::new(his.clone()));
+    let signed = [
+        list(u64::MAX, &[&his]),
+        profile(u64::MAX, "Bob"),
         FriendRecord::Ended,
-    ] {
-        let genuine = friends.write(&friends.bob, &record);
-        assert_eq!(reasons(&friends.read([genuine.clone()])), []);
-        let friendship = friends.seen_by(&friends.bob);
-        let slot = seal_friend_record(&friendship, &next_key, &NEXT_DOC, &friends.bob, &record)
-            .expect("seals")
-            .key;
-        let copied = FriendEntry {
-            key: slot.to_vec(),
-            value: next_key
-                .seal(&[&NEXT_DOC, &slot], &friends.plaintext(&genuine))
-                .expect("random"),
+    ];
+    for (what, there) in &elsewhere {
+        let moved = |record: &FriendRecord| {
+            let genuine = friends.write(&friends.bob, record);
+            assert_eq!(reasons(&friends.read([genuine.clone()])), []);
+            friends.moved(&genuine, there, &friends.bob, record)
         };
-        let read = read_friendship(
-            &friendship,
-            &next_key,
-            &NEXT_DOC,
-            &BTreeSet::new(),
-            [],
-            [copied],
-        );
-        assert_eq!(reasons(&read), [FriendRefused::NotSigned], "{record:?}");
-        assert_eq!(read.ours, FriendSide::default());
-        assert_eq!(read.ours.next_devices_counter(), Some(0));
+        for record in &signed {
+            let read = friends.read_at(there, [moved(record)]);
+            assert_eq!(
+                reasons(&read),
+                [FriendRefused::NotSigned],
+                "another {what}: {record:?}"
+            );
+            assert_eq!((read.theirs, read.kept), (FriendSide::default(), vec![]));
+        }
+
+        // Nor all together, his enrolment with them, which is as good there
+        // but says nothing without a list.
+        let all: Vec<_> = signed.iter().chain([&enrolment]).map(moved).collect();
+        let read = friends.read_at(there, all.clone());
+        assert_eq!(reasons(&read), [FriendRefused::NotSigned; 3], "{what}");
+        assert_eq!((read.theirs, read.kept), (FriendSide::default(), vec![]));
+
+        // Among records signed for that place, only those count.
+        let current = device(&friends.bob);
+        let genuine_there = [
+            list(0, &[&current]),
+            FriendRecord::Enrolment(Box::new(current.clone())),
+            profile(0, "Robert"),
+        ]
+        .map(|record| friends.write_at(there, &friends.bob, &record));
+        let read = friends.read_at(there, all.into_iter().chain(genuine_there));
+        assert_eq!(reasons(&read), [FriendRefused::NotSigned; 3], "{what}");
+        assert_eq!(read.theirs.devices, [current]);
+        assert_eq!(read.theirs.name.as_deref(), Some("Robert"));
+        assert!(!read.theirs.ended);
+        assert_eq!(read.theirs.next_devices_counter(), Some(1));
+    }
+}
+
+/// The fields a signature covers, set out here by hand. A signature made as
+/// version 1 made them, without the place's fingerprint, counts under neither
+/// version.
+#[test]
+fn a_signature_covers_the_place_and_an_older_one_doesnt_count() {
+    let friends = Friends::new();
+    let bobs = friends.seen_by(&friends.bob);
+    let [bob_id, alice_id] = [Side::Ours, Side::Theirs].map(|side| bobs.account_id(side));
+    let record = profile(0, "Bob");
+    let body = record.body().expect("canonical");
+    let kind = Kind::Profile.wire();
+    let slot = friends.write(&friends.bob, &record).key;
+    let fingerprint = friends.place.fingerprint().0;
+    let signed = |version: u8, signed_version: u8, place: &[&[u8]]| {
+        let head = [signed_version, kind];
+        let fields: Vec<&[u8]> = [&head[..]]
+            .into_iter()
+            .chain(place.iter().copied())
+            .chain([&bob_id.as_bytes()[..], alice_id.as_bytes(), &body])
+            .collect();
+        let signature = (friends.bob).sign_statement(SignedStatement::FriendshipRecord, &fields);
+        let bytes = [
+            &[version, kind],
+            &bob_id.as_bytes()[..],
+            &body,
+            &signature[..],
+        ]
+        .concat();
+        friends.read([friends.forge(&slot, &bytes)])
+    };
+    let read = signed(2, 2, &[&ID, &DOC, &fingerprint]);
+    assert_eq!(read.theirs.name.as_deref(), Some("Bob"));
+    assert_eq!(
+        reasons(&signed(1, 1, &[&ID, &DOC])),
+        [FriendRefused::Malformed]
+    );
+    for signed_version in [1, 2] {
+        let read = signed(2, signed_version, &[&ID, &DOC]);
+        assert_eq!(reasons(&read), [FriendRefused::NotSigned]);
     }
 }
 
@@ -531,8 +649,7 @@ fn only_canonical_records_are_sealed() {
             matches!(
                 seal_friend_record(
                     &friends.seen_by(&friends.bob),
-                    &friends.key,
-                    &DOC,
+                    &friends.place,
                     &friends.bob,
                     &bad,
                 ),

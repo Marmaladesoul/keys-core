@@ -1,6 +1,8 @@
 //! Tests of the fleet document: the records' byte forms, sealing, and the
 //! reader's rules.
 
+use std::collections::BTreeSet;
+
 use keys_pairing::address::{MAX_DISPLAY_NAME_CHARS, MAX_RELAY_URL_BYTES};
 use keys_pairing::hybrid::{KeyId, KeyRole};
 use keys_pairing::invite::INVITE_ID_BYTES;
@@ -2927,6 +2929,34 @@ mod people {
             "a device that moves the fleet document carries no pin of hers"
         );
         assert!(again.view.account_records.contains(&removed(&fleet, MUM)));
+    }
+
+    #[test]
+    fn a_removal_names_the_current_devices_that_wrote_it() {
+        let fleet = Fleet::new();
+        let record = removed(&fleet, MUM);
+        let mut entries = fleet.enrolled();
+        assert_eq!(fleet.read(entries.clone()).view.people.removed, []);
+
+        let mut writers = BTreeSet::new();
+        for device in [&fleet.alice, &fleet.bob] {
+            entries.push(fleet.own(device, 9, &record));
+            writers.insert(device.enrolment.device_id());
+            let read = fleet.read(entries.clone());
+            let [mum] = &read.view.people.removed[..] else {
+                panic!("one removal");
+            };
+            assert_eq!(FleetRecord::PersonRemoved(mum.removal), record);
+            assert_eq!(mum.written_by, writers);
+            assert!(read.view.people.is_removed(&MUM));
+            // One copy is kept, which still says she is removed, and names
+            // its own writer.
+            let kept = fleet.read(read.kept).view.people.removed;
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].removal, mum.removal);
+            assert!(kept[0].written_by.is_subset(&writers));
+            assert_eq!(kept[0].written_by.len(), 1);
+        }
     }
 
     #[test]

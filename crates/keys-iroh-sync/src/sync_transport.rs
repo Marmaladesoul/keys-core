@@ -25,10 +25,12 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use iroh::{PublicKey, SecretKey};
+use iroh_docs::store::{Query, SortBy, SortDirection};
 use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEvent};
 use keys_sync::{
-    AuthorId, ContentHash, DocEvent, DocId, Entry, EntryQuery, EntryRef, EventSink, NodeId,
-    NodeSecret, Transport, TransportBinder, TransportError, TransportEvent, Writers,
+    AuthorId, ContentHash, DocEvent, DocId, Entry, EntryPick, EntryQuery, EntryRef, EventSink,
+    NodeId, NodeSecret, Picked, Transport, TransportBinder, TransportError, TransportEvent,
+    Writers,
 };
 use n0_future::task::AbortOnDropHandle;
 use zeroize::{Zeroize, Zeroizing};
@@ -44,6 +46,17 @@ use crate::policy::DownloadPolicy;
 fn download_nothing() -> DownloadPolicy {
     DownloadPolicy::NothingExcept {
         key_prefixes: Vec::new(),
+    }
+}
+
+/// An entry by `author`, as the core lists it.
+fn listed(author: AuthorId, entry: &iroh_docs::sync::Entry) -> Entry {
+    Entry {
+        author,
+        key: entry.key().to_vec(),
+        hash: ContentHash(*entry.content_hash().as_bytes()),
+        size: entry.content_len(),
+        timestamp_micros: entry.timestamp(),
     }
 }
 
@@ -384,13 +397,7 @@ impl Transport for IrohTransport {
                     .await
                     .map_err(|e| self.failed("reading an entry", &e))?;
                 if let Some(entry) = found {
-                    entries.push(Entry {
-                        author: *author,
-                        key: key.to_vec(),
-                        hash: ContentHash(*entry.content_hash().as_bytes()),
-                        size: entry.content_len(),
-                        timestamp_micros: entry.timestamp(),
-                    });
+                    entries.push(listed(*author, &entry));
                 }
             }
         }
@@ -405,10 +412,8 @@ impl Transport for IrohTransport {
     ) -> Result<Vec<Entry>, TransportError> {
         let handle = self.joined(doc).await?;
         let query = match writers {
-            Writers::Only(author) => {
-                iroh_docs::store::Query::author(IrohAuthorId::from(&author.0)).build()
-            }
-            Writers::Except(_) => iroh_docs::store::Query::all().build(),
+            Writers::Only(author) => Query::author(IrohAuthorId::from(&author.0)).build(),
+            Writers::Except(_) => Query::all().build(),
         };
         let stream = handle
             .get_many(query)
@@ -425,15 +430,33 @@ impl Transport for IrohTransport {
             if entries.len() == max_entries {
                 return Err(TransportError::TooManyEntries);
             }
-            entries.push(Entry {
-                author,
-                key: entry.key().to_vec(),
-                hash: ContentHash(*entry.content_hash().as_bytes()),
-                size: entry.content_len(),
-                timestamp_micros: entry.timestamp(),
-            });
+            entries.push(listed(author, &entry));
         }
         Ok(entries)
+    }
+
+    async fn list_key_entries(
+        &self,
+        doc: DocId,
+        key: &[u8],
+        pick: &EntryPick,
+    ) -> Result<Picked, TransportError> {
+        let handle = self.joined(doc).await?;
+        // Sorted by key, it is answered from the store's index of keys.
+        let query = Query::key_exact(key)
+            .sort_by(SortBy::KeyAuthor, SortDirection::Asc)
+            .build();
+        let stream = handle
+            .get_many(query)
+            .await
+            .map_err(|e| self.failed("listing a key", &e))?;
+        tokio::pin!(stream);
+        let mut picking = pick.picking();
+        while let Some(entry) = stream.next().await {
+            let entry = entry.map_err(|e| self.failed("listing a key", &e))?;
+            picking.offer(listed(AuthorId(*entry.author().as_bytes()), &entry));
+        }
+        Ok(picking.picked())
     }
 
     async fn fetch(
@@ -630,7 +653,7 @@ mod loopback_peers {
 mod tests {
     use std::time::Duration;
 
-    use keys_sync::EventSource;
+    use keys_sync::{AuthorOrder, EventSource};
     use tempfile::TempDir;
 
     use super::*;
@@ -719,6 +742,43 @@ mod tests {
         })
         .await
         .expect("the entry to arrive")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_keys_entries_are_picked_a_few_at_a_time() {
+        const AUTHORS: u8 = 4;
+        let a = node().await;
+        let doc = a.transport.create_doc().await.expect("create");
+        for author in 1..=AUTHORS {
+            for key in BOTH {
+                a.transport
+                    .set_entry(doc, key.to_vec(), vec![author])
+                    .await
+                    .expect("write");
+            }
+            a.transport.replace_author().await.expect("another author");
+        }
+        let order = AuthorOrder::default();
+        let page = async |left_out: &[AuthorId], after: Option<AuthorId>, most| {
+            let pick = EntryPick {
+                writers: Writers::Except(left_out.iter().copied().collect()),
+                order: order.clone(),
+                after: after.map(|author| order.rank(&author)),
+                among: None,
+                most,
+            };
+            let listed = a.transport.list_key_entries(doc, HEAD, &pick).await;
+            let entries = listed.expect("list").entries;
+            assert!(entries.iter().all(|entry| entry.key == HEAD));
+            entries.iter().map(|e| e.author).collect::<Vec<_>>()
+        };
+        let all = page(&[], None, usize::MAX).await;
+        assert_eq!(all.len(), usize::from(AUTHORS));
+        assert!(all.is_sorted_by_key(|author| order.rank(author)));
+        assert_eq!(page(&[], None, 2).await, all[..2]);
+        assert_eq!(page(&[], Some(all[1]), 2).await, all[2..]);
+        assert_eq!(page(&all[1..2], Some(all[0]), 1).await, [all[2]]);
+        assert_eq!(page(&[], Some(all[3]), 2).await, []);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

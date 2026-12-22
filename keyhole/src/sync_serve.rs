@@ -407,16 +407,38 @@ async fn stored_doc(service: &SyncService, doc_file: &Path) -> Result<Option<Vec
     })
 }
 
-/// Starts the sync service on the device's directories and the network the
-/// run asks for, with the run's vault file and keys as its host.
-async fn start_service(serve: &Serve, keys: Arc<Keys>) -> Result<Arc<SyncService>> {
-    let device = &serve.device;
-    let dirs = SyncDirs {
+fn dirs(device: &Path) -> Result<SyncDirs> {
+    Ok(SyncDirs {
         state_dir: dir_in(device, STATE_DIR)?,
         temp_dir: dir_in(device, TEMP_DIR)?,
         blob_dir: device.join(BLOB_DIR).to_string_lossy().into_owned(),
         doc_dir: device.join(DOC_DIR).to_string_lossy().into_owned(),
-    };
+    })
+}
+
+/// Starts the sync service of `device`, which syncs no vault, over loopback
+/// through `peers`.
+pub(crate) fn start_without_vaults(device: &Path, peers: &Path) -> Result<Arc<SyncService>> {
+    Ok(SyncService::new_loopback(
+        &dirs(device)?,
+        peers.to_owned(),
+        BTreeSet::new(),
+        None,
+        Arc::new(Files(device.join("no-vault"))),
+        Arc::new(Keys {
+            password: Vec::new(),
+            keyfile: Mutex::new(None),
+        }),
+        Arc::new(Identity(device.to_owned())),
+        Arc::new(Printer),
+    ))
+}
+
+/// Starts the sync service on the device's directories and the network the
+/// run asks for, with the run's vault file and keys as its host.
+async fn start_service(serve: &Serve, keys: Arc<Keys>) -> Result<Arc<SyncService>> {
+    let device = &serve.device;
+    let dirs = dirs(device)?;
     let files = Arc::new(Files(serve.vault.clone()));
     let host_keys = keys as Arc<dyn SyncVaultKeys>;
     let identity = Arc::new(Identity(device.clone()));

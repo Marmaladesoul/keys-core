@@ -27,9 +27,10 @@
 //!   changed"; the core re-reads rather than trusting an event's contents,
 //!   so a dropped event costs a delay, never a wrong decision.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -81,6 +82,108 @@ impl Writers {
 pub struct EntryQuery {
     pub authors: Vec<AuthorId>,
     pub keys: &'static [&'static [u8]],
+}
+
+/// Where an author comes in an [`AuthorOrder`].
+pub type AuthorRank = (u64, AuthorId);
+
+/// An order of authors drawn at random, which nobody else can tell: an
+/// author made up to come early in it, or just after some place, is as
+/// likely to come anywhere.
+#[derive(Debug, Clone, Default)]
+pub struct AuthorOrder(RandomState);
+
+impl AuthorOrder {
+    #[must_use]
+    pub fn rank(&self, author: &AuthorId) -> AuthorRank {
+        (self.0.hash_one(author.0), *author)
+    }
+}
+
+/// The writers there when a roll was called, by the first part of their
+/// [`AuthorRank`]. (One that came later passes for one of these only if the
+/// two share it, which nobody can bring about.)
+pub type WriterRoll = BTreeSet<u64>;
+
+/// The most writers one roll takes: the first in its order. Under 1 MB.
+pub const MAX_WRITER_ROLL: usize = 65_536;
+
+/// Which of the entries under one key a listing returns: the first `most`,
+/// in `order`, by `writers` who come after `after`.
+#[derive(Debug, Clone)]
+pub struct EntryPick {
+    pub writers: Writers,
+    pub order: AuthorOrder,
+    pub after: Option<AuthorRank>,
+    /// Only writers on this roll. Without one, the listing calls it.
+    pub among: Option<Arc<WriterRoll>>,
+    pub most: usize,
+}
+
+/// What a listing picked.
+#[derive(Debug, Default)]
+pub struct Picked {
+    /// In order.
+    pub entries: Vec<Entry>,
+    /// Every writer it could have picked, if it was asked with no roll.
+    pub roll: WriterRoll,
+}
+
+impl EntryPick {
+    /// Starts picking, from entries offered one at a time.
+    #[must_use]
+    pub fn picking(&self) -> Picking<'_> {
+        Picking {
+            pick: self,
+            first: BTreeMap::new(),
+            roll: WriterRoll::new(),
+        }
+    }
+}
+
+/// The entries picked so far: never more than one over what was asked for,
+/// nor a roll more than one over [`MAX_WRITER_ROLL`].
+#[derive(Debug)]
+pub struct Picking<'a> {
+    pick: &'a EntryPick,
+    first: BTreeMap<AuthorRank, Entry>,
+    roll: WriterRoll,
+}
+
+impl Picking<'_> {
+    pub fn offer(&mut self, entry: Entry) {
+        let rank = self.pick.order.rank(&entry.author);
+        if !self.pick.writers.take(&entry.author) || self.pick.after.is_some_and(|a| rank <= a) {
+            return;
+        }
+        match &self.pick.among {
+            Some(among) if !among.contains(&rank.0) => return,
+            Some(_) => {}
+            None => {
+                self.roll.insert(rank.0);
+                trim(&mut self.roll);
+            }
+        }
+        self.first.insert(rank, entry);
+        if self.first.len() > self.pick.most {
+            self.first.pop_last();
+        }
+    }
+
+    #[must_use]
+    pub fn picked(self) -> Picked {
+        Picked {
+            entries: self.first.into_values().collect(),
+            roll: self.roll,
+        }
+    }
+}
+
+/// Keeps the first [`MAX_WRITER_ROLL`] of `roll`.
+pub(crate) fn trim(roll: &mut WriterRoll) {
+    while roll.len() > MAX_WRITER_ROLL {
+        roll.pop_last();
+    }
 }
 
 /// One author's entry under one key: the entry a fetch says names its
@@ -319,15 +422,27 @@ pub trait Transport: Send + Sync + 'static {
 
     /// The newest entry for every key in the document written by `writers`:
     /// [`TransportError::TooManyEntries`] once more than `max_entries` of
-    /// theirs are listed (entries by writers left out don't count). Only for
-    /// a document whose every writer holds its write secret by right (the
-    /// account's own), never a vault's.
+    /// theirs are listed (entries by writers left out don't count).
+    /// [`Writers::Except`] is only for a document whose every writer holds
+    /// its write secret by right (the account's own), never a vault's or a
+    /// friendship's: see [`Self::list_key_entries`].
     fn list_all_entries(
         &self,
         doc: DocId,
         writers: &Writers,
         max_entries: usize,
     ) -> impl Future<Output = Result<Vec<Entry>, TransportError>> + Send;
+
+    /// The newest entry under `key` by each author `pick` picks, in its
+    /// order ([`EntryPick::picking`]). However much else the document holds,
+    /// only entries under `key` are gone through, and few are held at once,
+    /// so it is for a document others can fill.
+    fn list_key_entries(
+        &self,
+        doc: DocId,
+        key: &[u8],
+        pick: &EntryPick,
+    ) -> impl Future<Output = Result<Picked, TransportError>> + Send;
 
     /// The content `hash`, read into memory within `max_bytes`, if `entry`
     /// names it: [`TransportError::ContentUnavailable`] if it doesn't, and

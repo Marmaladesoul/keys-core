@@ -15,14 +15,20 @@
 //! record, and it counts for exactly as much.
 //!
 //! The signature covers the format's version, the record's kind, the
-//! friendship's id, **the document's id**, the account that signed and the
-//! account it speaks to, then the record. So a record says nothing in any
-//! other document, one that replaces this one included (an enrolment, which
-//! isn't signed here, counts only under a list that is). That is what makes
-//! replacing it worth anything: a removed device still has its account's
-//! identity key, and what it signed for the document it could write must
-//! not follow the friendship into one it can't. Each account signs its
-//! records anew for the new document.
+//! friendship's id, **the document's id, the place's fingerprint**
+//! ([`FriendshipPlace::fingerprint`]: the id, the epoch and the document
+//! under the pairwise key), the account that signed and the account it
+//! speaks to, then the record. So a record says nothing in any other
+//! document, one that replaces this one included, nor in this one read
+//! under another key or epoch (an enrolment, which isn't signed here, counts
+//! only under a list that is). That is what makes replacing it worth
+//! anything: a removed device still has its account's identity key, and what
+//! it signed for the document it could write must not follow the friendship
+//! into one it can't. Each account signs its records anew for the new
+//! document. And it is why a link that leads a device astray
+//! ([`crate::fleet::FriendshipLink`]) shows it nothing of the other
+//! account's: whoever made that link can seal genuine records again under
+//! the key it gives, but can't sign them for it.
 //!
 //! The friendship's id is random, but the inviter makes it, so the invitee
 //! can't tell that it is fresh. An inviter who names an ended friendship's
@@ -93,8 +99,10 @@ pub const MAX_FRIEND_DEVICES: usize = MAX_DEVICES_PER_OTHER_ACCOUNT;
 /// document's does, so its limit is the same.
 pub const MAX_FRIENDSHIP_TICKET_BYTES: usize = MAX_FLEET_TICKET_BYTES;
 
-/// The version of a record's byte form, which its signature covers.
-const RECORD_VERSION: u8 = 1;
+/// The version of a record's byte form, which its signature covers. The
+/// signature of a version 1 record didn't cover the place's fingerprint, and
+/// it isn't read.
+const RECORD_VERSION: u8 = 2;
 /// Length of a record before its body: the version, the kind and the
 /// account.
 const HEADER_BYTES: usize = 2 + KEY_ID_BYTES;
@@ -122,7 +130,6 @@ pub const MAX_FRIENDSHIP_VALUE_BYTES: usize = SEALED_OVERHEAD_BYTES + MAX_RECORD
 /// The two accounts of a friendship, as one of them sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Friendship {
-    pub id: FriendshipId,
     /// This account's identity public key.
     pub ours: [u8; SIGNING_PUBLIC_KEY_BYTES],
     /// The other account's, as its Person's pin has it.
@@ -165,11 +172,11 @@ impl Friendship {
             .find(|side| self.account_id(*side) == *account)
     }
 
-    /// The fields signed for a record of `kind` with this `body` in document
-    /// `doc_id`, from the account on `side` to the other.
+    /// The fields signed for a record of `kind` with this `body` at `place`,
+    /// from the account on `side` to the other.
     fn with_signed_fields<R>(
         &self,
-        doc_id: &[u8; DOC_ID_BYTES],
+        place: &FriendshipPlace,
         side: Side,
         kind: Kind,
         body: &[u8],
@@ -177,8 +184,9 @@ impl Friendship {
     ) -> R {
         f(&[
             &[RECORD_VERSION, kind.wire()],
-            &self.id,
-            doc_id,
+            &place.friendship_id,
+            &place.doc_id,
+            &place.fingerprint().0,
             self.account_id(side).as_bytes(),
             self.account_id(side.other()).as_bytes(),
             body,
@@ -202,6 +210,43 @@ pub struct FriendshipPlace {
     pub ticket: Zeroizing<Vec<u8>>,
 }
 
+impl FriendshipPlace {
+    /// Where a new friendship begins: `doc_id`, just made, with a fresh id
+    /// and key. Only the inviter makes one.
+    ///
+    /// # Errors
+    /// [`PairingError::Random`] if the system random source fails.
+    pub fn first(
+        doc_id: [u8; DOC_ID_BYTES],
+        ticket: Zeroizing<Vec<u8>>,
+    ) -> Result<Self, PairingError> {
+        Ok(Self {
+            friendship_id: keys_pairing::random_id()?,
+            epoch: 0,
+            doc_id,
+            key: FriendshipKey::generate()?,
+            ticket,
+        })
+    }
+}
+
+/// Which place a [`FriendshipPlace`] is, for a device to know it again by:
+/// its friendship, epoch, document and key. It gives none of them away (see
+/// [`keys_pairing::friendship_key`]). It isn't printed all the same: two
+/// that match would tell whoever reads a log that two devices share a
+/// friendship.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PlaceFingerprint(pub [u8; PLACE_FINGERPRINT_BYTES]);
+
+/// Length of a [`PlaceFingerprint`].
+pub const PLACE_FINGERPRINT_BYTES: usize = keys_pairing::friendship_key::FINGERPRINT_BYTES;
+
+impl std::fmt::Debug for PlaceFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlaceFingerprint(<redacted>)")
+    }
+}
+
 /// The longest place.
 pub(crate) const MAX_PLACE_BYTES: usize = FRIENDSHIP_ID_BYTES
     + EPOCH_BYTES
@@ -211,6 +256,17 @@ pub(crate) const MAX_PLACE_BYTES: usize = FRIENDSHIP_ID_BYTES
     + MAX_FRIENDSHIP_TICKET_BYTES;
 
 impl FriendshipPlace {
+    /// What to know this place again by. Not its ticket: that says how to
+    /// reach the document, and another for the same one does as well.
+    #[must_use]
+    pub fn fingerprint(&self) -> PlaceFingerprint {
+        PlaceFingerprint(self.key.fingerprint(&[
+            &self.friendship_id,
+            &self.epoch.to_be_bytes(),
+            &self.doc_id,
+        ]))
+    }
+
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecordError> {
         if !is_document_ticket(&self.ticket, MAX_FRIENDSHIP_TICKET_BYTES) {
             return Err(RecordError::Invalid);
@@ -400,9 +456,9 @@ fn entry_key(
     key.entry_key(&slot)
 }
 
-/// Signs `record` as this account's word to the other in document `doc_id`,
-/// and seals it for its slot there. The caller writes the value under the returned
-/// key, with its own author.
+/// Signs `record` as this account's word to the other at `place`, and seals
+/// it for its slot in the document there. The caller writes the value under
+/// the returned key, with its own author.
 ///
 /// # Errors
 /// [`SealError::Record`] if `account` isn't the friendship's own side, or
@@ -410,8 +466,7 @@ fn entry_key(
 /// didn't enrol; [`SealError::Random`] if the system random source fails.
 pub fn seal_friend_record(
     friendship: &Friendship,
-    key: &FriendshipKey,
-    doc_id: &[u8; DOC_ID_BYTES],
+    place: &FriendshipPlace,
     account: &AccountKeys,
     record: &FriendRecord,
 ) -> Result<SealedRecord, SealError> {
@@ -430,7 +485,7 @@ pub fn seal_friend_record(
         }
         FriendRecord::Devices { .. } | FriendRecord::Profile { .. } | FriendRecord::Ended => {
             out.extend_from_slice(&friendship.with_signed_fields(
-                doc_id,
+                place,
                 Side::Ours,
                 kind,
                 &body,
@@ -439,9 +494,9 @@ pub fn seal_friend_record(
         }
     }
     debug_assert!(out.len() <= MAX_RECORD_BYTES);
-    let entry_key = entry_key(friendship, key, Side::Ours, kind, record.device());
-    let value = key
-        .seal(&[doc_id, &entry_key], &out)
+    let entry_key = entry_key(friendship, &place.key, Side::Ours, kind, record.device());
+    let value = (place.key)
+        .seal(&[&place.doc_id, &entry_key], &out)
         .map_err(|_: PairingError| SealError::Random)?;
     Ok(SealedRecord {
         key: entry_key,
@@ -471,7 +526,7 @@ pub enum FriendRefused {
     #[error("not a friendship record")]
     Malformed,
     /// From neither of the friendship's accounts, or not signed by the one
-    /// it names, for this friendship.
+    /// it names, for this friendship and place.
     #[error("not signed by one of the friendship's accounts")]
     NotSigned,
     /// Under another record's entry key.
@@ -542,7 +597,7 @@ pub struct FriendshipRead {
 /// one record.
 type Rank = (u64, Vec<u8>, Reverse<FriendEntry>);
 
-/// Reads the friendship document `doc_id` from what was kept last time
+/// Reads the friendship document at `place` from what was kept last time
 /// (`kept`, the last read's [`FriendshipRead::kept`]) and what was fetched
 /// this time (`fetched`).
 ///
@@ -556,8 +611,7 @@ type Rank = (u64, Vec<u8>, Reverse<FriendEntry>);
 #[must_use]
 pub fn read_friendship(
     friendship: &Friendship,
-    key: &FriendshipKey,
-    doc_id: &[u8; DOC_ID_BYTES],
+    place: &FriendshipPlace,
     our_devices: &BTreeSet<DeviceId>,
     kept: impl IntoIterator<Item = FriendEntry>,
     fetched: impl IntoIterator<Item = FriendEntry>,
@@ -566,7 +620,7 @@ pub fn read_friendship(
     let mut refused = Vec::new();
     let mut slots: BTreeMap<(Side, Kind, Option<DeviceId>), (Rank, FriendRecord)> = BTreeMap::new();
     for entry in entries {
-        match open_entry(friendship, key, doc_id, &entry) {
+        match open_entry(friendship, place, &entry) {
             Err(reason) => refused.push((entry.key, reason)),
             Ok((side, record, body)) => {
                 let slot = (side, record.kind(), record.device());
@@ -602,17 +656,22 @@ pub fn read_friendship(
     theirs
         .awaited
         .retain(|device| !our_devices.contains(device));
-    let wanted =
-        lists
-            .iter()
-            .flat_map(|(side, devices)| {
-                let whole = [Kind::Devices, Kind::Profile, Kind::Ended]
-                    .map(|kind| entry_key(friendship, key, *side, kind, None));
-                whole.into_iter().chain(devices.iter().map(|device| {
-                    entry_key(friendship, key, *side, Kind::Enrolment, Some(*device))
-                }))
-            })
-            .collect();
+    let wanted = lists
+        .iter()
+        .flat_map(|(side, devices)| {
+            let whole = [Kind::Devices, Kind::Profile, Kind::Ended]
+                .map(|kind| entry_key(friendship, &place.key, *side, kind, None));
+            whole.into_iter().chain(devices.iter().map(|device| {
+                entry_key(
+                    friendship,
+                    &place.key,
+                    *side,
+                    Kind::Enrolment,
+                    Some(*device),
+                )
+            }))
+        })
+        .collect();
     let mut kept: Vec<FriendEntry> = slots
         .into_values()
         .map(|((_, _, Reverse(entry)), _)| entry)
@@ -631,15 +690,14 @@ pub fn read_friendship(
 /// that say it.
 fn open_entry(
     friendship: &Friendship,
-    key: &FriendshipKey,
-    doc_id: &[u8; DOC_ID_BYTES],
+    place: &FriendshipPlace,
     entry: &FriendEntry,
 ) -> Result<(Side, FriendRecord, Vec<u8>), FriendRefused> {
     if entry.value.len() > MAX_FRIENDSHIP_VALUE_BYTES || entry.key.len() > ENTRY_KEY_BYTES {
         return Err(FriendRefused::TooLarge);
     }
-    let sealed = key
-        .open(&[doc_id, &entry.key], &entry.value)
+    let sealed = (place.key)
+        .open(&[&place.doc_id, &entry.key], &entry.value)
         .ok_or(FriendRefused::NotSealed)?;
     let (&[version, kind], rest) = sealed
         .split_first_chunk::<2>()
@@ -661,7 +719,7 @@ fn open_entry(
         let (body, signature) = rest
             .split_last_chunk::<SIGNATURE_BYTES>()
             .ok_or(FriendRefused::Malformed)?;
-        let signed = friendship.with_signed_fields(doc_id, side, kind, body, |fields| {
+        let signed = friendship.with_signed_fields(place, side, kind, body, |fields| {
             SignedStatement::FriendshipRecord.verify(identity, fields, signature)
         });
         if !signed {
@@ -675,7 +733,7 @@ fn open_entry(
             FriendRefused::Malformed
         }
     })?;
-    if entry_key(friendship, key, side, kind, record.device())[..] != entry.key[..] {
+    if entry_key(friendship, &place.key, side, kind, record.device())[..] != entry.key[..] {
         return Err(FriendRefused::Misplaced);
     }
     Ok((side, record, body.to_vec()))

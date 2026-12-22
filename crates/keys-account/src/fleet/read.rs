@@ -108,7 +108,7 @@ use keys_pairing::invite::{InviteId, InviteRecord};
 use super::MAX_SEALED_BYTES;
 use super::friendship_link::FriendshipLink;
 use super::intent::DeviceSwitch;
-use super::people::{IssuedInvite, PersonId, PersonPin, ReceivedInvite};
+use super::people::{IssuedInvite, PersonId, PersonPin, PersonRemoved, ReceivedInvite};
 use super::record::{
     DeviceId, DeviceInfo, FleetRecord, Holding, LeftDocument, RecordError, RekeyProof, VaultEpoch,
     VaultId, VaultLook,
@@ -809,6 +809,19 @@ pub struct PeopleIndex {
     /// Current devices' issued invites that a Person's state has made moot,
     /// ascending.
     pub spent_invites: Vec<SpentInvite>,
+    /// Everyone the account has removed, in ascending order of id.
+    pub removed: Vec<RemovedPerson>,
+}
+
+/// A Person the account has removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedPerson {
+    /// The removal, which any current device can write again as it is.
+    pub removal: PersonRemoved,
+    /// The current devices whose own entry this reader has the removal
+    /// from. Someone who holds one device's store can suppress that
+    /// device's entries, but not another's.
+    pub written_by: BTreeSet<DeviceId>,
 }
 
 /// Why a device doesn't follow the account's successor.
@@ -923,6 +936,14 @@ impl FleetView {
 }
 
 impl PeopleIndex {
+    /// Whether the account has removed `person`.
+    #[must_use]
+    pub fn is_removed(&self, person: &PersonId) -> bool {
+        self.removed
+            .iter()
+            .any(|removed| removed.removal.person_id() == *person)
+    }
+
     /// The invites `device` issued that are still live, for it to hand its
     /// invite book at launch (an expired one the book leaves out).
     ///
@@ -1064,6 +1085,7 @@ pub fn read_fleet(
 
     let moot = Moot::of(&counting, &removed, replacing.as_ref());
     let spent_invites = moot.people.spent_invites(&counting);
+    let removed_people = MootPeople::removals(&counting);
     let kept_opened: Vec<Opened> = kept_entries(counting)
         .into_iter()
         .filter(|o| !moot.makes_moot(&o.record))
@@ -1080,6 +1102,7 @@ pub fn read_fleet(
         roster_devices,
         removed,
         spent_invites,
+        removed_people,
         Successors {
             doc_id: *doc_id,
             own_check: fleet_key.successor_check(doc_id),
@@ -1878,6 +1901,7 @@ fn view(
     roster_devices: BTreeMap<DeviceId, DeviceEnrolment>,
     removed: BTreeSet<DeviceId>,
     spent_invites: Vec<SpentInvite>,
+    removed_people: Vec<RemovedPerson>,
     successors: Successors,
 ) -> FleetView {
     let (epoch, previous, successor, successor_secrets) = successor_view(
@@ -1975,6 +1999,7 @@ fn view(
         people: PeopleIndex {
             people: people(kept),
             spent_invites,
+            removed: removed_people,
         },
         roster,
         sealed_account_keys,
@@ -2235,6 +2260,24 @@ impl MootPeople {
             FleetRecord::ReceivedInvite(received) => self.is_settled(&received.person_id),
             _ => false,
         }
+    }
+
+    /// The removals, each with the devices that wrote it.
+    fn removals(counting: &[Opened]) -> Vec<RemovedPerson> {
+        let mut removals: BTreeMap<PersonId, RemovedPerson> = BTreeMap::new();
+        for o in counting {
+            if let FleetRecord::PersonRemoved(removal) = &o.record {
+                removals
+                    .entry(removal.person_id())
+                    .or_insert_with(|| RemovedPerson {
+                        removal: *removal,
+                        written_by: BTreeSet::new(),
+                    })
+                    .written_by
+                    .insert(o.signer);
+            }
+        }
+        removals.into_values().collect()
     }
 
     /// Issued invites to settled People, by issuing device.

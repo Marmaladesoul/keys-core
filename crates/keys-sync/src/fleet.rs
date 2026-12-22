@@ -60,6 +60,7 @@ use keys_account::next_sequence;
 use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 
+use crate::friends::FriendshipStatus;
 use crate::ids::{AuthorId, ContentHash, DocId};
 use crate::service::VerbError;
 use crate::succession::FleetMove;
@@ -174,6 +175,9 @@ pub struct AccountStatus {
     /// then, once that returns `Ok`, store its key and document in place of
     /// the old.
     pub moved: Option<FleetMove>,
+    /// The account's friendships, ascending by Person: one for each the
+    /// fleet document links, but not those the account has ended.
+    pub friendships: Vec<FriendshipStatus>,
 }
 
 impl AccountStatus {
@@ -186,6 +190,7 @@ impl AccountStatus {
             problems: Vec::new(),
             last_read_ms: None,
             moved: None,
+            friendships: Vec::new(),
         }
     }
 }
@@ -315,43 +320,100 @@ pub(crate) async fn read<T: Transport>(
     if !kept.is_empty() && !kept_still_opens(&config, kept.clone()).await? {
         return Err(ReadFailure::Mismatch);
     }
-    let listed = list(&transport, config.doc, &known, call_timeout).await?;
-    let mut entries = Vec::new();
-    let mut fetched = FetchedCache::new();
-    let mut outstanding = Outstanding {
-        unknown: listed.incomplete,
-        ..Outstanding::default()
+    let caps = ListingCaps {
+        known_writer: MAX_ENTRIES_PER_KNOWN_WRITER,
+        others: MAX_FLEET_ENTRIES,
     };
-    let mut to_fetch = Vec::new();
-    for entry in listed
+    let listed = list(&transport, config.doc, &known, caps, call_timeout).await?;
+    let fetched = fetch(
+        &transport,
+        config.doc,
+        listed
+            .entries
+            .into_iter()
+            .filter(|e| fleet_entry_to_fetch(e.size)),
+        FetchLimits {
+            max_bytes: MAX_SEALED_BYTES,
+            call_timeout,
+            deadline,
+        },
+        &previous,
+    )
+    .await?;
+    let missed = if listed.incomplete {
+        Missed::Unknown
+    } else {
+        fetched.missed
+    };
+    let entries = fetched
         .entries
         .into_iter()
-        .filter(|e| fleet_entry_to_fetch(e.size))
-    {
+        .map(|(entry, value)| fleet_entry(entry, value))
+        .collect();
+    let read = read_off_thread(config, kept, entries).await?;
+    Ok(ReadOutcome {
+        read,
+        fetched: fetched.values,
+        missed,
+        overflowed: listed.overflowed,
+    })
+}
+
+/// What bounds fetching a listing's entries.
+#[derive(Clone, Copy)]
+pub(crate) struct FetchLimits {
+    /// The longest value fetched.
+    pub(crate) max_bytes: usize,
+    pub(crate) call_timeout: Duration,
+    /// When to stop: what isn't fetched by then is missed.
+    pub(crate) deadline: tokio::time::Instant,
+}
+
+/// The entries fetched, in no order.
+pub(crate) struct Fetched {
+    pub(crate) entries: Vec<(Entry, Vec<u8>)>,
+    /// Their values, for the next read.
+    pub(crate) values: FetchedCache,
+    pub(crate) missed: Missed,
+}
+
+/// Fetches the value of each of `entries` in `doc`, a few at a time, but for
+/// those `previous` has.
+pub(crate) async fn fetch<T: Transport>(
+    transport: &Arc<T>,
+    doc: DocId,
+    entries: impl IntoIterator<Item = Entry>,
+    limits: FetchLimits,
+    previous: &FetchedCache,
+) -> Result<Fetched, ReadFailure> {
+    let mut with_values = Vec::new();
+    let mut values = FetchedCache::new();
+    let mut outstanding = Outstanding::default();
+    let mut to_fetch = Vec::new();
+    for entry in entries {
         if let Some(value) = previous.get(&entry.hash) {
-            fetched.insert(entry.hash, value.clone());
-            entries.push(fleet_entry(entry, value.clone()));
+            values.insert(entry.hash, value.clone());
+            with_values.push((entry, value.clone()));
         } else {
             outstanding.add(entry.author);
             to_fetch.push(entry);
         }
     }
-    let max = u64::try_from(MAX_SEALED_BYTES).unwrap_or(u64::MAX);
+    let max = u64::try_from(limits.max_bytes).unwrap_or(u64::MAX);
     let mut pending = to_fetch.into_iter();
     let mut running = tokio::task::JoinSet::new();
     loop {
         while running.len() < FETCHES_AT_ONCE
             && let Some(entry) = pending.next()
         {
-            let transport = Arc::clone(&transport);
-            let doc = config.doc;
+            let transport = Arc::clone(transport);
             running.spawn(async move {
                 let entry_ref = EntryRef {
                     author: entry.author,
                     key: entry.key.clone(),
                 };
                 let result = tokio::time::timeout(
-                    call_timeout,
+                    limits.call_timeout,
                     transport.fetch(doc, entry_ref, entry.hash, max),
                 )
                 .await
@@ -359,7 +421,7 @@ pub(crate) async fn read<T: Transport>(
                 (entry, result)
             });
         }
-        let Ok(next) = tokio::time::timeout_at(deadline, running.join_next()).await else {
+        let Ok(next) = tokio::time::timeout_at(limits.deadline, running.join_next()).await else {
             // Out of time: the rest waits for the next read.
             running.abort_all();
             break;
@@ -374,8 +436,8 @@ pub(crate) async fn read<T: Transport>(
         let author = entry.author;
         let fetched_or_skipped = match result {
             Ok(value) => {
-                fetched.insert(entry.hash, value.clone());
-                entries.push(fleet_entry(entry, value));
+                values.insert(entry.hash, value.clone());
+                with_values.push((entry, value));
                 true
             }
             Err(TransportError::NodeLost) => {
@@ -390,13 +452,10 @@ pub(crate) async fn read<T: Transport>(
             outstanding.done(author);
         }
     }
-    let missed = outstanding.missed();
-    let read = read_off_thread(config, kept, entries).await?;
-    Ok(ReadOutcome {
-        read,
-        fetched,
-        missed,
-        overflowed: listed.overflowed,
+    Ok(Fetched {
+        entries: with_values,
+        values,
+        missed: outstanding.missed(),
     })
 }
 
@@ -470,17 +529,48 @@ async fn kept_still_opens(
 }
 
 /// What the listings found, known writers' entries first.
-struct Listed {
-    entries: Vec<Entry>,
-    incomplete: bool,
-    overflowed: Overflowed,
+pub(crate) struct Listed {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) incomplete: bool,
+    pub(crate) overflowed: Overflowed,
+}
+
+/// The most entries each listing takes.
+#[derive(Clone, Copy)]
+pub(crate) struct ListingCaps {
+    /// From one writer the account knows.
+    pub(crate) known_writer: usize,
+    /// From the whole document, for every other writer's.
+    pub(crate) others: usize,
 }
 
 /// Lists each known writer's entries, then every other writer's.
-async fn list<T: Transport>(
+pub(crate) async fn list<T: Transport>(
     transport: &Arc<T>,
     doc: DocId,
     known: &BTreeSet<AuthorId>,
+    caps: ListingCaps,
+    call_timeout: Duration,
+) -> Result<Listed, ReadFailure> {
+    let mut listed = list_by(transport, doc, known, caps.known_writer, call_timeout).await?;
+    listing(
+        transport,
+        doc,
+        &Writers::Except(known.clone()),
+        caps.others,
+        call_timeout,
+        &mut listed,
+    )
+    .await?;
+    Ok(listed)
+}
+
+/// Lists `doc`'s entries by each of `authors`, each up to a cap.
+pub(crate) async fn list_by<T: Transport>(
+    transport: &Arc<T>,
+    doc: DocId,
+    authors: &BTreeSet<AuthorId>,
+    max_entries: usize,
     call_timeout: Duration,
 ) -> Result<Listed, ReadFailure> {
     let mut listed = Listed {
@@ -488,26 +578,17 @@ async fn list<T: Transport>(
         incomplete: false,
         overflowed: Overflowed::default(),
     };
-    for author in known {
+    for author in authors {
         listing(
             transport,
             doc,
             &Writers::Only(*author),
-            MAX_ENTRIES_PER_KNOWN_WRITER,
+            max_entries,
             call_timeout,
             &mut listed,
         )
         .await?;
     }
-    listing(
-        transport,
-        doc,
-        &Writers::Except(known.clone()),
-        MAX_FLEET_ENTRIES,
-        call_timeout,
-        &mut listed,
-    )
-    .await?;
     Ok(listed)
 }
 

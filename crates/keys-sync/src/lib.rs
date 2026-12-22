@@ -28,6 +28,9 @@
 //!   client names the account ([`AccountConfig`]): it reads it whenever it
 //!   may have changed, takes the roster from each read, and writes the
 //!   records the client gives it, signed with this device's keys.
+//! - [`friends`]: the document the account shares with each of its People,
+//!   which the core opens, reads and serves once the fleet document links
+//!   it, and writes when the client, unlocked, asks.
 //!
 //! # What the core guarantees
 //!
@@ -82,6 +85,7 @@ pub mod engine;
 pub mod first_copy;
 pub mod fleet;
 mod foreign;
+pub mod friends;
 pub mod host;
 pub mod ids;
 pub mod index;
@@ -106,6 +110,9 @@ pub use fleet::{
     AccountConfig, AccountPhase, AccountProblem, AccountStatus, MAX_ENTRIES_PER_KNOWN_WRITER,
     MAX_FLEET_ENTRIES,
 };
+pub use friends::{
+    FriendshipPhase, FriendshipProblem, FriendshipRefused, FriendshipStatus, PersonEnded, Tended,
+};
 pub use host::{
     FailureCode, FileError, IdentityError, KeyError, SyncHost, SyncIdentityStore, SyncObserver,
     VaultFileSnapshot, VaultFiles, VaultKey, VaultKeyProvider,
@@ -125,6 +132,7 @@ pub use switch::{
     SwitchOffRefused, SwitchOn, SwitchOnError, SwitchedOn, SwitchedOnVault, TakeUpRefused,
 };
 pub use transport::{
-    DocEvent, Entry, EntryQuery, EntryRef, EventSink, EventSource, NodeSecret, Transport,
-    TransportBinder, TransportError, TransportEvent, Writers,
+    AuthorOrder, AuthorRank, DocEvent, Entry, EntryPick, EntryQuery, EntryRef, EventSink,
+    EventSource, MAX_WRITER_ROLL, NodeSecret, Picked, Picking, Transport, TransportBinder,
+    TransportError, TransportEvent, WriterRoll, Writers,
 };

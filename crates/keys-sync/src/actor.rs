@@ -25,12 +25,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::fleet::{
     CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
-    FleetVault, HeadHash, Holding, LastCopy, SealedRecord, SwitchIntent, VaultId as FleetVaultId,
-    moved_off,
+    FleetVault, HeadHash, Holding, LastCopy, PersonId, SealedRecord, SwitchIntent,
+    VaultId as FleetVaultId, moved_off,
 };
+use keys_account::friendship::FriendshipPlace;
 use keys_account::{OtherAccounts, Roster, VaultReaders};
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
-use keys_pairing::{DeviceSyncKeys, FleetKey};
+use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -47,6 +48,7 @@ use crate::fleet::{
     Overflowed, ReadFailure, ReadInput, ReadOutcome,
 };
 use crate::foreign::{Called, Gate, Trait};
+use crate::friends::{FriendReadOutcome, FriendshipRefused, PersonEnded, Tended};
 use crate::host::{IdentityError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
@@ -73,6 +75,7 @@ use crate::transport::{
     TransportEvent,
 };
 
+mod friends;
 mod indexing;
 mod moving;
 mod rekey;
@@ -119,6 +122,39 @@ pub(crate) enum Input<T> {
     },
     ShareFleet {
         reply: Reply<String>,
+    },
+    StartFriendship {
+        person: PersonId,
+        account: Arc<AccountKeys>,
+        reply: Reply<FriendshipPlace>,
+    },
+    JoinFriendship {
+        person: PersonId,
+        account: Arc<AccountKeys>,
+        place: Box<FriendshipPlace>,
+        reply: Reply<FriendshipPlace>,
+    },
+    FriendshipArrived(Box<friends::Arrived>),
+    FriendshipOpened {
+        person: PersonId,
+        generation: u64,
+        result: Result<(), TransportError>,
+    },
+    FriendshipRead {
+        person: PersonId,
+        generation: u64,
+        /// `Ok(None)` from a pass that only fetched what is served.
+        result: Result<Box<Option<FriendReadOutcome>>, ReadFailure>,
+    },
+    TendFriendships {
+        account: Arc<AccountKeys>,
+        name: Option<String>,
+        reply: Reply<Tended>,
+    },
+    EndFriendship {
+        person: PersonId,
+        account: Arc<AccountKeys>,
+        reply: Reply<PersonEnded>,
     },
     WriteFleet {
         record: Box<AccountRecord>,
@@ -971,6 +1007,8 @@ struct Actor<B: TransportBinder> {
     /// devices still on it, and for the move's window for a device it
     /// removed to read that it was.
     serving: Option<DocId>,
+    /// The account's friendships ([`friends`]).
+    friends: friends::Friends,
     node_problems: BTreeSet<NodeProblem>,
     network_due: Option<Instant>,
     next_safety_tick: Instant,
@@ -1021,6 +1059,7 @@ impl<B: TransportBinder> Actor<B> {
             last_fleet_write: None,
             fleet_writes: Arc::default(),
             serving: None,
+            friends: friends::Friends::default(),
             node_problems: BTreeSet::new(),
             network_due: None,
             next_safety_tick,
@@ -1213,6 +1252,15 @@ impl<B: TransportBinder> Actor<B> {
             Input::WriteFleet { reply, .. }
             | Input::Establish { reply, .. }
             | Input::ForgetAccount { reply } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::StartFriendship { reply, .. } | Input::JoinFriendship { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::TendFriendships { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
+            Input::EndFriendship { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
             Input::Move { reply, .. } => {
@@ -1430,6 +1478,38 @@ impl<B: TransportBinder> Actor<B> {
             Input::WriteFleet { record, reply } => {
                 self.request(Request::WriteFleet { record, reply });
             }
+            Input::StartFriendship {
+                person,
+                account,
+                reply,
+            } => self.start_friendship(person, account, reply),
+            Input::JoinFriendship {
+                person,
+                account,
+                place,
+                reply,
+            } => self.join_friendship(person, account, *place, reply),
+            Input::FriendshipArrived(arrived) => self.friendship_arrived(*arrived),
+            Input::FriendshipOpened {
+                person,
+                generation,
+                result,
+            } => self.friendship_opened(&person, generation, result),
+            Input::FriendshipRead {
+                person,
+                generation,
+                result,
+            } => self.friendship_read(&person, generation, result),
+            Input::TendFriendships {
+                account,
+                name,
+                reply,
+            } => self.tend_friendships(account, name.as_deref(), reply),
+            Input::EndFriendship {
+                person,
+                account,
+                reply,
+            } => self.end_friendship(person, &account, reply),
             Input::Move { request, reply } => self.run_move(*request, reply),
             Input::IndexVault { request, reply } => self.index_vault(*request, reply),
             Input::IndexTicket {
@@ -1723,7 +1803,7 @@ impl<B: TransportBinder> Actor<B> {
                     .iter()
                     .flatten()
                     .any(|(_, w)| w.doc == Some(config.doc));
-            if a_vaults {
+            if a_vaults || self.is_a_friendships(config.doc) {
                 return Err(VerbError::DocInUse);
             }
         }
@@ -1797,6 +1877,10 @@ impl<B: TransportBinder> Actor<B> {
             self.account = None;
             self.roster = None;
             self.others.clear();
+            // What is remembered of the friendships goes with the fleet
+            // record: a move taken up, or no account named, keeps it.
+            self.forget_friend_sessions();
+            let friendship_docs: Vec<DocId> = self.friendship_docs().collect();
             // A release was written to the account it leaves, and is heard
             // only by that account's devices.
             for (_, pending) in std::mem::take(&mut self.releases) {
@@ -1817,7 +1901,7 @@ impl<B: TransportBinder> Actor<B> {
                 slot.generation = self.next_generation();
                 self.account = Some(slot);
             }
-            for doc in move_docs {
+            for doc in move_docs.into_iter().chain(friendship_docs) {
                 self.let_go_of(doc, LetGo::Leave);
             }
             self.account_changed();
@@ -1928,7 +2012,7 @@ impl<B: TransportBinder> Actor<B> {
     /// Whether a record or an unfinished removal of a vault other than
     /// `vault` holds `doc`.
     fn held_by_other(&self, doc: DocId, vault: &VaultId) -> bool {
-        self.fleet_doc() == Some(doc)
+        self.is_the_accounts(doc)
             || self
                 .state
                 .vaults
@@ -2348,6 +2432,7 @@ impl<B: TransportBinder> Actor<B> {
             account.phase = FleetPhase::Closed;
             self.account_version += 1;
         }
+        self.reset_friend_sessions(generation);
         // The next node opens nothing it isn't asked to.
         self.serving = None;
     }
@@ -2411,6 +2496,18 @@ impl<B: TransportBinder> Actor<B> {
                     | DocEvent::SyncFinished { ok: true, .. }
             ) {
                 account.dirty = true;
+            }
+            return;
+        }
+        if self.is_a_friendships(doc) {
+            if matches!(
+                event,
+                DocEvent::EntriesChanged
+                    | DocEvent::ContentReady
+                    | DocEvent::NeighborUp(_)
+                    | DocEvent::SyncFinished { ok: true, .. }
+            ) {
+                self.friendship_changed(doc);
             }
             return;
         }
@@ -2540,6 +2637,9 @@ impl<B: TransportBinder> Actor<B> {
                 consider(at);
             }
         }
+        for at in self.friendship_wakes() {
+            consider(at);
+        }
         for slot in self.slots.values() {
             if let SlotPhase::Waiting { retry_at, .. } = slot.phase {
                 consider(retry_at);
@@ -2569,6 +2669,7 @@ impl<B: TransportBinder> Actor<B> {
         if self.next_safety_tick <= now {
             self.next_safety_tick = now + self.config.tunables.safety_tick;
             self.mark_all_dirty();
+            self.dirty_friend_sessions();
             if let Some(account) = self.account.as_mut() {
                 account.dirty = true;
             }
@@ -2643,6 +2744,7 @@ impl<B: TransportBinder> Actor<B> {
             }
         }
         self.reconcile_account(now);
+        self.reconcile_friends(now);
         let vaults: Vec<VaultId> = self.slots.keys().cloned().collect();
         for vault in vaults {
             self.reconcile_vault(&vault, now);
@@ -2952,6 +3054,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         self.follow_if_moved();
         self.serve_previous();
+        self.restate_removals();
     }
 
     /// The vault index's entries the account's latest fleet read signs at
@@ -3131,6 +3234,7 @@ impl<B: TransportBinder> Actor<B> {
             problems: account.problems.iter().copied().collect(),
             last_read_ms: account.last_read_ms,
             moved: account.moving.ready().cloned(),
+            friendships: self.friendship_statuses(),
         }
     }
 
@@ -3247,6 +3351,23 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// Every document something here names: the list, the state file, the
+    /// account or its index.
+    fn named_docs(&self) -> BTreeSet<DocId> {
+        self.desired
+            .iter()
+            .flatten()
+            .filter_map(|(_, w)| w.doc)
+            .chain(self.state.vaults.values().filter_map(|r| r.doc))
+            .chain(self.state.tombstones.iter().map(|t| t.doc))
+            .chain(self.fleet_doc())
+            .chain(self.serving)
+            .chain(self.friendship_docs())
+            .chain(self.account.as_ref().and_then(|a| a.moving.doc()))
+            .chain(self.indexed_docs())
+            .collect()
+    }
+
     fn run_request(&mut self, request: Request) {
         let Some((transport, _)) = self.bound() else {
             self.requests.push(request);
@@ -3293,18 +3414,12 @@ impl<B: TransportBinder> Actor<B> {
                     let _ = reply.send(Err(unsettled));
                     return;
                 }
-                let named: BTreeSet<DocId> = self
-                    .desired
-                    .iter()
-                    .flatten()
-                    .filter_map(|(_, w)| w.doc)
-                    .chain(self.state.vaults.values().filter_map(|r| r.doc))
-                    .chain(self.state.tombstones.iter().map(|t| t.doc))
-                    .chain(self.fleet_doc())
-                    .chain(self.serving)
-                    .chain(self.account.as_ref().and_then(|a| a.moving.doc()))
-                    .chain(self.indexed_docs())
-                    .collect();
+                // Nor may one a friendship is being made on.
+                if self.friendship_arriving() {
+                    let _ = reply.send(Err(FriendshipRefused::InFlight.into()));
+                    return;
+                }
+                let named = self.named_docs();
                 tokio::spawn(async move {
                     let docs = answer(timeout, transport.list_docs()).await;
                     let _ = reply.send(
@@ -3381,6 +3496,9 @@ impl<B: TransportBinder> Actor<B> {
         {
             let _ = reply.send(Err(VerbError::ReleaseInFlight));
             return;
+        }
+        if let AccountRecord::PersonPin(pin) = record {
+            self.person_pinned(pin);
         }
         let write = match self.seal_fleet(record) {
             Ok(sealed) => sealed.put(transport),
@@ -3793,6 +3911,12 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
+    /// Whether `doc` is the account's own: its fleet document, or a
+    /// friendship's.
+    fn is_the_accounts(&self, doc: DocId) -> bool {
+        self.fleet_doc() == Some(doc) || self.is_a_friendships(doc)
+    }
+
     fn paired(
         &mut self,
         vault: &VaultId,
@@ -3812,10 +3936,10 @@ impl<B: TransportBinder> Actor<B> {
             }
         };
         let holder = self.holder_of(doc);
-        // The account's fleet document is never a vault's, and never let go
-        // of here.
+        // The account's documents are never a vault's, and never let go of
+        // here.
         let held_elsewhere =
-            holder.as_ref().is_some_and(|holder| holder != vault) || self.fleet_doc() == Some(doc);
+            holder.as_ref().is_some_and(|holder| holder != vault) || self.is_the_accounts(doc);
         // A document the vault already holds is its own, running or about
         // to: never let go of here.
         let held_here = holder.as_ref() == Some(vault)

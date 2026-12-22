@@ -73,6 +73,10 @@ pub const FLEET_FOLLOW_DEADLINE: Duration = Duration::from_secs(120);
 /// the device that removed it is the only one left to serve it. A removed
 /// device first seen again after this learns nothing from it.
 pub const PREVIOUS_DOC_SERVE_WINDOW: Duration = Duration::from_hours(14 * 24);
+/// How long a device serves an ended friendship's document, from when it
+/// learned of the end: the other account reads the end only there. One
+/// first seen again after this never hears it from this device.
+pub const ENDED_FRIENDSHIP_SERVE_WINDOW: Duration = Duration::from_hours(30 * 24);
 /// How long a release waits, once written, for another device to say it
 /// holds it before the core gives up and removes nothing. A device online
 /// with this one fetches it within a fleet read, a few seconds.
@@ -127,6 +131,7 @@ pub struct Tunables {
     pub fleet_read_interval: Duration,
     pub fleet_follow_deadline: Duration,
     pub previous_doc_serve_window: Duration,
+    pub ended_friendship_serve_window: Duration,
     pub release_seen_deadline: Duration,
     pub release_ask_retry: Duration,
 }
@@ -154,6 +159,7 @@ impl Default for Tunables {
             fleet_read_interval: FLEET_READ_INTERVAL,
             fleet_follow_deadline: FLEET_FOLLOW_DEADLINE,
             previous_doc_serve_window: PREVIOUS_DOC_SERVE_WINDOW,
+            ended_friendship_serve_window: ENDED_FRIENDSHIP_SERVE_WINDOW,
             release_seen_deadline: RELEASE_SEEN_DEADLINE,
             release_ask_retry: RELEASE_ASK_RETRY,
         }
