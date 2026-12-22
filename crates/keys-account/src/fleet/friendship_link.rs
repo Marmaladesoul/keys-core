@@ -17,12 +17,13 @@
 //! from the account still has the identity key, and can write to the fleet
 //! document until that is replaced too: until then it can sign a link to a
 //! document of its own, at an epoch no honest one passes, and later fleet
-//! documents carry it. What it gains is a place with none of the other
-//! account's records, which it can't sign: a friendship cut off. So
-//! a device that writes or follows a link must know the place by more than
-//! this signature: it ran the verification, or the other account's or its
-//! own replacement of the document names it. Removing the Person ends a
-//! link that was led astray.
+//! documents carry it. What it gains is a place where nothing of the other
+//! account's counts, which signs its records for the document, the key and
+//! the epoch together: a friendship cut off, and never one that shows what
+//! the other account didn't say there. So a device keeps to the place it
+//! knows by more than this signature (it ran the verification, or holds the
+//! friendship already), and follows a link only for a friendship it doesn't
+//! have yet. Removing the Person ends a link that was led astray.
 //!
 //! The byte form is `person ‖ friendship ‖ epoch ‖ document ‖ key ‖ ticket ‖
 //! signature`, the ticket with its length, and the signature covers all of

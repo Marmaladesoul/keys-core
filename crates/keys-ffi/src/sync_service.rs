@@ -487,6 +487,8 @@ pub enum SyncIdKind {
     ContentHash,
     /// An account identity key.
     Account,
+    /// One of the account's People.
+    Person,
 }
 
 /// Why the transport refused.
@@ -649,6 +651,11 @@ pub enum SyncVerbError {
     #[error("letting the switched-off vault go was refused: {reason:?}")]
     SwitchOffRefused {
         reason: crate::sync_switch::SyncSwitchOffRefused,
+    },
+    /// A friendship can't be made, joined or ended as asked.
+    #[error("the friendship was refused: {reason:?}")]
+    FriendshipRefused {
+        reason: crate::sync_friends::SyncFriendshipRefused,
     },
     /// The vault's mirror was built before it kept every facet of the
     /// vault file, so it can't serve the vault to peers; the engine wasn't
@@ -1377,6 +1384,7 @@ impl From<ks::VerbError> for SyncVerbError {
             ks::VerbError::FirstCopy(refused) => refused.into(),
             ks::VerbError::SwitchIntent(refused) => refused.into(),
             ks::VerbError::SwitchOff(refused) => refused.into(),
+            ks::VerbError::Friendship(refused) => refused.into(),
         }
     }
 }

@@ -32,12 +32,12 @@ use keys_pairing::{
     AccountKeys, DeviceKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey, RecoverySecret,
 };
 use keys_sync::{
-    AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryQuery, EntryRef,
-    EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError, NodeId,
-    NodeSecret, PersistenceTap, SyncActivity, SyncConfig, SyncHost, SyncIdentityStore,
-    SyncObserver, SyncService, Transport, TransportBinder, TransportError, TransportEvent,
-    Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider,
-    VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
+    AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryPick, EntryQuery,
+    EntryRef, EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError,
+    NodeId, NodeSecret, PersistenceTap, Picked, SyncActivity, SyncConfig, SyncHost,
+    SyncIdentityStore, SyncObserver, SyncService, Transport, TransportBinder, TransportError,
+    TransportEvent, Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey,
+    VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -409,6 +409,22 @@ impl FakeNet {
         for index in 0..count {
             let key = format!("flood-{index}");
             self.write(doc, author, key.as_bytes(), index.to_le_bytes().to_vec());
+        }
+    }
+
+    /// `count` strangers, numbered from `from`, each write junk under every
+    /// key in `doc`.
+    pub fn crowd(&self, doc: DocId, from: u32, count: u32) {
+        let keys: BTreeSet<Vec<u8>> = lock(&self.0).docs[&doc]
+            .keys()
+            .map(|(_, key)| key.clone())
+            .collect();
+        for index in from..from + count {
+            let mut author = [0; 32];
+            author[4..8].copy_from_slice(&index.to_be_bytes());
+            for key in &keys {
+                self.write(doc, AuthorId(author), key, author.to_vec());
+            }
         }
     }
 
@@ -885,6 +901,23 @@ impl Transport for FakeTransport {
             return Err(TransportError::TooManyEntries);
         }
         Ok(entries)
+    }
+
+    async fn list_key_entries(
+        &self,
+        doc: DocId,
+        key: &[u8],
+        pick: &EntryPick,
+    ) -> Result<Picked, TransportError> {
+        hang_while(&self.faults.hang_list_all).await;
+        self.up()?;
+        let net = lock(&self.net.0);
+        let entries = net.docs.get(&doc).into_iter().flat_map(|d| d.values());
+        let mut picking = pick.picking();
+        entries
+            .filter(|e| e.key == key)
+            .for_each(|e| picking.offer(e.clone()));
+        Ok(picking.picked())
     }
 
     async fn fetch(

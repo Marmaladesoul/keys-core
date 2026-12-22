@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use keys_account::Roster;
-use keys_account::fleet::{FleetRecord, HeadHash, SwitchIntent, SwitchIntentRefused};
+use keys_account::fleet::{FleetRecord, HeadHash, PersonId, SwitchIntent, SwitchIntentRefused};
+use keys_account::friendship::FriendshipPlace;
+use keys_pairing::AccountKeys;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
@@ -23,6 +25,7 @@ use crate::first_copy::{CopyOpener, FirstCopy, FirstCopyRefused};
 use keys_account::fleet::VaultId as FleetVaultId;
 
 use crate::fleet::{AccountConfig, AccountStatus};
+use crate::friends::{FriendshipRefused, PersonEnded, Tended};
 use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
@@ -217,6 +220,10 @@ pub enum VerbError {
     /// ([`crate::switch`]).
     #[error(transparent)]
     SwitchOff(#[from] SwitchOffRefused),
+    /// A friendship can't be made, joined or ended as asked
+    /// ([`crate::friends`]).
+    #[error(transparent)]
+    Friendship(#[from] FriendshipRefused),
 }
 
 /// How a removal went.
@@ -395,6 +402,104 @@ impl<B: TransportBinder> SyncService<B> {
     pub async fn write_fleet(&self, record: FleetRecord) -> Result<(), VerbError> {
         self.ask(|reply| Input::WriteFleet {
             record: Box::new(record),
+            reply,
+        })
+        .await
+    }
+
+    /// Makes the document of the account's friendship with `person`, whom
+    /// this device has just verified, and links it in the fleet document.
+    /// Returns its place, for the inviter to send down the verified session
+    /// ([`keys_account::friendship::FriendshipBootstrap`]). Asked again
+    /// (the session was cut, say), it returns the same place, but only for a
+    /// friendship this service made or joined itself since it named the
+    /// account, and only while the pin that counts has the keys this service
+    /// pinned itself. Anything else is refused as
+    /// [`FriendshipRefused::VerifyAgain`],
+    /// after a relaunch and on another device too: only what this device did
+    /// itself says who it verified.
+    ///
+    /// # Errors
+    /// [`VerbError::Friendship`]; [`VerbError::FleetUnread`] until this
+    /// device has read the Person's pin back (ask again shortly); or as
+    /// [`Self::write_fleet`].
+    pub async fn start_friendship(
+        &self,
+        person: PersonId,
+        account: Arc<AccountKeys>,
+    ) -> Result<FriendshipPlace, VerbError> {
+        self.ask(|reply| Input::StartFriendship {
+            person,
+            account,
+            reply,
+        })
+        .await
+    }
+
+    /// Joins the friendship with `person` at `place`, which their device
+    /// sent down the verified session, and links it in the fleet document.
+    /// Their device must be online.
+    ///
+    /// # Errors
+    /// As [`Self::start_friendship`], and the transport's.
+    pub async fn join_friendship(
+        &self,
+        person: PersonId,
+        account: Arc<AccountKeys>,
+        place: FriendshipPlace,
+    ) -> Result<(), VerbError> {
+        self.ask(|reply| Input::JoinFriendship {
+            person,
+            account,
+            place: Box::new(place),
+            reply,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Writes, for every friendship, what the account owes it: its devices,
+    /// where they have changed ([`crate::FriendshipStatus::owed`]), and
+    /// `name`, the name its person goes by, where the friend has another.
+    /// Ask whenever the client unlocks, and when a friendship becomes owed
+    /// or the name changes while it is. (The observer hears of the first as
+    /// a node change.)
+    ///
+    /// # Errors
+    /// [`VerbError::Unsealable`] if `account` isn't the account named, or
+    /// the name isn't as [`keys_pairing::sanitize_display_name`] leaves one;
+    /// otherwise as [`Self::write_fleet`]. Some records may have been
+    /// written: ask again.
+    pub async fn tend_friendships(
+        &self,
+        account: Arc<AccountKeys>,
+        name: Option<String>,
+    ) -> Result<Tended, VerbError> {
+        self.ask(|reply| Input::TendFriendships {
+            account,
+            name,
+            reply,
+        })
+        .await
+    }
+
+    /// Removes the verified `person`, for good, and ends the account's
+    /// friendship with them. Every device of the account stops reading
+    /// their document, and serves it for a while so that they learn of the
+    /// end.
+    ///
+    /// # Errors
+    /// [`VerbError::Friendship`]; [`VerbError::Unsealable`] if `account`
+    /// isn't the account named; or as [`Self::write_fleet`]: the end may
+    /// have been written, so ask again.
+    pub async fn end_friendship(
+        &self,
+        person: PersonId,
+        account: Arc<AccountKeys>,
+    ) -> Result<PersonEnded, VerbError> {
+        self.ask(|reply| Input::EndFriendship {
+            person,
+            account,
             reply,
         })
         .await

@@ -23,6 +23,7 @@
 mod account;
 mod account_doc;
 mod account_fleet;
+mod account_friends;
 mod account_last_copy;
 mod account_net;
 mod account_pair;
@@ -1485,6 +1486,17 @@ enum Command {
         #[arg(long, value_enum, default_value_t = account_people::PeopleCase::Honest)]
         case: account_people::PeopleCase,
     },
+    /// The document an account shares with a verified Person, through the
+    /// sync service on loopback: two devices of one account and one of
+    /// another verify, make the friendship on that session, and go on
+    /// reading each other's devices and names while something happens per
+    /// case. Prints one `who: what` line per event. Needs no vault and no
+    /// password.
+    AccountFriends {
+        /// What happens.
+        #[arg(long, value_enum, default_value_t = account_friends::FriendsCase::Honest)]
+        case: account_friends::FriendsCase,
+    },
     /// Create a throwaway account on a fresh device kept in `dir` (its
     /// stored keys, its node's identity and document store), with the
     /// account's fleet key and document and the device's first records:
@@ -2028,6 +2040,7 @@ async fn main() -> Result<()> {
         } => return account_vault_secrets::run(*case, vault_keyfile, member_keyfile).await,
         Command::AccountLastCopy { case } => return account_last_copy::run(*case).await,
         Command::AccountPeople { case } => return account_people::run(*case).await,
+        Command::AccountFriends { case } => return account_friends::run(*case).await,
         Command::AccountFleetCreate {
             dir,
             name,
@@ -2984,6 +2997,7 @@ async fn main() -> Result<()> {
         | Command::AccountVaultSecrets { .. }
         | Command::AccountLastCopy { .. }
         | Command::AccountPeople { .. }
+        | Command::AccountFriends { .. }
         | Command::AccountFleetCreate { .. }
         | Command::AccountPairTrusted { .. }
         | Command::AccountPairNew { .. }

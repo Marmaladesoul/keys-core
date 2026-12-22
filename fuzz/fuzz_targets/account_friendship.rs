@@ -22,8 +22,8 @@ use std::sync::OnceLock;
 
 use keys_account::fleet::DeviceId;
 use keys_account::friendship::{
-    FriendEntry, FriendRecord, Friendship, FriendshipBootstrap, FriendshipRead, FriendshipWelcome,
-    read_friendship, seal_friend_record,
+    FriendEntry, FriendRecord, Friendship, FriendshipBootstrap, FriendshipPlace, FriendshipRead,
+    FriendshipWelcome, read_friendship, seal_friend_record,
 };
 use keys_account::{DeviceEnrolment, EnrolmentRequest};
 use keys_pairing::{AccountKeys, DeviceKeys, FriendshipKey};
@@ -40,7 +40,7 @@ const MODES: u8 = 5;
 
 struct Fixture {
     friendship: Friendship,
-    key: FriendshipKey,
+    place: FriendshipPlace,
     /// Alice's devices, as her fleet document has them.
     hers: BTreeSet<DeviceId>,
     genuine: Vec<FriendEntry>,
@@ -79,14 +79,18 @@ fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         keys_pairing::script_random_for_fuzzing(SEED);
         let [alice, bob] = [(); 2].map(|()| AccountKeys::generate().expect("scripted random").0);
-        let key = FriendshipKey::generate().expect("scripted random");
+        let place = FriendshipPlace {
+            friendship_id: ID,
+            epoch: 0,
+            doc_id: DOC,
+            key: FriendshipKey::generate().expect("scripted random"),
+            ticket: Vec::new().into(),
+        };
         let friendship = Friendship {
-            id: ID,
             ours: alice.identity_public_key(),
             theirs: bob.identity_public_key(),
         };
         let bobs_view = Friendship {
-            id: ID,
             ours: friendship.theirs,
             theirs: friendship.ours,
         };
@@ -114,14 +118,14 @@ fn fixture() -> &'static Fixture {
             .chain(from_bob)
             .map(|(friendship, account, record)| {
                 let sealed =
-                    seal_friend_record(friendship, &key, &DOC, account, &record).expect("seals");
+                    seal_friend_record(friendship, &place, account, &record).expect("seals");
                 FriendEntry {
                     key: sealed.key.to_vec(),
                     value: sealed.value,
                 }
             })
             .collect();
-        let read = read_friendship(&friendship, &key, &DOC, &her_devices, [], genuine.clone());
+        let read = read_friendship(&friendship, &place, &her_devices, [], genuine.clone());
         assert_eq!(read.refused, [], "every genuine entry counts");
         assert_eq!(read.ours.devices.len(), 1, "Alice's device");
         assert_eq!(read.theirs.devices.len(), 2, "Bob's later list counts");
@@ -129,14 +133,15 @@ fn fixture() -> &'static Fixture {
         let plaintexts = genuine
             .iter()
             .map(|entry| {
-                key.open(&[&DOC, &entry.key], &entry.value)
+                (place.key)
+                    .open(&[&DOC, &entry.key], &entry.value)
                     .expect("opens")
                     .to_vec()
             })
             .collect();
         Fixture {
             friendship,
-            key,
+            place,
             hers: her_devices,
             genuine,
             plaintexts,
@@ -167,12 +172,11 @@ fuzz_target!(|data: &[u8]| {
     };
     // A genuine entry's key, or one of the fuzzer's own naming.
     let key = fixture.genuine.get(usize::from(key)).map_or_else(
-        || fixture.key.entry_key(&[key]).to_vec(),
+        || fixture.place.key.entry_key(&[key]).to_vec(),
         |entry| entry.key.clone(),
     );
     let seal = |plaintext: &[u8]| {
-        fixture
-            .key
+        (fixture.place.key)
             .seal(&[&DOC, &key], plaintext)
             .expect("scripted random")
     };
@@ -202,8 +206,7 @@ fuzz_target!(|data: &[u8]| {
     entries.push(FriendEntry { key, value });
     let read = read_friendship(
         &fixture.friendship,
-        &fixture.key,
-        &DOC,
+        &fixture.place,
         &fixture.hers,
         [],
         entries,
@@ -222,8 +225,7 @@ fuzz_target!(|data: &[u8]| {
     );
     let again = read_friendship(
         &fixture.friendship,
-        &fixture.key,
-        &DOC,
+        &fixture.place,
         &fixture.hers,
         read.kept.clone(),
         [],

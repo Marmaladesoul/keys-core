@@ -12,9 +12,13 @@
 //! device's last sequence there, the entries its last read kept and the
 //! fleet epoch it accepted (so a successor can't lead it back) and when it
 //! took that move up (so the document it left is served for a window from
-//! then, across restarts). Those
-//! entries are sealed under the fleet key, so the file still holds nothing
-//! readable without the account's keys.
+//! then, across restarts); and, for each of the account's friendships, the
+//! document this device took up for it, and the entries its last read kept
+//! or, once the friendship ended, when. Those
+//! entries are sealed under the fleet key or the friendship's, so the file
+//! still holds nothing of their content that is readable without those
+//! keys. In the clear are the friendships' Person ids, documents and end
+//! times.
 //!
 //! # Why it isn't authenticated
 //!
@@ -58,8 +62,15 @@
 //!   document id (32) | has sequence (u8: 0 or 1) [| sequence (u64)]
 //!   kept count (u16), then per entry, ascending:
 //!     author (32) | key length (u8) | key | value length (u16) | value
-//!   flags (u8): 1 accepted epoch, 2 taken up at (only with 1)
+//!   flags (u8): 1 accepted epoch, 2 taken up at (only with 1),
+//!     4 friendships
 //!   [accepted epoch (u64)] [taken up at, ms since the Unix epoch (u64)]
+//!   [count (u16, not 0), then per friendship, ascending by Person:
+//!     person (16) | place fingerprint (32) | document id (32)
+//!     state (u8): 0 kept, 1 ended
+//!     kept: count (u16), then per entry, ascending:
+//!       key length (u8) | key | value length (u16) | value
+//!     ended: when, ms since the Unix epoch (u64)]
 //! ```
 //!
 //! Integers are big-endian. The proof, own head, id to index under and the
@@ -69,14 +80,22 @@
 //! parses. The time a move was taken up came after them too, as a fleet
 //! flag bit such a file never sets (it wrote 0 or 1 there). The accepted
 //! and declined lists held at most 32 devices at first, so a file written
-//! then still parses too. The fleet document is never a vault's.
+//! then still parses too. Friendships came after them, as a fleet flag bit
+//! no earlier file sets. No document is two of a vault's, the fleet's and a
+//! friendship's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use keys_account::fleet::{FleetEntry, MAX_SEALED_BYTES, VaultId as FleetVaultId};
+use keys_account::fleet::{
+    FleetEntry, MAX_SEALED_BYTES, PERSON_ID_BYTES, PersonId, VaultId as FleetVaultId,
+};
+use keys_account::friendship::{
+    FriendEntry, MAX_FRIEND_DEVICES, MAX_FRIENDSHIP_VALUE_BYTES, PLACE_FINGERPRINT_BYTES,
+    PlaceFingerprint,
+};
 use keys_account::statement::MAX_ENTRY_KEY_BYTES;
 use keys_account::{MAX_DEVICES_PER_OTHER_ACCOUNT, MAX_OTHER_ACCOUNTS};
 
@@ -110,6 +129,13 @@ pub const MAX_TOMBSTONES: usize = 256;
 /// more holds them for this run only.
 pub const MAX_KEPT_FLEET_ENTRIES: usize = 2048;
 
+/// The most friendships the file remembers, ended ones still served
+/// included; the core takes up no more. Each keeps a document open.
+pub const MAX_FRIENDSHIPS: usize = 64;
+/// The most entries one friendship's read keeps: each account's list,
+/// profile and end, and an enrolment for each device it lists.
+pub const MAX_KEPT_FRIENDSHIP_ENTRIES: usize = 2 * (3 + MAX_FRIEND_DEVICES);
+
 const FLAG_DOC: u8 = 1;
 const FLAG_VOUCHED: u8 = 2;
 const FLAG_PROVED: u8 = 4;
@@ -139,8 +165,23 @@ const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
     + MAX_ACCEPTED * (ID + ID);
 
 const KEPT_MAX_WIRE: usize = ID + 1 + MAX_ENTRY_KEY_BYTES + 2 + MAX_SEALED_BYTES;
-const FLEET_MAX_WIRE: usize =
-    1 + ID + 1 + U64 + 2 + MAX_KEPT_FLEET_ENTRIES * KEPT_MAX_WIRE + 1 + U64 + U64;
+const FRIENDSHIP_MAX_WIRE: usize = PERSON_ID_BYTES
+    + PLACE_FINGERPRINT_BYTES
+    + ID
+    + 1
+    + 2
+    + MAX_KEPT_FRIENDSHIP_ENTRIES * (1 + MAX_ENTRY_KEY_BYTES + 2 + MAX_FRIENDSHIP_VALUE_BYTES);
+const FLEET_MAX_WIRE: usize = 1
+    + ID
+    + 1
+    + U64
+    + 2
+    + MAX_KEPT_FLEET_ENTRIES * KEPT_MAX_WIRE
+    + 1
+    + U64
+    + U64
+    + 2
+    + MAX_FRIENDSHIPS * FRIENDSHIP_MAX_WIRE;
 
 /// The largest file the core writes, and so the most it reads.
 pub const MAX_STATE_FILE_BYTES: usize = MAGIC.len()
@@ -257,6 +298,33 @@ pub struct FleetRecord {
     /// in milliseconds since the Unix epoch: the document the move left is
     /// served for a window from then. Set only with `accepted_epoch`.
     pub took_up_at_ms: Option<u64>,
+    /// The account's friendships, by Person: at most [`MAX_FRIENDSHIPS`].
+    pub friendships: BTreeMap<PersonId, FriendshipRecord>,
+}
+
+/// What the core remembers about one friendship.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendshipRecord {
+    /// The place this device took up for it: a link in the fleet document
+    /// that gives any other isn't followed. A move to a new document, once
+    /// there is one, has to replace this along with `doc`.
+    pub place: PlaceFingerprint,
+    /// That place's document.
+    pub doc: DocId,
+    pub state: FriendshipState,
+}
+
+/// Where a friendship is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FriendshipState {
+    /// It stands. What the last read said to keep, to pass back in next
+    /// time, so the document can't go back: at most
+    /// [`MAX_KEPT_FRIENDSHIP_ENTRIES`].
+    Kept(BTreeSet<FriendEntry>),
+    /// The account ended it, and this device learned so at this time, in
+    /// milliseconds since the Unix epoch: the document is served for a
+    /// window from then, for the other account to read the end in.
+    Ended { at_ms: u64 },
 }
 
 impl FleetRecord {
@@ -269,6 +337,7 @@ impl FleetRecord {
             kept: BTreeSet::new(),
             accepted_epoch: None,
             took_up_at_ms: None,
+            friendships: BTreeMap::new(),
         }
     }
 
@@ -277,6 +346,10 @@ impl FleetRecord {
     pub fn fits(kept: &[FleetEntry]) -> bool {
         kept.len() <= MAX_KEPT_FLEET_ENTRIES && kept.iter().all(entry_fits)
     }
+}
+
+fn friend_entry_fits(entry: &FriendEntry) -> bool {
+    entry.key.len() <= MAX_ENTRY_KEY_BYTES && entry.value.len() <= MAX_FRIENDSHIP_VALUE_BYTES
 }
 
 fn entry_fits(entry: &FleetEntry) -> bool {
@@ -333,11 +406,7 @@ impl PersistedState {
                 put_count16(&mut out, kept.len());
                 for entry in kept {
                     out.extend_from_slice(&entry.author);
-                    // Both lengths are capped by `entry_fits`.
-                    out.push(u8::try_from(entry.key.len()).unwrap_or(u8::MAX));
-                    out.extend_from_slice(&entry.key);
-                    put_count16(&mut out, entry.value.len());
-                    out.extend_from_slice(&entry.value);
+                    put_entry(&mut out, &entry.key, &entry.value);
                 }
                 put_fleet_flags(&mut out, fleet);
             }
@@ -389,8 +458,9 @@ impl PersistedState {
         Ok(state)
     }
 
-    /// No document belongs to two vaults, and no vault has two removals
-    /// pending: the core never writes either.
+    /// No document belongs to two vaults, or to one of them and the fleet
+    /// or a friendship, or to two of those, and no vault has two removals
+    /// pending: the core never writes any of these.
     fn one_vault_per_doc(&self) -> bool {
         let records = self
             .vaults
@@ -404,10 +474,12 @@ impl PersistedState {
             }
         }
         let mut removing = BTreeSet::new();
-        let fleet_apart = self
-            .fleet
-            .as_ref()
-            .is_none_or(|f| !holders.contains_key(&f.doc));
+        let mut accounts = BTreeSet::new();
+        let fleet_apart = self.fleet.iter().all(|fleet| {
+            std::iter::once(fleet.doc)
+                .chain(fleet.friendships.values().map(|f| f.doc))
+                .all(|doc| !holders.contains_key(&doc) && accounts.insert(doc))
+        });
         fleet_apart && self.tombstones.iter().all(|t| removing.insert(&t.vault))
     }
 }
@@ -419,13 +491,7 @@ fn decode_fleet(r: &mut Reader<'_>) -> Result<FleetRecord, Malformed> {
     let mut previous: Option<FleetEntry> = None;
     for _ in 0..count {
         let author = r.array()?;
-        let key_len = usize::from(r.u8()?);
-        if key_len > MAX_ENTRY_KEY_BYTES {
-            return Err(Malformed);
-        }
-        let key = r.take(key_len)?.to_vec();
-        let value_len = r.count16(MAX_SEALED_BYTES)?;
-        let value = r.take(value_len)?.to_vec();
+        let (key, value) = r.entry(MAX_SEALED_BYTES)?;
         let entry = FleetEntry { author, key, value };
         ascending(previous.as_ref(), &entry)?;
         previous = Some(entry.clone());
@@ -443,15 +509,99 @@ fn decode_fleet(r: &mut Reader<'_>) -> Result<FleetRecord, Malformed> {
     if flags & FLEET_TOOK_UP_AT != 0 {
         fleet.took_up_at_ms = Some(r.u64()?);
     }
+    if flags & FLEET_FRIENDSHIPS != 0 {
+        fleet.friendships = decode_friendships(r)?;
+    }
     Ok(fleet)
 }
+
+fn decode_friendships(
+    r: &mut Reader<'_>,
+) -> Result<BTreeMap<PersonId, FriendshipRecord>, Malformed> {
+    let mut friendships = BTreeMap::new();
+    let count = r.count16(MAX_FRIENDSHIPS)?;
+    if count == 0 {
+        return Err(Malformed);
+    }
+    let mut previous: Option<PersonId> = None;
+    for _ in 0..count {
+        let person: PersonId = r.array()?;
+        ascending(previous.as_ref(), &person)?;
+        previous = Some(person);
+        let place = PlaceFingerprint(r.array()?);
+        let doc = DocId(r.array()?);
+        let state = match r.u8()? {
+            FRIENDSHIP_KEPT => {
+                let mut kept = BTreeSet::new();
+                let count = r.count16(MAX_KEPT_FRIENDSHIP_ENTRIES)?;
+                let mut previous: Option<FriendEntry> = None;
+                for _ in 0..count {
+                    let (key, value) = r.entry(MAX_FRIENDSHIP_VALUE_BYTES)?;
+                    let entry = FriendEntry { key, value };
+                    ascending(previous.as_ref(), &entry)?;
+                    previous = Some(entry.clone());
+                    kept.insert(entry);
+                }
+                FriendshipState::Kept(kept)
+            }
+            FRIENDSHIP_ENDED => FriendshipState::Ended { at_ms: r.u64()? },
+            _ => return Err(Malformed),
+        };
+        friendships.insert(person, FriendshipRecord { place, doc, state });
+    }
+    Ok(friendships)
+}
+
+fn put_friendships(out: &mut Vec<u8>, friendships: &BTreeMap<PersonId, FriendshipRecord>) {
+    let friendships: Vec<_> = friendships.iter().take(MAX_FRIENDSHIPS).collect();
+    put_count16(out, friendships.len());
+    for (person, record) in friendships {
+        out.extend_from_slice(person);
+        out.extend_from_slice(&record.place.0);
+        out.extend_from_slice(&record.doc.0);
+        match &record.state {
+            FriendshipState::Kept(kept) => {
+                out.push(FRIENDSHIP_KEPT);
+                let kept: Vec<_> = kept
+                    .iter()
+                    .filter(|e| friend_entry_fits(e))
+                    .take(MAX_KEPT_FRIENDSHIP_ENTRIES)
+                    .collect();
+                put_count16(out, kept.len());
+                for entry in kept {
+                    put_entry(out, &entry.key, &entry.value);
+                }
+            }
+            FriendshipState::Ended { at_ms } => {
+                out.push(FRIENDSHIP_ENDED);
+                out.extend_from_slice(&at_ms.to_be_bytes());
+            }
+        }
+    }
+}
+
+/// A kept entry's key and value, whose lengths [`entry_fits`] or
+/// [`friend_entry_fits`] has capped.
+fn put_entry(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
+    out.push(u8::try_from(key.len()).unwrap_or(u8::MAX));
+    out.extend_from_slice(key);
+    put_count16(out, value.len());
+    out.extend_from_slice(value);
+}
+
+/// A friendship's state byte: it stands, and its kept entries follow.
+const FRIENDSHIP_KEPT: u8 = 0;
+/// A friendship's state byte: ended, and when follows.
+const FRIENDSHIP_ENDED: u8 = 1;
 
 /// The fleet section's flag for an accepted epoch.
 const FLEET_ACCEPTED_EPOCH: u8 = 1;
 /// The fleet section's flag for the time a move was taken up: only ever
 /// with [`FLEET_ACCEPTED_EPOCH`], as taking a move up accepts its epoch.
 const FLEET_TOOK_UP_AT: u8 = 2;
-const FLEET_FLAGS_DEFINED: u8 = FLEET_ACCEPTED_EPOCH | FLEET_TOOK_UP_AT;
+/// The fleet section's flag for friendships: only ever with at least one.
+const FLEET_FRIENDSHIPS: u8 = 4;
+const FLEET_FLAGS_DEFINED: u8 = FLEET_ACCEPTED_EPOCH | FLEET_TOOK_UP_AT | FLEET_FRIENDSHIPS;
 
 /// Writes the fleet section's flags, then the values they say follow. A
 /// time taken up without an accepted epoch is left out: the core never
@@ -467,9 +617,15 @@ fn put_fleet_flags(out: &mut Vec<u8>, fleet: &FleetRecord) {
     if took_up_at.is_some() {
         flags |= FLEET_TOOK_UP_AT;
     }
+    if !fleet.friendships.is_empty() {
+        flags |= FLEET_FRIENDSHIPS;
+    }
     out.push(flags);
     for value in [fleet.accepted_epoch, took_up_at].into_iter().flatten() {
         out.extend_from_slice(&value.to_be_bytes());
+    }
+    if !fleet.friendships.is_empty() {
+        put_friendships(out, &fleet.friendships);
     }
 }
 
@@ -662,6 +818,17 @@ impl Reader<'_> {
         let (head, rest) = self.0.split_at(n);
         self.0 = rest;
         Ok(head)
+    }
+
+    /// A kept entry's key and value, the value at most `max_value` long.
+    fn entry(&mut self, max_value: usize) -> Result<(Vec<u8>, Vec<u8>), Malformed> {
+        let key_len = usize::from(self.u8()?);
+        if key_len > MAX_ENTRY_KEY_BYTES {
+            return Err(Malformed);
+        }
+        let key = self.take(key_len)?.to_vec();
+        let value_len = self.count16(max_value)?;
+        Ok((key, self.take(value_len)?.to_vec()))
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
@@ -965,6 +1132,69 @@ mod tests {
         assert_eq!(PersistedState::decode(&state.encode()), Err(Malformed));
     }
 
+    fn befriended() -> PersistedState {
+        let mut state = sample();
+        let friendships = &mut state.fleet.as_mut().unwrap().friendships;
+        let entry = |key: u8| FriendEntry {
+            key: vec![key; 32],
+            value: vec![7; 40],
+        };
+        friendships.insert(
+            [1; 16],
+            FriendshipRecord {
+                place: PlaceFingerprint([2; 32]),
+                doc: DocId([0xf1; 32]),
+                state: FriendshipState::Kept(BTreeSet::from([entry(1), entry(2)])),
+            },
+        );
+        friendships.insert(
+            [3; 16],
+            FriendshipRecord {
+                place: PlaceFingerprint([4; 32]),
+                doc: DocId([0xf2; 32]),
+                state: FriendshipState::Ended { at_ms: 5 },
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn friendships_round_trip_and_none_leaves_the_file_as_it_was() {
+        let state = befriended();
+        let bytes = state.encode();
+        assert_eq!(PersistedState::decode(&bytes).unwrap(), state);
+
+        // With none the flag is clear, so a file without them reads as ever,
+        // and a flag that promises some and gives none doesn't read.
+        let without = sample().encode();
+        assert_eq!(PersistedState::decode(&without).unwrap(), sample());
+        let start = bytes
+            .iter()
+            .zip(&without)
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert_eq!(bytes[start], without[start] | FLEET_FRIENDSHIPS);
+        let mut empty = without;
+        empty[start] |= FLEET_FRIENDSHIPS;
+        empty.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(PersistedState::decode(&empty), Err(Malformed));
+    }
+
+    #[test]
+    fn a_friendships_document_is_nobody_elses() {
+        for taken in [
+            // A vault's, the fleet's, the other friendship's.
+            DocId([1; 32]),
+            sample().fleet.unwrap().doc,
+            DocId([0xf2; 32]),
+        ] {
+            let mut state = befriended();
+            let fleet = state.fleet.as_mut().unwrap();
+            fleet.friendships.get_mut(&[1; 16]).unwrap().doc = taken;
+            assert_eq!(PersistedState::decode(&state.encode()), Err(Malformed));
+        }
+    }
+
     #[test]
     fn a_state_round_trips_exactly() {
         let state = sample();
@@ -1177,6 +1407,20 @@ mod tests {
                 key,
                 value: vec![0; MAX_SEALED_BYTES],
             });
+        }
+        for f in 0..MAX_FRIENDSHIPS {
+            let kept = (0..MAX_KEPT_FRIENDSHIP_ENTRIES).map(|k| FriendEntry {
+                key: vec![u8::try_from(k).unwrap(); MAX_ENTRY_KEY_BYTES],
+                value: vec![0; MAX_FRIENDSHIP_VALUE_BYTES],
+            });
+            fleet.friendships.insert(
+                [u8::try_from(f).unwrap(); PERSON_ID_BYTES],
+                FriendshipRecord {
+                    place: PlaceFingerprint([0; PLACE_FINGERPRINT_BYTES]),
+                    doc: doc(MAX_VAULTS + MAX_TOMBSTONES + 1 + f),
+                    state: FriendshipState::Kept(kept.collect()),
+                },
+            );
         }
         state.fleet = Some(fleet);
         let bytes = state.encode();
