@@ -626,19 +626,20 @@ fn write_durably(
     }
     .map_err(|e| e.error)?;
 
-    // Fsync the parent directory so the rename is durable. On
-    // platforms where opening a directory for read isn't permitted
-    // (rare; Windows doesn't expose `sync_all` on directories the same
-    // way), we tolerate the open failure — the rename has already
-    // happened, the data is on disk, and a crash here is benign
-    // relative to the atomicity guarantee callers actually need.
-    if let Ok(dir) = File::open(parent) {
-        // Ignore sync_all errors on the directory handle for the same
-        // reason — best-effort durability hint.
-        let _ = dir.sync_all();
-    }
+    sync_parent_dir(path);
 
     Ok(written)
+}
+
+/// Fsync the directory `path` is in, so the renames and removals made there
+/// survive a power loss, and in order. Best effort: some platforms won't open
+/// or sync a directory (Windows doesn't expose it the same way), and the
+/// changes themselves have already happened.
+pub(crate) fn sync_parent_dir(path: &Path) {
+    let Some(parent) = path.parent() else { return };
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
 }
 
 #[cfg(test)]

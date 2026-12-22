@@ -833,13 +833,13 @@ GUI) instead of one — short-term effort bought for compounding payoff.
   construction:** the rebuild re-ingests from the KDBX, which must unlock
   under the master password — a wrong password fails closed, so this is
   never an auth bypass; it only stops a stale cache from blocking a correct
-  unlock. **At-most-once:** a single discard + open + ingest, no retry; a
-  failed rebuild surfaces the real error rather than looping. The recovery
-  reuses the purge teardown's file machinery via a shared
-  `unlink_sidecar_files`, but through a NEW `Engine::discard_sidecar` that
-  unlinks the sidecar files while **keeping** the keystore DB key — the
-  load-bearing difference from `purge_local_data` (which destroys the key
-  first): deleting the key here would turn a recoverable stale-sidecar into
+  unlock. **At-most-once:** a single build + swap, no retry; a failed
+  rebuild surfaces the real error rather than looping. The new mirror is
+  built beside the old one and replaces it only once complete, so a rebuild
+  that fails part-way (a full disk) leaves the old mirror and what only it
+  holds ([rebuild-keeps-old-mirror.sh](scenarios/rebuild-keeps-old-mirror.sh)).
+  Unlike `purge_local_data` (which destroys the key first) it **keeps** the
+  keystore DB key: deleting the key here would turn a recoverable stale-sidecar into
   a permanent key-unavailable brick. keyhole forces the broken state with
   env-overridable adapter keys (seed under one mirror/session key, reopen
   under another) and drives both arms — the open-time heal through every
@@ -849,7 +849,7 @@ GUI) instead of one — short-term effort bought for compounding payoff.
   surfaces the real error without looping) +
   [sidecar-self-heal-session-key.sh](scenarios/sidecar-self-heal-session-key.sh)
   (a rotated session key breaks protected reads, the rebuild re-seals from
-  the KDBX) + engine `discard_sidecar_removes_files_but_keeps_the_db_key` /
+  the KDBX) + engine `a_rebuild_keeps_the_db_key_and_drops_the_old_wal` /
   `rebuild_local_data_recovers_a_stale_keyed_sidecar` + the
   `is_recoverable_sidecar_failure` truth-table unit tests + keys-ffi
   `open_vault_self_healing_*` / `rebuild_vault_local_data_*`. No behaviour
@@ -1105,7 +1105,7 @@ GUI) instead of one — short-term effort bought for compounding payoff.
 - **[FIXED — a `PairingSession` is pinned to its peer and frames carry a type tag] One stray message could kill a completed pairing.** The verified session took a frame with no sender, and any frame that failed to open spoilt it for good. So the peer-pinning the sheets enforce was lost one layer up: a third endpoint's junk, or a late or duplicated exchange message from the genuine peer, handed to `open`, ended the session. Fixed: `open` takes the sender's endpoint id and turns away, untouched, anything not from the endpoint the exchange ran with (`SessionWrongSender`) and anything that isn't a frame (`SessionNotAFrame`; frames now start with their own type byte). Only a frame-typed message from the peer that fails to open spoils the session.
   - **Proven by** `scenarios/pairing-device-verifies.sh` (a stranger's forged frame and a stray Confirm from the peer are both ignored, and the genuine frames then open).
   - **Consumer contract:** as for the sheets, pass `open` the endpoint id the transport authenticated.
-- **[FIXED — `keys-engine::Engine::ingest_from_kdbx` refuses a dirty mirror] A full re-ingest silently discarded content the vault file had never received.** `ingest_from_kdbx` *replaces* the mirror with the file's contents — lossless only when the mirror owes the file nothing. But a consumer can reach the ingest path while the persistence watermark is dirty: an edit committed to the mirror, the engine closed before the owed save ran (a debounce window, a save still retrying, a close that skipped the flush, a crash), then a re-open that re-ingests — e.g. to verify the master password by decrypting the file. The ingest wiped the edit and, worse, settled the watermark, so the loss left no trace. `scenarios/reingest-refuses-dirty-mirror.sh` reproduced it with `recycle --no-save` + the new `reingest` verb: dirty in, `recycled: 0` and `dirty=false` out. **Fix:** the engine now returns `EngineError::MirrorOwesWrite` (FFI: `MirrorOwesWrite`) and touches nothing; catching up non-destructively is reconcile's job, and discarding local data outright stays the explicit `rebuild_local_data` (which discards first, so the guard can't wedge the self-heal). `sync_with_disk` no longer treats an *unsigned* mirror that owes a write as fresh — it reconciles instead of ingesting.
+- **[FIXED — `keys-engine::Engine::ingest_from_kdbx` refuses a dirty mirror] A full re-ingest silently discarded content the vault file had never received.** `ingest_from_kdbx` *replaces* the mirror with the file's contents — lossless only when the mirror owes the file nothing. But a consumer can reach the ingest path while the persistence watermark is dirty: an edit committed to the mirror, the engine closed before the owed save ran (a debounce window, a save still retrying, a close that skipped the flush, a crash), then a re-open that re-ingests — e.g. to verify the master password by decrypting the file. The ingest wiped the edit and, worse, settled the watermark, so the loss left no trace. `scenarios/reingest-refuses-dirty-mirror.sh` reproduced it with `recycle --no-save` + the new `reingest` verb: dirty in, `recycled: 0` and `dirty=false` out. **Fix:** the engine now returns `EngineError::MirrorOwesWrite` (FFI: `MirrorOwesWrite`) and touches nothing; catching up non-destructively is reconcile's job, and discarding local data outright stays the explicit `rebuild_local_data` (which ingests into a new mirror, so the guard can't wedge the self-heal). `sync_with_disk` no longer treats an *unsigned* mirror that owes a write as fresh — it reconciles instead of ingesting.
   - **Consumer contract:** every FFI ingest route decrypts the file before the engine checks the watermark, so `MirrorOwesWrite` is only ever returned under correct key factors — a wrong password fails first, as itself (pinned by the scenario's step 3). A consumer that re-ingests to verify a password can therefore treat the refusal as "password verified; keep the mirror and flush it" when the file is unchanged since the mirror last corresponded with it.
   - **An ingest is a correspondence point, atomically.** Reading the vault from its file and replacing the mirror with it leaves the mirror owing that file nothing, so `Engine::ingest_from_kdbx` settles the watermark inside its own transaction — never a window where a committed ingest reads as dirty, so a re-ingest of the same file stays idempotent and a failed signature record afterwards leaves the mirror clean (it simply re-ingests next open). The in-memory re-ingest used to rewrite the mirror's own, possibly modified, content deliberately does *not* settle: that content may hold changes no file has seen.
 
