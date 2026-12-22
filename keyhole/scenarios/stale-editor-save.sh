@@ -48,7 +48,7 @@ grep -q "EntryChangedSinceRead" "$TMP/out" \
 rm -rf "$A.mirror"
 [ "$(username "$A" "$uuid")" = "<from-peer>" ] \
     || { echo "FAIL: the stale save wrote the username back to $(username "$A" "$uuid")"; exit 1; }
-"$KEYHOLE" dump-xml "$A" | grep -q ">mine<" \
+"$KEYHOLE" dump-xml "$A" | grep ">mine<" >/dev/null \
     && { echo "FAIL: a refused save wrote its notes"; exit 1; }
 
 # --- 2. Keeping the user's version, once shown, keeps the peer's in history
@@ -58,7 +58,7 @@ uuid="$(setup "$A" "$B")"
 rm -rf "$A.mirror"
 [ "$(username "$A" "$uuid")" = "<before>" ] \
     || { echo "FAIL: Save Anyway didn't keep the user's version"; exit 1; }
-"$KEYHOLE" history "$A" "$uuid" | grep -q "from-peer" \
+"$KEYHOLE" history "$A" "$uuid" | grep "from-peer" >/dev/null \
     || { echo "FAIL: the peer's version isn't in the entry's history"; exit 1; }
 
 # --- 3. The revision doesn't move for a reopen, a no-op sync or a no-op save
