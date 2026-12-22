@@ -1078,8 +1078,9 @@ struct EntryContent {
 }
 
 /// Opens every entry revision's MAC input. Password fingerprints use the
-/// same key over a password's bytes, which are UTF-8; the leading `0xFF`
-/// never appears in UTF-8, so no password's input is a revision's.
+/// same key over a password's bytes, which are UTF-8 (every caller of
+/// `fingerprint` passes a `str`'s bytes); the leading `0xFF` never appears
+/// in UTF-8, so no password's input is a revision's.
 const ENTRY_REVISION_DOMAIN: &[u8] = b"\xffkeys-engine entry revision v1";
 
 impl EntryContent {
@@ -1110,7 +1111,7 @@ impl EntryContent {
         put(&count(self.protected.len()));
         for (name, value) in &self.protected {
             put(name.as_bytes());
-            put(&value.revision_part());
+            put(&value.revision_part()[..]);
         }
         put(&count(self.plain.len()));
         for (name, value) in &self.plain {
@@ -1170,12 +1171,13 @@ impl SealedValue {
 
     /// The value's part of a revision: tagged, so a readable value and an
     /// unreadable one never encode alike.
-    fn revision_part(&self) -> [u8; SEALED_PART_LEN] {
+    /// Wiped on drop: a readable value's digest is of its plaintext.
+    fn revision_part(&self) -> Zeroizing<[u8; SEALED_PART_LEN]> {
         let (tag, digest) = match self {
             Self::Digest(d) => (0u8, d),
             Self::Unreadable(d) => (1u8, d),
         };
-        let mut part = [0; SEALED_PART_LEN];
+        let mut part = Zeroizing::new([0; SEALED_PART_LEN]);
         part[0] = tag;
         part[1..].copy_from_slice(digest);
         part
