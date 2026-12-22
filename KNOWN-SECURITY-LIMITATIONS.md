@@ -53,8 +53,9 @@ it exists only at runtime on a user's device, in the directory the
 application chooses.
 
 **What an attacker with read access to `doc_dir` gains:** the ability to
-**forge writes** to documents the device can write to, to **impersonate
-the device's author**, and the persisted peer list (routing metadata).
+**write entries under the device's author** in documents the device can
+write to (readers ignore them without the device's own signature, as
+below), and the persisted peer list (routing metadata).
 **What they do *not* gain:** vault plaintext — vault payloads are KDBX
 ciphertext in the blob store, and the KDBX master key is never in this
 store.

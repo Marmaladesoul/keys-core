@@ -88,7 +88,7 @@ The account's own **fleet document** (its devices, its vaults, each vault's seal
 
 Anyone who can see or change the traffic or the documents but holds none of an enrolled device's keys: an on-path observer, the relay or discovery operator, anyone who learns a document's id or obtains its write ticket, anyone who copies a device's sync store without its platform secure storage (from a backup, say, or another user account on the machine), and anyone who steals a vault file.
 
-**They can't read** the contents of a vault that has a keyfile, its keyfile, master passwords, or anything in the fleet document.
+**They can't read** the contents of a vault that has a random keyfile (point 1 above covers the others), its keyfile, master passwords, or anything in the fleet document.
 
 **They can't forge.** A device's statements are signed, the list of devices comes from enrolments the account identity key signed, and a keyfile counts only under the account's commitment. So they can't add a device, write as one, swap a contact's pinned key or plant a keyfile.
 
@@ -109,7 +109,7 @@ Anyone who can see or change the traffic or the documents but holds none of an e
 - **An unlocked device, or malware on one.** It has the open vaults. No end-to-end design survives a compromised endpoint.
 - **A compromised enrolled device, until it is removed.** It holds the account identity key and can sign as the account. *Remove Device* re-keys each vault the fleet document shows the device may hold, and moves the account to a new fleet document under a new fleet key. It does not replace the account identity key, so it trusts the removed device not to misuse it; where that is in doubt, the procedure is *Lost or Stolen*, which also replaces the account's keys. Run with the recovery code, Lost or Stolen is authorised by the recovery key, which no device holds. Run without the code, it is signed by the old identity key, and the lost device can race it until the code is entered. Section 5 of `KNOWN-SECURITY-LIMITATIONS.md` lists what removal leaves behind, including a vault the removed device synced without taking part in, and the old document, which stays served for a time.
 - **A member that leaks what it has read.** Removing a device stops it reading anything new after its vaults are re-keyed. It can't take back what was already read.
-- **Someone with the backup file and the recovery code.** The backup holds every one of the account's own vaults, with its keyfile and master password, sealed so that only the 128-bit recovery code opens it. Together, the two open everything: the recovery code is the account's master secret, and must be kept like one.
+- **Someone with the backup file and the recovery code.** The backup holds each of the user's own vaults that the device writing it holds (not one that is only on another device), with its keyfile and master password, sealed so that only the 128-bit recovery code opens it. Together, the two open every vault in it: the recovery code is the account's master secret, and must be kept like one.
 - **Coerced unlock, and side channels** in the operating system or hardware.
 - **A compromised build** of Keys or of a dependency.
 
@@ -122,7 +122,7 @@ Anything sealed to stay secret for years uses X-Wing now: vault secrets sealed t
 One shared key that every device holds would need far less code. What the rest buys:
 
 - **Removal that moves the account on.** A removed device keeps everything it was ever given, so removing it re-keys the vaults it could open and moves the account to a new fleet document under a new key. That needs epochs, sealing to each device, and successor records.
-- **Recovery from a lost device.** The recovery code, held offline by its owner, authorises replacing the account's keys, and outranks anything the lost device signs.
+- **Recovery from a lost device.** The recovery code, held offline by its owner, authorises replacing the account's keys, and outranks a replacement the lost device signs. It can't reach a device that has already followed the lost device to another document; that one is paired again.
 - **Pairing with no server.** Two devices that have never met authenticate each other with nothing but a short code, which needs a PAKE.
 - **Syncing while locked, without reading.** Each device has two encryption keys: one a locked device can use to keep relaying ciphertext, and one behind the app's unlock that opens vaults.
 - **Recovery when every device is gone.** A backup file sealed to the account's backup key opens only with the recovery code.
