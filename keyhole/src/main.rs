@@ -983,6 +983,17 @@ enum Command {
         #[arg(long)]
         file: Option<PathBuf>,
     },
+    /// List the largest attachments in the vault file, largest first. For
+    /// each place that holds one, `<bytes>  <entry>  <name>  live|history`,
+    /// then a `version <id>` line per old version that has it (the id is
+    /// what `delete-history` takes).
+    LargestAttachments {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// How many attachments to list.
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
+    },
     /// Print an attachment's bytes to stdout (raw — pipe or compare;
     /// test data only, like everything keyhole touches).
     CatAttachment {
@@ -2757,6 +2768,11 @@ async fn main() -> Result<()> {
             session.set_attachment(&uuid, &name, bytes)?;
             session.finish().await?;
         }
+        Command::LargestAttachments { vault, limit } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.largest_attachments(limit)?;
+        }
         Command::CatAttachment { vault, uuid, name } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -4098,6 +4114,29 @@ impl Session {
             .set_attachment(uuid.to_owned(), name.to_owned(), bytes)
             .map_err(|e| anyhow::anyhow!("set_attachment: {e:?}"))?;
         println!("set attachment {name:?} on {uuid} and saved to disk");
+        Ok(())
+    }
+
+    /// Print the largest attachments and what holds them. Read-only.
+    fn largest_attachments(&self, limit: u32) -> Result<()> {
+        let largest = self
+            .engine
+            .largest_attachments(limit)
+            .map_err(|e| anyhow::anyhow!("largest_attachments: {e:?}"))?;
+        for attachment in largest {
+            for holder in attachment.holders {
+                println!(
+                    "{}  {}  {}  {}",
+                    attachment.size,
+                    holder.entry_uuid,
+                    holder.name,
+                    if holder.on_entry { "live" } else { "history" },
+                );
+                for id in holder.version_ids {
+                    println!("version {id}");
+                }
+            }
+        }
         Ok(())
     }
 

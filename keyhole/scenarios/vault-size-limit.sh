@@ -10,10 +10,11 @@
 #   2. MERGE: two copies, each within the limit, merge past it. The merge is
 #      kept in the mirror, still owed, and every save is refused with
 #      VaultTooLarge, leaving the file byte-for-byte as it was.
-#   3. BACK: taking the attachment off its entry frees nothing, as the
-#      version before still holds it. Deleting the entry does: the save
-#      lands, and everything else survives `rm -rf` of the mirror and a
-#      fresh re-read.
+#   3. BACK: taking the attachment off its entry frees nothing, as the old
+#      versions still hold it. largest-attachments names them; the save is
+#      refused until the last one is deleted, then lands, and everything
+#      else survives `rm -rf` of the mirror and a fresh re-read, the edit
+#      made while over the limit included.
 #
 # The one scenario at the real limit, so its attachments are large. They are
 # one repeated byte, which compresses to almost nothing on disk.
@@ -81,13 +82,28 @@ refused "save again" "$A" "$KEYHOLE" flush "$A"
   || fail merge "the mirror lost the attachment that was merged in"
 
 # --- 3. BACK ---------------------------------------------------------
+refused edit "$A" "$KEYHOLE" update-entry "$A" "$second" --username edited
 refused "remove alone" "$A" "$KEYHOLE" remove-attachment "$A" "$second" two.bin
-"$KEYHOLE" delete-entry "$A" "$second" >/dev/null \
-  || fail back "the save was still refused with the entry deleted"
+
+"$KEYHOLE" largest-attachments "$A" >"$TMP/largest"
+grep "^$ATTACHMENT_BYTES  $first  one.bin  live\$" "$TMP/largest" >/dev/null \
+  || fail back "the list lacks the attachment still on its entry: $(cat "$TMP/largest")"
+grep "^$ATTACHMENT_BYTES  $second  two.bin  history\$" "$TMP/largest" >/dev/null \
+  || fail back "the list lacks the attachment only old versions hold: $(cat "$TMP/largest")"
+# Only two.bin is in old versions: from before the edit, and before the removal.
+versions="$(awk '$1 == "version" {print $2}' "$TMP/largest")"
+[ "$(wc -l <<<"$versions" | tr -d ' ')" = 2 ] || fail back "expected 2 versions, got: $versions"
+
+refused "one version left" "$A" "$KEYHOLE" delete-history "$A" "$second" "$(sed -n 1p <<<"$versions")"
+"$KEYHOLE" delete-history "$A" "$second" "$(sed -n 2p <<<"$versions")" >/dev/null \
+  || fail back "the save was still refused with no version holding the attachment"
 
 rm -rf "$A.mirror"
 "$KEYHOLE" cat-attachment "$A" "$first" one.bin | cmp - "$TMP/one.bin" \
   || fail back "the attachment that stayed didn't survive a fresh read"
-[ -z "$(uuid_of "$A" Second)" ] || fail back "the deleted entry is still in the file"
+"$KEYHOLE" list "$A" | grep "$second" | grep edited >/dev/null \
+  || fail back "the edit made while over the limit was lost"
+[ "$("$KEYHOLE" inspect "$A" | awk '/blob pool:/ {print $3}')" = 1 ] \
+  || fail back "the freed attachment is still in the file"
 
 echo "PASS: vault size limit"

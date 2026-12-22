@@ -1,3 +1,5 @@
+mod attachment_space;
+pub use attachment_space::{AttachmentHolder, StoredAttachment};
 pub mod conflict_resolution;
 mod conflict_rows;
 pub mod eff_wordlist;

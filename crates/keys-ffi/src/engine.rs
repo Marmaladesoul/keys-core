@@ -66,8 +66,8 @@ use crate::engine_types::{
     AttachmentBlobStats, ConflictPayloadFfi, EngineDatabaseMetadata, EngineEntrySummary, EntryFull,
     EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode, GroupRestore, GroupUpdate, HistoricEntry,
     IconRef, KdbxStateSignatureFfi, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
-    PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope, SmartFolder, SyncWithDiskFfi,
-    TagUsageCount, VaultState, parse_uuid,
+    PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope, SmartFolder, StoredAttachment,
+    SyncWithDiskFfi, TagUsageCount, VaultState, parse_uuid,
 };
 use crate::kdf::{KdfSettings, KdfSummary};
 use crate::keyfile::KeyfileBytes;
@@ -405,6 +405,16 @@ impl Engine {
         self.with_engine(|e| {
             let (count, bytes) = e.attachment_blob_stats()?;
             Ok(AttachmentBlobStats { count, bytes })
+        })
+    }
+
+    /// See [`keys_engine::Engine::largest_attachments`].
+    pub fn largest_attachments(&self, limit: u32) -> Result<Vec<StoredAttachment>, EngineError> {
+        self.with_engine(|e| {
+            Ok(e.largest_attachments(limit)?
+                .into_iter()
+                .map(StoredAttachment::from)
+                .collect())
         })
     }
 

@@ -182,19 +182,26 @@ pub(crate) fn gc_attachment_blobs(conn: &mut Connection) -> Result<u64, EngineEr
     Ok(removed as u64)
 }
 
-/// Fill the temporary table `attachment_roots` with the SHA-256 of every
-/// attachment a save writes to the vault file: those a live entry or a
-/// history version refers to. A parked conflict's bytes aren't among them,
-/// as they stay in the mirror.
-fn collect_file_attachments(conn: &Connection) -> Result<(), EngineError> {
-    /// The one slice of `snapshot_json` needed here; serde ignores the
-    /// snapshot's other fields.
+/// The attachments a history version's `snapshot_json` lists; none if it
+/// can't be read.
+pub(crate) fn snapshot_attachments(snapshot_json: &str) -> Vec<HistoryAttachmentIo> {
+    /// The one slice of the snapshot needed here; serde ignores its other
+    /// fields.
     #[derive(Deserialize)]
     struct SnapshotAttachmentsOnly {
         #[serde(default)]
         attachments: Vec<HistoryAttachmentIo>,
     }
 
+    serde_json::from_str::<SnapshotAttachmentsOnly>(snapshot_json)
+        .map_or_else(|_| Vec::new(), |snapshot| snapshot.attachments)
+}
+
+/// Fill the temporary table `attachment_roots` with the SHA-256 of every
+/// attachment a save writes to the vault file: those a live entry or a
+/// history version refers to. A parked conflict's bytes aren't among them,
+/// as they stay in the mirror.
+pub(crate) fn collect_file_attachments(conn: &Connection) -> Result<(), EngineError> {
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS attachment_roots (sha BLOB PRIMARY KEY); \
          DELETE FROM attachment_roots; \
@@ -204,10 +211,7 @@ fn collect_file_attachments(conn: &Connection) -> Result<(), EngineError> {
     let mut write = conn.prepare("INSERT OR IGNORE INTO attachment_roots (sha) VALUES (?1)")?;
     let rows = read.query_map([], |r| r.get::<_, String>(0))?;
     for json in rows {
-        let Ok(snap) = serde_json::from_str::<SnapshotAttachmentsOnly>(&json?) else {
-            continue;
-        };
-        for att in snap.attachments {
+        for att in snapshot_attachments(&json?) {
             if let Some(sha) = hex_decode32(&att.sha256_hex) {
                 write.execute(params![sha.as_slice()])?;
             }
@@ -326,7 +330,7 @@ pub(crate) fn ensure_room_for(
 /// Decode a 64-char lowercase/uppercase hex string into 32 bytes.
 /// `None` on any malformation — the GC treats an undecodable root as
 /// absent rather than failing the save.
-fn hex_decode32(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn hex_decode32(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
     }
