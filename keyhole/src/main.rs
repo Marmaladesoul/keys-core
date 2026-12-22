@@ -39,6 +39,7 @@ mod sync_account;
 mod sync_serve;
 mod sync_succession;
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -152,6 +153,8 @@ const OTPAUTH_SCHEME: &str = "otpauth://";
 /// `<period>;<digits>` settings.
 const KEEPASSXC_SEED_FIELD: &str = "TOTP Seed";
 const KEEPASSXC_SETTINGS_FIELD: &str = "TOTP Settings";
+/// What the names of `KeePass` 2's TOTP fields start with.
+const KEEPASS_TOTP_PREFIX: &str = "TimeOtp-";
 
 // Parsed once per run, so `sync-serve`'s many flags cost nothing worth
 // boxing.
@@ -640,7 +643,9 @@ enum Command {
     /// `code=<digits>`, composing the same FFI calls a client does: an
     /// `otpauth://` value goes through `totp_parse_uri`; a `TOTP Seed`
     /// field, with its companion `TOTP Settings`, through
-    /// `totp_parse_keepassxc`; then `totp_generate_code` at `--at` (or now).
+    /// `totp_parse_keepassxc`; a `KeePass` 2 `TimeOtp-` field, with the
+    /// entry's others (the engine picks the secret), through
+    /// `totp_parse_keepass`; then `totp_generate_code` at `--at` (or now).
     /// Fails, with nothing on stdout, when the field holds no usable TOTP
     /// configuration — the read side for TOTP-parameter policy. A pure read.
     Totp {
@@ -656,6 +661,15 @@ enum Command {
     /// on. True for an entry in the bin or in a group anywhere under it. A
     /// pure read.
     Recycled {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the entry (see `list`).
+        entry: String,
+    },
+    /// Print whether an entry reads as having a TOTP code,
+    /// `has_totp=true|false`: the flag an entry read carries, which `AutoFill`
+    /// offers codes by. A pure read.
+    HasTotp {
         /// Path to the .kdbx vault.
         vault: PathBuf,
         /// UUID of the entry (see `list`).
@@ -698,6 +712,11 @@ enum Command {
         /// by then.
         #[arg(long)]
         ids: bool,
+        /// Print each snapshot's custom fields instead, one per line, as
+        /// `<index>  <name>=<value>`, or `<index>  <name> withheld` where the
+        /// listing withholds the value.
+        #[arg(long, conflicts_with_all = ["ids", "tags"])]
+        fields: bool,
     },
     /// Delete one history snapshot by its id, then persist — the user
     /// "remove this old version" action (e.g. scrubbing a leaked password
@@ -2526,6 +2545,12 @@ async fn main() -> Result<()> {
             session.recycled(&entry)?;
             session.finish().await?;
         }
+        Command::HasTotp { vault, entry } => {
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.has_totp(&entry)?;
+            session.finish().await?;
+        }
         Command::RecycledEntries { vault } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
@@ -2543,10 +2568,15 @@ async fn main() -> Result<()> {
             entry,
             tags,
             ids,
+            fields,
         } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.history(entry, tags, ids)?;
+            if fields {
+                session.history_fields(entry)?;
+            } else {
+                session.history(entry, tags, ids)?;
+            }
             session.finish().await?;
         }
         Command::DeleteHistory {
@@ -3681,6 +3711,29 @@ impl Session {
         Ok(Some(revealed))
     }
 
+    /// `entry`'s custom fields whose names start with `prefix`, revealed, by
+    /// name.
+    fn custom_fields_with_prefix(
+        &self,
+        entry: &str,
+        prefix: &str,
+    ) -> Result<HashMap<String, String>> {
+        let full = self
+            .engine
+            .entry(entry.to_owned())
+            .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
+            .ok_or_else(|| anyhow::anyhow!("entry not found"))?;
+        let mut fields = HashMap::new();
+        for field in full.custom_fields {
+            if field.name.starts_with(prefix)
+                && let Some(value) = self.custom_field_value(entry, &field.name)?
+            {
+                fields.insert(field.name, value);
+            }
+        }
+        Ok(fields)
+    }
+
     /// Print the TOTP code for `entry`'s `field` at `clock_ms` (or now). A
     /// pure read.
     fn totp(&self, entry: &str, field: &str, clock_ms: Option<i64>) -> Result<()> {
@@ -3692,6 +3745,10 @@ impl Session {
         } else if field == KEEPASSXC_SEED_FIELD {
             let settings = self.custom_field_value(entry, KEEPASSXC_SETTINGS_FIELD)?;
             keys_ffi::totp_parse_keepassxc(&value, settings)
+        } else if field.starts_with(KEEPASS_TOTP_PREFIX) {
+            keys_ffi::totp_parse_keepass(
+                self.custom_fields_with_prefix(entry, KEEPASS_TOTP_PREFIX)?,
+            )
         } else {
             anyhow::bail!("field {field:?} holds no TOTP configuration");
         }
@@ -3718,6 +3775,18 @@ impl Session {
             .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
             .with_context(|| format!("no entry {entry}"))?;
         println!("recycled={}", e.is_recycled);
+        Ok(())
+    }
+
+    /// Print whether `entry` reads as having a TOTP code
+    /// (`EntryFull::has_totp`). A pure read.
+    fn has_totp(&self, entry: &str) -> Result<()> {
+        let e = self
+            .engine
+            .entry(entry.to_owned())
+            .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
+            .with_context(|| format!("no entry {entry}"))?;
+        println!("has_totp={}", e.has_totp);
         Ok(())
     }
 
@@ -3782,6 +3851,28 @@ impl Session {
             }
         }
         println!("\n{} snapshot(s)", hist.len());
+        Ok(())
+    }
+
+    /// Print the custom fields of each of `entry`'s old versions, as the
+    /// listing gives them.
+    fn history_fields(&self, entry: String) -> Result<()> {
+        let hist = self
+            .engine
+            .history(entry)
+            .map_err(|e| anyhow::anyhow!("history: {e:?}"))?;
+        for h in &hist {
+            for field in &h.custom_fields {
+                match field {
+                    keys_ffi::HistoricCustomField::Plain { name, value } => {
+                        println!("{}  {name}={value}", h.history_index);
+                    }
+                    keys_ffi::HistoricCustomField::Withheld { name, .. } => {
+                        println!("{}  {name} withheld", h.history_index);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

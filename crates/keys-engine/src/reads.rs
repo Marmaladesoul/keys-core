@@ -45,7 +45,7 @@ use crate::model::{
     AttachmentRef, CustomFieldRef, EntryFull, EntrySummary, GroupNode, HistoricCustomField,
     HistoricEntry, IconRef, Pagination, RecycleBinFilter, SearchScope, StrengthBucket,
 };
-use crate::totp::is_totp_field;
+use crate::totp::is_login_code_secret;
 use crate::url_matcher;
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
 
@@ -931,7 +931,7 @@ pub(crate) fn history(
             .iter()
             .map(|field| {
                 let name = field.key.clone();
-                if protected.contains(&name) || is_totp_field(&name) {
+                if protected.contains(&name) || is_login_code_secret(&name) {
                     HistoricCustomField::Withheld {
                         name,
                         is_protected: field.protected,

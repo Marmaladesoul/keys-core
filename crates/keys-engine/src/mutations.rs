@@ -704,14 +704,12 @@ pub(crate) fn update_entry(
             params![username, uuid_str],
         )?;
     }
-    let mut url_changed = false;
     if let Some(url) = update.url {
         let host = parse_host(&url);
         tx.execute(
             "UPDATE entry SET url = ?1, url_host = ?2 WHERE uuid = ?3",
             params![url, host, uuid_str],
         )?;
-        url_changed = true;
     }
     if let Some(notes) = update.notes {
         tx.execute(
@@ -755,9 +753,6 @@ pub(crate) fn update_entry(
         )?;
     }
 
-    if url_changed {
-        recompute_has_totp(&tx, &uuid_str)?;
-    }
     finish_entry_edit(tx, uuid, &start, &session, now)
 }
 
@@ -884,8 +879,7 @@ pub(crate) fn save_entry(
     insert_tags(&tx, &uuid_str, &save.tags)?;
     gc_orphan_tags(&tx)?;
 
-    // ── Derived bit, then archive + stamp (or roll back a no-op) ──
-    recompute_has_totp(&tx, &uuid_str)?;
+    // ── Archive + stamp (or roll back a no-op) ──
     finish_entry_edit(tx, uuid, &start, &session, now)
 }
 
@@ -1071,7 +1065,10 @@ fn read_entry_content(
     })
 }
 
+/// Date an edit to entry `uuid`, and bring its derived `has_totp` up to date
+/// with what the edit left. Call once the edit's writes are done.
 fn bump_modified(tx: &Transaction<'_>, uuid: &str, now: i64) -> Result<(), EngineError> {
+    recompute_has_totp(tx, uuid)?;
     tx.execute(
         "UPDATE entry SET modified_at = ?1 WHERE uuid = ?2",
         params![entry_change_stamps(tx, uuid, now)?.modified, uuid],
@@ -1088,10 +1085,10 @@ fn bump_group_modified(tx: &Transaction<'_>, uuid: &str, now: i64) -> Result<(),
 }
 
 /// Recompute `entry.has_totp` for a single entry from its current
-/// URL and custom-field set. Call after any mutation that can flip
-/// the bit: protected-field add/remove, non-protected-field
-/// add/remove, or URL change. See [`crate::totp`] for the detection
-/// convention.
+/// URL and custom-field set. Every edit of its content does
+/// ([`bump_modified`]), not only one that can flip the bit: a row written
+/// before a field name was recognised holds the older answer. See
+/// [`crate::totp`] for the detection convention.
 fn recompute_has_totp(tx: &Transaction<'_>, uuid: &str) -> Result<(), EngineError> {
     // Read current URL + field names, then write the recomputed bit
     // in one UPDATE. Doing it Rust-side (rather than a compound SQL
@@ -1689,11 +1686,6 @@ pub(crate) fn set_protected_field(
              WHERE uuid = ?4",
             params![i64::from(bucket), entropy, fp_param, uuid_str],
         )?;
-    } else if totp::is_totp_field(field_name) {
-        // Adding/replacing a recognised TOTP-bearing protected field
-        // flips `has_totp` on. Recompute rather than blindly setting
-        // to 1 so the helper stays the single source of truth.
-        recompute_has_totp(&tx, &uuid_str)?;
     }
 
     bump_modified(&tx, &uuid_str, now)?;
@@ -1716,9 +1708,6 @@ pub(crate) fn set_non_protected_custom_field(
     }
     push_history_snapshot(&tx, uuid)?;
     write_custom_field(&tx, &uuid_str, field_name, StoredFieldValue::Plain(value))?;
-    if totp::is_totp_field(field_name) {
-        recompute_has_totp(&tx, &uuid_str)?;
-    }
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
     Ok(())
@@ -1753,9 +1742,6 @@ pub(crate) fn remove_custom_field(
         "DELETE FROM entry_custom_field WHERE entry_uuid = ?1 AND field_name = ?2",
         params![uuid_str, field_name],
     )?;
-    if totp::is_totp_field(field_name) {
-        recompute_has_totp(&tx, &uuid_str)?;
-    }
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
     Ok(())
