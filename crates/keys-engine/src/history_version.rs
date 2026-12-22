@@ -48,7 +48,7 @@ impl HistoryVersionId {
 
     /// The time is in whole seconds, all a KDBX file keeps, so a version
     /// has the same identity before and after it goes through the file.
-    fn from_tombstone(tombstone: &HistoryTombstone) -> Self {
+    pub(crate) fn from_tombstone(tombstone: &HistoryTombstone) -> Self {
         let modified = tombstone
             .mtime
             .map_or_else(String::new, |t| t.timestamp().to_string());
@@ -192,7 +192,10 @@ impl HistoryVersions {
 
 /// The identity of `record`, read off the tombstone that deleting it would
 /// write, so the two can't come to disagree.
-fn identify(record: &Entry, binaries: &[Binary]) -> Result<HistoryVersionId, EngineError> {
+pub(crate) fn identify(
+    record: &Entry,
+    binaries: &[Binary],
+) -> Result<HistoryVersionId, EngineError> {
     let unidentified = || {
         EngineError::Projection(ProjectionError::SchemaInvariant(
             "a history version's tombstone can't be read back".into(),
@@ -213,4 +216,27 @@ fn identify(record: &Entry, binaries: &[Binary]) -> Result<HistoryVersionId, Eng
         .first()
         .map(HistoryVersionId::from_tombstone)
         .ok_or_else(unidentified)
+}
+
+/// Does `holder`'s copy of an entry know the version `id` names: does its
+/// history hold it, or a tombstone of its say it once did?
+///
+/// # Errors
+///
+/// [`EngineError::HistoryTombstonesUnreadable`] when the tombstone list can't
+/// be read: that is no answer, not a "no".
+pub(crate) fn knows_version(
+    holder: &Entry,
+    binaries: &[Binary],
+    id: &HistoryVersionId,
+) -> Result<bool, EngineError> {
+    for record in &holder.history {
+        if identify(record, binaries)? == *id {
+            return Ok(true);
+        }
+    }
+    Ok(parse_tombstones(&holder.custom_data)
+        .map_err(|_| EngineError::HistoryTombstonesUnreadable)?
+        .iter()
+        .any(|t| HistoryVersionId::from_tombstone(t) == *id))
 }

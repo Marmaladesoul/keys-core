@@ -11,13 +11,23 @@
 #   B ingests A  →  B must adopt A's resolutions (no re-park)
 #   digest(A) == digest(B)  — the convergence oracle, every round.
 #
+# That is one round in four, where B holds nothing A didn't know and so must
+# not ask again. In the others the resolutions meet something harder (see
+# `style` in the loop): both devices resolve apart and disagree, both then
+# delete the version they turned down, or B edits again after A parked. Only
+# the last holds a contested version some resolver never saw, so only there may
+# the contested entry be asked about again. Whatever is asked, a few more
+# answers must always settle it.
+#
 # Reproducibility: bash's $RANDOM is seeded (FUZZ_SEED, default 42),
 # but entry UUIDs are freshly random every run, so the index→target
 # mapping — and therefore the exact op sequence — varies run to run.
 # A failing run is therefore preserved, not replayed: on any failure
 # the two vaults AND their mirrors are copied to a kept directory and
 # the path printed — the artefacts are the repro. FUZZ_ROUNDS
-# (default 6) keeps CI bounded — crank it for soak runs:
+# (default 12, three of each style and enough for the contested entry to
+# reach the history cap)
+# keeps CI bounded — crank it for soak runs:
 #
 #   FUZZ_ROUNDS=50 ./fuzz-convergence.sh
 
@@ -29,7 +39,7 @@ export KEYHOLE_PASSWORD="$PW"
 source "$(dirname "$0")/history-common.inc"
 
 SEED="${FUZZ_SEED:-42}"
-ROUNDS="${FUZZ_ROUNDS:-6}"
+ROUNDS="${FUZZ_ROUNDS:-12}"
 RANDOM=$SEED
 
 # Per-create entity-id seed. MUST vary with FUZZ_SEED so different seeds
@@ -248,8 +258,8 @@ conflicts_on() { # $1=vault — sorted parked-conflict uuid set ('' if none)
         | sort | tr '\n' ',' || true
 }
 
-resolve_all() { # $1=vault — resolve every held conflict, random side; stamps $AT
-    local v="$1" u side
+resolve_all() { # $1=vault [$2=side] — resolve every held conflict, random side unless given; stamps $AT
+    local v="$1" forced="${2:-}" u side
     # Sort the conflict uuids before the read loop: each iteration draws a
     # $RANDOM to pick local/remote, so an unsorted (engine-order) list would
     # assign sides by incidental order and desync replay across runs.
@@ -261,7 +271,9 @@ resolve_all() { # $1=vault — resolve every held conflict, random side; stamps 
         # this read loop would consume a stream-position that depends on
         # the conflict COUNT — desyncing replay across runs whenever the
         # parked set size differs by a single entry.
-        if [ $(($(printf '%s' "$u-$AT" | cksum | cut -d' ' -f1) % 2)) -eq 0 ]; then
+        if [ -n "$forced" ]; then
+            side="$forced"
+        elif [ $(($(printf '%s' "$u-$AT" | cksum | cut -d' ' -f1) % 2)) -eq 0 ]; then
             side=local
         else
             side=remote
@@ -275,6 +287,23 @@ resolve_all() { # $1=vault — resolve every held conflict, random side; stamps 
             || echo "note: $u settled between list and resolve" >&2
     done
 }
+
+drop_newest_version() { # $1=vault — delete the contested entry's newest old version
+    local id
+    id="$("$KEYHOLE" history "$1" "$CONTESTED" --ids | awk '$2 ~ /:/ {v=$2} END{print v}')"
+    [ -n "$id" ] || fail "no old version of the contested entry to delete on $(basename "$1")"
+    "$KEYHOLE" --at "$AT" delete-history "$1" "$CONTESTED" "$id" >/dev/null
+}
+
+sync_both() {
+    "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
+    "$KEYHOLE" ingest-peer "$A" "$B" --owner device-b >/dev/null
+}
+
+# How many more times A may be asked, after a round's resolutions, before the
+# two must agree. Each answer covers all that B holds and nothing is edited
+# meanwhile, so one is enough; the rest is slack for a sibling it uncovers.
+MAX_ANSWERS=3
 
 # --- the loop ---------------------------------------------------------
 # Pinned monotonic clock (epoch-ms). Each round's edits share one
@@ -323,18 +352,48 @@ for round in $(seq 1 "$ROUNDS"); do
     # regression in conflict detection, not benign.
     [ -n "$ca" ] || fail "round $round: contended edit did not park (auto-merged a genuine clash?)"
 
-    # Resolve on A, then push the resolution to B; settle A against B's
-    # post-adoption state. Both must end clean (no ghost, no re-park).
-    # Resolution lands 10s after this round's edits and 50s before the
-    # next round's, so it never shares a floored second with either.
+    # How the conflicts get resolved. Resolution lands 10s after this round's
+    # edits and well before the next round's, so it never shares a floored
+    # second with either.
+    #   0  A alone resolves; B holds nothing A didn't know.
+    #   1  each keeps its own value, apart.
+    #   2  as 1, and each deletes the contested version it turned down.
+    #   3  B edits the contested entry again first, and A resolves without it.
+    # FUZZ_STYLE pins one of them for every round.
+    style="${FUZZ_STYLE:-$((round % 4))}"
+    if [ "$style" -eq 3 ]; then
+        AT=$((CLOCK_BASE + round * 60000 + 5000))
+        "$KEYHOLE" --at "$AT" update-entry "$B" "$CONTESTED" --username "b-r$round-again" >/dev/null
+    fi
     AT=$((CLOCK_BASE + round * 60000 + 10000))
-    resolve_all "$A"
+    case $style in
+        0|3) resolve_all "$A" ;;
+        1|2) resolve_all "$A" local; resolve_all "$B" local ;;
+    esac
+    if [ "$style" -eq 2 ]; then
+        drop_newest_version "$A"; drop_newest_version "$B"
+    fi
     "$KEYHOLE" list-conflicts "$A" | grep '(no held conflicts)' >/dev/null \
         || fail "conflicts remain on A after resolve_all"
-    "$KEYHOLE" ingest-peer "$B" "$A" --owner device-a >/dev/null
-    "$KEYHOLE" ingest-peer "$A" "$B" --owner device-b >/dev/null
-    [ -z "$(conflicts_on "$B")" ] || fail "B kept a ghost conflict A already resolved"
-    [ -z "$(conflicts_on "$A")" ] || fail "A re-parked after B's adoption"
+    sync_both
+    if [ "$style" -eq 0 ]; then
+        [ -z "$(conflicts_on "$B")" ] || fail "B kept a ghost conflict A already resolved"
+        [ -z "$(conflicts_on "$A")" ] || fail "A re-parked after B's adoption"
+    fi
+    if [ "$style" -ne 3 ]; then
+        case "$(conflicts_on "$A")$(conflicts_on "$B")" in
+            *"$CONTESTED"*) fail "style $style: asked again about versions both had seen" ;;
+        esac
+    fi
+    answers=0
+    while [ -n "$(conflicts_on "$A")$(conflicts_on "$B")" ]; do
+        answers=$((answers + 1))
+        [ "$answers" -le "$MAX_ANSWERS" ] || fail "style $style: still asking after $MAX_ANSWERS more answers"
+        [ -n "$(conflicts_on "$A")" ] || fail "style $style: only B holds a conflict"
+        AT=$((AT + 1000))
+        resolve_all "$A"
+        sync_both
+    done
 
     # Oracle 2 — content convergence.
     da="$("$KEYHOLE" digest "$A")"

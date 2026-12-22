@@ -31,6 +31,7 @@ use crate::error::{EngineError, IngestError, ProjectionError};
 use crate::facets::{self, EntryFacets, GroupFacets};
 use crate::fingerprint;
 use crate::history_snapshot::HistorySnapshotIo;
+use crate::history_version::{HistoryVersionId, identify, knows_version};
 use crate::meta;
 use crate::strength;
 use crate::totp;
@@ -860,6 +861,12 @@ pub struct IngestPeerOutcome {
     /// enum is `#[non_exhaustive]`). Left untouched locally; a caller must not
     /// treat the pass as proof the other side can be overwritten with local.
     pub unrecognised: Vec<Uuid>,
+    /// Shared entries where our version stands and the peer has yet to take
+    /// it, and part of what the peer's copy holds beside its version (history,
+    /// tombstones, facets) was left there until it does, because taking it now
+    /// could change which version the peer goes by (see `peer_would_take`).
+    /// The copy isn't done with, and must be merged again.
+    pub left_for_peer: Vec<Uuid>,
     /// Count of entries the peer agreed on outright — nothing written.
     pub in_sync: usize,
 }
@@ -924,10 +931,9 @@ pub(crate) fn ingest_peer(
     };
 
     // Cross-peer resolution adoption (design §5.3): a side carrying a
-    // `keys.conflict_resolutions.v1` record for an entry has decided that
-    // conflict. Presence-asymmetry tells us which side resolved — the record
-    // travels with the resolver's vault, so the first sync after a resolution
-    // has it on exactly one side.
+    // `keys.conflict_resolutions.v1` record for an entry has decided a
+    // conflict on it. Which one, and so whether it settles the clash met
+    // here, `resolution_winner` reads off the two copies of the entry.
     let peer_resolved = resolution_times(&peer.meta.custom_data);
     let local_resolved = resolution_times(&local.meta.custom_data);
     debug_adoption_records(peer);
@@ -1021,15 +1027,69 @@ pub(crate) fn ingest_peer(
             // misbehaves.)
             Granularity::Field,
         );
+        // Has either side already resolved this divergence (Phase 5a)? A clash
+        // asks that before it is held. An auto-merge asks it only when the
+        // merge's ancestor is a guess (see `each_replaced_the_other`).
+        let local_side = ResolutionSide {
+            entry: local_entry,
+            binaries: &local.binaries,
+            resolved_at: local_resolved.get(&uuid).copied(),
+        };
+        let peer_side = ResolutionSide {
+            entry: peer_entry,
+            binaries: &peer.binaries,
+            resolved_at: peer_resolved.get(&uuid).copied(),
+        };
+        let winner = match &verdict {
+            Classification::Conflict { .. } => resolution_winner(local_side, peer_side)?,
+            Classification::AutoMerged { .. }
+                if each_replaced_the_other(
+                    (local_entry, &local.binaries),
+                    (peer_entry, &peer.binaries),
+                ) =>
+            {
+                resolution_winner(local_side, peer_side)?
+            }
+            _ => None,
+        };
         let peer_behind = merge_leaves_local_unchanged(&verdict, local_entry);
         match verdict {
+            // Our side settled it: keep our value and leave the badge clear;
+            // the peer adopts on its pull. Holding here would re-badge a
+            // conflict we already settled (the bug that made resolve-on-one
+            // fail to clear-on-all). Local unchanged → no save.
+            _ if winner == Some(ResolutionWinner::Local) => {
+                conflict_rows::drop_conflict_rows_for_owner(&tx, owner, uuid)?;
+                history_base = HistoryBase::Untouched;
+            }
+            // The peer's side settled it → adopt its value:
+            // resolve-on-one ⇒ clears-on-all.
+            _ if winner == Some(ResolutionWinner::Peer) => {
+                conflict_rows::drop_conflict_rows_for_owner(&tx, owner, uuid)?;
+                advance_local_entry(
+                    &tx,
+                    peer,
+                    peer_entry,
+                    fingerprint_key,
+                    &session_key,
+                    &peer_bin_refs,
+                )?;
+                // The live entry — history included — now holds the peer's
+                // copy, so the history pass must fold from the PEER's history,
+                // not our stale local one. The version overwritten here needs
+                // no record of its own: the peer knows it, so its history
+                // holds it or its tombstones delete it.
+                history_base = HistoryBase::Peer;
+                outcome.auto_merged.push(uuid);
+            }
             // The peer is merely behind: local edited since the copy the peer
             // holds, so classify returns an auto-merge whose result IS local.
             // Nothing to advance. Settling it as in sync keeps a pull of a stale
             // copy from bumping the watermark and re-saving local unchanged on
             // every pull; the peer catches up by pulling local's head.
             _ if peer_behind => {
-                history_base = settle_in_sync(&tx, owner, uuid, &mut outcome)?;
+                settle_in_sync(&tx, owner, uuid, &mut outcome)?;
+                history_base = HistoryBase::Ahead;
             }
             Classification::InSync => {
                 if std::env::var_os("KEYS_DEBUG_ADOPTION").is_some() {
@@ -1042,7 +1102,8 @@ pub(crate) fn ingest_peer(
                         peer.binaries.len(),
                     );
                 }
-                history_base = settle_in_sync(&tx, owner, uuid, &mut outcome)?;
+                settle_in_sync(&tx, owner, uuid, &mut outcome)?;
+                history_base = HistoryBase::Local;
             }
             Classification::AutoMerged {
                 merged,
@@ -1099,98 +1160,26 @@ pub(crate) fn ingest_peer(
                 history_base = HistoryBase::AutoMerged(Box::new(merged));
             }
             Classification::Conflict { conflict } => {
-                // Cross-peer resolution adoption (Phase 5a) before hold-open.
-                // A resolution record is keyed by entry uuid, not by the resolved
-                // values, so it must only settle the *one* divergence it was made
-                // for. An edit on either side *after* the relevant `resolved_at`
-                // is fresh intent that re-opens the conflict (design §5.3):
-                //   - local edit after the PEER resolved  → don't adopt theirs;
-                //   - peer  edit after WE   resolved      → don't suppress ours.
-                // Missing the second guard let a stale local record permanently
-                // mute every future conflict on that entry — and asymmetrically,
-                // since only the resolver's vault carries the record (it no-ops
-                // while the peer parks). Soak bug: a re-edited, previously-resolved
-                // entry surfaced a conflict on one side only.
-                let peer_resolved_at = peer_resolved.get(&uuid).copied();
-                let local_resolved_at = local_resolved.get(&uuid).copied();
-                let local_mtime = local_entry.times.last_modification_time;
-                let peer_mtime = peer_entry.times.last_modification_time;
-                let local_supersedes_peer = edited_after(local_mtime, peer_resolved_at);
-                let peer_edited_since_local_res = edited_after(peer_mtime, local_resolved_at);
-                let local_resolution_holds =
-                    local_resolved_at.is_some() && !peer_edited_since_local_res;
-
-                debug_adoption_decision(
-                    uuid,
-                    local_mtime,
-                    peer_mtime,
-                    peer_resolved_at,
-                    local_resolved_at,
-                    local_resolution_holds,
-                    local_supersedes_peer,
-                );
+                // Unresolved, or resolved without knowing the other side's
+                // version → hold open: leave the local entry
+                // untouched and store the peer's whole entry (the
+                // resolver's "theirs"), refreshed in place.
+                //
+                // The peer's NON-conflicting changes riding alongside the
+                // held conflict (tags, non-clashing fields) are not folded
+                // onto local while it is held — they are not lost: the
+                // peer row carries the exact entry, history and tombstones
+                // included, so resolving merges them 3-way against the
+                // shared ancestor exactly as a clean pull would.
                 conflict_rows::drop_conflict_rows_for_owner(&tx, owner, uuid)?;
-                if local_resolution_holds {
-                    // We resolved this exact conflict and the peer hasn't edited
-                    // since → keep our value and leave the badge clear; the peer
-                    // adopts our synced resolution record on its pull. Re-holding
-                    // here would re-badge a conflict we already settled (the bug
-                    // that made resolve-on-one fail to clear-on-all). Local
-                    // unchanged → no save.
-                    //
-                    // The peer's value can be an edit our resolution never saw,
-                    // and it is not folded into our history here: there it
-                    // would read to `classify` as an ancestor of our value, so
-                    // a later peer edit to another field would auto-merge over
-                    // it instead of re-opening the conflict. The device that
-                    // made the edit still holds it, and keeps it as history
-                    // when it adopts our resolution (the arm below).
-                } else if peer_resolved_at.is_some() && !local_supersedes_peer {
-                    // The peer resolved this entry and we haven't (and our copy
-                    // isn't a newer edit) → adopt the peer's chosen value:
-                    // resolve-on-one ⇒ clears-on-all.
-                    advance_local_entry(
-                        &tx,
-                        peer,
-                        &conflict.remote,
-                        fingerprint_key,
-                        &session_key,
-                        &peer_bin_refs,
-                    )?;
-                    // The live entry — history included — now holds the peer's
-                    // copy, so the history pass must fold from the PEER's
-                    // history, not our stale local one. Our live version can be
-                    // an edit the resolver never saw, and the adoption
-                    // overwrites it, so it rides into that fold as a history
-                    // record.
-                    let mut overwritten = Entry::clone(local_entry);
-                    overwritten.history.extend(live_snapshot_unless_recorded(
-                        (local_entry, &local.binaries),
-                        (peer_entry, &peer.binaries),
-                    ));
-                    history_base = HistoryBase::Peer(Box::new(overwritten));
-                    outcome.auto_merged.push(uuid);
-                } else {
-                    // Genuine unresolved conflict (or our edit superseded the
-                    // peer's resolution) → hold open: leave the local entry
-                    // untouched and store the peer's whole entry (the
-                    // resolver's "theirs"), refreshed in place.
-                    //
-                    // The peer's NON-conflicting changes riding alongside the
-                    // held conflict (tags, non-clashing fields) are not folded
-                    // onto local while it is held — they are not lost: the
-                    // peer row carries the exact entry, history and tombstones
-                    // included, so resolving merges them 3-way against the
-                    // shared ancestor exactly as a clean pull would.
-                    conflict_rows::write_peer_entry(
-                        &tx,
-                        owner,
-                        &conflict.remote,
-                        &session_key,
-                        &peer_bin_refs,
-                    )?;
-                    outcome.conflicted.push(uuid);
-                }
+                conflict_rows::write_peer_entry(
+                    &tx,
+                    owner,
+                    &conflict.remote,
+                    &session_key,
+                    &peer_bin_refs,
+                )?;
+                outcome.conflicted.push(uuid);
             }
             // `Classification` is `#[non_exhaustive]`; a future verdict variant
             // must be handled explicitly above. Until one exists, conservatively
@@ -1239,8 +1228,8 @@ pub(crate) fn ingest_peer(
         // hand classify a later, false common ancestor, against which a peer
         // edit to a non-clashing field reads as local's change — and would be
         // silently reverted when the clash resolves. So a held conflict only
-        // reconciles tombstones (non-additive); its histories converge once
-        // the conflict does. That includes a conflict RESOLUTION: it records
+        // deletes the versions it holds that the peer deleted; its histories
+        // converge once the conflict does. That includes a conflict RESOLUTION: it records
         // the loser in the resolver's history alone, and it makes the live
         // values match, so the peer's next pull adopts or agrees — and folds.
         //
@@ -1252,8 +1241,9 @@ pub(crate) fn ingest_peer(
         // peer's facet-only edit settles as in sync above. Once the fields
         // have settled, the later version's bundle wins (see
         // `adopt_later_entry_facets`), and the entry takes the later time. A
-        // held conflict leaves both until the conflict resolves.
-        if !matches!(history_base, HistoryBase::Held) {
+        // held conflict leaves both until the conflict resolves, and a clash
+        // our side settled until the peer has pulled that.
+        if !matches!(history_base, HistoryBase::Held | HistoryBase::Untouched) {
             let facets_changed = adopt_later_entry_facets(&tx, local_entry, peer_entry)?;
             let time_changed = take_later_modified_time(&tx, local_entry, peer_entry)?;
             if (facets_changed || time_changed) && !outcome.auto_merged.contains(&uuid) {
@@ -1261,36 +1251,42 @@ pub(crate) fn ingest_peer(
             }
         }
 
-        let history_changed = match &history_base {
-            HistoryBase::Held => reconcile_entry_history_tombstones(
+        let fold = match &history_base {
+            HistoryBase::Held => HistoryFold::changed(reconcile_entry_history_tombstones(
                 &tx,
                 local_entry,
                 peer_entry,
                 &local.binaries,
                 &session_key,
                 &local_bin_refs,
-            )?,
-            HistoryBase::Local => fold_entry_history_into_mirror(
+            )?),
+            HistoryBase::Untouched => HistoryFold::LeftForPeer,
+            HistoryBase::Local | HistoryBase::Ahead => fold_entry_history_into_mirror(
                 &tx,
                 &history_fold,
                 (local_entry, &local.binaries, &mut local_pool),
                 (peer_entry, &peer.binaries),
+                matches!(history_base, HistoryBase::Ahead),
             )?,
             HistoryBase::AutoMerged(merged) => fold_entry_history_into_mirror(
                 &tx,
                 &history_fold,
                 (merged.as_ref(), &local.binaries, &mut local_pool),
                 (peer_entry, &peer.binaries),
+                false,
             )?,
-            HistoryBase::Peer(overwritten) => fold_entry_history_into_mirror(
+            HistoryBase::Peer => fold_entry_history_into_mirror(
                 &tx,
                 &history_fold,
                 (peer_entry, &peer.binaries, &mut peer_pool),
-                (overwritten.as_ref(), &local.binaries),
+                (local_entry, &local.binaries),
+                false,
             )?,
         };
-        if history_changed {
-            outcome.history_pruned.push(uuid);
+        match fold {
+            HistoryFold::Changed => outcome.history_pruned.push(uuid),
+            HistoryFold::Unchanged => {}
+            HistoryFold::LeftForPeer => outcome.left_for_peer.push(uuid),
         }
     }
 
@@ -1665,18 +1661,15 @@ fn group_alive(
 }
 
 /// Latest `keys.conflict_resolutions.v1` `resolved_at` per entry, parsed from a
-/// vault Meta's `custom_data`. Used by `ingest_peer` for cross-peer adoption:
-/// a side that carries a resolution record for an entry has *decided* that
-/// conflict. A parse failure degrades to "no resolutions" (a corrupt record
-/// must not block ingest).
+/// vault Meta's `custom_data`, for [`resolution_winner`]. It is the last time a
+/// clash on the entry was resolved in that vault (a merge doesn't bring in the
+/// other side's records), and doesn't say which clash. A parse failure
+/// degrades to "no resolutions" (a corrupt record must not block ingest).
 ///
-/// `resolved_at` is **floored to whole seconds** before use: the entry mtimes
-/// it is compared against are second-precision once they round-trip a KDBX
-/// (and the projection now floors to match — see `projection::ms_to_dt`), so
-/// the comparison must live at disk precision too. Within the same second,
-/// "edited after the resolution" is therefore *false* — the resolution wins
-/// the tie, on both peers identically, which is what keeps the decision a
-/// pure function of synced bytes (keyhole DESIGN.md Finding #4).
+/// `resolved_at` is **floored to whole seconds** before use, the precision of
+/// everything it is compared with once that has round-tripped a KDBX (see
+/// `projection::ms_to_dt`). Both peers then decide from the same synced bytes
+/// (keyhole DESIGN.md Finding #4).
 fn resolution_times(
     custom_data: &[keepass_core::model::CustomDataItem],
 ) -> HashMap<Uuid, DateTime<Utc>> {
@@ -2224,30 +2217,23 @@ fn history_tombstones_readable(entry: &Entry) -> bool {
 /// lineage stays out.
 ///
 /// `base` is local's entry (a held conflict leaves the mirror's history equal
-/// to local's); `other` is the peer's, and contributes only its tombstone
-/// list to the union.
+/// to local's); `other` is the peer's, and contributes only the deletions of
+/// versions local's history holds. Its other tombstones wait for the clash to
+/// be resolved: a tombstone also says that this copy of the entry knew the
+/// version ([`knows_version`]), and while the clash is held nobody here has
+/// seen what the peer knew. Taking them could let an earlier resolution settle
+/// a clash with a version its maker never saw.
 ///
-/// Delegates the CRDT to [`keepass_merge::reconcile_history_tombstones`] (the
-/// same OR-set the disk-reconcile path uses): it unions both sides'
-/// `keys.history_tombstones.v1` lists onto a clone of `base`, prunes the history
-/// records the union tombstones, and reports whether anything changed. On change
-/// we persist by rewriting the entry's `entry_history` rows and its tombstone
-/// `entry_custom_data` item — the live `entry` row is never touched (only history
-/// snapshots), so this is safe regardless of the surrounding classify verdict.
+/// Persists by rewriting the entry's `entry_history` rows and its tombstone
+/// `entry_custom_data` item. The live `entry` row is never touched, so this is
+/// safe regardless of the surrounding classify verdict.
 ///
 /// `base_binaries` is the pool `base.history` references (for the content hash);
 /// `base_bin_refs` is that same pool as byte slices (to re-seal the rewritten
 /// snapshots), matching whatever pool the verdict arm wrote with.
 ///
 /// Returns `true` iff the local side changed (so the caller records it and the
-/// reconcile drives a save). A `false` return is the converged steady state.
-///
-/// Known limitation (eventually-consistent): the prune matches a record by its
-/// content hash, which for an attachment-bearing history snapshot includes the
-/// attachment bytes. A peer that doesn't hold those bytes hashes the same record
-/// *without* the attachment, so the prune no-ops there until the bytes arrive.
-/// The tombstone `custom_data` still propagates, so any peer that later resolves
-/// the bytes prunes on its next reconcile — the scrub is delayed, never lost.
+/// reconcile drives a save); `false` is the converged steady state.
 fn reconcile_entry_history_tombstones(
     tx: &Connection,
     base: &Entry,
@@ -2256,19 +2242,36 @@ fn reconcile_entry_history_tombstones(
     session_key: &SessionKey,
     base_bin_refs: &[&[u8]],
 ) -> Result<bool, EngineError> {
-    // Cheap pre-check: neither side has a tombstone → nothing to do, and no
-    // need to clone the entry's history.
-    if !has_history_tombstone(base) && !has_history_tombstone(other) {
+    let deleted = keepass_merge::parse_tombstones(&other.custom_data)
+        .map_err(|_| EngineError::HistoryTombstonesUnreadable)?;
+    // The common case: nothing to look for, so nothing to hash.
+    if deleted.is_empty() {
         return Ok(false);
     }
     let mut merged = base.clone();
-    let changed = keepass_merge::reconcile_history_tombstones(&mut merged, other, base_binaries)
-        .map_err(|e| EngineError::Serialise(format!("reconcile_history_tombstones: {e}")))?;
-    if !changed {
-        return Ok(false);
+    let mut changed = false;
+    for record in &base.history {
+        let id = identify(record, base_binaries)?;
+        for tombstone in &deleted {
+            if HistoryVersionId::from_tombstone(tombstone) != id {
+                continue;
+            }
+            keepass_merge::add_history_tombstone(
+                &mut merged,
+                record,
+                base_binaries,
+                tombstone.reason,
+                tombstone.by,
+                tombstone.at,
+            )
+            .map_err(|_| EngineError::HistoryTombstonesUnreadable)?;
+            changed = true;
+        }
     }
-    persist_entry_history(tx, &merged, session_key, base_bin_refs)?;
-    Ok(true)
+    if changed {
+        persist_entry_history(tx, &merged, session_key, base_bin_refs)?;
+    }
+    Ok(changed)
 }
 
 /// The bookkeeping for an entry whose verdict leaves local as it is: drop
@@ -2279,10 +2282,10 @@ fn settle_in_sync(
     owner: &str,
     uuid: Uuid,
     outcome: &mut IngestPeerOutcome,
-) -> Result<HistoryBase, EngineError> {
+) -> Result<(), EngineError> {
     conflict_rows::drop_conflict_rows_for_owner(tx, owner, uuid)?;
     outcome.in_sync += 1;
-    Ok(HistoryBase::Local)
+    Ok(())
 }
 
 /// Converge one shared entry's facet bundle once its fields have settled.
@@ -2360,17 +2363,43 @@ fn merge_leaves_local_unchanged(verdict: &Classification, local: &Entry) -> bool
 /// entry, and so how the history pass reconciles it.
 enum HistoryBase {
     /// A held conflict (or a verdict this code doesn't know): local's history,
-    /// and the peer's lineage stays out — tombstones only.
+    /// and the peer's lineage stays out: only its deletions of versions local
+    /// holds are taken.
     Held,
     /// `InSync`: local's history, unchanged by the arm.
     Local,
+    /// The peer is merely behind: local's history, folded only if the peer
+    /// then still takes local's version (see [`peer_would_take`]).
+    Ahead,
+    /// Our side settled the clash. The peer has yet to pull that, and must
+    /// decide it over the pair of copies we did, so nothing of the entry's
+    /// content or history changes here. The next pull after it has folds.
+    Untouched,
     /// Auto-merged: this entry (local's history plus, when the merge made a
     /// new version, local's pre-merge snapshot).
     AutoMerged(Box<Entry>),
     /// The conflict adopt-peer arm rebuilt the entry from the peer's copy:
-    /// the peer's history, folded with this entry: local, its history plus
-    /// the live version the adoption overwrote (unless already recorded).
-    Peer(Box<Entry>),
+    /// the peer's history, folded with local's.
+    Peer,
+}
+
+/// What reconciling one entry's history did.
+enum HistoryFold {
+    Unchanged,
+    Changed,
+    /// Nothing written: the peer must first take our version, and folding now
+    /// could stop it.
+    LeftForPeer,
+}
+
+impl HistoryFold {
+    fn changed(wrote: bool) -> Self {
+        if wrote {
+            Self::Changed
+        } else {
+            Self::Unchanged
+        }
+    }
 }
 
 /// What every history fold in one [`ingest_peer`] pass shares: the session key
@@ -2588,8 +2617,10 @@ fn same_content(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
 ///
 /// Persists by rewriting the entry's `entry_history` rows and its tombstone
 /// `entry_custom_data` item — the live `entry` row is never touched — and only
-/// when something changed. Returns `true` iff it wrote (the caller records it
-/// so the reconcile drives a save); `false` is the converged steady state.
+/// when something changed. `Changed` iff it wrote (the caller records it so
+/// the reconcile drives a save); `Unchanged` is the converged steady state.
+/// With `other_must_take_base`, `LeftForPeer` when the result could stop
+/// `other`'s side taking `base`'s version (see [`peer_would_take`]).
 ///
 /// Known limitation (eventually-consistent): a tombstone matches a record by
 /// its content hash, which for an attachment-bearing snapshot includes the
@@ -2611,13 +2642,14 @@ fn fold_entry_history_into_mirror(
     ctx: &HistoryFoldContext<'_>,
     (base, base_binaries, base_pool): (&Entry, &[Binary], &mut Option<Vec<Binary>>),
     (other, other_binaries): (&Entry, &[Binary]),
-) -> Result<bool, EngineError> {
+    other_must_take_base: bool,
+) -> Result<HistoryFold, EngineError> {
     if !has_history_tombstone(base)
         && !has_history_tombstone(other)
         && histories_identical((base, base_binaries), (other, other_binaries))
         && compute_history_drop_count(&base.history, ctx.max_items, ctx.max_size) == 0
     {
-        return Ok(false);
+        return Ok(HistoryFold::Unchanged);
     }
     let pool = base_pool.get_or_insert_with(|| base_binaries.to_vec());
     let mut merged = base.clone();
@@ -2657,11 +2689,31 @@ fn fold_entry_history_into_mirror(
     let unchanged = tombstone_slot_value(&merged) == tombstone_slot_value(base)
         && histories_identical((&merged, pool), (base, base_binaries));
     if !changed || unchanged {
-        return Ok(false);
+        return Ok(HistoryFold::Unchanged);
+    }
+    if other_must_take_base && !peer_would_take((&merged, pool), (other, other_binaries)) {
+        return Ok(HistoryFold::LeftForPeer);
     }
     let pool_refs: Vec<&[u8]> = pool.iter().map(|b| b.data.as_slice()).collect();
     persist_entry_history(tx, &merged, ctx.session_key, &pool_refs)?;
-    Ok(true)
+    Ok(HistoryFold::Changed)
+}
+
+/// Pulling `ours`, does a peer holding `theirs` end on our version?
+///
+/// [`classify`] merges against the shared version it finds latest in the two
+/// histories. When two devices each replaced the other's version there is
+/// more than one candidate, and folding histories moves their places: we
+/// could merge against one and stay as we are, and the peer then merge what
+/// we wrote against the other and stay as it is, each keeping its own value
+/// with nothing left to pull. `classify` gives both sides of a pair the same
+/// answer, so asking it about the pair from here is asking it for the peer.
+///
+/// `false` as well when the two would count as having replaced each other
+/// ([`each_replaced_the_other`]), as the peer then asks the resolutions first.
+fn peer_would_take(ours: (&Entry, &[Binary]), theirs: (&Entry, &[Binary])) -> bool {
+    let verdict = classify(ours.0, theirs.0, ours.1, theirs.1, Granularity::Field);
+    merge_leaves_local_unchanged(&verdict, ours.0) && !each_replaced_the_other(ours, theirs)
 }
 
 /// Do the two sides hold the same history — the same records (same
@@ -2815,13 +2867,6 @@ fn floor_to_second(t: DateTime<Utc>) -> DateTime<Utc> {
         .unwrap_or(t)
 }
 
-/// Was `mtime` recorded strictly after `resolved_at`? `false` when either is
-/// absent — supersession (an edit re-opening a resolved conflict) requires a
-/// known, strictly-later edit; a missing timestamp is never treated as fresher.
-fn edited_after(mtime: Option<DateTime<Utc>>, resolved_at: Option<DateTime<Utc>>) -> bool {
-    matches!((mtime, resolved_at), (Some(m), Some(r)) if m > r)
-}
-
 /// `KEYS_DEBUG_ADOPTION=1` diagnostics: dump every resolution record riding
 /// the peer vault. Uuids + timestamps + the conflict *kind* only — never
 /// field values, and never the field/attachment *name* either: custom-field
@@ -2842,32 +2887,123 @@ fn debug_adoption_records(peer: &Vault) {
     }
 }
 
-/// `KEYS_DEBUG_ADOPTION=1` diagnostics: one line per adoption decision —
-/// the four timestamps the guards compare plus the branch taken. See
+/// One side of a clash, for [`resolution_winner`].
+#[derive(Clone, Copy)]
+struct ResolutionSide<'a> {
+    entry: &'a Entry,
+    binaries: &'a [Binary],
+    /// The latest resolution of this entry on record in this side's vault,
+    /// whichever clash it settled (see [`resolution_times`]).
+    resolved_at: Option<DateTime<Utc>>,
+}
+
+/// The side whose version a resolution settles a clash on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolutionWinner {
+    Local,
+    Peer,
+}
+
+/// Which side, if either, has already resolved this clash.
+///
+/// A resolution record names an entry, not the versions it chose between, so
+/// on its own it can't tell the clash it settled from one with a version the
+/// resolver never saw. What the resolver saw is in its copy of the entry:
+/// resolving puts the losing version in the entry's history, and a version
+/// deleted or trimmed from there leaves a tombstone that names it. So a side
+/// settles the clash only when it has a resolution on record *and* its copy
+/// knows the other side's live version. `None` otherwise: the clash is held
+/// for the user, and nobody's edit is silently replaced.
+///
+/// Each side can know the other's version, when each device resolved the clash
+/// its own way. The later resolution then wins; an arbitrary order that is the
+/// same everywhere (the versions' identities as text, then the icon) breaks a
+/// tie. Both replicas compare the same pair, so they pick the same winner;
+/// were each to keep its own, they would differ for ever unnoticed.
+///
+/// That takes a clash of edits made in the same second. Resolving dates the
+/// entry no earlier than either version, so with edits of different seconds
+/// the device that keeps the earlier one gives it a new date, and so a new
+/// identity, which the other device doesn't know. Its version then wins
+/// whichever resolution was later.
+fn resolution_winner(
+    local: ResolutionSide<'_>,
+    peer: ResolutionSide<'_>,
+) -> Result<Option<ResolutionWinner>, EngineError> {
+    let local_id = identify(local.entry, local.binaries)?;
+    let peer_id = identify(peer.entry, peer.binaries)?;
+    // The icon is no part of a version's identity, so no history record can
+    // say the resolver saw the other icon. No content is at stake either, so
+    // there the times decide: a resolution covers what was set before it.
+    let icon_only = same_content((local.entry, local.binaries), (peer.entry, peer.binaries));
+    let settles = |side: ResolutionSide<'_>, other: ResolutionSide<'_>, other_id| {
+        let Some(resolved_at) = side.resolved_at else {
+            return Ok(false);
+        };
+        if icon_only {
+            let set_at = other.entry.times.last_modification_time;
+            return Ok(set_at.is_none_or(|t| t <= resolved_at));
+        }
+        knows_version(side.entry, side.binaries, other_id)
+    };
+    let winner = match (
+        settles(local, peer, &peer_id)?,
+        settles(peer, local, &local_id)?,
+    ) {
+        (false, false) => None,
+        (true, false) => Some(ResolutionWinner::Local),
+        (false, true) => Some(ResolutionWinner::Peer),
+        (true, true) => {
+            let key = |side: ResolutionSide<'_>, id: &HistoryVersionId| {
+                (
+                    side.resolved_at,
+                    id.as_str().to_owned(),
+                    side.entry.custom_icon_uuid,
+                    side.entry.icon_id,
+                )
+            };
+            Some(if key(local, &local_id) >= key(peer, &peer_id) {
+                ResolutionWinner::Local
+            } else {
+                ResolutionWinner::Peer
+            })
+        }
+    };
+    debug_adoption_decision(local, peer, winner);
+    Ok(winner)
+}
+
+/// Do two differing versions each sit in the other side's history? Each device
+/// resolved the same clash its own way, so each version was replaced by the
+/// other. Both are then shared ancestors, and `classify` goes by the one that
+/// sits later in the two histories, which says nothing of what either user
+/// chose. A resolution does, so it is asked first.
+fn each_replaced_the_other(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
+    let replaced_by = |old: (&Entry, &[Binary]), new: (&Entry, &[Binary])| {
+        new.0.history.iter().any(|h| same_content((h, new.1), old))
+    };
+    !same_content(a, b) && replaced_by(a, b) && replaced_by(b, a)
+}
+
+/// `KEYS_DEBUG_ADOPTION=1` diagnostics: one line per adoption decision, with
+/// each side's times and the side that settled it. See
 /// [`debug_adoption_records`].
-#[allow(clippy::fn_params_excessive_bools)]
 fn debug_adoption_decision(
-    uuid: Uuid,
-    local_mtime: Option<DateTime<Utc>>,
-    peer_mtime: Option<DateTime<Utc>>,
-    peer_resolved_at: Option<DateTime<Utc>>,
-    local_resolved_at: Option<DateTime<Utc>>,
-    local_resolution_holds: bool,
-    local_supersedes_peer: bool,
+    local: ResolutionSide<'_>,
+    peer: ResolutionSide<'_>,
+    winner: Option<ResolutionWinner>,
 ) {
     if std::env::var_os("KEYS_DEBUG_ADOPTION").is_none() {
         return;
     }
-    let branch = if local_resolution_holds {
-        "local-holds"
-    } else if peer_resolved_at.is_some() && !local_supersedes_peer {
-        "adopt-peer"
-    } else {
-        "hold-open"
-    };
     eprintln!(
-        "ADOPTION-DEBUG {uuid}: local_mtime={local_mtime:?} peer_mtime={peer_mtime:?} \
-         peer_res={peer_resolved_at:?} local_res={local_resolved_at:?} branch={branch}"
+        "ADOPTION-DEBUG {}: local_mtime={:?} peer_mtime={:?} peer_res={:?} local_res={:?} \
+         winner={winner:?}",
+        local.entry.id.0,
+        local.entry.times.last_modification_time,
+        peer.entry.times.last_modification_time,
+        peer.resolved_at,
+        local.resolved_at,
     );
 }
 
@@ -3201,6 +3337,21 @@ mod ingest_peer_tests {
         );
         add_conflict_resolution(&mut v.meta.custom_data, &record).expect("add resolution record");
         v
+    }
+
+    /// `holder`, whose history once held `version` and had it deleted: the
+    /// tombstone still names it, and `classify` can't use it as an ancestor.
+    fn knowing_a_deleted(mut holder: Entry, version: &Entry) -> Entry {
+        keepass_merge::add_history_tombstone(
+            &mut holder,
+            version,
+            &[],
+            keepass_merge::TombstoneReason::UserDelete,
+            None,
+            chrono::DateTime::UNIX_EPOCH,
+        )
+        .expect("add tombstone");
+        holder
     }
 
     /// A plain entry with uuid `id`, `title`, and a `last_modification_time` of
@@ -3697,15 +3848,12 @@ mod ingest_peer_tests {
     fn peer_resolution_record_is_adopted() {
         let id = Uuid::new_v4();
         // Both edited Title (a conflict); the peer carries a resolution record
-        // ⇒ the peer resolved it ⇒ we adopt the peer's value (resolve-on-one
-        // clears-on-all), not hold.
-        let local = vault_of(vec![forked(id, ("T", "p0"), 1000, ("T-MINE", "p0"))]);
-        let peer = with_resolution(
-            vault_of(vec![forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0"))]),
-            id,
-            "Title",
-            2000,
-        );
+        // and its copy knows our version ⇒ the peer resolved it ⇒ we adopt the
+        // peer's value (resolve-on-one clears-on-all), not hold.
+        let mine = forked(id, ("T", "p0"), 1000, ("T-MINE", "p0"));
+        let theirs = knowing_a_deleted(forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0")), &mine);
+        let local = vault_of(vec![mine]);
+        let peer = with_resolution(vault_of(vec![theirs]), id, "Title", 2000);
         let (conn, outcome) = run(&local, "peerB", &peer);
         assert_eq!(outcome.auto_merged, vec![id], "peer's resolution adopted");
         assert!(
@@ -3719,12 +3867,10 @@ mod ingest_peer_tests {
             "T-THEIRS",
             "local advanced to the peer's resolved value"
         );
-        let mut titles = history_titles(&conn, id);
-        titles.sort_unstable();
         assert_eq!(
-            titles,
-            vec!["T", "T-MINE"],
-            "the overwritten T-MINE is kept beside the shared base snapshot"
+            history_titles(&conn, id),
+            vec!["T"],
+            "the peer deleted T-MINE from the history, and that stands"
         );
     }
 
@@ -3754,16 +3900,14 @@ mod ingest_peer_tests {
     #[test]
     fn local_resolution_is_not_re_held() {
         let id = Uuid::new_v4();
-        // We resolved Title locally; the peer hasn't adopted yet (values still
-        // differ). We must keep our value with the badge clear — re-holding
-        // would re-badge a conflict we already settled.
-        let local = with_resolution(
-            vault_of(vec![forked(id, ("T", "p0"), 1000, ("T-MINE", "p0"))]),
-            id,
-            "Title",
-            2000,
-        );
-        let peer = vault_of(vec![forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0"))]);
+        // We resolved Title locally, knowing the peer's version; the peer
+        // hasn't adopted yet (values still differ). We must keep our value
+        // with the badge clear — re-holding would re-badge a conflict we
+        // already settled.
+        let theirs = forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0"));
+        let mine = knowing_a_deleted(forked(id, ("T", "p0"), 1000, ("T-MINE", "p0")), &theirs);
+        let local = with_resolution(vault_of(vec![mine]), id, "Title", 2000);
+        let peer = vault_of(vec![theirs]);
         let (conn, outcome) = run(&local, "peerB", &peer);
         assert!(
             outcome.conflicted.is_empty(),
@@ -3782,7 +3926,7 @@ mod ingest_peer_tests {
         assert_eq!(
             history_titles(&conn, id),
             vec!["T"],
-            "the peer's value isn't folded in: it would read as an ancestor"
+            "the version deleted here stays deleted"
         );
     }
 
@@ -3817,28 +3961,243 @@ mod ingest_peer_tests {
         assert_eq!(conflict_rows_for(&conn, id), 1);
     }
 
+    /// `(local, peer)` with a title clash, each stamped at `secs`.
+    fn title_clash(id: Uuid, secs: i64) -> (Entry, Entry) {
+        let mut mine = forked(id, ("T", "p0"), 1000, ("T-MINE", "p0"));
+        let mut theirs = forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0"));
+        mine.times = ts(secs);
+        theirs.times = ts(secs);
+        (mine, theirs)
+    }
+
     #[test]
-    fn local_resolution_still_holds_when_peer_edit_predates_it() {
+    fn a_resolution_that_never_saw_the_other_version_holds_the_conflict_open() {
+        // The other side's edit is older than the resolution, but the
+        // resolver's copy doesn't know it: it was made while the two were
+        // apart. Neither side may replace the other's.
+        for resolved_by_peer in [false, true] {
+            let id = Uuid::new_v4();
+            let (mine, theirs) = title_clash(id, 1500);
+            let (mut local, mut peer) = (vault_of(vec![mine]), vault_of(vec![theirs]));
+            if resolved_by_peer {
+                peer = with_resolution(peer, id, "Title", 2000);
+            } else {
+                local = with_resolution(local, id, "Title", 2000);
+            }
+            let (conn, outcome) = run(&local, "peerB", &peer);
+            assert_eq!(outcome.conflicted, vec![id], "by peer: {resolved_by_peer}");
+            assert!(outcome.auto_merged.is_empty(), "{outcome:?}");
+            assert_eq!(conflict_rows_for(&conn, id), 1);
+            assert_eq!(local_title(&conn, id), "T-MINE");
+        }
+    }
+
+    #[test]
+    fn a_held_clash_teaches_an_old_resolution_nothing() {
+        // We resolved some earlier clash on the entry, and have edited since.
+        // A clash with a second device is held. That device had deleted a
+        // version from its history which a third device still has live. Nobody
+        // here has seen that version, so a clash with it is held as well.
         let id = Uuid::new_v4();
-        // Boundary: the peer's diverging value predates our resolution (mtime
-        // 1500 < resolved 2000) — it's the conflict we already settled, not a
-        // fresh one. Must still suppress (resolve-on-one stays cleared-on-all).
-        let local = with_resolution(
-            vault_of(vec![forked(id, ("T", "p0"), 1000, ("T-MINE", "p0"))]),
-            id,
-            "Title",
-            2000,
+        let (mine, second) = title_clash(id, 1500);
+        let mut third = forked(id, ("T", "p0"), 1000, ("T-THIRD", "p0"));
+        third.times = ts(1600);
+        let second = vault_of(vec![knowing_a_deleted(second, &third)]);
+        let a = with_resolution(vault_of(vec![mine]), id, "Title", 2000);
+
+        let (on_a, outcome) = run(&a, "second", &second);
+        assert_eq!(outcome.conflicted, vec![id]);
+        let a = crate::projection::project(&on_a, &TestProtector).expect("project");
+        let (on_a, outcome) = run(&a, "third", &vault_of(vec![third]));
+        assert_eq!(outcome.conflicted, vec![id], "{outcome:?}");
+        assert_eq!(local_title(&on_a, id), "T-MINE");
+    }
+
+    #[test]
+    fn a_held_clash_still_takes_a_deletion_of_a_version_we_hold() {
+        let id = Uuid::new_v4();
+        let (mut mine, theirs) = title_clash(id, 1500);
+        let scrubbed = snap(id, "OLD-SECRET", "p0", 1200);
+        mine.history.push(scrubbed.clone());
+        let peer = vault_of(vec![knowing_a_deleted(theirs, &scrubbed)]);
+        let (conn, outcome) = run(&vault_of(vec![mine]), "peerB", &peer);
+        assert_eq!(outcome.conflicted, vec![id]);
+        assert_eq!(outcome.history_pruned, vec![id]);
+        assert_eq!(history_titles(&conn, id), vec!["T"]);
+    }
+
+    #[test]
+    fn a_resolution_settles_a_future_dated_version_it_knows() {
+        // The losing edit is dated after the resolution (a fast clock). What
+        // the resolver knew decides, not the times.
+        let id = Uuid::new_v4();
+        let (mine, theirs) = title_clash(id, 9_000);
+        let theirs = knowing_a_deleted(theirs, &mine);
+        let peer = with_resolution(vault_of(vec![theirs]), id, "Title", 2000);
+        let (conn, outcome) = run(&vault_of(vec![mine]), "peerB", &peer);
+        assert!(outcome.conflicted.is_empty(), "{outcome:?}");
+        assert_eq!(local_title(&conn, id), "T-THEIRS");
+    }
+
+    #[test]
+    fn resolutions_that_disagree_settle_on_one_side_for_both_replicas() {
+        // Each side resolved the clash its own way and deleted the version it
+        // turned down, so each knows the other's. The later resolution wins,
+        // and a tie goes one way too, whichever replica does the merging.
+        for (mine_at, theirs_at, expected) in [
+            (2000, 3000, Some("T-THEIRS")),
+            (3000, 2000, Some("T-MINE")),
+            (2000, 2000, None),
+        ] {
+            let id = Uuid::new_v4();
+            let (mine, theirs) = title_clash(id, 1500);
+            let a = with_resolution(
+                vault_of(vec![knowing_a_deleted(mine.clone(), &theirs)]),
+                id,
+                "Title",
+                mine_at,
+            );
+            let b = with_resolution(
+                vault_of(vec![knowing_a_deleted(theirs, &mine)]),
+                id,
+                "Title",
+                theirs_at,
+            );
+            let (on_a, a_outcome) = run(&a, "b", &b);
+            let (on_b, b_outcome) = run(&b, "a", &a);
+            assert!(a_outcome.conflicted.is_empty(), "{a_outcome:?}");
+            assert!(b_outcome.conflicted.is_empty(), "{b_outcome:?}");
+            let settled = local_title(&on_a, id);
+            assert_eq!(settled, local_title(&on_b, id), "{mine_at} v {theirs_at}");
+            if let Some(expected) = expected {
+                assert_eq!(settled, expected);
+            }
+        }
+    }
+
+    /// Two devices that resolved one clash apart: each live version sits in the
+    /// other's history, under `older` records only that device holds.
+    fn each_kept_its_own(id: Uuid, older: (usize, usize)) -> (Entry, Entry) {
+        let side = |live_title: &str, other_title: &str, tag: &str, older: usize| {
+            let mut history = vec![snap(id, "T", "p0", 1000)];
+            for n in 0..older {
+                let title = format!("{tag}{n}");
+                history.push(snap(
+                    id,
+                    &title,
+                    "p0",
+                    1001 + i64::try_from(n).expect("small"),
+                ));
+            }
+            history.push(snap(id, other_title, "p0", 1500));
+            live(id, live_title, "p0", 1500, history)
+        };
+        (
+            side("T-MINE", "T-THEIRS", "a", older.0),
+            side("T-THEIRS", "T-MINE", "b", older.1),
+        )
+    }
+
+    /// `a` and `b` pulling in turn end on one title, each merging what the
+    /// other's pull left. `a` pulls first.
+    fn settled_title(a: &Vault, b: &Vault, id: Uuid) -> String {
+        let (on_a, a_outcome) = run(a, "b", b);
+        assert!(a_outcome.conflicted.is_empty(), "{a_outcome:?}");
+        let a_after = crate::projection::project(&on_a, &TestProtector).expect("project");
+        let (on_b, b_outcome) = run(b, "a", &a_after);
+        assert!(b_outcome.conflicted.is_empty(), "{b_outcome:?}");
+        let settled = local_title(&on_a, id);
+        assert_eq!(
+            settled,
+            local_title(&on_b, id),
+            "the two keep different values"
         );
-        let mut peer_entry = forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0"));
-        peer_entry.times = ts(1500); // peer's value predates our resolution
-        let peer = vault_of(vec![peer_entry]);
-        let (conn, outcome) = run(&local, "peerB", &peer);
+        settled
+    }
+
+    #[test]
+    fn versions_that_replaced_each_other_go_by_the_later_resolution() {
+        for (mine_at, theirs_at, expected) in [(2000, 3000, "T-THEIRS"), (3000, 2000, "T-MINE")] {
+            for older in [(0, 0), (0, 3), (3, 0)] {
+                let id = Uuid::new_v4();
+                let (mine, theirs) = each_kept_its_own(id, older);
+                let a = with_resolution(vault_of(vec![mine]), id, "Title", mine_at);
+                let b = with_resolution(vault_of(vec![theirs]), id, "Title", theirs_at);
+                assert_eq!(settled_title(&a, &b, id), expected, "{older:?}");
+                assert_eq!(settled_title(&b, &a, id), expected, "{older:?}, b first");
+            }
+        }
+    }
+
+    #[test]
+    fn versions_that_replaced_each_other_settle_with_no_resolution_to_go_by() {
+        // Nothing says which one the user meant, so the merge guesses. Both
+        // must guess alike, though the first pull could have folded histories.
+        for older in [(0, 0), (0, 1), (1, 0), (0, 3), (3, 0), (2, 3)] {
+            let id = Uuid::new_v4();
+            let (mine, theirs) = each_kept_its_own(id, older);
+            let (a, b) = (vault_of(vec![mine]), vault_of(vec![theirs]));
+            // Whichever side the guess keeps leaves the other's copy unsettled,
+            // whether or not a fold would have moved the guess.
+            let kept_mine = run(&a, "b", &b).1;
+            let kept_theirs = run(&b, "a", &a).1;
+            assert_eq!(
+                [kept_mine.left_for_peer, kept_theirs.left_for_peer].concat(),
+                vec![id],
+                "{older:?}: exactly one side stays, and it waits"
+            );
+            settled_title(&a, &b, id);
+            settled_title(&b, &a, id);
+        }
+    }
+
+    #[test]
+    fn a_copy_that_has_yet_to_take_our_version_is_not_done_with() {
+        // What the peer decides from must stay as it was when we kept our
+        // version, so the copy has to be met again until the peer has moved.
+        let id = Uuid::new_v4();
+        let (mine, theirs) = each_kept_its_own(id, (0, 2));
+        let before = mine.history.len();
+        let a = with_resolution(vault_of(vec![mine]), id, "Title", 3000);
+        let b = with_resolution(vault_of(vec![theirs]), id, "Title", 2000);
+        let (on_a, a_outcome) = run(&a, "b", &b);
+        assert_eq!(a_outcome.left_for_peer, vec![id]);
+        assert!(a_outcome.history_pruned.is_empty(), "{a_outcome:?}");
+        assert_eq!(history_titles(&on_a, id).len(), before);
+
+        let (on_b, b_outcome) = run(&b, "a", &a);
+        assert!(b_outcome.left_for_peer.is_empty(), "{b_outcome:?}");
+        let b_after = crate::projection::project(&on_b, &TestProtector).expect("project");
+        let (on_a, a_outcome) = run(&a, "b", &b_after);
+        assert!(a_outcome.left_for_peer.is_empty(), "{a_outcome:?}");
         assert!(
-            outcome.conflicted.is_empty(),
-            "pre-resolution peer value is the settled conflict → no re-hold"
+            history_titles(&on_a, id).iter().any(|t| t == "b0"),
+            "what was left with the peer comes in once it has taken ours"
         );
-        assert_eq!(conflict_rows_for(&conn, id), 0, "badge stays clear");
-        assert_eq!(local_title(&conn, id), "T-MINE", "local keeps its value");
+    }
+
+    #[test]
+    fn a_change_from_a_third_device_does_not_split_versions_that_replaced_each_other() {
+        // Both took a third device's change to the notes after resolving apart,
+        // so neither live version is in the other's history any more.
+        for older in [(0, 0), (0, 1), (1, 0), (0, 3), (3, 0), (2, 3)] {
+            let id = Uuid::new_v4();
+            let (mine, theirs) = each_kept_its_own(id, older);
+            let with_note = |mut e: Entry| {
+                let mut before = e.clone();
+                before.history.clear();
+                e.history.push(before);
+                e.notes = "from a third device".into();
+                e.times = ts(1600);
+                e
+            };
+            let (a, b) = (
+                vault_of(vec![with_note(mine)]),
+                vault_of(vec![with_note(theirs)]),
+            );
+            settled_title(&a, &b, id);
+            settled_title(&b, &a, id);
+        }
     }
 
     // ── Phase 5b: cross-peer deletes / tombstones ──────────────────────────

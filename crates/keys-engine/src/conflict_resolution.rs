@@ -55,6 +55,7 @@
 //! the conflict stays held, and the caller rebuilds the resolver from
 //! `held_conflict_payload`.
 
+use chrono::{DateTime, Utc};
 use keepass_core::model::{EntryId, Vault};
 use keepass_merge::{ConflictKind, ConflictResolution, MergeOutcome, Resolution};
 use secrecy::SecretString;
@@ -151,9 +152,8 @@ pub(crate) fn apply_conflict_resolution(
     //    touching SQLite or the engine state.
     // Stamp the resolution record from the engine's injected clock, not
     // the system wall clock — otherwise a test / fuzzer that pins edit
-    // times via a FixedClock gets a `resolved_at` in real "now", which
-    // sits after every pinned edit and makes the resolved-since gate in
-    // `ingest_peer` permanently suppress later conflicts on the entry
+    // times via a FixedClock gets a `resolved_at` in real "now", later
+    // than every pinned edit and resolution it is compared with
     // (Finding #9). Production (SystemClock) is unaffected.
     let now = engine.now();
     let mut merged = local_vault;
@@ -167,8 +167,9 @@ pub(crate) fn apply_conflict_resolution(
     // 3. Record the resolution into the merged vault's Meta so it
     //    propagates: the next save writes a `keys.conflict_resolutions.v1`
     //    record per resolved facet, and on the peer's next merge the
-    //    presence-asymmetry adoption rule converges that facet to this
-    //    side's (now chosen) value (design §5.3). Secret-safe: the record
+    //    adoption rule (`ingest::resolution_winner`) converges it to this
+    //    side's (now chosen) value (design §5.3), as this side's history now
+    //    holds the version that lost. Secret-safe: the record
     //    carries no value and no side — the chosen value rides as ordinary
     //    protected entry data, which `apply_merge` already set above.
     record_resolutions_into_meta(&mut merged, resolution, now)?;
@@ -235,7 +236,14 @@ pub(crate) fn apply_conflict_resolution(
 /// **side-agnostic and value-free** by the secret-safety rule: which side
 /// won and the chosen value never travel in the record — the value rides as
 /// ordinary protected entry data that `apply_merge` already set, and the
-/// peer infers "adopt this side's current value" from presence-asymmetry.
+/// peer takes this side's current value when this side's history knows the
+/// version the peer holds (see `ingest::resolution_winner`).
+///
+/// Dated `now`, or as the entry is when that is in the future (a version made
+/// under a fast clock): a clash over the icon goes by whether the other side's
+/// icon was set by then, and the merged entry carries the later of the two
+/// versions' dates. No later than that, or the next local change, which is
+/// dated a second past the entry, would read as already covered.
 ///
 /// `delete_edit_choices` get no record: a delete-vs-edit decision isn't a
 /// field/icon/attachment facet (there's no matching [`ConflictKind`]), and
@@ -243,8 +251,13 @@ pub(crate) fn apply_conflict_resolution(
 fn record_resolutions_into_meta(
     merged: &mut Vault,
     resolution: &Resolution,
-    now: chrono::DateTime<chrono::Utc>,
+    now: DateTime<Utc>,
 ) -> Result<(), EngineError> {
+    let resolved_at = |entry: EntryId| {
+        find_entry(&merged.root, entry)
+            .and_then(|e| e.times.last_modification_time)
+            .map_or(now, |dated| dated.max(now))
+    };
     let cd = &mut merged.meta.custom_data;
     let mut add = |record: &ConflictResolution| -> Result<(), EngineError> {
         keepass_merge::add_conflict_resolution(cd, record)
@@ -257,7 +270,7 @@ fn record_resolutions_into_meta(
                 entry.0,
                 ConflictKind::Field,
                 Some(field_name.clone()),
-                now,
+                resolved_at(*entry),
                 None,
             ))?;
         }
@@ -268,7 +281,7 @@ fn record_resolutions_into_meta(
                 entry.0,
                 ConflictKind::Attachment,
                 Some(name.clone()),
-                now,
+                resolved_at(*entry),
                 None,
             ))?;
         }
@@ -278,7 +291,7 @@ fn record_resolutions_into_meta(
             entry.0,
             ConflictKind::Icon,
             None,
-            now,
+            resolved_at(*entry),
             None,
         ))?;
     }
@@ -359,4 +372,41 @@ fn reveal_conflict_field_from_vault(
             })?
     };
     Ok(SecretString::from(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use keepass_core::model::{Entry, GroupId};
+    use keepass_merge::{ConflictSide, parse_conflict_resolutions};
+
+    use super::*;
+
+    /// The time an icon resolution made at `now` records, for an entry last
+    /// changed at `changed`.
+    fn icon_resolved_at(now: DateTime<Utc>, changed: DateTime<Utc>) -> DateTime<Utc> {
+        let id = EntryId(Uuid::new_v4());
+        let mut entry = Entry::empty(id);
+        entry.times.last_modification_time = Some(changed);
+        let mut vault = Vault::empty(GroupId(Uuid::new_v4()));
+        vault.root.entries = vec![entry];
+        let mut choice = Resolution::default();
+        choice.entry_icon_choices.insert(id, ConflictSide::Local);
+
+        record_resolutions_into_meta(&mut vault, &choice, now).expect("record the resolution");
+        let records = parse_conflict_resolutions(&vault.meta.custom_data).expect("parse");
+        assert_eq!(records.len(), 1);
+        records[0].resolved_at
+    }
+
+    /// An icon clash goes by whether the other side's icon was set by the time
+    /// of the resolution. Dated earlier than the entry, the resolution would
+    /// miss the icon it chose over; dated later, it would cover the next local
+    /// change, which is dated a second past the entry, and that change would be
+    /// replaced unasked.
+    #[test]
+    fn a_resolution_is_dated_as_the_entry_is_when_that_is_in_the_future() {
+        let at = |secs| DateTime::<Utc>::from_timestamp(secs, 0).expect("in range");
+        assert_eq!(icon_resolved_at(at(2000), at(1000)), at(2000));
+        assert_eq!(icon_resolved_at(at(2000), at(9000)), at(9000));
+    }
 }
