@@ -75,8 +75,4 @@ pub enum HybridError {
     /// limit).
     #[error("the envelope could not be sealed")]
     Seal,
-    /// A signature could not be made (ML-DSA's rejection sampling gave up,
-    /// which FIPS 204 bounds as negligible).
-    #[error("the signature could not be made")]
-    Sign,
 }
