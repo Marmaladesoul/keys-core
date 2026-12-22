@@ -656,7 +656,26 @@ pub struct EntrySave {
     /// Tags. Trimmed + de-duplicated by the engine; applied with
     /// set-semantics (the entry's tag set becomes exactly this set).
     pub tags: Vec<String>,
+    /// The entry's revision when the caller read the state this save
+    /// starts from ([`crate::Engine::entry_revision`]). If the entry has
+    /// changed since (another device's edit synced in, say), the save is
+    /// refused and nothing is written, so a stale copy never lands over a
+    /// newer one. Required: a caller that meant to overwrite whatever is
+    /// there passes the revision it has just shown the user.
+    pub base_revision: EntryRevision,
 }
+
+/// An entry's revision: a keyed digest of everything a save could change
+/// (fields, protected values, tags, attachments, custom data), and nothing
+/// a read changes (access times, `last_used_at`, history). Two states have
+/// the same revision only if they're the same content, whatever their
+/// timestamps; it's keyed with the mirror's fingerprint key, so it can't be
+/// used to test guesses at a protected value. That key is this device's
+/// own, so a revision means something only on the device that read it,
+/// and a mirror rebuilt from the vault file starts new ones (an edit begun
+/// before the rebuild is then refused, and the user asked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryRevision(pub [u8; 32]);
 
 /// Field values for [`crate::Engine::create_group`].
 #[derive(Debug)]

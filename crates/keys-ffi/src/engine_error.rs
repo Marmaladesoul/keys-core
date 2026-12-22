@@ -44,6 +44,19 @@ pub enum EngineError {
         file_current: u32,
     },
 
+    /// A save started from a state of the entry that is no longer current:
+    /// the entry changed after the caller read it (another device's edit
+    /// synced in, say). Nothing was written. Keep the user's draft, show
+    /// them the current entry, and save again only with the revision they
+    /// were shown.
+    #[error("the entry changed since this save's state was read")]
+    EntryChangedSinceRead,
+
+    /// `EntrySave.base_revision` isn't an entry revision (32 bytes, from
+    /// `entry_revision`). Nothing was written.
+    #[error("not an entry revision")]
+    InvalidEntryRevision,
+
     /// The requested entity (entry, group, smart folder, attachment,
     /// custom field, history snapshot, conflict payload, …) doesn't
     /// exist. `entity` carries the short label the engine uses
@@ -336,6 +349,7 @@ impl From<keys_engine::EngineError> for EngineError {
             E::NotFound { entity } => Self::NotFound {
                 entity: entity.to_owned(),
             },
+            E::EntryChangedSinceRead => Self::EntryChangedSinceRead,
             E::NotEvaluable => Self::NotEvaluable,
             E::ResolutionMismatch { reason } => Self::ResolutionMismatch { reason },
             E::CycleDetected => Self::CycleDetected,
