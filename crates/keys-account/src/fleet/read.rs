@@ -968,16 +968,9 @@ pub fn read_fleet(
         replacing,
         counting,
         removed_enrolments,
+        unsettled,
     } = settle(opened, &kept, doc_id, &mut refused);
-    let mut spent: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
-    for o in removed_enrolments {
-        if spent
-            .get(&o.entry.key)
-            .is_none_or(|kept| o.entry < kept.entry)
-        {
-            spent.insert(o.entry.key.clone(), o);
-        }
-    }
+    let spent = least_per_slot(removed_enrolments);
 
     let moot = Moot::of(&counting, &removed, replacing.as_ref());
     let spent_invites = moot.people.spent_invites(&counting);
@@ -1008,6 +1001,7 @@ pub fn read_fleet(
     let mut kept: Vec<FleetEntry> = kept_opened
         .into_iter()
         .chain(spent.into_values())
+        .chain(least_per_slot(unsettled).into_values())
         .map(|o| o.entry)
         .collect();
     kept.sort();
@@ -1030,6 +1024,31 @@ struct Settled {
     replacing: Option<AccountReplacement>,
     counting: Vec<Opened>,
     removed_enrolments: Vec<Opened>,
+    /// Enrolments in a clash no pinned enrolment wins: kept, never carried.
+    unsettled: Vec<Opened>,
+}
+
+/// The enrolments among `opened` that `which` picks.
+fn enrolments_where(opened: &[Opened], which: impl Fn(&DeviceEnrolment) -> bool) -> Vec<Opened> {
+    opened
+        .iter()
+        .filter(|o| matches!(&o.record, FleetRecord::Enrolment(enrolment) if which(enrolment)))
+        .cloned()
+        .collect()
+}
+
+/// Of `entries`, the least entry per slot: any copy carries the same record.
+fn least_per_slot(entries: Vec<Opened>) -> BTreeMap<Vec<u8>, Opened> {
+    let mut least: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
+    for o in entries {
+        if least
+            .get(&o.entry.key)
+            .is_none_or(|kept| o.entry < kept.entry)
+        {
+            least.insert(o.entry.key.clone(), o);
+        }
+    }
+    least
 }
 
 fn settle(
@@ -1046,18 +1065,23 @@ fn settle(
                 _ => None,
             })
             .collect();
-        let clashing = clashing_enrolments(&opened, &pinned(&opened, kept), &removed);
+        let Clashes { clashing, beaten } =
+            clashing_enrolments(&opened, &pinned(&opened, kept), &removed);
         // A removed device's enrolment counts for nothing, but is kept (one per
         // slot, the least entry) so its ids stay spent even once the document's
         // copy is gone: the removed device could delete that itself.
-        let mut removed_enrolments: Vec<Opened> = opened
-            .iter()
-            .filter(|o| {
-                matches!(&o.record, FleetRecord::Enrolment(enrolment)
-                    if removed.contains(&enrolment.device_id()))
-            })
-            .cloned()
-            .collect();
+        let mut removed_enrolments =
+            enrolments_where(&opened, |e| removed.contains(&e.device_id()));
+        // An enrolment in a clash no pinned enrolment wins counts for nothing
+        // either, but its key is its device's (the device id is the key's
+        // hash), so it is kept to check what that device wraps: a key holder's
+        // clash mustn't take the account's records the device carries with it.
+        // Kept, it clashes again on the next read, as every one it clashed
+        // with is kept too. One beaten by a pinned enrolment isn't kept: kept,
+        // it would be pinned beside the winner and knock it out.
+        let mut unsettled = enrolments_where(&opened, |e| {
+            clashing.contains(e) && !beaten.contains(e) && !removed.contains(&e.device_id())
+        });
         let roster_devices: BTreeMap<DeviceId, DeviceEnrolment> = opened
             .iter()
             .filter_map(|o| match &o.record {
@@ -1095,12 +1119,17 @@ fn settle(
         let considered: BTreeSet<FleetEntry> = counting
             .iter()
             .chain(&removed_enrolments)
+            .chain(&unsettled)
             .map(|o| o.entry.clone())
             .collect();
-        signed_within(&mut counting, &mut removed_enrolments, &mut round_refused);
+        signed_within(
+            &mut [&mut counting, &mut removed_enrolments, &mut unsettled],
+            &mut round_refused,
+        );
         let still: BTreeSet<&FleetEntry> = counting
             .iter()
             .chain(&removed_enrolments)
+            .chain(&unsettled)
             .map(|o| &o.entry)
             .collect();
         // An enrolment, tombstone or replacement whose signer's key nothing
@@ -1121,6 +1150,7 @@ fn settle(
                 replacing,
                 counting,
                 removed_enrolments,
+                unsettled,
             };
         }
         for entry in &unanchored {
@@ -1297,7 +1327,7 @@ fn clashing_enrolments(
     opened: &[Opened],
     pinned: &BTreeSet<DeviceEnrolment>,
     removed: &BTreeSet<DeviceId>,
-) -> BTreeSet<DeviceEnrolment> {
+) -> Clashes {
     let enrolments: BTreeSet<DeviceEnrolment> = opened
         .iter()
         .filter_map(|o| match &o.record {
@@ -1319,28 +1349,40 @@ fn clashing_enrolments(
             by_key.entry(key).or_default().push(enrolment.clone());
         }
     }
-    by_key
-        .into_values()
-        .filter(|sharing| sharing.len() > 1)
-        .flat_map(|sharing| {
-            let kept: Vec<DeviceEnrolment> = sharing
-                .iter()
-                .filter(|e| pinned.contains(*e))
-                .cloned()
-                .collect();
-            let current: Vec<DeviceEnrolment> = kept
-                .iter()
-                .filter(|e| !removed.contains(&e.device_id()))
-                .cloned()
-                .collect();
-            match (current.as_slice(), kept.as_slice()) {
-                ([first], _) | ([], [first]) => {
-                    sharing.into_iter().filter(|e| e != first).collect()
+    let mut clashes = Clashes::default();
+    for sharing in by_key.into_values().filter(|sharing| sharing.len() > 1) {
+        let kept: Vec<&DeviceEnrolment> = sharing.iter().filter(|e| pinned.contains(*e)).collect();
+        let current: Vec<&DeviceEnrolment> = kept
+            .iter()
+            .copied()
+            .filter(|e| !removed.contains(&e.device_id()))
+            .collect();
+        let winner = match (current.as_slice(), kept.as_slice()) {
+            ([first], _) | ([], [first]) => Some(*first),
+            _ => None,
+        };
+        for enrolment in &sharing {
+            match winner {
+                Some(first) if first == enrolment => {}
+                Some(_) => {
+                    clashes.beaten.insert(enrolment.clone());
+                    clashes.clashing.insert(enrolment.clone());
                 }
-                _ => sharing,
+                None => {
+                    clashes.clashing.insert(enrolment.clone());
+                }
             }
-        })
-        .collect()
+        }
+    }
+    clashes
+}
+
+/// The enrolments that clash, and of those, the ones a pinned enrolment
+/// beat (in any of their clashes).
+#[derive(Default)]
+struct Clashes {
+    clashing: BTreeSet<DeviceEnrolment>,
+    beaten: BTreeSet<DeviceEnrolment>,
 }
 
 /// Whether an opened entry counts.
@@ -1404,23 +1446,20 @@ fn shapes_the_roster(record: &FleetRecord) -> bool {
     )
 }
 
-/// Leaves in `counting` and `removed_enrolments` only the entries whose
-/// signer's key one of them gives (an enrolment, or a replacement's remover),
-/// refusing the rest as [`StatementError::UnknownSigner`]. What a reader keeps
-/// is chosen from these, so it reads back on its own: a statement checks only
-/// against its signer's key, and a key from an entry that doesn't count (a
-/// clashing or misplaced enrolment) isn't kept to check it with. Repeated
+/// Leaves in `lists` (the counting entries and the enrolments kept without
+/// counting) only the entries whose signer's key one of them gives (an
+/// enrolment, or a replacement's remover), refusing the rest as
+/// [`StatementError::UnknownSigner`]. What a reader keeps is chosen from
+/// these, so it reads back on its own: a statement checks only against its
+/// signer's key, and a key from an entry that isn't kept (an enrolment
+/// beaten by a pinned one) isn't there to check it with. Repeated
 /// until nothing more goes, since a signer's own enrolment may be wrapped by
 /// a signer that went.
-fn signed_within(
-    counting: &mut Vec<Opened>,
-    removed_enrolments: &mut Vec<Opened>,
-    refused: &mut Vec<Refusal>,
-) {
+fn signed_within(lists: &mut [&mut Vec<Opened>], refused: &mut Vec<Refusal>) {
     loop {
-        let keys: BTreeSet<DeviceId> = counting
+        let keys: BTreeSet<DeviceId> = lists
             .iter()
-            .chain(removed_enrolments.iter())
+            .flat_map(|list| list.iter())
             .filter_map(|o| match &o.record {
                 FleetRecord::Enrolment(enrolment) => Some(enrolment.device_id()),
                 FleetRecord::AccountReplacement(replacement) => {
@@ -1430,7 +1469,7 @@ fn signed_within(
             })
             .collect();
         let before = refused.len();
-        for entries in [&mut *counting, &mut *removed_enrolments] {
+        for entries in lists.iter_mut() {
             entries.retain(|o| {
                 let signed = keys.contains(&o.signer);
                 if !signed {
