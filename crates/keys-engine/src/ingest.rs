@@ -1046,7 +1046,7 @@ pub(crate) fn ingest_peer(
                 if each_replaced_the_other(
                     (local_entry, &local.binaries),
                     (peer_entry, &peer.binaries),
-                ) =>
+                )? =>
             {
                 resolution_winner(local_side, peer_side)?
             }
@@ -2691,7 +2691,7 @@ fn fold_entry_history_into_mirror(
     if !changed || unchanged {
         return Ok(HistoryFold::Unchanged);
     }
-    if other_must_take_base && !peer_would_take((&merged, pool), (other, other_binaries)) {
+    if other_must_take_base && !peer_would_take((&merged, pool), (other, other_binaries))? {
         return Ok(HistoryFold::LeftForPeer);
     }
     let pool_refs: Vec<&[u8]> = pool.iter().map(|b| b.data.as_slice()).collect();
@@ -2711,9 +2711,12 @@ fn fold_entry_history_into_mirror(
 ///
 /// `false` as well when the two would count as having replaced each other
 /// ([`each_replaced_the_other`]), as the peer then asks the resolutions first.
-fn peer_would_take(ours: (&Entry, &[Binary]), theirs: (&Entry, &[Binary])) -> bool {
+fn peer_would_take(
+    ours: (&Entry, &[Binary]),
+    theirs: (&Entry, &[Binary]),
+) -> Result<bool, EngineError> {
     let verdict = classify(ours.0, theirs.0, ours.1, theirs.1, Granularity::Field);
-    merge_leaves_local_unchanged(&verdict, ours.0) && !each_replaced_the_other(ours, theirs)
+    Ok(merge_leaves_local_unchanged(&verdict, ours.0) && !each_replaced_the_other(ours, theirs)?)
 }
 
 /// Do the two sides hold the same history — the same records (same
@@ -2973,16 +2976,27 @@ fn resolution_winner(
     Ok(winner)
 }
 
-/// Do two differing versions each sit in the other side's history? Each device
-/// resolved the same clash its own way, so each version was replaced by the
-/// other. Both are then shared ancestors, and `classify` goes by the one that
-/// sits later in the two histories, which says nothing of what either user
-/// chose. A resolution does, so it is asked first.
-fn each_replaced_the_other(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
+/// Do two differing versions each sit in the other side's history, or did
+/// they until they were deleted from it? Each device resolved the same clash
+/// its own way, so each version was replaced by the other. Both are then
+/// shared ancestors, and `classify` goes by the one that sits later in the
+/// two histories, which says nothing of what either user chose. A resolution
+/// does, so it is asked first.
+///
+/// # Errors
+///
+/// As [`knows_version`].
+fn each_replaced_the_other(
+    a: (&Entry, &[Binary]),
+    b: (&Entry, &[Binary]),
+) -> Result<bool, EngineError> {
     let replaced_by = |old: (&Entry, &[Binary]), new: (&Entry, &[Binary])| {
-        new.0.history.iter().any(|h| same_content((h, new.1), old))
+        if new.0.history.iter().any(|h| same_content((h, new.1), old)) {
+            return Ok(true);
+        }
+        knows_version(new.0, new.1, &identify(old.0, old.1)?)
     };
-    !same_content(a, b) && replaced_by(a, b) && replaced_by(b, a)
+    Ok(!same_content(a, b) && replaced_by(a, b)? && replaced_by(b, a)?)
 }
 
 /// `KEYS_DEBUG_ADOPTION=1` diagnostics: one line per adoption decision, with
@@ -4148,6 +4162,53 @@ mod ingest_peer_tests {
             );
             settled_title(&a, &b, id);
             settled_title(&b, &a, id);
+        }
+    }
+
+    #[test]
+    fn versions_that_replaced_each_other_settle_alike_once_deleted_from_the_history() {
+        // As above, but one side or both also deleted the version it turned
+        // down, which still counts as a shared ancestor. The later resolution
+        // decides, and with none both must guess alike.
+        let scrub = |holder: Entry, title: &str| {
+            let (gone, kept) = holder
+                .history
+                .iter()
+                .cloned()
+                .partition::<Vec<_>, _>(|h| h.title == title);
+            let mut holder = knowing_a_deleted(holder, &gone[0]);
+            holder.history = kept;
+            holder
+        };
+        let resolutions = [
+            (Some((2000, 3000)), Some("T-THEIRS")),
+            (Some((3000, 2000)), Some("T-MINE")),
+            (None, None),
+        ];
+        for (resolved_at, expected) in resolutions {
+            for (mine_scrubs, theirs_scrubs) in [(true, true), (true, false), (false, true)] {
+                for older in [(0, 0), (0, 3), (3, 0)] {
+                    let id = Uuid::new_v4();
+                    let (mut mine, mut theirs) = each_kept_its_own(id, older);
+                    if mine_scrubs {
+                        mine = scrub(mine, "T-THEIRS");
+                    }
+                    if theirs_scrubs {
+                        theirs = scrub(theirs, "T-MINE");
+                    }
+                    let (mut a, mut b) = (vault_of(vec![mine]), vault_of(vec![theirs]));
+                    if let Some((mine_at, theirs_at)) = resolved_at {
+                        a = with_resolution(a, id, "Title", mine_at);
+                        b = with_resolution(b, id, "Title", theirs_at);
+                    }
+                    let case = format!("{resolved_at:?} {mine_scrubs} {theirs_scrubs} {older:?}");
+                    let settled = settled_title(&a, &b, id);
+                    assert_eq!(settled_title(&b, &a, id), settled, "{case}, b first");
+                    if let Some(expected) = expected {
+                        assert_eq!(settled, expected, "{case}");
+                    }
+                }
+            }
         }
     }
 

@@ -8,12 +8,11 @@
 # content state identical to an OLDER shared snapshot, and the LCA
 # matcher could alias to that ancient generation (fixed in
 # keepass-merge by min-rank pair selection — see DESIGN.md Finding #8).
-# Honesty note: this DETERMINISTIC case was shielded by attachment
-# tombstones even before the matcher fix (a removal writes a tombstone
-# the stale re-add can't beat), so the scenario pins the guarantee from
-# two directions (tombstones + matcher) rather than red-proving the
-# matcher; the authoritative matcher gate is fuzz-attachments.sh, which
-# reproduced the aliasing ~1-in-7 pre-fix and soaks 30/30 post-fix.
+# Honesty note: this DETERMINISTIC case passed even before the matcher
+# fix, so it pins the guarantee rather than red-proving the matcher; the
+# authoritative matcher gate is fuzz-attachments.sh, which reproduced the
+# aliasing ~1-in-7 pre-fix and soaks 30/30 post-fix. (The engine writes no
+# tombstone for a removed attachment: the common ancestor alone decides.)
 #
 # Sleeps separate the three generations into distinct seconds — KDBX
 # times floor to seconds (Finding #4), so same-second ops would
