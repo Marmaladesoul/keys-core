@@ -10,6 +10,7 @@
 #   A ingests B  →  A resolves every parked conflict (random side)
 #   B ingests A  →  B must adopt A's resolutions (no re-park)
 #   digest(A) == digest(B)  — the convergence oracle, every round.
+#   A change only one side made beside a clash survives its resolution.
 #
 # That is one round in four, where B holds nothing A didn't know and so must
 # not ask again. In the others the resolutions meet something harder (see
@@ -334,6 +335,9 @@ for round in $(seq 1 "$ROUNDS"); do
     # (gives the parity + resolve assertions real teeth every round).
     "$KEYHOLE" --at "$AT" update-entry "$A" "$CONTESTED" --username "a-r$round" >/dev/null
     "$KEYHOLE" --at "$AT" update-entry "$B" "$CONTESTED" --username "b-r$round" >/dev/null
+    # Beside the clash, each makes a change the other doesn't (oracle 3).
+    "$KEYHOLE" --at "$AT" set-field "$A" "$CONTESTED" only-a "a-r$round" >/dev/null
+    "$KEYHOLE" --at "$AT" set-field "$B" "$CONTESTED" only-b "b-r$round" >/dev/null
 
     # Sync, symmetric: BOTH devices ingest each other before anyone
     # resolves, so each independently derives its parked-conflict set.
@@ -399,6 +403,17 @@ for round in $(seq 1 "$ROUNDS"); do
     da="$("$KEYHOLE" digest "$A")"
     db="$("$KEYHOLE" digest "$B")"
     [ "$da" = "$db" ] || fail "digest divergence after sync: A=$da B=$db"
+
+    # Oracle 3 — nothing one-sided is lost. Convergence can't see a change
+    # that every replica dropped: the resolution was only about the username,
+    # so both changes made beside it are still there, whichever side it took.
+    for side in "$A" "$B"; do
+        fields="$("$KEYHOLE" fields "$side" "$CONTESTED")"
+        for want in "only-a=a-r$round" "only-b=b-r$round"; do
+            grep -Fx "$want" <<<"$fields" >/dev/null \
+                || fail "resolving a clash lost $want, a change only one side made"
+        done
+    done
 done
 
 # Replay hook: with FUZZ_KEEP set, dump each device's final logical state

@@ -2546,7 +2546,7 @@ dependencies = [
 [[package]]
 name = "keepass-core"
 version = "0.0.0"
-source = "git+https://github.com/Marmaladesoul/keepass-core?rev=61e84b2173a31cdcb61d18f5ac28cabf8830038a#61e84b2173a31cdcb61d18f5ac28cabf8830038a"
+source = "git+https://github.com/Marmaladesoul/keepass-core?rev=80ecf7558ee6a44ba80a764b678c827e66e7c13f#80ecf7558ee6a44ba80a764b678c827e66e7c13f"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.0",
@@ -2572,7 +2572,7 @@ dependencies = [
 [[package]]
 name = "keepass-merge"
 version = "0.0.0"
-source = "git+https://github.com/Marmaladesoul/keepass-core?rev=61e84b2173a31cdcb61d18f5ac28cabf8830038a#61e84b2173a31cdcb61d18f5ac28cabf8830038a"
+source = "git+https://github.com/Marmaladesoul/keepass-core?rev=80ecf7558ee6a44ba80a764b678c827e66e7c13f#80ecf7558ee6a44ba80a764b678c827e66e7c13f"
 dependencies = [
  "chrono",
  "keepass-core",
