@@ -562,7 +562,8 @@ pub enum SyncVerbError {
     SequenceExhausted,
     /// The account's latest fleet read, a complete one, names no vault on
     /// this vault's document as the list names it
-    /// ([`SyncVaultWanted::fleet_vault_id`]). From a release: name it by
+    /// ([`SyncVaultWanted::fleet_vault_id`]). A re-keyed vault is
+    /// [`Self::MovedOn`] instead. From a release: name it by
     /// the id `take_part` gives ([`crate::SyncTakenPart::to_name`]), or, if
     /// the account doesn't index it, use `remove`. From `share_ticket`: the
     /// vault left the account ([`SyncPublishStatus::NotIndexed`]), so its
@@ -575,7 +576,9 @@ pub enum SyncVerbError {
     #[error("the fleet document hasn't been read enough yet")]
     FleetUnread,
     /// The account has moved the vault to another document (a re-key):
-    /// take the re-key up (`rekeyed_keyfile`, then `take_up_rekey`) first.
+    /// take the re-key up (`rekeyed_keyfile`, then `take_up_rekey`) first. If
+    /// it can't be (this device was left out of it, or nobody syncs the new
+    /// document), `remove` lets the vault go.
     #[error("the account has moved the vault to another document")]
     MovedOn,
     /// The account has no other current device to hear a release.
@@ -895,8 +898,11 @@ impl SyncService {
     ///
     /// # Errors
     /// [`SyncVerbError::NotInFleet`] for a vault the fleet doesn't index as
-    /// the list names it (name it by its id, or use `remove`), [`SyncVerbError::FleetUnread`] before the fleet has
-    /// been read in full (ask again; not `remove`), [`SyncVerbError::NoOtherDevice`],
+    /// the list names it (name it by its id, or use `remove`),
+    /// [`SyncVerbError::MovedOn`] once the account has re-keyed the vault
+    /// (take that up first; `remove` only if it can't be), [`SyncVerbError::FleetUnread`]
+    /// before the fleet has been read in full since this device's latest
+    /// fleet write (ask again; not `remove`), [`SyncVerbError::NoOtherDevice`],
     /// [`SyncVerbError::TooManyRemovals`], [`SyncVerbError::ReleaseUnseen`],
     /// [`SyncVerbError::ReleaseInFlight`], [`SyncVerbError::MoveInFlight`]
     /// (ask again once the move is named; a removed device gets this until

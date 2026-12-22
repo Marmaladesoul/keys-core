@@ -81,8 +81,9 @@
 //! kept here, its next epoch on a document nobody syncs, with the account
 //! identity key alone and no proof of the move, as whoever holds that key
 //! can: every member then sees the vault moved on.
-//! `--release` lets the vault go once it runs and the fleet indexes it: it
-//! asks the service to release and remove it, which returns only once
+//! `--release` lets the vault go once it runs and the fleet indexes it (with
+//! `--index-vault`, as soon as this run has indexed it, whether or not the
+//! fleet has been read since): it asks the service to release and remove it, which returns only once
 //! another device says it holds the release, and then deletes the copy (the
 //! vault file, its mirror and `sync.doc`) and ends the run.
 //!
@@ -218,8 +219,8 @@ pub struct Serve {
     /// Put the vault into the account's index once the run has its
     /// document.
     pub index_vault: bool,
-    /// Let the vault go once it runs and the fleet indexes it: release it,
-    /// and on success delete the vault file, its mirror and `sync.doc`,
+    /// Let the vault go once it runs and the fleet indexes it, or, indexed
+    /// by this run, without waiting for the fleet to say so: release it, and on success delete the vault file, its mirror and `sync.doc`,
     /// then end the run.
     pub release: bool,
     /// Sign the indexed vault an epoch on a document nobody syncs it on,
@@ -587,7 +588,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
                 service.status(VAULT_ID.to_owned())?.phase,
                 SyncPhase::Running { .. }
             )
-            && matches!(reported.fleet, Some(FleetVault::Indexed { .. }))
+            && (serve.index_vault || matches!(reported.fleet, Some(FleetVault::Indexed { .. })))
         {
             if release(serve, service, &mut session).await? {
                 return Ok(());

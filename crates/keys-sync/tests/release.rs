@@ -6,8 +6,10 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use common::index::{index_alone, once_read};
 use common::{
     Account, Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol,
     fleet_key, pair, syncing, tunables, until, vault, wanted,
@@ -87,7 +89,7 @@ async fn a_release_is_heard_before_the_vault_goes() {
     indexed(&p, doc, 1).await;
 
     assert_eq!(
-        p.a.service.release_and_remove(v.clone()).await,
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
         Ok(Removal::Done)
     );
     // b holds the release: it said so when asked, which is what let a go on.
@@ -117,6 +119,34 @@ async fn a_release_is_heard_before_the_vault_goes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_just_indexed_here_can_be_let_go() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    assert_eq!(
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
+        Err(VerbError::NotInFleet),
+        "before it is indexed"
+    );
+    // No read finishes from here on, so the latest one stays from before
+    // the vault was indexed.
+    p.a.faults().hang_list_all.store(true, Ordering::SeqCst);
+    index_alone(&p, &v, doc).await;
+    // That is a read to wait for, not a vault the account doesn't index,
+    // which would tell the client to remove it without a word to the others.
+    assert_eq!(
+        p.a.service.release_and_remove(v.clone()).await,
+        Err(VerbError::FleetUnread)
+    );
+    p.a.faults().hang_list_all.store(false, Ordering::SeqCst);
+    assert_eq!(
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
+        Ok(Removal::Done)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vault_whose_sync_is_switched_off_can_still_be_let_go() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
@@ -132,7 +162,7 @@ async fn a_vault_whose_sync_is_switched_off_can_still_be_let_go() {
         .await
         .expect("desired");
     assert_eq!(
-        p.a.service.release_and_remove(v.clone()).await,
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
         Ok(Removal::Done)
     );
     until("b to read a's release", || {
@@ -154,7 +184,7 @@ async fn nothing_is_removed_until_another_device_holds_the_release() {
     // b is gone: nobody can say it holds the release.
     p.b.service.shutdown().await;
     assert_eq!(
-        p.a.service.release_and_remove(v.clone()).await,
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
         Err(VerbError::ReleaseUnseen)
     );
     // The vault syncs on.
@@ -180,7 +210,7 @@ async fn only_another_current_device_holding_the_release_counts() {
     let asking = {
         let a = Arc::clone(&a);
         let v = v.clone();
-        tokio::spawn(async move { a.service.release_and_remove(v).await })
+        tokio::spawn(async move { once_read(|| a.service.release_and_remove(v.clone())).await })
     };
     // A stranger and a itself holding it, and b holding other content: none
     // of them is another current device holding the release. Marked for as
@@ -236,7 +266,7 @@ async fn holding_an_earlier_release_doesnt_count() {
     indexed(&p, doc, 1).await;
     net.stall_fetches_by(p.da.author);
     assert_eq!(
-        p.a.service.release_and_remove(v.clone()).await,
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
         Err(VerbError::ReleaseUnseen)
     );
 
@@ -247,7 +277,7 @@ async fn holding_an_earlier_release_doesnt_count() {
         net.mark_held(b_endpoint, hash);
     }
     assert_eq!(
-        p.a.service.release_and_remove(v.clone()).await,
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
         Err(VerbError::ReleaseUnseen)
     );
     assert!(net.is_open(p.a.node().expect("node"), doc));
@@ -269,7 +299,7 @@ async fn a_waiting_release_keeps_its_place_until_its_account_goes() {
     let asking = {
         let a = Arc::clone(&a);
         let v = v.clone();
-        tokio::spawn(async move { a.service.release_and_remove(v).await })
+        tokio::spawn(async move { once_read(|| a.service.release_and_remove(v.clone())).await })
     };
     until("the release to be written", || {
         net.entries_by(p.fleet, p.da.author) > before
@@ -311,7 +341,7 @@ async fn a_caller_that_stops_waiting_keeps_the_vault() {
     let asking = {
         let a = Arc::clone(&a);
         let v = v.clone();
-        tokio::spawn(async move { a.service.release_and_remove(v).await })
+        tokio::spawn(async move { once_read(|| a.service.release_and_remove(v.clone())).await })
     };
     until("the release to be written", || {
         net.hashes_by(p.fleet, p.da.author)
@@ -351,7 +381,7 @@ async fn a_vault_the_fleet_doesnt_index_or_a_lone_device_is_refused() {
     let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
     // No epoch names its document: remove is the verb.
     assert_eq!(
-        p.a.service.release_and_remove(v.clone()).await,
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
         Err(VerbError::NotInFleet)
     );
     // Nor does one on this document when the client names the vault by
@@ -374,18 +404,19 @@ async fn a_vault_the_fleet_doesnt_index_or_a_lone_device_is_refused() {
     })
     .await;
     assert_eq!(
-        p.a.service.release_and_remove(v.clone()).await,
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
         Err(VerbError::NotInFleet)
     );
-    // An epoch for another document doesn't name this one either.
+    // The account indexing the vault on another document hasn't dropped it,
+    // even where nothing says it moved from this one.
     indexed(&p, net.new_doc(), 1).await;
     assert_eq!(
-        p.a.service.release_and_remove(v.clone()).await,
-        Err(VerbError::NotInFleet)
+        once_read(|| p.a.service.release_and_remove(v.clone())).await,
+        Err(VerbError::MovedOn)
     );
     // Not in the client's list: no document to release.
     assert_eq!(
-        p.a.service.release_and_remove(vault("w")).await,
+        once_read(|| p.a.service.release_and_remove(vault("w"))).await,
         Err(VerbError::NoDoc)
     );
     assert!(net.is_open(p.a.node().expect("node"), doc));
@@ -427,7 +458,7 @@ async fn a_vault_the_fleet_doesnt_index_or_a_lone_device_is_refused() {
     })
     .await;
     assert_eq!(
-        l.service.release_and_remove(lv).await,
+        once_read(|| l.service.release_and_remove(lv.clone())).await,
         Err(VerbError::NoOtherDevice)
     );
 }
@@ -448,14 +479,14 @@ async fn a_removal_meanwhile_supersedes_a_release() {
     let asking = {
         let a = Arc::clone(&a);
         let v = v.clone();
-        tokio::spawn(async move { a.service.release_and_remove(v).await })
+        tokio::spawn(async move { once_read(|| a.service.release_and_remove(v.clone())).await })
     };
     until("the release to be written", || {
         net.entries_by(p.fleet, p.da.author) > before
     })
     .await;
     assert_eq!(
-        a.service.release_and_remove(v.clone()).await,
+        once_read(|| a.service.release_and_remove(v.clone())).await,
         Err(VerbError::ReleaseInFlight)
     );
     assert_eq!(a.service.remove(v.clone()).await, Ok(Removal::Done));
