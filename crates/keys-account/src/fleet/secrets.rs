@@ -304,6 +304,11 @@ impl VaultSecrets {
         my_key.open_move_keys(&aad, self.sealed_move_keys.as_ref()?)
     }
 
+    /// Whether any move keys are sealed with these secrets.
+    pub(super) fn holds_move_keys(&self) -> bool {
+        self.sealed_move_keys.is_some()
+    }
+
     /// These secrets with the move keys `earlier` holds, still sealed: for a
     /// device that seals again what it sealed before without its vault key,
     /// which opens them. `earlier` is one by the same sealer for the same

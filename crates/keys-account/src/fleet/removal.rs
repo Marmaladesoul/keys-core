@@ -1146,15 +1146,19 @@ pub fn carry_over(
                     &[],
                 )?;
                 // It takes the place of the one this device sealed itself
-                // before, so it keeps that one's move keys.
-                let before = old
+                // before, in either document, so it keeps the move keys of
+                // whichever holds them.
+                let there = old
                     .vaults
                     .iter()
-                    .find(|v| v.vault_id == vault.vault_id && v.binding() == current.binding())
-                    .and_then(|v| v.sealed_by_itself(&me_id))
-                    .or_else(|| current.sealed_by_itself(&me_id));
-                records.push(FleetRecord::VaultSecrets(match before {
-                    Some(before) => sealed.with_move_keys_of(before),
+                    .find(|v| v.vault_id == vault.vault_id && v.binding() == current.binding());
+                let earlier = there
+                    .into_iter()
+                    .chain([current])
+                    .filter_map(|v| v.sealed_by_itself(&me_id))
+                    .find(|secrets| secrets.holds_move_keys());
+                records.push(FleetRecord::VaultSecrets(match earlier {
+                    Some(earlier) => sealed.with_move_keys_of(earlier),
                     None => sealed,
                 }));
             }
