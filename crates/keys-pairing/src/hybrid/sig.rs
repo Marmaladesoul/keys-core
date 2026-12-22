@@ -131,7 +131,7 @@ impl SigSecret {
     /// # Panics
     /// If the signature made doesn't verify: a fault while signing. And,
     /// never in practice, if ML-DSA can't sign: it refuses a context over
-    /// 255 bytes, and [`LABEL`] is fixed and short; its signing loop gives
+    /// 255 bytes, and the composite's label is fixed and short; its signing loop gives
     /// up only after thousands of tries, far past FIPS 204 Table 3's 814,
     /// beyond which failure has probability 2⁻²⁵⁶ or less.
     #[must_use]
