@@ -2125,7 +2125,7 @@ fn hex_encode(bytes: [u8; 32]) -> String {
 /// happens after the vault is closed, so callers reach it with no live
 /// engine, and `db_path` is the same path they passed to [`Engine::open`].
 ///
-/// Returns the number of sidecar files actually unlinked (`0..=4`). A
+/// Returns the number of sidecar files actually unlinked. A
 /// **zero** return means `db_path` resolved to nothing on disk
 /// (already-purged, or a wrong/stale path). Because purge is
 /// absent-tolerant this is reported as success, so the CONSUMER MUST
@@ -2216,7 +2216,7 @@ pub struct SelfHealingOpen {
 /// ([`keys_engine::EngineError::is_recoverable_sidecar_failure`]; at open
 /// that is exclusively a wrong `SQLCipher` mirror key, never a wrong master
 /// password, which this call never sees), the sidecar is treated as the
-/// disposable derived cache it is: discarded and rebuilt from the KDBX at
+/// disposable derived cache it is: replaced by one rebuilt from the KDBX at
 /// `kdbx_path` under `password` (+ optional `keyfile`). The keystore DB key
 /// is preserved across the rebuild (the fresh sidecar is sealed under it).
 ///
@@ -2226,6 +2226,7 @@ pub struct SelfHealingOpen {
 /// never be an auth bypass. **At most one rebuild per call:** if the
 /// post-rebuild open or ingest fails, the real error is returned, never a
 /// loop.
+/// Nothing else may have `db_path` open, or open it, while a rebuild runs.
 ///
 /// On the happy path (the sidecar opened cleanly) this does NOT ingest —
 /// the caller keeps its own skip-vs-ingest decision (the
@@ -2348,7 +2349,7 @@ pub async fn open_vault_self_healing(
     .map_err(|e| EngineError::Internal(format!("join: {e}")))?
 }
 
-/// Discard a vault's stale local sidecar and rebuild it from the canonical
+/// Replace a vault's stale local sidecar with one rebuilt from the canonical
 /// KDBX, **keeping** the keystore DB key — the post-open counterpart to
 /// [`open_vault_self_healing`].
 ///
@@ -2361,6 +2362,8 @@ pub async fn open_vault_self_healing(
 /// Returns the count of stale sidecar files discarded (`>= 1` confirms a
 /// populated sidecar was actually torn down, not a no-op on a stale path).
 /// The rebuilt sidecar is flushed to disk as the engine handle is dropped.
+/// A rebuild that fails before the new sidecar is complete leaves the old one
+/// as it was. Nothing else may have `db_path` open, or open it, meanwhile.
 ///
 /// Caller note: this rebuilds from the KDBX, so any local mutation not yet
 /// saved back to the KDBX is dropped. That is intrinsic to "re-ingest from
@@ -2369,8 +2372,8 @@ pub async fn open_vault_self_healing(
 ///
 /// The rebuild starts from no recorded KDF settings, so it derives the KDBX
 /// only within this process's ceiling or at exactly `approved_kdf`. A client
-/// holding the vault open can pass its `Engine::recorded_kdf` settings, so
-/// the rebuild keeps to them.
+/// can read its engine's `Engine::recorded_kdf` settings before closing it and
+/// pass them here, so the rebuild keeps to them.
 #[uniffi::export(async_runtime = "tokio", default(approved_kdf = None))]
 #[allow(clippy::too_many_arguments)]
 pub async fn rebuild_vault_local_data(

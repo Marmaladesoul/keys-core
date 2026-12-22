@@ -291,7 +291,7 @@ enum Command {
         /// Path to the .kdbx vault whose local mirror to destroy.
         vault: PathBuf,
     },
-    /// Discard a vault's stale local mirror sidecar and rebuild it from
+    /// Replace a vault's stale local mirror sidecar with one rebuilt from
     /// the canonical KDBX, KEEPING the mirror's DB key. The recovery a
     /// client drives when the sidecar's cached *session* key has been
     /// rotated out and protected reads fail (the post-open arm of the
@@ -2299,7 +2299,7 @@ async fn main() -> Result<()> {
         }
         Command::Rebuild { vault } => {
             // Recovery, not a Session op: rebuild is path-based (it drives
-            // the engine-owned discard + re-ingest), re-gating on the
+            // the engine-owned build + swap), re-gating on the
             // password via the KDBX unlock, so it skips Session's own
             // ingest/reconcile dance.
             rebuild_vault(&vault, &password, keyfile.clone()).await?;

@@ -427,14 +427,24 @@ impl Engine {
         uuid_src: Arc<dyn UuidSource>,
     ) -> Result<Self, EngineError> {
         let key = key_provider.acquire_db_key()?;
+        Self::open_with_key(path, &key, field_protector, file_watcher, clock, uuid_src)
+    }
 
+    /// [`Engine::open_with_clock`] under a key already acquired.
+    fn open_with_key(
+        path: &Path,
+        key: &DbKey,
+        field_protector: Arc<dyn FieldProtector>,
+        file_watcher: Option<Arc<dyn FileWatcher>>,
+        clock: Arc<dyn Clock>,
+        uuid_src: Arc<dyn UuidSource>,
+    ) -> Result<Self, EngineError> {
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
 
-        apply_key(&conn, &key)?;
-        drop(key);
+        apply_key(&conn, key)?;
 
         // Sanity-query `sqlite_master`. On an existing file with a
         // wrong key, `SQLCipher` returns `SQLITE_NOTADB` the moment it
@@ -1646,12 +1656,13 @@ impl Engine {
     ///    is already gone* — a completed crypto-shred — rather than a live
     ///    key beside a deleted file.
     /// 2. delete the mirror's on-disk sidecar files — `db_path` plus its
-    ///    `-wal` / `-shm` / `-journal` siblings (the engine knows this
+    ///    `-wal` / `-shm` / `-journal` siblings, and the same for a new
+    ///    mirror an interrupted rebuild left beside it (the engine knows this
     ///    layout; only these files are removed, never the containing
     ///    directory, which on a real client holds *other* vaults'
     ///    sidecars).
     ///
-    /// Returns the number of sidecar files actually unlinked (`0..=4`). A
+    /// Returns the number of sidecar files actually unlinked. A
     /// **zero** count means `db_path` resolved to nothing on disk —
     /// already-purged, or (the hazard) a wrong / stale / typo path. It is
     /// NOT an error (absent-tolerance is deliberate; see below), but the
@@ -1744,65 +1755,51 @@ impl Engine {
         }
     }
 
-    /// Delete this vault's local `SQLCipher` sidecar files **without**
-    /// touching the keystore DB key — the recovery counterpart to
-    /// [`Engine::purge_local_data`].
-    ///
-    /// Where `purge_local_data` crypto-shreds a *removed* vault (key
-    /// deleted first, so the unlinked ciphertext is unrecoverable),
-    /// `discard_sidecar` throws away a *stale* sidecar so it can be rebuilt
-    /// from the canonical KDBX. The DB key MUST survive: the rebuild's
-    /// re-open re-acquires the same key to seal the fresh sidecar, and
-    /// [`KeyProvider::acquire_db_key`] does not provision on a miss — so
-    /// deleting the key here would convert a recoverable stale-sidecar into
-    /// a permanent "key unavailable" brick. This is the load-bearing
-    /// difference from purge: same file teardown, key left intact.
-    ///
-    /// Best-effort, absent-tolerant, and idempotent like
-    /// [`Engine::purge_local_data`]: returns the count of sidecar files
-    /// actually unlinked (`0` ⇒ `db_path` resolved to nothing on disk), or
-    /// the first IO error if a present file could not be removed.
-    ///
-    /// # Errors
-    ///
-    /// - [`EngineError::Io`] if a sidecar file existed but could not be
-    ///   removed.
-    pub fn discard_sidecar(db_path: &Path) -> Result<u32, EngineError> {
-        let (removed, io_err) = unlink_sidecar_files(db_path);
-        match io_err {
-            Some(err) => Err(EngineError::Io(err)),
-            None => Ok(removed),
-        }
-    }
-
-    /// Discard this vault's stale local sidecar and rebuild it from the
+    /// Replace this vault's stale local sidecar with one rebuilt from the
     /// canonical KDBX — the recovery path the self-heal drives when an open
     /// fails because the sidecar's cached key material is missing/invalid
     /// (see [`EngineError::is_recoverable_sidecar_failure`]).
     ///
-    /// Sequence: [`Engine::discard_sidecar`] (unlink the mirror files,
-    /// **keeping** the keystore DB key) → a fresh [`Engine::open`] (mints a
-    /// clean sidecar under the *current* key) → [`Engine::ingest_from_kdbx`]
-    /// (re-seals every protected field under the *current* session key).
+    /// The new mirror is built beside the old one, sealed under the
+    /// *current* database and session keys, and takes its place only once
+    /// the whole vault is in it. So a rebuild that fails before then (a full
+    /// disk, a KDBX that won't ingest, no database or session key) leaves the
+    /// old mirror as it was, with anything only it holds. The old one is on
+    /// disk until the swap, and the new one takes up to twice its own size
+    /// while it is written (its WAL, then the database). A swap that is cut
+    /// short leaves the old mirror whole or no database at all, never an old
+    /// one missing its newest changes, and the next open starts from the KDBX.
+    ///
+    /// The keystore DB key is **kept**, unlike in
+    /// [`Engine::purge_local_data`]: the new mirror is sealed under it, and
+    /// [`KeyProvider::acquire_db_key`] does not provision on a miss, so
+    /// deleting it would turn a stale sidecar into a vault that can't open.
     /// The engine stays password-free: the caller unlocks the KDBX and
     /// hands in the already-[`Unlocked`] vault, exactly as
     /// [`Engine::ingest_from_kdbx`] takes it. Re-gating on
     /// the master password is therefore the caller's unlock step, so this
     /// is never an auth bypass.
     ///
-    /// **At-most-once by construction:** a single discard + open + ingest,
-    /// no internal retry. If the fresh open or the ingest fails, that error
-    /// is surfaced — the caller must not feed it back into another rebuild.
+    /// **At-most-once by construction:** a single build and swap, no
+    /// internal retry. If any step fails, that error is surfaced — the
+    /// caller must not feed it back into another rebuild.
     ///
-    /// Returns the rebuilt engine and the count of stale sidecar files that
-    /// were discarded (the latter lets a caller confirm a populated sidecar
-    /// was actually torn down, not a no-op on a mis-targeted path).
+    /// **Caller contract:** as for [`Engine::purge_local_data`], no engine
+    /// handle is open over `db_path` and nothing can open it, or start
+    /// another rebuild of it, until this returns.
+    ///
+    /// Returns the rebuilt engine and the count of the old mirror's files
+    /// that were replaced (the latter lets a caller confirm a populated
+    /// sidecar was actually torn down, not a no-op on a mis-targeted path).
     ///
     /// # Errors
     ///
-    /// - [`EngineError::Io`] from the discard step.
-    /// - Any error from the fresh [`Engine::open`] or the
-    ///   [`Engine::ingest_from_kdbx`] that repopulates the sidecar.
+    /// - Any error from [`Engine::open`] or [`Engine::ingest_from_kdbx`] on
+    ///   the new mirror, or from writing it out in full: the old one is
+    ///   untouched.
+    /// - [`EngineError::Io`] if a file couldn't be removed or renamed. If
+    ///   that was during the swap, the old mirror may be gone.
+    /// - Any error from opening the new mirror once it is in place.
     pub fn rebuild_local_data(
         db_path: &Path,
         key_provider: &dyn KeyProvider,
@@ -1810,10 +1807,68 @@ impl Engine {
         file_watcher: Option<Arc<dyn FileWatcher>>,
         kdbx: &Kdbx<Unlocked>,
     ) -> Result<(Self, u32), EngineError> {
-        let discarded = Self::discard_sidecar(db_path)?;
-        let mut engine = Self::open(db_path, key_provider, field_protector, file_watcher)?;
+        let staged = sidecar_path(db_path, STAGED_MIRROR_SUFFIX);
+        // An interrupted rebuild may have left one, which is never something
+        // to build on.
+        if let (_, Some(err)) = unlink_database_files(&staged) {
+            return Err(err.into());
+        }
+        // One key for both opens: the mirror must open under the key it was
+        // built with, and a provider may ask the user for it.
+        let key = key_provider.acquire_db_key()?;
+        let swapped = Self::build_mirror(&staged, &key, &field_protector, kdbx)
+            .and_then(|()| Ok(swap_in_mirror(&staged, db_path)?));
+        let replaced = match swapped {
+            Ok(replaced) => replaced,
+            Err(err) => {
+                // The failure to report is the rebuild's. Files left here
+                // go with the next rebuild or purge.
+                let _ = unlink_database_files(&staged);
+                return Err(err);
+            }
+        };
+        let engine = Self::open_with_key(
+            db_path,
+            &key,
+            field_protector,
+            file_watcher,
+            Arc::new(SystemClock),
+            Arc::new(RandomUuids),
+        )?;
+        Ok((engine, replaced))
+    }
+
+    /// Build a mirror of `kdbx` at `path` and close it, all of it in the one
+    /// file. It gets no file watcher: only the mirror in use has one.
+    fn build_mirror(
+        path: &Path,
+        key: &DbKey,
+        field_protector: &Arc<dyn FieldProtector>,
+        kdbx: &Kdbx<Unlocked>,
+    ) -> Result<(), EngineError> {
+        let mut engine = Self::open_with_key(
+            path,
+            key,
+            Arc::clone(field_protector),
+            None,
+            Arc::new(SystemClock),
+            Arc::new(RandomUuids),
+        )?;
         engine.ingest_from_kdbx(kdbx)?;
-        Ok((engine, discarded))
+        // Closing folds the WAL into the database too, but says nothing if
+        // it couldn't. A checkpoint something blocked reports that in its
+        // first column, not as an error.
+        let blocked: bool =
+            engine
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if blocked {
+            return Err(EngineError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )));
+        }
+        engine.close()
     }
 
     /// Install a [`DataChangeObserver`]. Replaces any previously
@@ -1974,17 +2029,21 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Unlink the mirror's full on-disk footprint at `base`: the DB file plus
-/// the WAL-mode `-wal` / `-shm` siblings and a legacy `-journal`. Returns
-/// the count of files actually unlinked and the first IO error (if any) —
-/// every suffix is attempted regardless, and absent files are not errors.
-/// The shared teardown both [`Engine::purge_local_data`] (which also
-/// destroys the key) and [`Engine::discard_sidecar`] (which keeps it) drive,
-/// so the two can never drift on which files constitute "the sidecar".
-fn unlink_sidecar_files(base: &Path) -> (u32, Option<std::io::Error>) {
+/// What `SQLite` may keep beside a database: the WAL-mode `-wal` / `-shm`
+/// siblings and a legacy rollback `-journal`.
+const DATABASE_COMPANION_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Names the mirror [`Engine::rebuild_local_data`] builds, beside the one it
+/// is to replace.
+const STAGED_MIRROR_SUFFIX: &str = "-rebuild";
+
+/// Unlink the files `base` plus each of `suffixes` names. Returns the count
+/// of files actually unlinked and the first IO error (if any) — every suffix
+/// is attempted regardless, and absent files are not errors.
+fn unlink_suffixed(base: &Path, suffixes: &[&str]) -> (u32, Option<std::io::Error>) {
     let mut removed: u32 = 0;
     let mut first_err: Option<std::io::Error> = None;
-    for suffix in ["-wal", "-shm", "-journal", ""] {
+    for suffix in suffixes {
         match remove_file_if_present(&sidecar_path(base, suffix)) {
             Ok(true) => removed += 1,
             Ok(false) => {}
@@ -1994,6 +2053,41 @@ fn unlink_sidecar_files(base: &Path) -> (u32, Option<std::io::Error>) {
         }
     }
     (removed, first_err)
+}
+
+/// [`unlink_suffixed`] for the whole database at `base`: its companions, then
+/// the file itself.
+fn unlink_database_files(base: &Path) -> (u32, Option<std::io::Error>) {
+    let (companions, companions_err) = unlink_suffixed(base, &DATABASE_COMPANION_SUFFIXES);
+    let (file, file_err) = unlink_suffixed(base, &[""]);
+    (companions + file, companions_err.or(file_err))
+}
+
+/// Unlink the mirror's full on-disk footprint: the database at `base`, and a
+/// new one an interrupted rebuild left beside it.
+fn unlink_sidecar_files(base: &Path) -> (u32, Option<std::io::Error>) {
+    let (mirror, mirror_err) = unlink_database_files(base);
+    let (staged, staged_err) = unlink_database_files(&sidecar_path(base, STAGED_MIRROR_SUFFIX));
+    (mirror + staged, mirror_err.or(staged_err))
+}
+
+/// Put the closed, single-file mirror at `staged` in the place of the one at
+/// `db_path`. Returns the count of the old mirror's files that went.
+///
+/// The order is what makes a swap cut short safe. The old database goes
+/// first: without its WAL it would still open, short of its newest changes.
+/// Its companions go before the new file arrives, which would otherwise read
+/// the old WAL as its own. `SQLite` deletes a WAL that has no database.
+fn swap_in_mirror(staged: &Path, db_path: &Path) -> Result<u32, std::io::Error> {
+    let old_file = u32::from(remove_file_if_present(db_path)?);
+    let (companions, err) = unlink_suffixed(db_path, &DATABASE_COMPANION_SUFFIXES);
+    if let Some(err) = err {
+        return Err(err);
+    }
+    crate::save::sync_parent_dir(db_path);
+    std::fs::rename(staged, db_path)?;
+    crate::save::sync_parent_dir(db_path);
+    Ok(companions + old_file)
 }
 
 /// The setting row holding the content hash of the file the mirror last
@@ -2055,5 +2149,37 @@ mod tests {
         let s = hex_encode(&bytes);
         assert!(s.starts_with("00ff100f"));
         assert_eq!(s.len(), 64);
+    }
+
+    /// The old database without its WAL would open as an older vault, so a
+    /// swap that can't finish must not leave it.
+    #[test]
+    fn a_swap_that_fails_at_the_rename_leaves_no_old_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("keys.db");
+        for name in ["keys.db", "keys.db-wal", "keys.db-shm"] {
+            std::fs::write(dir.path().join(name), "old").expect("write");
+        }
+
+        // Nothing is staged, so the rename fails once the old files are gone.
+        swap_in_mirror(&dir.path().join("keys.db-rebuild"), &db_path)
+            .expect_err("nothing to rename");
+
+        assert_eq!(std::fs::read_dir(dir.path()).expect("read dir").count(), 0);
+    }
+
+    #[test]
+    fn a_swap_that_cannot_remove_the_old_database_leaves_its_wal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("keys.db");
+        let wal = dir.path().join("keys.db-wal");
+        // A directory can't be unlinked as a file.
+        std::fs::create_dir(&db_path).expect("create dir");
+        std::fs::write(&wal, "old").expect("write");
+
+        swap_in_mirror(&dir.path().join("keys.db-rebuild"), &db_path)
+            .expect_err("the old database is still there");
+
+        assert!(wal.exists(), "the old database keeps its WAL");
     }
 }
