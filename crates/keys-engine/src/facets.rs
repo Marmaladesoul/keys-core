@@ -160,7 +160,7 @@ impl Default for AutoTypeIo {
 
 /// Which replica's content facets a sync settles on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Winner {
+enum Winner {
     Local,
     Peer,
 }
@@ -295,7 +295,7 @@ impl EntryFacets {
         peer: &Self,
         local_mod_ms: i64,
         peer_mod_ms: i64,
-    ) -> Result<(Self, Winner), EngineError> {
+    ) -> Result<Self, EngineError> {
         let winner = content_winner(
             &local.content(),
             &peer.content(),
@@ -311,7 +311,7 @@ impl EntryFacets {
             out.tag_order.clone_from(&local.tag_order);
         }
         out.usage_count = local.usage_count.max(peer.usage_count);
-        Ok((out, winner))
+        Ok(out)
     }
 
     /// These facets with `live`'s usage count: a restored version brings back
@@ -899,10 +899,10 @@ mod tests {
     #[test]
     fn the_later_entry_version_carries_its_content() {
         let (local, peer) = (coloured("#111111"), coloured("#222222"));
-        let (out, w) = EntryFacets::settle(&local, &peer, T1, T2).expect("settle");
-        assert_eq!((out, w), (peer.clone(), Winner::Peer));
-        let (out, w) = EntryFacets::settle(&local, &peer, T2, T1).expect("settle");
-        assert_eq!((out, w), (local, Winner::Local));
+        let out = EntryFacets::settle(&local, &peer, T1, T2).expect("settle");
+        assert_eq!(out, peer);
+        let out = EntryFacets::settle(&local, &peer, T2, T1).expect("settle");
+        assert_eq!(out, local);
     }
 
     /// At the same second, a bundle with default content is a replica that
@@ -916,10 +916,10 @@ mod tests {
             ..EntryFacets::default()
         };
         let blank = EntryFacets::default();
-        let (out, _) = EntryFacets::settle(&captured, &blank, T1, T1).expect("settle");
+        let out = EntryFacets::settle(&captured, &blank, T1, T1).expect("settle");
         assert_eq!(out, captured);
-        let (out, w) = EntryFacets::settle(&blank, &captured, T1, T1).expect("settle");
-        assert_eq!((out, w), (captured, Winner::Peer));
+        let out = EntryFacets::settle(&blank, &captured, T1, T1).expect("settle");
+        assert_eq!(out, captured);
     }
 
     /// Two different captured bundles at the same second: both replicas
@@ -927,8 +927,8 @@ mod tests {
     #[test]
     fn a_tie_between_captured_bundles_is_the_same_on_both_sides() {
         let (a, b) = (coloured("#111111"), coloured("#222222"));
-        let (from_a, _) = EntryFacets::settle(&a, &b, T1, T1).expect("settle");
-        let (from_b, _) = EntryFacets::settle(&b, &a, T1, T1).expect("settle");
+        let from_a = EntryFacets::settle(&a, &b, T1, T1).expect("settle");
+        let from_b = EntryFacets::settle(&b, &a, T1, T1).expect("settle");
         assert_eq!(from_a, from_b);
     }
 
@@ -945,7 +945,7 @@ mod tests {
             ..EntryFacets::default()
         };
         for (l, p) in [(&local, &peer), (&peer, &local)] {
-            let (out, _) = EntryFacets::settle(l, p, T1, T1).expect("settle");
+            let out = EntryFacets::settle(l, p, T1, T1).expect("settle");
             assert_eq!(out.usage_count, 10);
         }
     }
@@ -962,9 +962,9 @@ mod tests {
             tag_order: vec!["a".into(), "b".into()],
             ..EntryFacets::default()
         };
-        let (out, _) = EntryFacets::settle(&local, &peer, T1, T1).expect("settle");
+        let out = EntryFacets::settle(&local, &peer, T1, T1).expect("settle");
         assert_eq!(out.tag_order, local.tag_order);
-        let (out, _) = EntryFacets::settle(&local, &peer, T1, T2).expect("settle");
+        let out = EntryFacets::settle(&local, &peer, T1, T2).expect("settle");
         assert_eq!(out.tag_order, peer.tag_order);
     }
 
