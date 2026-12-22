@@ -88,6 +88,7 @@ pub async fn rekey_by(
             &member.device.enrolment,
             ticket.as_bytes(),
             &NEW_KEYFILE_KEY,
+            &[],
         )
         .expect("sealed");
         sealer

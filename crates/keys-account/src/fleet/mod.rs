@@ -36,6 +36,7 @@ pub mod lost_or_stolen;
 pub mod people;
 pub mod read;
 pub mod record;
+pub mod rekey;
 pub mod removal;
 pub mod replacement;
 pub mod secrets;
@@ -66,9 +67,11 @@ pub use read::{
     read_fleet,
 };
 pub use record::{
-    DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, MovedFrom, RecordError,
-    RekeyProof, Setting, Tombstone, VaultEpoch, VaultId, VaultLook,
+    DeviceId, DeviceInfo, DeviceName, FleetRecord, HeadHash, Holding, LeftDocument,
+    MAX_MOVE_PROOFS, MovedFrom, RecordError, RekeyProof, Setting, Tombstone, VaultEpoch, VaultId,
+    VaultLook,
 };
+pub use rekey::{VaultRekeyRefused, plan_vault_rekey};
 pub use removal::{
     CarriedOver, HeldVault, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
     RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,

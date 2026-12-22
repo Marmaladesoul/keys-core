@@ -36,62 +36,7 @@
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
 
-A="$WORK/device-a"
-B="$WORK/device-b"
-C="$WORK/device-c"
-ROOM_B="$WORK/room-b"
-ROOM_C="$WORK/room-c"
-mkdir -m 700 "$ROOM_B" "$ROOM_C"
-VA="$WORK/a.kdbx"
-VB="$WORK/b.kdbx"
-VC="$WORK/c.kdbx"
-KEYFILE="$WORK/vault.keyfile"
-"$KEYHOLE" create "$VA" $(keyfile) >/dev/null
-"$KEYHOLE" create-entry "$VA" "Made before sync" $(keyfile) >/dev/null
-cp "$VA" "$VB"
-cp "$VA" "$VC"
-# Each device keeps its own copy of the keyfile, as a client keeps it.
-for who in a b c; do
-    cp "$KEYFILE" "$WORK/$who.keyfile"
-done
-cp "$KEYFILE" "$WORK/old.keyfile"
-
-# as <name>: what `serve` and keyhole's verbs take as that device's
-# keyfile.
-as() { KEYFILE="$WORK/$1.keyfile"; }
-
-# ── the account: A adds B, then C, all syncing the vault ─────────────────────
-as a; serve a "$A" "$VA" --new-account Device-A --add-device "$ROOM_B" --create "$WORK/ticket"
-as b; serve b "$B" "$VB" --join-account "$ROOM_B" --name Device-B --join "$WORK/ticket"
-await a "^serve: account paired$"
-await b "^serve: account paired$"
-await a "^serve: roster 2$"
-await b "^serve: roster 2$"
-stop a
-stop b
-as a; serve a "$A" "$VA" --add-device "$ROOM_C"
-as b; serve b "$B" "$VB"
-as c; serve c "$C" "$VC" --join-account "$ROOM_C" --name Device-C --join "$WORK/ticket"
-await c "^serve: account paired$"
-for who in a b c; do
-    await "$who" "^account: open devices=3 roster=3 problems=\[\]$"
-done
-await c "$SETTLED"
-stop a
-echo "ok: three devices in the account, all syncing the vault"
-
-# ── A indexes the vault; B and C take their part ────────────────────────────
-as a; serve a "$A" "$VA" --index-vault
-await a "^serve: vault indexed$"
-await b "^serve: took part$"
-await c "^serve: took part$"
-for who in a b c; do
-    await "$who" "^fleet: indexed epoch=1 ready=3 released=0$"
-done
-stop a
-stop b
-stop c
-echo "ok: the vault is indexed with three members"
+three_members
 
 # ── UNPROVEN=1: C moves the vault with the account identity key alone ───────
 rekeyed_epoch=2
@@ -164,14 +109,7 @@ cmp -s "$WORK/a.keyfile" "$WORK/b.keyfile" \
 echo "ok: A moved the account without C, and A and B took up the re-keyed vault"
 
 # ── fresh: the files open with the new keyfile only ─────────────────────────
-for who in a b; do
-    vault="$WORK/$who.kdbx"
-    as "$who"; on_disk "$vault" "Made before sync"
-    rm -rf "$vault.mirror"
-    if "$KEYHOLE" list "$vault" --keyfile "$WORK/old.keyfile" >/dev/null 2>&1; then
-        echo "FAIL: $who's vault still opens with the old keyfile"; exit 1
-    fi
-done
+for who in a b; do opens_only_with_its_keyfile "$who"; done
 echo "ok: both vault files open with the new keyfile, not the old"
 
 # ── fresh: an edit on B reaches A; C, on the old document, gets none of it ──

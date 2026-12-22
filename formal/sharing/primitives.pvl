@@ -1,0 +1,134 @@
+(* Symbolic primitives for the sharing models.
+
+   Perfect cryptography, no lengths: X-Wing as an abstract KEM, the account
+   keys' signatures as perfect ones, AES-256-GCM as a perfect AEAD, HPKE's
+   base-mode key schedule as one perfect KDF over everything RFC 9180 feeds
+   it, and SHA-256 as a perfect hash. See ../README.md for what that leaves
+   out. *)
+
+(* ─── signatures ──────────────────────────────────────────────────────── *)
+
+type sigkey.
+type spkey.
+fun spk(sigkey): spkey.
+fun sign(sigkey, bitstring): bitstring.
+reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
+
+(* ─── X-Wing ──────────────────────────────────────────────────────────── *)
+
+(* `kempub(k)` is the encapsulation key; an encapsulation to it with fresh
+   coins gives a ciphertext and a shared secret, and decapsulating that
+   ciphertext with `k` gives the secret back. Any other ciphertext gives
+   nothing here: ML-KEM's implicit rejection would give a secret no one
+   else can compute, under which the envelope's AEAD fails just the same.
+   Nothing here breaks it: X-Wing holds while either of its halves does,
+   and no world of this suite gives the attacker ML-KEM. *)
+type kemsk.
+type kempk.
+type kcoins.
+type kss.
+fun kempub(kemsk): kempk.
+fun encapsCt(kempk, kcoins): bitstring.
+fun encapsSs(kempk, kcoins): kss.
+reduc forall k: kemsk, r: kcoins; decaps(k, encapsCt(kempub(k), r)) = encapsSs(kempub(k), r).
+
+(* ─── HPKE base mode: one KDF over the key schedule's inputs, the AEAD ── *)
+
+type aeadkey.
+(* key = KDF(shared secret, enc, pkR, info). No sender key: base mode. *)
+fun kdf(kss, bitstring, kempk, bitstring): aeadkey.
+fun aenc(aeadkey, bitstring, bitstring): bitstring.
+reduc forall k: aeadkey, a: bitstring, m: bitstring; adec(k, a, aenc(k, a, m)) = m.
+
+(* The envelope's leading suite byte (HPKE base, X-Wing, HKDF-SHA256,
+   AES-256-GCM), bound into the associated data. *)
+const suite2: bitstring.
+
+(* An envelope: the encapsulation, then the ciphertext. Anyone who knows
+   the recipient's key can make one. *)
+letfun hpkeSeal(recipient: kempk, info: bitstring, aad: bitstring, m: bitstring) =
+  new coins: kcoins;
+  let enc = encapsCt(recipient, coins) in
+  (enc, aenc(kdf(encapsSs(recipient, coins), enc, recipient, info), (suite2, aad), m)).
+
+letfun hpkeOpen(k: kemsk, info: bitstring, aad: bitstring, enc: bitstring, ct: bitstring) =
+  adec(kdf(decaps(k, enc), enc, kempub(k), info), (suite2, aad), ct).
+
+(* The HPKE infos: a share's secrets, and a replaced friendship document's
+   key and ticket. *)
+const infoShare: bitstring.
+const infoFriendship: bitstring.
+
+(* ─── documents and write tickets ─────────────────────────────────────── *)
+
+(* A document's id is the one-way public half of its namespace secret, and a
+   write ticket is that secret. The peers a ticket also names are left out:
+   nothing binds them, and whoever signs a delivery chooses them. *)
+fun docOf(bitstring): bitstring.
+fun writeTicket(bitstring): bitstring [data].
+
+fun hash(bitstring): bitstring.
+
+(* ─── what the accounts sign ──────────────────────────────────────────── *)
+
+(* Each is a statement of its own label, so none reads as another. All name
+   the friendship by its random id, never by its document, so they stand
+   when the document is replaced.
+
+   An offer: friendship, owner, recipient, share, vault, and the name and
+   look it is shown with. *)
+fun offerOf(bitstring, spkey, spkey, bitstring, bitstring, bitstring): bitstring [data].
+(* An acceptance: friendship, recipient, owner, share, the offer's hash. *)
+fun acceptOf(bitstring, spkey, spkey, bitstring, bitstring): bitstring [data].
+(* The owner's own record of a share, in its fleet document: friendship,
+   share, recipient, vault, the offer's hash, and whether it is live. *)
+fun shareRecord(bitstring, bitstring, spkey, bitstring, bitstring, bitstring): bitstring [data].
+const granted: bitstring.
+const ended: bitstring.
+(* A delivery's header: friendship, owner, recipient, share, vault, the
+   offer's hash, the vault's epoch and its document. It is the envelope's
+   associated data too. Then the delivery: the header and the envelope. *)
+fun deliveryHeader(bitstring, spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
+fun keyDelivery(bitstring, bitstring, bitstring): bitstring [data].
+(* What the envelope holds: the write ticket, the keyfile key and the
+   password. *)
+fun shareSecrets(bitstring, bitstring, bitstring): bitstring [data].
+(* A recipient's request that a vault be re-keyed: friendship, recipient,
+   owner, share, the epoch to move past. *)
+fun rekeyRequest(bitstring, spkey, spkey, bitstring, bitstring): bitstring [data].
+
+(* An enrolment's fields: the device's id (its signing key) and relay key.
+   The device signs them, and the account signs them with the device's
+   signature. An account's list of its devices for one friendship, here one
+   device long: friendship, account, device. *)
+fun enrolment(spkey, kempk): bitstring [data].
+fun deviceList(bitstring, spkey, spkey): bitstring [data].
+
+(* A replaced friendship document: friendship, the account replacing it, the
+   other account, the document it leaves, the friendship's new epoch, and
+   the envelope. The associated data is the same fields before the
+   envelope. *)
+fun friendSuccessor(bitstring, spkey, spkey, bitstring, bitstring, bitstring, bitstring): bitstring [data].
+fun friendBound(bitstring, spkey, spkey, bitstring, bitstring): bitstring [data].
+fun keyAndTicket(bitstring, bitstring): bitstring [data].
+
+(* A changed identity: the identity it replaces, the generation it raises
+   the account to, the new identity key and the new encryption key. *)
+fun identityChange(spkey, bitstring, spkey, kempk): bitstring [data].
+
+const nothingBound: bitstring.
+
+(* ─── the classical break ─────────────────────────────────────────────── *)
+
+(* `classicalBreak` stands for discrete logarithms in the curve groups
+   becoming computable. A world says whether the attacker holds it, and
+   from when, by publishing it or not. What it gives here: a document's
+   namespace secret from the document's id. X-Wing's X25519 half falls too,
+   which gives nothing while ML-KEM holds.
+
+   It leaves out the accounts' and devices' signing keys, which fall to the
+   same break until signatures are composite: these worlds ask what sealing
+   gives, with signatures taken to hold.
+   ../vault-secrets/broken-signatures.pv shows what falls without them. *)
+const classicalBreak: bitstring [private].
+reduc forall cap: bitstring; nsBreak(classicalBreak, docOf(cap)) = cap.

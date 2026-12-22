@@ -3,8 +3,8 @@
 
 use keys_account::fleet::{FleetVault, VaultId as FleetVaultId};
 use keys_sync::{
-    DocId, IndexOutcome, IndexVault, IndexVaultError, IndexedVault, RemoveDeviceError, TakePart,
-    TakenPart, VaultId, VaultSyncWanted, VerbError,
+    DocId, IndexOutcome, IndexVault, IndexVaultError, IndexedVault, RekeyVaultError,
+    RemoveDeviceError, TakePart, TakenPart, VaultId, VaultSyncWanted, VerbError,
 };
 
 use super::{Pair, Peer, SETTLE, WAIT_LIMIT, wanted};
@@ -82,6 +82,12 @@ where
             }
             answer => return answer,
         }
+    }
+}
+
+impl Unread for RekeyVaultError {
+    fn unread(&self) -> bool {
+        *self == Self::Verb(VerbError::FleetUnread)
     }
 }
 

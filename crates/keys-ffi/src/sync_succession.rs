@@ -87,6 +87,17 @@ pub struct SyncRekeyedVault {
     pub members: Vec<Vec<u8>>,
 }
 
+/// Device ids as a client gives them, each 32 bytes.
+pub(crate) fn device_ids(ids: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, SyncVerbError> {
+    ids.iter()
+        .map(|id| {
+            key32(id).map_err(|_| SyncVerbError::InvalidId {
+                kind: SyncIdKind::Device,
+            })
+        })
+        .collect()
+}
+
 impl SyncRekeyedVault {
     /// As the sync service's removal takes it: the keyfile read to its key,
     /// the file wiped once read.
@@ -96,15 +107,7 @@ impl SyncRekeyedVault {
             kind: SyncIdKind::Vault,
         })?;
         let keyfile_key = keyfile_key(&keyfile).map_err(|_| SyncVerbError::KeyfileUnreadable)?;
-        let members = self
-            .members
-            .iter()
-            .map(|member| {
-                key32(member).map_err(|_| SyncVerbError::InvalidId {
-                    kind: SyncIdKind::Device,
-                })
-            })
-            .collect::<Result<_, _>>()?;
+        let members = device_ids(&self.members)?;
         Ok(ks::RekeyedVaultInput {
             vault_id,
             keyfile_key,

@@ -1,0 +1,20 @@
+(* Sanity: a friend does follow a replacement, the attacker does learn the
+   key of one made for a friend of its own, a device is seen and a request is
+   heeded. Every query must be false.
+
+   The last is what is left open: an account of the attacker's can list an
+   honest account's device as its own, since a device's signature on its
+   enrolment names no account. *)
+
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  event(FriendFollowed(b, a, f, left, n, cap, key)) && event(FriendReplaced(a, b, f, left, n, cap, key)) ==> false.
+query a: spkey, b: spkey, f: bitstring, left: bitstring, n: bitstring, cap: bitstring, key: bitstring;
+  attacker(key) phase 1 && event(FriendReplaced(a, b, f, left, n, cap, key)) ==> event(LeakedLater(b)).
+query a: spkey, b: spkey, f: bitstring, d: spkey, relay: kempk;
+  event(SawDevice(b, a, f, d, relay)) && event(Enrolled(a, d, relay)) ==> false.
+query o: spkey, r: spkey, f: bitstring, s: bitstring, e: bitstring;
+  event(RekeyHeeded(o, r, f, s, e)) && event(RekeyAsked(r, o, f, s, e)) ==> false.
+query a: spkey, a1: spkey, b: spkey, f: bitstring, d: spkey, relay: kempk;
+  event(SawDevice(b, a, f, d, relay)) && event(Enrolled(a1, d, relay)) ==> a = a1.
+
+process ClassicalIntact | FriendWorld

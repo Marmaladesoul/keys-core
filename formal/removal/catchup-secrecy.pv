@@ -1,0 +1,9 @@
+(* What a device sealed the move keys learns from them. One that was a member
+   only at the vault's third document, then left out and captured, holds the
+   move keys of the first two: it learns neither document's keyfile key, so
+   it opens no copy of the vault from before it was a member. *)
+
+query attacker(oldKeyfile) phase 1;
+  attacker(secondKeyfile) phase 1.
+
+process ClassicalIntact | CatchUpWorld | LeftOutLaterCaptured

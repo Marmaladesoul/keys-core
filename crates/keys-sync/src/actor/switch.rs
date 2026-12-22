@@ -30,11 +30,11 @@ impl<B: TransportBinder> Actor<B> {
     /// [`crate::SyncService::switch_on`]. First the vault's keyfile key,
     /// from the key provider, and its document's ticket, from the node.
     pub(super) fn switch_on(&mut self, request: SwitchOn, reply: SwitchReply) {
-        let asked = self.switch_asked(&request.vault);
+        let asked = self.kept_vault_asked(&request.vault);
         let (transport, doc) = match asked {
             Ok(asked) => asked,
             Err(e) => {
-                let _ = reply.send(Err(e));
+                let _ = reply.send(Err(e.into()));
                 return;
             }
         };
@@ -86,7 +86,7 @@ impl<B: TransportBinder> Actor<B> {
         reply: SwitchReply,
     ) {
         let planned = (|| {
-            let (transport, now_on) = self.switch_asked(&request.vault)?;
+            let (transport, now_on) = self.kept_vault_asked(&request.vault)?;
             // The vault moved meanwhile.
             if now_on != doc {
                 return Err(VerbError::Superseded.into());
@@ -218,16 +218,16 @@ impl<B: TransportBinder> Actor<B> {
     /// The node and the vault's document, if this device can write the
     /// fleet document now, the list syncs `vault` on a document the core
     /// holds it on and no release of it is waiting to be heard.
-    fn switch_asked(
+    pub(super) fn kept_vault_asked(
         &mut self,
         vault: &VaultId,
-    ) -> Result<(std::sync::Arc<B::Transport>, DocId), SwitchOnError> {
+    ) -> Result<(Arc<B::Transport>, DocId), VerbError> {
         let (transport, doc) = self.index_asked(vault)?;
         if self
             .wanted_fleet_vault(vault)
             .is_some_and(|fleet_vault| self.release_in_flight(&fleet_vault))
         {
-            return Err(VerbError::ReleaseInFlight.into());
+            return Err(VerbError::ReleaseInFlight);
         }
         Ok((transport, doc))
     }

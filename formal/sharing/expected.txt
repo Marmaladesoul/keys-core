@@ -1,0 +1,90 @@
+# What every query of every run must print, for run.sh.
+#
+# One line per ProVerif run: a model (sharing/<model>.pv), the transport
+# library and the binding library it is loaded with, extra options, then the
+# result expected of each query in file order: `true`, or `false` for a
+# query that is meant to fail (a sanity check or an attack witness). Nothing
+# here expects `unproved`.
+#
+# transport: `docs`, the friendship document and both fleet documents, which
+# the attacker reads and writes.
+#
+# binding: `current` is the design as it stands. Each other one drops one
+# check, and the runs under it say which claims rest on it.
+#
+# run.sh refuses a manifest that leaves out a model in sharing/ under the
+# docs transport with the `current` binding, repeats a run, or lists a run
+# with no expected results.
+
+# ─── sharing a vault ───
+secrecy                 docs current        - true true true
+authenticity            docs current        - true true true true true true true true
+witness                 docs current        - false false false false false false false false false
+
+# Harvest: the keyfile key and the password outlast the break; a write
+# ticket doesn't (the third), as a vault document's id is public.
+harvest                 docs current        - true true false
+broken                  docs current        - true true true true true true true true true true
+
+# ─── the friendship document ───
+friendship-secrecy      docs current        - true true true
+friendship-authenticity docs current        - true true true true true
+friendship-witness      docs current        - false false false false false
+friendship-harvest      docs current        - true true true
+friendship-broken       docs current        - true true true true true true true true
+
+# ─── a changed identity ───
+identity                docs current        - true true true true true true true true true false false
+identity-broken         docs current        - true true true true true true true true true
+
+# ─── what each check is for ───
+#
+# Secrecy rests on none of the first six: an envelope opens for the account
+# it was sealed to, and an honest owner seals for nobody else.
+
+# No associated data: an account re-signs an honest owner's envelope as its
+# own (the sixth), or a friend's replacement document as its own (the
+# second of the friendship's).
+secrecy                 docs noaad          - true true true
+authenticity            docs noaad          - true true true true true false true true
+friendship-secrecy      docs noaad          - true true true
+friendship-authenticity docs noaad          - true false true true true
+
+# The share named, not the offer: with two offers under one share id, one
+# offer's record or acceptance has the other delivered, and a delivery for
+# one is taken for the other. Nor does the owner's signature say which offer
+# it is for (the eighth).
+secrecy                 docs nohash         - true true true
+authenticity            docs nohash         - false false true false true false false false
+
+# The recipient's signature on an acceptance not checked: delivered unasked.
+secrecy                 docs noaccept       - true true true
+authenticity            docs noaccept       - true false true true true true true true
+
+# The owner's own record not asked for: an ended share is delivered.
+secrecy                 docs norecord       - true true true
+authenticity            docs norecord       - false true true true true true true true
+
+# The owner's signature on a delivery not checked: a recipient takes secrets
+# somebody else chose, and with nothing delivered.
+secrecy                 docs nodeliverysig  - true true true
+authenticity            docs nodeliverysig  - true true true false true true false true
+
+# The other account's signature on a replacement not checked: a friend is
+# led into the attacker's document.
+friendship-secrecy      docs nosuccessor    - true true true
+friendship-authenticity docs nosuccessor    - false true true true true
+
+# A device's own signature on its enrolment not checked: whoever holds the
+# account's keys gives the device a relay key of their own.
+friendship-authenticity docs noself         - true true true true false
+
+# A changed identity taken on the old identity's word: the thief that holds
+# it changes the account to one of its own, leads the friend into a document
+# it chose, and reads what the friend seals to it.
+identity                docs oldidentity    - false true true true true true true false false false false
+
+# A changed identity taken without the new identity's signature: somebody
+# else the friend knows takes the account's new identity as theirs, with an
+# encryption key of their own, and reads what is sealed to it.
+identity                docs nopossession   - true false true true true false false true false false false

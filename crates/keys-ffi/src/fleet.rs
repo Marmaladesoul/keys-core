@@ -181,7 +181,7 @@ impl PairingAccountKeys {
             &key32(&doc_id)?,
             epoch,
             &keyfile_key,
-            None,
+            &[],
         ))
         .encode()?)
     }

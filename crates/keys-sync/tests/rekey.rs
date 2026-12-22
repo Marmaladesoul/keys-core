@@ -17,13 +17,13 @@ use common::{
 };
 use keys_account::fleet::{
     EpochBinding, FleetRecord, IndexRefused, RemovalRefused, SealSecretsError, Tombstone,
-    VaultId as FleetVaultId, VaultSecrets,
+    VaultId as FleetVaultId, VaultRekeyRefused, VaultSecrets,
 };
 use keys_sync::{
     AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexOutcome, IndexVault,
     IndexVaultError, IndexedVault, IngestOutcome, LostOrStolen, PublishStatus, RekeyRefused,
-    RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport,
-    Tunables, VaultId, VaultSyncWanted, VerbError,
+    RekeyVault, RekeyVaultError, RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError,
+    TakePart, Transport, Tunables, VaultId, VaultSyncWanted, VerbError,
 };
 use zeroize::Zeroizing;
 
@@ -881,6 +881,7 @@ async fn a_keyfile_key_the_epoch_doesnt_commit_to_isnt_sealed() {
             &p.db.enrolment,
             ticket.as_bytes(),
             &[0x3c; 32],
+            &[],
         ),
         Err(SealSecretsError::NotCommitted)
     );
@@ -1162,6 +1163,19 @@ async fn lost_or_stolen_rekeys_a_vault_the_runner_and_a_survivor_take_up() {
 /// proven from it, opens the new keyfile's key, takes the new document up
 /// and takes part in the vault there.
 async fn takes_up(peer: &Peer, v: &VaultId, fv: FleetVaultId, old_doc: DocId) {
+    let (_, minted) = takes_up_from(peer, v, fv, old_doc, KEYFILE_KEY).await;
+    assert_eq!(minted, NEW_KEYFILE_KEY);
+}
+
+/// As [`takes_up`], holding the keyfile key `held`. Answers the document and
+/// the keyfile key it takes up.
+async fn takes_up_from(
+    peer: &Peer,
+    v: &VaultId,
+    fv: FleetVaultId,
+    old_doc: DocId,
+    held: [u8; 32],
+) -> (DocId, [u8; 32]) {
     until("moved on", || {
         peer.status(v).publish == PublishStatus::MovedOn
     })
@@ -1169,13 +1183,9 @@ async fn takes_up(peer: &Peer, v: &VaultId, fv: FleetVaultId, old_doc: DocId) {
     assert!(
         indexed(peer, fv)
             .expect("indexed")
-            .move_proven_from(&old_doc.0, &KEYFILE_KEY)
+            .move_proven_from(&old_doc.0, &held)
     );
-    let opened = once_read(|| peer.service.rekeyed_keyfile(rekeyed(peer, v)))
-        .await
-        .expect("opened");
-    assert_eq!(*opened, NEW_KEYFILE_KEY);
-    *peer.keys.keyfile_key.lock().expect("lock") = Some(NEW_KEYFILE_KEY);
+    let minted = opens_rekeyed(peer, v).await;
     let new_doc = once_read(|| peer.service.take_up_rekey(rekeyed(peer, v)))
         .await
         .expect("taken up");
@@ -1192,6 +1202,130 @@ async fn takes_up(peer: &Peer, v: &VaultId, fv: FleetVaultId, old_doc: DocId) {
         vault: v.clone(),
         fleet_vault: fv,
     }));
+    (new_doc, minted)
+}
+
+/// `peer` opens the re-keyed vault's new keyfile key and changes its copy to
+/// it. Answers the key.
+async fn opens_rekeyed(peer: &Peer, v: &VaultId) -> [u8; 32] {
+    let opened = once_read(|| peer.service.rekeyed_keyfile(rekeyed(peer, v)))
+        .await
+        .expect("opened");
+    *peer.keys.keyfile_key.lock().expect("lock") = Some(*opened);
+    *opened
+}
+
+/// `by` re-keys `v` for `members`.
+async fn rekeys(
+    p: &Pair,
+    by: &Peer,
+    v: &VaultId,
+    members: &[&Peer],
+) -> Result<(), RekeyVaultError> {
+    let members: Vec<_> = members.iter().map(|peer| peer.device.id().0).collect();
+    once_read(|| {
+        by.service.rekey_vault(RekeyVault {
+            vault: v.clone(),
+            account: p.account.keys(),
+            vault_key: by.device.vault_key(),
+            members: members.clone(),
+        })
+    })
+    .await
+}
+
+/// One vault re-keyed on its own, with no device removed: each member takes
+/// it up as from a removal, the device that re-keyed included, and nobody
+/// leaves the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_rekeyed_on_its_own_is_taken_up_by_its_members() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
+    assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
+    let mut taken = Vec::new();
+    for peer in [&p.a, &p.b] {
+        taken.push(takes_up_from(peer, &v, fv, old_doc, KEYFILE_KEY).await);
+        devices_seen(peer, 2).await;
+    }
+    assert_eq!(taken[0], taken[1]);
+    assert_ne!(taken[0].1, KEYFILE_KEY);
+}
+
+/// A re-key that leaves a device out seals it nothing: it sees the vault
+/// moved on and is refused the new keyfile, though it is still a device of
+/// the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_a_rekey_on_its_own_leaves_out_gets_nothing_new() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
+    assert_eq!(rekeys(&p, &p.a, &v, &[&p.a]).await, Ok(()));
+    takes_up_from(&p.a, &v, fv, old_doc, KEYFILE_KEY).await;
+    until("b to see the vault moved on", || {
+        p.b.status(&v).publish == PublishStatus::MovedOn
+    })
+    .await;
+    assert_eq!(
+        once_read(|| p.b.service.rekeyed_keyfile(rekeyed(&p.b, &v))).await,
+        Err(VerbError::Rekey(RekeyRefused::NotSealedHere))
+    );
+    devices_seen(&p.b, 2).await;
+}
+
+/// A member away while the vault is re-keyed twice takes the second up from
+/// the document it never left; and so does one that had changed its copy to
+/// the first re-key's keyfile and not joined that re-key's document yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_missed_a_rekey_takes_up_the_next() {
+    for changed_already in [false, true] {
+        let net = FakeNet::default();
+        let p = pair(&net, tunables()).await;
+        let v = vault("v");
+        let (old_doc, fv) = indexed_on_both(&p, &v).await;
+        let mut held = KEYFILE_KEY;
+        if !changed_already {
+            p.b.faults().offline.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
+        if changed_already {
+            until("b to read its seal", || sealed_to(&p.b, fv, 1)).await;
+            held = opens_rekeyed(&p.b, &v).await;
+            p.b.faults().offline.store(true, Ordering::SeqCst);
+        }
+        let (middle, middle_key) = takes_up_from(&p.a, &v, fv, old_doc, KEYFILE_KEY).await;
+        assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
+        let latest = takes_up_from(&p.a, &v, fv, middle, middle_key).await;
+        assert_ne!(latest.1, middle_key);
+
+        p.b.faults().offline.store(false, Ordering::SeqCst);
+        until("b to read the second re-key", || {
+            indexed(&p.b, fv).is_some_and(|vault| vault.doc_id == latest.0.0)
+        })
+        .await;
+        assert_eq!(takes_up_from(&p.b, &v, fv, old_doc, held).await, latest);
+    }
+}
+
+/// A re-key refused by its plan leaves nothing behind: the document made
+/// for it goes, and the vault stays where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_rekey_of_one_vault_lets_go_of_the_document_it_made() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fv) = indexed_on_both(&p, &v).await;
+    let a_node = Transport::node_id(&*p.a.service.node().await.expect("node"));
+    assert_eq!(
+        rekeys(&p, &p.a, &v, &[&p.b]).await,
+        Err(VaultRekeyRefused::LeavesItselfOut.into())
+    );
+    let made = made_doc(net.docs_made());
+    assert!(net.drops_started().contains(&(a_node, made)));
+    assert!(!net.in_store(a_node, made));
+    assert_eq!(indexed(&p.a, fv).expect("indexed").doc_id, old_doc.0);
 }
 
 /// Taking part while a round is asking the key provider for the same vault

@@ -1,0 +1,15 @@
+(* Sanity, and what each rule is for. Each member does take the third
+   document up, from the first with either keyfile key, and one past both
+   takes a later move up. Then, once a device left out is the attacker's: it
+   moves a member still on the first document where it likes; and it would
+   move one that had left that document too, if a member followed a proof
+   from a document it has left. Every query must be false. *)
+
+query d: bitstring, e: bitstring, k: bitstring;
+  event(CaughtUp(docOf(thirdCap), e, k)) ==> false;
+  event(CaughtUpPartWay(docOf(thirdCap), e, k)) ==> false;
+  event(TookUpPast(d, e, k)) ==> false;
+  event(CaughtUpLate(d)) ==> event(HolderMoved(d, e, k));
+  event(FollowedFromLeft(d)) ==> event(HolderMoved(d, e, k)).
+
+process ClassicalIntact | CatchUpWorld | LeftOutCaptured

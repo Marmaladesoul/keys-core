@@ -1,8 +1,14 @@
-//! Taking up a re-key across the FFI ([`keys_sync::rekey`]).
+//! Re-keying one vault, and taking a re-key up, across the FFI
+//! ([`keys_sync::rekey`]).
 //!
-//! When the account moves a vault this device syncs to a new document under
-//! a new keyfile (a removal that re-keys it, to leave the removed device
-//! out), the vault's status says [`crate::SyncPublishStatus::MovedOn`]:
+//! **Re-keying one vault** ([`SyncService::rekey_vault`]) moves it to a new
+//! document under a new keyfile for the devices the user chooses, with no
+//! device removed from the account: a device left out keeps the copy it has
+//! and gets nothing newer. The password stays as it is.
+//!
+//! **Taking a re-key up.** When the account moves a vault this device syncs
+//! to a new document under a new keyfile (this, or a removal that re-keys
+//! it, to leave the removed device out), the vault's status says [`crate::SyncPublishStatus::MovedOn`]:
 //! nothing more is published to the old document. (Until the account is
 //! first read at each launch, and while it moves to a new fleet document,
 //! a vault the list names an id for says
@@ -35,11 +41,66 @@
 
 use std::sync::Arc;
 
+use keys_account::fleet::VaultRekeyRefused;
 use keys_sync as ks;
 use zeroize::Zeroizing;
 
 use crate::account::DeviceVaultKey;
+use crate::pairing::PairingAccountKeys;
 use crate::sync_service::{SyncService, SyncVerbError, vault_id};
+use crate::sync_succession::device_ids;
+
+/// Why a vault can't be re-keyed as asked ([`SyncService::rekey_vault`]);
+/// nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncRekeyVaultRefused {
+    /// The account keys given aren't the ones that enrolled this device.
+    NotTheAccount,
+    /// This device isn't a current device of the account.
+    NotCurrent,
+    /// The account doesn't index the vault, by the id the list names it by,
+    /// on the document this device syncs it on: index it, or take its
+    /// re-key up, first. Asked again after a failure, it means the vault was
+    /// re-keyed after all.
+    NotIndexedHere,
+    /// The keyfile the vault opens with here isn't the one the account
+    /// committed to for it, or it opens without one.
+    KeyfileDiffers,
+    /// This device isn't among the members chosen.
+    LeavesItselfOut,
+    /// A member chosen (`device_id`) isn't a current device of the account.
+    MemberNotCurrent { device_id: Vec<u8> },
+    /// The vault's epoch is already the highest there is, which only a
+    /// holder of the account identity key can bring about: write the vault
+    /// off and index it again.
+    EpochExhausted,
+}
+
+impl From<ks::RekeyVaultError> for SyncVerbError {
+    fn from(error: ks::RekeyVaultError) -> Self {
+        use SyncRekeyVaultRefused as R;
+        use VaultRekeyRefused as V;
+        let refused = match error {
+            ks::RekeyVaultError::Verb(error) => return error.into(),
+            ks::RekeyVaultError::Refused(refused) => refused,
+        };
+        let reason = match refused {
+            V::NotTheAccount => R::NotTheAccount,
+            V::NotCurrent => R::NotCurrent,
+            V::NotIndexedHere => R::NotIndexedHere,
+            V::KeyfileDiffers => R::KeyfileDiffers,
+            V::LeavesItselfOut => R::LeavesItselfOut,
+            V::MemberNotCurrent(device_id) => R::MemberNotCurrent {
+                device_id: device_id.to_vec(),
+            },
+            V::EpochExhausted => R::EpochExhausted,
+            // The service makes the document, its ticket and the keyfile key,
+            // so any of these is a seal that can't be made.
+            V::NotANewDocument | V::SameKeyfile | V::Seal(_) => return Self::Unsealable,
+        };
+        Self::RekeyVaultRefused { reason }
+    }
+}
 
 /// Why a re-key can't be taken up.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -55,9 +116,12 @@ pub enum SyncRekeyRefused {
     NotSealedHere,
     /// The account's move of the vault isn't proven from the document this
     /// device syncs it on, under the keyfile key the vault opens with here,
-    /// as the device that re-keys always proves it: the re-key isn't taken, and the vault stays moved on. A device
-    /// that skipped an earlier re-key of the vault is refused this way too;
-    /// the user pairs the vault there again.
+    /// as the device that re-keys always proves it: the re-key isn't taken,
+    /// and the vault stays moved on. A device that missed a few re-keys
+    /// takes the latest up all the same; one that missed more than the
+    /// account keeps proofs of, or one before a removal re-keyed the vault,
+    /// or that took up the other of two re-keys made at once, is refused
+    /// this way too, and the user gives it the vault again.
     MoveUnproven,
     /// The key store doesn't give the new keyfile for the vault yet: change
     /// the vault to the keyfile [`SyncService::rekeyed_keyfile`] gives, and
@@ -80,6 +144,42 @@ impl From<ks::RekeyRefused> for SyncVerbError {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl SyncService {
+    /// Re-keys the vault `vault_id` on its own: moves it to a new document
+    /// under a new keyfile, both made here, for `members`, the current
+    /// devices the user chose by device id, this one among them. Name them as this
+    /// client knows them from outside the fleet: the rule, "Whom to seal
+    /// to", is in KNOWN-SECURITY-LIMITATIONS.md §5. `account` is the
+    /// account's keys (a user-present act) and `my_key` this device's vault
+    /// key. Every member, this device included, then takes the re-key up as
+    /// below, once the vault's status says it moved on, and gets the new
+    /// keyfile there; one that doesn't sync the vault yet finds it switched
+    /// on for it.
+    ///
+    /// After a failure, or the app stopping part-way, ask again if the vault
+    /// hasn't moved on, for the same members or others. Until then a member
+    /// that hadn't taken the vault's last re-key up may be refused it
+    /// ([`SyncRekeyRefused::NotSealedHere`]).
+    ///
+    /// # Errors
+    /// [`SyncVerbError::RekeyVaultRefused`] with the reason (nothing
+    /// written); [`SyncVerbError::InvalidId`] for a member that isn't a device id;
+    /// else as for [`Self::switch_on`].
+    pub async fn rekey_vault(
+        &self,
+        vault_id: String,
+        account: Arc<PairingAccountKeys>,
+        members: Vec<Vec<u8>>,
+        my_key: Arc<DeviceVaultKey>,
+    ) -> Result<(), SyncVerbError> {
+        let request = ks::RekeyVault {
+            vault: self::vault_id(vault_id)?,
+            account: Arc::clone(&account.inner),
+            vault_key: my_key.shared(),
+            members: device_ids(&members)?,
+        };
+        Ok(self.inner.rekey_vault(request).await?)
+    }
+
     /// The new keyfile a re-key of the vault `vault_id` sealed to this
     /// device, as a `KeePass` `.keyx` file's contents (every member's is the
     /// same). `my_key` is this device's vault key (the app is unlocked).
@@ -120,6 +220,12 @@ impl SyncService {
     /// returns in the list, as for [`Self::join`], then
     /// [`Self::take_part`]. Asked again once the vault has switched, it is
     /// refused [`SyncRekeyRefused::NotMovedOn`].
+    ///
+    /// A join that fails ([`SyncVerbError::Transport`]) leaves the vault
+    /// where it was. Start again from [`Self::rekeyed_keyfile`], not only
+    /// when the vault's status changes: this device may have read of an
+    /// older re-key, whose document the other members have left, and a newer
+    /// one is the same [`crate::SyncPublishStatus::MovedOn`].
     ///
     /// # Errors
     /// [`SyncVerbError::RekeyRefused`] with the reason

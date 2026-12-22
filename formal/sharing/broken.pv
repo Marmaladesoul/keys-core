@@ -1,0 +1,42 @@
+(* The classical break from the start, with signatures taken to hold:
+   authenticity.pv's eight queries, then secrecy.pv's for the keyfile key and
+   the password. All hold: a write ticket is the attacker's from the
+   document's id, and neither who may cause a delivery nor what a recipient
+   takes rests on one. (harvest.pv shows the ticket fall.) *)
+
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring;
+  event(Delivered(o, r, f, s, v, h, e)) ==> event(Recorded(o, r, f, s, v, h, granted)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, w: bitstring;
+  event(Delivered(o, r, f, s, v, h, e)) ==> event(Accepted(r, o, f, s, w, h)) || event(Compromised(r)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, x: bitstring;
+  event(Accepted(r, o, f, s, v, h)) ==> event(Recorded(o, r, f, s, v, h, x)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) ==> event(Sealed(o, r, f, s, v, h, e, cap, k, p)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) ==> event(Accepted(r, o, f, s, v, h)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring,
+      o1: spkey, v1: bitstring, e1: bitstring, cap1: bitstring, p1: bitstring,
+      x: spkey, fx: bitstring, sx: bitstring, hx: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) && event(EpochSecrets(o1, v1, e1, cap1, k, p1)) ==>
+    event(Sealed(o, r, f, s, v, h, e, cap, k, p))
+    || (event(Sealed(o1, x, fx, sx, v1, hx, e1, cap1, k, p1)) && event(Compromised(x))).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  event(Took(r, o, f, s, v, h, e, cap, k, p)) ==>
+    event(Delivered(o, r, f, s, v, h, e)) || event(ParkedSeen(o, r, f, s, v, h, e)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, x: bitstring;
+  event(Delivered(o, r, f, s, v, h, e)) ==> event(Recorded(o, r, f, s, v, h, x)) || event(Compromised(o)).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring;
+  attacker(k) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(Compromised(r)) && event(ParkedSeen(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(Delivered(o, r, f, s, v, h, e)))
+    || (event(Sealed(o, r, f, s, v, h, e, cap, k, p)) && event(LeakedLater(r)) && event(ParkedSeen(o, r, f, s, v, h, e))).
+query o: spkey, r: spkey, f: bitstring, s: bitstring, v: bitstring, h: bitstring, e: bitstring, cap: bitstring, k: bitstring, p: bitstring,
+      e2: bitstring, cap2: bitstring, k2: bitstring;
+  attacker(p) phase 1 && event(EpochSecrets(o, v, e, cap, k, p)) ==>
+    (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(Compromised(r)) && event(Delivered(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(Compromised(r)) && event(ParkedSeen(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(LeakedLater(r)) && event(Delivered(o, r, f, s, v, h, e2)))
+    || (event(Sealed(o, r, f, s, v, h, e2, cap2, k2, p)) && event(LeakedLater(r)) && event(ParkedSeen(o, r, f, s, v, h, e2))).
+
+process ClassicalBroken | ShareWorld

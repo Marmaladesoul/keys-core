@@ -175,3 +175,73 @@ on_disk() {
     grep -qF -- "$2" <<<"$listed" \
         || { echo "FAIL: '$2' isn't in $1 on disk:"; echo "$listed"; exit 1; }
 }
+
+# as <name>: what `serve` and keyhole's verbs take as that device's keyfile.
+as() { KEYFILE="$WORK/$1.keyfile"; }
+
+# three_members: an account of three devices, A, B and C, each syncing its
+# own copy of one throwaway keyfile vault, with its own copy of the keyfile
+# as a client keeps it; A has indexed the vault and B and C have taken their
+# part, so each is a member. Every run is stopped. Sets $A, $B, $C to the
+# device directories and $VA, $VB, $VC to their vaults; the keyfile the
+# vault began with stays at $WORK/old.keyfile.
+three_members() {
+    local who room_b="$WORK/room-b" room_c="$WORK/room-c"
+    A="$WORK/device-a"
+    B="$WORK/device-b"
+    C="$WORK/device-c"
+    VA="$WORK/a.kdbx"
+    VB="$WORK/b.kdbx"
+    VC="$WORK/c.kdbx"
+    mkdir -m 700 "$room_b" "$room_c"
+    KEYFILE="$WORK/old.keyfile"
+    "$KEYHOLE" create "$VA" $(keyfile) >/dev/null
+    "$KEYHOLE" create-entry "$VA" "Made before sync" $(keyfile) >/dev/null
+    cp "$VA" "$VB"
+    cp "$VA" "$VC"
+    for who in a b c; do
+        cp "$WORK/old.keyfile" "$WORK/$who.keyfile"
+    done
+
+    as a; serve a "$A" "$VA" --new-account Device-A --add-device "$room_b" --create "$WORK/ticket"
+    as b; serve b "$B" "$VB" --join-account "$room_b" --name Device-B --join "$WORK/ticket"
+    await a "^serve: account paired$"
+    await b "^serve: account paired$"
+    await a "^serve: roster 2$"
+    await b "^serve: roster 2$"
+    stop a
+    stop b
+    as a; serve a "$A" "$VA" --add-device "$room_c"
+    as b; serve b "$B" "$VB"
+    as c; serve c "$C" "$VC" --join-account "$room_c" --name Device-C --join "$WORK/ticket"
+    await c "^serve: account paired$"
+    for who in a b c; do
+        await "$who" "^account: open devices=3 roster=3 problems=\[\]$"
+    done
+    await c "$SETTLED"
+    stop a
+    echo "ok: three devices in the account, all syncing the vault"
+
+    as a; serve a "$A" "$VA" --index-vault
+    await a "^serve: vault indexed$"
+    await b "^serve: took part$"
+    await c "^serve: took part$"
+    for who in a b c; do
+        await "$who" "^fleet: indexed epoch=1 ready=3 released=0$"
+    done
+    stop a
+    stop b
+    stop c
+    echo "ok: the vault is indexed with three members"
+}
+
+# opens_only_with_its_keyfile <name>: the device's vault file opens with the
+# keyfile it keeps, and not with the one the vault began with.
+opens_only_with_its_keyfile() {
+    local vault="$WORK/$1.kdbx"
+    as "$1"; on_disk "$vault" "Made before sync"
+    rm -rf "$vault.mirror"
+    if "$KEYHOLE" list "$vault" --keyfile "$WORK/old.keyfile" >/dev/null 2>&1; then
+        echo "FAIL: $1's vault still opens with the old keyfile"; exit 1
+    fi
+}

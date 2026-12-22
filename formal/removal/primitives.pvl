@@ -60,6 +60,7 @@ const infoTicket: bitstring.
 const infoKeyfile: bitstring.
 const infoSuccessor: bitstring.
 const infoAccountKeys: bitstring.
+const infoMoveKeys: bitstring.
 
 (* ─── the fleet key, and a hash for the ratchet a weakening tries ─────── *)
 
@@ -70,11 +71,17 @@ fun hash(bitstring): bitstring.
 (* ─── the keyfile key's two MACs ──────────────────────────────────────── *)
 
 (* HMAC-SHA256(HKDF-SHA256(keyfile key, label), lv_cat(fields))
-   (keys-pairing vault_seal): a perfect MAC keyed by the keyfile key, under
-   a label for each use, so neither stands for the other. *)
-fun kfMac(bitstring, bitstring, bitstring): bitstring.
+   (keys-pairing vault_seal): a perfect MAC under a key derived from the
+   keyfile key for each use, so neither stands for the other. The one
+   derived for moves, the move key, is also carried on its own, so the two
+   steps are apart: it gives neither the keyfile key nor the other. *)
+fun labelled(bitstring, bitstring): bitstring.
+fun kfTag(bitstring, bitstring): bitstring.
 const labelCommit: bitstring.
 const labelMove: bitstring.
+letfun kfMac(k: bitstring, label: bitstring, fields: bitstring) =
+  kfTag(labelled(k, label), fields).
+letfun moveKey(k: bitstring) = labelled(k, labelMove).
 (* What the commitment covers: vault, epoch, document. *)
 fun commitFields(bitstring, bitstring, bitstring): bitstring [data].
 letfun commitment(k: bitstring, v: bitstring, e: bitstring, doc: bitstring) =
@@ -130,6 +137,10 @@ fun accountBound(bitstring, spkey, spkey, spkey): bitstring [data].
 (* A vault epoch that moved: vault, new document, epoch, the commitment to
    its keyfile key, the document it moved from and the move's proof. *)
 fun movedEpoch(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
+(* One that proves the move from the last two documents the vault left: as
+   above, with the second document and proof after the first. *)
+fun movedAgain(bitstring, bitstring, bitstring, bitstring,
+               bitstring, bitstring, bitstring, bitstring): bitstring [data].
 
 (* ─── a document's namespace secret, signing ──────────────────────────── *)
 

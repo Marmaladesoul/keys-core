@@ -49,6 +49,12 @@
 //! it at `--keyfile`, joins the new document with the core's
 //! `take_up_rekey` and keeps it in `sync.doc`, then takes its part again.
 //! A device the re-key left out is told so and keeps nothing new.
+//! `--rekey-vault` re-keys the vault on its own (the core's `rekey_vault`)
+//! for every device the fleet lists but those `--leave-out` names, and this
+//! device takes that up as any member does; with the vault locked it doesn't
+//! yet, as a client killed right after the re-key. `--unjoined` acts as a
+//! client killed after a re-key changed its copy to the new keyfile and
+//! before it joined the new document: the run ends there.
 //! `--switch-off <device dir>` writes a switch intent to the fleet document
 //! saying that device should no longer sync the vault, once this one has
 //! taken its part; each run prints the vault's intents as they change
@@ -216,6 +222,12 @@ pub struct Serve {
     pub remove_device: Option<RemoveDevice>,
     /// Run Lost or Stolen, once the fleet lists the devices to keep.
     pub lost_or_stolen: Option<sync_succession::LostOrStolenArgs>,
+    /// Re-key the indexed vault on its own, once the fleet lists the
+    /// devices to leave out.
+    pub rekey_vault: Option<sync_succession::RekeyVaultArgs>,
+    /// End the run once a re-key changed the vault to the new keyfile,
+    /// before joining the new document.
+    pub unjoined: bool,
     /// Devices whose content the node never fetches.
     pub never_fetch_from: Vec<PathBuf>,
     /// How long a move taken up serves the fleet document it left, in
@@ -349,6 +361,9 @@ pub async fn run(serve: Serve) -> Result<()> {
     if let Some(args) = &serve.lost_or_stolen {
         let rekeyed = moved_vault(device, args.rekey)?;
         sync_succession::lost_or_stolen(&service, device, args, rekeyed).await?;
+    }
+    if let Some(args) = &serve.rekey_vault {
+        sync_succession::rekey_vault(&service, device, VAULT_ID, args).await?;
     }
     let result = serve_until_stopped(&serve, &service, &keys).await;
     service.shutdown().await;
@@ -513,7 +528,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
             rekey_settled = false;
         } else if session.is_some() && !rekey_settled {
             match take_up_rekey(serve, service, keys, &mut session).await? {
-                RekeyStep::Unrecorded => break,
+                RekeyStep::CutShort => break,
                 step => rekey_settled = step == RekeyStep::Settled,
             }
             took_part = false;
@@ -933,9 +948,9 @@ enum RekeyStep {
     Settled,
     /// The core asks to be asked again.
     AskAgain,
-    /// Taken up and, with `--unrecorded`, its document kept nowhere: the
-    /// run ends.
-    Unrecorded,
+    /// Left part-way, as `--unrecorded` (taken up, its document kept
+    /// nowhere) or `--unjoined` asks: the run ends.
+    CutShort,
 }
 
 /// The id of the vault the account indexes, kept here, when a move acts
@@ -989,10 +1004,14 @@ async fn take_up_rekey(
         change_keyfile(serve, keys, open, keyfile).await?;
         println!("serve: vault changed to the re-key's keyfile");
     }
+    if serve.unjoined {
+        println!("serve: re-key not joined");
+        return Ok(RekeyStep::CutShort);
+    }
     match service.take_up_rekey(VAULT_ID.to_owned(), my_key).await {
         Ok(_) if serve.recording == Recording::Lose => {
             println!("serve: doc not recorded");
-            Ok(RekeyStep::Unrecorded)
+            Ok(RekeyStep::CutShort)
         }
         Ok(doc) => {
             write_whole(&serve.device.join(DOC_FILE), hex(&doc).as_bytes())?;
@@ -1009,6 +1028,14 @@ async fn take_up_rekey(
             | SyncVerbError::PairingInFlight
             | SyncVerbError::NodeUnavailable { .. },
         ) => Ok(RekeyStep::AskAgain),
+        // Nobody reached is on the new document. A device back after a time
+        // away may have read of an older re-key, whose document the others
+        // have left; asked again, the core gives the one its latest read
+        // shows.
+        Err(SyncVerbError::Transport { failure }) => {
+            println!("serve: the re-key's document not joined yet ({failure:?})");
+            Ok(RekeyStep::AskAgain)
+        }
         Err(error) => {
             println!("serve: taking up the re-key refused ({error:?})");
             Ok(RekeyStep::Settled)

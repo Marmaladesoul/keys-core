@@ -9,8 +9,8 @@ use keys_pairing::{AccountKeys, DeviceKeys, DeviceSyncKeys, RecoverySecret};
 
 use crate::backup::BackupKeyRecord;
 use crate::fleet::{
-    AccountReplacement, CodeAuthority, MovedFrom, RekeyProof, ReplacementSigner, VaultEpoch,
-    VaultId,
+    AccountReplacement, CodeAuthority, LeftDocument, MovedFrom, RekeyProof, ReplacementSigner,
+    VaultEpoch, VaultId,
 };
 use crate::statement::DOC_ID_BYTES;
 use crate::{DeviceEnrolment, EnrolmentRequest};
@@ -65,20 +65,28 @@ pub(crate) fn rekey_proof(
     new_epoch: u64,
     new_key: &[u8; KEYFILE_KEY_BYTES],
 ) -> RekeyProof {
-    let from = MovedFrom {
-        doc_id: *from_doc,
-        keyfile_key: from_key,
-    };
-    *VaultEpoch::sign(
+    let from = left(from_doc, from_key);
+    VaultEpoch::sign(
         &kat_account(),
         vault_id,
         new_doc,
         new_epoch,
         new_key,
-        Some(&from),
+        &[from],
     )
-    .moved_from()
-    .expect("moved")
+    .moved_from()[0]
+}
+
+/// The document `doc` as one a vault left, whose epoch's keyfile key is
+/// `keyfile_key`.
+pub(crate) fn left(
+    doc: &[u8; DOC_ID_BYTES],
+    keyfile_key: &[u8; KEYFILE_KEY_BYTES],
+) -> LeftDocument {
+    LeftDocument::from(&MovedFrom {
+        doc_id: *doc,
+        keyfile_key,
+    })
 }
 
 /// The commitment an epoch at `new_epoch` on `new_doc` makes to `key`.

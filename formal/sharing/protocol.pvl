@@ -1,0 +1,416 @@
+(* Sharing a vault between two people's accounts, and keeping the document
+   the two accounts share.
+
+   Any number of honest accounts, each with an identity key that signs and
+   an encryption key others seal to. Any number of the attacker's own: a
+   malicious recipient, a malicious owner, another person. Two accounts are
+   friends once they have verified each other, which ../pairing covers: each
+   then holds the other's identity and encryption keys and a random id for
+   the friendship. Two accounts may have many friendships (one ended, one
+   begun again). An attacker's account may be pinned with any encryption key
+   it likes, an honest account's included.
+
+   The attacker reads and writes every document (transport-docs.pvl), which
+   is what a removed device goes on doing until each is replaced.
+
+   Every device of an account holds the account's two keys, and removing one
+   doesn't change them. So the attacker may also hold the keys of an account
+   that goes on acting honestly. `Compromised` marks an account whose keys
+   the attacker holds from the start, its own or such a one. *)
+
+table account(spkey, sigkey, kemsk).
+table dishonest(spkey).
+(* me, them, their encryption key, the friendship's id. *)
+table friend(spkey, spkey, kempk, bitstring).
+
+event Compromised(spkey).
+event LeakedLater(spkey).
+
+let HonestAccount =
+  new ik: sigkey; new ek: kemsk;
+  out(net, (spk(ik), kempub(ek)));
+  insert account(spk(ik), ik, ek).
+
+let CompromisedAccount =
+  new ik: sigkey;
+  event Compromised(spk(ik));
+  out(net, ik);
+  insert dishonest(spk(ik)).
+
+(* An honest account, one of whose devices was removed and is the
+   attacker's. *)
+let AccountOfRemovedDevice =
+  new ik: sigkey; new ek: kemsk;
+  event Compromised(spk(ik));
+  out(net, (ik, ek));
+  insert account(spk(ik), ik, ek).
+
+let Befriend =
+  get account(a, aik, aek) in
+  get account(b, bik, bek) in
+  new f: bitstring;
+  out(net, f);
+  insert friend(a, b, kempub(bek), f);
+  insert friend(b, a, kempub(aek), f).
+
+(* The attacker names the friendship, another's id included. *)
+let BefriendCompromised =
+  get account(a, aik, aek) in
+  get dishonest(x) in
+  in(net, (f: bitstring, xek: kempk));
+  insert friend(a, x, xek, f).
+
+(* An honest account whose keys the attacker takes once everything else is
+   over: a person whose share ended, and who is robbed later. *)
+let LaterLeak =
+  phase 1;
+  get account(a, ik, ek) in
+  event LeakedLater(a);
+  out(net, (ik, ek)).
+
+let Accounts =
+  ( (!HonestAccount) | (!AccountOfRemovedDevice) | (!CompromisedAccount) | (!Befriend) | (!BefriendCompromised) | (!LaterLeak) ).
+
+(* ─── sharing a vault ──────────────────────────────────────────────────
+
+   An owner's vaults, each with one password and any number of epochs, each
+   epoch with a document and a keyfile key of its own. The vault's id and
+   the epoch's number are the attacker's choice, so nothing rests on their
+   being unlike another's.
+
+   Offer. The owner signs the offer (which holds no secret), and signs its
+   own record of the share for its fleet document: live, or ended, when it
+   was withdrawn before anyone answered. The share's id is the attacker's
+   choice too, so one id may carry two different offers. Only the very same
+   offer made again under the same id reads as the first, so an acceptance
+   of one is an acceptance of both.
+
+   Park. For a share it has offered and any epoch of that vault, the owner
+   seals the epoch's secrets to the recipient account's encryption key and
+   signs the delivery: the header, which is the envelope's associated data,
+   and the envelope. A device keeps it until the recipient has answered. An
+   ended share's may still be on a device that had it before. So the owner's
+   signature on a delivery says it was parked, not that the share is live.
+
+   Accept. The recipient takes an offer signed by the friend it pinned,
+   naming the friendship and both of them, and signs an acceptance of it.
+
+   Deliver. The custodian, which may be a locked device holding no key that
+   opens or signs anything here, copies a parked delivery to the friendship
+   document once it has the owner's record that the share is live and the
+   recipient's acceptance of that offer. What is parked sits in the owner's
+   fleet document, which the attacker writes too, so a custodian also copies
+   whatever the attacker puts there under a signature of the owner's.
+
+   Take. The recipient, for a share it accepted, checks the delivery is the
+   owner's and is for that friendship, share, vault and offer, opens it, and
+   takes a ticket only if it writes the document the header names. Which of
+   the recipient's own devices the secrets then go to is ../vault-secrets's
+   to cover.
+
+   What is left out is order: that an ended record outranks a live one, that
+   the highest epoch wins, that a reader shown old records can't tell. Those
+   are rules about which of several genuine statements stands, and the
+   models only say which statements are genuine. *)
+
+(* owner, vault, epoch, the document's namespace secret, the keyfile key,
+   the password. *)
+table epochs(spkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* owner, recipient, its encryption key, friendship, share, vault, offer. *)
+table offered(spkey, spkey, kempk, bitstring, bitstring, bitstring, bitstring).
+(* owner, recipient, friendship, share, vault, offer, epoch, then the
+   delivery and its signature. *)
+table parked(spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* recipient, owner, friendship, share, vault, offer. *)
+table accepted(spkey, spkey, bitstring, bitstring, bitstring, bitstring).
+
+event EpochSecrets(spkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* owner, recipient, friendship, share, vault, offer, then whether the owner
+   records it live or ended. *)
+event Recorded(spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* owner, recipient, friendship, share, vault, offer, epoch, document
+   secret, keyfile key, password. *)
+event Sealed(spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* recipient, owner, friendship, share, vault, offer. *)
+event Accepted(spkey, spkey, bitstring, bitstring, bitstring, bitstring).
+(* owner, recipient, friendship, share, vault, offer, epoch. *)
+event Delivered(spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+event ParkedSeen(spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* recipient, owner, friendship, share, vault, offer, epoch, document
+   secret, keyfile key, password. *)
+event Took(spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
+
+let Epoch(o: spkey, v: bitstring, password: bitstring) =
+  in(net, e: bitstring);
+  new cap: bitstring; new keyfile: bitstring;
+  event EpochSecrets(o, v, e, cap, keyfile, password);
+  out(net, docOf(cap));
+  insert epochs(o, v, e, cap, keyfile, password).
+
+let Vault =
+  get account(o, oik, oek) in
+  in(net, v: bitstring);
+  new password: bitstring;
+  !Epoch(o, v, password).
+
+(* `state` is `granted` or `ended`. *)
+let Offer(state: bitstring) =
+  get account(o, oik, oek) in
+  get friend(=o, r, rek, f) in
+  in(net, (s: bitstring, v: bitstring, look: bitstring));
+  let offer = offerOf(f, o, r, s, v, look) in
+  event Recorded(o, r, f, s, v, offer, state);
+  out(net, (offer, sign(oik, offer)));
+  let record = shareRecord(f, s, r, v, offerNamed(offer), state) in
+  out(net, (record, sign(oik, record)));
+  insert offered(o, r, rek, f, s, v, offer).
+
+let Park =
+  get offered(o, r, rek, f, s, v, offer) in
+  get account(=o, oik, oek) in
+  get epochs(=o, =v, e, cap, keyfile, password) in
+  let header = deliveryHeader(f, o, r, s, v, offerNamed(offer), e, docOf(cap)) in
+  let (enc: bitstring, ct: bitstring) =
+    hpkeSeal(rek, infoShare, shareAad(header), shareSecrets(writeTicket(cap), keyfile, password)) in
+  event Sealed(o, r, f, s, v, offer, e, cap, keyfile, password);
+  let delivery = keyDelivery(header, enc, ct) in
+  insert parked(o, r, f, s, v, offer, e, delivery, sign(oik, delivery)).
+
+(* Whoever reads the owner's fleet document sees what is parked in it: a
+   custodian that is the attacker's, or a removed device until that document
+   is replaced. *)
+let SeenParked =
+  get parked(o, r, f, s, v, offer, e, delivery, deliverySig) in
+  event ParkedSeen(o, r, f, s, v, offer, e);
+  out(net, (delivery, deliverySig)).
+
+let Accept =
+  get account(r, rik, rek) in
+  get friend(=r, o, oek, f) in
+  in(net, (offer: bitstring, offerSig: bitstring));
+  if verify(o, offer, offerSig) then
+  let offerOf(=f, =o, =r, s, v, look) = offer in
+  event Accepted(r, o, f, s, v, offer);
+  let acceptance = acceptOf(f, r, o, s, offerNamed(offer)) in
+  out(net, (acceptance, sign(rik, acceptance)));
+  insert accepted(r, o, f, s, v, offer).
+
+let Deliver =
+  get parked(o, r, f, s, v, offer, e, delivery, deliverySig) in
+  in(net, (recordSig: bitstring, acceptSig: bitstring));
+  if recordHolds(o, shareRecord(f, s, r, v, offerNamed(offer), granted), recordSig) then
+  if acceptHolds(r, acceptOf(f, r, o, s, offerNamed(offer)), acceptSig) then
+  event Delivered(o, r, f, s, v, offer, e);
+  out(net, (delivery, deliverySig)).
+
+let DeliverPlanted =
+  get account(o, oik, oek) in
+  get friend(=o, r, rek, f) in
+  in(net, (s: bitstring, v: bitstring, offer: bitstring, e: bitstring));
+  in(net, (doc: bitstring, enc: bitstring, ct: bitstring));
+  in(net, (deliverySig: bitstring, recordSig: bitstring, acceptSig: bitstring));
+  let header = deliveryHeader(f, o, r, s, v, offerNamed(offer), e, doc) in
+  if deliveryHolds(o, keyDelivery(header, enc, ct), deliverySig) then
+  if recordHolds(o, shareRecord(f, s, r, v, offerNamed(offer), granted), recordSig) then
+  if acceptHolds(r, acceptOf(f, r, o, s, offerNamed(offer)), acceptSig) then
+  event Delivered(o, r, f, s, v, offer, e).
+
+let Take =
+  get accepted(r, o, f, s, v, offer) in
+  get account(=r, rik, rek) in
+  in(net, (e: bitstring, doc: bitstring, enc: bitstring, ct: bitstring, deliverySig: bitstring));
+  let header = deliveryHeader(f, o, r, s, v, offerNamed(offer), e, doc) in
+  if deliveryHolds(o, keyDelivery(header, enc, ct), deliverySig) then
+  let shareSecrets(writeTicket(cap), keyfile, password) =
+    hpkeOpen(rek, infoShare, shareAad(header), enc, ct) in
+  if docOf(cap) = doc then
+  event Took(r, o, f, s, v, offer, e, cap, keyfile, password).
+
+let ShareWorld =
+  ( Accounts | (!Vault) | (!Offer(granted)) | (!Offer(ended)) | (!Park) | (!SeenParked)
+  | (!Accept) | (!Deliver) | (!DeliverPlanted) | (!Take) ).
+
+(* ─── the friendship document ──────────────────────────────────────────
+
+   Replacing it. An account that removes a device gives each friendship a
+   new document and a new key, sealed to the friend's account encryption key
+   in one statement its identity key signs. The document it leaves and the
+   friendship's epoch are the attacker's choice, so a replacement may leave
+   a document that was itself a replacement, or that never was one. The
+   friend follows a statement of the account it pinned, for that friendship,
+   to itself, leaving the document it is on.
+
+   Whoever could read the document left can read and write it still, holds
+   its key and its ticket, and reads the statement.
+
+   Two more things each account tells the other there. Its devices: a list
+   it signs, and an enrolment for each that the device signed and the
+   account signed with it. And a recipient's request that a vault be
+   re-keyed. *)
+
+(* the account replacing, the other, friendship, document left, epoch, the
+   new document's secret, the new key. *)
+event FriendReplaced(spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* the follower, the account followed, then the same. *)
+event FriendFollowed(spkey, spkey, bitstring, bitstring, bitstring, bitstring, bitstring).
+(* account, device, relay key. *)
+event Enrolled(spkey, spkey, kempk).
+(* account, friendship, device. *)
+event Listed(spkey, bitstring, spkey).
+(* reader, account, friendship, device, relay key. *)
+event SawDevice(spkey, spkey, bitstring, spkey, kempk).
+(* recipient, owner, friendship, share, epoch, and the reverse. *)
+event RekeyAsked(spkey, spkey, bitstring, bitstring, bitstring).
+event RekeyHeeded(spkey, spkey, bitstring, bitstring, bitstring).
+
+table device(spkey, spkey).
+
+let Replace(ik: sigkey, a: spkey, b: spkey, bek: kempk, f: bitstring) =
+  in(net, (left: bitstring, n: bitstring));
+  new cap: bitstring; new key: bitstring;
+  event FriendReplaced(a, b, f, left, n, cap, key);
+  let (enc: bitstring, ct: bitstring) =
+    hpkeSeal(bek, infoFriendship, friendAad(friendBound(f, a, b, left, n)),
+             keyAndTicket(key, writeTicket(cap))) in
+  let statement = friendSuccessor(f, a, b, left, n, enc, ct) in
+  out(net, (statement, sign(ik, statement))).
+
+let Follow(ek: kemsk, b: spkey, a: spkey, f: bitstring) =
+  in(net, (left: bitstring, n: bitstring, enc: bitstring, ct: bitstring, sig: bitstring));
+  if successorHolds(a, friendSuccessor(f, a, b, left, n, enc, ct), sig) then
+  let keyAndTicket(key, writeTicket(cap)) =
+    hpkeOpen(ek, infoFriendship, friendAad(friendBound(f, a, b, left, n)), enc, ct) in
+  event FriendFollowed(b, a, f, left, n, cap, key).
+
+let Enrol =
+  get account(a, ik, ek) in
+  new sk: sigkey; new rk: kemsk;
+  event Enrolled(a, spk(sk), kempub(rk));
+  let cert = enrolment(spk(sk), kempub(rk)) in
+  let deviceSig = sign(sk, cert) in
+  out(net, (cert, deviceSig, sign(ik, (cert, deviceSig))));
+  insert device(a, spk(sk)).
+
+let List =
+  get device(a, d) in
+  get account(=a, ik, ek) in
+  get friend(=a, b, bek, f) in
+  event Listed(a, f, d);
+  let list = deviceList(f, a, d) in
+  out(net, (list, sign(ik, list))).
+
+let SeeDevice =
+  get friend(b, a, aek, f) in
+  in(net, (cert: bitstring, deviceSig: bitstring, accountSig: bitstring, listSig: bitstring));
+  if verify(a, (cert, deviceSig), accountSig) then
+  let enrolment(d, relay) = cert in
+  if deviceSigned(d, cert, deviceSig) then
+  if verify(a, deviceList(f, a, d), listSig) then
+  event SawDevice(b, a, f, d, relay).
+
+let AskRekey =
+  get account(r, ik, ek) in
+  get friend(=r, o, oek, f) in
+  in(net, (s: bitstring, e: bitstring));
+  event RekeyAsked(r, o, f, s, e);
+  let request = rekeyRequest(f, r, o, s, e) in
+  out(net, (request, sign(ik, request))).
+
+let HeedRekey =
+  get friend(o, r, rek, f) in
+  in(net, (request: bitstring, sig: bitstring));
+  if verify(r, request, sig) then
+  let rekeyRequest(=f, =r, =o, s, e) = request in
+  event RekeyHeeded(o, r, f, s, e).
+
+let FriendWorld =
+  ( Accounts
+  | (!(get account(a, ik, ek) in get friend(=a, b, bek, f) in Replace(ik, a, b, bek, f)))
+  | (!(get account(b, ik, ek) in get friend(=b, a, aek, f) in Follow(ek, b, a, f)))
+  | (!Enrol) | (!List) | (!SeeDevice) | (!AskRekey) | (!HeedRekey) ).
+
+(* ─── a changed identity ───────────────────────────────────────────────
+
+   One account whose device was stolen: the attacker holds its old identity
+   and encryption keys from the start, and signs whatever it likes as the
+   old identity. The account's recovery key is private (no device holds it).
+   The account makes a new identity, any number of times, and signs the
+   change with the recovery key and with the new identity key, which shows
+   it holds that. Its friends, any number, pinned the old identity and the
+   recovery key when they verified it. A friend takes a change of the
+   identity it pinned under the recovery key it pinned alone; from then on
+   it follows the friendship document where the new identity leads, and seals
+   to the new encryption key.
+
+   A friend may also have pinned any number of the attacker's own accounts,
+   with whatever recovery key each named, the stolen account's included.
+
+   Until a friend has seen the change, the thief is the account as far as
+   that friend can tell. Which of two genuine changes stands is the
+   generation's to say, and isn't modelled: the attacker picks it. *)
+
+free oldIdentity: sigkey [private].
+free oldEncryption: kemsk [private].
+free recovery: sigkey [private].
+
+(* new identity, new encryption key. *)
+event Changed(spkey, kempk).
+(* friend, the identity it had pinned, new identity, new encryption key. *)
+event TookChange(spkey, spkey, spkey, kempk).
+
+(* friend, its keys, the friendship. *)
+table pinning(spkey, sigkey, kemsk, bitstring).
+
+let PinningFriend =
+  new ik: sigkey; new ek: kemsk; new f: bitstring;
+  out(net, (spk(ik), kempub(ek), f));
+  insert pinning(spk(ik), ik, ek, f).
+
+(* A friend, one of whose own devices was removed and is the attacker's. *)
+let PinningFriendOfRemovedDevice =
+  new ik: sigkey; new ek: kemsk; new f: bitstring;
+  event Compromised(spk(ik));
+  out(net, (ik, ek, f));
+  insert pinning(spk(ik), ik, ek, f).
+
+let Change =
+  in(net, n: bitstring);
+  new ik: sigkey; new ek: kemsk;
+  event Changed(spk(ik), kempub(ek));
+  let change = identityChange(spk(oldIdentity), n, spk(ik), kempub(ek)) in
+  out(net, (change, sign(recovery, change), sign(ik, change)));
+  !(get pinning(b, bik, bek, f) in Replace(ik, spk(ik), b, kempub(bek), f)).
+
+let TakeChange(b: spkey, ik: sigkey, ek: kemsk, f: bitstring, pinned: spkey, pinnedRecovery: spkey) =
+  in(net, (change: bitstring, sig: bitstring, newSig: bitstring));
+  if verify(changeAuthority(pinnedRecovery, pinned), change, sig) then
+  let identityChange(=pinned, n, newId, newEnc) = change in
+  if holdsNew(newId, change, newSig) then
+  event TookChange(b, pinned, newId, newEnc);
+  ( Follow(ek, b, newId, f)
+  | Replace(ik, b, newId, newEnc, f) ).
+
+let IdentityWorld =
+  out(net, spk(recovery));
+  out(net, (oldIdentity, oldEncryption));
+  ( (!PinningFriend) | (!PinningFriendOfRemovedDevice) | (!Change)
+  | (!(get pinning(b, ik, ek, f) in TakeChange(b, ik, ek, f, spk(oldIdentity), spk(recovery))))
+  | (!(get pinning(b, ik, ek, f) in
+       in(net, (x: spkey, xRecovery: spkey));
+       if x <> spk(oldIdentity) then TakeChange(b, ik, ek, f, x, xRecovery))) ).
+
+(* ─── the worlds ──────────────────────────────────────────────────────────
+
+   Every model runs exactly one of these beside its world (run.sh checks),
+   so each says which break its results are under.
+
+   ClassicalIntact: no break. ClassicalBrokenAfterUse (harvest): the break
+   is handed over in a last phase, after everything, to an attacker that
+   recorded it all. ClassicalBroken: the attacker holds the break from the
+   start. *)
+
+let ClassicalIntact = 0.
+
+let ClassicalBrokenAfterUse = phase 2; out(net, classicalBreak).
+
+let ClassicalBroken = out(net, classicalBreak).

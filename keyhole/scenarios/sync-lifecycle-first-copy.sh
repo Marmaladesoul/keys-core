@@ -40,10 +40,6 @@ KEYFILE="$WORK/c.keyfile"
 KEYHOLE_PASSWORD="$C_PASSWORD" "$KEYHOLE" create "$VC" $(keyfile) >/dev/null
 KEYHOLE_PASSWORD="$C_PASSWORD" "$KEYHOLE" create-entry "$VC" "Made on C" $(keyfile) >/dev/null
 
-# as <name>: what `serve` and keyhole's verbs take as that device's
-# keyfile. B has none until it takes the vault up.
-as() { KEYFILE="$WORK/$1.keyfile"; }
-
 # ── A syncs and indexes the vault; C joins with a copy B can't open ─────────
 as a; serve a "$A" "$VA" --create "$WORK/ticket" --index-vault
 await a "^serve: vault indexed$"

@@ -1,7 +1,22 @@
-//! Taking up a re-key: what a member does once the account moves a vault
-//! it syncs to a new document under a new keyfile, as a removal that
-//! re-keys the vault does to leave the removed device out.
+//! Re-keying a vault, and taking a re-key up: what a member does once the
+//! account moves a vault it syncs to a new document under a new keyfile. A
+//! removal re-keys the vaults the removed device may hold, to leave it out
+//! ([`crate::SyncService::remove_device`]);
+//! [`crate::SyncService::rekey_vault`] re-keys one vault on its own, for the
+//! members the user chooses, and every device stays in the account.
 //!
+//! **Re-keying one vault** makes the vault's new document, mints its new
+//! keyfile's key, seals each member both, and last writes the epoch, which is
+//! what moves the vault ([`keys_account::fleet::plan_vault_rekey`]). The key
+//! is minted here, a new one for each ask, and never handed to the client: a
+//! device left out by an ask made again may have been sealed the key of the
+//! one that failed. Nothing about a re-key is stored here: cut short before
+//! the epoch is in, nothing has moved and it is asked again; once it is in,
+//! the device that re-keyed takes it up as every member does. A chosen member
+//! that doesn't sync the vault yet takes it up as a vault switched on for it
+//! ([`crate::switch`]).
+//!
+//! **Taking it up.**
 //! A device sees the move in its reads: the account indexes the vault, by
 //! the id the client's list names it by, on a document other than the one
 //! the list syncs it on. From then on it publishes nothing more to the old
@@ -39,18 +54,54 @@
 //! document, the new epoch's number and its keyfile commitment) with an
 //! HMAC under a key derived from the keyfile key of the document moved
 //! from, and the epoch carries that proof
-//! ([`keys_account::fleet::RekeyProof`]). A member takes a re-key only if it
-//! is proven from the document it syncs the vault on, under the keyfile key
-//! it holds the vault with there. The account's claim of a move, with no
+//! ([`keys_account::fleet::RekeyProof`]), beside one from each of the last
+//! few documents the vault left before
+//! ([`keys_account::fleet::MAX_MOVE_PROOFS`]), so a member that was away for
+//! a few re-keys takes up the latest. A member takes a re-key only if it is
+//! proven to have left the document it syncs the vault on, under the keyfile
+//! key it holds the vault with. The account's claim of a move, with no
 //! proof checked, is enough to stop publishing or sharing the old document,
 //! which fails safe.
 
 use std::fmt;
 use std::sync::Arc;
 
-use keys_pairing::DeviceVaultKey;
+use keys_account::fleet::{DeviceId as FleetDeviceId, VaultRekeyRefused};
+use keys_pairing::{AccountKeys, DeviceVaultKey};
 
 use crate::ids::VaultId;
+use crate::service::VerbError;
+
+/// What re-keying one vault takes: the vault, as this device's list syncs
+/// it; the account's keys and this device's vault key (re-keying is
+/// user-present, so the app is unlocked); and the current devices the user
+/// chose as its members, this one among them.
+pub struct RekeyVault {
+    pub vault: VaultId,
+    pub account: Arc<AccountKeys>,
+    pub vault_key: Arc<DeviceVaultKey>,
+    pub members: Vec<FleetDeviceId>,
+}
+
+impl fmt::Debug for RekeyVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RekeyVault")
+            .field("vault", &self.vault)
+            .field("members", &self.members.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why re-keying a vault didn't finish.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RekeyVaultError {
+    /// The vault can't be re-keyed as asked; nothing was written.
+    #[error(transparent)]
+    Refused(#[from] VaultRekeyRefused),
+    /// The verb failed; ask again.
+    #[error(transparent)]
+    Verb(#[from] VerbError),
+}
 
 /// What taking up a re-key takes: the vault, and this device's vault key
 /// (the app is unlocked).
@@ -84,9 +135,11 @@ pub enum RekeyRefused {
     /// device syncs it on, under the keyfile key it holds the vault with
     /// there: anyone with the account identity key can sign an epoch, so a
     /// move is taken only on a holder's word.
-    /// The device that re-keys always proves its move; a move from a
-    /// document this device has yet to take up a re-key to (it skipped an
-    /// earlier one) is refused this way too, and the vault is paired again.
+    /// The device that re-keys always proves its move, and those from the
+    /// last few documents the vault left. A device that missed more re-keys
+    /// than that, or one before a removal re-keyed the vault, or that took
+    /// up the other of two re-keys made at once, is refused this way too,
+    /// and is given the vault again.
     #[error("the vault's move isn't proven by the document it syncs on here")]
     MoveUnproven,
     /// The key provider doesn't give the new keyfile's key for the vault
