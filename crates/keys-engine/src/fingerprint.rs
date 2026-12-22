@@ -15,7 +15,7 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-type HmacSha256 = Hmac<Sha256>;
+pub(crate) type HmacSha256 = Hmac<Sha256>;
 
 /// Compute the HMAC-SHA-256 of `plaintext` under `key`.
 ///
