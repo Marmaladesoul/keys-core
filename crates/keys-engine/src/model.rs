@@ -662,6 +662,11 @@ pub struct EntrySave {
     /// refused and nothing is written, so a stale copy never lands over a
     /// newer one. Required: a caller that meant to overwrite whatever is
     /// there passes the revision it has just shown the user.
+    ///
+    /// Any change to the entry's content moves it, whoever made it: the
+    /// caller's own other mutations (`set_protected_field`, `attach_file`,
+    /// `remove_attachment`, a history restore) and a favicon linked by
+    /// `link_entry_custom_icon` included. Re-read it after any of those.
     pub base_revision: EntryRevision,
 }
 

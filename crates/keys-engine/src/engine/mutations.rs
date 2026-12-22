@@ -245,8 +245,10 @@ impl Engine {
         Ok(())
     }
 
-    /// The entry's current [`EntryRevision`]: read it with the state an
-    /// editor shows, and pass it as that save's `base_revision`.
+    /// The entry's current [`EntryRevision`], to pass as a save's
+    /// `base_revision`. Read it *before* the state an editor shows: a
+    /// change landing between the reads then gets the save refused, where
+    /// the other order would let the save overwrite it.
     ///
     /// # Errors
     ///

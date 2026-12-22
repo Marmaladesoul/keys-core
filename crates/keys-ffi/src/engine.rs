@@ -853,6 +853,11 @@ impl Engine {
     /// Read it *before* the state an editor shows (`entry`, the reveals):
     /// a change landing between the reads then gets the save refused,
     /// where the other order would let the save overwrite it.
+    ///
+    /// Any change to the entry's content moves it, whoever made it: the
+    /// caller's own other mutations (`set_protected_field`, `attach_file`,
+    /// `remove_attachment`, a history restore) and a favicon linked by
+    /// `link_entry_custom_icon` included. Re-read it after any of those.
     pub fn entry_revision(&self, uuid: String) -> Result<Vec<u8>, EngineError> {
         let u = parse_uuid(&uuid, "entry")?;
         self.with_engine_mut(|e| Ok(e.entry_revision(u)?.0.to_vec()))
