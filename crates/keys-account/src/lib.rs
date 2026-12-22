@@ -20,6 +20,8 @@
 //! - [`vault_head`]: a vault document's signed head records, the account's
 //!   roster of devices, and the checks a reader makes before it fetches
 //!   anything.
+//! - [`vault_readers`]: whose copies of a vault a device reads, where
+//!   another account's devices write it too.
 //! - [`fleet`]: the account's fleet document, sealed under the fleet key:
 //!   the roster, tombstones, vault index, holdings and settings, and how a
 //!   reader reduces its entries to one view of the account.
@@ -37,6 +39,7 @@ pub mod recovery_code;
 pub mod statement;
 mod ticket;
 pub mod vault_head;
+pub mod vault_readers;
 
 #[cfg(test)]
 mod test_support;
@@ -50,4 +53,8 @@ pub use statement::{Placement, Statement, StatementError, StatementKind, next_se
 pub use vault_head::{
     AcceptedHead, HeadIgnored, HeadRefused, Roster, RosterError, VaultHead, accept_vault_head,
     head_to_fetch, sign_vault_head,
+};
+pub use vault_readers::{
+    AccountIdentity, MAX_DEVICES_PER_OTHER_ACCOUNT, MAX_OTHER_ACCOUNTS, OtherAccountRefused,
+    OtherAccounts, VaultReaders,
 };

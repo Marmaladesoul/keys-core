@@ -736,6 +736,24 @@ impl SyncService {
         Self::start(config, host(files, keys, identity, observer), binder)
     }
 
+    /// Names the other accounts that write `vault`, whose devices' copies
+    /// are then read as well as the account's own
+    /// ([`ks::SyncService::set_other_accounts_for_testing`]). Rust-only, for
+    /// in-process test drivers; not exported to the foreign bindings.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::InvalidId`].
+    #[cfg(feature = "pairing-test-transport")]
+    pub fn set_other_accounts(
+        &self,
+        vault: String,
+        accounts: keys_account::OtherAccounts,
+    ) -> Result<(), SyncVerbError> {
+        self.inner
+            .set_other_accounts_for_testing(vault_id(vault)?, accounts);
+        Ok(())
+    }
+
     fn config(dirs: &SyncDirs) -> ks::SyncConfig {
         ks::SyncConfig::new(
             PathBuf::from(&dirs.state_dir),

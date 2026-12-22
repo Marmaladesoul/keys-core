@@ -101,10 +101,9 @@ impl KdfBounds {
     /// the vault's, and within the lowest ceiling of any process that must
     /// open the vault (the memory-constrained one), so adopting can't lock
     /// `AutoFill` out. Only for a copy from one of the account's own
-    /// enrolled devices: the core reads heads only from devices the roster
-    /// binds, and the roster is the account's own devices. A copy from
-    /// another account's device (a Person's, in a shared vault) must never
-    /// be adopted unasked.
+    /// enrolled devices: a copy from another account's device is never
+    /// adopted unasked, however its settings are judged, and the core marks
+    /// it so ([`crate::PeerKdfChange::adopt_without_asking`]).
     #[must_use]
     pub fn adopts_without_asking(&self) -> bool {
         matches!(

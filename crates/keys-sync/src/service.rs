@@ -1265,6 +1265,24 @@ impl<B: TransportBinder> SyncService<B> {
         }
     }
 
+    /// Names the other accounts that write `vault`, and their devices, whose
+    /// copies are then read as well as the account's own: for tests, until
+    /// something tells the core of them. Replaces what it was given before.
+    /// Forgotten when the account named changes, when the vault is removed
+    /// and at a restart.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_other_accounts_for_testing(
+        &self,
+        vault: VaultId,
+        accounts: keys_account::OtherAccounts,
+    ) {
+        self.send(Input::SetOtherAccounts {
+            vault,
+            accounts: Arc::new(accounts),
+        });
+    }
+
     /// Makes the actor panic once, to prove it restarts.
     #[cfg(feature = "testing")]
     #[doc(hidden)]

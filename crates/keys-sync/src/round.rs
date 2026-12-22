@@ -11,7 +11,8 @@
 //! A vault document holds, per device, a head record under
 //! [`VAULT_HEAD_KEY`] and the copy it names under [`VAULT_COPY_KEY`], both
 //! under the device's author. A round reads only heads whose author the
-//! account's roster binds to a device (a stranger's entries are never
+//! account's roster binds to a device, or that of another account that
+//! writes the vault ([`VaultReaders`]; a stranger's entries are never
 //! fetched), checks each head is signed by that very device for this
 //! document and newer than the last one merged from it, and only then
 //! fetches the copy, by the hash the head names and within the size it
@@ -19,10 +20,23 @@
 //! merge, and dropped straight after it. One device's failure is that
 //! device's alone: the round carries on with the next.
 //!
+//! Another account can list new devices whenever it likes, and leave what
+//! they write unserved. So what is limited per device for the account's own
+//! is limited per [`Source`] here: another account's devices share one
+//! budget of merges, one question to the user and one turn. Each account is
+//! read on its own, against its own list alone and after this device's own
+//! devices have been read and its own copy published. Its turn ends at the
+//! first of its entries nobody serves, and nothing more is started once it
+//! has taken as long as one fetch may, so what a turn can cost doesn't grow
+//! with what the account lists. An account whose turn took long then rests
+//! for several times as long, while the vault's rounds go on without it.
+//!
 //! # Publishing
 //!
 //! A publish is owed when the file the engine last vouched for is neither
-//! this device's own head in the document nor any peer's current copy. The
+//! this device's own head in the document nor the current copy of another
+//! of the account's devices. (Another account's copy doesn't count: a third
+//! account that writes the vault may not read it.) The
 //! own head is the head entry this device last wrote, recognised by its
 //! content hash, so an entry someone else wrote under this device's author
 //! isn't mistaken for it. A document this device joined publishes nothing
@@ -38,13 +52,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_BYTES, VAULT_HEAD_KEY};
-use keys_account::{HeadIgnored, HeadRefused, Roster, VaultHead, accept_vault_head, head_to_fetch};
+use keys_account::{
+    AccountIdentity, HeadIgnored, HeadRefused, Roster, VaultHead, VaultReaders, accept_vault_head,
+    head_to_fetch,
+};
 use keys_pairing::DeviceSyncKeys;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::activity::ActivityKind;
 use crate::budget::DeriveBudget;
-use crate::config::{Clock, Tunables};
+use crate::config::{Clock, OTHERS_REST_FACTOR, Tunables};
 use crate::engine::{IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, VaultEngine};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{FileError, KeyError, SyncHost};
@@ -79,18 +97,59 @@ pub(crate) enum Settled {
     Failed,
 }
 
+/// Who answers for a device's copies: what a limit is counted against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Source {
+    /// One of the account's own devices, for itself.
+    Device(DeviceId),
+    /// Another account, for all the devices it lists: it can list a new one
+    /// whenever it likes, so a limit on each would bound nothing.
+    Account(AccountIdentity),
+}
+
+impl Source {
+    /// Whether it still answers for `device`, as `readers` lists it.
+    pub(crate) fn answers_for(&self, device: &DeviceId, readers: &VaultReaders) -> bool {
+        match self {
+            Self::Device(own) => own == device && readers.is_own(&device.0),
+            Self::Account(account) => {
+                !readers.is_own(&device.0)
+                    && readers.others().get(account).is_some_and(|roster| {
+                        roster.devices().iter().any(|d| d.device_id() == device.0)
+                    })
+            }
+        }
+    }
+
+    /// Whether it is still there at all.
+    fn is_read(&self, readers: &VaultReaders) -> bool {
+        match self {
+            Self::Device(device) => readers.is_own(&device.0),
+            Self::Account(account) => readers.others().get(account).is_some(),
+        }
+    }
+}
+
 /// What a vault remembers between rounds, in memory only.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RoundMemo {
-    /// Head entries set aside, per author, by their content hash.
-    pub(crate) settled: BTreeMap<AuthorId, (ContentHash, Settled)>,
+    /// Head entries set aside, per device, by their content hash.
+    pub(crate) settled: BTreeMap<DeviceId, (ContentHash, Settled)>,
+    /// Other accounts' devices whose head or copy nobody served, by when it
+    /// was last asked for. Each ends its account's turn, so they are read
+    /// after the account's others, the one that has waited longest first:
+    /// one that is never served doesn't keep the rest from being asked for.
+    pub(crate) unserved: BTreeMap<DeviceId, Instant>,
+    /// Other accounts whose last turn took long, by when they are read
+    /// again.
+    pub(crate) resting: BTreeMap<AccountIdentity, Instant>,
     /// Copies waiting for the user to approve their KDF settings, per
     /// device.
     pub(crate) kdf_pending: BTreeMap<DeviceId, PendingKdf>,
     /// Heads that merged with parked conflicts since the last unlock, per
     /// device, by sequence.
     pub(crate) parked: BTreeMap<DeviceId, u64>,
-    pub(crate) budgets: BTreeMap<DeviceId, DeriveBudget>,
+    pub(crate) budgets: BTreeMap<Source, DeriveBudget>,
     /// A vouched file whose bytes on disk turned out different: nothing is
     /// read for it again until it is vouched again or a hint says the file
     /// may have changed.
@@ -114,6 +173,7 @@ pub(crate) struct RoundMemo {
 pub(crate) struct DueCopy {
     pub(crate) author: AuthorId,
     pub(crate) device: DeviceId,
+    pub(crate) source: Source,
     /// The head's sequence: a signing-time counter, so roughly comparable
     /// across devices.
     pub(crate) sequence: u64,
@@ -130,6 +190,49 @@ impl RoundMemo {
         self.parked.clear();
         self.due.clear();
     }
+
+    /// Whether `account` is still resting at `now`.
+    fn is_resting(&self, account: &AccountIdentity, now: Instant) -> bool {
+        self.resting.get(account).is_some_and(|until| now < *until)
+    }
+
+    /// `account`'s turn ran from `began` to `ended`: one that took long is
+    /// followed by a rest in proportion.
+    fn turn_taken(
+        &mut self,
+        account: AccountIdentity,
+        began: Instant,
+        ended: Instant,
+        t: &Tunables,
+    ) {
+        let took = ended - began;
+        if took >= t.others_turn_free {
+            self.resting
+                .insert(account, ended + took * OTHERS_REST_FACTOR);
+        } else {
+            self.resting.remove(&account);
+        }
+    }
+
+    /// Drops what is kept of devices and accounts `readers` no longer
+    /// names, so an account listing new devices for ever grows nothing. A
+    /// KDF change waits only while whoever answered for it when it was asked
+    /// still does: one from a device revoked since can't be adopted, and one
+    /// whose device has left the account is asked afresh, as another's.
+    fn keep_only(&mut self, readers: &VaultReaders) {
+        self.settled.retain(|device, _| readers.names(&device.0));
+        self.unserved.retain(|device, _| readers.names(&device.0));
+        self.resting
+            .retain(|account, _| readers.others().get(account).is_some());
+        self.parked.retain(|device, _| readers.names(&device.0));
+        self.merged_copies
+            .retain(|device, _| readers.names(&device.0));
+        self.budgets.retain(|source, _| source.is_read(readers));
+        self.kdf_pending.retain(|device, pending| {
+            readers.binds(&pending.author.0, &device.0)
+                && pending.source.answers_for(device, readers)
+        });
+    }
 }
 
 /// A peer's copy whose KDF settings wait for the user, kept in the core's
@@ -145,6 +248,8 @@ pub(crate) struct PendingKdf {
     pub(crate) author: AuthorId,
     pub(crate) head_entry: ContentHash,
     pub(crate) sequence: u64,
+    /// Who answers for the device that offered it.
+    pub(crate) source: Source,
     /// The copy, deleted once nothing waits on it.
     pub(crate) copy: Arc<KeptCopy>,
 }
@@ -263,7 +368,9 @@ pub(crate) struct RoundInput<T: Transport> {
     pub(crate) doc: DocId,
     pub(crate) transport: Arc<T>,
     pub(crate) device: Arc<DeviceSyncKeys>,
-    pub(crate) roster: Option<Arc<Roster>>,
+    /// Whose copies are read: `None` until the account's own devices are
+    /// known.
+    pub(crate) readers: Option<VaultReaders>,
     pub(crate) engine: Option<Arc<dyn VaultEngine>>,
     pub(crate) record: VaultRecord,
     /// The account's latest fleet read signs this document as a vault's at
@@ -381,7 +488,6 @@ impl RoundReport {
     /// KDF settings are moot, and the copy is accepted or parked.
     fn merged(
         &mut self,
-        author: AuthorId,
         device: DeviceId,
         sequence: u64,
         copy: ContentHash,
@@ -393,7 +499,7 @@ impl RoundReport {
         self.proved = true;
         self.merged_at_ms = Some(now_ms);
         self.clear(ProblemKey::Owner(device));
-        self.memo.settled.remove(&author);
+        self.memo.settled.remove(&device);
         if matches!(
             outcome,
             IngestOutcome::ParkedConflicts | IngestOutcome::ConflictsHeld
@@ -402,6 +508,15 @@ impl RoundReport {
         } else {
             self.accepted.insert(device, sequence);
             self.memo.merged_copies.insert(device, copy);
+        }
+    }
+
+    /// `copy` is there for a first copy. A device two accounts list is due
+    /// once.
+    fn due(&mut self, copy: DueCopy) {
+        if self.memo.due.iter().all(|due| due.device != copy.device) {
+            self.pending_heads += 1;
+            self.memo.due.push(copy);
         }
     }
 
@@ -427,8 +542,8 @@ impl RoundReport {
         });
     }
 
-    fn refuse(&mut self, author: AuthorId, entry: ContentHash, owner: DeviceId, kind: RefusalKind) {
-        self.memo.settled.insert(author, (entry, Settled::Refused));
+    fn refuse(&mut self, entry: ContentHash, owner: DeviceId, kind: RefusalKind) {
+        self.memo.settled.insert(owner, (entry, Settled::Refused));
         self.raise(
             ProblemKey::Owner(owner),
             SyncProblem::PeerCopyRefused { owner, kind },
@@ -448,14 +563,8 @@ impl RoundReport {
         );
     }
 
-    fn fail(
-        &mut self,
-        author: AuthorId,
-        entry: ContentHash,
-        owner: DeviceId,
-        reason: MergeFailure,
-    ) {
-        self.memo.settled.insert(author, (entry, Settled::Failed));
+    fn fail(&mut self, entry: ContentHash, owner: DeviceId, reason: MergeFailure) {
+        self.memo.settled.insert(owner, (entry, Settled::Failed));
         self.raise(
             ProblemKey::Owner(owner),
             SyncProblem::MergeFailed { owner, reason },
@@ -477,14 +586,14 @@ pub(crate) async fn bounded<R>(
 /// The keys a round reads: each device's head and the copy it names.
 const LISTED_KEYS: &[&[u8]] = &[VAULT_HEAD_KEY, VAULT_COPY_KEY];
 
-/// The authors a round lists: this node's own and each the roster binds to
-/// a device. Nobody else's entries are ever read, so a listing is bounded
-/// by the roster, whatever a document's writers add.
-fn listed_authors(roster: Option<&Roster>, own_author: AuthorId) -> Vec<AuthorId> {
-    let mut authors: Vec<AuthorId> = roster
+/// The authors a round lists: this node's own and each bound to a device
+/// whose copies are read. Nobody else's entries are ever read, so a listing
+/// is bounded by the rosters, whatever a document's writers add.
+fn listed_authors(readers: Option<&VaultReaders>, own_author: AuthorId) -> Vec<AuthorId> {
+    let mut authors: Vec<AuthorId> = readers
         .into_iter()
-        .flat_map(Roster::devices)
-        .map(|d| AuthorId(d.author_id()))
+        .flat_map(VaultReaders::authors)
+        .map(AuthorId)
         .chain([own_author])
         .collect();
     authors.sort_unstable();
@@ -492,22 +601,14 @@ fn listed_authors(roster: Option<&Roster>, own_author: AuthorId) -> Vec<AuthorId
     authors
 }
 
-/// Whether the roster still binds `author` to `device`.
-pub(crate) fn still_bound(roster: Option<&Roster>, author: AuthorId, device: DeviceId) -> bool {
-    roster
-        .and_then(|r| r.device_by_author(&author.0))
-        .is_some_and(|bound| DeviceId(bound.device_id()) == device)
-}
-
 /// Runs one round.
 pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     let mut report = RoundReport::new(input.memo.clone());
-    // A change waits only while its device is the roster's: one revoked
-    // since it was shown can't be adopted, and drops its kept copy.
-    report
-        .memo
-        .kdf_pending
-        .retain(|device, pending| still_bound(input.roster.as_deref(), pending.author, *device));
+    match &input.readers {
+        Some(readers) => report.memo.keep_only(readers),
+        // Nobody is read, so nothing asked can be adopted.
+        None => report.memo.kdf_pending.clear(),
+    }
     let decisions = std::mem::take(&mut input.decisions);
     if !decisions.is_empty() {
         // The user's answers are waited on (an adoption from inside the
@@ -522,7 +623,7 @@ pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     }
     let own_author = input.transport.author_id();
     let query = EntryQuery {
-        authors: listed_authors(input.roster.as_deref(), own_author),
+        authors: listed_authors(input.readers.as_ref(), own_author),
         keys: LISTED_KEYS,
     };
     let entries = match bounded(
@@ -541,13 +642,141 @@ pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     // A round that fails part-way keeps what the last one found due, not
     // the part of it this one reached.
     let due_before = std::mem::take(&mut report.memo.due);
-    pull(&input, &entries, own_author, &mut peer_copies, &mut report).await;
+    let read_on = match &input.readers {
+        Some(readers) => {
+            let from = Reading {
+                readers,
+                roster: readers.own(),
+                account: None,
+            };
+            pull(&input, &entries, from, &mut peer_copies, &mut report).await
+        }
+        // Without the account's roster no author is anyone's, so nothing is
+        // fetched.
+        None => ReadOn::No,
+    };
     if report.failed.is_none() {
         publish(&input, &entries, own_author, &peer_copies, &mut report).await;
-    } else {
+    }
+    if report.failed.is_none()
+        && read_on == ReadOn::Yes
+        && let Some(readers) = &input.readers
+        && !readers.others().is_empty()
+    {
+        pull_others(
+            &input,
+            &entries,
+            readers,
+            &due_before,
+            &mut peer_copies,
+            &mut report,
+        )
+        .await;
+        // One of theirs that merged may be the copy this device waited for
+        // before publishing, or have changed the vault since the publish
+        // question was asked. Otherwise the answer stands.
+        let waited = matches!(
+            report.publish,
+            PublishStatus::AwaitingFirstMerge | PublishStatus::AwaitingSwitchOnCopy
+        );
+        if report.failed.is_none() && (waited || report.changed_by_merge) {
+            publish(&input, &entries, own_author, &peer_copies, &mut report).await;
+        }
+    }
+    if report.failed.is_some() {
         report.memo.due = due_before;
     }
     report
+}
+
+/// Whose devices a pull reads.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    readers: &'a VaultReaders,
+    /// The account's list of its devices: the only one its authors and
+    /// signatures are checked against.
+    roster: &'a Roster,
+    /// Which other account it is, or `None` for this one.
+    account: Option<AccountIdentity>,
+}
+
+impl Reading<'_> {
+    /// Who answers for `device`'s copies.
+    fn source(&self, device: DeviceId) -> Source {
+        self.account.map_or(Source::Device(device), Source::Account)
+    }
+
+    /// The KDF settings the user has declined that `device`'s copies aren't
+    /// asked about again with: its own, where it is one of the account's;
+    /// or else any other account's device's, as an account could go on
+    /// asking from another of its own.
+    fn declined(&self, record: &VaultRecord, device: DeviceId) -> Vec<KdfCostId> {
+        if self.account.is_none() {
+            return record.declined.get(&device).copied().into_iter().collect();
+        }
+        (record.declined.iter())
+            .filter(|(other, _)| !self.readers.is_own(&other.0))
+            .map(|(_, cost)| *cost)
+            .collect()
+    }
+
+    /// The device whose heads under `author` are read here. Another
+    /// account's claim to one of this account's own authors or devices is
+    /// nothing: those are read as its own, or not at all.
+    fn device_writing_under(&self, author: AuthorId) -> Option<DeviceId> {
+        let device = self.roster.device_by_author(&author.0)?.device_id();
+        let claims_ours = self.account.is_some()
+            && (self.readers.is_own_author(&author.0) || self.readers.is_own(&device));
+        (!claims_ours).then_some(DeviceId(device))
+    }
+}
+
+/// Whether the round goes on to read more copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOn {
+    Yes,
+    /// The node is gone, or the vault's key or engine isn't available now,
+    /// so no other copy could be merged either.
+    No,
+}
+
+/// Reads each of the other accounts' devices' copies, an account at a time.
+/// `due_before` is what the last round found due for a first copy, which
+/// still stands for an account that is resting.
+async fn pull_others<T: Transport>(
+    input: &RoundInput<T>,
+    entries: &[Entry],
+    readers: &VaultReaders,
+    due_before: &[DueCopy],
+    peer_copies: &mut BTreeSet<ContentHash>,
+    report: &mut RoundReport,
+) {
+    for (account, roster) in readers.others().iter() {
+        let from = Reading {
+            readers,
+            roster,
+            account: Some(*account),
+        };
+        let began = Instant::now();
+        if report.memo.is_resting(account, began) {
+            if input.engine.is_none() {
+                for due in due_before {
+                    if due.source == Source::Account(*account) {
+                        report.due(*due);
+                    }
+                }
+            }
+            continue;
+        }
+        let read_on = pull(input, entries, from, peer_copies, report).await;
+        let ended = Instant::now();
+        report
+            .memo
+            .turn_taken(*account, began, ended, &input.tunables);
+        if read_on == ReadOn::No {
+            return;
+        }
+    }
 }
 
 /// Carries out the user's decision about one pending KDF change. Only the
@@ -585,12 +814,7 @@ async fn decide<T: Transport>(
             report.memo.kdf_pending.remove(&owner);
             report.declined.insert(owner, pending.cost);
             report.undeclined.remove(&owner);
-            report.refuse(
-                pending.author,
-                pending.head_entry,
-                owner,
-                RefusalKind::KdfDeclined,
-            );
+            report.refuse(pending.head_entry, owner, RefusalKind::KdfDeclined);
             report.line(ActivityKind::KdfDeclined, Some(&owner.0), Some(&hash));
             report.answers.push(DecisionAnswer::Decline(reply, Ok(())));
         }
@@ -652,7 +876,7 @@ async fn adopt<T: Transport>(
         .await;
     let refused = |report: &mut RoundReport, kind: RefusalKind| {
         report.memo.kdf_pending.remove(&owner);
-        report.refuse(pending.author, pending.head_entry, owner, kind);
+        report.refuse(pending.head_entry, owner, kind);
         Err(VerbError::AdoptRefused(kind))
     };
     // The copy ran the derive and didn't open (or never finished): it waits
@@ -668,7 +892,6 @@ async fn adopt<T: Transport>(
         Called::Done(Ok(outcome)) => {
             report.memo.kdf_pending.remove(&owner);
             report.merged(
-                pending.author,
                 owner,
                 pending.sequence,
                 pending.change.hash,
@@ -721,52 +944,50 @@ fn own_copy(record: &VaultRecord, entries: &[Entry], own_author: AuthorId) -> Op
     (holds(VAULT_HEAD_KEY, own.head_entry) && holds(VAULT_COPY_KEY, own.copy)).then_some(own.copy)
 }
 
+/// Reads the copies of the devices `from` lists.
 #[allow(clippy::too_many_lines)]
 async fn pull<T: Transport>(
     input: &RoundInput<T>,
     entries: &[Entry],
-    own_author: AuthorId,
+    from: Reading<'_>,
     peer_copies: &mut BTreeSet<ContentHash>,
     report: &mut RoundReport,
-) {
-    // Without the account's roster no author is anyone's, so nothing is
-    // fetched.
-    let Some(roster) = input.roster.as_deref() else {
-        return;
-    };
+) -> ReadOn {
     let t = &input.tunables;
-    let mut heads: Vec<&Entry> = entries
+    let own_author = input.transport.author_id();
+    // A stranger's entry is never fetched, and isn't anyone's problem.
+    let mut heads: Vec<(DeviceId, &Entry)> = entries
         .iter()
         .filter(|e| e.key == VAULT_HEAD_KEY && e.author != own_author)
+        .filter_map(|e| {
+            let device = from.device_writing_under(e.author)?;
+            Some((device, e))
+        })
         .collect();
-    heads.sort_by_key(|e| e.author);
+    // Those never found unserved first: nothing sorts before a time.
+    heads.sort_by_key(|(device, e)| (report.memo.unserved.get(device).copied(), e.author));
+    let turn_ends = Instant::now() + t.transport_call_timeout;
     let mut copies_fetched = 0usize;
-    for head_entry in heads {
+    for (device, head_entry) in heads {
+        if from.account.is_some() && Instant::now() >= turn_ends {
+            // What it had to say so far is kept, so the next round's turn
+            // gets further.
+            report.more = true;
+            break;
+        }
         let author = head_entry.author;
-        if report
-            .memo
-            .settled
-            .get(&author)
-            .is_some_and(|(hash, _)| *hash == head_entry.hash)
-        {
+        let settled = report.memo.settled.get(&device);
+        if settled.is_some_and(|(hash, _)| *hash == head_entry.hash) {
             continue;
         }
-        let device = match head_to_fetch(roster, &author.0, &head_entry.key, head_entry.size) {
-            Ok(device) => DeviceId(device),
-            // A stranger's entry is never fetched, and isn't anyone's problem.
+        match head_to_fetch(from.roster, &author.0, &head_entry.key, head_entry.size) {
+            Ok(_) => {}
             Err(HeadIgnored::UnboundAuthor | HeadIgnored::NotAHead) => continue,
             Err(HeadIgnored::TooLarge) => {
-                if let Some(bound) = roster.device_by_author(&author.0) {
-                    report.refuse(
-                        author,
-                        head_entry.hash,
-                        DeviceId(bound.device_id()),
-                        RefusalKind::TooLarge,
-                    );
-                }
+                report.refuse(head_entry.hash, device, RefusalKind::TooLarge);
                 continue;
             }
-        };
+        }
         let bytes = match bounded(
             t,
             input.transport.fetch(
@@ -784,19 +1005,23 @@ async fn pull<T: Transport>(
             Ok(bytes) => bytes,
             Err(TransportError::NodeLost) => {
                 report.failed = Some(TransportError::NodeLost);
-                return;
+                return ReadOn::No;
             }
             Err(TransportError::ContentTooLarge) => {
-                report.refuse(author, head_entry.hash, device, RefusalKind::TooLarge);
+                report.refuse(head_entry.hash, device, RefusalKind::TooLarge);
                 continue;
             }
             Err(_) => {
                 report.not_served(device);
+                if from.account.is_some() {
+                    report.memo.unserved.insert(device, Instant::now());
+                    return ReadOn::Yes;
+                }
                 continue;
             }
         };
         let head = match accept_vault_head(
-            roster,
+            from.roster,
             &input.doc.0,
             &author.0,
             &bytes,
@@ -805,18 +1030,19 @@ async fn pull<T: Transport>(
         ) {
             Ok(head) => head,
             Err(HeadRefused::NotItsDevice) => {
-                report.refuse(author, head_entry.hash, device, RefusalKind::AuthorMismatch);
+                report.refuse(head_entry.hash, device, RefusalKind::AuthorMismatch);
                 continue;
             }
             Err(HeadRefused::CopyTooLarge) => {
-                report.refuse(author, head_entry.hash, device, RefusalKind::TooLarge);
+                report.refuse(head_entry.hash, device, RefusalKind::TooLarge);
                 continue;
             }
             Err(_) => {
-                report.refuse(author, head_entry.hash, device, RefusalKind::Malformed);
+                report.refuse(head_entry.hash, device, RefusalKind::Malformed);
                 continue;
             }
         };
+        let source = from.source(device);
         let copy_hash = ContentHash(head.head.content_hash);
         // What this round accepted already (an adoption) counts too.
         let last = input
@@ -825,7 +1051,7 @@ async fn pull<T: Transport>(
             .get(&device)
             .copied()
             .max(report.accepted.get(&device).copied());
-        if last.is_none_or(|last| head.sequence >= last) {
+        if from.account.is_none() && last.is_none_or(|last| head.sequence >= last) {
             // The device's current copy; an older head put back isn't.
             peer_copies.insert(copy_hash);
         }
@@ -850,10 +1076,10 @@ async fn pull<T: Transport>(
         let Some(engine) = input.engine.as_ref() else {
             // Counted only once its copy is offered, as with an engine.
             if offered {
-                report.pending_heads += 1;
-                report.memo.due.push(DueCopy {
+                report.due(DueCopy {
                     author,
                     device,
+                    source,
                     sequence: head.sequence,
                     copy: copy_hash,
                     size: head.head.size,
@@ -867,20 +1093,13 @@ async fn pull<T: Transport>(
         }
         copies_fetched += 1;
         if copies_fetched > t.max_copies_per_round {
-            // The rest wait for the next round.
+            // The rest of this account's wait for the next round.
             report.more = true;
             break;
         }
-        // A device out of merges isn't fetched from either: the budget
+        // A source out of merges isn't fetched from either: the budget
         // bounds what its copies cost in all, not only in derives.
-        let now = tokio::time::Instant::now();
-        if !report
-            .memo
-            .budgets
-            .entry(device)
-            .or_insert_with(|| DeriveBudget::new(t, now))
-            .available(t, now)
-        {
+        if !has_merge_left(report, t, source) {
             report.raise(
                 ProblemKey::Owner(device),
                 SyncProblem::PeerCopyRefused {
@@ -904,17 +1123,24 @@ async fn pull<T: Transport>(
         )
         .await
         {
-            Ok(copy) => copy,
+            Ok(copy) => {
+                report.memo.unserved.remove(&device);
+                copy
+            }
             Err(TransportError::NodeLost) => {
                 report.failed = Some(TransportError::NodeLost);
-                return;
+                return ReadOn::No;
             }
             Err(TransportError::ContentTooLarge) => {
-                report.refuse(author, head_entry.hash, device, RefusalKind::TooLarge);
+                report.refuse(head_entry.hash, device, RefusalKind::TooLarge);
                 continue;
             }
             Err(_) => {
                 report.not_served(device);
+                if from.account.is_some() {
+                    report.memo.unserved.insert(device, Instant::now());
+                    return ReadOn::Yes;
+                }
                 continue;
             }
         };
@@ -923,59 +1149,72 @@ async fn pull<T: Transport>(
         {
             // The device's head named this copy: fetching it cost what a
             // copy costs.
-            charge(report, t, device);
-            report.fail(author, head_entry.hash, device, MergeFailure::CopyMismatch);
+            charge(report, t, source);
+            report.fail(head_entry.hash, device, MergeFailure::CopyMismatch);
             continue;
         }
-        if !merge(
-            input,
-            engine,
+        let offered = Offered {
             author,
-            head_entry.hash,
+            head_entry: head_entry.hash,
             device,
-            &head,
-            &copy,
-            report,
-        )
-        .await
-        {
-            return;
+            source,
+            head: &head,
+            declined: from.declined(&input.record, device),
+        };
+        if merge(input, engine, &offered, &copy, report).await == ReadOn::No {
+            return ReadOn::No;
         }
     }
+    ReadOn::Yes
 }
 
 /// What a merge that timed out did in the end: `None` until its thread
 /// returns, then whether it changed the vault.
 pub(crate) type LateMerge = Arc<Mutex<Option<bool>>>;
 
-/// Takes one merge from the device's budget.
-fn charge(report: &mut RoundReport, t: &Tunables, device: DeviceId) {
-    let now = tokio::time::Instant::now();
+/// Whether `source` has a merge left in its budget.
+fn has_merge_left(report: &mut RoundReport, t: &Tunables, source: Source) -> bool {
+    let now = Instant::now();
+    budget(report, t, source, now).available(t, now)
+}
+
+/// Takes one merge from `source`'s budget.
+fn charge(report: &mut RoundReport, t: &Tunables, source: Source) {
+    let now = Instant::now();
+    budget(report, t, source, now).take(t, now);
+}
+
+fn budget<'r>(
+    report: &'r mut RoundReport,
+    t: &Tunables,
+    source: Source,
+    now: Instant,
+) -> &'r mut DeriveBudget {
     report
         .memo
         .budgets
-        .entry(device)
+        .entry(source)
         .or_insert_with(|| DeriveBudget::new(t, now))
-        .take(t, now);
 }
 
-/// Merges one fetched copy. `false` ends the pull: the key or the engine
-/// isn't available now.
-#[allow(clippy::too_many_arguments)]
+/// Merges one fetched copy.
 async fn merge<T: Transport>(
     input: &RoundInput<T>,
     engine: &Arc<dyn VaultEngine>,
-    author: AuthorId,
-    head_entry: ContentHash,
-    device: DeviceId,
-    head: &keys_account::AcceptedHead,
+    offered: &Offered<'_>,
     copy: &[u8],
     report: &mut RoundReport,
-) -> bool {
+) -> ReadOn {
     let t = &input.tunables;
+    let &Offered {
+        head_entry,
+        device,
+        source,
+        ..
+    } = offered;
     let Ok(path) = write_temp(&input.temp_dir, &input.vault, copy) else {
-        report.fail(author, head_entry, device, MergeFailure::TempFile);
-        return true;
+        report.fail(head_entry, device, MergeFailure::TempFile);
+        return ReadOn::Yes;
     };
     // Deleted when the merge is done with it, unless the copy waits for
     // the user's answer on its KDF settings.
@@ -1001,14 +1240,14 @@ async fn merge<T: Transport>(
         Called::Done(Err(KeyError::NotFound | KeyError::Failed(_))) => {
             report.raise(ProblemKey::VaultKey, SyncProblem::VaultKeyUnavailable);
             report.pending_heads += 1;
-            return false;
+            return ReadOn::No;
         }
         Called::Done(Err(KeyError::Locked))
         | Called::Busy
         | Called::TimedOut
         | Called::Panicked => {
             report.pending_heads += 1;
-            return false;
+            return ReadOn::No;
         }
     };
     // A file vouched for from here on counts as the merge's save: the
@@ -1051,7 +1290,7 @@ async fn merge<T: Transport>(
         outcome,
         Called::Busy | Called::Done(Err(IngestError::Closed))
     ) {
-        charge(report, t, device);
+        charge(report, t, source);
     }
     let timed_out = matches!(outcome, Called::TimedOut);
     let changes = timed_out
@@ -1067,19 +1306,7 @@ async fn merge<T: Transport>(
         report.changed_by_merge = true;
         report.held = before;
     }
-    ingested(
-        outcome,
-        &Offered {
-            author,
-            head_entry,
-            device,
-            head,
-            declined: input.record.declined.get(&device).copied(),
-        },
-        &mut kept,
-        input.clock.now_ms(),
-        report,
-    )
+    ingested(outcome, offered, &mut kept, input.clock.now_ms(), report)
 }
 
 /// Who offered the copy a merge took, and what the user said about its
@@ -1088,21 +1315,21 @@ struct Offered<'a> {
     author: AuthorId,
     head_entry: ContentHash,
     device: DeviceId,
+    source: Source,
     head: &'a keys_account::AcceptedHead,
-    declined: Option<KdfCostId>,
+    declined: Vec<KdfCostId>,
 }
 
-/// Applies a merge's outcome to the report. `false` ends the pull. A copy
-/// left waiting for the user's answer on its KDF settings takes `kept`.
+/// Applies a merge's outcome to the report. A copy left waiting for the
+/// user's answer on its KDF settings takes `kept`.
 fn ingested(
     outcome: Called<Result<IngestOutcome, IngestError>>,
     offered: &Offered<'_>,
     kept: &mut Option<KeptCopy>,
     now_ms: u64,
     report: &mut RoundReport,
-) -> bool {
+) -> ReadOn {
     let &Offered {
-        author,
         head_entry,
         device,
         head,
@@ -1111,7 +1338,7 @@ fn ingested(
     match outcome {
         Called::Done(Ok(outcome)) => {
             let copy_hash = ContentHash(head.head.content_hash);
-            report.merged(author, device, head.sequence, copy_hash, outcome, now_ms);
+            report.merged(device, head.sequence, copy_hash, outcome, now_ms);
             let kind = match outcome {
                 IngestOutcome::Merged => ActivityKind::Merged,
                 IngestOutcome::NoChange => ActivityKind::MergedNoChange,
@@ -1120,42 +1347,32 @@ fn ingested(
                 }
             };
             report.line(kind, Some(&device.0), Some(&copy_hash));
-            true
+            ReadOn::Yes
         }
         Called::Done(Err(IngestError::KdfChange(peer))) => {
             kdf_changed(peer, offered, kept, report);
-            true
+            ReadOn::Yes
         }
         Called::Done(Err(IngestError::VaultIdentityMismatch)) => {
-            report.refuse(
-                author,
-                head_entry,
-                device,
-                RefusalKind::VaultIdentityMismatch,
-            );
-            true
+            report.refuse(head_entry, device, RefusalKind::VaultIdentityMismatch);
+            ReadOn::Yes
         }
         Called::Done(Err(IngestError::TestVaultMarkerMismatch)) => {
-            report.refuse(
-                author,
-                head_entry,
-                device,
-                RefusalKind::TestVaultMarkerMismatch,
-            );
-            true
+            report.refuse(head_entry, device, RefusalKind::TestVaultMarkerMismatch);
+            ReadOn::Yes
         }
         // About the copy, never about the vault's key.
         Called::Done(Err(IngestError::VaultKeyRefused)) => {
-            report.fail(author, head_entry, device, MergeFailure::WrongKeyForCopy);
-            true
+            report.fail(head_entry, device, MergeFailure::WrongKeyForCopy);
+            ReadOn::Yes
         }
         Called::Done(Err(IngestError::Failed(code))) => {
-            report.fail(author, head_entry, device, MergeFailure::Engine(code));
-            true
+            report.fail(head_entry, device, MergeFailure::Engine(code));
+            ReadOn::Yes
         }
         Called::Panicked => {
-            report.fail(author, head_entry, device, MergeFailure::Crashed);
-            true
+            report.fail(head_entry, device, MergeFailure::Crashed);
+            ReadOn::Yes
         }
         Called::TimedOut => {
             report.raise(
@@ -1165,19 +1382,19 @@ fn ingested(
                     reason: MergeFailure::TimedOut,
                 },
             );
-            false
+            ReadOn::No
         }
         // Locked while it ran, or a merge for this vault is still going.
         Called::Done(Err(IngestError::Closed)) | Called::Busy => {
             report.pending_heads += 1;
-            false
+            ReadOn::No
         }
     }
 }
 
 /// A copy demanding other KDF settings: refused if they're out of bounds or
-/// were declined, otherwise kept for the user's answer, or for the client
-/// to adopt without asking.
+/// were declined, otherwise kept for the user's answer, or, from one of the
+/// account's own devices, for the client to adopt without asking.
 fn kdf_changed(
     peer: PeerKdf,
     offered: &Offered<'_>,
@@ -1188,16 +1405,18 @@ fn kdf_changed(
         author,
         head_entry,
         device,
+        source,
         head,
-        declined,
+        ref declined,
+        ..
     } = offered;
     let (weakens, exceeds_constrained) = match peer.bounds {
         KdfBounds::AboveCeiling | KdfBounds::BelowFloor => {
-            report.refuse(author, head_entry, device, RefusalKind::KdfOutOfBounds);
+            report.refuse(head_entry, device, RefusalKind::KdfOutOfBounds);
             return;
         }
-        KdfBounds::Within { .. } if declined == Some(peer.cost) => {
-            report.refuse(author, head_entry, device, RefusalKind::KdfDeclined);
+        KdfBounds::Within { .. } if declined.contains(&peer.cost) => {
+            report.refuse(head_entry, device, RefusalKind::KdfDeclined);
             return;
         }
         KdfBounds::Within {
@@ -1206,15 +1425,34 @@ fn kdf_changed(
             ..
         } => (weakens, exceeds_constrained),
     };
-    // A full list leaves the copy unasked; the device's derive budget
-    // bounds what asking again costs.
-    let full = report.memo.kdf_pending.len() >= MAX_KDF_CHANGES_PER_VAULT
-        && !report.memo.kdf_pending.contains_key(&device);
+    // Left unasked where there is no room; the source's budget bounds what
+    // asking again costs. Another account asks one thing at a time, and the
+    // account's own devices share places of their own, so none keeps
+    // anyone else's question out.
+    let own_device = matches!(source, Source::Device(_));
+    let pending = &mut report.memo.kdf_pending;
+    let asking = pending
+        .iter()
+        .filter(|(other, waiting)| {
+            **other != device
+                && if own_device {
+                    matches!(waiting.source, Source::Device(_))
+                } else {
+                    waiting.source == source
+                }
+        })
+        .count();
+    let most = if own_device {
+        MAX_KDF_CHANGES_PER_VAULT
+    } else {
+        1
+    };
+    let full = asking >= most;
     let Some(copy) = kept.take().filter(|_| !full) else {
         return;
     };
     let copy_hash = ContentHash(head.head.content_hash);
-    report.memo.kdf_pending.insert(
+    pending.insert(
         device,
         PendingKdf {
             change: PeerKdfChange {
@@ -1223,13 +1461,14 @@ fn kdf_changed(
                 proposed: peer.proposed,
                 weakens,
                 exceeds_constrained,
-                adopt_without_asking: peer.bounds.adopts_without_asking(),
+                adopt_without_asking: own_device && peer.bounds.adopts_without_asking(),
             },
             cost: peer.cost,
             bounds: peer.bounds,
             author,
             head_entry,
             sequence: head.sequence,
+            source,
             copy: Arc::new(copy),
         },
     );
@@ -1474,5 +1713,32 @@ pub(crate) fn sweep_temp(temp_dir: &Path, vault: Option<&VaultId>) {
         if name.ends_with(TEMP_SUFFIX) && prefix.as_deref().is_none_or(|p| name.starts_with(p)) {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn an_account_rests_in_proportion_to_a_long_turn_only() {
+        let t = Tunables {
+            others_turn_free: Duration::from_secs(10),
+            ..Tunables::default()
+        };
+        let account = [7; 32];
+        let began = Instant::now();
+        let after = |secs| began + Duration::from_secs(secs);
+        let mut memo = RoundMemo::default();
+        memo.turn_taken(account, began, after(9), &t);
+        assert!(!memo.is_resting(&account, after(9)));
+
+        memo.turn_taken(account, began, after(90), &t);
+        let rested = 90 + 90 * u64::from(OTHERS_REST_FACTOR);
+        assert!(memo.is_resting(&account, after(rested - 1)));
+        assert!(!memo.is_resting(&account, after(rested)));
+        assert!(!memo.is_resting(&[8; 32], after(91)), "nobody else does");
     }
 }

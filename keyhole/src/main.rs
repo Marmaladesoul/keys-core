@@ -1780,6 +1780,10 @@ enum Command {
         /// the document with the core's `doc_of`.
         #[arg(long, conflicts_with = "create")]
         unrecorded: bool,
+        /// Read the vault's copies from the device whose directory this is
+        /// too, a device of another account that writes the vault.
+        #[arg(long)]
+        also_reads: Vec<PathBuf>,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -2140,6 +2144,7 @@ async fn main() -> Result<()> {
             switched_on,
             add_back,
             unrecorded,
+            also_reads,
         } => {
             let source = match (new_account, join_account, name, fresh) {
                 (Some(name), ..) => sync_account::AccountSource::Create { name },
@@ -2207,6 +2212,7 @@ async fn main() -> Result<()> {
                 } else {
                     sync_serve::Recording::Keep
                 },
+                also_reads,
             })
             .await?;
         }

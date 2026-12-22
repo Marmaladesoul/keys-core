@@ -36,6 +36,14 @@ pub const DERIVE_REFILL: Duration = Duration::from_secs(30);
 /// The most peers' copies one round fetches and merges; the rest wait for
 /// the next round, which follows at once.
 pub const MAX_COPIES_PER_ROUND: usize = 16;
+/// How long another account's turn in a round may take before that account
+/// rests. A transfer and a merge of an ordinary vault fit.
+pub const OTHERS_TURN_FREE: Duration = Duration::from_secs(10);
+/// How many times as long as its turn took an account then rests. A lone
+/// account that stalls every turn holds a vault's rounds up a fifth of the
+/// time at most; several can take turns at it, and a stall shorter than
+/// [`OTHERS_TURN_FREE`] earns no rest.
+pub const OTHERS_REST_FACTOR: u32 = 4;
 /// How long rounds with a neighbour must keep failing before it's a
 /// problem.
 pub const ROUNDS_FAILING_AFTER: Duration = Duration::from_mins(10);
@@ -110,6 +118,7 @@ pub struct Tunables {
     pub derive_burst: u32,
     pub derive_refill: Duration,
     pub max_copies_per_round: usize,
+    pub others_turn_free: Duration,
     pub rounds_failing_after: Duration,
     pub rounds_failing_min_failures: u32,
     pub shutdown_deadline: Duration,
@@ -136,6 +145,7 @@ impl Default for Tunables {
             derive_burst: DERIVE_BURST,
             derive_refill: DERIVE_REFILL,
             max_copies_per_round: MAX_COPIES_PER_ROUND,
+            others_turn_free: OTHERS_TURN_FREE,
             rounds_failing_after: ROUNDS_FAILING_AFTER,
             rounds_failing_min_failures: ROUNDS_FAILING_MIN_FAILURES,
             shutdown_deadline: SHUTDOWN_DEADLINE,

@@ -1249,3 +1249,261 @@ async fn s4_a_vault_locked_mid_merge_costs_the_peer_nothing() {
     assert!(!t.refused(RefusalKind::Repeated), "{:?}", t.me.status(&t.v));
     assert_eq!(t.engine.ingest_count(), 0);
 }
+
+// ---- a vault two accounts write -----------------------------------------
+
+/// A vault another account writes too is merged from that account's devices
+/// as from this one's; a third account's entries aren't even listed. What
+/// the status says this device has merged stays the account's own devices'.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_two_accounts_write_is_merged_from_both() {
+    let t = two().await;
+    t.engine.script(|_| Ok(IngestOutcome::NoChange));
+    let (them, stranger) = (Account::new(), Account::new().device());
+    let theirs = them.device();
+    t.net.publish_as(&stranger, t.doc, 1, b"a stranger's");
+    t.net.publish_as(&theirs, t.doc, 1, b"theirs");
+    t.rounds(3).await;
+    assert_eq!(t.engine.ingest_count(), 0, "nobody else is read yet");
+
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), common::others([them.listing(&[&theirs])]));
+    until("theirs to merge", || t.engine.ingest_count() == 1).await;
+    t.net.publish_as(&t.other, t.doc, 1, b"an own device's");
+    until("the own device's to merge", || t.engine.ingest_count() == 2).await;
+    until("the status to say so", || {
+        t.me.status(&t.v).merged_copies
+            == Some([(t.other.id(), ContentHash::of(b"an own device's"))].into())
+    })
+    .await;
+    let mut authors = vec![t.me.device.author, t.other.author, theirs.author];
+    authors.sort_unstable();
+    let listed = t.net.listed();
+    assert_eq!(listed.last().expect("listed").0.authors, authors);
+    assert!(
+        listed
+            .iter()
+            .all(|(query, _)| !query.authors.contains(&stranger.author))
+    );
+
+    // No longer one of the vault's accounts: its next copy isn't read.
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), common::others([]));
+    until("their entries not to be listed", || {
+        let listed = t.net.listed();
+        listed
+            .last()
+            .is_some_and(|(query, _)| !query.authors.contains(&theirs.author))
+    })
+    .await;
+    t.net.publish_as(&theirs, t.doc, 2, b"theirs again");
+    t.rounds(3).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(t.engine.ingest_count(), 2);
+}
+
+/// S4: however many devices another account lists, their copies cost one
+/// device's budget in all, and don't keep an own device's from being read.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_another_accounts_devices_share_one_budget() {
+    let t = two().await;
+    let own_copy = b"an own device's";
+    t.engine.script(move |copy| {
+        if copy == own_copy {
+            Ok(IngestOutcome::NoChange)
+        } else {
+            Err(IngestError::VaultKeyRefused)
+        }
+    });
+    let them = Account::new();
+    // As many as an account may list.
+    let theirs: Vec<_> = (0..keys_account::MAX_DEVICES_PER_OTHER_ACCOUNT)
+        .map(|_| them.device())
+        .collect();
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([them.listing(&theirs.iter().collect::<Vec<_>>())]),
+    );
+    for device in &theirs {
+        t.net.publish_as(device, t.doc, 1, b"garbage");
+    }
+    let burst = common::tunables().derive_burst as usize;
+    until("their budget to run dry", || {
+        t.engine.ingest_count() == burst
+    })
+    .await;
+    // New devices bring no new budget.
+    let more = them.device();
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), common::others([them.listing(&[&more])]));
+    t.net.publish_as(&more, t.doc, 1, b"more garbage");
+    t.rounds(3).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(t.engine.ingest_count(), burst);
+
+    t.net.publish_as(&t.other, t.doc, 1, own_copy);
+    until("the own device's to merge", || {
+        t.engine.ingest_count() == burst + 1
+    })
+    .await;
+}
+
+/// S4: an account that lists another account's device, and has used up its
+/// own budget, doesn't keep that device's copies from being read.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_listing_anothers_device_does_not_use_up_its_budget() {
+    let t = two().await;
+    t.engine.script(|copy| {
+        if copy == b"honest" {
+            Ok(IngestOutcome::NoChange)
+        } else {
+            Err(IngestError::VaultKeyRefused)
+        }
+    });
+    let burst = common::tunables().derive_burst as usize;
+    let (hostile, them) = common::hostile_then_honest();
+    let honest = them.device();
+    let garbage: Vec<_> = (0..burst).map(|_| hostile.device()).collect();
+    let mut listed: Vec<_> = garbage.iter().collect();
+    listed.push(&honest);
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([them.listing(&[&honest]), hostile.listing(&listed)]),
+    );
+    for device in &garbage {
+        t.net.publish_as(device, t.doc, 1, b"garbage");
+    }
+    until("the hostile account's budget to run dry", || {
+        t.engine.ingest_count() == burst
+    })
+    .await;
+    t.net.publish_as(&honest, t.doc, 1, b"honest");
+    until("the honest device's to merge", || {
+        t.engine.ingest_count() == burst + 1
+    })
+    .await;
+}
+
+/// Another account's copy of the very file this device holds doesn't stand
+/// in for this device's: a third account may read only this one's.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_accounts_copy_does_not_stand_in_for_this_devices() {
+    let t = two().await;
+    t.engine.script(|_| Ok(IngestOutcome::NoChange));
+    let them = Account::new();
+    let theirs = them.device();
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), common::others([them.listing(&[&theirs])]));
+    t.net.publish_as(&theirs, t.doc, 1, b"the same file");
+    until("theirs to merge", || t.engine.ingest_count() == 1).await;
+    t.engine.save(b"the same file");
+    t.me.offers(t.doc, b"the same file").await;
+}
+
+/// S4: another account listing devices whose heads nobody serves holds up
+/// neither this device's own copies nor a third account's.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_another_accounts_unserved_heads_hold_up_nobody_else() {
+    let t = two().await;
+    t.engine.script(|_| Ok(IngestOutcome::NoChange));
+    let (hostile, them) = common::hostile_then_honest();
+    // Waiting out a fetch of each in turn would outlast the test.
+    let unserved: Vec<_> = (0..keys_account::MAX_DEVICES_PER_OTHER_ACCOUNT)
+        .map(|_| hostile.device())
+        .collect();
+    let honest = them.device();
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([
+            hostile.listing(&unserved.iter().collect::<Vec<_>>()),
+            them.listing(&[&honest]),
+        ]),
+    );
+    for device in &unserved {
+        t.net.stall_fetches_by(device.author);
+        t.net.publish_as(device, t.doc, 1, b"never served");
+    }
+    t.net.publish_as(&honest, t.doc, 1, b"honest");
+    until("the third account's to merge", || {
+        t.engine.ingest_count() == 1
+    })
+    .await;
+    t.engine.save(b"mine");
+    t.me.offers(t.doc, b"mine").await;
+    t.net.publish_as(&t.other, t.doc, 1, b"an own device's");
+    until("the own device's to merge", || t.engine.ingest_count() == 2).await;
+}
+
+/// A device of another account's that claims the author id a third account's
+/// device writes under is the one refused, and the problem isn't pinned on
+/// the device that does write there.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_to_another_accounts_author_is_that_devices_problem_alone() {
+    let t = two().await;
+    t.engine.script(|_| Ok(IngestOutcome::NoChange));
+    let (hostile, them) = common::hostile_then_honest();
+    let honest = them.device();
+    let squatter = hostile.device_writing_under(honest.author);
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([hostile.listing(&[&squatter]), them.listing(&[&honest])]),
+    );
+    t.net.publish_as(&honest, t.doc, 1, b"honest");
+    until("the honest device's to merge", || {
+        t.engine.ingest_count() == 1
+    })
+    .await;
+    until("the squatter alone to be named", || {
+        t.me.status(&t.v).problems
+            == [SyncProblem::PeerCopyRefused {
+                owner: squatter.id(),
+                kind: RefusalKind::AuthorMismatch,
+            }]
+    })
+    .await;
+}
+
+/// Two of an account's devices found unserved are asked for in turn: one
+/// that is never served doesn't keep the other from being read once it is.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unserved_device_does_not_hold_up_its_accounts_others_for_good() {
+    let t = two().await;
+    t.engine.script(|_| Ok(IngestOutcome::NoChange));
+    let them = Account::new();
+    // Read by author where neither has waited longer: the gone one first.
+    let mut devices = [them.device(), them.device()];
+    devices.sort_by_key(|device| device.author);
+    let [gone, back] = devices;
+    t.net.withhold(b"gone's", true);
+    t.net.withhold(b"back's", true);
+    t.net.publish_as(&gone, t.doc, 1, b"gone's");
+    t.net.publish_as(&back, t.doc, 1, b"back's");
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([them.listing(&[&gone, &back])]),
+    );
+    until("both to be found unserved", || {
+        [&gone, &back].into_iter().all(|device| {
+            has(
+                &t.me.status(&t.v).problems,
+                &SyncProblem::MergeFailed {
+                    owner: device.id(),
+                    reason: MergeFailure::NotServed,
+                },
+            )
+        })
+    })
+    .await;
+    t.net.withhold(b"back's", false);
+    until("the one that is back to merge", || {
+        t.engine.ingest_count() == 1
+    })
+    .await;
+}

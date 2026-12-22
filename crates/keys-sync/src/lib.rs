@@ -33,7 +33,8 @@
 //!
 //! - **A vault document's copies are attributed by signature.** A copy's
 //!   owner is the device whose signing key signed its head record, accepted
-//!   only under the author the account's roster binds to that device;
+//!   only under the author the account's roster binds to that device (or,
+//!   for a vault another account writes too, that account's);
 //!   nothing in an entry's key or author alone says who wrote it. Once an
 //!   account is named, the roster comes from the core's own read of the
 //!   fleet document, whose records are checked against the account
