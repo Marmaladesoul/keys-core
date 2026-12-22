@@ -27,8 +27,8 @@ use keys_ffi::keys_iroh_sync::{
     pairing_sanitize_display_name, pairing_target_from_advertisement,
 };
 use keys_ffi::{
-    PairingAccountKeys, PairingCredentials, PairingDisplaySheet, PairingOutcomeFfi,
-    PairingPayloadKind, PairingSession, PairingTypeSheet, PairingTypeStatus,
+    PairingAccountKeys, PairingCredentials, PairingDisplaySheet, PairingDisplayStatus,
+    PairingOutcomeFfi, PairingPayloadKind, PairingSession, PairingTypeSheet, PairingTypeStatus,
     generate_pairing_account,
 };
 
@@ -54,6 +54,13 @@ const INVITER_NAME: &str = "  Alice\u{202e}\u{7} ";
 const MAX_ATTEMPTS: u32 = 10;
 /// Leading bytes of an id shown in a trace line.
 const ID_PREFIX_BYTES: usize = 4;
+/// How long a scripted sheet gives a caller to get a run going, and longer
+/// than that.
+const SHORT_FIRST_RUN_DEADLINE_MS: u64 = 5_000;
+const PAST_THE_SHORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(7);
+/// First messages no sheet can read: one that isn't a Hello at all, and one
+/// tagged as a Hello (its first byte) of a version nobody speaks.
+const UNREADABLE_HELLOS: [&[u8]; 2] = [b"not a hello", &[1, u8::MAX]];
 /// Longer than any message the transport carries before a pairing verifies.
 const OVERSIZE_MESSAGE_BYTES: usize = 2048;
 
@@ -115,6 +122,8 @@ pub enum NetAttack {
     /// A second endpoint calls the displaying side while a run is in flight
     /// with the first, is turned away, and hangs up.
     SecondCaller,
+    /// Callers take every place at a displaying sheet and start no run.
+    SilentCallers,
 }
 
 /// The script for one `pair-net` run.
@@ -1384,6 +1393,84 @@ async fn second_caller() -> Result<()> {
     Ok(())
 }
 
+/// A stranger takes every place at a displaying sheet and starts no run:
+/// on one link it sends first messages no sheet can read, which cost the
+/// sheet no code, and on the others it says nothing. An honest caller is
+/// turned away while that lasts. Once the time a link has to get a run going is up, the
+/// places are free, and the honest pairing runs.
+async fn silent_callers() -> Result<()> {
+    let display = Party::start("display").await?;
+    let typing = Party::start("type").await?;
+    let stranger = Party::start("stranger").await?;
+    display
+        .node
+        .pairing_test_shorten_first_run_deadline(SHORT_FIRST_RUN_DEADLINE_MS);
+    let listener = listen(&display, PairingRole::Display, DEVICE)?;
+    let mut held = Vec::new();
+    while let Some(link) = call(&stranger, display.target(), DEVICE).await {
+        held.push(link);
+    }
+    let display_sheet = PairingDisplaySheet::open(PairingCredentials::Device, display.id())?;
+    let taken = listener.next_link().await?;
+    let first = held.first().context("a link the stranger holds")?;
+    let code_before = display_sheet.shown_code()?;
+    let mut streams = Vec::new();
+    for unreadable in UNREADABLE_HELLOS {
+        // Kept, with the link: hanging up isn't what frees the place.
+        streams.push(first.open_run(unreadable.to_vec()).await?);
+        display_run(display.name, &display_sheet, &taken, RUN_START_WAIT).await?;
+    }
+    let PairingDisplayStatus::ShowingCode { runs_left, .. } = display_sheet.status()? else {
+        bail!("the sheet should still be showing its code");
+    };
+    println!(
+        "display: same-code={} runs-left={runs_left}",
+        yes(code_before.is_some() && display_sheet.shown_code()? == code_before)
+    );
+    call(&typing, display.target(), DEVICE).await;
+
+    tokio::time::sleep(PAST_THE_SHORT_DEADLINE).await;
+    println!(
+        "stranger: links-open={}",
+        held.iter().filter(|link| !link.is_closed()).count()
+    );
+    let Some(type_link) = call(&typing, display.target(), DEVICE).await else {
+        println!("result: not-verified");
+        return Ok(());
+    };
+    let display_link = listener.next_link().await?;
+    let type_sheet = PairingTypeSheet::open(
+        PairingCredentials::Device,
+        typing.id(),
+        type_link.peer_endpoint_id(),
+    )?;
+    let code = display_sheet.shown_code()?.context("a code on show")?;
+    let (display_end, type_end) = tokio::join!(
+        Box::pin(display_run(
+            display.name,
+            &display_sheet,
+            &display_link,
+            RUN_START_WAIT
+        )),
+        Box::pin(type_run(typing.name, &type_sheet, &type_link, code)),
+    );
+    let verified = matches!(
+        (display_end?, type_end?),
+        (RunEnd::Verified { .. }, RunEnd::Verified { .. })
+    );
+    // A link whose run got going isn't held to the deadline.
+    tokio::time::sleep(PAST_THE_SHORT_DEADLINE).await;
+    println!(
+        "display: verified-link-open={}",
+        yes(!display_link.is_closed())
+    );
+    println!(
+        "result: {}",
+        if verified { "verified" } else { "not-verified" }
+    );
+    Ok(())
+}
+
 /// `pair-net`: runs a scripted pairing over the transport.
 pub async fn run(script: &NetScript) -> Result<()> {
     match script.attack {
@@ -1392,6 +1479,7 @@ pub async fn run(script: &NetScript) -> Result<()> {
         Some(NetAttack::SheetClosedMidRun) => return sheet_closed_mid_run().await,
         Some(NetAttack::Oversize) => return oversize().await,
         Some(NetAttack::SecondCaller) => return second_caller().await,
+        Some(NetAttack::SilentCallers) => return silent_callers().await,
         _ => {}
     }
     match script.flow {
