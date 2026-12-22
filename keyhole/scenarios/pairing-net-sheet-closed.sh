@@ -16,6 +16,9 @@
 #    next code.
 #  - A second caller at a busy displaying sheet is turned away at no cost,
 #    and its hanging up doesn't end the run in flight with the first.
+#  - Callers that take every place at a displaying sheet and get no run
+#    going lose their places when the time for that is up, and an honest
+#    caller gets in.
 
 set -euo pipefail
 source "$(dirname "$0")/pairing-common.inc"
@@ -74,4 +77,18 @@ expect "display: verified kind=device"
 expect "type: verified kind=device"
 expect "result: verified"
 
-echo "PASS: no sheet, no pairing: calls and approaches are refused unless a matching sheet is open, closing it ends the run in flight, and an oversize message fails its run"
+# A stranger holds all four places without ever starting a run the sheet
+# could count: the first messages it does send can't be read, and leave the
+# code on show and the runs left as they were. The honest caller is turned
+# away, then gets in and verifies.
+net --attack silent-callers
+[ "$(count "stranger: call accepted")" = "4" ] || { echo "FAIL: the stranger should hold all four places:"; echo "$OUT"; exit 1; }
+expect "display: ignored"
+expect "display: no-run reason=unsupported"
+expect "display: same-code=yes runs-left=3"
+before "type: call busy" "stranger: links-open=0"
+before "stranger: links-open=0" "type: call accepted"
+expect "display: verified-link-open=yes"
+expect "result: verified"
+
+echo "PASS: no sheet, no pairing: calls and approaches are refused unless a matching sheet is open, closing it ends the run in flight, an oversize message fails its run, and callers that start no run lose their places"
