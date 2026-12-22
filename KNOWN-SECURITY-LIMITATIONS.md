@@ -5,9 +5,9 @@
 > see the boundaries clearly rather than discovering them by reading the
 > source. It is **not** a list of unfixed vulnerabilities — each item is a
 > documented trade-off with a stated mitigation and the reason it is not
-> simply fixed (it is blocked on an upstream dependency, or on a current
-> language/binding constraint, rather than on a fix we are declining to
-> make).
+> simply fixed. Most are blocked on an upstream dependency, or on a
+> current language/binding constraint; where one is a design choice of
+> ours, as item 7 is, it says so and gives the reason.
 
 ## Threat-model recap (so the severities make sense)
 
@@ -234,6 +234,16 @@ What the fold does not stop is an attacker who can compute discrete logarithms *
 
 ---
 
+## 7. The recovery secret is 128 bits, so what it protects is no stronger than AES-128 against a quantum computer
+
+**What it is.** An account's recovery code holds a random 128-bit secret. Two keys are derived from it: the recovery signing key (SLH-DSA-SHA2-128s) and the key a disaster-recovery backup is sealed to (X-Wing). Neither can be harder to break than guessing the secret itself. For an ordinary computer that is 2^128 guesses, which is out of reach. A large quantum computer running Grover's search needs about 2^64 steps, one after another, each at least one HKDF-SHA256 derivation: the level of AES-128, NIST's lowest post-quantum security category. A vault file is encrypted under a 256-bit key (AES-256 or ChaCha20). A backup holds the account's vaults together with the password and keyfile that open them, so for someone holding a backup file the recovery secret, not the vault's cipher, is the limit. The same search, run against an account's recovery public key, would let someone sign as the recovery key.
+
+**Severity:** Low. It needs a large, fault-tolerant quantum computer and a search that a million machines shorten only about a thousandfold.
+
+**Why it is documented rather than fixed.** The code is written on paper and typed back in by hand. A 256-bit secret would make it about twice as long, and we judged the shorter code worth more than the extra margin.
+
+---
+
 ## Summary
 
 | # | Limitation | Severity | Why not simply fixed |
@@ -244,6 +254,7 @@ What the fold does not stop is an attacker who can compute discrete logarithms *
 | 4 | Pairing discovery: links and advertisements are unauthenticated; first to reach a waiting device or knock on an invite wins; connection slots can be held and unread data buffered | Low | Finding an unknown device without a server means acting on unauthenticated hints; they are made worthless without the code instead |
 | 5 | Fleet document: write-ticket holders cost readers fetches, and can hide or delay records only an unknown writer wrote; a current device can push what a reader keeps past what survives a restart; fleet-key holders read it, a removed device the document it was removed from; Remove Device trusts the removed device with the account key and with its own word on the vaults it may hold; two removals at once split the account (a removal the sync service runs isn't yet told it was raced); the old document stays served, and writable by the removed device, until every remaining device has followed; a device's store can hide or roll back that device's entries for a reader with nothing kept; enrolling one device's keys twice lets the first be replayed to knock it out; latest-wins follows the writer's clock; the People index and its outstanding invites are readable by the same holders; any current device can list a device as a vault's member, or seal a member secrets of its own (a ticket must name the epoch's document; keyfile keys that differ are refused); a document the account signs at a vault's epoch may be published to before any merge there, on the client's word that it is that vault's; the last-copy guard reads each device's own claim, and a device that let a vault go counts until its released holding arrives (it removes the vault only once another current device says it holds the release, which a compromised one can say falsely); a current device can raise every device's KDF cost up to the memory-constrained ceiling unasked; Lost or Stolen without the recovery code can be raced by the lost device until the code is entered from the old document, and the old identity key can hold off a Remove Device; Lost or Stolen can't reach a device that already followed a successor the old identity key signed, carries over as read what that key signed for vaults the device running it doesn't hold (and People's pins), and carries a device that key tombstoned for no vault until it unlocks; a kept device whose signing key also leaked can be sealed to under a vault key of the thief's | Low | Inherited from `iroh-docs`' one-entry-per-author model, and from the old identity key's records being indistinguishable from honest ones |
 | 6 | Pairing: an attacker computing discrete logarithms during a pairing can learn the displayed code from the typing side's tag | Low | Needs a post-quantum PAKE, for which no vetted implementation exists; recorded pairings stay sealed by the X-Wing fold |
+| 7 | Recovery secret of 128 bits: the recovery key and backups are no stronger than AES-128 against a quantum computer | Low | A 256-bit secret would double the length of a code people write down and type |
 
 **Items 1 and 2 are not a confidentiality break of vault contents** — vault data
 syncs and rests only as KDBX ciphertext. Both are device-impersonation /
@@ -258,3 +269,5 @@ than on a fix we are choosing not to make.
 **Item 5** yields no vault data and no key: it is about what the account's own devices, removed ones included, can read of its fleet document, and what a compromised device can hide.
 
 **Item 6** needs a discrete-logarithm break *during* a pairing; a recording of a pairing yields nothing to one that comes later.
+
+**Item 7** is the one item that bears on vault contents: it needs a copy of a backup file, which can be kept until such a machine exists, and a large quantum computer running a search of about 2^64 sequential steps.
