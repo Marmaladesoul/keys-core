@@ -951,7 +951,7 @@ impl Engine {
     /// restore is itself reversible via a subsequent call. If several
     /// snapshots share `version`'s identity, the newest is restored.
     ///
-    /// `entry.modified_at` is bumped to `now()` (the restore is a real
+    /// `entry.modified_at` is bumped past the old one (the restore is a real
     /// content edit). `created_at`, `accessed_at`, `last_used_at`, and
     /// `expires_at` are restored verbatim from the snapshot, and
     /// derived columns (`password_strength_bucket`, `password_entropy`,

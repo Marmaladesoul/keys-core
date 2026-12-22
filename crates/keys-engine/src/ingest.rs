@@ -1251,13 +1251,14 @@ pub(crate) fn ingest_peer(
         // The facet bundle has no field merge and no conflict UI, so a
         // peer's facet-only edit settles as in sync above. Once the fields
         // have settled, the later version's bundle wins (see
-        // `adopt_later_entry_facets`). A held conflict leaves it until the
-        // conflict resolves.
-        if !matches!(history_base, HistoryBase::Held)
-            && adopt_later_entry_facets(&tx, local_entry, peer_entry)?
-            && !outcome.auto_merged.contains(&uuid)
-        {
-            outcome.auto_merged.push(uuid);
+        // `adopt_later_entry_facets`), and the entry takes the later time. A
+        // held conflict leaves both until the conflict resolves.
+        if !matches!(history_base, HistoryBase::Held) {
+            let facets_changed = adopt_later_entry_facets(&tx, local_entry, peer_entry)?;
+            let time_changed = take_later_modified_time(&tx, local_entry, peer_entry)?;
+            if (facets_changed || time_changed) && !outcome.auto_merged.contains(&uuid) {
+                outcome.auto_merged.push(uuid);
+            }
         }
 
         let history_changed = match &history_base {
@@ -1940,16 +1941,14 @@ fn reconcile_group_location(
         .map(|t| floor_to_second(t).timestamp_millis());
     let local_loc_floored = local_loc.map(|ms| ms - ms.rem_euclid(1000));
     let peer_parent_str = peer_parent.to_string();
-    let local_tuple = (local_loc_floored, local_parent.clone());
+    let local_tuple = (local_loc_floored, local_parent);
     let peer_tuple = (peer_loc, Some(peer_parent_str.clone()));
     if peer_tuple <= local_tuple {
         return Ok(());
     }
-    // Same parent already → nothing to move (the tuple compare can still
-    // favour the peer on a newer stamp alone; skip the redundant UPDATE).
-    if local_parent.as_deref() == Some(peer_parent_str.as_str()) {
-        return Ok(());
-    }
+    // Under the same parent already, the peer's newer stamp is still taken: a
+    // later move here is stamped past the one it replaces, so it has to know
+    // the newest.
 
     tx.execute(
         "UPDATE \"group\" SET parent_uuid = ?1, location_changed_at = ?2 WHERE uuid = ?3",
@@ -2293,8 +2292,7 @@ fn settle_in_sync(
 /// difference must never park a conflict. [`EntryFacets::settle`] decides it
 /// on each side's modification time from BEFORE the verdict arm ran (an
 /// auto-merge restamps local's), against the bundle the arm left in the
-/// mirror. When the peer's content wins with a later time, local takes that
-/// time too, unless the arm already stamped a later one.
+/// mirror.
 ///
 /// Returns whether the mirror's bundle changed.
 fn adopt_later_entry_facets(
@@ -2304,24 +2302,46 @@ fn adopt_later_entry_facets(
 ) -> Result<bool, EngineError> {
     let uuid_str = local.id.0.to_string();
     let current = facets::read_entry_facets(tx, &uuid_str)?;
-    let peer_mod = dt_to_ms(peer.times.last_modification_time);
-    let (settled, winner) = EntryFacets::settle(
+    let settled = EntryFacets::settle(
         &current,
         &EntryFacets::from_entry(peer),
         dt_to_ms(local.times.last_modification_time),
-        peer_mod,
+        dt_to_ms(peer.times.last_modification_time),
     )?;
     if settled == current {
         return Ok(false);
     }
     facets::write_entry_facets(tx, &uuid_str, &settled)?;
-    if winner == facets::Winner::Peer {
-        tx.execute(
-            "UPDATE entry SET modified_at = ?1 WHERE uuid = ?2 AND modified_at < ?1",
-            params![peer_mod, uuid_str],
-        )?;
-    }
     Ok(true)
+}
+
+/// Bring the mirror's entry up to the later of the times `local` (as it was
+/// before this pull) and `peer` give it. For an entry that now has all that
+/// `peer`'s copy has. A verdict that found nothing to take from the peer (a
+/// move, a change made and undone) leaves an older time in place, and one
+/// that adopts the peer's version brings an older time with it when local's
+/// was only moved since.
+///
+/// A later local change is stamped past the time it replaces
+/// ([`stamp_over`](crate::util::sql::stamp_over)), so the mirror has to know
+/// the newest. Otherwise deleting an entry that a peer with a fast clock had
+/// moved would be stamped before that move, and the entry would come back.
+///
+/// Returns whether the time changed.
+fn take_later_modified_time(
+    tx: &Connection,
+    local: &Entry,
+    peer: &Entry,
+) -> Result<bool, EngineError> {
+    let latest = local
+        .times
+        .last_modification_time
+        .max(peer.times.last_modification_time);
+    let changed = tx.execute(
+        "UPDATE entry SET modified_at = ?1 WHERE uuid = ?2 AND modified_at < ?1",
+        params![dt_to_ms(latest), peer.id.0.to_string()],
+    )?;
+    Ok(changed > 0)
 }
 
 /// Is `verdict` an auto-merge whose result is exactly `local`, with no adopted
@@ -2381,9 +2401,11 @@ const MERGED_VERSION_STEP_SECS: i64 = 1;
 /// client (which keeps the newer `LastModificationTime`) can prefer a stale
 /// copy. So:
 ///
-/// - only the peer is behind (`!moves_local`): local's time stays;
+/// - only the peer is behind (`!moves_local`): local's time stays (a later
+///   one of the peer's is taken by [`take_later_modified_time`]);
 /// - the merge adopts the peer's version (same fields and tags): the peer's
-///   time, so both replicas hold that version under the same time;
+///   time, so both replicas hold that version under the same time (local's
+///   goes back on if it was later, by [`take_later_modified_time`]);
 /// - both sides contributed: one step past the later of the two times —
 ///   newer than either input, and the same on both replicas (each computes
 ///   it from the same pair), so the pair converges instead of each stamping
