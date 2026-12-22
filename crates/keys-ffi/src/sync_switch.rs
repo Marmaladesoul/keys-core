@@ -52,7 +52,7 @@ use keys_account::fleet::{SwitchIntent, SwitchIntentRefused, SwitchRefused};
 use keys_sync as ks;
 use zeroize::Zeroizing;
 
-use crate::account::{DeviceVaultKey, key32};
+use crate::account::{DeviceVaultKey, id32, key32};
 use crate::sync_service::{SyncIdKind, SyncRemoval, SyncService, SyncVerbError, vault_id};
 
 /// Why a vault can't be switched on for a device as asked; nothing was
@@ -250,7 +250,7 @@ impl SyncService {
     ) -> Result<SyncSwitchedOn, SyncVerbError> {
         let request = ks::SwitchOn {
             vault: self::vault_id(vault_id)?,
-            member: key32(&member).map_err(|_| SyncVerbError::InvalidId {
+            member: id32(&member).map_err(|_| SyncVerbError::InvalidId {
                 kind: SyncIdKind::Device,
             })?,
             vault_key: my_key.shared(),
@@ -315,7 +315,7 @@ impl SyncService {
                     kind: SyncIdKind::Vault,
                 }
             })?,
-            device_id: key32(&device_id).map_err(|_| SyncVerbError::InvalidId {
+            device_id: id32(&device_id).map_err(|_| SyncVerbError::InvalidId {
                 kind: SyncIdKind::Device,
             })?,
             on,

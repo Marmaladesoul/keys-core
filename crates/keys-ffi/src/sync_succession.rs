@@ -67,7 +67,7 @@ use std::sync::Arc;
 use keys_account::fleet::RemovalRefused;
 use keys_sync as ks;
 
-use crate::account::key32;
+use crate::account::id32;
 use crate::backup::{BackupKey, code_link_generation};
 use crate::fleet::{FleetKey, vault_id};
 use crate::pairing::PairingAccountKeys;
@@ -100,7 +100,7 @@ impl SyncRekeyedVault {
             .members
             .iter()
             .map(|member| {
-                key32(member).map_err(|_| SyncVerbError::InvalidId {
+                id32(member).map_err(|_| SyncVerbError::InvalidId {
                     kind: SyncIdKind::Device,
                 })
             })
@@ -266,14 +266,14 @@ impl From<RemovalRefused> for SyncVerbError {
                 vault_id: id.to_vec(),
             },
             RemovalRefused::MemberNotCurrent(id) => R::MemberNotCurrent {
-                device_id: id.to_vec(),
+                device_id: id.as_bytes().to_vec(),
             },
             RemovalRefused::NotTheRecoveryKey => R::NotTheRecoveryKey,
             RemovalRefused::SurvivorNotEnrolled(id) => R::SurvivorNotEnrolled {
-                device_id: id.to_vec(),
+                device_id: id.as_bytes().to_vec(),
             },
             RemovalRefused::SurvivorRemoved(id) => R::SurvivorRemoved {
-                device_id: id.to_vec(),
+                device_id: id.as_bytes().to_vec(),
             },
             RemovalRefused::FleetTicketNotForDocument => R::FleetTicketInvalid,
             RemovalRefused::VaultTicketNotForDocument(id) => R::VaultTicketInvalid {
@@ -342,7 +342,7 @@ impl SyncService {
         written_off: Vec<Vec<u8>>,
     ) -> Result<SyncFleetMove, SyncVerbError> {
         let request = ks::RemoveDevice {
-            removed: key32(&removed).map_err(|_| SyncVerbError::InvalidId {
+            removed: id32(&removed).map_err(|_| SyncVerbError::InvalidId {
                 kind: SyncIdKind::Device,
             })?,
             account: Arc::clone(&account.inner),
@@ -456,7 +456,7 @@ impl SyncService {
             survivors: survivors
                 .iter()
                 .map(|id| {
-                    key32(id).map_err(|_| SyncVerbError::InvalidId {
+                    id32(id).map_err(|_| SyncVerbError::InvalidId {
                         kind: SyncIdKind::Device,
                     })
                 })

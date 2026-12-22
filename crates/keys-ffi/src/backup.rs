@@ -46,7 +46,7 @@ use keys_account::backup::{
 use keys_pairing::backup::BackupSealError;
 use zeroize::Zeroizing;
 
-use crate::account::key32;
+use crate::account::{id32, key32};
 use crate::fleet::FleetKey;
 use crate::pairing::{PairingAccountKeys, PairingRecoverySecret};
 use crate::removal::{FleetLostOrStolenPlan, FleetSuccession, write_document};
@@ -492,7 +492,7 @@ pub fn write_backup(
     let writer = bk::BackupWriter {
         account: &account.inner,
         record: &backup_key.inner,
-        device_id: key32(&device_id).map_err(|_| BackupFfiError::InvalidKeyLength)?,
+        device_id: id32(&device_id).map_err(|_| BackupFfiError::InvalidKeyLength)?,
         device_name: &device_name,
         written_at,
     };
@@ -699,7 +699,7 @@ pub fn open_backup(file: Vec<u8>, typed_code: String) -> Result<OpenedBackup, Ba
             writer_identity: standing.writer.to_vec(),
             written_at: standing.written_at,
         },
-        device_id: opened.device_id.to_vec(),
+        device_id: opened.device_id.as_bytes().to_vec(),
         device_name: opened.device_name,
         vouched_by_code,
         backup_key: BackupKey::wrap(opened.record),

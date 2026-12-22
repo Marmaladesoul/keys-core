@@ -420,40 +420,39 @@ struct Parties {
 }
 
 fn open_parties(script: &SimScript, clock: &Arc<PairingTestClock>) -> Result<Parties> {
-    let (display_credentials, typing_credentials, display_account, typing_account) = match script
-        .kind
-    {
-        SimKind::Device => (
-            PairingCredentials::Device,
-            PairingCredentials::Device,
-            None,
-            None,
-        ),
-        SimKind::Person => {
-            let displaying = generate_pairing_account()?.keys;
-            let typing = generate_pairing_account()?.keys;
-            // What a side pins of the other's identity.
-            let pinned = |pin: SimPin, other: &PairingAccountKeys| -> Result<Option<Vec<u8>>> {
-                Ok(match pin {
-                    SimPin::None => None,
-                    SimPin::Right => Some(other.public_keys().identity),
-                    SimPin::Wrong => Some(generate_pairing_account()?.keys.public_keys().identity),
-                })
-            };
-            (
-                PairingCredentials::Person {
-                    account: Arc::clone(&displaying),
-                    expected_peer_identity: pinned(script.pin, &typing)?,
-                },
-                PairingCredentials::Person {
-                    account: Arc::clone(&typing),
-                    expected_peer_identity: pinned(script.type_pin, &displaying)?,
-                },
-                Some(displaying),
-                Some(typing),
-            )
-        }
-    };
+    let (display_credentials, typing_credentials, display_account, typing_account) =
+        match script.kind {
+            SimKind::Device => (
+                PairingCredentials::Device,
+                PairingCredentials::Device,
+                None,
+                None,
+            ),
+            SimKind::Person => {
+                let displaying = generate_pairing_account()?.keys;
+                let typing = generate_pairing_account()?.keys;
+                // What a side pins of the other's identity.
+                let pinned = |pin: SimPin, other: &PairingAccountKeys| -> Result<Option<Vec<u8>>> {
+                    Ok(match pin {
+                        SimPin::None => None,
+                        SimPin::Right => Some(other.identity_id()),
+                        SimPin::Wrong => Some(generate_pairing_account()?.keys.identity_id()),
+                    })
+                };
+                (
+                    PairingCredentials::Person {
+                        account: Arc::clone(&displaying),
+                        expected_peer_identity_id: pinned(script.pin, &typing)?,
+                    },
+                    PairingCredentials::Person {
+                        account: Arc::clone(&typing),
+                        expected_peer_identity_id: pinned(script.type_pin, &displaying)?,
+                    },
+                    Some(displaying),
+                    Some(typing),
+                )
+            }
+        };
     Ok(Parties {
         display: PairingDisplaySheet::open_with_test_clock(
             display_credentials,

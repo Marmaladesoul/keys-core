@@ -77,7 +77,9 @@ use keys_pairing as kp;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use zeroize::Zeroizing;
 
-use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, key32};
+use keys_account::fleet::DeviceId;
+
+use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, id32, key32};
 use crate::backup::{BackupKey, code_link_generation};
 #[cfg(doc)]
 use crate::fleet::FleetReplacementAuthority;
@@ -131,7 +133,7 @@ impl From<SuccessorRefused> for AccountFfiError {
 fn own_enrolment(
     enrolment: &[u8],
     identity: &[u8; 32],
-    me: &[u8; 32],
+    me: &DeviceId,
 ) -> Result<DeviceEnrolment, AccountFfiError> {
     DeviceEnrolment::open(enrolment, identity)
         .ok()
@@ -223,7 +225,7 @@ impl FleetSuccession {
 
     /// `me`'s enrolment, if it is a current device in this read.
     fn enrolment_of(&self, me: &DeviceSyncKeys) -> Result<&DeviceEnrolment, AccountFfiError> {
-        let id = me.inner.signing_public_key();
+        let id = me.inner.device_id();
         self.view
             .devices
             .iter()
@@ -342,8 +344,8 @@ impl RemovalInputs {
 }
 
 /// Device ids, each 32 bytes.
-fn ids(devices: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, AccountFfiError> {
-    devices.iter().map(|device| key32(device)).collect()
+fn ids(devices: &[Vec<u8>]) -> Result<Vec<DeviceId>, AccountFfiError> {
+    devices.iter().map(|device| id32(device)).collect()
 }
 
 /// A vault re-keyed for a removal: its new document's write `ticket`, its
@@ -466,7 +468,7 @@ impl FleetSuccession {
     /// indexed or written off.
     #[must_use]
     pub fn unindexed_vaults(&self) -> Vec<FleetUnindexedVault> {
-        let ids = |devices: &[[u8; 32]]| devices.iter().map(|d| d.to_vec()).collect();
+        let ids = |devices: &[DeviceId]| devices.iter().map(|d| d.as_bytes().to_vec()).collect();
         self.view
             .unindexed
             .iter()
@@ -486,7 +488,7 @@ impl FleetSuccession {
     /// # Errors
     /// [`AccountFfiError::InvalidKeyLength`].
     pub fn vaults_to_rekey(&self, device: Vec<u8>) -> Result<Vec<Vec<u8>>, AccountFfiError> {
-        let device = key32(&device)?;
+        let device = id32(&device)?;
         Ok(self
             .view
             .vaults
@@ -581,7 +583,7 @@ impl FleetSuccession {
         rekeyed: Vec<RekeyedVaultInput>,
         written_off: Vec<Vec<u8>>,
     ) -> Result<Arc<FleetRemovalPlan>, AccountFfiError> {
-        let removed = key32(&removed)?;
+        let removed = id32(&removed)?;
         let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, written_off)?;
         let plan = fleet::plan_removal(
             &self.view,
@@ -616,9 +618,9 @@ impl FleetSuccession {
         survivors: Vec<Vec<u8>>,
         read: FleetReadCompleteness,
     ) -> Result<Vec<Vec<u8>>, AccountFfiError> {
-        let me = me.inner.signing_public_key();
+        let me = me.inner.device_id();
         let survivors = ids(&survivors)?;
-        let removed: Vec<[u8; 32]> = self
+        let removed: Vec<DeviceId> = self
             .view
             .devices
             .iter()
@@ -744,7 +746,7 @@ impl FleetSuccession {
         let my_enrolment = own_enrolment(
             &my_enrolment,
             &account.inner.identity_public_key(),
-            &me.inner.signing_public_key(),
+            &me.inner.device_id(),
         )?;
         let survivors = ids(&survivors)?;
         let inputs = self.removal_inputs(&new_key, new_ticket, rekeyed, written_off)?;
@@ -803,7 +805,7 @@ impl FleetSuccession {
                 AccountFfiError::InvalidKeyLength,
             )?,
         };
-        let me = me.inner.signing_public_key();
+        let me = me.inner.device_id();
         Ok(self
             .view
             .sealed_account_keys
@@ -834,7 +836,7 @@ impl FleetSuccession {
     /// another.
     #[must_use]
     pub fn enrolment(&self, me: Arc<DeviceSyncKeys>) -> Option<Vec<u8>> {
-        let me = me.inner.signing_public_key();
+        let me = me.inner.device_id();
         self.view
             .enrolled
             .iter()
@@ -1078,7 +1080,7 @@ impl FleetRemovalPlan {
             .map_err(|NotTheOldDocument| AccountFfiError::RemovalNotTheOldDocument)?;
         Ok(raced.map(|raced| match raced {
             RemovalRaced::AlsoRemoved(devices) => FleetRemovalRace::AlsoRemoved {
-                devices: devices.iter().map(|id| id.to_vec()).collect(),
+                devices: devices.iter().map(|id| id.as_bytes().to_vec()).collect(),
             },
             RemovalRaced::NoOtherTombstone => FleetRemovalRace::NoOtherTombstone,
             RemovalRaced::AccountReplaced => FleetRemovalRace::AccountReplaced,
@@ -1230,7 +1232,7 @@ mod tests {
         let me = DeviceKeys::generate().expect("rng");
         let other = DeviceKeys::generate().expect("rng");
         let identity = account.identity_public_key();
-        let my_id = me.sync_keys().signing_public_key();
+        let my_id = me.sync_keys().device_id();
 
         let mine = own_enrolment(&enrol(&account, &me), &identity, &my_id).expect("mine");
         assert_eq!(mine.device_id(), my_id);

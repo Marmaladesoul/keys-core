@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 use super::SigPublic;
 use crate::cpace::lv_cat;
 
+/// An Ed25519 public key's length.
+const ED25519_PUBLIC_BYTES: usize = 32;
+
 /// A key id's length.
 pub const KEY_ID_BYTES: usize = 32;
 
@@ -27,16 +30,29 @@ impl KeyRole {
     }
 }
 
-/// `SHA-256(lv_cat(role label, public key))`: a composite signing key's id,
-/// which fits every 32-byte id slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// `SHA-256(lv_cat(role label, public key))`: a signing key's id, which
+/// fits every 32-byte id slot whatever the key's length. Ordered by its
+/// bytes, so readers that sort by id agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyId([u8; KEY_ID_BYTES]);
 
 impl KeyId {
     /// The id of `key` in `role`.
     #[must_use]
     pub fn of(role: KeyRole, key: &SigPublic) -> Self {
-        Self(Sha256::digest(lv_cat(&[role.label(), &key.to_bytes()])).into())
+        Self::of_bytes(role, &key.to_bytes())
+    }
+
+    /// The id of the Ed25519 key `key` in `role`: the account identity and
+    /// device signing keys, until they become composite. The key is
+    /// length-prefixed, so it never shares an id with a composite key.
+    #[must_use]
+    pub fn of_ed25519(role: KeyRole, key: &[u8; ED25519_PUBLIC_BYTES]) -> Self {
+        Self::of_bytes(role, key)
+    }
+
+    fn of_bytes(role: KeyRole, key: &[u8]) -> Self {
+        Self(Sha256::digest(lv_cat(&[role.label(), key])).into())
     }
 
     /// An id read back in.
@@ -70,5 +86,15 @@ mod tests {
         assert_eq!(KeyId::from_bytes(*device.as_bytes()), device);
         let other = SigSecret::generate().expect("rng");
         assert_ne!(KeyId::of(KeyRole::Device, other.public_key()), device);
+    }
+
+    #[test]
+    fn an_ed25519_keys_id_is_the_hash_under_its_role() {
+        let key = [0x5a; ED25519_PUBLIC_BYTES];
+        let device = KeyId::of_ed25519(KeyRole::Device, &key);
+        let expected: [u8; KEY_ID_BYTES] =
+            Sha256::digest(lv_cat(&[b"keys device key id v1", &key])).into();
+        assert_eq!(device.as_bytes(), &expected);
+        assert_ne!(KeyId::of_ed25519(KeyRole::AccountIdentity, &key), device);
     }
 }

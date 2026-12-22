@@ -28,6 +28,7 @@ use keys_pairing::DeviceSyncKeys;
 use keys_pairing::keys::PUBLIC_KEY_BYTES;
 
 use crate::enrolment::{DeviceEnrolment, EnrolmentError};
+use crate::fleet::DeviceId;
 use crate::statement::{
     DOC_ID_BYTES, Placement, STATEMENT_OVERHEAD_BYTES, Statement, StatementError, StatementKind,
 };
@@ -127,9 +128,19 @@ impl Roster {
     pub(crate) fn from_checked(mut devices: Vec<DeviceEnrolment>) -> Result<Self, RosterError> {
         devices.sort_unstable();
         devices.dedup();
+        // No key serves two devices or two purposes: a device's signing key
+        // is never another's endpoint or author key, and a device id (a hash)
+        // never any key, so one list serves all four.
         let mut keys: Vec<[u8; PUBLIC_KEY_BYTES]> = devices
             .iter()
-            .flat_map(|d| [d.device_id(), d.endpoint_id(), d.author_id()])
+            .flat_map(|d| {
+                [
+                    *d.device_id().as_bytes(),
+                    d.signing_key(),
+                    d.endpoint_id(),
+                    d.author_id(),
+                ]
+            })
             .collect();
         let count = keys.len();
         keys.sort_unstable();
@@ -144,6 +155,12 @@ impl Roster {
     #[must_use]
     pub fn device_by_author(&self, author: &[u8; PUBLIC_KEY_BYTES]) -> Option<&DeviceEnrolment> {
         self.devices.iter().find(|d| d.author_id() == *author)
+    }
+
+    /// Whether a device of this id is on the roster.
+    #[must_use]
+    pub fn contains(&self, device: &DeviceId) -> bool {
+        self.devices.iter().any(|d| d.device_id() == *device)
     }
 
     #[must_use]
@@ -177,7 +194,7 @@ pub fn head_to_fetch(
     author: &[u8; PUBLIC_KEY_BYTES],
     entry_key: &[u8],
     size_bytes: u64,
-) -> Result<[u8; PUBLIC_KEY_BYTES], HeadIgnored> {
+) -> Result<DeviceId, HeadIgnored> {
     if entry_key != VAULT_HEAD_KEY {
         return Err(HeadIgnored::NotAHead);
     }
@@ -220,7 +237,7 @@ pub enum HeadRefused {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcceptedHead {
     /// The device that signed it: the copy's owner.
-    pub device_id: [u8; PUBLIC_KEY_BYTES],
+    pub device_id: DeviceId,
     /// Its sequence, for the reader to keep as the last accepted.
     pub sequence: u64,
     pub head: VaultHead,
@@ -245,13 +262,14 @@ pub fn accept_vault_head(
     let device = roster
         .device_by_author(author)
         .ok_or(HeadRefused::UnboundAuthor)?;
-    let statement = Statement::open(bytes, head_place(doc_id))?;
-    if statement.kind() != StatementKind::VaultHead {
+    let unchecked = Statement::read(bytes, head_place(doc_id))?;
+    if unchecked.kind() != StatementKind::VaultHead {
         return Err(HeadRefused::NotAHead);
     }
-    if statement.signer() != device.device_id() {
+    if unchecked.signer() != device.device_id() {
         return Err(HeadRefused::NotItsDevice);
     }
+    let statement = unchecked.check(&device.signing_key())?;
     if last_accepted.is_some_and(|last| statement.sequence() <= last) {
         return Err(HeadRefused::NotNewer);
     }
@@ -358,13 +376,13 @@ mod tests {
             roster
                 .device_by_author(&a.author())
                 .map(DeviceEnrolment::device_id),
-            Some(a.keys.public_keys().signing)
+            Some(a.keys.public_keys().device_id())
         );
         assert_eq!(
             roster
                 .device_by_author(&b.author())
                 .map(DeviceEnrolment::device_id),
-            Some(b.keys.public_keys().signing)
+            Some(b.keys.public_keys().device_id())
         );
         assert_eq!(roster.device_by_author(&usable_ed25519()), None);
     }
@@ -387,8 +405,9 @@ mod tests {
     }
 
     /// No key names two devices: not an author claimed twice, not one
-    /// device's author that is another's endpoint or id, and not a second
-    /// enrolment of the same device.
+    /// device's author that is another's endpoint or signing key, and not a
+    /// second enrolment of the same device. (A device id is a hash, so never
+    /// a key by chance.)
     #[test]
     fn a_roster_where_two_devices_share_a_key_is_refused() {
         let (account, _) = AccountKeys::generate().expect("rng");
@@ -405,7 +424,7 @@ mod tests {
         for clash in [
             enrol(usable_ed25519(), a.author()),
             enrol(a.author(), usable_ed25519()),
-            enrol(usable_ed25519(), a.enrolment.device_id()),
+            enrol(usable_ed25519(), a.enrolment.signing_key()),
             enrol(a.enrolment.endpoint_id(), usable_ed25519()),
         ] {
             assert_eq!(
@@ -450,7 +469,7 @@ mod tests {
         assert_eq!(size, VAULT_HEAD_BYTES as u64);
         assert_eq!(
             head_to_fetch(&roster, &a.author(), VAULT_HEAD_KEY, size),
-            Ok(a.keys.public_keys().signing)
+            Ok(a.keys.public_keys().device_id())
         );
         assert_eq!(
             head_to_fetch(&roster, &a.author(), VAULT_COPY_KEY, size),
@@ -474,7 +493,7 @@ mod tests {
         assert_eq!(
             accepted,
             AcceptedHead {
-                device_id: a.keys.public_keys().signing,
+                device_id: a.keys.public_keys().device_id(),
                 sequence: 9,
                 head: HEAD,
             }
@@ -606,12 +625,12 @@ mod tests {
     }
 
     const KAT_VAULT_HEAD: &str = concat!(
-        "0101",
-        "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+        "0201",
+        "111bfd3a60882a68b35d9c58db91bfb30528639ae2fb6e757d703a470c1cb8f3",
         "0000000000000009",
         "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
         "0000000000001000",
-        "afe816a0026ba6cec6c149f26b917711d1061007764f22c103980896f7271c38",
-        "f9e13cecb067728455586dc34dc764eecb3c9c1f3d2eb8a37016ab8b040bc30b",
+        "f60323bafe41a9b41f229ebae304648cb47e453f80769c48bd014d944ccef93a",
+        "af9f781e9ba4e7c34213273f4823462ecd5300a2a88ab5e566f001bc19aad801",
     );
 }

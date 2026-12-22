@@ -186,9 +186,7 @@ impl<B: TransportBinder> Actor<B> {
         old: &FleetRead,
         request: &Asked,
     ) -> Result<Vec<RekeySource>, RemovalRefused> {
-        let me = self
-            .enrolled()
-            .map(|(_, device)| device.signing_public_key());
+        let me = self.enrolled().map(|(_, device)| device.device_id());
         request
             .rekeyed()
             .iter()
@@ -304,7 +302,7 @@ impl<B: TransportBinder> Actor<B> {
             Ok(old) => old,
             Err(refused) => return refuse(reply, refused),
         };
-        let me = match request.mover(&old, ctx.device.signing_public_key()) {
+        let me = match request.mover(&old, ctx.device.device_id()) {
             Ok(me) => me,
             Err(error) => return answer(reply, error),
         };
@@ -529,7 +527,7 @@ impl<B: TransportBinder> Actor<B> {
         let old_config = account.config.clone();
         // A device the old identity key removed and the recovery key
         // reinstated is no current device here, but it is enrolled.
-        let me_id = ctx.device.signing_public_key();
+        let me_id = ctx.device.device_id();
         let Some(me) = read
             .view
             .enrolled

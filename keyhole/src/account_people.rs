@@ -138,7 +138,7 @@ impl Member {
     }
 
     fn device_id(&self) -> Vec<u8> {
-        self.keys.public_keys().signing
+        self.keys.device_id()
     }
 
     fn enrol(&self, account: &PairingAccountKeys) -> Result<FleetRecordInput> {
@@ -238,7 +238,7 @@ impl Member {
         name: &str,
     ) -> Result<(IssuedLink, Vec<Written>)> {
         let issued = self.party.node.pairing_issue_invite(
-            world.fleet.identity.clone(),
+            world.account.identity_id(),
             ALICE_SELF_NAME.to_owned(),
             INVITE_LIFETIME_SECS,
         )?;
@@ -452,7 +452,7 @@ fn print_people(who_reads: &str, read: &FleetReadResult, who: &Who) {
                         "{who_reads}: received person={p} by={} knock={} inviter={} inviter-name={:?}",
                         who.name(&invite.received_by),
                         knock_name(invite.knock),
-                        who.name(&invite.inviter_identity),
+                        who.name(&invite.inviter_identity_id),
                         invite.inviter_name
                     );
                 }
@@ -523,7 +523,9 @@ pub async fn run(case: PeopleCase) -> Result<()> {
     who.add("bob", person_bob.clone());
     who.add("bob", person_inviting.clone());
     who.add("bob", bob_account.public_keys().identity);
+    who.add("bob", bob_account.identity_id());
     who.add("alice", account.public_keys().identity);
+    who.add("alice", account.identity_id());
     let names = Names::from_parts(
         [&mac, &phone]
             .iter()
@@ -696,7 +698,7 @@ pub async fn run(case: PeopleCase) -> Result<()> {
         let pinned = mac
             .verify_and_pin(
                 &world,
-                (&bob, &bob_account, Some(world.fleet.identity.clone())),
+                (&bob, &bob_account, Some(world.account.identity_id())),
                 &person_bob,
             )
             .await?;
@@ -753,7 +755,7 @@ pub async fn run(case: PeopleCase) -> Result<()> {
     let pinned = phone
         .verify_and_pin(
             &world,
-            (&bob, &bob_account, Some(world.fleet.identity.clone())),
+            (&bob, &bob_account, Some(world.account.identity_id())),
             &person_bob,
         )
         .await?;
@@ -781,7 +783,7 @@ async fn inbound(
 ) -> Result<()> {
     let fleet = &world.fleet;
     let issued = bob.node.pairing_issue_invite(
-        bob_account.public_keys().identity,
+        bob_account.identity_id(),
         BOB_SELF_NAME.to_owned(),
         INVITE_LIFETIME_SECS,
     )?;
@@ -816,7 +818,7 @@ async fn inbound(
     // time, the connection ends before Bob's device sends on the session:
     // the phone, the displaying side, can't tell that Bob has the pairing,
     // so it can't pin.
-    let expected = Some(invites[0].inviter_identity.clone());
+    let expected = Some(invites[0].inviter_identity_id.clone());
     let unconfirmed = verify_person(
         (&phone.party, &world.account, expected.clone()),
         (bob, bob_account),

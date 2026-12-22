@@ -3455,11 +3455,7 @@ impl<B: TransportBinder> Actor<B> {
             ReleaseAsked::Here => peers,
             ReleaseAsked::SwitchedOff { present_head } => {
                 let copies = epoch
-                    .switched_off_copies(
-                        &read.view.devices,
-                        &device.signing_public_key(),
-                        &present_head,
-                    )
+                    .switched_off_copies(&read.view.devices, &device.device_id(), &present_head)
                     .ok_or(SwitchOffRefused::NotSwitchedOff)?;
                 let LastCopy::Elsewhere(copies) = copies else {
                     return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
@@ -3480,7 +3476,7 @@ impl<B: TransportBinder> Actor<B> {
         let switch_off = (asked == ReleaseAsked::Here).then(|| {
             AccountRecord::SwitchIntent(SwitchIntent {
                 vault_id: fleet_vault,
-                device_id: device.signing_public_key(),
+                device_id: device.device_id(),
                 on: false,
             })
         });
@@ -3521,7 +3517,7 @@ impl<B: TransportBinder> Actor<B> {
     /// The endpoints of the account's current devices other than `me`, by
     /// the roster the latest fleet read gave.
     fn other_endpoints(&self, me: &DeviceSyncKeys) -> BTreeSet<NodeId> {
-        let me = me.signing_public_key();
+        let me = me.device_id();
         self.roster
             .as_deref()
             .map(|roster| {
@@ -4477,9 +4473,9 @@ impl<B: TransportBinder> Actor<B> {
                     .merged_copies
                     .iter()
                     .filter(|(device, _)| {
-                        self.roster.as_deref().is_some_and(|roster| {
-                            roster.devices().iter().any(|d| d.device_id() == device.0)
-                        })
+                        self.roster
+                            .as_deref()
+                            .is_some_and(|roster| roster.contains(&(**device).into()))
                     })
                     .map(|(device, copy)| (*device, *copy))
                     .collect()
@@ -4619,7 +4615,7 @@ fn make_room<V>(record: &mut BTreeMap<DeviceId, V>, roster: Option<&Roster>) {
     let Some(roster) = roster else {
         return;
     };
-    record.retain(|d, _| roster.devices().iter().any(|e| e.device_id() == d.0));
+    record.retain(|d, _| roster.contains(&(*d).into()));
 }
 
 #[cfg(test)]

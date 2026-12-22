@@ -1,7 +1,7 @@
 (* Weakened: a follower takes whatever key and ticket open for it from a
    current device, whether or not the account's successor names them. *)
 
-letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: bitstring, m: bitstring) =
   successorBound(old, e, c, s, m).
 
 letfun names(k: bitstring, doc: bitstring, c: bitstring) = true.

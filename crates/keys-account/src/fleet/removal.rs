@@ -413,7 +413,7 @@ pub fn plan_removal(
     // this one included (so it can follow too, should it lose them before
     // it has), then the successor, then the tombstone, which ends the
     // removal: until it is in, the removal can be planned and written again.
-    let tombstone = Tombstone::sign(by.account, removed)?;
+    let tombstone = Tombstone::sign(by.account, removed);
     let mut old_doc = remaining
         .iter()
         .map(|member| {

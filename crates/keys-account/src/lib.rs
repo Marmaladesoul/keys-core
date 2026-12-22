@@ -46,7 +46,9 @@ pub use enrolment::{DeviceEnrolment, EnrolmentError, EnrolmentRequest};
 pub use recovery_code::{
     RecoveryCodeError, check_recovery_code, parse_recovery_code, recovery_code,
 };
-pub use statement::{Placement, Statement, StatementError, StatementKind, next_sequence};
+pub use statement::{
+    Placement, Statement, StatementError, StatementKind, UncheckedStatement, next_sequence,
+};
 pub use vault_head::{
     AcceptedHead, HeadIgnored, HeadRefused, Roster, RosterError, VaultHead, accept_vault_head,
     head_to_fetch, sign_vault_head,

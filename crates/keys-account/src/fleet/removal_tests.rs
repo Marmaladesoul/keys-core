@@ -11,7 +11,7 @@ use super::read::FleetRefused;
 use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::FleetKind;
-use crate::test_support::{rekey_proof, usable_ed25519};
+use crate::test_support::{rekey_proof, stand_in_device_id, usable_ed25519};
 use std::collections::BTreeSet;
 
 const OLD_DOC: [u8; 32] = [0xa1; 32];
@@ -537,7 +537,7 @@ fn successor_secrets_open_only_for_their_member_as_from_their_sealer() {
         .expect("encodes");
     let member_at = 8 + 32;
     let mut renamed = bytes.clone();
-    renamed[member_at..member_at + 32].copy_from_slice(&w.carol.id());
+    renamed[member_at..member_at + 32].copy_from_slice(w.carol.id().as_bytes());
     let FleetRecord::SuccessorSecrets(renamed) =
         FleetRecord::decode(FleetKind::SuccessorSecrets, &renamed, &w.identity()).expect("decodes")
     else {
@@ -593,17 +593,13 @@ fn successor_secrets_decode_only_in_their_one_canonical_form() {
         FleetRecord::decode(FleetKind::SuccessorSecrets, &bytes, &w.identity()),
         Ok(FleetRecord::SuccessorSecrets(good))
     );
-    for bad in [
-        SuccessorSecrets::from_parts(0, check, w.bob.id(), vec![0; key_sealed + 1]),
-        SuccessorSecrets::from_parts(1, check, [0; 32], vec![0; key_sealed + 1]),
-    ] {
-        let mut out = Vec::new();
-        bad.encode(&mut out).expect("encodes");
-        assert_eq!(
-            FleetRecord::decode(FleetKind::SuccessorSecrets, &out, &w.identity()),
-            Err(RecordError::Malformed)
-        );
-    }
+    let bad = SuccessorSecrets::from_parts(0, check, w.bob.id(), vec![0; key_sealed + 1]);
+    let mut out = Vec::new();
+    bad.encode(&mut out).expect("encodes");
+    assert_eq!(
+        FleetRecord::decode(FleetKind::SuccessorSecrets, &out, &w.identity()),
+        Err(RecordError::Malformed)
+    );
     // A sealed field with no ticket after the key, or too long, can't be
     // written or read.
     for length in [key_sealed, key_sealed + MAX_FLEET_TICKET_BYTES + 1] {
@@ -1382,11 +1378,7 @@ fn carried_members_are_the_accounts_and_have_one_byte_form() {
         CarriedMembers::sign(&w.account, &binding, []),
         Err(RecordError::Invalid)
     );
-    assert_eq!(
-        CarriedMembers::sign(&w.account, &binding, [[0; 32]]),
-        Err(RecordError::Invalid)
-    );
-    let too_many = (0..=MAX_CARRIED_MEMBERS).map(|_| usable_ed25519());
+    let too_many = (0..=MAX_CARRIED_MEMBERS).map(|_| stand_in_device_id());
     assert_eq!(
         CarriedMembers::sign(&w.account, &binding, too_many),
         Err(RecordError::Invalid)
@@ -1567,7 +1559,7 @@ fn carried_members_take_as_many_records_as_they_need() {
         .expect("mine");
     let binding = mine.binding();
     mine.sealed_ahead = (0..MAX_CARRIED_MEMBERS)
-        .map(|_| (usable_ed25519(), binding))
+        .map(|_| (stand_in_device_id(), binding))
         .collect();
     let records = removal::carry_members(&w.account, &mine, |d| *d != w.carol.id()).expect("signs");
     assert_eq!(records.len(), 2, "Alice, Bob and the rest take two");
@@ -2132,7 +2124,7 @@ fn a_tombstoned_throwaway_on_a_current_devices_ids_doesnt_unpin_it() {
     document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent.clone())));
     document.push(w.old(
         &w.carol,
-        &FleetRecord::Tombstone(Tombstone::sign(&w.account, &spent.device_id()).expect("signs")),
+        &FleetRecord::Tombstone(Tombstone::sign(&w.account, &spent.device_id())),
     ));
     let mut last = first;
     for _ in 0..3 {
@@ -2472,7 +2464,7 @@ fn sealed_account_keys_open_only_for_their_member_from_their_sealer_as_the_expec
         .is_none()
     );
     let mut renamed = bytes.clone();
-    renamed[32..64].copy_from_slice(&w.carol.id());
+    renamed[32..64].copy_from_slice(w.carol.id().as_bytes());
     let renamed = decode(&renamed);
     assert!(opens(&renamed, &NEW_DOC, &w.carol, &w.alice, &expected).is_none());
     assert!(opens(&renamed, &NEW_DOC, &w.bob, &w.alice, &expected).is_none());
@@ -2511,15 +2503,14 @@ fn sealed_account_keys_decode_only_in_their_one_canonical_form() {
     let bytes = FleetRecord::SealedAccountKeys(seal_for(&replaced, &w.alice, &w.bob))
         .encode()
         .expect("encodes");
-    for (at, what) in [(0, "identity"), (32, "member")] {
-        let mut bad = bytes.clone();
-        bad[at..at + 32].copy_from_slice(&[0; 32]);
-        assert_eq!(
-            FleetRecord::decode(FleetKind::SealedAccountKeys, &bad, &w.identity()),
-            Err(RecordError::Malformed),
-            "{what}"
-        );
-    }
+    // The new identity is a key, so one that isn't usable is refused; the
+    // member is an id, which any 32 bytes are.
+    let mut bad = bytes.clone();
+    bad[..32].copy_from_slice(&[0; 32]);
+    assert_eq!(
+        FleetRecord::decode(FleetKind::SealedAccountKeys, &bad, &w.identity()),
+        Err(RecordError::Malformed),
+    );
     for length in [bytes.len() - 1, bytes.len() + 1] {
         let mut wrong = bytes.clone();
         wrong.resize(length, 0);
@@ -2558,7 +2549,7 @@ fn sealed_account_keys_count_only_from_a_current_device_and_not_for_a_removed_on
     // Once Bob is removed, what was sealed for him isn't kept.
     entries.push(w.old(
         &w.alice,
-        &FleetRecord::Tombstone(Tombstone::sign(&w.account, &w.bob.id()).expect("usable id")),
+        &FleetRecord::Tombstone(Tombstone::sign(&w.account, &w.bob.id())),
     ));
     let read = w.read_old(&entries);
     assert_eq!(read.view.sealed_account_keys, vec![]);
@@ -2583,7 +2574,7 @@ fn a_removal_doesnt_carry_a_spent_enrolment_that_clashes_with_a_current_device()
         ),
     )
     .expect("signs");
-    let tombstone = Tombstone::sign(&w.account, &spent.device_id()).expect("signs");
+    let tombstone = Tombstone::sign(&w.account, &spent.device_id());
     let mut document = after;
     document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent.clone())));
     document.push(w.old(&w.carol, &FleetRecord::Tombstone(tombstone)));

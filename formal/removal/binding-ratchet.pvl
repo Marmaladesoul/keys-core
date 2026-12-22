@@ -1,7 +1,7 @@
 (* Weakened: the new fleet key is ratcheted from the old one (a hash of
    it) instead of fresh. *)
 
-letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: bitstring, m: bitstring) =
   successorBound(old, e, c, s, m).
 
 letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).

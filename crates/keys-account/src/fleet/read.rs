@@ -111,7 +111,10 @@ use super::replacement::{AccountReplacement, ReplacedBy, SealedAccountKeys};
 use super::secrets::{EpochBinding, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::enrolment::DeviceEnrolment;
-use crate::statement::{DOC_ID_BYTES, Placement, Statement, StatementError, StatementKind};
+use crate::statement::{
+    DOC_ID_BYTES, FleetKind, Placement, Statement, StatementError, StatementKind,
+    UncheckedStatement,
+};
 use crate::vault_head::Roster;
 use keys_pairing::fleet_key::SUCCESSOR_CHECK_BYTES;
 
@@ -391,7 +394,7 @@ impl FleetVault {
         write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
     ) -> Option<Zeroizing<Vec<u8>>> {
         let binding = self.binding();
-        self.sealed_for(devices, &me.signing_public_key())
+        self.sealed_for(devices, &me.device_id())
             .filter_map(|(sealer, secrets)| secrets.open_ticket(me, sealer, &binding))
             .find(|ticket| write_document(ticket) == Some(self.doc_id))
     }
@@ -441,7 +444,7 @@ impl FleetVault {
         write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
     ) -> Result<OpenedSecrets, KeyfileKeyRefused> {
         let binding = self.binding();
-        let me_id = me.signing_public_key();
+        let me_id = me.device_id();
         self.sealed_for(devices, &me_id)
             .find_map(|(sealer, secrets)| {
                 let ticket = secrets
@@ -958,58 +961,108 @@ pub fn read_fleet(
         *last = (*last).max(o.sequence);
     }
 
-    let removed: BTreeSet<DeviceId> = opened
-        .iter()
-        .filter_map(|o| match &o.record {
-            FleetRecord::Tombstone(tombstone) => Some(tombstone.device_id()),
-            _ => None,
-        })
-        .collect();
-    let clashing = clashing_enrolments(&opened, &pinned(&opened, &kept), &removed);
-    // A removed device's enrolment counts for nothing, but is kept (one per
-    // slot, the least entry) so its ids stay spent even once the document's
-    // copy is gone: the removed device could delete that itself.
-    let mut spent: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
-    for o in &opened {
-        if let FleetRecord::Enrolment(enrolment) = &o.record
-            && removed.contains(&enrolment.device_id())
-            && spent
-                .get(&o.entry.key)
-                .is_none_or(|kept| o.entry < kept.entry)
-        {
-            spent.insert(o.entry.key.clone(), o.clone());
+    let mut opened = opened;
+    let (removed, clashing, roster_devices, enrolled, replacing, counting, removed_enrolments) = loop {
+        let removed: BTreeSet<DeviceId> = opened
+            .iter()
+            .filter_map(|o| match &o.record {
+                FleetRecord::Tombstone(tombstone) => Some(tombstone.device_id()),
+                _ => None,
+            })
+            .collect();
+        let clashing = clashing_enrolments(&opened, &pinned(&opened, &kept), &removed);
+        // A removed device's enrolment counts for nothing, but is kept (one per
+        // slot, the least entry) so its ids stay spent even once the document's
+        // copy is gone: the removed device could delete that itself.
+        let mut removed_enrolments: Vec<Opened> = opened
+            .iter()
+            .filter(|o| {
+                matches!(&o.record, FleetRecord::Enrolment(enrolment)
+                    if removed.contains(&enrolment.device_id()))
+            })
+            .cloned()
+            .collect();
+        let roster_devices: BTreeMap<DeviceId, DeviceEnrolment> = opened
+            .iter()
+            .filter_map(|o| match &o.record {
+                FleetRecord::Enrolment(enrolment)
+                    if !removed.contains(&enrolment.device_id())
+                        && !clashing.contains(enrolment) =>
+                {
+                    Some((enrolment.device_id(), enrolment.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        // Every enrolment that doesn't clash, a removed device's included.
+        let enrolled: BTreeMap<DeviceId, DeviceEnrolment> = opened
+            .iter()
+            .filter_map(|o| match &o.record {
+                FleetRecord::Enrolment(enrolment) if !clashing.contains(enrolment) => {
+                    Some((enrolment.device_id(), enrolment.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let replacing = replacing(&opened, doc_id);
+
+        // Which opened entries count.
+        let mut counting = Vec::new();
+        let mut round_refused = Vec::new();
+        for o in &opened {
+            match counts(o, &roster_devices, &removed, &clashing, replacing.as_ref()) {
+                Ok(()) => counting.push(o.clone()),
+                Err(reason) => round_refused.push(refusal(&o.entry, reason)),
+            }
         }
-    }
-    let roster_devices: BTreeMap<DeviceId, DeviceEnrolment> = opened
-        .iter()
-        .filter_map(|o| match &o.record {
-            FleetRecord::Enrolment(enrolment)
-                if !removed.contains(&enrolment.device_id()) && !clashing.contains(enrolment) =>
-            {
-                Some((enrolment.device_id(), enrolment.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-
-    // Every enrolment that doesn't clash, a removed device's included.
-    let enrolled: BTreeMap<DeviceId, DeviceEnrolment> = opened
-        .iter()
-        .filter_map(|o| match &o.record {
-            FleetRecord::Enrolment(enrolment) if !clashing.contains(enrolment) => {
-                Some((enrolment.device_id(), enrolment.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-    let replacing = replacing(&opened, doc_id);
-
-    // Which opened entries count.
-    let mut counting = Vec::new();
-    for o in opened {
-        match counts(&o, &roster_devices, &removed, &clashing, replacing.as_ref()) {
-            Ok(()) => counting.push(o),
-            Err(reason) => refused.push(refusal(&o.entry, reason)),
+        let considered: BTreeSet<FleetEntry> = counting
+            .iter()
+            .chain(&removed_enrolments)
+            .map(|o| o.entry.clone())
+            .collect();
+        signed_within(&mut counting, &mut removed_enrolments, &mut round_refused);
+        let still: BTreeSet<&FleetEntry> = counting
+            .iter()
+            .chain(&removed_enrolments)
+            .map(|o| &o.entry)
+            .collect();
+        // An enrolment, tombstone or replacement whose signer's key nothing
+        // counting gives shapes nothing: it goes, and the roster is worked out
+        // again without it, so what is kept reads back as what was read.
+        let unanchored: BTreeSet<FleetEntry> = opened
+            .iter()
+            .filter(|o| shapes_the_roster(&o.record))
+            .filter(|o| considered.contains(&o.entry) && !still.contains(&o.entry))
+            .map(|o| o.entry.clone())
+            .collect();
+        if unanchored.is_empty() {
+            refused.extend(round_refused);
+            break (
+                removed,
+                clashing,
+                roster_devices,
+                enrolled,
+                replacing,
+                counting,
+                removed_enrolments,
+            );
+        }
+        for entry in &unanchored {
+            refused.push(refusal(
+                entry,
+                FleetRefused::Statement(StatementError::UnknownSigner),
+            ));
+        }
+        opened.retain(|o| !unanchored.contains(&o.entry));
+    };
+    let mut spent: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
+    for o in removed_enrolments {
+        if spent
+            .get(&o.entry.key)
+            .is_none_or(|kept| o.entry < kept.entry)
+        {
+            spent.insert(o.entry.key.clone(), o);
         }
     }
 
@@ -1054,6 +1107,14 @@ pub fn read_fleet(
 }
 
 /// Every entry opened, or refused and why.
+///
+/// A statement names its signer by id, so it is checked against the
+/// signer's key from an enrolment: every entry is unsealed and parsed
+/// first, the keys are taken from every enrolment among them (and the
+/// remover's, in a replacement of the account's keys), and only then is
+/// each statement checked. One whose signer no enrolment here gives a key
+/// for is undecided ([`StatementError::UnknownSigner`]): refused for this
+/// read, and read again with the next.
 fn open_all(
     account: &AccountAnchor,
     fleet_key: &FleetKey,
@@ -1064,8 +1125,16 @@ fn open_all(
     let mut opened = Vec::new();
     // The same entry passed in twice (kept, and fetched again) is one entry.
     let entries: BTreeSet<FleetEntry> = entries.into_iter().collect();
+    let mut read = Vec::new();
     for entry in entries {
-        match open(&account.identity, fleet_key, doc_id, &entry) {
+        match unseal(fleet_key, doc_id, &entry) {
+            Ok(unchecked) => read.push((entry, unchecked)),
+            Err(reason) => refused.push(refusal(&entry, reason)),
+        }
+    }
+    let keys = signing_keys(&account.identity, &read);
+    for (entry, unchecked) in read {
+        match open(&account.identity, fleet_key, &keys, &entry, unchecked) {
             Ok((_, FleetRecord::AccountReplacement(replacement)))
                 if !replacement.is_authorised(&account.identity, &account.recovery) =>
             {
@@ -1091,14 +1160,13 @@ fn refusal(entry: &FleetEntry, reason: FleetRefused) -> Refusal {
     }
 }
 
-/// Opens an entry: unseals it, checks its statement, reads its record and
-/// checks its slot.
-fn open(
-    identity: &[u8; PUBLIC_KEY_BYTES],
+/// Unseals an entry and parses its statement, checking nothing a key is
+/// needed for.
+fn unseal(
     fleet_key: &FleetKey,
     doc_id: &[u8; DOC_ID_BYTES],
     entry: &FleetEntry,
-) -> Result<(Statement, FleetRecord), FleetRefused> {
+) -> Result<UncheckedStatement, FleetRefused> {
     if entry.value.len() > MAX_SEALED_BYTES {
         return Err(FleetRefused::TooLarge);
     }
@@ -1108,13 +1176,55 @@ fn open(
     let plaintext = fleet_key
         .open(&[doc_id, &entry.key], &entry.value)
         .ok_or(FleetRefused::NotSealed)?;
-    let statement = Statement::open(
+    Ok(Statement::read(
         &plaintext,
         Placement {
             doc_id,
             entry_key: &entry.key,
         },
-    )?;
+    )?)
+}
+
+/// The device signing keys the enrolments among `read` give, by device id:
+/// each enrolment's own, and a replacement's remover's. An enrolment counts
+/// on the account's signature whoever copied it, so its statement needn't
+/// be checked first; and any key is the right one for the id it hashes to,
+/// so a key from an enrolment that doesn't count in the end (a clashing or
+/// a removed device's) still checks only its own device's statements.
+fn signing_keys(
+    identity: &[u8; PUBLIC_KEY_BYTES],
+    read: &[(FleetEntry, UncheckedStatement)],
+) -> BTreeMap<DeviceId, [u8; PUBLIC_KEY_BYTES]> {
+    read.iter()
+        .filter_map(|(_, unchecked)| match unchecked.kind() {
+            StatementKind::Fleet(kind @ (FleetKind::Enrolment | FleetKind::AccountReplacement)) => {
+                match FleetRecord::decode(kind, unchecked.claimed_payload(), identity) {
+                    Ok(FleetRecord::Enrolment(enrolment)) => Some(enrolment),
+                    Ok(FleetRecord::AccountReplacement(replacement)) => {
+                        Some(replacement.remover().clone())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .map(|enrolment| (enrolment.device_id(), enrolment.signing_key()))
+        .collect()
+}
+
+/// Opens an entry: checks its statement against its signer's key from
+/// `keys`, reads its record and checks its slot.
+fn open(
+    identity: &[u8; PUBLIC_KEY_BYTES],
+    fleet_key: &FleetKey,
+    keys: &BTreeMap<DeviceId, [u8; PUBLIC_KEY_BYTES]>,
+    entry: &FleetEntry,
+    unchecked: UncheckedStatement,
+) -> Result<(Statement, FleetRecord), FleetRefused> {
+    let key = keys
+        .get(&unchecked.signer())
+        .ok_or(StatementError::UnknownSigner)?;
+    let statement = unchecked.check(key)?;
     let StatementKind::Fleet(kind) = statement.kind() else {
         return Err(FleetRefused::NotAFleetRecord);
     };
@@ -1170,8 +1280,12 @@ fn clashing_enrolments(
         .collect();
     let mut by_key: BTreeMap<[u8; PUBLIC_KEY_BYTES], Vec<DeviceEnrolment>> = BTreeMap::new();
     for enrolment in &enrolments {
+        // No key serves two devices or two purposes: a device's signing key
+        // is never another's endpoint or author key, and a device id (a
+        // hash) never any key, so one map serves all four.
         for key in [
-            enrolment.device_id(),
+            *enrolment.device_id().as_bytes(),
+            enrolment.signing_key(),
             enrolment.endpoint_id(),
             enrolment.author_id(),
         ] {
@@ -1250,6 +1364,59 @@ fn counts(
                 return Err(FleetRefused::ForeignInvite);
             }
             Ok(())
+        }
+    }
+}
+
+/// Whether `record` decides who is on the roster: an enrolment, a
+/// tombstone or an account replacement.
+fn shapes_the_roster(record: &FleetRecord) -> bool {
+    matches!(
+        record,
+        FleetRecord::Enrolment(_) | FleetRecord::Tombstone(_) | FleetRecord::AccountReplacement(_)
+    )
+}
+
+/// Leaves in `counting` and `removed_enrolments` only the entries whose
+/// signer's key one of them gives (an enrolment, or a replacement's remover),
+/// refusing the rest as [`StatementError::UnknownSigner`]. What a reader keeps
+/// is chosen from these, so it reads back on its own: a statement checks only
+/// against its signer's key, and a key from an entry that doesn't count (a
+/// clashing or misplaced enrolment) isn't kept to check it with. Repeated
+/// until nothing more goes, since a signer's own enrolment may be wrapped by
+/// a signer that went.
+fn signed_within(
+    counting: &mut Vec<Opened>,
+    removed_enrolments: &mut Vec<Opened>,
+    refused: &mut Vec<Refusal>,
+) {
+    loop {
+        let keys: BTreeSet<DeviceId> = counting
+            .iter()
+            .chain(removed_enrolments.iter())
+            .filter_map(|o| match &o.record {
+                FleetRecord::Enrolment(enrolment) => Some(enrolment.device_id()),
+                FleetRecord::AccountReplacement(replacement) => {
+                    Some(replacement.remover().device_id())
+                }
+                _ => None,
+            })
+            .collect();
+        let before = refused.len();
+        for entries in [&mut *counting, &mut *removed_enrolments] {
+            entries.retain(|o| {
+                let signed = keys.contains(&o.signer);
+                if !signed {
+                    refused.push(refusal(
+                        &o.entry,
+                        FleetRefused::Statement(StatementError::UnknownSigner),
+                    ));
+                }
+                signed
+            });
+        }
+        if refused.len() == before {
+            return;
         }
     }
 }

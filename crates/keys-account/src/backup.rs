@@ -111,9 +111,10 @@ const SUITE_1_FORMAT_VERSION: u16 = 1;
 /// The payload format this build writes and reads. Payload 1 carried the
 /// record under a 2-byte length, payload 2 a record whose binding the
 /// recovery key signed with Ed25519, payload 3 a record whose code links
-/// signed no generation; none is read, and a later build's file reads as
+/// signed no generation, payload 4 a writer named by its signing key and a
+/// record of version 4; none is read, and a later build's file reads as
 /// newer.
-pub const PAYLOAD_VERSION: u16 = 4;
+pub const PAYLOAD_VERSION: u16 = 5;
 /// The payload whose record's binding the recovery key signed with
 /// Ed25519. Refused as a suite this build doesn't know, as suite 1 is: no
 /// reader is kept, but it isn't damage.
@@ -121,6 +122,9 @@ const ED25519_RECOVERY_PAYLOAD_VERSION: u16 = 2;
 /// The payload whose record's code links signed no generation: refused as
 /// payload 2 is.
 const UNSIGNED_GENERATION_PAYLOAD_VERSION: u16 = 3;
+/// The payload that named its writer by signing key: refused as payload 2
+/// is.
+const SIGNING_KEY_WRITER_PAYLOAD_VERSION: u16 = 4;
 /// The plaintext in each chunk but the last. Each chunk is sealed and opened
 /// on its own; slice 1 still holds the whole payload and file in memory on
 /// both sides, so streaming is for the client slices to add.
@@ -164,8 +168,9 @@ const ENC_AT: usize =
 const HPKE_INFO_LABEL: &[u8] = b"keys backup";
 /// The version of a [`BackupKeyRecord`]'s byte form. Version 1 held an
 /// X25519 binding, version 2 one the recovery key signed with Ed25519,
-/// version 3 code links that signed no generation; none is read.
-const RECORD_VERSION: u8 = 4;
+/// version 3 code links that signed no generation, version 4 links that
+/// named their survivors by signing key; none is read.
+const RECORD_VERSION: u8 = 5;
 /// The generation of an account's first backup key.
 const FIRST_GENERATION: u32 = 0;
 /// The version of the fields a writer signs.
@@ -674,7 +679,7 @@ fn encode_payload(
     ));
     out.extend_from_slice(&PAYLOAD_VERSION.to_be_bytes());
     out.extend_from_slice(&writer.written_at.to_be_bytes());
-    out.extend_from_slice(&writer.device_id);
+    out.extend_from_slice(writer.device_id.as_bytes());
     push_field(&mut out, name);
     push_long_field(&mut out, &record).map_err(|_| SealError::Invalid)?;
     encode_account(&mut out, account).map_err(|_| SealError::Invalid)?;
@@ -935,14 +940,16 @@ fn decode_payload(
     match u16::from_be_bytes(reader.array().map_err(malformed)?) {
         PAYLOAD_VERSION => {}
         newer if newer > PAYLOAD_VERSION => return Err(OpenError::NewerFormat),
-        ED25519_RECOVERY_PAYLOAD_VERSION | UNSIGNED_GENERATION_PAYLOAD_VERSION => {
+        ED25519_RECOVERY_PAYLOAD_VERSION
+        | UNSIGNED_GENERATION_PAYLOAD_VERSION
+        | SIGNING_KEY_WRITER_PAYLOAD_VERSION => {
             return Err(OpenError::UnknownSuite);
         }
         // No format-2 file was written with payload 1.
         _ => return Err(OpenError::Malformed),
     }
     let written_at = u64::from_be_bytes(reader.array().map_err(malformed)?);
-    let device_id = reader.array().map_err(malformed)?;
+    let device_id = reader.device_id().map_err(malformed)?;
     let device_name = std::str::from_utf8(reader.field().map_err(malformed)?)
         .map_err(|_| OpenError::Malformed)?;
     display_name(device_name).map_err(|_| OpenError::Malformed)?;

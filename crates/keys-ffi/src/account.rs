@@ -27,6 +27,7 @@
 
 use std::sync::Arc;
 
+use keys_account::fleet::DeviceId;
 use keys_account::statement::DOC_ID_BYTES;
 use keys_account::vault_head::{CONTENT_HASH_BYTES, VAULT_COPY_KEY, VAULT_HEAD_KEY};
 use keys_account::{
@@ -277,6 +278,11 @@ pub(crate) fn key32(bytes: &[u8]) -> Result<[u8; kp::keys::PUBLIC_KEY_BYTES], Ac
     crate::pairing::key32_or(bytes, AccountFfiError::InvalidKeyLength)
 }
 
+/// A device id (or another key's id) from the foreign side's bytes.
+pub(crate) fn id32(bytes: &[u8]) -> Result<DeviceId, AccountFfiError> {
+    crate::pairing::key_id_or(bytes, AccountFfiError::InvalidKeyLength)
+}
+
 const _: () = assert!(DOC_ID_BYTES == kp::keys::PUBLIC_KEY_BYTES);
 const _: () = assert!(CONTENT_HASH_BYTES == kp::keys::PUBLIC_KEY_BYTES);
 
@@ -471,10 +477,18 @@ impl DeviceSyncKeys {
         }))
     }
 
-    /// The signing public key, which is also the device's id in the account.
+    /// The signing public key. The device is named in the account by its
+    /// id ([`Self::device_id`]), never by this key.
     #[must_use]
     pub fn signing_public_key(&self) -> Vec<u8> {
         self.inner.signing_public_key().to_vec()
+    }
+
+    /// The device's id in the account: its signing key's id, the hash of
+    /// the key under its role.
+    #[must_use]
+    pub fn device_id(&self) -> Vec<u8> {
+        self.inner.device_id().as_bytes().to_vec()
     }
 
     #[must_use]
@@ -552,7 +566,8 @@ impl DeviceVaultKey {
 /// A device enrolment that checked out against its account.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct DeviceEnrolmentRecord {
-    /// The device's id in the account: its signing public key.
+    /// The device's id in the account: its signing key's id, not the key
+    /// (that is `keys.signing`).
     pub device_id: Vec<u8>,
     pub keys: PairingDevicePublicKeys,
     pub endpoint_id: Vec<u8>,
@@ -577,7 +592,7 @@ pub fn open_device_enrolment(
 impl From<&DeviceEnrolment> for DeviceEnrolmentRecord {
     fn from(enrolment: &DeviceEnrolment) -> Self {
         Self {
-            device_id: enrolment.device_id().to_vec(),
+            device_id: enrolment.device_id().as_bytes().to_vec(),
             keys: enrolment.device_keys().into(),
             endpoint_id: enrolment.endpoint_id().to_vec(),
             author_id: enrolment.author_id().to_vec(),
@@ -703,7 +718,11 @@ impl From<HeadRefused> for VaultHeadRefusal {
             HeadRefused::Statement(StatementError::Malformed | StatementError::TooLarge) => {
                 Self::Malformed
             }
-            HeadRefused::Statement(StatementError::NotSigned) => Self::NotSigned,
+            // A head's signer is matched to its roster device before that
+            // device's key checks it, so it is never unknown here.
+            HeadRefused::Statement(StatementError::NotSigned | StatementError::UnknownSigner) => {
+                Self::NotSigned
+            }
             HeadRefused::UnboundAuthor => Self::UnboundAuthor,
             HeadRefused::NotAHead => Self::NotAHead,
             HeadRefused::NotItsDevice => Self::NotItsDevice,
@@ -751,7 +770,7 @@ impl AccountRoster {
             match keys_account::head_to_fetch(&self.inner, &key32(&author)?, &entry_key, size_bytes)
             {
                 Ok(device_id) => VaultHeadFetch::Fetch {
-                    device_id: device_id.to_vec(),
+                    device_id: device_id.as_bytes().to_vec(),
                 },
                 Err(reason) => VaultHeadFetch::Ignore {
                     reason: reason.into(),
@@ -787,7 +806,7 @@ impl AccountRoster {
                 max_copy_bytes,
             ) {
                 Ok(accepted) => VaultHeadCheck::Accepted {
-                    device_id: accepted.device_id.to_vec(),
+                    device_id: accepted.device_id.as_bytes().to_vec(),
                     sequence: accepted.sequence,
                     content_hash: accepted.head.content_hash.to_vec(),
                     size_bytes: accepted.head.size,
@@ -806,7 +825,7 @@ impl AccountRoster {
         self.inner
             .devices()
             .iter()
-            .map(|d| d.device_id().to_vec())
+            .map(|d| d.device_id().as_bytes().to_vec())
             .collect()
     }
 }

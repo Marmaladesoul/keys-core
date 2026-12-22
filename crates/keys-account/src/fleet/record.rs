@@ -25,7 +25,8 @@
 //! a writer can't make one record that readers read two ways.
 
 use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId};
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 use keys_pairing::vault_seal::{
     EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_PROOF_BYTES, VaultMove,
     keyfile_commitment, keyfile_commitment_matches, move_proof, move_proof_matches,
@@ -43,8 +44,13 @@ use super::replacement::{self, AccountReplacement, SealedAccountKeys};
 use super::secrets::{self, VaultSecrets};
 use super::successor::{self, FleetSuccessor, SuccessorSecrets};
 
-/// A device's id in the account: its signing public key.
-pub type DeviceId = [u8; PUBLIC_KEY_BYTES];
+/// A device's id in the account: its signing key's [`KeyId`]. Any 32 bytes
+/// are an id; a reader knows a device's key only from its enrolment.
+pub type DeviceId = KeyId;
+/// Device ids' bytes, one after another.
+pub(crate) fn concat_ids(ids: &[DeviceId]) -> Vec<u8> {
+    ids.iter().flat_map(KeyId::as_bytes).copied().collect()
+}
 /// Length of a vault id (a UUID).
 pub const VAULT_ID_BYTES: usize = 16;
 /// A vault's id.
@@ -63,7 +69,8 @@ pub const MAX_SETTING_NAME_BYTES: usize = 64;
 /// The longest setting value.
 pub const MAX_SETTING_VALUE_BYTES: usize = 256;
 /// The version of the fields the account identity key signs in a record.
-const ACCOUNT_FIELDS_VERSION: u8 = 1;
+/// Version 1 named a device by its signing key, in the same 32 bytes.
+const ACCOUNT_FIELDS_VERSION: u8 = 2;
 /// Holding flags.
 const HOLDS_SECRETS: u8 = 1;
 const HAS_OWN_HEAD: u8 = 2;
@@ -81,7 +88,7 @@ const COLOUR_BYTES: usize = 3;
 pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
     match kind {
         FleetKind::Enrolment => ENROLMENT_BYTES,
-        FleetKind::Tombstone => PUBLIC_KEY_BYTES + SIGNATURE_BYTES,
+        FleetKind::Tombstone => KEY_ID_BYTES + SIGNATURE_BYTES,
         // One that moved from an earlier epoch, with its proof.
         FleetKind::VaultEpoch => {
             VAULT_ID_BYTES
@@ -94,7 +101,7 @@ pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
                 + SIGNATURE_BYTES
         }
         FleetKind::DeviceInfo => 2 * TIME_BYTES + LENGTH_BYTES + MAX_PLATFORM_BYTES,
-        FleetKind::DeviceName => PUBLIC_KEY_BYTES + LENGTH_BYTES + MAX_DISPLAY_NAME_BYTES,
+        FleetKind::DeviceName => KEY_ID_BYTES + LENGTH_BYTES + MAX_DISPLAY_NAME_BYTES,
         FleetKind::VaultLook => {
             VAULT_ID_BYTES
                 + COLOUR_BYTES
@@ -110,7 +117,7 @@ pub(crate) const fn max_record_bytes(kind: FleetKind) -> usize {
                 + 1
                 + CONTENT_HASH_BYTES
                 + 1
-                + MAX_PEER_HEADS * (PUBLIC_KEY_BYTES + CONTENT_HASH_BYTES)
+                + MAX_PEER_HEADS * (KEY_ID_BYTES + CONTENT_HASH_BYTES)
         }
         FleetKind::Setting => 2 * LENGTH_BYTES + MAX_SETTING_NAME_BYTES + MAX_SETTING_VALUE_BYTES,
         FleetKind::PersonPin => people::PIN_BYTES,
@@ -175,22 +182,15 @@ pub struct Tombstone {
 
 impl Tombstone {
     /// The account's tombstone for `device_id`.
-    ///
-    /// # Errors
-    /// [`RecordError::Invalid`] if `device_id` isn't a usable Ed25519 key
-    /// ([`ed25519_public_key_is_usable`]), so isn't any device's id: a
-    /// tombstone for it would remove nobody.
-    pub fn sign(account: &AccountKeys, device_id: &DeviceId) -> Result<Self, RecordError> {
-        if !ed25519_public_key_is_usable(device_id) {
-            return Err(RecordError::Invalid);
-        }
-        Ok(Self {
+    #[must_use]
+    pub fn sign(account: &AccountKeys, device_id: &DeviceId) -> Self {
+        Self {
             device_id: *device_id,
             signature: account.sign_statement(
                 SignedStatement::DeviceTombstone,
                 &tombstone_fields(device_id),
             ),
-        })
+        }
     }
 
     #[must_use]
@@ -208,7 +208,7 @@ impl Tombstone {
 }
 
 fn tombstone_fields(device_id: &DeviceId) -> [&[u8]; 2] {
-    [&[ACCOUNT_FIELDS_VERSION], device_id]
+    [&[ACCOUNT_FIELDS_VERSION], device_id.as_bytes()]
 }
 
 /// A vault's epoch: which document it syncs through from that epoch on,
@@ -702,7 +702,7 @@ impl FleetRecord {
                     .map_err(|_| RecordError::Invalid)?,
             ),
             Self::Tombstone(tombstone) => {
-                Self::Tombstone(Tombstone::sign(account, &tombstone.device_id())?)
+                Self::Tombstone(Tombstone::sign(account, &tombstone.device_id()))
             }
             Self::VaultEpoch(epoch) => Self::VaultEpoch(epoch.signed_again(account)),
             Self::PersonPin(pin) => Self::PersonPin(PersonPin::sign(
@@ -741,11 +741,11 @@ impl FleetRecord {
     pub(crate) fn slot(&self) -> Vec<u8> {
         let mut slot = vec![StatementKind::Fleet(self.kind()).wire()];
         match self {
-            Self::Enrolment(enrolment) => slot.extend_from_slice(&enrolment.device_id()),
-            Self::Tombstone(tombstone) => slot.extend_from_slice(&tombstone.device_id),
+            Self::Enrolment(enrolment) => slot.extend_from_slice(enrolment.device_id().as_bytes()),
+            Self::Tombstone(tombstone) => slot.extend_from_slice(tombstone.device_id.as_bytes()),
             Self::VaultEpoch(epoch) => slot.extend_from_slice(&epoch.vault_id),
             Self::DeviceInfo(_) => {}
-            Self::DeviceName(name) => slot.extend_from_slice(&name.device_id),
+            Self::DeviceName(name) => slot.extend_from_slice(name.device_id.as_bytes()),
             Self::VaultLook(look) => slot.extend_from_slice(&look.vault_id),
             Self::Holding(holding) => slot.extend_from_slice(&holding.vault_id),
             Self::Setting(setting) => slot.extend_from_slice(setting.name.as_bytes()),
@@ -812,7 +812,7 @@ impl FleetRecord {
         match self {
             Self::Enrolment(enrolment) => out.extend_from_slice(&enrolment.to_bytes()),
             Self::Tombstone(tombstone) => {
-                out.extend_from_slice(&tombstone.device_id);
+                out.extend_from_slice(tombstone.device_id.as_bytes());
                 out.extend_from_slice(&tombstone.signature);
             }
             Self::VaultEpoch(epoch) => {
@@ -828,7 +828,7 @@ impl FleetRecord {
                 push_field(&mut out, identifier(&info.platform, MAX_PLATFORM_BYTES)?);
             }
             Self::DeviceName(name) => {
-                out.extend_from_slice(&name.device_id);
+                out.extend_from_slice(name.device_id.as_bytes());
                 push_field(&mut out, display_name(&name.name)?);
             }
             Self::VaultLook(look) => {
@@ -880,13 +880,10 @@ impl FleetRecord {
             }
             FleetKind::Tombstone => {
                 let tombstone = Tombstone {
-                    device_id: reader.array()?,
+                    device_id: reader.device_id()?,
                     signature: reader.array()?,
                 };
                 reader.finish()?;
-                if !ed25519_public_key_is_usable(&tombstone.device_id) {
-                    return Err(RecordError::Malformed);
-                }
                 if !tombstone.verify(identity) {
                     return Err(RecordError::NotAccountSigned);
                 }
@@ -905,7 +902,7 @@ impl FleetRecord {
                 })
             }
             FleetKind::DeviceName => {
-                let device_id = reader.array()?;
+                let device_id = reader.device_id()?;
                 let name = reader.display_name()?;
                 reader.finish()?;
                 Self::DeviceName(DeviceName { device_id, name })
@@ -996,7 +993,7 @@ fn encode_holding(out: &mut Vec<u8>, holding: &Holding) -> Result<(), RecordErro
     }
     out.push(u8::try_from(holding.peer_heads.len()).map_err(|_| RecordError::Invalid)?);
     for (device, head) in &holding.peer_heads {
-        out.extend_from_slice(device);
+        out.extend_from_slice(device.as_bytes());
         out.extend_from_slice(head);
     }
     Ok(())
@@ -1018,7 +1015,7 @@ fn decode_holding(reader: &mut Reader<'_>) -> Result<Holding, RecordError> {
     let [count] = reader.array()?;
     let mut peer_heads = Vec::with_capacity(usize::from(count).min(MAX_PEER_HEADS));
     for _ in 0..count {
-        peer_heads.push((reader.array()?, reader.array()?));
+        peer_heads.push((reader.device_id()?, reader.array()?));
     }
     let holding = Holding {
         vault_id,
@@ -1041,17 +1038,11 @@ fn release_holds_nothing(holding: &Holding) -> bool {
         || (!holding.has_secrets && holding.own_head.is_none() && holding.peer_heads.is_empty())
 }
 
-/// At most [`MAX_PEER_HEADS`], each a usable Ed25519 key (so one device has
-/// one id here, never a second spelling of it), in strictly ascending order
-/// of device id. (That the signer isn't among them is the reader's to check:
-/// the record doesn't know who signs it.)
+/// At most [`MAX_PEER_HEADS`], in strictly ascending order of device id.
+/// (That the signer isn't among them is the reader's to check: the record
+/// doesn't know who signs it.)
 fn peers_are_canonical(peers: &[(DeviceId, HeadHash)]) -> bool {
-    // The cheap checks first: each key check costs a scalar multiplication.
-    peers.len() <= MAX_PEER_HEADS
-        && peers.windows(2).all(|pair| pair[0].0 < pair[1].0)
-        && peers
-            .iter()
-            .all(|(peer, _)| ed25519_public_key_is_usable(peer))
+    peers.len() <= MAX_PEER_HEADS && peers.windows(2).all(|pair| pair[0].0 < pair[1].0)
 }
 
 /// `name` if it is a name as [`sanitize_display_name`] leaves it, and not
@@ -1104,6 +1095,11 @@ pub(crate) fn push_long_field(out: &mut Vec<u8>, field: &[u8]) -> Result<(), Rec
 pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
+    /// A device id.
+    pub(crate) fn device_id(&mut self) -> Result<DeviceId, RecordError> {
+        self.array().map(KeyId::from_bytes)
+    }
+
     pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {
         let (&array, rest) = self
             .0

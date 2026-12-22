@@ -97,7 +97,7 @@ impl Member {
     }
 
     fn id(&self) -> Vec<u8> {
-        self.device.keys.public_keys().signing
+        self.device.keys.device_id()
     }
 
     async fn write_signed_by(

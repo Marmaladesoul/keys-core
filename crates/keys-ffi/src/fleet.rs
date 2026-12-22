@@ -31,12 +31,12 @@ use keys_account::fleet::{
     Holding, MemberState, RecordError, ReplacementAuthority, SealError, Setting, SwitchIntent,
     Tombstone, VaultEpoch, VaultLook,
 };
-use keys_account::statement::FleetKind;
+use keys_account::statement::{FleetKind, StatementError};
 use keys_pairing as kp;
 use zeroize::Zeroizing;
 
 use crate::account::{
-    AccountFfiError, AccountRoster, DeviceEnrolmentRecord, DeviceSyncKeys, key32,
+    AccountFfiError, AccountRoster, DeviceEnrolmentRecord, DeviceSyncKeys, id32, key32,
 };
 use crate::last_copy::FleetCopies;
 use crate::pairing::PairingAccountKeys;
@@ -147,11 +147,9 @@ impl PairingAccountKeys {
     /// [`FleetRecordInput::Tombstone`].
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidKeyLength`] if `device_id` isn't 32 bytes,
-    /// [`AccountFfiError::FleetRecordInvalid`] if it isn't a usable Ed25519
-    /// key, so isn't any device's id.
+    /// [`AccountFfiError::InvalidKeyLength`] if `device_id` isn't 32 bytes.
     pub fn sign_device_tombstone(&self, device_id: Vec<u8>) -> Result<Vec<u8>, AccountFfiError> {
-        Ok(FleetRecord::Tombstone(Tombstone::sign(&self.inner, &key32(&device_id)?)?).encode()?)
+        Ok(FleetRecord::Tombstone(Tombstone::sign(&self.inner, &id32(&device_id)?)).encode()?)
     }
 
     /// The account's statement that epoch `epoch` of the vault `vault_id`
@@ -314,7 +312,7 @@ impl FleetRecordInput {
                 last_seen,
             }),
             Self::DeviceName { device_id, name } => FleetRecord::DeviceName(DeviceName {
-                device_id: key32(&device_id)?,
+                device_id: id32(&device_id)?,
                 name: kp::sanitize_display_name(&name),
             }),
             Self::VaultLook {
@@ -334,7 +332,7 @@ impl FleetRecordInput {
             } => {
                 let mut peers = peer_heads
                     .iter()
-                    .map(|peer| Ok((key32(&peer.device_id)?, key32(&peer.head_hash)?)))
+                    .map(|peer| Ok((id32(&peer.device_id)?, key32(&peer.head_hash)?)))
                     .collect::<Result<Vec<_>, AccountFfiError>>()?;
                 peers.sort_unstable();
                 FleetRecord::Holding(Holding {
@@ -381,7 +379,7 @@ impl FleetRecordInput {
                 on,
             } => FleetRecord::SwitchIntent(SwitchIntent {
                 vault_id: self::vault_id(&vault_id)?,
-                device_id: key32(&device_id)?,
+                device_id: id32(&device_id)?,
                 on,
             }),
         };
@@ -613,8 +611,12 @@ pub enum FleetRefusal {
     /// Doesn't open under the fleet key for this document and entry: a
     /// stranger's, damaged, or moved.
     NotSealed,
-    /// Opens, but isn't a statement signed for this entry by a usable key.
+    /// Opens, but isn't a statement its signer signed for this entry.
     NotSigned,
+    /// A statement whose signer no enrolment in the document gives a key
+    /// for: undecided, not valid. Refused for this read and read again with
+    /// the next, when the signer's enrolment may have arrived.
+    UnknownSigner,
     /// A statement, but not a fleet record.
     NotAFleetRecord,
     /// Not a record's canonical byte form.
@@ -651,6 +653,7 @@ impl From<FleetRefused> for FleetRefusal {
         match reason {
             FleetRefused::TooLarge => Self::TooLarge,
             FleetRefused::NotSealed => Self::NotSealed,
+            FleetRefused::Statement(StatementError::UnknownSigner) => Self::UnknownSigner,
             FleetRefused::Statement(_) => Self::NotSigned,
             FleetRefused::NotAFleetRecord => Self::NotAFleetRecord,
             FleetRefused::Record(RecordError::Malformed | RecordError::Invalid) => Self::Malformed,
@@ -822,7 +825,11 @@ impl FleetReadResult {
                     }),
                 })
                 .collect(),
-            removed: view.removed.iter().map(|id| id.to_vec()).collect(),
+            removed: view
+                .removed
+                .iter()
+                .map(|id| id.as_bytes().to_vec())
+                .collect(),
             vaults: view.vaults.iter().map(FleetVaultRecord::from).collect(),
             settings: view
                 .settings
@@ -860,11 +867,11 @@ impl FleetReadResult {
                 authority: replacement.authority().into(),
                 epoch: replacement.successor().epoch(),
                 new_identity: replacement.identity().to_vec(),
-                remover: replacement.remover().device_id().to_vec(),
+                remover: replacement.remover().device_id().as_bytes().to_vec(),
                 survivors: replacement
                     .survivors()
                     .iter()
-                    .map(|id| id.to_vec())
+                    .map(|id| id.as_bytes().to_vec())
                     .collect(),
             }),
             succession,
@@ -890,7 +897,7 @@ impl From<&FleetVault> for FleetVaultRecord {
                 .holdings
                 .iter()
                 .map(|(device, holding)| FleetHoldingRecord {
-                    device_id: device.to_vec(),
+                    device_id: device.as_bytes().to_vec(),
                     epoch: holding.epoch,
                     doc_id: holding.doc_id.to_vec(),
                     has_secrets: holding.has_secrets,
@@ -899,7 +906,7 @@ impl From<&FleetVault> for FleetVaultRecord {
                         .peer_heads
                         .iter()
                         .map(|(peer, head)| PeerHead {
-                            device_id: peer.to_vec(),
+                            device_id: peer.as_bytes().to_vec(),
                             head_hash: head.to_vec(),
                         })
                         .collect(),
@@ -910,23 +917,27 @@ impl From<&FleetVault> for FleetVaultRecord {
                 .members
                 .iter()
                 .map(|member| FleetVaultMember {
-                    device_id: member.device_id.to_vec(),
+                    device_id: member.device_id.as_bytes().to_vec(),
                     sealers: member
                         .sealed
                         .iter()
-                        .map(|(sealer, _)| sealer.to_vec())
+                        .map(|(sealer, _)| sealer.as_bytes().to_vec())
                         .collect(),
                     state: vault.state_of(member).into(),
                 })
                 .collect(),
-            carried: vault.carried.iter().map(|device| device.to_vec()).collect(),
+            carried: vault
+                .carried
+                .iter()
+                .map(|device| device.as_bytes().to_vec())
+                .collect(),
             switches: vault
                 .switches
                 .iter()
                 .map(|switch| FleetSwitch {
-                    device_id: switch.device_id.to_vec(),
+                    device_id: switch.device_id.as_bytes().to_vec(),
                     on: switch.on,
-                    by: switch.by.to_vec(),
+                    by: switch.by.as_bytes().to_vec(),
                 })
                 .collect(),
         }

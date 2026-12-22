@@ -51,12 +51,12 @@
 //! already holds: the recovery key is the account's, and no replacement
 //! changes it.
 //!
-//! The byte form: `identity ‖ member ‖ sealed`, the member a usable Ed25519
-//! key (its device id), the sealed field an envelope of an account's stored
+//! The byte form: `identity ‖ member ‖ sealed`, the member a device id, the
+//! sealed field an envelope of an account's stored
 //! form ([`SEALED_ACCOUNT_KEYS_BYTES`] long).
 
 use keys_pairing::backup::GENERATION_BYTES;
-use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES, KemPublic, KeyId};
 use keys_pairing::keys::{
     PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, SIGNATURE_BYTES,
     ed25519_public_key_is_usable,
@@ -69,7 +69,7 @@ use keys_pairing::{
 
 use super::SealError;
 use super::carried::device_ids_are_canonical;
-use super::record::{DeviceId, LENGTH_BYTES, Reader, RecordError, push_field};
+use super::record::{DeviceId, LENGTH_BYTES, Reader, RecordError, concat_ids, push_field};
 use super::secrets::SealSecretsError;
 use super::successor::{FleetSuccessor, SUCCESSOR_BYTES, SuccessorSecrets};
 use crate::DeviceEnrolment;
@@ -78,8 +78,9 @@ use crate::statement::DOC_ID_BYTES;
 
 /// The version of the fields a replacement's authority signs. Version 1
 /// named an X25519 encryption key, version 2 had the recovery key sign no
-/// backup generation; neither is read.
-const REPLACEMENT_FIELDS_VERSION: u8 = 3;
+/// backup generation, version 3 named the survivors by their signing keys
+/// where their ids now stand; none is read.
+const REPLACEMENT_FIELDS_VERSION: u8 = 4;
 /// Length of a replacement's authority byte.
 pub(crate) const AUTHORITY_BYTES: usize = 1;
 /// The byte form of [`ReplacementAuthority::Recovery`].
@@ -113,16 +114,18 @@ pub const MAX_SURVIVORS: usize = 14;
 /// The longest replacement: one the recovery key signed, naming the most
 /// survivors.
 pub(crate) const MAX_REPLACEMENT_BYTES: usize =
-    REPLACEMENT_FIXED_BYTES + MAX_SURVIVORS * PUBLIC_KEY_BYTES;
+    REPLACEMENT_FIXED_BYTES + MAX_SURVIVORS * KEY_ID_BYTES;
 
 /// Labels the associated data, so it reads as nothing else.
 const BINDING_LABEL: &[u8] = b"keys sealed account keys binding";
 /// Length of the associated data.
-const BINDING_BYTES: usize = BINDING_LABEL.len() + DOC_ID_BYTES + 3 * PUBLIC_KEY_BYTES;
+const BINDING_BYTES: usize =
+    BINDING_LABEL.len() + DOC_ID_BYTES + PUBLIC_KEY_BYTES + 2 * KEY_ID_BYTES;
 
 /// A sealed account keys record's byte form: the new identity key, the
 /// member and the sealed keys.
-pub(super) const SEALED_KEYS_RECORD_BYTES: usize = 2 * PUBLIC_KEY_BYTES + SEALED_ACCOUNT_KEYS_BYTES;
+pub(super) const SEALED_KEYS_RECORD_BYTES: usize =
+    PUBLIC_KEY_BYTES + KEY_ID_BYTES + SEALED_ACCOUNT_KEYS_BYTES;
 
 /// The account's replacement keys, sealed by the device that replaced them
 /// for one member.
@@ -196,26 +199,24 @@ impl SealedAccountKeys {
 
     /// The record's subject within its kind: the member.
     pub(super) fn subject(&self) -> [&[u8]; 1] {
-        [&self.member]
+        [self.member.as_bytes()]
     }
 
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.identity);
-        out.extend_from_slice(&self.member);
+        out.extend_from_slice(self.member.as_bytes());
         out.extend_from_slice(&self.sealed);
     }
 
     pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
         let sealed = Self {
             identity: reader.array()?,
-            member: reader.array()?,
+            member: reader.device_id()?,
             sealed: reader.array()?,
         };
         reader.finish()?;
-        // Each is a key, so one key has one spelling here.
-        if !ed25519_public_key_is_usable(&sealed.identity)
-            || !ed25519_public_key_is_usable(&sealed.member)
-        {
+        // A key, so one key has one spelling here.
+        if !ed25519_public_key_is_usable(&sealed.identity) {
             return Err(RecordError::Malformed);
         }
         Ok(sealed)
@@ -234,7 +235,13 @@ fn binding(
 ) -> [u8; BINDING_BYTES] {
     let mut out = [0; BINDING_BYTES];
     let mut at = 0;
-    for field in [BINDING_LABEL, doc_id, identity, sealer, member] {
+    for field in [
+        BINDING_LABEL,
+        doc_id,
+        identity,
+        sealer.as_bytes(),
+        member.as_bytes(),
+    ] {
         out[at..at + field.len()].copy_from_slice(field);
         at += field.len();
     }
@@ -401,7 +408,7 @@ impl AccountReplacement {
     /// the account's recovery key or identity key, `new` isn't under
     /// `recovery` or has the identity key it replaces, `remover` isn't
     /// enrolled under `old_identity`, the survivors aren't one to
-    /// [`MAX_SURVIVORS`] usable device ids with `remover` among them, or the
+    /// [`MAX_SURVIVORS`] device ids with `remover` among them, or the
     /// successor can't be signed ([`FleetSuccessor::sign`]);
     /// [`SealError::Random`] if the system random source fails (the
     /// recovery key's signatures are hedged).
@@ -510,7 +517,7 @@ impl AccountReplacement {
         let epoch = self.successor.epoch().to_be_bytes();
         let check = self.successor.check();
         let previous = self.successor.previous();
-        let survivors = self.survivors.concat();
+        let survivors = concat_ids(&self.survivors);
         let remover = self.remover.to_bytes();
         let generation = generation.map(u32::to_be_bytes);
         let mut fields: Vec<&[u8]> = vec![
@@ -633,7 +640,7 @@ impl AccountReplacement {
         out.extend_from_slice(&self.remover.to_bytes());
         self.authorisation.encode_signed(out);
         out.extend_from_slice(self.authorisation.signature());
-        push_field(out, &self.survivors.concat());
+        push_field(out, &concat_ids(&self.survivors));
         self.successor.encode(out);
         Ok(())
     }
@@ -644,7 +651,7 @@ impl AccountReplacement {
         out.extend_from_slice(self.encryption.as_bytes());
         out.extend_from_slice(&self.remover.to_bytes());
         self.authorisation.encode_signed(out);
-        push_field(out, &self.survivors.concat());
+        push_field(out, &concat_ids(&self.survivors));
         self.successor.encode(out);
     }
 
@@ -681,11 +688,11 @@ impl AccountReplacement {
         let remover: [u8; ENROLMENT_BYTES] = reader.array()?;
         let remover = DeviceEnrolment::open(&remover, old_identity)?;
         let authorisation = Authorisation::decode(reader)?;
-        let (survivors, rest) = reader.field()?.as_chunks::<PUBLIC_KEY_BYTES>();
+        let (survivors, rest) = reader.field()?.as_chunks::<KEY_ID_BYTES>();
         if !rest.is_empty() {
             return Err(RecordError::Malformed);
         }
-        let survivors = survivors.to_vec();
+        let survivors: Vec<DeviceId> = survivors.iter().copied().map(KeyId::from_bytes).collect();
         if identity == *old_identity
             || !ed25519_public_key_is_usable(&identity)
             || !survivors_are_canonical(&survivors, &remover.device_id())
@@ -704,7 +711,7 @@ impl AccountReplacement {
     }
 }
 
-/// One to [`MAX_SURVIVORS`] usable device ids in ascending order, `remover`
+/// One to [`MAX_SURVIVORS`] device ids in ascending order, `remover`
 /// among them.
 fn survivors_are_canonical(survivors: &[DeviceId], remover: &DeviceId) -> bool {
     device_ids_are_canonical(survivors, MAX_SURVIVORS) && survivors.binary_search(remover).is_ok()

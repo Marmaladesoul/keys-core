@@ -4,7 +4,7 @@
    a classical break the namespace secret follows from the document's id,
    which the fleet document shows. *)
 
-letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: spkey, m: spkey) =
+letfun successorAad(old: bitstring, e: bitstring, c: bitstring, s: bitstring, m: bitstring) =
   successorBound(old, e, c, s, m).
 
 letfun names(k: bitstring, doc: bitstring, c: bitstring) = (c = mac(k, doc)).

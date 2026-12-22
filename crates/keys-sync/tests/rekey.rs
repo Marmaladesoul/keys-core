@@ -17,8 +17,8 @@ use common::{
     pair, syncing, tunables, until, vault, wanted,
 };
 use keys_account::fleet::{
-    EpochBinding, FleetRecord, IndexRefused, RemovalRefused, SealSecretsError, Tombstone,
-    VaultId as FleetVaultId, VaultSecrets,
+    DeviceId as FleetDeviceId, EpochBinding, FleetRecord, IndexRefused, RemovalRefused,
+    SealSecretsError, Tombstone, VaultId as FleetVaultId, VaultSecrets,
 };
 use keys_sync::{
     AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexOutcome, IndexVault,
@@ -39,12 +39,12 @@ fn rekeyed(peer: &Peer, v: &VaultId) -> RekeyedVault {
 /// a removing b, re-keying `fleet_vault` for itself alone.
 fn removing_b(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
     RemoveDevice {
-        removed: p.db.id().0,
+        removed: p.db.fleet_id(),
         account: p.account.keys(),
         rekeyed: vec![RekeyedVaultInput {
             vault_id: fleet_vault,
             keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
-            members: vec![p.da.id().0],
+            members: vec![p.da.fleet_id()],
         }],
         written_off: Vec::new(),
     }
@@ -55,7 +55,7 @@ fn removing_b(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
 /// the new documents.
 fn refused_once_made(p: &Pair, fleet_vault: FleetVaultId) -> RemoveDevice {
     let mut removing = removing_b(p, fleet_vault);
-    removing.rekeyed[0].members = vec![p.db.id().0];
+    removing.rekeyed[0].members = vec![p.db.fleet_id()];
     removing
 }
 
@@ -229,7 +229,7 @@ async fn a_rekey_is_not_taken_up_while_the_account_is_moving() {
     // a removes c, which holds no vault, so the removal re-keys none.
     p.a.service
         .remove_device(RemoveDevice {
-            removed: dc.id().0,
+            removed: dc.fleet_id(),
             rekeyed: Vec::new(),
             ..removing_b(&p, fleet_vault)
         })
@@ -262,7 +262,7 @@ async fn an_edit_is_held_back_while_the_account_moves() {
     let moved =
         p.a.service
             .remove_device(RemoveDevice {
-                removed: dc.id().0,
+                removed: dc.fleet_id(),
                 rekeyed: Vec::new(),
                 ..removing_b(&p, fleet_vault)
             })
@@ -629,7 +629,7 @@ async fn a_removal_refuses_a_vault_whose_last_rekey_the_remover_hasnt_taken_up()
     })
     .await;
     let removing_c = || RemoveDevice {
-        removed: dc.id().0,
+        removed: dc.fleet_id(),
         ..removing_b(&p, fleet_vault)
     };
     assert!(matches!(
@@ -675,7 +675,7 @@ async fn an_edit_held_back_while_the_account_moves_stays_held_through_an_incompl
     let moved =
         p.a.service
             .remove_device(RemoveDevice {
-                removed: dc.id().0,
+                removed: dc.fleet_id(),
                 rekeyed: Vec::new(),
                 ..removing_b(&p, fleet_vault)
             })
@@ -878,7 +878,7 @@ async fn a_keyfile_key_the_epoch_doesnt_commit_to_isnt_sealed() {
     let epoch = p.account.moved_epoch(fleet_vault, new_doc, NEW_EPOCH, None);
     assert_eq!(
         VaultSecrets::seal(
-            &p.db.id().0,
+            &p.db.fleet_id(),
             &EpochBinding::from(&epoch),
             &epoch.keyfile_commitment(),
             &p.db.enrolment,
@@ -1075,7 +1075,7 @@ fn sealed_to(peer: &Peer, fleet_vault: FleetVaultId, count: usize) -> bool {
             && vault
                 .members
                 .iter()
-                .find(|member| member.device_id == peer.device.id().0)
+                .find(|member| member.device_id == peer.device.fleet_id())
                 .is_some_and(|member| member.sealed.len() == count)
     })
 }
@@ -1086,9 +1086,9 @@ fn sealed_to(peer: &Peer, fleet_vault: FleetVaultId, count: usize) -> bool {
 fn lost_or_stolen(
     p: &Pair,
     by: &Peer,
-    survivors: Vec<[u8; 32]>,
+    survivors: Vec<FleetDeviceId>,
     new_account: &Arc<keys_pairing::AccountKeys>,
-    rekeyed: Vec<(FleetVaultId, Vec<[u8; 32]>)>,
+    rekeyed: Vec<(FleetVaultId, Vec<FleetDeviceId>)>,
     written_off: Vec<FleetVaultId>,
 ) -> LostOrStolen {
     LostOrStolen {
@@ -1126,7 +1126,7 @@ async fn lost_or_stolen_rekeys_a_vault_the_runner_and_a_survivor_take_up() {
     // The lost device holds nothing of the vault.
     let (_lost, c) = third_device(&net, &p).await;
     let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
-    let (a_id, b_id) = (p.da.id().0, p.db.id().0);
+    let (a_id, b_id) = (p.da.fleet_id(), p.db.fleet_id());
     let moved = once_read(|| {
         p.a.service.lost_or_stolen(lost_or_stolen(
             &p,
@@ -1251,7 +1251,7 @@ async fn lost_or_stolen_is_run_from_a_survivor_that_holds_a_vault_the_runner_doe
     // a survivor that holds no vault.
     let (dc, c) = third_device(&net, &p).await;
     let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
-    let (b_id, c_id) = (p.db.id().0, dc.id().0);
+    let (b_id, c_id) = (p.db.fleet_id(), dc.fleet_id());
     until("c to read the vault with both members", || {
         indexed(&c, fv).is_some_and(|vault| vault.holders().len() == 2)
     })
@@ -1352,7 +1352,7 @@ async fn lost_or_stolen_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it()
     let (old_doc, fv) = indexed_on_both(&p, &v).await;
     let _lost = moved_where_nobody_syncs(&net, &p, fv).await;
     let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
-    let (a_id, b_id) = (p.da.id().0, p.db.id().0);
+    let (a_id, b_id) = (p.da.fleet_id(), p.db.fleet_id());
     let written_off = once_read(|| {
         p.a.service.lost_or_stolen(lost_or_stolen(
             &p,
@@ -1407,9 +1407,10 @@ async fn lost_or_stolen_by_a_tombstoned_device_proves_from_the_document_it_syncs
     let (old_doc, fv) = indexed_on_both(&p, &v).await;
     let (_dc, c) = moved_where_nobody_syncs(&net, &p, fv).await;
     c.service
-        .write_fleet(FleetRecord::Tombstone(
-            Tombstone::sign(&p.account.keys(), &p.da.id().0).expect("signs"),
-        ))
+        .write_fleet(FleetRecord::Tombstone(Tombstone::sign(
+            &p.account.keys(),
+            &p.da.fleet_id(),
+        )))
         .await
         .expect("tombstone");
     until("a to read itself tombstoned", || {
@@ -1417,12 +1418,12 @@ async fn lost_or_stolen_by_a_tombstoned_device_proves_from_the_document_it_syncs
             !vault
                 .holdings
                 .iter()
-                .any(|(holder, _)| *holder == p.da.id().0)
+                .any(|(holder, _)| *holder == p.da.fleet_id())
         })
     })
     .await;
     let new_account = Arc::new(p.account.keys().replaced().expect("rng"));
-    let (a_id, b_id) = (p.da.id().0, p.db.id().0);
+    let (a_id, b_id) = (p.da.fleet_id(), p.db.fleet_id());
     let moved = once_read(|| {
         p.a.service.lost_or_stolen(lost_or_stolen(
             &p,
@@ -1482,11 +1483,11 @@ async fn a_removal_refuses_a_vault_synced_on_two_documents_it_cant_choose_betwee
         list
     };
     let removing_c = || RemoveDevice {
-        removed: dc.id().0,
+        removed: dc.fleet_id(),
         rekeyed: vec![RekeyedVaultInput {
             vault_id: fv,
             keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
-            members: vec![p.da.id().0, p.db.id().0],
+            members: vec![p.da.fleet_id(), p.db.fleet_id()],
         }],
         ..removing_b(&p, fv)
     };
@@ -1518,11 +1519,11 @@ async fn a_removal_rekeys_a_vault_the_old_key_moved_where_nobody_syncs_it() {
     let (old_doc, fv) = indexed_on_both(&p, &v).await;
     let (dc, _c) = moved_where_nobody_syncs(&net, &p, fv).await;
     let removing_c = || RemoveDevice {
-        removed: dc.id().0,
+        removed: dc.fleet_id(),
         rekeyed: vec![RekeyedVaultInput {
             vault_id: fv,
             keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
-            members: vec![p.da.id().0, p.db.id().0],
+            members: vec![p.da.fleet_id(), p.db.fleet_id()],
         }],
         ..removing_b(&p, fv)
     };
@@ -1571,11 +1572,11 @@ async fn a_removal_proves_from_the_document_the_remover_holds_a_vault_on() {
     let (dc, _c) = moved_where_nobody_syncs(&net, &p, fv).await;
     let moved = once_read(|| {
         p.a.service.remove_device(RemoveDevice {
-            removed: dc.id().0,
+            removed: dc.fleet_id(),
             rekeyed: vec![RekeyedVaultInput {
                 vault_id: fv,
                 keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
-                members: vec![p.da.id().0, p.db.id().0],
+                members: vec![p.da.fleet_id(), p.db.fleet_id()],
             }],
             ..removing_b(&p, fv)
         })
@@ -1626,7 +1627,7 @@ async fn a_written_off_vault_publishes_nothing_more_to_its_document() {
         p.a.service.lost_or_stolen(lost_or_stolen(
             &p,
             &p.a,
-            vec![p.db.id().0],
+            vec![p.db.fleet_id()],
             &new_account,
             vec![],
             vec![fv],

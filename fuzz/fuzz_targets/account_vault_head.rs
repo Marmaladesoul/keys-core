@@ -15,6 +15,7 @@
 
 use std::sync::OnceLock;
 
+use keys_account::fleet::DeviceId;
 use keys_account::vault_head::{VAULT_HEAD_BYTES, VAULT_HEAD_KEY};
 use keys_account::{
     DeviceEnrolment, EnrolmentRequest, Roster, VaultHead, accept_vault_head, head_to_fetch,
@@ -38,9 +39,9 @@ struct Fixture {
     /// The signing device's author, then the other device's, then one that
     /// is no device's.
     authors: [[u8; 32]; 3],
-    signer: [u8; 32],
+    signer: DeviceId,
     /// The other device's id, bound to `authors[1]`.
-    other: [u8; 32],
+    other: DeviceId,
     genuine: Vec<u8>,
 }
 
@@ -79,8 +80,8 @@ fn fixture() -> &'static Fixture {
         Fixture {
             roster,
             authors,
-            signer: alice.public_keys().signing,
-            other: bob.public_keys().signing,
+            signer: alice.public_keys().device_id(),
+            other: bob.public_keys().device_id(),
             genuine: sign_vault_head(alice.sync_keys(), &DOC, SEQUENCE, HEAD),
         }
     })

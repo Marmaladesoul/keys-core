@@ -232,7 +232,7 @@ pub fn plan_lost_or_stolen(
         replacement.clone(),
     )));
     for device in &removed {
-        old_doc.push(FleetRecord::Tombstone(Tombstone::sign(by.account, device)?));
+        old_doc.push(FleetRecord::Tombstone(Tombstone::sign(by.account, device)));
     }
 
     let new_doc = new_document(
@@ -377,7 +377,7 @@ fn new_document(
         new_doc.extend(record.signed_again(new_keys)?);
     }
     for device in &not_remaining {
-        new_doc.push(FleetRecord::Tombstone(Tombstone::sign(new_keys, device)?));
+        new_doc.push(FleetRecord::Tombstone(Tombstone::sign(new_keys, device)));
     }
     for vault in rekeyed {
         new_doc.extend(rekey(

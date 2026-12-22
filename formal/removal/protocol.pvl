@@ -37,9 +37,12 @@
 
    Every enrolment travels as its fields, the device's own signature over
    them (its enrolment request) and the account identity key's over both.
-   The remover chooses the devices it seals to by id, and takes each one's
-   keys from an enrolment it reads off the network: one the account signed
-   for that id and, with the binding's device check, the device signed
+   Records name devices by id (`keyid`), and a device's statement names its
+   signer by id: a reader takes the signer's key from an enrolment and
+   checks that the key has that id before checking the signature. The
+   remover chooses the devices it seals to by id, and takes each one's keys
+   from an enrolment it reads off the network: one the account signed whose
+   key has that id and, with the binding's device check, the device signed
    too. *)
 
 free ska: sigkey [private].
@@ -62,7 +65,8 @@ const epoch1: bitstring.
 const vaultEpoch2: bitstring.
 
 table survivor(spkey, sigkey, kemsk, kemsk).
-table current(spkey).
+(* Current devices, by id. *)
+table current(bitstring).
 
 event SyncLeaked(spkey).
 event NewKey(bitstring).
@@ -82,7 +86,7 @@ let Survivor =
   let cert = enrolment(spk(sk), kempub(rk), kempub(vk)) in
   out(net, enrolled(ska, sk, cert));
   insert survivor(spk(sk), sk, rk, vk);
-  insert current(spk(sk)).
+  insert current(keyid(spk(sk))).
 
 let SyncLeakedSurvivor =
   new sk: sigkey; new rk: kemsk; new vk: kemsk;
@@ -90,25 +94,31 @@ let SyncLeakedSurvivor =
   let cert = enrolment(spk(sk), kempub(rk), kempub(vk)) in
   out(net, enrolled(ska, sk, cert));
   insert survivor(spk(sk), sk, rk, vk);
-  insert current(spk(sk));
+  insert current(keyid(spk(sk)));
   out(net, (sk, rk)).
 
-(* The remover's writes for one remaining device, chosen by its id `m`:
+(* A device's statement: its id, then the record, under its signature. *)
+letfun stated(sk: sigkey, record: bitstring) =
+  (keyid(spk(sk)), record, sign(sk, (keyid(spk(sk)), record))).
+
+(* The remover's writes for one remaining device, chosen by its id `mid`:
    its key and ticket for the new document, in the old one, and the
-   re-keyed vault's secrets, sealed to the keys of an enrolment of `m` read
-   off the network. *)
+   re-keyed vault's secrets, sealed to the keys of an enrolment read off
+   the network whose key has that id. *)
 let SealFor(skS: sigkey, newKey: bitstring, newTicket: bitstring, check: bitstring) =
   get survivor(m, msk, mrk, mvk) in
+  let mid = keyid(m) in
   in(net, (cert: bitstring, deviceSig: bitstring, accountSig: bitstring));
   if verify(spk(ska), (cert, deviceSig), accountSig) then
-  let enrolment(=m, relay, vault) = cert in
-  if deviceSigned(m, cert, deviceSig) then
-  let aad = successorAad(docOf(oldCap), epoch1, check, spk(skS), m) in
+  let enrolment(key, relay, vault) = cert in
+  if keyid(key) = mid then
+  if deviceSigned(key, cert, deviceSig) then
+  let aad = successorAad(docOf(oldCap), epoch1, check, keyid(spk(skS)), mid) in
   let (enc: bitstring, ct: bitstring) =
     hpkeSeal(relay, infoSuccessor, aad, keyAndTicket(newKey, newTicket)) in
-  let record = successorRecord(epoch1, check, m, enc, ct) in
-  out(net, (record, sign(skS, record)));
-  let vaultAad = vaultBound(vaultId, docOf(newVaultCap), vaultEpoch2, spk(skS), m) in
+  let record = successorRecord(epoch1, check, mid, enc, ct) in
+  out(net, stated(skS, record));
+  let vaultAad = vaultBound(vaultId, docOf(newVaultCap), vaultEpoch2, keyid(spk(skS)), mid) in
   let (encT: bitstring, ctT: bitstring) =
     hpkeSeal(relay, infoTicket, vaultAad, writeTicket(newVaultCap)) in
   let (encK: bitstring, ctK: bitstring) = hpkeSeal(vault, infoKeyfile, vaultAad, newKeyfile) in
@@ -116,18 +126,20 @@ let SealFor(skS: sigkey, newKey: bitstring, newTicket: bitstring, check: bitstri
 
 let Follow =
   get survivor(me, msk, mrk, mvk) in
-  in(net, (succ: bitstring, succSig: bitstring, record: bitstring, recordSig: bitstring,
-           cert: bitstring, certDeviceSig: bitstring, certSig: bitstring));
+  in(net, (succ: bitstring, succSig: bitstring, signer: bitstring, record: bitstring,
+           recordSig: bitstring, cert: bitstring, certDeviceSig: bitstring, certSig: bitstring));
   if verify(spk(ska), succ, succSig) then
   let successor(=docOf(oldCap), e, check) = succ in
   if verify(spk(ska), (cert, certDeviceSig), certSig) then
   let enrolment(sealer, sealerRelay, sealerVault) = cert in
+  if keyid(sealer) = signer then
   if deviceSigned(sealer, cert, certDeviceSig) then
-  get current(=sealer) in
-  if verify(sealer, record, recordSig) then
-  let successorRecord(=e, =check, =me, enc, ct) = record in
+  get current(=signer) in
+  if verify(sealer, (signer, record), recordSig) then
+  let successorRecord(=e, =check, =keyid(me), enc, ct) = record in
   let keyAndTicket(k, t) =
-    hpkeOpen(mrk, infoSuccessor, successorAad(docOf(oldCap), e, check, sealer, me), enc, ct) in
+    hpkeOpen(mrk, infoSuccessor, successorAad(docOf(oldCap), e, check, signer, keyid(me)),
+             enc, ct) in
   let writeTicket(cap) = t in
   if names(k, docOf(cap), check) then
   event Followed(me, e, k, t).
@@ -139,7 +151,7 @@ let Follow =
 let SeeRemoved(me: spkey) =
   in(net, (t: bitstring, tSig: bitstring));
   if verify(spk(ska), t, tSig) then
-  let tombstone(=me) = t in
+  let tombstone(=keyid(me)) = t in
   event SawRemoved(me).
 
 let World =
@@ -154,8 +166,8 @@ let World =
   let certR = enrolment(spk(skR), kempub(rkR), kempub(vkR)) in
   out(net, enrolled(ska, skS, certS));
   out(net, enrolled(ska, skR, certR));
-  insert current(spk(skS));
-  let gone = tombstone(spk(skR)) in
+  insert current(keyid(spk(skS)));
+  let gone = tombstone(keyid(spk(skR))) in
   event Removed(spk(skR));
   out(net, (gone, sign(ska, gone)));
   let newKey = nextKey(oldKey, freshKey) in
@@ -232,29 +244,34 @@ event FollowedReplacement(spkey, bitstring, bitstring, bitstring, spkey, kempk).
 event TookUp(spkey, sigkey, kemsk).
 
 (* The new account keys sealed for one remaining device, chosen by its id
-   `m`, in the new document: to the vault key of an enrolment of `m` read
-   off the old document, as SealFor reads it. *)
+   `mid`, in the new document: to the vault key of an enrolment read off
+   the old document whose key has that id, as SealFor reads it. *)
 let SealAccountFor(sealer: spkey, newDoc: bitstring, newAccount: sigkey, newEncryption: kemsk) =
   get survivor(m, msk, mrk, mvk) in
+  let mid = keyid(m) in
   in(net, (cert: bitstring, deviceSig: bitstring, accountSig: bitstring));
   if verify(spk(ska), (cert, deviceSig), accountSig) then
-  let enrolment(=m, relay, vault) = cert in
-  if deviceSigned(m, cert, deviceSig) then
-  let aad = accountBound(newDoc, spk(newAccount), sealer, m) in
+  let enrolment(key, relay, vault) = cert in
+  if keyid(key) = mid then
+  if deviceSigned(key, cert, deviceSig) then
+  let aad = accountBound(newDoc, spk(newAccount), keyid(sealer), mid) in
   let (enc: bitstring, ct: bitstring) =
     hpkeSeal(vault, infoAccountKeys, aad, accountKeys(newAccount, newEncryption, spk(skr))) in
-  out(net, (m, enc, ct)).
+  out(net, (mid, enc, ct)).
 
 let FollowReplacement =
   get survivor(me, msk, mrk, mvk) in
-  in(net, (repl: bitstring, replSig: bitstring, record: bitstring, recordSig: bitstring));
+  in(net, (repl: bitstring, replSig: bitstring, signer: bitstring, record: bitstring,
+           recordSig: bitstring));
   if verify(replacementAuthority(spk(skr), spk(ska)), repl, replSig) then
   let replacement(=docOf(oldCap), e, check, newId, newEnc, cert) = repl in
   let enrolment(sealer, sealerRelay, sealerVault) = cert in
-  if verify(sealer, record, recordSig) then
-  let successorRecord(=e, =check, =me, enc, ct) = record in
+  if keyid(sealer) = signer then
+  if verify(sealer, (signer, record), recordSig) then
+  let successorRecord(=e, =check, =keyid(me), enc, ct) = record in
   let keyAndTicket(k, t) =
-    hpkeOpen(mrk, infoSuccessor, successorAad(docOf(oldCap), e, check, sealer, me), enc, ct) in
+    hpkeOpen(mrk, infoSuccessor, successorAad(docOf(oldCap), e, check, signer, keyid(me)),
+             enc, ct) in
   let writeTicket(cap) = t in
   if names(k, docOf(cap), check) then
   event FollowedReplacement(me, e, k, t, newId, newEnc);
@@ -264,7 +281,8 @@ let FollowReplacement =
   let enrolment(newSealer, newSealerRelay, newSealerVault) = newCert in
   if deviceSigned(newSealer, newCert, newCertDeviceSig) then
   let accountKeys(key, encKey, =spk(skr)) =
-    hpkeOpen(mvk, infoAccountKeys, accountBound(docOf(cap), newId, newSealer, me), encA, ctA) in
+    hpkeOpen(mvk, infoAccountKeys, accountBound(docOf(cap), newId, keyid(newSealer), keyid(me)),
+             encA, ctA) in
   if spk(key) = newId && kempub(encKey) = newEnc then
   event TookUp(me, key, encKey).
 

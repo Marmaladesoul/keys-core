@@ -44,7 +44,7 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
         Ok(IndexOutcome::Indexed(given))
     );
     let fleet_vault = given;
-    let (a_id, b_id) = (p.da.id().0, p.db.id().0);
+    let (a_id, b_id) = (p.da.fleet_id(), p.db.fleet_id());
     until("both to read the vault indexed, a ready", || {
         [&p.a, &p.b].iter().all(|peer| {
             indexed(peer, fleet_vault).is_some_and(|vault| {
@@ -465,7 +465,7 @@ async fn a_vault_named_by_its_id_is_found_by_it_beside_another_on_its_document()
             fleet_vault: named,
         }]))
     );
-    let b_id = p.db.id().0;
+    let b_id = p.db.fleet_id();
     until("a to read b as a member of the named vault", || {
         indexed(&p.a, named).is_some_and(|vault| vault.may_hold(&b_id))
     })
@@ -498,7 +498,7 @@ async fn taking_part_lists_an_indexed_vault_that_opens_without_a_keyfile_here() 
     assert!(
         !indexed(&p.a, fleet_vault)
             .expect("indexed")
-            .may_hold(&p.db.id().0)
+            .may_hold(&p.db.fleet_id())
     );
 }
 
@@ -569,7 +569,7 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(only_w(vec![], vec![v.clone()]))
     );
-    let b_id = p.db.id().0;
+    let b_id = p.db.fleet_id();
     until("a to read b as a member of w", || {
         indexed(&p.a, w_id).is_some_and(|vault| vault.may_hold(&b_id))
     })

@@ -33,7 +33,7 @@ async fn syncing_on_a(p: &Pair, v: &VaultId) -> DocId {
     doc
 }
 
-fn switch_on_for(p: &Pair, v: &VaultId, member: [u8; 32]) -> SwitchOn {
+fn switch_on_for(p: &Pair, v: &VaultId, member: keys_account::fleet::DeviceId) -> SwitchOn {
     SwitchOn {
         vault: v.clone(),
         member,
@@ -73,7 +73,7 @@ async fn a_vault_switched_on_for_another_device_is_taken_up_there() {
     let doc = syncing_on_a(&p, &v).await;
     with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
-    let (a_id, b_id) = (p.da.id().0, p.db.id().0);
+    let (a_id, b_id) = (p.da.fleet_id(), p.db.fleet_id());
     assert_eq!(once_read(|| p.b.service.switched_on()).await, Ok(vec![]));
 
     // a seals b the vault's secrets, once.
@@ -166,7 +166,7 @@ async fn switching_on_and_taking_up_are_refused_where_they_would_mislead() {
     let v = vault("v");
     let doc = syncing_on_a(&p, &v).await;
     with_keyfile(&p);
-    let b_id = p.db.id().0;
+    let b_id = p.db.fleet_id();
 
     // Not indexed yet: a's list names the vault by no id in the account.
     assert_eq!(
@@ -175,10 +175,14 @@ async fn switching_on_and_taking_up_are_refused_where_they_would_mislead() {
     );
     let fleet_vault = index_alone(&p, &v, doc).await;
     assert_eq!(
-        once_read(|| p.a.service.switch_on(switch_on_for(&p, &v, p.da.id().0))).await,
+        once_read(|| p
+            .a
+            .service
+            .switch_on(switch_on_for(&p, &v, p.da.fleet_id())))
+        .await,
         Err(SwitchRefused::ThisDevice.into())
     );
-    let stranger = p.account.device().id().0;
+    let stranger = p.account.device().fleet_id();
     assert_eq!(
         once_read(|| p.a.service.switch_on(switch_on_for(&p, &v, stranger))).await,
         Err(SwitchRefused::MemberNotCurrent.into())
@@ -210,7 +214,7 @@ async fn switching_on_and_taking_up_are_refused_where_they_would_mislead() {
     // a switches itself off by letting the vault go, never by an intent.
     let off_for_a = SwitchIntent {
         vault_id: fleet_vault,
-        device_id: p.da.id().0,
+        device_id: p.da.fleet_id(),
         on: false,
     };
     assert_eq!(
@@ -257,7 +261,7 @@ async fn a_vault_taken_up_from_a_switch_on_publishes_only_once_a_copy_from_there
     p.a.offers(doc, b"one").await;
     with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
-    let b_id = p.db.id().0;
+    let b_id = p.db.fleet_id();
     assert_eq!(
         once_read(|| p.a.service.switch_on(switch_on_for(&p, &v, b_id))).await,
         Ok(SwitchedOn::Sealed)
@@ -341,7 +345,7 @@ async fn a_rekey_taken_up_before_a_copy_merged_still_waits_for_one() {
     p.a.offers(doc, b"one").await;
     with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
-    let b_id = p.db.id().0;
+    let b_id = p.db.fleet_id();
     assert_eq!(
         once_read(|| p.a.service.switch_on(switch_on_for(&p, &v, b_id))).await,
         Ok(SwitchedOn::Sealed)
@@ -455,7 +459,7 @@ async fn b_with_no_copy(net: &FakeNet, tuned: Tunables, heads: Heads) -> (Pair, 
     p.a.offers(doc, b"one").await;
     with_keyfile(&p);
     let fleet_vault = index_alone(&p, &v, doc).await;
-    let b_id = p.db.id().0;
+    let b_id = p.db.fleet_id();
     assert_eq!(
         once_read(|| p.a.service.switch_on(switch_on_for(&p, &v, b_id))).await,
         Ok(SwitchedOn::Sealed)

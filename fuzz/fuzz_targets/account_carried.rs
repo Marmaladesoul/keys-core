@@ -48,9 +48,9 @@ fn fixture() -> &'static Fixture {
             DeviceKeys::generate()
                 .expect("scripted random")
                 .public_keys()
-                .signing
+                .device_id()
         });
-        let carried = CarriedMembers::sign(&account, &BINDING, members).expect("usable ids");
+        let carried = CarriedMembers::sign(&account, &BINDING, members).expect("a canonical list");
         Fixture {
             identity: account.identity_public_key(),
             genuine: FleetRecord::CarriedMembers(carried)

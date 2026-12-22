@@ -100,7 +100,7 @@ fn fixture() -> &'static Fixture {
 /// Which of `secrets` open for the member as from `sealer`: the ticket,
 /// then the keyfile key.
 fn opens(fixture: &Fixture, secrets: &VaultSecrets, sealer: &DeviceEnrolment) -> (bool, bool) {
-    let me = fixture.member.public_keys().signing;
+    let me = fixture.member.public_keys().device_id();
     let sealer = sealer.device_id();
     let ticket = secrets.open_ticket(fixture.member.sync_keys(), &sealer, &fixture.epoch);
     let key = secrets.open_keyfile_key(

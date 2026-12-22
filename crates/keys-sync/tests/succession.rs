@@ -124,7 +124,7 @@ impl Fleet {
         self.peers[by]
             .service
             .remove_device(RemoveDevice {
-                removed: self.devices[target].id().0,
+                removed: self.devices[target].fleet_id(),
                 account: self.account.keys(),
                 rekeyed: Vec::new(),
                 written_off: Vec::new(),
@@ -145,7 +145,10 @@ impl Fleet {
         self.peers[by]
             .service
             .lost_or_stolen(LostOrStolen {
-                survivors: survivors.iter().map(|&i| self.devices[i].id().0).collect(),
+                survivors: survivors
+                    .iter()
+                    .map(|&i| self.devices[i].fleet_id())
+                    .collect(),
                 account: self.account.keys(),
                 new_account: Arc::clone(new_account),
                 recovery: with_recovery.then(|| common::by_code(self.account.recovery_secret())),
@@ -247,7 +250,7 @@ async fn a_removal_moves_the_remaining_devices_and_not_the_removed_one() {
                         && r.view.epoch == Some(1)
                         && r.view.devices.len() == 2
                         && r.view.devices.iter().all(|d| d.info.is_some())
-                        && r.view.is_removed(&fleet.devices[2].id().0)
+                        && r.view.is_removed(&fleet.devices[2].fleet_id())
                 })
         })
         .await;
@@ -311,7 +314,7 @@ fn reads_removal(peer: &Peer, device: &Device) -> bool {
     peer.service
         .account_status()
         .read
-        .is_some_and(|r| r.view.is_removed(&device.id().0) && r.view.successor.is_some())
+        .is_some_and(|r| r.view.is_removed(&device.fleet_id()) && r.view.successor.is_some())
 }
 
 /// `peer` names `moved` and reads the new document with itself the only
@@ -614,7 +617,7 @@ async fn following_again_keeps_what_was_said_since() {
             r.view
                 .devices
                 .iter()
-                .find(|d| d.enrolment.device_id() == fleet.devices[1].id().0)
+                .find(|d| d.enrolment.device_id() == fleet.devices[1].fleet_id())
                 .and_then(|d| d.info.as_ref().map(|info| info.platform.clone()))
         })
     };
@@ -663,7 +666,7 @@ fn platform_of(fleet: &Fleet, reader: &Peer, index: usize) -> Option<String> {
         r.view
             .devices
             .iter()
-            .find(|d| d.enrolment.device_id() == fleet.devices[index].id().0)
+            .find(|d| d.enrolment.device_id() == fleet.devices[index].fleet_id())
             .and_then(|d| d.info.as_ref().map(|info| info.platform.clone()))
     })
 }
@@ -864,7 +867,7 @@ async fn a_follower_puts_back_a_tombstone_a_removal_stopped_short_of() {
     let net = FakeNet::default();
     let fleet = Fleet::of(&net, 3).await;
     let (a, b, c) = (&fleet.peers[0], &fleet.peers[1], &fleet.peers[2]);
-    let removed = fleet.devices[2].id().0;
+    let removed = fleet.devices[2].fleet_id();
     // The old document takes the remaining devices' keys and tickets and
     // the successor, but not the tombstone.
     *lock(&a.faults().fail_set_entry_in_after) = Some((fleet.doc, 3));
@@ -981,7 +984,7 @@ async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
 
         // Named with the new identity, the new document reads as its: two
         // devices, the third removed, and the new account keys sealed to b.
-        let b_id = fleet.devices[1].id().0;
+        let b_id = fleet.devices[1].fleet_id();
         for peer in [a, b] {
             peer.service
                 .set_account(Some(fleet.config_of(&moved)))
@@ -993,7 +996,7 @@ async fn lost_or_stolen_moves_the_kept_devices_to_the_new_identity() {
                         r.view.doc_id == moved.doc.0
                             && r.view.epoch == Some(1)
                             && r.view.devices.len() == 2
-                            && r.view.is_removed(&fleet.devices[2].id().0)
+                            && r.view.is_removed(&fleet.devices[2].fleet_id())
                             && r.view.sealed_account_keys.iter().any(|(_, sealed)| {
                                 sealed.member() == b_id && sealed.identity() == new_identity
                             })
@@ -1237,9 +1240,10 @@ async fn lost_or_stolen_keeping_a_tombstoned_survivor_runs_past_a_flood() {
     })
     .await;
     lost.service
-        .write_fleet(FleetRecord::Tombstone(
-            Tombstone::sign(&fleet.account.keys(), &survivor.id().0).expect("signs"),
-        ))
+        .write_fleet(FleetRecord::Tombstone(Tombstone::sign(
+            &fleet.account.keys(),
+            &survivor.fleet_id(),
+        )))
         .await
         .expect("tombstone");
     until("a to read the survivor removed", || {
@@ -1267,7 +1271,7 @@ async fn lost_or_stolen_keeping_a_tombstoned_survivor_runs_past_a_flood() {
         let asked = a
             .service
             .lost_or_stolen(LostOrStolen {
-                survivors: vec![survivor.id().0],
+                survivors: vec![survivor.fleet_id()],
                 account: fleet.account.keys(),
                 new_account: Arc::clone(&new_account),
                 recovery: Some(common::by_code(fleet.account.recovery_secret())),
@@ -1337,7 +1341,7 @@ async fn lost_or_stolen_from_a_read_missing_entries_rekeys_every_vault() {
     let moved = fleet.peers[0]
         .service
         .lost_or_stolen(LostOrStolen {
-            survivors: vec![fleet.devices[1].id().0],
+            survivors: vec![fleet.devices[1].fleet_id()],
             account: fleet.account.keys(),
             new_account: Arc::clone(&new_account),
             recovery: Some(common::by_code(fleet.account.recovery_secret())),
@@ -1353,7 +1357,7 @@ async fn lost_or_stolen_from_a_read_missing_entries_rekeys_every_vault() {
 /// Waits until `peer` has read a successor with device `removed` removed,
 /// so whether it follows is decided.
 async fn read_successor_removing(peer: &Peer, removed: &Device) {
-    let removed = removed.id().0;
+    let removed = removed.fleet_id();
     until("a read naming a successor", || {
         peer.service
             .account_status()
@@ -1481,7 +1485,7 @@ async fn lost_or_stolen_under_account_keys_already_replaced_is_refused() {
         let result = b
             .service
             .lost_or_stolen(LostOrStolen {
-                survivors: vec![fleet.devices[0].id().0],
+                survivors: vec![fleet.devices[0].fleet_id()],
                 account: fleet.account.keys(),
                 new_account: replaced(&fleet),
                 recovery: with_recovery.then(|| common::by_code(fleet.account.recovery_secret())),
@@ -1560,7 +1564,7 @@ async fn a_cut_short_removal_writing_off_other_vaults_is_another_move() {
     let result = a
         .service
         .remove_device(RemoveDevice {
-            removed: fleet.devices[2].id().0,
+            removed: fleet.devices[2].fleet_id(),
             account: fleet.account.keys(),
             rekeyed: Vec::new(),
             written_off: vec![written_off],
@@ -1761,7 +1765,7 @@ async fn lost_or_stolen_keeping_a_device_whose_enrolment_it_never_read_is_refuse
     let result = fleet.peers[0]
         .service
         .lost_or_stolen(LostOrStolen {
-            survivors: vec![unread.id().0],
+            survivors: vec![unread.fleet_id()],
             account: fleet.account.keys(),
             new_account,
             recovery: Some(common::by_code(fleet.account.recovery_secret())),
@@ -1845,7 +1849,7 @@ async fn a_follower_of_a_recovery_signed_replacement_isnt_held_by_a_device_enrol
                     && r.view
                         .devices
                         .iter()
-                        .any(|d| d.enrolment.device_id() == extra.id().0)
+                        .any(|d| d.enrolment.device_id() == extra.fleet_id())
             })
         },
     )

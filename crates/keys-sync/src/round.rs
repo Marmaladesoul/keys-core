@@ -495,7 +495,7 @@ fn listed_authors(roster: Option<&Roster>, own_author: AuthorId) -> Vec<AuthorId
 pub(crate) fn still_bound(roster: Option<&Roster>, author: AuthorId, device: DeviceId) -> bool {
     roster
         .and_then(|r| r.device_by_author(&author.0))
-        .is_some_and(|bound| DeviceId(bound.device_id()) == device)
+        .is_some_and(|bound| DeviceId::from(bound.device_id()) == device)
 }
 
 /// Runs one round.
@@ -751,7 +751,7 @@ async fn pull<T: Transport>(
             continue;
         }
         let device = match head_to_fetch(roster, &author.0, &head_entry.key, head_entry.size) {
-            Ok(device) => DeviceId(device),
+            Ok(device) => DeviceId::from(device),
             // A stranger's entry is never fetched, and isn't anyone's problem.
             Err(HeadIgnored::UnboundAuthor | HeadIgnored::NotAHead) => continue,
             Err(HeadIgnored::TooLarge) => {
@@ -759,7 +759,7 @@ async fn pull<T: Transport>(
                     report.refuse(
                         author,
                         head_entry.hash,
-                        DeviceId(bound.device_id()),
+                        DeviceId::from(bound.device_id()),
                         RefusalKind::TooLarge,
                     );
                 }

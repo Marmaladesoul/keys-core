@@ -17,14 +17,25 @@
 //!
 //! The byte form is `version ‖ kind ‖ signer ‖ sequence ‖ payload ‖
 //! signature`, the sequence big-endian and the payload whatever lies between.
-//! [`Statement::open`] parses and verifies in one step, so there is no way
-//! to hold a statement that hasn't been checked.
+//! The signer is named by its device id (its signing key's [`KeyId`]), not
+//! by its key, so a statement says nothing about who signed it until the
+//! reader has that key from the signer's enrolment. Reading is two steps:
+//! [`Statement::read`] parses, and gives an [`UncheckedStatement`] that
+//! shows only its kind and signer; [`UncheckedStatement::check`] takes the
+//! signer's key, refuses one whose id isn't the signer's, and verifies.
+//! Only then is there a [`Statement`] with a payload to act on. A reader
+//! without the signer's key yet has no answer either way: the statement is
+//! undecided ([`StatementError::UnknownSigner`]), never valid.
 
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId, KeyRole};
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 use keys_pairing::{DeviceStatement, DeviceSyncKeys};
 
-/// The version of the statement format. There is one.
-const STATEMENT_VERSION: u8 = 1;
+use crate::fleet::DeviceId;
+
+/// The version of the statement format. Version 1 named its signer by its
+/// key, in the same 32 bytes, and isn't read.
+const STATEMENT_VERSION: u8 = 2;
 /// Length of a document id.
 pub const DOC_ID_BYTES: usize = 32;
 /// Length of a sequence number on the wire.
@@ -32,7 +43,7 @@ const SEQUENCE_BYTES: usize = 8;
 /// Everything in a statement but its payload: version, kind, signer,
 /// sequence, signature.
 pub(crate) const STATEMENT_OVERHEAD_BYTES: usize =
-    2 + PUBLIC_KEY_BYTES + SEQUENCE_BYTES + SIGNATURE_BYTES;
+    2 + KEY_ID_BYTES + SEQUENCE_BYTES + SIGNATURE_BYTES;
 /// The longest payload any statement carries: the longest of each kind's
 /// ([`StatementKind::max_payload_bytes`]), computed, never chosen.
 /// Statements are records; anything bigger is content, which a statement
@@ -226,13 +237,19 @@ pub struct Placement<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum StatementError {
     /// Not a statement's byte form: too short or too long, another version,
-    /// a kind this build doesn't know, or a signer that isn't a usable key.
+    /// or a kind this build doesn't know.
     #[error("not a device statement")]
     Malformed,
     /// The signature isn't its signer's over this statement in this place:
-    /// forged, damaged, or moved from another document or entry key.
+    /// forged, damaged, or moved from another document or entry key; or the
+    /// key it was checked against isn't its signer's.
     #[error("the statement isn't signed by its device for this place")]
     NotSigned,
+    /// The reader doesn't have its signer's key yet: undecided, neither
+    /// valid nor refused for good. A reader takes enrolments first, so this
+    /// is a statement by a device whose enrolment it hasn't seen.
+    #[error("the statement's signer is unknown")]
+    UnknownSigner,
     /// The payload is longer than its kind allows, or the entry key than any
     /// statement allows; nothing is signed.
     #[error("the statement is too large")]
@@ -244,9 +261,85 @@ pub enum StatementError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
     kind: StatementKind,
-    signer: [u8; PUBLIC_KEY_BYTES],
+    signer: DeviceId,
     sequence: u64,
     payload: Vec<u8>,
+}
+
+/// A statement's byte form, parsed but not checked: its kind and the id of
+/// the device it says signed it, and nothing to act on until
+/// [`check`](Self::check) has the signer's key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncheckedStatement {
+    kind: StatementKind,
+    signer: DeviceId,
+    sequence: u64,
+    payload: Vec<u8>,
+    signature: [u8; SIGNATURE_BYTES],
+    doc_id: [u8; DOC_ID_BYTES],
+    entry_key: Vec<u8>,
+}
+
+impl UncheckedStatement {
+    #[must_use]
+    pub fn kind(&self) -> StatementKind {
+        self.kind
+    }
+
+    /// The device it says signed it.
+    #[must_use]
+    pub fn signer(&self) -> DeviceId {
+        self.signer
+    }
+
+    /// The payload as it claims to be, before anything is checked. Only for
+    /// finding keys a reader can check itself: an enrolment, which the
+    /// account signs and which counts whoever copied it, gives its
+    /// device's signing key, and a key is the right one for an id whatever
+    /// carried it, since the id is the key's hash.
+    pub(crate) fn claimed_payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// Checks the statement against `signing_key`, the signer's device
+    /// signing key from its enrolment. The key is taken as usable: it must
+    /// come from an enrolment, whose check refuses one that isn't, never
+    /// from the statement or anywhere else unvetted.
+    ///
+    /// # Errors
+    /// [`StatementError::NotSigned`] if `signing_key`'s id isn't the
+    /// signer's, or the signature isn't its over this statement in the
+    /// place it was read at.
+    pub fn check(self, signing_key: &[u8; PUBLIC_KEY_BYTES]) -> Result<Statement, StatementError> {
+        if KeyId::of_ed25519(KeyRole::Device, signing_key) != self.signer {
+            return Err(StatementError::NotSigned);
+        }
+        let place = Placement {
+            doc_id: &self.doc_id,
+            entry_key: &self.entry_key,
+        };
+        let verified = with_signed_fields(
+            self.kind,
+            &self.signer,
+            self.sequence,
+            place,
+            &self.payload,
+            |fields| {
+                self.kind
+                    .signed_as()
+                    .verify(signing_key, fields, &self.signature)
+            },
+        );
+        if !verified {
+            return Err(StatementError::NotSigned);
+        }
+        Ok(Statement {
+            kind: self.kind,
+            signer: self.signer,
+            sequence: self.sequence,
+            payload: self.payload,
+        })
+    }
 }
 
 impl Statement {
@@ -282,28 +375,26 @@ impl Statement {
     ) -> Vec<u8> {
         debug_assert!(payload.len() <= kind.max_payload_bytes());
         debug_assert!(place.entry_key.len() <= MAX_ENTRY_KEY_BYTES);
-        let signer = keys.signing_public_key();
+        let signer = keys.device_id();
         let signature = with_signed_fields(kind, &signer, sequence, place, payload, |fields| {
             keys.sign_statement(kind.signed_as(), fields)
         });
         let mut out = Vec::with_capacity(STATEMENT_OVERHEAD_BYTES + payload.len());
         out.push(STATEMENT_VERSION);
         out.push(kind.wire());
-        out.extend_from_slice(&signer);
+        out.extend_from_slice(signer.as_bytes());
         out.extend_from_slice(&sequence.to_be_bytes());
         out.extend_from_slice(payload);
         out.extend_from_slice(&signature);
         out
     }
 
-    /// Reads a statement's byte form found at `place` and checks its
-    /// signature.
+    /// Reads a statement's byte form found at `place`, checking nothing a
+    /// key is needed for.
     ///
     /// # Errors
-    /// [`StatementError::Malformed`] if it isn't a statement's byte form,
-    /// [`StatementError::NotSigned`] if its signature doesn't verify for
-    /// this place.
-    pub fn open(bytes: &[u8], place: Placement<'_>) -> Result<Self, StatementError> {
+    /// [`StatementError::Malformed`] if it isn't a statement's byte form.
+    pub fn read(bytes: &[u8], place: Placement<'_>) -> Result<UncheckedStatement, StatementError> {
         if bytes.len() > MAX_STATEMENT_BYTES || place.entry_key.len() > MAX_ENTRY_KEY_BYTES {
             return Err(StatementError::Malformed);
         }
@@ -315,7 +406,7 @@ impl Statement {
         }
         let kind = StatementKind::from_wire(kind).ok_or(StatementError::Malformed)?;
         let (&signer, rest) = rest
-            .split_first_chunk::<PUBLIC_KEY_BYTES>()
+            .split_first_chunk::<KEY_ID_BYTES>()
             .ok_or(StatementError::Malformed)?;
         let (&sequence, rest) = rest
             .split_first_chunk::<SEQUENCE_BYTES>()
@@ -324,22 +415,38 @@ impl Statement {
             .split_last_chunk::<SIGNATURE_BYTES>()
             .ok_or(StatementError::Malformed)?;
         // Before the signature is checked, which hashes the payload.
-        if payload.len() > kind.max_payload_bytes() || !ed25519_public_key_is_usable(&signer) {
+        if payload.len() > kind.max_payload_bytes() {
             return Err(StatementError::Malformed);
         }
-        let sequence = u64::from_be_bytes(sequence);
-        let verified = with_signed_fields(kind, &signer, sequence, place, payload, |fields| {
-            kind.signed_as().verify(&signer, fields, &signature)
-        });
-        if !verified {
-            return Err(StatementError::NotSigned);
-        }
-        Ok(Self {
+        Ok(UncheckedStatement {
             kind,
-            signer,
-            sequence,
+            signer: KeyId::from_bytes(signer),
+            sequence: u64::from_be_bytes(sequence),
             payload: payload.to_vec(),
+            signature,
+            doc_id: *place.doc_id,
+            entry_key: place.entry_key.to_vec(),
         })
+    }
+
+    /// Reads a statement's byte form found at `place` and checks it against
+    /// the key `signing_key_of` gives for its signer: the signer's device
+    /// signing key from its enrolment, or `None` if the reader has no
+    /// enrolment of it.
+    ///
+    /// # Errors
+    /// [`StatementError::Malformed`] if it isn't a statement's byte form,
+    /// [`StatementError::UnknownSigner`] if there is no key for its signer,
+    /// [`StatementError::NotSigned`] if its signature doesn't verify for
+    /// this place under that key.
+    pub fn open(
+        bytes: &[u8],
+        place: Placement<'_>,
+        signing_key_of: impl FnOnce(&DeviceId) -> Option<[u8; PUBLIC_KEY_BYTES]>,
+    ) -> Result<Self, StatementError> {
+        let unchecked = Self::read(bytes, place)?;
+        let key = signing_key_of(&unchecked.signer).ok_or(StatementError::UnknownSigner)?;
+        unchecked.check(&key)
     }
 
     #[must_use]
@@ -347,9 +454,9 @@ impl Statement {
         self.kind
     }
 
-    /// The device signing key that signed it: the device's id.
+    /// The device that signed it.
     #[must_use]
-    pub fn signer(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn signer(&self) -> DeviceId {
         self.signer
     }
 
@@ -384,7 +491,7 @@ pub fn next_sequence(previous: Option<u64>, now_micros: u64) -> Option<u64> {
 /// own.
 fn with_signed_fields<R>(
     kind: StatementKind,
-    signer: &[u8; PUBLIC_KEY_BYTES],
+    signer: &DeviceId,
     sequence: u64,
     place: Placement<'_>,
     payload: &[u8],
@@ -396,7 +503,7 @@ fn with_signed_fields<R>(
     f(&[
         &version,
         &kind,
-        signer,
+        signer.as_bytes(),
         &sequence,
         place.doc_id,
         place.entry_key,
@@ -437,6 +544,20 @@ mod tests {
         }
     }
 
+    /// Opens `bytes` at `place` with `key` as its signer's key.
+    fn open_with(
+        bytes: &[u8],
+        place: Placement<'_>,
+        key: [u8; PUBLIC_KEY_BYTES],
+    ) -> Result<Statement, StatementError> {
+        Statement::open(bytes, place, |_| Some(key))
+    }
+
+    /// Opens `bytes` at [`place`] with `device`'s key as its signer's.
+    fn open_as(bytes: &[u8], device: &DeviceKeys) -> Result<Statement, StatementError> {
+        open_with(bytes, place(), device.public_keys().signing)
+    }
+
     fn signed(sequence: u64, payload: &[u8]) -> (DeviceKeys, Vec<u8>) {
         let device = DeviceKeys::generate().expect("rng");
         let bytes = Statement::sign(
@@ -453,23 +574,23 @@ mod tests {
     #[test]
     fn a_statement_opens_where_it_was_signed() {
         let (device, bytes) = signed(7, b"payload");
-        let statement = Statement::open(&bytes, place()).expect("opens");
+        let statement = open_as(&bytes, &device).expect("opens");
         assert_eq!(statement.kind(), StatementKind::VaultHead);
-        assert_eq!(statement.signer(), device.public_keys().signing);
+        assert_eq!(statement.signer(), device.public_keys().device_id());
         assert_eq!(statement.sequence(), 7);
         assert_eq!(statement.payload(), b"payload");
     }
 
     #[test]
     fn an_empty_payload_is_a_statement_too() {
-        let (_, bytes) = signed(0, b"");
+        let (device, bytes) = signed(0, b"");
         assert_eq!(bytes.len(), STATEMENT_OVERHEAD_BYTES);
-        assert!(Statement::open(&bytes, place()).is_ok());
+        assert!(open_as(&bytes, &device).is_ok());
     }
 
     #[test]
     fn a_statement_moved_to_another_document_or_key_is_refused() {
-        let (_, bytes) = signed(7, b"payload");
+        let (device, bytes) = signed(7, b"payload");
         let other_doc = [0xd1; DOC_ID_BYTES];
         for moved in [
             Placement {
@@ -486,24 +607,24 @@ mod tests {
             },
         ] {
             assert_eq!(
-                Statement::open(&bytes, moved),
+                open_with(&bytes, moved, device.public_keys().signing),
                 Err(StatementError::NotSigned)
             );
         }
     }
 
     /// Every bit of the byte form is covered: flipping any one is refused,
-    /// as malformed (version, kind, a signer that is no longer a usable key)
-    /// or as not signed (everything else).
+    /// as malformed (version, kind) or as not signed (everything else, the
+    /// signer's id included: the key no longer has that id).
     #[test]
     fn every_altered_bit_is_refused() {
-        let (_, bytes) = signed(7, b"payload");
+        let (device, bytes) = signed(7, b"payload");
         for index in 0..bytes.len() {
             for bit in 0..8 {
                 let mut altered = bytes.clone();
                 altered[index] ^= 1 << bit;
                 assert!(
-                    Statement::open(&altered, place()).is_err(),
+                    open_as(&altered, &device).is_err(),
                     "bit {bit} of byte {index} went unnoticed"
                 );
             }
@@ -512,10 +633,10 @@ mod tests {
 
     #[test]
     fn truncated_extended_and_foreign_forms_are_refused() {
-        let (_, bytes) = signed(7, b"payload");
+        let (device, bytes) = signed(7, b"payload");
         for len in 0..STATEMENT_OVERHEAD_BYTES {
             assert_eq!(
-                Statement::open(&bytes[..len], place()),
+                open_as(&bytes[..len], &device),
                 Err(StatementError::Malformed),
                 "{len} bytes"
             );
@@ -523,28 +644,20 @@ mod tests {
         // Cut short past the overhead, the payload shrinks and the
         // signature is read from the wrong bytes.
         assert_eq!(
-            Statement::open(&bytes[..bytes.len() - 1], place()),
+            open_as(&bytes[..bytes.len() - 1], &device),
             Err(StatementError::NotSigned)
         );
         let mut longer = bytes.clone();
         longer.push(0);
-        assert_eq!(
-            Statement::open(&longer, place()),
-            Err(StatementError::NotSigned)
-        );
+        assert_eq!(open_as(&longer, &device), Err(StatementError::NotSigned));
 
+        // Version 1 named its signer by key; it isn't read.
         let mut version = bytes.clone();
-        version[0] = 2;
-        assert_eq!(
-            Statement::open(&version, place()),
-            Err(StatementError::Malformed)
-        );
+        version[0] = 1;
+        assert_eq!(open_as(&version, &device), Err(StatementError::Malformed));
         let mut kind = bytes;
         kind[1] = 0;
-        assert_eq!(
-            Statement::open(&kind, place()),
-            Err(StatementError::Malformed)
-        );
+        assert_eq!(open_as(&kind, &device), Err(StatementError::Malformed));
     }
 
     #[test]
@@ -573,46 +686,51 @@ mod tests {
 
         let mut over = longest;
         over.push(0);
+        assert_eq!(open_as(&over, &device), Err(StatementError::Malformed));
+        let (device, bytes) = signed(1, b"");
         assert_eq!(
-            Statement::open(&over, place()),
-            Err(StatementError::Malformed)
-        );
-        let (_, bytes) = signed(1, b"");
-        assert_eq!(
-            Statement::open(
+            open_with(
                 &bytes,
                 Placement {
                     doc_id: &DOC,
                     entry_key: &[0; MAX_ENTRY_KEY_BYTES + 1],
-                }
+                },
+                device.public_keys().signing,
             ),
             Err(StatementError::Malformed)
         );
     }
 
-    /// A signer that isn't a usable key is refused before any signature
-    /// check: the identity point, and a real key plus a point of order 8
-    /// (which its holder could sign for under a second byte string).
+    /// A statement names its signer by id, and is read before any key is
+    /// looked up: with no key for that id it is undecided, never valid.
     #[test]
-    fn a_signer_that_isnt_a_usable_key_is_refused() {
+    fn a_statement_whose_signer_has_no_key_is_undecided() {
         let (device, bytes) = signed(7, b"payload");
-        let signer = device.public_keys().signing;
-        let torsioned = (curve25519_dalek::edwards::CompressedEdwardsY(signer)
-            .decompress()
-            .expect("on the curve")
-            + curve25519_dalek::constants::EIGHT_TORSION[1])
-            .compress()
-            .to_bytes();
-        let mut identity = [0u8; PUBLIC_KEY_BYTES];
-        identity[0] = 1;
-        for bad in [identity, torsioned] {
-            let mut altered = bytes.clone();
-            altered[2..2 + PUBLIC_KEY_BYTES].copy_from_slice(&bad);
-            assert_eq!(
-                Statement::open(&altered, place()),
-                Err(StatementError::Malformed)
-            );
-        }
+        let unchecked = Statement::read(&bytes, place()).expect("reads");
+        assert_eq!(unchecked.kind(), StatementKind::VaultHead);
+        assert_eq!(unchecked.signer(), device.public_keys().device_id());
+        assert_eq!(
+            Statement::open(&bytes, place(), |_| None),
+            Err(StatementError::UnknownSigner)
+        );
+    }
+
+    /// Only the key whose id the statement names checks it: another
+    /// device's key is refused before its signature is tried.
+    #[test]
+    fn a_key_that_isnt_the_signers_is_refused() {
+        let (_, bytes) = signed(7, b"payload");
+        let other = DeviceKeys::generate().expect("rng");
+        assert_eq!(open_as(&bytes, &other), Err(StatementError::NotSigned));
+        let asked = std::cell::Cell::new(None);
+        let _ = Statement::open(&bytes, place(), |id| {
+            asked.set(Some(*id));
+            Some(other.public_keys().signing)
+        });
+        assert_eq!(
+            asked.get(),
+            Some(Statement::read(&bytes, place()).expect("reads").signer())
+        );
     }
 
     #[test]
@@ -627,9 +745,10 @@ mod tests {
         assert_eq!(next_sequence(Some(u64::MAX), 1_000), None);
     }
 
-    /// The device signing key from seed `[0x44; 32]`, document id `0xd0`s,
-    /// entry key `keys/v1/test`, sequence 7, payload `payload`. Computed
-    /// independently of this crate.
+    /// The device signing key from seed `[0x44; 32]` (named by its id, the
+    /// SHA-256 of its role label and the key, length-prefixed), document id
+    /// `0xd0`s, entry key `keys/v1/test`, sequence 7, payload `payload`.
+    /// Computed independently of this crate.
     #[test]
     fn statement_known_answer() {
         let bytes = Statement::sign(
@@ -641,15 +760,16 @@ mod tests {
         )
         .expect("signs");
         assert_eq!(bytes, unhex(KAT_STATEMENT));
-        assert!(Statement::open(&unhex(KAT_STATEMENT), place()).is_ok());
+        let key = kat_device_sync().signing_public_key();
+        assert!(open_with(&unhex(KAT_STATEMENT), place(), key).is_ok());
     }
 
     const KAT_STATEMENT: &str = concat!(
-        "0101",
-        "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+        "0201",
+        "111bfd3a60882a68b35d9c58db91bfb30528639ae2fb6e757d703a470c1cb8f3",
         "0000000000000007",
         "7061796c6f6164",
-        "9b8b9521c82c65250995f56e89ad788b50eb1ffff347832f2d839e0f39af9576",
-        "716beba692feabf4994d96a64ff4b2318afb255b1a26ec9c44039faba380bd09",
+        "7649aca2d44fbb4d4681530524b649a325fb91bf879b6cce01de79a9c17aec78",
+        "11db9d8d657dc9871f2428972c05dd196e8e322c0f6ba6422c8e781af0623601",
     );
 }

@@ -48,9 +48,10 @@ expect "bob: refused author=mallory reason=not-sealed"
 refute_re "device mallory|name=Mallory"
 expect "bob: roster alice,bob"
 
-# A thief under Alice's author, signing with a key that is no device's.
+# A thief under Alice's author, signing with a key that is no device's: no
+# enrolment gives its key, so its statement is undecided.
 fleet thief
-expect "bob: refused author=alice reason=unbound"
+expect "bob: refused author=alice reason=unknown-signer"
 refute_re "name=Thief"
 [ "$(grep -c "^bob: device alice name=Alice's Mac" <<<"$OUT")" = "2" ] \
     || { echo "FAIL: Bob didn't keep Alice's name through the thief's write:"; echo "$OUT"; exit 1; }

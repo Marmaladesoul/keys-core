@@ -2047,7 +2047,7 @@ async fn main() -> Result<()> {
         Command::DeviceId { dir } => {
             println!(
                 "{}",
-                pairing::hex(&account_pair::device_public_keys(dir)?.signing)
+                pairing::hex(&account_pair::device_keys(dir)?.device_id())
             );
             return Ok(());
         }

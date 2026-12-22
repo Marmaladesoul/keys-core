@@ -878,14 +878,14 @@ impl OpenedInvites {
 struct SentInvite {
     invite_id: Vec<u8>,
     /// What the link said, parsed by the invited side.
-    inviter_identity: Vec<u8>,
+    inviter_identity_id: Vec<u8>,
     target: PairingTarget,
 }
 
 /// `issuer` makes an invite for the account `account`; `reader` parses the
 /// link.
 fn send_invite(issuer: &Party, account: &PairingAccountKeys, reader: &str) -> Result<SentInvite> {
-    let identity = account.public_keys().identity;
+    let identity = account.identity_id();
     let handed_out = issuer.node.pairing_issue_invite(
         identity.clone(),
         INVITER_NAME.to_owned(),
@@ -902,13 +902,13 @@ fn send_invite(issuer: &Party, account: &PairingAccountKeys, reader: &str) -> Re
     };
     println!(
         "{reader}: parsed invite identity-matches={} endpoint-matches={} name={:?}",
-        yes(invite.inviter_identity == identity),
+        yes(invite.inviter_identity_id == identity),
         yes(invite.target.endpoint_id == issuer.id()),
         invite.inviter_name
     );
     Ok(SentInvite {
         invite_id: invite.invite_id,
-        inviter_identity: invite.inviter_identity,
+        inviter_identity_id: invite.inviter_identity_id,
         target: invite.target,
     })
 }
@@ -951,14 +951,14 @@ pub(crate) async fn verify_person(
     let display_sheet = PairingDisplaySheet::open(
         PairingCredentials::Person {
             account: Arc::clone(display_account),
-            expected_peer_identity: expected_identity,
+            expected_peer_identity_id: expected_identity,
         },
         display_party.id(),
     )?;
     let type_sheet = PairingTypeSheet::open(
         PairingCredentials::Person {
             account: Arc::clone(type_account),
-            expected_peer_identity: None,
+            expected_peer_identity_id: None,
         },
         type_party.id(),
         type_link.peer_endpoint_id(),
@@ -1023,7 +1023,7 @@ async fn person_flow(script: &NetScript) -> Result<()> {
         // Bob reads his code to "Alice"; Mallory types it, correctly, as
         // the only account she can sign for.
         let paired = verify_person(
-            (&bob, &bob_account, Some(forged.inviter_identity)),
+            (&bob, &bob_account, Some(forged.inviter_identity_id)),
             (&mallory, &mallory_account),
             0,
             None,
@@ -1110,7 +1110,7 @@ async fn person_flow(script: &NetScript) -> Result<()> {
     };
     let paired = if recorded == bob.id() {
         verify_person(
-            (&bob, &bob_account, Some(invite.inviter_identity.clone())),
+            (&bob, &bob_account, Some(invite.inviter_identity_id.clone())),
             (verifier, &alice),
             script.typos,
             script.payload.as_ref(),
@@ -1415,7 +1415,7 @@ pub fn parse_link(text: &str) {
         Ok(PairingParsedLink::Person { invite }) => {
             println!("link: person");
             print_target(&invite.target);
-            println!("identity: {}", hex(&invite.inviter_identity));
+            println!("identity: {}", hex(&invite.inviter_identity_id));
             println!("invite-id: {}", hex(&invite.invite_id));
             println!("expires-at: {}", invite.expires_at_unix);
             println!("name: {:?}", invite.inviter_name);
