@@ -38,13 +38,14 @@ use std::sync::OnceLock;
 use keys_account::fleet::{
     AccountAnchor, AccountReplacement, CarriedMembers, CodeAuthority, CopyState, DeviceInfo,
     DeviceName, EpochBinding, FleetEntry, FleetRead, FleetRecord, FleetSuccessor, Holding,
-    InviteKnock, IssuedInvite, LastCopy, PersonId, PersonName, PersonPin, PersonRetired,
-    PersonState, ReceivedInvite, ReplacementAuthority, ReplacementSigner, SealedAccountKeys,
-    Setting, SuccessorSecrets, SwitchIntent, Tombstone, VaultEpoch, VaultSecrets, read_fleet,
-    seal_record,
+    InviteKnock, IssuedInvite, LastCopy, LeftDocument, PersonId, PersonName, PersonPin,
+    PersonRetired, PersonState, ReceivedInvite, ReplacementAuthority, ReplacementSigner,
+    SealedAccountKeys, Setting, SuccessorSecrets, SwitchIntent, Tombstone, VaultEpoch,
+    VaultSecrets, read_fleet, seal_record,
 };
 use keys_account::statement::{FleetKind, Placement, Statement, StatementKind};
 use keys_account::{DeviceEnrolment, EnrolmentRequest};
+use keys_pairing::vault_seal::MoveKey;
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, Invite, PairingAddress};
 use libfuzzer_sys::fuzz_target;
 
@@ -71,6 +72,9 @@ const VAULT_EPOCH: u64 = 4;
 /// The key of the vault's keyfile, which its epoch commits to.
 const VAULT_KEYFILE_KEY: [u8; 32] = [0x42; 32];
 const VAULT_DOC: [u8; 32] = [0xd2; 32];
+/// The document the vault left at its last re-key, and its keyfile's key.
+const LEFT_VAULT_DOC: [u8; 32] = [0xd4; 32];
+const LEFT_KEYFILE_KEY: [u8; 32] = [0x43; 32];
 /// The fuzzer's choices that come before its bytes.
 const MODES: u8 = 5;
 /// The People: connected, awaiting verification, who invited the account,
@@ -171,7 +175,10 @@ fn fixture() -> &'static Fixture {
                 &VAULT_DOC,
                 VAULT_EPOCH,
                 &VAULT_KEYFILE_KEY,
-                None,
+                &[LeftDocument {
+                    doc_id: LEFT_VAULT_DOC,
+                    move_key: MoveKey::of(&LEFT_KEYFILE_KEY),
+                }],
             )),
             FleetRecord::PersonPin(
                 PersonPin::sign(
@@ -314,6 +321,7 @@ fn fixture() -> &'static Fixture {
             bob_enrolment,
             b"vaultdocumentticket",
             &VAULT_KEYFILE_KEY,
+            &[MoveKey::of(&LEFT_KEYFILE_KEY)],
         )
         .expect("seals");
         genuine.push(write(
