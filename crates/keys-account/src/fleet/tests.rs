@@ -1645,13 +1645,14 @@ fn what_a_read_keeps_reads_back_on_its_own() {
     };
     let mut entries = fleet.enrolled();
     entries.push(fleet.own(&carol, 1, &FleetRecord::Enrolment(squatter)));
-    // Carol wraps the only copy of the vault's epoch. Her enrolment clashes,
-    // so nothing kept would give her key: her copy doesn't count, rather
-    // than being kept and failing to open when the kept entries are read.
+    // Carol wraps the only copy of the vault's epoch. Her enrolment clashes
+    // with alice's and nothing pinned wins, so both count for nothing but are
+    // kept: her key is hers whatever her enrolment's standing, so her copy
+    // counts, and opens again when the kept entries are read.
     entries.push(fleet.own(&carol, 2, &fleet.epoch(1, VAULT_DOC)));
     let read = fleet.read(entries);
-    assert_eq!(read.view.vaults.len(), 0);
-    assert!(reasons(&read).contains(&FleetRefused::Statement(StatementError::UnknownSigner)));
+    assert_eq!(read.view.vaults.len(), 1);
+    assert!(!reasons(&read).contains(&FleetRefused::Statement(StatementError::UnknownSigner)));
     let again = fleet.read(read.kept.clone());
     assert!(
         again
@@ -1661,6 +1662,8 @@ fn what_a_read_keeps_reads_back_on_its_own() {
         "{:?}",
         again.refused
     );
+    assert_eq!(seen(&again), seen(&read));
+    assert_eq!(again.kept, read.kept);
 }
 
 /// A device on alice's endpoint, removed by a tombstone that a device on
