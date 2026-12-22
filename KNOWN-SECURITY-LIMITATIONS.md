@@ -13,8 +13,9 @@
 
 The crown jewels are **vault contents** — usernames, passwords, notes,
 attachments. These are protected by the KDBX (KeePass) encryption that
-`keepass-core` provides: the vault master key is held in the platform
-secret store and never touches the sync transport. Vault payloads travel
+`keepass-core` provides: what opens a vault is held in the platform
+secret store, and the keyfile crosses the sync transport only sealed to
+member devices (see the threat model in `SECURITY.md`). Vault payloads travel
 and rest **as KDBX ciphertext**, and the sync endpoint identity is a
 *random* ed25519 key, never derived from the master password, so the
 ciphertext has no key-recovery hole.
@@ -22,9 +23,12 @@ ciphertext has no key-recovery hole.
 The sync layer (`keys-iroh-sync`) carries those ciphertext payloads and
 the metadata needed to route them. The material *it* manages — endpoint
 identity, document write-capabilities, author signing keys — is what the
-limitations below concern. Compromising it lets an attacker **impersonate
-a device or forge writes to a synced document**; it does **not**, on its
-own, decrypt vault contents.
+limitations below concern. Compromising it lets an attacker **connect as a
+device at the transport level, and write entries under its document author**.
+Readers refuse those entries without the device's own signature, whose key
+isn't in the sync store, so what it buys is hiding or rolling back that
+device's entries (item 5), not forging them. It does **not**, on its own,
+decrypt vault contents.
 
 Both items below require an attacker who already has **read access to the
 application's on-device data directory** (item 1) or **live process
@@ -49,8 +53,9 @@ it exists only at runtime on a user's device, in the directory the
 application chooses.
 
 **What an attacker with read access to `doc_dir` gains:** the ability to
-**forge writes** to documents the device can write to, to **impersonate
-the device's author**, and the persisted peer list (routing metadata).
+**write entries under the device's author** in documents the device can
+write to (readers ignore them without the device's own signature, as
+below), and the persisted peer list (routing metadata).
 **What they do *not* gain:** vault plaintext — vault payloads are KDBX
 ciphertext in the blob store, and the KDBX master key is never in this
 store.
@@ -219,7 +224,7 @@ future uniffi version removes the `Drop`-versus-`Record` constraint.
 
 ## 6. Pairing against an attacker who can compute discrete logarithms while a code is on screen
 
-**What it is.** The pairing exchange (protocol version 2) is CPace over ristretto255 with an X-Wing key exchange (X25519 + ML-KEM-768) folded into it: the typing side sends a fresh X-Wing encapsulation key, the displaying side encapsulates to it, both carry the encapsulation key and ciphertext as CPace's associated data, and the shared secret is hashed with CPace's intermediate key before anything (the confirmation tags, the session keys) is derived. So a recording of a pairing stays sealed, the code included, even if discrete logarithms on the curve later become computable: opening it would also need ML-KEM to fall.
+**What it is.** The pairing exchange (protocol version 3) is CPace over ristretto255 with an X-Wing key exchange (X25519 + ML-KEM-768) folded into it: the typing side sends a fresh X-Wing encapsulation key, the displaying side encapsulates to it, both carry the encapsulation key and ciphertext as CPace's associated data, and the shared secret is hashed with CPace's intermediate key before anything (the confirmation tags, the session keys) is derived. So a recording of a pairing stays sealed, the code included, even if discrete logarithms on the curve later become computable: opening it would also need ML-KEM to fall.
 
 What the fold does not stop is an attacker who can compute discrete logarithms *during* a pairing, while the code is displayed. Posing as the displaying side, it encapsulates to the typing side's key itself, so it knows the X-Wing secret; the typing side's confirmation tag then lets it test each candidate code offline, at the cost of about one discrete logarithm per candidate (10^6 for a six-digit code). Once it has the code, it can complete a pairing with the real displaying side while that code is still live. This is argued on paper, not machine-checked: the ProVerif suite's `formal/pairing/broken-guess.pv` only checks that its classical break is wired in, because the model's discrete-log break is partial (it gives a share's scalar only for the generator the share was made with, so any share tests a guessed code), which would make that check fail whatever the protocol did (`formal/README.md` explains).
 
