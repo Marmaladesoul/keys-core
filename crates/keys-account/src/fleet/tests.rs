@@ -1675,9 +1675,9 @@ fn squatter_removed_by_a_stranger(fleet: &Fleet) -> Vec<FleetEntry> {
         )
         .expect("usable keys");
         Device {
+            keys,
             author,
             enrolment,
-            keys,
         }
     };
     let squatter = device(fleet.alice.enrolment.endpoint_id(), usable_ed25519());

@@ -961,8 +961,84 @@ pub fn read_fleet(
         *last = (*last).max(o.sequence);
     }
 
-    let mut opened = opened;
-    let (removed, clashing, roster_devices, enrolled, replacing, counting, removed_enrolments) = loop {
+    let Settled {
+        removed,
+        roster_devices,
+        enrolled,
+        replacing,
+        counting,
+        removed_enrolments,
+    } = settle(opened, &kept, doc_id, &mut refused);
+    let mut spent: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
+    for o in removed_enrolments {
+        if spent
+            .get(&o.entry.key)
+            .is_none_or(|kept| o.entry < kept.entry)
+        {
+            spent.insert(o.entry.key.clone(), o);
+        }
+    }
+
+    let moot = Moot::of(&counting, &removed, replacing.as_ref());
+    let spent_invites = moot.people.spent_invites(&counting);
+    let kept_opened: Vec<Opened> = kept_entries(counting)
+        .into_iter()
+        .filter(|o| !moot.makes_moot(&o.record))
+        .collect();
+    let mut account_records: Vec<FleetRecord> = kept_opened
+        .iter()
+        .chain(spent.values())
+        .filter(|o| o.record.is_the_accounts())
+        .map(|o| o.record.clone())
+        .collect();
+    account_records.sort_by_cached_key(FleetRecord::slot);
+    let view = view(
+        &kept_opened,
+        roster_devices,
+        removed,
+        spent_invites,
+        Successors {
+            doc_id: *doc_id,
+            own_check: fleet_key.successor_check(doc_id),
+            account_records,
+            replacing,
+            enrolled: enrolled.into_values().collect(),
+        },
+    );
+    let mut kept: Vec<FleetEntry> = kept_opened
+        .into_iter()
+        .chain(spent.into_values())
+        .map(|o| o.entry)
+        .collect();
+    kept.sort();
+    FleetRead {
+        view,
+        kept,
+        refused,
+        last_sequences,
+    }
+}
+
+/// What the opened entries settle to: the roster and the entries that count,
+/// once every enrolment, tombstone and replacement no counting key signed
+/// for has been refused (into `refused`) and the roster worked out again
+/// without it.
+struct Settled {
+    removed: BTreeSet<DeviceId>,
+    roster_devices: BTreeMap<DeviceId, DeviceEnrolment>,
+    enrolled: BTreeMap<DeviceId, DeviceEnrolment>,
+    replacing: Option<AccountReplacement>,
+    counting: Vec<Opened>,
+    removed_enrolments: Vec<Opened>,
+}
+
+fn settle(
+    mut opened: Vec<Opened>,
+    kept: &BTreeSet<FleetEntry>,
+    doc_id: &[u8; DOC_ID_BYTES],
+    refused: &mut Vec<Refusal>,
+) -> Settled {
+    loop {
         let removed: BTreeSet<DeviceId> = opened
             .iter()
             .filter_map(|o| match &o.record {
@@ -970,7 +1046,7 @@ pub fn read_fleet(
                 _ => None,
             })
             .collect();
-        let clashing = clashing_enrolments(&opened, &pinned(&opened, &kept), &removed);
+        let clashing = clashing_enrolments(&opened, &pinned(&opened, kept), &removed);
         // A removed device's enrolment counts for nothing, but is kept (one per
         // slot, the least entry) so its ids stay spent even once the document's
         // copy is gone: the removed device could delete that itself.
@@ -1038,15 +1114,14 @@ pub fn read_fleet(
             .collect();
         if unanchored.is_empty() {
             refused.extend(round_refused);
-            break (
+            return Settled {
                 removed,
-                clashing,
                 roster_devices,
                 enrolled,
                 replacing,
                 counting,
                 removed_enrolments,
-            );
+            };
         }
         for entry in &unanchored {
             refused.push(refusal(
@@ -1055,54 +1130,6 @@ pub fn read_fleet(
             ));
         }
         opened.retain(|o| !unanchored.contains(&o.entry));
-    };
-    let mut spent: BTreeMap<Vec<u8>, Opened> = BTreeMap::new();
-    for o in removed_enrolments {
-        if spent
-            .get(&o.entry.key)
-            .is_none_or(|kept| o.entry < kept.entry)
-        {
-            spent.insert(o.entry.key.clone(), o);
-        }
-    }
-
-    let moot = Moot::of(&counting, &removed, replacing.as_ref());
-    let spent_invites = moot.people.spent_invites(&counting);
-    let kept_opened: Vec<Opened> = kept_entries(counting)
-        .into_iter()
-        .filter(|o| !moot.makes_moot(&o.record))
-        .collect();
-    let mut account_records: Vec<FleetRecord> = kept_opened
-        .iter()
-        .chain(spent.values())
-        .filter(|o| o.record.is_the_accounts())
-        .map(|o| o.record.clone())
-        .collect();
-    account_records.sort_by_cached_key(FleetRecord::slot);
-    let view = view(
-        &kept_opened,
-        roster_devices,
-        removed,
-        spent_invites,
-        Successors {
-            doc_id: *doc_id,
-            own_check: fleet_key.successor_check(doc_id),
-            account_records,
-            replacing,
-            enrolled: enrolled.into_values().collect(),
-        },
-    );
-    let mut kept: Vec<FleetEntry> = kept_opened
-        .into_iter()
-        .chain(spent.into_values())
-        .map(|o| o.entry)
-        .collect();
-    kept.sort();
-    FleetRead {
-        view,
-        kept,
-        refused,
-        last_sequences,
     }
 }
 
