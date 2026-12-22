@@ -288,9 +288,7 @@ async fn n5_to_n8_a_wanted_vault_without_a_session_is_retried() {
             me.unlock(&v).await;
         }
         let node = me.node().expect("bound");
-        me.faults()
-            .open_failures
-            .store(usize::MAX, Ordering::SeqCst);
+        me.faults().fail_open.store(true, Ordering::SeqCst);
         net.lose(node);
         let list = vec![
             wanted(&v, Some(doc)),
@@ -312,7 +310,7 @@ async fn n5_to_n8_a_wanted_vault_without_a_session_is_retried() {
         })
         .await;
         identity.locked.store(identity_locked, Ordering::SeqCst);
-        me.faults().open_failures.store(0, Ordering::SeqCst);
+        me.faults().fail_open.store(false, Ordering::SeqCst);
         me.service.hint(SyncHint::NetworkChanged);
         me.running(&v).await;
         assert_eq!(me.status(&off).phase, Phase::Off);
