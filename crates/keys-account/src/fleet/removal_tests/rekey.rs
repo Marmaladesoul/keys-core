@@ -112,21 +112,29 @@ fn a_re_key_moves_the_vault_for_the_members_chosen_and_nobody_else() {
     let mut entries = w.before();
     let rekey = Rekey::from(1, &[&w.alice, &w.bob]);
     let planned = rekey.plan(&w, &w.alice, &entries).expect("plans");
-    // The epoch last, and this device's own seal just before it.
+    // The epoch last, and this device's own seal just before it. Both
+    // members had been switched off.
     let [
+        FleetRecord::SwitchIntent(_),
+        FleetRecord::SwitchIntent(_),
         FleetRecord::VaultSecrets(bobs),
         FleetRecord::VaultSecrets(own),
         FleetRecord::VaultEpoch(epoch),
     ] = planned.as_slice()
     else {
-        panic!("not two seals and an epoch: {planned:?}");
+        panic!("not two switches, two seals and an epoch: {planned:?}");
     };
     assert_eq!((bobs.member(), own.member()), (w.bob.id(), w.alice.id()));
     assert_eq!((epoch.epoch(), epoch.doc_id()), (2, doc_at(2)));
 
     // Until the epoch is in, nothing has moved.
     let mut cut_short = entries.clone();
-    cut_short.extend(planned[..2].iter().map(|record| w.old(&w.alice, record)));
+    let (_, before_the_epoch) = planned.split_last().expect("not empty");
+    cut_short.extend(
+        before_the_epoch
+            .iter()
+            .map(|record| w.old(&w.alice, record)),
+    );
     let (_, vault) = shared(&w, &cut_short);
     assert_eq!((vault.epoch, vault.doc_id), (1, SHARED_DOC));
     // Asking again then goes above what it had sealed.
@@ -168,37 +176,29 @@ fn a_re_key_moves_the_vault_for_the_members_chosen_and_nobody_else() {
 #[test]
 fn a_member_switched_off_for_the_vault_is_switched_on_by_its_re_key() {
     let w = World::new();
+    // Alice and Bob are switched off, and Carol on.
     let mut entries = w.before();
-    let off = FleetRecord::SwitchIntent(SwitchIntent {
-        vault_id: SHARED,
-        device_id: w.bob.id(),
-        on: false,
-    });
-    entries.push(w.old(&w.alice, &off));
-    assert!(!switched_on(&w.read_old(&entries).view, &w.bob.id()).contains(&SHARED));
-
-    // Left out, it stays off.
-    let without = Rekey::from(1, &[&w.alice, &w.carol])
-        .plan(&w, &w.alice, &entries)
-        .expect("plans");
-    assert!(
-        !without
+    let switched = |members: &[&Device]| -> Vec<(DeviceId, bool)> {
+        Rekey::from(1, members)
+            .plan(&w, &w.alice, &entries)
+            .expect("plans")
             .iter()
-            .any(|record| matches!(record, FleetRecord::SwitchIntent(_)))
-    );
+            .filter_map(|record| match record {
+                FleetRecord::SwitchIntent(intent) => Some((intent.device_id, intent.on)),
+                _ => None,
+            })
+            .collect()
+    };
+    let (alice, bob) = ((w.alice.id(), true), (w.bob.id(), true));
+    assert_eq!(switched(&[&w.alice, &w.carol]), [alice], "Bob stays off");
+    assert_eq!(switched(&[&w.alice, &w.bob, &w.carol]), [alice, bob]);
 
-    let rekey = Rekey::from(1, &[&w.alice, &w.bob, &w.carol]);
-    let planned = rekey.plan(&w, &w.alice, &entries).expect("plans");
-    let switched: Vec<_> = planned
-        .iter()
-        .filter_map(|record| match record {
-            FleetRecord::SwitchIntent(intent) => Some((intent.device_id, intent.on)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(switched, [(w.bob.id(), true)]);
-    entries.extend(planned.iter().map(|record| w.old(&w.alice, record)));
-    assert!(switched_on(&w.read_old(&entries).view, &w.bob.id()).contains(&SHARED));
+    let is_on = |entries: &[FleetEntry]| {
+        switched_on(&w.read_old(entries).view, &w.bob.id()).contains(&SHARED)
+    };
+    assert!(!is_on(&entries));
+    Rekey::from(1, &[&w.alice, &w.bob, &w.carol]).write(&w, &w.alice, &mut entries);
+    assert!(is_on(&entries));
 }
 
 /// A re-key cut short before its epoch took the place of this device's seals
