@@ -1563,7 +1563,9 @@ impl Engine {
     }
 
     /// HMAC-SHA-256 a plaintext under this vault's persistent
-    /// fingerprint key.
+    /// fingerprint key. `plaintext` is a password's bytes, which are UTF-8:
+    /// entry revisions use the same key over input opening with `0xFF`,
+    /// which UTF-8 never contains, so the two can't coincide.
     ///
     /// The returned 32 bytes are deterministic for a given (vault,
     /// plaintext) pair across reopens, but differ across vaults
