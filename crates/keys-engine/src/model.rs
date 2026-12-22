@@ -151,8 +151,8 @@ pub struct CustomFieldRef {
 /// older version that stored it in the clear. That goes by the versions there
 /// are now: delete the only one that protected a field and nothing does. It
 /// also withholds a
-/// login-code secret (`otp`, `TOTP`, `OTPAuth`, `TOTP Seed`), protected or
-/// not. Its `Debug` shows no values.
+/// login-code secret (`otp`, `TOTP`, `OTPAuth`, `TOTP Seed`, `KeePass` 2's
+/// `TimeOtp-Secret*` and `HmacOtp-Secret*`), protected or not. Its `Debug` shows no values.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HistoricCustomField {
     /// An unprotected field, with its value.
@@ -284,7 +284,8 @@ pub struct EntrySummary {
     pub icon: IconRef,
     /// `true` when the entry carries a TOTP secret — either via an
     /// `otpauth://` URL or a custom field named `otp` / `TOTP` /
-    /// `OTPAuth` / `TOTP Seed`. Precomputed at mutation time and
+    /// `OTPAuth` / `TOTP Seed`, or one of `KeePass` 2's
+    /// `TimeOtp-Secret*`. Precomputed at mutation time and
     /// stored in `entry.has_totp` (migration 0005) so the `AutoFill`
     /// OTP-picker hot path can filter without per-row field-name
     /// inspection. Engine-internal — does not round-trip to KDBX.

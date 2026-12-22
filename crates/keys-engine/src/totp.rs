@@ -23,21 +23,26 @@
 //!    precomputed `entry.has_totp` column, surfaced on both
 //!    [`crate::EntrySummary::has_totp`] and [`crate::EntryFull::has_totp`]
 //!    so clients read the flag rather than mirroring the rule. Migration
-//!    0005 bakes the same list into its backfill and must stay in
-//!    lock-step with it; see
-//!    `crates/keys-engine/src/migrations/0005_entry_has_totp.sql`.
+//!    0005's backfill has the names known when it shipped; the column of an
+//!    entry holding one added since is set by the next edit to its content, or
+//!    when a vault file or a merge next writes the entry here.
+//!    `is_login_code_secret` adds the HOTP names, for withholding
+//!    a secret this module doesn't make codes from.
 //!
 //! 2. **Code generation** (`generate_code`, `parse_uri`,
-//!    `parse_keepassxc`, `base32_decode`, …) implementing RFC 6238 on top
-//!    of RFC 4226, validated against the RFC 6238 Appendix B test vectors.
+//!    `parse_keepassxc`, `parse_keepass`, `base32_decode`, …) implementing
+//!    RFC 6238 on top of RFC 4226, validated against the RFC 6238 Appendix B
+//!    test vectors.
 //!
 //! Every TOTP parameter here can come from vault data — an `otpauth://`
-//! URI or a `TOTP Settings` field written by another client, an import or
+//! URI or a settings field written by another client, an import or
 //! a sync peer — so the code-length bound ([`DIGITS`]) is enforced at
-//! every entry point: both parsers, [`TotpParams::new`] and
+//! every entry point: every parser, [`TotpParams::new`] and
 //! [`generate_code`] itself, which a caller can reach with hand-built
 //! params.
 
+use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -45,18 +50,66 @@ use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 use zeroize::Zeroizing;
 
+use crate::util::codec::{b64_decode, hex_to_bytes};
+
 // ────────────────────────────────────────────────────────────────────────
 // Presence detection
 // ────────────────────────────────────────────────────────────────────────
 
 /// Case-sensitive set of custom-field names that indicate a TOTP
-/// secret. Duplicated verbatim in migration 0005's backfill.
+/// secret, beside `KeePass` 2's own ([`KEEPASS_TOTP_SECRET`]).
 const TOTP_FIELD_NAMES: &[&str] = &["otp", "TOTP", "OTPAuth", "TOTP Seed"];
+
+/// `KeePass` 2 keeps a secret in the field named by this prefix, or by it and
+/// the suffix naming its encoding ([`SecretEncoding::suffix`]).
+const KEEPASS_TOTP_SECRET: &str = "TimeOtp-Secret";
+/// [`KEEPASS_TOTP_SECRET`] for HOTP (RFC 4226), the counter-based codes.
+const KEEPASS_HOTP_SECRET: &str = "HmacOtp-Secret";
+
+/// How `KeePass` 2 writes a login-code secret as text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretEncoding {
+    Utf8,
+    Hex,
+    Base32,
+    Base64,
+}
+
+impl SecretEncoding {
+    /// Every encoding, in the order `KeePass` looks for them.
+    const IN_KEEPASS_ORDER: [Self; 4] = [Self::Utf8, Self::Hex, Self::Base32, Self::Base64];
+
+    /// What the name of a field written this way ends in.
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Utf8 => "",
+            Self::Hex => "-Hex",
+            Self::Base32 => "-Base32",
+            Self::Base64 => "-Base64",
+        }
+    }
+}
+
+/// `true` when `name` is `prefix` (case-sensitive) with one of `KeePass` 2's
+/// encoding suffixes.
+fn is_keepass_secret(prefix: &str, name: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        SecretEncoding::IN_KEEPASS_ORDER
+            .iter()
+            .any(|encoding| encoding.suffix() == suffix)
+    })
+}
 
 /// `true` when the named custom field (protected or not) holds a TOTP
 /// secret per the shared convention.
 pub(crate) fn is_totp_field(name: &str) -> bool {
-    TOTP_FIELD_NAMES.contains(&name)
+    TOTP_FIELD_NAMES.contains(&name) || is_keepass_secret(KEEPASS_TOTP_SECRET, name)
+}
+
+/// `true` when the named custom field holds a login-code secret of either
+/// kind: a TOTP one ([`is_totp_field`]) or a `KeePass` 2 HOTP one.
+pub(crate) fn is_login_code_secret(name: &str) -> bool {
+    is_totp_field(name) || is_keepass_secret(KEEPASS_HOTP_SECRET, name)
 }
 
 /// `true` when the entry's URL is itself an `otpauth://` URI.
@@ -116,7 +169,7 @@ fn code_modulus(digits: u32) -> Result<u64, TotpError> {
 /// [`generate_code`] re-checks whatever it's handed.
 #[derive(Debug, Clone)]
 pub struct TotpParams {
-    /// Raw secret bytes (base32-decoded).
+    /// Raw secret bytes, decoded.
     pub secret: Vec<u8>,
     pub algorithm: TotpAlgorithm,
     pub digits: u32,
@@ -337,6 +390,75 @@ pub fn parse_keepassxc(seed: &str, settings: Option<&str>) -> Option<TotpParams>
     Some(params)
 }
 
+// ────────────────────────────────────────────────────────────────────────
+// KeePass 2 `TimeOtp-*`
+// ────────────────────────────────────────────────────────────────────────
+
+/// Parse `KeePass` 2's own TOTP fields, given an entry's custom fields by
+/// name. It uses those whose names start with `TimeOtp-` and ignores the
+/// rest.
+///
+/// The secret is in one of four fields, named for how it is written:
+/// `TimeOtp-Secret` (the text itself), or that with `-Hex`, `-Base32` or
+/// `-Base64` after it. An entry should have one of them. Of several, the
+/// first in that order that isn't empty is the secret, as in `KeePass`.
+/// `TimeOtp-Length`, `TimeOtp-Period` and `TimeOtp-Algorithm` are the
+/// settings; an empty or missing one keeps its default (6 digits, 30 s,
+/// `HMAC-SHA-1`).
+///
+/// Returns `None` for a missing secret or one that doesn't decode, a length
+/// that isn't a number in [`DIGITS`], a period that isn't a positive number,
+/// or an algorithm other than `HMAC-SHA-1`, `HMAC-SHA-256` and
+/// `HMAC-SHA-512`. `KeePass` goes on with its default for a length or period
+/// it can't read; this refuses it, as it does an algorithm, rather than show
+/// a code the entry's settings don't describe.
+#[must_use]
+pub fn parse_keepass<S: std::hash::BuildHasher>(
+    fields: &HashMap<String, String, S>,
+) -> Option<TotpParams> {
+    let set = |name: &str| {
+        fields
+            .get(name)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    };
+    let (encoding, secret) = SecretEncoding::IN_KEEPASS_ORDER
+        .into_iter()
+        .find_map(|encoding| {
+            let name = format!("{KEEPASS_TOTP_SECRET}{}", encoding.suffix());
+            set(&name).map(|secret| (encoding, secret))
+        })?;
+    let secret = match encoding {
+        SecretEncoding::Utf8 => secret.as_bytes().to_vec(),
+        SecretEncoding::Hex => hex_to_bytes(secret.trim())?,
+        SecretEncoding::Base32 => base32_decode(secret.trim())?,
+        // Wrapped text decodes, as in `KeePass`.
+        SecretEncoding::Base64 => {
+            let unwrapped: String = secret.split_ascii_whitespace().collect();
+            b64_decode(&unwrapped).ok()?
+        }
+    };
+    if secret.is_empty() {
+        return None;
+    }
+    let mut params = TotpParams {
+        secret,
+        ..TotpParams::default()
+    };
+    parse_digits_into(&mut params, set("TimeOtp-Length").unwrap_or_default())?;
+    match set("TimeOtp-Period").unwrap_or_default().trim() {
+        "" => {}
+        period => params.period = period.parse::<NonZeroU32>().ok()?.get(),
+    }
+    params.algorithm = match set("TimeOtp-Algorithm").unwrap_or_default().trim() {
+        "" | "HMAC-SHA-1" => TotpAlgorithm::Sha1,
+        "HMAC-SHA-256" => TotpAlgorithm::Sha256,
+        "HMAC-SHA-512" => TotpAlgorithm::Sha512,
+        _ => return None,
+    };
+    Some(params)
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -407,8 +529,32 @@ mod tests {
 
     #[test]
     fn recognised_field_names() {
-        for name in ["otp", "TOTP", "OTPAuth", "TOTP Seed"] {
+        for name in [
+            "otp",
+            "TOTP",
+            "OTPAuth",
+            "TOTP Seed",
+            "TimeOtp-Secret",
+            "TimeOtp-Secret-Hex",
+            "TimeOtp-Secret-Base32",
+            "TimeOtp-Secret-Base64",
+        ] {
             assert!(is_totp_field(name), "{name} should be recognised");
+            assert!(is_login_code_secret(name), "{name} should be withheld");
+        }
+    }
+
+    /// An HOTP secret is a login-code secret, but no TOTP code comes of it.
+    #[test]
+    fn hotp_secrets_are_withheld_but_are_not_totp() {
+        for name in [
+            "HmacOtp-Secret",
+            "HmacOtp-Secret-Hex",
+            "HmacOtp-Secret-Base32",
+            "HmacOtp-Secret-Base64",
+        ] {
+            assert!(is_login_code_secret(name), "{name} should be withheld");
+            assert!(!is_totp_field(name), "{name} is not TOTP");
         }
     }
 
@@ -416,8 +562,22 @@ mod tests {
     fn unrecognised_field_names() {
         // Case matters — Swift uses a literal Set<String>, not
         // case-insensitive comparison. Match that.
-        for name in ["", "Password", "TOTP_Seed", "otpauth", "OTP", "totp"] {
-            assert!(!is_totp_field(name), "{name} should not be recognised");
+        for name in [
+            "",
+            "Password",
+            "TOTP_Seed",
+            "otpauth",
+            "OTP",
+            "totp",
+            "TimeOtp-Period",
+            "TimeOtp-Secret-",
+            "TimeOtp-Secret-hex",
+            "HmacOtp-Counter",
+        ] {
+            assert!(
+                !is_login_code_secret(name),
+                "{name} should not be recognised"
+            );
         }
     }
 
@@ -813,6 +973,124 @@ mod tests {
         // An empty period part keeps the default; the digits part still counts.
         let p = parse_keepassxc("MZXW6", Some(";8")).unwrap();
         assert_eq!((p.period, p.digits), (30, 8));
+    }
+
+    /// RFC 6238's SHA-1 secret as `KeePass` 2 writes it in each field. The
+    /// secret scan is told to pass it, as it is the RFC's published one.
+    const KEEPASS_SECRETS: [(&str, &str); 4] = [
+        ("TimeOtp-Secret", "12345678901234567890"),
+        (
+            "TimeOtp-Secret-Hex",
+            "3132333435363738393031323334353637383930",
+        ),
+        ("TimeOtp-Secret-Base32", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"), // gitleaks:allow
+        ("TimeOtp-Secret-Base64", "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA="),     // gitleaks:allow
+    ];
+
+    fn keepass_fields(fields: &[(&str, &str)]) -> HashMap<String, String> {
+        fields
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn keepass_reads_every_encoding_of_the_secret() {
+        for (field, secret) in KEEPASS_SECRETS {
+            let fields = keepass_fields(&[(field, secret), ("TimeOtp-Length", "8")]);
+            let p = parse_keepass(&fields).expect(field);
+            assert_eq!(p.secret, sha1_secret(), "{field}");
+            assert_eq!(generate_code(&p, 59).expect("code"), "94287082", "{field}");
+        }
+    }
+
+    /// `KeePass` takes the first in its own order that isn't empty, and gives
+    /// no code when that one doesn't decode.
+    #[test]
+    fn keepass_picks_one_of_several_secrets() {
+        let secret =
+            |fields: &[(&str, &str)]| parse_keepass(&keepass_fields(fields)).map(|p| p.secret);
+        let (base32, base64) = (
+            ("TimeOtp-Secret-Base32", "MZXW6"),
+            ("TimeOtp-Secret-Base64", "YmFy"),
+        );
+        assert_eq!(secret(&[base64, base32]).as_deref(), Some(&b"foo"[..]));
+        let hex = ("TimeOtp-Secret-Hex", "7a");
+        assert_eq!(secret(&[base32, hex]).as_deref(), Some(&b"z"[..]));
+        let text = ("TimeOtp-Secret", "text");
+        assert_eq!(secret(&[hex, text]).as_deref(), Some(&b"text"[..]));
+        let empty = ("TimeOtp-Secret", "");
+        assert_eq!(secret(&[empty, base32]).as_deref(), Some(&b"foo"[..]));
+        assert_eq!(secret(&[("TimeOtp-Secret-Hex", "zz"), base32]), None);
+    }
+
+    #[test]
+    fn keepass_reads_wrapped_base64() {
+        let fields = keepass_fields(&[("TimeOtp-Secret-Base64", " Zm9v\r\nYmFy ")]);
+        assert_eq!(parse_keepass(&fields).expect("params").secret, b"foobar");
+    }
+
+    #[test]
+    fn keepass_settings() {
+        let with = |settings: &[(&str, &str)]| {
+            let mut fields = keepass_fields(settings);
+            fields.insert("TimeOtp-Secret".into(), "s".into());
+            parse_keepass(&fields).map(|p| (p.digits, p.period, p.algorithm))
+        };
+        assert_eq!(with(&[]), Some((6, 30, TotpAlgorithm::Sha1)));
+        for unset in ["", " "] {
+            assert_eq!(
+                with(&[
+                    ("TimeOtp-Length", unset),
+                    ("TimeOtp-Period", unset),
+                    ("TimeOtp-Algorithm", unset),
+                ]),
+                Some((6, 30, TotpAlgorithm::Sha1)),
+                "{unset:?}"
+            );
+        }
+        assert_eq!(
+            with(&[
+                ("TimeOtp-Length", "8"),
+                ("TimeOtp-Period", "60"),
+                ("TimeOtp-Algorithm", "HMAC-SHA-256"),
+            ]),
+            Some((8, 60, TotpAlgorithm::Sha256))
+        );
+        assert_eq!(
+            with(&[("TimeOtp-Algorithm", "HMAC-SHA-512")]),
+            Some((6, 30, TotpAlgorithm::Sha512))
+        );
+        // A setting this module can't follow refuses the whole configuration.
+        for (field, value) in [
+            ("TimeOtp-Length", "5"),
+            ("TimeOtp-Length", "11"),
+            ("TimeOtp-Length", "eight"),
+            ("TimeOtp-Period", "0"),
+            ("TimeOtp-Period", "-30"),
+            ("TimeOtp-Period", "half"),
+            ("TimeOtp-Algorithm", "SHA256"),
+            ("TimeOtp-Algorithm", "HMAC-MD5"),
+        ] {
+            assert_eq!(with(&[(field, value)]), None, "{field} {value}");
+        }
+    }
+
+    #[test]
+    fn keepass_refuses_a_bad_secret_and_other_fields() {
+        for (field, secret) in [
+            ("TimeOtp-Secret", ""),
+            ("TimeOtp-Secret-Hex", "313"),
+            ("TimeOtp-Secret-Base32", "not base32!"),
+            ("TimeOtp-Secret-Base64", "*"),
+            ("HmacOtp-Secret", "12345678901234567890"),
+            ("TOTP Seed", "GEZDGNBVGY3TQOJQ"),
+        ] {
+            assert!(
+                parse_keepass(&keepass_fields(&[(field, secret)])).is_none(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

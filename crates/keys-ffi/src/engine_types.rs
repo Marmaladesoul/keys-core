@@ -377,7 +377,10 @@ pub struct EngineEntrySummary {
     pub icon: IconRef,
     /// `true` when the entry carries a TOTP secret — either via an
     /// `otpauth://` URL or a custom field named `otp` / `TOTP` /
-    /// `OTPAuth` / `TOTP Seed`. Precomputed on the engine side; the
+    /// `OTPAuth` / `TOTP Seed`, or one of `KeePass` 2's
+    /// `TimeOtp-Secret*` (for those, an entry stored before the engine knew
+    /// the names reads `false` until its content is next edited, or a file
+    /// or a merge next writes it). Precomputed on the engine side; the
     /// AutoFill OTP-picker mode filters on this without per-row
     /// field-name inspection.
     pub has_totp: bool,
@@ -615,8 +618,8 @@ impl From<eng::GroupNode> for GroupNode {
 /// A custom field of an old version.
 ///
 /// A value is withheld if the live entry or any version protects the field,
-/// or if it is a login-code secret (`otp`, `TOTP`, `OTPAuth`, `TOTP Seed`),
-/// protected or not.
+/// or if it is a login-code secret (`otp`, `TOTP`, `OTPAuth`, `TOTP Seed`,
+/// `KeePass` 2's `TimeOtp-Secret*` and `HmacOtp-Secret*`), protected or not.
 #[derive(uniffi::Enum, Clone)]
 pub enum HistoricCustomField {
     /// An unprotected field, with its value.
