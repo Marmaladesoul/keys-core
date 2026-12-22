@@ -26,8 +26,9 @@ ALTER TABLE entry ADD COLUMN has_totp INTEGER NOT NULL DEFAULT 0;
 -- Backfill: mark every existing entry whose URL or custom-field set
 -- already implies a TOTP secret. Idempotent re-runs are not a concern
 -- (migrations table gates re-execution), but the UPDATEs themselves
--- are: rerunning would write the same 1s back. Field-name match list
--- below MUST stay in lock-step with `is_totp_field` Rust-side.
+-- are: rerunning would write the same 1s back. The names below are the
+-- ones `is_totp_field` knew when this shipped. It has gained more since:
+-- `crate::totp` says when an existing row catches up with those.
 
 UPDATE entry SET has_totp = 1 WHERE url LIKE 'otpauth://%';
 

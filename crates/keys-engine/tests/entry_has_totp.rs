@@ -12,8 +12,11 @@
 //!   * The full-row read (`Engine::entry`) carries the same flag and
 //!     tracks it across mutations, so a client holding an `EntryFull`
 //!     never has to re-derive it from `url` + `custom_fields`
+//!   * `KeePass` 2's field names, on an entry edited in place
+//!   * Any edit putting right a flag stored before a name was recognised
 //!   * Migration backfill against a pre-migration DB
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use keepass_core::CompositeKey;
@@ -221,6 +224,79 @@ fn url_set_to_otpauth_via_update_flips_flag_on() {
         )
         .expect("update");
     assert!(!summary_has_totp(&engine, uuid));
+}
+
+#[test]
+fn keepass_totp_fields_set_and_clear_the_flag_and_hotp_ones_do_not() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    let uuid = engine.create_entry(root, new_entry("K")).expect("create");
+    for suffix in ["", "-Hex", "-Base32", "-Base64"] {
+        let name = format!("TimeOtp-Secret{suffix}");
+        engine
+            .set_protected_field(uuid, &name, SecretString::from("s"))
+            .expect("set TOTP secret");
+        assert!(summary_has_totp(&engine, uuid), "{name} set");
+        engine.remove_custom_field(uuid, &name).expect("remove");
+        assert!(!summary_has_totp(&engine, uuid), "{name} removed");
+        engine
+            .set_non_protected_custom_field(uuid, &format!("HmacOtp-Secret{suffix}"), "s")
+            .expect("set HOTP secret");
+        assert!(!summary_has_totp(&engine, uuid), "HmacOtp-Secret{suffix}");
+    }
+}
+
+/// A row written before a field name was recognised holds the older answer.
+/// Any edit puts it right, not only one of the secret field or the URL.
+#[test]
+fn an_edit_of_anything_corrects_an_old_flag() {
+    let (mut engine, root, dir) = engine_with_empty_vault();
+    let uuid = engine.create_entry(root, new_entry("K")).expect("create");
+    engine
+        .set_protected_field(uuid, "TimeOtp-Secret", SecretString::from("s"))
+        .expect("set secret");
+    engine.close().expect("close");
+
+    let path = dir.path().join("keys.db");
+    let reopen = || Engine::open(&path, &FixedKey(DB_KEY_BYTES), protector(), None).expect("open");
+    let forget_flag = || {
+        let conn = rusqlite::Connection::open(&path).expect("open raw");
+        let mut hex = String::new();
+        for b in DB_KEY_BYTES {
+            write!(&mut hex, "{b:02x}").expect("hex");
+        }
+        conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+            .expect("key");
+        assert_eq!(
+            conn.execute("UPDATE entry SET has_totp = 0", [])
+                .expect("update"),
+            1
+        );
+    };
+
+    forget_flag();
+    let mut engine = reopen();
+    assert!(!summary_has_totp(&engine, uuid), "the old flag is in place");
+    engine
+        .update_entry(
+            uuid,
+            EntryUpdate {
+                title: Some("Renamed".into()),
+                ..EntryUpdate::default()
+            },
+        )
+        .expect("rename");
+    assert!(summary_has_totp(&engine, uuid), "after a rename");
+    engine.close().expect("close");
+
+    forget_flag();
+    let mut engine = reopen();
+    engine
+        .set_non_protected_custom_field(uuid, "TimeOtp-Period", "60")
+        .expect("set period");
+    assert!(
+        summary_has_totp(&engine, uuid),
+        "after another field's edit"
+    );
 }
 
 #[test]
