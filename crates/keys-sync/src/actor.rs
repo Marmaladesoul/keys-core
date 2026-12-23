@@ -30,7 +30,8 @@ use keys_account::fleet::{
     VaultId as FleetVaultId, moved_off,
 };
 use keys_account::friendship::FriendshipPlace;
-use keys_account::{OtherAccounts, Roster, VaultReaders};
+use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders};
+use keys_pairing::hybrid::KeyId;
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
@@ -42,7 +43,7 @@ use crate::activity::{ActivityKind, SyncActivity};
 use crate::board::Board;
 use crate::budget::backoff;
 use crate::config::SyncConfig;
-use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
+use crate::engine::{IngestOutcome, KdfCostId, PersistenceTap, VaultEngine, Vouched};
 use crate::first_copy::{self, CopyOpener, FirstCopy, FirstCopyRefused};
 use crate::fleet::{
     self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, DocAnswers, FetchedCache,
@@ -58,12 +59,13 @@ use crate::redact;
 use crate::rekey::RekeyVault;
 use crate::round::{
     self, AdoptionSave, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey,
-    RoundInput, RoundMemo, RoundReport,
+    RoundInput, RoundMemo, RoundReport, Source, account_id,
 };
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
-    self, FleetRecord, Loaded, MAX_ACCEPTED, MAX_ACCEPTED_FROM_OTHERS, MAX_ACCEPTED_OWN, MAX_PEERS,
-    MAX_TOMBSTONES, MAX_VAULTS, PersistedState, Proof, Tombstone, VaultRecord,
+    self, FleetRecord, Loaded, MAX_ACCEPTED, MAX_ACCEPTED_FROM_OTHERS, MAX_ACCEPTED_OWN,
+    MAX_DECLINED_ACCOUNTS, MAX_DECLINED_PER_ACCOUNT, MAX_PEERS, MAX_TOMBSTONES, MAX_VAULTS,
+    PersistedState, Proof, Tombstone, VaultRecord,
 };
 use crate::status::{
     MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerPresence, Phase,
@@ -4613,14 +4615,17 @@ impl<B: TransportBinder> Actor<B> {
             for device in &report.undeclined {
                 changed |= record.declined.remove(device).is_some();
             }
-            for (device, cost) in &report.declined {
-                if !make_room(&mut record.declined, device, readers.as_ref()) {
-                    // The decline lasts only this run.
-                    continue;
-                }
-                if record.declined.insert(*device, *cost) != Some(*cost) {
-                    changed = true;
-                }
+            for (source, cost) in &report.declined {
+                changed |= match source {
+                    // With no room, the decline lasts only this run.
+                    Source::Device(device) => {
+                        make_room(&mut record.declined, device, readers.as_ref())
+                            && record.declined.insert(*device, *cost) != Some(*cost)
+                    }
+                    Source::Account(account) => {
+                        keep_declined(&mut record.declined_from, account, *cost, readers.as_ref())
+                    }
+                };
             }
             if report.proved && record.proof != Proof::Proved {
                 record.proof = Proof::Proved;
@@ -5074,6 +5079,35 @@ fn make_room<V>(
     has_place(record)
 }
 
+/// Records in `declined` that the user declined `cost` from `account`,
+/// returning whether that is new. Accounts no longer on the vault's list go
+/// only when their places are needed: one that comes back is still declined
+/// what it was.
+fn keep_declined(
+    declined: &mut BTreeMap<KeyId, BTreeSet<KdfCostId>>,
+    account: &AccountIdentity,
+    cost: KdfCostId,
+    readers: Option<&VaultReaders>,
+) -> bool {
+    let id = account_id(account);
+    let full = |declined: &BTreeMap<_, _>| {
+        !declined.contains_key(&id) && declined.len() >= MAX_DECLINED_ACCOUNTS
+    };
+    if full(declined)
+        && let Some(readers) = readers
+    {
+        let listed: BTreeSet<KeyId> = (readers.others().iter())
+            .map(|(account, _)| account_id(account))
+            .collect();
+        declined.retain(|id, _| listed.contains(id));
+    }
+    if full(declined) {
+        return false;
+    }
+    let costs = declined.entry(id).or_default();
+    costs.len() < MAX_DECLINED_PER_ACCOUNT && costs.insert(cost)
+}
+
 #[cfg(test)]
 mod tests {
     use keys_account::enrolment::ENROLMENT_BYTES;
@@ -5132,6 +5166,30 @@ mod tests {
         // One more of theirs drops the ones no longer listed, and only then.
         assert!(make_room(&mut record, &listed[1], readers));
         assert_eq!(record.keys().collect::<Vec<_>>(), [&listed[0]]);
+    }
+
+    #[test]
+    fn declines_of_accounts_off_the_list_go_only_when_places_are_needed() {
+        let (_, own, _) = listing(1);
+        let (listed, theirs, _) = listing(1);
+        let mut others = OtherAccounts::default();
+        others.insert(listed, theirs).expect("few enough");
+        let readers = VaultReaders::new(Arc::new(own), Arc::new(others));
+        let readers = Some(&readers);
+        let cost = |c| KdfCostId([c; 32]);
+        let mut declined = BTreeMap::new();
+        assert!(keep_declined(&mut declined, &listed, cost(1), readers));
+        assert!(!keep_declined(&mut declined, &listed, cost(1), readers));
+        for _ in 1..MAX_DECLINED_ACCOUNTS {
+            let (gone, _, _) = listing(0);
+            assert!(keep_declined(&mut declined, &gone, cost(1), readers));
+        }
+        assert_eq!(declined.len(), MAX_DECLINED_ACCOUNTS);
+
+        let (another, _, _) = listing(0);
+        assert!(keep_declined(&mut declined, &another, cost(2), readers));
+        let kept: BTreeSet<_> = [account_id(&listed), account_id(&another)].into();
+        assert_eq!(declined.keys().copied().collect::<BTreeSet<_>>(), kept);
     }
 
     #[test]
