@@ -360,7 +360,10 @@ struct NetState {
     held: BTreeSet<(NodeId, ContentHash)>,
     /// Authors whose entries' content a fetch waits on forever.
     stalled: BTreeSet<AuthorId>,
-    /// How long fetching each entry by these takes.
+    /// The author of each entry a fetch waited on so.
+    stalls: Vec<AuthorId>,
+    /// Authors whose entries' content takes this long to fetch, until the
+    /// store that fetches it holds it.
     slow: BTreeMap<AuthorId, Duration>,
     /// The authors a node was asked to replace, in order.
     replaced_authors: Vec<AuthorId>,
@@ -458,7 +461,14 @@ impl FakeNet {
         lock(&self.0).stalled.insert(author);
     }
 
-    /// Every entry by `author` takes `each` to arrive elsewhere.
+    /// How many fetches of what `author` wrote have waited forever.
+    pub fn stalls_by(&self, author: AuthorId) -> usize {
+        let net = lock(&self.0);
+        net.stalls.iter().filter(|a| **a == author).count()
+    }
+
+    /// Everything `author` writes takes `each` to arrive elsewhere, the first
+    /// time a node fetches it.
     pub fn slow_fetches_by(&self, author: AuthorId, each: Duration) {
         lock(&self.0).slow.insert(author, each);
     }
@@ -968,6 +978,9 @@ impl Transport for FakeTransport {
         // on nobody.
         let stalled =
             entry.author != self.author && lock(&self.net.0).stalled.contains(&entry.author);
+        if stalled {
+            lock(&self.net.0).stalls.push(entry.author);
+        }
         if stalled || lock(&self.net.0).hung.contains(&hash) {
             std::future::pending::<()>().await;
         }
@@ -991,8 +1004,12 @@ impl Transport for FakeTransport {
                 .filter(|_| named && !net.withheld.contains(&hash))
                 .cloned()
         };
-        let slow = lock(&self.net.0).slow.get(&entry.author).copied();
-        if let Some(each) = slow.filter(|_| entry.author != self.author) {
+        let slow = {
+            let net = lock(&self.net.0);
+            let here = entry.author == self.author || net.held.contains(&(self.endpoint, hash));
+            net.slow.get(&entry.author).copied().filter(|_| !here)
+        };
+        if let Some(each) = slow {
             tokio::time::sleep(each).await;
         }
         let mut blob = blob.ok_or(TransportError::ContentUnavailable)?;

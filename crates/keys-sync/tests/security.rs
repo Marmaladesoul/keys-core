@@ -608,6 +608,8 @@ async fn a_panic_in_the_loop_restarts_it() {
 /// vault unlocked, with one other device in the account.
 struct Two {
     net: FakeNet,
+    #[cfg(feature = "testing")]
+    account: Account,
     other: Arc<Device>,
     me: Peer,
     v: VaultId,
@@ -629,6 +631,8 @@ async fn two_tuned(tunables: Tunables) -> Two {
     me.offers(doc, b"one").await;
     Two {
         net,
+        #[cfg(feature = "testing")]
+        account,
         other,
         me,
         v,
@@ -1550,6 +1554,160 @@ async fn an_unserved_device_does_not_hold_up_its_accounts_others_for_good() {
     t.net.withhold(b"back's", false);
     until("the one that is back to merge", || {
         t.engine.ingest_count() == 1
+    })
+    .await;
+}
+
+/// Tunables under which another account's turn that waits out a fetch earns a
+/// rest of a second or so, and nothing is read again on the clock alone.
+#[cfg(feature = "testing")]
+fn short_rests() -> Tunables {
+    Tunables {
+        transport_call_timeout: Duration::from_millis(300),
+        others_turn_free: Duration::from_millis(200),
+        safety_tick: common::WAIT_LIMIT * 2,
+        ..common::tunables()
+    }
+}
+
+/// An account whose device kept a fetch waiting rests, and is read again when
+/// the rest ends with nothing else to prompt it. The device isn't asked again
+/// for longer, so the account's others are read meanwhile, and it is asked
+/// again in the end.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accounts_rest_ends_by_itself_and_its_hanging_device_waits_longer() {
+    let t = two_tuned(short_rests()).await;
+    t.engine.script(|_| Ok(IngestOutcome::NoChange));
+    let them = Account::new();
+    let (hanging, sound) = (them.device(), them.device());
+    t.net.stall_fetches_by(hanging.author);
+    t.net.publish_as(&hanging, t.doc, 1, b"never served");
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([them.listing(&[&hanging, &sound])]),
+    );
+    let unserved = SyncProblem::MergeFailed {
+        owner: hanging.id(),
+        reason: MergeFailure::NotServed,
+    };
+    until("the hanging device to be given up on", || {
+        has(&t.me.status(&t.v).problems, &unserved)
+    })
+    .await;
+
+    t.net
+        .publish_as(&sound, t.doc, 1, b"while its account rests");
+    t.rounds(3).await;
+    assert_eq!(t.engine.ingest_count(), 0, "its account is resting");
+    until("the rest to end and the copy to merge", || {
+        t.engine.ingest_count() == 1
+    })
+    .await;
+
+    t.net.publish_as(&sound, t.doc, 2, b"after the rest");
+    until("the next to merge", || t.engine.ingest_count() == 2).await;
+    assert_eq!(t.net.stalls_by(hanging.author), 1, "not asked again yet");
+    until("the hanging device to be asked again", || {
+        t.net.stalls_by(hanging.author) == 2
+    })
+    .await;
+}
+
+/// An account whose copies are all served, but slowly, gets a turn of one
+/// fetch's time and the rest of its copies in later rounds, so an own
+/// device's copy is read in between.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_accounts_turn_ends_and_goes_on_in_the_next_round() {
+    const THEIR_DEVICES: usize = 6;
+    let t = two_tuned(Tunables {
+        derive_burst: 10,
+        others_turn_free: common::WAIT_LIMIT,
+        ..short_rests()
+    })
+    .await;
+    let own_place = Arc::new(std::sync::OnceLock::new());
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (place, count) = (Arc::clone(&own_place), Arc::clone(&read));
+    t.engine.script(move |copy| {
+        let before = count.fetch_add(1, Ordering::SeqCst);
+        if copy == b"an own device's" {
+            place.set(before).expect("read once");
+        }
+        Ok(IngestOutcome::NoChange)
+    });
+    let them = Account::new();
+    let theirs: Vec<_> = (0..THEIR_DEVICES).map(|_| them.device()).collect();
+    for (n, device) in theirs.iter().enumerate() {
+        // Its head and its copy: two of them fill a turn.
+        t.net
+            .slow_fetches_by(device.author, Duration::from_millis(100));
+        let copy = format!("theirs, device {n}");
+        t.net.publish_as(device, t.doc, 1, copy.as_bytes());
+    }
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([them.listing(&theirs.iter().collect::<Vec<_>>())]),
+    );
+    until("the first of theirs to merge", || {
+        t.engine.ingest_count() >= 1
+    })
+    .await;
+    t.net.publish_as(&t.other, t.doc, 1, b"an own device's");
+    until("all to merge", || {
+        t.engine.ingest_count() == THEIR_DEVICES + 1
+    })
+    .await;
+    let own = *own_place.get().expect("read");
+    assert!(own < THEIR_DEVICES, "read after all of theirs");
+}
+
+/// A device that moves from another account to this one is read as this
+/// account's from then on: what the other account had used up isn't its.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_becomes_the_accounts_own_leaves_the_others_budget_behind() {
+    let t = two().await;
+    t.engine.script(|copy| {
+        if copy == b"honest" {
+            Ok(IngestOutcome::NoChange)
+        } else {
+            Err(IngestError::VaultKeyRefused)
+        }
+    });
+    let them = Account::new();
+    let burst = common::tunables().derive_burst as usize;
+    let theirs: Vec<_> = (0..burst).map(|_| them.device()).collect();
+    let moving = &theirs[0];
+    t.me.service.set_other_accounts_for_testing(
+        t.v.clone(),
+        common::others([them.listing(&theirs.iter().collect::<Vec<_>>())]),
+    );
+    for device in &theirs {
+        t.net.publish_as(device, t.doc, 1, b"garbage");
+    }
+    until("their budget to run dry", || {
+        t.engine.ingest_count() == burst
+    })
+    .await;
+    t.net.publish_as(moving, t.doc, 2, b"honest");
+    let refused = SyncProblem::PeerCopyRefused {
+        owner: moving.id(),
+        kind: RefusalKind::Repeated,
+    };
+    until("its copy to be left unread", || {
+        has(&t.me.status(&t.v).problems, &refused)
+    })
+    .await;
+
+    // The other account lists it still: that is nothing now.
+    let (_, own_devices) = t.account.listing(&[&t.me.device, &t.other, moving]);
+    t.me.service.set_roster(own_devices);
+    until("its copy to merge as an own device's", || {
+        t.me.status(&t.v)
+            .merged_copies
+            .is_some_and(|merged| merged.contains(&(moving.id(), ContentHash::of(b"honest"))))
     })
     .await;
 }

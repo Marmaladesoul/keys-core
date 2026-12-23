@@ -2764,6 +2764,9 @@ impl<B: TransportBinder> Actor<B> {
                     consider(at);
                 }
             }
+            for at in slot.memo.wait_ends() {
+                consider(at);
+            }
         }
         wake
     }
@@ -2798,6 +2801,7 @@ impl<B: TransportBinder> Actor<B> {
                     slot.dirty = true;
                 }
             }
+            slot.dirty |= slot.memo.waits_ended(now);
         }
     }
 
