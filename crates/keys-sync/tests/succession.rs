@@ -404,9 +404,10 @@ async fn a_move_stamped_ahead_of_the_clock_serves_a_window_from_now() {
     state.fleet.as_mut().expect("fleet").took_up_at_ms = Some(ahead);
     store(&a.state_dir(), &state.encode()).expect("stored");
 
+    // Before the relaunch: the window runs from its first pass.
+    let relaunched_at = tokio::time::Instant::now();
     let a = a.relaunch();
     a.service.set_desired(Vec::new()).await.expect("desired");
-    let relaunched_at = tokio::time::Instant::now();
     name_alone(&fleet, &a, &moved).await;
     let node = a.node().expect("node");
     until("a to let the old document go", || {
