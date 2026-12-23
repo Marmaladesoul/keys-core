@@ -963,6 +963,15 @@ async fn engine_pending_conflict_peek_then_apply() {
             },
         )
         .expect("local update");
+    // An unprotected login-code secret, which the payload must withhold.
+    let login_code = "KEYSTESTLOGINCODE";
+    engine
+        .set_non_protected_custom_field(
+            target.uuid.clone(),
+            "otp".to_owned(),
+            login_code.to_owned(),
+        )
+        .expect("local otp");
 
     // Disk edit: open the kdbx independently and change the same entry's title.
     let composite = CompositeKey::from_password(KDBX_PASSWORD.as_bytes());
@@ -1016,6 +1025,28 @@ async fn engine_pending_conflict_peek_then_apply() {
         entry_conflict.field_deltas.iter().any(|d| d.key == "Title"),
         "Title delta present in {:?}",
         entry_conflict.field_deltas,
+    );
+    let otp = entry_conflict
+        .local
+        .custom_fields
+        .iter()
+        .find(|f| f.name == "otp")
+        .expect("the field is still listed");
+    assert_eq!(otp.value, "", "a login-code secret is withheld");
+    assert!(
+        otp.is_protected,
+        "a withheld field is marked, so its blank isn't taken for its value"
+    );
+    assert!(
+        !format!("{first:?}").contains("local-title"),
+        "printing a payload shows no values",
+    );
+    assert_eq!(
+        engine
+            .reveal_conflict_local_field(conflict_id, target.uuid.clone(), "otp".to_owned())
+            .expect("reveal"),
+        login_code,
+        "and is still read on demand",
     );
 
     let second = engine

@@ -563,14 +563,18 @@ enum Command {
         vault: PathBuf,
     },
     /// Show the rich conflict payload for a held entry: both sides'
-    /// title/username plus per-field/attachment/icon deltas. Field
-    /// *values* beyond title/username are never printed.
+    /// title/username plus per-field/attachment/icon deltas. Other field
+    /// *values* are printed only with `--fields`.
     ShowConflict {
         /// Path to the .kdbx vault.
         vault: PathBuf,
         /// Scope to one held entry UUID. Defaults to the first held entry.
         #[arg(long)]
         entry: Option<String>,
+        /// List each side's custom fields as the payload gives them: the
+        /// value, or `withheld`.
+        #[arg(long)]
+        fields: bool,
     },
     /// Print the distinct peer owner ids that still hold a parked conflict
     /// row for one entry — one per line, sorted, machine-greppable. The
@@ -2557,10 +2561,14 @@ async fn main() -> Result<()> {
             session.list_conflicts()?;
             session.finish().await?;
         }
-        Command::ShowConflict { vault, entry } => {
+        Command::ShowConflict {
+            vault,
+            entry,
+            fields,
+        } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.show_conflict(entry).await?;
+            session.show_conflict(entry, fields).await?;
             session.finish().await?;
         }
         Command::ConflictOwners { vault, entry } => {
@@ -4082,7 +4090,7 @@ impl Session {
 
     /// Print the rich payload for a held conflict (first held entry if
     /// `entry` is `None`).
-    async fn show_conflict(&self, entry: Option<String>) -> Result<()> {
+    async fn show_conflict(&self, entry: Option<String>, fields: bool) -> Result<()> {
         let payload = self
             .engine
             .held_conflict_payload(
@@ -4094,7 +4102,7 @@ impl Session {
             .map_err(|e| anyhow::anyhow!("held_conflict_payload: {e:?}"))?;
         match payload {
             None => println!("(no held conflict)"),
-            Some(p) => print_conflict_payload(&p),
+            Some(p) => print_conflict_payload(&p, fields),
         }
         Ok(())
     }
@@ -4617,9 +4625,10 @@ fn eprint_sync_outcome(o: &SyncWithDiskFfi) {
 }
 
 /// Print a conflict payload: both sides' title/username plus delta
-/// keys/kinds. Field *values* other than title/username are never
-/// printed — a `Password` delta shows as its key only.
-fn print_conflict_payload(p: &ConflictPayloadFfi) {
+/// keys/kinds, and with `fields` each side's custom fields as the payload
+/// gives them. No other field *value* is printed: a `Password` delta shows
+/// as its key only.
+fn print_conflict_payload(p: &ConflictPayloadFfi, fields: bool) {
     println!("conflict id: {}", p.id);
     for c in &p.entry_conflicts {
         println!("entry {}", c.entry_uuid);
@@ -4631,6 +4640,17 @@ fn print_conflict_payload(p: &ConflictPayloadFfi) {
             "  remote: title={:?} username={:?}",
             c.remote.title, c.remote.username
         );
+        if fields {
+            for (side, snapshot) in [("local", &c.local), ("remote", &c.remote)] {
+                for f in &snapshot.custom_fields {
+                    if f.is_protected && f.value.is_empty() {
+                        println!("  {side} {} withheld", f.name);
+                    } else {
+                        println!("  {side} {}={}", f.name, f.value);
+                    }
+                }
+            }
+        }
         for d in &c.field_deltas {
             println!("  field {}: {:?}", d.key, d.kind);
         }

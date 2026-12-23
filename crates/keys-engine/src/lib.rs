@@ -84,7 +84,7 @@ pub use save::{
 pub use strength::{Strength, strength};
 pub use totp::{
     TotpAlgorithm, TotpError, TotpParams, base32_decode as totp_base32_decode,
-    generate_code as totp_generate_code, parse_keepass as totp_parse_keepass,
+    generate_code as totp_generate_code, is_login_code_secret, parse_keepass as totp_parse_keepass,
     parse_keepassxc as totp_parse_keepassxc, parse_uri as totp_parse_uri,
     progress as totp_progress, seconds_remaining as totp_seconds_remaining,
 };

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use keys_engine as eng;
+use zeroize::Zeroizing;
 
 /// HMAC algorithm used by the HOTP/TOTP construction.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +37,9 @@ impl From<eng::TotpAlgorithm> for TotpAlgorithm {
 }
 
 /// FFI-mirrored TOTP parameters. Matches [`keys_engine::TotpParams`].
-#[derive(uniffi::Record, Debug, Clone)]
+///
+/// `Debug` leaves out the secret and whose account it is for.
+#[derive(uniffi::Record, Clone)]
 pub struct TotpParams {
     pub secret: Vec<u8>,
     pub algorithm: TotpAlgorithm,
@@ -46,10 +49,20 @@ pub struct TotpParams {
     pub account_name: String,
 }
 
+impl std::fmt::Debug for TotpParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpParams")
+            .field("algorithm", &self.algorithm)
+            .field("digits", &self.digits)
+            .field("period", &self.period)
+            .finish_non_exhaustive()
+    }
+}
+
 impl From<TotpParams> for eng::TotpParams {
     fn from(p: TotpParams) -> Self {
         Self {
-            secret: p.secret,
+            secret: Zeroizing::new(p.secret),
             algorithm: p.algorithm.into(),
             digits: p.digits,
             period: p.period,
@@ -60,9 +73,10 @@ impl From<TotpParams> for eng::TotpParams {
 }
 
 impl From<eng::TotpParams> for TotpParams {
-    fn from(p: eng::TotpParams) -> Self {
+    fn from(mut p: eng::TotpParams) -> Self {
         Self {
-            secret: p.secret,
+            // Moved out, not copied: the record's lowering takes it from here.
+            secret: std::mem::take(&mut *p.secret),
             algorithm: p.algorithm.into(),
             digits: p.digits,
             period: p.period,
@@ -163,6 +177,22 @@ pub fn totp_base32_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_leaves_out_the_secret_and_the_account() {
+        let params = TotpParams {
+            secret: b"12345678901234567890".to_vec(),
+            algorithm: TotpAlgorithm::Sha1,
+            digits: 6,
+            period: 30,
+            issuer: "ACME Co".to_owned(),
+            account_name: "alice@example.com".to_owned(),
+        };
+        assert_eq!(
+            format!("{params:?}"),
+            "TotpParams { algorithm: Sha1, digits: 6, period: 30, .. }"
+        );
+    }
 
     #[test]
     fn ffi_generate_matches_rfc6238_sha1_t59() {

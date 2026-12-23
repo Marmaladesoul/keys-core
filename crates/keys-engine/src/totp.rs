@@ -107,8 +107,11 @@ pub(crate) fn is_totp_field(name: &str) -> bool {
 }
 
 /// `true` when the named custom field holds a login-code secret of either
-/// kind: a TOTP one ([`is_totp_field`]) or a `KeePass` 2 HOTP one.
-pub(crate) fn is_login_code_secret(name: &str) -> bool {
+/// kind: a TOTP one (`otp`, `TOTP`, `OTPAuth`, `TOTP Seed` or `KeePass` 2's
+/// `TimeOtp-Secret*`) or a `KeePass` 2 HOTP one (`HmacOtp-Secret*`). A
+/// listing withholds its value even when the file doesn't protect it.
+#[must_use]
+pub fn is_login_code_secret(name: &str) -> bool {
     is_totp_field(name) || is_keepass_secret(KEEPASS_HOTP_SECRET, name)
 }
 
@@ -167,10 +170,12 @@ fn code_modulus(digits: u32) -> Result<u64, TotpError> {
 /// The fields are public so the struct can be built and inspected
 /// directly; [`TotpParams::new`] is the checked way to build one, and
 /// [`generate_code`] re-checks whatever it's handed.
-#[derive(Debug, Clone)]
+///
+/// `Debug` leaves out the secret and whose account it is for.
+#[derive(Clone)]
 pub struct TotpParams {
-    /// Raw secret bytes, decoded.
-    pub secret: Vec<u8>,
+    /// Raw secret bytes, decoded. Zeroed when dropped.
+    pub secret: Zeroizing<Vec<u8>>,
     pub algorithm: TotpAlgorithm,
     pub digits: u32,
     pub period: u32,
@@ -178,10 +183,20 @@ pub struct TotpParams {
     pub account_name: String,
 }
 
+impl std::fmt::Debug for TotpParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpParams")
+            .field("algorithm", &self.algorithm)
+            .field("digits", &self.digits)
+            .field("period", &self.period)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for TotpParams {
     fn default() -> Self {
         Self {
-            secret: Vec::new(),
+            secret: Zeroizing::default(),
             algorithm: TotpAlgorithm::Sha1,
             digits: 6,
             period: 30,
@@ -198,7 +213,7 @@ impl TotpParams {
     ///
     /// [`TotpError::DigitsOutOfRange`] when `digits` is outside [`DIGITS`].
     pub fn new(
-        secret: Vec<u8>,
+        secret: Zeroizing<Vec<u8>>,
         algorithm: TotpAlgorithm,
         digits: u32,
         period: u32,
@@ -334,11 +349,11 @@ pub fn parse_uri(uri: &str) -> Option<TotpParams> {
         params.account_name = path;
     }
 
-    let mut secret: Option<Vec<u8>> = None;
+    let mut secret: Option<Zeroizing<Vec<u8>>> = None;
     for (key, value) in parsed.query_pairs() {
         match key.as_ref() {
             "secret" => {
-                secret = Some(base32_decode(value.as_ref())?);
+                secret = Some(Zeroizing::new(base32_decode(value.as_ref())?));
             }
             "issuer" => {
                 params.issuer = value.into_owned();
@@ -377,7 +392,7 @@ pub fn parse_uri(uri: &str) -> Option<TotpParams> {
 #[must_use]
 pub fn parse_keepassxc(seed: &str, settings: Option<&str>) -> Option<TotpParams> {
     let mut params = TotpParams {
-        secret: base32_decode(seed)?,
+        secret: Zeroizing::new(base32_decode(seed)?),
         ..TotpParams::default()
     };
     let mut parts = settings.unwrap_or_default().split(';').map(str::trim);
@@ -428,16 +443,18 @@ pub fn parse_keepass<S: std::hash::BuildHasher>(
             let name = format!("{KEEPASS_TOTP_SECRET}{}", encoding.suffix());
             set(&name).map(|secret| (encoding, secret))
         })?;
-    let secret = match encoding {
+    let secret = Zeroizing::new(match encoding {
         SecretEncoding::Utf8 => secret.as_bytes().to_vec(),
         SecretEncoding::Hex => hex_to_bytes(secret.trim())?,
         SecretEncoding::Base32 => base32_decode(secret.trim())?,
         // Wrapped text decodes, as in `KeePass`.
         SecretEncoding::Base64 => {
-            let unwrapped: String = secret.split_ascii_whitespace().collect();
+            // Room for it all, so it never moves and leaves a copy unwiped.
+            let mut unwrapped = Zeroizing::new(String::with_capacity(secret.len()));
+            unwrapped.extend(secret.split_ascii_whitespace());
             b64_decode(&unwrapped).ok()?
         }
-    };
+    });
     if secret.is_empty() {
         return None;
     }
@@ -594,17 +611,17 @@ mod tests {
     // Secrets are the ASCII string "12345678901234567890" (and longer
     // repeats for SHA-256/SHA-512), 8-digit codes, period=30.
 
-    fn sha1_secret() -> Vec<u8> {
-        b"12345678901234567890".to_vec()
+    fn sha1_secret() -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(b"12345678901234567890".to_vec())
     }
-    fn sha256_secret() -> Vec<u8> {
-        b"12345678901234567890123456789012".to_vec()
+    fn sha256_secret() -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(b"12345678901234567890123456789012".to_vec())
     }
-    fn sha512_secret() -> Vec<u8> {
-        b"1234567890123456789012345678901234567890123456789012345678901234".to_vec()
+    fn sha512_secret() -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(b"1234567890123456789012345678901234567890123456789012345678901234".to_vec())
     }
 
-    fn vector_code(secret: Vec<u8>, alg: TotpAlgorithm, time: u64) -> String {
+    fn vector_code(secret: Zeroizing<Vec<u8>>, alg: TotpAlgorithm, time: u64) -> String {
         let params = TotpParams {
             secret,
             algorithm: alg,
@@ -761,7 +778,7 @@ mod tests {
         assert_eq!(p.digits, 8);
         assert_eq!(p.period, 60);
         assert_eq!(p.algorithm, TotpAlgorithm::Sha256);
-        assert_eq!(p.secret, base32_decode("JBSWY3DPEHPK3PXP").unwrap());
+        assert_eq!(*p.secret, base32_decode("JBSWY3DPEHPK3PXP").unwrap());
     }
 
     #[test]
@@ -834,7 +851,7 @@ mod tests {
     #[test]
     fn default_digits_padding() {
         // The default 6-digit setting should zero-pad short codes.
-        let secret = base32_decode("MZXW6YTBOI").unwrap();
+        let secret = Zeroizing::new(base32_decode("MZXW6YTBOI").unwrap());
         let params = TotpParams {
             secret,
             ..Default::default()
@@ -842,6 +859,20 @@ mod tests {
         let code = generate_code(&params, 0).expect("6 digits is in range");
         assert_eq!(code.len(), 6);
         assert!(code.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn debug_leaves_out_the_secret_and_the_account() {
+        let params = TotpParams {
+            secret: sha1_secret(),
+            issuer: "ACME Co".to_owned(),
+            account_name: "alice@example.com".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format!("{params:?}"),
+            "TotpParams { algorithm: Sha1, digits: 6, period: 30, .. }"
+        );
     }
 
     // ── The `digits` bound, on every entry point ─────────────────────
@@ -962,7 +993,7 @@ mod tests {
     #[test]
     fn keepassxc_settings() {
         let p = parse_keepassxc("MZXW6YTBOI", Some("60;8")).unwrap();
-        assert_eq!(p.secret, b"foobar");
+        assert_eq!(*p.secret, b"foobar");
         assert_eq!((p.period, p.digits), (60, 8));
         assert_eq!(p.algorithm, TotpAlgorithm::Sha1);
         // Missing or empty parts keep their defaults.
@@ -1008,8 +1039,9 @@ mod tests {
     /// no code when that one doesn't decode.
     #[test]
     fn keepass_picks_one_of_several_secrets() {
-        let secret =
-            |fields: &[(&str, &str)]| parse_keepass(&keepass_fields(fields)).map(|p| p.secret);
+        let secret = |fields: &[(&str, &str)]| {
+            parse_keepass(&keepass_fields(fields)).map(|p| p.secret.to_vec())
+        };
         let (base32, base64) = (
             ("TimeOtp-Secret-Base32", "MZXW6"),
             ("TimeOtp-Secret-Base64", "YmFy"),
@@ -1027,7 +1059,7 @@ mod tests {
     #[test]
     fn keepass_reads_wrapped_base64() {
         let fields = keepass_fields(&[("TimeOtp-Secret-Base64", " Zm9v\r\nYmFy ")]);
-        assert_eq!(parse_keepass(&fields).expect("params").secret, b"foobar");
+        assert_eq!(*parse_keepass(&fields).expect("params").secret, b"foobar");
     }
 
     #[test]
