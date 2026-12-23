@@ -79,6 +79,9 @@ echo "ok: each account's edit reached the other's file"
 "$KEYHOLE" create-entry "$VX" "Made on X" $(keyfile) >/dev/null
 serve a "$A" "$VA" --also-reads "$C"
 serve c "$C" "$VC" --also-reads "$A"
+# X dials A at the address A last left. Before A's new run leaves its own,
+# that is the last run's, where nobody answers until X's join times out.
+await a "^activity: NodeBound( |$)"
 serve x "$X" "$VX" --join "$WORK/ticket" --also-reads "$A"
 await x "^activity: Merged( |$)"
 await x "^activity: Published( |$)"
