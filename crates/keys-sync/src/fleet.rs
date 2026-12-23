@@ -23,7 +23,8 @@
 //! entries ([`AccountProblem::TooManyEntries`]); a known writer past its own
 //! cap, only its own new ones.
 //!
-//! What this node's store already has is read from there. The rest is
+//! What this node's store already has is read from there, unless its entry
+//! was replaced since the listing: then the read missed it. The rest is
 //! fetched a few at a time (`Fetching`). A fetch that takes a while goes on,
 //! but stops counting among those few, so entries nobody serves don't hold
 //! up the rest. The slots are shared evenly between the writers whose

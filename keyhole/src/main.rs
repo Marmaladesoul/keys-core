@@ -1519,6 +1519,19 @@ enum Command {
         #[arg(long)]
         count: usize,
     },
+    /// Adversarial: run the stopped device kept in `dir` as one that goes on
+    /// replacing `--count` entries in the fleet document as fast as it can
+    /// write, serving their content, until `--stop-file` appears.
+    AccountFleetKeepReplacing {
+        dir: PathBuf,
+        /// Where loopback nodes leave their addresses for each other.
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        stop_file: PathBuf,
+        #[arg(long)]
+        count: usize,
+    },
     /// Add Device, on the side already in the account: the device kept in
     /// `dir` (made by `account-fleet-create`) finds the new device's
     /// advertisement in `--rendezvous`, pairs with it over the loopback
@@ -2065,6 +2078,14 @@ async fn main() -> Result<()> {
         }
         Command::AccountFleetWriteUnserved { dir, count } => {
             return account_pair::fleet_write_unserved(dir, *count).await;
+        }
+        Command::AccountFleetKeepReplacing {
+            dir,
+            peers,
+            stop_file,
+            count,
+        } => {
+            return account_pair::fleet_keep_replacing(dir, peers, stop_file, *count).await;
         }
         Command::AccountPairTrusted {
             dir,
@@ -3023,6 +3044,7 @@ async fn main() -> Result<()> {
         | Command::AccountFriends { .. }
         | Command::AccountFleetCreate { .. }
         | Command::AccountFleetWriteUnserved { .. }
+        | Command::AccountFleetKeepReplacing { .. }
         | Command::AccountPairTrusted { .. }
         | Command::AccountPairNew { .. }
         | Command::AccountFleetRead { .. }

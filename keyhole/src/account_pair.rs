@@ -34,9 +34,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use keys_ffi::keys_iroh_sync::{
-    DownloadPolicy, Identity, IrohNode, NodeConfig, PairingAdvertisement, PairingDeviceClaims,
-    PairingDeviceKind, PairingLink, PairingListener, PairingParsedLink, PairingRole,
-    PairingRunStream, PairingTarget, PairingTransportKind, PairingTxtEntry,
+    DownloadPolicy, Identity, IrohBinder, IrohNode, NodeConfig, PairingAdvertisement,
+    PairingDeviceClaims, PairingDeviceKind, PairingLink, PairingListener, PairingParsedLink,
+    PairingRole, PairingRunStream, PairingTarget, PairingTransportKind, PairingTxtEntry,
     bind_local_node_for_testing, pairing_advertised_device, pairing_parse_link,
     pairing_target_from_advertisement,
 };
@@ -46,6 +46,8 @@ use keys_ffi::{
     PairingDisplaySheet, PairingSession, PairingTypeSheet, fleet_entry_max_bytes,
     fleet_entry_to_fetch, generate_pairing_account, pairing_policy, read_fleet,
 };
+
+use keys_sync::{DocId, EventSink, NodeSecret, Transport, TransportBinder};
 
 use crate::account::{
     ACCOUNT_FILE, DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE,
@@ -69,6 +71,9 @@ pub(crate) const DOC_DIR: &str = "node-docs";
 /// Where [`fleet_write_unserved`] puts content, away from what the device
 /// serves.
 const UNSERVED_BLOB_DIR: &str = "unserved-blobs";
+/// How many times [`fleet_keep_replacing`] goes round its entries between
+/// reports.
+const ROUNDS_A_REPORT: u64 = 100;
 
 /// A rendezvous directory's files.
 const ADVERT_FILE: &str = "advert";
@@ -560,6 +565,40 @@ pub async fn fleet_write_unserved(dir: &Path, count: usize) -> Result<()> {
     println!("author: {}", node.author_id().await?);
     println!("unserved: {count}");
     node.shutdown().await?;
+    Ok(())
+}
+
+/// `account-fleet-keep-replacing`: the device in `dir`, without the sync
+/// service, replaces `count` entries in the fleet document over and over,
+/// serving each one's content, until `stop_file` appears.
+pub async fn fleet_keep_replacing(
+    dir: &Path,
+    peers: &Path,
+    stop_file: &Path,
+    count: usize,
+) -> Result<()> {
+    let binder = IrohBinder::loopback(dir.join(BLOB_DIR), dir.join(DOC_DIR), peers.to_path_buf());
+    let secret = NodeSecret::new(read(dir, NODE_IDENTITY_FILE)?.into());
+    // Nothing here acts on what the node hears.
+    let (events, _unheard) = EventSink::new();
+    let node = binder.bind(secret, events).await?;
+    let doc = unhex(&String::from_utf8(read(dir, FLEET_DOC_FILE)?)?)?;
+    let doc = DocId(<[u8; 32]>::try_from(doc.as_slice()).context("a document id")?);
+    node.open_doc(doc).await?;
+    let mut rounds = 0_u64;
+    while !stop_file.exists() {
+        for index in 0..count {
+            let (key, value) = (format!("replaced-{index}"), format!("{index} {rounds}"));
+            node.set_entry(doc, key.into_bytes(), value.into_bytes())
+                .await?;
+        }
+        rounds += 1;
+        if rounds.is_multiple_of(ROUNDS_A_REPORT) {
+            println!("serve: replaced {count} entries {rounds} times");
+        }
+    }
+    node.shutdown().await;
+    println!("serve: stopped");
     Ok(())
 }
 

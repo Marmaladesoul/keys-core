@@ -461,7 +461,7 @@ impl Transport for IrohTransport {
 
     async fn held(
         &self,
-        _doc: DocId,
+        doc: DocId,
         entry: EntryRef,
         hash: ContentHash,
         max_bytes: u64,
@@ -471,8 +471,16 @@ impl Transport for IrohTransport {
         if self.unfetchable.contains(&entry.author.0) {
             return Ok(None);
         }
-        #[cfg(not(feature = "test-hooks"))]
-        let _ = entry;
+        let author = IrohAuthorId::from(&entry.author.0);
+        let named = self
+            .joined(doc)
+            .await?
+            .get_exact(author, &entry.key, false)
+            .await
+            .map_err(|e| self.failed("reading an entry", &e))?;
+        if named.is_none_or(|e| *e.content_hash().as_bytes() != hash.0) {
+            return Ok(None);
+        }
         self.node
             .held_blob(iroh_blobs::Hash::from_bytes(hash.0), max_bytes)
             .await
@@ -841,7 +849,7 @@ mod tests {
             key: COPY.to_vec(),
         };
         assert_eq!(
-            b.transport.fetch(doc, by_b, hash, 1024).await,
+            b.transport.fetch(doc, by_b.clone(), hash, 1024).await,
             Err(TransportError::ContentUnavailable)
         );
         assert_eq!(
@@ -860,6 +868,15 @@ mod tests {
         );
         assert_eq!(held(size).await, Ok(Some(copy)));
         assert_eq!(held(size - 1).await, Ok(None));
+        // Nor through an entry that doesn't name it, though it is held.
+        assert_eq!(b.transport.held(doc, by_b, hash, size).await, Ok(None));
+        let newer = a
+            .transport
+            .set_entry(doc, COPY.to_vec(), b"newer".to_vec())
+            .await
+            .expect("write newer");
+        until_listed(&b.transport, doc, a.transport.author_id(), COPY, newer).await;
+        assert_eq!(held(size).await, Ok(None));
     }
 
     /// A peer says its store holds a blob only once it does: asked before

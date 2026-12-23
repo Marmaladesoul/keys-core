@@ -313,6 +313,9 @@ pub struct Faults {
     /// Listings of unknown writers say there are too many while set, as a
     /// document flooded with them does.
     pub flooded: AtomicBool,
+    /// Entries a full listing gives as they were here, though they have been
+    /// replaced since, as one under way when the newer ones land does.
+    pub listed_before_replaced: Mutex<Vec<Entry>>,
     /// Blobs this device fetches with their last byte changed.
     pub corrupt: Mutex<BTreeSet<ContentHash>>,
 }
@@ -504,6 +507,13 @@ impl FakeNet {
                 .get(&(author, VAULT_HEAD_KEY.to_vec()))?
                 .hash,
         )
+    }
+
+    /// `author`'s entries in `doc`, as they are now.
+    pub fn written_by(&self, doc: DocId, author: AuthorId) -> Vec<Entry> {
+        let net = lock(&self.0);
+        let entries = net.docs.get(&doc).into_iter().flat_map(|d| d.values());
+        entries.filter(|e| e.author == author).cloned().collect()
     }
 
     /// The content each of `author`'s entries in `doc` names.
@@ -909,7 +919,13 @@ impl Transport for FakeTransport {
         if entries.len() > max_entries {
             return Err(TransportError::TooManyEntries);
         }
-        Ok(entries)
+        let before = lock(&self.faults.listed_before_replaced);
+        let as_it_was = |entry: Entry| {
+            let mut before = before.iter();
+            let was = before.find(|e| e.author == entry.author && e.key == entry.key);
+            was.cloned().unwrap_or(entry)
+        };
+        Ok(entries.into_iter().map(as_it_was).collect())
     }
 
     async fn list_key_entries(
@@ -983,16 +999,22 @@ impl Transport for FakeTransport {
 
     async fn held(
         &self,
-        _doc: DocId,
-        _entry: EntryRef,
+        doc: DocId,
+        entry: EntryRef,
         hash: ContentHash,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, TransportError> {
         self.up()?;
         let net = lock(&self.net.0);
+        let named = net
+            .docs
+            .get(&doc)
+            .and_then(|d| d.get(&(entry.author, entry.key)))
+            .is_some_and(|e| e.hash == hash);
         Ok(net
             .blobs
             .get(&hash)
+            .filter(|_| named)
             .filter(|blob| {
                 net.held.contains(&(self.endpoint, hash)) && blob.len() as u64 <= max_bytes
             })

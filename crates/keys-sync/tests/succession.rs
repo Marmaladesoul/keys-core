@@ -2123,3 +2123,84 @@ async fn writers_that_keep_coming_dont_keep_out_a_kept_device() {
     };
     assert_eq!(moved.epoch, 1);
 }
+
+/// The lost device, 2, keeps replacing entries faster than either other
+/// device, freshly launched, reads them: whatever they list of its has been
+/// replaced by the time they ask for it. It also goes on writing, waking
+/// them, while `work` runs.
+async fn while_replacing<T>(
+    net: &FakeNet,
+    fleet: &mut Fleet,
+    work: impl AsyncFnOnce(&Fleet) -> T,
+) -> T {
+    let (doc, lost) = (fleet.doc, fleet.devices[2].author);
+    let replace_all = |round: u64| {
+        for i in 0..MANY_UNSERVED {
+            let (key, value) = (format!("replaced {i}"), format!("{i} {round}"));
+            net.write(doc, lost, key.as_bytes(), value.into_bytes());
+        }
+    };
+    replace_all(0);
+    for index in [0, 1] {
+        *lock(&fleet.peers[index].faults().listed_before_replaced) = net.written_by(doc, lost);
+        relaunch(fleet, index).await;
+    }
+    replace_all(1);
+    let replacing = async {
+        let mut ticks = tokio::time::interval(tunables().fleet_read_interval);
+        let mut round = 1;
+        loop {
+            ticks.tick().await;
+            round += 1;
+            replace_all(round);
+        }
+    };
+    tokio::select! {
+        done = work(fleet) => done,
+        () = replacing => unreachable!("it never ends"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_runs_and_is_followed_past_entries_that_keep_being_replaced() {
+    for unserved_too in [false, true] {
+        let net = FakeNet::default();
+        let mut fleet = lost_sorts_first(&net).await;
+        if unserved_too {
+            write_many_unserved(&net, &fleet, fleet.devices[2].author, MANY_UNSERVED);
+        }
+        let new_account = replaced(&fleet);
+        while_replacing(&net, &mut fleet, async |fleet| {
+            let moved = lost_or_stolen_once_read(fleet, 0, &[1], &new_account).await;
+            follows(&fleet.peers[1], &moved).await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_runs_past_the_removed_devices_entries_that_keep_being_replaced() {
+    let net = FakeNet::default();
+    let mut fleet = lost_sorts_first(&net).await;
+    let remove = async |fleet: &Fleet| fleet.remove_once_read(0, 2).await;
+    let moved = while_replacing(&net, &mut fleet, remove).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_devices_word_is_read_past_entries_that_keep_being_replaced() {
+    let net = FakeNet::default();
+    let mut fleet = lost_sorts_first(&net).await;
+    while_replacing(&net, &mut fleet, async |fleet| {
+        fleet.peers[1]
+            .service
+            .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+            .await
+            .expect("info");
+        until("the kept device's word to be read", || {
+            platform_of(fleet, &fleet.peers[0], 1).as_deref() == Some("linux")
+        })
+        .await;
+    })
+    .await;
+}
