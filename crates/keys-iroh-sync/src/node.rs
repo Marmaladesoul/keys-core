@@ -112,10 +112,21 @@ const BLOB_STORE_DB_FILE: &str = "blobs.db";
 /// [`own_head_tag`].
 const OWN_HEAD_TAG_PREFIX: &[u8] = b"keys-iroh-sync/own-head/";
 
+/// How long iroh takes to give up on a dial nobody answers (measured, and
+/// not ours to set).
+const UNANSWERED_DIAL: Duration = Duration::from_secs(30);
+
+/// How long a join leaves its first re-dial to get a round through.
+const REDIALLED_ROUND: Duration = Duration::from_secs(10);
+
 /// How long [`IrohNode::join_doc`] waits for a first sync round to
-/// succeed: ample for a relayed dial, short enough that a ticket whose
-/// peers can't be reached surfaces as an error.
-pub(crate) const FIRST_ROUND_DEADLINE: Duration = Duration::from_secs(30);
+/// succeed: long enough that a peer away when the join dials it, and back
+/// before that dial fails, is reached by the doc's first re-dial (see
+/// [`watch_redial`]); short enough that a ticket whose peers can't be
+/// reached surfaces as an error.
+pub(crate) const FIRST_ROUND_DEADLINE: Duration = UNANSWERED_DIAL
+    .saturating_add(REDIAL_BACKOFF[0])
+    .saturating_add(REDIALLED_ROUND);
 
 /// The default deadline [`IrohNode::fetch_blob`] waits for content to
 /// arrive before giving up; [`IrohNode::fetch_blob_with_deadline`] lets
@@ -904,8 +915,9 @@ impl IrohNode {
     /// Join a doc described by `ticket` with the given download policy.
     /// Waits for a first sync round to succeed, so the entry log is
     /// actually populated before returning, and fails if none has within
-    /// 30 seconds: a failed round, such as a dial of a ticket peer that is
-    /// offline, doesn't count. A failed join of a doc it imported leaves no
+    /// 45 seconds: a failed round, such as a dial of a ticket peer that is
+    /// offline, doesn't count, and that peer is dialled once more in the
+    /// time. A failed join of a doc it imported leaves no
     /// trace: the doc is dropped, capability and all, so trying the ticket
     /// again starts afresh; a doc already in the store stays. A ticket
     /// naming only this node, for a doc it holds, has no peer to wait for:
@@ -3004,6 +3016,34 @@ mod tests {
         wait_for_first_round(&mut events, FIRST_ROUND_DEADLINE)
             .await
             .expect("joined");
+    }
+
+    /// A peer away when a join dials it, and back before that dial fails:
+    /// the doc's first re-dial reaches it, within the join's own wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_join_outlasts_an_unanswered_dial_and_one_re_dial() {
+        let mut watch = TestWatch::start();
+        let (joining, rounds) = mpsc::unbounded_channel();
+        let mut events = Box::pin(futures_util::stream::unfold(rounds, async |mut rounds| {
+            rounds.recv().await.map(|event| (Ok(event), rounds))
+        }));
+        let join =
+            tokio::spawn(
+                async move { wait_for_first_round(&mut events, FIRST_ROUND_DEADLINE).await },
+            );
+        let p = peer();
+
+        tokio::time::sleep(UNANSWERED_DIAL).await;
+        joining.send(failed_dial(p)).expect("still joining");
+        watch.report(failed_dial(p)).await;
+        tokio::time::sleep(redial_delay(0)).await;
+        assert_eq!(watch.dialled_so_far(), [HashSet::from([p])]);
+
+        tokio::time::sleep(REDIALLED_ROUND / 2).await;
+        joining
+            .send(round(p, DIALLED, true))
+            .expect("the join gave up before its re-dial was answered");
+        join.await.expect("join task").expect("joined");
     }
 
     /// A join whose rounds all fail, however soon, fails at its deadline
