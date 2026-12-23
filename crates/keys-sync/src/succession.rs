@@ -64,7 +64,7 @@ use keys_account::fleet::{
     plan_lost_or_stolen, plan_removal,
 };
 use keys_account::statement::DOC_ID_BYTES;
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey, RecoverySecret};
 use zeroize::Zeroizing;
@@ -108,7 +108,7 @@ impl FleetMove {
     pub(crate) fn named_by(
         &self,
         config: &AccountConfig,
-        identity: [u8; PUBLIC_KEY_BYTES],
+        identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> bool {
         // One document has one key: the key's check of the document tells
         // two keys apart without comparing secrets.
@@ -120,7 +120,7 @@ impl FleetMove {
 
     /// The account's new identity public key, if Lost or Stolen replaced it.
     #[must_use]
-    pub fn new_identity(&self) -> Option<[u8; PUBLIC_KEY_BYTES]> {
+    pub fn new_identity(&self) -> Option<[u8; SIGNING_PUBLIC_KEY_BYTES]> {
         self.replaced_by.as_ref().map(|keys| keys.identity)
     }
 }
@@ -354,7 +354,7 @@ enum MoveKind {
     /// Replacing the account's keys with ones of this identity, keeping
     /// these devices, with the recovery key or without.
     LostOrStolen {
-        identity: [u8; PUBLIC_KEY_BYTES],
+        identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
         survivors: BTreeSet<FleetDeviceId>,
         with_recovery: bool,
     },

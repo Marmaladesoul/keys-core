@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
 use keys_pairing::fleet_key::{ENTRY_KEY_BYTES, SEALED_OVERHEAD_BYTES};
 use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId, KeyRole};
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{AccountKeys, FriendshipKey, PairingError, SignedStatement};
 use zeroize::Zeroizing;
 
@@ -124,9 +124,9 @@ pub const MAX_FRIENDSHIP_VALUE_BYTES: usize = SEALED_OVERHEAD_BYTES + MAX_RECORD
 pub struct Friendship {
     pub id: FriendshipId,
     /// This account's identity public key.
-    pub ours: [u8; PUBLIC_KEY_BYTES],
+    pub ours: [u8; SIGNING_PUBLIC_KEY_BYTES],
     /// The other account's, as its Person's pin has it.
-    pub theirs: [u8; PUBLIC_KEY_BYTES],
+    pub theirs: [u8; SIGNING_PUBLIC_KEY_BYTES],
 }
 
 /// One of a friendship's two accounts.
@@ -148,7 +148,7 @@ impl Side {
 }
 
 impl Friendship {
-    fn identity(&self, side: Side) -> &[u8; PUBLIC_KEY_BYTES] {
+    fn identity(&self, side: Side) -> &[u8; SIGNING_PUBLIC_KEY_BYTES] {
         match side {
             Side::Ours => &self.ours,
             Side::Theirs => &self.theirs,
@@ -156,7 +156,7 @@ impl Friendship {
     }
 
     fn account_id(&self, side: Side) -> KeyId {
-        KeyId::of_ed25519(KeyRole::AccountIdentity, self.identity(side))
+        KeyId::of_signing_key(KeyRole::AccountIdentity, self.identity(side))
     }
 
     fn side_of(&self, account: &KeyId) -> Option<Side> {
@@ -348,7 +348,7 @@ impl FriendRecord {
     fn read_body(
         kind: Kind,
         body: &[u8],
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let mut reader = Reader(body);
         let record = match kind {

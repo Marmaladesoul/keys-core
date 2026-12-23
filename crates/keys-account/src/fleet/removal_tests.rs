@@ -141,7 +141,7 @@ impl World {
         }
     }
 
-    fn identity(&self) -> [u8; 32] {
+    fn identity(&self) -> [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES] {
         self.account.identity_public_key()
     }
 

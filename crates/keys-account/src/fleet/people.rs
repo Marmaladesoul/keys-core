@@ -41,9 +41,12 @@
 //! were chosen by whoever made it: show them as a claim.
 
 use keys_pairing::address::{MAX_DISPLAY_NAME_BYTES, MAX_RELAY_URL_BYTES};
-use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic, KeyId, KeyRole};
+use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES, KemPublic, KeyId, KeyRole};
 use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::keys::{
+    PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES,
+    ed25519_public_key_is_usable,
+};
 use keys_pairing::{
     AccountKeys, AccountPublicKeys, EndpointId, Invite, PairingAddress, SignedStatement,
     sanitize_display_name,
@@ -69,9 +72,10 @@ const OPENED: u8 = 1;
 /// A pin's byte form: the Person, the pinned keys, the verifier, when, and
 /// the account's signature.
 pub(super) const PIN_BYTES: usize = PERSON_ID_BYTES
-    + 2 * PUBLIC_KEY_BYTES
+    + SIGNING_PUBLIC_KEY_BYTES
+    + RECOVERY_PUBLIC_KEY_BYTES
     + KEM_PUBLIC_BYTES
-    + PUBLIC_KEY_BYTES
+    + KEY_ID_BYTES
     + TIME_BYTES
     + SIGNATURE_BYTES;
 /// A retirement's byte form: the Person and the account's signature.
@@ -83,7 +87,8 @@ pub(super) const MAX_PERSON_NAME_BYTES: usize =
     PERSON_ID_BYTES + LENGTH_BYTES + MAX_DISPLAY_NAME_BYTES;
 /// The longest invite in a record: the inviter, the endpoint, the invite's
 /// id and expiry, and the longest relay URL and name.
-const MAX_INVITE_BYTES: usize = 2 * PUBLIC_KEY_BYTES
+const MAX_INVITE_BYTES: usize = KEY_ID_BYTES
+    + PUBLIC_KEY_BYTES
     + INVITE_ID_BYTES
     + TIME_BYTES
     + 2 * LENGTH_BYTES
@@ -162,7 +167,7 @@ impl PersonPin {
         self.verified_at
     }
 
-    fn verify(&self, identity: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+    fn verify(&self, identity: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> bool {
         with_pin_fields(
             &self.person_id,
             &self.keys,
@@ -184,7 +189,7 @@ impl PersonPin {
 
     pub(super) fn decode(
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let person_id = reader.array()?;
         let identity_key = reader.array()?;
@@ -214,7 +219,10 @@ impl PersonPin {
 }
 
 /// Whether a pin's keys are another account's usable keys.
-fn pin_keys_are_usable(keys: &AccountPublicKeys, own_identity: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+fn pin_keys_are_usable(
+    keys: &AccountPublicKeys,
+    own_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+) -> bool {
     keys.identity != *own_identity && keys.are_well_formed()
 }
 
@@ -265,7 +273,7 @@ impl PersonRetired {
 
     pub(super) fn decode(
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         PersonEnd::decode(SignedStatement::PersonRetired, reader, identity).map(Self)
     }
@@ -299,7 +307,7 @@ impl PersonRemoved {
 
     pub(super) fn decode(
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         PersonEnd::decode(SignedStatement::PersonRemoved, reader, identity).map(Self)
     }
@@ -329,7 +337,7 @@ impl PersonEnd {
     fn decode(
         statement: SignedStatement,
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let end = Self {
             person_id: reader.array()?,
@@ -415,7 +423,7 @@ impl IssuedInvite {
     /// `identity`: an invite naming another account isn't one it issued.
     pub(super) fn decode(
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let person_id = reader.array()?;
         let [flags] = reader.array()?;
@@ -433,7 +441,7 @@ impl IssuedInvite {
         if opened_by
             .as_ref()
             .is_some_and(|opener| !ed25519_public_key_is_usable(opener))
-            || invite.inviter_identity != KeyId::of_ed25519(KeyRole::AccountIdentity, identity)
+            || invite.inviter_identity != KeyId::of_signing_key(KeyRole::AccountIdentity, identity)
         {
             return Err(RecordError::Malformed);
         }
@@ -498,14 +506,14 @@ impl ReceivedInvite {
     /// `identity`: its own invite isn't one it receives.
     pub(super) fn decode(
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let person_id = reader.array()?;
         let [knock] = reader.array()?;
         let knock = InviteKnock::from_wire(knock)?;
         let invite = decode_invite(reader)?;
         reader.finish()?;
-        if invite.inviter_identity == KeyId::of_ed25519(KeyRole::AccountIdentity, identity) {
+        if invite.inviter_identity == KeyId::of_signing_key(KeyRole::AccountIdentity, identity) {
             return Err(RecordError::Malformed);
         }
         Ok(Self {

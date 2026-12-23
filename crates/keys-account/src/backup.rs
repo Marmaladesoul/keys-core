@@ -79,7 +79,8 @@ use keys_pairing::backup::{
     CODE_CHECK_SALT_BYTES, CODE_CHECK_TAG_BYTES, ENCAPPED_KEY_BYTES, PayloadKey, code_check,
     code_checks_match, seal_to,
 };
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use keys_pairing::hybrid::KEY_ID_BYTES;
+use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{AccountKeys, RecoverySecret, SignedStatement};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -180,7 +181,7 @@ const WRITTEN_AT_BYTES: usize = 8;
 /// A payload's fixed fields: version, time, device id, the name's short
 /// length, the record's long one and the vault count.
 const PAYLOAD_FIXED_BYTES: usize =
-    VERSION_BYTES + WRITTEN_AT_BYTES + PUBLIC_KEY_BYTES + LENGTH_BYTES + 2 * LONG_LENGTH_BYTES;
+    VERSION_BYTES + WRITTEN_AT_BYTES + KEY_ID_BYTES + LENGTH_BYTES + 2 * LONG_LENGTH_BYTES;
 
 // ─── the account record ─────────────────────────────────────────────────────
 
@@ -222,7 +223,7 @@ pub enum BackupKeyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chain {
     /// The identity key at its end: the only one that writes under it.
-    pub writer: [u8; PUBLIC_KEY_BYTES],
+    pub writer: [u8; SIGNING_PUBLIC_KEY_BYTES],
     /// The replacements walked.
     pub links: u32,
     /// Of those, the ones the recovery key signed.
@@ -728,7 +729,7 @@ pub struct Standing {
     /// Its writer's [`Chain::generation`].
     pub generation: u32,
     /// The identity key that signed it.
-    pub writer: [u8; PUBLIC_KEY_BYTES],
+    pub writer: [u8; SIGNING_PUBLIC_KEY_BYTES],
     /// When it says it was written, by the writer's clock.
     pub written_at: u64,
 }

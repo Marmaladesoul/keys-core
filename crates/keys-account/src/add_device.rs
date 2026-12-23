@@ -68,7 +68,7 @@
 use keys_pairing::fleet_key::FLEET_KEY_STORED_BYTES;
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
 use keys_pairing::keys::SIGNATURE_BYTES;
-use keys_pairing::keys::{ACCOUNT_STORED_BYTES, PUBLIC_KEY_BYTES};
+use keys_pairing::keys::{ACCOUNT_STORED_BYTES, PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{
     AccountKeys, DeviceKeys, DevicePublicKeys, EndpointId, FleetKey, FrameKind, SessionError,
     VerifiedSession,
@@ -93,7 +93,7 @@ const BACKUP_KEY_PRESENT: u8 = 1;
 /// key, the relay and vault keys, the author id and the request's
 /// signature.
 const KEYS_SIGNING_AT: usize = 1;
-const KEYS_RELAY_AT: usize = KEYS_SIGNING_AT + PUBLIC_KEY_BYTES;
+const KEYS_RELAY_AT: usize = KEYS_SIGNING_AT + SIGNING_PUBLIC_KEY_BYTES;
 const KEYS_VAULT_AT: usize = KEYS_RELAY_AT + KEM_PUBLIC_BYTES;
 const KEYS_AUTHOR_AT: usize = KEYS_VAULT_AT + KEM_PUBLIC_BYTES;
 const KEYS_SIGNATURE_AT: usize = KEYS_AUTHOR_AT + PUBLIC_KEY_BYTES;
@@ -294,7 +294,7 @@ pub fn open_device_keys(
         return Err(AddDeviceError::UnusableKeys);
     };
     let keys = DevicePublicKeys {
-        signing: array(field(KEYS_SIGNING_AT, PUBLIC_KEY_BYTES)),
+        signing: array(field(KEYS_SIGNING_AT, SIGNING_PUBLIC_KEY_BYTES)),
         relay,
         vault,
     };

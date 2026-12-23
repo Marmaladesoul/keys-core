@@ -40,7 +40,7 @@
 //! vault_id ‖ doc_id ‖ epoch ‖ count ‖ members`.
 
 use keys_pairing::hybrid::KEY_ID_BYTES;
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{AccountKeys, SignedStatement};
 
 use super::record::{DeviceId, EPOCH_BYTES, Reader, RecordError, VaultId};
@@ -154,7 +154,7 @@ impl CarriedMembers {
 
     pub(super) fn decode(
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let vault_id = reader.array()?;
         let doc_id = reader.array()?;

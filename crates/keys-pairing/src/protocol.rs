@@ -110,7 +110,8 @@ use crate::hybrid::{
     pairing_kem,
 };
 use crate::keys::{
-    AccountKeys, AccountPublicKeys, PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SignedStatement,
+    AccountKeys, AccountPublicKeys, RECOVERY_PUBLIC_KEY_BYTES, SIGNATURE_BYTES,
+    SIGNING_PUBLIC_KEY_BYTES, SignedStatement,
 };
 use crate::secret::Secret;
 use crate::session::{
@@ -153,8 +154,8 @@ pub const CONFIRM_BYTES: usize = TYPE_BYTES + TAG_BYTES;
 /// A Person's key-set frame: the session frame around `lv_cat(identity,
 /// recovery, encryption, signature)`, the encryption key an X-Wing key.
 pub const PERSON_KEYS_FRAME_BYTES: usize = FRAME_OVERHEAD_BYTES
-    + prepend_len_size(PUBLIC_KEY_BYTES)
-    + prepend_len_size(PUBLIC_KEY_BYTES)
+    + prepend_len_size(SIGNING_PUBLIC_KEY_BYTES)
+    + prepend_len_size(RECOVERY_PUBLIC_KEY_BYTES)
     + prepend_len_size(KEM_PUBLIC_BYTES)
     + prepend_len_size(SIGNATURE_BYTES);
 /// The longest message a side sends before its pairing has verified: a
@@ -528,8 +529,8 @@ fn check_key_set(
     expected_identity: Option<KeyId>,
 ) -> Result<AccountPublicKeys, RunFailure> {
     let mut reader = Reader::new(key_set);
-    let identity = reader.lv_array::<PUBLIC_KEY_BYTES>()?;
-    let recovery = reader.lv_array::<PUBLIC_KEY_BYTES>()?;
+    let identity = reader.lv_array::<SIGNING_PUBLIC_KEY_BYTES>()?;
+    let recovery = reader.lv_array::<RECOVERY_PUBLIC_KEY_BYTES>()?;
     let encryption = KemPublic::from_bytes(&reader.lv_array::<KEM_PUBLIC_BYTES>()?)
         .map_err(|_| RunFailure::InvalidPeerKeys)?;
     let keys = AccountPublicKeys {
@@ -1089,6 +1090,7 @@ mod tests {
     use super::*;
     use crate::FrameKind;
     use crate::hybrid::X25519_PUBLIC_BYTES;
+    use crate::keys::PUBLIC_KEY_BYTES;
     use sha2::Sha256;
 
     const DISPLAY: EndpointId = [0xd1; 32];
