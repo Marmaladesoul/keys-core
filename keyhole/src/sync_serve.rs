@@ -184,6 +184,8 @@ pub enum DocSource {
 pub struct RemoveDevice {
     /// The removed device's directory.
     pub device: PathBuf,
+    /// Ask only once this file exists.
+    pub once: Option<PathBuf>,
     /// Re-key the vault the account indexes in the removal.
     pub rekey: bool,
     /// The remaining devices to leave out of that re-key: each its
@@ -200,6 +202,7 @@ impl RemoveDevice {
     pub fn alone(device: PathBuf) -> Self {
         Self {
             device,
+            once: None,
             rekey: false,
             leave_out: Vec::new(),
             write_off: false,

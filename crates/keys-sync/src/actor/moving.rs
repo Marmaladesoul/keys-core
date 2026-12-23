@@ -4,6 +4,7 @@
 //! document to the devices still on it and, for a window, to a device it
 //! removed, and forgetting the account.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,9 +13,9 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use super::{Actor, Input, Node, OwnWrites, Reply};
+use crate::fleet::Listing;
 use crate::foreign::{Called, Trait};
-use crate::ids::DocId;
-use crate::ids::VaultId;
+use crate::ids::{AuthorId, DocId, VaultId};
 use crate::keyfile::KeyfileKeys;
 use crate::service::VerbError;
 use crate::state_file::FleetRecord;
@@ -89,6 +90,29 @@ pub(super) enum LetGo {
     Leave,
     /// Deleted: nobody else was ever pointed at it.
     Drop,
+}
+
+/// Refuses a removal ([`VerbError::FleetUnread`], ask again) whose read of
+/// `doc`, made from `listing`, newer records have overtaken, `removed`'s own
+/// aside, so that what it writes as itself doesn't put its removal off. What
+/// it writes under an author the account doesn't know still does, as an
+/// entry nobody serves would; Lost or Stolen makes no such check.
+async fn refuse_overtaken<T: Transport>(
+    ctx: &Ctx<T>,
+    doc: DocId,
+    listing: &Listing,
+    removed: &BTreeSet<AuthorId>,
+) -> Result<(), VerbError> {
+    let timeout = ctx.tunables.transport_call_timeout;
+    let stands = listing
+        .still_stands(&ctx.transport, doc, removed, timeout)
+        .await
+        .map_err(VerbError::Transport)?;
+    if stands {
+        Ok(())
+    } else {
+        Err(VerbError::FleetUnread)
+    }
 }
 
 impl<B: TransportBinder> Actor<B> {
@@ -310,10 +334,18 @@ impl<B: TransportBinder> Actor<B> {
             Ok(sources) => sources,
             Err(refused) => return answer(reply, refused.into()),
         };
+        // A removal re-keys vaults from where the read says they are, so one
+        // that newer records have overtaken would strand whoever wrote them.
+        // Lost or Stolen doesn't wait to find out.
+        let removed = match request.removal_set().may_miss(&old) {
+            MayMiss::Only(writers) => Some(writers),
+            MayMiss::Nothing | MayMiss::AllBut(_) | MayMiss::Anything => None,
+        };
         let accepted_epoch = self.accepted_epoch();
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);
         };
+        let listing = Arc::clone(&account.listing);
         account.moving = Moving::Removing { token, doc: None };
         let read = if account.missed_nothing() {
             ReadCompleteness::Whole
@@ -328,6 +360,9 @@ impl<B: TransportBinder> Actor<B> {
         tokio::spawn(async move {
             let result = async {
                 let rekey_from = rekey_keys(&keys, sources).await?;
+                if let Some(removed) = removed {
+                    refuse_overtaken(&ctx, old_config.doc, &listing, &removed).await?;
+                }
                 let removing = Removing {
                     old,
                     old_config,
@@ -374,6 +409,8 @@ impl<B: TransportBinder> Actor<B> {
             Err(error) => {
                 account.moving = Moving::Idle;
                 self.account_version += 1;
+                // Asking again needs a newer read.
+                account.dirty |= error == RemoveDeviceError::Verb(VerbError::FleetUnread);
                 // Rounds held vaults the account indexes while it moved; with
                 // no move after all, they publish what they held now.
                 self.mark_all_dirty();

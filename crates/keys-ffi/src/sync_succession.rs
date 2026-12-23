@@ -328,8 +328,9 @@ impl SyncService {
     /// [`SyncVerbError::MoveInFlight`] while a removal runs or a move
     /// waits to be named; [`SyncVerbError::FleetUnread`] before the fleet
     /// has been read in full (a move removing exactly one device may miss
-    /// that device's entries), or since this device's latest fleet write
-    /// (ask again); [`SyncVerbError::NoAccount`],
+    /// that device's entries), since this device's latest fleet write, or
+    /// since newer records reached this device from any but the one being
+    /// removed (ask again); [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::Superseded`],
     /// [`SyncVerbError::NodeUnavailable`], [`SyncVerbError::Unsealable`];
     /// [`SyncVerbError::KeyUnavailable`] (ask again) or

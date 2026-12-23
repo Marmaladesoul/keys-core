@@ -45,7 +45,7 @@ use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
 use crate::first_copy::{self, CopyOpener, FirstCopy, FirstCopyRefused};
 use crate::fleet::{
     self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, Fetching,
-    Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome,
+    Listing, Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome,
 };
 use crate::foreign::{Called, Gate, Trait};
 use crate::friends::{FriendReadOutcome, FriendshipRefused, PersonEnded, Tended};
@@ -757,6 +757,8 @@ struct AccountSlot {
     /// Which of that read's listings were past their cap. Held with it,
     /// never stored.
     overflowed: Overflowed,
+    /// What that read was made from. Held with it, never stored.
+    listing: Arc<Listing>,
     fetched: Arc<FetchedCache>,
     /// The fetches the reads began, but while a read has them.
     fetching: Option<Fetching>,
@@ -800,6 +802,7 @@ impl AccountSlot {
             read: None,
             missed: Missed::Nothing,
             overflowed: Overflowed::default(),
+            listing: Arc::default(),
             fetched: Arc::default(),
             fetching: None,
             kept_over_cap: None,
@@ -3035,6 +3038,7 @@ impl<B: TransportBinder> Actor<B> {
         account.fetching = Some(outcome.fetching);
         account.missed = outcome.missed;
         account.overflowed = outcome.overflowed;
+        account.listing = Arc::new(outcome.listing);
         account.last_read_ms = Some(now_ms);
         let read = outcome.read;
         let fits = FleetRecord::fits(&read.kept);

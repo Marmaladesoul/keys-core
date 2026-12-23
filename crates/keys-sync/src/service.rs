@@ -716,8 +716,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// the ones the user confirmed ([`crate::succession`]). Planned from the
     /// latest read of the fleet document at the epoch this device accepted
     /// that missed nothing but the removed device's own entries, so it is
-    /// refused while the read missed any other ([`VerbError::FleetUnread`])
-    /// or is out of step.
+    /// refused while the read missed any other, or newer ones than it read
+    /// have reached this device ([`VerbError::FleetUnread`]), or it is out
+    /// of step.
     ///
     /// On `Ok` the removal is done: the old document names the successor
     /// and the tombstone, and every remaining device follows when it next

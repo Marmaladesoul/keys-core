@@ -2263,6 +2263,28 @@ async fn a_removal_runs_past_the_removed_devices_entries_that_keep_being_replace
     assert_eq!(moved.epoch, 1);
 }
 
+/// Lost or Stolen never waits to see whether its read has been overtaken,
+/// as a removal does: asked the once, it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_runs_from_a_read_that_newer_records_have_overtaken() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, kept) = (&fleet.peers[0], fleet.devices[1].author);
+    *lock(&a.faults().listed_before_replaced) = net.written_by(fleet.doc, kept);
+    fleet.peers[1]
+        .service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    tokio::time::sleep(SETTLE).await;
+    lock(&a.faults().listed_before_replaced).clear();
+    let moved = fleet
+        .lost_or_stolen(0, &[1], &replaced(&fleet), true)
+        .await
+        .expect("replaced at the first asking");
+    follows(&fleet.peers[1], &moved).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_devices_word_is_read_past_entries_that_keep_being_replaced() {
     let net = FakeNet::default();

@@ -696,6 +696,51 @@ async fn a_removal_waits_out_a_read_of_records_replaced_since_they_were_listed()
     ));
 }
 
+/// A removal re-keys nothing from a read that newer records have overtaken,
+/// though that read missed nothing: a re-keyed the vault since, and a
+/// removal by b from where the vault was before would shut a out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_waits_out_a_read_that_newer_records_have_overtaken() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = third_device(&net, &p).await;
+    let b = &p.b.service;
+    until("b to read all three", || {
+        b.account_status()
+            .read
+            .is_some_and(|read| read.view.devices.len() == 3)
+    })
+    .await;
+    // b has read a's older records, and still finds them after the re-key.
+    *lock(&p.b.faults().listed_before_replaced) = net.written_by(p.fleet, p.da.author);
+    assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
+    tokio::time::sleep(SETTLE).await;
+    lock(&p.b.faults().listed_before_replaced).clear();
+
+    let removed = once_read(|| {
+        b.remove_device(RemoveDevice {
+            removed: dc.fleet_id(),
+            account: p.account.keys(),
+            rekeyed: vec![RekeyedVaultInput {
+                vault_id: fleet_vault,
+                keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+                members: vec![p.da.fleet_id(), p.db.fleet_id()],
+            }],
+            written_off: Vec::new(),
+        })
+    })
+    .await;
+    assert!(
+        matches!(
+            removed,
+            Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fleet_vault
+        ),
+        "{removed:?}"
+    );
+}
+
 /// A removal refuses to re-key a vault the remover's list doesn't name by
 /// its id in the account: without the id, the remover would neither stop
 /// publishing to the old document nor be able to take its own re-key up.

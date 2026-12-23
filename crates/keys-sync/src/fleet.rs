@@ -41,7 +41,10 @@
 //! entries it missed (`Missed`) and which listings were past their cap
 //! (`Overflowed`), held with the read and never stored: a move needs a
 //! read that missed and left unlisted nothing of the devices it waits for
-//! (`RemovalSet::may_miss`).
+//! (`RemovalSet::may_miss`). A removal needs more: just before it writes
+//! anything it lists the document again, and runs only if that finds what
+//! the read was made from (`Listing::still_stands`), the removed device's
+//! own entries aside.
 //!
 //! Before any of that, what was kept is read on its own: a kept entry that
 //! no longer opens means the account was named with the wrong fleet key or
@@ -230,6 +233,8 @@ pub(crate) struct ReadOutcome {
     pub(crate) fetching: Fetching,
     /// Which listings were past their cap, leaving entries unlisted.
     pub(crate) overflowed: Overflowed,
+    /// What it was made from.
+    pub(crate) listing: Listing,
 }
 
 impl ReadOutcome {
@@ -313,6 +318,12 @@ pub(crate) enum ReadFailure {
     Transport(TransportError),
 }
 
+impl From<TransportError> for ReadFailure {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+
 /// What a read is given: the account, what the last read kept, the writers
 /// the account knows, and the values fetched last time.
 pub(crate) struct ReadInput {
@@ -346,11 +357,11 @@ pub(crate) async fn read<T: Transport>(
     if !kept.is_empty() && !kept_still_opens(&config, kept.clone()).await? {
         return Err(ReadFailure::Mismatch);
     }
-    let caps = ListingCaps {
-        known_writer: MAX_ENTRIES_PER_KNOWN_WRITER,
-        others: MAX_FLEET_ENTRIES,
+    let listed = list(&transport, config.doc, &known, FLEET_CAPS, call_timeout).await?;
+    let listing = Listing {
+        entries: listed.entries.iter().map(named).collect(),
+        known: known.clone(),
     };
-    let listed = list(&transport, config.doc, &known, caps, call_timeout).await?;
     fetching.unknown = listed.entries.iter().map(|e| e.author).collect();
     fetching.unknown.retain(|author| !known.contains(author));
     let fetched = fetch(
@@ -388,7 +399,44 @@ pub(crate) async fn read<T: Transport>(
         missed,
         fetching,
         overflowed: listed.overflowed,
+        listing,
     })
+}
+
+/// The entries a read was made from, whether or not it could fetch them. In
+/// memory only.
+#[derive(Default)]
+pub(crate) struct Listing {
+    entries: BTreeSet<Named>,
+    /// The writers listed as known ones.
+    known: BTreeSet<AuthorId>,
+}
+
+impl Listing {
+    /// Whether listing `doc` again finds these very entries, leaving out
+    /// those `but` wrote. A document is listed a writer at a time, so a
+    /// listing may hold one writer's older entries beside another's newer
+    /// ones, and more arrive once it is over. Two that agree show the
+    /// document as it was all through the time between them: an entry is only
+    /// ever replaced by a newer one, never put back.
+    pub(crate) async fn still_stands<T: Transport>(
+        &self,
+        transport: &Arc<T>,
+        doc: DocId,
+        but: &BTreeSet<AuthorId>,
+        call_timeout: Duration,
+    ) -> Result<bool, TransportError> {
+        let listed = list(transport, doc, &self.known, FLEET_CAPS, call_timeout).await?;
+        if listed.incomplete || !listed.overflowed.only_by(but) {
+            return Ok(false);
+        }
+        let now: BTreeSet<Named> = listed.entries.iter().map(named).collect();
+        let counts = |entry: &&Named| !but.contains(&entry.0);
+        Ok(now
+            .iter()
+            .filter(counts)
+            .eq(self.entries.iter().filter(counts)))
+    }
 }
 
 /// What bounds fetching a listing's entries.
@@ -865,6 +913,12 @@ pub(crate) struct ListingCaps {
     pub(crate) others: usize,
 }
 
+/// What listing a fleet document takes.
+const FLEET_CAPS: ListingCaps = ListingCaps {
+    known_writer: MAX_ENTRIES_PER_KNOWN_WRITER,
+    others: MAX_FLEET_ENTRIES,
+};
+
 /// Lists each known writer's entries, then every other writer's.
 pub(crate) async fn list<T: Transport>(
     transport: &Arc<T>,
@@ -872,7 +926,7 @@ pub(crate) async fn list<T: Transport>(
     known: &BTreeSet<AuthorId>,
     caps: ListingCaps,
     call_timeout: Duration,
-) -> Result<Listed, ReadFailure> {
+) -> Result<Listed, TransportError> {
     let mut listed = list_by(transport, doc, known, caps.known_writer, call_timeout).await?;
     listing(
         transport,
@@ -893,7 +947,7 @@ pub(crate) async fn list_by<T: Transport>(
     authors: &BTreeSet<AuthorId>,
     max_entries: usize,
     call_timeout: Duration,
-) -> Result<Listed, ReadFailure> {
+) -> Result<Listed, TransportError> {
     let mut listed = Listed {
         entries: Vec::new(),
         incomplete: false,
@@ -922,7 +976,7 @@ async fn listing<T: Transport>(
     max_entries: usize,
     call_timeout: Duration,
     listed: &mut Listed,
-) -> Result<(), ReadFailure> {
+) -> Result<(), TransportError> {
     let result = tokio::time::timeout(
         call_timeout,
         transport.list_all_entries(doc, writers, max_entries),
@@ -938,7 +992,7 @@ async fn listing<T: Transport>(
             Writers::Except(known) => listed.overflowed.others = Some(known.clone()),
         },
         Err(e @ (TransportError::NodeLost | TransportError::DocMissing)) => {
-            return Err(ReadFailure::Transport(e));
+            return Err(e);
         }
         Err(_) => listed.incomplete = true,
     }
