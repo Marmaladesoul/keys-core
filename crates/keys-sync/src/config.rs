@@ -44,6 +44,11 @@ pub const OTHERS_TURN_FREE: Duration = Duration::from_secs(10);
 /// time at most; several can take turns at it, and a stall shorter than
 /// [`OTHERS_TURN_FREE`] earns no rest.
 pub const OTHERS_REST_FACTOR: u32 = 4;
+/// The longest another account's device that keeps a fetch waiting goes
+/// without being asked again for what it didn't serve. Its account rests
+/// after each such wait, so this is what keeps one device that never answers
+/// from costing its account's others most of their turns.
+pub const OTHERS_UNSERVED_WAIT_MAX: Duration = Duration::from_hours(1);
 /// How long rounds with a neighbour must keep failing before it's a
 /// problem.
 pub const ROUNDS_FAILING_AFTER: Duration = Duration::from_mins(10);

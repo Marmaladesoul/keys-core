@@ -29,7 +29,9 @@
 //! first of its entries nobody serves, and nothing more is started once it
 //! has taken as long as one fetch may, so what a turn can cost doesn't grow
 //! with what the account lists. An account whose turn took long then rests
-//! for several times as long, while the vault's rounds go on without it.
+//! for several times as long, while the vault's rounds go on without it. The
+//! device that kept it waiting isn't asked again for longer still, so an
+//! account with one that never answers is read from its others meanwhile.
 //!
 //! # Publishing
 //!
@@ -62,7 +64,7 @@ use tokio::time::Instant;
 
 use crate::activity::ActivityKind;
 use crate::budget::DeriveBudget;
-use crate::config::{Clock, OTHERS_REST_FACTOR, Tunables};
+use crate::config::{Clock, OTHERS_REST_FACTOR, OTHERS_UNSERVED_WAIT_MAX, Tunables};
 use crate::engine::{IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, VaultEngine};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{FileError, KeyError, SyncHost};
@@ -134,14 +136,14 @@ const MAX_ABSENT_ACCOUNTS: usize = MAX_OTHER_ACCOUNTS;
 pub(crate) struct RoundMemo {
     /// Head entries set aside, per device, by their content hash.
     pub(crate) settled: BTreeMap<DeviceId, (ContentHash, Settled)>,
-    /// Other accounts' devices whose head or copy nobody served, by when it
-    /// was last asked for. Each ends its account's turn, so they are read
-    /// after the account's others, the one that has waited longest first:
-    /// one that is never served doesn't keep the rest from being asked for.
-    pub(crate) unserved: BTreeMap<DeviceId, Instant>,
+    /// Other accounts' devices whose head or copy nobody served. Each ends
+    /// its account's turn, so they are read after the account's others, the
+    /// one that has waited longest first: one that is never served doesn't
+    /// keep the rest from being asked for.
+    unserved: BTreeMap<DeviceId, Unserved>,
     /// Other accounts whose last turn took long, by when they are read
     /// again.
-    pub(crate) resting: BTreeMap<AccountIdentity, Instant>,
+    resting: BTreeMap<AccountIdentity, Instant>,
     /// Copies waiting for the user to approve their KDF settings, per
     /// device.
     pub(crate) kdf_pending: BTreeMap<DeviceId, PendingKdf>,
@@ -164,6 +166,20 @@ pub(crate) struct RoundMemo {
     /// ([`crate::first_copy`]). Each round that lists the document replaces
     /// them, and an engine attaching drops them.
     pub(crate) due: Vec<DueCopy>,
+}
+
+/// Another account's device whose head or copy nobody served.
+#[derive(Debug, Clone, Copy)]
+struct Unserved {
+    /// The head entry it was read for. A new one is asked for at once.
+    head_entry: ContentHash,
+    /// When it was last asked for.
+    asked_at: Instant,
+    /// How many times in a row asking took long.
+    long_asks: u32,
+    /// Where asking took long, when it is asked for again.
+    /// [`RoundMemo::waits_ended`] takes it once it comes.
+    wait_ends: Option<Instant>,
 }
 
 /// A peer's copy a round found due while no engine was attached: its
@@ -195,6 +211,69 @@ impl RoundMemo {
     /// Whether `account` is still resting at `now`.
     fn is_resting(&self, account: &AccountIdentity, now: Instant) -> bool {
         self.resting.get(account).is_some_and(|until| now < *until)
+    }
+
+    /// Nobody served what `device`'s head entry `head_entry` names, asked for
+    /// from `asked_at` to `gave_up`. If that took long, the same isn't asked
+    /// for again until well after the account's rest, longer each time in a
+    /// row, so that its other devices get turns that aren't spent on it.
+    fn not_served(
+        &mut self,
+        device: DeviceId,
+        head_entry: ContentHash,
+        asked_at: Instant,
+        gave_up: Instant,
+        t: &Tunables,
+    ) {
+        let took = gave_up - asked_at;
+        let before = self.unserved.get(&device);
+        let long_asks = if took < t.others_turn_free {
+            0
+        } else {
+            1 + before
+                .filter(|before| before.head_entry == head_entry)
+                .map_or(0, |before| before.long_asks)
+        };
+        let wait_ends = (long_asks > 0).then(|| {
+            let times_the_rest = 2u32.saturating_pow(long_asks);
+            let wait = (took * OTHERS_REST_FACTOR).saturating_mul(times_the_rest);
+            gave_up + wait.min(OTHERS_UNSERVED_WAIT_MAX)
+        });
+        self.unserved.insert(
+            device,
+            Unserved {
+                head_entry,
+                asked_at,
+                long_asks,
+                wait_ends,
+            },
+        );
+    }
+
+    /// Whether what `device`'s head entry `head_entry` names isn't to be
+    /// asked for yet.
+    fn is_waiting(&self, device: &DeviceId, head_entry: ContentHash, now: Instant) -> bool {
+        self.unserved.get(device).is_some_and(|unserved| {
+            unserved.head_entry == head_entry && unserved.wait_ends.is_some_and(|at| now < at)
+        })
+    }
+
+    /// When accounts' rests and devices' waits end.
+    pub(crate) fn wait_ends(&self) -> impl Iterator<Item = Instant> {
+        let devices = self.unserved.values().filter_map(|u| u.wait_ends);
+        self.resting.values().copied().chain(devices)
+    }
+
+    /// Whether an account's rest or a device's wait has ended by `now`, each
+    /// said once: there is something to read that wasn't read before.
+    pub(crate) fn waits_ended(&mut self, now: Instant) -> bool {
+        let resting = self.resting.len();
+        self.resting.retain(|_, until| now < *until);
+        let mut ended = self.resting.len() < resting;
+        for unserved in self.unserved.values_mut() {
+            ended |= unserved.wait_ends.take_if(|at| *at <= now).is_some();
+        }
+        ended
     }
 
     /// `account`'s turn ran from `began` to `ended`: one that took long is
@@ -1029,7 +1108,10 @@ async fn pull<T: Transport>(
         })
         .collect();
     // Those never found unserved first: nothing sorts before a time.
-    heads.sort_by_key(|(device, e)| (report.memo.unserved.get(device).copied(), e.author));
+    heads.sort_by_key(|(device, e)| {
+        let asked_at = report.memo.unserved.get(device).map(|u| u.asked_at);
+        (asked_at, e.author)
+    });
     let turn_ends = Instant::now() + t.transport_call_timeout;
     let mut copies_fetched = 0usize;
     for (device, head_entry) in heads {
@@ -1043,6 +1125,10 @@ async fn pull<T: Transport>(
         let writer = from.node_writing_under(author);
         let settled = report.memo.settled.get(&device);
         if settled.is_some_and(|(hash, _)| *hash == head_entry.hash) {
+            continue;
+        }
+        let asked_at = Instant::now();
+        if report.memo.is_waiting(&device, head_entry.hash, asked_at) {
             continue;
         }
         match head_to_fetch(from.roster, &author.0, &head_entry.key, head_entry.size) {
@@ -1080,7 +1166,10 @@ async fn pull<T: Transport>(
             Err(_) => {
                 report.not_served(device);
                 if from.account.is_some() {
-                    report.memo.unserved.insert(device, Instant::now());
+                    let gave_up = Instant::now();
+                    report
+                        .memo
+                        .not_served(device, head_entry.hash, asked_at, gave_up, t);
                     return ReadOn::Yes;
                 }
                 continue;
@@ -1206,7 +1295,10 @@ async fn pull<T: Transport>(
             Err(_) => {
                 report.not_served(device);
                 if from.account.is_some() {
-                    report.memo.unserved.insert(device, Instant::now());
+                    let gave_up = Instant::now();
+                    report
+                        .memo
+                        .not_served(device, head_entry.hash, asked_at, gave_up, t);
                     return ReadOn::Yes;
                 }
                 continue;
@@ -1814,5 +1906,76 @@ mod tests {
             ),
             "nobody else does"
         );
+    }
+
+    #[test]
+    fn a_device_that_keeps_a_fetch_waiting_waits_past_its_accounts_rest() {
+        let t = Tunables {
+            others_turn_free: Duration::from_secs(10),
+            ..Tunables::default()
+        };
+        let (device, head) = (DeviceId([7; 32]), ContentHash([1; 32]));
+        let asked = Instant::now();
+        let after = |secs| asked + Duration::from_secs(secs);
+        let mut memo = RoundMemo::default();
+        memo.not_served(device, head, asked, after(1), &t);
+        assert!(!memo.is_waiting(&device, head, after(1)), "it cost little");
+
+        memo.not_served(device, head, asked, after(90), &t);
+        memo.turn_taken(&account(8), asked, after(90), &t);
+        let rest = 90 * u64::from(OTHERS_REST_FACTOR);
+        assert!(memo.is_waiting(&device, head, after(90 + 2 * rest - 1)));
+        assert!(!memo.is_waiting(&device, head, after(90 + 2 * rest)));
+        let new_head = ContentHash([2; 32]);
+        assert!(!memo.is_waiting(&device, new_head, after(91)));
+
+        // Each end is said once.
+        assert_eq!(memo.wait_ends().min(), Some(after(90 + rest)));
+        assert!(!memo.waits_ended(after(91)));
+        assert!(memo.waits_ended(after(90 + rest)));
+        assert!(!memo.waits_ended(after(90 + rest)));
+        assert!(memo.waits_ended(after(90 + 2 * rest)));
+        assert_eq!(memo.wait_ends().min(), None);
+
+        // Longer each time in a row, up to a limit.
+        for _ in 0..40 {
+            memo.not_served(device, head, asked, after(90), &t);
+        }
+        let longest = after(90) + OTHERS_UNSERVED_WAIT_MAX;
+        assert_eq!(memo.wait_ends().max(), Some(longest));
+    }
+
+    fn account(n: u8) -> AccountIdentity {
+        [n; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES]
+    }
+
+    #[test]
+    fn what_accounts_off_the_list_spent_is_kept_until_it_is_made_good() {
+        let t = Tunables::default();
+        let start = Instant::now();
+        let nobody = VaultReaders::new(
+            Arc::new(Roster::open(&account(u8::MAX), []).expect("no devices")),
+            Arc::new(keys_account::OtherAccounts::default()),
+        );
+        let mut memo = RoundMemo::default();
+        let mut spent = DeriveBudget::new(&t, start);
+        assert!(spent.take(&t, start));
+        let source = Source::Account(Box::new(account(0)));
+        memo.budgets.insert(source, spent);
+        memo.keep_only(&nobody, start, &t);
+        assert_eq!(memo.budgets.len(), 1);
+        memo.keep_only(&nobody, start + t.derive_refill, &t);
+        assert_eq!(memo.budgets.len(), 0, "it is what a new one is");
+
+        // Past the cap, those with least left to wait go.
+        let most = u8::try_from(MAX_ABSENT_ACCOUNTS + 2).unwrap();
+        for n in 1..=most {
+            let until = start + Duration::from_secs(n.into());
+            memo.resting.insert(account(n), until);
+        }
+        memo.keep_only(&nobody, start, &t);
+        let kept: Vec<_> = memo.resting.keys().copied().collect();
+        let longest: Vec<_> = (3..=most).map(account).collect();
+        assert_eq!(kept, longest);
     }
 }
