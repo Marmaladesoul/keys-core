@@ -1221,18 +1221,28 @@ async fn wait_for_round_with(
     peer: &str,
 ) {
     tokio::time::timeout(MESH_MEETING_WAIT, async {
-        while let Some(event) = events.next().await {
-            if matches!(
-                event.expect("event"),
-                DocEvent::SyncFinished { peer_node_id, error: None } if peer_node_id == peer
-            ) {
-                return;
-            }
-        }
-        panic!("the event stream ended");
+        while next_round_with(events, peer).await.is_err() {}
     })
     .await
     .expect("no round succeeded with the peer");
+}
+
+/// How the next round `events`' node finishes with `peer` ends.
+async fn next_round_with(
+    events: &mut (impl futures_util::Stream<Item = keys_iroh_sync::Result<DocEvent>> + Unpin),
+    peer: &str,
+) -> Result<(), String> {
+    while let Some(event) = events.next().await {
+        if let DocEvent::SyncFinished {
+            peer_node_id,
+            error,
+        } = event.expect("event")
+            && peer_node_id == peer
+        {
+            return error.map_or(Ok(()), Err);
+        }
+    }
+    panic!("the event stream ended");
 }
 
 /// A peer holding a head it fetched but never merged serves that head to
@@ -1421,11 +1431,25 @@ async fn a_new_peer_joins_through_a_fetch_only_peer_while_the_writer_is_offline(
             ),
         ] {
             let (newcomer, _nb, _nd) = spin_up_node().await;
+            let mut b_events = b.subscribe_doc_events(&doc_id).await.expect("events");
             newcomer
                 .join_doc(ticket, DownloadPolicy::Everything)
                 .await
                 .unwrap_or_else(|e| panic!("join through {route} failed: {e}"));
             assert_head_arrives(&newcomer, &doc_id, &key, (&hash, &head), route).await;
+            // This wait steps around a fault, which this test doesn't cover.
+            // The newcomer can finish the join's round well before the
+            // fetch-only peer notes its end, and until then that peer refuses
+            // another. iroh-docs goes on counting the refused dial as running,
+            // so a write made in that gap, before the two are gossip
+            // neighbours, isn't delivered until something else delivers it.
+            // However the round ends for that peer, it then accepts a new one.
+            let _ = tokio::time::timeout(
+                MESH_MEETING_WAIT,
+                next_round_with(&mut b_events, &newcomer.node_id()),
+            )
+            .await
+            .expect("the fetch-only peer never finished the join's round");
 
             // The capability is writable, so the newcomer is a full peer.
             let own_key = vault_key(&newcomer.node_id());
