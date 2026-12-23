@@ -61,6 +61,18 @@ KEEPASS_CORE_URL="https://github.com/Marmaladesoul/keepass-core"
 CRATES_IO_SOURCE="registry+https://github.com/rust-lang/crates.io-index"
 KEEPASS_CORE_BRANCH="main"
 
+# iroh-docs is pinned (root Cargo.toml [patch]) to an unreleased upstream commit
+# carrying its #117/#118 fixes, so it too comes from git until a release carries
+# them. The pin gate verifies the locked rev is on this branch's history. Remove
+# this and the iroh-docs arm of the pin gate once iroh-docs publishes a release
+# that carries both fixes.
+IROH_DOCS_URL="https://github.com/n0-computer/iroh-docs"
+IROH_DOCS_BRANCH="main"
+# The exact commit Cargo.toml's [patch] pins (iroh-docs#117/#118). The gate
+# accepts only this rev, so the exception can't silently widen to another git
+# commit; bump it here together with the [patch] when the pin moves.
+IROH_DOCS_REV="1aca659cb57e0cd5ae22f072584931b203c09761"
+
 # The sibling keepass-core checkout the vault tests fall back to when
 # KEYS_TEST_FIXTURES_DIR is unset (see crates/keys-ffi/tests/common/mod.rs).
 SIBLING_FIXTURES_DIR="$ROOT/../KeepassCore/tests/fixtures"
@@ -323,12 +335,31 @@ gate_keepass_pin() {
             | "\(.name) \(.source)"' <<<"$metadata")"$'\n'
     done
     locked="$(sort -u <<<"$locked" | sed '/^$/d')"
+
+    # iroh-docs is the one other git crate allowed, pinned to an unreleased
+    # upstream commit for its #117/#118 fixes. Check and strip its row, then the
+    # rest must be exactly keepass-core/-merge.
+    local iroh_rows iroh_sources iroh_rev
+    iroh_rows="$(grep '^iroh-docs ' <<<"$locked" || true)"
+    locked="$(grep -v '^iroh-docs ' <<<"$locked" || true)"
+    if [ -n "$iroh_rows" ]; then
+        iroh_sources="$(cut -d' ' -f2 <<<"$iroh_rows" | sort -u)"
+        iroh_rev="${iroh_sources##*#}"
+        if ! [[ "$iroh_rev" =~ ^[0-9a-f]{40}$ ]] ||
+            [ "$iroh_rev" != "$IROH_DOCS_REV" ] ||
+            [ "$iroh_sources" != "git+$IROH_DOCS_URL?rev=$iroh_rev#$iroh_rev" ]; then
+            echo "iroh-docs may come from git only as $IROH_DOCS_URL at the pinned rev $IROH_DOCS_REV (Cargo.toml's [patch]). cargo resolves:"
+            echo "$iroh_rows"
+            return 1
+        fi
+    fi
+
     sources="$(cut -d' ' -f2 <<<"$locked" | sort -u)"
     rev="${sources##*#}"
     if [ "$(cut -d' ' -f1 <<<"$locked")" != "$(printf 'keepass-core\nkeepass-merge')" ] ||
         ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]] ||
         [ "$sources" != "git+$KEEPASS_CORE_URL?rev=$rev#$rev" ]; then
-        echo "Only keepass-core and keepass-merge may come from outside crates.io and this repo, both from $KEEPASS_CORE_URL, locked at the full rev Cargo.toml pins. cargo resolves:"
+        echo "Only keepass-core, keepass-merge and iroh-docs may come from outside crates.io and this repo. keepass-core/-merge from $KEEPASS_CORE_URL, locked at the full rev Cargo.toml pins. cargo resolves:"
         echo "$locked"
         return 1
     fi
@@ -345,6 +376,19 @@ gate_keepass_pin() {
     if [ "$status" -ne 0 ]; then
         echo "keepass-core rev $rev is not on $KEEPASS_CORE_URL's $KEEPASS_CORE_BRANCH (exit $status). Pin a commit from its $KEEPASS_CORE_BRANCH; if that branch was rewritten, move the pin to a current commit."
         return 1
+    fi
+
+    if [ -n "$iroh_rows" ]; then
+        git init -q --bare "$tmp/iroh-docs.git"
+        git --git-dir="$tmp/iroh-docs.git" fetch -q --filter=tree:0 "$IROH_DOCS_URL" \
+            "+refs/heads/$IROH_DOCS_BRANCH:refs/heads/$IROH_DOCS_BRANCH"
+        status=0
+        git --git-dir="$tmp/iroh-docs.git" merge-base --is-ancestor "$iroh_rev" "$IROH_DOCS_BRANCH" || status=$?
+        if [ "$status" -ne 0 ]; then
+            echo "iroh-docs rev $iroh_rev is not on $IROH_DOCS_URL's $IROH_DOCS_BRANCH (exit $status). Pin a commit from its $IROH_DOCS_BRANCH."
+            return 1
+        fi
+        echo "iroh-docs is locked at $iroh_rev, on iroh-docs' $IROH_DOCS_BRANCH."
     fi
     echo "keepass-core and keepass-merge are locked at $rev, on keepass-core's $KEEPASS_CORE_BRANCH."
 }

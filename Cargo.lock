@@ -2227,8 +2227,7 @@ dependencies = [
 [[package]]
 name = "iroh-docs"
 version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fd1bd5e39d0321a3c4a2bcef9650476c076e2df41a0e84577eca23d6de6c8ab"
+source = "git+https://github.com/n0-computer/iroh-docs?rev=1aca659cb57e0cd5ae22f072584931b203c09761#1aca659cb57e0cd5ae22f072584931b203c09761"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2688,6 +2687,8 @@ dependencies = [
  "n0-future",
  "noq",
  "noq-proto",
+ "postcard",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

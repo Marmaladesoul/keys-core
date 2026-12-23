@@ -25,6 +25,16 @@ uniffi = "0.29"
 keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "fdfb71a9c52fc45920069d3ba770ed95cdade0d4" }
 keepass-merge = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "fdfb71a9c52fc45920069d3ba770ed95cdade0d4" }
 
+# iroh-docs is pinned to an unreleased upstream commit carrying two hardening
+# fixes to its sync path (iroh-docs#117 and #118), not yet in a published
+# release. The rev is still version 0.101.0 with the same dependency bounds, so
+# no other crate moves and the `version = "0.101"` reqs below hold; `build.rs`
+# is unchanged from the 0.101.0 tag.
+# Revert to a crates.io version once iroh-docs publishes a release that carries
+# both #117 and #118.
+[patch.crates-io]
+iroh-docs = { git = "https://github.com/n0-computer/iroh-docs", rev = "1aca659cb57e0cd5ae22f072584931b203c09761" }
+
 [workspace.package]
 version = "0.0.0"
 edition = "2024"

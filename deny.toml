@@ -159,4 +159,11 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # until they publish to crates.io. Everything else must come from crates.io.
 # This allows the URL only; the keepass-pin gate in scripts/gates.sh checks
 # the locked commit is on keepass-core's main.
-allow-git = ["https://github.com/Marmaladesoul/keepass-core"]
+# iroh-docs is pinned to an unreleased commit carrying its #117/#118 fixes
+# (see the [patch] in Cargo.toml); the keepass-pin gate checks the locked rev
+# is on iroh-docs' main. Remove this entry once iroh-docs publishes a release
+# that carries both fixes.
+allow-git = [
+    "https://github.com/Marmaladesoul/keepass-core",
+    "https://github.com/n0-computer/iroh-docs",
+]

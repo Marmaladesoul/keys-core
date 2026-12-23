@@ -37,6 +37,8 @@
 uniffi::setup_scaffolding!();
 
 mod diagnostics;
+#[cfg(test)]
+mod doc_isolation_tests;
 mod error;
 mod events;
 mod identity;
