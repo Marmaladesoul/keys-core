@@ -66,6 +66,9 @@ pub(crate) const FLEET_KEPT_FILE: &str = "fleet.kept";
 pub(crate) const FLEET_SEQUENCE_FILE: &str = "fleet.sequence";
 pub(crate) const BLOB_DIR: &str = "node-blobs";
 pub(crate) const DOC_DIR: &str = "node-docs";
+/// Where [`fleet_write_unserved`] puts content, away from what the device
+/// serves.
+const UNSERVED_BLOB_DIR: &str = "unserved-blobs";
 
 /// A rendezvous directory's files.
 const ADVERT_FILE: &str = "advert";
@@ -525,6 +528,38 @@ pub async fn fleet_read(dir: &Path, forget_kept: bool) -> Result<()> {
     let read = fleet.read(&device).await?;
     print_view(&device, &read);
     device.node.shutdown().await?;
+    Ok(())
+}
+
+/// `account-fleet-write-unserved`: the stopped device in `dir` writes `count`
+/// entries into the fleet document whose content it never serves, so every
+/// other device lists them and none can fetch them.
+pub async fn fleet_write_unserved(dir: &Path, count: usize) -> Result<()> {
+    // Nothing imported into this store outlives the call, so the device's
+    // own store never has the content its document then names.
+    let nowhere = dir.join(UNSERVED_BLOB_DIR);
+    let node = bind_local_node_for_testing(NodeConfig {
+        identity: Identity {
+            secret_key_bytes: read(dir, NODE_IDENTITY_FILE)?,
+        },
+        blob_dir: nowhere.to_string_lossy().into_owned(),
+        doc_dir: dir.join(DOC_DIR).to_string_lossy().into_owned(),
+        relay_urls: Vec::new(),
+    })
+    .await?;
+    let doc = String::from_utf8(read(dir, FLEET_DOC_FILE)?)?;
+    ensure!(
+        node.open_existing_doc(doc.clone()).await?,
+        "the fleet document isn't in this device's store"
+    );
+    for index in 0..count {
+        let entry = format!("unserved-{index}");
+        node.set_entry(doc.clone(), entry.clone().into_bytes(), entry.into_bytes())
+            .await?;
+    }
+    println!("author: {}", node.author_id().await?);
+    println!("unserved: {count}");
+    node.shutdown().await?;
     Ok(())
 }
 

@@ -186,8 +186,26 @@ pub struct RemoveDevice {
     pub device: PathBuf,
     /// Re-key the vault the account indexes in the removal.
     pub rekey: bool,
+    /// The remaining devices to leave out of that re-key: each its
+    /// directory, or a file holding its id.
+    pub leave_out: Vec<PathBuf>,
     /// Write off the vault the account indexes in the removal.
     pub write_off: bool,
+    /// The file holding the account's id of another vault to write off.
+    pub write_off_vault: Option<PathBuf>,
+}
+
+impl RemoveDevice {
+    /// Removes `device`, with no vault to re-key or write off.
+    pub fn alone(device: PathBuf) -> Self {
+        Self {
+            device,
+            rekey: false,
+            leave_out: Vec::new(),
+            write_off: false,
+            write_off_vault: None,
+        }
+    }
 }
 
 /// The epoch [`Serve::move_vault_unproven`] signs the indexed vault.
@@ -370,13 +388,14 @@ pub async fn run(serve: Serve) -> Result<()> {
     }
     if let Some(removing) = &serve.remove_device {
         let rekeyed = moved_vault(device, removing.rekey)?;
-        let written_off = moved_vault(device, removing.write_off)?;
-        sync_succession::remove_device(&service, device, &removing.device, rekeyed, written_off)
-            .await?;
+        let mut written_off = written_off_vault(removing.write_off_vault.as_deref())?;
+        written_off.extend(moved_vault(device, removing.write_off)?);
+        sync_succession::remove_device(&service, device, removing, rekeyed, written_off).await?;
     }
     if let Some(args) = &serve.lost_or_stolen {
         let rekeyed = moved_vault(device, args.rekey)?;
-        sync_succession::lost_or_stolen(&service, device, args, rekeyed).await?;
+        let written_off = written_off_vault(args.write_off_vault.as_deref())?;
+        sync_succession::lost_or_stolen(&service, device, args, rekeyed, written_off).await?;
     }
     if let Some(args) = &serve.rekey_vault {
         sync_succession::rekey_vault(&service, device, VAULT_ID, args).await?;
@@ -1014,6 +1033,17 @@ enum RekeyStep {
     CutShort,
 }
 
+/// The vault to write off by the id in the account that the file at `path`
+/// holds, if one is named.
+fn written_off_vault(path: Option<&Path>) -> Result<Vec<Vec<u8>>> {
+    path.map(|path| {
+        let id = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        unhex(id.trim()).with_context(|| format!("a vault id in {}", path.display()))
+    })
+    .into_iter()
+    .collect()
+}
+
 /// The id of the vault the account indexes, kept here, when a move acts
 /// on it (re-keys it, or writes it off).
 fn moved_vault(device: &Path, acts: bool) -> Result<Option<Vec<u8>>> {
@@ -1440,23 +1470,20 @@ async fn add_back(
     }
 }
 
-/// The switch intents the account's fleet read holds for the vault on this
-/// run's document: how many say off, and what the one for this device says.
-/// None while there are none.
+/// The switch intents the account's fleet read holds for the vault, by its
+/// id in the account (a device a re-key left out keeps an older document):
+/// how many say off, and what the one for this device says. None while
+/// there are none, or the device keeps no id for the vault.
 fn switches(serve: &Serve, service: &SyncService) -> Result<Option<String>> {
-    let Some(doc) = fs::read_to_string(serve.device.join(DOC_FILE))
-        .ok()
-        .map(|hex| unhex(hex.trim()))
-        .transpose()?
-    else {
+    let Some(fleet_vault) = named(&serve.device)? else {
         return Ok(None);
     };
     let status = service.account_status();
-    let Some(vault) = status
-        .read
-        .as_ref()
-        .and_then(|read| read.vaults.iter().find(|vault| vault.doc_id == doc))
-    else {
+    let Some(vault) = status.read.as_ref().and_then(|read| {
+        read.vaults
+            .iter()
+            .find(|vault| vault.vault_id == fleet_vault)
+    }) else {
         return Ok(None);
     };
     if vault.switches.is_empty() {

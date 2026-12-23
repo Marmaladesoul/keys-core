@@ -34,7 +34,7 @@ use crate::account_pair::{Reach, device_id_at};
 use crate::pairing::{hex, kebab};
 use crate::pairing_net::{Party, PersonSide, Scratch, verify_over, yes};
 use crate::sync_account::{AccountSetup, AccountSource, make_device, set_up};
-use crate::sync_serve::start_without_vaults;
+use crate::sync_serve::{RemoveDevice, start_without_vaults};
 use crate::sync_succession::{remove_device, take_up_move};
 
 const PERSON: PairingTransportKind = PairingTransportKind::Person;
@@ -475,7 +475,15 @@ impl World {
             .wait_for_friend(&self.person_alice, ALICE, 3)
             .await?;
 
-        remove_device(&self.mac.service, &self.mac.dir, &lost, None, None).await?;
+        let removing = RemoveDevice::alone(lost.clone());
+        remove_device(
+            &self.mac.service,
+            &self.mac.dir,
+            &removing,
+            None,
+            Vec::new(),
+        )
+        .await?;
         self.take_up_moves().await?;
         for device in [&self.mac, &self.phone] {
             device.wait_for_friend(&self.person_bob, BOB, 1).await?;
@@ -540,7 +548,15 @@ impl World {
 
         // The removal goes along when the fleet document moves.
         let phone = self.phone.dir.clone();
-        remove_device(&self.mac.service, &self.mac.dir, &phone, None, None).await?;
+        let removing = RemoveDevice::alone(phone.clone());
+        remove_device(
+            &self.mac.service,
+            &self.mac.dir,
+            &removing,
+            None,
+            Vec::new(),
+        )
+        .await?;
         self.take_up_move(&self.mac).await?;
         let again = asked(|| async {
             self.mac
