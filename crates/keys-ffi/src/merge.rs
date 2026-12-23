@@ -9,7 +9,7 @@
 //! decisions, mapped onto `keepass-merge`'s resolution types by
 //! [`resolution_ffi_to_km`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use keepass_core::model::{Entry as KcEntry, EntryId, GroupId};
 use keepass_merge::{
@@ -17,6 +17,7 @@ use keepass_merge::{
     ConflictSide as KmConflictSide, DeleteEditChoice as KmDeleteEditChoice,
     FieldDeltaKind as KmFieldDeltaKind, Resolution as KmResolution,
 };
+use keys_engine::is_login_code_secret;
 use uuid::Uuid;
 
 use crate::error::VaultError;
@@ -185,13 +186,13 @@ pub struct DeleteEditConflictFfi {
 ///
 /// Deliberately lean: it carries only what the resolver shows (identity,
 /// the visible text/appearance fields, and custom-field *names*), not the
-/// full engine read model. Protected values never cross here (custom
-/// fields with `is_protected` carry an empty `value`); the resolver fetches
+/// full engine read model. Secret values never cross here (custom fields
+/// with `is_protected` carry an empty `value`); the resolver fetches
 /// per-side plaintext on demand through the engine's
 /// `reveal_conflict_local_field` / `reveal_conflict_remote_field`. Built
 /// directly from the `keepass-core` model entry the merge crate hands back
 /// for each side.
-#[derive(uniffi::Record, Debug, Clone)]
+#[derive(uniffi::Record, Clone)]
 #[non_exhaustive]
 pub struct ConflictEntrySnapshotFfi {
     pub uuid: String,
@@ -201,8 +202,9 @@ pub struct ConflictEntrySnapshotFfi {
     pub url: String,
     pub notes: String,
     pub tags: Vec<String>,
-    /// User-defined custom fields in source declaration order. Protected
-    /// fields appear with `is_protected = true` and an empty `value`.
+    /// User-defined custom fields in source declaration order. Secret ones
+    /// appear with `is_protected = true` and an empty `value`: see
+    /// [`ConflictCustomFieldFfi`].
     pub custom_fields: Vec<ConflictCustomFieldFfi>,
     /// Built-in `KeePass` icon index (0–68); `custom_icon_uuid` overrides
     /// it for rendering when set.
@@ -223,35 +225,77 @@ pub struct ConflictEntrySnapshotFfi {
     pub expiry_time_ms: Option<i64>,
 }
 
-/// A custom field on a [`ConflictEntrySnapshotFfi`]. Protected fields carry
-/// their name with an empty `value` — plaintext is fetched on demand
-/// through the engine's per-side conflict reveal.
-#[derive(uniffi::Record, Debug, Clone)]
+/// A custom field on a [`ConflictEntrySnapshotFfi`].
+///
+/// A value is withheld if either side of the conflict protects the field, now
+/// or in an old version, or if it is a login-code secret
+/// ([`is_login_code_secret`](keys_engine::is_login_code_secret)), protected
+/// or not, as [`HistoricCustomField`](crate::HistoricCustomField) withholds
+/// an old version's. A withheld field is always marked `is_protected`, even
+/// where this side's file doesn't protect it, so an empty `value` can't be
+/// taken for the field's own. Its plaintext is fetched on demand through the
+/// engine's per-side conflict reveal.
+#[derive(uniffi::Record, Clone)]
 #[non_exhaustive]
 pub struct ConflictCustomFieldFfi {
     pub name: String,
     /// Empty when `is_protected == true`; the on-disk value otherwise.
     pub value: String,
+    /// Whether the value is withheld: mask it, and reveal it on demand.
     pub is_protected: bool,
+}
+
+/// Shows only what can't hold a secret.
+impl std::fmt::Debug for ConflictEntrySnapshotFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConflictEntrySnapshotFfi")
+            .field("uuid", &self.uuid)
+            .field("group_uuid", &self.group_uuid)
+            .field("custom_fields", &self.custom_fields)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Leaves out the value.
+impl std::fmt::Debug for ConflictCustomFieldFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConflictCustomFieldFfi")
+            .field("name", &self.name)
+            .field("is_protected", &self.is_protected)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ConflictEntrySnapshotFfi {
     /// Shape a `keepass-core` model entry (one side of a conflict, as the
     /// merge crate hands it back) plus its resolved parent group into a
-    /// display snapshot. Protected custom-field values are blanked here —
-    /// they never cross the boundary at snapshot time.
-    pub(crate) fn from_model(entry: &KcEntry, group_uuid: GroupId) -> Self {
+    /// display snapshot. Secret custom-field values are blanked here — they
+    /// never cross the boundary at snapshot time. `other_side` is the same
+    /// entry on the conflict's other side: a field either one protects, now
+    /// or in an old version, is withheld from both.
+    pub(crate) fn from_model(entry: &KcEntry, other_side: &KcEntry, group_uuid: GroupId) -> Self {
+        let protected: HashSet<&str> = [entry, other_side]
+            .into_iter()
+            .flat_map(|side| std::iter::once(side).chain(&side.history))
+            .flat_map(|version| &version.custom_fields)
+            .filter(|f| f.protected)
+            .map(|f| f.key.as_str())
+            .collect();
         let custom_fields = entry
             .custom_fields
             .iter()
-            .map(|f| ConflictCustomFieldFfi {
-                name: f.key.clone(),
-                value: if f.protected {
-                    String::new()
-                } else {
-                    f.value.clone()
-                },
-                is_protected: f.protected,
+            .map(|f| {
+                let is_protected =
+                    protected.contains(f.key.as_str()) || is_login_code_secret(&f.key);
+                ConflictCustomFieldFfi {
+                    name: f.key.clone(),
+                    value: if is_protected {
+                        String::new()
+                    } else {
+                        f.value.clone()
+                    },
+                    is_protected,
+                }
             })
             .collect();
         Self {
