@@ -94,8 +94,11 @@ pub struct SyncAccountStatus {
     /// The endpoint ids of the devices that answer this one but no longer
     /// keep the account's document it is on, while none does. The account
     /// may have moved on without this device, or removed it, or they may
-    /// have forgotten the account: it can't tell which, so say only that
-    /// they no longer keep these records and that it may need adding again.
+    /// have forgotten the account: it can't tell which. One device is enough
+    /// to raise it while the others are off, a removed one included, so it
+    /// is no reason on its own to forget the account: say that those devices
+    /// no longer keep these records, and to check another of the account's
+    /// devices first.
     pub no_longer_served_by: Vec<Vec<u8>>,
 }
 

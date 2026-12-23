@@ -191,8 +191,9 @@ pub struct AccountStatus {
     /// is on, ascending, while none does. A device the account moved on
     /// without sees this, and so does one removed long enough ago that
     /// nobody serves it its removal: it can't tell which it is, nor whether
-    /// a peer forgot the account instead. Say only that they no longer keep
-    /// these records. Empty while no peer has answered, which says nothing.
+    /// a peer forgot the account instead. One peer is enough to raise it
+    /// while the others are off, a removed device included, so it is no
+    /// reason on its own to forget the account. Empty while no peer has answered, which says nothing.
     pub no_longer_served_by: Vec<NodeId>,
     /// The account's friendships, ascending by Person: one for each the
     /// fleet document links, but not those the account has ended.
