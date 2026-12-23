@@ -50,6 +50,11 @@ pub const OTHERS_REST_FACTOR: u32 = 4;
 /// transport's quick re-dials to span: past them it asks only every few
 /// minutes, and soon stops asking such a peer.
 pub const NOT_SERVED_AFTER: Duration = Duration::from_mins(1);
+/// The longest another account's device that keeps a fetch waiting goes
+/// without being asked again for what it didn't serve. Its account rests
+/// after each such wait, so this is what keeps one device that never answers
+/// from costing its account's others most of their turns.
+pub const OTHERS_UNSERVED_WAIT_MAX: Duration = Duration::from_hours(1);
 /// How long rounds with a neighbour must keep failing before it's a
 /// problem.
 pub const ROUNDS_FAILING_AFTER: Duration = Duration::from_mins(10);
