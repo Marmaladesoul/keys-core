@@ -133,6 +133,6 @@ pub use switch::{
 };
 pub use transport::{
     AuthorOrder, AuthorRank, DocEvent, Entry, EntryPick, EntryQuery, EntryRef, EventSink,
-    EventSource, MAX_WRITER_ROLL, NodeSecret, Picked, Picking, Transport, TransportBinder,
-    TransportError, TransportEvent, WriterRoll, Writers,
+    EventSource, MAX_WRITER_ROLL, NodeSecret, Picked, Picking, RoundEnd, Transport,
+    TransportBinder, TransportError, TransportEvent, WriterRoll, Writers,
 };

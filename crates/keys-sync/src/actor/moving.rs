@@ -721,9 +721,7 @@ impl<B: TransportBinder> Actor<B> {
         let wanted = read
             .view
             .previous
-            .filter(|_| {
-                within_window || read.view.devices.iter().any(|device| device.info.is_none())
-            })
+            .filter(|_| within_window || !read.view.yet_to_follow().is_empty())
             .map(DocId)
             // Never the account's document or a vault's: letting it go
             // later would stop it syncing.

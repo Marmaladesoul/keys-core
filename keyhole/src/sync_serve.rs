@@ -143,7 +143,8 @@ use crate::account_pair::{
 };
 use crate::pairing::hex;
 use crate::sync_account::{
-    AccountSetup, describe_account, make_device, roster_size, set_up as set_up_account,
+    AccountSetup, describe_account, describe_standing, make_device, roster_size,
+    set_up as set_up_account,
 };
 use crate::sync_succession;
 
@@ -720,6 +721,8 @@ struct Reported {
     node: String,
     account: String,
     roster: Option<usize>,
+    /// The last `yet-to-follow=` line.
+    standing: String,
     epoch: Option<u64>,
     fleet: Option<FleetVault>,
     switches: Option<String>,
@@ -754,7 +757,13 @@ impl Reported {
             }
             self.roster = roster;
         }
-        let epoch = service.account_status().read.and_then(|read| read.epoch);
+        let account_status = service.account_status();
+        let standing = describe_standing(&account_status);
+        if standing != self.standing {
+            println!("serve: {standing}");
+            self.standing = standing;
+        }
+        let epoch = account_status.read.and_then(|read| read.epoch);
         if epoch != self.epoch {
             if let Some(epoch) = epoch {
                 println!("serve: fleet epoch {epoch}");

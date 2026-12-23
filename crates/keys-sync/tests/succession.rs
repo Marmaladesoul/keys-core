@@ -299,6 +299,46 @@ async fn the_old_document_is_served_until_every_device_has_followed() {
     assert!(net.is_open(node, moved.doc));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_yet_to_follow_is_named_and_stops_no_removal() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 4).await;
+    let (a, away) = (&fleet.peers[0], &fleet.peers[1]);
+    let waiting = || a.service.account_status().yet_to_follow;
+    until("a to read the account", || waiting().is_some()).await;
+    // No move made this document, so nobody is behind.
+    assert_eq!(waiting(), Some(Vec::new()));
+    // Two devices are away through a removal.
+    away.faults().offline.store(true, Ordering::SeqCst);
+    fleet.peers[3]
+        .faults()
+        .offline
+        .store(true, Ordering::SeqCst);
+    let first = fleet.remove(0, 2).await.expect("removed");
+    a.service
+        .set_account(Some(fleet.config_of(&first)))
+        .await
+        .expect("named");
+    // Named before its first read there, a can't tell.
+    let mut behind = vec![fleet.devices[1].fleet_id(), fleet.devices[3].fleet_id()];
+    behind.sort();
+    until("a to say who hasn't followed", || {
+        waiting().as_ref() == Some(&behind)
+    })
+    .await;
+
+    // Removing one of them goes ahead at once, the other still away.
+    let second = fleet.remove(0, 3).await.expect("removed too");
+    a.service
+        .set_account(Some(fleet.config_of(&second)))
+        .await
+        .expect("named");
+    until("a to say who still hasn't", || {
+        waiting() == Some(vec![fleet.devices[1].fleet_id()])
+    })
+    .await;
+}
+
 /// The test tunables, with a move serving the document it left for
 /// `window` whoever has followed.
 fn serving_for(window: Duration) -> Tunables {

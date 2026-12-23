@@ -85,6 +85,18 @@ pub struct SyncAccountStatus {
     /// then, once that returns `Ok`, store its key and document in place of
     /// the old.
     pub moved: Option<SyncFleetMove>,
+    /// The other current devices, by device id, that haven't followed the
+    /// account's last move, as far as this device can tell. Another removal
+    /// before they do can leave them behind: say so first, naming them, but
+    /// never refuse it. `None` while this device can't tell (no read yet,
+    /// or one that missed entries): say that instead.
+    pub yet_to_follow: Option<Vec<Vec<u8>>>,
+    /// The endpoint ids of the devices that answer this one but no longer
+    /// keep the account's document it is on, while none does. The account
+    /// may have moved on without this device, or removed it, or they may
+    /// have forgotten the account: it can't tell which, so say only that
+    /// they no longer keep these records and that it may need adding again.
+    pub no_longer_served_by: Vec<Vec<u8>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -139,6 +151,17 @@ impl SyncService {
             problems: status.problems.into_iter().map(Into::into).collect(),
             last_read_ms: status.last_read_ms,
             moved: status.moved.map(Into::into),
+            yet_to_follow: status.yet_to_follow.map(|devices| {
+                devices
+                    .into_iter()
+                    .map(|id| id.as_bytes().to_vec())
+                    .collect()
+            }),
+            no_longer_served_by: status
+                .no_longer_served_by
+                .into_iter()
+                .map(|node| node.0.to_vec())
+                .collect(),
         }
     }
 

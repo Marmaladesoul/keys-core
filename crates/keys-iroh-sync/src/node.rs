@@ -675,7 +675,7 @@ impl WriteDials {
 
 /// How a finished round went, as [`RedialSet`] counts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RoundOutcome {
+pub(crate) enum RoundOutcome {
     Succeeded,
     /// The peer was reached and answered that it isn't syncing the doc:
     /// iroh-docs' `NotFound` abort, from a peer that left or dropped it,
@@ -689,7 +689,7 @@ impl RoundOutcome {
     /// Classify a round's result as iroh-docs reports it. A failure comes
     /// only as its message, so a refusal is recognised by comparing that
     /// with the message iroh-docs' own error gives, not a copy of it here.
-    fn of<T>(result: &std::result::Result<T, String>) -> Self {
+    pub(crate) fn of<T>(result: &std::result::Result<T, String>) -> Self {
         match result {
             Ok(_) => Self::Succeeded,
             Err(reason)
