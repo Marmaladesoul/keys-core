@@ -136,13 +136,17 @@ async fn l2_launch_identity_locked_waits_then_runs_without_a_hint() {
     rig.relaunch().await;
     rig.want(&rig.me).await;
     rig.waiting(WaitReason::IdentityLocked).await;
-    assert!(matches!(
-        rig.me.service.node_status().phase,
-        NodePhase::Waiting {
-            reason: WaitReason::IdentityLocked,
-            ..
-        }
-    ));
+    // The node reads as binding for the moment each retry takes.
+    until("the node to wait", || {
+        matches!(
+            rig.me.service.node_status().phase,
+            NodePhase::Waiting {
+                reason: WaitReason::IdentityLocked,
+                ..
+            }
+        )
+    })
+    .await;
     rig.lock_identity(false);
     rig.me.running(&rig.v).await;
 }
