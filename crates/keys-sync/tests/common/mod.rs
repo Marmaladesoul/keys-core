@@ -196,7 +196,7 @@ impl Account {
     }
 
     /// The account identity public key.
-    pub fn identity(&self) -> [u8; 32] {
+    pub fn identity(&self) -> [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES] {
         self.keys.public_keys().identity
     }
 

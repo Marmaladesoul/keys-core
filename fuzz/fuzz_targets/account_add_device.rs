@@ -29,7 +29,7 @@ use keys_account::add_device::{
 };
 use keys_account::backup::BackupKeyRecord;
 use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, FrameKind, Outcome, VerifiedSession};
 use libfuzzer_sys::fuzz_target;
 
@@ -137,7 +137,7 @@ fn fixture() -> &'static Fixture {
 /// The widths of the payload's keys, in order: signing, relay, vault,
 /// author.
 const KEY_WIDTHS: [usize; 4] = [
-    PUBLIC_KEY_BYTES,
+    SIGNING_PUBLIC_KEY_BYTES,
     KEM_PUBLIC_BYTES,
     KEM_PUBLIC_BYTES,
     PUBLIC_KEY_BYTES,

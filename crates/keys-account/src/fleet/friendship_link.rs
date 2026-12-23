@@ -28,7 +28,7 @@
 //! signature`, the ticket with its length, and the signature covers all of
 //! it.
 
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{AccountKeys, SignedStatement};
 
 use super::people::{PERSON_ID_BYTES, PersonId};
@@ -94,7 +94,7 @@ impl FriendshipLink {
 
     pub(super) fn decode(
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let link = Self {
             person_id: reader.array()?,

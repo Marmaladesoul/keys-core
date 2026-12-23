@@ -79,7 +79,7 @@ use zeroize::Zeroizing;
 
 use keys_account::fleet::DeviceId;
 
-use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, id32, key32};
+use crate::account::{AccountFfiError, DeviceSyncKeys, DeviceVaultKey, id32, key32, signing_key};
 use crate::backup::{BackupKey, code_link_generation};
 #[cfg(doc)]
 use crate::fleet::FleetReplacementAuthority;
@@ -132,7 +132,7 @@ impl From<SuccessorRefused> for AccountFfiError {
 /// are this device's (`me`) under the account identity key `identity`.
 fn own_enrolment(
     enrolment: &[u8],
-    identity: &[u8; 32],
+    identity: &[u8; kp::keys::SIGNING_PUBLIC_KEY_BYTES],
     me: &DeviceId,
 ) -> Result<DeviceEnrolment, AccountFfiError> {
     DeviceEnrolment::open(enrolment, identity)
@@ -797,7 +797,7 @@ impl FleetSuccession {
         account_recovery: Vec<u8>,
     ) -> Result<Option<Arc<PairingAccountKeys>>, AccountFfiError> {
         let expected = kp::AccountPublicKeys {
-            identity: key32(&account_identity)?,
+            identity: signing_key(&account_identity)?,
             recovery: key32(&account_recovery)?,
             encryption: kem_public_or(
                 &account_encryption,

@@ -29,7 +29,7 @@ use keys_account::fleet::{
     moved_off,
 };
 use keys_account::{OtherAccounts, Roster, VaultReaders};
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -4575,7 +4575,7 @@ impl<B: TransportBinder> Actor<B> {
 }
 
 /// Answers each caller waiting for this device's keys to be read.
-fn signing_key(device: Option<&DeviceSyncKeys>) -> Option<[u8; PUBLIC_KEY_BYTES]> {
+fn signing_key(device: Option<&DeviceSyncKeys>) -> Option<[u8; SIGNING_PUBLIC_KEY_BYTES]> {
     device.map(DeviceSyncKeys::signing_public_key)
 }
 

@@ -247,7 +247,11 @@ impl PairingDevicePublicKeys {
         unusable: impl Fn() -> E,
     ) -> Result<kp::DevicePublicKeys, E> {
         Ok(kp::DevicePublicKeys {
-            signing: key32_or(&self.signing, wrong_length())?,
+            signing: self
+                .signing
+                .as_slice()
+                .try_into()
+                .map_err(|_| wrong_length())?,
             relay: kem_public_or(&self.relay, wrong_length(), unusable())?,
             vault: kem_public_or(&self.vault, wrong_length(), unusable())?,
         })

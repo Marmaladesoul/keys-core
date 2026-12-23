@@ -26,7 +26,7 @@
 
 use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
 use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId};
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::vault_seal::{
     EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_PROOF_BYTES, MoveKey, VaultMove,
     keyfile_commitment, keyfile_commitment_matches,
@@ -202,7 +202,7 @@ impl Tombstone {
         self.device_id
     }
 
-    fn verify(&self, identity: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+    fn verify(&self, identity: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> bool {
         SignedStatement::DeviceTombstone.verify(
             identity,
             &tombstone_fields(&self.device_id),
@@ -365,13 +365,16 @@ impl VaultEpoch {
     /// # Errors
     /// [`RecordError::Malformed`] if it isn't a vault epoch's byte form,
     /// [`RecordError::NotAccountSigned`] if the account didn't sign it.
-    pub fn open(bytes: &[u8], identity: &[u8; PUBLIC_KEY_BYTES]) -> Result<Self, RecordError> {
+    pub fn open(
+        bytes: &[u8],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+    ) -> Result<Self, RecordError> {
         Self::read(&mut Reader(bytes), identity)
     }
 
     fn read(
         reader: &mut Reader<'_>,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let epoch = Self {
             vault_id: reader.array()?,
@@ -401,7 +404,7 @@ impl VaultEpoch {
         Ok(epoch)
     }
 
-    fn verify(&self, identity: &[u8; PUBLIC_KEY_BYTES]) -> bool {
+    fn verify(&self, identity: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> bool {
         self.with_fields(|fields| {
             SignedStatement::VaultEpoch.verify(identity, fields, &self.signature)
         })
@@ -927,7 +930,7 @@ impl FleetRecord {
     pub fn decode(
         kind: FleetKind,
         payload: &[u8],
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let mut reader = Reader(payload);
         let record = match kind {

@@ -53,8 +53,8 @@ use crate::hybrid::{
 };
 use crate::kdf::hkdf_sha256;
 use crate::keys::{
-    PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, RecoverySecret,
-    RecoveryStatement, ed25519_public_key_is_usable,
+    RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, RecoverySecret, RecoveryStatement,
+    SIGNING_PUBLIC_KEY_BYTES, signing_public_key_is_usable,
 };
 use crate::secret::Secret;
 
@@ -89,8 +89,11 @@ pub const SUITE_BYTES: usize = 2;
 pub const GENERATION_BYTES: usize = 4;
 /// Length of a binding's byte form: suite, generation, backup public key,
 /// identity key, the recovery key's SLH-DSA signature.
-pub const BINDING_BYTES: usize =
-    SUITE_BYTES + GENERATION_BYTES + KEM_PUBLIC_BYTES + PUBLIC_KEY_BYTES + RECOVERY_SIGNATURE_BYTES;
+pub const BINDING_BYTES: usize = SUITE_BYTES
+    + GENERATION_BYTES
+    + KEM_PUBLIC_BYTES
+    + SIGNING_PUBLIC_KEY_BYTES
+    + RECOVERY_SIGNATURE_BYTES;
 /// The bytes of a chunk nonce before the index: zero, since every payload
 /// key is fresh.
 const NONCE_PREFIX_BYTES: usize = 7;
@@ -317,7 +320,7 @@ pub struct BackupKeyBinding {
     suite: BackupSuite,
     generation: u32,
     public: KemPublic,
-    identity: [u8; PUBLIC_KEY_BYTES],
+    identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
     signature: Box<[u8; RECOVERY_SIGNATURE_BYTES]>,
 }
 
@@ -343,14 +346,14 @@ impl BackupKeyBinding {
     /// key; [`BindingError::Random`].
     pub fn sign(
         secret: &RecoverySecret,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
         generation: u32,
     ) -> Result<Self, BindingError> {
         if secret.public_key() != *recovery {
             return Err(BindingError::NotTheRecoveryKey);
         }
-        if !ed25519_public_key_is_usable(identity) {
+        if !signing_public_key_is_usable(identity) {
             return Err(BindingError::Malformed);
         }
         let mut binding = Self {
@@ -408,7 +411,7 @@ impl BackupKeyBinding {
     /// The account identity key it was signed with: where a writer's chain
     /// starts.
     #[must_use]
-    pub fn identity(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn identity(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
         self.identity
     }
 
@@ -464,7 +467,7 @@ impl BackupKeyBinding {
                 .expect("the public key's length"),
         )
         .map_err(|_| BindingError::Malformed)?;
-        let identity: [u8; PUBLIC_KEY_BYTES] = take(PUBLIC_KEY_BYTES)
+        let identity: [u8; SIGNING_PUBLIC_KEY_BYTES] = take(SIGNING_PUBLIC_KEY_BYTES)
             .try_into()
             .expect("the identity key's length");
         let signature: Box<[u8; RECOVERY_SIGNATURE_BYTES]> = Box::new(
@@ -472,7 +475,7 @@ impl BackupKeyBinding {
                 .try_into()
                 .expect("the signature's length"),
         );
-        if !ed25519_public_key_is_usable(&identity) {
+        if !signing_public_key_is_usable(&identity) {
             return Err(BindingError::Malformed);
         }
         Ok(Self {
@@ -693,7 +696,7 @@ mod tests {
         // The identity key is checked too.
         let mut identity = bytes;
         let identity_at = SUITE_BYTES + GENERATION_BYTES + KEM_PUBLIC_BYTES;
-        identity[identity_at..identity_at + PUBLIC_KEY_BYTES].fill(0);
+        identity[identity_at..identity_at + SIGNING_PUBLIC_KEY_BYTES].fill(0);
         assert_eq!(
             BackupKeyBinding::from_bytes(&identity),
             Err(BindingError::Malformed)

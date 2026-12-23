@@ -28,14 +28,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 
 use crate::enrolment::DeviceEnrolment;
 use crate::fleet::DeviceId;
 use crate::vault_head::Roster;
 
 /// An account, by its identity key.
-pub type AccountIdentity = [u8; PUBLIC_KEY_BYTES];
+pub type AccountIdentity = [u8; SIGNING_PUBLIC_KEY_BYTES];
 
 /// The most devices another account may list. Reading a vault costs each
 /// member something for every device listed, so an account can't be let list

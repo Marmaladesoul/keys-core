@@ -80,7 +80,7 @@ impl Fleet {
         }
     }
 
-    fn identity(&self) -> [u8; 32] {
+    fn identity(&self) -> [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES] {
         self.account.identity_public_key()
     }
 
@@ -983,11 +983,11 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
         FleetSuccessor::sign(&fleet.account, &DOC, u64::MAX, &fleet.key, &VAULT_DOC)
             .expect("a successor")
     };
-    let invite = |identity_key: [u8; 32], endpoint| {
+    let invite = |identity_key: [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES], endpoint| {
         let host = "https://relay.example./";
         let relay = format!("{host}{}", "r".repeat(MAX_RELAY_URL_BYTES - host.len()));
         Invite {
-            inviter_identity: KeyId::of_ed25519(KeyRole::AccountIdentity, &identity_key),
+            inviter_identity: KeyId::of_signing_key(KeyRole::AccountIdentity, &identity_key),
             address: PairingAddress::new(endpoint, Some(relay)).expect("the longest relay"),
             invite_id: [0x1d; INVITE_ID_BYTES],
             expires_at: u64::MAX,
@@ -2189,9 +2189,13 @@ mod people {
     }
 
     /// An invite from the account whose identity key is `identity_key`.
-    fn invite(identity_key: [u8; 32], endpoint: [u8; 32], invite_id: [u8; 16]) -> Invite {
+    fn invite(
+        identity_key: [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES],
+        endpoint: [u8; 32],
+        invite_id: [u8; 16],
+    ) -> Invite {
         Invite {
-            inviter_identity: KeyId::of_ed25519(KeyRole::AccountIdentity, &identity_key),
+            inviter_identity: KeyId::of_signing_key(KeyRole::AccountIdentity, &identity_key),
             address: PairingAddress::new(endpoint, Some(RELAY.to_owned())).expect("relay"),
             invite_id,
             expires_at: EXPIRES,

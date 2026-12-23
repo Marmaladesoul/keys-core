@@ -18,7 +18,7 @@ use libfuzzer_sys::fuzz_target;
 const SEED: &[u8] = b"keys-account fuzz: enrolment";
 
 struct Fixture {
-    identity: [u8; 32],
+    identity: [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES],
     genuine: Vec<u8>,
 }
 

@@ -36,7 +36,7 @@ use keys_pairing as kp;
 use zeroize::Zeroizing;
 
 use crate::account::{
-    AccountFfiError, AccountRoster, DeviceEnrolmentRecord, DeviceSyncKeys, id32, key32,
+    AccountFfiError, AccountRoster, DeviceEnrolmentRecord, DeviceSyncKeys, id32, key32, signing_key,
 };
 use crate::last_copy::FleetCopies;
 use crate::pairing::PairingAccountKeys;
@@ -288,7 +288,10 @@ pub struct SealedFleetEntry {
 
 impl FleetRecordInput {
     /// The record, with the account's records checked against `identity`.
-    pub(crate) fn into_record(self, identity: &[u8; 32]) -> Result<FleetRecord, AccountFfiError> {
+    pub(crate) fn into_record(
+        self,
+        identity: &[u8; kp::keys::SIGNING_PUBLIC_KEY_BYTES],
+    ) -> Result<FleetRecord, AccountFfiError> {
         let record = match self {
             Self::Enrolment { enrolment } => {
                 FleetRecord::Enrolment(DeviceEnrolment::open(&enrolment, identity)?)
@@ -427,7 +430,7 @@ impl DeviceSyncKeys {
         sequence: u64,
         record: FleetRecordInput,
     ) -> Result<SealedFleetEntry, AccountFfiError> {
-        let record = record.into_record(&key32(&account_identity)?)?;
+        let record = record.into_record(&signing_key(&account_identity)?)?;
         let sealed = fleet::seal_record(
             &fleet_key.inner,
             &key32(&doc_id)?,
@@ -777,7 +780,7 @@ pub fn read_fleet(
     fetched: Vec<FleetEntryRecord>,
 ) -> Result<FleetReadResult, AccountFfiError> {
     let account = fleet::AccountAnchor {
-        identity: key32(&account_identity)?,
+        identity: signing_key(&account_identity)?,
         recovery: key32(&account_recovery)?,
     };
     let doc_id = key32(&doc_id)?;

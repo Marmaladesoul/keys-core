@@ -278,6 +278,16 @@ pub(crate) fn key32(bytes: &[u8]) -> Result<[u8; kp::keys::PUBLIC_KEY_BYTES], Ac
     crate::pairing::key32_or(bytes, AccountFfiError::InvalidKeyLength)
 }
 
+/// An account identity key, or a device's signing key, from the foreign
+/// side's bytes.
+pub(crate) fn signing_key(
+    bytes: &[u8],
+) -> Result<[u8; kp::keys::SIGNING_PUBLIC_KEY_BYTES], AccountFfiError> {
+    bytes
+        .try_into()
+        .map_err(|_| AccountFfiError::InvalidKeyLength)
+}
+
 /// A device id (or another key's id) from the foreign side's bytes.
 pub(crate) fn id32(bytes: &[u8]) -> Result<DeviceId, AccountFfiError> {
     crate::pairing::key_id_or(bytes, AccountFfiError::InvalidKeyLength)
@@ -587,7 +597,7 @@ pub fn open_device_enrolment(
     enrolment: Vec<u8>,
     account_identity: Vec<u8>,
 ) -> Result<DeviceEnrolmentRecord, AccountFfiError> {
-    let enrolment = DeviceEnrolment::open(&enrolment, &key32(&account_identity)?)?;
+    let enrolment = DeviceEnrolment::open(&enrolment, &signing_key(&account_identity)?)?;
     Ok((&enrolment).into())
 }
 
@@ -750,7 +760,7 @@ impl AccountRoster {
     ) -> Result<Arc<Self>, AccountFfiError> {
         Ok(Arc::new(Self {
             inner: Roster::open(
-                &key32(&account_identity)?,
+                &signing_key(&account_identity)?,
                 enrolments.iter().map(Vec::as_slice),
             )?,
         }))
