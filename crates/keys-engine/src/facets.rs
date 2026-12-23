@@ -206,6 +206,20 @@ fn content_winner<C: Serialize + PartialEq>(
     )
 }
 
+/// Which of two copies' expiry a group ends with, when they differ: the one its
+/// other content facets come from ([`content_winner`]), no expiry being the
+/// default.
+pub(crate) fn takes_peer_expiry(
+    local: Option<i64>,
+    peer: Option<i64>,
+    local_mod_ms: i64,
+    peer_mod_ms: i64,
+) -> Result<bool, EngineError> {
+    let (local, peer) = (local.map(whole_seconds), peer.map(whole_seconds));
+    Ok(local != peer
+        && content_winner(&local, &peer, &None, local_mod_ms, peer_mod_ms)? == Winner::Peer)
+}
+
 // ───────────────────────── entry ─────────────────────────
 
 /// An entry's facets that have no mirror column.

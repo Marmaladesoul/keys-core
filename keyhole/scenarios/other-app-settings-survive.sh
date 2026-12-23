@@ -38,9 +38,8 @@ bad=0
 wrong() { echo "WRONG($1): $2"; bad=1; }
 
 # settings <vault>: the live entry's and its group's settings, a line each, but
-# for the fields the field merge compares, the modification time, and the
-# group's expiry: a group has no history to show whose change that is, so
-# Keys' stands.
+# for the fields the field merge compares, the modification time, and how the
+# group is shown (expanded, scrolled to), which is each app's own.
 settings() {
   rm -rf "$1.mirror"
   "$KEYHOLE" dump-xml "$1" | python3 -c '
@@ -60,10 +59,6 @@ def walk(el, path):
             walk(c, p)
 for group in ET.parse(sys.stdin).getroot().iter("Group"):
     if group.findtext("Name") == "Work":
-        times = group.find("Times")
-        for expiry in ("Expires", "ExpiryTime"):
-            for el in times.findall(expiry):
-                times.remove(el)
         walk(group, "group")
         walk(group.find("Entry"), "entry")
 ' | sort
@@ -87,7 +82,7 @@ for state in before after cleared; do
   holding "other-app-$state.kdbx"
   settings "$A" > "$TMP/$state"
 done
-[ "$(comm -13 "$TMP/before" "$TMP/after" | wc -l)" -ge 16 ] \
+[ "$(comm -13 "$TMP/before" "$TMP/after" | wc -l)" -ge 18 ] \
   || { echo "FAIL(setup): the other app's file sets too little"; exit 1; }
 diff <(grep -v LocationChanged "$TMP/before") <(grep -v LocationChanged "$TMP/cleared") >/dev/null \
   || { echo "FAIL(setup): the other app's file leaves something set"; exit 1; }

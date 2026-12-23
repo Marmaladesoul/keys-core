@@ -955,7 +955,8 @@ pub(crate) fn ingest_peer(
     // metadata + parent LWW to groups we already hold, and break any cycle
     // the move-LWW produced. `local_tomb` lets adoption refuse to resurrect
     // a group we deleted (the group twin of the entry zombie guard).
-    reconcile_peer_groups(&tx, peer, &mut outcome)?;
+    let own_file = owner == crate::reconcile::FILE_OWNER;
+    reconcile_peer_groups(&tx, peer, own_file, &mut outcome)?;
 
     for (peer_entry, peer_parent) in collect_entries_with_parent(&peer.root) {
         let uuid = peer_entry.id.0;
@@ -1248,7 +1249,7 @@ pub(crate) fn ingest_peer(
         if !matches!(history_base, HistoryBase::Held | HistoryBase::Untouched) {
             let facets_changed = adopt_later_entry_facets(&tx, local_entry, peer_entry)?;
             let time_changed = take_later_modified_time(&tx, local_entry, peer_entry)?;
-            let taken_from_file = owner == crate::reconcile::FILE_OWNER
+            let taken_from_file = own_file
                 && edited_from_ours(local_entry, peer_entry)
                 && take_uncompared_from_file(&tx, local_entry, peer_entry)?;
             if (facets_changed || time_changed || taken_from_file)
@@ -1716,6 +1717,7 @@ fn resolution_times(
 fn reconcile_peer_groups(
     tx: &Connection,
     peer: &Vault,
+    own_file: bool,
     outcome: &mut IngestPeerOutcome,
 ) -> Result<(), EngineError> {
     fn collect<'g>(
@@ -1785,7 +1787,7 @@ fn reconcile_peer_groups(
     // digest), plus re-parent LWW for non-root groups (now that every group
     // exists, a winning parent always resolves locally).
     for (group, parent, _) in &flat {
-        reconcile_group_metadata(tx, group, outcome)?;
+        reconcile_group_metadata(tx, group, own_file, outcome)?;
         if let Some(peer_parent) = parent {
             reconcile_group_location(tx, group, *peer_parent, outcome)?;
         }
@@ -1813,9 +1815,17 @@ fn reconcile_peer_groups(
 /// same generation can't carry different stamps across replicas. Never
 /// touches `parent_uuid` (that's `reconcile_group_location`'s job) or
 /// `is_recycle_bin`.
+///
+/// From the vault's own file (`own_file`) it takes the group's expiry too, by
+/// the rule the content facets follow. A save rebuilds the file from the
+/// mirror, so an expiry left behind here is wiped by the next. An entry's is
+/// taken only when its history shows the file was edited from ours
+/// ([`edited_from_ours`]); a group has none, so here the later edit wins, even
+/// one made without having seen our expiry.
 fn reconcile_group_metadata(
     tx: &Connection,
     peer_group: &Group,
+    own_file: bool,
     outcome: &mut IngestPeerOutcome,
 ) -> Result<(), EngineError> {
     let uuid_str = peer_group.id.0.to_string();
@@ -1873,6 +1883,22 @@ fn reconcile_group_metadata(
             ],
         )?;
         updated = true;
+    }
+
+    if own_file {
+        let ours: Option<i64> = tx.query_row(
+            "SELECT expires_at FROM \"group\" WHERE uuid = ?1",
+            params![uuid_str],
+            |r| r.get(0),
+        )?;
+        let theirs = expiry_ms(&peer_group.times);
+        if facets::takes_peer_expiry(ours, theirs, local_mod, peer_mod)? {
+            tx.execute(
+                "UPDATE \"group\" SET expires_at = ?1 WHERE uuid = ?2",
+                params![theirs, uuid_str],
+            )?;
+            updated = true;
+        }
     }
 
     // The facet bundle settles on the times from before this pass (see
