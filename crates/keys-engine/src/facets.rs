@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::error::{EngineError, ProjectionError};
 use crate::util::codec::{b64_decode, b64_encode};
-use crate::util::sql::clamp_ms_to_kdbx_range;
+use crate::util::sql::{clamp_ms_to_kdbx_range, expiry_ms};
 
 // ───────────────────────── shared pieces ─────────────────────────
 
@@ -724,7 +724,8 @@ const DIGEST_DOMAIN: &[u8] = b"keys-engine vault digest v1";
 /// The engine's convergence digest: keepass-merge's
 /// [`keepass_merge::vault_content_digest`] (fields, locations, icons, the
 /// group tree, recycle-bin state), plus every group's and entry's content
-/// facets, the ones the engine converges through this bundle. keepass-merge
+/// facets, the ones the engine converges through this bundle, and every
+/// group's expiry, which it converges with them. keepass-merge
 /// leaves facets out because its own merge doesn't converge them; the
 /// engine does, so replicas that differ in one have not converged.
 ///
@@ -756,7 +757,11 @@ pub(crate) fn vault_digest(vault: &keepass_core::model::Vault) -> Result<[u8; 32
         hasher.update(json.as_bytes());
     };
     for g in all_groups {
-        part(g.id.0, &json_key(&GroupFacets::from_group(g).content())?);
+        let expiry = expiry_ms(&g.times).map(whole_seconds);
+        part(
+            g.id.0,
+            &json_key(&(GroupFacets::from_group(g).content(), expiry))?,
+        );
     }
     for e in all_entries {
         part(e.id.0, &json_key(&EntryFacets::from_entry(e).content())?);
@@ -897,6 +902,22 @@ mod tests {
         let mut sequenced = base.clone();
         sequenced.root.groups[0].default_auto_type_sequence = "{USERNAME}".into();
         assert_ne!(digest(&base), digest(&sequenced));
+    }
+
+    /// So does a group's expiry, at the whole seconds a file holds. An
+    /// entry's doesn't: a merge leaves it out.
+    #[test]
+    fn a_groups_expiry_moves_the_digest() {
+        let base = one_entry_vault();
+        let expiring = |ms| {
+            let mut v = base.clone();
+            v.root.groups[0].times.expires = true;
+            v.root.groups[0].times.expiry_time = chrono::DateTime::from_timestamp_millis(ms);
+            digest(&v)
+        };
+        assert_ne!(digest(&base), expiring(T1));
+        assert_ne!(expiring(T1), expiring(T2));
+        assert_eq!(expiring(T1), expiring(T1 + 999));
     }
 
     /// Usage and view state, and the tag order, converge differently or not

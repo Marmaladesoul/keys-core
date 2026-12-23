@@ -20,7 +20,8 @@ use keepass_core::model::{
 };
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, EntryUpdate, GroupUpdate, IconRef, KeyProvider, KeyProviderError, NewEntryFields,
+    DbKey, Engine, EntryUpdate, GroupUpdate, IconRef, KeyProvider, KeyProviderError,
+    NewEntryFields, ParkConflictsResult,
 };
 use uuid::Uuid;
 
@@ -598,13 +599,99 @@ fn an_expiry_beats_none_at_the_same_group_edit_time() {
     }
 }
 
-/// Another device's copy still brings no expiry to a group both hold.
+/// A group's expiry before and after an edit: set, moved earlier, cleared.
+const GROUP_EXPIRY_EDITS: [(Option<i64>, Option<i64>); 3] = [
+    (None, Some(EXPIRES)),
+    (Some(EXPIRES), Some(EXPIRES - 1_000)),
+    (Some(EXPIRES), None),
+];
+
+/// Two devices share a vault file and also merge directly. A merge takes the
+/// group's edit time, so it takes the expiry of that edit too: were it left
+/// behind, the file would then show one edit with two expiries, and the older
+/// could win on the device that changed it.
 #[test]
-fn a_peers_copy_leaves_a_groups_expiry_alone() {
-    let (plain, set) = plain_and_set();
-    let mut device = Device::opening(&plain);
-    device.engine.ingest_peer("peer", &set).expect("pull");
-    assert_eq!(group_expiry(&device.saved()), None);
+fn a_groups_expiry_travels_with_its_edit_time() {
+    let (plain, _) = plain_and_set();
+    let group = plain.root.groups[0].id.0;
+    let mut wrong = Vec::new();
+    for (before, after) in GROUP_EXPIRY_EDITS {
+        let mut a = Device::opening(&group_edited_elsewhere(&plain, CREATED, before));
+        let mut b = Device::sharing(&a);
+        let update = GroupUpdate {
+            expires_at: Some(after.map(|secs| secs * 1_000)),
+            ..Default::default()
+        };
+        a.engine.update_group(group, update).expect("edit group");
+        let copy = a.saved();
+        b.engine.ingest_peer("a", &copy).expect("pull");
+        b.reconcile();
+        let by_b = group_expiry(&b.saved());
+        a.reconcile();
+        let by_a = group_expiry(&a.saved());
+        if [by_a, by_b] != [after.and_then(at); 2] {
+            wrong.push(format!("{before:?} to {after:?}: a {by_a:?}, b {by_b:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A device that merged another's edit of a group's expiry, and then edits the
+/// group itself before it reads their shared file, keeps that expiry.
+#[test]
+fn a_later_edit_keeps_the_group_expiry_it_merged() {
+    let (plain, _) = plain_and_set();
+    let group = plain.root.groups[0].id.0;
+    let mut wrong = Vec::new();
+    for (before, after) in GROUP_EXPIRY_EDITS {
+        let mut a = Device::opening(&group_edited_elsewhere(&plain, CREATED, before));
+        let mut b = Device::sharing(&a);
+        let edited = group_edited_elsewhere(&plain, EDITED, after);
+        write(&a.file, &edited);
+        a.reconcile();
+        b.engine.ingest_peer("a", &edited).expect("pull");
+        let rename = GroupUpdate {
+            name: Some("renamed".into()),
+            ..Default::default()
+        };
+        b.engine.update_group(group, rename).expect("rename");
+        b.reconcile();
+        b.saved();
+        a.reconcile();
+        let by_a = group_expiry(&a.saved());
+        if by_a != after.and_then(at) {
+            wrong.push(format!("{before:?} to {after:?}: {by_a:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Copies whose groups differ only in the expiry haven't converged: a file
+/// without the mirror's is written again.
+#[test]
+fn a_file_missing_only_a_groups_later_expiry_is_written_again() {
+    let (plain, _) = plain_and_set();
+    for (theirs, ours) in GROUP_EXPIRY_EDITS {
+        let mut device = Device::opening(&group_edited_elsewhere(&plain, EDITED, ours));
+        write(
+            &device.file,
+            &group_edited_elsewhere(&plain, CREATED, theirs),
+        );
+        let result = device
+            .engine
+            .reconcile_with_disk_park_conflicts(&device.file, &composite(), Utc::now())
+            .expect("reconcile");
+        assert!(
+            matches!(
+                result,
+                ParkConflictsResult::Applied {
+                    needs_write_back: true,
+                    ..
+                }
+            ),
+            "{theirs:?}, ours {ours:?}: {result:?}"
+        );
+    }
 }
 
 /// Taking the file's values leaves nothing to take the next time.

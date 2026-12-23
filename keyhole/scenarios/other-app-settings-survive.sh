@@ -18,6 +18,8 @@
 #   * cleared: the same, and the client takes them off. They stay off.
 #   * unsaved elsewhere: Keys owes a save for another entry when the client's
 #     file arrives. The file still has all of them, and Keys' change.
+#   * from another device: the client's file reaches Keys as another device's
+#     copy instead. Its group's settings are all taken, and all taken off again.
 #   * unsaved here: Keys owes a save for a newer expiry of this very entry.
 #     Keys' expiry stands.
 #
@@ -33,6 +35,10 @@ command -v python3 >/dev/null || { echo "FAIL: python3 is needed to read the XML
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 A="$TMP/a.kdbx"
+
+# How a group is used and where it was moved from, which a merge between
+# devices settles by rules of their own.
+OWN_OR_MOVE='UsageCount\|LastAccessTime\|LocationChanged\|PreviousParentGroup'
 
 bad=0
 wrong() { echo "WRONG($1): $2"; bad=1; }
@@ -104,6 +110,16 @@ other_app_writes other-app-after.kdbx
 "$KEYHOLE" flush "$A" >/dev/null
 holds "unsaved elsewhere" "$TMP/after"
 "$KEYHOLE" list "$A" | grep '<ours>' >/dev/null || wrong "unsaved elsewhere" "Keys' change is gone"
+
+holding other-app-before.kdbx
+for state in after cleared; do
+  "$KEYHOLE" ingest-peer "$A" "$FIXTURES/other-app-$state.kdbx" --owner device-b >/dev/null
+  settings "$A" | grep '^group/' > "$TMP/got"
+  grep '^group/' "$TMP/$state" > "$TMP/want"
+  diff <(grep -v "$OWN_OR_MOVE" "$TMP/want") <(grep -v "$OWN_OR_MOVE" "$TMP/got") > "$TMP/diff" \
+    || wrong "from another device, $state" "the group differs (< the device's, > ours):
+$(grep '^[<>]' "$TMP/diff")"
+done
 
 holding other-app-before.kdbx
 OURS=2000000000000
