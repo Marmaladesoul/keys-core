@@ -59,6 +59,7 @@ use keys_account::{
     accept_vault_head, head_to_fetch,
 };
 use keys_pairing::DeviceSyncKeys;
+use keys_pairing::hybrid::{KeyId, KeyRole};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -576,9 +577,12 @@ pub(crate) struct RoundReport {
     /// The transport failed in a way that ends the round early; `publish`
     /// then says nothing.
     pub(crate) failed: Option<TransportError>,
-    /// KDF settings the user declined, per device, to keep.
-    pub(crate) declined: BTreeMap<DeviceId, KdfCostId>,
-    /// Devices one of whose copies merged: a decline of theirs is moot.
+    /// KDF settings the user declined, by who answers for the device that
+    /// offered them, to keep.
+    pub(crate) declined: BTreeMap<Source, KdfCostId>,
+    /// Devices one of whose copies merged: a decline of theirs is moot, if
+    /// they are the account's own. Another account's stands: it could merge
+    /// one copy to have its next asked about again.
     pub(crate) undeclined: BTreeSet<DeviceId>,
     /// Answers to the round's decisions, for the actor to send.
     pub(crate) answers: Vec<DecisionAnswer>,
@@ -621,7 +625,7 @@ impl RoundReport {
         now_ms: u64,
     ) {
         self.undeclined.insert(device);
-        self.declined.remove(&device);
+        self.declined.remove(&Source::Device(device));
         self.proved = true;
         self.merged_at_ms = Some(now_ms);
         self.clear(ProblemKey::Owner(device));
@@ -837,17 +841,17 @@ impl Reading<'_> {
     }
 
     /// The KDF settings the user has declined that `device`'s copies aren't
-    /// asked about again with: its own, where it is one of the account's;
-    /// or else any other account's device's, as an account could go on
-    /// asking from another of its own.
+    /// asked about again with: its own, where it is one of the account's, or
+    /// else its account's, which could go on asking from another device.
     fn declined(&self, record: &VaultRecord, device: DeviceId) -> Vec<KdfCostId> {
-        if self.account.is_none() {
-            return record.declined.get(&device).copied().into_iter().collect();
+        match self.source(device) {
+            Source::Device(own) => record.declined.get(&own).copied().into_iter().collect(),
+            Source::Account(account) => (record.declined_from.get(&account_id(&account)))
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect(),
         }
-        (record.declined.iter())
-            .filter(|(other, _)| !self.readers.is_own(&(*other).into()))
-            .map(|(_, cost)| *cost)
-            .collect()
     }
 
     /// The device whose heads under `author` are read here. Another
@@ -865,6 +869,11 @@ impl Reading<'_> {
         let device = self.roster.device_by_author(&author.0)?;
         Some(NodeId(device.endpoint_id()))
     }
+}
+
+/// The id another account's declined KDF settings are kept under.
+pub(crate) fn account_id(account: &AccountIdentity) -> KeyId {
+    KeyId::of_signing_key(KeyRole::AccountIdentity, account)
 }
 
 /// Whether the round goes on to read more copies.
@@ -948,7 +957,7 @@ async fn decide<T: Transport>(
     match verdict {
         KdfVerdict::Decline { reply } => {
             report.memo.kdf_pending.remove(&owner);
-            report.declined.insert(owner, pending.cost);
+            report.declined.insert(pending.source, pending.cost);
             report.undeclined.remove(&owner);
             report.refuse(pending.head_entry, owner, RefusalKind::KdfDeclined);
             report.line(ActivityKind::KdfDeclined, Some(&owner.0), Some(&hash));
