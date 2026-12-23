@@ -73,7 +73,8 @@ use crate::kdf::{KdfSettings, KdfSummary};
 use crate::keyfile::KeyfileBytes;
 use crate::merge::{
     AttachmentDeltaFfi, AttachmentDeltaKindFfi, DeleteEditConflictFfi, EntryConflictFfi,
-    FieldDeltaFfi, FieldDeltaKindFfi, IconDeltaFfi, ResolutionFfi, resolution_ffi_to_km,
+    FieldDeltaFfi, FieldDeltaKindFfi, IconDeltaFfi, ResolutionFfi, SettledPartFfi,
+    resolution_ffi_to_km,
 };
 use crate::protector::{BridgeProtector, VaultFieldProtector};
 
@@ -2098,6 +2099,7 @@ fn build_conflict_payload_ffi(engine: &eng::Engine, id: i64) -> Option<ConflictP
                     local_custom_icon_uuid: d.local_custom_icon_uuid.map(|u| u.to_string()),
                     remote_custom_icon_uuid: d.remote_custom_icon_uuid.map(|u| u.to_string()),
                 }),
+                settled: c.settled.iter().map(SettledPartFfi::from).collect(),
             }
         })
         .collect();

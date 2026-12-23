@@ -52,8 +52,8 @@ use keys_ffi::{
     DeleteEditChoiceEntryFfi, DeleteEditChoiceFfi, Engine, EngineEntryUpdate,
     EntryAttachmentChoiceFfi, EntryFieldChoiceFfi, EntryIconChoiceFfi, EntrySave, FieldChoiceFfi,
     IconRef, KdfCeilingProfile, KdfSettings, NewCustomField, NewEntryFields, Page,
-    ParkConflictsResultFfi, RecycleBinFilter, ResolutionFfi, SearchScope, SidecarRebuildReason,
-    SyncWithDiskFfi, VaultIdentityVerdict, create_vault as ffi_create_vault,
+    ParkConflictsResultFfi, RecycleBinFilter, ResolutionFfi, SearchScope, SettledPartFfi,
+    SidecarRebuildReason, SyncWithDiskFfi, VaultIdentityVerdict, create_vault as ffi_create_vault,
     create_vault_deterministic as ffi_create_vault_deterministic, open_vault_self_healing,
     purge_vault_local_data, rebuild_vault_local_data, verify_vault_identity,
 };
@@ -4665,6 +4665,16 @@ fn print_conflict_payload(p: &ConflictPayloadFfi, fields: bool) {
         }
         if c.icon_delta.is_some() {
             println!("  icon differs");
+        }
+        for s in &c.settled {
+            match s {
+                SettledPartFfi::Field { key, kept } => println!("  settled field {key}: {kept:?}"),
+                SettledPartFfi::Attachment { name, kept } => {
+                    println!("  settled attachment {name}: {kept:?}");
+                }
+                SettledPartFfi::Icon { kept } => println!("  settled icon: {kept:?}"),
+                other => println!("  settled {other:?}"),
+            }
         }
     }
     for d in &p.delete_edit_conflicts {

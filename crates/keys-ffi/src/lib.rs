@@ -103,7 +103,7 @@ pub use merge::{
     ConflictCustomFieldFfi, ConflictEntrySnapshotFfi, ConflictSideFfi, DeleteEditChoiceEntryFfi,
     DeleteEditChoiceFfi, DeleteEditConflictFfi, EntryAttachmentChoiceFfi, EntryConflictFfi,
     EntryFieldChoiceFfi, EntryIconChoiceFfi, FieldChoiceFfi, FieldDeltaFfi, FieldDeltaKindFfi,
-    IconDeltaFfi, ResolutionFfi,
+    IconDeltaFfi, ResolutionFfi, SettledPartFfi,
 };
 #[cfg(feature = "pairing-test-clock")]
 pub use pairing::PairingTestClock;

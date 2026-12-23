@@ -22,8 +22,8 @@ uniffi = "0.29"
 # (scripts/gates.sh) checks the lockfiles lock exactly this rev and that it is
 # on keepass-core's main. To bump: put the new main commit in both revs, then
 #   cargo update -p keepass-core -p keepass-merge
-keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "fdfb71a9c52fc45920069d3ba770ed95cdade0d4" }
-keepass-merge = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "fdfb71a9c52fc45920069d3ba770ed95cdade0d4" }
+keepass-core = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "5790fabdf5ab7e96ab56264ba63688fd91dda4f7" }
+keepass-merge = { git = "https://github.com/Marmaladesoul/keepass-core", rev = "5790fabdf5ab7e96ab56264ba63688fd91dda4f7" }
 
 [workspace.package]
 version = "0.0.0"
