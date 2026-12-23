@@ -69,7 +69,7 @@ use crate::state_file::{
 };
 use crate::status::{
     MAX_PROBLEMS_PER_VAULT, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerPresence, Phase,
-    PublishStatus, SyncProblem, VaultSyncStatus, WaitReason,
+    PublishStatus, RefusalKind, SyncProblem, VaultSyncStatus, WaitReason,
 };
 use crate::succession::{Asked, Followed, NewDocWritten, RemovalSet, RemoveDeviceError};
 use crate::switch::{SwitchOffRefused, SwitchOn};
@@ -426,6 +426,11 @@ pub(crate) enum Input<T> {
         /// Boxed to keep [`Input`] small.
         save: Box<AdoptionSave>,
         reply: Reply<IngestOutcome>,
+    },
+    AskAboutKdfAgain {
+        vault: VaultId,
+        owner: DeviceId,
+        reply: oneshot::Sender<Result<(), VerbError>>,
     },
     DeclineKdf {
         vault: VaultId,
@@ -1795,6 +1800,13 @@ impl<B: TransportBinder> Actor<B> {
                 hash,
                 reply,
             } => self.decide(&vault, owner, hash, KdfVerdict::Decline { reply }),
+            Input::AskAboutKdfAgain {
+                vault,
+                owner,
+                reply,
+            } => {
+                let _ = reply.send(self.ask_about_kdf_again(&vault, owner));
+            }
             Input::Vouched { vault, vouched } => {
                 if self.state.tombstones.iter().any(|t| t.vault == vault) {
                     return;
@@ -2290,6 +2302,42 @@ impl<B: TransportBinder> Actor<B> {
             }
             _ => verdict.fail(VerbError::NotRunning),
         }
+    }
+
+    /// Forgets what the user declined from each other account that lists
+    /// `owner`, and has the vault's round run to read what was refused for
+    /// it.
+    fn ask_about_kdf_again(&mut self, vault: &VaultId, owner: DeviceId) -> Result<(), VerbError> {
+        let running =
+            (self.slots.get(vault)).is_some_and(|slot| matches!(slot.phase, SlotPhase::Running(_)));
+        if !running {
+            return Err(VerbError::NotRunning);
+        }
+        let readers = self.readers(vault).ok_or(VerbError::FleetUnread)?;
+        let Some(record) = self.state.vaults.get_mut(vault) else {
+            return Err(VerbError::NotRunning);
+        };
+        let mut asked_again: Vec<Source> = Vec::new();
+        for (account, _) in readers.others().iter() {
+            let source = Source::Account(Box::new(*account));
+            if source.answers_for(&owner, &readers)
+                && record.declined_from.remove(&account_id(account)).is_some()
+            {
+                asked_again.push(source);
+            }
+        }
+        if !asked_again.is_empty() {
+            let slot = self.slot(vault);
+            slot.problems.retain(|(_, problem)| {
+                !matches!(problem, SyncProblem::PeerCopyRefused {
+                    owner,
+                    kind: RefusalKind::KdfDeclined,
+                } if asked_again.iter().any(|source| source.answers_for(owner, &readers)))
+            });
+            slot.dirty = true;
+            self.state_changed();
+        }
+        Ok(())
     }
 
     fn forget(&mut self, vault: &VaultId, peer: NodeId) {

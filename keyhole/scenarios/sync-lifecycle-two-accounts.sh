@@ -16,6 +16,9 @@
 #  - KDF settings made stronger on C, which one of A's own devices would
 #    have adopted without asking, wait for A's user, and A's file keeps the
 #    settings it had.
+#  - Once A's user has declined three different settings of C's, a fourth is
+#    refused without a question, in a fresh process too, until the user asks
+#    to be asked again.
 #
 # Every vault is a throwaway made here.
 
@@ -120,5 +123,41 @@ never a "^activity: KdfAdopted( |$)"
 [ "$(kdf_of "$VA")" = "$ORIGINAL" ] \
     || { echo "FAIL: A's file changed its KDF settings: $(kdf_of "$VA")"; exit 1; }
 echo "ok: another account's stronger settings wait for the user"
+
+# ── three declines and the account asks no more ─────────────────────────────
+# offer_kdf <iterations> <A's extra flags...>: C publishes a copy under other
+# KDF settings while A runs.
+offer_kdf() {
+    local iterations="$1"; shift
+    "$KEYHOLE" set-kdf "$VC" $(keyfile) --argon2-iterations "$iterations" >/dev/null
+    rm -rf "$VC.mirror"
+    serve a "$A" "$VA" --also-reads "$C" "$@"
+    serve c "$C" "$VC" --also-reads "$A"
+}
+for iterations in 3 4 5; do
+    offer_kdf "$iterations" --decline-kdf
+    await a "^serve: declined kdf$"
+    await_status a "refused\(KdfDeclined\)"
+    stop a
+    stop c
+done
+offer_kdf 6
+await_status a "refused\(KdfDeclined\)"
+sleep 3
+stop a
+stop c
+never a "^activity: KdfChangePending( |$)"
+echo "ok: after three declines another account's settings aren't asked about"
+
+serve a "$A" "$VA" --also-reads "$C" --ask-kdf-again
+serve c "$C" "$VC" --also-reads "$A"
+await a "^serve: asked to be asked about kdf again$"
+await a "^activity: KdfChangePending( |$)"
+await_status a "kdf-changes=1 unasked=0 "
+stop a
+stop c
+[ "$(kdf_of "$VA")" = "$ORIGINAL" ] \
+    || { echo "FAIL: A's file changed its KDF settings: $(kdf_of "$VA")"; exit 1; }
+echo "ok: the user can have the account asked about again"
 
 echo "PASS: sync-lifecycle-two-accounts"
