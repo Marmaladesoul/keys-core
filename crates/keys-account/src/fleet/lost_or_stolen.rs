@@ -280,7 +280,7 @@ fn signer<'a>(
     // old document to one replacement rather than two that tie.
     let own = old
         .replacing
-        .as_ref()
+        .as_deref()
         .filter(|r| r.successor().names(new_fleet.key, &new_fleet.doc_id));
     let signer = match new_account.recovery {
         Some(code) => ReplacementSigner::Recovery(CodeAuthority {

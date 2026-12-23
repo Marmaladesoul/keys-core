@@ -263,8 +263,11 @@ fn the_recovery_code_reinstates_devices_a_thief_removed_first() {
     let (old, new) = w.lost(old, &replaced);
     let at_old = w.read_old(&old).view;
     assert_eq!(
-        at_old.successor,
-        at_old.replacing.as_ref().map(AccountReplacement::successor)
+        at_old.successor.as_deref().copied(),
+        at_old
+            .replacing
+            .as_deref()
+            .map(AccountReplacement::successor)
     );
     let followed = w.follow(&old, &w.bob, &replaced);
     w.follow(&old, &w.alice, &replaced);
@@ -445,7 +448,10 @@ fn a_replacement_outranks_any_successor_the_old_key_signed() {
     old.push(w.old(&w.carol, &FleetRecord::FleetSuccessor(later)));
     let view = w.read_old(&old).view;
     let replacement = view.replacing.clone().expect("replaced");
-    assert_eq!(view.successor, Some(replacement.successor()));
+    assert_eq!(
+        view.successor.as_deref().copied(),
+        Some(replacement.successor())
+    );
     w.follow(&old, &w.bob, &replaced);
 }
 

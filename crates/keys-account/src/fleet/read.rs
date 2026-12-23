@@ -743,8 +743,9 @@ pub struct FleetView {
     /// Where the account went next, if it has moved on from this document:
     /// the successor of [`Self::replacing`] if there is one, which outranks
     /// any other; otherwise, of the identity key's successors to this
-    /// document, the highest by epoch, then check.
-    pub successor: Option<FleetSuccessor>,
+    /// document, the highest by epoch, then check. Boxed, as
+    /// [`Self::replacing`] is.
+    pub successor: Option<Box<FleetSuccessor>>,
     /// The secrets for that successor, by the device that sealed them,
     /// ascending by sealer then member: each current device's, or for a
     /// replacement, its remover's for the devices it names.
@@ -754,7 +755,12 @@ pub struct FleetView {
     /// old-key-signed. A device a recovery-signed one names follows it even
     /// if the old identity key has tombstoned it; an old-key one reinstates
     /// nobody.
-    pub replacing: Option<AccountReplacement>,
+    ///
+    /// Boxed so that `None` is a null pointer: held inline, the unwritten
+    /// space a `None` leaves would be copied from the stack, with whatever
+    /// secret an earlier call left there, whenever a read is moved to the
+    /// heap.
+    pub replacing: Option<Box<AccountReplacement>>,
     /// Every enrolment that doesn't clash with another ([`FleetRefused::Clashing`]),
     /// removed devices' included (of a removed device's several, the least
     /// entry, as [`FleetRead::kept`] keeps), in ascending order of device id:
@@ -876,7 +882,10 @@ impl FleetView {
         me: &DeviceSyncKeys,
         write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
     ) -> Result<FollowedSuccessor, SuccessorRefused> {
-        let successor = self.successor.ok_or(SuccessorRefused::NoSuccessor)?;
+        let successor = self
+            .successor
+            .as_deref()
+            .ok_or(SuccessorRefused::NoSuccessor)?;
         if successor.epoch() <= accepted_epoch {
             return Err(SuccessorRefused::Stale {
                 epoch: successor.epoch(),
@@ -896,14 +905,17 @@ impl FleetView {
                         .any(|device| device.enrolment.device_id() == *sealer)
                         .then_some(*sealer)?,
                 };
-                let (key, ticket) = secrets.open(&self.doc_id, &successor, me, &sealer)?;
+                let (key, ticket) = secrets.open(&self.doc_id, successor, me, &sealer)?;
                 let doc_id = write_document(&ticket)?;
                 successor.names(&key, &doc_id).then_some(FollowedSuccessor {
                     epoch: successor.epoch(),
                     doc_id,
                     key,
                     ticket,
-                    replaced_by: self.replacing.as_ref().map(AccountReplacement::replaced_by),
+                    replaced_by: self
+                        .replacing
+                        .as_deref()
+                        .map(AccountReplacement::replaced_by),
                 })
             })
             .ok_or(SuccessorRefused::NothingOpens)
@@ -1952,7 +1964,7 @@ fn view(
         doc_id: successors.doc_id,
         epoch,
         previous,
-        successor,
+        successor: successor.map(Box::new),
         successor_secrets,
         account_records: successors.account_records,
         devices,
@@ -1966,7 +1978,7 @@ fn view(
         },
         roster,
         sealed_account_keys,
-        replacing: successors.replacing,
+        replacing: successors.replacing.map(Box::new),
         enrolled: successors.enrolled,
         sequences: newest_sequences(kept),
     }

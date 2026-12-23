@@ -184,7 +184,11 @@ pub struct VerifiedSession {
     /// it sends its key set, until the typing side's next frame). Shared
     /// with the displaying sheet, so its status can tell the two apart.
     peer_confirmed: Arc<AtomicBool>,
-    peer_account: Option<AccountPublicKeys>,
+    /// Boxed so that `None` is a null pointer: held inline, the unwritten
+    /// space a `None` leaves would be copied from the stack, with whatever
+    /// secret an earlier call left there, whenever a session is moved to
+    /// the heap.
+    peer_account: Option<Box<AccountPublicKeys>>,
 }
 
 fn nonce_for(sequence: u64) -> Nonce<aes_gcm::aes::cipher::consts::U12> {
@@ -248,7 +252,7 @@ impl VerifiedSession {
     /// Records the other account's keys, once its signed key set has been
     /// checked (Person pairings).
     pub(crate) fn set_peer_account(&mut self, keys: AccountPublicKeys) {
-        self.peer_account = Some(keys);
+        self.peer_account = Some(Box::new(keys));
     }
 
     /// The displaying side has just sent its key set (Person pairings): it
@@ -266,7 +270,7 @@ impl VerifiedSession {
     /// For a Person pairing, the other account's verified public keys.
     #[must_use]
     pub fn peer_account(&self) -> Option<AccountPublicKeys> {
-        self.peer_account.clone()
+        self.peer_account.as_deref().cloned()
     }
 
     /// Whether the other side is known to hold this session too. Always

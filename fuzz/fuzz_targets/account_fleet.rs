@@ -539,13 +539,13 @@ fn fixture() -> &'static Fixture {
         assert_eq!(
             read.view
                 .replacing
-                .as_ref()
+                .as_deref()
                 .map(AccountReplacement::authority),
             Some(ReplacementAuthority::Recovery),
             "the recovery key's replacement outranks the old identity key's"
         );
         assert_eq!(
-            read.view.successor.map(|s| s.epoch()),
+            read.view.successor.as_deref().map(|s| s.epoch()),
             Some(REPLACED_EPOCH),
             "and the plain successor"
         );

@@ -2360,6 +2360,17 @@ mod tests {
         heap_watch::finish()
     }
 
+    /// Strict on purpose: no retries, no allowance. A failure is a secret
+    /// found in a block as it was freed or handed out again, and is either a
+    /// copy made on the heap (by this crate's code or a dependency's), or a
+    /// stale stack copy (`hmac` leaves its keys on the stack) carried into
+    /// the heap in unwritten space: padding, an empty optional field held
+    /// inline, or an enum's unused variant space, the gaps known limitation
+    /// 3 lists. To tell which, find the block's size and the secret's offset
+    /// in it, and capture a backtrace where blocks of that size are
+    /// allocated: an offset in a field that holds the secret is a real copy;
+    /// one inside a value's unwritten space is a stale stack copy, fixed by
+    /// boxing that field so an empty one leaves no space.
     #[test]
     fn no_registered_secret_of_a_run_is_left_in_freed_memory() {
         for person in [false, true] {

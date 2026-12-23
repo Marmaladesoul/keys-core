@@ -673,6 +673,7 @@ fn check_in_step(
     // write that stopped before the tombstone.
     if old
         .successor
+        .as_deref()
         .is_some_and(|successor| !successor.names(new_fleet.key, &new_fleet.doc_id))
     {
         return Err(RemovalRefused::MovedOn);
