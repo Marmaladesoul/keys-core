@@ -338,6 +338,11 @@ impl<B: TransportBinder> SyncService<B> {
     /// `moved` reports it (while it is still being followed, say) is named
     /// as a new account, accepting no epoch.
     ///
+    /// To leave one account for another, forget the first
+    /// ([`Self::forget_account`]) before naming the next: what this device
+    /// remembers of its friendships is kept until then, whichever document
+    /// is named.
+    ///
     /// # Errors
     /// [`VerbError::DocInUse`] if the document is a vault's;
     /// [`VerbError::StateUnwritable`] if the naming couldn't be written down

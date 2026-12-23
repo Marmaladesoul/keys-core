@@ -1943,6 +1943,11 @@ impl<B: TransportBinder> Actor<B> {
                     let _ = tokio::time::timeout(timeout, transport.leave_doc(served)).await;
                 });
             }
+            // Naming another account in place of this one takes none of its
+            // friendships along.
+            let another = self.account.as_ref().is_some_and(|slot| {
+                account.is_some_and(|config| config.recovery != slot.config.recovery)
+            });
             // A move the slot kept, unless it is the one taken up now.
             let move_docs = self
                 .account
@@ -1969,8 +1974,7 @@ impl<B: TransportBinder> Actor<B> {
                 if let Some((moved, from)) = &taken_up {
                     self.take_up_move(moved, *from);
                 } else if self.state.fleet.as_ref().map(|f| f.doc) != Some(config.doc) {
-                    self.state.fleet = Some(FleetRecord::new(config.doc));
-                    self.state_changed();
+                    self.start_fleet_record(config.doc, another);
                 }
                 let mut slot = AccountSlot::new(config.clone());
                 slot.generation = self.next_generation();
@@ -1982,6 +1986,21 @@ impl<B: TransportBinder> Actor<B> {
             self.account_changed();
         }
         Ok(())
+    }
+
+    /// Starts the record of `doc`, the fleet document named in place of the
+    /// one on record, with the friendships on record unless it is `another`
+    /// account's. They are the account's wherever its fleet document is, and
+    /// a client that stopped before storing a move it took up names the
+    /// document it left: without its records, a device would follow any link
+    /// there. Forgetting the account drops them.
+    fn start_fleet_record(&mut self, doc: DocId, another: bool) {
+        let left = self.state.fleet.take().filter(|_| !another);
+        self.state.fleet = Some(FleetRecord {
+            friendships: left.map(|left| left.friendships).unwrap_or_default(),
+            ..FleetRecord::new(doc)
+        });
+        self.state_changed();
     }
 
     /// Reads this device's keys again, then answers each of `done`. A node
