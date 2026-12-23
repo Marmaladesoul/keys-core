@@ -8,8 +8,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Pair, Peer, config, devices_seen, enrol, fleet_key, pair, ticket_for,
-    tunables, until,
+    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, pair,
+    ticket_for, tunables, until,
 };
 use keys_account::fleet::{FleetRecord, FriendshipLink, PersonId, PersonPin};
 use keys_account::friendship::{FriendRecord, Friendship, FriendshipPlace, seal_friend_record};
@@ -106,6 +106,63 @@ async fn link_elsewhere(net: &FakeNet, peer: &Peer, account: &Account, person: P
         .await
         .expect("linked");
     doc
+}
+
+/// Alice's device links `BOB`, whom it verified, to `doc` with `ticket`: her
+/// other doesn't take that up, nor remember it.
+async fn is_never_taken_up(alice: &Pair, doc: DocId, ticket: String) {
+    let place = FriendshipPlace::first(doc.0, Zeroizing::new(ticket.into_bytes())).expect("rng");
+    let link = FriendshipLink::sign(&alice.account.keys(), &BOB, place).expect("link");
+    alice
+        .b
+        .service
+        .write_fleet(FleetRecord::FriendshipLink(link))
+        .await
+        .expect("linked");
+    until("the link not to be followed", || {
+        friendship(&alice.a, BOB).is_some_and(|f| f.phase == FriendshipPhase::Elsewhere)
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        state_of(&alice.a)
+            .fleet
+            .expect("fleet")
+            .friendships
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_with_another_documents_ticket_is_not_taken_up() {
+    let net = FakeNet::default();
+    let alice = pair(&net, tunables()).await;
+    pin(&alice.b, &alice.account, &alice.db, BOB, &Account::new()).await;
+    let (doc, another) = (net.new_doc(), net.new_doc());
+    is_never_taken_up(&alice, doc, ticket_for(another)).await;
+}
+
+/// A vault this device doesn't sync may be switched on later, on its own
+/// document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_to_a_vaults_document_is_not_taken_up_where_the_vault_is_off() {
+    let net = FakeNet::default();
+    let alice = pair(&net, tunables()).await;
+    let doc = net.new_doc();
+    let epoch = alice.account.vault_epoch([0x51; 16], doc, 1);
+    alice
+        .b
+        .service
+        .write_fleet(FleetRecord::VaultEpoch(epoch))
+        .await
+        .expect("indexed");
+    until("the vault to be indexed", || {
+        let read = alice.a.service.account_status().read;
+        read.is_some_and(|read| read.view.vaults.iter().any(|v| v.doc_id == doc.0))
+    })
+    .await;
+    pin(&alice.b, &alice.account, &alice.db, BOB, &Account::new()).await;
+    is_never_taken_up(&alice, doc, ticket_for(doc)).await;
 }
 
 /// Waits until each of `peers` has read the fleet document with everything
