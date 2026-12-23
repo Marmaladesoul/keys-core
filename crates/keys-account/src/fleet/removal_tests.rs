@@ -646,6 +646,7 @@ fn a_removal_moves_the_remaining_devices_to_the_new_document() {
     assert!(
         at_old
             .successor
+            .as_deref()
             .expect("a successor")
             .names(&followed.key, &NEW_DOC)
     );
@@ -1098,7 +1099,7 @@ fn the_new_document_neither_goes_back_nor_points_back() {
     let old_epoch = VaultEpoch::sign(&w.account, &SHARED, &SHARED_DOC, 1, &OLD_KEYFILE_KEY, &[]);
     new.push(w.new_doc(&w.bob, &FleetRecord::VaultEpoch(old_epoch)));
     let at_old = w.read_old(&old).view;
-    let successor = at_old.successor.expect("a successor");
+    let successor = at_old.successor.as_deref().copied().expect("a successor");
     new.push(w.new_doc(&w.bob, &FleetRecord::FleetSuccessor(successor)));
     let at_new = w.read_new(&new).view;
     let shared = at_new
@@ -1116,7 +1117,7 @@ fn a_current_device_cant_lead_another_to_a_document_of_its_own() {
     let w = World::new();
     let (mut old, _, _) = w.removed();
     let at_old = w.read_old(&old).view;
-    let successor = at_old.successor.expect("a successor");
+    let successor = at_old.successor.as_deref().copied().expect("a successor");
     // Bob, a current device, seals Alice a key and ticket of his own for the
     // account's successor: it opens, but the successor doesn't name it.
     let rogue_key = FleetKey::generate().expect("rng");
@@ -1289,7 +1290,7 @@ fn a_later_successor_put_back_into_an_earlier_document_is_no_successor_there() {
     old.push(w.old(&w.carol, &FleetRecord::FleetSuccessor(later)));
     old.push(w.old(&w.bob, &FleetRecord::FleetSuccessor(later)));
     let at_old = w.read_old(&old).view;
-    let successor = at_old.successor.expect("a successor");
+    let successor = at_old.successor.as_deref().copied().expect("a successor");
     assert_eq!(successor.epoch(), 1);
     assert!(successor.names(&w.new_key, &NEW_DOC));
     let followed = at_old

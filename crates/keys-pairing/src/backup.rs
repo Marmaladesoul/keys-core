@@ -39,9 +39,10 @@
 //! fails. Every backup draws a fresh encapsulation, so no payload key, and
 //! so no nonce under it, is used for two files.
 //!
-//! The HKDFs here are written out over HMAC-SHA256, whose state is wiped,
-//! rather than taken from a crate that keeps its pseudorandom key unwiped:
-//! the recovery secret is the account's root.
+//! The HKDFs here are written out over HMAC-SHA256, whose state is wiped
+//! (its stack copies aside: see known limitation 3), rather than taken from
+//! a crate that keeps its pseudorandom key unwiped: the recovery secret is
+//! the account's root.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};

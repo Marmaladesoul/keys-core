@@ -292,8 +292,10 @@ enum Authorisation {
         generation: u32,
         signature: Box<[u8; RECOVERY_SIGNATURE_BYTES]>,
     },
-    /// The replaced identity key's Ed25519 signature.
-    AccountKey([u8; SIGNATURE_BYTES]),
+    /// The replaced identity key's Ed25519 signature, boxed as the
+    /// recovery key's is, so neither kind leaves the space of the other's
+    /// signature unwritten.
+    AccountKey(Box<[u8; SIGNATURE_BYTES]>),
 }
 
 impl Authorisation {
@@ -314,7 +316,7 @@ impl Authorisation {
     fn signature(&self) -> &[u8] {
         match self {
             Self::Recovery { signature, .. } => &signature[..],
-            Self::AccountKey(signature) => signature,
+            Self::AccountKey(signature) => &signature[..],
         }
     }
 
@@ -337,7 +339,7 @@ impl Authorisation {
                 generation: u32::from_be_bytes(reader.array()?),
                 signature: Box::new(reader.array()?),
             },
-            AUTHORITY_ACCOUNT_KEY => Self::AccountKey(reader.array()?),
+            AUTHORITY_ACCOUNT_KEY => Self::AccountKey(Box::new(reader.array()?)),
             _ => return Err(RecordError::Malformed),
         })
     }
@@ -449,7 +451,7 @@ impl AccountReplacement {
             survivors,
             successor,
             // A stand-in until the fields are signed; never encoded.
-            authorisation: Authorisation::AccountKey([0; SIGNATURE_BYTES]),
+            authorisation: Authorisation::AccountKey(Box::new([0; SIGNATURE_BYTES])),
         };
         replacement.authorisation = replacement.with_signed_fields(
             old_identity,
@@ -463,9 +465,9 @@ impl AccountReplacement {
                         signature,
                     })
                     .map_err(|_| SealError::Random),
-                ReplacementSigner::AccountKey(keys) => Ok(Authorisation::AccountKey(
+                ReplacementSigner::AccountKey(keys) => Ok(Authorisation::AccountKey(Box::new(
                     keys.sign_statement(SignedStatement::AccountReplaced, fields),
-                )),
+                ))),
             },
         )?;
         Ok(replacement)
