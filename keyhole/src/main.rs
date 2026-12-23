@@ -244,6 +244,9 @@ enum Command {
         /// KDBX file can hold.
         #[arg(long, allow_hyphen_values = true)]
         expires_at: Option<i64>,
+        /// Leave the change in the mirror, unsaved.
+        #[arg(long)]
+        no_save: bool,
         /// Set the entry's notes.
         #[arg(long)]
         notes: Option<String>,
@@ -2322,6 +2325,7 @@ async fn main() -> Result<()> {
             set_protected,
             set_plain,
             expires_at,
+            no_save,
             notes,
             peer_arrives,
             save_anyway,
@@ -2353,7 +2357,9 @@ async fn main() -> Result<()> {
             // A refused save still leaves the peer's merge to write back,
             // as a client would keep it: finish, then report the refusal.
             let saved = session.save_entry(&uuid, edits, peer, save_anyway).await;
-            session.finish().await?;
+            if !no_save {
+                session.finish().await?;
+            }
             saved?;
         }
         Command::EntryRevision { vault, uuid } => {
