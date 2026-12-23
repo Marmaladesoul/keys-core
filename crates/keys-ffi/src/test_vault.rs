@@ -31,7 +31,9 @@ use crate::vault_create::vault_err_to_engine_err;
 ///
 /// The vault errors `create_vault` reports — a wrong password or malformed
 /// keyfile, IO, format — mapped onto [`EngineError`], and
-/// [`EngineError::KdfApprovalRequired`] from the header, before deriving.
+/// [`EngineError::KdfApprovalRequired`] from the header, before deriving, or
+/// [`EngineError::VaultTooLarge`] if the vault can't be saved (the file is
+/// as it was).
 #[uniffi::export(async_runtime = "tokio", default(approved_kdf = None))]
 pub async fn mark_test_vault_file(
     kdbx_path: String,
