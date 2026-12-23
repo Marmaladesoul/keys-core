@@ -45,7 +45,7 @@ use crate::model::{
     AttachmentRef, CustomFieldRef, EntryFull, EntrySummary, GroupNode, HistoricCustomField,
     HistoricEntry, IconRef, Pagination, RecycleBinFilter, SearchScope, StrengthBucket,
 };
-use crate::totp::is_login_code_secret;
+use crate::totp::{OTPAUTH_PREFIX, is_login_code_secret, login_code_secret_names};
 use crate::url_matcher;
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
 
@@ -493,7 +493,9 @@ pub(crate) fn entry_uuids_in_subtree(
 ///
 /// - [`SearchScope::AnyField`] — title, username, url, notes, tag
 ///   names, and non-protected custom fields (both the field name and
-///   its value).
+///   its value). A login-code secret the vault file leaves unprotected
+///   ([`is_login_code_secret`], or a URL that is an `otpauth://` URI) is
+///   matched by its field's name, never by its value.
 /// - [`SearchScope::TitleOnly`] — title only.
 /// - [`SearchScope::NotesOnly`] — notes only.
 ///
@@ -580,7 +582,8 @@ pub(crate) fn search(
             // here by construction, so this clause can't leak them.
             "(entry.title    LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
               OR entry.username LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
-              OR entry.url      LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
+              OR (entry.url LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
+                  AND entry.url NOT GLOB '{otpauth}*') \
               OR entry.notes    LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
               OR EXISTS ( \
                   SELECT 1 FROM entry_tag et \
@@ -592,12 +595,23 @@ pub(crate) fn search(
                   SELECT 1 FROM entry_custom_field ecf \
                   WHERE ecf.entry_uuid = entry.uuid \
                     AND (ecf.field_name LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
-                         OR ecf.value   LIKE ?{n} ESCAPE '\\' COLLATE NOCASE) \
+                         OR (ecf.value LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
+                             AND ecf.field_name NOT IN ({secret_names}))) \
               ))"
         }
         SearchScope::TitleOnly => "(entry.title LIKE ?{n} ESCAPE '\\' COLLATE NOCASE)",
         SearchScope::NotesOnly => "(entry.notes LIKE ?{n} ESCAPE '\\' COLLATE NOCASE)",
     };
+
+    // Names and prefix are this crate's own constants, so they go in as
+    // literals: a scope that doesn't use them would have parameters to spare.
+    let secret_names = login_code_secret_names()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let per_token_clause = per_token_clause
+        .replace("{secret_names}", &secret_names)
+        .replace("{otpauth}", OTPAUTH_PREFIX);
 
     let where_clause = tokens
         .iter()
