@@ -1871,6 +1871,13 @@ enum Command {
         /// too, a device of another account that writes the vault.
         #[arg(long)]
         also_reads: Vec<PathBuf>,
+        /// Decline each changed KDF setting that waits for the user.
+        #[arg(long)]
+        decline_kdf: bool,
+        /// Once a copy from another account is refused for KDF settings
+        /// declined before, ask to be asked again.
+        #[arg(long)]
+        ask_kdf_again: bool,
     },
     /// Parse a `keys://pair/...` link through the seam and print what it
     /// holds (`link: device|person` and its fields), or `refused: <why>`.
@@ -2246,6 +2253,8 @@ async fn main() -> Result<()> {
             add_back,
             unrecorded,
             also_reads,
+            decline_kdf,
+            ask_kdf_again,
         } => {
             let source = match (new_account, join_account, name, fresh) {
                 (Some(name), ..) => sync_account::AccountSource::Create { name },
@@ -2319,6 +2328,8 @@ async fn main() -> Result<()> {
                     sync_serve::Recording::Keep
                 },
                 also_reads,
+                decline_kdf,
+                ask_kdf_again,
             })
             .await?;
         }

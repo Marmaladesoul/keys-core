@@ -795,3 +795,94 @@ async fn another_accounts_declined_settings_are_not_asked_about_from_its_next_de
     t.net.publish_as(&t.other, t.doc, 1, b"w-weaker too");
     assert_eq!(t.asked().await.owner, t.other.id());
 }
+
+/// After three different settings declined from one account, whichever of its
+/// devices asked, it isn't asked about again, across a relaunch too, until the
+/// user asks to be. Another account is asked about as before.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_declined_often_enough_asks_no_more_until_the_user_says_so() {
+    let t = two().await;
+    let settings_by_first_byte = |copy: &[u8]| {
+        let mut change = kdf_by_strength(b"weaker");
+        if let Err(IngestError::KdfChange(peer)) = &mut change {
+            peer.cost = KdfCostId([copy[0]; 32]);
+        }
+        change
+    };
+    t.engine.script(settings_by_first_byte);
+    let (them, others) = (Account::new(), Account::new());
+    let theirs = [them.device(), them.device()];
+    let another = others.device();
+    let listed = || {
+        common::others([
+            them.listing(&[&theirs[0], &theirs[1]]),
+            others.listing(&[&another]),
+        ])
+    };
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), listed());
+    for (sequence, copy) in (1..).zip([b"1", b"2", b"3"]) {
+        // One of its devices, then the other.
+        let device = &theirs[copy[0] as usize % 2];
+        t.net.publish_as(device, t.doc, sequence, copy);
+        let change = t.asked().await;
+        t.me.service
+            .decline_peer_kdf(t.v.clone(), change.owner, change.hash)
+            .await
+            .expect("declined");
+    }
+
+    t.me.service.shutdown().await;
+    // Reading again what was declined takes merges from the account's
+    // budget too, so asking again can wait for one to come back.
+    let again = t.me.relaunch_tuned(keys_sync::Tunables {
+        derive_refill: Duration::from_secs(1),
+        ..common::tunables()
+    });
+    again
+        .service
+        .set_roster(t.account.roster(&[&t.mine, &t.other]));
+    again
+        .service
+        .set_desired(vec![wanted(&t.v, Some(t.doc))])
+        .await
+        .expect("desired");
+    again
+        .service
+        .set_other_accounts_for_testing(t.v.clone(), listed());
+    let engine = FakeEngine::new(&t.v, &again.files);
+    engine.script(settings_by_first_byte);
+    again.attach(&t.v, &engine).await;
+    t.net
+        .publish_as(&theirs[0], t.doc, 9, b"4 never seen before");
+    let refused = SyncProblem::PeerCopyRefused {
+        owner: theirs[0].id(),
+        kind: RefusalKind::KdfDeclined,
+    };
+    until("the fourth to be refused unasked", || {
+        again.status(&t.v).problems.contains(&refused)
+    })
+    .await;
+    assert_eq!(again.status(&t.v).kdf_changes, []);
+    t.net
+        .publish_as(&another, t.doc, 1, b"4 from another account");
+    until("the other account's to be asked about", || {
+        let changes = again.status(&t.v).kdf_changes;
+        changes.iter().map(|c| c.owner).eq([another.id()])
+    })
+    .await;
+
+    again
+        .service
+        .ask_about_peer_kdf_again(t.v.clone(), theirs[0].id())
+        .await
+        .expect("asked again");
+    until("the account to be asked about again", || {
+        let status = again.status(&t.v);
+        // One of its devices asks at a time, whichever is read first.
+        let asked = (status.kdf_changes.iter()).any(|c| c.owner != another.id());
+        asked && !status.problems.contains(&refused)
+    })
+    .await;
+}

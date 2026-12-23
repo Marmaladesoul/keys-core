@@ -73,7 +73,7 @@ use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::keyfile::KeyfileKeys;
 use crate::redact;
 use crate::service::VerbError;
-use crate::state_file::{OwnHead, Proof, VaultRecord};
+use crate::state_file::{MAX_DECLINED_PER_ACCOUNT, OwnHead, Proof, VaultRecord};
 use crate::status::{
     FileProblem, MAX_KDF_CHANGES_PER_VAULT, MergeFailure, PeerKdfChange, PublishStatus,
     RefusalKind, SyncProblem,
@@ -98,6 +98,9 @@ pub(crate) enum Settled {
     Refused,
     /// It failed to merge; an unlock tries it again too.
     Failed,
+    /// Another account's, with KDF settings the user had declined: read
+    /// again should the user ask to be asked again.
+    Declined(KdfCostId),
 }
 
 /// Who answers for a device's copies: what a limit is counted against.
@@ -204,7 +207,7 @@ impl RoundMemo {
     /// conflicts are worth trying again, and no copy is due for a first
     /// copy.
     pub(crate) fn unlocked(&mut self) {
-        self.settled.retain(|_, (_, why)| *why == Settled::Refused);
+        self.settled.retain(|_, (_, why)| *why != Settled::Failed);
         self.parked.clear();
         self.due.clear();
     }
@@ -681,6 +684,22 @@ impl RoundReport {
         self.line(ActivityKind::CopyRefused(kind), Some(&owner.0), None);
     }
 
+    /// Refuses `owner`'s copy for KDF settings the user declined from
+    /// `source`.
+    fn refuse_declined(
+        &mut self,
+        entry: ContentHash,
+        owner: DeviceId,
+        source: &Source,
+        cost: KdfCostId,
+    ) {
+        self.refuse(entry, owner, RefusalKind::KdfDeclined);
+        if let Source::Account(_) = source {
+            let why = Settled::Declined(cost);
+            self.memo.settled.insert(owner, (entry, why));
+        }
+    }
+
     /// A fetch of the device's head or copy failed. Nothing is settled, so
     /// the next round asks again; the problem says why nothing merged.
     fn not_served(&mut self, owner: DeviceId) {
@@ -840,17 +859,18 @@ impl Reading<'_> {
         })
     }
 
-    /// The KDF settings the user has declined that `device`'s copies aren't
-    /// asked about again with: its own, where it is one of the account's, or
-    /// else its account's, which could go on asking from another device.
-    fn declined(&self, record: &VaultRecord, device: DeviceId) -> Vec<KdfCostId> {
+    /// The KDF settings `device`'s copies aren't asked about again with: those
+    /// the user declined from it, where it is one of the account's, or else
+    /// from its account, which could go on asking from another device.
+    fn declined(&self, record: &VaultRecord, device: DeviceId) -> Declined {
         match self.source(device) {
-            Source::Device(own) => record.declined.get(&own).copied().into_iter().collect(),
-            Source::Account(account) => (record.declined_from.get(&account_id(&account)))
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect(),
+            Source::Device(own) => {
+                Declined::These(record.declined.get(&own).copied().into_iter().collect())
+            }
+            Source::Account(account) => match record.declined_from.get(&account_id(&account)) {
+                Some(costs) if costs.len() >= MAX_DECLINED_PER_ACCOUNT => Declined::All,
+                costs => Declined::These(costs.cloned().unwrap_or_default()),
+            },
         }
     }
 
@@ -868,6 +888,24 @@ impl Reading<'_> {
     fn node_writing_under(&self, author: AuthorId) -> Option<NodeId> {
         let device = self.roster.device_by_author(&author.0)?;
         Some(NodeId(device.endpoint_id()))
+    }
+}
+
+/// Which KDF settings a device's copies aren't asked about again with.
+enum Declined {
+    These(BTreeSet<KdfCostId>),
+    /// Any but the vault's own: the user has declined as many from its
+    /// account as are kept ([`MAX_DECLINED_PER_ACCOUNT`]), and an account
+    /// could propose others for ever.
+    All,
+}
+
+impl Declined {
+    fn covers(&self, cost: &KdfCostId) -> bool {
+        match self {
+            Self::These(costs) => costs.contains(cost),
+            Self::All => true,
+        }
     }
 }
 
@@ -957,9 +995,9 @@ async fn decide<T: Transport>(
     match verdict {
         KdfVerdict::Decline { reply } => {
             report.memo.kdf_pending.remove(&owner);
-            report.declined.insert(pending.source, pending.cost);
             report.undeclined.remove(&owner);
-            report.refuse(pending.head_entry, owner, RefusalKind::KdfDeclined);
+            report.refuse_declined(pending.head_entry, owner, &pending.source, pending.cost);
+            report.declined.insert(pending.source, pending.cost);
             report.line(ActivityKind::KdfDeclined, Some(&owner.0), Some(&hash));
             report.answers.push(DecisionAnswer::Decline(reply, Ok(())));
         }
@@ -1133,7 +1171,14 @@ async fn pull<T: Transport>(
         let author = head_entry.author;
         let writer = from.node_writing_under(author);
         let settled = report.memo.settled.get(&device);
-        if settled.is_some_and(|(hash, _)| *hash == head_entry.hash) {
+        let set_aside = settled.is_some_and(|(hash, why)| {
+            *hash == head_entry.hash
+                && match why {
+                    Settled::Refused | Settled::Failed => true,
+                    Settled::Declined(cost) => from.declined(&input.record, device).covers(cost),
+                }
+        });
+        if set_aside {
             continue;
         }
         let asked_at = Instant::now();
@@ -1486,7 +1531,7 @@ struct Offered<'a> {
     device: DeviceId,
     source: Source,
     head: &'a keys_account::AcceptedHead,
-    declined: Vec<KdfCostId>,
+    declined: Declined,
 }
 
 /// Applies a merge's outcome to the report. A copy left waiting for the
@@ -1584,8 +1629,8 @@ fn kdf_changed(
             report.refuse(head_entry, device, RefusalKind::KdfOutOfBounds);
             return;
         }
-        KdfBounds::Within { .. } if declined.contains(&peer.cost) => {
-            report.refuse(head_entry, device, RefusalKind::KdfDeclined);
+        KdfBounds::Within { .. } if declined.covers(&peer.cost) => {
+            report.refuse_declined(head_entry, device, source, peer.cost);
             return;
         }
         KdfBounds::Within {
