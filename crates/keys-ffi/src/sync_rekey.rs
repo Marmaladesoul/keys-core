@@ -35,6 +35,19 @@
 //! publishing nothing: ask again once the account changes (a later fleet
 //! document may not have the seal carried into it yet), and if the re-key
 //! left this device out, the user stops syncing the vault there.
+//!
+//! **A re-key the account can't prove to this device** is refused
+//! [`SyncRekeyRefused::MoveUnproven`]. It happens to honest devices, and it
+//! doesn't pass: the vault stays moved on, and gets nothing newer. Tell the
+//! user, who can bring the vault back on their own word:
+//! [`SyncService::vouched_rekey_keyfile`] in place of step 1 and
+//! [`SyncService::take_up_vouched_rekey`] in place of step 2, the rest as
+//! above. Ask them each time, and say what they are vouching for: that one of
+//! their own devices moved this vault, which this device can't check, and
+//! that this device will take the vault from where it is now. Tell them to
+//! say no if they don't know why it moved, and to look at the vault on
+//! another of their devices first. This device's copy, edits and all, is
+//! merged with the others'.
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
@@ -121,7 +134,8 @@ pub enum SyncRekeyRefused {
     /// takes the latest up all the same; one that missed more than the
     /// account keeps proofs of, or one before a removal re-keyed the vault,
     /// or that took up the other of two re-keys made at once, is refused
-    /// this way too, and the user gives it the vault again.
+    /// this way too. The user can vouch for the move
+    /// ([`SyncService::vouched_rekey_keyfile`]).
     MoveUnproven,
     /// The key store doesn't give the new keyfile for the vault yet: change
     /// the vault to the keyfile [`SyncService::rekeyed_keyfile`] gives, and
@@ -202,15 +216,26 @@ impl SyncService {
         vault_id: String,
         my_key: Arc<DeviceVaultKey>,
     ) -> Result<Vec<u8>, SyncVerbError> {
-        let key = self
-            .inner
-            .rekeyed_keyfile(ks::RekeyedVault {
-                vault: self::vault_id(vault_id)?,
-                vault_key: my_key.shared(),
-            })
-            .await?;
-        let keyfile = Zeroizing::new(keepass_core::keyfile_to_keyx_v2(&key));
-        Ok(keyfile.as_bytes().to_vec())
+        self.sealed_keyfile(rekeyed(vault_id, &my_key, ks::MoveWord::Proof)?)
+            .await
+    }
+
+    /// As [`Self::rekeyed_keyfile`], for a re-key refused
+    /// [`SyncRekeyRefused::MoveUnproven`] that the user, asked just now,
+    /// vouched for (above). Only the proof is let off: a device the re-key
+    /// left out is refused [`SyncRekeyRefused::NotSealedHere`], and one
+    /// removed from the account [`SyncVerbError::NotEnrolled`].
+    ///
+    /// # Errors
+    /// As for [`Self::rekeyed_keyfile`], but
+    /// [`SyncRekeyRefused::MoveUnproven`].
+    pub async fn vouched_rekey_keyfile(
+        &self,
+        vault_id: String,
+        my_key: Arc<DeviceVaultKey>,
+    ) -> Result<Vec<u8>, SyncVerbError> {
+        self.sealed_keyfile(rekeyed(vault_id, &my_key, ks::MoveWord::User)?)
+            .await
     }
 
     /// Takes up a re-key of the vault `vault_id`: once the key store gives
@@ -241,13 +266,50 @@ impl SyncService {
         vault_id: String,
         my_key: Arc<DeviceVaultKey>,
     ) -> Result<Vec<u8>, SyncVerbError> {
-        let doc = self
-            .inner
-            .take_up_rekey(ks::RekeyedVault {
-                vault: self::vault_id(vault_id)?,
-                vault_key: my_key.shared(),
-            })
-            .await?;
-        Ok(doc.0.to_vec())
+        self.join_rekeyed(rekeyed(vault_id, &my_key, ks::MoveWord::Proof)?)
+            .await
     }
+
+    /// As [`Self::take_up_rekey`], for a re-key the user vouched for, once
+    /// the key store gives the keyfile [`Self::vouched_rekey_keyfile`]
+    /// gives. Nothing is published to the new document until another
+    /// device's copy from it has merged
+    /// ([`crate::SyncPublishStatus::AwaitingSwitchOnCopy`]).
+    ///
+    /// # Errors
+    /// As for [`Self::take_up_rekey`], but
+    /// [`SyncRekeyRefused::MoveUnproven`].
+    pub async fn take_up_vouched_rekey(
+        &self,
+        vault_id: String,
+        my_key: Arc<DeviceVaultKey>,
+    ) -> Result<Vec<u8>, SyncVerbError> {
+        self.join_rekeyed(rekeyed(vault_id, &my_key, ks::MoveWord::User)?)
+            .await
+    }
+}
+
+impl SyncService {
+    async fn sealed_keyfile(&self, request: ks::RekeyedVault) -> Result<Vec<u8>, SyncVerbError> {
+        let key = self.inner.rekeyed_keyfile(request).await?;
+        let keyfile = Zeroizing::new(keepass_core::keyfile_to_keyx_v2(&key));
+        Ok(keyfile.as_bytes().to_vec())
+    }
+
+    async fn join_rekeyed(&self, request: ks::RekeyedVault) -> Result<Vec<u8>, SyncVerbError> {
+        Ok(self.inner.take_up_rekey(request).await?.0.to_vec())
+    }
+}
+
+/// What taking up the vault's re-key on `word` asks of the service.
+fn rekeyed(
+    vault: String,
+    my_key: &DeviceVaultKey,
+    word: ks::MoveWord,
+) -> Result<ks::RekeyedVault, SyncVerbError> {
+    Ok(ks::RekeyedVault {
+        vault: vault_id(vault)?,
+        vault_key: my_key.shared(),
+        word,
+    })
 }

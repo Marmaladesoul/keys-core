@@ -1778,6 +1778,10 @@ enum Command {
         /// keyfile and before it joined the new document: end the run there.
         #[arg(long, conflicts_with = "unrecorded")]
         unjoined: bool,
+        /// Take up a re-key the account can't prove to this device, as a
+        /// client does once the user vouches for it.
+        #[arg(long)]
+        vouch: bool,
         /// With `--remove-device`: write off the vault the account indexes,
         /// by its id kept here.
         #[arg(long, requires = "remove_device", conflicts_with = "rekey")]
@@ -2188,6 +2192,7 @@ async fn main() -> Result<()> {
             rekey_vault,
             leave_out,
             unjoined,
+            vouch,
             write_off,
             lost_or_stolen,
             keep,
@@ -2257,6 +2262,7 @@ async fn main() -> Result<()> {
                 }),
                 rekey_vault: rekey_vault.then_some(sync_succession::RekeyVaultArgs { leave_out }),
                 unjoined,
+                vouch,
                 never_fetch_from,
                 previous_doc_window: serve_window_secs.map(std::time::Duration::from_secs),
                 forget_account,

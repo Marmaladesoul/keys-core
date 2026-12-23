@@ -17,7 +17,7 @@ use super::switch::take_up_refused;
 use super::{Actor, Input, JoinedFor, Reply, Request};
 use crate::ids::{DocId, VaultId};
 use crate::index::KeyfileKey;
-use crate::rekey::{RekeyRefused, RekeyedVault};
+use crate::rekey::{MoveWord, RekeyRefused, RekeyedVault};
 use crate::service::VerbError;
 use crate::succession::RemovalSet;
 use crate::switch::{SwitchedOnVault, TakeUpRefused};
@@ -26,8 +26,9 @@ use crate::transport::{Transport, TransportBinder};
 /// What this device takes up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TakeUp {
-    /// A re-key of a vault it syncs: the account moved it to a new document.
-    Rekey,
+    /// A re-key of a vault it syncs: the account moved it to a new document,
+    /// on this word.
+    Rekey(MoveWord),
     /// A vault switched on for it.
     SwitchOn,
 }
@@ -37,7 +38,7 @@ impl TakeUp {
     /// didn't open.
     fn refused(self) -> fn(KeyfileKeyRefused) -> VerbError {
         match self {
-            Self::Rekey => rekey_refused,
+            Self::Rekey(_) => rekey_refused,
             Self::SwitchOn => take_up_refused,
         }
     }
@@ -46,7 +47,7 @@ impl TakeUp {
     /// document.
     fn not_sealed(self) -> VerbError {
         match self {
-            Self::Rekey => RekeyRefused::NotSealedHere.into(),
+            Self::Rekey(_) => RekeyRefused::NotSealedHere.into(),
             Self::SwitchOn => TakeUpRefused::NotSealedHere.into(),
         }
     }
@@ -54,7 +55,7 @@ impl TakeUp {
     /// The key provider doesn't give the sealed keyfile's key yet.
     fn keyfile_not_taken(self) -> VerbError {
         match self {
-            Self::Rekey => RekeyRefused::KeyfileNotRekeyed.into(),
+            Self::Rekey(_) => RekeyRefused::KeyfileNotRekeyed.into(),
             Self::SwitchOn => TakeUpRefused::KeyfileNotTaken.into(),
         }
     }
@@ -62,8 +63,8 @@ impl TakeUp {
     /// What the joined document's record starts as.
     fn joined_for(self) -> JoinedFor {
         match self {
-            Self::Rekey => JoinedFor::Sync,
-            Self::SwitchOn => JoinedFor::SwitchOn,
+            Self::Rekey(MoveWord::Proof) => JoinedFor::Sync,
+            Self::Rekey(MoveWord::User) | Self::SwitchOn => JoinedFor::Unshown,
         }
     }
 }
@@ -79,7 +80,7 @@ pub(crate) struct TakeUpRequest {
 impl From<RekeyedVault> for TakeUpRequest {
     fn from(request: RekeyedVault) -> Self {
         Self {
-            take_up: TakeUp::Rekey,
+            take_up: TakeUp::Rekey(request.word),
             vault: request.vault,
             vault_key: request.vault_key,
         }
@@ -102,9 +103,10 @@ impl<B: TransportBinder> Actor<B> {
     /// [`crate::SyncService::switched_on_keyfile`]. For a re-key, first the
     /// key provider's key for the vault: the old epoch's, which the move
     /// must be proven under before the client changes its copy to the new
-    /// key, or the new epoch's, where the client changed it already.
+    /// key, or the new epoch's, where the client changed it already. One
+    /// taken on the user's word has no proof to check.
     pub(super) fn sealed_keyfile(&mut self, request: TakeUpRequest, reply: Reply<KeyfileKey>) {
-        if request.take_up == TakeUp::SwitchOn {
+        if request.take_up != TakeUp::Rekey(MoveWord::Proof) {
             return self.open_sealed_keyfile(&request, None, reply);
         }
         if let Err(e) = self.node_ready() {
@@ -240,7 +242,7 @@ impl<B: TransportBinder> Actor<B> {
         held_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
     ) -> Result<OpenedSecrets, VerbError> {
         let vault = match request.take_up {
-            TakeUp::Rekey => self.rekey_in(read, &request.vault, held_key)?,
+            TakeUp::Rekey(word) => self.rekey_in(read, &request.vault, word, held_key)?,
             TakeUp::SwitchOn => self.switched_on_in(read, &request.vault)?,
         };
         self.sealed_secrets(read, vault, &request.vault_key, request.take_up.refused())

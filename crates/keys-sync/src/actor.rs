@@ -626,9 +626,11 @@ pub(crate) enum JoinedFor {
     /// To sync it, with a ticket the client was given, or to take up a
     /// re-key: the document may give standing.
     Sync,
-    /// To take up a vault switched on for this device: nothing is published
-    /// until a peer's copy from the document merges ([`Proof::AwaitingCopy`]).
-    SwitchOn,
+    /// To take up a vault switched on for this device, or a re-key on the
+    /// user's word: nothing has shown the document holds this vault, so
+    /// nothing is published until a peer's copy from it merges
+    /// ([`Proof::AwaitingCopy`]).
+    Unshown,
 }
 
 /// How a pairing brought a vault to its document.
@@ -3986,9 +3988,9 @@ impl<B: TransportBinder> Actor<B> {
         record.set_doc(Some(doc));
         match arrival {
             Arrival::Created => record.proof = Proof::Proved,
-            // A document joined for a switch-on waits for a peer's copy
-            // even where it has standing, unless it proved itself already.
-            Arrival::Joined(JoinedFor::SwitchOn) if record.proof == Proof::Unproved => {
+            // Such a document waits for a peer's copy even where it has
+            // standing, unless it proved itself already.
+            Arrival::Joined(JoinedFor::Unshown) if record.proof == Proof::Unproved => {
                 record.proof = Proof::AwaitingCopy;
             }
             Arrival::Joined(_) => {}

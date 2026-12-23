@@ -17,7 +17,7 @@ use keys_sync::host::{KeyError, VaultKey};
 use keys_sync::state_file::{Loaded, Proof, load};
 use keys_sync::{
     ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused, IndexedVault,
-    MergeStatus, PublishStatus, RekeyedVault, SwitchOffRefused, SwitchOn, SwitchOnError,
+    MergeStatus, MoveWord, PublishStatus, RekeyedVault, SwitchOffRefused, SwitchOn, SwitchOnError,
     SwitchedOn, SwitchedOnVault, TakePart, TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
 };
 
@@ -382,6 +382,7 @@ async fn a_rekey_taken_up_before_a_copy_merged_still_waits_for_one() {
     let rekeyed = || RekeyedVault {
         vault: v.clone(),
         vault_key: p.db.vault_key(),
+        word: MoveWord::Proof,
     };
     let opened = once_read(|| p.b.service.rekeyed_keyfile(rekeyed()))
         .await

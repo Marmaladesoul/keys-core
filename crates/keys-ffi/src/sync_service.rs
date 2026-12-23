@@ -257,8 +257,9 @@ pub enum SyncPublishStatus {
     Owed,
     WaitingForUnlock,
     AwaitingFirstMerge,
-    /// Joined to take up a switch-on: nothing is published until a copy
-    /// from another device merges, standing or not. Don't offer
+    /// Joined to take up a switch-on, or a re-key on the user's word
+    /// ([`SyncService::take_up_vouched_rekey`]): nothing is published until
+    /// a copy from another device merges, standing or not. Don't offer
     /// `establish` here as for `AwaitingFirstMerge`: nothing has shown the
     /// document holds this vault.
     AwaitingSwitchOnCopy,

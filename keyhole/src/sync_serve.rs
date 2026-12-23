@@ -54,7 +54,9 @@
 //! device takes that up as any member does; with the vault locked it doesn't
 //! yet, as a client killed right after the re-key. `--unjoined` acts as a
 //! client killed after a re-key changed its copy to the new keyfile and
-//! before it joined the new document: the run ends there.
+//! before it joined the new document: the run ends there. `--vouch` takes up
+//! a re-key the core refuses for want of a proof, on the user's word
+//! (`vouched_rekey_keyfile`, `take_up_vouched_rekey`).
 //! `--switch-off <device dir>` writes a switch intent to the fleet document
 //! saying that device should no longer sync the vault, once this one has
 //! taken its part; each run prints the vault's intents as they change
@@ -129,9 +131,9 @@ use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetMemberState, FleetRecordInput, PairingAccountKeys,
     SyncActivity, SyncCopiesSkipped, SyncDirs, SyncFirstCopyRefused, SyncIdentityError,
     SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus, SyncNodeStatus, SyncPhase,
-    SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
-    SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
-    SyncVerbError, VaultSyncStatus, copy_head, open_device_enrolment,
+    SyncPublishStatus, SyncRekeyRefused, SyncService, SyncStatusObserver, SyncVaultFileError,
+    SyncVaultFileSnapshot, SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys,
+    SyncVaultWanted, SyncVerbError, VaultSyncStatus, copy_head, open_device_enrolment,
 };
 
 use crate::Session;
@@ -236,6 +238,9 @@ pub struct Serve {
     /// End the run once a re-key changed the vault to the new keyfile,
     /// before joining the new document.
     pub unjoined: bool,
+    /// Take up a re-key whose move isn't proven to this device on the user's
+    /// word.
+    pub vouch: bool,
     /// Devices whose content the node never fetches.
     pub never_fetch_from: Vec<PathBuf>,
     /// How long a move taken up serves the fleet document it left, in
@@ -1038,10 +1043,22 @@ async fn take_up_rekey(
     session: &mut Option<Session>,
 ) -> Result<RekeyStep> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
-    let keyfile = match service
+    let mut vouched = false;
+    let mut opened = service
         .rekeyed_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key))
-        .await
+        .await;
+    if serve.vouch
+        && let Err(SyncVerbError::RekeyRefused {
+            reason: SyncRekeyRefused::MoveUnproven,
+        }) = opened
     {
+        println!("serve: vouching for a re-key that isn't proven here");
+        vouched = true;
+        opened = service
+            .vouched_rekey_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key))
+            .await;
+    }
+    let keyfile = match opened {
         Ok(keyfile) => keyfile,
         Err(SyncVerbError::FleetUnread | SyncVerbError::MoveInFlight) => {
             return Ok(RekeyStep::AskAgain);
@@ -1069,7 +1086,14 @@ async fn take_up_rekey(
         println!("serve: re-key not joined");
         return Ok(RekeyStep::CutShort);
     }
-    match service.take_up_rekey(VAULT_ID.to_owned(), my_key).await {
+    let taken_up = if vouched {
+        service
+            .take_up_vouched_rekey(VAULT_ID.to_owned(), my_key)
+            .await
+    } else {
+        service.take_up_rekey(VAULT_ID.to_owned(), my_key).await
+    };
+    match taken_up {
         Ok(_) if serve.recording == Recording::Lose => {
             println!("serve: doc not recorded");
             Ok(RekeyStep::CutShort)

@@ -62,6 +62,18 @@
 //! key it holds the vault with. The account's claim of a move, with no
 //! proof checked, is enough to stop publishing or sharing the old document,
 //! which fails safe.
+//!
+//! **On the user's word.** Honest devices can lack the proof as well:
+//! one that took up the other of two re-keys made at once, or missed more
+//! re-keys than an epoch carries proofs of. The user can vouch for the move
+//! instead ([`MoveWord::User`]), told what that means: that it was one of
+//! their own devices that moved the vault, which this one can't check. Every
+//! other check stands. This device must be a current one, and hold secrets a
+//! current device sealed to it at the vault's current epoch, so neither a
+//! removed device nor one the re-key left out gets anything by it; and it
+//! writes nothing for any other device. Nothing is published to the document
+//! until another device's copy from it has merged, which shows it holds this
+//! vault, as for a vault switched on ([`crate::switch`]).
 
 use std::fmt;
 use std::sync::Arc;
@@ -103,17 +115,30 @@ pub enum RekeyVaultError {
     Verb(#[from] VerbError),
 }
 
-/// What taking up a re-key takes: the vault, and this device's vault key
-/// (the app is unlocked).
+/// What taking up a re-key takes: the vault, this device's vault key (the
+/// app is unlocked), and on whose word the move is taken.
 pub struct RekeyedVault {
     pub vault: VaultId,
     pub vault_key: Arc<DeviceVaultKey>,
+    pub word: MoveWord,
+}
+
+/// On whose word a device takes a vault's move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveWord {
+    /// A holder's: the proof it left from the document this device syncs
+    /// the vault on. Without one, [`RekeyRefused::MoveUnproven`].
+    Proof,
+    /// The user's, who confirmed, after that refusal, that their own devices
+    /// moved the vault. It stands in for the proof and nothing else.
+    User,
 }
 
 impl fmt::Debug for RekeyedVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RekeyedVault")
             .field("vault", &self.vault)
+            .field("word", &self.word)
             .finish_non_exhaustive()
     }
 }
@@ -139,7 +164,7 @@ pub enum RekeyRefused {
     /// last few documents the vault left. A device that missed more re-keys
     /// than that, or one before a removal re-keyed the vault, or that took
     /// up the other of two re-keys made at once, is refused this way too,
-    /// and is given the vault again.
+    /// and takes the vault up on the user's word ([`MoveWord::User`]).
     #[error("the vault's move isn't proven by the document it syncs on here")]
     MoveUnproven,
     /// The key provider doesn't give the new keyfile's key for the vault

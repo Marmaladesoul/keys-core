@@ -15,7 +15,7 @@ use super::indexing::put_all;
 use super::{Actor, Input, answer};
 use crate::ids::{DocId, VaultId};
 use crate::index::KeyfileKey;
-use crate::rekey::{RekeyRefused, RekeyVault, RekeyVaultError};
+use crate::rekey::{MoveWord, RekeyRefused, RekeyVault, RekeyVaultError};
 use crate::service::VerbError;
 use crate::succession::RemovalSet;
 use crate::transport::{Transport, TransportBinder};
@@ -158,23 +158,26 @@ impl<B: TransportBinder> Actor<B> {
     /// already, `held_key` is the new epoch's own key
     /// ([`FleetVault::commits_to`]), so asking again after a crash gives the
     /// same keyfile back. Without it (the old key may be gone), only the new
-    /// key's commitment is checked, where the secrets are opened.
+    /// key's commitment is checked, where the secrets are opened. On the
+    /// user's `word` the move needs neither a claim nor a proof.
     pub(super) fn rekey_in<'r>(
         &self,
         read: &'r FleetRead,
         vault: &VaultId,
+        word: MoveWord,
         held_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
     ) -> Result<&'r FleetVault, RekeyRefused> {
         let doc = self.synced_doc(vault).ok_or(RekeyRefused::NotMovedOn)?;
         let moved = self
             .indexed_elsewhere(read, vault, doc)
             .ok_or(RekeyRefused::NotMovedOn)?;
-        let proven = match held_key {
-            Some(key) => {
+        let proven = match (word, held_key) {
+            (MoveWord::User, _) => true,
+            (MoveWord::Proof, Some(key)) => {
                 moved.move_proven_from(&doc.0, key)
                     || (moved.claims_moved_from(&doc.0) && moved.commits_to(key))
             }
-            None => moved.claims_moved_from(&doc.0),
+            (MoveWord::Proof, None) => moved.claims_moved_from(&doc.0),
         };
         if !proven {
             return Err(RekeyRefused::MoveUnproven);
