@@ -857,6 +857,7 @@ fn entry_ref(entry: &Entry) -> EntryRef {
     EntryRef {
         author: entry.author,
         key: entry.key.clone(),
+        writer: None,
     }
 }
 
