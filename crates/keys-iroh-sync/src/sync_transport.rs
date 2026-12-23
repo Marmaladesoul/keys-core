@@ -518,6 +518,10 @@ impl Transport for IrohTransport {
             author,
             key: entry.key,
             max_size_bytes: max_bytes,
+            // An id no key has is nobody to ask.
+            writer: entry
+                .writer
+                .and_then(|node| iroh::PublicKey::from_bytes(&node.0).ok()),
         };
         self.node
             .fetch_blob_within(
@@ -854,10 +858,12 @@ mod tests {
         let by_a = EntryRef {
             author: a.transport.author_id(),
             key: COPY.to_vec(),
+            writer: None,
         };
         let by_b = EntryRef {
             author: b.transport.author_id(),
             key: COPY.to_vec(),
+            writer: None,
         };
         assert_eq!(
             b.transport.fetch(doc, by_b.clone(), hash, 1024).await,
@@ -915,6 +921,7 @@ mod tests {
         let by_a = EntryRef {
             author: a.transport.author_id(),
             key: COPY.to_vec(),
+            writer: None,
         };
         assert_eq!(
             b.transport.fetch(doc, by_a, hash, copy.len() as u64).await,

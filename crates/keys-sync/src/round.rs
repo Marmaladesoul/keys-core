@@ -66,7 +66,7 @@ use crate::config::{Clock, OTHERS_REST_FACTOR, Tunables};
 use crate::engine::{IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, VaultEngine};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{FileError, KeyError, SyncHost};
-use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, VaultId};
+use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::keyfile::KeyfileKeys;
 use crate::redact;
 use crate::service::VerbError;
@@ -82,7 +82,7 @@ use crate::transport::{Entry, EntryQuery, EntryRef, Transport, TransportError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ProblemKey {
     SendingPaused,
-    RoundsFailing(crate::ids::NodeId),
+    RoundsFailing(NodeId),
     Owner(DeviceId),
     VaultKey,
     VaultFile,
@@ -180,6 +180,8 @@ pub(crate) struct DueCopy {
     /// The head's sequence: a signing-time counter, so roughly comparable
     /// across devices.
     pub(crate) sequence: u64,
+    /// The node the device writes from.
+    pub(crate) writer: Option<NodeId>,
     pub(crate) copy: ContentHash,
     pub(crate) size: u64,
 }
@@ -745,6 +747,12 @@ impl Reading<'_> {
             && (self.readers.is_own_author(&author.0) || self.readers.is_own(&device));
         (!claims_ours).then_some(DeviceId::from(device))
     }
+
+    /// The node `author`'s device enrolled with.
+    fn node_writing_under(&self, author: AuthorId) -> Option<NodeId> {
+        let device = self.roster.device_by_author(&author.0)?;
+        Some(NodeId(device.endpoint_id()))
+    }
 }
 
 /// Whether the round goes on to read more copies.
@@ -999,6 +1007,7 @@ async fn pull<T: Transport>(
             break;
         }
         let author = head_entry.author;
+        let writer = from.node_writing_under(author);
         let settled = report.memo.settled.get(&device);
         if settled.is_some_and(|(hash, _)| *hash == head_entry.hash) {
             continue;
@@ -1018,6 +1027,7 @@ async fn pull<T: Transport>(
                 EntryRef {
                     author,
                     key: VAULT_HEAD_KEY.to_vec(),
+                    writer,
                 },
                 head_entry.hash,
                 u64::try_from(VAULT_HEAD_BYTES).unwrap_or(u64::MAX),
@@ -1104,6 +1114,7 @@ async fn pull<T: Transport>(
                     device,
                     source,
                     sequence: head.sequence,
+                    writer,
                     copy: copy_hash,
                     size: head.head.size,
                 });
@@ -1139,6 +1150,7 @@ async fn pull<T: Transport>(
                 EntryRef {
                     author,
                     key: VAULT_COPY_KEY.to_vec(),
+                    writer,
                 },
                 copy_hash,
                 head.head.size.min(t.max_copy_bytes),

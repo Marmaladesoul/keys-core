@@ -269,6 +269,7 @@ async fn try_copy<T: Transport>(taking: &Taking<T>, due: &DueCopy) -> Result<Tri
             EntryRef {
                 author: due.author,
                 key: VAULT_COPY_KEY.to_vec(),
+                writer: due.writer,
             },
             due.copy,
             due.size.min(t.max_copy_bytes),
