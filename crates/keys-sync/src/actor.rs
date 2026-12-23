@@ -44,8 +44,8 @@ use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
 use crate::first_copy::{self, CopyOpener, FirstCopy, FirstCopyRefused};
 use crate::fleet::{
-    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, Missed,
-    Overflowed, ReadFailure, ReadInput, ReadOutcome,
+    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, Fetching,
+    Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome,
 };
 use crate::foreign::{Called, Gate, Trait};
 use crate::friends::{FriendReadOutcome, FriendshipRefused, PersonEnded, Tended};
@@ -294,6 +294,9 @@ pub(crate) enum Input<T> {
         generation: u64,
         result: Result<(), TransportError>,
     },
+    /// An entry of the fleet document arrived, perhaps after the read that
+    /// asked for it ended.
+    FleetEntryArrived,
     /// A fleet read, made with `key`.
     FleetRead {
         generation: u64,
@@ -755,6 +758,8 @@ struct AccountSlot {
     /// never stored.
     overflowed: Overflowed,
     fetched: Arc<FetchedCache>,
+    /// The fetches the reads began, but while a read has them.
+    fetching: Option<Fetching>,
     /// What the last read kept, while it is more than the state file holds.
     kept_over_cap: Option<Vec<FleetEntry>>,
     problems: BTreeSet<AccountProblem>,
@@ -796,6 +801,7 @@ impl AccountSlot {
             missed: Missed::Nothing,
             overflowed: Overflowed::default(),
             fetched: Arc::default(),
+            fetching: None,
             kept_over_cap: None,
             problems: BTreeSet::new(),
             last_read_ms: None,
@@ -1591,6 +1597,7 @@ impl<B: TransportBinder> Actor<B> {
                 _ => self.node_waiters.push(reply),
             },
             Input::FleetOpened { generation, result } => self.fleet_opened(generation, result),
+            Input::FleetEntryArrived => self.fleet_entry_arrived(),
             Input::FleetRead {
                 generation,
                 key,
@@ -2428,6 +2435,7 @@ impl<B: TransportBinder> Actor<B> {
         if let Some(account) = self.account.as_mut() {
             account.generation = generation;
             account.busy = false;
+            account.fetching = None;
             account.dirty = true;
             account.phase = FleetPhase::Closed;
             self.account_version += 1;
@@ -2910,6 +2918,7 @@ impl<B: TransportBinder> Actor<B> {
             tunables.transport_call_timeout,
             tunables.fleet_read_deadline,
         );
+        let patience = tunables.fleet_fetch_patience;
         let interval = tunables.fleet_read_interval;
         let Some(account) = self.account.as_mut() else {
             return;
@@ -2931,7 +2940,12 @@ impl<B: TransportBinder> Actor<B> {
             kept,
             known,
             previous: Arc::clone(&account.fetched),
+            fetching: account.fetching.take().unwrap_or_else(|| {
+                let me = self.me.clone();
+                Fetching::telling(move || Self::send(&me, Input::FleetEntryArrived))
+            }),
             call_timeout,
+            patience,
             deadline,
         };
         let key = Arc::clone(&input.config.fleet_key);
@@ -2947,6 +2961,19 @@ impl<B: TransportBinder> Actor<B> {
                 },
             );
         });
+    }
+
+    /// While a read runs, it takes the entry itself or leaves word of it
+    /// ([`Fetching::has_arrivals`]).
+    fn fleet_entry_arrived(&mut self) {
+        if let Some(account) = self.account.as_mut()
+            && account
+                .fetching
+                .as_ref()
+                .is_some_and(Fetching::has_arrivals)
+        {
+            account.dirty = true;
+        }
     }
 
     fn fleet_read(
@@ -3002,6 +3029,10 @@ impl<B: TransportBinder> Actor<B> {
             account.attempt = 0;
         }
         account.fetched = Arc::new(outcome.fetched);
+        if outcome.fetching.has_arrivals() {
+            account.dirty = true;
+        }
+        account.fetching = Some(outcome.fetching);
         account.missed = outcome.missed;
         account.overflowed = outcome.overflowed;
         account.last_read_ms = Some(now_ms);

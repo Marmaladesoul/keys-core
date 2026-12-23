@@ -69,6 +69,8 @@ pub fn tunables() -> Tunables {
         others_turn_free: Duration::from_secs(1),
         rounds_failing_after: Duration::from_millis(50),
         fleet_read_deadline: Duration::from_secs(1),
+        fleet_fetch_patience: Duration::from_millis(100),
+        friendship_read_deadline: Duration::from_secs(1),
         fleet_read_interval: Duration::from_millis(20),
         fleet_follow_deadline: Duration::from_secs(2),
         // Served only while a device is still to follow, unless a test
@@ -353,6 +355,8 @@ struct NetState {
     held: BTreeSet<(NodeId, ContentHash)>,
     /// Authors whose entries' content a fetch waits on forever.
     stalled: BTreeSet<AuthorId>,
+    /// How long fetching each entry by these takes.
+    slow: BTreeMap<AuthorId, Duration>,
     /// The authors a node was asked to replace, in order.
     replaced_authors: Vec<AuthorId>,
 }
@@ -438,6 +442,11 @@ impl FakeNet {
     /// now on.
     pub fn stall_fetches_by(&self, author: AuthorId) {
         lock(&self.0).stalled.insert(author);
+    }
+
+    /// Every entry by `author` takes `each` to arrive elsewhere.
+    pub fn slow_fetches_by(&self, author: AuthorId, each: Duration) {
+        lock(&self.0).slow.insert(author, each);
     }
 
     /// Lets fetches of what `author` wrote through again, from the next read.
@@ -935,6 +944,10 @@ impl Transport for FakeTransport {
         if stalled || lock(&self.net.0).hung.contains(&hash) {
             std::future::pending::<()>().await;
         }
+        let slow = lock(&self.net.0).slow.get(&entry.author).copied();
+        if let Some(each) = slow.filter(|_| entry.author != self.author) {
+            tokio::time::sleep(each).await;
+        }
         let mut blob = {
             let mut net = lock(&self.net.0);
             net.fetches.push((hash, max_bytes));
@@ -966,6 +979,24 @@ impl Transport for FakeTransport {
             lock(&self.net.0).held.insert((self.endpoint, hash));
         }
         Ok(blob)
+    }
+
+    async fn held(
+        &self,
+        _doc: DocId,
+        _entry: EntryRef,
+        hash: ContentHash,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        self.up()?;
+        let net = lock(&self.net.0);
+        Ok(net
+            .blobs
+            .get(&hash)
+            .filter(|blob| {
+                net.held.contains(&(self.endpoint, hash)) && blob.len() as u64 <= max_bytes
+            })
+            .cloned())
     }
 
     async fn set_entry(

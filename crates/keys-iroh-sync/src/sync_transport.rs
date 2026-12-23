@@ -459,6 +459,26 @@ impl Transport for IrohTransport {
         Ok(picking.picked())
     }
 
+    async fn held(
+        &self,
+        _doc: DocId,
+        entry: EntryRef,
+        hash: ContentHash,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        self.up()?;
+        #[cfg(feature = "test-hooks")]
+        if self.unfetchable.contains(&entry.author.0) {
+            return Ok(None);
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = entry;
+        self.node
+            .held_blob(iroh_blobs::Hash::from_bytes(hash.0), max_bytes)
+            .await
+            .map_err(|e| self.failed("reading held content", &e))
+    }
+
     async fn fetch(
         &self,
         doc: DocId,
@@ -830,10 +850,16 @@ mod tests {
                 .await,
             Err(TransportError::ContentTooLarge)
         );
+        // Held once it has been, within the same cap, and not before.
+        let size = copy.len() as u64;
+        let held = async |most| b.transport.held(doc, by_a.clone(), hash, most).await;
+        assert_eq!(held(size).await, Ok(None));
         assert_eq!(
-            b.transport.fetch(doc, by_a, hash, copy.len() as u64).await,
-            Ok(copy)
+            b.transport.fetch(doc, by_a.clone(), hash, size).await,
+            Ok(copy.clone())
         );
+        assert_eq!(held(size).await, Ok(Some(copy)));
+        assert_eq!(held(size - 1).await, Ok(None));
     }
 
     /// A peer says its store holds a blob only once it does: asked before
