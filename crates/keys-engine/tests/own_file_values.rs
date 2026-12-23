@@ -1,0 +1,557 @@
+//! Nothing another app sets on an entry in the vault file is lost, nor on a
+//! group, but for its expiry.
+//!
+//! A save rebuilds the whole vault file from the mirror, so a field the mirror
+//! never takes from the file is wiped by the next save. These tests set every
+//! field of an entry and a group in the file of a vault the mirror already
+//! holds, save, and compare every field with what was set. The fields are
+//! listed by the model's own `Debug` output, so one added to the model later
+//! fails [`every_field_is_set`] until it is given a value here.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use keepass_core::CompositeKey;
+use keepass_core::kdbx::Kdbx;
+use keepass_core::model::{
+    Attachment, AutoTypeAssociation, Binary, CustomDataItem, CustomField, CustomIcon, Entry,
+    EntryId, Group, GroupId, Timestamps, UnknownElement, Vault,
+};
+use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
+use keys_engine::{
+    DbKey, Engine, EntryUpdate, IconRef, KeyProvider, KeyProviderError, NewEntryFields,
+};
+use uuid::Uuid;
+
+#[derive(Debug)]
+struct FixedKey;
+impl KeyProvider for FixedKey {
+    fn acquire_db_key(&self) -> Result<DbKey, KeyProviderError> {
+        Ok(DbKey::from_bytes([0x42; 32]))
+    }
+}
+
+#[derive(Debug)]
+struct FixedProtector;
+impl FieldProtector for FixedProtector {
+    fn acquire_session_key(&self) -> Result<SessionKey, ProtectorError> {
+        Ok(SessionKey::from_bytes([0x9c; 32]))
+    }
+}
+
+fn composite() -> CompositeKey {
+    CompositeKey::from_password(b"pw")
+}
+
+const ICON: Uuid = Uuid::from_u128(0x1C07);
+const CREATED: i64 = 1_600_000_000;
+const EDITED: i64 = CREATED + 1_000;
+const MOVED: i64 = CREATED + 900;
+const USED: i64 = CREATED + 1_100;
+const EXPIRES: i64 = 1_900_000_000;
+
+fn at(seconds: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(seconds, 0)
+}
+
+/// What a save keeps of each copy for itself, or settles by a rule of its own
+/// that isn't "what was set last".
+const ENTRY_EXEMPT: &[&str] = &[
+    "id",       // Compared on its own: `Debug` prints each version whole.
+    "history",  // Compared on its own: `Debug` redacts it.
+    "password", // Compared field by field.
+    "times",
+];
+/// When this device last read the entry: not taken from another copy.
+const OWN_ACCESS_TIME: &str = "entry times: last_access_time";
+/// A group has no history to show whose change its expiry is, so the mirror's
+/// stands.
+const GROUP_EXPIRY: [&str; 2] = ["group times: expiry_time", "group times: expires"];
+const GROUP_EXEMPT: &[&str] = &[
+    "id",
+    "groups",
+    "entries",
+    "times",
+    // How each device shows the group: its own business.
+    "is_expanded",
+    "last_top_visible_entry",
+];
+
+/// The fields of a struct and their values, from its `Debug` output: the lines
+/// one level in, each with whatever is nested under it.
+fn fields(value: &impl std::fmt::Debug) -> BTreeMap<String, String> {
+    const LEVEL: &str = "    ";
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let mut name = String::new();
+    for line in format!("{value:#?}").lines() {
+        let Some(line) = line.strip_prefix(LEVEL) else {
+            continue;
+        };
+        match line.split_once(": ") {
+            Some((field, _)) if field.starts_with(|c: char| c.is_ascii_lowercase()) => {
+                field.clone_into(&mut name);
+            }
+            _ => {}
+        }
+        out.entry(name.clone()).or_default().push_str(line);
+    }
+    out
+}
+
+fn compared(value: &impl std::fmt::Debug, exempt: &[&str]) -> BTreeMap<String, String> {
+    let mut all = fields(value);
+    all.retain(|name, _| !exempt.contains(&name.as_str()));
+    all
+}
+
+/// The names of the fields whose values differ.
+fn differing(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> Vec<String> {
+    a.iter()
+        .filter(|(name, value)| b.get(*name) != Some(value))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn set_times(times: &mut Timestamps) {
+    times.creation_time = at(CREATED);
+    times.last_modification_time = at(EDITED);
+    times.last_access_time = at(USED);
+    times.location_changed = at(MOVED);
+    times.expiry_time = at(EXPIRES);
+    times.expires = true;
+    times.usage_count = 7;
+}
+
+fn unknown() -> Vec<UnknownElement> {
+    vec![UnknownElement::new(
+        "Later".into(),
+        b"<Later>x</Later>".to_vec(),
+    )]
+}
+
+fn custom_data() -> Vec<CustomDataItem> {
+    vec![CustomDataItem::new(
+        "app.setting".into(),
+        "on".into(),
+        at(EDITED),
+    )]
+}
+
+/// `entry` with every field set, its old version in history.
+fn set_every_entry_field(entry: &mut Entry, previous_parent: GroupId) {
+    let old = entry.clone();
+    entry.title = "title".into();
+    entry.username = "username".into();
+    entry.password = "password".into();
+    entry.url = "https://example.com/".into();
+    entry.notes = "notes".into();
+    entry.custom_fields = vec![CustomField::new("PIN", "1234", false)];
+    entry.tags = vec!["b".into(), "a".into()];
+    entry.history = vec![old];
+    entry.attachments = vec![Attachment::new("a.txt", 0)];
+    entry.foreground_color = "#FF0000".into();
+    entry.background_color = "#00FF00".into();
+    entry.override_url = "cmd://open".into();
+    entry.custom_icon_uuid = Some(ICON);
+    entry.icon_id = 42;
+    entry.custom_data = custom_data();
+    entry.quality_check = false;
+    entry.previous_parent_group = Some(previous_parent);
+    entry.auto_type.enabled = false;
+    entry.auto_type.data_transfer_obfuscation = 1;
+    entry.auto_type.default_sequence = "{PASSWORD}".into();
+    entry.auto_type.associations = vec![AutoTypeAssociation::new("window", "{USERNAME}")];
+    entry.auto_type.unknown_xml = unknown();
+    entry.unknown_xml = unknown();
+    set_times(&mut entry.times);
+    let mut earlier = entry.clone();
+    earlier.title = "earlier title".into();
+    earlier.times.last_modification_time = at(MOVED);
+    earlier.history = Vec::new();
+    entry.history.push(earlier);
+}
+
+fn set_every_group_field(group: &mut Group, previous_parent: GroupId) {
+    group.name = "name".into();
+    group.notes = "notes".into();
+    group.is_expanded = false;
+    group.default_auto_type_sequence = "{NOTES}".into();
+    group.enable_auto_type = Some(false);
+    group.enable_searching = Some(false);
+    group.custom_data = custom_data();
+    group.previous_parent_group = Some(previous_parent);
+    group.last_top_visible_entry = group.entries.first().map(|e| e.id);
+    group.custom_icon_uuid = Some(ICON);
+    group.icon_id = 43;
+    group.unknown_xml = unknown();
+    set_times(&mut group.times);
+}
+
+fn entry(vault: &Vault) -> &Entry {
+    &vault.root.groups[0].entries[0]
+}
+
+/// A vault of one group holding one entry, both as a new one is, and the same
+/// vault after another app set every field of both.
+fn plain_and_set() -> (Vault, Vault) {
+    let mut plain = Kdbx::create_empty_v4(&composite(), "test")
+        .expect("create")
+        .vault()
+        .clone();
+    plain.meta.custom_icons = vec![CustomIcon::new(ICON, vec![1], String::new(), None)];
+    let mut group = Group::empty(GroupId(Uuid::from_u128(2)));
+    let mut only = Entry::empty(EntryId(Uuid::from_u128(3)));
+    for times in [&mut group.times, &mut only.times] {
+        times.creation_time = at(CREATED);
+        times.last_modification_time = at(CREATED);
+        times.location_changed = at(CREATED);
+    }
+    group.entries.push(only);
+    plain.root.groups.push(group);
+
+    let mut set = plain.clone();
+    set.binaries = vec![Binary::new(b"bytes".to_vec(), false)];
+    let root = set.root.id;
+    set_every_entry_field(&mut set.root.groups[0].entries[0], root);
+    set_every_group_field(&mut set.root.groups[0], root);
+    (plain, set)
+}
+
+/// One device: a vault file and the engine that has it open.
+struct Device {
+    _dir: tempfile::TempDir,
+    file: PathBuf,
+    engine: Engine,
+}
+
+impl Device {
+    fn opening(vault: &Vault) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("vault.kdbx");
+        write(&file, vault);
+        Self::opening_file(dir, file)
+    }
+
+    /// Another device with the same vault file.
+    fn sharing(other: &Self) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        Self::opening_file(dir, other.file.clone())
+    }
+
+    fn opening_file(dir: tempfile::TempDir, file: PathBuf) -> Self {
+        let mut engine = Engine::open(
+            &dir.path().join("keys.db"),
+            &FixedKey,
+            Arc::new(FixedProtector),
+            None,
+        )
+        .expect("open engine");
+        engine.ingest_from_kdbx(&read(&file)).expect("ingest");
+        Self {
+            _dir: dir,
+            file,
+            engine,
+        }
+    }
+
+    /// Take in what the vault file holds now, as after another app's save.
+    fn reconcile(&mut self) {
+        self.engine
+            .reconcile_with_disk_park_conflicts(&self.file, &composite(), Utc::now())
+            .expect("reconcile");
+    }
+
+    /// The vault file after a save.
+    fn saved(&mut self) -> Vault {
+        self.engine
+            .save_to_kdbx(&self.file, &mut read(&self.file), None)
+            .expect("save");
+        read(&self.file)
+            .vault_with_unwrapped_protected()
+            .expect("unwrap")
+    }
+
+    fn edit(&mut self, vault: &Vault, update: EntryUpdate) {
+        self.engine
+            .update_entry(entry(vault).id.0, update)
+            .expect("edit");
+    }
+
+    fn add_entry(&mut self, vault: &Vault) {
+        self.engine
+            .create_entry(
+                vault.root.groups[0].id.0,
+                NewEntryFields {
+                    title: "another".into(),
+                    username: String::new(),
+                    url: String::new(),
+                    notes: String::new(),
+                    password: String::new().into(),
+                    icon: IconRef::Builtin(0),
+                    custom_fields: Vec::new(),
+                    tags: Vec::new(),
+                },
+            )
+            .expect("create");
+    }
+}
+
+fn write(file: &std::path::Path, vault: &Vault) {
+    let mut kdbx = Kdbx::create_empty_v4(&composite(), "test").expect("create");
+    kdbx.replace_vault(vault.clone());
+    std::fs::write(file, kdbx.save_to_bytes().expect("save")).expect("write");
+}
+
+fn read(file: &std::path::Path) -> Kdbx<keepass_core::kdbx::Unlocked> {
+    Kdbx::open(file)
+        .expect("open")
+        .read_header()
+        .expect("header")
+        .unlock_with_protector(&composite(), Some(Arc::new(FixedProtector)))
+        .expect("unlock")
+}
+
+/// Every field of `got`'s entry and group is as it is in `want`, but for the
+/// `edited` ones.
+fn assert_kept(want: &Vault, got: &Vault, edited: &[&str]) {
+    let (want_group, got_group) = (&want.root.groups[0], &got.root.groups[0]);
+    let (want_entry, got_entry) = (entry(want), entry(got));
+    let mut lost = Vec::new();
+    for (what, fields) in [
+        (
+            "entry",
+            differing(
+                &compared(want_entry, ENTRY_EXEMPT),
+                &compared(got_entry, ENTRY_EXEMPT),
+            ),
+        ),
+        (
+            "entry times",
+            differing(&fields(&want_entry.times), &fields(&got_entry.times)),
+        ),
+        (
+            "group",
+            differing(
+                &compared(want_group, GROUP_EXEMPT),
+                &compared(got_group, GROUP_EXEMPT),
+            ),
+        ),
+        (
+            "group times",
+            differing(&fields(&want_group.times), &fields(&got_group.times)),
+        ),
+    ] {
+        lost.extend(
+            fields
+                .into_iter()
+                .map(|field| format!("{what}: {field}"))
+                .filter(|field| !edited.contains(&field.as_str())),
+        );
+    }
+    assert!(lost.is_empty(), "changed by the save: {lost:#?}");
+    assert_eq!(got_entry.password, want_entry.password);
+    for version in &want_entry.history {
+        let modified = version.times.last_modification_time;
+        let kept = got_entry
+            .history
+            .iter()
+            .find(|v| v.times.last_modification_time == modified)
+            .unwrap_or_else(|| panic!("no version of {modified:?} in {got_entry:#?}"));
+        let lost = differing(
+            &compared(version, ENTRY_EXEMPT),
+            &compared(kept, ENTRY_EXEMPT),
+        );
+        assert!(lost.is_empty(), "changed in history: {lost:#?}");
+        assert_eq!(kept.password, version.password);
+    }
+    assert_eq!(got.binaries, want.binaries);
+}
+
+/// The other tests are only as good as this list: a field left at its default
+/// there would read as kept.
+#[test]
+fn every_field_is_set() {
+    let (_, set) = plain_and_set();
+    let group = &set.root.groups[0];
+    let empty_entry = Entry::empty(entry(&set).id);
+    let empty_group = Group::empty(group.id);
+    let unset = |a: BTreeMap<String, String>, b: BTreeMap<String, String>| -> Vec<String> {
+        a.into_iter()
+            .filter(|(name, value)| b.get(name) == Some(value))
+            .map(|(name, _)| name)
+            .collect()
+    };
+    let none: Vec<String> = Vec::new();
+    assert_eq!(
+        unset(fields(entry(&set)), fields(&empty_entry)),
+        ["id", "password"],
+        "an entry field isn't set (or `Debug` hides it)",
+    );
+    assert_eq!(unset(fields(group), fields(&empty_group)), ["groups", "id"]);
+    let default = Timestamps::default();
+    for times in [&entry(&set).times, &group.times] {
+        assert_eq!(unset(fields(times), fields(&default)), none);
+    }
+}
+
+#[test]
+fn a_save_keeps_every_field() {
+    let (_, set) = plain_and_set();
+    let mut device = Device::opening(&set);
+    assert_kept(&set, &device.saved(), &[]);
+}
+
+#[test]
+fn a_save_keeps_every_field_another_app_set() {
+    let (plain, set) = plain_and_set();
+    let mut device = Device::opening(&plain);
+    write(&device.file, &set);
+    device.reconcile();
+    let [expiry, expires] = GROUP_EXPIRY;
+    assert_kept(&set, &device.saved(), &[OWN_ACCESS_TIME, expiry, expires]);
+}
+
+/// Another app edits from `set`: the old version goes to history, as its
+/// editor has it.
+fn edited_elsewhere(vault: &Vault, modified: i64, edit: impl FnOnce(&mut Entry)) -> Vault {
+    let mut out = vault.clone();
+    let entry = entry_mut(&mut out);
+    let mut old = entry.clone();
+    old.history = Vec::new();
+    entry.history.push(old);
+    entry.times.last_modification_time = at(modified);
+    edit(entry);
+    out
+}
+
+fn clear(entry: &mut Entry) {
+    entry.times.expires = false;
+    entry.times.expiry_time = None;
+    entry.icon_id = 0;
+    entry.custom_data = Vec::new();
+    entry.foreground_color = String::new();
+}
+
+/// The expiry, the built-in icon, the custom data and a colour, one of each
+/// place the mirror keeps such a value.
+fn quiet(vault: &Vault) -> (Option<DateTime<Utc>>, u32, Vec<String>, String) {
+    let entry = entry(vault);
+    (
+        entry
+            .times
+            .expires
+            .then_some(entry.times.expiry_time)
+            .flatten(),
+        entry.icon_id,
+        entry.custom_data.iter().map(|c| c.key.clone()).collect(),
+        entry.foreground_color.clone(),
+    )
+}
+
+#[test]
+fn a_value_another_app_clears_stays_cleared() {
+    let (_, set) = plain_and_set();
+    // At a later second, and within the same one.
+    for modified in [EDITED + 1, EDITED] {
+        let mut device = Device::opening(&set);
+        write(&device.file, &edited_elsewhere(&set, modified, clear));
+        device.reconcile();
+        assert_eq!(quiet(&device.saved()), (None, 0, vec![], String::new()));
+    }
+}
+
+/// A save owed for another entry doesn't cost this one what the other app set.
+#[test]
+fn an_unsaved_change_elsewhere_in_the_vault_loses_nothing() {
+    let (plain, set) = plain_and_set();
+    let mut device = Device::opening(&plain);
+    device.add_entry(&plain);
+    write(&device.file, &set);
+    device.reconcile();
+    assert_eq!(quiet(&device.saved()), quiet(&set));
+}
+
+/// Both changed the entry, so the mirror's unsaved values stand, whichever
+/// was edited later.
+#[test]
+fn an_unsaved_change_to_the_entry_stands() {
+    const OURS: i64 = EXPIRES + 1_000;
+    let (plain, _) = plain_and_set();
+    // Before the edit made here, and after it.
+    for modified in [EDITED, Utc::now().timestamp() + 60] {
+        let mut device = Device::opening(&plain);
+        device.edit(
+            &plain,
+            EntryUpdate {
+                expires_at: Some(Some(OURS * 1_000)),
+                ..Default::default()
+            },
+        );
+        let theirs = edited_elsewhere(&plain, modified, |e| {
+            e.notes = "theirs".into();
+            e.times.expires = true;
+            e.times.expiry_time = at(EXPIRES);
+        });
+        write(&device.file, &theirs);
+        device.reconcile();
+        let saved = device.saved();
+        assert_eq!(quiet(&saved).0, at(OURS), "modified at {modified}");
+        assert_eq!(entry(&saved).notes, "theirs");
+    }
+}
+
+/// Another device sharing the file writes its own unsaved change over what this
+/// one saved, without taking the expiry. This one still has it, and its next
+/// save puts it back.
+#[test]
+fn another_device_writing_over_a_saved_value_does_not_clear_it_here() {
+    let (plain, _) = plain_and_set();
+    let theirs = EntryUpdate {
+        notes: Some("theirs".into()),
+        ..Default::default()
+    };
+    let ours = EntryUpdate {
+        expires_at: Some(Some(EXPIRES * 1_000)),
+        ..Default::default()
+    };
+    let mut here = Device::opening(&plain);
+    let mut there = Device::sharing(&here);
+    there.edit(&plain, theirs);
+    here.edit(&plain, ours);
+    here.saved();
+    there.reconcile();
+    there.saved();
+    here.reconcile();
+    let saved = here.saved();
+    assert_eq!(quiet(&saved).0, at(EXPIRES));
+    assert_eq!(entry(&saved).notes, "theirs");
+}
+
+/// An older file put back doesn't undo what the mirror saved since.
+#[test]
+fn an_older_file_put_back_undoes_nothing() {
+    let (plain, set) = plain_and_set();
+    let mut device = Device::opening(&set);
+    write(&device.file, &plain);
+    device.reconcile();
+    assert_eq!(quiet(&device.saved()), quiet(&set));
+}
+
+/// Taking the file's values leaves nothing to take the next time.
+#[test]
+fn a_file_read_twice_changes_nothing_the_second_time() {
+    let (plain, set) = plain_and_set();
+    let mut device = Device::opening(&plain);
+    write(&device.file, &set);
+    device.reconcile();
+    device.saved();
+    let owed = device.engine.persistence_state().expect("state");
+    device.reconcile();
+    assert_eq!(device.engine.persistence_state().expect("state"), owed);
+}
+
+fn entry_mut(vault: &mut Vault) -> &mut Entry {
+    &mut vault.root.groups[0].entries[0]
+}

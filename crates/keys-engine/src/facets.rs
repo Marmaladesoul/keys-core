@@ -167,7 +167,7 @@ enum Winner {
 
 /// A modification time at the whole-second precision a KDBX file holds, so
 /// both replicas compare what the other can see.
-fn whole_seconds(ms: i64) -> i64 {
+pub(crate) fn whole_seconds(ms: i64) -> i64 {
     ms - ms.rem_euclid(1000)
 }
 
@@ -279,6 +279,20 @@ impl EntryFacets {
             disabled_expiry_ms: self.disabled_expiry_ms,
             auto_type: &self.auto_type,
             unknown_xml: &self.unknown_xml,
+        }
+    }
+
+    /// These facets with `other`'s content facets.
+    pub(crate) fn with_content_of(&self, other: &Self) -> Self {
+        Self {
+            foreground_color: other.foreground_color.clone(),
+            background_color: other.background_color.clone(),
+            override_url: other.override_url.clone(),
+            quality_check: other.quality_check,
+            disabled_expiry_ms: other.disabled_expiry_ms,
+            auto_type: other.auto_type.clone(),
+            unknown_xml: other.unknown_xml.clone(),
+            ..self.clone()
         }
     }
 

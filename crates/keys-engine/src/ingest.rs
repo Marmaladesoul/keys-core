@@ -11,7 +11,7 @@
 //! every table — land in Phase 4.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use keepass_core::format::OuterHeader;
@@ -1240,13 +1240,20 @@ pub(crate) fn ingest_peer(
         // The facet bundle has no field merge and no conflict UI, so a
         // peer's facet-only edit settles as in sync above. Once the fields
         // have settled, the later version's bundle wins (see
-        // `adopt_later_entry_facets`), and the entry takes the later time. A
+        // `adopt_later_entry_facets`), and the entry takes the later time. The
+        // vault's own file can also show that its copy was edited from ours:
+        // then all the merge doesn't compare is the file's. A
         // held conflict leaves both until the conflict resolves, and a clash
         // our side settled until the peer has pulled that.
         if !matches!(history_base, HistoryBase::Held | HistoryBase::Untouched) {
             let facets_changed = adopt_later_entry_facets(&tx, local_entry, peer_entry)?;
             let time_changed = take_later_modified_time(&tx, local_entry, peer_entry)?;
-            if (facets_changed || time_changed) && !outcome.auto_merged.contains(&uuid) {
+            let taken_from_file = owner == crate::reconcile::FILE_OWNER
+                && edited_from_ours(local_entry, peer_entry)
+                && take_uncompared_from_file(&tx, local_entry, peer_entry)?;
+            if (facets_changed || time_changed || taken_from_file)
+                && !outcome.auto_merged.contains(&uuid)
+            {
                 outcome.auto_merged.push(uuid);
             }
         }
@@ -2316,6 +2323,94 @@ fn adopt_later_entry_facets(
     }
     facets::write_entry_facets(tx, &uuid_str, &settled)?;
     Ok(true)
+}
+
+/// Was the vault file's copy of an entry edited from the version the mirror
+/// holds? It was if the file's history has that version: whoever wrote the file
+/// had it, so what the copy says otherwise is their change.
+///
+/// Not having it proves nothing, so the mirror's stands: this device may have
+/// changed the entry since, or another device sharing the file may have written
+/// its own version over ours without taking what this one holds.
+fn edited_from_ours(local: &Entry, file: &Entry) -> bool {
+    let version = |e: &Entry| {
+        let modified = facets::whole_seconds(dt_to_ms(e.times.last_modification_time));
+        let expiry = expiry_ms(&e.times).map(facets::whole_seconds);
+        (modified, expiry, e.icon_id)
+    };
+    file.history.iter().any(|v| version(v) == version(local))
+}
+
+/// Take from the vault's own file what the field merge doesn't compare and no
+/// conflict can show: the expiry, the built-in icon, the content facets and
+/// the `<CustomData>`, a value cleared there included. A save rebuilds the
+/// file from the mirror, so whatever is left behind here is wiped by the next.
+///
+/// Only where [`edited_from_ours`]. `local` is the mirror's entry from
+/// before this pass. Returns whether anything changed.
+fn take_uncompared_from_file(
+    tx: &Connection,
+    local: &Entry,
+    file: &Entry,
+) -> Result<bool, EngineError> {
+    let uuid_str = file.id.0.to_string();
+    let mut changed = false;
+
+    let columns = |e: &Entry| (expiry_ms(&e.times).map(facets::whole_seconds), e.icon_id);
+    if columns(local) != columns(file) {
+        tx.execute(
+            "UPDATE entry SET expires_at = ?1, icon_index = ?2 WHERE uuid = ?3",
+            params![expiry_ms(&file.times), i64::from(file.icon_id), uuid_str],
+        )?;
+        changed = true;
+    }
+
+    let current = facets::read_entry_facets(tx, &uuid_str)?;
+    let taken = current.with_content_of(&EntryFacets::from_entry(file));
+    if taken != current {
+        facets::write_entry_facets(tx, &uuid_str, &taken)?;
+        changed = true;
+    }
+
+    let (ours, theirs) = (uncompared_custom_data(local), uncompared_custom_data(file));
+    if ours != theirs {
+        for key in ours.keys().filter(|key| !theirs.contains_key(*key)) {
+            tx.execute(
+                "DELETE FROM entry_custom_data WHERE entry_uuid = ?1 AND key = ?2",
+                params![uuid_str, key],
+            )?;
+        }
+        for (key, (value, modified)) in &theirs {
+            tx.execute(
+                "INSERT OR REPLACE INTO entry_custom_data \
+                 (entry_uuid, key, value, last_modified_at) VALUES (?1, ?2, ?3, ?4)",
+                params![uuid_str, key, value, modified],
+            )?;
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// An entry's `<CustomData>` as key to value and modification time, but for
+/// the lists keepass-merge keeps there, which are its to merge.
+fn uncompared_custom_data(entry: &Entry) -> BTreeMap<&str, (&str, Option<i64>)> {
+    const MERGED: [&str; 3] = [
+        keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY,
+        keepass_merge::ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
+        keepass_merge::TAG_STATE_CUSTOM_DATA_KEY,
+    ];
+    entry
+        .custom_data
+        .iter()
+        .filter(|c| !MERGED.contains(&c.key.as_str()))
+        .map(|c| {
+            let modified = c
+                .last_modified
+                .map(|d| facets::whole_seconds(d.timestamp_millis()));
+            (c.key.as_str(), (c.value.as_str(), modified))
+        })
+        .collect()
 }
 
 /// Bring the mirror's entry up to the later of the times `local` (as it was
