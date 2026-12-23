@@ -1249,8 +1249,15 @@ impl SyncObserver for FakeObserver {
 type Script = Box<dyn Fn(&[u8]) -> Result<IngestOutcome, IngestError> + Send + Sync>;
 
 /// One adoption a [`FakeEngine`] made: the owner, the copy, the settings
-/// approved, and the vault file it saved.
-pub type Adoption = (DeviceId, Vec<u8>, keys_sync::KdfCostId, PathBuf);
+/// approved, the vault file it saved, and where the save's temporary file
+/// was to go.
+pub type Adoption = (
+    DeviceId,
+    Vec<u8>,
+    keys_sync::KdfCostId,
+    PathBuf,
+    Option<PathBuf>,
+);
 
 /// An unlocked vault. A merge adopts the peer's copy as the vault file and
 /// reports it, as a real engine's save would, unless the vault has been at
@@ -1387,6 +1394,7 @@ impl VaultEngine for FakeEngine {
         judged: &KdfBounds,
         _key: &VaultKey,
         vault_file: &Path,
+        save_temp_dir: Option<&Path>,
     ) -> Result<IngestOutcome, IngestError> {
         let bytes =
             std::fs::read(copy).map_err(|_| IngestError::Failed(keys_sync::FailureCode(1)))?;
@@ -1405,7 +1413,13 @@ impl VaultEngine for FakeEngine {
             return Err(IngestError::VaultKeyRefused);
         }
         self.save(&bytes);
-        lock(&self.adopted).push((owner, bytes, approved, vault_file.to_path_buf()));
+        lock(&self.adopted).push((
+            owner,
+            bytes,
+            approved,
+            vault_file.to_path_buf(),
+            save_temp_dir.map(Path::to_path_buf),
+        ));
         Ok(IngestOutcome::Merged)
     }
 }
