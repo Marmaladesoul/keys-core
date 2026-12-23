@@ -2343,7 +2343,7 @@ fn add_to_loopback_lookup(endpoint: &Endpoint) {
 /// The builder for an endpoint that touches no network but this machine's
 /// loopback: no relay, no publishing, no DNS.
 #[cfg(any(test, feature = "test-hooks"))]
-fn loopback_endpoint_builder(secret: SecretKey) -> Result<iroh::endpoint::Builder> {
+pub(crate) fn loopback_endpoint_builder(secret: SecretKey) -> Result<iroh::endpoint::Builder> {
     Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Disabled)
         .address_lookup(loopback_lookup().clone())
