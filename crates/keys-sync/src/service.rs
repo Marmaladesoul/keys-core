@@ -1242,7 +1242,10 @@ impl<B: TransportBinder> SyncService<B> {
     /// to `hash`. The answer is kept across restarts: no copy of that
     /// device's with the same settings is asked about again (each is
     /// refused, [`RefusalKind::KdfDeclined`]) until one of its copies
-    /// merges some other way.
+    /// merges some other way. Another account's device answers for its whole
+    /// account: the same settings from any of its devices are refused, and
+    /// after the third settings declined all but the vault's own are, until
+    /// [`Self::ask_about_peer_kdf_again`].
     ///
     /// # Errors
     /// [`VerbError::NoSuchKdfChange`], [`VerbError::NotRunning`] or
@@ -1257,6 +1260,33 @@ impl<B: TransportBinder> SyncService<B> {
             vault,
             owner,
             hash,
+            reply,
+        })
+        .await
+    }
+
+    /// Has the user asked again about the KDF settings of the account that
+    /// lists `owner`, a device of another account, whatever they declined
+    /// from it for `vault`: its copies refused for that
+    /// ([`RefusalKind::KdfDeclined`]) are read again, and one of its devices'
+    /// settings asked about. That takes merges from the account's budget, so
+    /// where its copies have used that up, the question comes once a merge
+    /// does ([`crate::config::DERIVE_REFILL`]). For a client to offer beside
+    /// that problem. Does nothing for one of the account's own devices, or
+    /// where nothing was declined.
+    ///
+    /// # Errors
+    /// [`VerbError::NotRunning`] if the vault isn't syncing,
+    /// [`VerbError::FleetUnread`] until the account's own devices are known,
+    /// or [`VerbError::ShutDown`].
+    pub async fn ask_about_peer_kdf_again(
+        &self,
+        vault: VaultId,
+        owner: DeviceId,
+    ) -> Result<(), VerbError> {
+        self.ask(|reply| Input::AskAboutKdfAgain {
+            vault,
+            owner,
             reply,
         })
         .await

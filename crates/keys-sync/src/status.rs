@@ -202,7 +202,11 @@ pub enum RefusalKind {
     Malformed,
     /// It carries KDF settings the user declined for this device's copies:
     /// none of them merges until the device writes one with other settings,
-    /// or one of its copies merges some other way.
+    /// or one of its copies merges some other way. For another account's
+    /// device, settings declined from any of its account's; once
+    /// [`crate::state_file::MAX_DECLINED_PER_ACCOUNT`] have been, any but
+    /// the vault's own. Those stand until the user asks to be asked again
+    /// ([`crate::SyncService::ask_about_peer_kdf_again`]).
     KdfDeclined,
 }
 

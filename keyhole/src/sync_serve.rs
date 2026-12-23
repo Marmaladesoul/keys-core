@@ -102,6 +102,10 @@
 //! taken from their own enrolments. The core is told through a hook only
 //! test drivers have.
 //!
+//! `--decline-kdf` declines each changed KDF setting that waits for the user.
+//! `--ask-kdf-again` asks, as a user can beside such a refusal, to be asked
+//! again about an account whose settings were declined before.
+//!
 //! `--unrecorded` acts as a client killed after `--join`, `--switched-on`
 //! or a re-key taken up put the vault on a document, and before it kept
 //! what the verb returned: the run keeps nothing and ends. Every run asks
@@ -279,6 +283,11 @@ pub struct Serve {
     /// Devices of other accounts that write the vault, whose copies the run
     /// reads too.
     pub also_reads: Vec<PathBuf>,
+    /// Decline each changed KDF setting that waits for the user.
+    pub decline_kdf: bool,
+    /// Have the core ask again about the settings of an account whose copy
+    /// it refuses for ones declined before.
+    pub ask_kdf_again: bool,
 }
 
 /// Where the run's node reaches its peers.
@@ -591,6 +600,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         if session.is_some() {
             adopt_unasked(serve, service).await?;
         }
+        answer_kdf(serve, service).await?;
         if let Some(open) = &session {
             report_held(open, &mut last_held)?;
         }
@@ -876,6 +886,48 @@ async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
             // Nothing was tried; the next pass tries again.
             Err(SyncVerbError::VaultBusy) => println!("serve: vault busy, kdf adoption later"),
             Err(error) => println!("serve: unasked kdf adoption failed ({error:?})"),
+        }
+    }
+    Ok(())
+}
+
+/// Answers what the run is to answer for the user about changed KDF settings:
+/// declines each that waits for them, or asks to be asked again about an
+/// account declined before.
+async fn answer_kdf(serve: &Serve, service: &SyncService) -> Result<()> {
+    let status = service.status(VAULT_ID.to_owned())?;
+    if serve.decline_kdf {
+        for change in (status.kdf_changes.iter()).filter(|change| !change.adopt_without_asking) {
+            match service
+                .decline_peer_kdf(
+                    VAULT_ID.to_owned(),
+                    change.owner_device_id.clone(),
+                    change.hash.clone(),
+                )
+                .await
+            {
+                Ok(()) => println!("serve: declined kdf"),
+                // The device has written another copy since; the next pass
+                // answers for that one.
+                Err(SyncVerbError::NoSuchKdfChange) => {
+                    println!("serve: kdf change replaced, declining later");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    if serve.ask_kdf_again {
+        for problem in &status.problems {
+            if let keys_ffi::SyncProblem::PeerCopyRefused {
+                owner_device_id,
+                kind: keys_ffi::SyncRefusalKind::KdfDeclined,
+            } = problem
+            {
+                service
+                    .ask_about_peer_kdf_again(VAULT_ID.to_owned(), owner_device_id.clone())
+                    .await?;
+                println!("serve: asked to be asked about kdf again");
+            }
         }
     }
     Ok(())

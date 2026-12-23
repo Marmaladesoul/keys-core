@@ -980,7 +980,10 @@ impl SyncService {
 
     /// Declines the KDF settings of the copy `owner_device_id` wrote, the
     /// one hashing to `hash`. Kept across restarts: no copy of that
-    /// device's with the same settings is asked about again.
+    /// device's with the same settings is asked about again. For another
+    /// account's device, none from any of its account's is, and after the
+    /// third settings declined its account isn't asked about at all, until
+    /// [`Self::ask_about_peer_kdf_again`].
     ///
     /// # Errors
     /// [`SyncVerbError`].
@@ -997,6 +1000,26 @@ impl SyncService {
                 device_id(owner_device_id)?,
                 content_hash(hash)?,
             )
+            .await?)
+    }
+
+    /// Has the user asked again about the KDF settings of the account that
+    /// lists `owner_device_id`, a device of another account, whatever they
+    /// declined from it for the vault. The question can take half a minute
+    /// to come. For the user to choose beside that device's `KdfDeclined`
+    /// problem. Does nothing for one of the account's own devices.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::FleetUnread`] until the account's own devices are
+    /// known (ask again), or another [`SyncVerbError`].
+    pub async fn ask_about_peer_kdf_again(
+        &self,
+        vault_id: String,
+        owner_device_id: Vec<u8>,
+    ) -> Result<(), SyncVerbError> {
+        Ok(self
+            .inner
+            .ask_about_peer_kdf_again(self::vault_id(vault_id)?, device_id(owner_device_id)?)
             .await?)
     }
 
