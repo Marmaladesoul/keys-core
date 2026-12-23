@@ -192,6 +192,10 @@ pub(crate) fn trim(roll: &mut WriterRoll) {
 pub struct EntryRef {
     pub author: AuthorId,
     pub key: Vec<u8>,
+    /// The node the author writes from, where the caller knows it: asked for
+    /// the content before the document's peers, whom others can crowd it out
+    /// of. Only a hint: whoever serves the content, it is checked by hash.
+    pub writer: Option<NodeId>,
 }
 
 /// Why a transport call failed. Typed codes only: no transport message
@@ -459,7 +463,8 @@ pub trait Transport: Send + Sync + 'static {
     /// The content `hash`, read into memory within `max_bytes`, if `entry`
     /// names it: [`TransportError::ContentUnavailable`] if it doesn't, and
     /// [`TransportError::ContentTooLarge`], with nothing requested, if it
-    /// records a size over `max_bytes`.
+    /// records a size over `max_bytes`. A peer that takes the request and
+    /// doesn't answer mustn't keep the others from being asked.
     fn fetch(
         &self,
         doc: DocId,

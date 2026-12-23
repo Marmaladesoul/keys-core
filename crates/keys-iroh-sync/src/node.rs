@@ -11,7 +11,7 @@
 //! - shutdown awaits in-flight router and endpoint shutdown rather
 //!   than the spike's `drop(guard.take())` shortcut.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -24,6 +24,7 @@ use iroh::{
 };
 use iroh_blobs::{
     ALPN as BLOBS_ALPN, BlobsProtocol,
+    api::downloader::Downloader,
     provider::events::{
         ConnectMode, EventMask, EventSender, ObserveMode, RequestMode, ThrottleMode,
     },
@@ -165,6 +166,15 @@ const FETCH_BLOB_STATUS_BACKSTOP: std::time::Duration = std::time::Duration::fro
 /// rarely overlap; short against the 60 s fetch deadline, so a download the
 /// engine lost is recovered well inside it.
 const MISSING_BLOB_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a peer asked for a blob has it to itself before the next is
+/// asked too. A peer can take a request and never answer, or answer a byte at
+/// a time, and nothing bounds how long it may: without this, one that is asked
+/// first keeps the content from ever being asked of anyone else. Long enough
+/// that most fetches ask one peer only, and short enough that a second peer
+/// can answer before a caller fetching many entries takes a fetch for a slow
+/// one (seconds, not the 60 s fetch deadline).
+const PEER_HEAD_START: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a joined doc waits, after a failed round with a peer it owes
 /// a sync round, before each re-dial in turn; once these are spent it
@@ -1082,10 +1092,14 @@ pub(crate) enum FetchReach {
     /// The newest entry under `key` by `author`, if its recorded size is
     /// within `max_size_bytes`, whatever the policy: content the caller
     /// checked itself, looked up without reading the rest of the doc.
+    /// `writer`, the node the caller knows the author writes from, is asked
+    /// before the doc's peers: the doc keeps only the few it last synced
+    /// with, so others can crowd it out.
     Named {
         author: AuthorId,
         key: Vec<u8>,
         max_size_bytes: u64,
+        writer: Option<PublicKey>,
     },
 }
 
@@ -1544,17 +1558,9 @@ impl IrohNode {
                     "requesting a missing blob from the doc's peers"
                 );
                 let downloader = self.blobs_store.downloader(&self.endpoint);
-                let transfer = downloader.download(hash, providers);
-                Some(AbortOnDropHandle::new(tokio::spawn(async move {
-                    if let Err(e) = transfer.await {
-                        // The reason names the hash in full.
-                        let error = redact_sync_error(&format!("{e:#}"));
-                        tracing::debug!(%error, "requested blob download failed");
-                    }
-                    // The downloader's actor serves the transfer only while
-                    // a handle to it is alive.
-                    drop(downloader);
-                })))
+                Some(AbortOnDropHandle::new(tokio::spawn(download_from_any(
+                    downloader, hash, providers,
+                ))))
             }
             Ok(_) => None,
             Err(e) => {
@@ -1592,6 +1598,7 @@ impl IrohNode {
                 author,
                 key,
                 max_size_bytes,
+                writer,
             } => {
                 let named = doc
                     .get_exact(author, &key, false)
@@ -1599,11 +1606,15 @@ impl IrohNode {
                     .context("get_exact")
                     .map_err(SyncError::from)?
                     .is_some_and(|e| e.content_hash() == hash && e.content_len() <= max_size_bytes);
-                return if named {
-                    self.sync_peers(doc).await
-                } else {
-                    Ok(Vec::new())
-                };
+                if !named {
+                    return Ok(Vec::new());
+                }
+                let mut providers = self.sync_peers(doc).await?;
+                if let Some(writer) = writer.filter(|writer| *writer != self.endpoint.id()) {
+                    providers.retain(|peer| *peer != writer);
+                    providers.insert(0, writer);
+                }
+                return Ok(providers);
             }
         };
         let entries = doc
@@ -1643,6 +1654,48 @@ impl IrohNode {
             .iter()
             .filter_map(|bytes| PublicKey::from_bytes(bytes).ok())
             .collect())
+    }
+}
+
+/// Downloads `hash` from whichever of `providers` serves it, asked in order:
+/// the next as soon as one fails, and also once those asked before it have had
+/// [`PEER_HEAD_START`] without finishing. Those keep going, so a slow peer
+/// that is nearly done isn't cut off, at the cost of fetching some of a large
+/// blob twice. While any is still going, those that failed are asked again,
+/// one each [`PEER_HEAD_START`]: one of them may be back. Returns once the
+/// blob is here or every provider has failed; dropping it ends every transfer.
+async fn download_from_any(
+    downloader: Downloader,
+    hash: iroh_blobs::Hash,
+    providers: Vec<PublicKey>,
+) {
+    let mut to_ask = VecDeque::from(providers);
+    let mut failed = VecDeque::new();
+    let mut transfers = JoinSet::new();
+    loop {
+        if let Some(provider) = to_ask.pop_front() {
+            let transfer = downloader.download(hash, vec![provider]);
+            transfers.spawn(async move { transfer.await.map_err(|e| (provider, e)) });
+        }
+        match tokio::time::timeout(PEER_HEAD_START, transfers.join_next()).await {
+            Ok(Some(Ok(Ok(()))) | None) => return,
+            Ok(Some(Ok(Err((provider, e))))) => {
+                // The reason names the hash in full.
+                let error = redact_sync_error(&format!("{e:#}"));
+                tracing::debug!(%error, "requested blob download failed");
+                failed.push_back(provider);
+            }
+            // Its task ended without an answer: nobody aborts one.
+            Ok(Some(Err(_))) => {}
+            Err(_) => {
+                if to_ask.is_empty() {
+                    to_ask.extend(failed.pop_front());
+                }
+            }
+        }
+        if transfers.is_empty() && to_ask.is_empty() {
+            return;
+        }
     }
 }
 
@@ -4893,6 +4946,155 @@ mod tests {
         assert_eq!(fetched, payload);
         publisher.shutdown().await.expect("shutdown");
         subscriber.shutdown().await.expect("shutdown");
+    }
+
+    /// A peer that takes every request for a blob and never answers one.
+    #[derive(Clone, Debug)]
+    struct NeverAnswers;
+
+    impl ProtocolHandler for NeverAnswers {
+        async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
+            // Held open, so that the asker isn't told it was given up on.
+            let _asked = connection.accept_bi().await;
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    async fn loopback_node() -> (Arc<IrohNode>, tempfile::TempDir, tempfile::TempDir) {
+        let (blob_dir, doc_dir) = (
+            tempfile::tempdir().expect("blob tempdir"),
+            tempfile::tempdir().expect("doc tempdir"),
+        );
+        let node = bind_loopback_for_test(NodeConfig {
+            identity: Identity::generate(),
+            blob_dir: blob_dir.path().to_string_lossy().into_owned(),
+            doc_dir: doc_dir.path().to_string_lossy().into_owned(),
+            relay_urls: vec![],
+        })
+        .await
+        .expect("bind");
+        (node, blob_dir, doc_dir)
+    }
+
+    /// Reads `hash`, named by `publisher`'s entry under `copy`, on
+    /// `subscriber`, asking `writer` first.
+    async fn fetch_asking_first(
+        subscriber: &IrohNode,
+        publisher: &IrohNode,
+        doc_id: String,
+        hash: iroh_blobs::Hash,
+        writer: PublicKey,
+    ) -> std::result::Result<Vec<u8>, FetchFailure> {
+        let author = publisher.default_author().await.expect("author");
+        subscriber
+            .fetch_blob_within(
+                doc_id,
+                hash.to_string(),
+                PEER_HEAD_START * 3,
+                FetchReach::Named {
+                    author,
+                    key: b"copy".to_vec(),
+                    max_size_bytes: 1024,
+                    writer: Some(writer),
+                },
+            )
+            .await
+    }
+
+    /// A peer that takes the request and never answers holds a fetch up for
+    /// its head start only: the next peer is asked meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_that_never_answers_does_not_keep_others_from_being_asked() {
+        let (publisher, _pb, _pd) = loopback_node().await;
+        let (subscriber, _sb, _sd) = loopback_node().await;
+        let endpoint = loopback_endpoint_builder(SecretKey::generate())
+            .expect("builder")
+            .bind()
+            .await
+            .expect("bind the silent peer");
+        add_to_loopback_lookup(&endpoint);
+        let silent = endpoint.id();
+        let router = Router::builder(endpoint)
+            .accept(BLOBS_ALPN, NeverAnswers)
+            .spawn();
+        let payload = b"served by the second peer asked".to_vec();
+        let hash = iroh_blobs::Hash::new(&payload);
+        let nothing = DownloadPolicy::NothingExcept {
+            key_prefixes: Vec::new(),
+        };
+        let doc_id =
+            share_one_entry(&publisher, &subscriber, b"copy", &payload, true, nothing).await;
+        let fetched = fetch_asking_first(&subscriber, &publisher, doc_id, hash, silent).await;
+        assert_eq!(fetched.expect("the publisher serves it"), payload);
+        router.shutdown().await.expect("shutdown");
+        publisher.shutdown().await.expect("shutdown");
+        subscriber.shutdown().await.expect("shutdown");
+    }
+
+    /// How soon another peer has to have served what an offline writer
+    /// can't: a caller fetching many entries takes one longer than this for
+    /// slow.
+    const SERVED_IN_TIME: Duration = Duration::from_secs(5);
+
+    /// An entry whose writer is asked first and is offline comes from
+    /// another peer without much delay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_offline_writers_entry_comes_from_another_peer_in_time() {
+        let (publisher, _pb, _pd) = loopback_node().await;
+        let (subscriber, _sb, _sd) = loopback_node().await;
+        let endpoint = loopback_endpoint_builder(SecretKey::generate())
+            .expect("builder")
+            .bind()
+            .await
+            .expect("bind the writer");
+        // Its address is known, and nobody is there any more.
+        add_to_loopback_lookup(&endpoint);
+        let writer = endpoint.id();
+        endpoint.close().await;
+        let payload = b"served by another peer".to_vec();
+        let hash = iroh_blobs::Hash::new(&payload);
+        let nothing = DownloadPolicy::NothingExcept {
+            key_prefixes: Vec::new(),
+        };
+        let doc_id =
+            share_one_entry(&publisher, &subscriber, b"copy", &payload, true, nothing).await;
+        let fetched = tokio::time::timeout(
+            SERVED_IN_TIME,
+            fetch_asking_first(&subscriber, &publisher, doc_id, hash, writer),
+        )
+        .await
+        .expect("before it counts as slow");
+        assert_eq!(fetched.expect("the publisher serves it"), payload);
+        publisher.shutdown().await.expect("shutdown");
+        subscriber.shutdown().await.expect("shutdown");
+    }
+
+    /// The node an entry's author writes from is asked for its content even
+    /// where it isn't one of the few peers the doc keeps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_entrys_writer_is_asked_though_the_doc_keeps_no_such_peer() {
+        let (publisher, _pb, _pd) = loopback_node().await;
+        let (subscriber, _sb, _sd) = loopback_node().await;
+        let (writer, _wb, _wd) = loopback_node().await;
+        let payload = b"held by the writer alone".to_vec();
+        let hash = iroh_blobs::Hash::new(&payload);
+        let held = writer.create_doc().await.expect("create_doc");
+        writer
+            .set_entry(held, b"copy".to_vec(), payload.clone())
+            .await
+            .expect("set_entry");
+        let nothing = DownloadPolicy::NothingExcept {
+            key_prefixes: Vec::new(),
+        };
+        let doc_id =
+            share_one_entry(&publisher, &subscriber, b"copy", &payload, false, nothing).await;
+        let fetched =
+            fetch_asking_first(&subscriber, &publisher, doc_id, hash, writer.endpoint.id()).await;
+        assert_eq!(fetched.expect("the writer serves it"), payload);
+        for node in [publisher, subscriber, writer] {
+            node.shutdown().await.expect("shutdown");
+        }
     }
 
     /// A checked fetch never requests a hash whose entry records a size over
