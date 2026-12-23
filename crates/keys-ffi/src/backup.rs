@@ -46,7 +46,7 @@ use keys_account::backup::{
 use keys_pairing::backup::BackupSealError;
 use zeroize::Zeroizing;
 
-use crate::account::{id32, key32};
+use crate::account::{id32, key32, signing_key};
 use crate::fleet::FleetKey;
 use crate::pairing::{PairingAccountKeys, PairingRecoverySecret};
 use crate::removal::{FleetLostOrStolenPlan, FleetSuccession, write_document};
@@ -629,7 +629,7 @@ pub fn choose_backup(backups: Vec<BackupStanding>) -> Result<Option<BackupChoice
         .map(|backup| {
             Ok(Standing {
                 generation: backup.generation,
-                writer: key32(&backup.writer_identity)
+                writer: signing_key(&backup.writer_identity)
                     .map_err(|_| BackupFfiError::InvalidKeyLength)?,
                 written_at: backup.written_at,
             })

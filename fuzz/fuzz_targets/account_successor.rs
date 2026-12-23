@@ -30,7 +30,7 @@ const EPOCH: u64 = 2;
 const TICKET: &[u8] = b"docaaaaticketforthenextfleetdocument";
 
 struct Fixture {
-    identity: [u8; 32],
+    identity: [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES],
     successor: FleetSuccessor,
     sealer: DeviceId,
     other: DeviceId,

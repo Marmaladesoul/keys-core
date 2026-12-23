@@ -99,7 +99,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use keys_pairing::FleetKey;
 use keys_pairing::fleet_key::ENTRY_KEY_BYTES;
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES};
+use keys_pairing::keys::{
+    PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES, ed25519_half,
+};
 
 use keys_pairing::invite::{InviteId, InviteRecord};
 
@@ -1006,7 +1008,7 @@ struct Opened {
 /// its records, and its recovery key, which can replace the identity key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountAnchor {
-    pub identity: [u8; PUBLIC_KEY_BYTES],
+    pub identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
     pub recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
 }
 
@@ -1318,9 +1320,9 @@ fn unseal(
 /// so a key from an enrolment that doesn't count in the end (a clashing or
 /// a removed device's) still checks only its own device's statements.
 fn signing_keys(
-    identity: &[u8; PUBLIC_KEY_BYTES],
+    identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     read: &[(FleetEntry, UncheckedStatement)],
-) -> BTreeMap<DeviceId, [u8; PUBLIC_KEY_BYTES]> {
+) -> BTreeMap<DeviceId, [u8; SIGNING_PUBLIC_KEY_BYTES]> {
     read.iter()
         .filter_map(|(_, unchecked)| match unchecked.kind() {
             StatementKind::Fleet(kind @ (FleetKind::Enrolment | FleetKind::AccountReplacement)) => {
@@ -1341,9 +1343,9 @@ fn signing_keys(
 /// Opens an entry: checks its statement against its signer's key from
 /// `keys`, reads its record and checks its slot.
 fn open(
-    identity: &[u8; PUBLIC_KEY_BYTES],
+    identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     fleet_key: &FleetKey,
-    keys: &BTreeMap<DeviceId, [u8; PUBLIC_KEY_BYTES]>,
+    keys: &BTreeMap<DeviceId, [u8; SIGNING_PUBLIC_KEY_BYTES]>,
     entry: &FleetEntry,
     unchecked: UncheckedStatement,
 ) -> Result<(Statement, FleetRecord), FleetRefused> {
@@ -1407,11 +1409,11 @@ fn clashing_enrolments(
     let mut by_key: BTreeMap<[u8; PUBLIC_KEY_BYTES], Vec<DeviceEnrolment>> = BTreeMap::new();
     for enrolment in &enrolments {
         // No key serves two devices or two purposes: a device's signing key
-        // is never another's endpoint or author key, and a device id (a
-        // hash) never any key, so one map serves all four.
+        // (its Ed25519 key) is never another's endpoint or author key, and a
+        // device id (a hash) never any key, so one map serves all four.
         for key in [
             *enrolment.device_id().as_bytes(),
-            enrolment.signing_key(),
+            ed25519_half(&enrolment.signing_key()),
             enrolment.endpoint_id(),
             enrolment.author_id(),
         ] {

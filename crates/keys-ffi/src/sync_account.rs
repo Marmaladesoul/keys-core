@@ -18,7 +18,7 @@ use keys_iroh_sync::{
 };
 use keys_sync as ks;
 
-use crate::account::key32;
+use crate::account::{key32, signing_key};
 use crate::fleet::{FleetKey, FleetReadResult, FleetRecordInput};
 use crate::sync_service::{SyncIdKind, SyncService, SyncVerbError, doc_id};
 use crate::sync_succession::SyncFleetMove;
@@ -110,8 +110,10 @@ impl SyncService {
         let account = account
             .map(|account| {
                 Ok::<_, SyncVerbError>(ks::AccountConfig {
-                    identity: key32(&account.identity).map_err(|_| SyncVerbError::InvalidId {
-                        kind: SyncIdKind::Account,
+                    identity: signing_key(&account.identity).map_err(|_| {
+                        SyncVerbError::InvalidId {
+                            kind: SyncIdKind::Account,
+                        }
                     })?,
                     recovery: key32(&account.recovery).map_err(|_| SyncVerbError::InvalidId {
                         kind: SyncIdKind::Account,

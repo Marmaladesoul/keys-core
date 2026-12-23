@@ -28,7 +28,7 @@
 //! undecided ([`StatementError::UnknownSigner`]), never valid.
 
 use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId, KeyRole};
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{DeviceStatement, DeviceSyncKeys};
 use zeroize::Zeroizing;
 
@@ -331,8 +331,11 @@ impl UncheckedStatement {
     /// [`StatementError::NotSigned`] if `signing_key`'s id isn't the
     /// signer's, or the signature isn't its over this statement in the
     /// place it was read at.
-    pub fn check(self, signing_key: &[u8; PUBLIC_KEY_BYTES]) -> Result<Statement, StatementError> {
-        if KeyId::of_ed25519(KeyRole::Device, signing_key) != self.signer {
+    pub fn check(
+        self,
+        signing_key: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+    ) -> Result<Statement, StatementError> {
+        if KeyId::of_signing_key(KeyRole::Device, signing_key) != self.signer {
             return Err(StatementError::NotSigned);
         }
         let place = Placement {
@@ -463,7 +466,7 @@ impl Statement {
     pub fn open(
         bytes: &[u8],
         place: Placement<'_>,
-        signing_key_of: impl FnOnce(&DeviceId) -> Option<[u8; PUBLIC_KEY_BYTES]>,
+        signing_key_of: impl FnOnce(&DeviceId) -> Option<[u8; SIGNING_PUBLIC_KEY_BYTES]>,
     ) -> Result<Self, StatementError> {
         let unchecked = Self::read(bytes, place)?;
         let key = signing_key_of(&unchecked.signer).ok_or(StatementError::UnknownSigner)?;
@@ -569,7 +572,7 @@ mod tests {
     fn open_with(
         bytes: &[u8],
         place: Placement<'_>,
-        key: [u8; PUBLIC_KEY_BYTES],
+        key: [u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Statement, StatementError> {
         Statement::open(bytes, place, |_| Some(key))
     }

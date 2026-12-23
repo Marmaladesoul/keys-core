@@ -1,5 +1,5 @@
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES};
-use keys_pairing::keys::SIGNATURE_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{DeviceKeys, FleetKey};
 
 use super::*;
@@ -591,7 +591,7 @@ fn a_record_set_up_again_outranks_every_file_under_the_one_before() {
 fn choose_prefers_the_latest_of_one_writer_and_reports_a_disagreement() {
     let standing = |generation, writer: u8, written_at| Standing {
         generation,
-        writer: [writer; PUBLIC_KEY_BYTES],
+        writer: [writer; SIGNING_PUBLIC_KEY_BYTES],
         written_at,
     };
     assert_eq!(choose(&[]), None);
@@ -894,7 +894,7 @@ fn a_replacement_signed_again_is_the_same_link() {
     // follows the identity key, the encryption key, the remover's enrolment
     // the authority byte and the generation.
     let mut bytes = first.to_bytes().expect("encodes");
-    let signature_at = PUBLIC_KEY_BYTES
+    let signature_at = SIGNING_PUBLIC_KEY_BYTES
         + KEM_PUBLIC_BYTES
         + remover.to_bytes().len()
         + AUTHORITY_BYTES
@@ -992,8 +992,10 @@ fn a_code_link_counts_only_above_the_chains_generation() {
         code_signs(&a.recovery, FIRST_CODE_GENERATION),
     );
     let mut bytes = next.to_bytes().expect("encodes");
-    let generation_at =
-        PUBLIC_KEY_BYTES + KEM_PUBLIC_BYTES + next.remover().to_bytes().len() + AUTHORITY_BYTES;
+    let generation_at = SIGNING_PUBLIC_KEY_BYTES
+        + KEM_PUBLIC_BYTES
+        + next.remover().to_bytes().len()
+        + AUTHORITY_BYTES;
     bytes[generation_at + keys_pairing::backup::GENERATION_BYTES - 1] ^= 1;
     let moved =
         AccountReplacement::from_bytes(&bytes, &a.keys.identity_public_key()).expect("reads");

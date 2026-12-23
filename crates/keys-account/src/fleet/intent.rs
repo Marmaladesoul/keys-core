@@ -18,7 +18,7 @@
 //! stands across a re-key or a move, and a removal carries it into the new
 //! fleet document with the other records any device may set.
 
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::hybrid::KEY_ID_BYTES;
 
 use super::read::FleetVault;
 use super::record::{DeviceId, Reader, RecordError, VAULT_ID_BYTES, VaultId};
@@ -26,7 +26,7 @@ use super::record::{DeviceId, Reader, RecordError, VAULT_ID_BYTES, VaultId};
 /// Switch intent flags.
 const ON: u8 = 1;
 /// A switch intent's byte form: the vault, the device and the flags.
-pub(super) const SWITCH_INTENT_BYTES: usize = VAULT_ID_BYTES + PUBLIC_KEY_BYTES + 1;
+pub(super) const SWITCH_INTENT_BYTES: usize = VAULT_ID_BYTES + KEY_ID_BYTES + 1;
 
 /// Whether `device_id` should sync `vault_id`, as the user last said on any
 /// of the account's devices. Any current device may set it; the latest

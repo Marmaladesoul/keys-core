@@ -27,7 +27,7 @@
 //! [`check_recovery_code`] settles it.
 
 use keys_pairing::RecoverySecret;
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, RECOVERY_SECRET_BYTES};
+use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SECRET_BYTES};
 use zeroize::Zeroizing;
 
 /// Number of groups in a recovery code.
@@ -193,7 +193,7 @@ pub fn parse_recovery_code(typed: &str) -> Result<RecoverySecret, RecoveryCodeEr
 /// account (or one with enough typos to pass the checks).
 pub fn check_recovery_code(
     typed: &str,
-    recovery_public: &[u8; PUBLIC_KEY_BYTES],
+    recovery_public: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
 ) -> Result<RecoverySecret, RecoveryCodeError> {
     let secret = parse_recovery_code(typed)?;
     if secret.public_key() != *recovery_public {

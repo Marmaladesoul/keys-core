@@ -63,12 +63,16 @@ use crate::cpace::lv_cat;
 use crate::hybrid::{KemPublic, KemSecret, KeyId, KeyRole, RecoverySig};
 use crate::secret::Secret;
 
-/// Length of a signing public key in these sets (Ed25519), and of an X25519
-/// public key.
+/// Length of an Ed25519 or X25519 public key: a device's endpoint and author
+/// keys, among others.
 pub const PUBLIC_KEY_BYTES: usize = 32;
+/// Length of a signing public key in these sets: the account identity key
+/// and a device's signing key. Ed25519 keys for now.
+pub const SIGNING_PUBLIC_KEY_BYTES: usize = PUBLIC_KEY_BYTES;
 /// Length of an encryption public key in these sets: an X-Wing public key.
 pub const ENCRYPTION_PUBLIC_KEY_BYTES: usize = crate::hybrid::KEM_PUBLIC_BYTES;
-/// Length of an Ed25519 signature.
+/// Length of a signature by a signing key in these sets: an Ed25519
+/// signature for now.
 pub const SIGNATURE_BYTES: usize = 64;
 /// Length of the recovery secret: 128 bits.
 pub const RECOVERY_SECRET_BYTES: usize = 16;
@@ -193,7 +197,7 @@ impl SignedStatement {
     #[must_use]
     pub fn verify(
         self,
-        identity: &[u8; PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
         fields: &[&[u8]],
         signature: &[u8; SIGNATURE_BYTES],
     ) -> bool {
@@ -271,7 +275,7 @@ impl DeviceStatement {
     #[must_use]
     pub fn verify(
         self,
-        signer: &[u8; PUBLIC_KEY_BYTES],
+        signer: &[u8; SIGNING_PUBLIC_KEY_BYTES],
         fields: &[&[u8]],
         signature: &[u8; SIGNATURE_BYTES],
     ) -> bool {
@@ -300,6 +304,22 @@ pub fn ed25519_public_key_is_usable(key: &[u8; PUBLIC_KEY_BYTES]) -> bool {
     CompressedEdwardsY(*key)
         .decompress()
         .is_some_and(|point| point.compress().to_bytes() == *key && in_prime_order_subgroup(&point))
+}
+
+/// Whether `key` is a usable signing key in these sets (an account identity
+/// or device signing key): for now, a usable Ed25519 key
+/// ([`ed25519_public_key_is_usable`]).
+#[must_use]
+pub fn signing_public_key_is_usable(key: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> bool {
+    ed25519_public_key_is_usable(&ed25519_half(key))
+}
+
+/// The Ed25519 key within a signing key in these sets, which a device's
+/// other keys (its endpoint and author keys, also Ed25519) must differ
+/// from. For now the signing key is that Ed25519 key.
+#[must_use]
+pub fn ed25519_half(key: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> [u8; PUBLIC_KEY_BYTES] {
+    *key
 }
 
 /// Whether `point` is in the prime-order subgroup and isn't the identity:
@@ -462,29 +482,29 @@ impl RecoverySecret {
 /// ([`KemPublic::from_bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPublicKeys {
-    pub identity: [u8; PUBLIC_KEY_BYTES],
+    pub identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
     pub recovery: [u8; RECOVERY_PUBLIC_KEY_BYTES],
     pub encryption: KemPublic,
 }
 
 impl AccountPublicKeys {
-    /// Whether all three are usable keys: the identity key a usable
-    /// Ed25519 key, canonically encoded in the prime-order subgroup
-    /// ([`ed25519_public_key_is_usable`]), so not a small-order key or
-    /// another spelling of a key. The recovery key needs no check: any 32
+    /// Whether all three are usable keys: the identity key a usable signing
+    /// key ([`signing_public_key_is_usable`]: canonically encoded in the
+    /// prime-order subgroup, so not a small-order key or another spelling
+    /// of a key). The recovery key needs no check: any 32
     /// bytes are an SLH-DSA public key (PK.seed, PK.root), each key with one
     /// spelling. The encryption key is usable by its type: it was checked as
     /// it was read. The identity key's signature is checked separately,
     /// strictly.
     #[must_use]
     pub fn are_well_formed(&self) -> bool {
-        ed25519_public_key_is_usable(&self.identity)
+        signing_public_key_is_usable(&self.identity)
     }
 
     /// The account's id: its identity key's [`KeyId`].
     #[must_use]
     pub fn identity_id(&self) -> KeyId {
-        KeyId::of_ed25519(KeyRole::AccountIdentity, &self.identity)
+        KeyId::of_signing_key(KeyRole::AccountIdentity, &self.identity)
     }
 }
 
@@ -580,14 +600,14 @@ impl AccountKeys {
 
     /// The identity public key, which the signing key holds already.
     #[must_use]
-    pub fn identity_public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn identity_public_key(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
         self.identity.verifying_key().to_bytes()
     }
 
     /// The account's id: its identity key's [`KeyId`].
     #[must_use]
     pub fn identity_id(&self) -> KeyId {
-        KeyId::of_ed25519(KeyRole::AccountIdentity, &self.identity_public_key())
+        KeyId::of_signing_key(KeyRole::AccountIdentity, &self.identity_public_key())
     }
 
     /// The recovery public key, which is stored as it is.
@@ -606,11 +626,11 @@ impl AccountKeys {
     }
 }
 
-/// Verifies an Ed25519 signature by `public_key` over `message`, strictly
-/// (no small-order keys, no malleable signatures).
+/// Verifies a signature by the signing key `public_key` over `message`,
+/// strictly (no small-order keys, no malleable signatures).
 #[must_use]
 pub fn verify_signature(
-    public_key: &[u8; PUBLIC_KEY_BYTES],
+    public_key: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     message: &[u8],
     signature: &[u8; SIGNATURE_BYTES],
 ) -> bool {
@@ -625,7 +645,7 @@ pub fn verify_signature(
 /// read ([`KemPublic::from_bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevicePublicKeys {
-    pub signing: [u8; PUBLIC_KEY_BYTES],
+    pub signing: [u8; SIGNING_PUBLIC_KEY_BYTES],
     pub relay: KemPublic,
     pub vault: KemPublic,
 }
@@ -634,7 +654,7 @@ impl DevicePublicKeys {
     /// The device's id in the account: its signing key's [`KeyId`].
     #[must_use]
     pub fn device_id(&self) -> KeyId {
-        KeyId::of_ed25519(KeyRole::Device, &self.signing)
+        KeyId::of_signing_key(KeyRole::Device, &self.signing)
     }
 }
 
@@ -700,14 +720,14 @@ impl DeviceSyncKeys {
     /// The signing public key, which a device's enrolment carries and its
     /// statements are verified against.
     #[must_use]
-    pub fn signing_public_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn signing_public_key(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
         self.signing.verifying_key().to_bytes()
     }
 
     /// The device's id in the account: its signing key's [`KeyId`].
     #[must_use]
     pub fn device_id(&self) -> KeyId {
-        KeyId::of_ed25519(KeyRole::Device, &self.signing_public_key())
+        KeyId::of_signing_key(KeyRole::Device, &self.signing_public_key())
     }
 
     #[must_use]

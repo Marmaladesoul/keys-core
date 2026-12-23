@@ -34,7 +34,7 @@ const MEMBERS: usize = 3;
 const MODES: u8 = 2;
 
 struct Fixture {
-    identity: [u8; 32],
+    identity: [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES],
     genuine: Vec<u8>,
 }
 

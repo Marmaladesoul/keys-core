@@ -41,7 +41,7 @@ const BINDING_END: usize = layout::SEALED_KEYFILE_KEY_AT;
 const KEYFILE_KEY_END: usize = layout::SEALED_TICKET_LENGTH_AT;
 
 struct Fixture {
-    identity: [u8; 32],
+    identity: [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES],
     sealer: DeviceEnrolment,
     other: DeviceEnrolment,
     member: DeviceKeys,

@@ -40,7 +40,10 @@
 //! signed nor accepted.
 
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KemPublic};
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES, ed25519_public_key_is_usable};
+use keys_pairing::keys::{
+    PUBLIC_KEY_BYTES, SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES, ed25519_half,
+    ed25519_public_key_is_usable, signing_public_key_is_usable,
+};
 use keys_pairing::{AccountKeys, DeviceKeys, DevicePublicKeys, DeviceStatement, SignedStatement};
 
 use crate::fleet::DeviceId;
@@ -53,7 +56,7 @@ const ENROLMENT_VERSION: u8 = 3;
 const ENROLMENT_KEYS: usize = 5;
 /// Where each key starts in the byte form.
 const SIGNING_AT: usize = 1;
-const RELAY_AT: usize = SIGNING_AT + PUBLIC_KEY_BYTES;
+const RELAY_AT: usize = SIGNING_AT + SIGNING_PUBLIC_KEY_BYTES;
 const VAULT_AT: usize = RELAY_AT + KEM_PUBLIC_BYTES;
 const ENDPOINT_AT: usize = VAULT_AT + KEM_PUBLIC_BYTES;
 const AUTHOR_AT: usize = ENDPOINT_AT + PUBLIC_KEY_BYTES;
@@ -171,7 +174,7 @@ impl EnrolmentRequest {
 
     /// The device's signing key, which its statements are checked against.
     #[must_use]
-    pub fn signing_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn signing_key(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
         self.device.signing
     }
 
@@ -251,7 +254,7 @@ impl DeviceEnrolment {
     /// or by the device it enrols, or names a key that can't be used.
     pub fn open(
         bytes: &[u8],
-        account_identity: &[u8; PUBLIC_KEY_BYTES],
+        account_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, EnrolmentError> {
         let bytes: &[u8; ENROLMENT_BYTES] =
             bytes.try_into().map_err(|_| EnrolmentError::Malformed)?;
@@ -337,7 +340,7 @@ impl DeviceEnrolment {
 
     /// The device's signing key, which its statements are checked against.
     #[must_use]
-    pub fn signing_key(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn signing_key(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
         self.request.signing_key()
     }
 
@@ -361,7 +364,7 @@ impl DeviceEnrolment {
 
 /// An enrolment's keys and ids as bytes, in the byte form's order.
 struct KeyBytes<'a> {
-    signing: &'a [u8; PUBLIC_KEY_BYTES],
+    signing: &'a [u8; SIGNING_PUBLIC_KEY_BYTES],
     relay: &'a [u8; KEM_PUBLIC_BYTES],
     vault: &'a [u8; KEM_PUBLIC_BYTES],
     endpoint: &'a [u8; PUBLIC_KEY_BYTES],
@@ -441,10 +444,11 @@ fn account_signed_fields(request: &EnrolmentRequest) -> [&[u8]; 2 + ENROLMENT_KE
     request.key_bytes().account_signed(&request.signature)
 }
 
-/// A device's keys are usable if its signing key, endpoint id and author id
-/// are usable Ed25519 keys (the transport's endpoint and author ids are
-/// Ed25519 keys too) and, with the account identity key, four different
-/// keys, so no key signs for two protocols; and its relay and vault keys
+/// A device's keys are usable if its signing key is a usable signing key, its
+/// endpoint id and author id usable Ed25519 keys (the transport's endpoint
+/// and author ids are Ed25519 keys), and the Ed25519 keys among them and
+/// the account identity key's are four different keys, so no key signs for
+/// two protocols; the signing key isn't the account identity key itself; and its relay and vault keys
 /// (X-Wing keys, checked as they were read) differ, so the two protection
 /// classes stay two. The Ed25519 checks demand canonical encodings in the
 /// prime-order subgroup, so "differ" compares keys, not spellings.
@@ -452,18 +456,24 @@ fn check_device_keys(
     device: &DevicePublicKeys,
     endpoint_id: &[u8; PUBLIC_KEY_BYTES],
     author_id: &[u8; PUBLIC_KEY_BYTES],
-    account_identity: &[u8; PUBLIC_KEY_BYTES],
+    account_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
 ) -> Result<(), EnrolmentError> {
-    let signing_keys = [&device.signing, endpoint_id, author_id];
     let distinct = |keys: &[&[u8; PUBLIC_KEY_BYTES]]| {
         keys.iter()
             .enumerate()
             .all(|(index, key)| !keys[..index].contains(key))
     };
-    let usable = signing_keys
-        .iter()
-        .all(|key| ed25519_public_key_is_usable(key))
-        && distinct(&[&device.signing, endpoint_id, author_id, account_identity])
+    let usable = signing_public_key_is_usable(&device.signing)
+        && [endpoint_id, author_id]
+            .iter()
+            .all(|key| ed25519_public_key_is_usable(key))
+        && distinct(&[
+            &ed25519_half(&device.signing),
+            endpoint_id,
+            author_id,
+            &ed25519_half(account_identity),
+        ])
+        && device.signing != *account_identity
         && device.relay != device.vault;
     if usable {
         Ok(())

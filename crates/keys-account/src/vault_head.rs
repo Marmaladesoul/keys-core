@@ -25,7 +25,7 @@
 //! entry's key nor its author alone says anything about who wrote it.
 
 use keys_pairing::DeviceSyncKeys;
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES, ed25519_half};
 
 use crate::enrolment::{DeviceEnrolment, EnrolmentError};
 use crate::fleet::DeviceId;
@@ -110,7 +110,7 @@ impl Roster {
     /// bad enrolment refuses the whole roster rather than being dropped, so
     /// a caller never acts on a roster that silently lost a device.
     pub fn open<'a>(
-        account_identity: &[u8; PUBLIC_KEY_BYTES],
+        account_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
         enrolments: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Self, RosterError> {
         let devices = enrolments
@@ -129,14 +129,14 @@ impl Roster {
         devices.sort_unstable();
         devices.dedup();
         // No key serves two devices or two purposes: a device's signing key
-        // is never another's endpoint or author key, and a device id (a hash)
-        // never any key, so one list serves all four.
+        // (its Ed25519 key) is never another's endpoint or author key, and a
+        // device id (a hash) never any key, so one list serves all four.
         let mut keys: Vec<[u8; PUBLIC_KEY_BYTES]> = devices
             .iter()
             .flat_map(|d| {
                 [
                     *d.device_id().as_bytes(),
-                    d.signing_key(),
+                    ed25519_half(&d.signing_key()),
                     d.endpoint_id(),
                     d.author_id(),
                 ]

@@ -57,7 +57,7 @@ use keys_account::fleet::{
     SealedRecord, fleet_entry_to_fetch, read_fleet, seal_record,
 };
 use keys_account::next_sequence;
-use keys_pairing::keys::{PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES};
+use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 
 use crate::ids::{AuthorId, ContentHash, DocId};
@@ -83,7 +83,7 @@ const FETCHES_AT_ONCE: usize = 8;
 #[derive(Clone)]
 pub struct AccountConfig {
     /// The account identity public key.
-    pub identity: [u8; PUBLIC_KEY_BYTES],
+    pub identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
     /// The account's recovery public key, which can replace the identity
     /// key ([`AccountAnchor`]). A client keeps it beside the identity key,
     /// where it can be read while the app is locked, so a locked device
@@ -157,7 +157,7 @@ pub enum AccountProblem {
 pub struct AccountStatus {
     /// The account's identity public key; `None` exactly when the phase is
     /// [`AccountPhase::NoAccount`].
-    pub identity: Option<[u8; PUBLIC_KEY_BYTES]>,
+    pub identity: Option<[u8; SIGNING_PUBLIC_KEY_BYTES]>,
     pub phase: AccountPhase,
     /// The newest read: the account's devices, vaults, people and settings.
     pub read: Option<Arc<FleetRead>>,

@@ -175,7 +175,10 @@ pub(crate) enum PersonInput {
 }
 
 impl PersonInput {
-    pub(crate) fn into_record(self, identity: &[u8; 32]) -> Result<FleetRecord, AccountFfiError> {
+    pub(crate) fn into_record(
+        self,
+        identity: &[u8; kp::keys::SIGNING_PUBLIC_KEY_BYTES],
+    ) -> Result<FleetRecord, AccountFfiError> {
         use keys_account::statement::FleetKind;
         let record = match self {
             Self::Pin(pin) => {

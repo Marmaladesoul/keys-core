@@ -58,8 +58,8 @@
 use keys_pairing::backup::GENERATION_BYTES;
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES, KemPublic, KeyId};
 use keys_pairing::keys::{
-    PUBLIC_KEY_BYTES, RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, SIGNATURE_BYTES,
-    ed25519_public_key_is_usable,
+    RECOVERY_PUBLIC_KEY_BYTES, RECOVERY_SIGNATURE_BYTES, SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES,
+    signing_public_key_is_usable,
 };
 use keys_pairing::vault_seal::{SEALED_ACCOUNT_KEYS_BYTES, seal_account_keys};
 use keys_pairing::{
@@ -102,7 +102,7 @@ const LONGEST_AUTHORISATION_BYTES: usize = if RECOVERY_AUTHORISATION_BYTES > SIG
 /// longer of its authorisations, the survivors' length, and the successor (the
 /// document it leaves, its epoch, its check and the new identity key's
 /// signature).
-const REPLACEMENT_FIXED_BYTES: usize = PUBLIC_KEY_BYTES
+const REPLACEMENT_FIXED_BYTES: usize = SIGNING_PUBLIC_KEY_BYTES
     + KEM_PUBLIC_BYTES
     + ENROLMENT_BYTES
     + AUTHORITY_BYTES
@@ -120,18 +120,18 @@ pub(crate) const MAX_REPLACEMENT_BYTES: usize =
 const BINDING_LABEL: &[u8] = b"keys sealed account keys binding";
 /// Length of the associated data.
 const BINDING_BYTES: usize =
-    BINDING_LABEL.len() + DOC_ID_BYTES + PUBLIC_KEY_BYTES + 2 * KEY_ID_BYTES;
+    BINDING_LABEL.len() + DOC_ID_BYTES + SIGNING_PUBLIC_KEY_BYTES + 2 * KEY_ID_BYTES;
 
 /// A sealed account keys record's byte form: the new identity key, the
 /// member and the sealed keys.
 pub(super) const SEALED_KEYS_RECORD_BYTES: usize =
-    PUBLIC_KEY_BYTES + KEY_ID_BYTES + SEALED_ACCOUNT_KEYS_BYTES;
+    SIGNING_PUBLIC_KEY_BYTES + KEY_ID_BYTES + SEALED_ACCOUNT_KEYS_BYTES;
 
 /// The account's replacement keys, sealed by the device that replaced them
 /// for one member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedAccountKeys {
-    identity: [u8; PUBLIC_KEY_BYTES],
+    identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
     member: DeviceId,
     sealed: [u8; SEALED_ACCOUNT_KEYS_BYTES],
 }
@@ -187,7 +187,7 @@ impl SealedAccountKeys {
 
     /// The account identity key of the keys sealed.
     #[must_use]
-    pub fn identity(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn identity(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
         self.identity
     }
 
@@ -216,7 +216,7 @@ impl SealedAccountKeys {
         };
         reader.finish()?;
         // A key, so one key has one spelling here.
-        if !ed25519_public_key_is_usable(&sealed.identity) {
+        if !signing_public_key_is_usable(&sealed.identity) {
             return Err(RecordError::Malformed);
         }
         Ok(sealed)
@@ -229,7 +229,7 @@ impl SealedAccountKeys {
 /// every field fixed in length.
 fn binding(
     doc_id: &[u8; DOC_ID_BYTES],
-    identity: &[u8; PUBLIC_KEY_BYTES],
+    identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     sealer: &DeviceId,
     member: &DeviceId,
 ) -> [u8; BINDING_BYTES] {
@@ -254,7 +254,7 @@ fn binding(
 /// ([`SealedAccountKeys::open`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplacedBy {
-    pub identity: [u8; PUBLIC_KEY_BYTES],
+    pub identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
     pub encryption: KemPublic,
 }
 
@@ -387,7 +387,7 @@ impl ReplacementSigner<'_> {
 /// fleet document it is written into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountReplacement {
-    identity: [u8; PUBLIC_KEY_BYTES],
+    identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
     encryption: KemPublic,
     remover: DeviceEnrolment,
     survivors: Vec<DeviceId>,
@@ -415,7 +415,7 @@ impl AccountReplacement {
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         signer: ReplacementSigner<'_>,
-        old_identity: &[u8; PUBLIC_KEY_BYTES],
+        old_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
         new: &AccountKeys,
         previous: &[u8; DOC_ID_BYTES],
@@ -476,7 +476,7 @@ impl AccountReplacement {
     #[must_use]
     pub fn is_authorised(
         &self,
-        old_identity: &[u8; PUBLIC_KEY_BYTES],
+        old_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
         recovery: &[u8; RECOVERY_PUBLIC_KEY_BYTES],
     ) -> bool {
         let generation = self.authorisation.generation();
@@ -512,7 +512,7 @@ impl AccountReplacement {
     /// the account to last (the recovery key's only).
     fn with_signed_fields<T>(
         &self,
-        old_identity: &[u8; PUBLIC_KEY_BYTES],
+        old_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
         generation: Option<u32>,
         with: impl FnOnce(&[&[u8]]) -> T,
     ) -> T {
@@ -559,7 +559,7 @@ impl AccountReplacement {
 
     /// The new account identity key.
     #[must_use]
-    pub fn identity(&self) -> [u8; PUBLIC_KEY_BYTES] {
+    pub fn identity(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
         self.identity
     }
 
@@ -668,7 +668,7 @@ impl AccountReplacement {
     /// identity key is `old_identity` (see [`Self::decode`]).
     pub(crate) fn from_bytes(
         bytes: &[u8],
-        old_identity: &[u8; PUBLIC_KEY_BYTES],
+        old_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
         let mut reader = Reader(bytes);
         let replacement = Self::decode(&mut reader, old_identity)?;
@@ -682,9 +682,9 @@ impl AccountReplacement {
     /// checked by whoever knows the account ([`Self::is_authorised`]).
     pub(super) fn decode(
         reader: &mut Reader<'_>,
-        old_identity: &[u8; PUBLIC_KEY_BYTES],
+        old_identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> Result<Self, RecordError> {
-        let identity: [u8; PUBLIC_KEY_BYTES] = reader.array()?;
+        let identity: [u8; SIGNING_PUBLIC_KEY_BYTES] = reader.array()?;
         let encryption = KemPublic::from_bytes(&reader.array::<KEM_PUBLIC_BYTES>()?)
             .map_err(|_| RecordError::Malformed)?;
         let remover: [u8; ENROLMENT_BYTES] = reader.array()?;
@@ -696,7 +696,7 @@ impl AccountReplacement {
         }
         let survivors: Vec<DeviceId> = survivors.iter().copied().map(KeyId::from_bytes).collect();
         if identity == *old_identity
-            || !ed25519_public_key_is_usable(&identity)
+            || !signing_public_key_is_usable(&identity)
             || !survivors_are_canonical(&survivors, &remover.device_id())
         {
             return Err(RecordError::Malformed);
