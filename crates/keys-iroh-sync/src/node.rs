@@ -550,7 +550,7 @@ async fn watch_redial<F>(
                     for_writes.forget(peer);
                 }
                 RedialCommand::NetworkChanged => {
-                    tracing::info!(doc = %doc_id, owed = peers.owed.len(), "re-dialling peers after a network change");
+                    tracing::info!(doc = %doc_id.fmt_short(), owed = peers.owed.len(), "re-dialling peers after a network change");
                     _in_flight = Some(AbortOnDropHandle::new(tokio::spawn(dial(&peers.owed))));
                     attempt = 0;
                     next_redial = Some(tokio::time::Instant::now() + redial_delay(attempt));
@@ -562,7 +562,7 @@ async fn watch_redial<F>(
             },
             () = due(next_redial) => {
                 tracing::info!(
-                    doc = %doc_id,
+                    doc = %doc_id.fmt_short(),
                     owed = peers.owed.len(),
                     attempt,
                     "re-dialling peers owed a sync round"
@@ -581,7 +581,7 @@ async fn watch_redial<F>(
                             next_redial = Some(tokio::time::Instant::now() + redial_delay(attempt));
                         }
                         RoundEffect::GaveUp => tracing::info!(
-                            doc = %doc_id,
+                            doc = %doc_id.fmt_short(),
                             peer = %sync.peer.fmt_short(),
                             "no longer re-dialling a peer that keeps answering it isn't syncing the doc"
                         ),
@@ -1318,6 +1318,9 @@ impl IrohNode {
             .context("hold blob")
             .map_err(SyncError::from)?;
         let deadline_at = tokio::time::Instant::now() + deadline;
+        // The blob as errors name it: they are logged, and a full hash is
+        // enough to ask a peer for the content.
+        let blob = hash.fmt_short();
         // A transfer this call requested itself; dropping it (whichever way
         // the call returns) aborts it. Under the policy the first request
         // waits an interval, so a download the engine has only just queued
@@ -1361,7 +1364,7 @@ impl IrohNode {
                     Some(max_size_bytes),
                 ) if *validated_size > max_size_bytes => {
                     return Err(FetchFailure::OverCap(SyncError::Generic(format!(
-                        "blob {hash_hex} has validated size {validated_size} bytes, exceeds max_size_bytes {max_size_bytes}"
+                        "blob {blob} has validated size {validated_size} bytes, exceeds max_size_bytes {max_size_bytes}"
                     ))));
                 }
                 (BlobStatus::Complete { size }, cap) => {
@@ -1369,7 +1372,7 @@ impl IrohNode {
                         && *size > max_size_bytes
                     {
                         return Err(FetchFailure::OverCap(SyncError::Generic(format!(
-                            "blob {hash_hex} completed at {size} bytes, exceeds max_size_bytes {max_size_bytes}"
+                            "blob {blob} completed at {size} bytes, exceeds max_size_bytes {max_size_bytes}"
                         ))));
                     }
                     break;
@@ -1378,7 +1381,7 @@ impl IrohNode {
             }
             if tokio::time::Instant::now() >= deadline_at {
                 return Err(FetchFailure::NotArrived(SyncError::Generic(format!(
-                    "blob {hash_hex} did not complete within {deadline:?} (status={status:?})"
+                    "blob {blob} did not complete within {deadline:?} (status={status:?})"
                 ))));
             }
 
@@ -1402,7 +1405,8 @@ impl IrohNode {
                 // download now. Fail rather than idle to the deadline.
                 Ok(None) => {
                     return Err(FetchFailure::Failed(SyncError::Generic(format!(
-                        "doc {doc_id} event stream ended while waiting for blob {hash_hex}"
+                        "doc {} event stream ended while waiting for blob {blob}",
+                        doc.id().fmt_short()
                     ))));
                 }
             }
@@ -1467,7 +1471,7 @@ impl IrohNode {
             Ok(providers) if !providers.is_empty() => {
                 tracing::debug!(
                     doc = %doc.id().fmt_short(),
-                    %hash,
+                    hash = %hash.fmt_short(),
                     peers = providers.len(),
                     "requesting a missing blob from the doc's peers"
                 );
@@ -1475,7 +1479,9 @@ impl IrohNode {
                 let transfer = downloader.download(hash, providers);
                 Some(AbortOnDropHandle::new(tokio::spawn(async move {
                     if let Err(e) = transfer.await {
-                        tracing::debug!(error = ?e, "requested blob download failed");
+                        // The reason names the hash in full.
+                        let error = redact_sync_error(&format!("{e:#}"));
+                        tracing::debug!(%error, "requested blob download failed");
                     }
                     // The downloader's actor serves the transfer only while
                     // a handle to it is alive.
@@ -3146,6 +3152,74 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
+    /// Where a test's log lines go.
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogLines {
+        /// Keeps what this thread logs until the guards are dropped.
+        fn capture() -> (Self, (tracing::Dispatch, tracing::subscriber::DefaultGuard)) {
+            let lines = Self::default();
+            let sink = lines.clone();
+            // With one subscriber alive, `tracing` decides whether a line is
+            // ever logged by the thread that reaches it first, which may be
+            // another test's, with no subscriber. With two it asks them all.
+            let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let logging = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .with_writer(move || sink.clone())
+                    .finish(),
+            );
+            (lines, (second, logging))
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("log").clone()).expect("text")
+        }
+    }
+
+    impl std::io::Write for LogLines {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log").extend_from_slice(line);
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A full doc id is enough to ask a peer for the doc, so the watch names
+    /// its doc in the log by a short form only: re-dialling after a network
+    /// change, re-dialling on the schedule, dialling for a write and giving
+    /// up on a peer.
+    #[tokio::test(start_paused = true)]
+    async fn the_re_dial_watch_logs_no_full_doc_id() {
+        let (lines, _logging) = LogLines::capture();
+        let mut watch = TestWatch::start();
+        let p = peer();
+        watch.wrote(a_write_time()).await;
+        watch.network_changed().await;
+        watch.report(refused_dial(p)).await;
+        tokio::time::sleep(NOT_HOSTED_GIVE_UP_AFTER).await;
+        watch.report(refused_dial(p)).await;
+
+        let log = lines.text();
+        for line in [
+            "for a local write",
+            "after a network change",
+            "owed a sync round",
+            "no longer re-dialling",
+        ] {
+            assert!(log.contains(line), "nothing logged {line:?}:\n{log}");
+        }
+        let doc = NamespaceId::from(TEST_NAMESPACE);
+        assert!(log.contains(&doc.fmt_short()), "{log}");
+        assert!(!log.contains(&doc.to_string()), "{log}");
+    }
+
     /// The first round with a peer to succeed once a write is stored is run
     /// again with that peer after [`ROUND_SETTLE_DELAY`], and only once for that
     /// write. A round that ended before the write, run first, doesn't use up
@@ -4270,6 +4344,50 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    /// A download the doc's peers can't serve is logged without the content's
+    /// full hash, which iroh-blobs puts in its reason.
+    #[tokio::test]
+    async fn a_failed_download_logs_no_full_hash() {
+        const LINE: &str = "requested blob download failed";
+
+        let (lines, _logging) = LogLines::capture();
+        let (publisher, _pb, _pd) = bind_test_node().await;
+        let (subscriber, _sb, _sd) = bind_test_node().await;
+        let payload = b"named by an entry, held by nobody";
+        let hash = iroh_blobs::Hash::new(payload).to_string();
+        let doc_id = share_one_entry(
+            &publisher,
+            &subscriber,
+            b"copy",
+            payload,
+            false,
+            DownloadPolicy::NothingExcept {
+                key_prefixes: Vec::new(),
+            },
+        )
+        .await;
+        let fetched = subscriber
+            .fetch_blob_within(
+                doc_id,
+                hash.clone(),
+                MISSING_BLOB_REQUEST_INTERVAL * 2,
+                FetchReach::Checked {
+                    max_size_bytes: payload.len() as u64,
+                },
+            )
+            .await;
+        assert!(fetched.is_err());
+
+        let log = lines.text();
+        let failed: Vec<&str> = log.lines().filter(|line| line.contains(LINE)).collect();
+        assert!(!failed.is_empty(), "no failed download was logged");
+        for line in failed {
+            assert!(!line.contains(&hash), "{line}");
+        }
+        publisher.shutdown().await.expect("shutdown");
+        subscriber.shutdown().await.expect("shutdown");
     }
 
     /// The entries `node` lists under `key`, once there are `count` of them.
