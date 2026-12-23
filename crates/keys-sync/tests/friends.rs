@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -14,7 +16,9 @@ use common::{
 use keys_account::fleet::{FleetRecord, FriendshipLink, PersonId, PersonPin};
 use keys_account::friendship::{FriendRecord, Friendship, FriendshipPlace, seal_friend_record};
 use keys_pairing::{FleetKey, FriendshipKey};
-use keys_sync::state_file::{FriendshipState, Loaded, PersistedState, load, store};
+use keys_sync::state_file::{
+    self, FriendshipRecord, FriendshipState, Loaded, PersistedState, load, store,
+};
 use keys_sync::{
     AuthorId, DocId, FriendshipPhase, FriendshipProblem, FriendshipRefused, FriendshipStatus,
     Tended, Tunables, VerbError,
@@ -27,6 +31,7 @@ const BOB: PersonId = [0xb0; 16];
 const ALICE: PersonId = [0xa1; 16];
 /// Bob, verified anew after he was removed.
 const BOB_AGAIN: PersonId = [0xb1; 16];
+const ALICE_AGAIN: PersonId = [0xa2; 16];
 
 /// Far more entries than a friendship has.
 const FLOOD: usize = 2000;
@@ -355,22 +360,41 @@ async fn asked_again_it_gives_the_same_place_and_joins_no_other() {
 
 /// Alice's `peer` verifies Bob as a new Person, and they become friends at a
 /// place she makes, which it gives.
-async fn befriended_anew(alice: &Pair, peer: &Peer, device: &Device, bob: &Solo) -> DocId {
+async fn befriended_anew(
+    alice: &Pair,
+    peer: &Peer,
+    device: &Device,
+    bob: &Solo,
+    alice_as: PersonId,
+) -> DocId {
     pin(peer, &alice.account, device, BOB_AGAIN, &bob.account).await;
-    pin(&bob.peer, &bob.account, &bob.device, ALICE, &alice.account).await;
+    pin(
+        &bob.peer,
+        &bob.account,
+        &bob.device,
+        alice_as,
+        &alice.account,
+    )
+    .await;
     let place = asked(|| {
         peer.service
             .start_friendship(BOB_AGAIN, alice.account.keys())
     })
     .await
     .expect("made");
-    joins(bob, place.clone()).await.expect("joined");
+    asked(|| {
+        bob.peer
+            .service
+            .join_friendship(alice_as, bob.account.keys(), place.clone())
+    })
+    .await
+    .expect("joined");
     tend(peer, &alice.account, "Alice").await;
     tend(&bob.peer, &bob.account, "Bob").await;
     for peer in [&alice.a, &alice.b] {
         reads(peer, BOB_AGAIN, 1, "Bob").await;
     }
-    reads(&bob.peer, ALICE, 2, "Alice").await;
+    reads(&bob.peer, alice_as, 2, "Alice").await;
     DocId(place.doc_id)
 }
 
@@ -430,7 +454,7 @@ async fn a_link_this_device_did_not_make_befriends_nobody() {
             );
         }
     }
-    let made = befriended_anew(&alice, &alice.a, &alice.da, &bob).await;
+    let made = befriended_anew(&alice, &alice.a, &alice.da, &bob, ALICE).await;
     assert!(!elsewhere.contains(&made));
     for peer in both {
         let node = peer.node().expect("node");
@@ -458,7 +482,7 @@ async fn a_pin_this_device_did_not_make_befriends_nobody() {
     asked(|| alice.a.service.end_friendship(BOB, alice.account.keys()))
         .await
         .expect("removed");
-    befriended_anew(&alice, &alice.a, &alice.da, &bob).await;
+    befriended_anew(&alice, &alice.a, &alice.da, &bob, ALICE).await;
 }
 
 /// The session is cut before Bob hears where the friendship is, and run
@@ -490,7 +514,7 @@ async fn a_session_cut_on_one_device_is_not_finished_on_another() {
     asked(|| alice.b.service.end_friendship(BOB, alice.account.keys()))
         .await
         .expect("removed");
-    befriended_anew(&alice, &alice.b, &alice.db, &bob).await;
+    befriended_anew(&alice, &alice.b, &alice.db, &bob, ALICE).await;
     for peer in [&alice.a, &alice.b] {
         assert!(friendship(peer, BOB).is_none());
     }
@@ -1045,4 +1069,177 @@ async fn a_flood_by_strangers_hides_nothing_a_known_writer_says() {
     .await;
     tend(&f.bob.peer, &f.bob.account, "Robert").await;
     reads(&f.alice.a, BOB, 1, "Robert").await;
+}
+
+/// `peer`, started again after `change` was made to what it remembers of the
+/// fleet document.
+async fn relaunched_having(
+    alice: &Pair,
+    peer: &Peer,
+    change: impl FnOnce(&mut state_file::FleetRecord),
+) -> Peer {
+    peer.service.shutdown().await;
+    let mut state = state_of(peer);
+    change(state.fleet.as_mut().expect("fleet"));
+    store(&peer.state_dir(), &state.encode()).expect("stored");
+    let relaunched = peer.relaunch();
+    let service = &relaunched.service;
+    service.set_desired(Vec::new()).await.expect("desired");
+    service
+        .set_account(Some(config(&alice.account, &alice.key, alice.fleet)))
+        .await
+        .expect("account");
+    relaunched
+}
+
+/// A device that stopped after recording the place it made, before linking
+/// it, says so once another device has made the friendship. The way out is for
+/// each to remove the other and verify them again as someone new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_never_linked_shows_where_it_strands_a_device() {
+    let net = FakeNet::default();
+    let alice = pair(&net, tunables()).await;
+    let bob = solo(&net, tunables()).await;
+    pin(&alice.a, &alice.account, &alice.da, BOB, &bob.account).await;
+    let unlinked = net.new_doc();
+    let place = FriendshipPlace::first(
+        unlinked.0,
+        Zeroizing::new(ticket_for(unlinked).into_bytes()),
+    )
+    .expect("rng");
+    let stranded = relaunched_having(&alice, &alice.a, |fleet| {
+        fleet.friendships.insert(
+            BOB,
+            FriendshipRecord {
+                place: place.fingerprint(),
+                doc: unlinked,
+                state: FriendshipState::Kept(BTreeSet::new()),
+            },
+        );
+    })
+    .await;
+    pin_dated(&alice.b, &alice.account, &alice.db, BOB, &bob.account, 2).await;
+    pin(&bob.peer, &bob.account, &bob.device, ALICE, &alice.account).await;
+    let made = asked(|| alice.b.service.start_friendship(BOB, alice.account.keys()))
+        .await
+        .expect("made");
+    joins(&bob, made).await.expect("joined");
+    tend(&bob.peer, &bob.account, "Bob").await;
+    reads(&alice.b, BOB, 1, "Bob").await;
+    until("the stranded device to say so", || {
+        friendship(&stranded, BOB).is_some_and(|f| f.phase == FriendshipPhase::Elsewhere)
+    })
+    .await;
+    assert!(friendship(&stranded, BOB).expect("status").read.is_none());
+    // The way out, taken on the stranded device itself.
+    asked(|| stranded.service.end_friendship(BOB, alice.account.keys()))
+        .await
+        .expect("removed");
+    let alice = Pair {
+        a: stranded,
+        ..alice
+    };
+    befriended_anew(&alice, &alice.a, &alice.da, &bob, ALICE_AGAIN).await;
+}
+
+/// What is remembered of the fleet document after a move to `moved` was taken
+/// up, which the client stopped before storing: it names the old one again.
+fn as_after_a_move(moved: DocId) -> impl FnOnce(&mut state_file::FleetRecord) {
+    move |fleet| {
+        *fleet = state_file::FleetRecord {
+            friendships: std::mem::take(&mut fleet.friendships),
+            ..state_file::FleetRecord::new(moved)
+        };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_the_client_never_stored_leaves_the_friendships_known() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    let moved = net.new_doc();
+    let again = relaunched_having(&f.alice, &f.alice.a, as_after_a_move(moved)).await;
+    reads(&again, BOB, 1, "Bob").await;
+    let alice = Pair {
+        a: again,
+        ..f.alice
+    };
+    let f = Friends { alice, ..f };
+    let mut forged = f.place.clone();
+    forged.key = FriendshipKey::copy_of(&[0xff; 32]);
+    is_not_followed(&net, &f, forged).await;
+    // Nor is the forged link followed by a device that starts with it there.
+    let again = relaunched_having(&f.alice, &f.alice.a, as_after_a_move(moved)).await;
+    until("the link to be read", || friendship(&again, BOB).is_some()).await;
+    tokio::time::sleep(SETTLE).await;
+    let status = friendship(&again, BOB).expect("status");
+    assert_eq!(status.phase, FriendshipPhase::Elsewhere);
+    let kept = &state_of(&again).fleet.expect("fleet").friendships[&BOB];
+    assert_eq!(kept.place, f.place.fingerprint());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_the_client_never_stored_leaves_an_ended_friendship_ended() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    let (moved, doc) = (net.new_doc(), DocId(f.place.doc_id));
+    let node = f.alice.a.node().expect("node");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch");
+    let ended = FriendshipState::Ended {
+        at_ms: u64::try_from(now.as_millis()).expect("in range"),
+    };
+    let opened = Cell::new(0);
+    // The fleet document still links it.
+    let again = relaunched_having(&f.alice, &f.alice.a, |fleet| {
+        fleet.friendships.get_mut(&BOB).expect("recorded").state = ended.clone();
+        as_after_a_move(moved)(fleet);
+        opened.set(net.opens(node, doc));
+    })
+    .await;
+    until("it to be served", || net.opens(node, doc) > opened.get()).await;
+    tokio::time::sleep(SERVING_WATCHED).await;
+    assert!(friendship(&again, BOB).is_none());
+    let kept = &state_of(&again).fleet.expect("fleet").friendships[&BOB];
+    assert_eq!(kept.state, ended);
+}
+
+/// Neither an account forgotten nor one another is named in place of leaves
+/// its friendships to the next, whose own unstored move brings none back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_account_is_given_none_of_the_friendships() {
+    for forgets in [true, false] {
+        let net = FakeNet::default();
+        let f = befriended(&net, tunables()).await;
+        let peer = &f.alice.a;
+        if forgets {
+            peer.service.forget_account().await.expect("forgotten");
+        }
+        let (another, key) = (Account::new(), fleet_key());
+        let named = config(&another, &key, net.new_doc());
+        peer.service
+            .set_account(Some(named.clone()))
+            .await
+            .expect("account");
+        let known = |peer: &Peer| state_of(peer).fleet.expect("fleet").friendships;
+        assert!(known(peer).is_empty(), "forgets: {forgets}");
+        peer.service.shutdown().await;
+        let mut state = state_of(peer);
+        as_after_a_move(net.new_doc())(state.fleet.as_mut().expect("fleet"));
+        store(&peer.state_dir(), &state.encode()).expect("stored");
+        let again = peer.relaunch();
+        again
+            .service
+            .set_desired(Vec::new())
+            .await
+            .expect("desired");
+        again
+            .service
+            .set_account(Some(named))
+            .await
+            .expect("account");
+        assert!(known(&again).is_empty(), "forgets: {forgets}");
+        assert!(friendship(&again, BOB).is_none());
+    }
 }
