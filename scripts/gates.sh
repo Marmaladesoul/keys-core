@@ -218,9 +218,21 @@ gate_test() {
 }
 
 # keys-pairing's freed-memory checks depend on what the optimiser does with
-# a secret, so they run in the release profile too.
+# a secret, so they run optimised (the release profile) and unoptimised. The
+# dev profile builds keys-pairing at opt-level 1 (see Cargo.toml), so the
+# unoptimised run sets that package back to 0. Only keys-pairing's own units
+# change, so the rest of the dev build is reused rather than rebuilt.
+UNOPTIMISED_PAIRING=(--config 'profile.dev.package.keys-pairing.opt-level=0')
 gate_test_pairing_release() {
+    require_command jq "install jq (it reads cargo's build messages)"
     cargo test -p keys-pairing --release
+    local built
+    built="$(cargo test -p keys-pairing "${UNOPTIMISED_PAIRING[@]}" --no-run --message-format=json |
+        jq -r 'select(.reason == "compiler-artifact" and .target.name == "keys_pairing")
+            | .profile.opt_level' | sort -u)"
+    echo "keys-pairing's unoptimised run is built at opt-level: ${built//$'\n'/, }"
+    [[ "$built" == "0" ]] || die "keys-pairing's unoptimised run was not built at opt-level 0"
+    cargo test -p keys-pairing "${UNOPTIMISED_PAIRING[@]}"
 }
 
 # The fuzz targets are their own workspace and otherwise compile only in the
