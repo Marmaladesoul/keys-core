@@ -53,8 +53,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_BYTES, VAULT_HEAD_KEY};
 use keys_account::{
-    AccountIdentity, HeadIgnored, HeadRefused, Roster, VaultHead, VaultReaders, accept_vault_head,
-    head_to_fetch,
+    AccountIdentity, HeadIgnored, HeadRefused, MAX_OTHER_ACCOUNTS, Roster, VaultHead, VaultReaders,
+    accept_vault_head, head_to_fetch,
 };
 use keys_pairing::DeviceSyncKeys;
 use tokio::sync::oneshot;
@@ -123,15 +123,11 @@ impl Source {
             }
         }
     }
-
-    /// Whether it is still there at all.
-    fn is_read(&self, readers: &VaultReaders) -> bool {
-        match self {
-            Self::Device(device) => readers.is_own(&device.into()),
-            Self::Account(account) => readers.others().get(account).is_some(),
-        }
-    }
 }
+
+/// How many accounts no longer on a vault's list still have what they spent
+/// remembered: as many as can be on it.
+const MAX_ABSENT_ACCOUNTS: usize = MAX_OTHER_ACCOUNTS;
 
 /// What a vault remembers between rounds, in memory only.
 #[derive(Debug, Clone, Default)]
@@ -220,26 +216,61 @@ impl RoundMemo {
     }
 
     /// Drops what is kept of devices and accounts `readers` no longer
-    /// names, so an account listing new devices for ever grows nothing. A
-    /// KDF change waits only while whoever answered for it when it was asked
+    /// names, so an account listing new devices for ever grows nothing. What
+    /// an account has spent outlasts its place on the list
+    /// ([`Self::keep_absent`]). A KDF change waits only while whoever answered for it when it was asked
     /// still does: one from a device revoked since can't be adopted, and one
     /// whose device has left the account is asked afresh, as another's.
-    fn keep_only(&mut self, readers: &VaultReaders) {
+    fn keep_only(&mut self, readers: &VaultReaders, now: Instant, t: &Tunables) {
         self.settled
             .retain(|device, _| readers.names(&device.into()));
         self.unserved
             .retain(|device, _| readers.names(&device.into()));
-        self.resting
-            .retain(|account, _| readers.others().get(account).is_some());
         self.parked
             .retain(|device, _| readers.names(&device.into()));
         self.merged_copies
             .retain(|device, _| readers.names(&device.into()));
-        self.budgets.retain(|source, _| source.is_read(readers));
+        self.budgets.retain(|source, _| match source {
+            Source::Device(device) => readers.is_own(&device.into()),
+            Source::Account(_) => true,
+        });
+        self.keep_absent(readers, now, t);
         self.kdf_pending.retain(|device, pending| {
             readers.binds(&pending.author.0, &device.into())
                 && pending.source.answers_for(device, readers)
         });
+    }
+
+    /// Of the accounts `readers` no longer lists, keeps the budget and rest
+    /// of those that have some of it still to wait out, the longest first
+    /// and [`MAX_ABSENT_ACCOUNTS`] at most. Otherwise one that dropped off
+    /// the list for a round would come back with a fresh budget and no rest.
+    fn keep_absent(&mut self, readers: &VaultReaders, now: Instant, t: &Tunables) {
+        let mut like_new_at: BTreeMap<Box<AccountIdentity>, Instant> = BTreeMap::new();
+        let budgets = self.budgets.iter().filter_map(|(source, budget)| {
+            let Source::Account(account) = source else {
+                return None;
+            };
+            Some((account.clone(), budget.full_at(t)))
+        });
+        let rests = self
+            .resting
+            .iter()
+            .map(|(account, until)| (Box::new(*account), *until));
+        for (account, at) in budgets.chain(rests) {
+            if readers.others().get(&account).is_none() {
+                let latest = like_new_at.entry(account).or_insert(at);
+                *latest = at.max(*latest);
+            }
+        }
+        let mut absent: Vec<_> = like_new_at.into_iter().collect();
+        absent.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+        for (n, (account, at)) in absent.into_iter().enumerate() {
+            if at <= now || n >= MAX_ABSENT_ACCOUNTS {
+                self.resting.remove(&*account);
+                self.budgets.remove(&Source::Account(account));
+            }
+        }
     }
 }
 
@@ -621,7 +652,9 @@ fn listed_authors(readers: Option<&VaultReaders>, own_author: AuthorId) -> Vec<A
 pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     let mut report = RoundReport::new(input.memo.clone());
     match &input.readers {
-        Some(readers) => report.memo.keep_only(readers),
+        Some(readers) => report
+            .memo
+            .keep_only(readers, Instant::now(), &input.tunables),
         // Nobody is read, so nothing asked can be adopted.
         None => report.memo.kdf_pending.clear(),
     }

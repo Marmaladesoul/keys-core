@@ -1350,6 +1350,52 @@ async fn s4_another_accounts_devices_share_one_budget() {
     .await;
 }
 
+/// S4: an account taken off the vault's list and put back is still out of the
+/// merges it had used up.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_an_account_off_the_list_for_a_while_comes_back_with_no_new_budget() {
+    let t = two().await;
+    t.engine.script(|_| Err(IngestError::VaultKeyRefused));
+    let them = Account::new();
+    let burst = common::tunables().derive_burst as usize;
+    let theirs: Vec<_> = (0..burst).map(|_| them.device()).collect();
+    let list = |accounts| {
+        t.me.service
+            .set_other_accounts_for_testing(t.v.clone(), accounts);
+    };
+    list(common::others([
+        them.listing(&theirs.iter().collect::<Vec<_>>())
+    ]));
+    for device in &theirs {
+        t.net.publish_as(device, t.doc, 1, b"garbage");
+    }
+    until("their budget to run dry", || {
+        t.engine.ingest_count() == burst
+    })
+    .await;
+    list(common::others([]));
+    until("a round without them", || {
+        let listed = t.net.listed();
+        listed
+            .last()
+            .is_some_and(|(query, _)| !query.authors.contains(&theirs[0].author))
+    })
+    .await;
+    let more = them.device();
+    list(common::others([them.listing(&[&more])]));
+    t.net.publish_as(&more, t.doc, 1, b"more garbage");
+    let refused = SyncProblem::PeerCopyRefused {
+        owner: more.id(),
+        kind: RefusalKind::Repeated,
+    };
+    until("the new device's to be left unread", || {
+        has(&t.me.status(&t.v).problems, &refused)
+    })
+    .await;
+    assert_eq!(t.engine.ingest_count(), burst);
+}
+
 /// S4: an account that lists another account's device, and has used up its
 /// own budget, doesn't keep that device's copies from being read.
 #[cfg(feature = "testing")]

@@ -62,6 +62,12 @@ impl DeriveBudget {
         true
     }
 
+    /// When it holds all it can: from then on it is what a new one is.
+    pub(crate) fn full_at(&self, tunables: &Tunables) -> Instant {
+        let missing = tunables.derive_burst.saturating_sub(self.tokens);
+        self.refilled_at + tunables.derive_refill.saturating_mul(missing)
+    }
+
     /// When the next merge comes back, if the budget is dry.
     pub(crate) fn next_refill(&self, tunables: &Tunables) -> Option<Instant> {
         (self.tokens == 0).then(|| self.refilled_at + tunables.derive_refill)
@@ -115,6 +121,7 @@ mod tests {
         }
         assert!(!budget.take(&t, start));
         assert_eq!(budget.next_refill(&t), Some(start + t.derive_refill));
+        assert_eq!(budget.full_at(&t), start + t.derive_refill * t.derive_burst);
         assert!(budget.take(&t, start + t.derive_refill));
         assert!(!budget.take(&t, start + t.derive_refill));
         let much_later = start + t.derive_refill * 100;
