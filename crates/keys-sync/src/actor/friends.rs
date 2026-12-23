@@ -257,9 +257,12 @@ impl<B: TransportBinder> Actor<B> {
     // ---- the reconcile ---------------------------------------------------
 
     pub(super) fn reconcile_friends(&mut self, now: Instant) {
-        self.follow_friendships();
+        let bound = self.bound();
+        if let Some((transport, _)) = &bound {
+            self.follow_friendships(transport);
+        }
         self.drop_served_friendships();
-        let Some((transport, _)) = self.bound() else {
+        let Some((transport, _)) = bound else {
             return;
         };
         let people: Vec<PersonId> = self.friends.sessions.keys().copied().collect();
@@ -288,7 +291,7 @@ impl<B: TransportBinder> Actor<B> {
 
     /// Makes the sessions what the latest fleet read says: one for each
     /// friendship it links that this device follows, and for each it ended.
-    fn follow_friendships(&mut self) {
+    fn follow_friendships(&mut self, transport: &B::Transport) {
         let Some(account) = &self.account else {
             return;
         };
@@ -310,7 +313,7 @@ impl<B: TransportBinder> Actor<B> {
                 continue;
             }
             let theirs = pin.keys().identity;
-            if let Err(phase) = self.take_up_place(&id, place) {
+            if let Err(phase) = self.take_up_place(&id, place, transport) {
                 self.friends.unfollowed.insert(id, phase);
                 // One already going, on the place this device keeps to, goes
                 // on: that link takes nothing from it. Only the fleet's link
@@ -355,6 +358,7 @@ impl<B: TransportBinder> Actor<B> {
         &mut self,
         person: &PersonId,
         place: &FriendshipPlace,
+        transport: &B::Transport,
     ) -> Result<(), FriendshipPhase> {
         let doc = DocId(place.doc_id);
         let known = self
@@ -370,8 +374,12 @@ impl<B: TransportBinder> Actor<B> {
             };
         }
         // Whoever writes a link chooses the document: never one of a vault,
-        // the fleet or another friendship.
-        if place.epoch != 0 || self.doc_taken(doc) {
+        // the fleet or another friendship, and only with a ticket for it,
+        // without which nothing could ever be read there.
+        if place.epoch != 0
+            || self.doc_taken(doc)
+            || transport.write_ticket_document(&place.ticket) != Some(doc)
+        {
             return Err(FriendshipPhase::Elsewhere);
         }
         if self.no_room_for(person) {
@@ -382,9 +390,11 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Whether `doc` is already some vault's, the account's, or a
-    /// friendship's.
+    /// friendship's: a vault's this device doesn't sync too, as it may yet.
     pub(super) fn doc_taken(&self, doc: DocId) -> bool {
-        self.still_wanted(doc) || self.indexed_docs().contains(&doc)
+        let read = self.account.as_ref().and_then(|a| a.read.as_ref());
+        self.still_wanted(doc)
+            || read.is_some_and(|(read, _)| read.view.vaults.iter().any(|v| v.doc_id == doc.0))
     }
 
     /// The document on record for `person`'s friendship.
