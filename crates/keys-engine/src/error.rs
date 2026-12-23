@@ -406,6 +406,12 @@ pub enum EngineError {
     /// had: removing one from its entry frees no room while history holds it.
     #[error("the vault is too large to save: {0}")]
     VaultTooLarge(#[from] keepass_core::error::SaveTooLarge),
+
+    /// A peer's copy was offered under the owner id that stands for the
+    /// vault's own file, so its conflicts would replace the file's. Nothing
+    /// was read or written.
+    #[error("a peer's copy can't be ingested under the vault file's own owner id")]
+    ReservedOwner,
 }
 
 /// True when a `keepass-core` unlock failed because the composite key

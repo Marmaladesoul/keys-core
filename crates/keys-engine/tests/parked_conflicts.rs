@@ -308,6 +308,68 @@ fn park_conflicts_holds_field_conflict_keeping_local() {
     );
 }
 
+/// The vault file's conflicts are kept under an id no peer's copy can be
+/// ingested under, so a peer can't replace or clear them.
+#[test]
+fn a_peer_cannot_take_the_vault_files_owner_id() {
+    const FILE_OWNER_ID: &str = "file";
+    let mut f = fixture();
+    let seed = f
+        .engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    let mut external = reopen_kdbx(&f.kdbx_path);
+    // A copy with no clash of its own: merged as the file, it would clear
+    // the file's row.
+    let peer_path = f.kdbx_path.with_file_name("peer.kdbx");
+    f.engine
+        .update_entry(
+            seed,
+            keys_engine::EntryUpdate {
+                title: Some("local-rename".into()),
+                ..Default::default()
+            },
+        )
+        .expect("local edit");
+    std::fs::copy(&f.kdbx_path, &peer_path).expect("peer copy");
+    external
+        .edit_entry(
+            keepass_core::model::EntryId(seed),
+            keepass_core::model::HistoryPolicy::Snapshot,
+            |e| {
+                e.set_title("disk-rename");
+            },
+        )
+        .expect("disk edit");
+    std::fs::write(&f.kdbx_path, external.save_to_bytes().expect("bytes")).expect("write");
+    f.engine
+        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
+        .expect("reconcile");
+    assert_eq!(
+        f.engine.conflict_owners(seed).expect("owners"),
+        [FILE_OWNER_ID]
+    );
+
+    let refused = f
+        .engine
+        .ingest_peer_from_kdbx(&peer_path, &composite(), FILE_OWNER_ID);
+    assert!(
+        matches!(refused, Err(keys_engine::EngineError::ReservedOwner)),
+        "{refused:?}"
+    );
+    let peer = reopen_kdbx(&peer_path);
+    assert!(matches!(
+        f.engine.ingest_peer(FILE_OWNER_ID, peer.vault()),
+        Err(keys_engine::EngineError::ReservedOwner)
+    ));
+    assert_eq!(
+        f.engine.conflict_owners(seed).expect("owners"),
+        [FILE_OWNER_ID],
+        "a refused peer changed the file's conflict"
+    );
+}
+
 /// Owner-rows contract (Phase 4): a held conflict advances **nothing** locally
 /// — there is no silent facet-folding onto the held entry. Here the disk side
 /// renames the title (→ held conflict) AND adds a tag local lacks. Under the

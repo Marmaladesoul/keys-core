@@ -33,6 +33,7 @@ use crate::fingerprint;
 use crate::history_snapshot::HistorySnapshotIo;
 use crate::history_version::{HistoryVersionId, identify, knows_version};
 use crate::meta;
+use crate::reconcile::Owner;
 use crate::strength;
 use crate::totp;
 use crate::util::PASSWORD_FIELD;
@@ -875,7 +876,7 @@ pub struct IngestPeerOutcome {
 /// section header for the per-entry classification. `local` is the engine's
 /// projected vault (the source of truth for our side); `peer` is the peer
 /// KDBX with protected fields unwrapped to plaintext for the call's duration.
-/// `owner` is an opaque peer/device identifier the sync layer supplies; it is
+/// `owner` is the vault's own file or the peer the sync layer names; it is
 /// the conflict-row key, so the same string must be used across that peer's
 /// pulls for the refresh-in-place semantics to hold. `now` stamps the
 /// `quota_trim` history tombstones a history fold may write (see
@@ -887,7 +888,7 @@ pub(crate) fn ingest_peer(
     conn: &mut Connection,
     fingerprint_key: &[u8; 32],
     protector: &dyn FieldProtector,
-    owner: &str,
+    owner: Owner<'_>,
     local: &Vault,
     peer: &Vault,
     now: DateTime<Utc>,
@@ -926,7 +927,7 @@ pub(crate) fn ingest_peer(
         max_size: merged_meta.history_max_size,
         // The vault file is this copy's own: the caps it converges on are
         // still this copy's, so trimming to them deletes nothing elsewhere.
-        tombstone_trims: owner != crate::reconcile::FILE_OWNER,
+        tombstone_trims: owner != Owner::File,
         now,
     };
 
@@ -1059,13 +1060,13 @@ pub(crate) fn ingest_peer(
             // conflict we already settled (the bug that made resolve-on-one
             // fail to clear-on-all). Local unchanged → no save.
             _ if winner == Some(ResolutionWinner::Local) => {
-                conflict_rows::drop_conflict_rows_for_owner(&tx, owner, uuid)?;
+                conflict_rows::drop_conflict_rows_for_owner(&tx, owner.id(), uuid)?;
                 history_base = HistoryBase::Untouched;
             }
             // The peer's side settled it → adopt its value:
             // resolve-on-one ⇒ clears-on-all.
             _ if winner == Some(ResolutionWinner::Peer) => {
-                conflict_rows::drop_conflict_rows_for_owner(&tx, owner, uuid)?;
+                conflict_rows::drop_conflict_rows_for_owner(&tx, owner.id(), uuid)?;
                 advance_local_entry(
                     &tx,
                     peer,
@@ -1088,7 +1089,7 @@ pub(crate) fn ingest_peer(
             // copy from bumping the watermark and re-saving local unchanged on
             // every pull; the peer catches up by pulling local's head.
             _ if peer_behind => {
-                settle_in_sync(&tx, owner, uuid, &mut outcome)?;
+                settle_in_sync(&tx, owner.id(), uuid, &mut outcome)?;
                 history_base = HistoryBase::Ahead;
             }
             Classification::InSync => {
@@ -1102,7 +1103,7 @@ pub(crate) fn ingest_peer(
                         peer.binaries.len(),
                     );
                 }
-                settle_in_sync(&tx, owner, uuid, &mut outcome)?;
+                settle_in_sync(&tx, owner.id(), uuid, &mut outcome)?;
                 history_base = HistoryBase::Local;
             }
             Classification::AutoMerged {
@@ -1155,7 +1156,7 @@ pub(crate) fn ingest_peer(
                         }
                     }
                 }
-                conflict_rows::drop_conflict_rows_for_owner(&tx, owner, uuid)?;
+                conflict_rows::drop_conflict_rows_for_owner(&tx, owner.id(), uuid)?;
                 outcome.auto_merged.push(uuid);
                 history_base = HistoryBase::AutoMerged(Box::new(merged));
             }
@@ -1171,10 +1172,10 @@ pub(crate) fn ingest_peer(
                 // peer row carries the exact entry, history and tombstones
                 // included, so resolving merges them 3-way against the
                 // shared ancestor exactly as a clean pull would.
-                conflict_rows::drop_conflict_rows_for_owner(&tx, owner, uuid)?;
+                conflict_rows::drop_conflict_rows_for_owner(&tx, owner.id(), uuid)?;
                 conflict_rows::write_peer_entry(
                     &tx,
-                    owner,
+                    owner.id(),
                     &conflict.remote,
                     &session_key,
                     &peer_bin_refs,
@@ -1248,7 +1249,7 @@ pub(crate) fn ingest_peer(
         if !matches!(history_base, HistoryBase::Held | HistoryBase::Untouched) {
             let facets_changed = adopt_later_entry_facets(&tx, local_entry, peer_entry)?;
             let time_changed = take_later_modified_time(&tx, local_entry, peer_entry)?;
-            let taken_from_file = owner == crate::reconcile::FILE_OWNER
+            let taken_from_file = owner == Owner::File
                 && edited_from_ours(local_entry, peer_entry)
                 && take_uncompared_from_file(&tx, local_entry, peer_entry)?;
             if (facets_changed || time_changed || taken_from_file)
@@ -3362,6 +3363,7 @@ mod ingest_peer_tests {
     use super::{IngestPeerOutcome, ProjectedIngest, ingest_peer, ingest_projected_vault};
     use crate::conflict_rows;
     use crate::migrations;
+    use crate::reconcile::{Owner, PeerOwner};
     use keepass_core::model::{
         Attachment, Binary, CustomField, DeletedObject, Entry, EntryId, GroupId, Timestamps, Vault,
     };
@@ -3636,7 +3638,7 @@ mod ingest_peer_tests {
             conn,
             &FP_KEY,
             &TestProtector,
-            owner,
+            Owner::Peer(PeerOwner::new(owner).expect("a peer's id")),
             local,
             peer,
             ingest_now(),

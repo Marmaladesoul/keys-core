@@ -1497,8 +1497,9 @@ impl Engine {
     /// Per-device-key sync transport: ingest a fetched peer KDBX blob (written
     /// to a temp path) under the peer's `owner_id` (its device id), so multi-
     /// peer divergences land in distinct owner rows. Sibling of
-    /// [`Self::reconcile_with_disk_park_conflicts`], which uses the FILE_OWNER
-    /// sentinel for the disk-watcher path.
+    /// [`Self::reconcile_with_disk_park_conflicts`], which keeps the vault
+    /// file's own conflicts under an owner id of its own, `"file"`; a peer
+    /// can't be given that id.
     ///
     /// `password` plus `keyfile` are the *peer file's* key factors. Replicas of
     /// one vault share its factors, so these are the same factors the local
