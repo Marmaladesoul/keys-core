@@ -717,6 +717,51 @@ async fn another_accounts_questions_do_not_crowd_out_a_third_accounts() {
     assert_eq!(t.me.status(&t.v).kdf_changes.len(), 2, "one each");
 }
 
+/// What the user declined from one account is asked about all the same from
+/// another, and is still declined from the first once it has been off the
+/// vault's list.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_declined_from_one_account_are_asked_about_from_another() {
+    let t = two().await;
+    t.engine.script(kdf_by_strength);
+    let (first, second) = (Account::new(), Account::new());
+    let (of_first, of_second) = (first.device(), second.device());
+    let list = |accounts| {
+        t.me.service
+            .set_other_accounts_for_testing(t.v.clone(), accounts);
+    };
+    list(common::others([first.listing(&[&of_first])]));
+    t.net.publish_as(&of_first, t.doc, 1, b"w-weaker");
+    let change = t.asked().await;
+    t.me.service
+        .decline_peer_kdf(t.v.clone(), change.owner, change.hash)
+        .await
+        .expect("declined");
+
+    list(common::others([second.listing(&[&of_second])]));
+    t.net.publish_as(&of_second, t.doc, 1, b"w-the same");
+    assert_eq!(t.asked().await.owner, of_second.id());
+
+    list(common::others([first.listing(&[&of_first])]));
+    t.net.publish_as(&of_first, t.doc, 2, b"w-weaker again");
+    let refused = SyncProblem::PeerCopyRefused {
+        owner: of_first.id(),
+        kind: RefusalKind::KdfDeclined,
+    };
+    let ingested = t.engine.ingest_count();
+    until("the first's to be read again", || {
+        t.engine.ingest_count() > ingested
+    })
+    .await;
+    // The refusal from before it was off the list still shows, so it says
+    // nothing yet: what the round reading this copy did does.
+    tokio::time::sleep(SETTLE).await;
+    let status = t.me.status(&t.v);
+    assert!(status.problems.contains(&refused));
+    assert_eq!(status.kdf_changes, []);
+}
+
 /// Settings declined from one of another account's devices aren't asked
 /// about again from another of them.
 #[cfg(feature = "testing")]

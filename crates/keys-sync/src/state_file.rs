@@ -48,7 +48,8 @@
 //! vault count (u32), then per vault, ascending by id:
 //!   id length (u8, 1..=128) | id (UTF-8)
 //!   flags (u8): 1 document, 2 vouched, 4 proved, 8 own head,
-//!     16 awaiting a copy (never with proved), 32 an id to index under
+//!     16 awaiting a copy (never with proved), 32 an id to index under,
+//!     64 declined from other accounts
 //!   [document id (32)]                         if document
 //!   [hash (32) | mtime ms (i64) | size (u64)]  if vouched
 //!   [sequence (u64) | head entry (32) | copy (32)]  if own head
@@ -57,6 +58,9 @@
 //!   forgotten count (u16), then node (32) ascending
 //!   last-seen count (u16), then (node (32) | ms (u64)) ascending
 //!   declined count (u16), then (device (32) | KDF cost id (32)) ascending
+//!   [count (u16, not 0), then per account, ascending: account id (32)
+//!     | count (u8, not 0) | KDF cost ids (32 each), ascending]
+//!                                              if declined from others
 //! tombstone count (u32), then (id length | id | document id) ascending
 //! fleet (u8): 0 none, 1 then:
 //!   document id (32) | has sequence (u8: 0 or 1) [| sequence (u64)]
@@ -74,14 +78,15 @@
 //! ```
 //!
 //! Integers are big-endian. The proof, own head, id to index under and the
-//! four lists belong to the vault's document, so they are empty when it has
+//! lists belong to the vault's document, so they are empty when it has
 //! none. The id to index under came after version 3's other fields, as a
 //! flag bit a version-3 file never sets, so a file written before it still
 //! parses. The time a move was taken up came after them too, as a fleet
 //! flag bit such a file never sets (it wrote 0 or 1 there). The accepted
-//! and declined lists held at most 32 devices at first, so a file written
-//! then still parses too. Friendships came after them, as a fleet flag bit
-//! no earlier file sets. No document is two of a vault's, the fleet's and a
+//! list held at most 32 devices at first, so a file written then still
+//! parses too. Friendships came after them, as a fleet flag bit no earlier
+//! file sets, and so did what the user declined from other accounts, as a
+//! vault flag bit. No document is two of a vault's, the fleet's and a
 //! friendship's.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,6 +103,7 @@ use keys_account::friendship::{
 };
 use keys_account::statement::MAX_ENTRY_KEY_BYTES;
 use keys_account::{MAX_DEVICES_PER_OTHER_ACCOUNT, MAX_OTHER_ACCOUNTS};
+use keys_pairing::hybrid::KeyId;
 
 use crate::engine::{KdfCostId, Vouched};
 use crate::ids::{ContentHash, DeviceId, DocId, MAX_VAULT_ID_BYTES, NodeId, VaultId};
@@ -120,6 +126,11 @@ pub const MAX_ACCEPTED_OWN: usize = 32;
 pub const MAX_ACCEPTED_FROM_OTHERS: usize = MAX_OTHER_ACCOUNTS * MAX_DEVICES_PER_OTHER_ACCOUNT;
 /// The most devices whose last accepted head one vault records.
 pub const MAX_ACCEPTED: usize = MAX_ACCEPTED_OWN + MAX_ACCEPTED_FROM_OTHERS;
+/// The most other accounts one vault records declined KDF settings of: as
+/// many as it is read from at once.
+pub const MAX_DECLINED_ACCOUNTS: usize = MAX_OTHER_ACCOUNTS;
+/// The most KDF settings recorded as declined from one other account.
+pub const MAX_DECLINED_PER_ACCOUNT: usize = 3;
 /// The most forgotten peers, and the most last-seen peers, one vault
 /// records.
 pub const MAX_PEERS: usize = 32;
@@ -142,8 +153,14 @@ const FLAG_PROVED: u8 = 4;
 const FLAG_OWN_HEAD: u8 = 8;
 const FLAG_AWAITING_COPY: u8 = 16;
 const FLAG_TO_INDEX: u8 = 32;
-const FLAGS_DEFINED: u8 =
-    FLAG_DOC | FLAG_VOUCHED | FLAG_PROVED | FLAG_OWN_HEAD | FLAG_AWAITING_COPY | FLAG_TO_INDEX;
+const FLAG_DECLINED_FROM_OTHERS: u8 = 64;
+const FLAGS_DEFINED: u8 = FLAG_DOC
+    | FLAG_VOUCHED
+    | FLAG_PROVED
+    | FLAG_OWN_HEAD
+    | FLAG_AWAITING_COPY
+    | FLAG_TO_INDEX
+    | FLAG_DECLINED_FROM_OTHERS;
 
 const ID: usize = 32;
 const FLEET_VAULT_ID: usize = std::mem::size_of::<FleetVaultId>();
@@ -162,7 +179,9 @@ const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
     + 2
     + MAX_PEERS * (ID + U64)
     + 2
-    + MAX_ACCEPTED * (ID + ID);
+    + MAX_ACCEPTED_OWN * (ID + ID)
+    + 2
+    + MAX_DECLINED_ACCOUNTS * (ID + 1 + MAX_DECLINED_PER_ACCOUNT * ID);
 
 const KEPT_MAX_WIRE: usize = ID + 1 + MAX_ENTRY_KEY_BYTES + 2 + MAX_SEALED_BYTES;
 const FRIENDSHIP_MAX_WIRE: usize = PERSON_ID_BYTES
@@ -239,9 +258,15 @@ pub struct VaultRecord {
     pub forgotten: BTreeSet<NodeId>,
     /// When each peer was last seen, in milliseconds since the Unix epoch.
     pub last_seen: BTreeMap<NodeId, u64>,
-    /// The KDF settings the user declined, per device: its copies with
-    /// these settings aren't asked about again. At most [`MAX_ACCEPTED`].
+    /// The KDF settings the user declined, per device of the account's own:
+    /// its copies with these settings aren't asked about again. At most
+    /// [`MAX_ACCEPTED_OWN`].
     pub declined: BTreeMap<DeviceId, KdfCostId>,
+    /// The KDF settings the user declined from each other account, by its
+    /// identity key's id, whichever of its devices asked. Each has one to
+    /// [`MAX_DECLINED_PER_ACCOUNT`], and at most [`MAX_DECLINED_ACCOUNTS`]
+    /// are kept.
+    pub declined_from: BTreeMap<KeyId, BTreeSet<KdfCostId>>,
     /// The id in the account this device handed out for the vault to be
     /// named by, on this document, before indexing it: the only id not in
     /// the account's index that the vault may be indexed under, or named
@@ -673,6 +698,13 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
     if to_index.is_some() {
         flags |= FLAG_TO_INDEX;
     }
+    let declined_from: Vec<_> = (record.declined_from.iter())
+        .filter(|(_, costs)| has_doc && !costs.is_empty())
+        .take(MAX_DECLINED_ACCOUNTS)
+        .collect();
+    if !declined_from.is_empty() {
+        flags |= FLAG_DECLINED_FROM_OTHERS;
+    }
     out.push(flags);
     if let Some(doc) = record.doc {
         out.extend_from_slice(&doc.0);
@@ -709,11 +741,25 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
         out.extend_from_slice(&node.0);
         out.extend_from_slice(&ms.to_be_bytes());
     }
-    let declined: Vec<_> = record.declined.iter().take(take(MAX_ACCEPTED)).collect();
+    let declined: Vec<_> = (record.declined.iter())
+        .take(take(MAX_ACCEPTED_OWN))
+        .collect();
     put_count16(out, declined.len());
     for (device, cost) in declined {
         out.extend_from_slice(&device.0);
         out.extend_from_slice(&cost.0);
+    }
+    if !declined_from.is_empty() {
+        put_count16(out, declined_from.len());
+    }
+    for (account, costs) in declined_from {
+        out.extend_from_slice(account.as_bytes());
+        let costs: Vec<_> = costs.iter().take(MAX_DECLINED_PER_ACCOUNT).collect();
+        // At most [`MAX_DECLINED_PER_ACCOUNT`].
+        out.push(u8::try_from(costs.len()).unwrap_or(u8::MAX));
+        for cost in costs {
+            out.extend_from_slice(&cost.0);
+        }
     }
 }
 
@@ -723,7 +769,8 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
         return Err(Malformed);
     }
     let has_doc = flags & FLAG_DOC != 0;
-    if !has_doc && flags & (FLAG_PROVED | FLAG_AWAITING_COPY | FLAG_OWN_HEAD | FLAG_TO_INDEX) != 0 {
+    // All but the file last vouched for belong to the document.
+    if !has_doc && flags & !FLAG_VOUCHED != 0 {
         return Err(Malformed);
     }
     let mut record = VaultRecord::default();
@@ -776,13 +823,44 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
         record.last_seen.insert(node, r.u64()?);
     }
     let mut previous = None;
-    for _ in 0..r.count16(cap(MAX_ACCEPTED))? {
+    for _ in 0..r.count16(cap(MAX_ACCEPTED_OWN))? {
         let device = DeviceId(r.array()?);
         ascending(previous.as_ref(), &device)?;
         previous = Some(device);
         record.declined.insert(device, KdfCostId(r.array()?));
     }
+    if flags & FLAG_DECLINED_FROM_OTHERS != 0 {
+        record.declined_from = decode_declined_from(r)?;
+    }
     Ok(record)
+}
+
+fn decode_declined_from(
+    r: &mut Reader<'_>,
+) -> Result<BTreeMap<KeyId, BTreeSet<KdfCostId>>, Malformed> {
+    let accounts = r.count16(MAX_DECLINED_ACCOUNTS)?;
+    if accounts == 0 {
+        return Err(Malformed);
+    }
+    let mut declined = BTreeMap::new();
+    let mut previous = None;
+    for _ in 0..accounts {
+        let account = KeyId::from_bytes(r.array()?);
+        ascending(previous.as_ref(), &account)?;
+        previous = Some(account);
+        let count = usize::from(r.u8()?);
+        if count == 0 || count > MAX_DECLINED_PER_ACCOUNT {
+            return Err(Malformed);
+        }
+        let mut costs = BTreeSet::new();
+        for _ in 0..count {
+            let cost = KdfCostId(r.array()?);
+            ascending(costs.last(), &cost)?;
+            costs.insert(cost);
+        }
+        declined.insert(account, costs);
+    }
+    Ok(declined)
 }
 
 fn ascending<T: Ord>(previous: Option<&T>, next: &T) -> Result<(), Malformed> {
@@ -1007,6 +1085,10 @@ mod tests {
         record
             .declined
             .insert(DeviceId([4; 32]), KdfCostId([9; 32]));
+        record.declined_from.insert(
+            KeyId::from_bytes([14; 32]),
+            [KdfCostId([9; 32]), KdfCostId([10; 32])].into(),
+        );
         state.vaults.insert(vault("b"), record);
         state.vaults.insert(
             vault("a"),
@@ -1219,6 +1301,75 @@ mod tests {
         assert_eq!(back.encode(), bytes);
     }
 
+    /// A file written before declines were kept per account has another
+    /// account's among the account's own devices', and reads as it was: set
+    /// out here byte for byte. A state with none from others is still written
+    /// so, and a build from before refuses the flag of one that has some.
+    #[test]
+    fn declines_from_other_accounts_leave_earlier_files_as_they_were() {
+        let mut earlier = Vec::new();
+        earlier.extend_from_slice(MAGIC);
+        earlier.push(VERSION);
+        earlier.extend_from_slice(&1u32.to_be_bytes());
+        put_vault_id(&mut earlier, &vault("v"));
+        let flags_at = earlier.len();
+        earlier.push(FLAG_DOC);
+        earlier.extend_from_slice(&[1; 32]);
+        // Nothing accepted, forgotten or seen, and two declines.
+        for count in [0u16, 0, 0, 2] {
+            earlier.extend_from_slice(&count.to_be_bytes());
+        }
+        for (device, cost) in [(4, 9), (5, 10)] {
+            earlier.extend_from_slice(&[device; 32]);
+            earlier.extend_from_slice(&[cost; 32]);
+        }
+        let vault_ends = earlier.len();
+        earlier.extend_from_slice(&0u32.to_be_bytes());
+        earlier.push(0);
+
+        let state = PersistedState::decode(&earlier).expect("reads");
+        let record = &state.vaults[&vault("v")];
+        assert_eq!(record.declined.len(), 2);
+        assert_eq!(record.declined_from, BTreeMap::new());
+        assert_eq!(state.encode(), earlier);
+
+        let with = |section: &[u8]| {
+            let mut bytes = earlier.clone();
+            bytes[flags_at] |= FLAG_DECLINED_FROM_OTHERS;
+            bytes.splice(vault_ends..vault_ends, section.iter().copied());
+            PersistedState::decode(&bytes)
+        };
+        let from = |account: u8, costs: &[u8]| {
+            let mut out = vec![account; 32];
+            out.push(u8::try_from(costs.len()).unwrap());
+            out.extend(costs.iter().flat_map(|cost| [*cost; 32]));
+            out
+        };
+        let good = [&[0, 2][..], &from(6, &[1, 2, 3]), &from(7, &[1])].concat();
+        let read = with(&good).expect("reads");
+        assert_eq!(read.vaults[&vault("v")].declined_from.len(), 2);
+        for (what, bad) in [
+            ("missing", vec![]),
+            ("no accounts", vec![0, 0]),
+            ("no settings", [&[0, 1][..], &from(6, &[])].concat()),
+            (
+                "too many settings",
+                [&[0, 1][..], &from(6, &[1, 2, 3, 4])].concat(),
+            ),
+            (
+                "settings out of order",
+                [&[0, 1][..], &from(6, &[2, 1])].concat(),
+            ),
+            (
+                "one account twice",
+                [&[0, 2][..], &from(6, &[1]), &from(6, &[2])].concat(),
+            ),
+            ("cut short", good[..good.len() - 1].to_vec()),
+        ] {
+            assert_eq!(with(&bad), Err(Malformed), "{what}");
+        }
+    }
+
     #[test]
     fn the_empty_state_round_trips() {
         let bytes = PersistedState::default().encode();
@@ -1398,9 +1549,19 @@ mod tests {
             for i in 0..MAX_ACCEPTED {
                 let i = u8::try_from(i).unwrap();
                 record.accepted.insert(DeviceId([i; 32]), 0);
+            }
+            for i in 0..MAX_ACCEPTED_OWN {
+                let i = u8::try_from(i).unwrap();
                 record
                     .declined
                     .insert(DeviceId([i; 32]), KdfCostId([i; 32]));
+            }
+            for i in 0..MAX_DECLINED_ACCOUNTS {
+                let costs = (0..MAX_DECLINED_PER_ACCOUNT)
+                    .map(|c| KdfCostId([u8::try_from(c).unwrap(); 32]))
+                    .collect();
+                let account = KeyId::from_bytes([u8::try_from(i).unwrap(); 32]);
+                record.declined_from.insert(account, costs);
             }
             state.vaults.insert(vault(&format!("{v:0>128}")), record);
         }
