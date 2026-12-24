@@ -173,9 +173,10 @@ let WorldAgain = !AccountAgain.
    ClassicalIntact: no break. ClassicalBrokenAfterUse (harvest): the break
    is handed over in a second phase, after every backup is written and
    restored, to an attacker that kept every file. ClassicalBroken: the
-   attacker holds the break from the start, and with it the Ed25519
-   identity keys, which is where things stand until identity signatures
-   are composite. The recovery key is SLH-DSA, which the break doesn't
+   attacker holds the break from the start. It forges no identity
+   signature, the identity keys being composite, but in the witness
+   variants that keep them Ed25519 (`repeats`, `unsignedgen`,
+   `keyraises`). The recovery key is SLH-DSA, which the break doesn't
    give (but in the `edrecovery` variant). *)
 
 let ClassicalIntact = 0.

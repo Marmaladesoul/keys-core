@@ -334,7 +334,9 @@ impl DeviceEnrolment {
     /// Whether `other` enrols the same request: the same device with the
     /// same keys, whatever the account identity key's signature's bytes.
     /// Our signing is deterministic, but a holder of the identity key can
-    /// make a second valid signature of one request; such a twin enrols the
+    /// make a second valid signature of one request, and so can anyone who
+    /// forges the Ed25519 half (beside the published ML-DSA half, never
+    /// over another request); such a twin enrols the
     /// same device, so a device that finds it in a document in place of its
     /// own copy is still itself there.
     #[must_use]

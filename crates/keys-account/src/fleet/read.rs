@@ -1791,8 +1791,12 @@ fn replacing(opened: &[Opened], doc_id: &[u8; DOC_ID_BYTES]) -> Option<AccountRe
     }))
 }
 
-/// The highest of `replacements`, as [`replacing`] ranks them: the same one
-/// whatever order they come in.
+/// The highest of `replacements`, as [`replacing`] ranks them. Two that
+/// differ only in their authority's signature (the recovery key's is
+/// hedged) tie, and the later one comes back: the same replacement by
+/// [`AccountReplacement::is_same_as`], and since [`replacing`] passes the
+/// entries in their sorted order, the same one for every reader of one set
+/// of entries.
 pub(super) fn highest_replacement<'a>(
     replacements: impl Iterator<Item = &'a AccountReplacement>,
 ) -> Option<AccountReplacement> {

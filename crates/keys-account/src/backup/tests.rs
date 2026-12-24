@@ -239,14 +239,18 @@ fn a_payload_of_an_earlier_recovery_key_or_chain_is_refused_by_name() {
         bytes[..2].copy_from_slice(&version.to_be_bytes());
         read_payload(&bytes, &recovery).err()
     };
-    assert_eq!(
-        version_at(ED25519_RECOVERY_PAYLOAD_VERSION),
-        Some(OpenError::UnknownSuite)
-    );
-    assert_eq!(
-        version_at(UNSIGNED_GENERATION_PAYLOAD_VERSION),
-        Some(OpenError::UnknownSuite)
-    );
+    for retired in [
+        ED25519_RECOVERY_PAYLOAD_VERSION,
+        UNSIGNED_GENERATION_PAYLOAD_VERSION,
+        SIGNING_KEY_WRITER_PAYLOAD_VERSION,
+        ED25519_IDENTITY_PAYLOAD_VERSION,
+    ] {
+        assert_eq!(
+            version_at(retired),
+            Some(OpenError::UnknownSuite),
+            "{retired}"
+        );
+    }
     assert_eq!(version_at(1), Some(OpenError::Malformed));
     assert_eq!(
         version_at(PAYLOAD_VERSION + 1),

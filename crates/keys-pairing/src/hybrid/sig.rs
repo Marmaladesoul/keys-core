@@ -117,9 +117,12 @@ impl SigSecret {
     /// is the same record byte for byte, so it lands in the same place as
     /// the first rather than beside it. Only signing done here is
     /// deterministic: anyone else holding a key can make other valid
-    /// signatures of one message (ML-DSA has many), so a reader that
-    /// compares signed records by their bytes must stay safe when a key
-    /// holder publishes a second signature of one.
+    /// signatures of one message (ML-DSA has many). So can anyone who forges
+    /// Ed25519 (with discrete logarithms, or the Ed25519 half's key alone),
+    /// by putting a new Ed25519 half beside a published ML-DSA half: a
+    /// second signature of the same message, never one of another. So a
+    /// reader that compares signed records by their bytes must stay safe
+    /// when a second signature of one turns up.
     ///
     /// What hedging would have added, and this gives up: fresh randomness
     /// that makes side-channel and fault attacks on the signing device
