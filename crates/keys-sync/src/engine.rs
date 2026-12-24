@@ -191,10 +191,12 @@ pub trait VaultEngine: Send + Sync {
     /// like any other. The client calls this (through
     /// [`SyncService::adopt_peer_kdf`](crate::SyncService::adopt_peer_kdf))
     /// from inside its own file-write funnel, since it ends by writing the
-    /// vault file.
+    /// vault file. The save's temporary file goes in `save_temp_dir`, on the
+    /// vault file's volume, or beside the vault file when that is `None`.
     ///
     /// # Errors
     /// [`IngestError`].
+    #[allow(clippy::too_many_arguments)]
     fn adopt_peer_kdf(
         &self,
         owner: DeviceId,
@@ -203,5 +205,6 @@ pub trait VaultEngine: Send + Sync {
         judged: &KdfBounds,
         key: &VaultKey,
         vault_file: &Path,
+        save_temp_dir: Option<&Path>,
     ) -> Result<IngestOutcome, IngestError>;
 }

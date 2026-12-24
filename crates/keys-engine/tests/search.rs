@@ -342,6 +342,57 @@ fn search_anyfield_matches_non_protected_custom_field() {
     );
 }
 
+/// A login-code secret the vault file leaves unprotected is found by its
+/// field's name and never by its text, in each form a client writes: a
+/// `KeePassXC` `otp` URI, `KeePass` 2's fields, and an `otpauth://` URI in the
+/// URL. Other fields and ordinary URLs still match on their text.
+#[test]
+fn search_does_not_match_the_text_of_a_login_code_secret() {
+    const SECRET: &str = "JBSWY3DPEHPK3PXP";
+    let uri = format!("otpauth://totp/example?secret={SECRET}");
+    let secret_fields = [
+        ("otp", uri.as_str()),
+        ("TOTP Seed", SECRET),
+        ("TimeOtp-Secret-Base32", SECRET),
+        ("HmacOtp-Secret", SECRET),
+    ];
+    let (mut engine, _dir) = engine_with(|kdbx| {
+        let root = kdbx.vault().root.id;
+        for (name, _) in secret_fields {
+            kdbx.add_entry(root, NewEntry::new(name)).expect("add");
+        }
+        kdbx.add_entry(root, NewEntry::new("in the url").url(uri.clone()))
+            .expect("add");
+        kdbx.add_entry(
+            root,
+            NewEntry::new("ordinary").url("https://example.com/otpauth"),
+        )
+        .expect("add");
+    });
+    for entry in engine.list_entries(None, Pagination::all()).expect("list") {
+        let field = secret_fields
+            .into_iter()
+            .chain([("ordinary", "acct-778899")])
+            .find(|(name, _)| entry.title == *name);
+        if let Some((name, value)) = field {
+            engine
+                .set_non_protected_custom_field(entry.uuid, name, value)
+                .expect("set custom field");
+        }
+    }
+    let found = |query: &str| search_with(&engine, query, RecycleBinFilter::ExcludeRecycled);
+
+    for part in [SECRET, "jbswy3", "secret="] {
+        assert_eq!(found(part), Vec::<String>::new(), "query {part:?}");
+    }
+    for (name, _) in secret_fields {
+        let word = name.split(' ').next().expect("a word");
+        assert!(found(word).iter().any(|t| t == name), "query {word:?}");
+    }
+    assert_eq!(found("778899"), ["ordinary"]);
+    assert_eq!(found("example.com/otpauth"), ["ordinary"]);
+}
+
 #[test]
 fn search_title_only_excludes_other_fields() {
     let (engine, _dir) = engine_with(|kdbx| {

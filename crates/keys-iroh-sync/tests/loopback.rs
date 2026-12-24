@@ -291,7 +291,7 @@ async fn fetch_blob_with_deadline_times_out_on_missing_content() {
     let deadline = Duration::from_millis(200);
     let started = tokio::time::Instant::now();
     let err = node
-        .fetch_blob_with_deadline(doc_id, never_hash, 0, deadline)
+        .fetch_blob_with_deadline(doc_id, never_hash.clone(), 0, deadline)
         .await
         .expect_err("a hash that never arrives must time out, not resolve");
     let waited = started.elapsed();
@@ -300,6 +300,9 @@ async fn fetch_blob_with_deadline_times_out_on_missing_content() {
         err.to_string().contains("did not complete within"),
         "expected the deadline-timeout error, got: {err}"
     );
+    // Errors are logged, and a full hash is enough to ask a peer for the
+    // content.
+    assert!(!err.to_string().contains(&never_hash), "{err}");
     // The point of the injectable deadline: the wait is bounded by *our*
     // 200 ms, nowhere near the 60 s const. A generous ceiling keeps this
     // non-flaky on a loaded runner while still proving it isn't the const

@@ -282,6 +282,46 @@ const AES_BLOCK_BYTES: usize = 16;
 /// so truncation never cuts into the header.
 const KDBX3_FIXTURE_HEADER_BYTES: usize = 222;
 
+/// The KDBX3 header field holding the AES-KDF round count (a little-endian
+/// `u64`).
+const KDBX3_TRANSFORM_ROUNDS_FIELD: u8 = 6;
+/// A KDBX3 header field's type-and-length prefix: a 1-byte id, a 2-byte length.
+const KDBX3_FIELD_PREFIX_BYTES: usize = 1 + 2;
+
+#[test]
+fn kdf_settings_no_derivation_can_run_at_are_unreadable_under_any_password() {
+    // Zero rounds decodes, and a KDBX3 header has no hash to fail, so only the
+    // settings themselves show the damage. Trying again can't help, so it is a
+    // verdict on the file and not a failed derivation.
+    let dir = TempDir::new().expect("tempdir");
+    let fixture = common::fixture(KDBX3_FIXTURE);
+    let expected = root_uuid(&fixture, KDBX3_FIXTURE_PASSWORD);
+    let mut bytes = std::fs::read(&fixture).expect("read KDBX3 fixture");
+    let mut at = KDBX_PREAMBLE_BYTES;
+    while bytes[at] != KDBX3_TRANSFORM_ROUNDS_FIELD {
+        let len = u16::from_le_bytes([bytes[at + 1], bytes[at + 2]]);
+        at += KDBX3_FIELD_PREFIX_BYTES + usize::from(len);
+    }
+    let rounds_at = at + KDBX3_FIELD_PREFIX_BYTES;
+    bytes[rounds_at..rounds_at + size_of::<u64>()].fill(0);
+    let path = fresh_path(&dir, "no-rounds.kdbx");
+    std::fs::write(&path, bytes).expect("write damaged copy");
+
+    for password in [KDBX3_FIXTURE_PASSWORD, "wrong"] {
+        let verdict = verify_vault_identity(
+            path.clone(),
+            password.to_owned(),
+            None,
+            expected.clone(),
+            None,
+        );
+        assert!(
+            matches!(verdict, Ok(VaultIdentityVerdict::Unreadable)),
+            "password {password:?}: {verdict:?}"
+        );
+    }
+}
+
 #[test]
 fn kdbx3_payload_damage_is_undecryptable_not_unreadable() {
     // KDBX3 has no keyed header check: the key is proven only by decrypting

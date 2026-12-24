@@ -23,6 +23,9 @@
 #      Custom fields are re-derived from the KDBX on ingest, so a value
 #      that matches cold proves the round-trip, not a warm-mirror fluke.
 
+#   5. A login-code secret kept in a plain field is not found by its text,
+#      warm or cold, while its field's name still is.
+
 set -euo pipefail
 
 KEYHOLE="${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../.." && pwd)/target}/debug/keyhole"
@@ -74,4 +77,13 @@ cold_hits() { rm -rf "$VAULT.mirror"; "$KEYHOLE" search "$VAULT" "$1" --bin excl
 # 4) the match survives a fresh ingest from disk (cold).
 [ "$(cold_hits "$CUSTOM_VALUE")" = "1" ] || { echo "FAIL: custom-field VALUE lost across reopen: $(cold_hits "$CUSTOM_VALUE"), want 1"; exit 1; }
 
-echo "PASS: any-field search reaches non-protected custom fields (value + name), stays scoped (absent token misses), and survives a close+reopen"
+# 5) a login-code secret is found by its field's name, never by its text.
+SECRET_NAME="TimeOtp-Secret-Base32"
+SECRET_VALUE="JBSWY3DPEHPK3PXP"
+"$KEYHOLE" set-field "$VAULT" "$uuid" "$SECRET_NAME" "$SECRET_VALUE" >/dev/null
+[ "$(warm_hits "$SECRET_NAME")" = "1" ] || { echo "FAIL: a login-code field's NAME was not found warm: $(warm_hits "$SECRET_NAME"), want 1"; exit 1; }
+[ "$(warm_hits "$SECRET_VALUE")" = "0" ] || { echo "FAIL: search matched a login-code secret's text warm"; exit 1; }
+[ "$(cold_hits "$SECRET_NAME")" = "1" ] || { echo "FAIL: a login-code field's NAME was not found cold"; exit 1; }
+[ "$(cold_hits "$SECRET_VALUE")" = "0" ] || { echo "FAIL: search matched a login-code secret's text cold"; exit 1; }
+
+echo "PASS: any-field search reaches non-protected custom fields (value + name) but not a login-code secret's text, stays scoped (absent token misses), and survives a close+reopen"

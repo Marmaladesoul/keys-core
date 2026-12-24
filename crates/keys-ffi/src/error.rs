@@ -8,14 +8,18 @@
 //! `Kdbx::<HeaderRead>::unlock` in `keepass-core` for the rationale —
 //! avoiding an oracle on the key from the error variant alone). This crate
 //! preserves and extends that collapse: only the bad-magic case (the file
-//! isn't a KDBX file at all) surfaces as [`VaultError::Format`]; everything
-//! else past the magic — wrong password, corrupt HMAC, truncation,
-//! malformed inner XML — surfaces as [`VaultError::WrongKey`].
+//! isn't a KDBX file at all) surfaces as [`VaultError::Format`]; every
+//! other failure to read the file past the magic — wrong password, corrupt
+//! HMAC, truncation, malformed inner XML — surfaces as
+//! [`VaultError::WrongKey`]. A failure that says nothing about the key or
+//! the file's contents keeps its own name:
+//! [`VaultError::KeyDerivationFailed`] and [`VaultError::VaultTooLarge`].
 //!
 //! `WrongKey`'s `Display` message is a fixed string regardless of which
 //! `keepass-core` variant fed in. Do not `format!` the underlying error
 //! into it.
 
+use keepass_core::crypto::CryptoError;
 use keepass_core::format::FormatError;
 use keepass_core::model::ModelError;
 
@@ -116,6 +120,22 @@ pub enum VaultError {
     /// to update.
     #[error("unexpected internal error: {0}")]
     Unexpected(String),
+
+    /// The key derivation didn't run to its end, so the key was never tried:
+    /// this process couldn't get the memory the file's KDF settings ask for,
+    /// or, rarely, no derivation can run at those settings (`keepass-core`
+    /// reports the two as one). Says nothing about the password, and isn't
+    /// evidence that the file is damaged.
+    ///
+    /// Contract: try again, where more memory is free if need be.
+    #[error("the key couldn't be derived: not enough memory, or unusable KDF settings")]
+    KeyDerivationFailed,
+
+    /// The vault holds more than a vault file can, so it wasn't saved and
+    /// the file is as it was. The string says by how much where that is
+    /// known. Last in the enum so no earlier variant's wire index moves.
+    #[error("the vault is too large to save: {0}")]
+    VaultTooLarge(String),
 }
 
 /// Map a [`ModelError`] from any mutation call onto [`VaultError`].
@@ -155,7 +175,21 @@ impl From<keepass_core::Error> for VaultError {
                 FormatError::BadSignature1 | FormatError::BadSignature2,
             ) => Self::Format,
             keepass_core::Error::Protector(e) => Self::Protector(e.to_string()),
-            _ => Self::WrongKey,
+            keepass_core::Error::Crypto(CryptoError::Kdf) => Self::KeyDerivationFailed,
+            keepass_core::Error::SaveTooLarge(e) => Self::VaultTooLarge(e.to_string()),
+            keepass_core::Error::Crypto(_)
+            | keepass_core::Error::Format(_)
+            | keepass_core::Error::Xml(_)
+            | keepass_core::Error::Model(_) => Self::WrongKey,
+            // As in `model_err_to_vault_err`: a variant newer than this
+            // mapping is named as such, never passed off as a wrong key.
+            other => {
+                debug_assert!(
+                    false,
+                    "unmapped keepass_core::Error variant in keys-ffi facade: {other:?}"
+                );
+                Self::Unexpected(format!("unmapped keepass_core::Error: {other}"))
+            }
         }
     }
 }
@@ -223,6 +257,43 @@ mod tests {
             len: 2,
         });
         assert!(matches!(v, VaultError::IndexOutOfRange));
+    }
+
+    #[test]
+    fn a_failed_derivation_is_not_a_wrong_key() {
+        let v = VaultError::from(keepass_core::Error::from(CryptoError::Kdf));
+        assert!(matches!(v, VaultError::KeyDerivationFailed), "{v:?}");
+    }
+
+    #[test]
+    fn a_vault_too_large_to_save_is_not_a_wrong_key() {
+        let too_large = keepass_core::error::SaveTooLarge::Payload { size: 9, limit: 8 };
+        let v = VaultError::from(keepass_core::Error::from(too_large));
+        assert!(
+            matches!(&v, VaultError::VaultTooLarge(detail) if *detail == too_large.to_string()),
+            "{v:?}"
+        );
+        let e = crate::vault_create::vault_err_to_engine_err(v);
+        assert!(
+            matches!(
+                &e,
+                crate::engine_error::EngineError::VaultTooLarge { detail }
+                    if *detail == too_large.to_string()
+            ),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_key_and_damage_stay_one_failure() {
+        for err in [
+            keepass_core::Error::from(CryptoError::Decrypt),
+            CryptoError::HmacMismatch { index: 0 }.into(),
+            FormatError::Truncated { needed: 64, got: 1 }.into(),
+            keepass_core::xml::XmlError::Malformed("mismatched tag".into()).into(),
+        ] {
+            assert!(matches!(VaultError::from(err), VaultError::WrongKey));
+        }
     }
 
     #[test]

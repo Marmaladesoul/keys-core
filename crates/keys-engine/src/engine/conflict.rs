@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::error::EngineError;
 use crate::events::{ConflictPayload, EntryParentGroups};
+use crate::reconcile::{Owner, PeerOwner};
 use crate::save::SelfWriteSignature;
 
 use super::Engine;
@@ -414,9 +415,10 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError::VaultIdentityMismatch`] if `peer` is a different
-    /// vault, or [`EngineError::TestVaultMarkerMismatch`] if exactly one of
-    /// `peer` and the mirror is a test vault (either way the mirror is
+    /// Returns [`EngineError::ReservedOwner`] if `owner` is the id kept for
+    /// the vault's own file (`"file"`), [`EngineError::VaultIdentityMismatch`]
+    /// if `peer` is a different vault, or [`EngineError::TestVaultMarkerMismatch`] if exactly one of
+    /// `peer` and the mirror is a test vault (in each case the mirror is
     /// untouched). Returns [`EngineError`] if projecting
     /// the local vault fails, or if any `SQLite` write / field-seal during the
     /// per-entry classification fails (the whole pass runs in one
@@ -424,6 +426,15 @@ impl Engine {
     pub fn ingest_peer(
         &mut self,
         owner: &str,
+        peer: &keepass_core::model::Vault,
+    ) -> Result<crate::ingest::IngestPeerOutcome, EngineError> {
+        self.ingest_owned(Owner::Peer(PeerOwner::new(owner)?), peer)
+    }
+
+    /// [`Self::ingest_peer`], for the vault's own file too.
+    pub(crate) fn ingest_owned(
+        &mut self,
+        owner: Owner<'_>,
         peer: &keepass_core::model::Vault,
     ) -> Result<crate::ingest::IngestPeerOutcome, EngineError> {
         // Identity gate: a peer that is a different vault (a swapped or

@@ -150,6 +150,9 @@ use crate::sync_succession;
 /// The service's own directories, inside the device's.
 const STATE_DIR: &str = "sync-state";
 const TEMP_DIR: &str = "sync-temp";
+/// Where an adoption's save writes its temporary file, as a client that may
+/// write the vault file but not its folder has it.
+const SAVE_TEMP_DIR: &str = "save-temp";
 /// The vault's document id, as the client's registry keeps it.
 const DOC_FILE: &str = "sync.doc";
 /// The id keyhole gives the one vault a device syncs.
@@ -865,6 +868,7 @@ async fn adopt_unasked(serve: &Serve, service: &SyncService) -> Result<()> {
                 change.owner_device_id,
                 change.hash,
                 serve.vault.to_string_lossy().into_owned(),
+                Some(dir_in(&serve.device, SAVE_TEMP_DIR)?),
             )
             .await
         {

@@ -100,4 +100,13 @@ got="$(owners "$HUB" "$uuid")"
 [ "$(badge "$HUB")" = 1 ] \
     || { echo "FAIL: hub entry lost its badge though p3 still genuinely diverges"; exit 1; }
 
+# A peer can't be ingested under the owner id kept for the vault's own file.
+if "$KEYHOLE" ingest-peer "$HUB" "$P2" --owner file >/dev/null 2>"$TMP/reserved.err"; then
+    echo "FAIL: a peer was ingested as the vault's own file"; exit 1
+fi
+grep -q "the vault file's own owner id" "$TMP/reserved.err" \
+    || { echo "FAIL: refused for another reason:"; cat "$TMP/reserved.err"; exit 1; }
+[ "$(owners "$HUB" "$uuid")" = "p3" ] \
+    || { echo "FAIL: the refused ingest changed the parked owners"; exit 1; }
+
 echo "PASS: post-ingest sweep dissolves a different-owner conflict (p2) eagerly while keeping a genuine peer (p3) parked"

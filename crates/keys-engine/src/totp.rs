@@ -115,11 +115,29 @@ pub fn is_login_code_secret(name: &str) -> bool {
     is_totp_field(name) || is_keepass_secret(KEEPASS_HOTP_SECRET, name)
 }
 
+/// Every name [`is_login_code_secret`] answers `true` for, for a query to
+/// leave those fields' values out.
+pub(crate) fn login_code_secret_names() -> impl Iterator<Item = String> {
+    let keepass = [KEEPASS_TOTP_SECRET, KEEPASS_HOTP_SECRET]
+        .into_iter()
+        .flat_map(|prefix| {
+            SecretEncoding::IN_KEEPASS_ORDER
+                .map(|encoding| format!("{prefix}{}", encoding.suffix()))
+        });
+    TOTP_FIELD_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(keepass)
+}
+
+/// How an `otpauth://` URI starts.
+pub(crate) const OTPAUTH_PREFIX: &str = "otpauth://";
+
 /// `true` when the entry's URL is itself an `otpauth://` URI.
 /// `KeePass` clients sometimes shove the whole TOTP URI into the URL slot
 /// rather than a custom field.
 pub(crate) fn url_is_otpauth(url: &str) -> bool {
-    url.starts_with("otpauth://")
+    url.starts_with(OTPAUTH_PREFIX)
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -572,6 +590,17 @@ mod tests {
         ] {
             assert!(is_login_code_secret(name), "{name} should be withheld");
             assert!(!is_totp_field(name), "{name} is not TOTP");
+        }
+    }
+
+    /// A query leaves out the names a listing withholds: four TOTP names, and
+    /// each of `KeePass` 2's two prefixes in its four encodings.
+    #[test]
+    fn the_listed_secret_names_are_the_recognised_ones() {
+        let names: Vec<String> = login_code_secret_names().collect();
+        assert_eq!(names.len(), 4 + 2 * 4, "{names:?}");
+        for name in names {
+            assert!(is_login_code_secret(&name), "{name} should be withheld");
         }
     }
 
