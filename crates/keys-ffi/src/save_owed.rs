@@ -10,7 +10,6 @@
 
 #![allow(clippy::doc_markdown)]
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use keepass_core::CompositeKey;
@@ -49,7 +48,6 @@ pub enum SaveOwedOutcome {
 /// The answer of [`Engine::save_owed`] and [`Engine::save_owed_and_close`]:
 /// the vault file holds every entry and group the mirror does, with their
 /// present fields, attachments and places, but for the entries named here.
-/// While [`Self::unmerged_entries`] names any, it may lack more than those.
 ///
 /// A file another writer replaced isn't rewritten for less than that.
 /// [`Self::entries_held_in_part`] names the entries it holds with less, where
@@ -65,36 +63,20 @@ pub struct SavedState {
     /// mirror, so don't delete the mirror while this names any, unless
     /// another copy is known to hold that side.
     pub held_conflicts: Vec<String>,
-    /// The entries this version couldn't merge, as it can't read part of what
-    /// one side holds (a newer version's data, or damage). What the file had
-    /// of them wasn't taken in, and any save, by this call or a later one,
-    /// replaces it with the mirror's copy: one is made if anything else came
-    /// in from the file and the two copies differ. Where nothing did and no
-    /// write was owed, the file is left as it is, whatever else it lacks. So
-    /// tell the user, treat the vault as not saved, and don't delete the
-    /// mirror. Nor ingest the file over the mirror at the next open:
-    /// [`Engine::persistence_state`] may read clean, so
-    /// [`Engine::sync_with_disk`] it. Known from this engine's own merges, as
-    /// the list below.
-    pub unmerged_entries: Vec<String>,
     /// The entries the file has without everything the mirror holds of them:
     /// an old version, the expiry, the built-in icon or the custom data.
     /// Another writer put back a file without it. A client that deletes its
     /// mirror on closing calls [`Engine::save_owed`] first, and where this
     /// names any saves outright ([`Engine::save_to_kdbx`] writes whether or
-    /// not anything is owed) or tells the user, then closes. Not where
-    /// [`Self::unmerged_entries`] names any: saving outright replaces the
-    /// file's copies of those. Known from this engine's own merges: one
-    /// opened since then may name none.
+    /// not anything is owed) or tells the user, then closes. Known from this
+    /// engine's own merges: one opened since then may name none.
     pub entries_held_in_part: Vec<String>,
 }
 
 /// Why the vault file doesn't hold everything the mirror does. Whichever it
 /// is, nothing is lost: the engine is still open, and what the mirror owed
 /// it still owes. Content may have come in from the file before the failure,
-/// so read the lists again. It may also follow a save of the same call that
-/// replaced the file's copy of an entry this version couldn't merge
-/// ([`SavedState::unmerged_entries`]), which it doesn't name.
+/// so read the lists again.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 #[non_exhaustive]
 pub enum SaveOwedError {
@@ -375,8 +357,6 @@ impl Engine {
         let approved = crate::kdf::approved_cost(approved_kdf).map_err(StepError::Other)?;
         let mut merged = false;
         let mut wrote = false;
-        // Kept across a save, which clears the engine's.
-        let mut unmerged = BTreeSet::new();
         let mut steps = 0;
         loop {
             let check = self.check(&path, then)?;
@@ -390,11 +370,9 @@ impl Engine {
                     (false, true) => SaveOwedOutcome::Saved,
                     (false, false) => SaveOwedOutcome::NothingOwed,
                 };
-                unmerged.extend(shortfall.unmerged);
                 return Ok(SavedState {
                     outcome,
                     held_conflicts: names(&held_conflicts),
-                    unmerged_entries: names(&unmerged),
                     entries_held_in_part: names(&shortfall.held_in_part),
                 });
             }
@@ -410,10 +388,7 @@ impl Engine {
                 .save_over_file(&path, &factors, temp_dir.as_deref())
                 .await
             {
-                Ok(replaced) => {
-                    wrote = true;
-                    unmerged.extend(replaced);
-                }
+                Ok(()) => wrote = true,
                 // The file changed after the check: the next one says so.
                 Err(StepError::Writing(eng::EngineError::VaultFileChanged)) => {}
                 Err(e) => return Err(e.into()),
@@ -489,14 +464,13 @@ impl Engine {
     /// as the envelope the save writes in. The derivation runs off the
     /// engine's lock, at the cost recorded for the file: one whose KDF
     /// settings changed under the mirror needs approval through a reconcile,
-    /// not a silent derive here. Returns the entries of which the save
-    /// replaced a copy the last merge couldn't take in.
+    /// not a silent derive here.
     pub(crate) async fn save_over_file(
         &self,
         path: &Path,
         factors: &KeyFactors,
         temp_dir: Option<&str>,
-    ) -> Result<Vec<uuid::Uuid>, StepError> {
+    ) -> Result<(), StepError> {
         let recorded = {
             let guard = self.inner.lock().expect("Engine mutex poisoned");
             let engine = guard.as_ref().ok_or(StepError::Closed)?;
@@ -532,11 +506,9 @@ impl Engine {
                 &kdbx.vault().meta.custom_data,
             )
             .map_err(StepError::Reading)?;
-        // Read here, as the save clears it, and under the lock it saves under.
-        let replaced = engine.file_shortfall().unmerged.clone();
         engine
             .save_to_kdbx(path, &mut kdbx, temp_dir.map(Path::new))
             .map_err(StepError::Writing)?;
-        Ok(replaced)
+        Ok(())
     }
 }

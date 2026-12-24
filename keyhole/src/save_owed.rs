@@ -99,7 +99,6 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
         Ok(SavedState {
             outcome,
             held_conflicts,
-            unmerged_entries,
             entries_held_in_part,
         }) => {
             let outcome = match outcome {
@@ -109,9 +108,6 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
                 SaveOwedOutcome::Merged { wrote: false } => "merged",
             };
             println!("outcome={outcome} held={}", held_conflicts.len());
-            if !unmerged_entries.is_empty() {
-                println!("unmerged={}", unmerged_entries.len());
-            }
             if !entries_held_in_part.is_empty() {
                 println!("held-in-part={}", entries_held_in_part.len());
             }

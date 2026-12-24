@@ -164,11 +164,10 @@ fn edited(path: &str, edit: impl FnOnce(&mut Kdbx<Unlocked>)) -> Vec<u8> {
     kdbx.save_to_bytes().expect("serialise")
 }
 
-/// An entry the merge couldn't take in is named, whether or not a write was
-/// owed. If nothing else came in from the file either, it causes none, and
-/// the file's copy stays.
+/// Damage to an entry's record of deleted versions doesn't keep the rest of it
+/// from merging, or the file from holding everything afterwards.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_entry_that_cannot_be_merged_is_always_named() {
+async fn an_entry_with_a_damaged_deletion_record_is_merged() {
     let dir = TempDir::new().expect("tempdir");
     let (engine, _file, path) = open_vault(&dir).await;
     let mut id = None;
@@ -196,30 +195,10 @@ async fn an_entry_that_cannot_be_merged_is_always_named() {
     save_owed().await.expect("saves the group");
     std::fs::write(&path, &theirs).expect("their file lands");
 
-    let expected = vec![id.0.to_string()];
-    let nothing_owed = save_owed().await.expect("named, not refused");
-    assert_eq!(nothing_owed.outcome, SaveOwedOutcome::NothingOwed);
-    assert_eq!(nothing_owed.unmerged_entries, expected);
-    assert_eq!(std::fs::read(&path).expect("read"), theirs);
-
-    // A plain edit after that: this call only saves, over the file's copy.
-    add_group(&engine, "Another");
-    let saved = save_owed().await.expect("saves");
-    assert_eq!(saved.outcome, SaveOwedOutcome::Saved);
-    assert_eq!(saved.unmerged_entries, expected, "named by the save");
-    let after = save_owed().await.expect("nothing is due");
-    assert_eq!(after.unmerged_entries, Vec::<String>::new());
-
-    // Their file lands again beside an edit, so one call merges and saves.
-    std::fs::write(&path, &theirs).expect("their file lands again");
-    add_group(&engine, "A third");
-    let theirs = edited(&path, |kdbx| {
-        let root = kdbx.vault().root.id;
-        kdbx.add_entry(root, NewEntry::new("Theirs too"))
-            .expect("add");
-    });
-    std::fs::write(&path, theirs).expect("their next file lands");
-    let saved = save_owed().await.expect("saves");
-    assert_eq!(saved.outcome, SaveOwedOutcome::Merged { wrote: true });
-    assert_eq!(saved.unmerged_entries, expected, "named past the save");
+    let merged = save_owed().await.expect("merges");
+    assert_eq!(merged.outcome, SaveOwedOutcome::Merged { wrote: true });
+    let entry = engine.entry(id.0.to_string()).expect("read");
+    assert_eq!(entry.expect("the entry").title, "theirs");
+    let settled = save_owed().await.expect("nothing is due");
+    assert_eq!(settled.outcome, SaveOwedOutcome::NothingOwed);
 }
