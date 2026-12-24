@@ -472,8 +472,10 @@ impl Engine {
                 &self.fingerprint_key,
                 &*self.field_protector,
                 owner,
-                projected_at_seq,
-                &local,
+                &crate::ingest::ProjectedLocal {
+                    at_seq: projected_at_seq,
+                    vault: &local,
+                },
                 peer,
                 now,
             )?;

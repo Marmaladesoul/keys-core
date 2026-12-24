@@ -7,6 +7,7 @@
 //! key request, the one point a test sees inside an engine call. The engine
 //! asks for the key at fixed points, so the timing is exact.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
@@ -60,6 +61,10 @@ type Action = Box<dyn FnOnce() + Send>;
 struct HookedProtector {
     /// The action and how many requests to let pass before running it.
     armed: Mutex<Option<(usize, Action)>>,
+    /// Every session-key request, counted. A merge's loop asks once per
+    /// projection and once per `ingest_peer`, so the count tells a retry
+    /// (more than one pass) from a single pass.
+    calls: AtomicUsize,
 }
 
 impl std::fmt::Debug for HookedProtector {
@@ -81,10 +86,23 @@ impl HookedProtector {
     fn fired(&self) -> bool {
         self.armed.lock().unwrap().is_none()
     }
+
+    /// Total session-key requests so far.
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Drop any still-armed action — breaks the `Arc` cycle a self-re-arming
+    /// action makes (the action holds an `Arc` back to this protector), so a
+    /// test that leaves one armed doesn't leak it.
+    fn disarm(&self) {
+        *self.armed.lock().unwrap() = None;
+    }
 }
 
 impl FieldProtector for HookedProtector {
     fn acquire_session_key(&self) -> Result<SessionKey, ProtectorError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         let due = {
             let mut armed = self.armed.lock().unwrap();
             match armed.as_mut() {
@@ -629,5 +647,195 @@ fn a_resolution_answers_every_owner_parking_the_same_value() {
         f.engine.conflict_owners(f.seed).expect("owners"),
         vec!["d".to_owned()],
         "the choice answered b and c alike, and nothing else"
+    );
+}
+
+// --- The merge retry loop, and the projection's single snapshot ---
+
+/// Session-key requests one merge pass makes: one for the projection, one for
+/// `ingest_peer`. A retry asks for another pass's worth, which is how these
+/// tests tell a retry from a single pass (and why reading the sequence after
+/// the projection, so the move is never seen, drops the count).
+const KEY_FETCHES_PER_PASS: usize = 2;
+
+/// A raw keyed connection to the mirror, as [`crate::projection::project`] is
+/// handed one — no engine wrapper, so a test can drive the mirror directly.
+fn keyed_conn(path: &std::path::Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).expect("open mirror conn");
+    conn.execute_batch(&format!("PRAGMA key = \"x'{}'\"", hex(&DB_KEY_BYTES)))
+        .expect("key the mirror conn");
+    conn
+}
+
+/// Lower-case hex of `bytes`, for a `PRAGMA key = "x'…'"`.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Arm a mirror-moving write on *every* session-key request: on firing it
+/// writes a fresh value through a second engine (a repeat value is a no-op and
+/// wouldn't move `mutation_seq`) and re-arms itself, so every attempt of a
+/// retrying merge sees the mirror move. Owned args, not `&Fixture`, so the
+/// re-arm can own what it captures.
+fn arm_each_mirror_move(
+    hook: &Arc<HookedProtector>,
+    db_path: std::path::PathBuf,
+    other: Uuid,
+    nonce: u32,
+) {
+    let (next_hook, next_path) = (hook.clone(), db_path.clone());
+    hook.arm(0, move || {
+        sidecar(&db_path)
+            .update_entry(
+                other,
+                EntryUpdate {
+                    notes: Some(format!("move {nonce}")),
+                    ..Default::default()
+                },
+            )
+            .expect("write through the second engine");
+        arm_each_mirror_move(&next_hook, next_path, other, nonce + 1);
+    });
+}
+
+/// A merge whose mirror moves once re-projects and succeeds. The loop reads
+/// `mutation_seq`, projects, and `ingest_peer` refuses under the lock when the
+/// seq moved — so a write landing between the seq read and the lock costs one
+/// re-projection, not a lost merge.
+///
+/// Swapping the loop's "read the seq" and "project" lines turns this red: with
+/// the seq read *after* the projection, the move this test arms during the
+/// projection is folded into that same seq, the guard sees nothing moved, the
+/// merge lands on the first pass, and the key-request count drops to a single
+/// pass.
+#[test]
+fn a_merge_whose_mirror_moves_once_re_projects_and_succeeds() {
+    let mut f = fixture();
+    let peer = peer(&f, "seed", "u-peer");
+    // Fire on the first key request — the projection's — so the seq read just
+    // before it (for this attempt) is already stale when `ingest_peer` checks.
+    f.hook.arm(
+        0,
+        edit_other(f.db_path.clone(), f.other, "moved before the merge"),
+    );
+    let before = f.hook.calls();
+    f.engine
+        .ingest_peer("p", &peer)
+        .expect("the merge succeeds after one re-projection");
+
+    assert!(f.hook.fired(), "the mirror-moving write ran");
+    assert!(
+        f.hook.calls() - before > KEY_FETCHES_PER_PASS,
+        "the merge re-projected after the mirror moved: it asked for the key \
+         more than one pass's worth ({} since arming)",
+        f.hook.calls() - before,
+    );
+    // The move stuck, and the re-projected merge adopted the peer's value.
+    assert_eq!(
+        f.engine
+            .entry(f.other)
+            .expect("other")
+            .expect("present")
+            .notes,
+        "moved before the merge",
+    );
+    assert_eq!(
+        f.engine
+            .entry(f.seed)
+            .expect("seed")
+            .expect("present")
+            .username,
+        "u-peer",
+    );
+}
+
+/// A merge whose mirror never settles gives up after the bounded retries and
+/// writes nothing, rather than merging a stale projection.
+#[test]
+fn a_merge_whose_mirror_keeps_moving_gives_up() {
+    let mut f = fixture();
+    let peer = peer(&f, "seed", "u-peer");
+    arm_each_mirror_move(&f.hook, f.db_path.clone(), f.other, 0);
+
+    let err = f
+        .engine
+        .ingest_peer("p", &peer)
+        .expect_err("a mirror that never settles can't be merged");
+    // Break the Arc cycle the still-armed re-arm holds before anything reads.
+    f.hook.disarm();
+
+    assert!(
+        matches!(err, crate::EngineError::MirrorChangedMeanwhile),
+        "{err:?}",
+    );
+    // Nothing of the peer landed: seed keeps its original username.
+    assert_eq!(
+        f.engine
+            .entry(f.seed)
+            .expect("seed")
+            .expect("present")
+            .username,
+        "alice",
+        "the abandoned merge wrote nothing",
+    );
+}
+
+/// The projection reads every table under one deferred transaction, so the
+/// whole vault is a single snapshot even if another connection commits between
+/// two of its reads — no torn vault (groups from before a write, entries from
+/// after) reaches a save. This drives the transaction `project` opens, the same
+/// way `project` opens it (`new_unchecked` / `Deferred`): a first read takes the
+/// snapshot, a second connection then commits, and a later read in the same
+/// transaction still sees the snapshot, not the commit. Without the deferred
+/// transaction the two reads would land in different snapshots and disagree.
+///
+/// `mutation_seq` is the observable: it is what the save path's
+/// [`crate::save::mirror_moved_since`] guard reads, and the sidecar's write
+/// moves it. (A deterministic in-`project` interpose would need rusqlite's
+/// `hooks` feature, which the shipped build doesn't carry; this exercises the
+/// identical `new_unchecked`/`Deferred` transaction instead.)
+#[test]
+fn a_deferred_transaction_reads_one_snapshot_though_the_mirror_moves_between_reads() {
+    let f = fixture();
+    let pconn = keyed_conn(&f.db_path);
+
+    let tx = rusqlite::Transaction::new_unchecked(&pconn, rusqlite::TransactionBehavior::Deferred)
+        .expect("open the projection's deferred transaction");
+
+    // First read: takes the snapshot, exactly as `project`'s first loader does.
+    let seq_at_first_read = crate::save::PersistenceState::read(&tx)
+        .expect("read sequence under the snapshot")
+        .mutation_seq;
+
+    // A second connection commits a change between the transaction's reads.
+    sidecar(&f.db_path)
+        .update_entry(
+            f.other,
+            EntryUpdate {
+                notes: Some("moved between the reads".into()),
+                ..Default::default()
+            },
+        )
+        .expect("second engine writes between the reads");
+
+    // A later read in the same transaction still sees the snapshot: the commit
+    // that landed after the first read is invisible to it.
+    assert!(
+        !crate::save::mirror_moved_since(&tx, seq_at_first_read)
+            .expect("re-read the sequence under the snapshot"),
+        "the deferred transaction held one snapshot across the mid-read commit",
+    );
+    drop(tx);
+
+    // The write really did move the mirror — a read outside the transaction
+    // sees it — so the test exercised a genuine concurrent commit, not a no-op.
+    assert!(
+        crate::save::mirror_moved_since(&pconn, seq_at_first_read)
+            .expect("re-read the sequence outside the transaction"),
+        "the sidecar write moved the mirror's sequence",
     );
 }

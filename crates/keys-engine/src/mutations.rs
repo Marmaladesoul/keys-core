@@ -2477,7 +2477,11 @@ pub(crate) fn delete_history_versions(
 /// - [`EngineError::Reveal`] / [`EngineError::Wrap`] /
 ///   [`EngineError::SessionKey`] on protector failure.
 /// - [`EngineError::Sqlite`] on storage failure.
-#[allow(clippy::too_many_lines)]
+// `projected_at_seq` (the move guard, read before the version listing) brings
+// the argument count to eight. It pairs with no projection here — the listing
+// is by version identity, not a whole-vault snapshot — so there is nothing to
+// group it with; allow the lint rather than invent a wrapper.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn restore_entry_from_history(
     conn: &mut Connection,
     fingerprint_key: &[u8; 32],

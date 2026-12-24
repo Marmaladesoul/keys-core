@@ -3,9 +3,10 @@
 //! Reconstructs a [`keepass_core::model::Vault`] from the engine's
 //! `SQLite` mirror. Used by the upcoming serialise path (task 2.5) and
 //! by the round-trip property tests (task 2.7). Read-only: every query
-//! runs inside a single immediate transaction so the projected vault
-//! reflects a consistent point-in-time snapshot, but nothing is
-//! written.
+//! runs inside a single deferred transaction so the projected vault
+//! reflects a consistent point-in-time snapshot, but nothing is written
+//! (deferred, not immediate, so the read takes no write lock — see
+//! [`project`]).
 //!
 //! Mapping invariants (must stay in lock-step with
 //! [`crate::ingest`]):
@@ -61,7 +62,8 @@ use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_c
 use crate::util::sql::clamp_ms_to_kdbx_range;
 
 /// Top-level projection entry point. Runs every read inside a single
-/// immediate transaction so the snapshot is consistent.
+/// deferred transaction so the snapshot is consistent (deferred, so the
+/// read never takes the write lock; see the transaction note below).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn project(
     conn: &Connection,
