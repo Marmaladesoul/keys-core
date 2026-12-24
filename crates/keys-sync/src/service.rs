@@ -181,8 +181,9 @@ pub enum VerbError {
     /// The account has no other current device to hear a release.
     #[error("no other device is in the account")]
     NoOtherDevice,
-    /// No other current device said it holds the release before the
-    /// deadline, so nothing was removed. The release stands; the vault keeps
+    /// No other current device said it holds the release, or the fleet
+    /// document couldn't be read whole after one did, before the deadline,
+    /// so nothing was removed. The release stands; the vault keeps
     /// syncing until it is asked again.
     #[error("no other device has the release yet")]
     ReleaseUnseen,
@@ -595,9 +596,19 @@ impl<B: TransportBinder> SyncService<B> {
     /// current epoch (the one the account's latest fleet read signs on the
     /// vault's document) to the fleet document, waits until another current device says its store
     /// holds that very entry whole (the core asks each of them, and keeps
-    /// asking those it can't reach), and only then removes the vault as
-    /// [`Self::remove`] does. Once it returns `Ok`, delete the vault's copy;
-    /// on any error nothing was removed, so keep it.
+    /// asking those it can't reach) and then for a read of the fleet
+    /// document that began after that and missed nothing (an entry whose
+    /// writer nobody can reach holds it up), and only then
+    /// removes the vault as [`Self::remove`] does. On any error nothing was
+    /// removed, so keep the vault's copy.
+    ///
+    /// Once it returns `Ok`, look at [`Self::account_status`]'s read again
+    /// before deleting the copy: another device may have let its own go at
+    /// the same moment. Of two that do, each answering the other, the read of
+    /// at least one shows the other's release, so if each keeps its copy
+    /// where the read leaves no other device with one, a copy remains. Where
+    /// a third device answered both, that rests on its having passed the
+    /// first release on by then.
     ///
     /// Each call writes the release afresh, so a call after
     /// [`VerbError::ReleaseUnseen`] waits for a device to hold its own
