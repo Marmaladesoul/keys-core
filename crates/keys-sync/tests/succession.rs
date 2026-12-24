@@ -2105,10 +2105,15 @@ async fn a_slow_kept_device_is_waited_for_and_gets_through() {
 /// arrives within the read that began the fetch or in a later one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_record_replaced_while_it_is_fetched_counts_as_missed() {
-    let patience = tunables().fleet_fetch_patience;
-    for each in [patience / 2, patience * 5] {
+    // Long enough that the record is replaced well within the shorter
+    // fetch: one that arrives first is read, and rightly so.
+    let patience = Duration::from_secs(1);
+    let mut tuned = tunables();
+    tuned.fleet_fetch_patience = patience;
+    tuned.fleet_read_deadline = patience * 4;
+    for each in [patience / 2, patience * 2] {
         let net = FakeNet::default();
-        let fleet = Fleet::of(&net, 2).await;
+        let fleet = Fleet::of_tuned(&net, 2, &tuned).await;
         let (reader, writer) = (&fleet.peers[0], &fleet.peers[1]);
         until("the reader to have read everything", || {
             let status = reader.service.account_status();
