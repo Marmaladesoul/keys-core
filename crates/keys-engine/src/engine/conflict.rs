@@ -30,6 +30,15 @@ use crate::save::SelfWriteSignature;
 use super::Engine;
 use crate::util::tree::find_entry_parent_group;
 
+/// How many times a merge re-projects and retries when it finds the mirror
+/// moved out from under its projection (another connection committed while it
+/// was projecting). A contended merge is rare and each retry is cheap (a
+/// re-projection and a lock acquisition that writes nothing), but the mirror
+/// can't move forever: a small bound keeps a pathological writer from spinning
+/// the merge indefinitely, after which it refuses with
+/// [`EngineError::MirrorChangedMeanwhile`] rather than merge a stale view.
+const MERGE_REPROJECT_ATTEMPTS: u32 = 3;
+
 impl Engine {
     /// Peek a stashed conflict payload by `id` without consuming it.
     ///
@@ -445,31 +454,49 @@ impl Engine {
         // unwrap under a rotated session key) and a refusal costs no
         // whole-vault projection.
         self.ensure_same_replica(peer.root.id.0, &peer.meta.custom_data)?;
-        let local = self.project_to_vault()?;
-        let now = self.now();
-        let mut outcome = crate::ingest::ingest_peer(
-            &mut self.conn,
-            &self.fingerprint_key,
-            &*self.field_protector,
-            owner,
-            &local,
-            peer,
-            now,
-        )?;
-        // Post-ingest sweep (Finding #10): a sync can dissolve a parked
-        // conflict with a DIFFERENT owner as a side effect of adopting
-        // this peer's value — the ingest arms only clear the ingested
-        // owner (owner-scoped). Reconcile the whole parked set so the
-        // badge is accurate after every sync, without waiting for a
-        // resolver-open to lazily heal it. A dissolve that lands the
-        // peer's remaining changes advanced local: report it as merged, so
-        // the caller saves.
-        for uuid in crate::reconcile::reconcile_all_conflict_rows(self)? {
-            if !outcome.auto_merged.contains(&uuid) {
-                outcome.auto_merged.push(uuid);
+        // The merge projects the whole mirror outside the write lock, then
+        // applies the result under it. If another connection commits between
+        // the projection and the lock, the projection is stale and merging it
+        // could erase that change (the merge rebuilds entries from the stale
+        // copy). Read `mutation_seq` before projecting and re-check it under
+        // the lock inside `ingest_peer`; on a move, re-project and retry a
+        // bounded number of times, then refuse rather than merge a stale view.
+        // Each attempt is one aborted-and-retried merge, not a partial write:
+        // `ingest_peer` writes nothing when it reports the mirror moved.
+        for _ in 0..MERGE_REPROJECT_ATTEMPTS {
+            let projected_at_seq = self.persistence_state()?.mutation_seq;
+            let local = self.project_to_vault()?;
+            let now = self.now();
+            let outcome = crate::ingest::ingest_peer(
+                &mut self.conn,
+                &self.fingerprint_key,
+                &*self.field_protector,
+                owner,
+                projected_at_seq,
+                &local,
+                peer,
+                now,
+            )?;
+            let mut outcome = match outcome {
+                crate::ingest::PeerIngest::Ingested(outcome) => outcome,
+                crate::ingest::PeerIngest::MirrorMoved => continue,
+            };
+            // Post-ingest sweep (Finding #10): a sync can dissolve a parked
+            // conflict with a DIFFERENT owner as a side effect of adopting
+            // this peer's value — the ingest arms only clear the ingested
+            // owner (owner-scoped). Reconcile the whole parked set so the
+            // badge is accurate after every sync, without waiting for a
+            // resolver-open to lazily heal it. A dissolve that lands the
+            // peer's remaining changes advanced local: report it as merged, so
+            // the caller saves.
+            for uuid in crate::reconcile::reconcile_all_conflict_rows(self)? {
+                if !outcome.auto_merged.contains(&uuid) {
+                    outcome.auto_merged.push(uuid);
+                }
             }
+            return Ok(outcome);
         }
-        Ok(outcome)
+        Err(EngineError::MirrorChangedMeanwhile)
     }
 
     /// The vault-identity gate: refuse unless `found` — the root-group UUID

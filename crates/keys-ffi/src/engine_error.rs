@@ -324,8 +324,7 @@ pub enum EngineError {
     HistoryVersionGone,
 
     /// The vault holds more than a vault file can, attachments above all.
-    /// The message says by how much where that is known. Last in the enum so no earlier variant's
-    /// wire index moves.
+    /// The message says by how much where that is known.
     ///
     /// Contract: from adding an attachment, or an entry with some, nothing
     /// was written: say the vault has no room for it. From a save, the file
@@ -353,16 +352,27 @@ pub enum EngineError {
     /// hold. Nothing was written. Reconcile the editor's view of the
     /// entry's attachments against the engine and retry. The name is not
     /// carried in the message (a file name can be personal and may reach a
-    /// log). Last in the enum so no earlier variant's wire index moves.
+    /// log).
     #[error("the entry has no attachment by that name to remove")]
     AttachmentNotFound,
 
     /// An atomic save's attachment edits contradict themselves: one name
     /// appears twice in `put`, or in both `put` and `remove`. Nothing was
     /// written — a client planning bug. The name is not carried in the
-    /// message. Last in the enum so no earlier variant's wire index moves.
+    /// message.
     #[error("an attachment name has conflicting edits")]
     ConflictingAttachmentEdit,
+
+    /// A read-then-write operation found the vault had changed under it while
+    /// it was being prepared: another process committed a change between the
+    /// read the operation planned on and the write lock it then took, so
+    /// nothing was written. Last in the enum so no earlier variant's wire
+    /// index moves.
+    ///
+    /// Contract: re-read the current state and retry the operation (for a
+    /// history restore/delete, re-list the versions and re-pick).
+    #[error("the vault changed while this operation was being prepared; re-read and retry")]
+    MirrorChangedMeanwhile,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -418,6 +428,7 @@ impl From<keys_engine::EngineError> for EngineError {
             E::VaultTooLarge(too_large) => Self::VaultTooLarge {
                 detail: too_large.to_string(),
             },
+            E::MirrorChangedMeanwhile => Self::MirrorChangedMeanwhile,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

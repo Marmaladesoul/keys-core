@@ -451,6 +451,14 @@ pub enum EngineError {
     /// group is already inside the bin. Nothing was written.
     #[error("the delete would be permanent, not a move to the Recycle Bin")]
     WouldDeletePermanently,
+    /// A read-then-write operation found the mirror had changed under it: its
+    /// `mutation_seq` moved between the projection (or history read) the
+    /// operation was planned on and the write lock it then took, so another
+    /// connection committed a mutation meanwhile. Acting on the stale plan
+    /// could overwrite that change or act on a row that has since shifted, so
+    /// nothing was written. Re-read the current state and retry.
+    #[error("the vault changed while this operation was being prepared; re-read and retry")]
+    MirrorChangedMeanwhile,
 }
 
 /// True when a `keepass-core` unlock failed because the composite key

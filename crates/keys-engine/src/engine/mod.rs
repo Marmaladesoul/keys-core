@@ -537,7 +537,12 @@ impl Engine {
         // opt back to DEFERRED individually (see `mutations::entry_revision`)
         // so a plain read never takes the write lock. Set before
         // `apply_pending` so two processes opening the same fresh mirror
-        // serialise their migrations through the write lock too.
+        // serialise their *migrations* through the write lock, and the
+        // applier re-reads the schema version under it rather than applying a
+        // migration twice. (The later `ensure_fingerprint_key` read-then-
+        // insert is not yet serialised the same way: two fresh opens can race
+        // it, one failing its open with a constraint error that works on
+        // retry — tracked as a follow-up, nothing is overwritten.)
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
         conn.busy_timeout(Duration::from_millis(MIRROR_BUSY_TIMEOUT_MS))?;
 

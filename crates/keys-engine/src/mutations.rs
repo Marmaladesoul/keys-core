@@ -939,6 +939,13 @@ pub(crate) fn update_entry(
     now: i64,
 ) -> Result<bool, EngineError> {
     let uuid_str = uuid.to_string();
+    // Fetch the session key BEFORE BEGIN. Every write transaction now takes
+    // the single write lock up front (IMMEDIATE), so a key provider that
+    // stalls or prompts — on the Mac a Secure Enclave call behind a
+    // process-wide lock — must not run while the lock is held, or it blocks
+    // the other process for as long as it stalls. (A missing key is now
+    // reported ahead of a missing entry, which is harmless.)
+    let session = session_key(protector)?;
     let tx = conn.transaction()?;
     if !entry_exists(&tx, &uuid_str)? {
         return Err(EngineError::NotFound { entity: "entry" });
@@ -947,7 +954,6 @@ pub(crate) fn update_entry(
     // Capture pre-edit state before any field mutates; archived as ONE
     // snapshot only if the patch changes something — see
     // [`finish_entry_edit`].
-    let session = session_key(protector)?;
     let start = begin_entry_edit(&tx, &uuid_str, &session)?;
 
     if let Some(title) = update.title {
@@ -2374,11 +2380,22 @@ pub(crate) fn set_tags(
 pub(crate) fn delete_history_versions(
     conn: &mut Connection,
     uuid: Uuid,
+    projected_at_seq: i64,
     indices: &[u32],
     tombstones: &[CustomDataItem],
 ) -> Result<(), EngineError> {
     let uuid_str = uuid.to_string();
     let tx = conn.transaction()?;
+    // `indices` were picked from the history list the caller read before the
+    // write lock. If another connection pruned or folded in versions since,
+    // those indices now point at different rows — and a permanent delete must
+    // not fall on the wrong version. Re-check the mirror under the lock as the
+    // first thing in the transaction; on a move, refuse so the caller re-reads
+    // and re-picks. (Deleting the wrong version is irreversible, so this
+    // refuses rather than retry on a shifted index.)
+    if crate::save::mirror_moved_since(&tx, projected_at_seq)? {
+        return Err(EngineError::MirrorChangedMeanwhile);
+    }
     for item in tombstones {
         tx.execute(
             "INSERT OR REPLACE INTO entry_custom_data \
@@ -2466,6 +2483,7 @@ pub(crate) fn restore_entry_from_history(
     fingerprint_key: &[u8; 32],
     protector: &dyn FieldProtector,
     uuid: Uuid,
+    projected_at_seq: i64,
     history_index: u32,
     history_max_items: i32,
     now: i64,
@@ -2473,6 +2491,16 @@ pub(crate) fn restore_entry_from_history(
     let uuid_str = uuid.to_string();
     let session = session_key(protector)?;
     let tx = conn.transaction()?;
+    // `history_index` was resolved from the history list the caller read
+    // before the write lock. If another connection pruned or folded in
+    // versions since, the index now names a different snapshot; restoring the
+    // wrong one surprises the user (though it's recoverable — the pre-restore
+    // state is archived). Re-check the mirror under the lock as the first
+    // thing in the transaction and refuse on a move, so the caller re-reads
+    // and re-picks.
+    if crate::save::mirror_moved_since(&tx, projected_at_seq)? {
+        return Err(EngineError::MirrorChangedMeanwhile);
+    }
 
     if !entry_exists(&tx, &uuid_str)? {
         return Err(EngineError::NotFound { entity: "entry" });

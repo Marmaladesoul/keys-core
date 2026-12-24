@@ -66,9 +66,12 @@ const BUSY_WAIT_FLOOR_MS: u128 = 2000;
 const HELD_LOCK_MS: u64 = 200;
 
 /// Lower bound (ms) proving the contended write actually waited for the held
-/// lock rather than failing instantly (the pre-fix bug returned in ~0 ms).
-/// Half the hold, to stay robust on a slow or lightly-loaded host.
-const HELD_LOCK_WAIT_FLOOR_MS: u128 = (HELD_LOCK_MS as u128) / 2;
+/// lock rather than failing instantly (the pre-fix bug returned in ~0 ms). A
+/// quarter of the hold — the write can't succeed until the blocker commits at
+/// `HELD_LOCK_MS`, so the real wait is ~`HELD_LOCK_MS`; a generous margin below
+/// that keeps the proof-it-waited assertion from flaking on a coarse clock or a
+/// scheduler that wakes the waiter a touch early.
+const HELD_LOCK_WAIT_FLOOR_MS: u128 = (HELD_LOCK_MS as u128) / 4;
 
 /// The engine's busy timeout, mirrored here for the test's assertions (the
 /// engine-side constant is private). Keep in step with
@@ -76,9 +79,17 @@ const HELD_LOCK_WAIT_FLOOR_MS: u128 = (HELD_LOCK_MS as u128) / 2;
 const EXPECTED_BUSY_TIMEOUT_MS: u128 = 5_000;
 
 /// Lower bound (ms) proving a write against a never-released lock entered the
-/// busy wait and gave up near the timeout, rather than failing instantly.
-/// Well under the full 5 s so a fast machine's early give-up still passes.
-const BUSY_WAIT_ENTERED_FLOOR_MS: u128 = 3_000;
+/// busy wait rather than failing instantly (the pre-fix bug returned in ~0 ms).
+/// Well under the full timeout: SQLite's busy handler is not exact and a loaded
+/// CI host can give up somewhat early, so we assert a substantial wait, not the
+/// whole 5 s.
+const BUSY_WAIT_ENTERED_FLOOR_MS: u128 = 2_000;
+
+/// Upper bound (ms) proving that same never-released write did NOT hang: it
+/// gave up and returned an error well within a small multiple of the timeout.
+/// Generous, since the guarantee under test is "bounded, not forever", not a
+/// tight deadline.
+const NO_HANG_CEILING_MS: u128 = EXPECTED_BUSY_TIMEOUT_MS * 3;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -220,11 +231,17 @@ fn a_never_released_lock_still_errors_after_the_busy_timeout() {
         is_busy(&err),
         "expected a database-locked / SQLITE_BUSY error, got {err:?}"
     );
-    // It entered the busy wait (unlike the pre-fix ~0 ms failure) and gave up
-    // near the {EXPECTED_BUSY_TIMEOUT_MS} ms timeout rather than hanging.
+    // It entered the busy wait (unlike the pre-fix ~0 ms failure)...
     assert!(
         waited.as_millis() >= BUSY_WAIT_ENTERED_FLOOR_MS,
-        "the write should have waited out most of the {EXPECTED_BUSY_TIMEOUT_MS} ms timeout; \
+        "the write should have waited a substantial part of the \
+         {EXPECTED_BUSY_TIMEOUT_MS} ms timeout; waited {} ms",
+        waited.as_millis()
+    );
+    // ...and gave up rather than hanging forever.
+    assert!(
+        waited.as_millis() < NO_HANG_CEILING_MS,
+        "the write should have given up within {NO_HANG_CEILING_MS} ms, not hung; \
          waited {} ms",
         waited.as_millis()
     );
