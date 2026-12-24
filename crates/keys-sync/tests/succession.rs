@@ -1860,3 +1860,473 @@ async fn a_follower_of_a_recovery_signed_replacement_isnt_held_by_a_device_enrol
     })
     .await;
 }
+
+/// More than all the slots a read fetches in, twice over.
+const MANY_UNSERVED: usize = 17;
+
+/// Three devices, 0 the user's, 1 kept, 2 lost, whose author sorts before
+/// both others', so its entries are listed first.
+async fn lost_sorts_first(net: &FakeNet) -> Fleet {
+    loop {
+        let fleet = Fleet::of(net, 3).await;
+        let [me, kept, lost] = [0, 1, 2].map(|i| fleet.devices[i].author);
+        if lost < me && lost < kept {
+            return fleet;
+        }
+        for peer in &fleet.peers {
+            peer.service.shutdown().await;
+        }
+    }
+}
+
+/// Writes `count` entries by `author` that nobody serves.
+fn write_many_unserved(net: &FakeNet, fleet: &Fleet, author: keys_sync::AuthorId, count: usize) {
+    net.stall_fetches_by(author);
+    for i in 0..count {
+        let (key, value) = (format!("key {i}"), format!("{author:?} {i}"));
+        net.write(fleet.doc, author, key.as_bytes(), value.into_bytes());
+    }
+}
+
+/// Stops device `index` and starts it again on what it stored.
+async fn relaunch(fleet: &mut Fleet, index: usize) {
+    fleet.peers[index].service.shutdown().await;
+    let again = fleet.peers[index].relaunch();
+    again
+        .service
+        .set_desired(Vec::new())
+        .await
+        .expect("desired");
+    again
+        .service
+        .set_account(Some(config(&fleet.account, &fleet.key, fleet.doc)))
+        .await
+        .expect("account");
+    fleet.peers[index] = again;
+}
+
+async fn follows(peer: &Peer, moved: &FleetMove) {
+    until("the kept device to follow", || {
+        waiting_move(peer).is_some_and(|m| same_move(&m, moved))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_runs_and_is_followed_past_many_unserved_entries() {
+    for relaunched in [false, true] {
+        let net = FakeNet::default();
+        let mut fleet = lost_sorts_first(&net).await;
+        write_many_unserved(&net, &fleet, fleet.devices[2].author, MANY_UNSERVED);
+        read_incomplete(&fleet.peers[0]).await;
+        read_incomplete(&fleet.peers[1]).await;
+        if relaunched {
+            relaunch(&mut fleet, 0).await;
+            relaunch(&mut fleet, 1).await;
+        }
+        let new_account = replaced(&fleet);
+        let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
+        follows(&fleet.peers[1], &moved).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_runs_and_is_followed_past_many_writers_unserved_entries() {
+    const EXTRA_DEVICES: usize = 12;
+    const EACH: usize = 3;
+    let net = FakeNet::default();
+    let mut fleet = lost_sorts_first(&net).await;
+    let first_kept = fleet.devices[0].author.min(fleet.devices[1].author);
+    let mut extras = Vec::new();
+    while extras.len() < EXTRA_DEVICES {
+        let extra = fleet.account.device();
+        if extra.author < first_kept {
+            extras.push(extra);
+        }
+    }
+    // Each enrolled with the account's old keys, so each is a known writer.
+    for extra in &extras {
+        fleet.peers[2]
+            .service
+            .write_fleet(FleetRecord::Enrolment(extra.enrolment.clone()))
+            .await
+            .expect("enrolment");
+    }
+    for index in [0, 1] {
+        until("the extra devices to be read", || {
+            let read = fleet.peers[index].service.account_status().read;
+            read.is_some_and(|r| r.view.devices.len() == fleet.devices.len() + EXTRA_DEVICES)
+        })
+        .await;
+    }
+    for extra in &extras {
+        write_many_unserved(&net, &fleet, extra.author, EACH);
+    }
+    write_many_unserved(&net, &fleet, fleet.devices[2].author, MANY_UNSERVED);
+    relaunch(&mut fleet, 0).await;
+    relaunch(&mut fleet, 1).await;
+    // The kept device has something new to say, which this one has yet to
+    // fetch.
+    fleet.peers[1]
+        .service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    let new_account = replaced(&fleet);
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
+    follows(&fleet.peers[1], &moved).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_kept_device_is_waited_for_and_gets_through() {
+    const ENTRIES: usize = 6;
+    let net = FakeNet::default();
+    let fleet = lost_sorts_first(&net).await;
+    let kept = fleet.devices[1].author;
+    // Each entry takes longer than a read goes on with nothing arriving,
+    // and than a first try at one runs.
+    net.slow_fetches_by(kept, tunables().fleet_fetch_patience * 3);
+    for i in 0..ENTRIES {
+        let key = format!("key {i}");
+        net.write(fleet.doc, kept, key.as_bytes(), key.clone().into_bytes());
+    }
+    write_many_unserved(&net, &fleet, fleet.devices[2].author, MANY_UNSERVED);
+    read_incomplete(&fleet.peers[0]).await;
+    // Meanwhile nothing is made of what is missing.
+    let made = net.docs_made();
+    let new_account = replaced(&fleet);
+    assert!(matches!(
+        fleet.lost_or_stolen(0, &[1], &new_account, true).await,
+        Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+    ));
+    assert_eq!(net.docs_made(), made);
+    let read = fleet.peers[0].service.account_status().read.expect("read");
+    assert_eq!(read.view.devices.len(), fleet.devices.len());
+    let moved = lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await;
+    follows(&fleet.peers[1], &moved).await;
+}
+
+/// A record replaced while it was being fetched isn't read, whether it
+/// arrives within the read that began the fetch or in a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_replaced_while_it_is_fetched_counts_as_missed() {
+    let patience = tunables().fleet_fetch_patience;
+    for each in [patience / 2, patience * 5] {
+        let net = FakeNet::default();
+        let fleet = Fleet::of(&net, 2).await;
+        let (reader, writer) = (&fleet.peers[0], &fleet.peers[1]);
+        until("the reader to have read everything", || {
+            let status = reader.service.account_status();
+            status.last_read_ms.is_some() && status.problems.is_empty()
+        })
+        .await;
+        let author = fleet.devices[1].author;
+        net.slow_fetches_by(author, each);
+        let before = net.written_by(fleet.doc, author);
+        let write = async |platform| {
+            let record = FleetRecord::DeviceInfo(info(platform));
+            writer.service.write_fleet(record).await.expect("info");
+        };
+        write("linux").await;
+        let after = net.written_by(fleet.doc, author);
+        let older = after.into_iter().find(|entry| !before.contains(entry));
+        let older = older.expect("written");
+        until("its fetch to begin", || {
+            !net.fetches_of(older.hash).is_empty()
+        })
+        .await;
+        // Replaced, though the reads to come still list it.
+        *lock(&reader.faults().listed_before_replaced) = vec![older];
+        write("windows").await;
+        read_incomplete(reader).await;
+        let arrived = tokio::time::Instant::now() + each + SETTLE;
+        while tokio::time::Instant::now() < arrived {
+            assert_ne!(
+                platform_of(&fleet, reader, 1).as_deref(),
+                Some("linux"),
+                "each {each:?}"
+            );
+            tokio::time::sleep(patience / 20).await;
+        }
+        lock(&reader.faults().listed_before_replaced).clear();
+        until("the newer record to be read", || {
+            platform_of(&fleet, reader, 1).as_deref() == Some("windows")
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relaunched_device_reads_what_it_holds_with_nobody_to_serve_it() {
+    let net = FakeNet::default();
+    let mut fleet = Fleet::of(&net, 3).await;
+    for device in &fleet.devices[1..] {
+        net.stall_fetches_by(device.author);
+    }
+    relaunch(&mut fleet, 0).await;
+    until("a read that missed nothing", || {
+        let status = fleet.peers[0].service.account_status();
+        status.last_read_ms.is_some() && status.problems.is_empty()
+    })
+    .await;
+    let moved = fleet.remove_once_read(0, 2).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_device_is_read_past_failing_and_unknown_writers() {
+    const UNKNOWN_WRITERS: u8 = 6;
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    for index in [1, 2] {
+        write_many_unserved(&net, &fleet, fleet.devices[index].author, MANY_UNSERVED);
+    }
+    for i in 0..UNKNOWN_WRITERS {
+        write_many_unserved(&net, &fleet, keys_sync::AuthorId([i; 32]), MANY_UNSERVED);
+    }
+    read_incomplete(&fleet.peers[0]).await;
+    let new = join_unread(&net, &fleet).await;
+    net.unstall_fetches_by(new.author);
+    until("the new device to be read", || {
+        let read = fleet.peers[0].service.account_status().read;
+        read.is_some_and(|r| {
+            let mut devices = r.view.devices.iter();
+            devices.any(|d| d.enrolment.device_id() == new.fleet_id())
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_ends_once_nothing_arrives_and_says_what_it_missed() {
+    // Trying them all takes far longer than the wait below allows.
+    const UNSERVED: usize = 1600;
+    let net = FakeNet::default();
+    let patient = Tunables {
+        fleet_read_deadline: Duration::from_secs(600),
+        ..tunables()
+    };
+    let fleet = Fleet::of_tuned(&net, 2, &patient).await;
+    write_many_unserved(&net, &fleet, fleet.devices[1].author, UNSERVED);
+    read_incomplete(&fleet.peers[0]).await;
+    let read = fleet.peers[0].service.account_status().read.expect("read");
+    assert_eq!(read.view.devices.len(), fleet.devices.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_remover_is_followed() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    // Everything the new document holds is by the device that ran the
+    // move, each entry slower than a read goes on with nothing arriving.
+    net.slow_fetches_by(fleet.devices[0].author, tunables().fleet_fetch_patience * 2);
+    let moved = fleet.remove_once_read(0, 2).await;
+    follows(&fleet.peers[1], &moved).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writers_that_keep_coming_dont_keep_out_a_kept_device() {
+    let net = FakeNet::default();
+    let fleet = lost_sorts_first(&net).await;
+    let first_kept = fleet.devices[0].author.min(fleet.devices[1].author);
+    let kept = fleet.devices[1].author;
+    let coming = async {
+        // More, in the time a fetch takes to be late, than are tried at once.
+        let mut ticks = tokio::time::interval(tunables().fleet_fetch_patience / 10);
+        loop {
+            ticks.tick().await;
+            let extra = fleet.account.device();
+            if extra.author < first_kept {
+                let enrolment = FleetRecord::Enrolment(extra.enrolment.clone());
+                let written = fleet.peers[2].service.write_fleet(enrolment).await;
+                written.expect("enrolment");
+                write_many_unserved(&net, &fleet, extra.author, 2);
+            }
+        }
+    };
+    let shut_out = async {
+        read_incomplete(&fleet.peers[0]).await;
+        // Late by many times over, but within a fetch's time.
+        net.slow_fetches_by(kept, tunables().fleet_fetch_patience * 10);
+        fleet.peers[1]
+            .service
+            .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+            .await
+            .expect("info");
+        until("the kept device's word to be read", || {
+            let read = fleet.peers[0].service.account_status().read;
+            read.is_some_and(|r| {
+                let mut devices = r.view.devices.iter();
+                devices.any(|d| {
+                    d.enrolment.device_id() == fleet.devices[1].fleet_id()
+                        && d.info.as_ref().is_some_and(|i| i.platform == "linux")
+                })
+            })
+        })
+        .await;
+        let new_account = replaced(&fleet);
+        lost_or_stolen_once_read(&fleet, 0, &[1], &new_account).await
+    };
+    let moved = tokio::select! {
+        moved = shut_out => moved,
+        () = coming => unreachable!("it never ends"),
+    };
+    assert_eq!(moved.epoch, 1);
+}
+
+/// The lost device enrols as many more as there are places to fetch in, and
+/// each keeps adding entries, all of them served, none of them late.
+/// A freshly launched device still reads a kept one's word, and Lost or
+/// Stolen runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writers_whose_entries_keep_arriving_dont_keep_out_a_kept_device() {
+    const BUSY: usize = 8;
+    // More than are fetched before a read's deadline.
+    const EACH: usize = 40;
+    let net = FakeNet::default();
+    // So that no fetch is late but one that should be.
+    let patient = Tunables {
+        fleet_fetch_patience: Duration::from_millis(500),
+        ..tunables()
+    };
+    let mut fleet = Fleet::of_tuned(&net, 3, &patient).await;
+    let mut busy = Vec::new();
+    for _ in 0..BUSY {
+        let extra = fleet.account.device();
+        let enrolment = FleetRecord::Enrolment(extra.enrolment.clone());
+        let written = fleet.peers[2].service.write_fleet(enrolment).await;
+        written.expect("enrolment");
+        busy.push(extra.author);
+    }
+    until("the busy writers to be read", || {
+        let read = fleet.peers[0].service.account_status().read;
+        read.is_some_and(|r| r.view.devices.len() == fleet.devices.len() + BUSY)
+    })
+    .await;
+    let doc = fleet.doc;
+    let add = |round: usize| {
+        for &author in &busy {
+            for i in 0..EACH {
+                let (key, value) = (
+                    format!("busy {round} {i}"),
+                    format!("{author:?} {i} {round}"),
+                );
+                net.write(doc, author, key.as_bytes(), value.into_bytes());
+            }
+        }
+    };
+    for &author in &busy {
+        net.slow_fetches_by(author, patient.fleet_fetch_patience / 5);
+    }
+    add(0);
+    relaunch(&mut fleet, 0).await;
+    let adding = async {
+        let mut ticks = tokio::time::interval(tunables().fleet_read_deadline);
+        let mut round = 0;
+        loop {
+            ticks.tick().await;
+            round += 1;
+            add(round);
+        }
+    };
+    let shut_out = async {
+        // The busy writers have their places before the kept device's word.
+        tokio::time::sleep(patient.fleet_fetch_patience * 2).await;
+        fleet.peers[1]
+            .service
+            .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+            .await
+            .expect("info");
+        until("the kept device's word to be read", || {
+            platform_of(&fleet, &fleet.peers[0], 1).as_deref() == Some("linux")
+        })
+        .await;
+        lost_or_stolen_once_read(&fleet, 0, &[1], &replaced(&fleet)).await
+    };
+    let moved = tokio::select! {
+        moved = shut_out => moved,
+        () = adding => unreachable!("it never ends"),
+    };
+    assert_eq!(moved.epoch, 1);
+}
+
+/// The lost device, 2, keeps replacing entries faster than either other
+/// device, freshly launched, reads them: whatever they list of its has been
+/// replaced by the time they ask for it. It also goes on writing, waking
+/// them, while `work` runs.
+async fn while_replacing<T>(
+    net: &FakeNet,
+    fleet: &mut Fleet,
+    work: impl AsyncFnOnce(&Fleet) -> T,
+) -> T {
+    let (doc, lost) = (fleet.doc, fleet.devices[2].author);
+    let replace_all = |round: u64| {
+        for i in 0..MANY_UNSERVED {
+            let (key, value) = (format!("replaced {i}"), format!("{i} {round}"));
+            net.write(doc, lost, key.as_bytes(), value.into_bytes());
+        }
+    };
+    replace_all(0);
+    for index in [0, 1] {
+        *lock(&fleet.peers[index].faults().listed_before_replaced) = net.written_by(doc, lost);
+        relaunch(fleet, index).await;
+    }
+    replace_all(1);
+    let replacing = async {
+        let mut ticks = tokio::time::interval(tunables().fleet_read_interval);
+        let mut round = 1;
+        loop {
+            ticks.tick().await;
+            round += 1;
+            replace_all(round);
+        }
+    };
+    tokio::select! {
+        done = work(fleet) => done,
+        () = replacing => unreachable!("it never ends"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_runs_and_is_followed_past_entries_that_keep_being_replaced() {
+    for unserved_too in [false, true] {
+        let net = FakeNet::default();
+        let mut fleet = lost_sorts_first(&net).await;
+        if unserved_too {
+            write_many_unserved(&net, &fleet, fleet.devices[2].author, MANY_UNSERVED);
+        }
+        let new_account = replaced(&fleet);
+        while_replacing(&net, &mut fleet, async |fleet| {
+            let moved = lost_or_stolen_once_read(fleet, 0, &[1], &new_account).await;
+            follows(&fleet.peers[1], &moved).await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_runs_past_the_removed_devices_entries_that_keep_being_replaced() {
+    let net = FakeNet::default();
+    let mut fleet = lost_sorts_first(&net).await;
+    let remove = async |fleet: &Fleet| fleet.remove_once_read(0, 2).await;
+    let moved = while_replacing(&net, &mut fleet, remove).await;
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_devices_word_is_read_past_entries_that_keep_being_replaced() {
+    let net = FakeNet::default();
+    let mut fleet = lost_sorts_first(&net).await;
+    while_replacing(&net, &mut fleet, async |fleet| {
+        fleet.peers[1]
+            .service
+            .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+            .await
+            .expect("info");
+        until("the kept device's word to be read", || {
+            platform_of(fleet, &fleet.peers[0], 1).as_deref() == Some("linux")
+        })
+        .await;
+    })
+    .await;
+}

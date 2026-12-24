@@ -2605,6 +2605,7 @@ dependencies = [
  "keys-account",
  "keys-ffi",
  "keys-pairing",
+ "keys-sync",
  "libc",
  "tokio",
  "uuid",

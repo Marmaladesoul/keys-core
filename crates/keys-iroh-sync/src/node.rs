@@ -1304,6 +1304,25 @@ impl IrohNode {
         ))
     }
 
+    /// The content `hash` if this node's store has all of it, within
+    /// `max_size_bytes`. Asks no peer.
+    pub(crate) async fn held_blob(
+        &self,
+        hash: iroh_blobs::Hash,
+        max_size_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        use iroh_blobs::api::blobs::BlobStatus;
+
+        let status = self.blobs_store.status(hash).await;
+        match status.context("blob status").map_err(SyncError::from)? {
+            BlobStatus::Complete { size } if size <= max_size_bytes => {}
+            _ => return Ok(None),
+        }
+        let bytes = self.blobs_store.get_bytes(hash).await;
+        let bytes = bytes.context("read held blob").map_err(SyncError::from)?;
+        Ok(Some(bytes.to_vec()))
+    }
+
     /// The fetch behind [`Self::fetch_blob_with_deadline`] and
     /// [`Self::fetch_checked_blob`]; `reach` says which entries may name the
     /// hash for a request to go to the doc's peers, and what caps it.

@@ -60,9 +60,15 @@ pub const NODE_HANDOVER_DEADLINE: Duration = Duration::from_secs(45);
 /// How many activity lines wait for the client before the oldest go.
 pub const ACTIVITY_RING_CAPACITY: usize = 256;
 /// The longest one read of the account's fleet document runs: what isn't
-/// fetched by then waits for the next read, so an entry nobody serves can't
-/// hold back what the read has.
-pub const FLEET_READ_DEADLINE: Duration = Duration::from_secs(120);
+/// fetched by then waits for the next read, so a writer whose entries only
+/// trickle in can't hold back what the read has.
+pub const FLEET_READ_DEADLINE: Duration = Duration::from_secs(30);
+/// How long fetching an entry of the account's documents runs before it
+/// makes room for another, still going on, and how long a read of the fleet
+/// document goes on with nothing arriving.
+pub const FLEET_FETCH_PATIENCE: Duration = Duration::from_secs(5);
+/// The longest one read of a friendship's document runs.
+pub const FRIENDSHIP_READ_DEADLINE: Duration = Duration::from_secs(120);
 /// The least time from the start of one read of the fleet document to the
 /// next, however often it changes.
 pub const FLEET_READ_INTERVAL: Duration = Duration::from_secs(5);
@@ -135,6 +141,8 @@ pub struct Tunables {
     pub node_handover_deadline: Duration,
     pub activity_ring_capacity: usize,
     pub fleet_read_deadline: Duration,
+    pub fleet_fetch_patience: Duration,
+    pub friendship_read_deadline: Duration,
     pub fleet_read_interval: Duration,
     pub fleet_follow_deadline: Duration,
     pub previous_doc_serve_window: Duration,
@@ -164,6 +172,8 @@ impl Default for Tunables {
             node_handover_deadline: NODE_HANDOVER_DEADLINE,
             activity_ring_capacity: ACTIVITY_RING_CAPACITY,
             fleet_read_deadline: FLEET_READ_DEADLINE,
+            fleet_fetch_patience: FLEET_FETCH_PATIENCE,
+            friendship_read_deadline: FRIENDSHIP_READ_DEADLINE,
             fleet_read_interval: FLEET_READ_INTERVAL,
             fleet_follow_deadline: FLEET_FOLLOW_DEADLINE,
             previous_doc_serve_window: PREVIOUS_DOC_SERVE_WINDOW,

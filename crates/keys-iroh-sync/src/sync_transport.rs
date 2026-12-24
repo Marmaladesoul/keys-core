@@ -464,6 +464,34 @@ impl Transport for IrohTransport {
         Ok(picking.picked())
     }
 
+    async fn held(
+        &self,
+        doc: DocId,
+        entry: EntryRef,
+        hash: ContentHash,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        self.up()?;
+        #[cfg(feature = "test-hooks")]
+        if self.unfetchable.contains(&entry.author.0) {
+            return Ok(None);
+        }
+        let author = IrohAuthorId::from(&entry.author.0);
+        let named = self
+            .joined(doc)
+            .await?
+            .get_exact(author, &entry.key, false)
+            .await
+            .map_err(|e| self.failed("reading an entry", &e))?;
+        if named.is_none_or(|e| *e.content_hash().as_bytes() != hash.0) {
+            return Ok(None);
+        }
+        self.node
+            .held_blob(iroh_blobs::Hash::from_bytes(hash.0), max_bytes)
+            .await
+            .map_err(|e| self.failed("reading held content", &e))
+    }
+
     async fn fetch(
         &self,
         doc: DocId,
@@ -828,7 +856,7 @@ mod tests {
             key: COPY.to_vec(),
         };
         assert_eq!(
-            b.transport.fetch(doc, by_b, hash, 1024).await,
+            b.transport.fetch(doc, by_b.clone(), hash, 1024).await,
             Err(TransportError::ContentUnavailable)
         );
         assert_eq!(
@@ -837,10 +865,25 @@ mod tests {
                 .await,
             Err(TransportError::ContentTooLarge)
         );
+        // Held once it has been, within the same cap, and not before.
+        let size = copy.len() as u64;
+        let held = async |most| b.transport.held(doc, by_a.clone(), hash, most).await;
+        assert_eq!(held(size).await, Ok(None));
         assert_eq!(
-            b.transport.fetch(doc, by_a, hash, copy.len() as u64).await,
-            Ok(copy)
+            b.transport.fetch(doc, by_a.clone(), hash, size).await,
+            Ok(copy.clone())
         );
+        assert_eq!(held(size).await, Ok(Some(copy)));
+        assert_eq!(held(size - 1).await, Ok(None));
+        // Nor through an entry that doesn't name it, though it is held.
+        assert_eq!(b.transport.held(doc, by_b, hash, size).await, Ok(None));
+        let newer = a
+            .transport
+            .set_entry(doc, COPY.to_vec(), b"newer".to_vec())
+            .await
+            .expect("write newer");
+        until_listed(&b.transport, doc, a.transport.author_id(), COPY, newer).await;
+        assert_eq!(held(size).await, Ok(None));
     }
 
     /// A peer says its store holds a blob only once it does: asked before

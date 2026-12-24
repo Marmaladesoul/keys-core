@@ -1511,6 +1511,27 @@ enum Command {
         #[arg(long)]
         without_backup_key: bool,
     },
+    /// Adversarial: write `--count` entries into the fleet document as the
+    /// stopped device kept in `dir`, keeping their content where the device
+    /// never serves it, and print the device's document author.
+    AccountFleetWriteUnserved {
+        dir: PathBuf,
+        #[arg(long)]
+        count: usize,
+    },
+    /// Adversarial: run the stopped device kept in `dir` as one that goes on
+    /// replacing `--count` entries in the fleet document as fast as it can
+    /// write, serving their content, until `--stop-file` appears.
+    AccountFleetKeepReplacing {
+        dir: PathBuf,
+        /// Where loopback nodes leave their addresses for each other.
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        stop_file: PathBuf,
+        #[arg(long)]
+        count: usize,
+    },
     /// Add Device, on the side already in the account: the device kept in
     /// `dir` (made by `account-fleet-create`) finds the new device's
     /// advertisement in `--rendezvous`, pairs with it over the loopback
@@ -1762,17 +1783,19 @@ enum Command {
         remove_device: Option<PathBuf>,
         /// With `--remove-device` or `--lost-or-stolen`: re-key the vault
         /// the account indexes, by its id kept here, under a newly minted
-        /// keyfile, for every remaining device.
-        #[arg(long, requires = "moving")]
+        /// keyfile, for every remaining device but those `--leave-out`
+        /// names.
+        #[arg(long, requires = "moving", group = "rekeying")]
         rekey: bool,
         /// Re-key the vault the account indexes on its own, under a newly
         /// minted keyfile, for every device the fleet lists but those
         /// `--leave-out` names; no device leaves the account.
-        #[arg(long, conflicts_with_all = ["moving", "move_vault_unproven", "exhaust_vault_epoch"])]
+        #[arg(long, group = "rekeying", conflicts_with_all = ["moving", "move_vault_unproven", "exhaust_vault_epoch"])]
         rekey_vault: bool,
-        /// With `--rekey-vault`: a device to leave out, by its directory or
-        /// a file holding its id.
-        #[arg(long, requires = "rekey_vault")]
+        /// With `--rekey` or `--rekey-vault`: a device of the account to
+        /// leave out of the re-key, by its directory or a file holding its
+        /// id.
+        #[arg(long, requires = "rekeying")]
         leave_out: Vec<PathBuf>,
         /// Act as a client killed after a re-key changed its copy to the new
         /// keyfile and before it joined the new document: end the run there.
@@ -1782,6 +1805,11 @@ enum Command {
         /// by its id kept here.
         #[arg(long, requires = "remove_device", conflicts_with = "rekey")]
         write_off: bool,
+        /// With `--remove-device` or `--lost-or-stolen`: write off the vault
+        /// whose id in the account this file holds, which this device need
+        /// not have.
+        #[arg(long, requires = "moving")]
+        write_off_vault: Option<PathBuf>,
         /// Run Lost or Stolen: keep the devices `--keep` names (and this
         /// one), remove every other and replace the account's keys, once
         /// the fleet lists them.
@@ -2048,6 +2076,17 @@ async fn main() -> Result<()> {
         } => {
             return account_pair::fleet_create(dir, name, *without_backup_key).await;
         }
+        Command::AccountFleetWriteUnserved { dir, count } => {
+            return account_pair::fleet_write_unserved(dir, *count).await;
+        }
+        Command::AccountFleetKeepReplacing {
+            dir,
+            peers,
+            stop_file,
+            count,
+        } => {
+            return account_pair::fleet_keep_replacing(dir, peers, stop_file, *count).await;
+        }
         Command::AccountPairTrusted {
             dir,
             rendezvous,
@@ -2189,6 +2228,7 @@ async fn main() -> Result<()> {
             leave_out,
             unjoined,
             write_off,
+            write_off_vault,
             lost_or_stolen,
             keep,
             recovery_code,
@@ -2248,12 +2288,16 @@ async fn main() -> Result<()> {
                 remove_device: remove_device.map(|device| sync_serve::RemoveDevice {
                     device,
                     rekey,
+                    leave_out: leave_out.clone(),
                     write_off,
+                    write_off_vault: write_off_vault.clone(),
                 }),
                 lost_or_stolen: lost_or_stolen.then_some(sync_succession::LostOrStolenArgs {
                     keep,
                     recovery_code,
                     rekey,
+                    leave_out: leave_out.clone(),
+                    write_off_vault,
                 }),
                 rekey_vault: rekey_vault.then_some(sync_succession::RekeyVaultArgs { leave_out }),
                 unjoined,
@@ -2999,6 +3043,8 @@ async fn main() -> Result<()> {
         | Command::AccountPeople { .. }
         | Command::AccountFriends { .. }
         | Command::AccountFleetCreate { .. }
+        | Command::AccountFleetWriteUnserved { .. }
+        | Command::AccountFleetKeepReplacing { .. }
         | Command::AccountPairTrusted { .. }
         | Command::AccountPairNew { .. }
         | Command::AccountFleetRead { .. }
