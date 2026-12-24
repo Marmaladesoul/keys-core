@@ -341,15 +341,9 @@ fn lasted(first: Instant, latest: Instant, after: Duration) -> bool {
     latest.saturating_duration_since(first) >= after
 }
 
-/// Fetched entry values by content hash, carried from one read to the next
-/// so an unchanged entry isn't fetched again.
-pub(crate) type FetchedCache = BTreeMap<ContentHash, Vec<u8>>;
-
 /// How a read went.
 pub(crate) struct ReadOutcome {
     pub(crate) read: FleetRead,
-    /// Values of the entries fetched this time, for the next read.
-    pub(crate) fetched: FetchedCache,
     /// What couldn't be fetched now.
     pub(crate) missed: Missed,
     /// The fetches to carry into the next read.
@@ -447,13 +441,15 @@ impl From<TransportError> for ReadFailure {
     }
 }
 
-/// What a read is given: the account, what the last read kept, the writers
-/// the account knows, and the values fetched last time.
+/// What a read is given: the account, what the last read kept and the
+/// writers the account knows. No values are carried between reads: one
+/// fetched before is in this node's own store, which a read takes it from.
+/// Should the store have lost it (a sweep can, rarely, take a peer's value
+/// just fetched), it is fetched again, or missed.
 pub(crate) struct ReadInput {
     pub(crate) config: AccountConfig,
     pub(crate) kept: Vec<FleetEntry>,
     pub(crate) known: BTreeSet<AuthorId>,
-    pub(crate) previous: Arc<FetchedCache>,
     /// The fetches earlier reads began.
     pub(crate) fetching: Fetching,
     pub(crate) call_timeout: Duration,
@@ -470,13 +466,11 @@ pub(crate) async fn read<T: Transport>(
         config,
         kept,
         known,
-        previous,
         mut fetching,
         call_timeout,
         patience,
         deadline,
     } = input;
-    let deadline = Instant::now() + deadline;
     if !kept.is_empty() && !kept_still_opens(&config, kept.clone()).await? {
         return Err(ReadFailure::Mismatch);
     }
@@ -487,6 +481,9 @@ pub(crate) async fn read<T: Transport>(
     };
     fetching.unknown = listed.entries.iter().map(|e| e.author).collect();
     fetching.unknown.retain(|author| !known.contains(author));
+    // From here: checking what was kept and listing take what they take, and
+    // mustn't leave no time to read the values.
+    let deadline = Instant::now() + deadline;
     let fetched = fetch(
         &transport,
         config.doc,
@@ -501,7 +498,6 @@ pub(crate) async fn read<T: Transport>(
             quiet: patience,
             deadline,
         },
-        &previous,
         &mut fetching,
     )
     .await?;
@@ -518,7 +514,6 @@ pub(crate) async fn read<T: Transport>(
     let read = read_off_thread(config, kept, entries).await?;
     Ok(ReadOutcome {
         read,
-        fetched: fetched.values,
         missed,
         fetching,
         overflowed: listed.overflowed,
@@ -579,8 +574,6 @@ pub(crate) struct FetchLimits {
 /// The entries fetched, in no order.
 pub(crate) struct Fetched {
     pub(crate) entries: Vec<(Entry, Vec<u8>)>,
-    /// Their values, for the next read.
-    pub(crate) values: FetchedCache,
     pub(crate) missed: Missed,
 }
 
@@ -865,8 +858,10 @@ fn max_bytes(limits: FetchLimits) -> u64 {
     u64::try_from(limits.max_bytes).unwrap_or(u64::MAX)
 }
 
-/// The value of `entry` in `doc`, if this node's own store has it and the
-/// entry still names it.
+/// The value of `entry` in `doc`, if this node's own store has it whole and
+/// the entry still names it. A value that isn't the one the entry names (cut
+/// short, say) is taken as not had, so it is fetched or missed, never read
+/// as a damaged record.
 async fn held<T: Transport>(
     transport: &Arc<T>,
     doc: DocId,
@@ -876,16 +871,20 @@ async fn held<T: Transport>(
     let held = transport.held(doc, entry_ref(entry), entry.hash, max_bytes(limits));
     match tokio::time::timeout_at(limits.deadline, held).await {
         Ok(Err(TransportError::NodeLost)) => Err(node_lost()),
-        Ok(Ok(value)) => Ok(value),
+        Ok(Ok(value)) => Ok(value.filter(|value| ContentHash::of(value) == entry.hash)),
         // Not to be had here now.
         Ok(Err(_)) | Err(_) => Ok(None),
     }
 }
 
-/// Fetches the value of each of `entries` in `doc`, but for those `previous`
-/// or this node's own store has, each tried at most once. One whose entry
-/// was replaced by the time it arrived is missed. It ends once every fetch
-/// has, at the deadline, or once nothing has arrived for
+/// Fetches the value of each of `entries` in `doc`, but for those this
+/// node's own store has, each tried at most once. One the store can't give
+/// (missing, replaced since it was listed, unreadable or not whole) is
+/// fetched like any other, and missed if that fails: never taken as no
+/// entry. A store that counts a value complete but can't read it back may
+/// not fetch it again, and then it is missed until its entry is replaced.
+/// One whose entry was replaced by the time it arrived is missed. It ends
+/// once every fetch has, at the deadline, or once nothing has arrived for
 /// [`FetchLimits::quiet`] and no sound writer is still to be tried. What
 /// `fetching` has under way then goes on, for a later call to take.
 pub(crate) async fn fetch<T: Transport>(
@@ -893,23 +892,16 @@ pub(crate) async fn fetch<T: Transport>(
     doc: DocId,
     entries: impl IntoIterator<Item = Entry>,
     limits: FetchLimits,
-    previous: &FetchedCache,
     fetching: &mut Fetching,
 ) -> Result<Fetched, ReadFailure> {
     fetching.clear_ended()?;
     let mut with_values = Vec::new();
-    let mut values = FetchedCache::new();
     let mut outstanding = Outstanding::default();
     let mut writers = BTreeSet::new();
     let mut waiting = Vec::new();
     for entry in entries {
         writers.insert(entry.author);
-        let value = match previous.get(&entry.hash) {
-            Some(value) => Some(value.clone()),
-            None => held(transport, doc, &entry, limits).await?,
-        };
-        if let Some(value) = value {
-            values.insert(entry.hash, value.clone());
+        if let Some(value) = held(transport, doc, &entry, limits).await? {
             with_values.push((entry, value));
         } else {
             outstanding.add(entry.author);
@@ -951,7 +943,6 @@ pub(crate) async fn fetch<T: Transport>(
                 // Its fetch may have begun long before this read listed it.
                 if let Some(value) = held(transport, doc, &entry, limits).await? {
                     outstanding.done(author);
-                    values.insert(entry.hash, value.clone());
                     with_values.push((entry, value));
                 }
             }
@@ -967,7 +958,6 @@ pub(crate) async fn fetch<T: Transport>(
     }
     Ok(Fetched {
         entries: with_values,
-        values,
         missed: outstanding.missed(),
     })
 }

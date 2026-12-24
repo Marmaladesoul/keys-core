@@ -70,7 +70,8 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 pub const NODE_HANDOVER_DEADLINE: Duration = Duration::from_secs(45);
 /// How many activity lines wait for the client before the oldest go.
 pub const ACTIVITY_RING_CAPACITY: usize = 256;
-/// The longest one read of the account's fleet document runs: what isn't
+/// How long one read of the account's fleet document goes on getting values,
+/// once what was kept is checked and the document listed: what isn't
 /// fetched by then waits for the next read, so a writer whose entries only
 /// trickle in can't hold back what the read has.
 pub const FLEET_READ_DEADLINE: Duration = Duration::from_secs(30);
@@ -78,9 +79,10 @@ pub const FLEET_READ_DEADLINE: Duration = Duration::from_secs(30);
 /// makes room for another, still going on, and how long a read of the fleet
 /// document goes on with nothing arriving.
 pub const FLEET_FETCH_PATIENCE: Duration = Duration::from_secs(5);
-/// The longest one read of a friendship's document runs: long enough to ask
-/// for every entry it looks at, though nobody serves any of them, so that a
-/// writer whose turn it is isn't passed over.
+/// How long one read of a friendship's document runs once its known writers'
+/// entries are listed: long enough to ask for every entry it looks at, though
+/// nobody serves any of them, so that a writer whose turn it is isn't passed
+/// over.
 pub const FRIENDSHIP_READ_DEADLINE: Duration = Duration::from_secs(300);
 /// How many times as long as listing the entries of writers it doesn't know
 /// took, the next read of a friendship's document waits. So however many
