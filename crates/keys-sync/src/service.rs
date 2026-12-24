@@ -182,8 +182,9 @@ pub enum VerbError {
     #[error("no other device is in the account")]
     NoOtherDevice,
     /// No other current device said it holds the release, or the fleet
-    /// document couldn't be read whole after one did, before the deadline,
-    /// so nothing was removed. The release stands; the vault keeps
+    /// document couldn't be read whole after one did, before the deadline;
+    /// or, for [`SyncService::release_switched_off`], that read no longer
+    /// allows it. Nothing was removed. The release stands; the vault keeps
     /// syncing until it is asked again.
     #[error("no other device has the release yet")]
     ReleaseUnseen,
@@ -656,8 +657,12 @@ impl<B: TransportBinder> SyncService<B> {
     /// the intent's writer or not, and not switched off itself, says it holds
     /// `present_head` (the content hash of this device's present copy) by
     /// the account's latest complete fleet read; only such a device is
-    /// asked to hold the release. After [`VerbError::ReleaseUnseen`] (no
-    /// such device answered in time) the released holding stands and
+    /// asked to hold the release. All of that is judged again by the read
+    /// begun after one answered, so of two devices letting the vault go at
+    /// once, each holding what the other vouches for, one keeps it. After
+    /// [`VerbError::ReleaseUnseen`] (no such device answered in time, or by
+    /// that read none vouches for the copy any more or the vault is switched
+    /// on here again) the released holding stands and
     /// [`Self::switched_off`] leaves the vault out until this device takes
     /// its part again; don't ask again on every read meanwhile. Once it returns `Ok`, keep
     /// the vault's copy out of sync but recoverable as a file until the

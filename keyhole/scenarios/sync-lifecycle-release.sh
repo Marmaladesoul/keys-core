@@ -39,6 +39,9 @@ KEYFILE="$WORK/vault.keyfile"
 "$KEYHOLE" create "$VA" $(keyfile) >/dev/null
 "$KEYHOLE" create-entry "$VA" "Made before sync" $(keyfile) >/dev/null
 cp "$VA" "$VB"
+# B's copy has an entry of its own, so B publishes a copy for its holding to
+# name: a device that names none isn't counted as having one.
+"$KEYHOLE" create-entry "$VB" "Made on B" $(keyfile) >/dev/null
 
 # ── one run each: account, Add Device, the vault, and its epoch ─────────────
 serve a "$A" "$VA" --new-account Device-A --add-device "$ROOM" --create "$WORK/ticket" \
@@ -51,10 +54,20 @@ await b "^serve: took part$"
 await a "^fleet: indexed epoch=1 ready=2 released=0$"
 await b "^fleet: indexed epoch=1 ready=2 released=0$"
 await a "^activity: Published( |$)"
-await b "^activity: MergedNoChange( |$)"
+await a "$SETTLED"
+await b "$SETTLED"
 stop a
 stop b
 echo "ok: account made, vault synced and indexed"
+
+# ── each says in the account which copy it has ──────────────────────────────
+serve a "$A" "$VA"
+serve b "$B" "$VB"
+await a "^fleet: copy elsewhere=true$"
+await b "^fleet: copy elsewhere=true$"
+stop a
+stop b
+echo "ok: each device reads that the other has a copy"
 
 # ── nobody to hear the release: nothing is removed ──────────────────────────
 serve a "$A" "$VA" --release

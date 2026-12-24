@@ -84,8 +84,10 @@
 //! `--release` lets the vault go once it runs and the fleet indexes it (with
 //! `--index-vault`, as soon as this run has indexed it, whether or not the
 //! fleet has been read since): it asks the service to release and remove it, which returns only once
-//! another device says it holds the release, and then deletes the copy (the
-//! vault file, its mirror and `sync.doc`) and ends the run.
+//! another device says it holds the release and the fleet has been read
+//! since, and then deletes the copy (the vault file, its mirror and
+//! `sync.doc`), unless that read leaves no other device with one, and ends
+//! the run.
 //!
 //! Every run that has taken its part acts on a switch-off another device
 //! wrote for it, as a client does with no one asked: once the core's
@@ -130,12 +132,12 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use keys_account::{AccountIdentity, OtherAccounts, Roster};
 use keys_ffi::{
-    DeviceSyncKeys, DeviceVaultKey, FleetMemberState, FleetRecordInput, PairingAccountKeys,
-    SyncActivity, SyncCopiesSkipped, SyncDirs, SyncFirstCopyRefused, SyncIdentityError,
-    SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus, SyncNodeStatus, SyncPhase,
-    SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
-    SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
-    SyncVerbError, VaultSyncStatus, copy_head, open_device_enrolment,
+    DeviceSyncKeys, DeviceVaultKey, FleetLastCopy, FleetMemberState, FleetRecordInput,
+    PairingAccountKeys, SyncActivity, SyncCopiesSkipped, SyncDirs, SyncFirstCopyRefused,
+    SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus, SyncNodeStatus,
+    SyncPhase, SyncPublishStatus, SyncService, SyncStatusObserver, SyncVaultFileError,
+    SyncVaultFileSnapshot, SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys,
+    SyncVaultWanted, SyncVerbError, VaultSyncStatus, copy_head, open_device_enrolment,
 };
 
 use crate::Session;
@@ -761,6 +763,7 @@ struct Reported {
     epoch: Option<u64>,
     fleet: Option<FleetVault>,
     switches: Option<String>,
+    copy_elsewhere: Option<bool>,
     /// This device's id, once its keys are there to read it from.
     me: Option<Vec<u8>>,
     /// The successor epoch of a removal the read shows of this device.
@@ -818,6 +821,18 @@ impl Reported {
             );
             self.switches = switches;
         }
+        // A device yet to take its first copy has none to compare.
+        let elsewhere = if serve.vault.exists() {
+            copy_elsewhere(serve, service)?
+        } else {
+            None
+        };
+        if elsewhere != self.copy_elsewhere {
+            if let Some(elsewhere) = elsewhere {
+                println!("fleet: copy elsewhere={elsewhere}");
+            }
+            self.copy_elsewhere = elsewhere;
+        }
         if self.me.is_none() {
             self.me = device_id_at(&serve.device).ok();
         }
@@ -838,8 +853,9 @@ impl Reported {
 /// Lets the vault go through the core's `release_and_remove`, asking again
 /// while the fleet hasn't been read enough, as a client does, then deletes
 /// the copy: only once the call returns, so only once another device says
-/// it holds the release. Says whether the copy is gone; a refusal is
-/// printed and deletes nothing.
+/// it holds the release, and only if by the read since another device still
+/// has a copy, as it may have let its own go at the same moment. Says
+/// whether the vault was let go; a refusal is printed and deletes nothing.
 async fn release(
     serve: &Serve,
     service: &SyncService,
@@ -861,8 +877,12 @@ async fn release(
                 service.detach_engine(VAULT_ID.to_owned())?;
                 open.finish().await?;
             }
-            let_copy_go(serve, CopyFate::Deleted)?;
-            println!("serve: copy deleted");
+            if copy_elsewhere(serve, service)?.context("the fleet lists no such vault")? {
+                let_copy_go(serve, CopyFate::Deleted)?;
+                println!("serve: copy deleted");
+            } else {
+                println!("serve: copy kept, no other device has one");
+            }
             Ok(true)
         }
         Err(error) => {
@@ -870,6 +890,23 @@ async fn release(
             Ok(false)
         }
     }
+}
+
+/// Whether another device has a copy of the vault by the latest fleet read,
+/// if that lists the vault this device names.
+fn copy_elsewhere(serve: &Serve, service: &SyncService) -> Result<Option<bool>> {
+    let (Some(read), Some(id)) = (service.account_status().read, named(&serve.device)?) else {
+        return Ok(None);
+    };
+    if !read.vaults.iter().any(|vault| vault.vault_id == id) {
+        return Ok(None);
+    }
+    let last_copy = read.copies.last_copy(
+        id,
+        device_keys(&serve.device)?.device_id(),
+        copy_head(fs::read(&serve.vault)?),
+    )?;
+    Ok(Some(!matches!(last_copy, FleetLastCopy::OnlyHere)))
 }
 
 /// Adopts each changed KDF setting the core says to adopt without asking,

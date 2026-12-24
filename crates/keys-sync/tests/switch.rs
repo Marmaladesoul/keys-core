@@ -7,18 +7,21 @@ mod common;
 use common::index::{KEYFILE_KEY, index_alone, indexed, naming, once_read, taken};
 use common::rekey::{MoveProof, NEW_KEYFILE_KEY, rekey_by};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use common::{FakeNet, Pair, SETTLE, config, enrol, pair, tunables, until, vault, wanted};
 use keys_account::fleet::{
-    MemberState, SwitchIntent, SwitchIntentRefused, SwitchRefused, VaultId as FleetVaultId,
+    FleetRecord, Holding, MemberState, SwitchIntent, SwitchIntentRefused, SwitchRefused,
+    VaultId as FleetVaultId,
 };
 use keys_sync::Tunables;
 use keys_sync::host::{KeyError, VaultKey};
 use keys_sync::state_file::{Loaded, Proof, load};
 use keys_sync::{
     ContentHash, CopiesSkipped, CopyOpener, CopyOpens, DocId, FirstCopyRefused, IndexedVault,
-    MergeStatus, PublishStatus, RekeyedVault, SwitchOffRefused, SwitchOn, SwitchOnError,
-    SwitchedOn, SwitchedOnVault, TakePart, TakeUpRefused, VaultId, VaultSyncWanted, VerbError,
+    MergeStatus, NodeId, Phase, PublishStatus, RekeyedVault, Removal, SwitchOffRefused, SwitchOn,
+    SwitchOnError, SwitchedOn, SwitchedOnVault, TakePart, TakeUpRefused, VaultId, VaultSyncWanted,
+    VerbError,
 };
 
 /// a syncs `v` alone, on a document of its own.
@@ -243,6 +246,109 @@ async fn switching_on_and_taking_up_are_refused_where_they_would_mislead() {
             .map(|key| *key),
         Err(TakeUpRefused::AlreadySynced.into())
     );
+}
+
+/// What b does once it has heard that a let the vault go at b's word.
+#[derive(Debug, Clone, Copy)]
+enum Meanwhile {
+    Nothing,
+    LetsItGoToo,
+    SwitchesItOnAgain,
+}
+
+/// A device letting a vault go at another's word judges that word again by
+/// a read begun after its release was heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_off_is_judged_again_once_its_release_is_heard() {
+    const PRESENT: [u8; 32] = [0x51; 32];
+    for meanwhile in [
+        Meanwhile::Nothing,
+        Meanwhile::LetsItGoToo,
+        Meanwhile::SwitchesItOnAgain,
+    ] {
+        let net = FakeNet::default();
+        let p = pair(&net, tunables()).await;
+        let v = vault("v");
+        let doc = syncing_on_a(&p, &v).await;
+        let fleet_vault = index_alone(&p, &v, doc).await;
+        let b_id = p.db.fleet_id();
+        assert_eq!(
+            once_read(|| p.a.service.switch_on(switch_on_for(&p, &v, b_id))).await,
+            Ok(SwitchedOn::Sealed)
+        );
+        let epoch = indexed(&p.a, fleet_vault).expect("indexed").epoch;
+        let b_holds = |released: bool| {
+            FleetRecord::Holding(Holding {
+                vault_id: fleet_vault,
+                epoch,
+                doc_id: doc.0,
+                has_secrets: !released,
+                own_head: (!released).then_some(PRESENT),
+                peer_heads: Vec::new(),
+                released,
+            })
+        };
+        let a_switched = |on| SwitchIntent {
+            vault_id: fleet_vault,
+            device_id: p.da.fleet_id(),
+            on,
+        };
+        // b, up to date, switches the vault off for a.
+        p.b.service.write_fleet(b_holds(false)).await.expect("held");
+        until("b to read itself holding it", || {
+            indexed(&p.b, fleet_vault)
+                .is_some_and(|vault| vault.member_state(&b_id) == Some(MemberState::Ready))
+        })
+        .await;
+        let off = once_read(|| p.b.service.write_switch(a_switched(false))).await;
+        assert_eq!(off, Ok(()));
+        until("a to read b's word", || {
+            indexed(&p.a, fleet_vault)
+                .and_then(|vault| vault.switched_off_copies(&[], &p.da.fleet_id(), &PRESENT))
+                .is_some()
+        })
+        .await;
+
+        // b hears a's release only once told below that it holds it.
+        net.stall_fetches_by(p.da.author);
+        let before = net.hashes_by(p.fleet, p.da.author);
+        let asking = once_read(|| p.a.service.release_switched_off(v.clone(), PRESENT));
+        let rest = async {
+            until("the release to be written", || {
+                net.hashes_by(p.fleet, p.da.author)
+                    .iter()
+                    .any(|hash| !before.contains(hash))
+            })
+            .await;
+            p.a.faults().hang_list_all.store(true, Ordering::SeqCst);
+            let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
+            for hash in net.hashes_by(p.fleet, p.da.author) {
+                net.mark_held(b_endpoint, hash);
+            }
+            match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::LetsItGoToo => {
+                    p.b.service.write_fleet(b_holds(true)).await.expect("gone");
+                }
+                Meanwhile::SwitchesItOnAgain => {
+                    let on = once_read(|| p.b.service.write_switch(a_switched(true))).await;
+                    assert_eq!(on, Ok(()));
+                }
+            }
+            tokio::time::sleep(SETTLE).await;
+            p.a.faults().hang_list_all.store(false, Ordering::SeqCst);
+        };
+        let (let_go, ()) = tokio::join!(asking, rest);
+        let node = p.a.node().expect("node");
+        if matches!(meanwhile, Meanwhile::Nothing) {
+            assert_eq!(let_go, Ok(Removal::Done));
+            assert!(!net.is_open(node, doc));
+        } else {
+            assert_eq!(let_go, Err(VerbError::ReleaseUnseen), "{meanwhile:?}");
+            assert!(net.is_open(node, doc), "{meanwhile:?}");
+            assert!(matches!(p.a.status(&v).phase, Phase::Running { .. }));
+        }
+    }
 }
 
 /// A vault taken up from a switch-on publishes nothing until a copy from its

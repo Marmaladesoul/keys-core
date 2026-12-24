@@ -970,6 +970,7 @@ struct PendingRelease {
     /// The release's content hash: only a device holding this very entry
     /// counts.
     entry: ContentHash,
+    asked: ReleaseAsked,
     phase: ReleasePhase,
     /// The devices that said they hold it, kept until one of them counts:
     /// one that isn't a current device by this device's roster now may be
@@ -1002,6 +1003,32 @@ impl ReleasePhase {
             Self::Asking { deadline } | Self::Heard { deadline, .. } => Some(*deadline),
         }
     }
+}
+
+/// The devices that say, by `read`, that they hold `present_head`, `me`'s
+/// present copy of the vault at `epoch`, which another device switched off
+/// for `me`: never empty.
+fn vouching_for(
+    epoch: &FleetVault,
+    read: &FleetRead,
+    me: &FleetDeviceId,
+    present_head: &HeadHash,
+) -> Result<BTreeSet<FleetDeviceId>, SwitchOffRefused> {
+    let copies = epoch
+        .switched_off_copies(&read.view.devices, me, present_head)
+        .ok_or(SwitchOffRefused::NotSwitchedOff)?;
+    let LastCopy::Elsewhere(copies) = copies else {
+        return Err(SwitchOffRefused::NotUpToDateElsewhere);
+    };
+    let vouching: BTreeSet<_> = copies
+        .iter()
+        .filter(|copy| copy.state == CopyState::UpToDate)
+        .map(|copy| copy.device_id)
+        .collect();
+    if vouching.is_empty() {
+        return Err(SwitchOffRefused::NotUpToDateElsewhere);
+    }
+    Ok(vouching)
 }
 
 /// A record of this device's sealed for the fleet document, to be written
@@ -3844,6 +3871,7 @@ impl<B: TransportBinder> Actor<B> {
                 doc,
                 fleet_vault,
                 entry,
+                asked,
                 phase: ReleasePhase::Writing,
                 holders: BTreeSet::new(),
                 reply,
@@ -3904,17 +3932,7 @@ impl<B: TransportBinder> Actor<B> {
         let peers = match asked {
             ReleaseAsked::Here => peers,
             ReleaseAsked::SwitchedOff { present_head } => {
-                let copies = epoch
-                    .switched_off_copies(&read.view.devices, &device.device_id(), &present_head)
-                    .ok_or(SwitchOffRefused::NotSwitchedOff)?;
-                let LastCopy::Elsewhere(copies) = copies else {
-                    return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
-                };
-                let vouching: BTreeSet<FleetDeviceId> = copies
-                    .iter()
-                    .filter(|copy| copy.state == CopyState::UpToDate)
-                    .map(|copy| copy.device_id)
-                    .collect();
+                let vouching = vouching_for(epoch, &read, &device.device_id(), &present_head)?;
                 let peers = self.endpoints_of(&vouching)?;
                 if peers.is_empty() {
                     return Err(SwitchOffRefused::NotUpToDateElsewhere.into());
@@ -4062,7 +4080,8 @@ impl<B: TransportBinder> Actor<B> {
     /// The release of `vault` was heard, and the fleet read since: remove
     /// the vault, unless it has
     /// moved to another document since (switching its sync off isn't a
-    /// move).
+    /// move), or it was let go at another device's word and that read no
+    /// longer allows it.
     fn finish_release(&mut self, vault: &VaultId) {
         let Some(pending) = self.releases.remove(vault) else {
             return;
@@ -4073,11 +4092,32 @@ impl<B: TransportBinder> Actor<B> {
         if pending.reply.is_closed() {
             return;
         }
-        if self.vault_doc(vault) == Some(pending.doc) {
-            self.remove(vault, pending.reply);
-        } else {
+        if self.vault_doc(vault) != Some(pending.doc) {
             let _ = pending.reply.send(Err(VerbError::Superseded));
+        } else if let ReleaseAsked::SwitchedOff { present_head } = pending.asked
+            && !self.still_vouched_for(&pending, &present_head)
+        {
+            let _ = pending.reply.send(Err(VerbError::ReleaseUnseen));
+        } else {
+            self.remove(vault, pending.reply);
         }
+    }
+
+    /// Whether the latest read still has the vault of `pending` switched off
+    /// here by another device, and a device vouching for `present_head`: one
+    /// that did when the release was written may have let its own copy go
+    /// since.
+    fn still_vouched_for(&self, pending: &PendingRelease, present_head: &HeadHash) -> bool {
+        let (Some((_, device)), Some(read)) = (self.enrolled(), self.complete_read()) else {
+            return false;
+        };
+        read.view
+            .vaults
+            .iter()
+            .find(|v| v.vault_id == pending.fleet_vault && v.doc_id == pending.doc.0)
+            .is_some_and(|epoch| {
+                vouching_for(epoch, read, &device.device_id(), present_head).is_ok()
+            })
     }
 
     /// Forgets each release whose caller stopped waiting: it removes
