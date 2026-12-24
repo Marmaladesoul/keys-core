@@ -1233,9 +1233,13 @@ pub(crate) fn save_entry_with_attachments(
         }
     }
     // Size-check the whole `put` set once, before writing anything, with
-    // the deliberate-add (strict) measure.
+    // the deliberate-add (strict) measure. A fields-only save adds nothing,
+    // so it can never exceed the limit — skip the check, which otherwise
+    // reads every history snapshot on the slow path of a near-full vault.
     let adding: Vec<&[u8]> = edits.put.iter().map(|a| a.bytes.as_slice()).collect();
-    ensure_room_for(&tx, &adding, limit)?;
+    if !adding.is_empty() {
+        ensure_room_for(&tx, &adding, limit)?;
+    }
 
     write_entry_save_fields(&tx, fingerprint_key, &session, &uuid_str, &save)?;
     for name in &edits.remove {
@@ -4452,7 +4456,7 @@ mod tests {
         // The same fields and the same bytes under the same name: a no-op.
         let same = EntrySave {
             notes: "state".to_owned(),
-            ..blank_save(rev1.clone())
+            ..blank_save(rev1)
         };
         let (changed, rev2) = save_entry_with_attachments(
             &mut conn,
@@ -4632,7 +4636,7 @@ mod tests {
         // --- replace: old (6) + new (6) can't both fit in ROOM 10 ---
         let (mut conn, entry) = bare_db_with_entry();
         let uuid = Uuid::parse_str(&entry).unwrap();
-        attach(&mut conn, &entry, "a", b"567890", limit_with_room(1000)).expect("seed a=6");
+        attach(&mut conn, &entry, "a", b"567890", 1000).expect("seed a=6");
         let base = entry_revision(&mut conn, &key, &protector, uuid).unwrap();
         assert_refused(
             save_entry_with_attachments(
@@ -4660,8 +4664,8 @@ mod tests {
         //     removing b while putting c(4) still measures b, so 14 > 10 ---
         let (mut conn, entry) = bare_db_with_entry();
         let uuid = Uuid::parse_str(&entry).unwrap();
-        attach(&mut conn, &entry, "a", b"567890", limit_with_room(1000)).expect("seed a=6");
-        attach(&mut conn, &entry, "b", b"1234", limit_with_room(1000)).expect("seed b=4");
+        attach(&mut conn, &entry, "a", b"567890", 1000).expect("seed a=6");
+        attach(&mut conn, &entry, "b", b"1234", 1000).expect("seed b=4");
         let base = entry_revision(&mut conn, &key, &protector, uuid).unwrap();
         assert_refused(
             save_entry_with_attachments(

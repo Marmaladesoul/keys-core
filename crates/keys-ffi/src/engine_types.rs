@@ -1085,9 +1085,9 @@ pub struct SaveOutcome {
     /// another connection moved the mirror mid-settle. The save is durable
     /// regardless; a still-held conflict is settled by a later reconcile
     /// pass (the next save or update of the entry that actually changes it,
-    /// the resolver opening the conflict, or a client open path that
-    /// re-ingests). The caller may surface it or ignore it, but the save did
-    /// land.
+    /// the resolver opening the conflict, any sync that ingests a peer's copy
+    /// or the vault file, or a client open path that re-ingests). The caller
+    /// may surface it or ignore it, but the save did land.
     pub conflicts_unsettled: bool,
 }
 

@@ -377,10 +377,8 @@ impl Engine {
             // is either an error, or an abandoned settle (another connection
             // moved the mirror mid-settle, leaving rows parked); both set
             // the flag.
-            conflicts_unsettled = match crate::reconcile::reconcile_conflict_rows(self, uuid) {
-                Ok(abandoned) => abandoned,
-                Err(_) => true,
-            };
+            conflicts_unsettled =
+                crate::reconcile::reconcile_conflict_rows(self, uuid).unwrap_or(true);
             self.emit(ChangeEvent::EntriesUpdated(vec![uuid]));
             if touched_attachments {
                 self.emit(ChangeEvent::AttachmentsChanged(vec![uuid]));
