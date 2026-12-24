@@ -69,6 +69,8 @@ pub fn tunables() -> Tunables {
         others_turn_free: Duration::from_secs(1),
         rounds_failing_after: Duration::from_millis(50),
         fleet_read_deadline: Duration::from_secs(1),
+        fleet_fetch_patience: Duration::from_millis(100),
+        friendship_read_deadline: Duration::from_secs(1),
         fleet_read_interval: Duration::from_millis(20),
         fleet_follow_deadline: Duration::from_secs(2),
         // Served only while a device is still to follow, unless a test
@@ -311,6 +313,9 @@ pub struct Faults {
     /// Listings of unknown writers say there are too many while set, as a
     /// document flooded with them does.
     pub flooded: AtomicBool,
+    /// Entries a full listing gives as they were here, though they have been
+    /// replaced since, as one under way when the newer ones land does.
+    pub listed_before_replaced: Mutex<Vec<Entry>>,
     /// Blobs this device fetches with their last byte changed.
     pub corrupt: Mutex<BTreeSet<ContentHash>>,
 }
@@ -353,6 +358,8 @@ struct NetState {
     held: BTreeSet<(NodeId, ContentHash)>,
     /// Authors whose entries' content a fetch waits on forever.
     stalled: BTreeSet<AuthorId>,
+    /// How long fetching each entry by these takes.
+    slow: BTreeMap<AuthorId, Duration>,
     /// The authors a node was asked to replace, in order.
     replaced_authors: Vec<AuthorId>,
 }
@@ -440,6 +447,11 @@ impl FakeNet {
         lock(&self.0).stalled.insert(author);
     }
 
+    /// Every entry by `author` takes `each` to arrive elsewhere.
+    pub fn slow_fetches_by(&self, author: AuthorId, each: Duration) {
+        lock(&self.0).slow.insert(author, each);
+    }
+
     /// Lets fetches of what `author` wrote through again, from the next read.
     pub fn unstall_fetches_by(&self, author: AuthorId) {
         lock(&self.0).stalled.remove(&author);
@@ -495,6 +507,13 @@ impl FakeNet {
                 .get(&(author, VAULT_HEAD_KEY.to_vec()))?
                 .hash,
         )
+    }
+
+    /// `author`'s entries in `doc`, as they are now.
+    pub fn written_by(&self, doc: DocId, author: AuthorId) -> Vec<Entry> {
+        let net = lock(&self.0);
+        let entries = net.docs.get(&doc).into_iter().flat_map(|d| d.values());
+        entries.filter(|e| e.author == author).cloned().collect()
     }
 
     /// The content each of `author`'s entries in `doc` names.
@@ -900,7 +919,13 @@ impl Transport for FakeTransport {
         if entries.len() > max_entries {
             return Err(TransportError::TooManyEntries);
         }
-        Ok(entries)
+        let before = lock(&self.faults.listed_before_replaced);
+        let as_it_was = |entry: Entry| {
+            let mut before = before.iter();
+            let was = before.find(|e| e.author == entry.author && e.key == entry.key);
+            was.cloned().unwrap_or(entry)
+        };
+        Ok(entries.into_iter().map(as_it_was).collect())
     }
 
     async fn list_key_entries(
@@ -935,7 +960,9 @@ impl Transport for FakeTransport {
         if stalled || lock(&self.net.0).hung.contains(&hash) {
             std::future::pending::<()>().await;
         }
-        let mut blob = {
+        // As the real one does, it asks what the entry names only as it
+        // begins.
+        let blob = {
             let mut net = lock(&self.net.0);
             net.fetches.push((hash, max_bytes));
             let named = net
@@ -952,8 +979,12 @@ impl Transport for FakeTransport {
                 .get(&hash)
                 .filter(|_| named && !net.withheld.contains(&hash))
                 .cloned()
-                .ok_or(TransportError::ContentUnavailable)?
         };
+        let slow = lock(&self.net.0).slow.get(&entry.author).copied();
+        if let Some(each) = slow.filter(|_| entry.author != self.author) {
+            tokio::time::sleep(each).await;
+        }
+        let mut blob = blob.ok_or(TransportError::ContentUnavailable)?;
         if blob.len() as u64 > max_bytes {
             return Err(TransportError::ContentTooLarge);
         }
@@ -966,6 +997,30 @@ impl Transport for FakeTransport {
             lock(&self.net.0).held.insert((self.endpoint, hash));
         }
         Ok(blob)
+    }
+
+    async fn held(
+        &self,
+        doc: DocId,
+        entry: EntryRef,
+        hash: ContentHash,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        self.up()?;
+        let net = lock(&self.net.0);
+        let named = net
+            .docs
+            .get(&doc)
+            .and_then(|d| d.get(&(entry.author, entry.key)))
+            .is_some_and(|e| e.hash == hash);
+        Ok(net
+            .blobs
+            .get(&hash)
+            .filter(|_| named)
+            .filter(|blob| {
+                net.held.contains(&(self.endpoint, hash)) && blob.len() as u64 <= max_bytes
+            })
+            .cloned())
     }
 
     async fn set_entry(

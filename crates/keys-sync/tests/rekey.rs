@@ -641,6 +641,61 @@ async fn a_removal_refuses_a_vault_whose_last_rekey_the_remover_hasnt_taken_up()
     ));
 }
 
+/// A removal isn't planned from a read that mixes a device's older records,
+/// replaced since they were listed, with newer ones: it would re-key the
+/// vault from where it was before a re-key it was already told of. Once the
+/// document is listed as it is, the removal is told to take that re-key up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_waits_out_a_read_of_records_replaced_since_they_were_listed() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = third_device(&net, &p).await;
+    let before = net.written_by(p.fleet, p.da.author);
+    // b has a's older records in its store, but none from an earlier read.
+    p.b.service.shutdown().await;
+    assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
+    *lock(&p.b.faults().listed_before_replaced) = before;
+    let b = p.b.relaunch();
+    naming(&b, &v, old_doc, fleet_vault).await;
+    b.service
+        .set_account(Some(config(&p.account, &p.key, p.fleet)))
+        .await
+        .expect("account");
+    let removing_c = || RemoveDevice {
+        removed: dc.fleet_id(),
+        account: p.account.keys(),
+        rekeyed: vec![RekeyedVaultInput {
+            vault_id: fleet_vault,
+            keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+            members: vec![p.da.fleet_id(), p.db.fleet_id()],
+        }],
+        written_off: Vec::new(),
+    };
+    until("b to read the document", || {
+        b.service.account_status().last_read_ms.is_some()
+            || b.service.account_status().problems == [AccountProblem::Incomplete]
+    })
+    .await;
+    let made = net.docs_made();
+    for _ in 0..3 {
+        let early = b.service.remove_device(removing_c()).await;
+        assert!(
+            matches!(early, Err(RemoveDeviceError::Verb(VerbError::FleetUnread))),
+            "{early:?}"
+        );
+        tokio::time::sleep(SETTLE).await;
+    }
+    assert_eq!(net.docs_made(), made);
+
+    lock(&b.faults().listed_before_replaced).clear();
+    assert!(matches!(
+        once_read(|| b.service.remove_device(removing_c())).await,
+        Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fleet_vault
+    ));
+}
+
 /// A removal refuses to re-key a vault the remover's list doesn't name by
 /// its id in the account: without the id, the remover would neither stop
 /// publishing to the old document nor be able to take its own re-key up.

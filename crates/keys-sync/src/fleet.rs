@@ -21,10 +21,26 @@
 //! capped too ([`MAX_FLEET_ENTRIES`]), and are fetched after. A writer that
 //! floods the document past that cap costs only the unknown writers'
 //! entries ([`AccountProblem::TooManyEntries`]); a known writer past its own
-//! cap, only its own new ones. Fetches run a few at a time, and a read ends
-//! at its deadline: what isn't fetched by then waits for the next read,
-//! which is then tried again on back-off ([`AccountProblem::Incomplete`]).
-//! The roster is taken from whatever a read did fetch. A read notes whose
+//! cap, only its own new ones.
+//!
+//! What this node's store already has is read from there, unless its entry
+//! was replaced since the listing: then the read missed it. The rest is
+//! fetched a few at a time (`Fetching`). A fetch that takes a while goes on,
+//! but stops counting among those few, so entries nobody serves don't hold
+//! up the rest. The slots are shared evenly between the writers whose
+//! entries come, those that have had one late, and those the account
+//! doesn't know; within each, writers are tried in turn, first come first
+//! served, and go to the back with each fetch. So however many entries a
+//! writer leaves unserved, or keeps adding, another's are still tried, and
+//! new writers queue behind those already there. A writer's turn comes, as
+//! long as this device goes on running, though it takes longer the more
+//! writers have unserved entries. The queue starts afresh at each launch,
+//! in an order drawn at random. A read ends once nothing has arrived for a
+//! while, or at its deadline, and what it was fetching goes on for a later
+//! read to take. A read that missed entries says so
+//! ([`AccountProblem::Incomplete`]) and is tried again, on back-off, or
+//! once an entry arrives. The roster is taken from whatever a read did
+//! fetch. A read notes whose
 //! entries it missed (`Missed`) and which listings were past their cap
 //! (`Overflowed`), held with the read and never stored: a move needs a
 //! read that missed and left unlisted nothing of the devices it waits for
@@ -50,7 +66,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use keys_account::fleet::{
     AccountAnchor, FleetEntry, FleetRead, FleetRecord, FleetRefused, MAX_SEALED_BYTES,
@@ -64,7 +83,9 @@ use crate::friends::FriendshipStatus;
 use crate::ids::{AuthorId, ContentHash, DocId};
 use crate::service::VerbError;
 use crate::succession::FleetMove;
-use crate::transport::{Entry, EntryRef, Transport, TransportError, Writers};
+use crate::transport::{
+    AuthorOrder, AuthorRank, Entry, EntryRef, Transport, TransportError, Writers,
+};
 
 /// The most entries one listing of the whole fleet document takes; past it
 /// a read skips the writers it doesn't know
@@ -76,7 +97,12 @@ pub const MAX_FLEET_ENTRIES: usize = 4096;
 /// misbehaving, and its new entries are skipped.
 pub const MAX_ENTRIES_PER_KNOWN_WRITER: usize = crate::state_file::MAX_KEPT_FLEET_ENTRIES;
 
-/// How many entries a read fetches at once.
+/// How many entries of one document are being tried at once, not counting
+/// late ones. Late ones aren't ended for others, as the one ended could be a
+/// slow device's: each ends when the transport gives up on it, or at
+/// [`FetchLimits::call_timeout`], so what is under way at once is at most
+/// this many for each [`FetchLimits::patience`] in that, which anyone who
+/// can write to the document can bring about.
 const FETCHES_AT_ONCE: usize = 8;
 
 /// The account the device belongs to: its identity key, its fleet key, and
@@ -206,6 +232,8 @@ pub(crate) struct ReadOutcome {
     pub(crate) fetched: FetchedCache,
     /// What couldn't be fetched now.
     pub(crate) missed: Missed,
+    /// The fetches to carry into the next read.
+    pub(crate) fetching: Fetching,
     /// Which listings were past their cap, leaving entries unlisted.
     pub(crate) overflowed: Overflowed,
 }
@@ -226,8 +254,7 @@ pub(crate) enum Missed {
     Nothing,
     /// Some of these writers' entries, and only theirs.
     Writers(BTreeSet<AuthorId>),
-    /// A listing failed, or a fetch was lost without its entry: whose
-    /// entries are missing isn't known.
+    /// A listing failed: whose entries are missing isn't known.
     Unknown,
 }
 
@@ -299,7 +326,10 @@ pub(crate) struct ReadInput {
     pub(crate) kept: Vec<FleetEntry>,
     pub(crate) known: BTreeSet<AuthorId>,
     pub(crate) previous: Arc<FetchedCache>,
+    /// The fetches earlier reads began.
+    pub(crate) fetching: Fetching,
     pub(crate) call_timeout: Duration,
+    pub(crate) patience: Duration,
     pub(crate) deadline: Duration,
 }
 
@@ -313,10 +343,12 @@ pub(crate) async fn read<T: Transport>(
         kept,
         known,
         previous,
+        mut fetching,
         call_timeout,
+        patience,
         deadline,
     } = input;
-    let deadline = tokio::time::Instant::now() + deadline;
+    let deadline = Instant::now() + deadline;
     if !kept.is_empty() && !kept_still_opens(&config, kept.clone()).await? {
         return Err(ReadFailure::Mismatch);
     }
@@ -325,6 +357,8 @@ pub(crate) async fn read<T: Transport>(
         others: MAX_FLEET_ENTRIES,
     };
     let listed = list(&transport, config.doc, &known, caps, call_timeout).await?;
+    fetching.unknown = listed.entries.iter().map(|e| e.author).collect();
+    fetching.unknown.retain(|author| !known.contains(author));
     let fetched = fetch(
         &transport,
         config.doc,
@@ -335,9 +369,12 @@ pub(crate) async fn read<T: Transport>(
         FetchLimits {
             max_bytes: MAX_SEALED_BYTES,
             call_timeout,
+            patience,
+            quiet: patience,
             deadline,
         },
         &previous,
+        &mut fetching,
     )
     .await?;
     let missed = if listed.incomplete {
@@ -355,6 +392,7 @@ pub(crate) async fn read<T: Transport>(
         read,
         fetched: fetched.values,
         missed,
+        fetching,
         overflowed: listed.overflowed,
     })
 }
@@ -365,8 +403,12 @@ pub(crate) struct FetchLimits {
     /// The longest value fetched.
     pub(crate) max_bytes: usize,
     pub(crate) call_timeout: Duration,
+    /// How long a fetch runs before it is late, and makes room for another.
+    pub(crate) patience: Duration,
+    /// How long fetching goes on with nothing arriving.
+    pub(crate) quiet: Duration,
     /// When to stop: what isn't fetched by then is missed.
-    pub(crate) deadline: tokio::time::Instant,
+    pub(crate) deadline: Instant,
 }
 
 /// The entries fetched, in no order.
@@ -377,79 +419,384 @@ pub(crate) struct Fetched {
     pub(crate) missed: Missed,
 }
 
-/// Fetches the value of each of `entries` in `doc`, a few at a time, but for
-/// those `previous` has.
+/// An entry's place and content: a newer one there is another entry.
+type Named = (AuthorId, Vec<u8>, ContentHash);
+
+fn named(entry: &Entry) -> Named {
+    (entry.author, entry.key.clone(), entry.hash)
+}
+
+/// A fetch under way.
+struct Flight {
+    entry: Named,
+    /// When it is late.
+    late_at: Instant,
+    is_late: bool,
+    task: tokio::task::AbortHandle,
+}
+
+/// The fetches under way from one document, and whose turn is next. It
+/// outlives a read, so an entry slower than a read still arrives. In memory
+/// only. Dropping it ends its fetches.
+pub(crate) struct Fetching {
+    running: tokio::task::JoinSet<Result<(), TransportError>>,
+    flights: BTreeMap<tokio::task::Id, Flight>,
+    /// How many tries at each entry failed.
+    tries: BTreeMap<Named, u32>,
+    /// Each writer's place in the queue, lowest first: taken when it first
+    /// has an entry to fetch, and again at the back whenever a fetch of its
+    /// starts, however that ends.
+    places: BTreeMap<AuthorId, u64>,
+    last_place: u64,
+    /// The order in which writers first listed together take their places.
+    first_places: AuthorOrder,
+    /// The writers with a fetch that was late or failed, an honest one's
+    /// replaced or slow entry included. Never taken back, so a writer gains
+    /// nothing by serving some of its entries.
+    failing: BTreeSet<AuthorId>,
+    /// The writers the account, or this friendship, doesn't know.
+    pub(crate) unknown: BTreeSet<AuthorId>,
+    /// Entries that arrived and no read has taken yet.
+    arrived: Arc<AtomicUsize>,
+    /// Told as each arrives.
+    on_arrival: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Default for Fetching {
+    fn default() -> Self {
+        Self::telling(|| {})
+    }
+}
+
+impl Fetching {
+    /// Fetches that call `on_arrival` as each entry arrives.
+    pub(crate) fn telling(on_arrival: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            running: tokio::task::JoinSet::new(),
+            flights: BTreeMap::new(),
+            tries: BTreeMap::new(),
+            places: BTreeMap::new(),
+            last_place: 0,
+            first_places: AuthorOrder::default(),
+            failing: BTreeSet::new(),
+            unknown: BTreeSet::new(),
+            arrived: Arc::default(),
+            on_arrival: Arc::new(on_arrival),
+        }
+    }
+
+    /// Whether an entry arrived that no read has taken.
+    pub(crate) fn has_arrivals(&self) -> bool {
+        self.arrived.load(Ordering::SeqCst) > 0
+    }
+
+    fn lane(&self, author: &AuthorId) -> Lane {
+        if self.unknown.contains(author) {
+            Lane::Unknown
+        } else if self.failing.contains(author) {
+            Lane::Failing
+        } else {
+            Lane::Sound
+        }
+    }
+
+    fn queue_last(&mut self, author: AuthorId) {
+        self.last_place += 1;
+        self.places.insert(author, self.last_place);
+    }
+
+    fn failed(&mut self, entry: Named) {
+        self.failing.insert(entry.0);
+        *self.tries.entry(entry).or_default() += 1;
+    }
+
+    /// Clears away the fetches that ended since the last read. What arrived
+    /// is in this node's own store.
+    fn clear_ended(&mut self) -> Result<(), ReadFailure> {
+        while let Some(ended) = self.running.try_join_next_with_id() {
+            if let Some((_, Err(TransportError::NodeLost))) = self.settle(ended) {
+                return Err(node_lost());
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the fetches of what is no longer wanted, forgets the writers no
+    /// longer listed, and gives those new to the queue a place, in an
+    /// order drawn at random, so nobody's id puts them first at every launch.
+    fn take_on(&mut self, wanted: &[Entry], writers: &BTreeSet<AuthorId>) {
+        let names: BTreeSet<Named> = wanted.iter().map(named).collect();
+        self.flights.retain(|_, flight| {
+            let keep = names.contains(&flight.entry);
+            if !keep {
+                flight.task.abort();
+            }
+            keep
+        });
+        self.tries.retain(|entry, _| names.contains(entry));
+        self.places.retain(|author, _| writers.contains(author));
+        self.failing.retain(|author| writers.contains(author));
+        let new: BTreeSet<AuthorRank> = wanted
+            .iter()
+            .filter(|entry| !self.places.contains_key(&entry.author))
+            .map(|entry| self.first_places.rank(&entry.author))
+            .collect();
+        for (_, author) in new {
+            self.queue_last(author);
+        }
+    }
+
+    fn is_fetching(&self, entry: &Entry) -> bool {
+        let name = named(entry);
+        self.flights.values().any(|flight| flight.entry == name)
+    }
+
+    /// The fetches that aren't late.
+    fn timely(&self) -> impl Iterator<Item = &Flight> {
+        self.flights.values().filter(|flight| !flight.is_late)
+    }
+
+    fn next_late_at(&self) -> Option<Instant> {
+        self.timely().map(|flight| flight.late_at).min()
+    }
+
+    /// Counts as late the fetches that now are. They go on.
+    fn mark_late(&mut self, now: Instant) {
+        for flight in self.flights.values_mut() {
+            if !flight.is_late && flight.late_at <= now {
+                flight.is_late = true;
+                self.failing.insert(flight.entry.0);
+            }
+        }
+    }
+
+    /// Which of `waiting` to try next, if there is room: the slots are
+    /// shared evenly, first between the lanes with an entry waiting, then
+    /// between a lane's writers, in the order of their places. So no
+    /// writer's entries, nor any number of new writers, keep out another's.
+    fn next(&self, waiting: &[Entry]) -> Option<usize> {
+        if self.timely().count() >= FETCHES_AT_ONCE {
+            return None;
+        }
+        let mut by_lane: BTreeMap<Lane, usize> = BTreeMap::new();
+        let mut by_writer: BTreeMap<AuthorId, usize> = BTreeMap::new();
+        for flight in self.timely() {
+            *by_lane.entry(self.lane(&flight.entry.0)).or_default() += 1;
+            *by_writer.entry(flight.entry.0).or_default() += 1;
+        }
+        let rank = |(index, entry): &(usize, &Entry)| {
+            let (author, lane) = (entry.author, self.lane(&entry.author));
+            (
+                by_lane.get(&lane).copied().unwrap_or(0),
+                lane,
+                by_writer.get(&author).copied().unwrap_or(0),
+                self.places.get(&author).copied(),
+                self.tries.get(&named(entry)).copied().unwrap_or(0),
+                *index,
+            )
+        };
+        let first = waiting.iter().enumerate().min_by_key(rank)?;
+        Some(first.0)
+    }
+
+    /// Whether one of `waiting` is by a sound writer nothing is being
+    /// fetched from.
+    fn untried(&self, waiting: &[Entry]) -> bool {
+        waiting.iter().any(|entry| {
+            self.lane(&entry.author) == Lane::Sound
+                && !self.timely().any(|flight| flight.entry.0 == entry.author)
+        })
+    }
+
+    fn start<T: Transport>(
+        &mut self,
+        transport: &Arc<T>,
+        doc: DocId,
+        entry: &Entry,
+        limits: FetchLimits,
+    ) {
+        let (reference, hash, max) = (entry_ref(entry), entry.hash, max_bytes(limits));
+        let transport = Arc::clone(transport);
+        let arrived = Arc::clone(&self.arrived);
+        let on_arrival = Arc::clone(&self.on_arrival);
+        let task = self.running.spawn(async move {
+            let fetch = transport.fetch(doc, reference, hash, max);
+            let result = tokio::time::timeout(limits.call_timeout, fetch)
+                .await
+                .unwrap_or(Err(TransportError::Failed))
+                .map(drop);
+            if result.is_ok() {
+                arrived.fetch_add(1, Ordering::SeqCst);
+                on_arrival();
+            }
+            result
+        });
+        self.under_way(entry, limits.patience, &task);
+    }
+
+    /// Notes `task` as the fetch of `entry`, whose writer has had its turn.
+    fn under_way(&mut self, entry: &Entry, patience: Duration, task: &tokio::task::AbortHandle) {
+        let flight = Flight {
+            entry: named(entry),
+            late_at: Instant::now() + patience,
+            is_late: false,
+            task: task.clone(),
+        };
+        self.flights.insert(task.id(), flight);
+        self.queue_last(entry.author);
+    }
+
+    /// The next fetch to end: `None` if none is under way, or the one that
+    /// ended isn't wanted.
+    async fn ended(&mut self) -> Option<(Named, Result<(), TransportError>)> {
+        let ended = self.running.join_next_with_id().await?;
+        self.settle(ended)
+    }
+
+    fn settle(&mut self, ended: Ended) -> Option<(Named, Result<(), TransportError>)> {
+        let (id, result) = match ended {
+            Ok((id, result)) => (id, result),
+            // It panicked, or was ended here, and then it isn't listed.
+            Err(lost) => (lost.id(), Err(TransportError::Failed)),
+        };
+        if result.is_ok() {
+            self.arrived.fetch_sub(1, Ordering::SeqCst);
+        }
+        let entry = self.flights.remove(&id)?.entry;
+        // (One over the cap is never a record, and no fault in fetching.)
+        if !matches!(result, Ok(()) | Err(TransportError::ContentTooLarge)) {
+            self.failed(entry.clone());
+        }
+        Some((entry, result))
+    }
+}
+
+/// A fetch's task, ended.
+type Ended = Result<(tokio::task::Id, Result<(), TransportError>), tokio::task::JoinError>;
+
+/// What is known of a writer. Each shares the slots evenly with the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Lane {
+    /// Known, with no fetch that was late or failed.
+    Sound,
+    /// Known, with one that was.
+    Failing,
+    Unknown,
+}
+
+fn node_lost() -> ReadFailure {
+    ReadFailure::Transport(TransportError::NodeLost)
+}
+
+fn entry_ref(entry: &Entry) -> EntryRef {
+    EntryRef {
+        author: entry.author,
+        key: entry.key.clone(),
+    }
+}
+
+fn max_bytes(limits: FetchLimits) -> u64 {
+    u64::try_from(limits.max_bytes).unwrap_or(u64::MAX)
+}
+
+/// The value of `entry` in `doc`, if this node's own store has it and the
+/// entry still names it.
+async fn held<T: Transport>(
+    transport: &Arc<T>,
+    doc: DocId,
+    entry: &Entry,
+    limits: FetchLimits,
+) -> Result<Option<Vec<u8>>, ReadFailure> {
+    let held = transport.held(doc, entry_ref(entry), entry.hash, max_bytes(limits));
+    match tokio::time::timeout_at(limits.deadline, held).await {
+        Ok(Err(TransportError::NodeLost)) => Err(node_lost()),
+        Ok(Ok(value)) => Ok(value),
+        // Not to be had here now.
+        Ok(Err(_)) | Err(_) => Ok(None),
+    }
+}
+
+/// Fetches the value of each of `entries` in `doc`, but for those `previous`
+/// or this node's own store has, each tried at most once. One whose entry
+/// was replaced by the time it arrived is missed. It ends once every fetch
+/// has, at the deadline, or once nothing has arrived for
+/// [`FetchLimits::quiet`] and no sound writer is still to be tried. What
+/// `fetching` has under way then goes on, for a later call to take.
 pub(crate) async fn fetch<T: Transport>(
     transport: &Arc<T>,
     doc: DocId,
     entries: impl IntoIterator<Item = Entry>,
     limits: FetchLimits,
     previous: &FetchedCache,
+    fetching: &mut Fetching,
 ) -> Result<Fetched, ReadFailure> {
+    fetching.clear_ended()?;
     let mut with_values = Vec::new();
     let mut values = FetchedCache::new();
     let mut outstanding = Outstanding::default();
-    let mut to_fetch = Vec::new();
+    let mut writers = BTreeSet::new();
+    let mut waiting = Vec::new();
     for entry in entries {
-        if let Some(value) = previous.get(&entry.hash) {
+        writers.insert(entry.author);
+        let value = match previous.get(&entry.hash) {
+            Some(value) => Some(value.clone()),
+            None => held(transport, doc, &entry, limits).await?,
+        };
+        if let Some(value) = value {
             values.insert(entry.hash, value.clone());
-            with_values.push((entry, value.clone()));
+            with_values.push((entry, value));
         } else {
             outstanding.add(entry.author);
-            to_fetch.push(entry);
+            waiting.push(entry);
         }
     }
-    let max = u64::try_from(limits.max_bytes).unwrap_or(u64::MAX);
-    let mut pending = to_fetch.into_iter();
-    let mut running = tokio::task::JoinSet::new();
+    fetching.take_on(&waiting, &writers);
+    let mut wanted: BTreeMap<Named, Entry> =
+        waiting.iter().map(|e| (named(e), e.clone())).collect();
+    waiting.retain(|entry| !fetching.is_fetching(entry));
+    let mut quiet_at = Instant::now() + limits.quiet;
     loop {
-        while running.len() < FETCHES_AT_ONCE
-            && let Some(entry) = pending.next()
-        {
-            let transport = Arc::clone(transport);
-            running.spawn(async move {
-                let entry_ref = EntryRef {
-                    author: entry.author,
-                    key: entry.key.clone(),
-                };
-                let result = tokio::time::timeout(
-                    limits.call_timeout,
-                    transport.fetch(doc, entry_ref, entry.hash, max),
-                )
-                .await
-                .unwrap_or(Err(TransportError::Failed));
-                (entry, result)
-            });
+        let now = Instant::now();
+        fetching.mark_late(now);
+        while let Some(index) = fetching.next(&waiting) {
+            fetching.start(transport, doc, &waiting.remove(index), limits);
         }
-        let Ok(next) = tokio::time::timeout_at(limits.deadline, running.join_next()).await else {
-            // Out of time: the rest waits for the next read.
-            running.abort_all();
+        let quiet = quiet_at <= now && !fetching.untried(&waiting);
+        if fetching.flights.is_empty() || quiet || limits.deadline <= now {
             break;
-        };
-        let Some(joined) = next else {
-            break;
-        };
-        let Ok((entry, result)) = joined else {
-            outstanding.unknown = true;
+        }
+        let mut wake = limits.deadline;
+        if now < quiet_at {
+            wake = wake.min(quiet_at);
+        }
+        if let Some(late_at) = fetching.next_late_at() {
+            wake = wake.min(late_at);
+        }
+        let Ok(Some((name, result))) = tokio::time::timeout_at(wake, fetching.ended()).await else {
             continue;
         };
-        let author = entry.author;
-        let fetched_or_skipped = match result {
-            Ok(value) => {
-                values.insert(entry.hash, value.clone());
-                with_values.push((entry, value));
-                true
-            }
-            Err(TransportError::NodeLost) => {
-                running.abort_all();
-                return Err(ReadFailure::Transport(TransportError::NodeLost));
+        let author = name.0;
+        match result {
+            Ok(()) => {
+                quiet_at = Instant::now() + limits.quiet;
+                let Some(entry) = wanted.remove(&name) else {
+                    continue;
+                };
+                // Its fetch may have begun long before this read listed it.
+                if let Some(value) = held(transport, doc, &entry, limits).await? {
+                    outstanding.done(author);
+                    values.insert(entry.hash, value.clone());
+                    with_values.push((entry, value));
+                }
             }
             // Over the cap: never a record, so skipped.
-            Err(TransportError::ContentTooLarge) => true,
-            Err(_) => false,
-        };
-        if fetched_or_skipped {
-            outstanding.done(author);
+            Err(TransportError::ContentTooLarge) => {
+                if wanted.remove(&name).is_some() {
+                    outstanding.done(author);
+                }
+            }
+            Err(TransportError::NodeLost) => return Err(node_lost()),
+            Err(_) => {}
         }
     }
     Ok(Fetched {
@@ -459,13 +806,10 @@ pub(crate) async fn fetch<T: Transport>(
     })
 }
 
-/// What a read hasn't fetched yet: each writer's entries, or that whose
-/// entries are missing isn't known.
+/// What a read hasn't fetched yet: how many of each writer's entries.
 #[derive(Default)]
 struct Outstanding {
     by_writer: BTreeMap<AuthorId, usize>,
-    /// A listing failed, or a fetch was lost without its entry.
-    unknown: bool,
 }
 
 impl Outstanding {
@@ -483,9 +827,7 @@ impl Outstanding {
     }
 
     fn missed(self) -> Missed {
-        if self.unknown {
-            Missed::Unknown
-        } else if self.by_writer.is_empty() {
+        if self.by_writer.is_empty() {
             Missed::Nothing
         } else {
             Missed::Writers(self.by_writer.into_keys().collect())
@@ -685,6 +1027,134 @@ pub(crate) async fn put<T: Transport>(
 }
 
 #[cfg(test)]
+mod fetching_tests {
+    use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    fn entry(author: u8, index: u8) -> Entry {
+        Entry {
+            author: AuthorId([author; 32]),
+            key: vec![index],
+            hash: ContentHash([index; 32]),
+            size: 1,
+            timestamp_micros: 0,
+        }
+    }
+
+    /// Takes on `waiting`, then fills the free slots with fetches that never
+    /// end, and says whose they are.
+    fn fill(fetching: &mut Fetching, waiting: &mut Vec<Entry>) -> Vec<u8> {
+        let writers = waiting.iter().map(|e| e.author).collect();
+        let under_way: Vec<_> = fetching.flights.values().map(|f| f.entry.clone()).collect();
+        let mut wanted = waiting.clone();
+        wanted.extend(under_way.into_iter().map(|(author, key, hash)| Entry {
+            author,
+            key,
+            hash,
+            size: 1,
+            timestamp_micros: 0,
+        }));
+        fetching.take_on(&wanted, &writers);
+        let mut started = Vec::new();
+        while let Some(index) = fetching.next(waiting) {
+            let entry = waiting.remove(index);
+            started.push(entry.author.0[0]);
+            let task = fetching.running.spawn(std::future::pending());
+            fetching.under_way(&entry, PATIENCE, &task);
+        }
+        started
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_fetch_goes_on_without_its_slot() {
+        let mut fetching = Fetching::default();
+        let mut waiting: Vec<_> = (0..20).map(|i| entry(1, i)).collect();
+        assert_eq!(fill(&mut fetching, &mut waiting).len(), FETCHES_AT_ONCE);
+        assert_eq!(fill(&mut fetching, &mut waiting), []);
+        tokio::time::advance(PATIENCE).await;
+        fetching.mark_late(Instant::now());
+        assert_eq!(fill(&mut fetching, &mut waiting).len(), FETCHES_AT_ONCE);
+        assert_eq!(fetching.flights.len(), 2 * FETCHES_AT_ONCE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slots_are_shared_between_writers_and_between_kinds_of_writer() {
+        let mut fetching = Fetching::default();
+        // Listed first, and with more to fetch than there are slots.
+        let mut waiting: Vec<_> = (0..20).map(|i| entry(1, i)).collect();
+        waiting.push(entry(2, 0));
+        assert!(fill(&mut fetching, &mut waiting)[..2].contains(&2));
+
+        let mut fetching = Fetching::default();
+        fetching.failing.insert(AuthorId([3; 32]));
+        fetching.unknown.insert(AuthorId([4; 32]));
+        let mut waiting: Vec<_> = (10..30).map(|author| entry(author, 0)).collect();
+        waiting.extend([entry(3, 0), entry(4, 0)]);
+        let started = fill(&mut fetching, &mut waiting);
+        assert!(started.contains(&3) && started.contains(&4), "{started:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_writers_queue_behind_those_already_waiting() {
+        let mut fetching = Fetching::default();
+        let mut waiting: Vec<_> = (100..120).map(|author| entry(author, 0)).collect();
+        let mut started = fill(&mut fetching, &mut waiting);
+        // Ever more writers, each listed ahead of every one before.
+        for round in 1..=3 {
+            let newer = (0..20).map(|i| entry(100 - 20 * round + i, 0));
+            waiting.splice(0..0, newer);
+            tokio::time::advance(PATIENCE).await;
+            fetching.mark_late(Instant::now());
+            started.extend(fill(&mut fetching, &mut waiting));
+        }
+        let first: BTreeSet<u8> = started[..20].iter().copied().collect();
+        assert_eq!(first, (100..120).collect());
+    }
+
+    /// Writers whose entries keep arriving, in time, take turns too: as
+    /// many as there are slots, each with ever more to fetch, don't keep
+    /// another waiting past one turn each.
+    #[tokio::test(start_paused = true)]
+    async fn writers_whose_entries_arrive_take_turns_with_the_rest() {
+        let busy = u8::try_from(FETCHES_AT_ONCE).expect("few");
+        let late_comer = busy;
+        let mut fetching = Fetching::default();
+        let mut waiting: Vec<_> = (0..busy)
+            .flat_map(|author| (0..20).map(move |i| entry(author, i)))
+            .collect();
+        fill(&mut fetching, &mut waiting);
+        waiting.push(entry(late_comer, 0));
+        for _ in 0..=busy {
+            // One arrives, and its slot is filled.
+            fetching.arrived.fetch_add(1, Ordering::SeqCst);
+            let id = *fetching.flights.keys().next().expect("under way");
+            assert!(fetching.settle(Ok((id, Ok(())))).is_some());
+            if fill(&mut fetching, &mut waiting).contains(&late_comer) {
+                return;
+            }
+        }
+        panic!("the late comer never had its turn");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_fetch_isnt_ended_for_others() {
+        let mut fetching = Fetching::default();
+        let first = entry(0, 0);
+        let mut waiting = vec![first.clone()];
+        fill(&mut fetching, &mut waiting);
+        waiting.extend((1..=100).map(|author| entry(author, 0)));
+        for _ in 0..10 {
+            tokio::time::advance(PATIENCE).await;
+            fetching.mark_late(Instant::now());
+            fill(&mut fetching, &mut waiting);
+        }
+        assert!(fetching.is_fetching(&first));
+        assert_eq!(fetching.timely().count(), FETCHES_AT_ONCE);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -714,14 +1184,6 @@ mod tests {
         // A fetch finishing for a writer nothing was listed under changes nothing.
         outstanding.done(author(2));
         assert_eq!(outstanding.missed(), Missed::Nothing);
-    }
-
-    #[test]
-    fn a_lost_fetch_or_listing_leaves_whose_entries_are_missed_unknown() {
-        let mut outstanding = Outstanding::default();
-        outstanding.add(author(1));
-        outstanding.unknown = true;
-        assert_eq!(outstanding.missed(), Missed::Unknown);
     }
 
     #[test]

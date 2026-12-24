@@ -36,6 +36,9 @@ uuid = "1"
 # reaches.
 keys-account = { path = "../crates/keys-account", features = ["adversarial"] }
 keys-pairing = { path = "../crates/keys-pairing" }
+# The transport's traits, for a device that writes to the fleet document
+# without the sync service, as a misbehaving one can.
+keys-sync = { path = "../crates/keys-sync" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # keys-ffi's slow ops (ingest_from_kdbx / save_to_kdbx) are async and

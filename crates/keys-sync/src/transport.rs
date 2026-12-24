@@ -444,6 +444,18 @@ pub trait Transport: Send + Sync + 'static {
         pick: &EntryPick,
     ) -> impl Future<Output = Result<Picked, TransportError>> + Send;
 
+    /// The content `hash`, if `entry` still names it and this node's own
+    /// store has all of it, within `max_bytes`. Asks no peer. Like
+    /// [`Self::fetch`], it gives nothing for an entry replaced since it was
+    /// listed, so a read can't pass off what it replaced as current.
+    fn held(
+        &self,
+        doc: DocId,
+        entry: EntryRef,
+        hash: ContentHash,
+        max_bytes: u64,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, TransportError>> + Send;
+
     /// The content `hash`, read into memory within `max_bytes`, if `entry`
     /// names it: [`TransportError::ContentUnavailable`] if it doesn't, and
     /// [`TransportError::ContentTooLarge`], with nothing requested, if it

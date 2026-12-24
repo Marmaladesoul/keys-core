@@ -7,10 +7,12 @@
 //! tombstone. With `--write-off` it writes off the vault the account
 //! indexes (by the id the device keeps); otherwise none. With `--rekey` it
 //! re-keys the vault the account indexes (by the id the device keeps) under
-//! a keyfile minted for it, for every remaining device; the service makes
-//! its new document, and each remaining device takes the re-key up once it
-//! names the move.
-//! Without it, a removed device that may hold a vault the account indexes
+//! a keyfile minted for it, for every remaining device but those
+//! `--leave-out` names; the service makes its new document, and each device
+//! it was re-keyed for takes the re-key up once it names the move.
+//! `--write-off-vault` writes off another vault, named by its id in the
+//! account, which this device need not have.
+//! Without `--rekey`, a removed device that may hold a vault the account indexes
 //! gets the removal refused (naming the vaults it would leave open to the
 //! device) and the run ends.
 //!
@@ -57,6 +59,7 @@ use crate::account::{
 use crate::account_net::{SYNC_POLL, SYNC_WAIT};
 use crate::account_pair::{FLEET_DOC_FILE, FLEET_KEY_FILE, device_id_at, device_keys, write_whole};
 use crate::pairing::hex;
+use crate::sync_serve::RemoveDevice;
 
 /// The account keys Lost or Stolen replaces the account's with, kept from
 /// before the call until the move is named.
@@ -97,30 +100,32 @@ async fn wait_until_listed(
     Ok(())
 }
 
-/// Removes the device at `removed_dir` (its directory, or a file holding
-/// its id) from the account, once the service's read lists it, asking again while the fleet hasn't
-/// been read enough, as a client does. Any other refusal ends the run.
+/// Removes the device `removing` names from the account, once the service's
+/// read lists it and every device to leave out, asking again while the fleet
+/// hasn't been read enough, as a client does. Any other refusal ends the run.
 pub async fn remove_device(
     service: &SyncService,
     dir: &Path,
-    removed_dir: &Path,
+    removing: &RemoveDevice,
     rekeyed: Option<Vec<u8>>,
-    written_off: Option<Vec<u8>>,
+    written_off: Vec<Vec<u8>>,
 ) -> Result<()> {
-    let removed = device_id_at(removed_dir)?;
+    let removed = device_id_at(&removing.device)?;
+    let mut not_members = device_ids_at(&removing.leave_out)?;
+    not_members.push(removed.clone());
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
-    wait_until_listed(service, std::slice::from_ref(&removed), deadline).await?;
+    wait_until_listed(service, &not_members, deadline).await?;
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     // Minted once, so asking again finishes the same removal.
     let keyfile = new_keyfile()?;
-    let members = listed_but(service, std::slice::from_ref(&removed));
+    let members = listed_but(service, &not_members);
     loop {
         match service
             .remove_device(
                 removed.clone(),
                 Arc::clone(&account),
                 rekeyed_vaults(rekeyed.as_ref(), &keyfile, &members),
-                written_off.iter().cloned().collect(),
+                written_off.clone(),
             )
             .await
         {
@@ -153,11 +158,7 @@ pub async fn rekey_vault(
     vault_id: &str,
     args: &RekeyVaultArgs,
 ) -> Result<()> {
-    let left_out = args
-        .leave_out
-        .iter()
-        .map(|device| device_id_at(device))
-        .collect::<Result<Vec<_>>>()?;
+    let left_out = device_ids_at(&args.leave_out)?;
     let me = device_keys(dir)?.device_id();
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = left_out.iter().cloned().chain([me]).collect();
@@ -185,6 +186,12 @@ pub async fn rekey_vault(
             Err(error) => bail!("re-keying the vault refused ({error:?})"),
         }
     }
+}
+
+/// The ids of the devices `devices` name: each its directory, or a file
+/// holding its id.
+fn device_ids_at(devices: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
+    devices.iter().map(|device| device_id_at(device)).collect()
 }
 
 /// The devices the service's read lists, but for those in `left_out`.
@@ -230,8 +237,14 @@ pub struct LostOrStolenArgs {
     pub keep: Vec<PathBuf>,
     /// The file holding the account's recovery code, if the user has it.
     pub recovery_code: Option<PathBuf>,
-    /// Re-key the vault the account indexes, for this device and those kept.
+    /// Re-key the vault the account indexes, for this device and those kept
+    /// but for `leave_out`.
     pub rekey: bool,
+    /// The devices kept, but left out of that re-key: each its directory, or
+    /// a file holding its id.
+    pub leave_out: Vec<PathBuf>,
+    /// The file holding the account's id of another vault to write off.
+    pub write_off_vault: Option<PathBuf>,
 }
 
 /// Runs Lost or Stolen once the service's read lists this device and every
@@ -242,12 +255,10 @@ pub async fn lost_or_stolen(
     dir: &Path,
     args: &LostOrStolenArgs,
     rekeyed: Option<Vec<u8>>,
+    written_off: Vec<Vec<u8>>,
 ) -> Result<()> {
-    let survivors = args
-        .keep
-        .iter()
-        .map(|kept| device_id_at(kept))
-        .collect::<Result<Vec<_>>>()?;
+    let survivors = device_ids_at(&args.keep)?;
+    let left_out = device_ids_at(&args.leave_out)?;
     let me = device_keys(dir)?.device_id();
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let listed: Vec<Vec<u8>> = survivors.iter().cloned().chain([me]).collect();
@@ -272,6 +283,10 @@ pub async fn lost_or_stolen(
     // The backup key held before the run: its generation is the one the
     // code raises.
     let backup_key = crate::backup::stored(dir)?;
+    let members: Vec<Vec<u8>> = listed
+        .into_iter()
+        .filter(|device| !left_out.contains(device))
+        .collect();
     // Minted once, so asking again finishes the same replacement.
     let keyfile = new_keyfile()?;
     loop {
@@ -283,8 +298,8 @@ pub async fn lost_or_stolen(
                 recovery_code.clone(),
                 backup_key.clone(),
                 my_enrolment.clone(),
-                rekeyed_vaults(rekeyed.as_ref(), &keyfile, &listed),
-                Vec::new(),
+                rekeyed_vaults(rekeyed.as_ref(), &keyfile, &members),
+                written_off.clone(),
             )
             .await
         {

@@ -70,7 +70,7 @@ use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey, RecoverySecret};
 use zeroize::Zeroizing;
 
 use crate::config::{Clock, Tunables};
-use crate::fleet::{self, AccountConfig, FetchedCache, ReadFailure, ReadInput};
+use crate::fleet::{self, AccountConfig, FetchedCache, Fetching, ReadFailure, ReadInput};
 use crate::ids::{AuthorId, DocId};
 use crate::service::VerbError;
 use crate::transport::{Transport, TransportError};
@@ -562,12 +562,15 @@ impl<T: Transport> Ctx<T> {
     ) -> Result<FleetRead, VerbError> {
         let deadline = tokio::time::Instant::now() + self.tunables.fleet_follow_deadline;
         let mut previous = Arc::new(FetchedCache::new());
+        let mut fetching = Fetching::default();
         loop {
             let input = ReadInput {
                 config: config.clone(),
                 kept: Vec::new(),
                 known: known.clone(),
                 previous: Arc::clone(&previous),
+                fetching: std::mem::take(&mut fetching),
+                patience: self.tunables.fleet_fetch_patience,
                 call_timeout: self.tunables.transport_call_timeout,
                 deadline: self.tunables.fleet_read_deadline,
             };
@@ -577,6 +580,7 @@ impl<T: Transport> Ctx<T> {
                         return Ok(outcome.read);
                     }
                     previous = Arc::new(outcome.fetched);
+                    fetching = outcome.fetching;
                 }
                 Err(ReadFailure::Transport(TransportError::NodeLost)) => {
                     return Err(VerbError::Transport(TransportError::NodeLost));

@@ -610,9 +610,10 @@ impl<B: TransportBinder> Actor<B> {
             })
             .unwrap_or_default();
         let tunables = &self.config.tunables;
-        let (call_timeout, deadline) = (
+        let (call_timeout, patience, deadline) = (
             tunables.transport_call_timeout,
-            tunables.fleet_read_deadline,
+            tunables.fleet_fetch_patience,
+            tunables.friendship_read_deadline,
         );
         let interval = tunables.fleet_read_interval;
         let me = self.me.clone();
@@ -646,6 +647,7 @@ impl<B: TransportBinder> Actor<B> {
                     previous: Arc::clone(&session.fetched),
                     turn: session.sweep.turn(),
                     call_timeout,
+                    patience,
                     deadline,
                 };
                 tokio::spawn(async move {
@@ -667,8 +669,15 @@ impl<B: TransportBinder> Actor<B> {
             Purpose::Serve(Some(last)) => {
                 let last = Arc::clone(last);
                 tokio::spawn(async move {
-                    let held =
-                        friends::hold(transport, doc, last, our_writers, call_timeout, deadline);
+                    let held = friends::hold(
+                        transport,
+                        doc,
+                        last,
+                        our_writers,
+                        call_timeout,
+                        patience,
+                        deadline,
+                    );
                     let result = held.await.map(|()| Box::new(None));
                     Self::send(
                         &me,
