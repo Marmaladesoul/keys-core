@@ -951,7 +951,9 @@ impl SyncService {
     /// afresh. [`SyncVerbError::VaultBusy`] means nothing was tried, so
     /// adopt it again later; an unasked adoption that fails after the derive
     /// ran ([`SyncVerbError::AdoptFailed`]) clears the change's mark, and it
-    /// then waits for the user.
+    /// then waits for the user. `temp_dir` is as for
+    /// [`Engine::save_to_kdbx`](crate::Engine::save_to_kdbx): a caller that
+    /// may write the vault file but not its folder must give one.
     ///
     /// # Errors
     /// [`SyncVerbError`].
@@ -961,6 +963,7 @@ impl SyncService {
         owner_device_id: Vec<u8>,
         hash: Vec<u8>,
         vault_path: String,
+        temp_dir: Option<String>,
     ) -> Result<SyncIngestOutcome, SyncVerbError> {
         let outcome = self
             .inner
@@ -969,6 +972,7 @@ impl SyncService {
                 device_id(owner_device_id)?,
                 content_hash(hash)?,
                 PathBuf::from(vault_path),
+                temp_dir.map(PathBuf::from),
             )
             .await?;
         Ok(outcome.into())

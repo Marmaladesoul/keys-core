@@ -209,6 +209,7 @@ impl VaultEngine for SyncVaultEngine {
         judged: &KdfBounds,
         key: &VaultKey,
         vault_file: &Path,
+        save_temp_dir: Option<&Path>,
     ) -> Result<IngestOutcome, IngestError> {
         // The approval covers exactly the settings the user was shown, judged
         // as they were then, so a copy carrying any others, or a vault whose
@@ -239,7 +240,7 @@ impl VaultEngine for SyncVaultEngine {
             password,
             key.keyfile.clone(),
             settings,
-            None,
+            save_temp_dir.map(|dir| dir.to_string_lossy().into_owned()),
         ));
         match adopted {
             // The adoption saved the vault's file itself, so what it applied
@@ -263,9 +264,14 @@ impl VaultEngine for SyncVaultEngine {
 
 #[cfg(test)]
 mod tests {
+    use keepass_core::CompositeKey;
     use keepass_core::format::{Argon2Variant, Argon2Version, KdfParams};
+    use keepass_core::model::NewEntry;
 
     use super::*;
+    use crate::{
+        VaultDbKeyProvider, VaultDbKeyProviderError, VaultFieldProtector, VaultProtectorError,
+    };
 
     const MIB: u64 = 1024 * 1024;
 
@@ -338,5 +344,102 @@ mod tests {
         let change = classify(&peer, &vault);
         assert_eq!(change.cost, KdfCostId(peer.id()));
         assert_eq!(change.proposed, peer.to_string());
+    }
+
+    struct FixedKeys;
+
+    impl VaultDbKeyProvider for FixedKeys {
+        fn acquire_db_key(&self) -> Result<Vec<u8>, VaultDbKeyProviderError> {
+            Ok(vec![0x42; 32])
+        }
+        fn delete_db_key(&self) -> Result<(), VaultDbKeyProviderError> {
+            Ok(())
+        }
+    }
+
+    impl VaultFieldProtector for FixedKeys {
+        fn acquire_session_key(&self) -> Result<Vec<u8>, VaultProtectorError> {
+            Ok(vec![0x9c; 32])
+        }
+    }
+
+    /// The save an adoption ends with writes its temporary file where the
+    /// caller said, never beside the vault instead: told of a folder that
+    /// isn't there it fails and leaves the vault file as it was.
+    #[test]
+    fn an_adoption_saves_through_the_folder_it_is_given() {
+        const PASSWORD: &str = "test-password";
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = dir.path().join("vault.kdbx");
+        let copy = dir.path().join("copy.kdbx");
+        let composite = CompositeKey::from_password(PASSWORD.as_bytes());
+        let mut kdbx = Kdbx::create_empty_v4(&composite, "test").expect("create");
+        std::fs::write(&vault, kdbx.save_to_bytes().expect("bytes")).expect("write vault");
+
+        let root = kdbx.vault().root.id;
+        kdbx.add_entry(root, NewEntry::new("from-peer"))
+            .expect("add entry");
+        let mut params = kdbx.outer_header().decode_kdf_params().expect("params");
+        let KdfParams::Argon2 { iterations, .. } = &mut params else {
+            panic!("a new vault is Argon2");
+        };
+        *iterations += 1;
+        kdbx.rekey_with_kdf(&composite, &params).expect("re-key");
+        std::fs::write(&copy, kdbx.save_to_bytes().expect("bytes")).expect("write copy");
+
+        let engine = Engine::open(
+            dir.path().join("keys.db").to_string_lossy().into_owned(),
+            Arc::new(FixedKeys),
+            Arc::new(FixedKeys),
+            None,
+        )
+        .expect("open engine");
+        runtime
+            .block_on(engine.sync_with_disk(
+                vault.to_string_lossy().into_owned(),
+                PASSWORD.to_owned(),
+                None,
+                None,
+                None,
+            ))
+            .expect("first sync");
+        let adapter = SyncVaultEngine::new(engine, vault.clone(), runtime.handle().clone());
+        let change = classify(
+            &cost_of_file(&copy).expect("copy's settings"),
+            &adapter.vault_cost().expect("vault's settings"),
+        );
+        let key = VaultKey {
+            password: PASSWORD.as_bytes().to_vec().into(),
+            keyfile: None,
+        };
+        let adopt = |temp: &Path| {
+            adapter.adopt_peer_kdf(
+                DeviceId([7; 32]),
+                &copy,
+                change.cost,
+                &change.bounds,
+                &key,
+                &vault,
+                Some(temp),
+            )
+        };
+
+        let before = std::fs::read(&vault).expect("read vault");
+        assert_eq!(
+            adopt(&dir.path().join("missing")),
+            Err(IngestError::Failed(failure::ENGINE))
+        );
+        assert_eq!(std::fs::read(&vault).expect("read vault"), before);
+
+        let temp = dir.path().join("save-temp");
+        std::fs::create_dir(&temp).expect("temp folder");
+        // The failed save left the merge in the mirror, so whether this one
+        // counts as a change is beside the point: the file must be written.
+        adopt(&temp).expect("adopt through a folder that exists");
+        assert_eq!(
+            cost_of_file(&vault).expect("vault's settings"),
+            cost_of_file(&copy).expect("copy's settings")
+        );
     }
 }

@@ -273,11 +273,19 @@ impl Drop for KeptCopy {
 /// The answer to a [`KdfDecision`].
 pub(crate) type DecisionReply<R> = oneshot::Sender<Result<R, VerbError>>;
 
+/// Where an adoption saves the vault.
+#[derive(Debug)]
+pub(crate) struct AdoptionSave {
+    pub(crate) vault_file: PathBuf,
+    /// Where the save's temporary file goes; beside the vault if not said.
+    pub(crate) temp_dir: Option<PathBuf>,
+}
+
 /// What the user decided about a pending KDF change.
 #[derive(Debug)]
 pub(crate) enum KdfVerdict {
     Adopt {
-        vault_file: PathBuf,
+        save: Box<AdoptionSave>,
         reply: DecisionReply<IngestOutcome>,
     },
     Decline {
@@ -824,8 +832,8 @@ async fn decide<T: Transport>(
             report.line(ActivityKind::KdfDeclined, Some(&owner.0), Some(&hash));
             report.answers.push(DecisionAnswer::Decline(reply, Ok(())));
         }
-        KdfVerdict::Adopt { vault_file, reply } => {
-            let answer = adopt(input, &pending, vault_file, report).await;
+        KdfVerdict::Adopt { save, reply } => {
+            let answer = adopt(input, &pending, save, report).await;
             report.answers.push(DecisionAnswer::Adopt(reply, answer));
         }
     }
@@ -834,7 +842,7 @@ async fn decide<T: Transport>(
 async fn adopt<T: Transport>(
     input: &RoundInput<T>,
     pending: &PendingKdf,
-    vault_file: PathBuf,
+    save: Box<AdoptionSave>,
     report: &mut RoundReport,
 ) -> Result<IngestOutcome, VerbError> {
     let t = &input.tunables;
@@ -873,8 +881,15 @@ async fn adopt<T: Transport>(
             Trait::Engine,
             t.ingest_timeout,
             move || {
-                let outcome =
-                    engine.adopt_peer_kdf(owner, &copy, approved, &judged, &key, &vault_file);
+                let outcome = engine.adopt_peer_kdf(
+                    owner,
+                    &copy,
+                    approved,
+                    &judged,
+                    &key,
+                    &save.vault_file,
+                    save.temp_dir.as_deref(),
+                );
                 drop(key);
                 outcome
             },

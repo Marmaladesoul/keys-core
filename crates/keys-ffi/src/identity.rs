@@ -50,7 +50,7 @@
 //!     once the key is proven, so never in place of a refusal;
 //!   - a header damaged in a way detected without the key: a field that
 //!     doesn't parse, an unsupported version, KDF parameters that don't
-//!     decode, or a KDBX4 header failing its SHA-256 hash. These checks are
+//!     decode or that no derivation can run at, or a KDBX4 header failing its SHA-256 hash. These checks are
 //!     unkeyed, so reporting them under any credential reveals nothing about
 //!     the key;
 //!   - a KDBX3 header field that parses but holds the wrong value (its
@@ -136,6 +136,9 @@ pub enum VaultIdentityVerdict {
 ///   [`crate::KdfSettings`]) — refused from the header, before deriving. A
 ///   caller re-linking a vault it knows can pass that vault's recorded
 ///   settings (`Engine::recorded_kdf`) as the approval.
+/// - [`VaultError::KeyDerivationFailed`] if the key couldn't be derived for
+///   want of memory: neither the credential nor the file has been
+///   judged, so there is no verdict. Try again.
 ///
 /// A wrong password or malformed keyfile does NOT error: it is reported as
 /// [`VaultIdentityVerdict::Undecryptable`], because "won't open under this
@@ -172,6 +175,12 @@ pub fn verify_vault_identity(
     let Ok(kdf_params) = read.header().decode_kdf_params() else {
         return Ok(VaultIdentityVerdict::Unreadable);
     };
+    // Settings no derivation can run at are the same kind of damage. Judged
+    // here because `keepass-core` reports them as it does a want of memory,
+    // which is not the file's fault.
+    if !crate::kdf::can_derive(&kdf_params) {
+        return Ok(VaultIdentityVerdict::Unreadable);
+    }
     // No mirror to hold the file's KDF settings to: the ceiling, or the
     // caller's approval.
     crate::kdf::check_unrecorded_cost(&keys_engine::KdfCost::of(&kdf_params), approved.as_ref())?;
@@ -190,8 +199,8 @@ pub fn verify_vault_identity(
 /// of, or unlock.
 ///
 /// Only a key refusal ([`keys_engine::error::is_key_refusal`]) is
-/// [`VaultIdentityVerdict::Undecryptable`]. I/O, no KDBX magic and a
-/// field-protector failure are errors the caller can't resolve by
+/// [`VaultIdentityVerdict::Undecryptable`]. I/O, no KDBX magic, a derivation
+/// that couldn't run and a field-protector failure are errors the caller can't resolve by
 /// re-deriving. Every other failure is [`VaultIdentityVerdict::Unreadable`].
 ///
 /// `keepass_core::Error` is `#[non_exhaustive]`: a keepass-core pin bump must
@@ -201,6 +210,7 @@ pub fn verify_vault_identity(
 /// test that reaches it.
 fn verdict_for_unopened(err: keepass_core::Error) -> Result<VaultIdentityVerdict, VaultError> {
     use keepass_core::Error;
+    use keepass_core::crypto::CryptoError;
     use keepass_core::format::FormatError;
     match err {
         e if keys_engine::error::is_key_refusal(&e) => Ok(VaultIdentityVerdict::Undecryptable),
@@ -210,6 +220,7 @@ fn verdict_for_unopened(err: keepass_core::Error) -> Result<VaultIdentityVerdict
         // damage to the file.
         e @ (Error::Io(_)
         | Error::Format(FormatError::BadSignature1 | FormatError::BadSignature2)
+        | Error::Crypto(CryptoError::Kdf)
         | Error::Protector(_)) => Err(e.into()),
         // A deliberate classification, not a fallback. The only failure that
         // can stand for a wrong key is the refusal matched above: a KDBX4
@@ -317,8 +328,11 @@ mod tests {
         }
 
         #[test]
-        fn kdf_failure_is_unreadable() {
-            assert_unreadable(CryptoError::Kdf);
+        fn a_derivation_that_could_not_run_is_an_error_not_a_verdict() {
+            assert!(matches!(
+                verdict(CryptoError::Kdf),
+                Err(VaultError::KeyDerivationFailed)
+            ));
         }
 
         #[test]

@@ -119,6 +119,10 @@ fn vault_file() -> PathBuf {
     PathBuf::from("/vaults/v.kdbx")
 }
 
+fn save_temp_dir() -> PathBuf {
+    PathBuf::from("/save-temp")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adopting_merges_the_copy_shown_and_lets_it_go() {
     let t = two().await;
@@ -129,7 +133,13 @@ async fn adopting_merges_the_copy_shown_and_lets_it_go() {
 
     let adopted =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                change.owner,
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(adopted, Ok(IngestOutcome::Merged));
     assert_eq!(
@@ -138,7 +148,8 @@ async fn adopting_merges_the_copy_shown_and_lets_it_go() {
             t.other.id(),
             b"a-theirs".to_vec(),
             KdfCostId([0xaa; 32]),
-            vault_file()
+            vault_file(),
+            Some(save_temp_dir())
         )]
     );
     assert_eq!(t.me.status(&t.v).kdf_changes, Vec::<PeerKdfChange>::new());
@@ -148,7 +159,13 @@ async fn adopting_merges_the_copy_shown_and_lets_it_go() {
     // about or merged again.
     let again =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                change.owner,
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(again, Err(VerbError::NoSuchKdfChange));
     t.rounds(3).await;
@@ -171,8 +188,13 @@ async fn an_answer_does_not_wait_for_the_network() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let adopted = tokio::time::timeout(
         common::tunables().transport_call_timeout / 2,
-        t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file()),
+        t.me.service.adopt_peer_kdf(
+            t.v.clone(),
+            change.owner,
+            change.hash,
+            vault_file(),
+            Some(save_temp_dir()),
+        ),
     )
     .await;
     faults
@@ -196,7 +218,13 @@ async fn a_change_from_a_device_no_longer_in_the_roster_cannot_be_adopted() {
     until("the kept copy to go", || t.temp_files().is_empty()).await;
     let adopted =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                change.owner,
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(adopted, Err(VerbError::NoSuchKdfChange));
     assert_eq!(*t.engine.adopted.lock().unwrap(), Vec::new());
@@ -215,12 +243,19 @@ async fn only_the_copy_shown_can_be_adopted() {
                 change.owner,
                 ContentHash::of(b"something else"),
                 vault_file(),
+                Some(save_temp_dir()),
             )
             .await;
     assert_eq!(other_hash, Err(VerbError::NoSuchKdfChange));
     let other_device =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), t.mine.id(), change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                t.mine.id(),
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(other_device, Err(VerbError::NoSuchKdfChange));
 
@@ -230,7 +265,13 @@ async fn only_the_copy_shown_can_be_adopted() {
     std::fs::write(&kept[0], b"a-swapped").expect("swap");
     let swapped =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                change.owner,
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(swapped, Err(VerbError::NoSuchKdfChange));
     assert_eq!(*t.engine.adopted.lock().unwrap(), Vec::new());
@@ -249,7 +290,13 @@ async fn adopting_needs_the_vault_unlocked() {
     t.me.service.detach_engine(t.v.clone());
     let locked =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                change.owner,
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(locked, Err(VerbError::VaultLocked));
     assert_eq!(*t.engine.adopted.lock().unwrap(), Vec::new());
@@ -271,7 +318,13 @@ async fn a_newer_copy_replaces_the_question() {
     until("one kept copy", || t.temp_files().len() == 1).await;
     let stale =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), first.owner, first.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                first.owner,
+                first.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(stale, Err(VerbError::NoSuchKdfChange));
 }
@@ -450,7 +503,13 @@ async fn an_unasked_adoption_whose_copy_fails_to_open_waits_for_the_user() {
 
     let adopted =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                change.owner,
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(
         adopted,
@@ -473,7 +532,13 @@ async fn an_unasked_adoption_whose_copy_fails_to_open_waits_for_the_user() {
     t.engine.adopt_refuses_key.store(false, Ordering::SeqCst);
     let adopted =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                change.owner,
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(adopted, Ok(IngestOutcome::Merged));
 }
@@ -507,7 +572,13 @@ async fn an_unasked_adoption_the_vault_has_since_outgrown_waits_for_the_user() {
     *t.engine.judged_now.lock().unwrap() = Some(WEAKER);
     let adopted =
         t.me.service
-            .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+            .adopt_peer_kdf(
+                t.v.clone(),
+                change.owner,
+                change.hash,
+                vault_file(),
+                Some(save_temp_dir()),
+            )
             .await;
     assert_eq!(adopted, Err(VerbError::NoSuchKdfChange));
     assert!(t.engine.adopted.lock().unwrap().is_empty());
@@ -544,7 +615,13 @@ async fn another_accounts_stronger_settings_always_wait_for_the_user() {
     assert!(!change.adopt_without_asking);
     // The user can still say yes.
     t.me.service
-        .adopt_peer_kdf(t.v.clone(), change.owner, change.hash, vault_file())
+        .adopt_peer_kdf(
+            t.v.clone(),
+            change.owner,
+            change.hash,
+            vault_file(),
+            Some(save_temp_dir()),
+        )
         .await
         .expect("adopted");
 

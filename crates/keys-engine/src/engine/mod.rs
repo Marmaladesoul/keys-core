@@ -1333,7 +1333,7 @@ impl Engine {
     }
 
     /// Per-device-key sync transport: ingest a fetched peer KDBX blob under the
-    /// peer's `owner` device id (vs the `FILE_OWNER` sentinel that
+    /// peer's `owner` device id (vs the vault file's own owner, which
     /// [`Self::reconcile_with_disk_park_conflicts`] uses for the disk-watcher
     /// path). Distinct owners → distinct conflict rows → multi-peer `N`-way
     /// resolution. Same park-conflicts owner-rows engine underneath.
@@ -1354,7 +1354,9 @@ impl Engine {
     /// demands a different KDF cost from this mirror's vault file, checked
     /// before any key derivation (see [`crate::kdf_cost`]), and
     /// [`EngineError::MirrorKdfUnknown`] if the mirror has no recorded cost
-    /// to check it against — either way nothing is derived or written.
+    /// to check it against, and [`EngineError::ReservedOwner`] if `owner` is
+    /// the id kept for the vault's own file (`"file"`) — in each case nothing
+    /// is derived or written.
     /// Otherwise the same shape as
     /// [`Self::reconcile_with_disk_park_conflicts`]: a different vault's blob
     /// is refused with [`EngineError::VaultIdentityMismatch`] (mirror

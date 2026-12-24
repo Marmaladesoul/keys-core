@@ -43,17 +43,44 @@ use crate::events::{ChangeEvent, ConflictPayload};
 use crate::kdf_cost::{self, KdfCeiling, KdfCost, KdfPolicy};
 use crate::util::tree::{contains_entry, find_entry};
 
-/// Owner sentinel for the disk/iroh sync peer.
-///
-/// The owner-rows store keys conflict rows by an opaque peer identifier. The
-/// reconcile path collapses "whatever synced into the watched kdbx file" into
-/// a single peer — correct for the 2-device path the live sync ships today.
-///
-/// TODO(multi-peer): true N-peer differentiation threads a real peer id from
-/// the sync layer through to [`Engine::ingest_peer`] instead of this single
-/// sentinel, so divergent values from peers B and C don't share one owner row.
-/// Out of scope for the Phase-4 switch.
-pub(crate) const FILE_OWNER: &str = "file";
+/// The owner id the vault's own file has in the mirror's tables.
+const FILE_OWNER_ID: &str = "file";
+
+/// Whose copy an ingest merges: its conflicts are stored under this owner,
+/// each replacing only that owner's last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owner<'a> {
+    /// The vault's own file, whoever wrote it.
+    File,
+    /// A peer's copy, under the id its caller gave it.
+    Peer(PeerOwner<'a>),
+}
+
+/// A peer's owner id: any but the one that stands for the vault's own file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerOwner<'a>(&'a str);
+
+impl<'a> PeerOwner<'a> {
+    /// # Errors
+    /// [`EngineError::ReservedOwner`] for the vault file's own id.
+    pub(crate) fn new(id: &'a str) -> Result<Self, EngineError> {
+        if id == FILE_OWNER_ID {
+            Err(EngineError::ReservedOwner)
+        } else {
+            Ok(Self(id))
+        }
+    }
+}
+
+impl<'a> Owner<'a> {
+    /// The id the mirror's tables store.
+    pub(crate) fn id(self) -> &'a str {
+        match self {
+            Self::File => FILE_OWNER_ID,
+            Self::Peer(PeerOwner(id)) => id,
+        }
+    }
+}
 
 /// Aggregate counts of merge mutations applied to `SQLite`.
 ///
@@ -697,7 +724,7 @@ fn swap_entry_in_tree(
 ///
 /// Reads / parses / unlocks the disk kdbx and projects the remote vault, then
 /// hands it to [`Engine::ingest_peer`] (the owner-rows ingest) under the
-/// [`FILE_OWNER`] sentinel. `ingest_peer` runs the per-entry `classify` brain
+/// file's own owner ([`Owner::File`]). `ingest_peer` runs the per-entry `classify` brain
 /// and, in one transaction:
 ///
 /// - advances the local mirror for one-sided / non-overlapping peer edits
@@ -737,7 +764,7 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     _now: chrono::DateTime<chrono::Utc>,
     kdf: KdfPolicy<'_>,
 ) -> Result<(ParkConflictsResult, crate::VouchedFile), EngineError> {
-    // The disk file is one peer under the FILE_OWNER sentinel — the
+    // The disk file is one peer under Owner::File — the
     // file-watcher / Syncthing / external-client path. It is the vault's own
     // file, whose KDF settings its user may legitimately change in any
     // client — so a changed cost isn't refused outright like a peer's, but
@@ -746,7 +773,7 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     let disk = parse_kdbx_header(bytes)?;
     kdf_cost::check_vault_header(&disk, recorded_kdf_cost(engine)?.as_ref(), kdf)?;
     let disk = unlock_kdbx(engine, disk, composite_key)?;
-    let result = ingest_kdbx_as_owner(engine, &disk, FILE_OWNER)?.result;
+    let result = ingest_kdbx_as_owner(engine, &disk, Owner::File)?.result;
     // This mirror now saves under this file's envelope, so its recorded
     // cipher / KDF cost follow the file — recorded only once the file has
     // decrypted and passed the replica gate inside the ingest.
@@ -756,7 +783,7 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
 
 /// Per-device-key sync transport: ingest a fetched peer KDBX blob under the
 /// peer's own device-id `owner`, so 3+ peers' divergences land in distinct
-/// owner rows (vs the single `FILE_OWNER` used for the disk-watcher path). Same
+/// owner rows (vs the single [`Owner::File`] used for the disk-watcher path). Same
 /// owner-rows engine; the owner string is the only difference — plus the
 /// KDF-cost gate, which runs on the blob's unauthenticated outer header before
 /// any key derivation ([`ensure_same_kdf_cost`]).
@@ -770,6 +797,7 @@ pub(crate) fn ingest_peer_from_kdbx(
     composite_key: &CompositeKey,
     owner: &str,
 ) -> Result<PeerCopyIngest, EngineError> {
+    let owner = PeerOwner::new(owner)?;
     let bytes = std::fs::read(kdbx_path)?;
     let head = PeerHead::of(owner, &bytes);
     if head.already_applied(engine)? {
@@ -781,7 +809,7 @@ pub(crate) fn ingest_peer_from_kdbx(
     let peer = parse_kdbx_header(bytes)?;
     ensure_same_kdf_cost(engine, &peer)?;
     let peer = unlock_kdbx(engine, peer, composite_key)?;
-    let ingested = ingest_kdbx_as_owner(engine, &peer, owner)?;
+    let ingested = ingest_kdbx_as_owner(engine, &peer, Owner::Peer(owner))?;
     if ingested.settled {
         head.record(engine)?;
     }
@@ -802,9 +830,9 @@ struct PeerHead<'a> {
 }
 
 impl<'a> PeerHead<'a> {
-    fn of(owner: &'a str, bytes: &[u8]) -> Self {
+    fn of(owner: PeerOwner<'a>, bytes: &[u8]) -> Self {
         Self {
-            owner,
+            owner: owner.0,
             content_sha256: Sha256::digest(bytes).into(),
         }
     }
@@ -892,6 +920,7 @@ pub(crate) fn adopt_peer_kdf(
     vault_path: &Path,
     temp_dir: Option<&Path>,
 ) -> Result<PeerCopyIngest, EngineError> {
+    let owner = PeerOwner::new(owner)?;
     let peer_bytes = std::fs::read(peer_path)?;
     let head = PeerHead::of(owner, &peer_bytes);
     let peer = parse_kdbx_header(peer_bytes)?;
@@ -953,7 +982,7 @@ pub(crate) fn adopt_peer_kdf(
             ))
         })?;
     crate::save::ensure_replaceable(engine, vault_path)?;
-    let ingested = ingest_kdbx_as_owner(engine, &peer, owner)?;
+    let ingested = ingest_kdbx_as_owner(engine, &peer, Owner::Peer(owner))?;
     let written = crate::save::save(engine, vault_path, &mut template, temp_dir)?;
     // The adopted settings become the recorded ones. The fact rows are
     // mirror state, so the file just written still corresponds: settle the
@@ -1036,7 +1065,7 @@ impl From<OwnerIngest> for PeerCopyIngest {
 fn ingest_kdbx_as_owner(
     engine: &mut Engine,
     disk_kdbx: &Kdbx<Unlocked>,
-    owner: &str,
+    owner: Owner<'_>,
 ) -> Result<OwnerIngest, EngineError> {
     // Project the remote vault — the same prefix the eager-merge path used.
     let mut remote_vault = disk_kdbx
@@ -1046,11 +1075,11 @@ fn ingest_kdbx_as_owner(
     // ingest gave the mirror from the same file.
     crate::identity::assign_file_identity(&mut remote_vault, disk_kdbx);
 
-    // Owner-rows ingest under `owner` (FILE_OWNER for the disk path, the peer's
+    // Owner-rows ingest under `owner` (Owner::File for the disk path, the peer's
     // device id for the per-device-key transport). `ingest_peer` advances local
     // on auto-merge and writes owner rows on a held conflict, committing its
     // own transaction.
-    let outcome = engine.ingest_peer(owner, &remote_vault)?;
+    let outcome = engine.ingest_owned(owner, &remote_vault)?;
     let versions_settled = outcome.conflicted.is_empty()
         && outcome.unrecognised.is_empty()
         && outcome.tombstones_unreadable.is_empty();
@@ -1094,7 +1123,7 @@ fn ingest_kdbx_as_owner(
         // stop the write: another device on this file reads our version from
         // it, over the history we decided by. Old versions only the replaced
         // file held go with it, if no device that wrote it is still there.
-        if owner == FILE_OWNER
+        if owner == Owner::File
             && versions_settled
             && !engine.persistence_state()?.is_dirty()
             && crate::facets::vault_digest(&remote_vault)? != engine.content_digest()?

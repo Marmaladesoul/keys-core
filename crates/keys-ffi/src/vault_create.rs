@@ -169,6 +169,7 @@ pub(crate) fn vault_err_to_engine_err(e: VaultError) -> EngineError {
             recorded: None,
             file,
         },
+        VaultError::VaultTooLarge(detail) => EngineError::VaultTooLarge { detail },
         other => EngineError::Internal(other.to_string()),
     }
 }

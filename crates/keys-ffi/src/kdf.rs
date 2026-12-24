@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use keepass_core::crypto::kdf::MAX_AES_KDF_ROUNDS;
 use keepass_core::format::{Argon2Variant, Argon2Version, KdfParams};
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keys_engine::VouchedFile;
@@ -22,6 +23,11 @@ const APPROVAL_SALT_LEN: usize = 32;
 const ARGON2_VERSION_10: u32 = 0x10;
 /// Argon2 algorithm version 1.3, as KDBX4 stores it.
 const ARGON2_VERSION_13: u32 = 0x13;
+
+/// Argon2's least memory per lane, in KiB: two blocks for each of a lane's
+/// four slices.
+const ARGON2_MIN_KIB_PER_LANE: u64 = 8;
+const BYTES_PER_KIB: u64 = 1024;
 
 /// The exact KDF settings a vault file demands, salt aside — what the user
 /// is shown and, on approval, what is passed back as `approved_kdf`.
@@ -312,6 +318,22 @@ pub(crate) fn check_unrecorded_cost(
         .map_err(|_| crate::VaultError::KdfApprovalRequired(cost.to_string()))
 }
 
+/// Whether a derivation can run at `params` at all, whatever memory is free.
+/// Some settings a header can decode to never can: AES-KDF rounds outside what
+/// `keepass-core` runs, or less Argon2 memory than its lanes need.
+pub(crate) fn can_derive(params: &KdfParams) -> bool {
+    match params {
+        KdfParams::AesKdf { rounds, .. } => (1..=MAX_AES_KDF_ROUNDS).contains(rounds),
+        KdfParams::Argon2 {
+            memory_bytes,
+            parallelism,
+            ..
+        } => memory_bytes / BYTES_PER_KIB >= ARGON2_MIN_KIB_PER_LANE * u64::from(*parallelism),
+        // A KDF newer than this build models: `keepass-core` judges it.
+        _ => true,
+    }
+}
+
 fn settings_of_cost(cost: &KdfCost) -> Result<KdfSettings, EngineError> {
     match cost.params() {
         KdfParams::AesKdf { rounds, .. } => Ok(KdfSettings::AesKdf { rounds: *rounds }),
@@ -388,7 +410,44 @@ pub(crate) fn cost_of_settings(settings: &KdfSettings) -> Result<KdfCost, Engine
 
 #[cfg(test)]
 mod tests {
+    use keepass_core::CompositeKey;
+    use keepass_core::crypto::derive_transformed_key;
+
     use super::*;
+
+    /// `can_derive` answers what `keepass-core` does at each edge, so a file
+    /// is never called damaged for settings that would have run.
+    #[test]
+    fn can_derive_agrees_with_the_derivation() {
+        let aes = |rounds| KdfParams::AesKdf {
+            seed: [0; 32],
+            rounds,
+        };
+        let argon2 = |kib, parallelism| KdfParams::Argon2 {
+            variant: Argon2Variant::Argon2id,
+            salt: vec![0; APPROVAL_SALT_LEN],
+            iterations: 1,
+            memory_bytes: kib * BYTES_PER_KIB,
+            parallelism,
+            version: Argon2Version::V13,
+        };
+        let composite = CompositeKey::from_password(b"test-password");
+        for (params, runs) in [
+            (aes(0), false),
+            (aes(1), true),
+            (aes(MAX_AES_KDF_ROUNDS + 1), false),
+            (argon2(8, 1), true),
+            (argon2(31, 4), false),
+            (argon2(32, 4), true),
+        ] {
+            assert_eq!(can_derive(&params), runs, "{params:?}");
+            assert_eq!(
+                derive_transformed_key(&composite, &params).is_ok(),
+                runs,
+                "{params:?}"
+            );
+        }
+    }
 
     #[test]
     fn settings_round_trip_through_the_engine_cost() {

@@ -30,6 +30,7 @@ use crate::host::SyncHost;
 use crate::ids::{ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexOutcome, IndexVault, IndexVaultError, TakePart, TakenPart};
 use crate::rekey::{RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault};
+use crate::round::AdoptionSave;
 use crate::status::{MergeFailure, NodeStatus, RefusalKind, VaultSyncStatus, WaitReason};
 use crate::succession::{Asked, FleetMove, LostOrStolen, RemoveDevice, RemoveDeviceError};
 use crate::switch::{
@@ -1195,6 +1196,11 @@ impl<B: TransportBinder> SyncService<B> {
     /// does only local work (the copy is already here) and returns once the
     /// file is written.
     ///
+    /// `save_temp_dir` is where the save writes its temporary file before
+    /// renaming it over the vault file, so it must be on the same volume;
+    /// `None` puts it beside the vault file. A caller that may write the
+    /// vault file but not its folder must give one.
+    ///
     /// A change that weakens the vault's settings
     /// ([`PeerKdfChange::weakens`](crate::PeerKdfChange::weakens)) wants a
     /// fresh authentication by the user, not just a tap; the client asks
@@ -1213,12 +1219,16 @@ impl<B: TransportBinder> SyncService<B> {
         owner: DeviceId,
         hash: ContentHash,
         vault_file: std::path::PathBuf,
+        save_temp_dir: Option<std::path::PathBuf>,
     ) -> Result<IngestOutcome, VerbError> {
         self.ask(|reply| Input::AdoptKdf {
             vault,
             owner,
             hash,
-            vault_file,
+            save: Box::new(AdoptionSave {
+                vault_file,
+                temp_dir: save_temp_dir,
+            }),
             reply,
         })
         .await

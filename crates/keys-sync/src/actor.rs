@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -56,8 +56,8 @@ use crate::keyfile::KeyfileKeys;
 use crate::redact;
 use crate::rekey::RekeyVault;
 use crate::round::{
-    self, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey, RoundInput, RoundMemo,
-    RoundReport,
+    self, AdoptionSave, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey,
+    RoundInput, RoundMemo, RoundReport,
 };
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
@@ -420,7 +420,8 @@ pub(crate) enum Input<T> {
         vault: VaultId,
         owner: DeviceId,
         hash: ContentHash,
-        vault_file: PathBuf,
+        /// Boxed to keep [`Input`] small.
+        save: Box<AdoptionSave>,
         reply: Reply<IngestOutcome>,
     },
     DeclineKdf {
@@ -1757,11 +1758,11 @@ impl<B: TransportBinder> Actor<B> {
                 vault,
                 owner,
                 hash,
-                vault_file,
+                save,
                 reply,
             } => {
                 let verdict = if self.engines.contains_key(&vault) {
-                    KdfVerdict::Adopt { vault_file, reply }
+                    KdfVerdict::Adopt { save, reply }
                 } else {
                     let _ = reply.send(Err(VerbError::VaultLocked));
                     return;
