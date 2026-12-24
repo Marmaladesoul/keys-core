@@ -602,20 +602,26 @@ impl<B: TransportBinder> SyncService<B> {
     /// document that began after that and missed nothing (an entry whose
     /// writer nobody can reach holds it up), and only then
     /// removes the vault as [`Self::remove`] does. On any error nothing was
-    /// removed, so keep the vault's copy.
+    /// removed, so go on syncing it.
     ///
-    /// Once it returns `Ok`, look at [`Self::account_status`]'s read again
-    /// before deleting the copy: another device may have let its own go at
-    /// the same moment. Of two that do, each answering the other, the read of
-    /// at least one shows the other's release, so if each keeps its copy
-    /// where the read leaves no other device with one, a copy remains. Where
-    /// a third device answered either, or more than two let go at once, that
-    /// rests on the releases having been passed on by then.
+    /// Once it returns `Ok`, never delete the vault's copy: another device
+    /// says it holds the release, not that its vault file still has this
+    /// copy's entries. Look at [`Self::account_status`]'s read again, since
+    /// another device may have let its own copy go at the same moment:
     ///
-    /// A copy kept that way is one the core has already removed: it syncs
-    /// nowhere, and the account reads this device as having let it go. Tell
-    /// the user, keep its keyfile with it, and add the vault back to sync it
-    /// again.
+    /// - **Another device still has a copy:** keep this one out of sync but
+    ///   recoverable as a file until the user discards it
+    ///   ([`crate::switch`]).
+    /// - **None does:** this is the only copy. Leave it where it is, keep its
+    ///   keyfile with it and tell the user: the core has already removed the
+    ///   vault, so it syncs nowhere, and the account reads this device as
+    ///   having let it go. Adding it back syncs it again.
+    ///
+    /// Of two devices that let go at once, each answering the other, the
+    /// read of at least one shows the other's release, so a copy stays in
+    /// place. Where a third device answered either, or more than two let go
+    /// at once, that rests on the releases having been passed on by then;
+    /// the files set aside don't.
     ///
     /// Each call writes the release afresh, so a call after
     /// [`VerbError::ReleaseUnseen`] waits for a device to hold its own

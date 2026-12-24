@@ -893,10 +893,17 @@ impl SyncService {
     /// of the vault's current epoch, to the fleet document and waits until another current device says
     /// its store holds it whole, then for a read of the fleet document begun
     /// after that. Only then does it remove the vault as `remove` does.
-    /// Once this returns `Ok`, look at the account status's read again and
-    /// delete the vault's copy only if another device still has one: it may
-    /// have let its own go at the same moment (see
+    ///
+    /// Once this returns `Ok`, never delete the vault's copy: it can hold
+    /// entries no other device's file still has. Look at the account
+    /// status's read again. If another device still has a copy, keep this
+    /// one out of sync but recoverable as a file until the user discards it
+    /// (the Trash, or an in-app list where there is none). If none does, it
+    /// is the only one, as another device may have let its own go at the
+    /// same moment: leave it where it is, keep its keyfile with it and tell
+    /// the user the vault no longer syncs until they add it back (see
     /// [`keys_sync::SyncService::release_and_remove`]).
+    ///
     /// On any error nothing was removed. Each call writes the release
     /// afresh, so asking again after `ReleaseUnseen` waits for a device to
     /// hold the new one.

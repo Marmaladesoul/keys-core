@@ -42,12 +42,16 @@
 //! ([`crate::SyncService::release_switched_off`]) once another device, not
 //! itself switched off, says it holds this device's present copy (the
 //! intent's writer among them, so a lone custodian can switch off the one
-//! other holder). The core asks no more of it, and the client then keeps
+//! other holder). The core asks no more of it. However a vault is let go,
+//! by another device's switch-off or by the user here, the client then keeps
 //! the copy **out of sync but recoverable as a file** until the user
 //! discards it: on a desktop with a system Trash (macOS, Windows' Recycle
 //! Bin, the freedesktop Trash) it goes to the Trash; on a mobile client
 //! with no Trash it can reach, a list of vaults removed from sync in
-//! app-private storage keeps it, with no expiry. Its keyfile is handled as
+//! app-private storage keeps it, with no expiry. The exception is a copy
+//! the user let go here that the account's read then shows to be the only
+//! one: it stays where it is, its keyfile with it
+//! ([`crate::SyncService::release_and_remove`]). Otherwise its keyfile is handled as
 //! for any vault the user removes, never put beside the file, and the copy
 //! is never re-keyed to open with the password alone. Until the vault is
 //! re-keyed or written off, switching the device on again gives the
