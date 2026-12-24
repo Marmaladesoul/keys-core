@@ -963,8 +963,9 @@ impl Engine {
         self.merged_file.as_ref().map(|merged| merged.signature)
     }
 
-    /// What the vault file holds less of than the mirror though no write is
-    /// owed for it, as this engine's last reconcile found it.
+    /// What this engine's last reconcile found that the vault file and the
+    /// mirror each hold and a write can't settle, until the file is next
+    /// saved or taken in.
     #[must_use]
     pub fn file_shortfall(&self) -> &crate::FileShortfall {
         &self.file_shortfall
@@ -1420,13 +1421,6 @@ impl Engine {
             now,
             kdf,
         )?;
-        // Whatever it adopted or held, the mirror has now absorbed this file:
-        // a save may replace it, even where nothing below records it.
-        self.merged_file = Some(MergedFile {
-            signature: read.signature,
-            recorded: self.kdbx_state_signature()?,
-        });
-        self.file_shortfall = shortfall;
         // Dirty already if anything came in; not if an older copy was put
         // back under a clean mirror.
         if matches!(
@@ -1439,6 +1433,15 @@ impl Engine {
         {
             self.owe_a_write()?;
         }
+        // Whatever it adopted or held, the mirror has now absorbed this file:
+        // a save may replace it, even where nothing below records it. Only
+        // once what the file is owed is stored: had that failed, the file must
+        // still read as changed, or the next look would find nothing due.
+        self.merged_file = Some(MergedFile {
+            signature: read.signature,
+            recorded: self.kdbx_state_signature()?,
+        });
+        self.file_shortfall = shortfall;
 
         // Digest-proven convergence is a mirror↔disk correspondence
         // point — but only when the mirror was CLEAN going in. Then

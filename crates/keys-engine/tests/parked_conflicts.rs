@@ -2756,7 +2756,7 @@ fn a_file_without_an_old_version_is_named_not_rewritten() {
         matches!(result, ParkConflictsResult::NoChange),
         "got {result:?}"
     );
-    assert_eq!(f.engine.file_shortfall().old_versions, vec![seed]);
+    assert_eq!(f.engine.file_shortfall().held_in_part, vec![seed]);
 
     let mut envelope = reopen_kdbx(&f.kdbx_path);
     f.engine
@@ -2766,4 +2766,193 @@ fn a_file_without_an_old_version_is_named_not_rewritten() {
         *f.engine.file_shortfall(),
         keys_engine::FileShortfall::default()
     );
+}
+
+/// The one entry in the fixture's vault.
+fn the_entry(engine: &Engine) -> uuid::Uuid {
+    engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid
+}
+
+fn save(f: &mut Fixture) {
+    let mut envelope = reopen_kdbx(&f.kdbx_path);
+    f.engine
+        .save_to_kdbx(&f.kdbx_path, &mut envelope, None)
+        .expect("save");
+}
+
+/// Creates a group, which the older files these tests put back lack.
+fn add_newer_group(engine: &mut Engine) {
+    let tree = engine.group_tree().expect("groups");
+    let root = tree.iter().find(|g| g.parent_uuid.is_none()).expect("root");
+    engine
+        .create_group(
+            root.uuid,
+            keys_engine::NewGroupFields {
+                name: "Newer".into(),
+                notes: String::new(),
+                icon: keys_engine::IconRef::Builtin(0),
+            },
+        )
+        .expect("create");
+}
+
+/// The file's copy of an entry this build can't merge is in no conflict row,
+/// so where nothing came in from a file holding one, the file isn't owed a
+/// write, whatever else it lacks: the entry is named instead. Every later
+/// merge names it again.
+#[test]
+fn a_file_holding_an_entry_that_cannot_be_merged_is_not_written() {
+    let mut f = fixture();
+    let seed = the_entry(&f.engine);
+    write_tombstone_slot_to_file(&mut f, seed, UNREADABLE_TOMBSTONES);
+    let theirs = std::fs::read(&f.kdbx_path).expect("read");
+    let _ = reconcile(&mut f);
+    add_newer_group(&mut f.engine);
+    save(&mut f);
+    std::fs::write(&f.kdbx_path, &theirs).expect("put theirs back");
+
+    for _ in 0..2 {
+        let result = reconcile(&mut f);
+        assert!(
+            matches!(result, ParkConflictsResult::NoChange),
+            "got {result:?}"
+        );
+        assert_eq!(f.engine.file_shortfall().unmerged, vec![seed]);
+        assert!(!f.engine.persistence_state().expect("state").is_dirty());
+    }
+}
+
+/// The mirror's own database, opened beside the engine.
+fn open_mirror(f: &Fixture) -> rusqlite::Connection {
+    use std::fmt::Write as _;
+    let mut key = String::new();
+    for byte in DB_KEY_BYTES {
+        write!(key, "{byte:02x}").expect("hex");
+    }
+    let db = rusqlite::Connection::open(f.kdbx_path.with_file_name("keys.db")).expect("open");
+    db.execute_batch(&format!("PRAGMA key = \"x'{key}'\""))
+        .expect("key");
+    db
+}
+
+/// If what the file is owed can't be stored, the file still reads as changed:
+/// asked again, the merge finds it again, rather than nothing being due.
+#[test]
+fn a_debt_that_cannot_be_stored_leaves_the_file_to_be_merged_again() {
+    let mut f = fixture();
+    let older = std::fs::read(&f.kdbx_path).expect("read");
+    add_newer_group(&mut f.engine);
+    save(&mut f);
+    std::fs::write(&f.kdbx_path, older).expect("put the older file back");
+
+    let db = open_mirror(&f);
+    db.execute_batch(
+        "CREATE TRIGGER no_debt BEFORE UPDATE ON setting \
+         WHEN NEW.key = 'persistence.mutation_seq' \
+         BEGIN SELECT RAISE(ABORT, 'no room'); END;",
+    )
+    .expect("refuse the debt");
+    let refused =
+        f.engine
+            .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now());
+    assert!(refused.is_err(), "got {refused:?}");
+    assert_eq!(
+        f.engine.file_standing(&f.kdbx_path).expect("standing"),
+        FileStanding::Changed
+    );
+
+    db.execute_batch("DROP TRIGGER no_debt;").expect("let it");
+    let _ = reconcile(&mut f);
+    assert_eq!(
+        f.engine.file_standing(&f.kdbx_path).expect("standing"),
+        FileStanding::Absorbed { owes_write: true }
+    );
+}
+
+/// What the digest doesn't see, or the merge can't order, is named rather
+/// than written: here the expiry, then the built-in icon.
+#[test]
+fn an_expiry_or_a_built_in_icon_the_file_lacks_is_named_not_written() {
+    let edits = [
+        keys_engine::EntryUpdate {
+            expires_at: Some(Some(4_000_000_000_000)),
+            ..Default::default()
+        },
+        keys_engine::EntryUpdate {
+            icon: Some(keys_engine::IconRef::Builtin(5)),
+            ..Default::default()
+        },
+    ];
+    for edit in edits {
+        let mut f = fixture();
+        f.engine.set_history_max_items(0).expect("keep no history");
+        save(&mut f);
+        let older = std::fs::read(&f.kdbx_path).expect("read");
+        let seed = the_entry(&f.engine);
+        f.engine.update_entry(seed, edit).expect("edit");
+        save(&mut f);
+        std::fs::write(&f.kdbx_path, older).expect("put the older file back");
+
+        let result = reconcile(&mut f);
+        assert!(
+            matches!(result, ParkConflictsResult::NoChange),
+            "got {result:?}"
+        );
+        assert_eq!(f.engine.file_shortfall().held_in_part, vec![seed]);
+        assert!(!f.engine.persistence_state().expect("state").is_dirty());
+    }
+}
+
+/// Two devices on one file that chose different built-in icons for an entry
+/// stop writing it.
+#[test]
+fn two_devices_with_different_icons_stop_writing_one_file() {
+    /// Turns each device takes; it may write in the first alone.
+    const TURNS: usize = 4;
+    let mut a = fixture();
+    let seed = the_entry(&a.engine);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut b = Engine::open(
+        &dir.path().join("b.db"),
+        &FixedKey(DB_KEY_BYTES),
+        protector(),
+        None,
+    )
+    .expect("open b");
+    b.ingest_from_kdbx(&reopen_kdbx(&a.kdbx_path))
+        .expect("b takes the file in");
+    let set_icon = |engine: &mut Engine, icon| {
+        engine
+            .update_entry(
+                seed,
+                keys_engine::EntryUpdate {
+                    icon: Some(keys_engine::IconRef::Builtin(icon)),
+                    ..Default::default()
+                },
+            )
+            .expect("set the icon");
+    };
+    set_icon(&mut b, 7);
+    let theirs = dir.path().join("b.kdbx");
+    b.save_to_kdbx(&theirs, &mut reopen_kdbx(&a.kdbx_path), None)
+        .expect("b saves elsewhere");
+    set_icon(&mut a.engine, 5);
+    save(&mut a);
+
+    for turn in 0..TURNS {
+        for engine in [&mut b, &mut a.engine] {
+            let _ = engine
+                .reconcile_with_disk_park_conflicts(&a.kdbx_path, &composite(), chrono::Utc::now())
+                .expect("reconcile");
+            if engine.persistence_state().expect("state").is_dirty() {
+                assert_eq!(turn, 0, "still written in turn {turn}");
+                engine
+                    .save_to_kdbx(&a.kdbx_path, &mut reopen_kdbx(&a.kdbx_path), None)
+                    .expect("save");
+            }
+        }
+    }
 }

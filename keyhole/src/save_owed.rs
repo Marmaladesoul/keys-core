@@ -100,7 +100,7 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
             outcome,
             held_conflicts,
             unmerged_entries,
-            old_versions_missing,
+            entries_held_in_part,
         }) => {
             let outcome = match outcome {
                 SaveOwedOutcome::NothingOwed => "nothing-owed",
@@ -112,8 +112,8 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
             if !unmerged_entries.is_empty() {
                 println!("unmerged={}", unmerged_entries.len());
             }
-            if !old_versions_missing.is_empty() {
-                println!("old-versions-missing={}", old_versions_missing.len());
+            if !entries_held_in_part.is_empty() {
+                println!("held-in-part={}", entries_held_in_part.len());
             }
             if close {
                 anyhow::ensure!(
