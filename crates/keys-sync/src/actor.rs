@@ -22,6 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use keys_account::fleet::{
     CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
@@ -44,8 +45,8 @@ use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, PersistenceTap, VaultEngine, Vouched};
 use crate::first_copy::{self, CopyOpener, FirstCopy, FirstCopyRefused};
 use crate::fleet::{
-    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, FetchedCache, Fetching,
-    Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome,
+    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, DocAnswers, FetchedCache,
+    Fetching, Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome,
 };
 use crate::foreign::{Called, Gate, Trait};
 use crate::friends::{FriendReadOutcome, FriendshipRefused, PersonEnded, Tended};
@@ -71,8 +72,8 @@ use crate::status::{
 use crate::succession::{Asked, Followed, NewDocWritten, RemovalSet, RemoveDeviceError};
 use crate::switch::{SwitchOffRefused, SwitchOn};
 use crate::transport::{
-    DocEvent, EventSink, EventSource, NodeSecret, Transport, TransportBinder, TransportError,
-    TransportEvent,
+    DocEvent, EventSink, EventSource, NodeSecret, RoundEnd, Transport, TransportBinder,
+    TransportError, TransportEvent,
 };
 
 mod friends;
@@ -818,6 +819,8 @@ struct AccountSlot {
     /// a move isn't followed or run from one that may not, since this
     /// device's word carried over is what that read says.
     own_writes: OwnWrites,
+    /// What its other devices answer when asked to sync the document.
+    answers: DocAnswers,
 }
 
 /// Whether the account's reads list this device's fleet writes.
@@ -835,6 +838,17 @@ enum OwnWrites {
 }
 
 impl AccountSlot {
+    /// [`AccountStatus::no_longer_served_by`].
+    fn no_longer_served_by(&self, after: Duration) -> Vec<NodeId> {
+        let devices = self
+            .read
+            .iter()
+            .flat_map(|(read, _)| &read.view.devices)
+            .map(|device| NodeId(device.enrolment.endpoint_id()))
+            .collect();
+        self.answers.no_longer_served_by(after, &devices)
+    }
+
     fn new(config: AccountConfig) -> Self {
         Self {
             config,
@@ -855,6 +869,7 @@ impl AccountSlot {
             last_read_ms: None,
             moving: Moving::Idle,
             own_writes: OwnWrites::Unread,
+            answers: DocAnswers::default(),
         }
     }
 
@@ -2505,6 +2520,7 @@ impl<B: TransportBinder> Actor<B> {
             account.fetching = None;
             account.dirty = true;
             account.phase = FleetPhase::Closed;
+            account.answers = DocAnswers::default();
             self.account_version += 1;
         }
         self.reset_friend_sessions(generation);
@@ -2561,12 +2577,21 @@ impl<B: TransportBinder> Actor<B> {
             TransportEvent::Doc { doc, event } => (doc, event),
         };
         if let Some(account) = self.account.as_mut().filter(|a| a.config.doc == doc) {
+            let after = self.config.tunables.not_served_after;
+            let before = account.no_longer_served_by(after);
+            account.answers.note(&event, Instant::now(), after);
+            if account.no_longer_served_by(after) != before {
+                self.account_version += 1;
+            }
             if matches!(
                 event,
                 DocEvent::EntriesChanged
                     | DocEvent::ContentReady
                     | DocEvent::NeighborUp(_)
-                    | DocEvent::SyncFinished { ok: true, .. }
+                    | DocEvent::SyncFinished {
+                        end: RoundEnd::Synced,
+                        ..
+                    }
             ) {
                 account.dirty = true;
             }
@@ -2578,7 +2603,10 @@ impl<B: TransportBinder> Actor<B> {
                 DocEvent::EntriesChanged
                     | DocEvent::ContentReady
                     | DocEvent::NeighborUp(_)
-                    | DocEvent::SyncFinished { ok: true, .. }
+                    | DocEvent::SyncFinished {
+                        end: RoundEnd::Synced,
+                        ..
+                    }
             ) {
                 self.friendship_changed(doc);
             }
@@ -2609,7 +2637,10 @@ impl<B: TransportBinder> Actor<B> {
                 slot.peers.entry(p).or_default().connected = false;
                 line = Some(ActivityKind::PeerDown);
             }
-            DocEvent::SyncFinished { peer: p, ok: true } => {
+            DocEvent::SyncFinished {
+                peer: p,
+                end: RoundEnd::Synced,
+            } => {
                 let state = slot.peers.entry(p).or_default();
                 state.failures = 0;
                 state.failing_since = None;
@@ -2617,7 +2648,10 @@ impl<B: TransportBinder> Actor<B> {
                 slot.dirty = true;
                 seen = true;
             }
-            DocEvent::SyncFinished { peer: p, ok: false } => {
+            DocEvent::SyncFinished {
+                peer: p,
+                end: RoundEnd::NotServed | RoundEnd::Failed,
+            } => {
                 let state = slot.peers.entry(p).or_default();
                 state.failures = state.failures.saturating_add(1);
                 state.failing_since.get_or_insert((now, now_ms));
@@ -3312,6 +3346,22 @@ impl<B: TransportBinder> Actor<B> {
             .map(|(read, _)| read.as_ref())
     }
 
+    /// [`AccountStatus::yet_to_follow`].
+    fn yet_to_follow(&self) -> Option<Vec<keys_account::fleet::DeviceId>> {
+        let read = self.complete_read()?;
+        let (_, me) = self.enrolled()?;
+        if read.view.epoch.is_none() {
+            // The account's first document, which no move made, so nobody is
+            // behind; unless this device took up a move to it, whose record
+            // this read is then missing.
+            let took_up = self.state.fleet.as_ref()?.accepted_epoch.is_some();
+            return (!took_up).then(Vec::new);
+        }
+        let mut waiting = read.view.yet_to_follow();
+        waiting.retain(|device| *device != me.device_id());
+        Some(waiting)
+    }
+
     fn account_status(&self) -> AccountStatus {
         let Some(account) = &self.account else {
             return AccountStatus::none();
@@ -3330,6 +3380,8 @@ impl<B: TransportBinder> Actor<B> {
             problems: account.problems.iter().copied().collect(),
             last_read_ms: account.last_read_ms,
             moved: account.moving.ready().cloned(),
+            yet_to_follow: self.yet_to_follow(),
+            no_longer_served_by: account.no_longer_served_by(self.config.tunables.not_served_after),
             friendships: self.friendship_statuses(),
         }
     }

@@ -85,6 +85,32 @@ pub struct SyncAccountStatus {
     /// then, once that returns `Ok`, store its key and document in place of
     /// the old.
     pub moved: Option<SyncFleetMove>,
+    /// The other current devices, by device id, that haven't followed the
+    /// account's last move, as far as this device can tell. Another removal
+    /// before they do can leave them behind: say so first, naming them, but
+    /// never refuse it. `None` while this device can't tell (no read yet,
+    /// or one that missed entries): say that instead.
+    pub yet_to_follow: Option<Vec<Vec<u8>>>,
+    /// The endpoint ids of the account's other devices, as this one last
+    /// read them, that answer it but no longer keep the account's document
+    /// it is on, while none does. The account may have moved on without this
+    /// device, or removed it, or they may have forgotten the account, or not
+    /// have read it in full since they started: it can't tell which. One
+    /// device is enough to raise it while this one reaches no other, a
+    /// removed one included, so it is no reason on its own to forget the
+    /// account: say that those devices no longer keep these records, and to
+    /// look at another of the account's devices, one the user has in hand.
+    /// This device is left behind if that one no longer lists it. If that
+    /// one names it in `yet_to_follow`, it may only be one move behind, and
+    /// follows by itself: it is left behind only if this still stands after
+    /// both have been on and online together for several minutes; if that
+    /// one can't tell (`None`), wait. With no other device to look at,
+    /// suggest nothing. Show the devices' names, which are their own word,
+    /// as data within wording of your own. Empty proves nothing: the
+    /// refusals have to go on in one run, without a suspension, and two
+    /// devices left behind together, still syncing with each other, keep
+    /// each other from being told.
+    pub no_longer_served_by: Vec<Vec<u8>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -139,6 +165,17 @@ impl SyncService {
             problems: status.problems.into_iter().map(Into::into).collect(),
             last_read_ms: status.last_read_ms,
             moved: status.moved.map(Into::into),
+            yet_to_follow: status.yet_to_follow.map(|devices| {
+                devices
+                    .into_iter()
+                    .map(|id| id.as_bytes().to_vec())
+                    .collect()
+            }),
+            no_longer_served_by: status
+                .no_longer_served_by
+                .into_iter()
+                .map(|node| node.0.to_vec())
+                .collect(),
         }
     }
 

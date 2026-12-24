@@ -865,6 +865,20 @@ impl std::fmt::Debug for FollowedSuccessor {
 }
 
 impl FleetView {
+    /// The current devices that have said nothing of themselves in this
+    /// document, ascending. Each says what it is as it follows the account
+    /// into a new one, so in a document a move made, these haven't followed
+    /// yet, or were added since and haven't written, as far as this read
+    /// shows.
+    #[must_use]
+    pub fn yet_to_follow(&self) -> Vec<DeviceId> {
+        self.devices
+            .iter()
+            .filter(|device| device.info.is_none())
+            .map(|device| device.enrolment.device_id())
+            .collect()
+    }
+
     /// The sequence `signer` signed `record`'s slot at here, if this view
     /// keeps a statement of its in that slot.
     #[must_use]

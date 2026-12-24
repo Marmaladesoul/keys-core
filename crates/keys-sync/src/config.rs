@@ -44,6 +44,12 @@ pub const OTHERS_TURN_FREE: Duration = Duration::from_secs(10);
 /// time at most; several can take turns at it, and a stall shorter than
 /// [`OTHERS_TURN_FREE`] earns no rest.
 pub const OTHERS_REST_FACTOR: u32 = 4;
+/// How long a device must keep answering that it isn't syncing the account's
+/// document before that is taken as its word: one that has just started
+/// answers so until it has opened its documents. Short enough for the
+/// transport's quick re-dials to span: past them it asks only every few
+/// minutes, and soon stops asking such a peer.
+pub const NOT_SERVED_AFTER: Duration = Duration::from_mins(1);
 /// How long rounds with a neighbour must keep failing before it's a
 /// problem.
 pub const ROUNDS_FAILING_AFTER: Duration = Duration::from_mins(10);
@@ -135,6 +141,7 @@ pub struct Tunables {
     pub derive_refill: Duration,
     pub max_copies_per_round: usize,
     pub others_turn_free: Duration,
+    pub not_served_after: Duration,
     pub rounds_failing_after: Duration,
     pub rounds_failing_min_failures: u32,
     pub shutdown_deadline: Duration,
@@ -166,6 +173,7 @@ impl Default for Tunables {
             derive_refill: DERIVE_REFILL,
             max_copies_per_round: MAX_COPIES_PER_ROUND,
             others_turn_free: OTHERS_TURN_FREE,
+            not_served_after: NOT_SERVED_AFTER,
             rounds_failing_after: ROUNDS_FAILING_AFTER,
             rounds_failing_min_failures: ROUNDS_FAILING_MIN_FAILURES,
             shutdown_deadline: SHUTDOWN_DEADLINE,
