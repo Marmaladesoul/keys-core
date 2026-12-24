@@ -2006,6 +2006,56 @@ async fn a_slow_kept_device_is_waited_for_and_gets_through() {
     follows(&fleet.peers[1], &moved).await;
 }
 
+/// A record replaced while it was being fetched isn't read, whether it
+/// arrives within the read that began the fetch or in a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_replaced_while_it_is_fetched_counts_as_missed() {
+    let patience = tunables().fleet_fetch_patience;
+    for each in [patience / 2, patience * 5] {
+        let net = FakeNet::default();
+        let fleet = Fleet::of(&net, 2).await;
+        let (reader, writer) = (&fleet.peers[0], &fleet.peers[1]);
+        until("the reader to have read everything", || {
+            let status = reader.service.account_status();
+            status.last_read_ms.is_some() && status.problems.is_empty()
+        })
+        .await;
+        let author = fleet.devices[1].author;
+        net.slow_fetches_by(author, each);
+        let before = net.written_by(fleet.doc, author);
+        let write = async |platform| {
+            let record = FleetRecord::DeviceInfo(info(platform));
+            writer.service.write_fleet(record).await.expect("info");
+        };
+        write("linux").await;
+        let after = net.written_by(fleet.doc, author);
+        let older = after.into_iter().find(|entry| !before.contains(entry));
+        let older = older.expect("written");
+        until("its fetch to begin", || {
+            !net.fetches_of(older.hash).is_empty()
+        })
+        .await;
+        // Replaced, though the reads to come still list it.
+        *lock(&reader.faults().listed_before_replaced) = vec![older];
+        write("windows").await;
+        read_incomplete(reader).await;
+        let arrived = tokio::time::Instant::now() + each + SETTLE;
+        while tokio::time::Instant::now() < arrived {
+            assert_ne!(
+                platform_of(&fleet, reader, 1).as_deref(),
+                Some("linux"),
+                "each {each:?}"
+            );
+            tokio::time::sleep(patience / 20).await;
+        }
+        lock(&reader.faults().listed_before_replaced).clear();
+        until("the newer record to be read", || {
+            platform_of(&fleet, reader, 1).as_deref() == Some("windows")
+        })
+        .await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relaunched_device_reads_what_it_holds_with_nobody_to_serve_it() {
     let net = FakeNet::default();

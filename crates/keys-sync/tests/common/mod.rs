@@ -960,11 +960,9 @@ impl Transport for FakeTransport {
         if stalled || lock(&self.net.0).hung.contains(&hash) {
             std::future::pending::<()>().await;
         }
-        let slow = lock(&self.net.0).slow.get(&entry.author).copied();
-        if let Some(each) = slow.filter(|_| entry.author != self.author) {
-            tokio::time::sleep(each).await;
-        }
-        let mut blob = {
+        // As the real one does, it asks what the entry names only as it
+        // begins.
+        let blob = {
             let mut net = lock(&self.net.0);
             net.fetches.push((hash, max_bytes));
             let named = net
@@ -981,8 +979,12 @@ impl Transport for FakeTransport {
                 .get(&hash)
                 .filter(|_| named && !net.withheld.contains(&hash))
                 .cloned()
-                .ok_or(TransportError::ContentUnavailable)?
         };
+        let slow = lock(&self.net.0).slow.get(&entry.author).copied();
+        if let Some(each) = slow.filter(|_| entry.author != self.author) {
+            tokio::time::sleep(each).await;
+        }
+        let mut blob = blob.ok_or(TransportError::ContentUnavailable)?;
         if blob.len() as u64 > max_bytes {
             return Err(TransportError::ContentTooLarge);
         }
