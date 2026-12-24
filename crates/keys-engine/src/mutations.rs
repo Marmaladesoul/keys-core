@@ -22,7 +22,7 @@ use keepass_core::format::{CompressionFlags, Version};
 use keepass_core::model::CustomDataItem;
 use keepass_core::protector::{FieldProtector, SessionKey, open_with_key, seal_with_key};
 use keepass_core::xml::{MAX_GROUP_DEPTH, MAX_KDBX3_BINARY_POOL_BYTES};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -1538,7 +1538,13 @@ pub(crate) fn entry_revision(
 ) -> Result<EntryRevision, EngineError> {
     let uuid_str = uuid.to_string();
     let session = session_key(protector)?;
-    let tx = conn.transaction()?;
+    // A read-only transaction — two SELECTs for a consistent snapshot, no
+    // write — so open it DEFERRED. The connection's default is IMMEDIATE (set
+    // at open to cure two-writer contention), which would make this hot read
+    // (the client calls it before every edit, to get the save's
+    // `base_revision`) take the write lock and wait on, or block, a
+    // concurrent writer. DEFERRED keeps it a plain reader.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
     if !entry_exists(&tx, &uuid_str)? {
         return Err(EngineError::NotFound { entity: "entry" });
     }
