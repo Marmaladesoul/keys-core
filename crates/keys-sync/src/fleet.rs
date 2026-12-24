@@ -30,8 +30,8 @@
 //! up the rest. The slots are shared evenly between the writers whose
 //! entries come, those that have had one late, and those the account
 //! doesn't know; within each, writers are tried in turn, first come first
-//! served. So however many entries a writer leaves unserved, another's are
-//! still tried, and new writers queue behind those already there: a
+//! served, and go to the back with each fetch. So however many entries a
+//! writer leaves unserved, or keeps adding, another's are still tried, and new writers queue behind those already there: a
 //! writer's turn always comes, though it takes longer the more writers
 //! have unserved entries. A read ends once nothing has arrived for a while,
 //! or at its deadline, and what it was fetching goes on for a later read to
@@ -248,8 +248,7 @@ pub(crate) enum Missed {
     Nothing,
     /// Some of these writers' entries, and only theirs.
     Writers(BTreeSet<AuthorId>),
-    /// A listing failed, or a fetch was lost without its entry: whose
-    /// entries are missing isn't known.
+    /// A listing failed: whose entries are missing isn't known.
     Unknown,
 }
 
@@ -440,7 +439,7 @@ pub(crate) struct Fetching {
     tries: BTreeMap<Named, u32>,
     /// Each writer's place in the queue, lowest first: taken when it first
     /// has an entry to fetch, and again at the back whenever a fetch of its
-    /// is late or fails.
+    /// starts, however that ends.
     places: BTreeMap<AuthorId, u64>,
     last_place: u64,
     /// The writers with a fetch that was late or failed. Never taken back,
@@ -498,7 +497,6 @@ impl Fetching {
 
     fn failed(&mut self, entry: Named) {
         self.failing.insert(entry.0);
-        self.queue_last(entry.0);
         *self.tries.entry(entry).or_default() += 1;
     }
 
@@ -559,16 +557,11 @@ impl Fetching {
 
     /// Counts as late the fetches that now are. They go on.
     fn mark_late(&mut self, now: Instant) {
-        let mut late = Vec::new();
         for flight in self.flights.values_mut() {
             if !flight.is_late && flight.late_at <= now {
                 flight.is_late = true;
-                late.push(flight.entry.0);
+                self.failing.insert(flight.entry.0);
             }
-        }
-        for author in late {
-            self.failing.insert(author);
-            self.queue_last(author);
         }
     }
 
@@ -632,13 +625,19 @@ impl Fetching {
             }
             result
         });
+        self.under_way(entry, limits.patience, &task);
+    }
+
+    /// Notes `task` as the fetch of `entry`, whose writer has had its turn.
+    fn under_way(&mut self, entry: &Entry, patience: Duration, task: &tokio::task::AbortHandle) {
         let flight = Flight {
             entry: named(entry),
-            late_at: Instant::now() + limits.patience,
+            late_at: Instant::now() + patience,
             is_late: false,
             task: task.clone(),
         };
         self.flights.insert(task.id(), flight);
+        self.queue_last(entry.author);
     }
 
     /// The next fetch to end: `None` if none is under way, or the one that
@@ -786,13 +785,10 @@ pub(crate) async fn fetch<T: Transport>(
     })
 }
 
-/// What a read hasn't fetched yet: each writer's entries, or that whose
-/// entries are missing isn't known.
+/// What a read hasn't fetched yet: how many of each writer's entries.
 #[derive(Default)]
 struct Outstanding {
     by_writer: BTreeMap<AuthorId, usize>,
-    /// A listing failed, or a fetch was lost without its entry.
-    unknown: bool,
 }
 
 impl Outstanding {
@@ -810,9 +806,7 @@ impl Outstanding {
     }
 
     fn missed(self) -> Missed {
-        if self.unknown {
-            Missed::Unknown
-        } else if self.by_writer.is_empty() {
+        if self.by_writer.is_empty() {
             Missed::Nothing
         } else {
             Missed::Writers(self.by_writer.into_keys().collect())
@@ -1046,13 +1040,7 @@ mod fetching_tests {
             let entry = waiting.remove(index);
             started.push(entry.author.0[0]);
             let task = fetching.running.spawn(std::future::pending());
-            let flight = Flight {
-                entry: named(&entry),
-                late_at: Instant::now() + PATIENCE,
-                is_late: false,
-                task: task.clone(),
-            };
-            fetching.flights.insert(task.id(), flight);
+            fetching.under_way(&entry, PATIENCE, &task);
         }
         started
     }
@@ -1102,6 +1090,31 @@ mod fetching_tests {
         assert_eq!(started[..20], (100..120).collect::<Vec<_>>());
     }
 
+    /// Writers whose entries keep arriving, in time, take turns too: as
+    /// many as there are slots, each with ever more to fetch, don't keep
+    /// another waiting past one turn each.
+    #[tokio::test(start_paused = true)]
+    async fn writers_whose_entries_arrive_take_turns_with_the_rest() {
+        let busy = u8::try_from(FETCHES_AT_ONCE).expect("few");
+        let late_comer = busy;
+        let mut fetching = Fetching::default();
+        let mut waiting: Vec<_> = (0..busy)
+            .flat_map(|author| (0..20).map(move |i| entry(author, i)))
+            .collect();
+        fill(&mut fetching, &mut waiting);
+        waiting.push(entry(late_comer, 0));
+        for _ in 0..=busy {
+            // One arrives, and its slot is filled.
+            fetching.arrived.fetch_add(1, Ordering::SeqCst);
+            let id = *fetching.flights.keys().next().expect("under way");
+            assert!(fetching.settle(Ok((id, Ok(Vec::new())))).is_some());
+            if fill(&mut fetching, &mut waiting).contains(&late_comer) {
+                return;
+            }
+        }
+        panic!("the late comer never had its turn");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_late_fetch_isnt_ended_for_others() {
         let mut fetching = Fetching::default();
@@ -1149,14 +1162,6 @@ mod tests {
         // A fetch finishing for a writer nothing was listed under changes nothing.
         outstanding.done(author(2));
         assert_eq!(outstanding.missed(), Missed::Nothing);
-    }
-
-    #[test]
-    fn a_lost_fetch_or_listing_leaves_whose_entries_are_missed_unknown() {
-        let mut outstanding = Outstanding::default();
-        outstanding.add(author(1));
-        outstanding.unknown = true;
-        assert_eq!(outstanding.missed(), Missed::Unknown);
     }
 
     #[test]
