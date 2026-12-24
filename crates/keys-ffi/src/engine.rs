@@ -1953,9 +1953,9 @@ impl Engine {
             password: pw,
             keyfile,
         };
-        Ok(self
-            .save_over_file(&path, &factors, temp_dir.as_deref())
-            .await?)
+        self.save_over_file(&path, &factors, temp_dir.as_deref())
+            .await?;
+        Ok(())
     }
 
     /// Shared core of the three constructors: bridge the foreign

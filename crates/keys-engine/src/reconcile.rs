@@ -1080,18 +1080,22 @@ pub(crate) struct DiskReconcile {
     pub(crate) shortfall: FileShortfall,
 }
 
-/// What a vault file holds less of than the mirror after a reconcile that
-/// owes it no write ([`Engine::file_shortfall`]). Writing it for these would
-/// have two devices that share it rewrite it in turn, so a caller about to
+/// What a reconcile found the vault file and the mirror to hold differently,
+/// and doesn't by itself owe the file a write for
+/// ([`Engine::file_shortfall`]). A write for these would lose the file's copy,
+/// or have two devices that share it rewrite it in turn, so a caller about to
 /// delete the mirror is told instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileShortfall {
     /// Entries left alone on both sides, as this build can't read what one of
     /// them holds: an unrecognised verdict or an unreadable tombstone list.
+    /// The file's copy may exist nowhere else, and is in no conflict row, so
+    /// while there is one a merge that took nothing in doesn't owe the file a
+    /// write for what else it lacks.
     pub unmerged: Vec<uuid::Uuid>,
-    /// Entries the file has as they are now, without an old version the mirror
-    /// holds.
-    pub old_versions: Vec<uuid::Uuid>,
+    /// Entries the file has, without everything the mirror holds of them: an
+    /// old version, the expiry, the built-in icon or the custom data.
+    pub held_in_part: Vec<uuid::Uuid>,
 }
 
 /// What [`ingest_kdbx_as_owner`] did with one copy.
@@ -1106,7 +1110,7 @@ struct OwnerIngest {
     /// a build that can read it, and what was left behind is taken from the
     /// same bytes if only our side has changed since.
     settled: bool,
-    /// Empty for a peer's copy, and when the copy is owed a write.
+    /// Empty for a peer's copy.
     shortfall: FileShortfall,
 }
 
@@ -1180,27 +1184,26 @@ fn ingest_kdbx_as_owner(
         // this file reads our version from it, over the history we decided
         // by. Old versions only the replaced file held go with it, if no
         // device that wrote it is still there.
+        // Nor is a file written that holds an entry this build can't read:
+        // its copy is in no conflict row, so the write would lose it.
         let mut result = ParkConflictsResult::NoChange;
         let mut shortfall = FileShortfall::default();
-        if owner == Owner::File && !engine.persistence_state()?.is_dirty() {
-            let unsettled = [&outcome.conflicted[..], &unmerged].concat();
+        if owner == Owner::File {
+            let clean = !engine.persistence_state()?.is_dirty();
             let mut local_vault = engine.project_to_vault()?;
+            let unsettled = [&outcome.conflicted[..], &unmerged].concat();
             leave_out(&mut local_vault.root, &unsettled);
             leave_out(&mut remote_vault.root, &unsettled);
-            if crate::facets::vault_digest(&remote_vault)?
-                == crate::facets::vault_digest(&local_vault)?
-            {
-                shortfall = FileShortfall {
-                    unmerged,
-                    old_versions: crate::ingest::lacking_old_versions(&local_vault, &remote_vault),
-                };
-            } else {
+            shortfall.held_in_part = crate::ingest::held_in_part(&local_vault, &remote_vault);
+            let lacks_more = file_lacks_content(&mut local_vault, &remote_vault)?;
+            if clean && lacks_more && unmerged.is_empty() {
                 result = ParkConflictsResult::Applied {
                     applied: MergeStats::default(),
                     parked: parked_summary(&outcome.conflicted),
                     needs_write_back: true,
                 };
             }
+            shortfall.unmerged = unmerged;
         }
         return Ok(OwnerIngest {
             result,
@@ -1231,16 +1234,23 @@ fn ingest_kdbx_as_owner(
     // conflict's held local value — which the park model deliberately projects
     // over the file until resolved). Computed only on the Applied arm, so the
     // common NoChange path never pays for a projection.
-    let local_vault = engine.project_to_vault()?;
-    let needs_write_back =
-        crate::facets::vault_digest(&remote_vault)? != crate::facets::vault_digest(&local_vault)?;
-    let shortfall = if owner == Owner::File && !needs_write_back {
-        FileShortfall {
+    let mut local_vault = engine.project_to_vault()?;
+    let (needs_write_back, shortfall) = if owner == Owner::File {
+        let mut held_in_part = crate::ingest::held_in_part(&local_vault, &remote_vault);
+        // Named as held or unmerged already.
+        held_in_part.retain(|id| !outcome.conflicted.contains(id) && !unmerged.contains(id));
+        let shortfall = FileShortfall {
             unmerged,
-            old_versions: crate::ingest::lacking_old_versions(&local_vault, &remote_vault),
-        }
+            held_in_part,
+        };
+        (
+            file_lacks_content(&mut local_vault, &remote_vault)?,
+            shortfall,
+        )
     } else {
-        FileShortfall::default()
+        let differs = crate::facets::vault_digest(&remote_vault)?
+            != crate::facets::vault_digest(&local_vault)?;
+        (differs, FileShortfall::default())
     };
 
     engine.emit(ChangeEvent::ExternalChangeMerged {
@@ -1262,6 +1272,36 @@ fn parked_summary(conflicted: &[uuid::Uuid]) -> ParkedConflictsSummary {
     ParkedConflictsSummary {
         entries_with_parked_conflict: conflicted.iter().map(uuid::Uuid::to_string).collect(),
         ..Default::default()
+    }
+}
+
+/// Does `file` lack content `mirror` has, by the convergence digest? A
+/// built-in icon alone doesn't count, and `mirror`'s are overwritten to
+/// compare: the merge has no order between two of them, so two devices that
+/// chose differently would write one file in turn for ever.
+fn file_lacks_content(
+    mirror: &mut keepass_core::model::Vault,
+    file: &keepass_core::model::Vault,
+) -> Result<bool, EngineError> {
+    let icons = crate::util::tree::collect_entries(&file.root)
+        .into_iter()
+        .map(|e| (e.id.0, e.icon_id))
+        .collect();
+    take_builtin_icons(&mut mirror.root, &icons);
+    Ok(crate::facets::vault_digest(file)? != crate::facets::vault_digest(mirror)?)
+}
+
+fn take_builtin_icons(
+    group: &mut keepass_core::model::Group,
+    icons: &std::collections::HashMap<uuid::Uuid, u32>,
+) {
+    for entry in &mut group.entries {
+        if let Some(icon) = icons.get(&entry.id.0) {
+            entry.icon_id = *icon;
+        }
+    }
+    for child in &mut group.groups {
+        take_builtin_icons(child, icons);
     }
 }
 

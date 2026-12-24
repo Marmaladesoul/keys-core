@@ -176,7 +176,7 @@ mv "$TMP/i-older.kdbx" "$I"
 before="$(cksum <"$I")"
 out="$(engine_already_open lock "$I")" || fail "$CASE: $out"
 expect_line "$out" "outcome=nothing-owed held=0"
-expect_line "$out" "old-versions-missing=1"
+expect_line "$out" "held-in-part=1"
 [ "$before" = "$(cksum <"$I")" ] || fail "$CASE: the file was rewritten"
 
 echo "PASS: save-owed-merges (a file landing was tried at $((point - 1)) points)"

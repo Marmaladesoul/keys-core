@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use keepass_core::CompositeKey;
+use keepass_core::kdbx::{Kdbx, Unlocked};
+use keepass_core::model::{CustomDataItem, HistoryPolicy, NewEntry};
 use tempfile::TempDir;
 
 use keys_ffi::{
@@ -146,4 +149,77 @@ async fn a_second_close_says_the_vault_is_already_closed() {
         matches!(second, Err(SaveOwedError::AlreadyClosed)),
         "got {second:?}"
     );
+}
+
+/// Opens the vault file as another app would, edits it, and returns the new
+/// contents.
+fn edited(path: &str, edit: impl FnOnce(&mut Kdbx<Unlocked>)) -> Vec<u8> {
+    let mut kdbx = Kdbx::open(std::path::Path::new(path))
+        .expect("open")
+        .read_header()
+        .expect("header")
+        .unlock(&CompositeKey::from_password(PASSWORD.as_bytes()))
+        .expect("unlock");
+    edit(&mut kdbx);
+    kdbx.save_to_bytes().expect("serialise")
+}
+
+/// An entry the merge couldn't take in is named, whether or not a write was
+/// owed. If nothing else came in from the file either, it causes none, and
+/// the file's copy stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_that_cannot_be_merged_is_always_named() {
+    let dir = TempDir::new().expect("tempdir");
+    let (engine, _file, path) = open_vault(&dir).await;
+    let mut id = None;
+    let with_entry = edited(&path, |kdbx| {
+        let root = kdbx.vault().root.id;
+        id = Some(kdbx.add_entry(root, NewEntry::new("E")).expect("add"));
+    });
+    let id = id.expect("the entry's id");
+    std::fs::write(&path, with_entry).expect("write");
+    let save_owed = || engine.save_owed(path.clone(), PASSWORD.to_owned(), None, None, None);
+    save_owed().await.expect("takes the entry in");
+
+    let theirs = edited(&path, |kdbx| {
+        kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
+            e.set_title("theirs");
+            e.custom_data_mut().push(CustomDataItem::new(
+                "keys.history_tombstones.v1".to_owned(),
+                "not a list this build can read".to_owned(),
+                None,
+            ));
+        })
+        .expect("edit");
+    });
+    add_group(&engine, "Newer");
+    save_owed().await.expect("saves the group");
+    std::fs::write(&path, &theirs).expect("their file lands");
+
+    let expected = vec![id.0.to_string()];
+    let nothing_owed = save_owed().await.expect("named, not refused");
+    assert_eq!(nothing_owed.outcome, SaveOwedOutcome::NothingOwed);
+    assert_eq!(nothing_owed.unmerged_entries, expected);
+    assert_eq!(std::fs::read(&path).expect("read"), theirs);
+
+    // A plain edit after that: this call only saves, over the file's copy.
+    add_group(&engine, "Another");
+    let saved = save_owed().await.expect("saves");
+    assert_eq!(saved.outcome, SaveOwedOutcome::Saved);
+    assert_eq!(saved.unmerged_entries, expected, "named by the save");
+    let after = save_owed().await.expect("nothing is due");
+    assert_eq!(after.unmerged_entries, Vec::<String>::new());
+
+    // Their file lands again beside an edit, so one call merges and saves.
+    std::fs::write(&path, &theirs).expect("their file lands again");
+    add_group(&engine, "A third");
+    let theirs = edited(&path, |kdbx| {
+        let root = kdbx.vault().root.id;
+        kdbx.add_entry(root, NewEntry::new("Theirs too"))
+            .expect("add");
+    });
+    std::fs::write(&path, theirs).expect("their next file lands");
+    let saved = save_owed().await.expect("saves");
+    assert_eq!(saved.outcome, SaveOwedOutcome::Merged { wrote: true });
+    assert_eq!(saved.unmerged_entries, expected, "named past the save");
 }

@@ -2852,9 +2852,11 @@ fn histories_identical(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
             .all(|(x, y)| same_record((x, a.1), (y, b.1)))
 }
 
-/// The entries both vaults hold for which `file` lacks an old version that
-/// `mirror` has.
-pub(crate) fn lacking_old_versions(mirror: &Vault, file: &Vault) -> Vec<Uuid> {
+/// The entries both vaults hold, as `mirror`'s and `file`'s.
+fn shared_entries<'a>(
+    mirror: &'a Vault,
+    file: &'a Vault,
+) -> impl Iterator<Item = (&'a Entry, &'a Entry)> {
     let in_file: std::collections::HashMap<Uuid, &Entry> =
         crate::util::tree::collect_entries(&file.root)
             .into_iter()
@@ -2862,17 +2864,31 @@ pub(crate) fn lacking_old_versions(mirror: &Vault, file: &Vault) -> Vec<Uuid> {
             .collect();
     crate::util::tree::collect_entries(&mirror.root)
         .into_iter()
-        .filter(|ours| {
-            in_file.get(&ours.id.0).is_some_and(|theirs| {
-                ours.history.iter().any(|old| {
+        .filter_map(move |ours| Some((ours, *in_file.get(&ours.id.0)?)))
+}
+
+/// Do two copies of an entry differ in what no merge compares: the expiry,
+/// the built-in icon or the custom data?
+fn uncompared_differs(a: &Entry, b: &Entry) -> bool {
+    let columns = |e: &Entry| (expiry_ms(&e.times).map(facets::whole_seconds), e.icon_id);
+    columns(a) != columns(b) || uncompared_custom_data(a) != uncompared_custom_data(b)
+}
+
+/// The entries both vaults hold of which `file` lacks something the digest
+/// doesn't see: an old version `mirror` has, or its expiry, built-in icon or
+/// custom data.
+pub(crate) fn held_in_part(mirror: &Vault, file: &Vault) -> Vec<Uuid> {
+    shared_entries(mirror, file)
+        .filter(|(ours, theirs)| {
+            uncompared_differs(ours, theirs)
+                || ours.history.iter().any(|old| {
                     !theirs
                         .history
                         .iter()
                         .any(|h| same_record((old, &mirror.binaries), (h, &file.binaries)))
                 })
-            })
         })
-        .map(|e| e.id.0)
+        .map(|(ours, _)| ours.id.0)
         .collect()
 }
 
