@@ -153,7 +153,12 @@ async fn nothing_is_merged_again_at_a_launch_after_a_save() {
     let engine = rig.unlock_unsaved().await;
     until("every merge", || engine.ingest_count() == rig.others.len()).await;
     engine.save(b"all of them");
-    tokio::time::sleep(SETTLE).await;
+    // A kill before the round that merged them ends would have them made again.
+    until("every copy to be held", || {
+        let named = rig.b.status(&rig.v).merged_copies;
+        named.is_some_and(|held| held.len() == rig.others.len())
+    })
+    .await;
     for _ in 0..2 {
         rig.kill().await;
         let next = rig.unlock_unsaved().await;
