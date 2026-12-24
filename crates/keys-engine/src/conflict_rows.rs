@@ -22,6 +22,7 @@ use crate::error::{EngineError, IngestError, ProjectionError};
 use crate::history_snapshot::HistorySnapshotIo;
 use crate::ingest::store_attachment_blobs;
 use crate::projection::snapshot_to_entry;
+use crate::reconcile::Owner;
 
 /// The `conflict_entry.entry_json` record: a peer's whole entry, as the
 /// history-snapshot records [`HistorySnapshotIo`] already defines — the live
@@ -215,30 +216,26 @@ pub(crate) fn reconstruct_peer_entry(
     Ok(entry)
 }
 
-/// Drop every owner's conflict rows for one `entry_uuid` (across all peers),
-/// returning the number of `conflict_entry` rows removed. Used by the
-/// resolve / dismiss paths to clear an entry from the badge once its conflict
-/// has converged locally — the owner-rows replacement for the legacy
-/// `held_conflicts` kv read-modify-write.
-///
-/// The blob-ref child rows are deleted explicitly (parent last) rather than
-/// relying on the FK `ON DELETE CASCADE` pragma being enabled.
-pub(crate) fn drop_conflict_rows(conn: &Connection, entry_uuid: Uuid) -> Result<u32, EngineError> {
-    let uuid_str = entry_uuid.to_string();
-    conn.execute(
-        "DELETE FROM conflict_entry_blob_ref WHERE entry_uuid = ?1",
-        params![uuid_str],
-    )?;
-    let removed = conn.execute(
-        "DELETE FROM conflict_entry WHERE entry_uuid = ?1",
-        params![uuid_str],
-    )?;
-    Ok(u32::try_from(removed).unwrap_or(u32::MAX))
+/// Drop every peer's conflict rows for one `entry_uuid`, returning the number
+/// of `conflict_entry` rows removed. The rows of the vault's own file stay:
+/// they may hold the only copy of a version.
+pub(crate) fn drop_peer_conflict_rows(
+    conn: &Connection,
+    entry_uuid: Uuid,
+) -> Result<u32, EngineError> {
+    let mut removed = 0;
+    for owner in conflict_owners_for(conn, entry_uuid)? {
+        if !Owner::is_file_id(&owner) {
+            drop_conflict_rows_for_owner(conn, &owner, entry_uuid)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Drop ONE owner's conflict rows for `entry_uuid`, leaving any other
 /// owners' rows intact. The owner-scoped counterpart to
-/// [`drop_conflict_rows`]: ingest refreshes an owner's row through it, and
+/// [`drop_peer_conflict_rows`]: ingest refreshes an owner's row through it, and
 /// dissolve-reconciliation uses it when a local edit / sync converges the
 /// entry to *one* peer's value — only that peer's parked row has dissolved;
 /// other peers may still genuinely diverge and must stay badged (the
@@ -574,9 +571,17 @@ mod tests {
         assert_eq!(blob_refs(&conn, "peerC", id), 1, "peerC's GC roots intact");
         assert_eq!(parked_conflict_uuids(&conn).unwrap(), vec![id]);
 
-        // Owner-agnostic drop then clears the remainder.
-        drop_conflict_rows(&conn, id).expect("drop all");
-        assert_eq!(parked_conflict_uuids(&conn).unwrap(), Vec::<Uuid>::new());
+        // Dropping every peer's then clears the remainder, but for a version
+        // held from the vault's own file, which may be nowhere else.
+        let set_aside = Owner::set_aside();
+        for file_id in [Owner::File.id(), &set_aside] {
+            park(&conn, file_id, &peer, &[b"bytes-F"]);
+        }
+        assert_eq!(drop_peer_conflict_rows(&conn, id).expect("drop all"), 1);
+        assert_eq!(
+            conflict_owners_for(&conn, id).unwrap(),
+            [Owner::File.id(), &set_aside]
+        );
         assert_eq!(blob_refs(&conn, "peerC", id), 0, "blob refs dropped too");
     }
 

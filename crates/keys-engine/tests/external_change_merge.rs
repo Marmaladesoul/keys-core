@@ -556,11 +556,22 @@ fn fixture_with_the_only_copy_held() -> (Fixture, uuid::Uuid) {
     });
     reconcile(&mut f);
     assert_eq!(f.engine.conflict_owners(seed).expect("owners"), ["file"]);
-    let mut envelope = reopen_kdbx(&f.kdbx_path);
+    save_over_the_file(&mut f);
+    (f, seed)
+}
+
+fn save_over_the_file(f: &mut Fixture) {
+    // Without a protector, as `Kdbx::replace_vault` asks: with one, the save
+    // would restore the passwords the file had.
+    let mut envelope = Kdbx::open(&f.kdbx_path)
+        .expect("open kdbx")
+        .read_header()
+        .expect("read header")
+        .unlock(&composite())
+        .expect("unlock kdbx");
     f.engine
         .save_to_kdbx(&f.kdbx_path, &mut envelope, None)
         .expect("save over the file");
-    (f, seed)
 }
 
 fn rename(engine: &mut Engine, entry: uuid::Uuid, title: &str) {
@@ -655,4 +666,270 @@ fn a_deletion_does_not_take_a_held_version_with_it() {
             kept.modified_at
         );
     }
+}
+
+fn retitle_externally(f: &Fixture, entry: uuid::Uuid, title: &str) {
+    write_externally(f, |kdbx| {
+        kdbx.edit_entry(
+            keepass_core::model::EntryId(entry),
+            keepass_core::model::HistoryPolicy::Snapshot,
+            |e| e.set_title(title),
+        )
+        .expect("external edit");
+    });
+}
+
+/// A file going back and forth between clashing versions is asked about once
+/// for each, not once for each time it came.
+#[test]
+fn versions_that_come_back_are_set_aside_once() {
+    let (mut f, seed) = fixture_with_the_only_copy_held();
+    rename(&mut f.engine, seed, "ours again");
+    let versions = ["one", "two"].map(|title| {
+        let before = std::fs::read(&f.kdbx_path).expect("read");
+        retitle_externally(&f, seed, title);
+        let version = std::fs::read(&f.kdbx_path).expect("read");
+        std::fs::write(&f.kdbx_path, before).expect("write");
+        version
+    });
+    for version in versions.iter().cycle().take(6) {
+        std::fs::write(&f.kdbx_path, version).expect("write");
+        reconcile(&mut f);
+    }
+    // The first held, and one or both of these two set aside, plus the file's.
+    let owners = f.engine.conflict_owners(seed).expect("owners");
+    assert_eq!(owners.len(), 4, "{owners:?}");
+}
+
+/// Typing the held version's value ends the conflict, and what that version
+/// had been before goes in the history: no other copy may have it.
+#[test]
+fn versions_before_the_one_held_are_kept_when_its_value_is_typed() {
+    let mut f = fixture();
+    let seed = f
+        .engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    rename(&mut f.engine, seed, "ours");
+    retitle_externally(&f, seed, "before theirs");
+    retitle_externally(&f, seed, "theirs");
+    reconcile(&mut f);
+    assert_eq!(f.engine.conflict_owners(seed).expect("owners").len(), 1);
+    save_over_the_file(&mut f);
+
+    rename(&mut f.engine, seed, "theirs");
+    assert_eq!(f.engine.conflict_owners(seed).expect("owners").len(), 0);
+    let history = f.engine.history(seed).expect("history");
+    assert!(history.iter().any(|v| v.title == "before theirs"));
+    save_over_the_file(&mut f);
+    let file = reopen_kdbx(&f.kdbx_path);
+    let entry = file
+        .vault()
+        .iter_entries()
+        .find(|e| e.id.0 == seed)
+        .expect("entry");
+    assert!(entry.history.iter().any(|v| v.title == "before theirs"));
+}
+
+/// A value put back in another app stands, and the version held goes in the
+/// entry's history and is owed to the file. Whether or not it is put back in
+/// the second the clash arose in: a vault file holds times to the second.
+#[test]
+fn a_value_put_back_is_not_replaced_by_the_held_version() {
+    for a_second_later in [false, true] {
+        let (mut f, seed) = fixture_with_the_only_copy_held();
+        let original = f.engine.history(seed).expect("history")[0].title.clone();
+        if a_second_later {
+            std::thread::sleep(Duration::from_millis(1_100));
+        }
+        retitle_externally(&f, seed, &original);
+        let put_back_at = modified_in_file(&f, seed);
+        let result = reconcile(&mut f);
+        assert!(
+            matches!(
+                result,
+                ParkConflictsResult::Applied {
+                    needs_write_back: true,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(f.engine.conflict_owners(seed).expect("owners").len(), 0);
+        let live = f.engine.entry(seed).expect("read").expect("entry");
+        assert_eq!(live.title, original);
+        assert_eq!(live.modified_at, put_back_at);
+        let history = f.engine.history(seed).expect("history");
+        let titles: Vec<_> = history.iter().map(|v| v.title.as_str()).collect();
+        assert_eq!(titles, [original.as_str(), "ours", "theirs"]);
+    }
+}
+
+fn modified_in_file(f: &Fixture, entry: uuid::Uuid) -> i64 {
+    let file = reopen_kdbx(&f.kdbx_path);
+    let entry = file
+        .vault()
+        .iter_entries()
+        .find(|e| e.id.0 == entry)
+        .expect("entry");
+    let modified = entry.times.last_modification_time.expect("a time");
+    modified.timestamp_millis()
+}
+
+/// When the version held in [`fixture_with_a_password_held`] expires, in Unix
+/// seconds.
+const HELD_EXPIRY: i64 = 1_900_000_000;
+
+fn at_seconds(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(seconds, 0).expect("time")
+}
+
+/// As [`fixture_with_the_only_copy_held`], but the held version also has a new
+/// password, a tag and an expiry, which clash with nothing, and has lost its
+/// oldest version, from before the password was first set. Returns the title
+/// both sides changed too.
+fn fixture_with_a_password_held() -> (Fixture, uuid::Uuid, String) {
+    let mut f = fixture();
+    let seed = f
+        .engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .clone();
+    let password = keys_engine::EntryUpdate {
+        password: Some(SecretString::from("our password".to_string())),
+        ..Default::default()
+    };
+    f.engine
+        .update_entry(seed.uuid, password)
+        .expect("password");
+    save_over_the_file(&mut f);
+    rename(&mut f.engine, seed.uuid, "ours");
+    write_externally(&f, |kdbx| {
+        let id = keepass_core::model::EntryId(seed.uuid);
+        kdbx.edit_entry(id, keepass_core::model::HistoryPolicy::Snapshot, |e| {
+            e.set_title("theirs");
+            e.set_password(SecretString::from("their password".to_string()));
+            e.set_tags(vec!["theirs".to_string()]);
+            e.set_expiry(Some(at_seconds(HELD_EXPIRY)));
+        })
+        .expect("external edit");
+        kdbx.edit_entry(id, keepass_core::model::HistoryPolicy::NoSnapshot, |e| {
+            assert_eq!(e.history().len(), 2);
+            assert!(e.remove_history_at(0));
+        })
+        .expect("external clear-out");
+    });
+    reconcile(&mut f);
+    assert_eq!(
+        f.engine.conflict_owners(seed.uuid).expect("owners"),
+        ["file"]
+    );
+    save_over_the_file(&mut f);
+    (f, seed.uuid, seed.title)
+}
+
+/// Nothing is held any more, and the held version's password is live.
+fn assert_their_password_landed(f: &Fixture, seed: uuid::Uuid) {
+    assert_eq!(f.engine.conflict_owners(seed).expect("owners").len(), 0);
+    let password = f.engine.reveal_password(seed).expect("reveal");
+    assert_eq!(password.expose_secret(), "their password");
+}
+
+/// Only the value put back stands: a new password that came with the held
+/// version clashed with nothing, so it lands.
+#[test]
+fn what_else_the_held_version_changed_lands_beside_a_value_put_back() {
+    let (mut f, seed, original) = fixture_with_a_password_held();
+    retitle_externally(&f, seed, &original);
+    reconcile(&mut f);
+    assert_their_password_landed(&f, seed);
+    let live = f.engine.entry(seed).expect("read").expect("entry");
+    assert_eq!(live.title, original);
+    assert_eq!(live.tags, ["theirs"]);
+    let history = f.engine.history(seed).expect("history");
+    assert!(history.iter().any(|v| v.title == "theirs"));
+}
+
+/// Taking the held version's title puts nothing back, whatever old versions
+/// the held copy has lost.
+#[test]
+fn what_else_the_held_version_changed_lands_once_its_title_is_taken() {
+    let (mut f, seed, _) = fixture_with_a_password_held();
+    rename(&mut f.engine, seed, "theirs");
+    reconcile(&mut f);
+    assert_their_password_landed(&f, seed);
+}
+
+/// Nor does a tag added here, though the merge then changes the tags too.
+#[test]
+fn what_else_the_held_version_changed_lands_beside_a_tag_added_here() {
+    let (mut f, seed, _) = fixture_with_a_password_held();
+    f.engine
+        .set_tags(seed, vec!["ours".to_string()])
+        .expect("tag");
+    rename(&mut f.engine, seed, "theirs");
+    reconcile(&mut f);
+    assert_their_password_landed(&f, seed);
+    let mut tags = f.engine.entry(seed).expect("read").expect("entry").tags;
+    tags.sort();
+    assert_eq!(tags, ["ours", "theirs"]);
+}
+
+/// An expiry set in another app after the clash stays when the held version
+/// lands beside it, whether its title is taken or put back. The merge compares
+/// no expiry, and takes the older version's.
+#[test]
+fn a_later_expiry_is_not_undone_by_the_held_version() {
+    for take_theirs in [true, false] {
+        let (mut f, seed, original) = fixture_with_a_password_held();
+        let expiry = at_seconds(HELD_EXPIRY + 1);
+        write_externally(&f, |kdbx| {
+            kdbx.edit_entry(
+                keepass_core::model::EntryId(seed),
+                keepass_core::model::HistoryPolicy::Snapshot,
+                |e| {
+                    e.set_title(if take_theirs { "theirs" } else { &original });
+                    e.set_expiry(Some(expiry));
+                    e.set_override_url("cmd://ours");
+                    e.custom_data_mut()
+                        .push(keepass_core::model::CustomDataItem::new(
+                            "app.item".to_string(),
+                            "ours".to_string(),
+                            None,
+                        ));
+                },
+            )
+            .expect("external edit");
+        });
+        reconcile(&mut f);
+        assert_their_password_landed(&f, seed);
+        let live = f.engine.entry(seed).expect("read").expect("entry");
+        assert_eq!(live.expires_at, Some(expiry.timestamp_millis()));
+        save_over_the_file(&mut f);
+        let file = reopen_kdbx(&f.kdbx_path);
+        let entry = file
+            .vault()
+            .iter_entries()
+            .find(|e| e.id.0 == seed)
+            .expect("entry");
+        assert_eq!(entry.override_url, "cmd://ours");
+        assert!(entry.custom_data.iter().any(|c| c.key == "app.item"));
+    }
+}
+
+/// The version edited last keeps its expiry, here none. The held version's is
+/// then in no live entry, so that version goes in the history.
+#[test]
+fn an_expiry_that_does_not_land_is_in_the_history() {
+    let (mut f, seed, _) = fixture_with_a_password_held();
+    std::thread::sleep(Duration::from_millis(1_100));
+    rename(&mut f.engine, seed, "theirs");
+    reconcile(&mut f);
+    assert_their_password_landed(&f, seed);
+    let live = f.engine.entry(seed).expect("read").expect("entry");
+    assert_eq!(live.expires_at, None);
+    let held_expiry = Some(at_seconds(HELD_EXPIRY).timestamp_millis());
+    let history = f.engine.history(seed).expect("history");
+    assert!(history.iter().any(|v| v.expires_at == held_expiry));
 }

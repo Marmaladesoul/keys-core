@@ -1182,6 +1182,10 @@ impl Engine {
     /// Returns [`EngineError::MirrorOwesWrite`] (touching nothing) when
     /// the mirror holds changes the file doesn't have yet — only after
     /// the file has decrypted, so that error also confirms the password.
+    ///
+    /// A held conflict doesn't refuse this. If the file no longer has its
+    /// entry, the version held goes with it: call [`Self::sync_with_disk`]
+    /// instead where one may be held.
     pub async fn ingest_from_kdbx(
         &self,
         kdbx_path: String,
@@ -1772,7 +1776,9 @@ impl Engine {
     }
 
     /// Dismiss the held-conflict badge on `entry_uuid` locally by dropping its
-    /// stored `conflict_*` owner rows. Cross-peer convergence is driven by
+    /// peers' stored `conflict_*` owner rows. A version held from the vault's
+    /// own file stays, and the badge with it, as it may be nowhere else.
+    /// Cross-peer convergence is driven by
     /// the resolution record [`Self::apply_conflict_resolution`] writes — not
     /// by this call. See
     /// [`keys_engine::Engine::clear_parked_conflict_marker`].

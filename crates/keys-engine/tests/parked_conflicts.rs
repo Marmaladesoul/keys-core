@@ -648,71 +648,41 @@ fn park_conflicts_holds_icon_conflict_loop_safe() {
     );
 }
 
-/// `clear_parked_conflict_marker` is the local badge-dismissal half of
-/// hold-open: after a held conflict it drops the entry from the derived
-/// held set so the badge clears on this device. (Cross-peer convergence is
-/// driven by the `keys.conflict_resolutions.v1` record that
-/// `apply_conflict_resolution` writes — exercised in
-/// `tests/conflict_resolution.rs`, not here.)
+/// Dismissing a badge drops what peers hold, which each still has, but never a
+/// version held from the vault's own file: it may be nowhere else.
 #[test]
-fn clear_parked_conflict_dismisses_held_badge() {
+fn dismissing_a_badge_keeps_a_version_held_from_the_file() {
     let mut f = fixture();
-    let summaries = f
-        .engine
-        .list_entries(None, keys_engine::Pagination::all())
-        .expect("list");
-    let seed_uuid = summaries[0].uuid;
-
-    f.engine
-        .update_entry(
-            seed_uuid,
-            keys_engine::EntryUpdate {
-                title: Some("local-rename".into()),
-                ..Default::default()
-            },
-        )
-        .expect("local edit");
-    let mut external = reopen_kdbx(&f.kdbx_path);
-    external
-        .edit_entry(
-            keepass_core::model::EntryId(seed_uuid),
+    let seed = the_entry(&f.engine);
+    set_username(&mut f.engine, seed, "ours");
+    let theirs = |username: &str| {
+        let mut file = reopen_kdbx(&f.kdbx_path);
+        file.edit_entry(
+            keepass_core::model::EntryId(seed),
             keepass_core::model::HistoryPolicy::Snapshot,
-            |e| e.set_title("disk-rename"),
+            |e| e.set_username(username),
         )
-        .expect("disk edit");
-    let bytes = external.save_to_bytes().expect("save");
-    std::fs::write(&f.kdbx_path, &bytes).expect("write");
-
+        .expect("edit");
+        file.save_to_bytes().expect("save")
+    };
+    let (peers, files) = (theirs("peer"), theirs("file"));
+    let peer_path = f.kdbx_path.with_file_name("peer.kdbx");
+    std::fs::write(&peer_path, peers).expect("write");
     f.engine
-        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
-        .expect("reconcile");
-    assert_eq!(
-        f.engine.entries_with_parked_conflict().expect("query"),
-        vec![seed_uuid],
-    );
+        .ingest_peer_from_kdbx(&peer_path, &composite(), "device-b")
+        .expect("ingest");
+    std::fs::write(&f.kdbx_path, files).expect("write");
+    let _ = reconcile(&mut f);
+    assert_eq!(f.engine.conflict_owners(seed).expect("owners").len(), 2);
 
-    // Dismiss the held badge locally.
-    let cleared = f
-        .engine
-        .clear_parked_conflict_marker(seed_uuid, chrono::Utc::now())
-        .expect("clear");
-    assert_eq!(cleared, 1, "held badge dismissed");
-
-    // No more entries flagged on this device.
-    assert!(
-        f.engine
-            .entries_with_parked_conflict()
-            .expect("query")
-            .is_empty(),
-        "held set empty after dismiss",
-    );
-
-    // Idempotent: dismissing again is a clean 0.
-    let again = f
-        .engine
-        .clear_parked_conflict_marker(seed_uuid, chrono::Utc::now())
-        .expect("clear again");
-    assert_eq!(again, 0, "second dismiss is a no-op");
+    for dropped in [1, 0] {
+        let cleared = f
+            .engine
+            .clear_parked_conflict_marker(seed, chrono::Utc::now())
+            .expect("clear");
+        assert_eq!(cleared, dropped);
+        assert_eq!(f.engine.conflict_owners(seed).expect("owners"), ["file"]);
+    }
 }
 
 /// Regression test for Bug #1 — `vaults_equivalent` short-circuited

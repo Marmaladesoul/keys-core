@@ -176,6 +176,26 @@ file_has "$V" ours
 file_has "$V" theirs
 echo "ok: $CASE"
 
+for how in alone "with another field"; do
+    CASE="our value put back to the original in KeePassXC, $how"
+    username_conflict "back-${how%% *}"
+    if [ "$how" = alone ]; then
+        xc edit --username before "$V" Shared
+    else
+        xc edit --username before --url https://example.com "$V" Shared
+        file_has "$V" https://example.com
+    fi
+    open_vault "$V"
+    # Put back is the latest choice: theirs mustn't replace it unasked.
+    if held "$V"; then fail "$CASE: still held"; fi
+    "$KEYHOLE" list "$V" | grep -F "Shared" | grep -F "<before>" >/dev/null || fail "$CASE: the value put back was replaced"
+    for value in ours theirs before; do file_has "$V" "$value"; done
+    before="$(cksum <"$V")"
+    open_vault "$V"
+    [ "$before" = "$(cksum <"$V")" ] || fail "$CASE: the file is written at every open"
+    echo "ok: $CASE"
+done
+
 CASE="an attachment"
 xc_vault attachment
 cp "$V" "$TMP/theirs.kdbx"
@@ -247,6 +267,55 @@ for side in local remote; do
         "$KEYHOLE" list "$vault" | grep -F "Shared" | grep -F "<$chosen>" >/dev/null || fail "$CASE: $(basename "$vault") lacks the choice"
     done
     for value in ours theirs; do file_has "$V" "$value"; done
+    echo "ok: $CASE"
+done
+
+for side in local remote; do
+    CASE="two devices clash on the icon, $side chosen on one"
+    xc_vault "icon-$side"
+    B="$TMP/icon-$side-b.kdbx"
+    cp "$V" "$B"
+    open_vault "$B"
+    tick
+    "$KEYHOLE" add-custom-icon "$B" "$id" b-icon >/dev/null || fail "$CASE: B's icon"
+    tick
+    "$KEYHOLE" add-custom-icon "$V" "$id" a-icon >/dev/null || fail "$CASE: A's icon"
+    put "$B" "$V"
+    "$KEYHOLE" create-entry "$V" "Ours too" >/dev/null || fail "$CASE: our save"
+    exchange
+    expect_held "$V"
+    expect_held "$B"
+    tick
+    "$KEYHOLE" resolve "$V" --entry "$id" --choose "$side" >/dev/null || fail "$CASE: resolve on A"
+    exchange
+    expect_ended "$V"
+    expect_ended "$B"
+    before="$(cksum <"$V")"
+    exchange
+    [ "$before" = "$(cksum <"$V")" ] || fail "$CASE: the file is still written"
+    echo "ok: $CASE"
+done
+
+for side in local remote; do
+    CASE="two devices keeping no history clash, $side chosen on one"
+    xc_vault "nohist-$side"
+    "$KEYHOLE" set-history-max "$V" 0 >/dev/null || fail "$CASE: set-history-max"
+    B="$TMP/nohist-$side-b.kdbx"
+    cp "$V" "$B"
+    open_vault "$B"
+    tick
+    "$KEYHOLE" update-entry "$B" "$id" --username theirs >/dev/null || fail "$CASE: B's edit"
+    tick
+    "$KEYHOLE" update-entry "$V" "$id" --username ours >/dev/null || fail "$CASE: A's edit"
+    put "$B" "$V"
+    "$KEYHOLE" create-entry "$V" "Ours too" >/dev/null || fail "$CASE: our save"
+    exchange
+    expect_held "$V"
+    expect_held "$B"
+    "$KEYHOLE" resolve "$V" --entry "$id" --choose "$side" >/dev/null || fail "$CASE: resolve on A"
+    exchange
+    expect_ended "$V"
+    expect_ended "$B"
     echo "ok: $CASE"
 done
 

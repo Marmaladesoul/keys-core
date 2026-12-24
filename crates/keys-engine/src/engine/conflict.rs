@@ -425,7 +425,7 @@ impl Engine {
     /// # Errors
     ///
     /// Returns [`EngineError::ReservedOwner`] if `owner` is the id kept for
-    /// the vault's own file (`"file"`), [`EngineError::VaultIdentityMismatch`]
+    /// the vault's own file (`"file"`, or anything beginning `"file:"`), [`EngineError::VaultIdentityMismatch`]
     /// if `peer` is a different vault, or [`EngineError::TestVaultMarkerMismatch`] if exactly one of
     /// `peer` and the mirror is a test vault (in each case the mirror is
     /// untouched). Returns [`EngineError::MirrorChangedMeanwhile`] if the
@@ -496,6 +496,7 @@ impl Engine {
             // peer's remaining changes advanced local: report it as merged, so
             // the caller saves.
             for uuid in crate::reconcile::reconcile_all_conflict_rows(self)? {
+                outcome.landed_from_held.push(uuid);
                 if !outcome.auto_merged.contains(&uuid) {
                     outcome.auto_merged.push(uuid);
                 }
