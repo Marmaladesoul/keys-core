@@ -2,9 +2,10 @@
 #
 # Scenario: pairing key generation. One call makes an account key set
 # (identity, recovery, encryption) and a device key set (signing, relay,
-# vault), all distinct, and fresh on every call: the identity, recovery and
-# signing keys are 32-byte Ed25519 keys, the encryption, relay and vault
-# keys 1,216-byte X-Wing keys.
+# vault), all distinct, and fresh on every call: the identity and signing
+# keys are 1,984-byte composite ML-DSA-65 + Ed25519 keys, the recovery key a
+# 32-byte SLH-DSA key, the encryption, relay and vault keys 1,216-byte
+# X-Wing keys.
 # Only public halves cross the seam; nothing is stored.
 
 set -euo pipefail
@@ -19,6 +20,7 @@ while read -r set role key; do
     grep -qE "^($roles)$" <<<"$set $role" || { echo "FAIL: unexpected key '$set $role'"; exit 1; }
     case "$role" in
         encryption|relay|vault) bytes=1216 ;;
+        identity|signing) bytes=1984 ;;
         *) bytes=32 ;;
     esac
     [[ "$key" =~ ^[0-9a-f]+$ ]] && [ "${#key}" -eq $((bytes * 2)) ] \

@@ -17,9 +17,9 @@
 #
 # Each model runs one world, which its last line names: no break
 # (secrecy, authenticity, witness), the classical break after everything
-# (harvest), the classical break from the start (broken), or that with the
-# signing keys too (broken-signatures). run.sh refuses a model that names
-# none, or two.
+# (harvest), or the classical break from the start (broken). No world gives
+# a signing key: the account's and the devices' are composite. run.sh
+# refuses a model that names none, or two.
 #
 # run.sh refuses a manifest that leaves out a model in vault-secrets/ under
 # the fleet transport with the `current` binding, repeats a run, or lists a
@@ -38,11 +38,6 @@ harvest            fleet current  - true false
 # fail for the one reason: a write ticket is no secret once a document's
 # id is known. Everything about the keyfile key holds.
 broken             fleet current  - true true true true false true false true
-
-# With the signing keys given to the break too, the attacker signs an
-# epoch committing to a keyfile key of its own, and records as any device.
-# Both fail until signatures are composite.
-broken-signatures  fleet current  - false false
 
 # The commitment is what keeps a planted keyfile key out. Without the
 # check, a thief of a device's sync keys signs a record as that device

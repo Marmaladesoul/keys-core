@@ -250,7 +250,7 @@ pub(crate) async fn take<T: Transport>(mut taking: Taking<T>) -> Result<FirstCop
                 return Ok(FirstCopy { copy, skipped });
             }
             Tried::Skipped(skip) => {
-                taking.claimed.skipped().insert(due.source);
+                taking.claimed.skipped().insert(due.source.clone());
                 skipped.count(skip);
             }
         }

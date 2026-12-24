@@ -39,6 +39,7 @@
 //! at least one and at most [`MAX_CARRIED_MEMBERS`]; signed over `version ‖
 //! vault_id ‖ doc_id ‖ epoch ‖ count ‖ members`.
 
+use crate::signature::Signature;
 use keys_pairing::hybrid::KEY_ID_BYTES;
 use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{AccountKeys, SignedStatement};
@@ -66,7 +67,7 @@ pub struct CarriedMembers {
     doc_id: [u8; DOC_ID_BYTES],
     epoch: u64,
     members: Vec<DeviceId>,
-    signature: [u8; SIGNATURE_BYTES],
+    signature: Signature,
 }
 
 impl CarriedMembers {
@@ -92,12 +93,14 @@ impl CarriedMembers {
             doc_id: binding.doc_id,
             epoch: binding.epoch,
             members,
-            signature: [0; SIGNATURE_BYTES],
+            signature: [0; SIGNATURE_BYTES].into(),
         };
-        carried.signature = account.sign_statement(
-            SignedStatement::VaultCarriedMembers,
-            &[&[CARRIED_FIELDS_VERSION], &carried.fields()],
-        );
+        carried.signature = account
+            .sign_statement(
+                SignedStatement::VaultCarriedMembers,
+                &[&[CARRIED_FIELDS_VERSION], &carried.fields()],
+            )
+            .into();
         Ok(carried)
     }
 
@@ -148,7 +151,7 @@ impl CarriedMembers {
             return Err(RecordError::Invalid);
         }
         self.encode_fields(out);
-        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(self.signature.as_slice());
         Ok(())
     }
 
@@ -173,7 +176,7 @@ impl CarriedMembers {
             doc_id,
             epoch,
             members,
-            signature: reader.array()?,
+            signature: reader.array()?.into(),
         };
         reader.finish()?;
         // The count and order first, then the signature.

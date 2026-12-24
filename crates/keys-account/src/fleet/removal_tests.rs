@@ -11,7 +11,10 @@ use super::read::FleetRefused;
 use super::*;
 use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::statement::FleetKind;
-use crate::test_support::{left, rekey_proof, stand_in_device_id, usable_ed25519};
+use crate::test_support::{
+    left, rekey_proof, stand_in_device_id, usable_ed25519, usable_signing_key,
+};
+use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
 use std::collections::BTreeSet;
 
 mod rekey;
@@ -1099,7 +1102,7 @@ fn the_new_document_neither_goes_back_nor_points_back() {
     let old_epoch = VaultEpoch::sign(&w.account, &SHARED, &SHARED_DOC, 1, &OLD_KEYFILE_KEY, &[]);
     new.push(w.new_doc(&w.bob, &FleetRecord::VaultEpoch(old_epoch)));
     let at_old = w.read_old(&old).view;
-    let successor = at_old.successor.as_deref().copied().expect("a successor");
+    let successor = at_old.successor.as_deref().cloned().expect("a successor");
     new.push(w.new_doc(&w.bob, &FleetRecord::FleetSuccessor(successor)));
     let at_new = w.read_new(&new).view;
     let shared = at_new
@@ -1117,7 +1120,7 @@ fn a_current_device_cant_lead_another_to_a_document_of_its_own() {
     let w = World::new();
     let (mut old, _, _) = w.removed();
     let at_old = w.read_old(&old).view;
-    let successor = at_old.successor.as_deref().copied().expect("a successor");
+    let successor = at_old.successor.as_deref().cloned().expect("a successor");
     // Bob, a current device, seals Alice a key and ticket of his own for the
     // account's successor: it opens, but the successor doesn't name it.
     let rogue_key = FleetKey::generate().expect("rng");
@@ -1287,10 +1290,10 @@ fn a_later_successor_put_back_into_an_earlier_document_is_no_successor_there() {
     let third_key = FleetKey::generate().expect("rng");
     let later =
         FleetSuccessor::sign(&w.account, &NEW_DOC, 2, &third_key, &ROGUE_DOC).expect("signs");
-    old.push(w.old(&w.carol, &FleetRecord::FleetSuccessor(later)));
+    old.push(w.old(&w.carol, &FleetRecord::FleetSuccessor(later.clone())));
     old.push(w.old(&w.bob, &FleetRecord::FleetSuccessor(later)));
     let at_old = w.read_old(&old).view;
-    let successor = at_old.successor.as_deref().copied().expect("a successor");
+    let successor = at_old.successor.as_deref().cloned().expect("a successor");
     assert_eq!(successor.epoch(), 1);
     assert!(successor.names(&w.new_key, &NEW_DOC));
     let followed = at_old
@@ -2444,7 +2447,7 @@ fn sealed_account_keys_open_only_for_their_member_from_their_sealer_as_the_expec
 
     // A record rewritten to name another identity key, or another member,
     // opens for nobody.
-    let bytes = FleetRecord::SealedAccountKeys(for_bob.clone())
+    let bytes = FleetRecord::SealedAccountKeys(Box::new(for_bob.clone()))
         .encode()
         .expect("encodes");
     let decode = |bytes: &[u8]| {
@@ -2457,7 +2460,7 @@ fn sealed_account_keys_open_only_for_their_member_from_their_sealer_as_the_expec
         sealed
     };
     let mut other_identity = bytes.clone();
-    other_identity[..32].copy_from_slice(&usable_ed25519());
+    other_identity[..SIGNING_PUBLIC_KEY_BYTES].copy_from_slice(&usable_signing_key());
     assert!(
         opens(
             &decode(&other_identity),
@@ -2469,7 +2472,8 @@ fn sealed_account_keys_open_only_for_their_member_from_their_sealer_as_the_expec
         .is_none()
     );
     let mut renamed = bytes.clone();
-    renamed[32..64].copy_from_slice(w.carol.id().as_bytes());
+    renamed[SIGNING_PUBLIC_KEY_BYTES..SIGNING_PUBLIC_KEY_BYTES + 32]
+        .copy_from_slice(w.carol.id().as_bytes());
     let renamed = decode(&renamed);
     assert!(opens(&renamed, &NEW_DOC, &w.carol, &w.alice, &expected).is_none());
     assert!(opens(&renamed, &NEW_DOC, &w.bob, &w.alice, &expected).is_none());
@@ -2490,10 +2494,10 @@ fn sealed_account_keys_open_only_for_their_member_from_their_sealer_as_the_expec
     assert!(opens(&foreign, &NEW_DOC, &w.bob, &w.alice, &as_ours).is_none());
     // And claiming the replacement's identity in the record breaks what
     // the envelope was bound to.
-    let mut claimed = FleetRecord::SealedAccountKeys(foreign)
+    let mut claimed = FleetRecord::SealedAccountKeys(Box::new(foreign))
         .encode()
         .expect("encodes");
-    claimed[..32].copy_from_slice(&replaced.identity_public_key());
+    claimed[..SIGNING_PUBLIC_KEY_BYTES].copy_from_slice(&replaced.identity_public_key());
     assert!(opens(&decode(&claimed), &NEW_DOC, &w.bob, &w.alice, &expected).is_none());
 }
 
@@ -2505,13 +2509,14 @@ fn seal_for(account: &AccountKeys, sealer: &Device, member: &Device) -> SealedAc
 fn sealed_account_keys_decode_only_in_their_one_canonical_form() {
     let w = World::new();
     let replaced = w.account.replaced().expect("rng");
-    let bytes = FleetRecord::SealedAccountKeys(seal_for(&replaced, &w.alice, &w.bob))
+    let bytes = FleetRecord::SealedAccountKeys(Box::new(seal_for(&replaced, &w.alice, &w.bob)))
         .encode()
         .expect("encodes");
-    // The new identity is a key, so one that isn't usable is refused; the
+    // The new identity is a key, so one that isn't usable is refused (all
+    // zeros leaves its Ed25519 half the small-order identity point); the
     // member is an id, which any 32 bytes are.
     let mut bad = bytes.clone();
-    bad[..32].copy_from_slice(&[0; 32]);
+    bad[..SIGNING_PUBLIC_KEY_BYTES].fill(0);
     assert_eq!(
         FleetRecord::decode(FleetKind::SealedAccountKeys, &bad, &w.identity()),
         Err(RecordError::Malformed),
@@ -2534,12 +2539,12 @@ fn sealed_account_keys_count_only_from_a_current_device_and_not_for_a_removed_on
     let mut entries = w.before();
     let from_alice = w.old(
         &w.alice,
-        &FleetRecord::SealedAccountKeys(seal_for(&replaced, &w.alice, &w.bob)),
+        &FleetRecord::SealedAccountKeys(Box::new(seal_for(&replaced, &w.alice, &w.bob))),
     );
     let stranger = Device::new(&AccountKeys::generate().expect("rng").0);
     let from_stranger = w.old(
         &stranger,
-        &FleetRecord::SealedAccountKeys(seal_for(&replaced, &stranger, &w.bob)),
+        &FleetRecord::SealedAccountKeys(Box::new(seal_for(&replaced, &stranger, &w.bob))),
     );
     entries.extend([from_alice, from_stranger]);
     let read = w.read_old(&entries);
@@ -2582,7 +2587,7 @@ fn a_removal_carries_a_removed_enrolment_on_a_current_devices_ids_harmlessly() {
     let tombstone = Tombstone::sign(&w.account, &spent.device_id());
     let mut document = after;
     document.push(w.old(&w.carol, &FleetRecord::Enrolment(spent.clone())));
-    document.push(w.old(&w.carol, &FleetRecord::Tombstone(tombstone)));
+    document.push(w.old(&w.carol, &FleetRecord::Tombstone(tombstone.clone())));
     let read = w.read_old_after(&w.read_old_after(&first, &document), &document);
     assert!(
         read.view
@@ -2808,4 +2813,33 @@ fn a_removal_doesnt_write_off_a_vault_held_below_its_epoch() {
         .map(|_| ()),
         Err(RemovalRefused::AnotherDeviceMayHold(SHARED))
     );
+}
+
+/// A document may hold a twin of a device's enrolment: the same request
+/// signed again by the identity key. The device is still itself there: it
+/// reads as current, and may run a removal.
+#[test]
+fn a_device_whose_enrolment_a_document_holds_as_a_twin_is_still_current() {
+    let w = World::new();
+    let mut read = w.read_old(&w.before());
+    let alice = read
+        .view
+        .devices
+        .iter_mut()
+        .find(|d| d.enrolment.device_id() == w.alice.id())
+        .expect("Alice is current");
+    alice.enrolment = alice.enrolment.twin();
+    assert_ne!(alice.enrolment, w.alice.enrolment);
+    assert!(super::index::is_current(&read.view, &w.alice.enrolment));
+    plan_removal(
+        &read.view,
+        0,
+        &w.carol.id(),
+        &w.remover(),
+        &w.new_fleet(),
+        &[w.rekeyed_shared()],
+        &[],
+        write_document,
+    )
+    .expect("Alice removes Carol");
 }

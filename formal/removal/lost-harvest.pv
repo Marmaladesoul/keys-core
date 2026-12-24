@@ -3,10 +3,9 @@
    key, the new document's write capability, the new account encryption key
    and the re-keyed keyfile key keep lost-secrecy.pv's one exception.
 
-   The new account identity key is a signing key: the break is taken not
-   to give signing keys here (see primitives.pvl), and until signatures
-   are composite its secrecy against a classical break is not something
-   sealing can give. *)
+   The new account identity key is a signing key, composite: the break
+   gives no composite signing key (see primitives.pvl), so what keeps it
+   secret is the sealing that carries it, which is X-Wing. *)
 
 query k: bitstring, m: spkey; event(NewKey(k)) && attacker(k) phase 2 ==> event(SyncLeaked(m)).
 query m: spkey; attacker(newCap) phase 2 ==> event(SyncLeaked(m)).

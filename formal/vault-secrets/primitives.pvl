@@ -1,12 +1,16 @@
 (* Symbolic primitives for the vault secrets models.
 
-   Perfect cryptography, no lengths: X-Wing as an abstract KEM, Ed25519 as a
-   perfect signature, AES-256-GCM as a perfect AEAD, HPKE's base-mode key
+   Perfect cryptography, no lengths: X-Wing as an abstract KEM, the
+   composite ML-DSA-65 + Ed25519 signature as a perfect signature, AES-256-GCM as a perfect AEAD, HPKE's base-mode key
    schedule as one perfect KDF over everything RFC 9180 feeds it, and the
    keyfile commitment as a perfect MAC. See ../README.md for what that
    leaves out. *)
 
-(* ─── Ed25519 ─────────────────────────────────────────────────────────── *)
+(* ─── composite ML-DSA-65 + Ed25519 ───────────────────────────────────── *)
+
+(* The account identity key and the devices' signing keys. A composite
+   signature verifies only if both halves do (RFC 10073), so forging one
+   needs both signing keys; the classical break below never gives one. *)
 
 type sigkey.
 type spkey.
@@ -114,13 +118,8 @@ const nothingBound: bitstring.
    Ed25519 keys and stay so). X-Wing's X25519 half falls too, which gives
    nothing while ML-KEM holds.
 
-   It leaves out the account's and the devices' Ed25519 signing keys,
-   which fall to the same break until signatures are composite: these
-   worlds ask what sealing, the commitment and the move proof give, with
-   signatures taken to hold. `signatureBreak` is that other half, kept
-   apart so that a model can show what the signatures still carry. *)
+   It gives no signing key. The account's and the devices' are composite:
+   the break gives an Ed25519 half's key, never an ML-DSA half's, and a
+   composite signature needs both. *)
 const classicalBreak: bitstring [private].
 reduc forall cap: bitstring; nsBreak(classicalBreak, docOf(cap)) = cap.
-
-const signatureBreak: bitstring [private].
-reduc forall k: sigkey; sigBreak(signatureBreak, spk(k)) = k.

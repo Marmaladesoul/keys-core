@@ -8,6 +8,12 @@ letfun suite = suite2.
 letfun recPub(k: sigkey) = rspk(k).
 letfun recSign(k: sigkey, m: bitstring) = rsign(k, m).
 letfun recVerify(p: spkey, m: bitstring, s: bitstring) = rverify(p, m, s).
+(* The identity keys sign with Ed25519 alone, as before they were
+   composite: this variant is a broken-world witness, and a link the break
+   can't forge would show nothing. *)
+letfun idPub(k: sigkey) = spk(k).
+letfun idSign(k: sigkey, m: bitstring) = sign(k, m).
+letfun idVerify(p: spkey, m: bitstring, s: bitstring) = verify(p, m, s).
 letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).
 (* Any identity key may come again. *)
 letfun fresh(a: spkey, b: spkey) = true.

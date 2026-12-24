@@ -124,9 +124,9 @@ impl Session {
     }
 
     /// Whether it reads a friendship of these two identities.
-    fn is_between(&self, ours: IdentityKey, theirs: IdentityKey) -> bool {
+    fn is_between(&self, ours: &IdentityKey, theirs: &IdentityKey) -> bool {
         matches!(&self.purpose, Purpose::Read(friend)
-            if friend.friendship.ours == ours && friend.friendship.theirs == theirs)
+            if friend.friendship.ours() == ours && friend.friendship.theirs() == theirs)
     }
 
     fn back_off(&mut self, tunables: &crate::config::Tunables) -> Instant {
@@ -316,13 +316,13 @@ impl<B: TransportBinder> Actor<B> {
                 // on: that link takes nothing from it. Only the fleet's link
                 // has the key, so the next run can't open it again.
                 if let Some(session) = self.friends.sessions.get(&id)
-                    && !session.is_between(ours, theirs)
+                    && !session.is_between(&ours, &theirs)
                 {
                     self.friends.sessions.remove(&id);
                 }
                 continue;
             }
-            let friendship = Friendship { ours, theirs };
+            let friendship = Friendship::new(&ours, &theirs);
             let same = self.friends.sessions.get(&id).is_some_and(|s| {
                 matches!(&s.purpose, Purpose::Read(friend)
                     if friend.friendship == friendship && friend.place == *place)
@@ -1249,7 +1249,7 @@ impl<B: TransportBinder> Actor<B> {
             .removed
             .iter()
             .filter(thin)
-            .map(|removed| removed.removal)
+            .map(|removed| removed.removal.clone())
             .collect();
         for removal in again {
             let write = self.seal_for_friends(&AccountRecord::PersonRemoved(removal));

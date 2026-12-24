@@ -66,3 +66,12 @@ module_name_repetitions = "allow"
 # for stepping through merge / FFI logic.
 [profile.dev.package."*"]
 opt-level = 3
+
+# keys-pairing is the exception: ML-DSA's code is generic, so it is compiled
+# inside this crate, at this crate's opt-level, not the optimised
+# dependency's. Unoptimised, every composite signature a debug test makes or
+# checks is several times slower (a friendship read flooded by strangers fell
+# behind on CI). Its freed-memory checks still run unoptimised, in
+# `scripts/gates.sh test-pairing-release`.
+[profile.dev.package.keys-pairing]
+opt-level = 1

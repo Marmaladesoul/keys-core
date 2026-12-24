@@ -1219,10 +1219,12 @@ mod tests {
         let (other_account, _) = AccountKeys::generate().expect("rng");
         let enrol = |account: &AccountKeys, keys: &DeviceKeys| {
             let id = || {
-                DeviceKeys::generate()
-                    .expect("rng")
-                    .sync_keys()
-                    .signing_public_key()
+                kp::keys::ed25519_half(
+                    &DeviceKeys::generate()
+                        .expect("rng")
+                        .sync_keys()
+                        .signing_public_key(),
+                )
             };
             DeviceEnrolment::sign(account, &EnrolmentRequest::sign(keys, id(), id()))
                 .expect("usable keys")

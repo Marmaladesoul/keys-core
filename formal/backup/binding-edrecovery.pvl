@@ -7,6 +7,10 @@ letfun suite = suite2.
 letfun recPub(k: sigkey) = spk(k).
 letfun recSign(k: sigkey, m: bitstring) = sign(k, m).
 letfun recVerify(p: spkey, m: bitstring, s: bitstring) = verify(p, m, s).
+(* The identity keys sign with the composite (ML-DSA-65 + Ed25519). *)
+letfun idPub(k: sigkey) = cspk(k).
+letfun idSign(k: sigkey, m: bitstring) = csign(k, m).
+letfun idVerify(p: spkey, m: bitstring, s: bitstring) = cverify(p, m, s).
 letfun deviceTrusts(rpk: spkey, fields: bitstring, s: bitstring) = recVerify(rpk, fields, s).
 (* No identity key twice in a chain. *)
 letfun fresh(a: spkey, b: spkey) = if a = b then false else true.

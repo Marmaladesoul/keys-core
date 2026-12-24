@@ -1,7 +1,9 @@
 (* Symbolic primitives for the backup models.
 
    Perfect cryptography, no lengths: the backup's KEM as an abstract KEM,
-   Ed25519 as a perfect signature, the recovery key's SLH-DSA as another, AES-256-GCM as a perfect AEAD, HPKE's
+   composite ML-DSA-65 + Ed25519 as a perfect signature (the identity keys'),
+   Ed25519 alone as another (a weakened variant's), the recovery key's
+   SLH-DSA as a third, AES-256-GCM as a perfect AEAD, HPKE's
    base-mode key schedule and export as one perfect KDF over everything RFC
    9180 feeds it, and the derivations from the recovery secret as
    independent one-way functions. One chunk stands for the STREAM of chunks:
@@ -16,6 +18,17 @@ type spkey.
 fun spk(sigkey): spkey.
 fun sign(sigkey, bitstring): bitstring.
 reduc forall k: sigkey, m: bitstring; verify(spk(k), m, sign(k, m)) = true.
+
+(* ─── composite ML-DSA-65 + Ed25519, the identity keys' signature ───── *)
+
+(* A composite signature verifies only if both halves do (RFC 10073), so
+   forging one needs both signing keys. The classical break gives an
+   Ed25519 half's key but never an ML-DSA half's, so it gives no composite
+   signing key: like SLH-DSA's below, its own constructors, out of
+   `sigBreak`'s reach, and its signatures verify only as its own. *)
+fun cspk(sigkey): spkey.
+fun csign(sigkey, bitstring): bitstring.
+reduc forall k: sigkey, m: bitstring; cverify(cspk(k), m, csign(k, m)) = true.
 
 (* ─── SLH-DSA, the recovery key's signature ──────────────────────────── *)
 
@@ -123,8 +136,9 @@ fun rec(bitstring, bitstring, bitstring): bitstring [data].
 (* `classicalBreak` stands for discrete logarithms in the curve groups
    becoming computable. A world says whether the attacker holds it, and from
    when, by publishing it or not. It gives every Ed25519 signing key from its
-   public key (the identity keys are Ed25519 until they are composite; the
-   recovery key is too in the `edrecovery` variant), and an X25519-only
+   public key (the identity keys in the variants that keep them Ed25519, the
+   recovery key in the `edrecovery` variant; never a composite key), and an
+   X25519-only
    KEM's private key from its public key. X-Wing's X25519 half
    falls too, which gives nothing while ML-KEM holds, so nothing here
    breaks X-Wing. *)

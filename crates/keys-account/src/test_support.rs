@@ -1,7 +1,7 @@
 //! What the tests of several modules share: the fixed keys their known
 //! answers are computed from, and small helpers.
 
-use keys_pairing::keys::PUBLIC_KEY_BYTES;
+use keys_pairing::keys::{PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::vault_seal::{
     EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, keyfile_commitment,
 };
@@ -15,9 +15,9 @@ use crate::fleet::{
 use crate::statement::DOC_ID_BYTES;
 use crate::{DeviceEnrolment, EnrolmentRequest};
 
-/// The stored forms' format version: 3, whose recovery keys are SLH-DSA
-/// (version 2's were Ed25519; version 1's encryption keys X25519 secrets).
-const STORED_FORMAT_VERSION: u8 = 3;
+/// The stored forms' format version: 4, whose signing keys are composite
+/// (version 3's were Ed25519).
+const STORED_FORMAT_VERSION: u8 = 4;
 
 /// A stored form of `kind` over `fields`, built by hand from the format.
 pub(crate) fn stored(kind: u8, fields: &[[u8; PUBLIC_KEY_BYTES]]) -> Vec<u8> {
@@ -28,23 +28,45 @@ pub(crate) fn stored(kind: u8, fields: &[[u8; PUBLIC_KEY_BYTES]]) -> Vec<u8> {
     form
 }
 
-/// The known-answer account: identity seed `0x11`s, encryption `0x22`s,
-/// recovery secret `0x33`s.
+/// The known-answer account: identity seeds `0x10`s (ML-DSA) and `0x11`s
+/// (Ed25519), encryption `0x22`s, recovery secret `0x33`s.
 pub(crate) fn kat_account() -> AccountKeys {
     let recovery_public = RecoverySecret::from_bytes(&[0x33; 16]).public_key();
-    AccountKeys::from_stored(&stored(b'A', &[[0x11; 32], [0x22; 32], recovery_public]))
-        .expect("account form")
+    AccountKeys::from_stored(&stored(
+        b'A',
+        &[[0x10; 32], [0x11; 32], [0x22; 32], recovery_public],
+    ))
+    .expect("account form")
 }
 
-/// The known-answer device's sync keys: signing seed `0x44`s, relay `0x55`s.
+/// The known-answer device's sync keys: signing seeds `0x43`s (ML-DSA) and
+/// `0x44`s (Ed25519), relay `0x55`s.
 pub(crate) fn kat_device_sync() -> DeviceSyncKeys {
-    DeviceSyncKeys::from_stored(&stored(b'S', &[[0x44; 32], [0x55; 32]])).expect("sync form")
+    DeviceSyncKeys::from_stored(&stored(b'S', &[[0x43; 32], [0x44; 32], [0x55; 32]]))
+        .expect("sync form")
 }
 
 /// A fresh usable Ed25519 public key that is no device's: a stand-in for a
 /// transport id.
 pub(crate) fn usable_ed25519() -> [u8; PUBLIC_KEY_BYTES] {
+    keys_pairing::keys::ed25519_half(&DeviceKeys::generate().expect("rng").public_keys().signing)
+}
+
+/// A fresh usable signing key (an identity or device signing key) that is
+/// no account's or device's.
+pub(crate) fn usable_signing_key() -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
     DeviceKeys::generate().expect("rng").public_keys().signing
+}
+
+/// `key` with its Ed25519 half (its last 32 bytes) replaced by `half`.
+pub(crate) fn with_ed25519_half(
+    key: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+    half: [u8; PUBLIC_KEY_BYTES],
+) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
+    let mut key = *key;
+    *key.last_chunk_mut()
+        .expect("a signing key ends with its Ed25519 half") = half;
+    key
 }
 
 /// A fresh device id that is no enrolled device's.

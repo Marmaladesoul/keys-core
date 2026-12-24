@@ -24,6 +24,7 @@
 //! left over. So two readers given the same bytes read the same record, and
 //! a writer can't make one record that readers read two ways.
 
+use crate::signature::Signature;
 use keys_pairing::address::MAX_DISPLAY_NAME_BYTES;
 use keys_pairing::hybrid::{KEY_ID_BYTES, KeyId};
 use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
@@ -178,10 +179,10 @@ impl From<EnrolmentError> for RecordError {
 
 /// A device's removal from the account. Made by the account identity key; it
 /// outranks every enrolment of the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tombstone {
     device_id: DeviceId,
-    signature: [u8; SIGNATURE_BYTES],
+    signature: Signature,
 }
 
 impl Tombstone {
@@ -190,10 +191,12 @@ impl Tombstone {
     pub fn sign(account: &AccountKeys, device_id: &DeviceId) -> Self {
         Self {
             device_id: *device_id,
-            signature: account.sign_statement(
-                SignedStatement::DeviceTombstone,
-                &tombstone_fields(device_id),
-            ),
+            signature: account
+                .sign_statement(
+                    SignedStatement::DeviceTombstone,
+                    &tombstone_fields(device_id),
+                )
+                .into(),
         }
     }
 
@@ -238,7 +241,7 @@ pub struct VaultEpoch {
     epoch: u64,
     keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
     moved_from: Vec<RekeyProof>,
-    signature: [u8; SIGNATURE_BYTES],
+    signature: Signature,
 }
 
 impl VaultEpoch {
@@ -313,7 +316,7 @@ impl VaultEpoch {
             epoch,
             keyfile_commitment: *keyfile_commitment,
             moved_from,
-            signature,
+            signature: signature.into(),
         }
     }
 
@@ -395,7 +398,7 @@ impl VaultEpoch {
                     })
                     .collect::<Result<_, RecordError>>()?
             },
-            signature: reader.array()?,
+            signature: reader.array()?.into(),
         };
         reader.finish()?;
         if !epoch.verify(identity) {
@@ -675,7 +678,7 @@ pub enum FleetRecord {
     FleetSuccessor(FleetSuccessor),
     SuccessorSecrets(SuccessorSecrets),
     CarriedMembers(CarriedMembers),
-    SealedAccountKeys(SealedAccountKeys),
+    SealedAccountKeys(Box<SealedAccountKeys>),
     AccountReplacement(Box<AccountReplacement>),
     SwitchIntent(SwitchIntent),
     PersonRemoved(PersonRemoved),
@@ -870,14 +873,14 @@ impl FleetRecord {
             Self::Enrolment(enrolment) => out.extend_from_slice(&enrolment.to_bytes()),
             Self::Tombstone(tombstone) => {
                 out.extend_from_slice(tombstone.device_id.as_bytes());
-                out.extend_from_slice(&tombstone.signature);
+                out.extend_from_slice(tombstone.signature.as_slice());
             }
             Self::VaultEpoch(epoch) => {
                 out.extend_from_slice(&epoch.vault_id);
                 out.extend_from_slice(&epoch.doc_id);
                 out.extend_from_slice(&epoch.epoch.to_be_bytes());
                 epoch.encode_rest(&mut out);
-                out.extend_from_slice(&epoch.signature);
+                out.extend_from_slice(epoch.signature.as_slice());
             }
             Self::DeviceInfo(info) => {
                 out.extend_from_slice(&info.paired_at.to_be_bytes());
@@ -940,7 +943,7 @@ impl FleetRecord {
             FleetKind::Tombstone => {
                 let tombstone = Tombstone {
                     device_id: reader.device_id()?,
-                    signature: reader.array()?,
+                    signature: reader.array()?.into(),
                 };
                 reader.finish()?;
                 if !tombstone.verify(identity) {
@@ -1018,7 +1021,7 @@ impl FleetRecord {
                 Self::CarriedMembers(CarriedMembers::decode(&mut reader, identity)?)
             }
             FleetKind::SealedAccountKeys => {
-                Self::SealedAccountKeys(SealedAccountKeys::decode(&mut reader)?)
+                Self::SealedAccountKeys(Box::new(SealedAccountKeys::decode(&mut reader)?))
             }
             FleetKind::AccountReplacement => Self::AccountReplacement(Box::new(
                 AccountReplacement::decode(&mut reader, identity)?,
