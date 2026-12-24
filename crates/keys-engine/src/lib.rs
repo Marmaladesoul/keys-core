@@ -58,11 +58,12 @@ pub use key_provider::{DbKey, KeyProvider, KeyProviderError};
 pub use meta::DatabaseMetadata;
 pub use migrations::MigrationError;
 pub use model::{
-    AttachmentRef, CustomDataItemRef, CustomFieldRef, EntryFull, EntryRevision, EntrySave,
-    EntrySummary, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupNode, GroupRestore,
-    GroupRestorePlacement, GroupUpdate, HistoricCustomField, HistoricEntry, IconRef,
-    NewCustomField, NewEntryFields, NewGroupFields, Pagination, PermanentDelete, RecycleBinFilter,
-    SearchScope, SmartFolder, StrengthBucket,
+    AttachmentEdits, AttachmentRef, CreatedEntry, CustomDataItemRef, CustomFieldRef, EntryFull,
+    EntryRevision, EntrySave, EntrySummary, EntryUpdate, GroupDiscardFate, GroupDiscardPlan,
+    GroupNode, GroupRestore, GroupRestorePlacement, GroupUpdate, HistoricCustomField,
+    HistoricEntry, IconRef, NewAttachment, NewCustomField, NewEntryFields, NewGroupFields,
+    Pagination, PermanentDelete, RecycleBinFilter, SaveOutcome, SearchScope, SmartFolder,
+    StrengthBucket,
 };
 pub use portable::{PortableAttachment, PortableEntry};
 pub use predicate::Predicate;

@@ -966,6 +966,21 @@ pub struct EntrySave {
     /// refused (`EntryChangedSinceRead`) and nothing is written. To keep
     /// the user's version over a newer one, pass the revision just shown
     /// to them.
+    ///
+    /// A revision is scoped to the local store it was read from: it is an
+    /// opaque token keyed to that store, not a portable content hash. An
+    /// ordinary relaunch or re-open keeps the same store and the same key,
+    /// so a captured revision stays valid across it. Only a store that is
+    /// REPLACED gets a new key — a self-heal, a rebuild from the vault file,
+    /// an "open from the vault file" replacement, or a switch off then on —
+    /// and a revision read before the replacement no longer matches, so a
+    /// save with it is refused as `EntryChangedSinceRead`. After a
+    /// replacement that is the honest answer, not a false alarm: the new
+    /// store came from the file, so edits the old one held may be gone and
+    /// the draft is right to ask. Hold a draft's `base_revision` across a
+    /// lock; do NOT re-read it on unlock, which would also miss a real change
+    /// another device made while the vault was locked — the very thing this
+    /// token exists to catch.
     pub base_revision: Vec<u8>,
 }
 
@@ -989,6 +1004,99 @@ impl TryFrom<EntrySave> for eng::EntrySave {
                     .map_err(|_| EngineError::InvalidEntryRevision)?,
             ),
         })
+    }
+}
+
+/// A new attachment's bytes under a name, for [`AttachmentEdits::put`].
+/// Bytes cross the FFI boundary in the clear; the engine stores them in the
+/// content-addressed pool, dedup'd by SHA-256.
+#[derive(uniffi::Record, Clone)]
+pub struct NewAttachment {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+// Hand-written so `{:?}` never prints a file's contents — only its length.
+impl std::fmt::Debug for NewAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAttachment")
+            .field("name", &self.name)
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .finish()
+    }
+}
+
+impl From<NewAttachment> for eng::NewAttachment {
+    fn from(a: NewAttachment) -> Self {
+        Self {
+            name: a.name,
+            bytes: a.bytes,
+        }
+    }
+}
+
+/// Attachment changes for an atomic entry save, as deltas — never the full
+/// set. `put` adds or replaces by name (upsert); `remove` unlinks by name.
+/// Applied in the same transaction and under the same single history
+/// snapshot as the field edits. See
+/// [`keys_engine::Engine::save_entry_with_attachments`].
+#[derive(uniffi::Record, Debug, Clone, Default)]
+pub struct AttachmentEdits {
+    pub put: Vec<NewAttachment>,
+    pub remove: Vec<String>,
+}
+
+impl From<AttachmentEdits> for eng::AttachmentEdits {
+    fn from(e: AttachmentEdits) -> Self {
+        Self {
+            put: e.put.into_iter().map(Into::into).collect(),
+            remove: e.remove,
+        }
+    }
+}
+
+/// The outcome of [`keys_engine::Engine::create_entry_with_attachments`]:
+/// the new entry's uuid and its revision, so the caller's next save bases
+/// on the revision without a re-read.
+#[derive(uniffi::Record, Debug, Clone)]
+pub struct CreatedEntry {
+    pub uuid: String,
+    pub revision: Vec<u8>,
+}
+
+impl From<eng::CreatedEntry> for CreatedEntry {
+    fn from(c: eng::CreatedEntry) -> Self {
+        Self {
+            uuid: c.uuid.to_string(),
+            revision: c.revision.0.to_vec(),
+        }
+    }
+}
+
+/// The outcome of [`keys_engine::Engine::save_entry_with_attachments`]. The
+/// save has committed when this is returned.
+#[derive(uniffi::Record, Debug, Clone)]
+pub struct SaveOutcome {
+    /// The revision of exactly what this save wrote — usable as the next
+    /// save's `base_revision` without a re-read.
+    pub revision: Vec<u8>,
+    /// `true` only when the save committed but the post-save conflict sweep
+    /// could not finish this time — it errored, or it abandoned because
+    /// another connection moved the mirror mid-settle. The save is durable
+    /// regardless; a still-held conflict is settled by a later reconcile
+    /// pass (the next save or update of the entry that actually changes it,
+    /// the resolver opening the conflict, or a client open path that
+    /// re-ingests). The caller may surface it or ignore it, but the save did
+    /// land.
+    pub conflicts_unsettled: bool,
+}
+
+impl From<eng::SaveOutcome> for SaveOutcome {
+    fn from(o: eng::SaveOutcome) -> Self {
+        Self {
+            revision: o.revision.0.to_vec(),
+            conflicts_unsettled: o.conflicts_unsettled,
+        }
     }
 }
 

@@ -13,9 +13,9 @@ use crate::error::EngineError;
 use crate::events::{ChangeEvent, EntryDeletionInfo, EntryMove, GroupDeletionInfo, GroupMove};
 use crate::history_version::HistoryVersionId;
 use crate::model::{
-    EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
-    GroupRestorePlacement, GroupUpdate, HistoricEntry, NewEntryFields, NewGroupFields,
-    PermanentDelete,
+    AttachmentEdits, CreatedEntry, EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate,
+    GroupDiscardPlan, GroupRestore, GroupRestorePlacement, GroupUpdate, HistoricEntry,
+    NewEntryFields, NewGroupFields, PermanentDelete, SaveOutcome,
 };
 use crate::mutations::{self, RecycleEntryOutcome};
 use crate::portable::PortableEntry;
@@ -72,6 +72,54 @@ impl Engine {
         )?;
         self.emit(ChangeEvent::EntriesAdded(vec![result]));
         Ok(result)
+    }
+
+    /// Create a new entry in `group_uuid` together with an initial set of
+    /// attachments, in ONE transaction: the entry and its files land
+    /// together, or nothing does. Returns the new entry's UUID and its
+    /// [`EntryRevision`], so the caller's next save bases on the revision
+    /// without a re-read.
+    ///
+    /// Fields are written exactly as [`Engine::create_entry`] writes them,
+    /// then each `attachments.put` file is added (upsert by name). A new
+    /// entry holds nothing to remove.
+    ///
+    /// Emits [`ChangeEvent::EntriesAdded`] for the new uuid.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::ReservedFieldName`] if a custom field takes a
+    ///   standard field's name; nothing is written.
+    /// - [`EngineError::AttachmentNotFound`] if `attachments.remove` is
+    ///   non-empty (a new entry holds no files to remove).
+    /// - [`EngineError::ConflictingAttachmentEdit`] if a name is repeated
+    ///   in `attachments.put`.
+    /// - [`EngineError::VaultTooLarge`] if the files don't fit; nothing is
+    ///   written and no entry is created.
+    /// - [`EngineError::NotFound`] (`entity = "group"`) if no group matches.
+    /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`] on wrap failure.
+    /// - [`EngineError::Sqlite`] on insert failure.
+    pub fn create_entry_with_attachments(
+        &mut self,
+        group_uuid: Uuid,
+        fields: NewEntryFields,
+        attachments: AttachmentEdits,
+    ) -> Result<CreatedEntry, EngineError> {
+        let now = self.now_ms();
+        let new_uuid = self.next_uuid();
+        let (uuid, revision) = mutations::create_entry_with_attachments(
+            &mut self.conn,
+            &self.fingerprint_key,
+            &*self.field_protector,
+            group_uuid,
+            fields,
+            attachments,
+            now,
+            new_uuid,
+            DEFAULT_LIMIT_BYTES,
+        )?;
+        self.emit(ChangeEvent::EntriesAdded(vec![uuid]));
+        Ok(CreatedEntry { uuid, revision })
     }
 
     /// Serialise an entry into a [`PortableEntry`] suitable for
@@ -248,6 +296,100 @@ impl Engine {
             self.emit(ChangeEvent::EntriesUpdated(vec![uuid]));
         }
         Ok(())
+    }
+
+    /// Save an entry's fields and a set of attachment edits in ONE
+    /// transaction, under AT MOST ONE history snapshot — the all-or-none
+    /// funnel the editor drives when a save touches attachments too.
+    /// Returns a [`SaveOutcome`]. Its `revision` is of exactly what this
+    /// call saved, computed inside the save's transaction (so it predates
+    /// any conflict this save then dissolves), usable as the next save's
+    /// `base_revision` without a re-read; a no-op save returns the unchanged
+    /// revision. If a post-save sweep adopts a peer's other, non-clashing
+    /// change, the next save on this revision is correctly refused rather
+    /// than silently overwriting the adopted value. Its `conflicts_unsettled`
+    /// is `true` only when the save committed but the post-save conflict
+    /// sweep could not finish; the save is durable regardless and the sweep
+    /// retries on the next reconcile pass (see [`SaveOutcome`]).
+    ///
+    /// The field edits are applied exactly as [`Engine::save_entry`]
+    /// applies them; `attachments.put` files are added-or-replaced by name
+    /// and `attachments.remove` files are unlinked, all before the single
+    /// snapshot — so one logical save archives one history record whether
+    /// it changed fields, files, or both. The pre-save snapshot captures
+    /// the entry's old attachments, so a `put` that replaces a file keeps
+    /// the replaced original in history.
+    ///
+    /// `save.base_revision` already covers the entry's attachments, so a
+    /// file another device changed under the same name since the read is
+    /// refused by the revision check, not overwritten.
+    ///
+    /// Emits [`ChangeEvent::EntriesUpdated`] for `uuid` when the save
+    /// changed it, and [`ChangeEvent::AttachmentsChanged`] when it also
+    /// carried attachment edits.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::ReservedFieldName`] if a custom field takes a
+    ///   standard field's name; nothing is written.
+    /// - [`EngineError::EntryChangedSinceRead`] if the entry's revision is
+    ///   no longer `save.base_revision`; nothing is written.
+    /// - [`EngineError::AttachmentNotFound`] if a `remove` names a file the
+    ///   entry doesn't hold; nothing is written.
+    /// - [`EngineError::ConflictingAttachmentEdit`] if a name is repeated
+    ///   in `put`, or appears in both `put` and `remove`; nothing is
+    ///   written.
+    /// - [`EngineError::VaultTooLarge`] if the files don't fit; nothing is
+    ///   written.
+    /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
+    /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`] on wrap failure.
+    /// - [`EngineError::Sqlite`] on storage failure.
+    pub fn save_entry_with_attachments(
+        &mut self,
+        uuid: Uuid,
+        save: EntrySave,
+        attachments: AttachmentEdits,
+    ) -> Result<SaveOutcome, EngineError> {
+        let now = self.now_ms();
+        let touched_attachments = !attachments.put.is_empty() || !attachments.remove.is_empty();
+        // `revision` is computed inside the save's transaction — of exactly
+        // what this call saved, read before `reconcile_conflict_rows` could
+        // adopt a peer's other, non-clashing change. Returning this (not a
+        // fresh read) stops the next save basing on an adopted value the
+        // caller never saw and silently overwriting it.
+        let (changed, revision) = mutations::save_entry_with_attachments(
+            &mut self.conn,
+            &self.fingerprint_key,
+            &*self.field_protector,
+            uuid,
+            save,
+            attachments,
+            now,
+            DEFAULT_LIMIT_BYTES,
+        )?;
+        let mut conflicts_unsettled = false;
+        if changed {
+            // The save has committed. The post-save conflict sweep is a
+            // separate, best-effort step: if it can't finish, the save still
+            // stands and the still-held conflict is swept by a later
+            // reconcile pass. Report that in the outcome rather than failing
+            // a committed save — and don't swallow it. "Could not finish"
+            // is either an error, or an abandoned settle (another connection
+            // moved the mirror mid-settle, leaving rows parked); both set
+            // the flag.
+            conflicts_unsettled = match crate::reconcile::reconcile_conflict_rows(self, uuid) {
+                Ok(abandoned) => abandoned,
+                Err(_) => true,
+            };
+            self.emit(ChangeEvent::EntriesUpdated(vec![uuid]));
+            if touched_attachments {
+                self.emit(ChangeEvent::AttachmentsChanged(vec![uuid]));
+            }
+        }
+        Ok(SaveOutcome {
+            revision,
+            conflicts_unsettled,
+        })
     }
 
     /// The entry's current [`EntryRevision`], to pass as a save's

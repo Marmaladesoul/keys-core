@@ -696,6 +696,78 @@ pub struct EntrySave {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryRevision(pub [u8; 32]);
 
+/// A new attachment's bytes under a name, for an atomic entry save's
+/// `AttachmentEdits::put`. The bytes land in the content-addressed pool
+/// (dedup'd by SHA-256), as a standalone `attach_file` writes them.
+#[derive(Clone)]
+pub struct NewAttachment {
+    /// The attachment's name, compared byte for byte (no normalising on
+    /// either side).
+    pub name: String,
+    /// The file's bytes.
+    pub bytes: Vec<u8>,
+}
+
+// Hand-written so `{:?}` never prints a file's contents — only its length.
+impl std::fmt::Debug for NewAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAttachment")
+            .field("name", &self.name)
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .finish()
+    }
+}
+
+/// The attachment changes an atomic entry save applies, as deltas — never
+/// the full set, so an unchanged file is never resent. Applied in the same
+/// transaction as the field edits, under one history snapshot.
+///
+/// Validated before anything is written:
+/// - a `put` is add-or-replace by name (upsert);
+/// - a `remove` must name a file the entry currently holds, else the save
+///   is refused with `EngineError::AttachmentNotFound`;
+/// - a name may not appear twice in `put`, nor in both `put` and `remove`,
+///   else the save is refused with `EngineError::ConflictingAttachmentEdit`.
+#[derive(Debug, Clone, Default)]
+pub struct AttachmentEdits {
+    /// Files to add or replace by name.
+    pub put: Vec<NewAttachment>,
+    /// Names of files to remove.
+    pub remove: Vec<String>,
+}
+
+/// The outcome of `Engine::create_entry_with_attachments`: the new entry's
+/// uuid and its revision, so the caller's next save bases on the revision
+/// without a re-read.
+#[derive(Debug, Clone, Copy)]
+pub struct CreatedEntry {
+    /// The new entry's uuid.
+    pub uuid: Uuid,
+    /// The new entry's revision.
+    pub revision: EntryRevision,
+}
+
+/// The outcome of `Engine::save_entry_with_attachments`. The save's
+/// transaction has committed before this is returned, in every case.
+#[derive(Debug, Clone, Copy)]
+pub struct SaveOutcome {
+    /// The revision of exactly what this save wrote, usable as the next
+    /// save's `base_revision` without a re-read. A no-op save returns the
+    /// unchanged revision.
+    pub revision: EntryRevision,
+    /// `true` when the save committed but the post-save conflict sweep
+    /// could not finish this time — it either errored, or it abandoned
+    /// because another connection moved the mirror mid-settle, leaving
+    /// dissolved rows transiently parked. The save is durable regardless;
+    /// this only reports that a still-held conflict was not settled now. A
+    /// later reconcile pass settles it: the next save or update of the entry
+    /// that actually changes it (a no-op returns before the sweep), the
+    /// resolver opening the conflict, or a client open path that re-ingests
+    /// (the engine's own open does not sweep). Surfaced here, not as an
+    /// error, so a committed save never reports itself as failed.
+    pub conflicts_unsettled: bool,
+}
+
 /// Field values for [`crate::Engine::create_group`].
 #[derive(Debug)]
 pub struct NewGroupFields {

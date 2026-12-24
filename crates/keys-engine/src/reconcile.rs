@@ -619,20 +619,27 @@ struct Settled {
 /// [`settle_entry_rows`]), leaves a transiently over-reported badge (never
 /// lost vault data). The next ingest sweep ([`reconcile_all_conflict_rows`]) or
 /// resolver-open ([`held_conflict_payload`]) is the backstop.
+///
+/// Returns whether the settle was **abandoned** — another connection wrote
+/// between the projection and the apply, so rows that would have dropped or
+/// landed stay transiently parked. That is "could not finish this time",
+/// distinct from an `Err`, and a caller reporting whether conflicts are left
+/// unsettled must treat both the same. The common no-conflict path returns
+/// `Ok(false)`.
 pub(crate) fn reconcile_conflict_rows(
     engine: &mut Engine,
     entry_uuid: uuid::Uuid,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     if conflict_rows::conflict_owners_for(engine.conn(), entry_uuid)?.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut local = LocalProjection::take(engine)?;
     let session_key = engine
         .field_protector_arc()
         .acquire_session_key()
         .map_err(|e| EngineError::Serialise(format!("acquire session key: {e}")))?;
-    settle_entry_rows(engine, &mut local, &session_key, entry_uuid)?;
-    Ok(())
+    let settled = settle_entry_rows(engine, &mut local, &session_key, entry_uuid)?;
+    Ok(settled.abandoned)
 }
 
 /// Reconcile EVERY parked entry's conflict rows in one pass — the

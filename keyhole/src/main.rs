@@ -50,14 +50,15 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use keys_ffi::{
-    AttachmentChoiceFfi, AttachmentChoiceKindFfi, ConflictPayloadFfi, ConflictSideFfi,
-    DeleteEditChoiceEntryFfi, DeleteEditChoiceFfi, Engine, EngineEntryUpdate,
-    EntryAttachmentChoiceFfi, EntryFieldChoiceFfi, EntryIconChoiceFfi, EntrySave, FieldChoiceFfi,
-    IconRef, KdfCeilingProfile, KdfSettings, NewCustomField, NewEntryFields, Page,
-    ParkConflictsResultFfi, RecycleBinFilter, ResolutionFfi, SearchScope, SettledPartFfi,
-    SidecarRebuildReason, SyncWithDiskFfi, VaultIdentityVerdict, create_vault as ffi_create_vault,
-    create_vault_deterministic as ffi_create_vault_deterministic, open_vault_self_healing,
-    purge_vault_local_data, rebuild_vault_local_data, verify_vault_identity,
+    AttachmentChoiceFfi, AttachmentChoiceKindFfi, AttachmentEdits, ConflictPayloadFfi,
+    ConflictSideFfi, CreatedEntry, DeleteEditChoiceEntryFfi, DeleteEditChoiceFfi, Engine,
+    EngineEntryUpdate, EntryAttachmentChoiceFfi, EntryFieldChoiceFfi, EntryIconChoiceFfi,
+    EntrySave, FieldChoiceFfi, IconRef, KdfCeilingProfile, KdfSettings, NewAttachment,
+    NewCustomField, NewEntryFields, Page, ParkConflictsResultFfi, RecycleBinFilter, ResolutionFfi,
+    SearchScope, SettledPartFfi, SidecarRebuildReason, SyncWithDiskFfi, VaultIdentityVerdict,
+    create_vault as ffi_create_vault, create_vault_deterministic as ffi_create_vault_deterministic,
+    open_vault_self_healing, purge_vault_local_data, rebuild_vault_local_data,
+    verify_vault_identity,
 };
 
 use adapters::{FixedDbKey, FixedProtector, RecordingDbKey};
@@ -187,6 +188,29 @@ enum Command {
         #[arg(long)]
         group: Option<String>,
     },
+    /// Create an entry together with an initial set of attachments in ONE
+    /// atomic call (`create_entry_with_attachments`): the entry and its
+    /// `--put` files land together, or nothing does. Prints
+    /// `<uuid> <revision-hex>`, then persists.
+    CreateEntryWithAttachments {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// Entry title.
+        title: String,
+        /// Entry username.
+        #[arg(long, default_value = "")]
+        username: String,
+        /// Entry password (test data — distinct from the vault master password).
+        #[arg(long, default_value = "")]
+        entry_password: String,
+        /// Parent group UUID. Defaults to the vault root.
+        #[arg(long)]
+        group: Option<String>,
+        /// Add an attachment, as `NAME=VALUE` (bytes inline) or `NAME=@PATH`
+        /// (bytes from a file). Test data. Repeatable.
+        #[arg(long = "put", value_name = "NAME=VALUE")]
+        put: Vec<String>,
+    },
     /// Update fields on an existing entry (patch semantics — only the
     /// flags you pass change), then persist. The divergence-maker for
     /// conflict scenarios: edit the same entry differently in a vault
@@ -260,6 +284,43 @@ enum Command {
         /// If the save is refused because the entry changed since it was
         /// read, save the same state again from the entry's revision now:
         /// the user, shown the change, keeping their version.
+        #[arg(long)]
+        save_anyway: bool,
+    },
+    /// Save an entry's fields AND attachment deltas in ONE atomic call
+    /// (`save_entry_with_attachments`): read the entry's FULL current state,
+    /// apply the field overrides plus the `--put` / `--remove` attachment
+    /// deltas, hand it all to the engine as one transaction with one history
+    /// snapshot, then persist. Prints the entry's resulting revision as hex.
+    /// All-or-none: a refusal writes nothing.
+    SaveEntryWithAttachments {
+        /// Path to the .kdbx vault.
+        vault: PathBuf,
+        /// UUID of the entry to save (see `list`).
+        uuid: String,
+        #[arg(long)]
+        username: Option<String>,
+        /// Set the entry's notes.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Add or replace an attachment, as `NAME=VALUE` (bytes inline) or
+        /// `NAME=@PATH` (bytes from a file). Test data. Repeatable.
+        #[arg(long = "put", value_name = "NAME=VALUE")]
+        put: Vec<String>,
+        /// Remove an attachment by NAME. Repeatable.
+        #[arg(long = "remove", value_name = "NAME")]
+        remove: Vec<String>,
+        /// Leave the change in the mirror, unsaved.
+        #[arg(long)]
+        no_save: bool,
+        /// Merge this peer copy of the vault in after the entry is read and
+        /// before it's saved, as a sync can while an editor holds the entry
+        /// open: the save then starts from the state read before the merge.
+        #[arg(long, value_name = "PEER_KDBX")]
+        peer_arrives: Option<PathBuf>,
+        /// If the save is refused because the entry changed since it was
+        /// read, re-read the revision and save the same state again: the
+        /// user, shown the change, keeping their version.
         #[arg(long)]
         save_anyway: bool,
     },
@@ -2379,6 +2440,29 @@ async fn main() -> Result<()> {
             session.create_entry(title, username, entry_password, group)?;
             session.finish().await?;
         }
+        Command::CreateEntryWithAttachments {
+            vault,
+            title,
+            username,
+            entry_password,
+            group,
+            put,
+        } => {
+            let attachments = AttachmentEdits {
+                put: parse_put_specs(&put)?,
+                remove: Vec::new(),
+            };
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            session.create_entry_with_attachments(
+                title,
+                username,
+                entry_password,
+                group,
+                attachments,
+            )?;
+            session.finish().await?;
+        }
         Command::UpdateEntry {
             vault,
             uuid,
@@ -2455,6 +2539,40 @@ async fn main() -> Result<()> {
             // A refused save still leaves the peer's merge to write back,
             // as a client would keep it: finish, then report the refusal.
             let saved = session.save_entry(&uuid, edits, peer, save_anyway).await;
+            if !no_save {
+                session.finish().await?;
+            }
+            saved?;
+        }
+        Command::SaveEntryWithAttachments {
+            vault,
+            uuid,
+            username,
+            notes,
+            put,
+            remove,
+            no_save,
+            peer_arrives,
+            save_anyway,
+        } => {
+            let edits = EditorEdits {
+                username,
+                notes,
+                field: None,
+                expires_at: None,
+            };
+            let attachments = AttachmentEdits {
+                put: parse_put_specs(&put)?,
+                remove,
+            };
+            let session =
+                Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
+            let peer = peer_arrives.map(|peer| (peer, password.clone()));
+            // A refused save still leaves the peer's merge to write back,
+            // as a client would keep it: finish, then report the refusal.
+            let saved = session
+                .save_entry_with_attachments(&uuid, edits, attachments, peer, save_anyway)
+                .await;
             if !no_save {
                 session.finish().await?;
             }
@@ -3522,6 +3640,41 @@ impl Session {
         Ok(())
     }
 
+    /// Create an entry together with an initial set of attachments in one
+    /// atomic call, then persist. Prints `<uuid> <revision-hex>`.
+    fn create_entry_with_attachments(
+        &self,
+        title: String,
+        username: String,
+        entry_password: String,
+        group: Option<String>,
+        attachments: AttachmentEdits,
+    ) -> Result<()> {
+        let group_uuid = match group {
+            Some(g) => g,
+            None => root_group_uuid(&self.engine)?,
+        };
+        let created: CreatedEntry = self
+            .engine
+            .create_entry_with_attachments(
+                group_uuid,
+                NewEntryFields {
+                    title,
+                    username,
+                    url: String::new(),
+                    notes: String::new(),
+                    password: entry_password,
+                    icon: IconRef::Builtin { index: 0 },
+                    custom_fields: Vec::new(),
+                    tags: Vec::new(),
+                },
+                attachments,
+            )
+            .map_err(|e| anyhow::anyhow!("create_entry_with_attachments: {e:?}"))?;
+        println!("{} {}", created.uuid, pairing::hex(&created.revision));
+        Ok(())
+    }
+
     /// Patch an entry and persist.
     fn update_entry(&self, uuid: &str, update: EngineEntryUpdate) -> Result<()> {
         self.engine
@@ -3611,6 +3764,106 @@ impl Session {
                     .map_err(|e| anyhow::anyhow!("save_entry: {e:?}"))?;
             }
             result => result.map_err(|e| anyhow::anyhow!("save_entry: {e:?}"))?,
+        }
+        if self.owes_write()? {
+            println!("saved {uuid} (changed — saved to disk)");
+        } else {
+            println!("saved {uuid} (no change — nothing to save)");
+        }
+        Ok(())
+    }
+
+    /// Like [`Session::save_entry`], but also applies attachment deltas
+    /// (`attachments`) in the same atomic call: re-state `uuid`'s full
+    /// current state (revealing every secret, as an editor does), apply the
+    /// field overrides, and hand the whole state plus the deltas to
+    /// `save_entry_with_attachments`. Prints the entry's resulting revision
+    /// as hex, then the watermark line that tells a real save from a no-op.
+    async fn save_entry_with_attachments(
+        &self,
+        uuid: &str,
+        edits: EditorEdits,
+        attachments: AttachmentEdits,
+        peer_arrives: Option<(PathBuf, String)>,
+        save_anyway: bool,
+    ) -> Result<()> {
+        let EditorEdits {
+            username,
+            notes,
+            field,
+            expires_at,
+        } = edits;
+        // The revision before the state it vouches for — same ordering as
+        // `save_entry`, so a change landing between the two reads only gets
+        // the save refused, never silently overwritten.
+        let base_revision = self.entry_revision(uuid)?;
+        let e = self
+            .engine
+            .entry(uuid.to_owned())
+            .map_err(|e| anyhow::anyhow!("entry: {e:?}"))?
+            .with_context(|| format!("no entry {uuid}"))?;
+        let password = self
+            .engine
+            .reveal_password(uuid.to_owned())
+            .map_err(|e| anyhow::anyhow!("reveal_password: {e:?}"))?;
+        let mut custom_fields = Vec::with_capacity(e.custom_fields.len());
+        for cf in &e.custom_fields {
+            let value = if cf.is_protected {
+                self.engine
+                    .reveal_custom_field(uuid.to_owned(), cf.name.clone())
+                    .map_err(|e| anyhow::anyhow!("reveal_custom_field: {e:?}"))?
+            } else {
+                self.engine
+                    .non_protected_custom_field(uuid.to_owned(), cf.name.clone())
+                    .map_err(|e| anyhow::anyhow!("non_protected_custom_field: {e:?}"))?
+                    .with_context(|| format!("custom field {} vanished", cf.name))?
+            };
+            custom_fields.push(NewCustomField {
+                name: cf.name.clone(),
+                value,
+                protected: cf.is_protected,
+            });
+        }
+        if let Some(field) = field {
+            custom_fields.retain(|cf| cf.name != field.name);
+            custom_fields.push(field);
+        }
+        if let Some((peer, peer_password)) = peer_arrives {
+            self.ingest_peer("keyhole-peer".to_owned(), &peer, peer_password)
+                .await?;
+        }
+        let save = EntrySave {
+            title: e.title,
+            username: username.unwrap_or(e.username),
+            url: e.url,
+            notes: notes.unwrap_or(e.notes),
+            password,
+            icon: e.icon,
+            expires_at: expires_at.or(e.expires_at),
+            custom_fields,
+            tags: e.tags,
+            base_revision,
+        };
+        let outcome = match self.engine.save_entry_with_attachments(
+            uuid.to_owned(),
+            save.clone(),
+            attachments.clone(),
+        ) {
+            Err(keys_ffi::EngineError::EntryChangedSinceRead) if save_anyway => {
+                println!("refused: {uuid} changed since it was read; saving anyway");
+                let shown = EntrySave {
+                    base_revision: self.entry_revision(uuid)?,
+                    ..save
+                };
+                self.engine
+                    .save_entry_with_attachments(uuid.to_owned(), shown, attachments)
+                    .map_err(|e| anyhow::anyhow!("save_entry_with_attachments: {e:?}"))?
+            }
+            result => result.map_err(|e| anyhow::anyhow!("save_entry_with_attachments: {e:?}"))?,
+        };
+        println!("revision {}", pairing::hex(&outcome.revision));
+        if outcome.conflicts_unsettled {
+            println!("conflicts-unsettled");
         }
         if self.owes_write()? {
             println!("saved {uuid} (changed — saved to disk)");
@@ -4612,6 +4865,29 @@ fn root_group_uuid(engine: &Engine) -> Result<String> {
         .find(|g| g.parent_uuid.is_none())
         .map(|g| g.uuid)
         .ok_or_else(|| anyhow::anyhow!("vault has no root group"))
+}
+
+/// Parse `--put NAME=VALUE` specs into attachments. `VALUE` is the bytes
+/// inline, unless it starts with `@`, when the rest is a path whose bytes
+/// are read (for content too large to pass on the command line). keyhole
+/// drives throwaway test vaults only, so any path is the scenario's own.
+fn parse_put_specs(put: &[String]) -> Result<Vec<NewAttachment>> {
+    put.iter()
+        .map(|spec| {
+            let (name, value) = spec
+                .split_once('=')
+                .context("--put takes NAME=VALUE (or NAME=@PATH)")?;
+            let bytes = match value.strip_prefix('@') {
+                Some(path) => std::fs::read(path)
+                    .with_context(|| format!("reading attachment bytes from {path}"))?,
+                None => value.as_bytes().to_vec(),
+            };
+            Ok(NewAttachment {
+                name: name.to_owned(),
+                bytes,
+            })
+        })
+        .collect()
 }
 
 /// Create an entry in `engine` under `group` (root if `None`); returns its
