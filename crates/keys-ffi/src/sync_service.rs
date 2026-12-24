@@ -587,7 +587,8 @@ pub enum SyncVerbError {
     #[error("no other device is in the account")]
     NoOtherDevice,
     /// No other device said it holds the release in time, or the fleet
-    /// document couldn't be read whole after one did; nothing was removed,
+    /// document couldn't be read whole after one did, or, for a switch-off
+    /// another device wrote, that read no longer allows it; nothing was removed,
     /// so keep the copy. The vault keeps syncing.
     #[error("no other device has the release yet")]
     ReleaseUnseen,

@@ -343,7 +343,10 @@ impl SyncService {
     /// Lets the vault `vault_id` go as another device asked, once another
     /// device (the one that asked or not), not switched off itself, holds
     /// `present_head` (the content hash of this device's present copy, as
-    /// for `last_copy`). As [`SyncService::release_and_remove`] otherwise.
+    /// for `last_copy`), both when it is asked and by the read begun after
+    /// one heard the release; [`SyncVerbError::ReleaseUnseen`] if not by
+    /// the second. As [`SyncService::release_and_remove`] otherwise, but
+    /// there is no read for the caller to look at again.
     ///
     /// Once it returns `Done`, keep the vault's copy out of sync but
     /// recoverable as a file until the user discards it, never deleted: on
