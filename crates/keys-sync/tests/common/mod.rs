@@ -309,6 +309,8 @@ pub struct Faults {
     pub hang_list: AtomicBool,
     /// Full listings, as a fleet read makes, wait while set.
     pub hang_list_all: AtomicBool,
+    /// Asking this device's own store for a value waits while set.
+    pub hang_held: AtomicBool,
     /// Writes wait while set.
     pub hang_set_entry: AtomicBool,
     /// Ticket shares wait while set.
@@ -1071,6 +1073,7 @@ impl Transport for FakeTransport {
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, TransportError> {
         self.up()?;
+        hang_while(&self.faults.hang_held).await;
         if lock(&self.faults.unreadable_in_store).contains(&hash) {
             return Err(TransportError::Failed);
         }

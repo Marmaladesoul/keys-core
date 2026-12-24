@@ -656,7 +656,10 @@ impl PlannedFrom {
     /// For a removal of `set` from `doc`, planned from `old`, which was made
     /// from `listing`. A removal re-keys vaults from where the read says
     /// they are, so one that newer records have overtaken would strand
-    /// whoever wrote them. Lost or Stolen doesn't wait to find out: None.
+    /// whoever wrote them. Lost or Stolen doesn't list again to find out:
+    /// None. (It still waits, [`VerbError::FleetUnread`], on a read that
+    /// missed an entry of a device it keeps, as one under way while that
+    /// entry is replaced can.)
     pub(crate) fn of(
         set: RemovalSet,
         old: &FleetRead,

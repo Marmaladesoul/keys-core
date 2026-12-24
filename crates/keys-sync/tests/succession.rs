@@ -1617,6 +1617,36 @@ async fn a_value_the_store_gives_back_cut_short_is_missed() {
     a_value_the_store_cant_give_back_is_missed(StoreLoss::CutShort).await;
 }
 
+/// A store slow to answer leaves the read missing what it hadn't been asked
+/// for by the deadline, and nothing it holds is fetched again for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_slow_to_answer_leaves_the_read_incomplete_and_fetches_nothing() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let a = &fleet.peers[0];
+    let held: BTreeSet<_> = fleet.devices[1..]
+        .iter()
+        .flat_map(|device| net.hashes_by(fleet.doc, device.author))
+        .collect();
+    assert!(!held.is_empty());
+    let fetches = || -> usize { held.iter().map(|h| net.fetches_of(*h).len()).sum() };
+    let fetched_before = fetches();
+    a.faults().hang_held.store(true, Ordering::SeqCst);
+    fleet.peers[2]
+        .service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    read_incomplete(a).await;
+    assert_eq!(fetches(), fetched_before);
+    a.faults().hang_held.store(false, Ordering::SeqCst);
+    until("the new info to be read", || {
+        platform_of(&fleet, a, 2).as_deref() == Some("linux")
+    })
+    .await;
+    assert_eq!(fetches(), fetched_before);
+}
+
 /// A value this device read once, gone from its store but served by its
 /// writer, is fetched again and the read completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2536,8 +2566,12 @@ async fn a_removal_runs_past_the_removed_devices_entries_that_keep_being_replace
     assert_eq!(moved.epoch, 1);
 }
 
-/// Lost or Stolen never waits to see whether its read has been overtaken,
-/// as a removal does: asked the once, it runs.
+/// Lost or Stolen doesn't list again to see whether its read has been
+/// overtaken, as a removal does: from a read that missed nothing of the
+/// devices it keeps, asked the once, it runs. (A read under way as a kept
+/// device's entry is replaced can miss that entry, and Lost or Stolen then
+/// answers `FleetUnread` until the next read: so the fault stands until it
+/// has run.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replacement_runs_from_a_read_that_newer_records_have_overtaken() {
     let net = FakeNet::default();
@@ -2550,11 +2584,11 @@ async fn a_replacement_runs_from_a_read_that_newer_records_have_overtaken() {
         .await
         .expect("info");
     tokio::time::sleep(SETTLE).await;
-    lock(&a.faults().read_before_replaced).clear();
     let moved = fleet
         .lost_or_stolen(0, &[1], &replaced(&fleet), true)
         .await
         .expect("replaced at the first asking");
+    lock(&a.faults().read_before_replaced).clear();
     follows(&fleet.peers[1], &moved).await;
 }
 
