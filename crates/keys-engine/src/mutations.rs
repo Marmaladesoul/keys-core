@@ -656,6 +656,32 @@ fn refuse_reserved_field_name(name: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Refuse an attachment name a KDBX file can't store verbatim — the same
+/// character rule the field-key guard uses (`is_kdbx_text`: most C0 controls,
+/// a carriage return, U+FFFE, U+FFFF). Called by [`apply_attachment_put`], the
+/// wrapper every add or replace of a caller-supplied name flows through, so no
+/// present or future such caller can slip an unstorable name into the mirror.
+/// Refuse rather than clean: keepass-core strips such a character silently on
+/// save, and two names differing only by one would then collapse onto a single
+/// stored name. Replacing the bytes under an already-held unstorable name is
+/// refused too — it reaches the same wrapper — so the only way past a legacy
+/// one is to remove the attachment. The carry-forward and removal paths are
+/// exempt and do NOT pass through here: removal (`apply_attachment_remove`),
+/// history restore, peer ingest, and import of an entry from another vault
+/// (`apply_attachment_put_carried`). So an entry that already holds such a name
+/// still saves, can still have the attachment removed, and can still be moved
+/// to another vault — though its own KDBX save still strips the character, as
+/// it did before this guard existed; the guard only stops a NEW unstorable name
+/// being minted.
+fn refuse_unstorable_attachment_name(name: &str) -> Result<(), EngineError> {
+    if !keepass_core::model::is_kdbx_text(name) {
+        return Err(EngineError::UnstorableAttachmentName {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// A custom field's value as the mirror stores it.
 #[derive(Clone, Copy)]
 enum StoredFieldValue<'a> {
@@ -858,6 +884,13 @@ fn write_new_entry_fields(
 /// was written, computed inside the transaction before the commit — so a
 /// committed create never fails on a post-commit read, which would leave
 /// the caller without a uuid and risk a duplicate on retry.
+///
+/// `carry_attachment_names` selects the attachment-name policy for `edits.put`:
+/// `false` (the normal create) refuses an unstorable name, `true` carries it
+/// forward unchecked for a cross-vault import of an entry that already holds it
+/// (see [`apply_attachment_put_carried`]). `expires_at`, when set, is written
+/// inside the same transaction so the whole entry — fields, attachments and
+/// expiry — lands all-or-none.
 #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 pub(crate) fn create_entry_with_attachments(
     conn: &mut Connection,
@@ -868,6 +901,8 @@ pub(crate) fn create_entry_with_attachments(
     edits: AttachmentEdits,
     now: i64,
     new_uuid: Uuid,
+    carry_attachment_names: bool,
+    expires_at: Option<i64>,
     limit: usize,
 ) -> Result<(Uuid, EntryRevision), EngineError> {
     for cf in &fields.custom_fields {
@@ -898,8 +933,25 @@ pub(crate) fn create_entry_with_attachments(
         &fields,
         now,
     )?;
+    // `write_new_entry_fields` writes a null expiry; set it in the same
+    // transaction when the caller carries one, clamped as `update_entry` does.
+    if let Some(expiry) = expires_at {
+        tx.execute(
+            "UPDATE entry SET expires_at = ?1 WHERE uuid = ?2",
+            params![clamp_ms_to_kdbx_range(expiry), entry_uuid_str],
+        )?;
+    }
     for attachment in &edits.put {
-        apply_attachment_put(&tx, &entry_uuid_str, &attachment.name, &attachment.bytes)?;
+        if carry_attachment_names {
+            apply_attachment_put_carried(
+                &tx,
+                &entry_uuid_str,
+                &attachment.name,
+                &attachment.bytes,
+            )?;
+        } else {
+            apply_attachment_put(&tx, &entry_uuid_str, &attachment.name, &attachment.bytes)?;
+        }
     }
 
     // The revision of exactly what this call wrote, read in the transaction
@@ -1298,6 +1350,23 @@ fn attachment_exists(
         .is_some())
 }
 
+#[cfg(test)]
+thread_local! {
+    // Test-only failure injection for `apply_attachment_put_carried`: when set
+    // to a name, the next put of that name returns an error. See
+    // `arm_attachment_put_failure`.
+    static FAIL_ATTACHMENT_PUT_NAMED: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: arm `apply_attachment_put_carried` to fail the next put of the
+/// attachment named `name`, so a test can force a mid-transaction attachment
+/// failure and prove the whole create rolls back.
+#[cfg(test)]
+pub(crate) fn arm_attachment_put_failure(name: &str) {
+    FAIL_ATTACHMENT_PUT_NAMED.with(|c| *c.borrow_mut() = Some(name.to_owned()));
+}
+
 /// Add or replace an attachment on `uuid_str` within `tx`: the blob joins
 /// the content-addressed pool (dedup'd by SHA-256) and the per-entry link
 /// row is upserted by name. The caller owns the transaction, the history
@@ -1308,6 +1377,44 @@ fn apply_attachment_put(
     name: &str,
     bytes: &[u8],
 ) -> Result<(), EngineError> {
+    // The one place every add/replace of a NEW, caller-supplied name is gated:
+    // an unstorable name is refused here before any write, so it can never
+    // reach the KDBX and be silently stripped (and collapsed onto another
+    // name). Removal, and the carry-forward paths below, are separate.
+    refuse_unstorable_attachment_name(name)?;
+    apply_attachment_put_carried(tx, uuid_str, name, bytes)
+}
+
+/// Add or replace an attachment WITHOUT the storable-name guard, for a path
+/// that carries an already-stored name forward rather than minting a fresh
+/// one: importing an entry from another vault, the same exemption that
+/// history-restore and peer-ingest already have. A name another tool wrote is
+/// data to relocate faithfully, not a new name to police — and the file's own
+/// save normalises it on the KDBX side exactly as it would for any name the
+/// entry already held. Callers that take a name from the user must go through
+/// [`apply_attachment_put`], which guards first. Across the FFI the carrier is
+/// opaque and minted only by `export_entry`, so a client can't reach this with a
+/// hand-made name; only an in-crate caller building a `PortableEntry` directly
+/// can, and it owns that choice.
+fn apply_attachment_put_carried(
+    tx: &Transaction<'_>,
+    uuid_str: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), EngineError> {
+    #[cfg(test)]
+    {
+        // Test-only: when armed with this name, fail here so a test can prove a
+        // mid-transaction attachment failure rolls the whole create back (no
+        // partial entry). One-shot, self-disarming; compiled out of release.
+        let armed = FAIL_ATTACHMENT_PUT_NAMED.with(|c| c.borrow().as_deref() == Some(name));
+        if armed {
+            FAIL_ATTACHMENT_PUT_NAMED.with(|c| *c.borrow_mut() = None);
+            return Err(EngineError::Serialise(
+                "injected attachment-put failure (test)".to_owned(),
+            ));
+        }
+    }
     let sha = Sha256::digest(bytes);
     let sha_bytes: &[u8] = sha.as_slice();
     let size_i64 = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
@@ -4021,6 +4128,68 @@ mod tests {
         assert_eq!(orphan_left, 0, "the orphan is the one that went");
     }
 
+    #[test]
+    fn an_entry_already_holding_an_unstorable_attachment_name_still_projects_and_can_remove_it() {
+        // The invariant the add-guard must preserve: refusing unstorable names
+        // on ADD must never strip the right to keep saving — or to remove — an
+        // entry that already holds one (a vault written by another tool, or by
+        // an earlier build before this guard). The guard lives only in
+        // `apply_attachment_put`, so neither projection (the first step of every
+        // KDBX write) nor `remove_attachment` rejects such a name. keyhole can't
+        // reach this case — no verb will store the bad name — so it's seeded
+        // directly here.
+        let (mut conn, entry) = bare_db_with_entry();
+        // bare_db_with_entry leaves the Password slot empty (X''), which can't
+        // be projected; a real save wraps it with FixedProtector([0x9c; 32]) so
+        // projection — the first step of every KDBX write — can run. That save
+        // archives the empty pre-save Password into history, so drop that one
+        // snapshot too, leaving only the valid live entry for projection.
+        save_with(&mut conn, &entry, Vec::new());
+        conn.execute(
+            "DELETE FROM entry_history WHERE entry_uuid = ?1",
+            params![entry],
+        )
+        .unwrap();
+
+        let bad = "bad\u{1}.txt"; // a U+0001 no KDBX (XML 1.0) can store verbatim
+        assert!(
+            !keepass_core::model::is_kdbx_text(bad),
+            "test premise: the name is genuinely unstorable",
+        );
+        // Seed the link row directly, bypassing the add guard.
+        let sha = [0xaa_u8; 32];
+        conn.execute(
+            "INSERT INTO attachment_blob (sha256, bytes, size) VALUES (?1, x'00', 1)",
+            params![sha.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entry_attachment (entry_uuid, attachment_name, blob_sha256) \
+             VALUES (?1, ?2, ?3)",
+            params![entry, bad, sha.as_slice()],
+        )
+        .unwrap();
+
+        let protector = FixedProtector([0x9c; 32]);
+        // Still saves: projection does not choke on the pre-existing name.
+        crate::projection::project(&conn, &protector)
+            .expect("an entry holding an unstorable attachment name must still project");
+
+        // And the attachment can be removed, by its exact stored name.
+        let uuid = Uuid::parse_str(&entry).unwrap();
+        remove_attachment(&mut conn, uuid, bad, 1)
+            .expect("removing a pre-existing unstorable-named attachment must work");
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_attachment WHERE entry_uuid = ?1",
+                params![entry],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "the unstorable-named attachment was removed");
+        crate::projection::project(&conn, &protector).expect("projection after removal");
+    }
+
     fn history_len(conn: &Connection, entry: &str) -> i64 {
         conn.query_row(
             "SELECT COUNT(*) FROM entry_history WHERE entry_uuid = ?1",
@@ -4433,6 +4602,8 @@ mod tests {
                 edits,
                 1,
                 Uuid::new_v4(),
+                false,
+                None,
                 limit_with_room(ROOM),
             )
             .map(|_| ()),
@@ -4574,6 +4745,8 @@ mod tests {
             edits,
             1,
             Uuid::new_v4(),
+            false,
+            None,
             limit_with_room(1000),
         );
         assert!(res.is_err(), "the aborted write fails the create");
@@ -4605,6 +4778,8 @@ mod tests {
             },
             1,
             Uuid::new_v4(),
+            false,
+            None,
             limit_with_room(1000),
         );
         assert!(
@@ -4648,6 +4823,8 @@ mod tests {
             },
             1,
             Uuid::new_v4(),
+            false,
+            None,
             limit_with_room(1000),
         );
         assert!(
@@ -4917,5 +5094,180 @@ mod tests {
         assert_eq!(count(&conn, "entry"), 1, "nothing of the entry arrived");
         import(&mut conn, b"abcd").expect("fits exactly");
         assert_eq!(count(&conn, "entry_attachment"), 2);
+    }
+
+    #[test]
+    fn a_size_refused_import_leaves_no_custom_icon_row() {
+        const ROOM: usize = 10;
+        let (mut conn, _) = bare_db_with_entry();
+        let root = root_group(&conn);
+        assert_eq!(count(&conn, "meta_custom_icon"), 0, "the pool starts empty");
+        // A carrier with a custom icon and an attachment that overflows the
+        // vault. The icon is rehomed into the target's pool before the
+        // create-entry transaction, so the up-front room check must refuse the
+        // oversized attachment first — otherwise a refused import strands an
+        // orphan icon the entry never references.
+        let mut entry = importable(vec![att("big", &[0_u8; 20])]);
+        entry.icon = IconRef::Custom(Uuid::new_v4());
+        entry.custom_icon_png = Some(b"icon-bytes".to_vec());
+        let res = crate::portable::import_entry(
+            &mut conn,
+            &[0; 32],
+            &FixedProtector([7; 32]),
+            root,
+            entry,
+            1,
+            Uuid::new_v4(),
+            limit_with_room(ROOM),
+        );
+        assert!(matches!(res, Err(EngineError::VaultTooLarge(_))), "{res:?}");
+        assert_eq!(
+            count(&conn, "meta_custom_icon"),
+            0,
+            "a size-refused import writes no icon row"
+        );
+    }
+
+    // Build a minimal importable carrier with the given attachments.
+    #[cfg(test)]
+    fn importable(
+        attachments: Vec<crate::portable::PortableAttachment>,
+    ) -> crate::portable::PortableEntry {
+        crate::portable::PortableEntry {
+            title: "t".into(),
+            username: String::new(),
+            url: String::new(),
+            notes: String::new(),
+            icon: IconRef::Builtin(0),
+            tags: Vec::new(),
+            created_at: None,
+            modified_at: None,
+            accessed_at: None,
+            last_used_at: None,
+            expires_at: None,
+            custom_fields: Vec::new(),
+            password: SecretString::from("p"),
+            protected_fields: Vec::new(),
+            attachments,
+            custom_icon_png: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn root_group(conn: &Connection) -> Uuid {
+        let root: String = conn
+            .query_row("SELECT uuid FROM \"group\"", [], |r| r.get(0))
+            .unwrap();
+        Uuid::parse_str(&root).unwrap()
+    }
+
+    #[cfg(test)]
+    fn att(name: &str, bytes: &[u8]) -> crate::portable::PortableAttachment {
+        crate::portable::PortableAttachment {
+            name: name.to_owned(),
+            bytes: bytes.to_vec(),
+            mime: None,
+        }
+    }
+
+    #[test]
+    fn a_late_attachment_failure_during_import_writes_nothing() {
+        let (mut conn, _) = bare_db_with_entry();
+        let root = root_group(&conn);
+        let entry = importable(vec![att("a", b"first"), att("boom", b"second")]);
+        // The import writes its entry and first attachment, then "boom" fails
+        // inside the same transaction — the whole thing must roll back.
+        let before = count(&conn, "entry");
+        arm_attachment_put_failure("boom");
+        let res = crate::portable::import_entry(
+            &mut conn,
+            &[0; 32],
+            &FixedProtector([7; 32]),
+            root,
+            entry,
+            1,
+            Uuid::new_v4(),
+            limit_with_room(10_000),
+        );
+        assert!(matches!(res, Err(EngineError::Serialise(_))), "{res:?}");
+        assert_eq!(
+            count(&conn, "entry"),
+            before,
+            "the half-imported entry rolled back"
+        );
+        assert_eq!(
+            count(&conn, "entry_attachment"),
+            0,
+            "its first attachment rolled back too"
+        );
+    }
+
+    #[test]
+    fn an_entry_with_an_unstorable_attachment_name_still_imports() {
+        let bad = "bad\u{1}.txt";
+        let (mut conn, _) = bare_db_with_entry();
+        let root = root_group(&conn);
+        let entry = importable(vec![att(bad, b"x")]);
+        // A guarded add would refuse this name; import carries it forward like
+        // history-restore and peer-ingest, so a legacy-named entry can still
+        // be moved between vaults.
+        crate::portable::import_entry(
+            &mut conn,
+            &[0; 32],
+            &FixedProtector([7; 32]),
+            root,
+            entry,
+            1,
+            Uuid::new_v4(),
+            limit_with_room(10_000),
+        )
+        .expect("import carries an already-stored name forward");
+        let held: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM entry_attachment WHERE attachment_name = ?1",
+                params![bad],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 1, "the carried name is stored verbatim");
+    }
+
+    #[test]
+    fn creating_with_an_unstorable_attachment_name_is_refused() {
+        let (mut conn, _) = bare_db_with_entry();
+        let root = root_group(&conn);
+        let key = [0; 32];
+        let protector = FixedProtector([7; 32]);
+        let before = count(&conn, "entry");
+        // The normal (non-carry) create path guards the name, so a freshly
+        // minted unstorable name is refused and nothing is written.
+        let res = create_entry_with_attachments(
+            &mut conn,
+            &key,
+            &protector,
+            root,
+            new_fields("New"),
+            AttachmentEdits {
+                put: vec![crate::model::NewAttachment {
+                    name: "bad\u{1}.txt".to_owned(),
+                    bytes: b"x".to_vec(),
+                }],
+                remove: Vec::new(),
+            },
+            1,
+            Uuid::new_v4(),
+            false,
+            None,
+            limit_with_room(10_000),
+        );
+        assert!(
+            matches!(res, Err(EngineError::UnstorableAttachmentName { .. })),
+            "{res:?}"
+        );
+        assert_eq!(
+            count(&conn, "entry"),
+            before,
+            "a refused name leaves nothing written"
+        );
     }
 }

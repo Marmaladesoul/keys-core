@@ -12,10 +12,11 @@
 //! [`Engine::import_entry`](crate::Engine::import_entry) consumes the
 //! carrier on the *target* engine: it dedups the custom-icon bytes
 //! into the target's icon pool (minting a fresh UUID if the bytes
-//! aren't already present), then funnels every field through the
-//! existing [`Engine::create_entry`](crate::Engine::create_entry) +
-//! attachment-write paths so a single round-trip materialises a brand
-//! new entry with all the source's data intact.
+//! aren't already present), then funnels every field and attachment
+//! through the existing
+//! [`Engine::create_entry_with_attachments`](crate::Engine::create_entry_with_attachments)
+//! path so a single transaction materialises a brand new entry with all
+//! the source's data intact, or nothing at all.
 //!
 //! The carrier is **in-process only**: it isn't persisted, isn't
 //! `Serialize`able, and the protected-field plaintext sits in
@@ -41,9 +42,8 @@ use crate::mutations;
 use crate::reveal;
 
 /// One attachment as carried by a [`PortableEntry`]. Bytes are owned
-/// by the carrier; the engine's content-addressed
-/// [`attach_file`](crate::Engine::attach_file) path on the target
-/// rehashes and dedups on import.
+/// by the carrier; on import the target's content-addressed blob store
+/// rehashes and dedups them inside the create-entry transaction.
 #[derive(Debug)]
 pub struct PortableAttachment {
     /// Attachment filename as recorded in the source's
@@ -111,7 +111,7 @@ pub struct PortableEntry {
     /// Source's `last_used_at` in ms. See `created_at` note.
     pub last_used_at: Option<i64>,
     /// Source's `expires_at` in ms (`None` = no expiry). Preserved on
-    /// import via a post-create `update_entry` patch.
+    /// import, written inside the same transaction as the rest of the entry.
     pub expires_at: Option<i64>,
     /// Canonical password slot, revealed in process. Held as a
     /// [`SecretString`] so it zeroes on drop if the carrier is
@@ -231,11 +231,13 @@ pub(crate) fn export_entry(
 /// Insert a [`PortableEntry`] under `target_group_uuid` as a brand new
 /// entry. Returns the freshly-minted entry's UUID.
 ///
-/// Reuses [`crate::mutations::create_entry`] for the row write +
-/// protected-field seal under the target's [`FieldProtector`] (so the
-/// session-key boundary stays clean across the move), then writes each
-/// attachment through the existing [`crate::mutations::set_attachment`]
-/// content-addressed-dedup path.
+/// Reuses [`crate::mutations::create_entry_with_attachments`] for the row
+/// write + protected-field seal under the target's [`FieldProtector`] (so the
+/// session-key boundary stays clean across the move) and every attachment,
+/// all in one transaction: a failure part-way writes nothing, so a move can
+/// never strand a half-built entry in the target. Attachment names are carried
+/// forward unchecked (the entry already exists elsewhere), the same exemption
+/// history-restore and peer-ingest have.
 ///
 /// **Icon rehoming.** If the carrier has `custom_icon_png` bytes, they
 /// land in the target's `meta_custom_icon` pool via
@@ -246,10 +248,10 @@ pub(crate) fn export_entry(
 /// source's icon UUID is irrelevant.
 ///
 /// **Timestamps.** The current implementation stamps `now` for
-/// `created_at`/`modified_at`/`accessed_at` via `create_entry`'s
-/// existing semantics — the carrier's source-side timestamps are
-/// retained on the struct for future preservation paths but not used.
-/// `expires_at` *is* preserved via a post-create `update_entry` patch.
+/// `created_at`/`modified_at`/`accessed_at` via the create's existing
+/// semantics — the carrier's source-side timestamps are retained on the
+/// struct for future preservation paths but not used. `expires_at` *is*
+/// preserved, written inside the same transaction as the rest of the entry.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn import_entry(
     conn: &mut Connection,
@@ -261,21 +263,24 @@ pub(crate) fn import_entry(
     entry_uuid: Uuid,
     limit: usize,
 ) -> Result<(Uuid, bool), EngineError> {
-    // All the attachments at once, before anything is written: refused one
-    // at a time, the entry could arrive with only some of them.
-    let attachments: Vec<&[u8]> = portable
+    // Size-check every attachment up front, before anything is written. The
+    // icon rehoming just below auto-commits on `conn`, and the authoritative
+    // room check inside create_entry_with_attachments runs only after it, so
+    // without this a VaultTooLarge refusal (the likeliest one) would leave an
+    // orphan custom-icon row. The in-transaction check stays the last word.
+    let adding: Vec<&[u8]> = portable
         .attachments
         .iter()
-        .map(|att| att.bytes.as_slice())
+        .map(|a| a.bytes.as_slice())
         .collect();
-    mutations::ensure_room_for(conn, &attachments, limit)?;
+    mutations::ensure_room_for(conn, &adding, limit)?;
     // Custom-icon rehoming runs *before* the create-entry transaction
     // so the resulting UUID is available to thread through
     // `NewEntryFields.icon`. `add_custom_icon_dedup` is single-statement
-    // and runs against `conn` directly (no caller transaction); a
-    // crash between this and create_entry leaves an orphan icon row in
-    // the pool, which is harmless — it'll be GC'd by the next save-path
-    // sweep.
+    // and runs against `conn` directly (no caller transaction). A rarer
+    // post-icon refusal (missing group, reserved field name, wrap failure)
+    // can still leave an unreferenced icon row in the content-addressed pool,
+    // as it did before; a retry reuses it by hash rather than adding another.
     let (icon, icon_inserted) = match (&portable.icon, &portable.custom_icon_png) {
         (IconRef::Custom(_), Some(png_bytes)) => {
             let (uuid, inserted) = crate::meta::add_custom_icon_dedup(conn, png_bytes)?;
@@ -322,33 +327,39 @@ pub(crate) fn import_entry(
         tags: portable.tags,
     };
 
-    let new_uuid = mutations::create_entry(
+    // One transaction for the whole entry — fields, expiry and every
+    // attachment — so a failure part-way leaves nothing behind rather than a
+    // half-built entry no observer was told about. The content-addressed pool
+    // still dedups bytes shared with other entries in the target.
+    //
+    // Attachment names are carried forward unchecked: this entry already
+    // exists in another vault, so a name it already holds is relocated
+    // faithfully rather than re-policed — the same exemption history-restore
+    // and peer-ingest have (`apply_attachment_put_carried`).
+    let edits = crate::model::AttachmentEdits {
+        put: portable
+            .attachments
+            .into_iter()
+            .map(|att| crate::model::NewAttachment {
+                name: att.name,
+                bytes: att.bytes,
+            })
+            .collect(),
+        remove: Vec::new(),
+    };
+    let (new_uuid, _revision) = mutations::create_entry_with_attachments(
         conn,
         fingerprint_key,
         protector,
         target_group_uuid,
         fields,
+        edits,
         now,
         entry_uuid,
+        true,
+        portable.expires_at,
+        limit,
     )?;
-
-    // Preserve `expires_at` if the carrier had one. `create_entry`
-    // never writes an expiry; do it as a separate `update_entry`
-    // round-trip so the column lands without bloating the create path.
-    if let Some(expiry) = portable.expires_at {
-        let patch = crate::model::EntryUpdate {
-            expires_at: Some(Some(expiry)),
-            ..Default::default()
-        };
-        mutations::update_entry(conn, fingerprint_key, protector, new_uuid, patch, now)?;
-    }
-
-    // Replay attachments through the regular `set_attachment` path so the
-    // content-addressed pool dedup runs (bytes shared with other entries
-    // in the target won't be re-inserted).
-    for att in portable.attachments {
-        mutations::set_attachment(conn, new_uuid, &att.name, &att.bytes, now, limit)?;
-    }
 
     Ok((new_uuid, icon_inserted))
 }
