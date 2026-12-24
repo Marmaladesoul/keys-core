@@ -2642,39 +2642,84 @@ fn differing_parts(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> HashSet<En
     parts
 }
 
+/// What [`since_shared`] finds.
+struct SinceShared<'a> {
+    /// The versions local has had since the last one the two share.
+    since: Vec<&'a Entry>,
+    /// That one as local and as the held version has it, if both histories
+    /// still do. The two can differ in what no merge compares.
+    shared: Option<(&'a Entry, &'a Entry)>,
+}
+
+/// How far `local` has come since the last version it shares with `held`.
+fn since_shared<'a>(
+    local: (&'a Entry, &[Binary]),
+    held: (&'a Entry, &[Binary]),
+) -> Result<SinceShared<'a>, EngineError> {
+    let mut known = HashMap::new();
+    for version in held.0.history.iter().chain([held.0]) {
+        known.insert(identify(version, held.1)?.as_str().to_owned(), version);
+    }
+    // Older ones that only `held` has lost, to a cap say, are no change made
+    // since.
+    let mut since = Vec::new();
+    for version in local.0.history.iter().rev() {
+        if let Some(theirs) = known.get(identify(version, local.1)?.as_str()) {
+            let shared = Some((version, *theirs));
+            return Ok(SinceShared { since, shared });
+        }
+        since.push(version);
+    }
+    Ok(SinceShared {
+        since,
+        shared: None,
+    })
+}
+
 /// The parts in which landing `merged`, the clean merge of `local` and `held`,
 /// would replace a value put back since the two versions parted.
 ///
 /// To the merge, a value changed and then put back was never changed, so the
 /// held version's wins. It is the later choice all the same. It shows as a
 /// part the merge changes that differs in a version `local` has had since the
-/// last one the two share. Tags aren't among them: they merge one by one.
+/// last one the two share. Not if `held` was given its own value later still:
+/// that is then the later choice, as where the putting back was over before
+/// the two clashed on something else. Tags aren't among them: they merge one
+/// by one.
 pub(crate) fn parts_put_back(
     local: (&Entry, &[Binary]),
     held: (&Entry, &[Binary]),
     merged: (&Entry, &[Binary]),
 ) -> Result<HashSet<EntryPart>, EngineError> {
-    let mut shared = HashSet::new();
-    for version in std::iter::once(held.0).chain(&held.0.history) {
-        shared.insert(identify(version, held.1)?.as_str().to_owned());
-    }
-    // Older ones that only `held` has lost, to a cap say, are no change made
-    // since.
-    let mut since = Vec::new();
-    for version in local.0.history.iter().rev() {
-        if shared.contains(identify(version, local.1)?.as_str()) {
-            break;
-        }
-        since.push(version);
-    }
+    let since = since_shared(local, held)?.since;
+    let ours = part_changes(local, since);
+    let theirs = part_changes(held, held.0.history.iter().rev());
     let mut parts = differing_parts(local, merged);
     parts.retain(|part| {
         *part != EntryPart::Tags
-            && since
-                .iter()
-                .any(|version| differing_parts(local, (version, local.1)).contains(part))
+            && ours
+                .get(part)
+                .is_some_and(|put_back| theirs.get(part).is_none_or(|set| put_back >= set))
     });
     Ok(parts)
+}
+
+/// When `live` was last given its value in each part that differs in one of
+/// its `earlier` versions, newest first.
+fn part_changes<'a>(
+    live: (&'a Entry, &[Binary]),
+    earlier: impl IntoIterator<Item = &'a Entry>,
+) -> HashMap<EntryPart, Option<DateTime<Utc>>> {
+    let modified = |e: &Entry| e.times.last_modification_time.map(floor_to_second);
+    let mut changes = HashMap::new();
+    let mut newer = live.0;
+    for version in earlier {
+        for part in differing_parts(live, (version, live.1)) {
+            changes.entry(part).or_insert(modified(newer));
+        }
+        newer = version;
+    }
+    changes
 }
 
 /// Give `entry` the values `from` has in `parts`. `entry`'s attachment pool
@@ -2891,30 +2936,79 @@ fn is_uncompared(item: &CustomDataItem) -> bool {
     !MERGED.contains(&item.key.as_str())
 }
 
-/// Give `landed`, a merge of `ours` with a version held from the vault file,
-/// what [`take_uncompared_from_file`] takes, from `ours`. The merge takes all
-/// of it from whichever version it builds on, and the held one may be older:
-/// as between two devices, the later version's stands.
-pub(crate) fn keep_uncompared_if_later(
+/// Settle what `landed`, a merge of `local` with `held`, has of what
+/// [`take_uncompared_from_file`] takes, each setting apart (see
+/// [`Versions::source`]).
+pub(crate) fn settle_uncompared(
     landed: &mut Entry,
-    ours: &Entry,
-    held: &Entry,
+    local: (&Entry, &[Binary]),
+    held: (&Entry, &[Binary]),
 ) -> Result<(), EngineError> {
     let modified = |e: &Entry| e.times.last_modification_time.map(floor_to_second);
-    if modified(ours) < modified(held) {
-        return Ok(());
+    let versions = Versions {
+        ours: local.0,
+        held: held.0,
+        parted: since_shared(local, held)?,
+        held_is_later: modified(local.0) < modified(held.0),
+        unset: &Entry::empty(landed.id),
+    };
+    if let Some(from) = versions.source(|e| e.icon_id) {
+        landed.icon_id = from.icon_id;
     }
-    landed.icon_id = ours.icon_id;
-    landed.times.expires = ours.times.expires;
-    landed.times.expiry_time = ours.times.expiry_time;
-    EntryFacets::from_entry(landed)
-        .with_content_of(&EntryFacets::from_entry(ours))
-        .apply_to(landed)
-        .map_err(EngineError::Serialise)?;
-    landed.custom_data.retain(|item| !is_uncompared(item));
-    let items = ours.custom_data.iter().filter(|item| is_uncompared(item));
-    landed.custom_data.extend(items.cloned());
+    if let Some(from) = versions.source(|e| expiry_ms(&e.times).map(facets::whole_seconds)) {
+        landed.times.expires = from.times.expires;
+        landed.times.expiry_time = from.times.expiry_time;
+    }
+    let content = |e: &Entry| EntryFacets::default().with_content_of(&EntryFacets::from_entry(e));
+    if let Some(from) = versions.source(content) {
+        EntryFacets::from_entry(landed)
+            .with_content_of(&content(from))
+            .apply_to(landed)
+            .map_err(EngineError::Serialise)?;
+    }
+    if let Some(from) = versions.source(uncompared_custom_data) {
+        landed.custom_data.retain(|item| !is_uncompared(item));
+        let items = from.custom_data.iter().filter(|item| is_uncompared(item));
+        landed.custom_data.extend(items.cloned());
+    }
     Ok(())
+}
+
+/// Two versions of an entry since they parted, for [`settle_uncompared`].
+struct Versions<'a> {
+    ours: &'a Entry,
+    held: &'a Entry,
+    parted: SinceShared<'a>,
+    held_is_later: bool,
+    /// An entry with nothing set.
+    unset: &'a Entry,
+}
+
+impl<'a> Versions<'a> {
+    /// The version whose `setting` stands: the one that changed it since the
+    /// two parted. If both did, or no shared version says, ours stands unless
+    /// the held one is later; then `None`, for what the merge gave. If neither
+    /// did and they differ all the same, a merge once left it behind, so the
+    /// one that has it set stands.
+    fn source<T: PartialEq>(&self, setting: impl Fn(&'a Entry) -> T) -> Option<&'a Entry> {
+        let ours = setting(self.ours);
+        let (we_did, they_did) = match self.parted.shared {
+            Some((our_copy, their_copy)) => (
+                self.parted
+                    .since
+                    .iter()
+                    .chain([&our_copy])
+                    .any(|version| setting(version) != ours),
+                setting(their_copy) != setting(self.held),
+            ),
+            None => (true, true),
+        };
+        if we_did && they_did {
+            return (!self.held_is_later).then_some(self.ours);
+        }
+        let theirs = !we_did && (they_did || ours == setting(self.unset));
+        Some(if theirs { self.held } else { self.ours })
+    }
 }
 
 /// An entry's `<CustomData>` as key to value and modification time, but for

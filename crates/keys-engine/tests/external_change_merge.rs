@@ -918,18 +918,37 @@ fn a_later_expiry_is_not_undone_by_the_held_version() {
     }
 }
 
-/// The version edited last keeps its expiry, here none. The held version's is
+/// The version edited last keeps an expiry set in it. The held version's is
 /// then in no live entry, so that version goes in the history.
 #[test]
 fn an_expiry_that_does_not_land_is_in_the_history() {
     let (mut f, seed, _) = fixture_with_a_password_held();
+    let ours = Some(at_seconds(HELD_EXPIRY + 1).timestamp_millis());
     std::thread::sleep(Duration::from_millis(1_100));
-    rename(&mut f.engine, seed, "theirs");
+    let both = keys_engine::EntryUpdate {
+        title: Some("theirs".to_string()),
+        expires_at: Some(ours),
+        ..Default::default()
+    };
+    f.engine.update_entry(seed, both).expect("edit");
     reconcile(&mut f);
     assert_their_password_landed(&f, seed);
     let live = f.engine.entry(seed).expect("read").expect("entry");
-    assert_eq!(live.expires_at, None);
+    assert_eq!(live.expires_at, ours);
     let held_expiry = Some(at_seconds(HELD_EXPIRY).timestamp_millis());
     let history = f.engine.history(seed).expect("history");
     assert!(history.iter().any(|v| v.expires_at == held_expiry));
+}
+
+/// One never touched here lands, though this version is the later: it clashed
+/// with nothing.
+#[test]
+fn an_expiry_that_clashes_with_nothing_lands() {
+    let (mut f, seed, _) = fixture_with_a_password_held();
+    std::thread::sleep(Duration::from_millis(1_100));
+    rename(&mut f.engine, seed, "theirs");
+    reconcile(&mut f);
+    let live = f.engine.entry(seed).expect("read").expect("entry");
+    let held_expiry = Some(at_seconds(HELD_EXPIRY).timestamp_millis());
+    assert_eq!(live.expires_at, held_expiry);
 }
