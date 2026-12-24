@@ -78,8 +78,14 @@ pub const FLEET_READ_DEADLINE: Duration = Duration::from_secs(30);
 /// makes room for another, still going on, and how long a read of the fleet
 /// document goes on with nothing arriving.
 pub const FLEET_FETCH_PATIENCE: Duration = Duration::from_secs(5);
-/// The longest one read of a friendship's document runs.
-pub const FRIENDSHIP_READ_DEADLINE: Duration = Duration::from_secs(120);
+/// The longest one read of a friendship's document runs: long enough to ask
+/// for every entry it looks at, though nobody serves any of them, so that a
+/// writer whose turn it is isn't passed over.
+pub const FRIENDSHIP_READ_DEADLINE: Duration = Duration::from_secs(300);
+/// How many times as long as listing the entries of writers it doesn't know
+/// took, the next read of a friendship's document waits. So however many
+/// entries there are, going through them takes at most a quarter of the time.
+pub const LISTING_REST_FACTOR: u32 = 3;
 /// The least time from the start of one read of the fleet document to the
 /// next, however often it changes.
 pub const FLEET_READ_INTERVAL: Duration = Duration::from_secs(5);

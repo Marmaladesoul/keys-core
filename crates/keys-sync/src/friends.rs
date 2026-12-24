@@ -350,6 +350,8 @@ pub(crate) struct FriendReadOutcome {
     pub(crate) got_to: Option<AuthorRank>,
     /// The roll it called, if its turn had none.
     pub(crate) roll: WriterRoll,
+    /// How long listing the entries of writers it doesn't know took.
+    pub(crate) listing: Duration,
 }
 
 /// Lists, fetches and reads a friendship's document.
@@ -391,6 +393,7 @@ pub(crate) async fn read<T: Transport>(
     let mut asked = BTreeSet::new();
     let mut got_to = None;
     let mut roll = WriterRoll::new();
+    let mut listing = Duration::ZERO;
     let mut found = Vec::new();
     let mut fetched = FetchedCache::new();
     let mut incomplete = listed.incomplete;
@@ -399,7 +402,9 @@ pub(crate) async fn read<T: Transport>(
         if keys.is_empty() {
             break;
         }
+        let began = tokio::time::Instant::now();
         let unknown = look_at(&transport, doc, &keys, &others, &input.turn, limits).await?;
+        listing += began.elapsed();
         incomplete |= unknown.incomplete;
         got_to = nearer(got_to, unknown.got_to);
         roll.extend(unknown.roll);
@@ -433,6 +438,7 @@ pub(crate) async fn read<T: Transport>(
         overflowed: listed.overflowed.any(),
         got_to,
         roll,
+        listing,
     })
 }
 
@@ -752,6 +758,18 @@ mod tests {
             written.extend((next..next + per_read).map(author));
             next += per_read;
         }
+    }
+
+    /// Under every key a read can want, with no entry of theirs served, the
+    /// first pass's last fetch taking as long as one can and the second's
+    /// given its time.
+    #[test]
+    fn a_read_has_time_to_ask_for_all_it_looks_at() {
+        let t = crate::config::Tunables::default();
+        let most = MAX_KEPT_FRIENDSHIP_ENTRIES * UNKNOWN_WRITERS_PER_READ;
+        let turns = u32::try_from(most.div_ceil(fleet::FETCHES_AT_ONCE)).expect("fits");
+        let needed = t.fleet_fetch_patience * turns + t.transport_call_timeout;
+        assert!(needed + t.fleet_fetch_patience <= t.friendship_read_deadline);
     }
 
     #[test]
