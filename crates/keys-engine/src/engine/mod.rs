@@ -639,6 +639,11 @@ impl Engine {
     ///   lossless only when the mirror owes the file nothing; over a
     ///   dirty mirror it would silently discard content the file has
     ///   never seen. Nothing is touched when this is returned.
+    ///
+    /// A held conflict owes the file nothing, so it doesn't refuse this. If
+    /// the file no longer has its entry, the version held goes with it: merge
+    /// instead ([`Self::reconcile_with_disk_park_conflicts`]) where one may be
+    /// held.
     pub fn ingest_from_kdbx(&mut self, kdbx: &Kdbx<Unlocked>) -> Result<(), EngineError> {
         let outcome = ingest::ingest(
             &mut self.conn,
@@ -1785,11 +1790,9 @@ impl Engine {
     }
 
     /// Dismiss the held-conflict badge on `entry_uuid` by dropping its owner
-    /// (`conflict_*`) rows across every peer.
-    ///
-    /// Called by Keys-Mac's conflict resolver after the user resolves an
-    /// entry (and as the local "dismiss badge" half). Clearing the rows drops
-    /// the entry from the owner-rows badge query immediately. Cross-peer
+    /// (`conflict_*`) rows across every peer. A version held from the vault's
+    /// own file stays, and the badge with it, as it may be nowhere else: only
+    /// [`Self::apply_conflict_resolution`] ends that one. Cross-peer
     /// convergence is driven separately by the `keys.conflict_resolutions.v1`
     /// record that [`Self::apply_conflict_resolution`] writes.
     ///

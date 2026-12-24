@@ -40,6 +40,10 @@ use crate::conflict_rows;
 use crate::engine::Engine;
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, ConflictPayload};
+use crate::ingest::{
+    drop_archived_copy_of_live, keep_in_history, keep_uncompared_if_later, lacks_uncompared_of,
+    parts_put_back, restore_parts, with_history_of,
+};
 use crate::kdf_cost::{self, KdfCeiling, KdfCost, KdfPolicy};
 use crate::util::tree::{contains_entry, find_entry};
 
@@ -77,17 +81,23 @@ impl<'a> PeerOwner<'a> {
 }
 
 impl<'a> Owner<'a> {
-    /// The owner id for `version`, which the vault's file held and a later
-    /// one displaced while its conflict was unresolved. No ingest refreshes or
-    /// drops its row: it goes when the user resolves it, or once it no longer
-    /// clashes.
-    pub(crate) fn set_aside(version: &crate::history_version::HistoryVersionId) -> String {
-        format!("{SET_ASIDE_PREFIX}{}", version.as_str())
+    /// A new owner id for a version the vault's file held and a later one
+    /// displaced while its conflict was unresolved. No ingest refreshes its
+    /// row: it goes when someone chooses, or once it no longer clashes.
+    /// Random, as owner ids reach callers and logs: an id made from the
+    /// version would be a digest of its password.
+    pub(crate) fn set_aside() -> String {
+        format!("{SET_ASIDE_PREFIX}{}", uuid::Uuid::new_v4())
+    }
+
+    /// Is `id` one that [`Self::set_aside`] gave?
+    pub(crate) fn is_set_aside_id(id: &str) -> bool {
+        id.starts_with(SET_ASIDE_PREFIX)
     }
 
     /// Does `id` stand for the vault's own file, now or as it was?
     pub(crate) fn is_file_id(id: &str) -> bool {
-        id == FILE_OWNER_ID || id.starts_with(SET_ASIDE_PREFIX)
+        id == FILE_OWNER_ID || Self::is_set_aside_id(id)
     }
 
     /// The id the mirror's tables store.
@@ -488,6 +498,9 @@ fn dissolve_decision(
         )
         .map_err(|e| EngineError::Serialise(format!("apply_merge: {e}")))?;
         keepass_merge::reconcile_timestamps(&mut merged, &theirs);
+        if Owner::is_file_id(owner) {
+            merged = land_held_from_file(local_vault, &theirs, merged, id)?;
+        }
         if find_entry(&merged.root, id).is_some_and(|m| same_entry(m, local_entry)) {
             drops.push(row);
         } else {
@@ -498,6 +511,52 @@ fn dissolve_decision(
         }
     }
     Ok(DissolveDecision { drops, adopt: None })
+}
+
+/// `merged`, the clean merge of `theirs`, a version held from the vault file,
+/// into `local`, but for two things the merge can't tell. A value someone put
+/// back stays put back ([`parts_put_back`]). And what the merge doesn't
+/// compare, an expiry say, isn't taken from a held version that is older
+/// ([`keep_uncompared_if_later`]). Where either leaves out something of the
+/// held version's, that version goes in the entry's history: it may be the
+/// only copy, and nobody chose over it. The versions before it always do: a
+/// merge of two that now read the same takes none of them.
+fn land_held_from_file(
+    local: &keepass_core::model::Vault,
+    theirs: &keepass_core::model::Vault,
+    mut merged: keepass_core::model::Vault,
+    id: keepass_core::model::EntryId,
+) -> Result<keepass_core::model::Vault, EngineError> {
+    let (Some(ours), Some(held), Some(landed)) = (
+        find_entry(&local.root, id),
+        find_entry(&theirs.root, id),
+        find_entry(&merged.root, id),
+    ) else {
+        return Ok(merged);
+    };
+    let put_back = parts_put_back(
+        (ours, &local.binaries),
+        (held, &theirs.binaries),
+        (landed, &merged.binaries),
+    )?;
+    let mut landed = landed.clone();
+    // The merge gives it the held version's, which may be older than what is
+    // now in it.
+    let modified = |e: &keepass_core::model::Entry| e.times.last_modification_time;
+    landed.times.last_modification_time = modified(ours).max(modified(held));
+    keep_uncompared_if_later(&mut landed, ours, held)?;
+    if !put_back.is_empty() {
+        restore_parts(&mut landed, ours, &put_back);
+        drop_archived_copy_of_live(&mut landed, &merged.binaries)?;
+    }
+    let keep = if !put_back.is_empty() || lacks_uncompared_of(&landed, held) {
+        keep_in_history
+    } else {
+        with_history_of
+    };
+    landed = keep(&landed, &mut merged.binaries, held, &theirs.binaries)?;
+    swap_entry_in_tree(&mut merged.root, landed);
+    Ok(merged)
 }
 
 /// Apply a [`DissolveDecision`] made against a projection taken at
@@ -535,13 +594,14 @@ fn apply_dissolve(
     }
 }
 
-/// Entry equality that ignores custom-field order, which carries no
-/// meaning (KDBX keys them by name) and differs between local's projection
+/// Entry equality that ignores the order of custom fields and custom data,
+/// which carries no meaning (KDBX keys them by name) and differs between local's projection
 /// and an entry rebuilt from a peer row.
 fn same_entry(a: &keepass_core::model::Entry, b: &keepass_core::model::Entry) -> bool {
     let sorted = |e: &keepass_core::model::Entry| {
         let mut e = e.clone();
         e.custom_fields.sort_by(|x, y| x.key.cmp(&y.key));
+        e.custom_data.sort_by(|x, y| x.key.cmp(&y.key));
         for h in &mut e.history {
             h.custom_fields.sort_by(|x, y| x.key.cmp(&y.key));
         }
@@ -1082,10 +1142,8 @@ fn unlock_kdbx(
 ///
 /// A copy is unsettled when its merge held a conflict for the user (the
 /// peer's value lives only in the conflict rows, which dismissing the badge
-/// drops), met a classify verdict this build doesn't know, skipped an
-/// entry because a history tombstone list doesn't parse, or left some of an
-/// entry's history with a peer that has yet to take our version of it. None
-/// of these changes anything here, so such a merge can answer
+/// drops), or left some of an entry's history with a peer that has yet to
+/// take our version of it. Neither changes anything here, so such a merge can answer
 /// [`ParkConflictsResult::NoChange`] and still leave its copy unsettled. So
 /// an unsettled copy doesn't always have a badge to show. A peer that never
 /// takes ours is merged again, at the cost of a key derivation, each time its
@@ -1250,10 +1308,14 @@ fn ingest_kdbx_as_owner(
         let mut held_in_part = crate::ingest::held_in_part(&local_vault, &remote_vault);
         // Named as held already.
         held_in_part.retain(|id| !outcome.conflicted.contains(id));
-        let shortfall = FileShortfall { held_in_part };
+        // An old version alone isn't owed a write, but one that came from a
+        // conflict that has just ended may be nowhere but here.
+        let only_copy = held_in_part
+            .iter()
+            .any(|id| outcome.landed_from_held.contains(id));
         (
-            file_lacks_content(&mut local_vault, &remote_vault)?,
-            shortfall,
+            file_lacks_content(&mut local_vault, &remote_vault)? || only_copy,
+            FileShortfall { held_in_part },
         )
     } else {
         let differs = crate::facets::vault_digest(&remote_vault)?
@@ -1340,7 +1402,9 @@ pub(crate) fn entries_with_parked_conflict(
 }
 
 /// Dismiss the held-conflict badge on the named entry locally by dropping its
-/// owner (`conflict_*`) rows across every peer.
+/// owner (`conflict_*`) rows across every peer. Not a version held from the
+/// vault's own file, which may be nowhere else: that one stays, and the badge
+/// with it, until the user resolves it.
 ///
 /// This is the **local** dismissal half of hold-open: clearing the rows drops
 /// the entry from the owner-rows badge query immediately on this device.
@@ -1357,5 +1421,5 @@ pub(crate) fn clear_parked_conflict_marker(
     entry_uuid: uuid::Uuid,
     _now: chrono::DateTime<chrono::Utc>,
 ) -> Result<u32, EngineError> {
-    conflict_rows::drop_conflict_rows(engine.conn(), entry_uuid)
+    conflict_rows::drop_peer_conflict_rows(engine.conn(), entry_uuid)
 }

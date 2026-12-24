@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use keepass_core::format::OuterHeader;
 use keepass_core::kdbx::{Kdbx, Unlocked, compute_history_drop_count};
-use keepass_core::model::{Binary, CustomIcon, Entry, Group, GroupId, Meta, Vault};
+use keepass_core::model::{Binary, CustomDataItem, CustomIcon, Entry, Group, GroupId, Meta, Vault};
 use keepass_core::protector::{FieldProtector, SessionKey, seal_with_key};
 use keepass_merge::{
     Classification, Granularity, classify, merge_meta_scalars, parse_conflict_resolutions,
@@ -806,7 +806,8 @@ fn insert_non_protected_custom_field(
 // `ingest_peer` is the lazy-conflict counterpart to the eager-merge reconcile
 // path. For each entry a peer holds that we also hold, it runs the
 // keepass-merge `classify` brain (item granularity) and:
-//   - InSync     → nothing diverged; clear any stale row for this (owner, entry).
+//   - InSync     → nothing diverged; clear any stale row for this (owner, entry);
+//                  the vault file's only once someone chose (`drop_rows_chosen_over`).
 //   - AutoMerged → advance our local entry to the merged value; clear the row.
 //   - Conflict   → keep our local value (hold-open) and store the peer's value
 //                  as an `owner`-keyed `conflict_*` row for the resolver.
@@ -885,6 +886,9 @@ pub struct IngestPeerOutcome {
     /// this is reconciled out-of-band like the location pass. (The name
     /// predates the fold.) The local side changed → the caller must persist.
     pub history_pruned: Vec<Uuid>,
+    /// Entries the sweep after the merge changed, landing what a held version
+    /// still carried. Its old versions may be in no file.
+    pub landed_from_held: Vec<Uuid>,
     /// Shared entries where our version stands and the peer has yet to take
     /// it, and part of what the peer's copy holds beside its version (history,
     /// tombstones, facets) was left there until it does, because taking it now
@@ -1050,8 +1054,7 @@ pub(crate) fn ingest_peer(
             continue;
         };
         // Which history the verdict arm leaves in the mirror, and so what the
-        // history pass below folds from. Held until an arm says otherwise —
-        // the conservative default for a verdict this code doesn't know.
+        // history pass below folds from. Held until an arm says otherwise.
         let mut history_base = HistoryBase::Held;
         let verdict = classify(
             local_entry,
@@ -1098,13 +1101,13 @@ pub(crate) fn ingest_peer(
             // conflict we already settled (the bug that made resolve-on-one
             // fail to clear-on-all). Local unchanged → no save.
             _ if winner == Some(ResolutionWinner::Local) => {
-                drop_settled_rows(&tx, owner, uuid)?;
+                drop_settled_row(&tx, owner, uuid)?;
                 history_base = HistoryBase::Untouched;
             }
             // The peer's side settled it → adopt its value:
             // resolve-on-one ⇒ clears-on-all.
             _ if winner == Some(ResolutionWinner::Peer) => {
-                drop_settled_rows(&tx, owner, uuid)?;
+                drop_settled_row(&tx, owner, uuid)?;
                 advance_local_entry(
                     &tx,
                     peer,
@@ -1127,7 +1130,8 @@ pub(crate) fn ingest_peer(
             // copy from bumping the watermark and re-saving local unchanged on
             // every pull; the peer catches up by pulling local's head.
             _ if peer_behind => {
-                settle_in_sync(&tx, owner, uuid, &mut outcome)?;
+                drop_settled_row(&tx, owner, uuid)?;
+                outcome.in_sync += 1;
                 history_base = HistoryBase::Ahead;
             }
             Classification::InSync => {
@@ -1141,7 +1145,8 @@ pub(crate) fn ingest_peer(
                         peer.binaries.len(),
                     );
                 }
-                settle_in_sync(&tx, owner, uuid, &mut outcome)?;
+                drop_settled_row(&tx, owner, uuid)?;
+                outcome.in_sync += 1;
                 history_base = HistoryBase::Local;
             }
             Classification::AutoMerged {
@@ -1194,7 +1199,7 @@ pub(crate) fn ingest_peer(
                         }
                     }
                 }
-                drop_settled_rows(&tx, owner, uuid)?;
+                drop_settled_row(&tx, owner, uuid)?;
                 outcome.auto_merged.push(uuid);
                 history_base = HistoryBase::AutoMerged(Box::new(merged));
             }
@@ -1343,7 +1348,13 @@ pub(crate) fn ingest_peer(
         match fold {
             HistoryFold::Changed => outcome.history_pruned.push(uuid),
             HistoryFold::Unchanged => {}
-            HistoryFold::LeftForPeer => outcome.left_for_peer.push(uuid),
+            HistoryFold::LeftForPeer => {
+                outcome.left_for_peer.push(uuid);
+                continue;
+            }
+        }
+        if owner == Owner::File && !matches!(history_base, HistoryBase::Held) {
+            drop_rows_chosen_over(&tx, local_side, peer_side, &session_key)?;
         }
     }
 
@@ -1532,7 +1543,7 @@ fn reconcile_peer_deletes(
     //   - peer tombstoned it + it holds a conflict with the vault file → keep
     //     local, and stamp it as edited since, so the entry comes back
     //     everywhere: whoever deleted it never saw the held version, which may
-    //     be nowhere else (see `drop_settled_rows`). Once the conflict is
+    //     be nowhere else (see `drop_settled_row`). Once the conflict is
     //     resolved, the entry can be deleted like any other.
     //   - no peer tombstone                          → the peer simply hasn't
     //     seen our add yet; keep it.
@@ -2326,6 +2337,15 @@ fn has_unreadable_tombstones(entry: &Entry) -> bool {
     keepass_merge::parse_tombstones(&entry.custom_data).is_err()
 }
 
+/// Take `entry`'s history tombstone list off it if it doesn't parse.
+fn drop_unreadable_tombstones(entry: &mut Entry) {
+    if has_unreadable_tombstones(entry) {
+        entry
+            .custom_data
+            .retain(|c| c.key != keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY);
+    }
+}
+
 /// `vault` with every history tombstone list that doesn't parse left out of
 /// its entry, borrowed if there is none. A list that can't be read names no
 /// deletion, so the merge goes by the other side's; `keepass_merge` reads one
@@ -2338,13 +2358,10 @@ fn has_unreadable_tombstones(entry: &Entry) -> bool {
 /// build that can't read it would drop it here.
 fn without_unreadable_tombstones(vault: Cow<'_, Vault>) -> Cow<'_, Vault> {
     fn drop_from(group: &mut Group) {
-        for entry in &mut group.entries {
-            if has_unreadable_tombstones(entry) {
-                entry
-                    .custom_data
-                    .retain(|c| c.key != keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY);
-            }
-        }
+        group
+            .entries
+            .iter_mut()
+            .for_each(drop_unreadable_tombstones);
         group.groups.iter_mut().for_each(drop_from);
     }
     let damaged = collect_entries(&vault.root)
@@ -2427,55 +2444,342 @@ fn reconcile_entry_history_tombstones(
 /// Not the vault file's: once a save has written the mirror's version over
 /// the file's, the row holds the only copy of the other version, and the
 /// file's copy agrees because this mirror wrote it, not because anyone chose.
-/// The sweep after the ingest decides on that row instead
-/// ([`crate::reconcile::reconcile_all_conflict_rows`]), by whether the two
-/// versions still clash given the histories as they now are. A version
-/// someone chose over is in a history, and no longer clashes.
-fn drop_settled_rows(tx: &Connection, owner: Owner<'_>, uuid: Uuid) -> Result<(), EngineError> {
+/// [`drop_rows_chosen_over`] looks for a choice, and the sweep after the
+/// ingest ([`crate::reconcile::reconcile_all_conflict_rows`]) goes by whether
+/// the two versions still clash given the histories as they now are.
+fn drop_settled_row(tx: &Connection, owner: Owner<'_>, uuid: Uuid) -> Result<(), EngineError> {
     match owner {
         Owner::File => Ok(()),
         Owner::Peer(_) => conflict_rows::drop_conflict_rows_for_owner(tx, owner.id(), uuid),
     }
 }
 
+/// Drop the versions held from the vault's file that its copy, `theirs`,
+/// shows someone chose over ([`file_settles`]).
+///
+/// Only once that copy's history has been folded into the mirror: where it is
+/// left for the other side ([`HistoryFold::LeftForPeer`]) the next save goes
+/// over it, and the row is what keeps the version.
+fn drop_rows_chosen_over(
+    tx: &Connection,
+    ours: ResolutionSide<'_>,
+    theirs: ResolutionSide<'_>,
+    session_key: &SessionKey,
+) -> Result<(), EngineError> {
+    let uuid = theirs.entry.id.0;
+    for id in conflict_rows::conflict_owners_for(tx, uuid)? {
+        if !Owner::is_file_id(&id) {
+            continue;
+        }
+        if let Some((_, held)) = HeldVersion::read(tx, &id, uuid, session_key)?
+            && file_settles(&held, ours, theirs)?
+        {
+            conflict_rows::drop_conflict_rows_for_owner(tx, &id, uuid)?;
+        }
+    }
+    Ok(())
+}
+
+/// The version a conflict row holds.
+struct HeldVersion {
+    entry: Entry,
+    binaries: Vec<Binary>,
+    id: HistoryVersionId,
+}
+
+impl HeldVersion {
+    fn read(
+        tx: &Connection,
+        owner: &str,
+        uuid: Uuid,
+        session_key: &SessionKey,
+    ) -> Result<Option<(conflict_rows::ParkedRow, Self)>, EngineError> {
+        let Some(row) = conflict_rows::read_peer_row(tx, owner, uuid)? else {
+            return Ok(None);
+        };
+        let mut binaries = Vec::new();
+        let entry = conflict_rows::reconstruct_peer_entry(tx, &row, session_key, &mut binaries)?;
+        Ok(Some((row, Self::new(entry, binaries)?)))
+    }
+
+    fn new(entry: Entry, binaries: Vec<Binary>) -> Result<Self, EngineError> {
+        let id = identify(&entry, &binaries)?;
+        Ok(Self {
+            entry,
+            binaries,
+            id,
+        })
+    }
+
+    /// Is `version` this one, its icon included? A version's id leaves the
+    /// icon out.
+    fn is(&self, version: &Entry, binaries: &[Binary]) -> Result<bool, EngineError> {
+        Ok(version.custom_icon_uuid == self.entry.custom_icon_uuid
+            && identify(version, binaries)? == self.id)
+    }
+}
+
+/// Does the vault file's copy, `theirs`, show that someone chose over the
+/// version held from it?
+///
+/// It does with that version in its history. Asked of the file's copy itself,
+/// as the mirror's may be trimmed of it at once by a low history cap. Two
+/// versions that differ in their icon alone are one version to a history, so
+/// there it takes a resolution the mirror doesn't have, no older than the held
+/// version, as in [`resolution_winner`].
+fn file_settles(
+    held: &HeldVersion,
+    ours: ResolutionSide<'_>,
+    theirs: ResolutionSide<'_>,
+) -> Result<bool, EngineError> {
+    for record in &theirs.entry.history {
+        if held.is(record, theirs.binaries)? {
+            return Ok(true);
+        }
+    }
+    let icon_only = same_content(
+        (&held.entry, &held.binaries),
+        (theirs.entry, theirs.binaries),
+    );
+    let set_at = held.entry.times.last_modification_time;
+    Ok(icon_only
+        && theirs.resolved_at > ours.resolved_at
+        && set_at.map(floor_to_second) <= theirs.resolved_at)
+}
+
 /// Keep the version the vault file's conflict row holds, when the file now
 /// brings another that clashes too, under an owner of its own
 /// ([`Owner::set_aside`]): the row may hold the only copy (see
-/// [`drop_settled_rows`]). Not if either of `copies`, the file's and the
-/// mirror's, is that version or has it in its history.
+/// [`drop_settled_row`]). Not if either of `copies`, the file's and the
+/// mirror's, is that version or has it in its history, or it is set aside
+/// already.
 fn set_aside_unseen_version(
     tx: &Connection,
     copies: [(&Entry, &[Binary]); 2],
     session_key: &SessionKey,
 ) -> Result<(), EngineError> {
     let uuid = copies[0].0.id.0;
-    let Some(row) = conflict_rows::read_peer_row(tx, Owner::File.id(), uuid)? else {
+    let Some((row, held)) = HeldVersion::read(tx, Owner::File.id(), uuid, session_key)? else {
         return Ok(());
     };
-    let mut pool = Vec::new();
-    let held = conflict_rows::reconstruct_peer_entry(tx, &row, session_key, &mut pool)?;
-    let held = identify(&held, &pool)?;
     for (copy, binaries) in copies {
         for version in std::iter::once(copy).chain(&copy.history) {
-            if identify(version, binaries)? == held {
+            if held.is(version, binaries)? {
                 return Ok(());
             }
         }
     }
-    conflict_rows::change_owner(tx, &row, &Owner::set_aside(&held))
+    for id in conflict_rows::conflict_owners_for(tx, uuid)? {
+        if Owner::is_set_aside_id(&id)
+            && let Some((_, kept)) = HeldVersion::read(tx, &id, uuid, session_key)?
+            && held.is(&kept.entry, &kept.binaries)?
+        {
+            return Ok(());
+        }
+    }
+    conflict_rows::change_owner(tx, &row, &Owner::set_aside())
 }
 
-/// The bookkeeping for an entry whose verdict leaves local as it is: settle
-/// `owner`'s stale conflict rows for it and count it in sync. Its history stays
-/// local's, so the history pass folds the peer's snapshots into that.
-fn settle_in_sync(
-    tx: &rusqlite::Transaction<'_>,
-    owner: Owner<'_>,
-    uuid: Uuid,
-    outcome: &mut IngestPeerOutcome,
+/// The parts of an entry two versions can differ in, for [`differing_parts`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EntryPart {
+    Title,
+    UserName,
+    Password,
+    Url,
+    Notes,
+    Tags,
+    Icon,
+    Field(String),
+    Attachment(String),
+}
+
+/// What `a` and `b` differ in.
+fn differing_parts(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> HashSet<EntryPart> {
+    fn fields(e: &Entry) -> HashMap<&str, (&str, bool)> {
+        e.custom_fields
+            .iter()
+            .map(|f| (f.key.as_str(), (f.value.as_str(), f.protected)))
+            .collect()
+    }
+    fn attachments<'e>((e, pool): (&'e Entry, &'e [Binary])) -> HashMap<&'e str, Option<&'e [u8]>> {
+        let bytes = |id: u32| pool.get(id as usize).map(|b| b.data.as_slice());
+        e.attachments
+            .iter()
+            .map(|a| (a.name.as_str(), bytes(a.ref_id)))
+            .collect()
+    }
+    fn tags(e: &Entry) -> HashSet<&str> {
+        e.tags.iter().map(String::as_str).collect()
+    }
+    let (x, y) = (a.0, b.0);
+    let mut parts: HashSet<_> = [
+        (EntryPart::Title, x.title != y.title),
+        (EntryPart::UserName, x.username != y.username),
+        (EntryPart::Password, x.password != y.password),
+        (EntryPart::Url, x.url != y.url),
+        (EntryPart::Notes, x.notes != y.notes),
+        (EntryPart::Tags, tags(x) != tags(y)),
+        (EntryPart::Icon, x.custom_icon_uuid != y.custom_icon_uuid),
+    ]
+    .into_iter()
+    .filter_map(|(part, differs)| differs.then_some(part))
+    .collect();
+    let (xs, ys) = (fields(x), fields(y));
+    parts.extend(
+        xs.keys()
+            .chain(ys.keys())
+            .filter(|k| xs.get(*k) != ys.get(*k))
+            .map(|k| EntryPart::Field((*k).to_owned())),
+    );
+    let (xs, ys) = (attachments(a), attachments(b));
+    parts.extend(
+        xs.keys()
+            .chain(ys.keys())
+            .filter(|k| xs.get(*k) != ys.get(*k))
+            .map(|k| EntryPart::Attachment((*k).to_owned())),
+    );
+    parts
+}
+
+/// The parts in which landing `merged`, the clean merge of `local` and `held`,
+/// would replace a value put back since the two versions parted.
+///
+/// To the merge, a value changed and then put back was never changed, so the
+/// held version's wins. It is the later choice all the same. It shows as a
+/// part the merge changes that differs in a version `local` has had since the
+/// last one the two share. Tags aren't among them: they merge one by one.
+pub(crate) fn parts_put_back(
+    local: (&Entry, &[Binary]),
+    held: (&Entry, &[Binary]),
+    merged: (&Entry, &[Binary]),
+) -> Result<HashSet<EntryPart>, EngineError> {
+    let mut shared = HashSet::new();
+    for version in std::iter::once(held.0).chain(&held.0.history) {
+        shared.insert(identify(version, held.1)?.as_str().to_owned());
+    }
+    // Older ones that only `held` has lost, to a cap say, are no change made
+    // since.
+    let mut since = Vec::new();
+    for version in local.0.history.iter().rev() {
+        if shared.contains(identify(version, local.1)?.as_str()) {
+            break;
+        }
+        since.push(version);
+    }
+    let mut parts = differing_parts(local, merged);
+    parts.retain(|part| {
+        *part != EntryPart::Tags
+            && since
+                .iter()
+                .any(|version| differing_parts(local, (version, local.1)).contains(part))
+    });
+    Ok(parts)
+}
+
+/// Give `entry` the values `from` has in `parts`. `entry`'s attachment pool
+/// must begin with `from`'s, as a merge into `from`'s vault leaves it.
+pub(crate) fn restore_parts(entry: &mut Entry, from: &Entry, parts: &HashSet<EntryPart>) {
+    for part in parts {
+        match part {
+            EntryPart::Title => entry.title.clone_from(&from.title),
+            EntryPart::UserName => entry.username.clone_from(&from.username),
+            EntryPart::Password => entry.password.clone_from(&from.password),
+            EntryPart::Url => entry.url.clone_from(&from.url),
+            EntryPart::Notes => entry.notes.clone_from(&from.notes),
+            EntryPart::Tags => entry.tags.clone_from(&from.tags),
+            EntryPart::Icon => entry.custom_icon_uuid = from.custom_icon_uuid,
+            EntryPart::Field(key) => {
+                entry.custom_fields.retain(|f| f.key != *key);
+                let ours = from.custom_fields.iter().filter(|f| f.key == *key);
+                entry.custom_fields.extend(ours.cloned());
+            }
+            EntryPart::Attachment(name) => {
+                entry.attachments.retain(|a| a.name != *name);
+                let ours = from.attachments.iter().filter(|a| a.name == *name);
+                entry.attachments.extend(ours.cloned());
+            }
+        }
+    }
+}
+
+/// `entry` with the versions before `held`, another version of it, in its
+/// history. `binaries` is `entry`'s pool, and takes in what it lacks of
+/// `held_binaries`. As in a merge, a tombstone list that doesn't parse is left
+/// out ([`without_unreadable_tombstones`]).
+pub(crate) fn with_history_of(
+    entry: &Entry,
+    binaries: &mut Vec<Binary>,
+    held: &Entry,
+    held_binaries: &[Binary],
+) -> Result<Entry, EngineError> {
+    let (mut entry, mut held) = (entry.clone(), held.clone());
+    drop_unreadable_tombstones(&mut entry);
+    drop_unreadable_tombstones(&mut held);
+    keepass_merge::fold_entry_history(&mut entry, &held, binaries, held_binaries)
+        .map_err(|e| EngineError::Serialise(format!("fold_entry_history: {e}")))?;
+    Ok(entry)
+}
+
+/// [`with_history_of`] `held`, a version not chosen, and `held` itself. It
+/// goes last, as a resolution puts the version it replaces.
+pub(crate) fn keep_in_history(
+    entry: &Entry,
+    binaries: &mut Vec<Binary>,
+    held: &Entry,
+    held_binaries: &[Binary],
+) -> Result<Entry, EngineError> {
+    let mut entry = with_history_of(entry, binaries, held, held_binaries)?;
+    let mut held = held.clone();
+    drop_unreadable_tombstones(&mut held);
+    held.history.clear();
+    if !knows_version(&entry, binaries, &identify(&held, held_binaries)?)? {
+        rebind_attachments(&mut held, held_binaries, binaries)?;
+        entry.history.push(held);
+    }
+    Ok(entry)
+}
+
+/// Drop the last version in `entry`'s history if the live one is no different.
+/// A merge archives local's version there, which a value restored can make live
+/// again. An older one like it stays: it may be the version both sides started
+/// from.
+pub(crate) fn drop_archived_copy_of_live(
+    entry: &mut Entry,
+    binaries: &[Binary],
 ) -> Result<(), EngineError> {
-    drop_settled_rows(tx, owner, uuid)?;
-    outcome.in_sync += 1;
+    let Some(last) = entry.history.last() else {
+        return Ok(());
+    };
+    if last.custom_icon_uuid == entry.custom_icon_uuid
+        && identify(last, binaries)? == identify(entry, binaries)?
+    {
+        entry.history.pop();
+    }
+    Ok(())
+}
+
+/// Point `entry`'s attachments, which index `from`, at `pool`, adding what it
+/// lacks. One that indexes nothing is dropped, as a merge does.
+fn rebind_attachments(
+    entry: &mut Entry,
+    from: &[Binary],
+    pool: &mut Vec<Binary>,
+) -> Result<(), EngineError> {
+    let mut rebound = Vec::with_capacity(entry.attachments.len());
+    for mut attachment in std::mem::take(&mut entry.attachments) {
+        let Some(binary) = from.get(attachment.ref_id as usize) else {
+            continue;
+        };
+        let index = pool.iter().position(|b| b == binary).unwrap_or_else(|| {
+            pool.push(binary.clone());
+            pool.len() - 1
+        });
+        attachment.ref_id = u32::try_from(index)
+            .map_err(|_| EngineError::Serialise("attachment pool index over u32".into()))?;
+        rebound.push(attachment);
+    }
+    entry.attachments = rebound;
     Ok(())
 }
 
@@ -2576,18 +2880,50 @@ fn take_uncompared_from_file(
     Ok(changed)
 }
 
-/// An entry's `<CustomData>` as key to value and modification time, but for
-/// the lists keepass-merge keeps there, which are its to merge.
-fn uncompared_custom_data(entry: &Entry) -> BTreeMap<&str, (&str, Option<i64>)> {
+/// Is this `<CustomData>` item any but the lists keepass-merge keeps there,
+/// which are its to merge?
+fn is_uncompared(item: &CustomDataItem) -> bool {
     const MERGED: [&str; 3] = [
         keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY,
         keepass_merge::ATTACHMENT_TOMBSTONE_CUSTOM_DATA_KEY,
         keepass_merge::TAG_STATE_CUSTOM_DATA_KEY,
     ];
+    !MERGED.contains(&item.key.as_str())
+}
+
+/// Give `landed`, a merge of `ours` with a version held from the vault file,
+/// what [`take_uncompared_from_file`] takes, from `ours`. The merge takes all
+/// of it from whichever version it builds on, and the held one may be older:
+/// as between two devices, the later version's stands.
+pub(crate) fn keep_uncompared_if_later(
+    landed: &mut Entry,
+    ours: &Entry,
+    held: &Entry,
+) -> Result<(), EngineError> {
+    let modified = |e: &Entry| e.times.last_modification_time.map(floor_to_second);
+    if modified(ours) < modified(held) {
+        return Ok(());
+    }
+    landed.icon_id = ours.icon_id;
+    landed.times.expires = ours.times.expires;
+    landed.times.expiry_time = ours.times.expiry_time;
+    EntryFacets::from_entry(landed)
+        .with_content_of(&EntryFacets::from_entry(ours))
+        .apply_to(landed)
+        .map_err(EngineError::Serialise)?;
+    landed.custom_data.retain(|item| !is_uncompared(item));
+    let items = ours.custom_data.iter().filter(|item| is_uncompared(item));
+    landed.custom_data.extend(items.cloned());
+    Ok(())
+}
+
+/// An entry's `<CustomData>` as key to value and modification time, but for
+/// the lists that are keepass-merge's ([`is_uncompared`]).
+fn uncompared_custom_data(entry: &Entry) -> BTreeMap<&str, (&str, Option<i64>)> {
     entry
         .custom_data
         .iter()
-        .filter(|c| !MERGED.contains(&c.key.as_str()))
+        .filter(|c| is_uncompared(c))
         .map(|c| {
             let modified = c
                 .last_modified
@@ -2641,7 +2977,7 @@ fn merge_leaves_local_unchanged(verdict: &Classification, local: &Entry) -> bool
 /// Which history a verdict arm of [`ingest_peer`] left in the mirror for an
 /// entry, and so how the history pass reconciles it.
 enum HistoryBase {
-    /// A held conflict (or a verdict this code doesn't know): local's history,
+    /// A held conflict: local's history,
     /// and the peer's lineage stays out: only its deletions of versions local
     /// holds are taken.
     Held,
@@ -3033,6 +3369,14 @@ fn shared_entries<'a>(
 fn uncompared_differs(a: &Entry, b: &Entry) -> bool {
     let columns = |e: &Entry| (expiry_ms(&e.times).map(facets::whole_seconds), e.icon_id);
     columns(a) != columns(b) || uncompared_custom_data(a) != uncompared_custom_data(b)
+}
+
+/// Does `landed` lack something of `held`'s that no merge compares: what
+/// [`uncompared_differs`] looks at, or the content facets?
+pub(crate) fn lacks_uncompared_of(landed: &Entry, held: &Entry) -> bool {
+    let facets = EntryFacets::from_entry(landed);
+    uncompared_differs(landed, held)
+        || facets.with_content_of(&EntryFacets::from_entry(held)) != facets
 }
 
 /// The entries both vaults hold of which `file` lacks something the digest
@@ -5071,6 +5415,73 @@ mod ingest_peer_tests {
             assert_eq!(outcome.auto_merged, vec![id], "{outcome:?}");
             assert_eq!(local_title(&conn, id), "T-PEER");
             assert_eq!(history_rows(&conn, id), 3);
+        }
+    }
+
+    /// Nor does one keep a version not chosen out of the history.
+    #[test]
+    fn a_version_not_chosen_is_kept_despite_an_unreadable_tombstone_list() {
+        let id = Uuid::new_v4();
+        let first = snap(id, "T", "first", 1000);
+        let entry = live(id, "T", "p", 4000, vec![first.clone()]);
+        let held = live(id, "HELD", "p", 3000, vec![first]);
+        let kept = super::keep_in_history(
+            &with_tombstone_slot(entry, UNREADABLE_TOMBSTONES),
+            &mut Vec::new(),
+            &with_tombstone_slot(held, UNREADABLE_TOMBSTONES),
+            &[],
+        )
+        .expect("kept");
+        assert_eq!(kept.title, "T");
+        assert_eq!(kept.history.len(), 2);
+        assert_eq!(kept.history[1].title, "HELD");
+    }
+
+    /// A version kept in the history keeps its own attachments, though the
+    /// two sides' pools number them differently.
+    #[test]
+    fn a_version_not_chosen_keeps_its_own_attachments() {
+        let id = Uuid::new_v4();
+        let mut entry = live(id, "T", "p", 4000, vec![]);
+        entry.attachments = vec![Attachment::new("a", 0)];
+        let mut held = live(id, "HELD", "p", 3000, vec![]);
+        held.attachments = vec![Attachment::new("a", 0), Attachment::new("b", 1)];
+        let binary = |bytes: &[u8]| Binary::new(bytes.to_vec(), false);
+        let mut pool = vec![binary(b"ours")];
+        let theirs = [binary(b"theirs"), binary(b"ours")];
+        let kept = super::keep_in_history(&entry, &mut pool, &held, &theirs).expect("kept");
+        let bytes = |e: &Entry| -> Vec<Vec<u8>> {
+            let ids = e.attachments.iter().map(|a| a.ref_id as usize);
+            ids.map(|i| pool[i].data.clone()).collect()
+        };
+        assert_eq!(bytes(&kept), [b"ours".to_vec()]);
+        assert_eq!(
+            bytes(&kept.history[0]),
+            [b"theirs".to_vec(), b"ours".to_vec()]
+        );
+    }
+
+    /// An old version in the file that differs from the one held in its icon
+    /// is no sign that the held one was chosen over.
+    #[test]
+    fn a_version_with_another_icon_does_not_settle_the_one_held() {
+        let id = Uuid::new_v4();
+        let version = |icon| {
+            let mut e = live(id, "T", "p", 1000, vec![]);
+            e.custom_icon_uuid = Some(icon);
+            e
+        };
+        let (ours, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+        let held = super::HeldVersion::new(version(theirs), vec![]).expect("held");
+        for (icon, settles) in [(ours, false), (theirs, true)] {
+            let file = live(id, "T2", "p", 2000, vec![version(icon)]);
+            let side = || super::ResolutionSide {
+                entry: &file,
+                binaries: &[],
+                resolved_at: None,
+            };
+            let settled = super::file_settles(&held, side(), side()).expect("compare");
+            assert_eq!(settled, settles);
         }
     }
 
