@@ -94,6 +94,8 @@ impl Engine {
     ///   non-empty (a new entry holds no files to remove).
     /// - [`EngineError::ConflictingAttachmentEdit`] if a name is repeated
     ///   in `attachments.put`.
+    /// - [`EngineError::UnstorableAttachmentName`] if a `put` name has a
+    ///   character a vault file can't store; nothing is written.
     /// - [`EngineError::VaultTooLarge`] if the files don't fit; nothing is
     ///   written and no entry is created.
     /// - [`EngineError::NotFound`] (`entity = "group"`) if no group matches.
@@ -116,6 +118,8 @@ impl Engine {
             attachments,
             now,
             new_uuid,
+            false,
+            None,
             DEFAULT_LIMIT_BYTES,
         )?;
         self.emit(ChangeEvent::EntriesAdded(vec![uuid]));
@@ -154,12 +158,19 @@ impl Engine {
     /// under `target_group_uuid` as a brand new entry. Returns the
     /// freshly-minted UUID.
     ///
-    /// Goes through the regular [`Engine::create_entry`] +
-    /// [`Engine::attach_file`] paths on the target so derived columns
-    /// (URL host, password strength, fingerprint, `has_totp`) are
-    /// recomputed against the target's per-vault fingerprint key and
-    /// every protected slot is re-sealed under the target's
+    /// Reuses the same atomic core as [`Engine::create_entry`] so the
+    /// fields, expiry and every attachment land in one transaction —
+    /// all of it or none of it. Derived columns (URL host, password
+    /// strength, fingerprint, `has_totp`) are recomputed against the
+    /// target's per-vault fingerprint key and every protected slot is
+    /// re-sealed under the target's
     /// [`keepass_core::protector::FieldProtector`].
+    ///
+    /// Attachment names ride through verbatim, including any a fresh add
+    /// would refuse as unstorable: a move must not drop a file the
+    /// source vault already holds (same exemption as history restore and
+    /// peer ingest). Field keys are still validated, so a reserved key
+    /// refuses the move before any entry data is written.
     ///
     /// **Custom-icon rehoming.** If the carrier ferries
     /// `custom_icon_png` bytes, they land in the target's icon pool
@@ -173,8 +184,8 @@ impl Engine {
     /// stamp `now` (matching `create_entry`'s usual semantics);
     /// `expires_at` is preserved when present.
     ///
-    /// Emits [`ChangeEvent::EntriesAdded`] for the new uuid (via the
-    /// underlying `create_entry`), and — when the icon pool grew —
+    /// Emits [`ChangeEvent::EntriesAdded`] for the new uuid (via
+    /// `create_entry_with_attachments`), and — when the icon pool grew —
     /// [`ChangeEvent::MetaUpdated`] for `meta.custom_icons`.
     ///
     /// # Errors
@@ -183,6 +194,11 @@ impl Engine {
     ///   `target_group_uuid` doesn't match a group row in the target.
     /// - [`EngineError::NotFound`] (`entity = "custom_icon"`) if the
     ///   carrier promised a custom icon but didn't supply its bytes.
+    /// - [`EngineError::ReservedFieldName`] if a carried field key is one
+    ///   the model reserves; the move is refused before any entry data is
+    ///   written.
+    /// - [`EngineError::ConflictingAttachmentEdit`] if the carrier names
+    ///   the same attachment twice.
     /// - [`EngineError::VaultTooLarge`] if its attachments don't fit;
     ///   nothing is written.
     /// - [`EngineError::Wrap`] / [`EngineError::SessionKey`] on wrap
@@ -339,6 +355,8 @@ impl Engine {
     /// - [`EngineError::ConflictingAttachmentEdit`] if a name is repeated
     ///   in `put`, or appears in both `put` and `remove`; nothing is
     ///   written.
+    /// - [`EngineError::UnstorableAttachmentName`] if a `put` name has a
+    ///   character a vault file can't store; nothing is written.
     /// - [`EngineError::VaultTooLarge`] if the files don't fit; nothing is
     ///   written.
     /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
@@ -667,6 +685,8 @@ impl Engine {
     /// # Errors
     ///
     /// - [`EngineError::NotFound`] (`entity = "entry"`).
+    /// - [`EngineError::UnstorableAttachmentName`] if `name` has a character a
+    ///   vault file can't store; nothing is written.
     /// - [`EngineError::VaultTooLarge`] if the vault's attachments, those
     ///   only old versions hold included, would be more than a vault file
     ///   can hold. Nothing is written.
@@ -907,9 +927,11 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Every error below but the last comes before anything is written. An
-    /// error reconciling parked conflict rows, after the delete has
-    /// committed, leaves the delete done.
+    /// Every error below comes before anything is written; a delete that has
+    /// committed is never undone by a later error. Reconciling a permanently
+    /// deleted entry's parked conflict rows runs after the commit as a best
+    /// effort — a failure there is logged (by kind) and swallowed, not
+    /// returned, so at worst the badge over-reports until the next settle.
     /// - [`EngineError::WouldDeletePermanently`] if the group can't go to the
     ///   bin and `permanent` is [`PermanentDelete::Refuse`].
     /// - [`EngineError::RecycleBinInsideGroup`] if the group is the Recycle
@@ -922,8 +944,6 @@ impl Engine {
     /// - [`EngineError::Projection`] (`SchemaInvariant`) if the bin's
     ///   ancestors loop without reaching the root (a damaged mirror).
     /// - [`EngineError::Sqlite`].
-    /// - Any error from reconciling a deleted entry's parked conflict rows,
-    ///   after the commit.
     pub fn discard_group(
         &mut self,
         uuid: Uuid,

@@ -366,13 +366,27 @@ pub enum EngineError {
     /// A read-then-write operation found the vault had changed under it while
     /// it was being prepared: another process committed a change between the
     /// read the operation planned on and the write lock it then took, so
-    /// nothing was written. Last in the enum so no earlier variant's wire
-    /// index moves.
+    /// nothing was written.
     ///
     /// Contract: re-read the current state and retry the operation (for a
     /// history restore/delete, re-list the versions and re-pick).
     #[error("the vault changed while this operation was being prepared; re-read and retry")]
     MirrorChangedMeanwhile,
+
+    /// An attachment being added or replaced has a name a KDBX file can't
+    /// store verbatim (a character outside the KDBX text rule: most C0
+    /// controls, a carriage return, U+FFFE, U+FFFF). Nothing was written.
+    /// Flat like the other attachment errors — the name is not carried across
+    /// the FFI (the enum is `flat_error`), nor in the message. A client adding
+    /// one file already knows the name it passed; a multi-file atomic save
+    /// cannot tell from this error alone which name was refused, the same
+    /// limitation `AttachmentNotFound` and `ConflictingAttachmentEdit` have.
+    /// Last in the enum so no earlier variant's wire index moves.
+    ///
+    /// Contract: tell the user that one of the files being added has a name
+    /// with a character a vault file can't store, and let them rename it.
+    #[error("an attachment name holds a character a vault file can't store")]
+    UnstorableAttachmentName,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -429,6 +443,7 @@ impl From<keys_engine::EngineError> for EngineError {
                 detail: too_large.to_string(),
             },
             E::MirrorChangedMeanwhile => Self::MirrorChangedMeanwhile,
+            E::UnstorableAttachmentName { .. } => Self::UnstorableAttachmentName,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on

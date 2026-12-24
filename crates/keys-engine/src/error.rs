@@ -165,6 +165,27 @@ pub enum EngineError {
         name: String,
     },
 
+    /// An attachment being added or replaced has a name a KDBX file can't
+    /// store verbatim — a character outside `keepass_core::model::is_kdbx_text`
+    /// (most C0 controls, a carriage return, U+FFFE, U+FFFF). Nothing was
+    /// written. Refused rather than cleaned, because keepass-core would strip
+    /// the character silently on save and two names differing only by such a
+    /// character would then collapse onto one. Checked only where a caller
+    /// supplies the name — adding a new attachment or replacing one, including
+    /// replacing the bytes under a name already held. Carry-forward and removal
+    /// paths are exempt (history restore, peer ingest, cross-vault import,
+    /// removal), so an entry that already holds such a name still saves, can
+    /// have the attachment removed, and can be moved to another vault.
+    #[error("an attachment name holds a character a vault file can't store")]
+    UnstorableAttachmentName {
+        /// The refused name, as given. Available to Rust-side callers (keyhole,
+        /// tests) that show which file; NOT carried across the FFI (the FFI
+        /// error is flat) and deliberately NOT in the message (see
+        /// `AttachmentNotFound` — a file name can be personal and may reach a
+        /// log).
+        name: String,
+    },
+
     /// The requested entity (entry, field, attachment, …) does
     /// not exist. Used by reveal paths and other lookup methods that
     /// have a "not found" failure mode distinct from a SQL-level error.
