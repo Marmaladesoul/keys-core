@@ -387,7 +387,12 @@ fn save_inner(
     // `save_to_bytes` would refuse too, but only once the vault has been
     // copied several times over to build the file, which a phone may not
     // have the memory for.
-    crate::mutations::ensure_attachments_fit(engine.conn(), kdbx.version(), DEFAULT_LIMIT_BYTES)?;
+    crate::mutations::ensure_attachments_fit(
+        engine.conn(),
+        kdbx.version(),
+        kdbx.outer_header().compression,
+        DEFAULT_LIMIT_BYTES,
+    )?;
 
     // 0. Snapshot the mutation watermark BEFORE projecting. The bytes
     //    we are about to write represent the mirror as of this instant;

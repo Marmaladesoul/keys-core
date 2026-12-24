@@ -16,11 +16,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use std::collections::HashMap;
 
+use keepass_core::crypto::compression::{DEFAULT_LIMIT_BYTES, compress};
 use keepass_core::error::SaveTooLarge;
-use keepass_core::format::Version;
+use keepass_core::format::{CompressionFlags, Version};
 use keepass_core::model::CustomDataItem;
 use keepass_core::protector::{FieldProtector, SessionKey, open_with_key, seal_with_key};
-use keepass_core::xml::MAX_GROUP_DEPTH;
+use keepass_core::xml::{MAX_GROUP_DEPTH, MAX_KDBX3_BINARY_POOL_BYTES};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -245,6 +246,7 @@ fn room_for_pool(conn: &Connection, version: Version) -> Result<usize, EngineErr
 /// than [`room_for_pool`], as it reads every history version. Leaves
 /// `attachment_roots` holding what [`collect_file_attachments`] put there.
 fn room_for_file_attachments(conn: &Connection, version: Version) -> Result<usize, EngineError> {
+    // `room_once_gzipped` reads what this leaves in `attachment_roots`.
     collect_file_attachments(conn)?;
     sum_room(
         conn,
@@ -267,17 +269,67 @@ fn sum_room(conn: &Connection, lengths_sql: &str, version: Version) -> Result<us
     Ok(total)
 }
 
+/// The room the attachments [`room_for_file_attachments`] has just counted
+/// take in a KDBX3 file with each gzipped, but for one gzip can't shrink, as
+/// `keepass-core` writes them there. Holds one at a time in memory, and its
+/// gzipped copy.
+///
+/// Refuses ([`EngineError::VaultTooLarge`]), before reading any, an
+/// attachment over `one_limit` bytes or more than `total_limit` in all: the
+/// reader wouldn't unpack them.
+fn room_once_gzipped(
+    conn: &Connection,
+    one_limit: usize,
+    total_limit: usize,
+) -> Result<usize, EngineError> {
+    let (largest, total) = conn.query_row(
+        "SELECT MAX(length(bytes)), SUM(length(bytes)) FROM attachment_blob \
+         WHERE sha256 IN (SELECT sha FROM attachment_roots)",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    for (size, limit) in [(largest, one_limit), (total, total_limit)] {
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        if size > limit {
+            return Err(SaveTooLarge::Payload { size, limit }.into());
+        }
+    }
+
+    let mut attachments = conn.prepare(
+        "SELECT bytes FROM attachment_blob WHERE sha256 IN (SELECT sha FROM attachment_roots)",
+    )?;
+    let mut rows = attachments.query([])?;
+    let mut room = 0_usize;
+    while let Some(row) = rows.next()? {
+        let bytes = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+        let gzipped = compress(CompressionFlags::Gzip, bytes)
+            .map_err(|e| EngineError::Serialise(e.to_string()))?;
+        let stored = gzipped.len().min(bytes.len());
+        room = room.saturating_add(room_in_file(stored, Version::V3));
+    }
+    Ok(room)
+}
+
 /// Refuse ([`EngineError::VaultTooLarge`]) if the attachments a save would
-/// write to a `version` file come to more than `limit` by themselves.
+/// write come to more than `limit` by themselves, in a `version` file whose
+/// payload is compressed as `compression` says.
+///
+/// `keepass-core` gzips the attachments of a compressed KDBX3 vault that
+/// doesn't fit otherwise, so only such a vault is measured that way. It takes
+/// about as long as gzipping them for the save does.
 pub(crate) fn ensure_attachments_fit(
     conn: &Connection,
     version: Version,
+    compression: CompressionFlags,
     limit: usize,
 ) -> Result<(), EngineError> {
     if room_for_pool(conn, version)? <= limit {
         return Ok(());
     }
-    let size = room_for_file_attachments(conn, version)?;
+    let mut size = room_for_file_attachments(conn, version)?;
+    if size > limit && version == Version::V3 && compression == CompressionFlags::Gzip {
+        size = room_once_gzipped(conn, DEFAULT_LIMIT_BYTES, MAX_KDBX3_BINARY_POOL_BYTES)?;
+    }
     if size > limit {
         return Err(SaveTooLarge::Payload { size, limit }.into());
     }
@@ -297,7 +349,9 @@ const XML_ALLOWANCE_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// Attachments the file holds already take no more room, so they are never
 /// refused, even in a vault over the limit. One that `adding` is to replace
-/// still counts, because the version before the change keeps it.
+/// still counts, because the version before the change keeps it. In KDBX3
+/// they count as they are, not gzipped: a vault that only fits with its
+/// attachments gzipped can be saved, but takes no new ones.
 pub(crate) fn ensure_room_for(
     conn: &Connection,
     adding: &[&[u8]],
@@ -3910,7 +3964,8 @@ mod tests {
             params![entry, Sha256::digest(b"1234").as_slice()],
         )
         .unwrap();
-        ensure_attachments_fit(&conn, Version::V4, 0).expect("the file holds none of it");
+        ensure_attachments_fit(&conn, Version::V4, CompressionFlags::Gzip, 0)
+            .expect("the file holds none of it");
         assert_refused(attach(&mut conn, &entry, "a", b"1234", 3), 4, 3);
         attach(&mut conn, &entry, "a", b"1234", 4).expect("fits");
     }
@@ -3940,17 +3995,83 @@ mod tests {
     fn a_save_is_refused_only_past_the_limit() {
         let (mut conn, entry) = bare_db_with_entry();
         attach(&mut conn, &entry, "a", b"1234", 4).expect("fits");
-        ensure_attachments_fit(&conn, Version::V4, 4).expect("at the limit");
-        for (version, size, limit) in [(Version::V4, 4, 3), (Version::V3, 8, 7)] {
-            let refused = ensure_attachments_fit(&conn, version, limit);
-            assert!(
-                matches!(
-                    refused,
-                    Err(EngineError::VaultTooLarge(e)) if e == SaveTooLarge::Payload { size, limit }
-                ),
-                "{version:?}"
-            );
+        for compression in [CompressionFlags::Gzip, CompressionFlags::None] {
+            // Gzip can't shrink 4 bytes, so they count the same either way.
+            for (version, size) in [(Version::V4, 4), (Version::V3, 8)] {
+                let fits = |limit| ensure_attachments_fit(&conn, version, compression, limit);
+                fits(size).expect("at the limit");
+                assert_refused(fits(size - 1), size, size - 1);
+            }
         }
+    }
+
+    /// `len` bytes gzip shrinks to almost nothing.
+    fn compressible(len: usize) -> Vec<u8> {
+        vec![b'0'; len]
+    }
+
+    #[test]
+    fn a_compressed_kdbx3_vault_over_the_limit_is_measured_gzipped() {
+        const LEN: usize = 3_000;
+        let (mut conn, entry) = bare_db_with_entry();
+        attach(&mut conn, &entry, "a", &compressible(LEN), LEN).expect("fits");
+        attach(&mut conn, &entry, "b", b"1234", LEN + 4).expect("fits");
+        let gzipped = compress(CompressionFlags::Gzip, &compressible(LEN)).unwrap();
+        // Gzip can't shrink the 4 bytes, which take 8 as they are.
+        let measured = room_in_file(gzipped.len(), Version::V3) + 8;
+        let as_they_are = LEN / 3 * 4 + 8;
+        assert!(measured < as_they_are);
+
+        let fits =
+            |compression, limit| ensure_attachments_fit(&conn, Version::V3, compression, limit);
+        fits(CompressionFlags::Gzip, measured).expect("at the limit");
+        let limit = measured - 1;
+        assert_refused(fits(CompressionFlags::Gzip, limit), measured, limit);
+        // `keepass-core` writes them as they are in an uncompressed vault.
+        let limit = as_they_are - 1;
+        assert_refused(fits(CompressionFlags::None, limit), as_they_are, limit);
+    }
+
+    #[test]
+    fn gzipped_attachments_the_reader_wouldnt_unpack_are_refused() {
+        let (mut conn, entry) = bare_db_with_entry();
+        attach(&mut conn, &entry, "a", &compressible(2_000), 2_000).expect("fits");
+        attach(&mut conn, &entry, "b", &compressible(3_000), 5_000).expect("fits");
+        room_for_file_attachments(&conn, Version::V3).unwrap();
+        let unpacks = |one, total| room_once_gzipped(&conn, one, total).map(|_| ());
+        unpacks(3_000, 5_000).expect("at both limits");
+        assert_refused(unpacks(2_999, 5_000), 3_000, 2_999);
+        assert_refused(unpacks(3_000, 4_999), 5_000, 4_999);
+    }
+
+    /// Gzipping the attachments takes reading them. With text in place of
+    /// their bytes, which has a length but can't be read as bytes, only a
+    /// check that reads them fails.
+    #[test]
+    fn attachments_are_read_only_to_measure_a_compressed_kdbx3_vault_over_the_limit() {
+        const LEN: usize = 3_000;
+        const IN_KDBX3: usize = LEN / 3 * 4;
+        let (mut conn, entry) = bare_db_with_entry();
+        attach(&mut conn, &entry, "a", &compressible(LEN), LEN).expect("fits");
+        conn.execute("UPDATE attachment_blob SET bytes = CAST(bytes AS TEXT)", [])
+            .unwrap();
+
+        let fits = |version, compression, limit| {
+            ensure_attachments_fit(&conn, version, compression, limit)
+        };
+        for compression in [CompressionFlags::Gzip, CompressionFlags::None] {
+            fits(Version::V3, compression, IN_KDBX3).expect("within the limit");
+            fits(Version::V4, compression, LEN).expect("within the limit");
+            assert_refused(fits(Version::V4, compression, LEN - 1), LEN, LEN - 1);
+        }
+        let limit = IN_KDBX3 - 1;
+        assert_refused(
+            fits(Version::V3, CompressionFlags::None, limit),
+            IN_KDBX3,
+            limit,
+        );
+        let read = fits(Version::V3, CompressionFlags::Gzip, limit);
+        assert!(matches!(read, Err(EngineError::Sqlite(_))), "{read:?}");
     }
 
     #[test]
