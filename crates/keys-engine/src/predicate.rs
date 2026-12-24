@@ -88,7 +88,9 @@ pub enum Predicate {
         /// Substring to match.
         substring: String,
     },
-    /// Entry URL contains the given substring (case-insensitive).
+    /// Entry URL contains the given substring (case-insensitive). A URL that
+    /// is an `otpauth://` URI holds a login-code secret, so it contains
+    /// nothing as far as this goes, as in search.
     UrlContains {
         /// Substring to match.
         substring: String,

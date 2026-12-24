@@ -350,3 +350,37 @@ fn compiled_sql_executes_against_real_db() {
     // Avoid `unused` warnings on test-only locals.
     let _ = (dup1, dup2, username_hit);
 }
+
+/// A URL that is an `otpauth://` URI holds a login-code secret, so no rule on
+/// the URL's text matches it, and the opposite rule always lists its entry.
+#[test]
+fn a_url_rule_does_not_match_a_login_code_secret() {
+    const LOGIN_CODE_URL: &str = "otpauth://totp/Shop?secret=JBSWY3DPEHPK3PXP";
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let login_code = kdbx
+        .add_entry(root, NewEntry::new("code").url(LOGIN_CODE_URL))
+        .expect("add");
+    // The same text in an ordinary URL is not a secret.
+    let ordinary = kdbx
+        .add_entry(
+            root,
+            NewEntry::new("site").url("https://example.com/JBSWY3?from=otpauth://totp"),
+        )
+        .expect("add");
+    let mut engine = open_engine(&tempdir.path().join("mirror.db"));
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+
+    for text in ["jbswy3", "otpauth"] {
+        let contains = Predicate::UrlContains {
+            substring: text.into(),
+        };
+        let not = Predicate::Not {
+            predicate: Box::new(contains.clone()),
+        };
+        let matches = |p| engine.compiled_predicate_uuids_for_test(p, 0).expect(text);
+        assert_eq!(matches(&contains), vec![ordinary.0], "{text}");
+        assert_eq!(matches(&not), vec![login_code.0], "{text}");
+    }
+}

@@ -38,6 +38,7 @@
 use rusqlite::types::Value;
 
 use crate::predicate::Predicate;
+use crate::totp::url_is_not_otpauth_sql;
 
 /// A predicate compiled into a parameterised SQL `WHERE` fragment.
 ///
@@ -96,7 +97,7 @@ pub fn compile(predicate: &Predicate, now_ms: i64) -> Result<CompiledPredicate, 
             })
         }
         Predicate::TitleContains { substring } => Ok(like_contains("entry.title", substring)),
-        Predicate::UrlContains { substring } => Ok(like_contains("entry.url", substring)),
+        Predicate::UrlContains { substring } => Ok(url_contains(substring)),
         Predicate::UsernameContains { substring } => Ok(like_contains("entry.username", substring)),
         Predicate::UrlHostEquals { host } => Ok(CompiledPredicate {
             where_sql: "(entry.url_host = ?)".into(),
@@ -216,6 +217,15 @@ fn like_contains(column: &str, substring: &str) -> CompiledPredicate {
     }
 }
 
+/// [`like_contains`] on the URL, but for one that is a login-code secret.
+fn url_contains(substring: &str) -> CompiledPredicate {
+    let like = like_contains("entry.url", substring);
+    CompiledPredicate {
+        where_sql: format!("({} AND {})", like.where_sql, url_is_not_otpauth_sql()),
+        params: like.params,
+    }
+}
+
 fn tag_exists_sql() -> String {
     "(EXISTS (SELECT 1 FROM entry_tag \
         JOIN tag ON entry_tag.tag_id = tag.id \
@@ -273,7 +283,10 @@ mod tests {
             substring: "%test_".into(),
         };
         let c = compile(&p, NOW).expect("compile");
-        assert_eq!(c.where_sql, "(entry.url LIKE ? ESCAPE '\\')");
+        assert_eq!(
+            c.where_sql,
+            "((entry.url LIKE ? ESCAPE '\\') AND entry.url NOT GLOB 'otpauth://*')"
+        );
         assert_eq!(c.params, vec![text("%\\%test\\_%")]);
     }
 

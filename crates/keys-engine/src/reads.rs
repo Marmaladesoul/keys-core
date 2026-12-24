@@ -45,7 +45,7 @@ use crate::model::{
     AttachmentRef, CustomFieldRef, EntryFull, EntrySummary, GroupNode, HistoricCustomField,
     HistoricEntry, IconRef, Pagination, RecycleBinFilter, SearchScope, StrengthBucket,
 };
-use crate::totp::{OTPAUTH_PREFIX, is_login_code_secret, login_code_secret_names};
+use crate::totp::{is_login_code_secret, login_code_secret_names, url_is_not_otpauth_sql};
 use crate::url_matcher;
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
 
@@ -583,7 +583,7 @@ pub(crate) fn search(
             "(entry.title    LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
               OR entry.username LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
               OR (entry.url LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
-                  AND entry.url NOT GLOB '{otpauth}*') \
+                  AND {not_otpauth}) \
               OR entry.notes    LIKE ?{n} ESCAPE '\\' COLLATE NOCASE \
               OR EXISTS ( \
                   SELECT 1 FROM entry_tag et \
@@ -611,7 +611,7 @@ pub(crate) fn search(
         .join(", ");
     let per_token_clause = per_token_clause
         .replace("{secret_names}", &secret_names)
-        .replace("{otpauth}", OTPAUTH_PREFIX);
+        .replace("{not_otpauth}", &url_is_not_otpauth_sql());
 
     let where_clause = tokens
         .iter()
