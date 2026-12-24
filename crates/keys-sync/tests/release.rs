@@ -14,7 +14,7 @@ use common::{
     Account, Device, FakeNet, Pair, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, enrol,
     fleet_key, pair, syncing, tunables, until, vault, wanted,
 };
-use keys_account::fleet::{FleetRecord, Holding, MemberState};
+use keys_account::fleet::{FleetRecord, Holding, MemberState, Tombstone};
 use keys_sync::{
     AccountProblem, ContentHash, DocId, MergeStatus, NodeId, Phase, PublishStatus, Removal,
     VaultId, VerbError,
@@ -259,6 +259,50 @@ async fn a_release_finishes_only_on_a_read_begun_after_it_was_heard() {
     // b holds a's release, so it knows too by the time it finishes.
     assert_eq!(letting_go.await.expect("joined"), Ok(Removal::Done));
     assert_eq!(state_of(&b, &p.da), Some(MemberState::Released));
+}
+
+/// A device that answered, and turns out by the next read to have been
+/// removed, doesn't count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_devices_answer_lets_nothing_go() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, Some(FLEET_VAULT)).await;
+    indexed(&p, doc, 1).await;
+    net.stall_fetches_by(p.da.author);
+
+    let before = net.hashes_by(p.fleet, p.da.author);
+    let asking = once_read(|| p.a.service.release_and_remove(v.clone()));
+    let removed_meanwhile = async {
+        until("a's switch-off and release to be written", || {
+            let written = net.hashes_by(p.fleet, p.da.author);
+            written.iter().filter(|h| !before.contains(h)).count() >= 2
+        })
+        .await;
+        p.a.faults().hang_list_all.store(true, Ordering::SeqCst);
+        let b_endpoint = NodeId(p.db.enrolment.endpoint_id());
+        for hash in net.hashes_by(p.fleet, p.da.author) {
+            net.mark_held(b_endpoint, hash);
+        }
+        tokio::time::sleep(SETTLE).await;
+        p.a.service
+            .write_fleet(FleetRecord::Tombstone(Tombstone::sign(
+                &p.account.keys(),
+                &p.db.fleet_id(),
+            )))
+            .await
+            .expect("b removed");
+        p.a.faults().hang_list_all.store(false, Ordering::SeqCst);
+    };
+    // Well before the release's own deadline, so it is that read's doing.
+    let (let_go, ()) = tokio::time::timeout(WAIT_LIMIT, async {
+        tokio::join!(asking, removed_meanwhile)
+    })
+    .await
+    .expect("refused by the read that shows b removed");
+    assert_eq!(let_go, Err(VerbError::ReleaseUnseen));
+    assert!(net.is_open(p.a.node().expect("node"), doc));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
