@@ -791,6 +791,7 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     Ok(DiskReconcile {
         result: ingested.result,
         read,
+        settled: ingested.settled,
         shortfall: ingested.shortfall,
     })
 }
@@ -1084,6 +1085,8 @@ pub(crate) struct DiskReconcile {
     pub(crate) result: ParkConflictsResult,
     /// The file as it was read.
     pub(crate) read: crate::VouchedFile,
+    /// See [`OwnerIngest::settled`].
+    pub(crate) settled: bool,
     pub(crate) shortfall: FileShortfall,
 }
 

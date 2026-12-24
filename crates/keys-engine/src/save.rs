@@ -104,7 +104,8 @@ pub struct KdbxStateSignature {
 /// The engine reports one through its persistence tap
 /// ([`Engine::set_persistence_tap`](crate::engine::Engine::set_persistence_tap))
 /// at every point where the mirror and its file come to correspond, and
-/// records the signature as it always has.
+/// records the signature as it always has. The one file it reports without
+/// having accepted it is a [`MirrorHeld::Short`] one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VouchedFile {
     pub signature: KdbxStateSignature,
@@ -143,6 +144,12 @@ pub enum MirrorHeld {
     /// The file was ingested, replacing the mirror: no change made to the
     /// mirror before then is in it.
     Replaced,
+    /// The file was merged and lacks something the mirror holds, though the
+    /// mirror owes it no write ([`Engine::file_is_short`]): nothing the mirror
+    /// holds is known to be in it.
+    ///
+    /// [`Engine::file_is_short`]: crate::engine::Engine::file_is_short
+    Short,
 }
 
 /// What a [`PersistenceTap`] calls with each file and how much of the mirror
@@ -199,6 +206,9 @@ pub struct PersistenceState {
 impl PersistenceState {
     /// `true` when the mirror holds content the KDBX file has not been
     /// handed yet — i.e. a `save_to_kdbx` is owed.
+    ///
+    /// `false` isn't proof that the file holds everything: see
+    /// [`Engine::file_is_short`](crate::engine::Engine::file_is_short).
     #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.mutation_seq > self.persisted_seq

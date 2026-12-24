@@ -597,7 +597,8 @@ struct Slot {
     /// head is merged.
     merged_copies: BTreeMap<DeviceId, (u64, ContentHash)>,
     /// The latest round begun when the engine's mirror was last replaced by
-    /// a file: what it and those before it merged may have gone with it.
+    /// a file, or a file was found short of it: what it and those before it
+    /// merged may not be in the file.
     void_through: Option<u64>,
     /// How often [`Actor::forget_merged`] has run.
     forgets: u64,
@@ -1933,6 +1934,11 @@ impl<B: TransportBinder> Actor<B> {
                 vouched,
                 held,
             } => {
+                if held == MirrorHeld::Short {
+                    // Not the vault's own, so not one to publish either.
+                    self.file_short(&vault);
+                    return;
+                }
                 self.mirror_held(&vault, attachment, vouched.hash, held);
                 if self.state.tombstones.iter().any(|t| t.vault == vault) {
                     return;
@@ -2365,7 +2371,9 @@ impl<B: TransportBinder> Actor<B> {
         let tap = PersistenceTap::new(Arc::new(move |vouched: Vouched, held| {
             // Set before the report is queued, so a merge starting after
             // this point knows the file isn't its own save.
-            *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(vouched.hash);
+            if held != MirrorHeld::Short {
+                *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(vouched.hash);
+            }
             Self::send(
                 &me,
                 Input::Vouched {
@@ -4907,7 +4915,8 @@ impl<B: TransportBinder> Actor<B> {
         match held {
             // An earlier engine's save says nothing of what this one merged.
             MirrorHeld::UpTo(point) if current => mirror.saved = mirror.saved.max(Some(point)),
-            MirrorHeld::UpTo(_) => {}
+            // A short file is [`Self::file_short`]'s.
+            MirrorHeld::UpTo(_) | MirrorHeld::Short => {}
             MirrorHeld::Replaced => {
                 mirror.saved = None;
                 slot.waiting.clear();
@@ -4922,6 +4931,21 @@ impl<B: TransportBinder> Actor<B> {
             self.forget_merged(vault);
         }
         self.record_saved_merges(vault);
+    }
+
+    /// An engine met a vault file that lacks something its mirror holds. The
+    /// mirror still has every merge, but none counts as held until a file is
+    /// vouched for again. True of the file whichever engine says so.
+    fn file_short(&mut self, vault: &VaultId) {
+        let Some(slot) = self.slots.get_mut(vault) else {
+            return;
+        };
+        if let Some(mirror) = slot.engine.as_mut() {
+            mirror.saved = None;
+        }
+        // A round under way may bring merges the file held when they ran.
+        slot.void_through = Some(slot.generation);
+        self.forget_merged(vault);
     }
 
     /// The vault's file may no longer hold what was merged into it: claims
@@ -4977,10 +5001,9 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Whether the account may read a claim of this device's to hold copies
-    /// from `doc`: it may until a read shows none.
+    /// from `doc`: it may until a read that missed nothing shows none.
     fn may_still_claim(&self, doc: DocId) -> bool {
-        let read = self.account.as_ref().and_then(|a| a.read.as_ref());
-        let (Some((read, _)), Some((_, device))) = (read, self.enrolled()) else {
+        let (Some(read), Some((_, device))) = (self.complete_read(), self.enrolled()) else {
             return true;
         };
         let me = device.device_id();

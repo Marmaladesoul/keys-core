@@ -37,6 +37,10 @@ pub enum MirrorHeld {
     /// The file replaced the mirror: a merge made before then and not saved
     /// is gone.
     Replaced,
+    /// The file lacks something the mirror holds, and the engine hasn't
+    /// accepted it as the vault's own: no merge is known to be in it until a
+    /// later file is vouched for.
+    Short,
 }
 
 /// Where an attached engine reports what it vouches for. Cheap to clone;
@@ -57,7 +61,10 @@ impl PersistenceTap {
     }
 
     /// The engine saved, ingested or adopted the vault file whose bytes hash
-    /// to `vouched.hash`, and that file holds `held` of its mirror.
+    /// to `vouched.hash`, and that file holds `held` of its mirror. Or, with
+    /// [`MirrorHeld::Short`], it met that file and couldn't bring it up to its
+    /// mirror. An engine that met one before it had this tap says so as it
+    /// takes the tap.
     pub fn vouched(&self, vouched: Vouched, held: MirrorHeld) {
         (self.report)(vouched, held);
     }
@@ -94,11 +101,12 @@ pub enum IngestOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ingested {
     pub outcome: IngestOutcome,
-    /// `None`: the mirror owes the vault file nothing, so the file holds all
-    /// the copy brought. Otherwise the point the mirror had reached: the copy
-    /// counts as merged only once a file is vouched for that holds the mirror
-    /// up to there. Owed also where the merge changed nothing but an earlier
-    /// change isn't saved: that change may be why.
+    /// `None`: the vault file holds all the mirror does, so all the copy
+    /// brought. Otherwise the point the mirror had reached: the copy counts as
+    /// merged only once a file is vouched for that holds the mirror up to
+    /// there. Owed also where the merge changed nothing but an earlier change
+    /// isn't saved, or the file is short ([`MirrorHeld::Short`]): that may be
+    /// why.
     pub owed: Option<MirrorPoint>,
 }
 

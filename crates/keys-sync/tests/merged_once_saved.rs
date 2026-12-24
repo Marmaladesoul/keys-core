@@ -401,6 +401,32 @@ async fn a_replaced_file_is_claimed_to_hold_nothing() {
     .await;
 }
 
+/// A file met short of the mirror takes back what was claimed of the one
+/// before, though the mirror still has it all and owes no save. A merge that
+/// then changes nothing doesn't put the claim back: the next save does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_short_of_the_mirror_is_claimed_to_hold_nothing() {
+    let rig = Rig::new().await;
+    rig.net.publish_as(&rig.others[0], rig.doc, 1, b"one");
+    let engine = rig.unlock_unsaved().await;
+    until("the merge", || engine.ingest_count() == 1).await;
+    engine.save(b"b's own and one");
+    let held = || {
+        let named = rig.b.status(&rig.v).merged_copies;
+        named.map_or(0, |held| held.len())
+    };
+    until("the copy to be held", || held() == 1).await;
+
+    engine.script(|_| Ok(IngestOutcome::NoChange));
+    engine.meet_short(b"another app's");
+    until("the merge again", || engine.ingest_count() == 2).await;
+    rig.another_round().await;
+    assert_eq!(held(), 0, "claimed of a file that may lack it");
+
+    engine.save(b"b's own, one and another app's");
+    until("the copy to be held again", || held() == 1).await;
+}
+
 /// The same where the file was replaced with no engine attached, as while
 /// the vault was locked, even if the app was killed since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

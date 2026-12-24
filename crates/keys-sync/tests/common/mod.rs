@@ -1411,6 +1411,8 @@ pub struct FakeEngine {
     /// The changes made to its mirror, and how many of them its file holds.
     changes: AtomicI64,
     saved: AtomicI64,
+    /// Its file lacks something its mirror holds, though it owes no save.
+    short: AtomicBool,
     pub hang_ingest: AtomicBool,
     /// Taking its tap waits while set.
     pub hang_subscribe: AtomicBool,
@@ -1440,6 +1442,7 @@ impl FakeEngine {
             vouched: Mutex::default(),
             changes: AtomicI64::new(0),
             saved: AtomicI64::new(0),
+            short: AtomicBool::new(false),
             hang_ingest: AtomicBool::new(false),
             hang_subscribe: AtomicBool::new(false),
             subscribe_calls: AtomicUsize::new(0),
@@ -1465,6 +1468,7 @@ impl FakeEngine {
     /// `point`: a save another change landed during.
     pub fn save_as_of(&self, bytes: &[u8], point: MirrorPoint) {
         self.saved.fetch_max(point.0, Ordering::SeqCst);
+        self.short.store(false, Ordering::SeqCst);
         self.files.set(&self.vault, bytes);
         self.report(bytes);
     }
@@ -1489,6 +1493,14 @@ impl FakeEngine {
     pub fn replace(&self, bytes: &[u8]) {
         self.files.set(&self.vault, bytes);
         self.report_as(bytes, MirrorHeld::Replaced);
+    }
+
+    /// Meets a file another app put in the vault's place that lacks part of
+    /// its mirror, and leaves it there.
+    pub fn meet_short(&self, bytes: &[u8]) {
+        self.files.set(&self.vault, bytes);
+        self.short.store(true, Ordering::SeqCst);
+        self.report_as(bytes, MirrorHeld::Short);
     }
 
     /// Reports the file, with how much of its mirror was saved to it.
@@ -1524,12 +1536,13 @@ impl FakeEngine {
 }
 
 impl FakeEngine {
-    /// `outcome`, with whether the mirror owes its file a save.
+    /// `outcome`, with whether the file has yet to hold the mirror.
     fn ingested_as(&self, outcome: IngestOutcome) -> Ingested {
         let at = self.changes();
         Ingested {
             outcome,
-            owed: (at.0 > self.saved.load(Ordering::SeqCst)).then_some(at),
+            owed: (at.0 > self.saved.load(Ordering::SeqCst) || self.short.load(Ordering::SeqCst))
+                .then_some(at),
         }
     }
 }
