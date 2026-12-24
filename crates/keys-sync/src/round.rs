@@ -1419,6 +1419,7 @@ async fn pull<T: Transport>(
             source,
             head: &head,
             declined: from.declined(&input.record, device),
+            again: last == Some(head.sequence),
         };
         if merge(input, engine, &offered, &copy, report).await == ReadOn::No {
             return ReadOn::No;
@@ -1583,6 +1584,9 @@ struct Offered<'a> {
     source: Source,
     head: &'a keys_account::AcceptedHead,
     declined: Declined,
+    /// This very copy merged before, and is read again only because the
+    /// vault's file was replaced since.
+    again: bool,
 }
 
 /// Applies a merge's outcome to the report. A copy left waiting for the
@@ -1659,7 +1663,10 @@ fn ingested(
 
 /// A copy demanding other KDF settings: refused if they're out of bounds or
 /// were declined, otherwise kept for the user's answer, or, from one of the
-/// account's own devices, for the client to adopt without asking.
+/// account's own devices, for the client to adopt without asking. Never
+/// without asking for a copy read again because the vault's file was
+/// replaced: the copy says nothing new, and the file's settings may be ones
+/// the user has chosen since.
 fn kdf_changed(
     peer: PeerKdf,
     offered: &Offered<'_>,
@@ -1673,6 +1680,7 @@ fn kdf_changed(
         ref source,
         head,
         ref declined,
+        again,
         ..
     } = offered;
     let (weakens, exceeds_constrained) = match peer.bounds {
@@ -1726,7 +1734,7 @@ fn kdf_changed(
                 proposed: peer.proposed,
                 weakens,
                 exceeds_constrained,
-                adopt_without_asking: own_device && peer.bounds.adopts_without_asking(),
+                adopt_without_asking: own_device && !again && peer.bounds.adopts_without_asking(),
             },
             cost: peer.cost,
             bounds: peer.bounds,

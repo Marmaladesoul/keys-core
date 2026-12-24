@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 
 use common::{Account, Device, FakeEngine, FakeNet, Peer, SETTLE, until, vault, wanted};
 use keys_sync::{
-    ContentHash, DocId, FailureCode, IngestError, IngestOutcome, MergeStatus, SyncHint, VaultId,
+    ContentHash, DocId, FailureCode, IngestError, IngestOutcome, KdfBounds, KdfCostId, MergeStatus,
+    PeerKdf, PeerKdfChange, RefusalKind, SyncHint, SyncProblem, VaultId,
 };
 
 /// The device under test, `b`, running a vault whose document three other
@@ -486,4 +487,146 @@ async fn a_merge_never_saved_does_not_prove_a_joined_document() {
     until("the merge to be tried", || relaunched.ingest_count() == 1).await;
     tokio::time::sleep(SETTLE).await;
     assert_eq!(net.entries_by(doc, db.author), 0);
+}
+
+// ---- a file replaced by one with weaker KDF settings ---------------------
+
+/// Every copy demands stronger settings than the vault's file has.
+fn stronger(_: &[u8]) -> Result<IngestOutcome, IngestError> {
+    Err(IngestError::KdfChange(PeerKdf {
+        proposed: "Argon2id".to_owned(),
+        bounds: KdfBounds::Within {
+            weakens: false,
+            strengthens: true,
+            exceeds_constrained: false,
+        },
+        cost: KdfCostId([0x5e; 32]),
+    }))
+}
+
+impl Rig {
+    /// A vault whose file held another device's copy, then was replaced
+    /// while locked by one with weaker settings than that copy has.
+    async fn weakened_while_locked() -> (Self, Arc<FakeEngine>) {
+        let rig = Self::new().await;
+        rig.net.publish_as(&rig.others[0], rig.doc, 1, b"one");
+        let engine = rig.unlock_unsaved().await;
+        until("the merge", || engine.ingest_count() == 1).await;
+        engine.save(b"b's own and one");
+        tokio::time::sleep(SETTLE).await;
+        rig.b.service.detach_engine(rig.v.clone());
+        rig.b.files.set(&rig.v, b"the user's weaker settings");
+        let engine = rig.unlock_stronger().await;
+        (rig, engine)
+    }
+
+    async fn unlock_stronger(&self) -> Arc<FakeEngine> {
+        let engine = FakeEngine::new(&self.v, &self.b.files);
+        engine.script(stronger);
+        self.b.attach(&self.v, &engine).await;
+        engine
+    }
+
+    /// The question about the copy's settings, which waits for the user.
+    async fn asked(&self) -> PeerKdfChange {
+        until("the question", || {
+            self.b.status(&self.v).kdf_changes.len() == 1
+        })
+        .await;
+        let change = self.b.status(&self.v).kdf_changes[0].clone();
+        assert!(!change.adopt_without_asking, "the user is asked");
+        change
+    }
+
+    fn held(&self) -> usize {
+        let held = self.b.status(&self.v).merged_copies;
+        held.map_or(0, |held| held.len())
+    }
+
+    fn says_declined(&self) -> bool {
+        let refused = SyncProblem::PeerCopyRefused {
+            owner: self.others[0].id(),
+            kind: RefusalKind::KdfDeclined,
+        };
+        self.b.status(&self.v).problems.contains(&refused)
+    }
+}
+
+/// Answered yes: the copy merges, and counts once saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_of_a_copy_read_again_are_taken_when_the_user_says_so() {
+    let (rig, engine) = Rig::weakened_while_locked().await;
+    let change = rig.asked().await;
+    let adopted = (rig.b.service)
+        .adopt_peer_kdf(
+            rig.v.clone(),
+            change.owner,
+            change.hash,
+            "/vaults/v.kdbx".into(),
+            Some("/save-temp".into()),
+        )
+        .await;
+    assert_eq!(adopted, Ok(IngestOutcome::Merged));
+    engine.save(b"the stronger settings and one");
+    until("the copy to be held", || rig.held() == 1).await;
+    assert_eq!(rig.b.status(&rig.v).kdf_changes, []);
+}
+
+/// Answered no: the copy stays out, and the status says so for as long as it
+/// does, across a restart, until a copy with settings that fit merges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_read_again_whose_settings_are_declined_is_named_as_left_out() {
+    let (mut rig, engine) = Rig::weakened_while_locked().await;
+    let change = rig.asked().await;
+    let declined = (rig.b.service)
+        .decline_peer_kdf(rig.v.clone(), change.owner, change.hash)
+        .await;
+    assert_eq!(declined, Ok(()));
+    engine.save(b"an edit under the weaker settings");
+    rig.another_round().await;
+    assert!(rig.says_declined());
+    assert_eq!(rig.held(), 0, "its copy isn't claimed");
+
+    rig.kill().await;
+    let engine = rig.unlock_stronger().await;
+    until("the refusal after a restart", || rig.says_declined()).await;
+    assert_eq!(rig.b.status(&rig.v).kdf_changes, [], "not asked again");
+    assert_eq!(engine.adopt_calls.load(Ordering::SeqCst), 0);
+
+    engine.script(|_| Ok(IngestOutcome::Merged));
+    rig.net
+        .publish_as(&rig.others[0], rig.doc, 2, b"one, weaker");
+    until("the refusal to go", || !rig.says_declined()).await;
+}
+
+/// Never answered: nothing is adopted or claimed, whatever is saved
+/// meanwhile, and a restart asks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_of_a_copy_read_again_wait_for_an_answer_across_a_restart() {
+    let (mut rig, engine) = Rig::weakened_while_locked().await;
+    let first = rig.asked().await;
+    engine.save(b"an edit under the weaker settings");
+    rig.another_round().await;
+    assert_eq!(rig.asked().await.hash, first.hash);
+    assert_eq!(rig.held(), 0, "its copy isn't claimed");
+    assert_eq!(engine.adopt_calls.load(Ordering::SeqCst), 0);
+
+    rig.kill().await;
+    let engine = rig.unlock_stronger().await;
+    assert_eq!(rig.asked().await.hash, first.hash);
+    assert_eq!(rig.held(), 0);
+    assert_eq!(engine.adopt_calls.load(Ordering::SeqCst), 0);
+}
+
+/// A new copy from the device is a change of its own: judged as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_copy_after_the_file_was_replaced_is_judged_as_ever() {
+    let (rig, _engine) = Rig::weakened_while_locked().await;
+    let first = rig.asked().await;
+    rig.net.publish_as(&rig.others[0], rig.doc, 2, b"two");
+    until("the new copy's change", || {
+        (rig.b.status(&rig.v).kdf_changes.iter())
+            .any(|change| change.hash != first.hash && change.adopt_without_asking)
+    })
+    .await;
 }

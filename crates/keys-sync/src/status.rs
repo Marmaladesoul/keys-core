@@ -175,7 +175,10 @@ pub struct PeerKdfChange {
     /// from its file-write funnel, as for an approval. Judged against the
     /// vault's settings when the change was raised: if they have changed
     /// since, the adoption is refused (`NoSuchKdfChange`) and the change is
-    /// raised again, judged afresh. False once such an adoption has failed:
+    /// raised again, judged afresh. False for a copy that merged before and
+    /// is read again because the vault's file was replaced: the settings
+    /// that file carries may be the user's own later choice. False once such
+    /// an adoption has failed:
     /// the change then waits for the user like any other, and isn't tried
     /// again unasked while it waits.
     pub adopt_without_asking: bool,
