@@ -80,11 +80,12 @@ use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{DeviceSyncKeys, FleetKey};
 
 use crate::friends::FriendshipStatus;
-use crate::ids::{AuthorId, ContentHash, DocId};
+use crate::ids::{AuthorId, ContentHash, DocId, NodeId};
 use crate::service::VerbError;
 use crate::succession::FleetMove;
 use crate::transport::{
-    AuthorOrder, AuthorRank, Entry, EntryRef, Transport, TransportError, Writers,
+    AuthorOrder, AuthorRank, DocEvent, Entry, EntryRef, RoundEnd, Transport, TransportError,
+    Writers,
 };
 
 /// The most entries one listing of the whole fleet document takes; past it
@@ -201,6 +202,31 @@ pub struct AccountStatus {
     /// then, once that returns `Ok`, store its key and document in place of
     /// the old.
     pub moved: Option<FleetMove>,
+    /// The account's other current devices that haven't said what they are
+    /// in this document, by device id, ascending: as far as this device can
+    /// tell, they haven't followed the account's last move here. Another
+    /// removal before they do can leave them behind, since each device
+    /// serves only the document just before its current one. Say so before
+    /// one, but never refuse it: a device that never comes back stays listed
+    /// until it is removed itself. `None` while this device can't tell: no
+    /// read yet, or one that missed entries, which may be theirs.
+    ///
+    /// Empty in the account's first document, which no move made. Empty
+    /// too on a device that has taken up no move, until the record of the
+    /// one that made this document reaches it. A device whose records haven't
+    /// arrived at all isn't named.
+    pub yet_to_follow: Option<Vec<keys_account::fleet::DeviceId>>,
+    /// The account's other devices, by endpoint, as this device last read
+    /// them, that answer it but have gone on saying they don't sync the
+    /// document it is on, ascending, while none does. A device the account
+    /// moved on without sees this, and so does one removed long enough ago
+    /// that nobody serves it its removal: it can't tell which it is, nor
+    /// whether a peer forgot the account instead, or hasn't read it in full
+    /// since it started. One is enough to raise it while this device reaches
+    /// no other, a removed one included, so it is no reason on its own to
+    /// forget the account. Empty while none has answered so for long enough
+    /// in one run, without a suspension, which says nothing.
+    pub no_longer_served_by: Vec<NodeId>,
     /// The account's friendships, ascending by Person: one for each the
     /// fleet document links, but not those the account has ended.
     pub friendships: Vec<FriendshipStatus>,
@@ -216,9 +242,99 @@ impl AccountStatus {
             problems: Vec::new(),
             last_read_ms: None,
             moved: None,
+            yet_to_follow: None,
+            no_longer_served_by: Vec::new(),
             friendships: Vec::new(),
         }
     }
+}
+
+/// What peers answer when asked to sync the account's document. Never
+/// stored, and begun again with each node: a device started or resumed asks
+/// them again.
+#[derive(Debug, Default)]
+pub(crate) struct DocAnswers {
+    peers: BTreeMap<NodeId, DocAnswer>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DocAnswer {
+    Served,
+    /// It answered at each of these times, the first and the latest, that
+    /// it isn't syncing the document, and never otherwise between.
+    NotServed {
+        first: Instant,
+        latest: Instant,
+    },
+}
+
+impl DocAnswers {
+    /// Notes what `event`, seen at `now`, says of a peer. A round that failed
+    /// any other way is no answer: refusals either side of one aren't a
+    /// stretch, so it starts the count again, but a peer that had already
+    /// answered so for `after` stands by it. Nor does a peer that synced
+    /// once speak for the document once a round with it fails, whichever
+    /// side lost the connection.
+    pub(crate) fn note(&mut self, event: &DocEvent, now: Instant, after: Duration) {
+        match event {
+            DocEvent::NeighborUp(peer)
+            | DocEvent::SyncFinished {
+                peer,
+                end: RoundEnd::Synced,
+            } => {
+                self.peers.insert(*peer, DocAnswer::Served);
+            }
+            DocEvent::SyncFinished {
+                peer,
+                end: RoundEnd::NotServed,
+            } => {
+                let first = match self.peers.get(peer) {
+                    Some(DocAnswer::NotServed { first, .. }) => *first,
+                    Some(DocAnswer::Served) | None => now,
+                };
+                self.peers
+                    .insert(*peer, DocAnswer::NotServed { first, latest: now });
+            }
+            DocEvent::EntriesChanged | DocEvent::ContentReady | DocEvent::NeighborDown(_) => {}
+            DocEvent::SyncFinished {
+                peer,
+                end: RoundEnd::Failed,
+            } => {
+                let stands = matches!(self.peers.get(peer), Some(DocAnswer::NotServed { first, latest })
+                    if lasted(*first, *latest, after));
+                if !stands {
+                    self.peers.remove(peer);
+                }
+            }
+        }
+    }
+
+    /// Which of `devices` have answered for `after` that they aren't
+    /// syncing the document, unless another's latest answer is that it is.
+    /// Anyone who has the document's ticket can answer as any number of
+    /// other peers, so those say nothing.
+    pub(crate) fn no_longer_served_by(
+        &self,
+        after: Duration,
+        devices: &BTreeSet<NodeId>,
+    ) -> Vec<NodeId> {
+        let answers = || self.peers.iter().filter(|(peer, _)| devices.contains(peer));
+        if answers().any(|(_, answer)| matches!(answer, DocAnswer::Served)) {
+            return Vec::new();
+        }
+        answers()
+            .filter(|(_, answer)| {
+                matches!(answer, DocAnswer::NotServed { first, latest }
+                    if lasted(*first, *latest, after))
+            })
+            .map(|(peer, _)| *peer)
+            .collect()
+    }
+}
+
+/// Whether the stretch from `first` to `latest` is at least `after`.
+fn lasted(first: Instant, latest: Instant, after: Duration) -> bool {
+    latest.saturating_duration_since(first) >= after
 }
 
 /// Fetched entry values by content hash, carried from one read to the next
@@ -1240,5 +1356,97 @@ mod tests {
         // A writer that wasn't known may have entries unlisted.
         others.others = Some(BTreeSet::from([author(3)]));
         assert!(!others.spares(&remaining));
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    const AFTER: Duration = Duration::from_secs(60);
+
+    /// The account's devices are the peers from 1 to this.
+    const LISTED: u8 = 2;
+
+    fn ended(peer: u8, end: RoundEnd) -> DocEvent {
+        DocEvent::SyncFinished {
+            peer: NodeId([peer; 32]),
+            end,
+        }
+    }
+
+    /// The peers said to have let the document go, after these answers at
+    /// these seconds.
+    fn after(answers: &[(u64, u8, RoundEnd)]) -> Vec<u8> {
+        let start = Instant::now();
+        let mut heard = DocAnswers::default();
+        for (at, peer, end) in answers {
+            heard.note(&ended(*peer, *end), start + Duration::from_secs(*at), AFTER);
+        }
+        let devices = (1..=LISTED).map(|peer| NodeId([peer; 32])).collect();
+        let gone = heard.no_longer_served_by(AFTER, &devices);
+        gone.iter().map(|peer| peer.0[0]).collect()
+    }
+
+    #[test]
+    fn a_peer_that_keeps_refusing_has_let_the_document_go() {
+        use RoundEnd::{Failed, NotServed};
+        assert_eq!(after(&[(0, 1, NotServed)]), [0; 0]);
+        assert_eq!(after(&[(0, 1, NotServed), (59, 1, NotServed)]), [0; 0]);
+        assert_eq!(after(&[(0, 1, NotServed), (60, 1, NotServed)]), [1]);
+        // Being out of reach afterwards takes nothing back.
+        assert_eq!(
+            after(&[(0, 1, NotServed), (60, 1, NotServed), (90, 1, Failed)]),
+            [1]
+        );
+    }
+
+    #[test]
+    fn a_peer_that_cannot_be_reached_says_nothing() {
+        use RoundEnd::{Failed, NotServed};
+        assert_eq!(after(&[(0, 1, Failed), (600, 1, Failed)]), [0; 0]);
+        // Two refusals as it started, days apart, are no stretch.
+        assert_eq!(
+            after(&[(0, 1, NotServed), (5, 1, Failed), (600, 1, NotServed)]),
+            [0; 0]
+        );
+    }
+
+    #[test]
+    fn a_peer_that_synced_and_went_away_speaks_for_nothing() {
+        use RoundEnd::{Failed, NotServed, Synced};
+        let refusing = [(5, 1, NotServed), (65, 1, NotServed)];
+        let heard = |before: &[_]| after(&[before, &refusing[..]].concat());
+        assert_eq!(heard(&[(0, 2, Synced)]), [0; 0]);
+        assert_eq!(heard(&[(0, 2, Synced), (3, 2, Failed)]), [1]);
+    }
+
+    #[test]
+    fn a_peer_that_is_none_of_the_accounts_devices_says_nothing() {
+        use RoundEnd::{NotServed, Synced};
+        const STRANGER: u8 = LISTED + 1;
+        let refusing = [(0, STRANGER, NotServed), (60, STRANGER, NotServed)];
+        assert_eq!(after(&refusing), [0; 0]);
+        let refusing = [
+            (0, 1, NotServed),
+            (60, 1, NotServed),
+            (61, STRANGER, Synced),
+        ];
+        assert_eq!(after(&refusing), [1]);
+    }
+
+    #[test]
+    fn one_peer_still_syncing_outweighs_the_rest() {
+        use RoundEnd::{NotServed, Synced};
+        let refusing = [(0, 1, NotServed), (60, 1, NotServed), (61, 2, Synced)];
+        assert_eq!(after(&refusing), [0; 0]);
+        let all = [
+            refusing.as_slice(),
+            &[(70, 2, NotServed), (130, 2, NotServed)],
+        ]
+        .concat();
+        assert_eq!(after(&all), [1, 2]);
+        let back = [all.as_slice(), &[(140, 1, Synced)]].concat();
+        assert_eq!(after(&back), [0; 0]);
     }
 }

@@ -29,15 +29,15 @@ use iroh_docs::store::{Query, SortBy, SortDirection};
 use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEvent};
 use keys_sync::{
     AuthorId, ContentHash, DocEvent, DocId, Entry, EntryPick, EntryQuery, EntryRef, EventSink,
-    NodeId, NodeSecret, Picked, Transport, TransportBinder, TransportError, TransportEvent,
-    Writers,
+    NodeId, NodeSecret, Picked, RoundEnd, Transport, TransportBinder, TransportError,
+    TransportEvent, Writers,
 };
 use n0_future::task::AbortOnDropHandle;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::node::{
     BLOB_GC_INTERVAL, BindFailure, DocEvents, FETCH_BLOB_DEADLINE, FIRST_ROUND_DEADLINE,
-    FetchFailure, FetchReach, IrohNode, Network, NodeDirs, Opened, PutFailure,
+    FetchFailure, FetchReach, IrohNode, Network, NodeDirs, Opened, PutFailure, RoundOutcome,
 };
 use crate::policy::DownloadPolicy;
 
@@ -610,7 +610,11 @@ fn doc_event(event: LiveEvent) -> DocEvent {
         LiveEvent::NeighborDown(peer) => DocEvent::NeighborDown(NodeId(*peer.as_bytes())),
         LiveEvent::SyncFinished(sync) => DocEvent::SyncFinished {
             peer: NodeId(*sync.peer.as_bytes()),
-            ok: sync.result.is_ok(),
+            end: match RoundOutcome::of(&sync.result) {
+                RoundOutcome::Succeeded => RoundEnd::Synced,
+                RoundOutcome::NotHosted => RoundEnd::NotServed,
+                RoundOutcome::Failed => RoundEnd::Failed,
+            },
         },
     }
 }

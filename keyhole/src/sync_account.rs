@@ -43,7 +43,7 @@ use keys_ffi::keys_iroh_sync::{
 };
 use keys_ffi::{
     FleetKey, FleetReadResult, PairingAccountKeys, PairingDeviceKeys, SyncAccount, SyncAccountNode,
-    SyncAccountPhase, SyncAccountProblem, SyncService, generate_pairing_account,
+    SyncAccountPhase, SyncAccountProblem, SyncAccountStatus, SyncService, generate_pairing_account,
 };
 
 use crate::account::{
@@ -520,6 +520,27 @@ pub fn describe_account(service: &SyncService) -> String {
         "{} devices={devices} roster={roster} problems={:?}",
         format!("{:?}", status.phase).to_lowercase(),
         status.problems
+    )
+}
+
+/// Who, by the account's word, hasn't followed its last move, and who
+/// answers this device but no longer keeps the document it is on, for
+/// `serve:` lines.
+pub fn describe_standing(status: &SyncAccountStatus) -> String {
+    let yet_to_follow = match &status.yet_to_follow {
+        None => "unknown".to_owned(),
+        Some(devices) => format!(
+            "[{}]",
+            devices
+                .iter()
+                .map(|id| hex(id))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    };
+    format!(
+        "yet-to-follow={yet_to_follow} no-longer-served-by={}",
+        status.no_longer_served_by.len()
     )
 }
 

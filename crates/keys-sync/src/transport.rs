@@ -242,7 +242,18 @@ pub enum DocEvent {
     /// A peer left the document's swarm.
     NeighborDown(NodeId),
     /// A sync round with a peer finished, well or not.
-    SyncFinished { peer: NodeId, ok: bool },
+    SyncFinished { peer: NodeId, end: RoundEnd },
+}
+
+/// How a sync round with a peer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundEnd {
+    Synced,
+    /// The peer was reached, and answered that it isn't syncing the
+    /// document: it left it, or hasn't opened it yet since it started.
+    NotServed,
+    /// Any other failure, above all a peer that couldn't be reached.
+    Failed,
 }
 
 /// An event from the transport.
