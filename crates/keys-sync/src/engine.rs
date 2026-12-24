@@ -23,27 +23,43 @@ pub struct Vouched {
     pub size: u64,
 }
 
+/// A point in the count an engine keeps of the changes to its mirror: later
+/// ones are greater. Compared only with points from the same attached engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MirrorPoint(pub i64);
+
+/// How much of the engine's mirror a vouched file holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorHeld {
+    /// Every change up to this point. One made while the file was being
+    /// written is past it.
+    UpTo(MirrorPoint),
+    /// The file replaced the mirror: a merge made before then and not saved
+    /// is gone.
+    Replaced,
+}
+
 /// Where an attached engine reports what it vouches for. Cheap to clone;
 /// never blocks. A report from an engine since detached still counts: it
 /// names a file that engine wrote, and a publish sends only bytes that hash
 /// to the newest report, whichever engine made it.
 #[derive(Clone)]
 pub struct PersistenceTap {
-    report: Arc<dyn Fn(Vouched) + Send + Sync>,
+    report: Arc<dyn Fn(Vouched, MirrorHeld) + Send + Sync>,
 }
 
 impl PersistenceTap {
     /// A tap that reports through `report`. The core makes one per attached
     /// engine; an engine's own tests can too.
     #[must_use]
-    pub fn new(report: Arc<dyn Fn(Vouched) + Send + Sync>) -> Self {
+    pub fn new(report: Arc<dyn Fn(Vouched, MirrorHeld) + Send + Sync>) -> Self {
         Self { report }
     }
 
     /// The engine saved, ingested or adopted the vault file whose bytes hash
-    /// to `vouched.hash`.
-    pub fn vouched(&self, vouched: Vouched) {
-        (self.report)(vouched);
+    /// to `vouched.hash`, and that file holds `held` of its mirror.
+    pub fn vouched(&self, vouched: Vouched, held: MirrorHeld) {
+        (self.report)(vouched, held);
     }
 }
 
@@ -72,6 +88,18 @@ pub enum IngestOutcome {
     /// the copy is offered again after the next unlock, until they are
     /// resolved.
     ConflictsHeld,
+}
+
+/// A merge that ran: what it did, and whether the vault file holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ingested {
+    pub outcome: IngestOutcome,
+    /// `None`: the mirror owes the vault file nothing, so the file holds all
+    /// the copy brought. Otherwise the point the mirror had reached: the copy
+    /// counts as merged only once a file is vouched for that holds the mirror
+    /// up to there. Owed also where the merge changed nothing but an earlier
+    /// change isn't saved: that change may be why.
+    pub owed: Option<MirrorPoint>,
 }
 
 /// A peer copy's KDF settings set against what this device will derive.
@@ -176,7 +204,7 @@ pub trait VaultEngine: Send + Sync {
         owner: DeviceId,
         copy: &Path,
         key: &VaultKey,
-    ) -> Result<IngestOutcome, IngestError>;
+    ) -> Result<Ingested, IngestError>;
 
     /// Adopts the KDF settings of the peer copy at `copy`, written by device
     /// `owner`, which the user has approved (or the core marked to adopt
@@ -206,5 +234,5 @@ pub trait VaultEngine: Send + Sync {
         key: &VaultKey,
         vault_file: &Path,
         save_temp_dir: Option<&Path>,
-    ) -> Result<IngestOutcome, IngestError>;
+    ) -> Result<Ingested, IngestError>;
 }

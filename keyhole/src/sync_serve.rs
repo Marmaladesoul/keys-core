@@ -239,6 +239,8 @@ pub struct Serve {
     pub doc: DocSource,
     pub account: AccountSetup,
     pub lock_file: Option<PathBuf>,
+    /// While it exists nothing is saved, and a lock deletes the mirror.
+    pub unsaved_while: Option<PathBuf>,
     pub stop_file: PathBuf,
     /// Where the transport's own diagnostic log goes, if anywhere.
     pub diagnostic_log: Option<PathBuf>,
@@ -571,6 +573,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut first_copy = FirstCopy::default();
     while !serve.stop_file.exists() {
         let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
+        let unsaved = serve.unsaved_while.as_ref().is_some_and(|f| f.exists());
         match (&session, locked) {
             (None, false) if !serve.vault.exists() => {
                 first_copy.take(serve, service).await?;
@@ -589,15 +592,12 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
                 println!("serve: unlocked");
             }
             (Some(_), true) => {
-                service.detach_engine(VAULT_ID.to_owned())?;
-                if let Some(closing) = session.take() {
-                    closing.finish().await?;
-                }
-                println!("serve: locked");
+                lock(serve, service, session.take(), unsaved).await?;
             }
             _ => {}
         }
         if let Some(open) = &session
+            && !unsaved
             && open.owes_write()?
         {
             open.save().await?;
@@ -661,6 +661,28 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         service.detach_engine(VAULT_ID.to_owned())?;
         open.finish().await?;
     }
+    Ok(())
+}
+
+/// Locks the vault, saving what it owes; or, `unsaved`, deletes the mirror
+/// with it.
+async fn lock(
+    serve: &Serve,
+    service: &SyncService,
+    session: Option<Session>,
+    unsaved: bool,
+) -> Result<()> {
+    service.detach_engine(VAULT_ID.to_owned())?;
+    if let Some(closing) = session {
+        if unsaved {
+            drop(closing);
+            let mirror = crate::mirror_dir_for(&serve.vault);
+            fs::remove_dir_all(&mirror).with_context(|| format!("delete {}", mirror.display()))?;
+        } else {
+            closing.finish().await?;
+        }
+    }
+    println!("serve: locked");
     Ok(())
 }
 

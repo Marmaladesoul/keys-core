@@ -1026,7 +1026,7 @@ impl Engine {
         persisted_seq_value: i64,
     ) -> Result<(), EngineError> {
         self.rerecord_kdbx_correspondence(&file, persisted_seq_value)?;
-        self.vouch(&file);
+        self.vouch(&file, crate::save::MirrorHeld::UpTo(persisted_seq_value));
         Ok(())
     }
 
@@ -1069,14 +1069,15 @@ impl Engine {
         write_kdbx_correspondence(&tx, &file)?;
         tx.commit()?;
         self.merged_file = None;
-        self.vouch(&file);
+        self.vouch(&file, crate::save::MirrorHeld::Replaced);
         Ok(())
     }
 
     /// Where the engine reports each file its mirror comes to correspond
     /// with: every save, every ingest of the vault's file and every
     /// reconcile that settles against it, each with the BLAKE3 hash of the
-    /// exact bytes written or read ([`crate::VouchedFile`]). It is called
+    /// exact bytes written or read ([`crate::VouchedFile`]) and how much of
+    /// the mirror the file holds ([`crate::MirrorHeld`]). It is called
     /// after the correspondence is recorded, on the recording thread, so
     /// it must be cheap and must not call back into the engine. `None`
     /// removes it.
@@ -1113,13 +1114,15 @@ impl Engine {
         if recorded != file.content_hash {
             return Ok(false);
         }
-        self.vouch(&file);
+        // Only what was already saved: the mirror may have changed since.
+        let saved = self.persistence_state()?.persisted_seq;
+        self.vouch(&file, crate::save::MirrorHeld::UpTo(saved));
         Ok(true)
     }
 
-    fn vouch(&self, file: &crate::save::VouchedFile) {
+    fn vouch(&self, file: &crate::save::VouchedFile, held: crate::save::MirrorHeld) {
         if let Some(tap) = &self.persistence_tap {
-            tap.report(file);
+            tap.report(file, held);
         }
     }
 

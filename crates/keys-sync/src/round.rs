@@ -68,7 +68,9 @@ use tokio::time::Instant;
 use crate::activity::ActivityKind;
 use crate::budget::DeriveBudget;
 use crate::config::{Clock, OTHERS_REST_FACTOR, OTHERS_UNSERVED_WAIT_MAX, Tunables};
-use crate::engine::{IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, VaultEngine};
+use crate::engine::{
+    IngestError, IngestOutcome, Ingested, KdfBounds, KdfCostId, MirrorPoint, PeerKdf, VaultEngine,
+};
 use crate::foreign::{Called, Gate, Trait};
 use crate::host::{FileError, KeyError, SyncHost};
 use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
@@ -161,12 +163,6 @@ pub(crate) struct RoundMemo {
     /// read for it again until it is vouched again or a hint says the file
     /// may have changed.
     pub(crate) publish_mismatch: Option<ContentHash>,
-    /// The copy each device's last accepted head names, for each head
-    /// merged since this device started: what it has merged from that
-    /// device. Kept in memory only: a head accepted before a restart may
-    /// have been merged into a file the engine never saved, so it isn't
-    /// claimed again until that device's next head is merged.
-    pub(crate) merged_copies: BTreeMap<DeviceId, ContentHash>,
     /// Peers' copies the latest round that listed the document found due
     /// while no engine was attached, for a first copy
     /// ([`crate::first_copy`]). Each round that lists the document replaces
@@ -327,8 +323,6 @@ impl RoundMemo {
         self.unserved
             .retain(|device, _| readers.names(&device.into()));
         self.parked
-            .retain(|device, _| readers.names(&device.into()));
-        self.merged_copies
             .retain(|device, _| readers.names(&device.into()));
         self.budgets.retain(|source, _| match source {
             Source::Device(device) => readers.is_own(&device.into()),
@@ -520,6 +514,9 @@ pub(crate) struct RoundInput<T: Transport> {
     pub(crate) readers: Option<VaultReaders>,
     pub(crate) engine: Option<Arc<dyn VaultEngine>>,
     pub(crate) record: VaultRecord,
+    /// The devices whose last accepted copy is merged again, if they still
+    /// offer it.
+    pub(crate) merge_again: BTreeSet<DeviceId>,
     /// The account's latest fleet read signs this document as a vault's at
     /// its current epoch: it may be published to, as a document this device
     /// created may.
@@ -529,6 +526,8 @@ pub(crate) struct RoundInput<T: Transport> {
     pub(crate) memo: RoundMemo,
     /// A merge changed the vault and the engine hasn't saved since.
     pub(crate) hold_publish: bool,
+    /// Which attach `engine` came with.
+    pub(crate) attachment: Option<u64>,
     /// The file the engine last reported, kept by its persistence tap the
     /// moment it reports: read just before a merge, it says which file
     /// predates that merge.
@@ -564,14 +563,27 @@ pub(crate) enum RoundKind {
     DecisionsOnly,
 }
 
+/// A merge that ran, for what it shows once the vault file holds it: that
+/// the document holds the vault, and, where it settled its copy, that the
+/// copy needn't be read again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Merge {
+    pub(crate) device: DeviceId,
+    /// The head's sequence and the copy it names, unless the copy left a
+    /// conflict: it is read again after an unlock.
+    pub(crate) settled: Option<(u64, ContentHash)>,
+    /// As [`Ingested::owed`].
+    pub(crate) owed: Option<MirrorPoint>,
+}
+
 /// What a round found and did.
 #[derive(Debug)]
 pub(crate) struct RoundReport {
     pub(crate) memo: RoundMemo,
-    /// Heads whose copies merged, per device: the new last accepted.
-    pub(crate) accepted: BTreeMap<DeviceId, u64>,
-    /// A peer's copy merged: the document has proved itself.
-    pub(crate) proved: bool,
+    /// The merges that ran, in order.
+    pub(crate) merges: Vec<Merge>,
+    /// The attach whose engine ran them.
+    pub(crate) attachment: Option<u64>,
     pub(crate) merged_at_ms: Option<u64>,
     pub(crate) raised: Vec<(ProblemKey, SyncProblem)>,
     pub(crate) cleared: Vec<ProblemKey>,
@@ -612,8 +624,8 @@ impl RoundReport {
     fn new(memo: RoundMemo) -> Self {
         Self {
             memo,
-            accepted: BTreeMap::new(),
-            proved: false,
+            merges: Vec::new(),
+            attachment: None,
             merged_at_ms: None,
             raised: Vec::new(),
             cleared: Vec::new(),
@@ -634,31 +646,49 @@ impl RoundReport {
     }
 
     /// A copy of `device`'s at `sequence` merged (or parked its conflicts):
-    /// the vault is proved, the device's problems and any decline of its
-    /// KDF settings are moot, and the copy is accepted or parked.
+    /// the device's problems and any decline of its KDF settings are moot,
+    /// and the merge is kept for what it shows ([`Merge`]).
     fn merged(
         &mut self,
         device: DeviceId,
         sequence: u64,
         copy: ContentHash,
-        outcome: IngestOutcome,
+        Ingested { outcome, owed }: Ingested,
         now_ms: u64,
     ) {
         self.undeclined.insert(device);
         self.declined.remove(&Source::Device(device));
-        self.proved = true;
         self.merged_at_ms = Some(now_ms);
         self.clear(ProblemKey::Owner(device));
         self.memo.settled.remove(&device);
-        if matches!(
+        let parked = matches!(
             outcome,
             IngestOutcome::ParkedConflicts | IngestOutcome::ConflictsHeld
-        ) {
+        );
+        if parked {
             self.memo.parked.insert(device, sequence);
-        } else {
-            self.accepted.insert(device, sequence);
-            self.memo.merged_copies.insert(device, copy);
         }
+        self.merges.push(Merge {
+            device,
+            settled: (!parked).then_some((sequence, copy)),
+            owed,
+        });
+    }
+
+    /// The last head of `device`'s whose copy this round merged and settled.
+    fn last_merged(&self, device: DeviceId) -> Option<u64> {
+        self.merges
+            .iter()
+            .filter(|merge| merge.device == device)
+            .filter_map(|merge| merge.settled)
+            .map(|(sequence, _)| sequence)
+            .max()
+    }
+
+    /// Whether a merge this round made, already in the vault file, shows
+    /// the document holds the vault.
+    fn proved(&self) -> bool {
+        self.merges.iter().any(|merge| merge.owed.is_none())
     }
 
     /// `copy` is there for a first copy. A device two accounts list is due
@@ -770,6 +800,7 @@ fn listed_authors(readers: Option<&VaultReaders>, own_author: AuthorId) -> Vec<A
 /// Runs one round.
 pub(crate) async fn run<T: Transport>(mut input: RoundInput<T>) -> RoundReport {
     let mut report = RoundReport::new(input.memo.clone());
+    report.attachment = input.attachment;
     match &input.readers {
         Some(readers) => report
             .memo
@@ -1110,7 +1141,7 @@ async fn adopt<T: Transport>(
                 Some(&owner.0),
                 Some(&pending.change.hash),
             );
-            Ok(outcome)
+            Ok(outcome.outcome)
         }
         Called::Done(Err(IngestError::VaultIdentityMismatch)) => {
             refused(report, RefusalKind::VaultIdentityMismatch)
@@ -1271,17 +1302,14 @@ async fn pull<T: Transport>(
         let source = from.source(device);
         let copy_hash = ContentHash(head.head.content_hash);
         // What this round accepted already (an adoption) counts too.
-        let last = input
-            .record
-            .accepted
-            .get(&device)
-            .copied()
-            .max(report.accepted.get(&device).copied());
+        let merged = report.last_merged(device);
+        let last = input.record.accepted.get(&device).copied().max(merged);
+        let again = merged.is_none() && input.merge_again.contains(&device);
         if from.account.is_none() && last.is_none_or(|last| head.sequence >= last) {
             // The device's current copy; an older head put back isn't.
             peer_copies.insert(copy_hash);
         }
-        if last.is_some_and(|last| head.sequence <= last)
+        if last.is_some_and(|last| head.sequence < last || (head.sequence == last && !again))
             || report.memo.parked.get(&device) == Some(&head.sequence)
         {
             // Merged already (or an older head put back).
@@ -1507,7 +1535,10 @@ async fn merge<T: Transport>(
                 drop(key);
                 *finished.lock().unwrap_or_else(PoisonError::into_inner) = Some(matches!(
                     outcome,
-                    Ok(IngestOutcome::Merged | IngestOutcome::ParkedConflicts)
+                    Ok(Ingested {
+                        outcome: IngestOutcome::Merged | IngestOutcome::ParkedConflicts,
+                        ..
+                    })
                 ));
                 outcome
             },
@@ -1527,7 +1558,10 @@ async fn merge<T: Transport>(
     let changes = timed_out
         || matches!(
             outcome,
-            Called::Done(Ok(IngestOutcome::Merged | IngestOutcome::ParkedConflicts))
+            Called::Done(Ok(Ingested {
+                outcome: IngestOutcome::Merged | IngestOutcome::ParkedConflicts,
+                ..
+            }))
         );
     if changes {
         // A merge that timed out may yet change the vault; whether it did
@@ -1554,7 +1588,7 @@ struct Offered<'a> {
 /// Applies a merge's outcome to the report. A copy left waiting for the
 /// user's answer on its KDF settings takes `kept`.
 fn ingested(
-    outcome: Called<Result<IngestOutcome, IngestError>>,
+    outcome: Called<Result<Ingested, IngestError>>,
     offered: &Offered<'_>,
     kept: &mut Option<KeptCopy>,
     now_ms: u64,
@@ -1567,10 +1601,10 @@ fn ingested(
         ..
     } = offered;
     match outcome {
-        Called::Done(Ok(outcome)) => {
+        Called::Done(Ok(ingested)) => {
             let copy_hash = ContentHash(head.head.content_hash);
-            report.merged(device, head.sequence, copy_hash, outcome, now_ms);
-            let kind = match outcome {
+            report.merged(device, head.sequence, copy_hash, ingested, now_ms);
+            let kind = match ingested.outcome {
                 IngestOutcome::Merged => ActivityKind::Merged,
                 IngestOutcome::NoChange => ActivityKind::MergedNoChange,
                 IngestOutcome::ParkedConflicts | IngestOutcome::ConflictsHeld => {
@@ -1737,7 +1771,7 @@ async fn publish<T: Transport>(
         report.publish = held;
         return;
     }
-    if let Some(wait) = publish_wait(input.record.proof, input.standing, report.proved) {
+    if let Some(wait) = publish_wait(input.record.proof, input.standing, report.proved()) {
         report.publish = wait;
         return;
     }

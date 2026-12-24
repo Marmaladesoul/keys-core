@@ -134,21 +134,36 @@ impl VouchedFile {
     }
 }
 
+/// How much of the mirror a [`VouchedFile`] holds, as reported with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorHeld {
+    /// Every change up to this [`PersistenceState::mutation_seq`]. One made
+    /// while a save ran is past it.
+    UpTo(i64),
+    /// The file was ingested, replacing the mirror: no change made to the
+    /// mirror before then is in it.
+    Replaced,
+}
+
+/// What a [`PersistenceTap`] calls with each file and how much of the mirror
+/// it holds.
+pub type PersistenceReport = dyn Fn(&VouchedFile, MirrorHeld) + Send + Sync;
+
 /// Where an engine reports each [`VouchedFile`]. Called synchronously on
 /// the thread that recorded the correspondence, after its transaction
 /// commits, so it must be cheap and must not call back into the engine.
 #[derive(Clone)]
-pub struct PersistenceTap(Arc<dyn Fn(&VouchedFile) + Send + Sync>);
+pub struct PersistenceTap(Arc<PersistenceReport>);
 
 impl PersistenceTap {
     /// A tap that reports through `report`.
     #[must_use]
-    pub fn new(report: Arc<dyn Fn(&VouchedFile) + Send + Sync>) -> Self {
+    pub fn new(report: Arc<PersistenceReport>) -> Self {
         Self(report)
     }
 
-    pub(crate) fn report(&self, file: &VouchedFile) {
-        (self.0)(file);
+    pub(crate) fn report(&self, file: &VouchedFile, held: MirrorHeld) {
+        (self.0)(file, held);
     }
 }
 

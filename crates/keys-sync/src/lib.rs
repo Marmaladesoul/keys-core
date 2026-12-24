@@ -103,7 +103,8 @@ pub mod transport;
 pub use activity::{ActivityKind, SyncActivity};
 pub use config::{Clock, SyncConfig, SystemClock, Tunables};
 pub use engine::{
-    IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, PersistenceTap, VaultEngine, Vouched,
+    IngestError, IngestOutcome, Ingested, KdfBounds, KdfCostId, MirrorHeld, MirrorPoint, PeerKdf,
+    PersistenceTap, VaultEngine, Vouched,
 };
 pub use first_copy::{CopiesSkipped, CopyOpener, CopyOpens, FirstCopy, FirstCopyRefused};
 pub use fleet::{

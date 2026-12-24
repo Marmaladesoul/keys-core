@@ -43,7 +43,9 @@ use crate::activity::{ActivityKind, SyncActivity};
 use crate::board::Board;
 use crate::budget::backoff;
 use crate::config::SyncConfig;
-use crate::engine::{IngestOutcome, KdfCostId, PersistenceTap, VaultEngine, Vouched};
+use crate::engine::{
+    IngestOutcome, KdfCostId, MirrorHeld, MirrorPoint, PersistenceTap, VaultEngine, Vouched,
+};
 use crate::first_copy::{self, CopyOpener, FirstCopy, FirstCopyRefused};
 use crate::fleet::{
     self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, DocAnswers, Fetching,
@@ -58,7 +60,7 @@ use crate::keyfile::KeyfileKeys;
 use crate::redact;
 use crate::rekey::RekeyVault;
 use crate::round::{
-    self, AdoptionSave, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, ProblemKey,
+    self, AdoptionSave, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, Merge, ProblemKey,
     RoundInput, RoundMemo, RoundReport, Source, account_id,
 };
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
@@ -239,6 +241,9 @@ pub(crate) enum Input<T> {
         left_out: Box<TakenPart>,
         reply: Reply<TakenPart>,
     },
+    /// A holding that carries no earlier claim was written for each vault,
+    /// planned when its merges had been forgotten that many times.
+    ClaimsDropped(Vec<(VaultId, u64)>),
     /// The keyfile's key sealed to this device for a re-key or a vault
     /// switched on for it.
     SealedKeyfile {
@@ -440,7 +445,10 @@ pub(crate) enum Input<T> {
     },
     Vouched {
         vault: VaultId,
+        /// The attach whose engine reported it.
+        attachment: u64,
         vouched: Vouched,
+        held: MirrorHeld,
     },
     Merging {
         vault: VaultId,
@@ -578,8 +586,47 @@ struct Slot {
     /// A merge changed the vault (or may have) and the engine hasn't
     /// vouched for another file since.
     hold: Option<Hold>,
+    /// The merges the vault file doesn't hold yet, in the order they ran. In
+    /// memory only: one lost with the engine's mirror before its save must
+    /// be made again, so nothing it shows is recorded until then.
+    waiting: Vec<Waiting>,
+    engine: Option<AttachedMirror>,
+    /// The copy each device's last accepted head names, for each head whose
+    /// merge the vault file has come to hold since this device started. Kept
+    /// in memory only, so a restart claims nothing until that device's next
+    /// head is merged.
+    merged_copies: BTreeMap<DeviceId, (u64, ContentHash)>,
+    /// The latest round begun when the engine's mirror was last replaced by
+    /// a file: what it and those before it merged may have gone with it.
+    void_through: Option<u64>,
+    /// How often [`Actor::forget_merged`] has run.
+    forgets: u64,
+    /// This device has written a holding since that claims nothing from
+    /// before it.
+    claims_dropped: bool,
     /// The user's decisions on pending KDF changes, for the next round.
     decisions: Vec<KdfDecision>,
+}
+
+/// The attached engine's mirror, as the files vouched for since show it.
+#[derive(Debug, Clone, Copy)]
+struct AttachedMirror {
+    /// The attach the waiting merges ran under.
+    attachment: u64,
+    /// How far the vault file holds the mirror.
+    saved: Option<MirrorPoint>,
+    /// Whether the engine has reported a file since it was attached.
+    reported: bool,
+}
+
+/// A merge waiting for a file that holds it.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    /// The document the copy came from.
+    doc: DocId,
+    /// A file that holds the mirror up to here holds the merge.
+    at: MirrorPoint,
+    merge: Merge,
 }
 
 /// Why nothing is published for now.
@@ -615,6 +662,29 @@ struct Resets {
 }
 
 impl Slot {
+    /// What was merged or due on the document before isn't on the one the
+    /// vault moved to.
+    fn forget_document(&mut self) {
+        self.waiting.clear();
+        self.merged_copies.clear();
+        self.memo.due.clear();
+    }
+
+    /// Runs the vault, just paired, on `doc`; `moved` from another document
+    /// or none.
+    fn run_paired(&mut self, doc: DocId, generation: u64, moved: bool) {
+        self.generation = generation;
+        self.busy = false;
+        self.merging = false;
+        self.memo = RoundMemo::default();
+        if moved {
+            self.forget_document();
+        }
+        self.peers.clear();
+        self.phase = SlotPhase::Running(doc);
+        self.dirty = true;
+    }
+
     /// Applies what a merge that timed out did, once its thread has
     /// returned.
     fn settle_late(&mut self) {
@@ -657,6 +727,12 @@ impl Slot {
             resets: Resets::default(),
             resets_at_start: Resets::default(),
             hold: None,
+            waiting: Vec::new(),
+            engine: None,
+            merged_copies: BTreeMap::new(),
+            void_through: None,
+            forgets: 0,
+            claims_dropped: false,
             decisions: Vec::new(),
         }
     }
@@ -1655,6 +1731,7 @@ impl<B: TransportBinder> Actor<B> {
                 left_out,
                 reply,
             } => self.take_part_tickets(&request, &held, *left_out, reply),
+            Input::ClaimsDropped(vaults) => self.claims_dropped(vaults),
             Input::SealedKeyfile { request, reply } => self.sealed_keyfile(*request, reply),
             Input::SealedKeyfileFrom {
                 request,
@@ -1850,7 +1927,13 @@ impl<B: TransportBinder> Actor<B> {
             } => {
                 let _ = reply.send(self.ask_about_kdf_again(&vault, owner));
             }
-            Input::Vouched { vault, vouched } => {
+            Input::Vouched {
+                vault,
+                attachment,
+                vouched,
+                held,
+            } => {
+                self.mirror_held(&vault, attachment, vouched.hash, held);
                 if self.state.tombstones.iter().any(|t| t.vault == vault) {
                     return;
                 }
@@ -2152,10 +2235,7 @@ impl<B: TransportBinder> Actor<B> {
             {
                 record.set_doc(Some(doc));
                 self.state_dirty = true;
-                // What was merged or due on the old document isn't on this one.
-                let memo = &mut self.slot(&w.vault).memo;
-                memo.merged_copies.clear();
-                memo.due.clear();
+                self.slot(&w.vault).forget_document();
             }
             // Standing follows the vault's id in the account.
             let renamed = fleet_vault_before.get(&w.vault).copied().flatten() != w.fleet_vault;
@@ -2257,6 +2337,15 @@ impl<B: TransportBinder> Actor<B> {
         );
         self.subscribe(vault);
         let slot = self.slot(vault);
+        // This engine's mirror may lack what an earlier one never saved, so
+        // those copies are merged again: into one that has them, they change
+        // nothing.
+        slot.waiting.clear();
+        slot.engine = Some(AttachedMirror {
+            attachment,
+            saved: None,
+            reported: false,
+        });
         slot.memo.unlocked();
         slot.resets.unlocks += 1;
         slot.dirty = true;
@@ -2272,7 +2361,8 @@ impl<B: TransportBinder> Actor<B> {
         let me = self.me.clone();
         let tapped = vault.clone();
         let latest = Arc::clone(&attached.latest_vouch);
-        let tap = PersistenceTap::new(Arc::new(move |vouched: Vouched| {
+        let attachment = attached.attachment;
+        let tap = PersistenceTap::new(Arc::new(move |vouched: Vouched, held| {
             // Set before the report is queued, so a merge starting after
             // this point knows the file isn't its own save.
             *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(vouched.hash);
@@ -2280,12 +2370,13 @@ impl<B: TransportBinder> Actor<B> {
                 &me,
                 Input::Vouched {
                     vault: tapped.clone(),
+                    attachment,
                     vouched,
+                    held,
                 },
             );
         }));
         let subscriber = Arc::clone(&attached.engine);
-        let attachment = attached.attachment;
         let gate = self.gate.clone();
         let timeout = self.config.tunables.foreign_call_timeout;
         let subscribing = vault.clone();
@@ -4311,6 +4402,7 @@ impl<B: TransportBinder> Actor<B> {
             let _ = reply.send(Err(refusal.unwrap_or(VerbError::TooManyVaults)));
             return;
         };
+        let moved = record.doc != Some(doc);
         record.set_doc(Some(doc));
         match arrival {
             Arrival::Created => record.proof = Proof::Proved,
@@ -4344,14 +4436,7 @@ impl<B: TransportBinder> Actor<B> {
             });
         }
         let generation = self.next_generation();
-        let slot = self.slot(vault);
-        slot.generation = generation;
-        slot.busy = false;
-        slot.merging = false;
-        slot.memo = RoundMemo::default();
-        slot.peers.clear();
-        slot.phase = SlotPhase::Running(doc);
-        slot.dirty = true;
+        self.slot(vault).run_paired(doc, generation, moved);
         let kind = if created {
             ActivityKind::Created
         } else {
@@ -4557,11 +4642,28 @@ impl<B: TransportBinder> Actor<B> {
         let Some((transport, device)) = self.enrolled() else {
             return;
         };
-        let record = self.state.vaults.get(vault).cloned().unwrap_or_default();
+        self.settle_replaced(vault, doc);
+        let mut record = self.state.vaults.get(vault).cloned().unwrap_or_default();
+        let slot = self.slot(vault);
+        // Whose last accepted copy may have gone when the file was replaced.
+        let mut merge_again = BTreeSet::new();
+        if record.file_replaced {
+            merge_again.extend(record.accepted.keys().copied());
+            merge_again.retain(|device| !slot.merged_copies.contains_key(device));
+        }
+        // A copy merged and waiting for its save isn't read again meanwhile.
+        for waiting in slot.waiting.iter().filter(|waiting| waiting.doc == doc) {
+            if let Some((sequence, _)) = waiting.merge.settled {
+                merge_again.remove(&waiting.merge.device);
+                let last = record.accepted.entry(waiting.merge.device).or_insert(0);
+                *last = (*last).max(sequence);
+            }
+        }
         let standing = self.has_standing(vault, doc);
         let index = self.index_says(vault, doc);
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
+        let attachment = attached.map(|a| a.attachment);
         let latest_vouch = attached.map_or_else(Arc::default, |a| Arc::clone(&a.latest_vouch));
         let me = self.me.clone();
         let generation = self.next_generation();
@@ -4570,6 +4672,17 @@ impl<B: TransportBinder> Actor<B> {
         slot.busy = true;
         slot.dirty = false;
         slot.resets_at_start = slot.resets;
+        if let Some(attachment) = attachment
+            && slot.engine.is_none()
+        {
+            // The vault was removed and paired again under one engine, whose
+            // first report was heard before.
+            slot.engine = Some(AttachedMirror {
+                attachment,
+                saved: None,
+                reported: true,
+            });
+        }
         let hold_publish = slot.hold.is_some();
         let decisions = std::mem::take(&mut slot.decisions);
         for (node, peer) in &mut slot.peers {
@@ -4590,10 +4703,12 @@ impl<B: TransportBinder> Actor<B> {
             readers: self.readers(vault),
             engine,
             record,
+            merge_again,
             standing,
             index,
             memo,
             hold_publish,
+            attachment,
             latest_vouch,
             host: self.host.clone(),
             tunables: self.config.tunables.clone(),
@@ -4633,6 +4748,14 @@ impl<B: TransportBinder> Actor<B> {
         let Some(slot) = self.slots.get_mut(vault) else {
             return;
         };
+        if let Op::Round(_, report) = &mut op
+            && slot
+                .void_through
+                .is_some_and(|through| generation <= through)
+        {
+            report.merges.clear();
+            slot.dirty = true;
+        }
         if slot.generation != generation {
             // What a stale round did to the document is still done.
             if let Op::Round(doc, report) = op {
@@ -4755,24 +4878,201 @@ impl<B: TransportBinder> Actor<B> {
         Some(VaultReaders::new(own, others))
     }
 
+    /// The engine of `attachment` vouched for a file that holds `held` of its
+    /// mirror: records the waiting merges it holds. Called before `file` is
+    /// recorded as the vault's.
+    fn mirror_held(
+        &mut self,
+        vault: &VaultId,
+        attachment: u64,
+        file: ContentHash,
+        held: MirrorHeld,
+    ) {
+        let replaced = matches!(held, MirrorHeld::Replaced);
+        // The file recorded holds what was merged, and so does one reported
+        // since by an engine whose mirror holds it.
+        let another_file = self.state.vaults.get(vault).is_some_and(|record| {
+            (record.vouched).map_or(!record.accepted.is_empty(), |last| last.hash != file)
+        });
+        let Some(slot) = self.slots.get_mut(vault) else {
+            return;
+        };
+        let Some(mirror) = slot.engine.as_mut() else {
+            return;
+        };
+        let current = mirror.attachment == attachment;
+        // Of an attach's first file, and of one an earlier attach reports,
+        // all that is known is what it says.
+        let unproved = !current || !std::mem::replace(&mut mirror.reported, true);
+        match held {
+            // An earlier engine's save says nothing of what this one merged.
+            MirrorHeld::UpTo(point) if current => mirror.saved = mirror.saved.max(Some(point)),
+            MirrorHeld::UpTo(_) => {}
+            MirrorHeld::Replaced => {
+                mirror.saved = None;
+                slot.waiting.clear();
+                slot.void_through = Some(slot.generation);
+                // The conflicts it held for the user went too.
+                slot.memo.unlocked();
+                slot.resets.unlocks += 1;
+                slot.dirty = true;
+            }
+        }
+        if another_file && (unproved || replaced) {
+            self.forget_merged(vault);
+        }
+        self.record_saved_merges(vault);
+    }
+
+    /// The vault's file may no longer hold what was merged into it: claims
+    /// none of it, and has each device's present copy merged again. Into a
+    /// mirror that has it, that changes nothing.
+    fn forget_merged(&mut self, vault: &VaultId) {
+        if let Some(record) = self.state.vaults.get_mut(vault)
+            && record.doc.is_some()
+        {
+            record.file_replaced = true;
+            self.state_changed();
+        }
+        let slot = self.slot(vault);
+        slot.merged_copies.clear();
+        slot.forgets += 1;
+        slot.claims_dropped = false;
+        slot.dirty = true;
+    }
+
+    /// The account no longer reads any claim of this device's from before
+    /// each vault's merges were forgotten, unless they were again since.
+    fn claims_dropped(&mut self, vaults: Vec<(VaultId, u64)>) {
+        for (vault, forgets) in vaults {
+            if let Some(slot) = self.slots.get_mut(&vault)
+                && slot.forgets == forgets
+            {
+                slot.claims_dropped = true;
+                slot.dirty = true;
+            }
+        }
+    }
+
+    /// Forgets that the vault's file was replaced, once every copy merged
+    /// into the one before is in it again and the account reads no claim
+    /// from before.
+    fn settle_replaced(&mut self, vault: &VaultId, doc: DocId) {
+        let readers = self.readers(vault);
+        let claimed = self.may_still_claim(doc);
+        let Some(slot) = self.slots.get(vault) else {
+            return;
+        };
+        let Some(record) = self.state.vaults.get_mut(vault) else {
+            return;
+        };
+        let merged_again = record.accepted.keys().all(|device| {
+            slot.merged_copies.contains_key(device)
+                || (readers.as_ref()).is_some_and(|readers| !readers.names(&device.into()))
+        });
+        if record.file_replaced && merged_again && (slot.claims_dropped || !claimed) {
+            record.file_replaced = false;
+            self.state_changed();
+        }
+    }
+
+    /// Whether the account may read a claim of this device's to hold copies
+    /// from `doc`: it may until a read shows none.
+    fn may_still_claim(&self, doc: DocId) -> bool {
+        let read = self.account.as_ref().and_then(|a| a.read.as_ref());
+        let (Some((read, _)), Some((_, device))) = (read, self.enrolled()) else {
+            return true;
+        };
+        let me = device.device_id();
+        let vaults = read.view.vaults.iter().filter(|v| v.doc_id == doc.0);
+        vaults
+            .flat_map(|vault| &vault.holdings)
+            .any(|(holder, holding)| *holder == me && !holding.peer_heads.is_empty())
+    }
+
+    /// How often `vault`'s merges have been forgotten since this device
+    /// started.
+    fn forgets(&self, vault: &VaultId) -> u64 {
+        self.slots.get(vault).map_or(0, |slot| slot.forgets)
+    }
+
+    /// Records each waiting merge the vault file has come to hold.
+    fn record_saved_merges(&mut self, vault: &VaultId) {
+        let slot = self.slot(vault);
+        let Some(saved) = slot.engine.and_then(|mirror| mirror.saved) else {
+            return;
+        };
+        let (held, waiting) = std::mem::take(&mut slot.waiting)
+            .into_iter()
+            .partition(|waiting: &Waiting| waiting.at <= saved);
+        slot.waiting = waiting;
+        let held: Vec<Waiting> = held;
+        for Waiting { doc, merge, .. } in held {
+            self.record_merge(vault, doc, merge);
+        }
+    }
+
+    /// Records what `merge`, of a copy from `doc`, shows now that the vault
+    /// file holds it: the document holds the vault, and the copy, if it was
+    /// settled, is this device's too.
+    fn record_merge(&mut self, vault: &VaultId, doc: DocId, merge: Merge) {
+        let readers = self.readers(vault);
+        let Some(record) = self
+            .state
+            .vaults
+            .get_mut(vault)
+            .filter(|record| record.doc == Some(doc))
+        else {
+            return;
+        };
+        let mut changed = record.proof != Proof::Proved;
+        record.proof = Proof::Proved;
+        if let Some((sequence, copy)) = merge.settled {
+            if make_room(&mut record.accepted, &merge.device, readers.as_ref()) {
+                let last = record.accepted.entry(merge.device).or_insert(0);
+                changed |= sequence > *last;
+                *last = (*last).max(sequence);
+            }
+            let slot = self.slot(vault);
+            if let Some(readers) = &readers {
+                slot.merged_copies
+                    .retain(|device, _| readers.names(&device.into()));
+            }
+            // One that waited can be recorded after a later one that didn't.
+            let held = slot.merged_copies.entry(merge.device);
+            let held = held.or_insert((sequence, copy));
+            if sequence > held.0 {
+                *held = (sequence, copy);
+            }
+        }
+        if changed {
+            self.state_changed();
+        }
+    }
+
     /// Records what a round did to the document and to this device's
     /// standing in it: copies merged, the proof, the head it wrote.
     fn keep_round_effects(&mut self, vault: &VaultId, doc: DocId, report: &RoundReport) {
+        // Those made in a mirror since replaced by another engine's are that
+        // engine's to make again: its file may not hold them.
+        let attached = self.slot(vault).engine.map(|mirror| mirror.attachment);
+        let merges = report
+            .merges
+            .iter()
+            .filter(|_| attached == report.attachment);
+        for &merge in merges {
+            match merge.owed {
+                Some(at) => self.slot(vault).waiting.push(Waiting { doc, at, merge }),
+                None => self.record_merge(vault, doc, merge),
+            }
+        }
+        // Its save may have been reported before the round was.
+        self.record_saved_merges(vault);
         let readers = self.readers(vault);
         if let Some(record) = self.state.vaults.get_mut(vault)
             && record.doc == Some(doc)
         {
             let mut changed = false;
-            for (device, sequence) in &report.accepted {
-                if !make_room(&mut record.accepted, device, readers.as_ref()) {
-                    continue;
-                }
-                let last = record.accepted.entry(*device).or_insert(0);
-                if *sequence > *last {
-                    *last = *sequence;
-                    changed = true;
-                }
-            }
             for device in &report.undeclined {
                 changed |= record.declined.remove(device).is_some();
             }
@@ -4787,10 +5087,6 @@ impl<B: TransportBinder> Actor<B> {
                         keep_declined(&mut record.declined_from, account, *cost, readers.as_ref())
                     }
                 };
-            }
-            if report.proved && record.proof != Proof::Proved {
-                record.proof = Proof::Proved;
-                changed = true;
             }
             if let Some(own) = report.own_head {
                 record.own_head = Some(own);
@@ -5019,15 +5315,14 @@ impl<B: TransportBinder> Actor<B> {
             // to tell whether a device's copy can go, and another account's
             // is no copy of this one's.
             merged_copies: slot.hold.is_none().then(|| {
-                slot.memo
-                    .merged_copies
+                slot.merged_copies
                     .iter()
                     .filter(|(device, _)| {
                         self.roster
                             .as_deref()
                             .is_some_and(|roster| roster.contains(&(**device).into()))
                     })
-                    .map(|(device, copy)| (*device, *copy))
+                    .map(|(device, (_, copy))| (*device, *copy))
                     .collect()
             }),
         }

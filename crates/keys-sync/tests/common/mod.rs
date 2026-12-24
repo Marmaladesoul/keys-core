@@ -15,7 +15,7 @@ pub mod rekey;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -33,11 +33,12 @@ use keys_pairing::{
 };
 use keys_sync::{
     AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryPick, EntryQuery,
-    EntryRef, EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError,
-    NodeId, NodeSecret, PersistenceTap, Picked, RoundEnd, SyncActivity, SyncConfig, SyncHost,
-    SyncIdentityStore, SyncObserver, SyncService, Transport, TransportBinder, TransportError,
-    TransportEvent, Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey,
-    VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
+    EntryRef, EventSink, FileError, IdentityError, IngestError, IngestOutcome, Ingested, KdfBounds,
+    KeyError, MirrorHeld, MirrorPoint, NodeId, NodeSecret, PersistenceTap, Picked, RoundEnd,
+    SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver, SyncService, Transport,
+    TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine, VaultFileSnapshot,
+    VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched,
+    Writers,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -1404,6 +1405,9 @@ pub struct FakeEngine {
     script: Mutex<Option<Script>>,
     /// Every copy it has vouched for, so a peer offering one back is behind.
     vouched: Mutex<BTreeSet<ContentHash>>,
+    /// The changes made to its mirror, and how many of them its file holds.
+    changes: AtomicI64,
+    saved: AtomicI64,
     pub hang_ingest: AtomicBool,
     /// Taking its tap waits while set.
     pub hang_subscribe: AtomicBool,
@@ -1431,6 +1435,8 @@ impl FakeEngine {
             tap: Mutex::new(None),
             script: Mutex::new(None),
             vouched: Mutex::default(),
+            changes: AtomicI64::new(0),
+            saved: AtomicI64::new(0),
             hang_ingest: AtomicBool::new(false),
             hang_subscribe: AtomicBool::new(false),
             subscribe_calls: AtomicUsize::new(0),
@@ -1447,20 +1453,58 @@ impl FakeEngine {
         lock(&self.tap).is_some()
     }
 
-    /// Writes the vault file and reports it.
+    /// Writes the vault file, all its mirror in it, and reports it.
     pub fn save(&self, bytes: &[u8]) {
+        self.save_as_of(bytes, self.changes());
+    }
+
+    /// Writes the vault file as [`Self::save`], from its mirror as it was at
+    /// `point`: a save another change landed during.
+    pub fn save_as_of(&self, bytes: &[u8], point: MirrorPoint) {
+        self.saved.fetch_max(point.0, Ordering::SeqCst);
         self.files.set(&self.vault, bytes);
         self.report(bytes);
     }
 
+    /// How far its mirror has come.
+    pub fn changes(&self) -> MirrorPoint {
+        MirrorPoint(self.changes.load(Ordering::SeqCst))
+    }
+
+    /// An edit of the user's, not saved.
+    pub fn edit(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// All its mirror is in its file, saved by another process sharing the
+    /// mirror: nothing is reported.
+    pub fn saved_unreported(&self) {
+        self.saved.store(self.changes().0, Ordering::SeqCst);
+    }
+
+    /// Replaces its mirror with what another app put in the vault file.
+    pub fn replace(&self, bytes: &[u8]) {
+        self.files.set(&self.vault, bytes);
+        self.report_as(bytes, MirrorHeld::Replaced);
+    }
+
+    /// Reports the file, with how much of its mirror was saved to it.
     fn report(&self, bytes: &[u8]) {
+        let saved = MirrorPoint(self.saved.load(Ordering::SeqCst));
+        self.report_as(bytes, MirrorHeld::UpTo(saved));
+    }
+
+    fn report_as(&self, bytes: &[u8], held: MirrorHeld) {
         lock(&self.vouched).insert(ContentHash::of(bytes));
         if let Some(tap) = lock(&self.tap).as_ref() {
-            tap.vouched(Vouched {
-                hash: ContentHash::of(bytes),
-                mtime_ms: 0,
-                size: bytes.len() as u64,
-            });
+            tap.vouched(
+                Vouched {
+                    hash: ContentHash::of(bytes),
+                    mtime_ms: 0,
+                    size: bytes.len() as u64,
+                },
+                held,
+            );
         }
     }
 
@@ -1473,6 +1517,17 @@ impl FakeEngine {
 
     pub fn ingest_count(&self) -> usize {
         lock(&self.ingested).len()
+    }
+}
+
+impl FakeEngine {
+    /// `outcome`, with whether the mirror owes its file a save.
+    fn ingested_as(&self, outcome: IngestOutcome) -> Ingested {
+        let at = self.changes();
+        Ingested {
+            outcome,
+            owed: (at.0 > self.saved.load(Ordering::SeqCst)).then_some(at),
+        }
     }
 }
 
@@ -1494,7 +1549,7 @@ impl VaultEngine for FakeEngine {
         owner: DeviceId,
         copy: &Path,
         _key: &VaultKey,
-    ) -> Result<IngestOutcome, IngestError> {
+    ) -> Result<Ingested, IngestError> {
         let bytes =
             std::fs::read(copy).map_err(|_| IngestError::Failed(keys_sync::FailureCode(1)))?;
         while self.hang_ingest.load(Ordering::SeqCst) {
@@ -1504,7 +1559,15 @@ impl VaultEngine for FakeEngine {
             return Err(IngestError::Closed);
         }
         let outcome = if let Some(script) = lock(&self.script).as_ref() {
-            script(&bytes)
+            let outcome = script(&bytes);
+            if matches!(
+                outcome,
+                Ok(IngestOutcome::Merged | IngestOutcome::ParkedConflicts)
+            ) {
+                // The script says what the merge did; a test saves it.
+                self.edit();
+            }
+            outcome
         } else if self.files.get(&self.vault).as_deref() == Some(bytes.as_slice())
             || lock(&self.vouched).contains(&ContentHash::of(&bytes))
         {
@@ -1517,7 +1580,7 @@ impl VaultEngine for FakeEngine {
         };
         // Counted once its effects are in place.
         lock(&self.ingested).push((owner, bytes));
-        outcome
+        outcome.map(|outcome| self.ingested_as(outcome))
     }
 
     /// Takes the copy as the vault file, as a real adoption's save would.
@@ -1530,7 +1593,7 @@ impl VaultEngine for FakeEngine {
         _key: &VaultKey,
         vault_file: &Path,
         save_temp_dir: Option<&Path>,
-    ) -> Result<IngestOutcome, IngestError> {
+    ) -> Result<Ingested, IngestError> {
         let bytes =
             std::fs::read(copy).map_err(|_| IngestError::Failed(keys_sync::FailureCode(1)))?;
         if self.closed.load(Ordering::SeqCst) {
@@ -1555,7 +1618,7 @@ impl VaultEngine for FakeEngine {
             vault_file.to_path_buf(),
             save_temp_dir.map(Path::to_path_buf),
         ));
-        Ok(IngestOutcome::Merged)
+        Ok(self.ingested_as(IngestOutcome::Merged))
     }
 }
 

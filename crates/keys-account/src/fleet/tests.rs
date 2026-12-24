@@ -5264,6 +5264,7 @@ mod index {
                     Heads {
                         own: Some(HEAD),
                         peers: vec![],
+                        claims_void: false,
                     },
                 )],
                 write_document,
@@ -5333,6 +5334,7 @@ mod index {
             Heads {
                 own: Some(HEAD),
                 peers: peers.clone(),
+                claims_void: false,
             },
             write_document,
         )
@@ -5565,6 +5567,7 @@ mod index {
                 Heads {
                     own: Some(HEAD),
                     peers: vec![(alice, HEAD)],
+                    claims_void: false,
                 },
             ),
         );
@@ -5573,6 +5576,7 @@ mod index {
         let own = || Heads {
             own: Some(HEAD),
             peers: vec![],
+            claims_void: false,
         };
         assert_eq!(take_part(&joined, own()), Vec::<FleetRecord>::new());
         // A newer head from alice: the holding has it, and still its own
@@ -5587,6 +5591,14 @@ mod index {
         assert_eq!(kinds(&records), [FleetKind::Holding]);
         let moved_on = written(&fleet, &joined, &fleet.bob, 4, &records);
         assert_eq!(bobs(&moved_on), Some((Some(HEAD), vec![(alice, NEWER)])));
+        // Its file replaced since: it claims only what it has merged again.
+        let replaced = Heads {
+            claims_void: true,
+            ..own()
+        };
+        let records = take_part(&moved_on, replaced);
+        let taken_back = written(&fleet, &moved_on, &fleet.bob, 5, &records);
+        assert_eq!(bobs(&taken_back), Some((Some(HEAD), vec![])));
         // Joined afresh, with no copy of its own: it claims nothing it had.
         let records = take_part(&moved_on, Heads::default());
         let afresh = written(&fleet, &moved_on, &fleet.bob, 5, &records);

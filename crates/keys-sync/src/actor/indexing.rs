@@ -428,9 +428,15 @@ impl<B: TransportBinder> Actor<B> {
                 })
                 .collect();
             let writes = self.seal_all(&taken.records)?;
+            let dropped: Vec<(VaultId, u64)> = indexed
+                .iter()
+                .filter(|taken| self.file_replaced(&taken.vault))
+                .map(|taken| (taken.vault.clone(), self.forgets(&taken.vault)))
+                .collect();
             Ok::<_, VerbError>((
                 transport,
                 writes,
+                dropped,
                 TakenPart {
                     indexed,
                     ..left_out
@@ -438,9 +444,13 @@ impl<B: TransportBinder> Actor<B> {
             ))
         })();
         match planned {
-            Ok((transport, writes, taken)) => {
+            Ok((transport, writes, dropped, taken)) => {
+                let me = self.me.clone();
                 tokio::spawn(async move {
                     let written = put_all(&transport, writes).await;
+                    if written.is_ok() && !dropped.is_empty() {
+                        Self::send(&me, Input::ClaimsDropped(dropped));
+                    }
                     let _ = reply.send(written.map(|()| taken));
                 });
             }
@@ -554,15 +564,28 @@ impl<B: TransportBinder> Actor<B> {
     /// (nothing claimed while a merge waits for the engine's save).
     fn heads(&self, vault: &VaultId) -> Heads {
         let status = self.vault_status(vault);
+        let replaced = self.file_replaced(vault);
+        let vouched = self.state.vaults.get(vault).and_then(|r| r.vouched);
+        let vouched = vouched.map(|file| file.hash);
+        // A copy published from the file before says nothing of this one.
+        let own = (status.own_copy).filter(|copy| !replaced || Some(*copy) == vouched);
         Heads {
-            own: status.own_copy.map(|copy| copy.0),
+            own: own.map(|copy| copy.0),
             peers: status
                 .merged_copies
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(device, copy)| (device.into(), copy.0))
                 .collect(),
+            claims_void: replaced,
         }
+    }
+
+    /// Whether `vault`'s file was replaced, and may lack what this device
+    /// said before that it had merged.
+    fn file_replaced(&self, vault: &VaultId) -> bool {
+        let record = self.state.vaults.get(vault);
+        record.is_some_and(|record| record.file_replaced)
     }
 
     /// Seals `records` in order at this device's next sequences.
