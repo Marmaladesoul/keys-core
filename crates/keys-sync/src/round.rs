@@ -30,8 +30,10 @@
 //! has taken as long as one fetch may, so what a turn can cost doesn't grow
 //! with what the account lists. An account whose turn took long then rests
 //! for several times as long, while the vault's rounds go on without it. The
-//! device that kept it waiting isn't asked again for longer still, so an
-//! account with one that never answers is read from its others meanwhile.
+//! device that kept it waiting isn't asked for the same head again for longer
+//! still, unless it connects again, so an account with one that never answers
+//! is read from its others meanwhile. A device that writes a new head each time
+//! is asked each time, and each time costs its own account a rest.
 //!
 //! # Publishing
 //!
@@ -175,6 +177,8 @@ pub(crate) struct RoundMemo {
 /// Another account's device whose head or copy nobody served.
 #[derive(Debug, Clone, Copy)]
 struct Unserved {
+    /// The node it writes from.
+    node: Option<NodeId>,
     /// The head entry it was read for. A new one is asked for at once.
     head_entry: ContentHash,
     /// When it was last asked for.
@@ -224,6 +228,7 @@ impl RoundMemo {
     fn not_served(
         &mut self,
         device: DeviceId,
+        node: Option<NodeId>,
         head_entry: ContentHash,
         asked_at: Instant,
         gave_up: Instant,
@@ -246,6 +251,7 @@ impl RoundMemo {
         self.unserved.insert(
             device,
             Unserved {
+                node,
                 head_entry,
                 asked_at,
                 long_asks,
@@ -260,6 +266,17 @@ impl RoundMemo {
         self.unserved.get(device).is_some_and(|unserved| {
             unserved.head_entry == head_entry && unserved.wait_ends.is_some_and(|at| now < at)
         })
+    }
+
+    /// `node` has connected again. What a device there didn't serve may have
+    /// been out of reach with it, so it is asked for at its account's next
+    /// turn. Should that take long too, the wait after it is longer still.
+    pub(crate) fn came_back(&mut self, node: NodeId) {
+        for unserved in self.unserved.values_mut() {
+            if unserved.node == Some(node) {
+                unserved.wait_ends = None;
+            }
+        }
     }
 
     /// When accounts' rests and devices' waits end.
@@ -1223,7 +1240,7 @@ async fn pull<T: Transport>(
                     let gave_up = Instant::now();
                     report
                         .memo
-                        .not_served(device, head_entry.hash, asked_at, gave_up, t);
+                        .not_served(device, writer, head_entry.hash, asked_at, gave_up, t);
                     return ReadOn::Yes;
                 }
                 continue;
@@ -1352,7 +1369,7 @@ async fn pull<T: Transport>(
                     let gave_up = Instant::now();
                     report
                         .memo
-                        .not_served(device, head_entry.hash, asked_at, gave_up, t);
+                        .not_served(device, writer, head_entry.hash, asked_at, gave_up, t);
                     return ReadOn::Yes;
                 }
                 continue;
@@ -1969,13 +1986,14 @@ mod tests {
             ..Tunables::default()
         };
         let (device, head) = (DeviceId([7; 32]), ContentHash([1; 32]));
+        let node = Some(NodeId([7; 32]));
         let asked = Instant::now();
         let after = |secs| asked + Duration::from_secs(secs);
         let mut memo = RoundMemo::default();
-        memo.not_served(device, head, asked, after(1), &t);
+        memo.not_served(device, node, head, asked, after(1), &t);
         assert!(!memo.is_waiting(&device, head, after(1)), "it cost little");
 
-        memo.not_served(device, head, asked, after(90), &t);
+        memo.not_served(device, node, head, asked, after(90), &t);
         memo.turn_taken(&account(8), asked, after(90), &t);
         let rest = 90 * u64::from(OTHERS_REST_FACTOR);
         assert!(memo.is_waiting(&device, head, after(90 + 2 * rest - 1)));
@@ -1993,9 +2011,17 @@ mod tests {
 
         // Longer each time in a row, up to a limit.
         for _ in 0..40 {
-            memo.not_served(device, head, asked, after(90), &t);
+            memo.not_served(device, node, head, asked, after(90), &t);
         }
         let longest = after(90) + OTHERS_UNSERVED_WAIT_MAX;
+        assert_eq!(memo.wait_ends().max(), Some(longest));
+
+        // Until it connects again, which starts nothing over.
+        memo.came_back(NodeId([8; 32]));
+        assert!(memo.is_waiting(&device, head, after(91)), "another did");
+        memo.came_back(NodeId([7; 32]));
+        assert!(!memo.is_waiting(&device, head, after(91)));
+        memo.not_served(device, node, head, asked, after(90), &t);
         assert_eq!(memo.wait_ends().max(), Some(longest));
     }
 

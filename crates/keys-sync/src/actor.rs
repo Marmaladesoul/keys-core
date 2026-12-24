@@ -539,6 +539,9 @@ enum SlotPhase {
 #[derive(Debug, Default)]
 struct Peer {
     connected: bool,
+    /// It has connected since the last round started. One already running
+    /// hands back a memo from before, so the next is told.
+    came_back: bool,
     failures: u32,
     /// When rounds with it started failing, and the same in wall-clock ms.
     failing_since: Option<(Instant, u64)>,
@@ -2700,7 +2703,9 @@ impl<B: TransportBinder> Actor<B> {
         match event {
             DocEvent::EntriesChanged | DocEvent::ContentReady => slot.dirty = true,
             DocEvent::NeighborUp(p) => {
-                slot.peers.entry(p).or_default().connected = true;
+                let state = slot.peers.entry(p).or_default();
+                state.connected = true;
+                state.came_back = true;
                 slot.dirty = true;
                 seen = true;
                 line = Some(ActivityKind::PeerUp);
@@ -4483,6 +4488,11 @@ impl<B: TransportBinder> Actor<B> {
         slot.resets_at_start = slot.resets;
         let hold_publish = slot.hold.is_some();
         let decisions = std::mem::take(&mut slot.decisions);
+        for (node, peer) in &mut slot.peers {
+            if std::mem::take(&mut peer.came_back) {
+                slot.memo.came_back(*node);
+            }
+        }
         // A copy: a round whose report goes stale leaves the budgets as they
         // were.
         let memo = slot.memo.clone();
