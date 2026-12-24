@@ -2412,6 +2412,19 @@ pub(crate) async fn bind_loopback_for_test(config: NodeConfig) -> Result<Arc<Iro
 }
 
 impl IrohNode {
+    /// Closes the node, then makes every shutdown of it wait for ever.
+    #[cfg(test)]
+    pub(crate) async fn never_finish_shutdown_for_test(self: &Arc<Self>) {
+        self.router.shutdown().await.expect("router shutdown");
+        let node = Arc::clone(self);
+        tokio::spawn(async move {
+            node.shutdown_cell
+                .get_or_init(std::future::pending::<()>)
+                .await;
+        });
+        tokio::task::yield_now().await;
+    }
+
     /// The endpoint pairing connections use: the node's own.
     pub(crate) fn pairing_endpoint(&self) -> &Endpoint {
         &self.endpoint

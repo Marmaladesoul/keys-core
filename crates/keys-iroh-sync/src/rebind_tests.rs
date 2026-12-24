@@ -4,10 +4,20 @@
 //! Everything here is bound to loopback only.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use keys_pairing::DeviceSyncKeys;
+use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_sync::{
+    FileError, IdentityError, KeyError, NodeSecret, SyncActivity, SyncConfig, SyncHint, SyncHost,
+    SyncIdentityStore, SyncObserver, SyncService, Tunables, VaultFileSnapshot, VaultFiles, VaultId,
+    VaultKey, VaultKeyProvider,
+};
+use zeroize::Zeroizing;
+
 use crate::node::bind_loopback_for_test;
+use crate::sync_transport::{IrohBinder, IrohTransport, loopback_binder_for_test};
 use crate::{Identity, IrohNode, NodeConfig};
 
 /// Well short of the core's limit on one bind, which is what a bind stuck
@@ -88,4 +98,126 @@ async fn a_bind_given_up_on_leaves_the_stores_free() {
         given += STEP;
     }
     assert!(given_up > 0, "no bind was given up on");
+}
+
+/// A client with no vaults and no account: only the node's own secret.
+#[derive(Default)]
+struct NodeOnly(Mutex<Option<Vec<u8>>>);
+
+impl SyncIdentityStore for NodeOnly {
+    fn load(&self) -> Result<Option<NodeSecret>, IdentityError> {
+        let secret = self.0.lock().expect("lock");
+        Ok(secret
+            .as_ref()
+            .map(|s| NodeSecret::new(Zeroizing::new(s.clone()))))
+    }
+
+    fn store(&self, secret: &NodeSecret) -> Result<(), IdentityError> {
+        *self.0.lock().expect("lock") = Some(secret.expose().to_vec());
+        Ok(())
+    }
+
+    fn device_keys(&self) -> Result<Option<Arc<DeviceSyncKeys>>, IdentityError> {
+        Ok(None)
+    }
+}
+
+impl VaultFiles for NodeOnly {
+    fn read(&self, _: &VaultId) -> Result<VaultFileSnapshot, FileError> {
+        Err(FileError::Unavailable)
+    }
+}
+
+impl VaultKeyProvider for NodeOnly {
+    fn vault_key(&self, _: &VaultId) -> Result<VaultKey, KeyError> {
+        Err(KeyError::NotFound)
+    }
+
+    fn keyfile_key(
+        &self,
+        _: &VaultId,
+    ) -> Result<Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>>, KeyError> {
+        Err(KeyError::NotFound)
+    }
+}
+
+impl SyncObserver for NodeOnly {
+    fn status_changed(&self, _: Option<VaultId>) {}
+    fn activity(&self, _: SyncActivity) {}
+}
+
+/// The core over loopback nodes on stores under `dir`.
+fn service(dir: &Path, tunables: Tunables) -> SyncService<IrohBinder> {
+    let client = Arc::new(NodeOnly::default());
+    let mut config = SyncConfig::new(dir.join("state"), dir.join("temp"));
+    config.tunables = tunables;
+    SyncService::start(
+        config,
+        SyncHost {
+            files: Arc::clone(&client) as _,
+            keys: Arc::clone(&client) as _,
+            identity: Arc::clone(&client) as _,
+            observer: client,
+        },
+        loopback_binder_for_test(dir),
+    )
+}
+
+/// The node bound once the app is back from the background.
+async fn node_after(service: &SyncService<IrohBinder>, away: Duration) -> Arc<IrohTransport> {
+    service.hint(SyncHint::AppBackground);
+    tokio::time::sleep(away).await;
+    service.hint(SyncHint::AppForeground);
+    tokio::time::timeout(BINDS_WITHIN, service.node())
+        .await
+        .expect("the bind isn't stuck behind the old node")
+        .expect("a new node")
+}
+
+/// An app sent to the background and straight back gets its node again at
+/// once, not when the core gives up on a bind stuck behind the old node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_binds_again_while_the_old_one_shuts_down() {
+    const ROUNDS_EACH: usize = 5;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let service = service(dir.path(), Tunables::default());
+    let mut old = service.node().await.expect("the first node");
+    for away in [Duration::ZERO, Duration::from_millis(5)] {
+        for _ in 0..ROUNDS_EACH {
+            let next = node_after(&service, away).await;
+            assert!(!Arc::ptr_eq(&old, &next), "the old node went on");
+            old.node().shutdown().await.expect("the old node's end");
+            next.node().create_doc().await.expect("a working node");
+            old = next;
+        }
+    }
+    service.shutdown().await;
+}
+
+/// A node that never finishes shutting down delays the next one by the
+/// handover's limit and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_never_finishes_shutting_down_only_delays_the_next() {
+    const HANDOVER: Duration = Duration::from_millis(500);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let service = service(
+        dir.path(),
+        Tunables {
+            node_handover_deadline: HANDOVER,
+            ..Tunables::default()
+        },
+    );
+    let old = service.node().await.expect("the first node");
+    old.node().never_finish_shutdown_for_test().await;
+
+    let asked = tokio::time::Instant::now();
+    let next = node_after(&service, Duration::ZERO).await;
+    assert!(
+        asked.elapsed() >= HANDOVER,
+        "it didn't wait for the old node"
+    );
+    next.node().create_doc().await.expect("a working node");
+    service.shutdown().await;
 }

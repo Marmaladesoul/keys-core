@@ -959,7 +959,7 @@ impl<B: TransportBinder> Actor<B> {
         // Bound or binding, the node may run under the old identity or a
         // replaced author it hasn't picked up, whether or not every step
         // succeeded: bind it again, from whatever identity is stored.
-        if matches!(self.node, Node::Bound { .. } | Node::Binding) {
+        if matches!(self.node, Node::Bound { .. } | Node::Binding { .. }) {
             self.unbind();
         }
         let _ = reply.send(result);
