@@ -29,6 +29,7 @@
 //! signature`, the ticket with its length, and the signature covers all of
 //! it.
 
+use crate::signature::Signature;
 use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
 use keys_pairing::{AccountKeys, SignedStatement};
 
@@ -49,7 +50,7 @@ pub(super) const MAX_LINK_BYTES: usize = PERSON_ID_BYTES + MAX_PLACE_BYTES + SIG
 pub struct FriendshipLink {
     person_id: PersonId,
     place: FriendshipPlace,
-    signature: [u8; SIGNATURE_BYTES],
+    signature: Signature,
 }
 
 impl FriendshipLink {
@@ -70,7 +71,7 @@ impl FriendshipLink {
         Ok(Self {
             person_id: *person_id,
             place,
-            signature,
+            signature: signature.into(),
         })
     }
 
@@ -89,7 +90,7 @@ impl FriendshipLink {
         out.reserve_exact(MAX_LINK_BYTES);
         out.extend_from_slice(&self.person_id);
         self.place.encode(out)?;
-        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(self.signature.as_slice());
         Ok(())
     }
 
@@ -100,7 +101,7 @@ impl FriendshipLink {
         let link = Self {
             person_id: reader.array()?,
             place: FriendshipPlace::decode(reader)?,
-            signature: reader.array()?,
+            signature: reader.array()?.into(),
         };
         reader.finish()?;
         let signed = SignedStatement::FriendshipLink.verify(

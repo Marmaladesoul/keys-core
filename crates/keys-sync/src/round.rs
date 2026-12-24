@@ -98,13 +98,13 @@ pub(crate) enum Settled {
 }
 
 /// Who answers for a device's copies: what a limit is counted against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Source {
     /// One of the account's own devices, for itself.
     Device(DeviceId),
     /// Another account, for all the devices it lists: it can list a new one
     /// whenever it likes, so a limit on each would bound nothing.
-    Account(AccountIdentity),
+    Account(Box<AccountIdentity>),
 }
 
 impl Source {
@@ -172,7 +172,7 @@ pub(crate) struct RoundMemo {
 
 /// A peer's copy a round found due while no engine was attached: its
 /// signed head was accepted, and the document offers the copy it names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DueCopy {
     pub(crate) author: AuthorId,
     pub(crate) device: DeviceId,
@@ -203,7 +203,7 @@ impl RoundMemo {
     /// followed by a rest in proportion.
     fn turn_taken(
         &mut self,
-        account: AccountIdentity,
+        account: &AccountIdentity,
         began: Instant,
         ended: Instant,
         t: &Tunables,
@@ -211,9 +211,9 @@ impl RoundMemo {
         let took = ended - began;
         if took >= t.others_turn_free {
             self.resting
-                .insert(account, ended + took * OTHERS_REST_FACTOR);
+                .insert(*account, ended + took * OTHERS_REST_FACTOR);
         } else {
-            self.resting.remove(&account);
+            self.resting.remove(account);
         }
     }
 
@@ -703,13 +703,15 @@ struct Reading<'a> {
     /// signatures are checked against.
     roster: &'a Roster,
     /// Which other account it is, or `None` for this one.
-    account: Option<AccountIdentity>,
+    account: Option<&'a AccountIdentity>,
 }
 
 impl Reading<'_> {
     /// Who answers for `device`'s copies.
     fn source(&self, device: DeviceId) -> Source {
-        self.account.map_or(Source::Device(device), Source::Account)
+        self.account.map_or(Source::Device(device), |account| {
+            Source::Account(Box::new(*account))
+        })
     }
 
     /// The KDF settings the user has declined that `device`'s copies aren't
@@ -761,14 +763,14 @@ async fn pull_others<T: Transport>(
         let from = Reading {
             readers,
             roster,
-            account: Some(*account),
+            account: Some(account),
         };
         let began = Instant::now();
         if report.memo.is_resting(account, began) {
             if input.engine.is_none() {
                 for due in due_before {
-                    if due.source == Source::Account(*account) {
-                        report.due(*due);
+                    if matches!(&due.source, Source::Account(of) if **of == *account) {
+                        report.due(due.clone());
                     }
                 }
             }
@@ -778,7 +780,7 @@ async fn pull_others<T: Transport>(
         let ended = Instant::now();
         report
             .memo
-            .turn_taken(*account, began, ended, &input.tunables);
+            .turn_taken(account, began, ended, &input.tunables);
         if read_on == ReadOn::No {
             return;
         }
@@ -1105,7 +1107,7 @@ async fn pull<T: Transport>(
         }
         // A source out of merges isn't fetched from either: the budget
         // bounds what its copies cost in all, not only in derives.
-        if !has_merge_left(report, t, source) {
+        if !has_merge_left(report, t, &source) {
             report.raise(
                 ProblemKey::Owner(device),
                 SyncProblem::PeerCopyRefused {
@@ -1155,7 +1157,7 @@ async fn pull<T: Transport>(
         {
             // The device's head named this copy: fetching it cost what a
             // copy costs.
-            charge(report, t, source);
+            charge(report, t, &source);
             report.fail(head_entry.hash, device, MergeFailure::CopyMismatch);
             continue;
         }
@@ -1179,13 +1181,13 @@ async fn pull<T: Transport>(
 pub(crate) type LateMerge = Arc<Mutex<Option<bool>>>;
 
 /// Whether `source` has a merge left in its budget.
-fn has_merge_left(report: &mut RoundReport, t: &Tunables, source: Source) -> bool {
+fn has_merge_left(report: &mut RoundReport, t: &Tunables, source: &Source) -> bool {
     let now = Instant::now();
     budget(report, t, source, now).available(t, now)
 }
 
 /// Takes one merge from `source`'s budget.
-fn charge(report: &mut RoundReport, t: &Tunables, source: Source) {
+fn charge(report: &mut RoundReport, t: &Tunables, source: &Source) {
     let now = Instant::now();
     budget(report, t, source, now).take(t, now);
 }
@@ -1193,13 +1195,13 @@ fn charge(report: &mut RoundReport, t: &Tunables, source: Source) {
 fn budget<'r>(
     report: &'r mut RoundReport,
     t: &Tunables,
-    source: Source,
+    source: &Source,
     now: Instant,
 ) -> &'r mut DeriveBudget {
     report
         .memo
         .budgets
-        .entry(source)
+        .entry(source.clone())
         .or_insert_with(|| DeriveBudget::new(t, now))
 }
 
@@ -1215,7 +1217,7 @@ async fn merge<T: Transport>(
     let &Offered {
         head_entry,
         device,
-        source,
+        ref source,
         ..
     } = offered;
     let Ok(path) = write_temp(&input.temp_dir, &input.vault, copy) else {
@@ -1411,7 +1413,7 @@ fn kdf_changed(
         author,
         head_entry,
         device,
-        source,
+        ref source,
         head,
         ref declined,
         ..
@@ -1444,7 +1446,7 @@ fn kdf_changed(
                 && if own_device {
                     matches!(waiting.source, Source::Device(_))
                 } else {
-                    waiting.source == source
+                    waiting.source == *source
                 }
         })
         .count();
@@ -1474,7 +1476,7 @@ fn kdf_changed(
             author,
             head_entry,
             sequence: head.sequence,
-            source,
+            source: source.clone(),
             copy: Arc::new(copy),
         },
     );
@@ -1734,17 +1736,23 @@ mod tests {
             others_turn_free: Duration::from_secs(10),
             ..Tunables::default()
         };
-        let account = [7; 32];
+        let account = [7; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES];
         let began = Instant::now();
         let after = |secs| began + Duration::from_secs(secs);
         let mut memo = RoundMemo::default();
-        memo.turn_taken(account, began, after(9), &t);
+        memo.turn_taken(&account, began, after(9), &t);
         assert!(!memo.is_resting(&account, after(9)));
 
-        memo.turn_taken(account, began, after(90), &t);
+        memo.turn_taken(&account, began, after(90), &t);
         let rested = 90 + 90 * u64::from(OTHERS_REST_FACTOR);
         assert!(memo.is_resting(&account, after(rested - 1)));
         assert!(!memo.is_resting(&account, after(rested)));
-        assert!(!memo.is_resting(&[8; 32], after(91)), "nobody else does");
+        assert!(
+            !memo.is_resting(
+                &[8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES],
+                after(91)
+            ),
+            "nobody else does"
+        );
     }
 }

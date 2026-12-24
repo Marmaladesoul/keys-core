@@ -39,7 +39,7 @@ letfun step(rpk: spkey, cur: spkey, g: nat, lk: bitstring) =
   if a = byRecovery then
     (if counts(gs, g) then if recVerify(rpk, codeFields(cur, nxt, gs), s) = true then (nxt, gs))
   else
-    (if a = byKey then (if verify(cur, replFields(a, cur, nxt), s) = true then (nxt, afterKeyLink(g, gs)))).
+    (if a = byKey then (if idVerify(cur, replFields(a, cur, nxt), s) = true then (nxt, afterKeyLink(g, gs)))).
 
 (* A record's chain from its binding: where it ends, and its generation.
    No identity key may come twice (`fresh`, as the code refuses): every
@@ -77,8 +77,8 @@ let Writer(rpk: spkey, bpk: kempk, id: sigkey, r: bitstring) =
   let h = hdr(suite, salt, check, enc) in
   let key = kdf(encapsSs(bpk, coins), enc, bpk, hdrInfo(suite, salt, check)) in
   let p = payload(r, v) in
-  event Wrote(rpk, spk(id), v);
-  out(net, (h, aenc(key, h, (p, sign(id, writerFields(h, p)))))).
+  event Wrote(rpk, idPub(id), v);
+  out(net, (h, aenc(key, h, (p, idSign(id, writerFields(h, p)))))).
 
 (* A device given a record (a pairing bundle, its own store) seals to the
    backup key the record names only if its binding verifies under the
@@ -106,7 +106,7 @@ let Restore(rs: rsecret) =
   if bbpk = bpk then
   if bs = s then
   let (w: spkey, g: nat) = walk(rpk, bid, bg, chain) in
-  if verify(w, writerFields(h, p), wsig) = true then
+  if idVerify(w, writerFields(h, p), wsig) = true then
   event Accepted(rpk, g, w, s, bbpk, v).
 
 (* An account; a lost one's device, holding the identity key of before the
@@ -122,17 +122,17 @@ let Account(lost: bool) =
   new id0: sigkey;
   new id1: sigkey;
   new id2: sigkey;
-  let fields = bindFields(suite, 0, bpk, spk(id0)) in
-  event Bound(rpk, suite, 0, bpk, spk(id0));
+  let fields = bindFields(suite, 0, bpk, idPub(id0)) in
+  event Bound(rpk, suite, 0, bpk, idPub(id0));
   let bsig = recSign(rsk, fields) in
-  let l1 = link(byRecovery, spk(id1), 1, recSign(rsk, codeFields(spk(id0), spk(id1), 1))) in
-  let l2 = link(byKey, spk(id2), 0, sign(id1, replFields(byKey, spk(id1), spk(id2)))) in
+  let l1 = link(byRecovery, idPub(id1), 1, recSign(rsk, codeFields(idPub(id0), idPub(id1), 1))) in
+  let l2 = link(byKey, idPub(id2), 0, idSign(id1, replFields(byKey, idPub(id1), idPub(id2)))) in
   let rec0 = rec(fields, bsig, nolinks) in
   let rec1 = rec(fields, bsig, one(l1)) in
   let rec2 = rec(fields, bsig, two(l1, l2)) in
-  event TwoLinks(rpk, spk(id2));
-  out(net, (rpk, spk(id0), spk(id1), spk(id2), bpk, rec0, rec1, rec2));
-  ( (if lost then (event Leaked(rpk, spk(id0)); out(net, id0)))
+  event TwoLinks(rpk, idPub(id2));
+  out(net, (rpk, idPub(id0), idPub(id1), idPub(id2), bpk, rec0, rec1, rec2));
+  ( (if lost then (event Leaked(rpk, idPub(id0)); out(net, id0)))
   | !Writer(rpk, bpk, id0, rec0)
   | !Writer(rpk, bpk, id1, rec1)
   | !Writer(rpk, bpk, id2, rec2)
@@ -154,13 +154,13 @@ let AccountAgain =
   new id0: sigkey;
   new id1: sigkey;
   new id2: sigkey;
-  let f0 = bindFields(suite, 0, bpk, spk(id0)) in
-  let l1 = link(byRecovery, spk(id1), 1, recSign(rsk, codeFields(spk(id0), spk(id1), 1))) in
-  let l2 = link(byRecovery, spk(id2), 2, recSign(rsk, codeFields(spk(id1), spk(id2), 2))) in
-  let f3 = bindFields(suite, 3, bpk, spk(id2)) in
+  let f0 = bindFields(suite, 0, bpk, idPub(id0)) in
+  let l1 = link(byRecovery, idPub(id1), 1, recSign(rsk, codeFields(idPub(id0), idPub(id1), 1))) in
+  let l2 = link(byRecovery, idPub(id2), 2, recSign(rsk, codeFields(idPub(id1), idPub(id2), 2))) in
+  let f3 = bindFields(suite, 3, bpk, idPub(id2)) in
   let rec2 = rec(f0, recSign(rsk, f0), two(l1, l2)) in
   let rec3 = rec(f3, recSign(rsk, f3), nolinks) in
-  out(net, (rpk, spk(id0), spk(id1), spk(id2), bpk, rec2, rec3));
+  out(net, (rpk, idPub(id0), idPub(id1), idPub(id2), bpk, rec2, rec3));
   ( !Writer(rpk, bpk, id2, rec3) | !Restore(rs) ).
 
 let WorldAgain = !AccountAgain.

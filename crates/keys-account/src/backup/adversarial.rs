@@ -2,6 +2,7 @@
 //! for adversarial tests and test drivers to show the backup handles it.
 //! Never what a client calls.
 
+use keys_pairing::keys::ed25519_half;
 use keys_pairing::{AccountKeys, DeviceKeys, FleetKey, PairingError, RecoverySecret};
 
 use super::{BackupKeyError, BackupKeyRecord};
@@ -185,8 +186,11 @@ fn stand_in_link(
     signer: ReplacementSigner<'_>,
     fleet_key: &FleetKey,
 ) -> Result<AccountReplacement, PadError> {
-    let stand_in_id =
-        || -> Result<_, PadError> { Ok(DeviceKeys::generate()?.public_keys().signing) };
+    // Endpoint and author ids are Ed25519 keys: the Ed25519 half of a fresh
+    // signing key is one that is no device's.
+    let stand_in_id = || -> Result<_, PadError> {
+        Ok(ed25519_half(&DeviceKeys::generate()?.public_keys().signing))
+    };
     let remover = DeviceEnrolment::sign(
         current,
         &EnrolmentRequest::sign(&DeviceKeys::generate()?, stand_in_id()?, stand_in_id()?),

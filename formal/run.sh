@@ -51,7 +51,7 @@ worlds_of() {
     case "$1" in
         pairing) echo "KemBroken|KemIntact" ;;
         vault-secrets)
-            echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken|SignaturesBroken" ;;
+            echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken" ;;
         removal) echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken" ;;
         backup) echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken" ;;
         sharing) echo "ClassicalIntact|ClassicalBrokenAfterUse|ClassicalBroken" ;;

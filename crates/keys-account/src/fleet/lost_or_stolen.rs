@@ -240,7 +240,7 @@ pub fn plan_lost_or_stolen(
         by,
         new_account.keys,
         &remaining,
-        successor,
+        &successor,
         &new_fleet.doc_id,
         rekeyed,
         &replaced,
@@ -330,7 +330,7 @@ fn new_document(
     by: &Remover<'_>,
     new_keys: &AccountKeys,
     remaining: &[&DeviceEnrolment],
-    successor: FleetSuccessor,
+    successor: &FleetSuccessor,
     new_doc_id: &[u8; DOC_ID_BYTES],
     rekeyed: &[RekeyedVault<'_>],
     replaced: &impl Fn(&VaultId) -> bool,
@@ -340,7 +340,7 @@ fn new_document(
     let by_id = by.enrolment.device_id();
     let survivor_ids: BTreeSet<DeviceId> = remaining.iter().map(|e| e.device_id()).collect();
     let remains = |device: &DeviceId| survivor_ids.contains(device);
-    let mut new_doc = vec![FleetRecord::FleetSuccessor(successor)];
+    let mut new_doc = vec![FleetRecord::FleetSuccessor(successor.clone())];
     let not_remaining: BTreeSet<DeviceId> = old
         .enrolled
         .iter()
@@ -394,12 +394,9 @@ fn new_document(
         new_doc.extend(carry_members(new_keys, vault, remains)?);
     }
     for member in remaining {
-        new_doc.push(FleetRecord::SealedAccountKeys(SealedAccountKeys::seal(
-            new_doc_id,
-            new_keys,
-            &by.enrolment.device_id(),
-            member,
-        )?));
+        new_doc.push(FleetRecord::SealedAccountKeys(Box::new(
+            SealedAccountKeys::seal(new_doc_id, new_keys, &by.enrolment.device_id(), member)?,
+        )));
     }
     new_doc.extend(settable(old, remains, written_off));
     Ok(new_doc)

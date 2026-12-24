@@ -62,7 +62,7 @@ const PAST_THE_SHORT_DEADLINE: std::time::Duration = std::time::Duration::from_s
 /// tagged as a Hello (its first byte) of a version nobody speaks.
 const UNREADABLE_HELLOS: [&[u8]; 2] = [b"not a hello", &[1, u8::MAX]];
 /// Longer than any message the transport carries before a pairing verifies.
-const OVERSIZE_MESSAGE_BYTES: usize = 2048;
+const OVERSIZE_MESSAGE_BYTES: usize = keys_pairing::MAX_EXCHANGE_MESSAGE_BYTES + 1;
 
 /// Which pairing to run.
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -1324,7 +1324,7 @@ async fn oversize() -> Result<()> {
             let stream = type_link.open_run(hello).await?;
             stream.receive(WAIT_MS).await?;
             stream.send(vec![0; OVERSIZE_MESSAGE_BYTES]).await?;
-            println!("mallory: sent {OVERSIZE_MESSAGE_BYTES} bytes where a reply belongs");
+            println!("mallory: sent one byte past the longest message where a reply belongs");
             anyhow::Ok(stream)
         },
     );

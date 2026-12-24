@@ -135,8 +135,10 @@ impl Device {
     }
 }
 
+/// A usable Ed25519 key that is no device's: the Ed25519 half of a fresh
+/// signing key, as a stand-in transport id.
 fn usable_key() -> [u8; 32] {
-    DeviceKeys::generate().expect("rng").public_keys().signing
+    keys_pairing::keys::ed25519_half(&DeviceKeys::generate().expect("rng").public_keys().signing)
 }
 
 pub struct Account {

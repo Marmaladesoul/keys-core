@@ -38,7 +38,7 @@
 //!   `ek_T` is made fresh for the run (its decapsulation key is wiped once
 //!   the Share is decapsulated), so nothing about who is pairing travels
 //!   before the code is proved.
-//! - **ISK′** = `HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v3
+//! - **ISK′** = `HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v4
 //!   hybrid isk")`. Everything derived from the ISK (the confirmation key,
 //!   so both tags, and both directions' session keys) is derived from ISK′,
 //!   so it needs `ss` as well as `CPace`'s value. A recorder who later
@@ -129,9 +129,10 @@ use crate::wire::Reader;
 /// transport unread, and the typing side's run times out instead of being
 /// refused as unsupported. Version 2 carried an Ed25519 recovery key in a
 /// Person's key set, the same 32 bytes as version 3's SLH-DSA one, so the
-/// two are kept apart here rather than read as each other. Both ends need
-/// version 3.
-pub const PROTOCOL_VERSION: u8 = 3;
+/// two are kept apart here rather than read as each other. Version 3
+/// carried an Ed25519 identity key and signature in a Person's key set,
+/// where version 4's are composite. Both ends need version 4.
+pub const PROTOCOL_VERSION: u8 = 4;
 /// Length of each side's sid contribution.
 pub const NONCE_BYTES: usize = 16;
 /// Length of a key-confirmation tag (HMAC-SHA-512).
@@ -178,7 +179,7 @@ const CPACE_MAC_LABEL: &[u8] = b"CPaceMac";
 /// HKDF's info for ISK′, the ISK with the X-Wing shared secret folded in.
 /// It names the protocol version, which a test holds to
 /// [`PROTOCOL_VERSION`]: a new version that changes the fold changes this.
-const HYBRID_ISK_LABEL: &[u8] = b"keys-pairing v3 hybrid isk";
+const HYBRID_ISK_LABEL: &[u8] = b"keys-pairing v4 hybrid isk";
 const SESSION_KEY_LABEL: &[u8] = b"keys-pairing session key";
 const DIRECTION_DISPLAY_TO_TYPE: &[u8] = b"display to type";
 const DIRECTION_TYPE_TO_DISPLAY: &[u8] = b"type to display";
@@ -2179,61 +2180,61 @@ mod tests {
     const DEVICE_KNOWN_ANSWERS: &[(&str, &str)] = &[
         (
             "hello sha-256",
-            "f1eda91cbc69ac05df609ac0048dca2a8dcd5f0868343c7dc5b031355e9644cf",
+            "a0f33eab1029eb5c37b89be84e7d4dcde4d04ab69f96fa258ebba96195569638",
         ),
         (
             "share sha-256",
-            "669534a4c8c7b1b07a17d806ed10d3643e3fe8404f7b52907489102c4f64f5e5",
+            "cd14706c7221b2331285a7fa2cc2e715c95354139c6fafb5b885ff9ba5dec156",
         ),
         (
             "reply",
-            "03fa549a5f3a59936d7499352be15673808d6be6562f547a57c394caf6cf2aab4aef81f608994635907033d50014ef140a137966a0e8bbf6d729ebaf63a75869e355469d6bed9530f42d97de0d614180e44bf8998acce016d08bd6e1367afeb91a",
+            "03f097f86a99e29995bdeab87d807808a93c19a96abc4eccea92cc7d8177f4a41e2d8b70e3887274518a9f4fcd2df47d0e9fa37a4d6659bcb2ff4611cb10a83b749a8b1fc6c5b8536f7b17059a13a685410860bc33485f7bc61b822cc72bc6f38e",
         ),
         (
             "confirm",
-            "045d9ecef7f96b24a8ff5580ff09a8ad7d4aa0ffc01e251c04482d301b2658ed8fc28955bb6984c3cc88792851d62ec5616035b2ce706b447f32572b410fcce059",
+            "045e8d4d15f52337d95fccec3aae58a60e5507fb2ddb3770621edad0e7a86e2350cab33d90f6ae9e2660709bec79d8e20e506781206175ad81671805c97b64857d",
         ),
         (
             "frame type to display",
-            "06000000000000000071cf3620835325e4f3edb7268f3a879b2ba3c06ca39377f5210d14c81588003398ae0d5872",
+            "06000000000000000048c578e6f90b9d9baf0d20647b7582cd794b17eb3be0fcc239c38a6bd7f52a3125299fc364",
         ),
         (
             "frame display to type",
-            "0600000000000000005d0f9928407c92b627117a2773bae9867450b77e09c266aa6e6ec8fb86e7941aad1374ac67e86033a8",
+            "06000000000000000077998bd94ee66f8fd6fe013ef039a7a5e4a1de1dc97e66e6589b14f58c21e2585d54c819db72bf5bbf",
         ),
     ];
     const PERSON_KNOWN_ANSWERS: &[(&str, &str)] = &[
         (
             "hello sha-256",
-            "1931ae8e581c2d40f2a47fd6995e6c9cd163d02c2a3be83f870516cc0207b165",
+            "200632194dc8362c522f70dc7f0bf66be4677fb7ee54170dbff2dd95c0eb9c70",
         ),
         (
             "share sha-256",
-            "bcad29e78c5b21d8ad9ac88672aee85717b9848070fb3c217db40fec76eeb31a",
+            "1f31460832c82f475e7731f904de41012c281a14fd79db7562cba1331d4613fe",
         ),
         (
             "reply",
-            "03e623176da86581fa621489cec008c9478b491b3cc5492851585b0b66cd1c826043b30276516fc9dc837b55cc9991c6c2ab555102ee7dfba0e53f5e38c55ab4c7ee990688ebf477d7a6e9a9007d694d047bf99923ded2844f1d317e98bdbea3c9",
+            "0330fce55e1fd038ec1d9286b6dea9b58a62fe34c1fcf390928556012e1e52ff1f93f074edba8aa3ba173b5f9e6237419a786eda3b498f061e6ea51864a227b909eb15a234604b83e19d985d60e6db631f88d2f3ca9afdbf343aae732b90ca982c",
         ),
         (
             "confirm",
-            "046f9cced175561025aacb8a4ed96a71c06c0db42e4ff9e08ce6970b150b1ccc11a6b42a6afb5b186f502eb733079da362bfc9c121084b232033ed20720047e4f1",
+            "0407e3f0c4013b04a6740466ce430a0efdeb1739127e2894eb82158954fd5f2856298a446226f18c6ccaa1a07a2304c1ebbb131357c276f46d029e681185133e69",
         ),
         (
             "key set type to display sha-256",
-            "0062f7c377dd17ff7502d85639831657ac89f62107c5d71f7ad84123f232d3ad",
+            "7ce4724728129537d05af358a39b42f5b274c9248ff2453e2b87743e2368aee9",
         ),
         (
             "key set display to type sha-256",
-            "fe618ef082b157ed8a4fd0be568ab44079cae160a62bb550629712a2b2773985",
+            "614028f8444fa62d2b36b54fd5b6e55ca5471f7bd7f848413bce996c512e189e",
         ),
         (
             "frame type to display",
-            "060000000000000001e02db7da35dc23c4dfb87bc606c1876aecd18f7941ccb90ad5da3e37b62fa5ddc8eb330005",
+            "060000000000000001b28b23c4d451ab3e6af5cad528aa88d45ae7ccf4f94b87856e67ee04c05d0633d89091d135",
         ),
         (
             "frame display to type",
-            "060000000000000001fb3c50b8ebefd0e4791145cf5a79af197dc23b6df1bbd7cff904705812ec201d428d0064f158ee7898",
+            "0600000000000000019e9d3aea64080850bbd912fe731933c12dd897d7cc11f599c9a1828fa5d824fd36a3a0216cd1364997",
         ),
     ];
 

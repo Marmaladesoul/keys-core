@@ -1,7 +1,8 @@
 //! The key sets a pairing binds: one account's keys, and one device's.
 //!
 //! Account keys (one set per account, the same on all of its devices):
-//! - the **identity key** (Ed25519): signs as the account towards People,
+//! - the **identity key** (composite ML-DSA-65 + Ed25519, [`crate::hybrid`]):
+//!   signs as the account towards People,
 //!   certifies its devices and its encryption key;
 //! - the **encryption key** (X-Wing, [`crate::hybrid`]): what People seal
 //!   envelopes to. Signing keys are never used for encryption;
@@ -11,7 +12,8 @@
 //!   [`AccountKeys`] holds only its public half.
 //!
 //! Device keys (one set per device and account, generated on the device; the
-//! private halves never leave it): a **signing key** (Ed25519) and two
+//! private halves never leave it): a **signing key** (composite ML-DSA-65 +
+//! Ed25519) and two
 //! **encryption keys** (X-Wing) for the two protection classes: the **relay
 //! key**, usable while the device is locked, and the **vault key**, behind
 //! the app's unlock. The transport's endpoint identity and the document
@@ -41,13 +43,14 @@
 //! - [`DeviceVaultKey::to_stored`]: behind the app's unlock.
 //!
 //! A stored form is `[version, kind]` followed by the 32-byte secrets (and,
-//! for an account, the recovery public key): Ed25519 seeds and X-Wing seeds,
-//! each expanded on load. It is a secret: it is handed back wiped-on-drop,
-//! and the caller must not log it. Version 3 is the one whose account
-//! recovery public key is SLH-DSA; a version-2 form (an Ed25519 recovery key
-//! in the same place) or a version-1 form (X25519 secrets) is refused, never
-//! read as the other. Every kind carries the one version, so a store from
-//! before is refused whole rather than half read.
+//! for an account, the recovery public key): a composite signing key as its
+//! ML-DSA seed then its Ed25519 seed, and X-Wing seeds, each expanded on
+//! load. It is a secret: it is handed back wiped-on-drop, and the caller must
+//! not log it. Version 4 is the one whose signing keys are composite; a
+//! version-3 form (an Ed25519 seed where the composite's two now sit), or
+//! anything older, is refused, never read as the other. Every kind carries
+//! the one version, so a store from before is refused whole rather than half
+//! read.
 //!
 //! This module only generates, holds and serialises keys. Where the stored
 //! forms are kept, and how the recovery secret is rendered for a person to
@@ -55,25 +58,27 @@
 
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
 use crate::PairingError;
 use crate::cpace::lv_cat;
-use crate::hybrid::{KemPublic, KemSecret, KeyId, KeyRole, RecoverySig};
+use crate::hybrid::{
+    KemPublic, KemSecret, KeyId, KeyRole, RecoverySig, SIG_BYTES, SIG_PUBLIC_BYTES,
+    SIG_SECRET_BYTES, SigPublic, SigSecret,
+};
 use crate::secret::Secret;
 
-/// Length of an Ed25519 or X25519 public key: a device's endpoint and author
-/// keys, among others.
+/// Length of an X25519 or Ed25519 public key, and of the 32-byte ids and
+/// keys beside these sets (device and account ids, endpoint and author ids).
 pub const PUBLIC_KEY_BYTES: usize = 32;
-/// Length of a signing public key in these sets: the account identity key
-/// and a device's signing key. Ed25519 keys for now.
-pub const SIGNING_PUBLIC_KEY_BYTES: usize = PUBLIC_KEY_BYTES;
+/// Length of a signing public key in these sets (the account identity key,
+/// a device's signing key): a composite ML-DSA-65 + Ed25519 key.
+pub const SIGNING_PUBLIC_KEY_BYTES: usize = SIG_PUBLIC_BYTES;
 /// Length of an encryption public key in these sets: an X-Wing public key.
 pub const ENCRYPTION_PUBLIC_KEY_BYTES: usize = crate::hybrid::KEM_PUBLIC_BYTES;
-/// Length of a signature by a signing key in these sets: an Ed25519
-/// signature for now.
-pub const SIGNATURE_BYTES: usize = 64;
+/// Length of a signature by a signing key in these sets: composite ML-DSA-65
+/// + Ed25519.
+pub const SIGNATURE_BYTES: usize = SIG_BYTES;
 /// Length of the recovery secret: 128 bits.
 pub const RECOVERY_SECRET_BYTES: usize = 16;
 /// Length of the recovery public key: an SLH-DSA-SHA2-128s key, PK.seed
@@ -81,13 +86,13 @@ pub const RECOVERY_SECRET_BYTES: usize = 16;
 pub const RECOVERY_PUBLIC_KEY_BYTES: usize = crate::hybrid::RECOVERY_PUBLIC_BYTES;
 /// Length of a recovery signature: SLH-DSA-SHA2-128s.
 pub const RECOVERY_SIGNATURE_BYTES: usize = crate::hybrid::RECOVERY_SIG_BYTES;
-/// Length of a private scalar or seed (Ed25519 seed, X25519 secret).
+/// Length of a private seed or scalar (each half of a composite signing key's
+/// seed, an X-Wing seed).
 const SECRET_KEY_BYTES: usize = 32;
 
-/// The version of every stored form. There is one, 3 (an SLH-DSA recovery
-/// public key in the account's); a form of any other version is refused as
-/// damaged.
-const STORED_FORMAT_VERSION: u8 = 3;
+/// The version of every stored form. There is one, 4 (composite signing
+/// keys); a form of any other version is refused as damaged.
+const STORED_FORMAT_VERSION: u8 = 4;
 /// What a stored form holds, so one kept in the wrong place is refused
 /// rather than read as another kind.
 const STORED_KIND_ACCOUNT: u8 = b'A';
@@ -96,12 +101,12 @@ const STORED_KIND_DEVICE_VAULT: u8 = b'V';
 pub(crate) const STORED_KIND_FLEET: u8 = b'F';
 /// Length of a stored form's header: the version and the kind.
 pub(crate) const STORED_HEADER_BYTES: usize = 2;
-/// Length of an account's stored form: the header, the identity seed, the
-/// encryption key's X-Wing seed and the recovery public key.
-pub const ACCOUNT_STORED_BYTES: usize = STORED_HEADER_BYTES + 3 * SECRET_KEY_BYTES;
-// A stored form's fields are all 32 bytes: seeds, and the account's
-// recovery public key.
-const _: () = assert!(PUBLIC_KEY_BYTES == SECRET_KEY_BYTES);
+/// Length of an account's stored form: the header, the identity key's two
+/// seeds, the encryption key's X-Wing seed and the recovery public key.
+pub const ACCOUNT_STORED_BYTES: usize = STORED_HEADER_BYTES + 4 * SECRET_KEY_BYTES;
+// A stored form's fields are all 32 bytes: seeds (a composite signing key's
+// two halves), and the account's recovery public key.
+const _: () = assert!(SIG_SECRET_BYTES == 2 * SECRET_KEY_BYTES);
 const _: () = assert!(RECOVERY_PUBLIC_KEY_BYTES == SECRET_KEY_BYTES);
 const _: () = assert!(crate::hybrid::KEM_SECRET_BYTES == SECRET_KEY_BYTES);
 
@@ -306,20 +311,21 @@ pub fn ed25519_public_key_is_usable(key: &[u8; PUBLIC_KEY_BYTES]) -> bool {
         .is_some_and(|point| point.compress().to_bytes() == *key && in_prime_order_subgroup(&point))
 }
 
-/// Whether `key` is a usable signing key in these sets (an account identity
-/// or device signing key): for now, a usable Ed25519 key
-/// ([`ed25519_public_key_is_usable`]).
+/// Whether `key` is a usable signing public key (the account identity key or
+/// a device's signing key): a composite key whose Ed25519 half is usable
+/// ([`ed25519_public_key_is_usable`]). Every ML-DSA-65 half decodes, each
+/// key with one spelling.
 #[must_use]
 pub fn signing_public_key_is_usable(key: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> bool {
-    ed25519_public_key_is_usable(&ed25519_half(key))
+    SigPublic::from_bytes(key).is_ok()
 }
 
 /// The Ed25519 key within a signing key in these sets, which a device's
 /// other keys (its endpoint and author keys, also Ed25519) must differ
-/// from. For now the signing key is that Ed25519 key.
+/// from: the composite key's Ed25519 half.
 #[must_use]
 pub fn ed25519_half(key: &[u8; SIGNING_PUBLIC_KEY_BYTES]) -> [u8; PUBLIC_KEY_BYTES] {
-    *key
+    SigPublic::ed25519_half_of(key)
 }
 
 /// Whether `point` is in the prime-order subgroup and isn't the identity:
@@ -412,14 +418,29 @@ pub(crate) fn random_secret() -> Result<Zeroizing<[u8; SECRET_KEY_BYTES]>, Pairi
     Ok(bytes)
 }
 
-/// A signing key in an allocation of its own (it wipes itself on drop), so
-/// moving the key set that holds it moves a pointer, never the seed.
-fn boxed_signing_key(seed: &[u8; SECRET_KEY_BYTES]) -> Box<SigningKey> {
-    Box::new(SigningKey::from_bytes(seed))
+/// A composite signing key from its two stored seeds (ML-DSA, then
+/// Ed25519). [`SigSecret`] keeps its key in an allocation of its own that
+/// wipes itself on drop, so moving the key set that holds it moves a pointer,
+/// never the seed.
+fn signing_key_from_seeds(
+    mldsa: &[u8; SECRET_KEY_BYTES],
+    ed25519: &[u8; SECRET_KEY_BYTES],
+) -> SigSecret {
+    let mut seeds = Zeroizing::new([0; SIG_SECRET_BYTES]);
+    seeds[..SECRET_KEY_BYTES].copy_from_slice(mldsa);
+    seeds[SECRET_KEY_BYTES..].copy_from_slice(ed25519);
+    SigSecret::from_seeds(&seeds)
 }
 
-fn random_signing_key() -> Result<Box<SigningKey>, PairingError> {
-    Ok(boxed_signing_key(&*random_secret()?))
+/// A composite signing key's two seeds, as a stored form holds them.
+fn signing_key_seeds(key: &SigSecret) -> [&[u8; SECRET_KEY_BYTES]; 2] {
+    const _: () = assert!(SIG_SECRET_BYTES == 2 * SECRET_KEY_BYTES);
+    let (halves, _) = key.as_seeds().as_chunks::<SECRET_KEY_BYTES>();
+    [&halves[0], &halves[1]]
+}
+
+fn random_signing_key() -> Result<SigSecret, PairingError> {
+    SigSecret::generate().map_err(|_| PairingError::Random)
 }
 
 fn random_kem_secret() -> Result<KemSecret, PairingError> {
@@ -488,14 +509,13 @@ pub struct AccountPublicKeys {
 }
 
 impl AccountPublicKeys {
-    /// Whether all three are usable keys: the identity key a usable signing
-    /// key ([`signing_public_key_is_usable`]: canonically encoded in the
-    /// prime-order subgroup, so not a small-order key or another spelling
-    /// of a key). The recovery key needs no check: any 32
-    /// bytes are an SLH-DSA public key (PK.seed, PK.root), each key with one
-    /// spelling. The encryption key is usable by its type: it was checked as
-    /// it was read. The identity key's signature is checked separately,
-    /// strictly.
+    /// Whether all three are usable keys: the identity key a usable
+    /// composite key ([`signing_public_key_is_usable`]), so its Ed25519 half
+    /// is not a small-order key or another spelling of a key. The recovery
+    /// key needs no check: any 32 bytes are an SLH-DSA public key (PK.seed,
+    /// PK.root), each key with one spelling. The encryption key is usable by
+    /// its type: it was checked as it was read. The identity key's signature
+    /// is checked separately, strictly.
     #[must_use]
     pub fn are_well_formed(&self) -> bool {
         signing_public_key_is_usable(&self.identity)
@@ -512,7 +532,7 @@ impl AccountPublicKeys {
 /// keys, and only the public half of the recovery key. Private halves are
 /// wiped on drop.
 pub struct AccountKeys {
-    identity: Box<SigningKey>,
+    identity: SigSecret,
     encryption: KemSecret,
     recovery_public: [u8; RECOVERY_PUBLIC_KEY_BYTES],
 }
@@ -549,14 +569,16 @@ impl AccountKeys {
         })
     }
 
-    /// The stored form: identity seed, encryption key's X-Wing seed,
-    /// recovery public key. Behind the app's unlock.
+    /// The stored form: the identity key's two seeds, encryption key's
+    /// X-Wing seed, recovery public key. Behind the app's unlock.
     #[must_use]
     pub fn to_stored(&self) -> Zeroizing<Vec<u8>> {
+        let [mldsa, ed25519] = signing_key_seeds(&self.identity);
         stored_form(
             STORED_KIND_ACCOUNT,
             &[
-                self.identity.as_bytes(),
+                mldsa,
+                ed25519,
                 self.encryption.as_seed(),
                 &self.recovery_public,
             ],
@@ -569,9 +591,10 @@ impl AccountKeys {
     /// # Errors
     /// [`StoredKeysError`] if `stored` isn't an account's stored form.
     pub fn from_stored(stored: &[u8]) -> Result<Self, StoredKeysError> {
-        let [identity, encryption, recovery_public] = stored_fields(stored, STORED_KIND_ACCOUNT)?;
+        let [mldsa, ed25519, encryption, recovery_public] =
+            stored_fields(stored, STORED_KIND_ACCOUNT)?;
         Ok(Self {
-            identity: boxed_signing_key(identity),
+            identity: signing_key_from_seeds(mldsa, ed25519),
             encryption: KemSecret::from_seed(encryption),
             recovery_public: *recovery_public,
         })
@@ -584,7 +607,7 @@ impl AccountKeys {
         statement: SignedStatement,
         fields: &[&[u8]],
     ) -> [u8; SIGNATURE_BYTES] {
-        self.identity.sign(&statement.message(fields)).to_bytes()
+        self.identity.sign(&statement.message(fields))
     }
 
     /// All three public keys. Computing the encryption public key expands
@@ -601,7 +624,7 @@ impl AccountKeys {
     /// The identity public key, which the signing key holds already.
     #[must_use]
     pub fn identity_public_key(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
-        self.identity.verifying_key().to_bytes()
+        self.identity.public_key().to_bytes()
     }
 
     /// The account's id: its identity key's [`KeyId`].
@@ -621,23 +644,21 @@ impl AccountKeys {
     /// own.
     #[cfg(test)]
     pub(crate) fn watch_secrets(&self) {
-        crate::heap_watch::register(self.identity.as_bytes());
+        crate::heap_watch::register(self.identity.as_seeds());
         crate::heap_watch::register(self.encryption.as_seed());
     }
 }
 
-/// Verifies a signature by the signing key `public_key` over `message`,
-/// strictly (no small-order keys, no malleable signatures).
+/// Verifies a composite signature by `public_key` over `message`: both
+/// halves, each strictly (no small-order Ed25519 key, no malleable
+/// signatures).
 #[must_use]
 pub fn verify_signature(
     public_key: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     message: &[u8],
     signature: &[u8; SIGNATURE_BYTES],
 ) -> bool {
-    VerifyingKey::from_bytes(public_key).is_ok_and(|key| {
-        key.verify_strict(message, &Signature::from_bytes(signature))
-            .is_ok()
-    })
+    SigPublic::from_bytes(public_key).is_ok_and(|key| key.verify(message, signature))
 }
 
 /// A device's public key set: what goes into its roster entry. The relay
@@ -712,7 +733,7 @@ impl DeviceKeys {
 /// A device's signing and relay keys: what it needs to keep syncing while
 /// the app is locked. Readable after the device's first unlock.
 pub struct DeviceSyncKeys {
-    signing: Box<SigningKey>,
+    signing: SigSecret,
     relay: KemSecret,
 }
 
@@ -721,7 +742,7 @@ impl DeviceSyncKeys {
     /// statements are verified against.
     #[must_use]
     pub fn signing_public_key(&self) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
-        self.signing.verifying_key().to_bytes()
+        self.signing.public_key().to_bytes()
     }
 
     /// The device's id in the account: its signing key's [`KeyId`].
@@ -745,15 +766,16 @@ impl DeviceSyncKeys {
     ) -> [u8; SIGNATURE_BYTES] {
         self.signing
             .sign(&labelled_message(statement.label(), fields))
-            .to_bytes()
     }
 
-    /// The stored form: signing seed, relay key's X-Wing seed.
+    /// The stored form: the signing key's two seeds, relay key's X-Wing
+    /// seed.
     #[must_use]
     pub fn to_stored(&self) -> Zeroizing<Vec<u8>> {
+        let [mldsa, ed25519] = signing_key_seeds(&self.signing);
         stored_form(
             STORED_KIND_DEVICE_SYNC,
-            &[self.signing.as_bytes(), self.relay.as_seed()],
+            &[mldsa, ed25519, self.relay.as_seed()],
         )
     }
 
@@ -763,9 +785,9 @@ impl DeviceSyncKeys {
     /// # Errors
     /// [`StoredKeysError`] if `stored` isn't a device's stored sync keys.
     pub fn from_stored(stored: &[u8]) -> Result<Self, StoredKeysError> {
-        let [signing, relay] = stored_fields(stored, STORED_KIND_DEVICE_SYNC)?;
+        let [mldsa, ed25519, relay] = stored_fields(stored, STORED_KIND_DEVICE_SYNC)?;
         Ok(Self {
-            signing: boxed_signing_key(signing),
+            signing: signing_key_from_seeds(mldsa, ed25519),
             relay: KemSecret::from_seed(relay),
         })
     }
@@ -777,7 +799,7 @@ impl DeviceSyncKeys {
 
     #[cfg(test)]
     fn watch_secrets(&self) {
-        crate::heap_watch::register(self.signing.as_bytes());
+        crate::heap_watch::register(self.signing.as_seeds());
         crate::heap_watch::register(self.relay.as_seed());
     }
 }
@@ -828,7 +850,9 @@ mod tests {
     fn account_keys_are_distinct_and_recovery_derives() {
         let (keys, recovery) = AccountKeys::generate().expect("rng");
         let public = keys.public_keys();
-        assert_ne!(public.identity, public.recovery);
+        // The identity and recovery keys differ even in kind (composite and
+        // SLH-DSA), so the identity key can't be the recovery key.
+        assert_ne!(ed25519_half(&public.identity), public.recovery);
         assert_eq!(RecoverySig::derive(&recovery).public_key(), public.recovery);
 
         let (other, _) = AccountKeys::generate().expect("rng");
@@ -896,7 +920,6 @@ mod tests {
             .expect("rng");
         assert!(statement.verify(&public.recovery, &[b"message"], &signature));
         assert!(!statement.verify(&public.recovery, &[b"messagf"], &signature));
-        assert!(!statement.verify(&public.identity, &[b"message"], &signature));
         // Under another label (the other recovery statement), it isn't.
         assert!(!RecoveryStatement::BackupKey.verify(&public.recovery, &[b"message"], &signature));
         // Hedged: signing again gives another signature, which verifies too.
@@ -905,9 +928,9 @@ mod tests {
             .expect("rng");
         assert_ne!(again, signature);
         assert!(statement.verify(&public.recovery, &[b"message"], &again));
-        // The identity key's signature (Ed25519, 64 bytes) is no recovery
-        // signature: the two differ even in length, so neither can be
-        // presented as the other.
+        // The identity key's signature (composite) is no recovery signature:
+        // the two differ even in length, so neither can be presented as the
+        // other.
         let by_identity = keys.sign_statement(SignedStatement::FleetSuccessor, &[b"message"]);
         assert_ne!(by_identity.len(), signature.len());
     }
@@ -946,16 +969,35 @@ mod tests {
         assert_ne!(DeviceKeys::generate().expect("rng").public_keys(), public);
     }
 
-    /// RFC 8032 §7.1 TEST 1: the Ed25519 public key for its secret key.
+    /// RFC 8032 §7.1 TEST 1: the Ed25519 half of a composite key read from
+    /// its two stored seeds is the Ed25519 public key for the second, so the
+    /// seeds are stored ML-DSA first.
     #[test]
-    fn ed25519_public_key_matches_rfc8032() {
-        let key = boxed_signing_key(&hex32(
-            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-        ));
+    fn a_signing_keys_ed25519_half_matches_rfc8032() {
+        let key = signing_key_from_seeds(
+            &[0x5a; SECRET_KEY_BYTES],
+            &hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+        );
         assert_eq!(
-            key.verifying_key().to_bytes(),
+            ed25519_half(&key.public_key().to_bytes()),
             hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
         );
+        let [mldsa, ed25519] = signing_key_seeds(&key);
+        assert_eq!(mldsa, &[0x5a; SECRET_KEY_BYTES]);
+        assert_eq!(
+            ed25519,
+            &hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        );
+    }
+
+    /// `key` with its Ed25519 half replaced by `half`.
+    fn with_ed25519_half(
+        key: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+        half: [u8; PUBLIC_KEY_BYTES],
+    ) -> [u8; SIGNING_PUBLIC_KEY_BYTES] {
+        let mut key = *key;
+        *key.last_chunk_mut().expect("the Ed25519 half") = half;
+        key
     }
 
     #[test]
@@ -1119,7 +1161,9 @@ mod tests {
                 assert!(!ed25519_public_key_is_usable(&alias), "p + {offset}");
             }
         }
-        assert!(ed25519_public_key_is_usable(&public.identity));
+        assert!(ed25519_public_key_is_usable(&ed25519_half(
+            &public.identity
+        )));
     }
 
     /// A key plus a point of small order is another encoding of no use: it
@@ -1147,13 +1191,17 @@ mod tests {
         assert!(x25519_public_key_is_usable(&honest));
         assert!(!x25519_public_key_is_usable(&aliased));
 
-        let identity = CompressedEdwardsY(public.identity)
-            .decompress()
-            .expect("on the curve");
+        let half = ed25519_half(&public.identity);
+        let identity = CompressedEdwardsY(half).decompress().expect("on the curve");
         let aliased = (identity + torsion).compress().to_bytes();
-        assert_ne!(aliased, public.identity);
-        assert!(ed25519_public_key_is_usable(&public.identity));
+        assert_ne!(aliased, half);
+        assert!(ed25519_public_key_is_usable(&half));
         assert!(!ed25519_public_key_is_usable(&aliased));
+        assert!(signing_public_key_is_usable(&public.identity));
+        assert!(!signing_public_key_is_usable(&with_ed25519_half(
+            &public.identity,
+            aliased
+        )));
     }
 
     /// A Person's key set is refused if any of its three keys is another
@@ -1164,11 +1212,14 @@ mod tests {
         let (keys, _) = AccountKeys::generate().expect("rng");
         let public = keys.public_keys();
         assert!(public.are_well_formed());
-        let identity = CompressedEdwardsY(public.identity)
+        let identity = CompressedEdwardsY(ed25519_half(&public.identity))
             .decompress()
             .expect("on the curve");
         let aliased = AccountPublicKeys {
-            identity: (identity + EIGHT_TORSION[1]).compress().to_bytes(),
+            identity: with_ed25519_half(
+                &public.identity,
+                (identity + EIGHT_TORSION[1]).compress().to_bytes(),
+            ),
             ..public
         };
         assert!(!aliased.are_well_formed());
@@ -1180,7 +1231,11 @@ mod tests {
         assert!(!x25519_public_key_is_usable(&[0; PUBLIC_KEY_BYTES]));
         let (keys, _) = AccountKeys::generate().expect("rng");
         let public = keys.public_keys();
-        assert!(ed25519_public_key_is_usable(&public.identity));
+        assert!(signing_public_key_is_usable(&public.identity));
+        assert!(!signing_public_key_is_usable(&with_ed25519_half(
+            &public.identity,
+            IDENTITY_POINT
+        )));
         assert!(x25519_public_key_is_usable(&x25519_public()));
     }
 
@@ -1191,35 +1246,47 @@ mod tests {
         point
     };
 
-    /// The stored forms' bytes, pinned with literal headers (version 3;
+    /// The stored forms' bytes, pinned with literal headers (version 4;
     /// kinds `A`, `S`, `V`) so a change to the format can't pass unnoticed:
     /// every existing device's keys would stop reading. Also pins the
-    /// recovery key's derivation from its secret, and each X-Wing seed's
-    /// public key (by SHA-256: it is 1,216 bytes).
+    /// recovery key's derivation from its secret, each X-Wing seed's public
+    /// key and each composite signing key (by SHA-256: they are 1,216 and
+    /// 1,984 bytes). The composite keys' digests were computed apart from
+    /// this crate, with OpenSSL's ML-DSA-65 from its seed and Ed25519.
     #[test]
     fn stored_forms_known_answers() {
         let recovery = RecoverySecret::from_bytes(&[0x33; RECOVERY_SECRET_BYTES]);
         assert_eq!(hex(&recovery.public_key()), KAT_RECOVERY_PUBLIC);
 
-        let mut account_form = vec![0x03, 0x41];
+        let mut account_form = vec![0x04, 0x41];
+        account_form.extend_from_slice(&[0x10; SECRET_KEY_BYTES]);
         account_form.extend_from_slice(&[0x11; SECRET_KEY_BYTES]);
         account_form.extend_from_slice(&[0x22; SECRET_KEY_BYTES]);
         account_form.extend_from_slice(&recovery.public_key());
         let account = AccountKeys::from_stored(&account_form).expect("pinned account form");
         let public = account.public_keys();
-        assert_eq!(hex(&public.identity), KAT_IDENTITY);
+        // The Ed25519 half is the key for its seed alone (unchanged from
+        // when the identity key was Ed25519); the whole key is pinned by
+        // digest.
+        assert_eq!(hex(&ed25519_half(&public.identity)), KAT_IDENTITY_ED25519);
+        assert_eq!(digest_bytes(&public.identity), KAT_IDENTITY);
         assert_eq!(digest(&public.encryption), KAT_ENCRYPTION);
         assert_eq!(account.to_stored().as_slice(), account_form.as_slice());
 
-        let mut sync_form = vec![0x03, 0x53];
+        let mut sync_form = vec![0x04, 0x53];
+        sync_form.extend_from_slice(&[0x43; SECRET_KEY_BYTES]);
         sync_form.extend_from_slice(&[0x44; SECRET_KEY_BYTES]);
         sync_form.extend_from_slice(&[0x55; SECRET_KEY_BYTES]);
         let sync = DeviceSyncKeys::from_stored(&sync_form).expect("pinned sync form");
-        assert_eq!(hex(&sync.signing_public_key()), KAT_SIGNING);
+        assert_eq!(
+            hex(&ed25519_half(&sync.signing_public_key())),
+            KAT_SIGNING_ED25519
+        );
+        assert_eq!(digest_bytes(&sync.signing_public_key()), KAT_SIGNING);
         assert_eq!(digest(&sync.relay_public_key()), KAT_RELAY);
         assert_eq!(sync.to_stored().as_slice(), sync_form.as_slice());
 
-        let mut vault_form = vec![0x03, 0x56];
+        let mut vault_form = vec![0x04, 0x56];
         vault_form.extend_from_slice(&[0x66; SECRET_KEY_BYTES]);
         let vault = DeviceVaultKey::from_stored(&vault_form).expect("pinned vault form");
         assert_eq!(digest(&vault.public_key()), KAT_VAULT);
@@ -1228,15 +1295,24 @@ mod tests {
 
     const KAT_RECOVERY_PUBLIC: &str =
         "3a3a5073d01e443dac39802e8da242d239c91435f5bbf38a68ccc6f5a41c27b0";
-    const KAT_IDENTITY: &str = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
+    const KAT_IDENTITY_ED25519: &str =
+        "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
+    const KAT_IDENTITY: &str = "ec7d94736ccc572102ccc40ac50854e00aba011a781e52966553d5592267acd2";
     const KAT_ENCRYPTION: &str = "efa4292736dc4550e9e73c92b3736fbe48757cc0516d9b5468be59ce270227ad";
-    const KAT_SIGNING: &str = "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48";
+    const KAT_SIGNING_ED25519: &str =
+        "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48";
+    const KAT_SIGNING: &str = "9ea902ed13ce91cfab8fa67bebd409f427c93624e163162af6f43c7510d4b411";
     const KAT_RELAY: &str = "d05c159f31d8ed88cb2d544e09f94a95cb95480b93853858587656d51f36e08e";
     const KAT_VAULT: &str = "70306d5fb0ace4f97b7d621d3e72c141045149a18823d3d41600dae878eba58a";
 
     /// SHA-256 of an X-Wing public key, in hex.
     fn digest(key: &KemPublic) -> String {
-        hex(&sha2::Sha256::digest(key.to_bytes()))
+        digest_bytes(&key.to_bytes())
+    }
+
+    /// SHA-256 of `bytes`, in hex.
+    fn digest_bytes(bytes: &[u8]) -> String {
+        hex(&sha2::Sha256::digest(bytes))
     }
 
     fn hex(bytes: &[u8]) -> String {

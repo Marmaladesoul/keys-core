@@ -50,8 +50,8 @@ const SECRET_DIR_MODE: u32 = 0o700;
 /// key is set up from the recovery secret while it is in memory, unless
 /// `without_backup_key` (an account made before backups).
 pub fn create(dir: &Path, endpoint: &str, author: &str, without_backup_key: bool) -> Result<()> {
-    let endpoint = parse_key(endpoint, "--endpoint")?;
-    let author = parse_key(author, "--author")?;
+    let endpoint: [u8; keys_pairing::keys::PUBLIC_KEY_BYTES] = parse_key(endpoint, "--endpoint")?;
+    let author: [u8; keys_pairing::keys::PUBLIC_KEY_BYTES] = parse_key(author, "--author")?;
     make_secret_dir(dir)?;
     let account = generate_pairing_account()?;
     let device = PairingDeviceKeys::generate()?;
@@ -160,8 +160,8 @@ pub fn enrol(
     author: &str,
     out: &Path,
 ) -> Result<()> {
-    let endpoint = parse_key(endpoint, "--endpoint")?;
-    let author = parse_key(author, "--author")?;
+    let endpoint: [u8; keys_pairing::keys::PUBLIC_KEY_BYTES] = parse_key(endpoint, "--endpoint")?;
+    let author: [u8; keys_pairing::keys::PUBLIC_KEY_BYTES] = parse_key(author, "--author")?;
     let account = match PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?) {
         Ok(account) => account,
         Err(error) => {
@@ -197,7 +197,8 @@ pub fn enrol(
 /// `account-open-enrolment`: check the enrolment in `file` against the
 /// account identity key `identity`.
 pub fn open_enrolment(file: &Path, identity: &str) -> Result<()> {
-    let identity = parse_key(identity, "--identity")?;
+    let identity: [u8; keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES] =
+        parse_key(identity, "--identity")?;
     let enrolment = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     match open_device_enrolment(enrolment, identity.to_vec()) {
         Ok(record) => {
@@ -259,9 +260,9 @@ pub(crate) fn describe_check(check: RecoveryCodeCheck) -> String {
     }
 }
 
-fn parse_key(text: &str, flag: &str) -> Result<[u8; 32]> {
+fn parse_key<const N: usize>(text: &str, flag: &str) -> Result<[u8; N]> {
     if !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("{flag} must be 32 bytes of hex");
+        bail!("{flag} must be {N} bytes of hex");
     }
     let bytes = (0..text.len())
         .step_by(2)
@@ -270,9 +271,9 @@ fn parse_key(text: &str, flag: &str) -> Result<[u8; 32]> {
                 .and_then(|pair| u8::from_str_radix(pair, 16).ok())
         })
         .collect::<Option<Vec<u8>>>();
-    match bytes.and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()) {
+    match bytes.and_then(|bytes| <[u8; N]>::try_from(bytes).ok()) {
         Some(key) => Ok(key),
-        None => bail!("{flag} must be 32 bytes of hex"),
+        None => bail!("{flag} must be {N} bytes of hex"),
     }
 }
 

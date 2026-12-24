@@ -800,9 +800,18 @@ fn put_vault_id(out: &mut Vec<u8>, id: &VaultId) {
 }
 
 fn put_count16(out: &mut Vec<u8>, count: usize) {
-    // Every list is capped well below `u16::MAX`.
+    // Every count written here is capped at or below `u16::MAX`: the
+    // assertions below hold it at compile time, so a cap that grows past a
+    // 2-byte field fails the build rather than writing a wrong length.
     out.extend_from_slice(&u16::try_from(count).unwrap_or(u16::MAX).to_be_bytes());
 }
+const _: () = assert!(
+    MAX_SEALED_BYTES <= u16::MAX as usize,
+    "a fleet entry's value length fits its 2-byte field"
+);
+const _: () = assert!(MAX_KEPT_FLEET_ENTRIES <= u16::MAX as usize);
+const _: () = assert!(MAX_ACCEPTED <= u16::MAX as usize);
+const _: () = assert!(MAX_PEERS <= u16::MAX as usize);
 
 fn put_count32(out: &mut Vec<u8>, count: usize) {
     out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_be_bytes());

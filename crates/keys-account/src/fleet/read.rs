@@ -701,7 +701,7 @@ pub struct FleetPerson {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersonState {
     /// Verified: their keys are pinned.
-    Connected(PersonPin),
+    Connected(Box<PersonPin>),
     /// Invited, and some endpoint has opened an invite: any of the
     /// account's devices can call the opener and verify. Each current
     /// device's invite to them, in ascending order of device id.
@@ -1776,28 +1776,34 @@ struct Successors {
 
 /// The account's keys replaced from document `doc_id`, if they have been:
 /// the highest of the authorised replacements leaving it, recovery-signed
-/// above signed by the old identity key, then by epoch, then check. Its
+/// above signed by the old identity key, then by epoch, then check, then
+/// subject (so a twin, the same successor signed again, can't flap). Its
 /// remover's enrolment travels in it, so it counts for following the
 /// replacement even if the old identity key signed an enrolment clashing
 /// with it, and, under the recovery key, even if that key tombstoned the
 /// remover.
 fn replacing(opened: &[Opened], doc_id: &[u8; DOC_ID_BYTES]) -> Option<AccountReplacement> {
-    opened
-        .iter()
-        .filter_map(|o| match &o.record {
-            FleetRecord::AccountReplacement(replacement)
-                if replacement.successor().leaves(doc_id) =>
-            {
-                Some(&**replacement)
-            }
-            _ => None,
-        })
+    highest_replacement(opened.iter().filter_map(|o| match &o.record {
+        FleetRecord::AccountReplacement(replacement) if replacement.successor().leaves(doc_id) => {
+            Some(&**replacement)
+        }
+        _ => None,
+    }))
+}
+
+/// The highest of `replacements`, as [`replacing`] ranks them: the same one
+/// whatever order they come in.
+pub(super) fn highest_replacement<'a>(
+    replacements: impl Iterator<Item = &'a AccountReplacement>,
+) -> Option<AccountReplacement> {
+    replacements
         .max_by_key(|replacement| {
             let successor = replacement.successor();
             (
                 replacement.authority(),
                 successor.epoch(),
                 successor.check(),
+                replacement.subject(),
             )
         })
         .cloned()
@@ -1852,15 +1858,15 @@ fn successor_view(
 ) {
     let all_successors = || {
         kept.iter().filter_map(|o| match &o.record {
-            FleetRecord::FleetSuccessor(successor) => Some(*successor),
+            FleetRecord::FleetSuccessor(successor) => Some(successor.clone()),
             _ => None,
         })
     };
     let own = all_successors()
         .filter(|successor| successor.check() == *own_check)
         .max_by_key(|own| (own.epoch(), own.previous()));
-    let epoch = own.map(|own| own.epoch());
-    let previous = own.map(|own| own.previous());
+    let epoch = own.as_ref().map(FleetSuccessor::epoch);
+    let previous = own.as_ref().map(FleetSuccessor::previous);
     // A replacement outranks any plain successor, and only its remover's
     // secrets count for it: from a current remover, or under the recovery
     // key from a remover the old identity key tombstoned.
@@ -1879,11 +1885,12 @@ fn successor_view(
             None => secrets.is_for(successor) && roster_devices.contains_key(sealer),
         };
     let mut successor_secrets: Vec<(DeviceId, SuccessorSecrets)> = successor
+        .as_ref()
         .map(|successor| {
             kept.iter()
                 .filter_map(|o| match &o.record {
                     FleetRecord::SuccessorSecrets(secrets)
-                        if counts_for(&o.signer, secrets, &successor) =>
+                        if counts_for(&o.signer, secrets, successor) =>
                     {
                         Some((o.signer, secrets.clone()))
                     }
@@ -2019,7 +2026,7 @@ fn sealed_account_keys(
         .iter()
         .filter_map(|o| match &o.record {
             FleetRecord::SealedAccountKeys(sealed) if roster_devices.contains_key(&o.signer) => {
-                Some((o.signer, sealed.clone()))
+                Some((o.signer, SealedAccountKeys::clone(sealed)))
             }
             _ => None,
         })
@@ -2270,7 +2277,7 @@ impl MootPeople {
                 removals
                     .entry(removal.person_id())
                     .or_insert_with(|| RemovedPerson {
-                        removal: *removal,
+                        removal: removal.clone(),
                         written_by: BTreeSet::new(),
                     })
                     .written_by
@@ -2342,7 +2349,7 @@ fn people(kept: &[Opened]) -> Vec<FleetPerson> {
             let mut friendship = None;
             let state = if let Some(pin) = pins.remove(&id) {
                 friendship = links.remove(&id);
-                PersonState::Connected(pin)
+                PersonState::Connected(Box::new(pin))
             } else if retired.contains(&id) {
                 return None;
             } else if let Some(mut invites) = issued.remove(&id) {

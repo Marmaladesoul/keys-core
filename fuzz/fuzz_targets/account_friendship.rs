@@ -56,8 +56,8 @@ fn enrolled(account: &AccountKeys) -> DeviceEnrolment {
         [(); 3].map(|()| DeviceKeys::generate().expect("scripted random"));
     let request = EnrolmentRequest::sign(
         &device,
-        endpoint.public_keys().signing,
-        author.public_keys().signing,
+        keys_pairing::keys::ed25519_half(&endpoint.public_keys().signing),
+        keys_pairing::keys::ed25519_half(&author.public_keys().signing),
     );
     DeviceEnrolment::sign(account, &request).expect("usable keys")
 }
@@ -86,14 +86,8 @@ fn fixture() -> &'static Fixture {
             key: FriendshipKey::generate().expect("scripted random"),
             ticket: Vec::new().into(),
         };
-        let friendship = Friendship {
-            ours: alice.identity_public_key(),
-            theirs: bob.identity_public_key(),
-        };
-        let bobs_view = Friendship {
-            ours: friendship.theirs,
-            theirs: friendship.ours,
-        };
+        let friendship = Friendship::new(&alice.identity_public_key(), &bob.identity_public_key());
+        let bobs_view = Friendship::new(friendship.theirs(), friendship.ours());
         let hers = enrolled(&alice);
         let her_devices = BTreeSet::from([hers.device_id()]);
         let [mac, phone, sold] = [(); 3].map(|()| enrolled(&bob));

@@ -124,11 +124,15 @@ struct Fixture {
 
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
 
+/// A usable Ed25519 key, for an endpoint or an author: the Ed25519 half of
+/// a fresh signing key.
 fn usable_key() -> [u8; 32] {
-    DeviceKeys::generate()
-        .expect("scripted random")
-        .public_keys()
-        .signing
+    keys_pairing::keys::ed25519_half(
+        &DeviceKeys::generate()
+            .expect("scripted random")
+            .public_keys()
+            .signing,
+    )
 }
 
 fn entry(author: [u8; 32], sealed: keys_account::fleet::SealedRecord) -> FleetEntry {
@@ -208,7 +212,7 @@ fn fixture() -> &'static Fixture {
                 .expect("usable keys"),
             ),
             FleetRecord::PersonRetired(PersonRetired::sign(&account, &CONNECTED)),
-            FleetRecord::FleetSuccessor(successor),
+            FleetRecord::FleetSuccessor(successor.clone()),
             FleetRecord::CarriedMembers(
                 CarriedMembers::sign(
                     &account,
@@ -468,7 +472,7 @@ fn fixture() -> &'static Fixture {
         let (at, replacements) = (account_records.len() - 2, account_records.len());
         for (sequence, record) in (13..).zip(account_records[at..replacements].iter().chain([
             &FleetRecord::SuccessorSecrets(replaced_for_bob),
-            &FleetRecord::SealedAccountKeys(keys_for_bob),
+            &FleetRecord::SealedAccountKeys(Box::new(keys_for_bob)),
         ])) {
             genuine.push(write(&alice, authors[0], sequence, record));
         }

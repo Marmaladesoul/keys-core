@@ -31,14 +31,18 @@ fn fixture() -> &'static Fixture {
         let device = DeviceKeys::generate().expect("scripted random");
         // The transport's endpoint and author ids are Ed25519 keys; other
         // devices' signing keys stand in for them.
-        let endpoint = DeviceKeys::generate()
-            .expect("scripted random")
-            .public_keys()
-            .signing;
-        let author = DeviceKeys::generate()
-            .expect("scripted random")
-            .public_keys()
-            .signing;
+        let endpoint = keys_pairing::keys::ed25519_half(
+            &DeviceKeys::generate()
+                .expect("scripted random")
+                .public_keys()
+                .signing,
+        );
+        let author = keys_pairing::keys::ed25519_half(
+            &DeviceKeys::generate()
+                .expect("scripted random")
+                .public_keys()
+                .signing,
+        );
         let request = EnrolmentRequest::sign(&device, endpoint, author);
         let genuine = DeviceEnrolment::sign(&account, &request)
             .expect("usable keys")

@@ -113,9 +113,9 @@ const SUITE_1_FORMAT_VERSION: u16 = 1;
 /// record under a 2-byte length, payload 2 a record whose binding the
 /// recovery key signed with Ed25519, payload 3 a record whose code links
 /// signed no generation, payload 4 a writer named by its signing key and a
-/// record of version 4; none is read, and a later build's file reads as
-/// newer.
-pub const PAYLOAD_VERSION: u16 = 5;
+/// record of version 4, payload 5 Ed25519 identity and device keys and
+/// signatures; none is read, and a later build's file reads as newer.
+pub const PAYLOAD_VERSION: u16 = 6;
 /// The payload whose record's binding the recovery key signed with
 /// Ed25519. Refused as a suite this build doesn't know, as suite 1 is: no
 /// reader is kept, but it isn't damage.
@@ -126,6 +126,9 @@ const UNSIGNED_GENERATION_PAYLOAD_VERSION: u16 = 3;
 /// The payload that named its writer by signing key: refused as payload 2
 /// is.
 const SIGNING_KEY_WRITER_PAYLOAD_VERSION: u16 = 4;
+/// The payload whose account section and signatures were Ed25519 alone:
+/// refused as payload 2 is.
+const ED25519_IDENTITY_PAYLOAD_VERSION: u16 = 5;
 /// The plaintext in each chunk but the last. Each chunk is sealed and opened
 /// on its own; slice 1 still holds the whole payload and file in memory on
 /// both sides, so streaming is for the client slices to add.
@@ -147,9 +150,9 @@ pub const HEADER_BYTES: usize = MAGIC.len()
 /// signs (a restore sets the backup key up afresh rather than carrying such
 /// a chain on). It isn't set by a length field: the record travels under a
 /// 4-byte length in a file and in a pairing bundle. With the recovery key's
-/// SLH-DSA signature on every link the longest record is 182,069 bytes,
-/// past what a 2-byte length holds, and composite post-quantum identity
-/// signatures will add more.
+/// SLH-DSA signature on every link and composite identity keys and
+/// signatures, the longest record is 377,655 bytes, past what a 2-byte
+/// length holds.
 pub const MAX_CHAIN_LINKS: usize = 14;
 /// The longest a record's byte form can be: longer is refused as it is read.
 pub const MAX_RECORD_BYTES: usize =
@@ -170,8 +173,9 @@ const HPKE_INFO_LABEL: &[u8] = b"keys backup";
 /// The version of a [`BackupKeyRecord`]'s byte form. Version 1 held an
 /// X25519 binding, version 2 one the recovery key signed with Ed25519,
 /// version 3 code links that signed no generation, version 4 links that
-/// named their survivors by signing key; none is read.
-const RECORD_VERSION: u8 = 5;
+/// named their survivors by signing key, version 5 Ed25519 identity keys
+/// and signatures; none is read.
+const RECORD_VERSION: u8 = 6;
 /// The generation of an account's first backup key.
 const FIRST_GENERATION: u32 = 0;
 /// The version of the fields a writer signs.
@@ -943,7 +947,8 @@ fn decode_payload(
         newer if newer > PAYLOAD_VERSION => return Err(OpenError::NewerFormat),
         ED25519_RECOVERY_PAYLOAD_VERSION
         | UNSIGNED_GENERATION_PAYLOAD_VERSION
-        | SIGNING_KEY_WRITER_PAYLOAD_VERSION => {
+        | SIGNING_KEY_WRITER_PAYLOAD_VERSION
+        | ED25519_IDENTITY_PAYLOAD_VERSION => {
             return Err(OpenError::UnknownSuite);
         }
         // No format-2 file was written with payload 1.

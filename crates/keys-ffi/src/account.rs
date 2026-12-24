@@ -52,7 +52,8 @@ pub enum AccountFfiError {
     /// Not a stored form, or a damaged one.
     #[error("the stored keys are damaged")]
     StoredKeysDamaged,
-    /// An endpoint id, author id or public key was not 32 bytes.
+    /// An id or public key wasn't its type's length: 32 bytes for an id or
+    /// an Ed25519 or X25519 key, an identity or signing key's for those.
     #[error("an id or public key isn't its type's length")]
     InvalidKeyLength,
     /// Not a device enrolment.

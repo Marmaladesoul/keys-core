@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use super::SigPublic;
+use super::{SIG_PUBLIC_BYTES, SigPublic};
 use crate::cpace::lv_cat;
 
 /// A key id's length.
@@ -40,15 +40,11 @@ impl KeyId {
         Self::of_bytes(role, &key.to_bytes())
     }
 
-    /// The id of the signing key `key` in `role`: the account identity or a
-    /// device signing key (Ed25519 keys for now). The key is
-    /// length-prefixed, so it never shares an id with a key of another
-    /// length.
+    /// The id of the composite key whose bytes are `key`, in `role`: the
+    /// same id as [`KeyId::of`] gives the key once read, without reading it.
+    /// Every composite key has one spelling, so its bytes name it.
     #[must_use]
-    pub fn of_signing_key(
-        role: KeyRole,
-        key: &[u8; crate::keys::SIGNING_PUBLIC_KEY_BYTES],
-    ) -> Self {
+    pub fn of_signing_key(role: KeyRole, key: &[u8; SIG_PUBLIC_BYTES]) -> Self {
         Self::of_bytes(role, key)
     }
 
@@ -90,15 +86,14 @@ mod tests {
     }
 
     #[test]
-    fn an_ed25519_keys_id_is_the_hash_under_its_role() {
-        let key = [0x5a; crate::keys::SIGNING_PUBLIC_KEY_BYTES];
-        let device = KeyId::of_signing_key(KeyRole::Device, &key);
-        let expected: [u8; KEY_ID_BYTES] =
-            Sha256::digest(lv_cat(&[b"keys device key id v1", &key])).into();
-        assert_eq!(device.as_bytes(), &expected);
-        assert_ne!(
-            KeyId::of_signing_key(KeyRole::AccountIdentity, &key),
-            device
-        );
+    fn a_keys_bytes_give_the_id_the_key_does() {
+        let key = SigSecret::generate().expect("rng");
+        let bytes = key.public_key().to_bytes();
+        for role in [KeyRole::Device, KeyRole::AccountIdentity] {
+            assert_eq!(
+                KeyId::of_signing_key(role, &bytes),
+                KeyId::of(role, key.public_key())
+            );
+        }
     }
 }

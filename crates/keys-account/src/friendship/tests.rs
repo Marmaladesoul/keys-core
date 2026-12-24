@@ -49,10 +49,7 @@ impl Friends {
     fn seen_by(&self, account: &AccountKeys) -> Friendship {
         let ours = account.identity_public_key();
         let [alice, bob] = [&self.alice, &self.bob].map(AccountKeys::identity_public_key);
-        Friendship {
-            ours,
-            theirs: if ours == alice { bob } else { alice },
-        }
+        Friendship::new(&ours, if ours == alice { &bob } else { &alice })
     }
 
     fn write(&self, account: &AccountKeys, record: &FriendRecord) -> FriendEntry {
@@ -292,10 +289,10 @@ fn neither_account_can_speak_for_the_other() {
 
     // From an account that is neither.
     let (carol, _) = AccountKeys::generate().expect("rng");
-    let hers = Friendship {
-        ours: carol.identity_public_key(),
-        theirs: friends.alice.identity_public_key(),
-    };
+    let hers = Friendship::new(
+        &carol.identity_public_key(),
+        &friends.alice.identity_public_key(),
+    );
     let sealed =
         seal_friend_record(&hers, &friends.place, &carol, &FriendRecord::Ended).expect("seals");
     assert_eq!(

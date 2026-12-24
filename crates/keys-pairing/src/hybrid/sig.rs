@@ -217,6 +217,18 @@ impl SigPublic {
         })))
     }
 
+    /// The Ed25519 half of the composite key whose bytes are `bytes`, as
+    /// those bytes hold it, without reading the key.
+    ///
+    /// # Panics
+    /// Never: the half's length is fixed.
+    #[must_use]
+    pub fn ed25519_half_of(bytes: &[u8; SIG_PUBLIC_BYTES]) -> [u8; ED25519_PUBLIC_BYTES] {
+        bytes[MLDSA_PUBLIC_BYTES..]
+            .try_into()
+            .expect("the Ed25519 half's length")
+    }
+
     /// The key's bytes.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; SIG_PUBLIC_BYTES] {

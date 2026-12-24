@@ -1218,7 +1218,8 @@ fn frozen_vault() -> BackupVault {
 /// signature), then 4 (the code's links sign their generation), within file
 /// format 2. It was written once more at those versions when the fields the
 /// recovery key signs in the binding went to version 3, and at 5 when the
-/// writer came to be named by its key id.
+/// writer came to be named by its key id. Payload and record went to 6
+/// when identity and device keys and signatures became composite.
 #[test]
 #[ignore = "writes testdata; run only for a deliberate format change"]
 fn write_the_frozen_backup() {
@@ -1250,9 +1251,9 @@ fn write_the_frozen_backup() {
 
 /// The recovery secret and fleet key the frozen backup was sealed with:
 /// test values, printed by `write_the_frozen_backup`.
-const FROZEN_SECRET: &str = "2a1ed2f45eda94d4dbac3be325409430";
+const FROZEN_SECRET: &str = "ceef96d064d87913dca1cd57aab079d7";
 const FROZEN_FLEET_KEY: &str =
-    "0346ea0f938a0cd3d2867a2240796af149ab1f03746d27dad2cf1d11cadfeb9afe34";
+    "044670bbf94d934603325a539057252afc36925d3f5118817c2b0eaea17e9410bb41";
 
 #[test]
 fn the_frozen_backup_opens() {

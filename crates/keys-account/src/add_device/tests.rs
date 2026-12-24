@@ -260,7 +260,7 @@ fn the_device_keys_frame_is_its_version_keys_author_and_request_exactly() {
     let expected = device_keys_payload(&new.keys, &new.author, &request);
     assert_eq!(payload.as_slice(), expected.as_slice());
     // Version, signing key, X-Wing relay and vault keys, author, signature.
-    assert_eq!(DEVICE_KEYS_BYTES, 1 + 32 + 1216 + 1216 + 32 + 64);
+    assert_eq!(DEVICE_KEYS_BYTES, 1 + 1984 + 1216 + 1216 + 32 + 3373);
     assert_eq!(payload.len(), DEVICE_KEYS_BYTES);
 
     // One byte short, one too many, another version: none is a device's
@@ -295,13 +295,14 @@ fn an_opening_with_anything_in_it_is_refused() {
 fn keys_that_cant_be_enrolled_get_no_bundle() {
     let trusted = trusted();
     let new = new_device();
-    // The author id is the device's own signing key: one key in two roles.
+    // The author id is the device's own signing key's Ed25519 half: one
+    // key in two roles.
     let mut p = paired();
     let frame = send_device_keys(
         &mut p.typing,
         &new.device,
         &p.typing_endpoint,
-        &new.keys.signing,
+        &keys_pairing::keys::ed25519_half(&new.keys.signing),
     )
     .unwrap();
     let opened = open_device_keys(&mut p.display, p.typing_endpoint, &frame).unwrap();
@@ -337,7 +338,8 @@ fn keys_that_cant_be_enrolled_get_no_bundle() {
         account,
         fleet_key: FleetKey::generate().unwrap(),
     };
-    let twin = DeviceSyncKeys::from_stored(&stored(b'S', &[[0x11; 32], [0x55; 32]])).unwrap();
+    let twin =
+        DeviceSyncKeys::from_stored(&stored(b'S', &[[0x10; 32], [0x11; 32], [0x55; 32]])).unwrap();
     let keys = DevicePublicKeys {
         signing: twin.signing_public_key(),
         ..new.keys.clone()

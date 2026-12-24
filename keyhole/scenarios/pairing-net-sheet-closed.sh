@@ -59,7 +59,7 @@ expect "result: not-verified"
 
 # An oversize message where a Reply belongs, then an oversize Hello.
 net --attack oversize
-expect "mallory: sent 2048 bytes where a reply belongs"
+expect "mallory: sent one byte past the longest message where a reply belongs"
 expect "display: transport too-large -> run-failed failure=abandoned runs-left=2"
 expect "mallory: oversize hello too-large"
 expect "display: showing-code=yes"

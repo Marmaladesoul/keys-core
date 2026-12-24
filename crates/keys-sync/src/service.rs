@@ -343,7 +343,11 @@ impl<B: TransportBinder> SyncService<B> {
     /// (the account is named regardless: name it again);
     /// [`VerbError::ShutDown`].
     pub async fn set_account(&self, account: Option<AccountConfig>) -> Result<(), VerbError> {
-        self.ask(|reply| Input::SetAccount { account, reply }).await
+        self.ask(|reply| Input::SetAccount {
+            account: account.map(Box::new),
+            reply,
+        })
+        .await
     }
 
     /// The account's status: its fleet document's session and the newest
