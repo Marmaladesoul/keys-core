@@ -828,7 +828,7 @@ pub struct IngestPeerOutcome {
     /// locally so entries can be placed into them (Phase 5d group adoption).
     /// The local side changed → the caller must persist.
     pub groups_added: Vec<Uuid>,
-    /// Existing groups whose metadata (name / notes / icon) the peer changed
+    /// Existing groups whose metadata (name / notes / icon / expiry) the peer changed
     /// more recently than us — adopted by LWW on the group's
     /// `modified_at` (Phase 5d group metadata). The local side changed →
     /// the caller must persist.
@@ -1704,7 +1704,7 @@ fn resolution_times(
 ///   `<Meta>` reconciliation is its own deferred slice, and minting a
 ///   second bin from a peer's would corrupt the single-bin invariant.
 /// - **present locally** → metadata LWW: if the peer's group changed more
-///   recently, adopt its name / notes / icon, id → `outcome.groups_updated`.
+///   recently, adopt its name / notes / icon / expiry, id → `outcome.groups_updated`.
 ///
 /// Group *tombstone-driven deletion* is the final 5d slice — this pass never
 /// removes a group. Metadata LWW keys on `modified_at`; re-parent LWW keys on
@@ -1814,6 +1814,14 @@ fn reconcile_peer_groups(
 /// same generation can't carry different stamps across replicas. Never
 /// touches `parent_uuid` (that's `reconcile_group_location`'s job) or
 /// `is_recycle_bin`.
+///
+/// The group's expiry follows the rule the content facets follow. It has to
+/// come with `modified_at` from every copy: a replica that took an edit's time
+/// but not its expiry would hold two expiries for one edit, and the tie could
+/// undo it where it was made. An entry's is taken only from the vault's own
+/// file, when its history shows the file was edited from ours
+/// ([`edited_from_ours`]); a group has no history, so here the later edit wins,
+/// even one made without having seen our expiry.
 fn reconcile_group_metadata(
     tx: &Connection,
     peer_group: &Group,
@@ -1872,6 +1880,20 @@ fn reconcile_group_metadata(
                 peer_mod,
                 uuid_str
             ],
+        )?;
+        updated = true;
+    }
+
+    let ours: Option<i64> = tx.query_row(
+        "SELECT expires_at FROM \"group\" WHERE uuid = ?1",
+        params![uuid_str],
+        |r| r.get(0),
+    )?;
+    let theirs = expiry_ms(&peer_group.times);
+    if facets::takes_peer_expiry(ours, theirs, local_mod, peer_mod)? {
+        tx.execute(
+            "UPDATE \"group\" SET expires_at = ?1 WHERE uuid = ?2",
+            params![theirs, uuid_str],
         )?;
         updated = true;
     }

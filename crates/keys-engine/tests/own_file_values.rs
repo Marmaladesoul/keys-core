@@ -1,5 +1,4 @@
-//! Nothing another app sets on an entry in the vault file is lost, nor on a
-//! group, but for its expiry.
+//! Nothing another app sets on an entry or a group in the vault file is lost.
 //!
 //! A save rebuilds the whole vault file from the mirror, so a field the mirror
 //! never takes from the file is wiped by the next save. These tests set every
@@ -21,7 +20,8 @@ use keepass_core::model::{
 };
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, EntryUpdate, IconRef, KeyProvider, KeyProviderError, NewEntryFields,
+    DbKey, Engine, EntryUpdate, GroupUpdate, IconRef, KeyProvider, KeyProviderError,
+    NewEntryFields, ParkConflictsResult,
 };
 use uuid::Uuid;
 
@@ -66,9 +66,6 @@ const ENTRY_EXEMPT: &[&str] = &[
 ];
 /// When this device last read the entry: not taken from another copy.
 const OWN_ACCESS_TIME: &str = "entry times: last_access_time";
-/// A group has no history to show whose change its expiry is, so the mirror's
-/// stands.
-const GROUP_EXPIRY: [&str; 2] = ["group times: expiry_time", "group times: expires"];
 const GROUP_EXEMPT: &[&str] = &[
     "id",
     "groups",
@@ -409,8 +406,7 @@ fn a_save_keeps_every_field_another_app_set() {
     let mut device = Device::opening(&plain);
     write(&device.file, &set);
     device.reconcile();
-    let [expiry, expires] = GROUP_EXPIRY;
-    assert_kept(&set, &device.saved(), &[OWN_ACCESS_TIME, expiry, expires]);
+    assert_kept(&set, &device.saved(), &[OWN_ACCESS_TIME]);
 }
 
 /// Another app edits from `set`: the old version goes to history, as its
@@ -537,6 +533,165 @@ fn an_older_file_put_back_undoes_nothing() {
     write(&device.file, &plain);
     device.reconcile();
     assert_eq!(quiet(&device.saved()), quiet(&set));
+}
+
+/// Another app gives the group an expiry and turns its searching off, in the
+/// group's edit time as its editor does.
+fn group_edited_elsewhere(vault: &Vault, modified: i64, expiry: Option<i64>) -> Vault {
+    let mut out = vault.clone();
+    let group = &mut out.root.groups[0];
+    group.times.last_modification_time = at(modified);
+    group.times.expires = expiry.is_some();
+    group.times.expiry_time = expiry.and_then(at);
+    group.enable_searching = Some(false);
+    out
+}
+
+fn group_expiry(vault: &Vault) -> Option<DateTime<Utc>> {
+    let times = &vault.root.groups[0].times;
+    times.expires.then_some(times.expiry_time).flatten()
+}
+
+/// A group has no history, so between an unsaved edit here and the file's the
+/// later one has all of the group's settings, the expiry with them.
+#[test]
+fn a_groups_settings_follow_its_later_edit() {
+    const OURS: i64 = EXPIRES + 1_000;
+    let (plain, _) = plain_and_set();
+    let soon = Utc::now().timestamp() + 60;
+    for (modified, theirs, want) in [
+        (EDITED, Some(EXPIRES), OURS),
+        (soon, Some(EXPIRES), EXPIRES),
+    ] {
+        let mut device = Device::opening(&plain);
+        let update = GroupUpdate {
+            name: Some("ours".into()),
+            expires_at: Some(Some(OURS * 1_000)),
+            ..Default::default()
+        };
+        device
+            .engine
+            .update_group(plain.root.groups[0].id.0, update)
+            .expect("edit group");
+        write(
+            &device.file,
+            &group_edited_elsewhere(&plain, modified, theirs),
+        );
+        device.reconcile();
+        let saved = device.saved();
+        assert_eq!(group_expiry(&saved), at(want), "modified at {modified}");
+        let theirs_won = saved.root.groups[0].enable_searching == Some(false);
+        assert_eq!(theirs_won, want == EXPIRES, "modified at {modified}");
+    }
+}
+
+/// Edited in the same second, a group keeps its expiry over a copy without one,
+/// and one the mirror never took is taken.
+#[test]
+fn an_expiry_beats_none_at_the_same_group_edit_time() {
+    let (plain, _) = plain_and_set();
+    let dated = group_edited_elsewhere(&plain, CREATED, Some(EXPIRES));
+    for (mirror, file) in [(&plain, &dated), (&dated, &plain)] {
+        let mut device = Device::opening(mirror);
+        write(&device.file, file);
+        device.reconcile();
+        assert_eq!(group_expiry(&device.saved()), at(EXPIRES));
+    }
+}
+
+/// A group's expiry before and after an edit: set, moved earlier, cleared.
+const GROUP_EXPIRY_EDITS: [(Option<i64>, Option<i64>); 3] = [
+    (None, Some(EXPIRES)),
+    (Some(EXPIRES), Some(EXPIRES - 1_000)),
+    (Some(EXPIRES), None),
+];
+
+/// Two devices share a vault file and also merge directly. A merge takes the
+/// group's edit time, so it takes the expiry of that edit too: were it left
+/// behind, the file would then show one edit with two expiries, and the older
+/// could win on the device that changed it.
+#[test]
+fn a_groups_expiry_travels_with_its_edit_time() {
+    let (plain, _) = plain_and_set();
+    let group = plain.root.groups[0].id.0;
+    let mut wrong = Vec::new();
+    for (before, after) in GROUP_EXPIRY_EDITS {
+        let mut a = Device::opening(&group_edited_elsewhere(&plain, CREATED, before));
+        let mut b = Device::sharing(&a);
+        let update = GroupUpdate {
+            expires_at: Some(after.map(|secs| secs * 1_000)),
+            ..Default::default()
+        };
+        a.engine.update_group(group, update).expect("edit group");
+        let copy = a.saved();
+        b.engine.ingest_peer("a", &copy).expect("pull");
+        b.reconcile();
+        let by_b = group_expiry(&b.saved());
+        a.reconcile();
+        let by_a = group_expiry(&a.saved());
+        if [by_a, by_b] != [after.and_then(at); 2] {
+            wrong.push(format!("{before:?} to {after:?}: a {by_a:?}, b {by_b:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A device that merged another's edit of a group's expiry, and then edits the
+/// group itself before it reads their shared file, keeps that expiry.
+#[test]
+fn a_later_edit_keeps_the_group_expiry_it_merged() {
+    let (plain, _) = plain_and_set();
+    let group = plain.root.groups[0].id.0;
+    let mut wrong = Vec::new();
+    for (before, after) in GROUP_EXPIRY_EDITS {
+        let mut a = Device::opening(&group_edited_elsewhere(&plain, CREATED, before));
+        let mut b = Device::sharing(&a);
+        let edited = group_edited_elsewhere(&plain, EDITED, after);
+        write(&a.file, &edited);
+        a.reconcile();
+        b.engine.ingest_peer("a", &edited).expect("pull");
+        let rename = GroupUpdate {
+            name: Some("renamed".into()),
+            ..Default::default()
+        };
+        b.engine.update_group(group, rename).expect("rename");
+        b.reconcile();
+        b.saved();
+        a.reconcile();
+        let by_a = group_expiry(&a.saved());
+        if by_a != after.and_then(at) {
+            wrong.push(format!("{before:?} to {after:?}: {by_a:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Copies whose groups differ only in the expiry haven't converged: a file
+/// without the mirror's is written again.
+#[test]
+fn a_file_missing_only_a_groups_later_expiry_is_written_again() {
+    let (plain, _) = plain_and_set();
+    for (theirs, ours) in GROUP_EXPIRY_EDITS {
+        let mut device = Device::opening(&group_edited_elsewhere(&plain, EDITED, ours));
+        write(
+            &device.file,
+            &group_edited_elsewhere(&plain, CREATED, theirs),
+        );
+        let result = device
+            .engine
+            .reconcile_with_disk_park_conflicts(&device.file, &composite(), Utc::now())
+            .expect("reconcile");
+        assert!(
+            matches!(
+                result,
+                ParkConflictsResult::Applied {
+                    needs_write_back: true,
+                    ..
+                }
+            ),
+            "{theirs:?}, ours {ours:?}: {result:?}"
+        );
+    }
 }
 
 /// Taking the file's values leaves nothing to take the next time.
