@@ -360,10 +360,13 @@ fn a_peer_cannot_take_the_vault_files_owner_id() {
         "{refused:?}"
     );
     let peer = reopen_kdbx(&peer_path);
-    assert!(matches!(
-        f.engine.ingest_peer(FILE_OWNER_ID, peer.vault()),
-        Err(keys_engine::EngineError::ReservedOwner)
-    ));
+    // Nor any id under the file's, where versions it held before are kept.
+    for id in [FILE_OWNER_ID, "file:", "file:0123"] {
+        assert!(matches!(
+            f.engine.ingest_peer(id, peer.vault()),
+            Err(keys_engine::EngineError::ReservedOwner)
+        ));
+    }
     assert_eq!(
         f.engine.conflict_owners(seed).expect("owners"),
         [FILE_OWNER_ID],

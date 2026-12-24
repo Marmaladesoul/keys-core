@@ -2458,6 +2458,9 @@ pub async fn open_vault_self_healing(
 /// saved back to the KDBX is dropped. That is intrinsic to "re-ingest from
 /// the source of truth" and is acceptable for the mid-session SE-failure
 /// case (the session was already unusable for protected fields).
+/// So is the other version of every held conflict, which may be nowhere else
+/// ([`Engine::entries_with_parked_conflict`]): where the mirror can still be
+/// read, have those resolved first.
 ///
 /// The rebuild starts from no recorded KDF settings, so it derives the KDBX
 /// only within this process's ceiling or at exactly `approved_kdf`. A client
