@@ -1427,6 +1427,14 @@ fn pinned(opened: &[Opened], kept: &BTreeSet<FleetEntry>) -> BTreeSet<DeviceEnro
 /// reach, and once the clash had dropped both, have the current device
 /// read as gone (or its own read in its place). Where no single one was
 /// kept, all of them clash.
+///
+/// Twins (one request under other signature bytes, [`DeviceEnrolment::has_request_of`])
+/// are one enrolment here: they share every id because they are the same
+/// device's, so they don't clash with each other, a twin of the kept one
+/// isn't beaten, and two kept twins are still a single winner. Only someone
+/// who can forge the identity key's Ed25519 half can make a twin, and
+/// counted as a clash it would knock the device out for any reader that
+/// hadn't kept one.
 fn clashing_enrolments(
     opened: &[Opened],
     pinned: &BTreeSet<DeviceEnrolment>,
@@ -1456,15 +1464,14 @@ fn clashing_enrolments(
         }
     }
     let mut clashes = Clashes::default();
-    for sharing in by_key.into_values().filter(|sharing| sharing.len() > 1) {
-        let kept: Vec<&DeviceEnrolment> = sharing.iter().filter(|e| pinned.contains(*e)).collect();
-        let winner = match kept.as_slice() {
-            [first] => Some(*first),
-            _ => None,
-        };
+    for sharing in by_key.into_values() {
+        if one_request(sharing.iter()).is_some() {
+            continue;
+        }
+        let winner = one_request(sharing.iter().filter(|e| pinned.contains(*e)));
         for enrolment in &sharing {
             match winner {
-                Some(first) if first == enrolment => {}
+                Some(first) if first.has_request_of(enrolment) => {}
                 Some(_) => {
                     clashes.beaten.insert(enrolment.clone());
                     clashes.clashing.insert(enrolment.clone());
@@ -1476,6 +1483,14 @@ fn clashing_enrolments(
         }
     }
     clashes
+}
+
+/// The first of `enrolments` if there is one and every other is its twin.
+fn one_request<'a>(
+    mut enrolments: impl Iterator<Item = &'a DeviceEnrolment>,
+) -> Option<&'a DeviceEnrolment> {
+    let first = enrolments.next()?;
+    enrolments.all(|e| e.has_request_of(first)).then_some(first)
 }
 
 /// Each device's enrolment among `opened` that doesn't clash: of a removed
@@ -2381,4 +2396,78 @@ fn people(kept: &[Opened]) -> Vec<FleetPerson> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod clash_tests {
+    use keys_pairing::{AccountKeys, DeviceKeys};
+
+    use super::*;
+    use crate::enrolment::EnrolmentRequest;
+    use crate::test_support::usable_ed25519;
+
+    fn enrol(account: &AccountKeys, author: [u8; PUBLIC_KEY_BYTES]) -> DeviceEnrolment {
+        let request = EnrolmentRequest::sign(
+            &DeviceKeys::generate().expect("rng"),
+            usable_ed25519(),
+            author,
+        );
+        DeviceEnrolment::sign(account, &request).expect("usable keys")
+    }
+
+    /// `enrolments` as opened, each its own entry. A twin's signature doesn't
+    /// verify, so only a read past opening can hold one.
+    fn opened(enrolments: &[&DeviceEnrolment]) -> Vec<Opened> {
+        enrolments
+            .iter()
+            .zip(0u8..)
+            .map(|(enrolment, n)| Opened {
+                entry: FleetEntry {
+                    author: enrolment.author_id(),
+                    key: vec![n],
+                    value: Vec::new(),
+                },
+                signer: enrolment.device_id(),
+                sequence: 1,
+                record: FleetRecord::Enrolment((*enrolment).clone()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn twins_dont_clash_or_unseat_a_winner() {
+        let (account, _) = AccountKeys::generate().expect("rng");
+        let alice = enrol(&account, usable_ed25519());
+        let twin = alice.twin();
+        assert_ne!(alice, twin);
+        let none = BTreeSet::new();
+        let removed = BTreeSet::new();
+
+        // Alone, twins are one device's enrolment, whatever was kept.
+        for pinned in [none.clone(), BTreeSet::from([twin.clone()])] {
+            let clashes = settled_clashes(&opened(&[&alice, &twin]), &pinned, &removed);
+            assert!(clashes.clashing.is_empty());
+            assert!(clashes.beaten.is_empty());
+        }
+
+        // A squatter on Alice's author still clashes. With Alice (or both
+        // twins) kept, she wins and her twin isn't beaten; with nothing
+        // kept, all three clash, as two enrolments did before.
+        let squatter = enrol(&account, alice.author_id());
+        let all = opened(&[&alice, &twin, &squatter]);
+        for pinned in [
+            BTreeSet::from([alice.clone()]),
+            BTreeSet::from([alice.clone(), twin.clone()]),
+        ] {
+            let clashes = settled_clashes(&all, &pinned, &removed);
+            assert_eq!(clashes.beaten, BTreeSet::from([squatter.clone()]));
+            assert_eq!(clashes.clashing, BTreeSet::from([squatter.clone()]));
+        }
+        let clashes = settled_clashes(&all, &none, &removed);
+        assert_eq!(
+            clashes.clashing,
+            BTreeSet::from([alice.clone(), twin.clone(), squatter.clone()])
+        );
+        assert!(clashes.beaten.is_empty());
+    }
 }
