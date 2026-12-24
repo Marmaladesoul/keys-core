@@ -171,9 +171,29 @@ pub fn apply_pending(conn: &mut Connection) -> Result<(), MigrationError> {
 
     for migration in MIGRATIONS {
         if migration.version <= current {
+            // Fast path: the pre-loop read already shows this applied, so a
+            // fully-migrated open (the common case) opens no transaction and
+            // takes no write lock at all.
             continue;
         }
         let tx = conn.transaction()?;
+        // The pre-loop read was taken before we held the write lock. Another
+        // process opening the same fresh mirror may have applied this
+        // migration in the gap; now that the write lock (IMMEDIATE, set at
+        // open) has serialised us behind it, re-read the version inside the
+        // transaction and skip what it already did, rather than applying the
+        // same migration a second time.
+        let applied: u32 = {
+            let raw: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |row| row.get(0),
+            )?;
+            u32::try_from(raw).unwrap_or(0)
+        };
+        if migration.version <= applied {
+            continue;
+        }
         tx.execute_batch(migration.sql)?;
         tx.execute(
             "INSERT INTO schema_version (version) VALUES (?1)",

@@ -10,12 +10,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{Clock, SystemClock};
 use keepass_core::protector::FieldProtector;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use zeroize::Zeroizing;
 
 use crate::error::EngineError;
@@ -31,6 +32,14 @@ use crate::reconcile::{self, ParkConflictsResult};
 use crate::save::{self, SelfWriteSignature};
 use crate::strength::{self, Strength};
 use crate::uuid_source::{RandomUuids, UuidSource};
+
+/// How long a contended write waits for the mirror's single write lock
+/// before giving up with "database is locked". Two processes share one App
+/// Group mirror (the `AutoFill` extension and the main app), so a save in each
+/// at once is expected; the loser should wait out the winner's short write,
+/// not fail. Set explicitly at open so the window is our deliberate choice,
+/// not whatever default the SQLite binding happens to install.
+const MIRROR_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 // `impl Engine { ... }` blocks split across files by concern; each
 // submodule contributes its slice of the engine's public method
@@ -518,6 +527,19 @@ impl Engine {
         // file (`<base>.sqlite-journal`) is dropped automatically on
         // the first WAL-mode write.
         conn.execute_batch("PRAGMA journal_mode = WAL")?;
+
+        // WAL still allows only one writer at a time. Begin every write
+        // transaction as IMMEDIATE so it takes the write lock at BEGIN —
+        // where SQLite's busy handler runs and will wait up to the busy
+        // timeout — instead of as a DEFERRED read that upgrades to a write
+        // mid-transaction, which fails at once because the handler is never
+        // entered on an in-transaction lock upgrade. Read-only transactions
+        // opt back to DEFERRED individually (see `mutations::entry_revision`)
+        // so a plain read never takes the write lock. Set before
+        // `apply_pending` so two processes opening the same fresh mirror
+        // serialise their migrations through the write lock too.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        conn.busy_timeout(Duration::from_millis(MIRROR_BUSY_TIMEOUT_MS))?;
 
         migrations::apply_pending(&mut conn)?;
 
