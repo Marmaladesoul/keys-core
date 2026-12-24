@@ -232,6 +232,26 @@ impl PersistenceState {
     }
 }
 
+/// Inside an open (IMMEDIATE) transaction, has the mirror moved since a
+/// projection or read taken when its `mutation_seq` was `projected_at_seq`?
+///
+/// A read-then-write operation reads the seq before projecting (or listing
+/// the rows it will act on), then takes the write lock and calls this as the
+/// first thing under it. Another connection that committed a mutation in the
+/// gap has bumped `mutation_seq`, so a different value means the plan is stale
+/// and must not be applied — the caller re-projects and retries, or refuses.
+///
+/// Note the limit shared with [`PersistenceState`]'s own checks: `conflict_*`
+/// writes don't move `mutation_seq`, so a caller that also depends on specific
+/// parked conflict rows re-checks those separately (as the projected-vault
+/// replace does with its `consumed` rows).
+pub(crate) fn mirror_moved_since(
+    conn: &Connection,
+    projected_at_seq: i64,
+) -> Result<bool, EngineError> {
+    Ok(PersistenceState::read(conn)?.mutation_seq != projected_at_seq)
+}
+
 impl KdbxStateSignature {
     /// Stat `path` and build a signature from its `(mtime, size)` —
     /// the same truncating-millisecond formula

@@ -1077,6 +1077,11 @@ impl Engine {
         entry_uuid: Uuid,
         version: &HistoryVersionId,
     ) -> Result<(), EngineError> {
+        // Capture the mirror's seq before listing the versions, so the free
+        // fn can refuse under the lock if the history shifted meanwhile (a
+        // permanent delete must not fall on a version a concurrent prune
+        // renumbered — see `delete_history_versions`).
+        let projected_at_seq = self.persistence_state()?.mutation_seq;
         let versions = self.history_versions(entry_uuid)?;
         let record = &versions.newest(version)?.record;
         let indices: Vec<u32> = versions.matching(version).iter().map(|v| v.index).collect();
@@ -1107,6 +1112,7 @@ impl Engine {
         mutations::delete_history_versions(
             &mut self.conn,
             entry_uuid,
+            projected_at_seq,
             &indices,
             &holder.custom_data,
         )?;
@@ -1164,6 +1170,11 @@ impl Engine {
         entry_uuid: Uuid,
         version: &HistoryVersionId,
     ) -> Result<(), EngineError> {
+        // Capture the mirror's seq before resolving the version to an index,
+        // so the free fn can refuse under the lock if the history shifted
+        // meanwhile and the index now names a different snapshot (see
+        // `restore_entry_from_history`).
+        let projected_at_seq = self.persistence_state()?.mutation_seq;
         let history_index = self.history_versions(entry_uuid)?.newest(version)?.index;
         let max_items = crate::meta::read_history_max_items(&self.conn)?;
         let now = self.now_ms();
@@ -1172,6 +1183,7 @@ impl Engine {
             &self.fingerprint_key,
             &*self.field_protector,
             entry_uuid,
+            projected_at_seq,
             history_index,
             max_items,
             now,

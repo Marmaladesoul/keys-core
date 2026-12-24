@@ -97,6 +97,18 @@ pub(crate) enum ProjectedIngest {
     MirrorMoved,
 }
 
+/// Whether [`ingest_peer`] merged the peer, or found the mirror had moved
+/// since the projection it was handed and did nothing.
+#[derive(Debug)]
+pub(crate) enum PeerIngest {
+    /// The merge ran against a still-current projection and committed.
+    Ingested(IngestPeerOutcome),
+    /// The mirror's `mutation_seq` moved between the projection and the write
+    /// lock, so the projection the merge would classify against is stale:
+    /// nothing was written. The caller re-projects and retries.
+    MirrorMoved,
+}
+
 /// Replace the mirror with `vault`, rebuilt in memory from a projection of
 /// this mirror taken when its `mutation_seq` was `projected_at_seq` — unless
 /// the mirror has moved since, because replacing it would discard whatever
@@ -889,10 +901,11 @@ pub(crate) fn ingest_peer(
     fingerprint_key: &[u8; 32],
     protector: &dyn FieldProtector,
     owner: Owner<'_>,
+    projected_at_seq: i64,
     local: &Vault,
     peer: &Vault,
     now: DateTime<Utc>,
-) -> Result<IngestPeerOutcome, EngineError> {
+) -> Result<PeerIngest, EngineError> {
     refuse_repeated_group_ids(&peer.root)?;
     // One session-key fetch per call — same discipline as `ingest`.
     let session_key = protector
@@ -949,6 +962,19 @@ pub(crate) fn ingest_peer(
 
     let mut outcome = IngestPeerOutcome::default();
     let tx = conn.transaction()?;
+
+    // The classification below is built against `local`, projected before we
+    // took the write lock. If another connection committed a mutation in that
+    // gap, `local` is stale: advancing an entry from it (an AutoMerged
+    // rebuild, say) would erase that change with no conflict and no error, and
+    // a peer tombstone or meta difference would be judged against a stale
+    // copy. Re-check the mirror's `mutation_seq` under the lock, as the first
+    // thing in the transaction; if it moved, write nothing and let the caller
+    // re-project. (`conflict_*` writes don't move `mutation_seq`; the
+    // post-ingest sweep re-reads parked rows on the retry's projection.)
+    if crate::save::mirror_moved_since(&tx, projected_at_seq)? {
+        return Ok(PeerIngest::MirrorMoved);
+    }
 
     // Phase 5d: reconcile the peer's GROUP tree before the entry passes —
     // adopt peer-only groups (so an entry moved/added into a group the peer
@@ -1330,7 +1356,7 @@ pub(crate) fn ingest_peer(
     reconcile_peer_meta(&tx, &local.meta, &merged_meta)?;
 
     tx.commit()?;
-    Ok(outcome)
+    Ok(PeerIngest::Ingested(outcome))
 }
 
 /// Reconcile the peer's vault Meta into the local mirror by LWW (Phase 5 —
@@ -3422,7 +3448,9 @@ mod ingest_peer_tests {
     //! inspection of the `conflict_*` rows. Logic-level — the real-KDBX
     //! history-identity soak is the Phase-4 gate.
 
-    use super::{IngestPeerOutcome, ProjectedIngest, ingest_peer, ingest_projected_vault};
+    use super::{
+        IngestPeerOutcome, PeerIngest, ProjectedIngest, ingest_peer, ingest_projected_vault,
+    };
     use crate::conflict_rows;
     use crate::migrations;
     use crate::reconcile::{Owner, PeerOwner};
@@ -3609,6 +3637,139 @@ mod ingest_peer_tests {
         );
     }
 
+    /// The merge path's guard: `ingest_peer` projects the mirror outside the
+    /// write lock, so if another writer commits between that projection and
+    /// the lock, merging the stale projection would rebuild entries from it
+    /// and erase the other writer's change. Given a `projected_at_seq` that no
+    /// longer matches the mirror, it must refuse (`MirrorMoved`) and write
+    /// nothing, never merge. Without the guard this merge would clobber the
+    /// `saved meanwhile` title; the final assertion is what fails pre-fix.
+    #[test]
+    fn ingest_peer_refuses_a_mirror_that_moved() {
+        let id = Uuid::new_v4();
+        let local = vault_of(vec![entry_at(id, "local", 1)]);
+        let mut conn = seeded(&local);
+        let at = super::PersistenceState::read(&conn)
+            .expect("state")
+            .mutation_seq;
+
+        // Another writer commits to the same entry after `at` was captured.
+        conn.execute(
+            "UPDATE entry SET title = 'saved meanwhile' WHERE uuid = ?1",
+            params![id.to_string()],
+        )
+        .expect("another write");
+
+        // A peer carrying its own newer edit to that same entry.
+        let peer = vault_of(vec![entry_at(id, "peer", 2)]);
+        let refused = ingest_peer(
+            &mut conn,
+            &FP_KEY,
+            &TestProtector,
+            Owner::Peer(PeerOwner::new("p").expect("a peer's id")),
+            at,
+            &local,
+            &peer,
+            ingest_now(),
+        )
+        .expect("ingest_peer");
+        assert!(matches!(refused, PeerIngest::MirrorMoved), "{refused:?}");
+
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM entry WHERE uuid = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .expect("read title");
+        assert_eq!(
+            title, "saved meanwhile",
+            "the refused merge changed nothing"
+        );
+
+        // With the current seq, the same merge proceeds.
+        let now = super::PersistenceState::read(&conn)
+            .expect("state")
+            .mutation_seq;
+        let landed = ingest_peer(
+            &mut conn,
+            &FP_KEY,
+            &TestProtector,
+            Owner::Peer(PeerOwner::new("p").expect("a peer's id")),
+            now,
+            &local,
+            &peer,
+            ingest_now(),
+        )
+        .expect("ingest_peer");
+        assert!(
+            matches!(landed, PeerIngest::Ingested(_)),
+            "an unmoved mirror merges: {landed:?}"
+        );
+    }
+
+    /// The history-version guard: `restore_history_version` /
+    /// `delete_history_version` resolve a version to an index from the history
+    /// list read before the write lock, then act on that index under it. If
+    /// another writer renumbered the history meanwhile, the index now names a
+    /// different snapshot — and deleting the wrong one is permanent. Given a
+    /// `projected_at_seq` that no longer matches, both free fns refuse
+    /// (`MirrorChangedMeanwhile`) as the first thing in their transaction,
+    /// before touching any history row. Without the guard they would act on
+    /// the stale index; the refusal assertions are what fail pre-fix.
+    #[test]
+    fn history_version_ops_refuse_a_mirror_that_moved() {
+        let id = Uuid::new_v4();
+        let vault = vault_of(vec![entry_at(id, "local", 1)]);
+        let mut conn = seeded(&vault);
+        let at = super::PersistenceState::read(&conn)
+            .expect("state")
+            .mutation_seq;
+
+        // Another writer commits to the same entry after `at` was captured.
+        conn.execute(
+            "UPDATE entry SET title = 'saved meanwhile' WHERE uuid = ?1",
+            params![id.to_string()],
+        )
+        .expect("another write");
+
+        let del = crate::mutations::delete_history_versions(&mut conn, id, at, &[0], &[])
+            .expect_err("a moved mirror must refuse a history delete");
+        assert!(
+            matches!(del, crate::EngineError::MirrorChangedMeanwhile),
+            "{del:?}"
+        );
+
+        let restore = crate::mutations::restore_entry_from_history(
+            &mut conn,
+            &FP_KEY,
+            &TestProtector,
+            id,
+            at,
+            0,
+            1,
+            0,
+        )
+        .expect_err("a moved mirror must refuse a history restore");
+        assert!(
+            matches!(restore, crate::EngineError::MirrorChangedMeanwhile),
+            "{restore:?}"
+        );
+
+        // Both refused before touching a row: the meanwhile-save is intact.
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM entry WHERE uuid = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .expect("read title");
+        assert_eq!(
+            title, "saved meanwhile",
+            "the refused history ops changed nothing"
+        );
+    }
+
     /// A settle's conflict-row drops share its landing's guard: none over a
     /// mirror that moved since the projection they were decided on, and
     /// over an unmoved one only rows still as read, so a newer version
@@ -3696,16 +3857,24 @@ mod ingest_peer_tests {
         local: &Vault,
         peer: &Vault,
     ) -> IngestPeerOutcome {
-        ingest_peer(
+        let at = super::PersistenceState::read(conn)
+            .expect("state")
+            .mutation_seq;
+        match ingest_peer(
             conn,
             &FP_KEY,
             &TestProtector,
             Owner::Peer(PeerOwner::new(owner).expect("a peer's id")),
+            at,
             local,
             peer,
             ingest_now(),
         )
         .expect("ingest_peer")
+        {
+            PeerIngest::Ingested(outcome) => outcome,
+            PeerIngest::MirrorMoved => panic!("mirror moved in a single-threaded test"),
+        }
     }
 
     /// The fixed "now" every test ingest stamps its `quota_trim` tombstones with.
