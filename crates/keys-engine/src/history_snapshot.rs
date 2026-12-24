@@ -86,6 +86,9 @@ use crate::util::sql::{dt_to_ms, expiry_ms, parse_host};
 /// layout of a snapshot (and nothing does: the content hash used for
 /// history tombstones is computed over the *projected*
 /// [`Entry`], never over these bytes).
+///
+/// A held conflict's record has this shape too, and the vault file's may be
+/// the only copy: a changed shape must still read the ones already written.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct HistorySnapshotIo {
     pub(crate) title: String,
