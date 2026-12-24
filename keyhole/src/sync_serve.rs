@@ -486,7 +486,7 @@ fn other_accounts(devices: &[PathBuf]) -> Result<OtherAccounts> {
             .public_keys()
             .identity;
         let identity = AccountIdentity::try_from(identity.as_slice())
-            .context("an account identity that isn't 32 bytes")?;
+            .context("an account identity that isn't a composite signing key's length")?;
         enrolments
             .entry(identity)
             .or_default()

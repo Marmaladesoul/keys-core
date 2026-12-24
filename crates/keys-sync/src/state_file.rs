@@ -812,6 +812,12 @@ const _: () = assert!(
 const _: () = assert!(MAX_KEPT_FLEET_ENTRIES <= u16::MAX as usize);
 const _: () = assert!(MAX_ACCEPTED <= u16::MAX as usize);
 const _: () = assert!(MAX_PEERS <= u16::MAX as usize);
+const _: () = assert!(
+    MAX_FRIENDSHIP_VALUE_BYTES <= u16::MAX as usize,
+    "a friendship entry's value length fits its 2-byte field"
+);
+const _: () = assert!(MAX_FRIENDSHIPS <= u16::MAX as usize);
+const _: () = assert!(MAX_KEPT_FRIENDSHIP_ENTRIES <= u16::MAX as usize);
 
 fn put_count32(out: &mut Vec<u8>, count: usize) {
     out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_be_bytes());

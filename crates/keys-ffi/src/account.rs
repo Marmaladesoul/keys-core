@@ -591,8 +591,8 @@ pub struct DeviceEnrolmentRecord {
 /// identity key is `account_identity`.
 ///
 /// # Errors
-/// [`AccountFfiError::InvalidKeyLength`] if `account_identity` isn't 32
-/// bytes; otherwise the enrolment's own refusal.
+/// [`AccountFfiError::InvalidKeyLength`] if `account_identity` isn't a
+/// composite signing key's length; otherwise the enrolment's own refusal.
 #[uniffi::export]
 pub fn open_device_enrolment(
     enrolment: Vec<u8>,
@@ -751,8 +751,8 @@ impl AccountRoster {
     /// `account_identity`. One refused enrolment refuses the whole roster.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidKeyLength`] if `account_identity` isn't 32
-    /// bytes; an enrolment's own refusal; or
+    /// [`AccountFfiError::InvalidKeyLength`] if `account_identity` isn't a
+    /// composite signing key's length; an enrolment's own refusal; or
     /// [`AccountFfiError::RosterSharedKey`].
     #[uniffi::constructor]
     pub fn open(

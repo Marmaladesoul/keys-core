@@ -25,8 +25,10 @@
 //! ([`DeviceEnrolment::request`]), and the devices kept need nothing new.
 //!
 //! The byte form is fixed-length: `version ‖ signing ‖ relay ‖ vault ‖
-//! endpoint ‖ author ‖ device signature ‖ account signature`, 2,657 bytes:
-//! the relay and vault keys are X-Wing keys of 1,216 bytes, the rest 32.
+//! endpoint ‖ author ‖ device signature ‖ account signature`, 11,227 bytes:
+//! the signing key is a composite of 1,984 bytes, the relay and vault keys
+//! are X-Wing keys of 1,216 bytes, the endpoint and author keys 32 bytes,
+//! and each signature a composite of 3,373 bytes.
 //! The device signature is the request's, over the version and the five
 //! keys, each a field of its own; the account signature is the account
 //! identity key's [`SignedStatement::DeviceEnrolment`] over the same fields

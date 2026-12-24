@@ -223,8 +223,8 @@ impl PairingSession {
     /// keys, the endpoint id it paired from and its author id.
     ///
     /// # Errors
-    /// [`PairingFfiError::InvalidKeyLength`] for a key or id that isn't 32
-    /// bytes; the session's refusal of the frame
+    /// [`PairingFfiError::InvalidKeyLength`] for a key or id of the wrong
+    /// length; the session's refusal of the frame
     /// ([`PairingFfiError::SessionUnexpectedFrame`] if the other side sent
     /// something else: it is not the device already in the account);
     /// [`PairingFfiError::AddDeviceMalformed`],

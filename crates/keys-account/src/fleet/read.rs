@@ -1444,7 +1444,7 @@ fn clashing_enrolments(
     let mut by_key: BTreeMap<[u8; PUBLIC_KEY_BYTES], Vec<DeviceEnrolment>> = BTreeMap::new();
     for enrolment in &enrolments {
         // No key serves two devices or two purposes: a device's signing key
-        // (its Ed25519 key) is never another's endpoint or author key, and a
+        // (its Ed25519 half) is never another's endpoint or author key, and a
         // device id (a hash) never any key, so one map serves all four.
         for key in [
             *enrolment.device_id().as_bytes(),
