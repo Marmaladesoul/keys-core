@@ -189,6 +189,13 @@ pub enum IngestError {
     /// The engine was closed (the vault locked) while it ran.
     #[error("the engine is closed")]
     Closed,
+    /// The merge gave up because the vault's own mirror kept changing under
+    /// it: another connection committed between the projection and the write
+    /// lock, repeatedly, so merging would have rebuilt the vault from a stale
+    /// view. Nothing was written. Transient — the head is left pending for a
+    /// later round to retry, and the peer isn't charged for it.
+    #[error("the vault kept changing under the merge")]
+    MirrorMoved,
     #[error("the merge failed ({0:?})")]
     Failed(FailureCode),
 }

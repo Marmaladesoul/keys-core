@@ -85,6 +85,9 @@ impl SyncVaultEngine {
             Engine2Error::TestVaultMarkerMismatch { .. } => IngestError::TestVaultMarkerMismatch,
             Engine2Error::VaultKeyRefused => IngestError::VaultKeyRefused,
             Engine2Error::MirrorKdfUnknown => IngestError::Failed(failure::MIRROR_KDF_UNKNOWN),
+            // The merge gave up under a mirror that kept moving: transient, so
+            // the round retries the head rather than failing it.
+            Engine2Error::MirrorChangedMeanwhile => IngestError::MirrorMoved,
             _ => IngestError::Failed(failure::ENGINE),
         }
     }
@@ -276,6 +279,9 @@ impl VaultEngine for SyncVaultEngine {
                 Err(IngestError::TestVaultMarkerMismatch)
             }
             Err(EngineError::VaultKeyRefused) => Err(IngestError::VaultKeyRefused),
+            // The adoption gave up under a mirror that kept moving: nothing
+            // was written, so it's transient and the round retries.
+            Err(EngineError::MirrorChangedMeanwhile) => Err(IngestError::MirrorMoved),
             Err(_) => Err(IngestError::Failed(failure::ENGINE)),
         }
     }
@@ -311,6 +317,20 @@ mod tests {
         assert_eq!(outcome(true, false), IngestOutcome::ParkedConflicts);
         assert_eq!(outcome(false, true), IngestOutcome::NoChange);
         assert_eq!(outcome(false, false), IngestOutcome::ConflictsHeld);
+    }
+
+    #[test]
+    fn a_mirror_that_kept_moving_under_a_merge_is_a_transient_refusal() {
+        // The engine gives up a merge whose mirror kept moving with
+        // `MirrorChangedMeanwhile`, having written nothing. The core must read
+        // that as transient — the head is left pending for a later round —
+        // not as a hard engine failure, which would strand the head until a
+        // new head or an unlock. Without this arm it falls to the catch-all
+        // `Failed(ENGINE)` and this assertion fails.
+        assert!(matches!(
+            SyncVaultEngine::refusal(Engine2Error::MirrorChangedMeanwhile),
+            IngestError::MirrorMoved
+        ));
     }
 
     #[test]

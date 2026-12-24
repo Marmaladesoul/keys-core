@@ -1163,8 +1163,9 @@ async fn adopt<T: Transport>(
             failed(report, MergeFailure::WrongKeyForCopy)
         }
         Called::Done(Err(IngestError::Failed(code))) => failed(report, MergeFailure::Engine(code)),
-        // Another engine call held the vault, so nothing derived.
-        Called::Busy => Err(VerbError::VaultBusy),
+        // The adoption gave up under a mirror that kept moving: nothing was
+        // written, so it's transient like a busy engine — retry next round.
+        Called::Done(Err(IngestError::MirrorMoved)) | Called::Busy => Err(VerbError::VaultBusy),
         Called::TimedOut => failed(report, MergeFailure::TimedOut),
         Called::Panicked => failed(report, MergeFailure::Crashed),
     }
@@ -1551,7 +1552,7 @@ async fn merge<T: Transport>(
     // anything.
     if !matches!(
         outcome,
-        Called::Busy | Called::Done(Err(IngestError::Closed))
+        Called::Busy | Called::Done(Err(IngestError::Closed | IngestError::MirrorMoved))
     ) {
         charge(report, t, source);
     }
@@ -1653,8 +1654,10 @@ fn ingested(
             );
             ReadOn::No
         }
-        // Locked while it ran, or a merge for this vault is still going.
-        Called::Done(Err(IngestError::Closed)) | Called::Busy => {
+        // Locked while it ran, a merge for this vault is still going, or the
+        // merge gave up under a mirror that kept moving: all transient, so the
+        // head is left pending for a later round rather than failed.
+        Called::Done(Err(IngestError::Closed | IngestError::MirrorMoved)) | Called::Busy => {
             report.pending_heads += 1;
             ReadOn::No
         }
