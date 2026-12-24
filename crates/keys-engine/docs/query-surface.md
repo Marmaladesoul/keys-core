@@ -271,7 +271,7 @@ variant set. JSON encoding is tagged-union, `snake_case`:
 ### Variants (initial set)
 
 - Logical: `And { predicates }`, `Or { predicates }`, `Not { predicate }`.
-- Field substring: `TitleContains { substring }`, `UrlContains { substring }`, `UsernameContains { substring }`.
+- Field substring: `TitleContains { substring }`, `UrlContains { substring }` (never matches an `otpauth://` URL, which holds a login-code secret), `UsernameContains { substring }`.
 - URL host equality: `UrlHostEquals { host }`.
 - Tag: `TagEquals { tag }`, `TagHasAny { tags }`, `TagHasAll { tags }`.
 - Time: `ModifiedWithin { duration }`, `ModifiedBefore { timestamp_ms }`, `Expired`, `ExpiringWithin { duration }`.

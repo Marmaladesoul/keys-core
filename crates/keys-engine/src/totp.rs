@@ -140,6 +140,12 @@ pub(crate) fn url_is_otpauth(url: &str) -> bool {
     url.starts_with(OTPAUTH_PREFIX)
 }
 
+/// SQL for [`url_is_otpauth`] being false of an `entry` row, for a query to
+/// match a URL's text without matching a login-code secret in it.
+pub(crate) fn url_is_not_otpauth_sql() -> String {
+    format!("entry.url NOT GLOB '{OTPAUTH_PREFIX}*'")
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // Code generation (RFC 6238 / RFC 4226)
 // ────────────────────────────────────────────────────────────────────────
