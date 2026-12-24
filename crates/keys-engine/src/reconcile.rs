@@ -1003,9 +1003,35 @@ pub(crate) fn adopt_peer_kdf(
 /// be known about it before a key derivation.
 fn parse_kdbx_header(bytes: Vec<u8>) -> Result<Kdbx<HeaderRead>, EngineError> {
     Kdbx::open_from_bytes(bytes)
-        .map_err(|e| EngineError::Serialise(format!("open disk kdbx: {e}")))?
+        .map_err(|e| EngineError::KdbxUnreadable(format!("open kdbx: {e}")))?
         .read_header()
-        .map_err(|e| EngineError::Serialise(format!("read disk header: {e}")))
+        .map_err(|e| EngineError::KdbxUnreadable(format!("read kdbx header: {e}")))
+}
+
+/// Open the vault's own file at `path` under `composite_key`, deriving only
+/// if its KDF settings pass `kdf` (against `recorded`, the cost a mirror
+/// recorded for it, if any). Returns it with the file as it was read, which
+/// is what a caller ingesting it must record. Needs no engine, so the
+/// derivation can run without holding one.
+///
+/// # Errors
+///
+/// [`EngineError::Io`] or [`EngineError::KdbxUnreadable`] for a file that
+/// can't be read, [`EngineError::KdfApprovalRequired`] from its header alone,
+/// [`EngineError::VaultKeyRefused`] if the key doesn't open it.
+pub fn open_vault_file(
+    path: &Path,
+    composite_key: &CompositeKey,
+    recorded: Option<&KdfCost>,
+    kdf: KdfPolicy<'_>,
+) -> Result<(Kdbx<Unlocked>, crate::VouchedFile), EngineError> {
+    let (bytes, file) = crate::VouchedFile::read(path)?;
+    let header = parse_kdbx_header(bytes)?;
+    kdf_cost::check_vault_header(&header, recorded, kdf)?;
+    let unlocked = header
+        .unlock(composite_key)
+        .map_err(|e| crate::error::unlock_failure("unlock vault kdbx", &e))?;
+    Ok((unlocked, file))
 }
 
 /// Unlock a read KDBX under `composite_key` — the key derivation.

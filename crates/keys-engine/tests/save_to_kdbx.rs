@@ -12,7 +12,9 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{NewEntry, NewGroup};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError};
+use keys_engine::{
+    DbKey, Engine, FileStanding, IconRef, KeyProvider, KeyProviderError, NewGroupFields,
+};
 use secrecy::SecretString;
 
 #[derive(Debug)]
@@ -425,4 +427,64 @@ fn save_refuses_a_file_the_mirror_has_not_absorbed() {
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
         .expect("a save after the reconcile absorbed the file");
+}
+
+/// `file_standing` names what's due before the file holds all the mirror does,
+/// at each step a mirror and its file go through.
+#[test]
+fn file_standing_names_what_is_due() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kdbx_path = dir.path().join("vault.kdbx");
+    let composite = CompositeKey::from_password(COMPOSITE_PW);
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    let standing = |engine: &Engine| engine.file_standing(&kdbx_path).expect("file_standing");
+    let settled = FileStanding::Absorbed { owes_write: false };
+    let owed = FileStanding::Absorbed { owes_write: true };
+
+    // A mirror that never held a vault has nothing to lose with the file.
+    assert_eq!(standing(&engine), FileStanding::NothingHeld);
+
+    let mut kdbx = fresh_kdbx();
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+    engine
+        .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+        .expect("first save");
+    assert_eq!(standing(&engine), settled);
+    let older = std::fs::read(&kdbx_path).expect("read vault file");
+
+    let root = kdbx.vault().root.id.0;
+    engine
+        .create_group(
+            root,
+            NewGroupFields {
+                name: "Owed".to_owned(),
+                notes: String::new(),
+                icon: IconRef::Builtin(0),
+            },
+        )
+        .expect("edit");
+    assert_eq!(standing(&engine), owed);
+    engine
+        .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+        .expect("second save");
+    assert_eq!(standing(&engine), settled);
+
+    // An older copy put back under a mirror that owes nothing: the watermark
+    // stays clean, and the merge is what knows the file lacks something.
+    std::fs::write(&kdbx_path, older).expect("put the older copy back");
+    assert_eq!(standing(&engine), FileStanding::Changed);
+    engine
+        .reconcile_with_disk_park_conflicts(&kdbx_path, &composite, chrono::Utc::now())
+        .expect("reconcile");
+    assert!(!engine.persistence_state().expect("state").is_dirty());
+    assert_eq!(standing(&engine), owed);
+    engine
+        .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+        .expect("write it back");
+    assert_eq!(standing(&engine), settled);
+
+    // Clean or not, a missing file is never "settled": the mirror may be the
+    // only copy.
+    std::fs::remove_file(&kdbx_path).expect("remove vault file");
+    assert_eq!(standing(&engine), FileStanding::Missing);
 }

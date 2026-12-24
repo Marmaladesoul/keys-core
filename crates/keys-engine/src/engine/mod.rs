@@ -96,6 +96,34 @@ pub enum DisconnectReason {
     Other(String),
 }
 
+/// How the mirror stands against the vault file at a path
+/// ([`Engine::file_standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStanding {
+    /// The mirror has never corresponded with a vault file and owes none a
+    /// write: it holds nothing of its own.
+    NothingHeld,
+    /// There is no file at the path.
+    Missing,
+    /// The file isn't one the mirror has taken in: reconcile before saving.
+    Changed,
+    /// The mirror wrote, ingested or reconciled this file.
+    Absorbed {
+        /// Whether the mirror holds something the file lacks, so a save is due.
+        owes_write: bool,
+    },
+}
+
+/// A vault file reconciled into the mirror without a correspondence recorded.
+#[derive(Debug, Clone, Copy)]
+struct MergedFile {
+    signature: crate::KdbxStateSignature,
+    /// The reconcile found the file holding less than the mirror. The
+    /// persistence watermark doesn't show this when an older copy was put
+    /// back under a clean mirror.
+    lacks_mirror_content: bool,
+}
+
 /// `SQLCipher`-backed `SQLite` engine handle.
 ///
 /// Construct via [`Engine::open`]. Drop via [`Engine::close`] (or just
@@ -160,14 +188,14 @@ pub struct Engine {
     /// Where every file the mirror comes to correspond with is reported
     /// ([`Engine::set_persistence_tap`]); `None` until one is set.
     persistence_tap: Option<crate::save::PersistenceTap>,
-    /// The stat signature of the vault file this engine last reconciled into
-    /// its mirror, until it next records a correspondence (a save, an ingest,
+    /// The vault file this engine last reconciled into its mirror, until it
+    /// next records a correspondence (a save, an ingest,
     /// a settling reconcile). A reconcile that keeps local changes or holds a
     /// conflict absorbs the file without corresponding with it, so it records
     /// no signature; this is what lets a save replace that file anyway (the
     /// save precondition, `save::ensure_replaceable`). In memory only: a new
     /// process reconciles again before it saves over such a file.
-    merged_file: Option<crate::KdbxStateSignature>,
+    merged_file: Option<MergedFile>,
     /// Optional file watcher. When `Some`, the engine registers an
     /// internal [`FileWatcherObserver`] on it during
     /// [`Engine::open`] that translates [`FileWatcherEvent`]s into
@@ -928,7 +956,39 @@ impl Engine {
     /// The stat signature of the vault file this engine last reconciled into
     /// its mirror without recording a correspondence since (see the field).
     pub(crate) fn merged_file(&self) -> Option<crate::KdbxStateSignature> {
-        self.merged_file
+        self.merged_file.map(|merged| merged.signature)
+    }
+
+    /// How the mirror stands against the vault file at `path`: whether a
+    /// merge or a save is due before the file holds all the mirror does. A
+    /// stat and two reads of the mirror's settings; the file isn't opened.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Io`] if the file is there but can't be stat'd,
+    /// [`EngineError::Sqlite`] if the mirror can't be read.
+    pub fn file_standing(&self, path: &Path) -> Result<FileStanding, EngineError> {
+        let recorded = self.kdbx_state_signature()?;
+        let dirty = self.persistence_state()?.is_dirty();
+        if recorded.is_none() && !dirty {
+            return Ok(FileStanding::NothingHeld);
+        }
+        let on_disk = match crate::KdbxStateSignature::from_path(path) {
+            Ok(signature) => signature,
+            Err(EngineError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FileStanding::Missing);
+            }
+            Err(e) => return Err(e),
+        };
+        if recorded == Some(on_disk) {
+            return Ok(FileStanding::Absorbed { owes_write: dirty });
+        }
+        Ok(match self.merged_file {
+            Some(merged) if merged.signature == on_disk => FileStanding::Absorbed {
+                owes_write: dirty || merged.lacks_mirror_content,
+            },
+            _ => FileStanding::Changed,
+        })
     }
 
     /// The `(mtime, size)` of the KDBX file whose contents this engine's
@@ -1300,7 +1360,16 @@ impl Engine {
         )?;
         // Whatever it adopted or held, the mirror has now absorbed this file:
         // a save may replace it, even where nothing below records it.
-        self.merged_file = Some(read_signature.signature);
+        self.merged_file = Some(MergedFile {
+            signature: read_signature.signature,
+            lacks_mirror_content: matches!(
+                result,
+                ParkConflictsResult::Applied {
+                    needs_write_back: true,
+                    ..
+                }
+            ),
+        });
 
         // Digest-proven convergence is a mirror↔disk correspondence
         // point — but only when the mirror was CLEAN going in. Then
