@@ -793,10 +793,11 @@ fn a_merge_whose_mirror_keeps_moving_gives_up() {
 /// transaction still sees the snapshot, not the commit. Without the deferred
 /// transaction the two reads would land in different snapshots and disagree.
 ///
-/// `mutation_seq` is the observable: it is what the save path's
-/// [`crate::save::mirror_moved_since`] guard reads, and the sidecar's write
-/// moves it. (A deterministic in-`project` interpose would need rusqlite's
-/// `hooks` feature, which the shipped build doesn't carry; this exercises the
+/// `mutation_seq` is the observable: it is what the read-then-write guard
+/// [`crate::save::mirror_moved_since`] compares (and what the save path
+/// watermarks before projecting), and the sidecar's write moves it. (A
+/// deterministic in-`project` interpose would need rusqlite's `hooks`
+/// feature, which the shipped build doesn't carry; this exercises the
 /// identical `new_unchecked`/`Deferred` transaction instead.)
 #[test]
 fn a_deferred_transaction_reads_one_snapshot_though_the_mirror_moves_between_reads() {

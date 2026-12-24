@@ -941,9 +941,9 @@ pub(crate) fn update_entry(
     let uuid_str = uuid.to_string();
     // Fetch the session key BEFORE BEGIN. Every write transaction now takes
     // the single write lock up front (IMMEDIATE), so a key provider that
-    // stalls or prompts — on the Mac a Secure Enclave call behind a
-    // process-wide lock — must not run while the lock is held, or it blocks
-    // the other process for as long as it stalls. (A missing key is now
+    // stalls or prompts — a hardware-backed unwrap behind a process-wide
+    // lock, say — must not run while the lock is held, or it blocks the
+    // other process for as long as it stalls. (A missing key is now
     // reported ahead of a missing entry, which is harmless.)
     let session = session_key(protector)?;
     let tx = conn.transaction()?;
@@ -2385,7 +2385,8 @@ pub(crate) fn delete_history_versions(
     tombstones: &[CustomDataItem],
 ) -> Result<(), EngineError> {
     let uuid_str = uuid.to_string();
-    let tx = conn.transaction()?;
+    // IMMEDIATE so the re-check below runs under the write lock (see the note).
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // `indices` were picked from the history list the caller read before the
     // write lock. If another connection pruned or folded in versions since,
     // those indices now point at different rows — and a permanent delete must
@@ -2494,7 +2495,8 @@ pub(crate) fn restore_entry_from_history(
 ) -> Result<(), EngineError> {
     let uuid_str = uuid.to_string();
     let session = session_key(protector)?;
-    let tx = conn.transaction()?;
+    // IMMEDIATE so the re-check below runs under the write lock (see the note).
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // `history_index` was resolved from the history list the caller read
     // before the write lock. If another connection pruned or folded in
     // versions since, the index now names a different snapshot; restoring the

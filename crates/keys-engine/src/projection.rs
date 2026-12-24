@@ -5,8 +5,8 @@
 //! by the round-trip property tests (task 2.7). Read-only: every query
 //! runs inside a single deferred transaction so the projected vault
 //! reflects a consistent point-in-time snapshot, but nothing is written
-//! (deferred, not immediate, so the read takes no write lock — see
-//! [`project`]).
+//! (deferred, not immediate, so the read takes no write lock — see the
+//! `project` function below).
 //!
 //! Mapping invariants (must stay in lock-step with
 //! [`crate::ingest`]):

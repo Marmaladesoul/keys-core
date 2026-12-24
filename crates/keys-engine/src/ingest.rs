@@ -987,7 +987,10 @@ pub(crate) fn ingest_peer(
     let peer_uuids: HashSet<Uuid> = collect_entries(&peer.root).iter().map(|e| e.id.0).collect();
 
     let mut outcome = IngestPeerOutcome::default();
-    let tx = conn.transaction()?;
+    // IMMEDIATE so BEGIN takes the write lock here, making the `mutation_seq`
+    // re-check below genuinely "under the lock" rather than relying on the
+    // connection's default behaviour.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     // The classification below is built against `local`, projected before we
     // took the write lock. If another connection committed a mutation in that

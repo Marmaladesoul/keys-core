@@ -2,12 +2,12 @@
 //!
 //! The mirror opens in WAL mode (good for one writer + many readers), and a
 //! `busy_timeout` *is* in effect — rusqlite sets `sqlite3_busy_timeout(db,
-//! 5000)` on every connection at open. The trouble is that the timeout buys
-//! nothing here: the engine's write transactions are DEFERRED (`BEGIN`, then
+//! 5000)` on every connection at open. The trouble was that the timeout bought
+//! nothing: the engine's write transactions used to be DEFERRED (`BEGIN`, then
 //! read, then upgrade to a write on the first write statement). SQLite only
 //! runs the busy handler while a connection is *not* already in a
-//! transaction, so a lock contended during a mid-transaction upgrade fails at
-//! once — the 5 s wait is never entered. A second writer therefore gets
+//! transaction, so a lock contended during a mid-transaction upgrade failed at
+//! once — the 5 s wait was never entered. A second writer therefore got
 //! `SQLITE_BUSY` ("database is locked") immediately, not after waiting for the
 //! lock to free. The real case: two processes share one mirror and a save in
 //! each at once collides.
@@ -22,8 +22,9 @@
 //! answers at once while a writer holds the lock (the DEFERRED exception); and
 //! several processes opening the same existing mirror at once all succeed (the
 //! real two-process shape). The migration applier re-reads its version inside
-//! the write lock to avoid double-applying under a concurrent first-open; that
-//! guard is covered by code review (see the note on the last test).
+//! the write lock to avoid double-applying under a concurrent first-open, and
+//! to refuse a schema newer than it knows; both are covered by deterministic
+//! tests in `migrations.rs`.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -304,8 +305,9 @@ fn entry_revision_answers_at_once_while_a_writer_holds_the_lock() {
 /// lower-level concern — the mirror is created once in practice, not by two
 /// processes at the same instant. The migration applier's guard against
 /// double-applying a migration (re-reading the schema version inside the
-/// write-locked transaction) is covered by code review, since a deterministic
-/// test of it would require that same fresh-creation race.
+/// write-locked transaction) has its own deterministic tests in
+/// `migrations.rs`, which signal off the lock-contention event itself rather
+/// than relying on that fresh-creation race.
 #[test]
 fn concurrent_opens_of_an_existing_mirror_all_succeed() {
     const OPENERS: usize = 4;
