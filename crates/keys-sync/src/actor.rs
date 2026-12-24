@@ -987,6 +987,21 @@ enum ReleasePhase {
     /// Written: the other devices are being asked whether they hold it,
     /// until `deadline`.
     Asking { deadline: Instant },
+    /// One that counts holds it: waiting, until the same `deadline`, for a
+    /// whole read of the fleet document that began after the read
+    /// `last_read`. The device that answered, or another, may have let the
+    /// vault go at the same moment, and the client decides by the read.
+    Heard { deadline: Instant, last_read: u64 },
+}
+
+impl ReleasePhase {
+    /// When the release gives up; `None` while it is being written.
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Writing => None,
+            Self::Asking { deadline } | Self::Heard { deadline, .. } => Some(*deadline),
+        }
+    }
 }
 
 /// A record of this device's sealed for the fleet document, to be written
@@ -2796,7 +2811,7 @@ impl<B: TransportBinder> Actor<B> {
             consider(at);
         }
         for pending in self.releases.values() {
-            if let ReleasePhase::Asking { deadline } = pending.phase {
+            if let Some(deadline) = pending.phase.deadline() {
                 consider(deadline);
             }
         }
@@ -3267,6 +3282,7 @@ impl<B: TransportBinder> Actor<B> {
         self.follow_if_moved();
         self.serve_previous();
         self.restate_removals();
+        self.finish_releases(generation);
     }
 
     /// The vault index's entries the account's latest fleet read signs at
@@ -3999,26 +4015,52 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Each release a current device other than this one says it holds
-    /// has been heard. Checked as answers come and on every pass, so an
-    /// answer from a device the roster names only after a later read
-    /// counts once it does.
+    /// has been heard, and is owed a read of the fleet document. Checked as
+    /// answers come and on every pass, so an answer from a device the
+    /// roster names only after a later read counts once it does.
     fn hear_releases(&mut self) {
         let Some((_, device)) = self.enrolled() else {
             return;
         };
         let current = self.other_endpoints(&device);
-        let heard: Vec<VaultId> = self
+        let Some(account) = self.account.as_mut() else {
+            return;
+        };
+        for pending in self.releases.values_mut() {
+            if let ReleasePhase::Asking { deadline } = pending.phase
+                && pending
+                    .holders
+                    .iter()
+                    .any(|holder| current.contains(holder))
+            {
+                pending.phase = ReleasePhase::Heard {
+                    deadline,
+                    last_read: account.generation,
+                };
+                account.dirty = true;
+            }
+        }
+    }
+
+    /// The read `generation` is in: finishes each release heard before it
+    /// began, if it missed nothing. One that did leaves them to the next.
+    fn finish_releases(&mut self, generation: u64) {
+        if self.complete_read().is_none() {
+            return;
+        }
+        let read: Vec<VaultId> = self
             .releases
             .iter()
-            .filter(|(_, p)| p.holders.iter().any(|holder| current.contains(holder)))
+            .filter(|(_, p)| matches!(p.phase, ReleasePhase::Heard { last_read, .. } if last_read < generation))
             .map(|(vault, _)| vault.clone())
             .collect();
-        for vault in heard {
+        for vault in read {
             self.finish_release(&vault);
         }
     }
 
-    /// The release of `vault` was heard: remove the vault, unless it has
+    /// The release of `vault` was heard, and the fleet read since: remove
+    /// the vault, unless it has
     /// moved to another document since (switching its sync off isn't a
     /// move).
     fn finish_release(&mut self, vault: &VaultId) {
@@ -4060,9 +4102,7 @@ impl<B: TransportBinder> Actor<B> {
         let expired: Vec<VaultId> = self
             .releases
             .iter()
-            .filter(
-                |(_, p)| matches!(p.phase, ReleasePhase::Asking { deadline } if deadline <= now),
-            )
+            .filter(|(_, p)| p.phase.deadline().is_some_and(|deadline| deadline <= now))
             .map(|(vault, _)| vault.clone())
             .collect();
         for vault in expired {
