@@ -35,8 +35,9 @@ use crate::history_snapshot::{
     HistoryAttachmentIo, HistoryCustomDataItemIo, HistoryCustomFieldIo, HistorySnapshotIo,
 };
 use crate::model::{
-    EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
-    GroupRestorePlacement, GroupUpdate, IconRef, NewEntryFields, NewGroupFields, PermanentDelete,
+    AttachmentEdits, EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan,
+    GroupRestore, GroupRestorePlacement, GroupUpdate, IconRef, NewEntryFields, NewGroupFields,
+    PermanentDelete,
 };
 use crate::strength;
 use crate::totp;
@@ -750,6 +751,33 @@ pub(crate) fn create_entry(
         return Err(EngineError::NotFound { entity: "group" });
     }
 
+    write_new_entry_fields(
+        &tx,
+        fingerprint_key,
+        &session,
+        &group_uuid_str,
+        &entry_uuid_str,
+        &fields,
+        now,
+    )?;
+
+    tx.commit()?;
+    Ok(entry_uuid)
+}
+
+/// Write a brand-new entry's row, canonical Password slot, custom fields
+/// and tags to `tx`. The caller owns the transaction and the group-exists
+/// check; shared by [`create_entry`] and [`create_entry_with_attachments`]
+/// so an entry created with or without attachments is written one way.
+fn write_new_entry_fields(
+    tx: &Transaction<'_>,
+    fingerprint_key: &[u8; 32],
+    session: &SessionKey,
+    group_uuid_str: &str,
+    entry_uuid_str: &str,
+    fields: &NewEntryFields,
+    now: i64,
+) -> Result<(), EngineError> {
     let pw_plain = fields.password.expose_secret();
     let (bucket, entropy, fp) = password_columns(pw_plain, fingerprint_key);
     let fp_param: Option<&[u8]> = fp.as_ref().map(|b| &b[..]);
@@ -792,7 +820,7 @@ pub(crate) fn create_entry(
     )?;
 
     // Canonical Password slot — always written.
-    let wrapped_pw = wrap(&session, pw_plain.as_bytes())?;
+    let wrapped_pw = wrap(session, pw_plain.as_bytes())?;
     tx.execute(
         "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
          VALUES (?1, ?2, ?3)",
@@ -801,19 +829,84 @@ pub(crate) fn create_entry(
 
     for cf in &fields.custom_fields {
         write_new_custom_field(
-            &tx,
-            &session,
-            &entry_uuid_str,
+            tx,
+            session,
+            entry_uuid_str,
             &cf.name,
             cf.value.expose_secret(),
             cf.protected,
         )?;
     }
 
-    insert_tags(&tx, &entry_uuid_str, &fields.tags)?;
+    insert_tags(tx, entry_uuid_str, &fields.tags)?;
+    Ok(())
+}
 
+/// Create an entry with an initial set of attachments in ONE transaction:
+/// the entry and its files land together, or nothing does. Fields are
+/// written as [`create_entry`] writes them, then every `edits.put` file is
+/// added (upsert by name).
+///
+/// A brand-new entry holds no attachments, so a non-empty `edits.remove` is
+/// refused with [`EngineError::AttachmentNotFound`]; a name repeated in
+/// `put` is refused with [`EngineError::ConflictingAttachmentEdit`]. The
+/// `put` set is size-checked once against `limit`
+/// ([`EngineError::VaultTooLarge`]). On any refusal nothing is written and
+/// no entry is created.
+///
+/// Returns the new entry's uuid and the [`EntryRevision`] of exactly what
+/// was written, computed inside the transaction before the commit — so a
+/// committed create never fails on a post-commit read, which would leave
+/// the caller without a uuid and risk a duplicate on retry.
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub(crate) fn create_entry_with_attachments(
+    conn: &mut Connection,
+    fingerprint_key: &[u8; 32],
+    protector: &dyn FieldProtector,
+    group_uuid: Uuid,
+    fields: NewEntryFields,
+    edits: AttachmentEdits,
+    now: i64,
+    new_uuid: Uuid,
+    limit: usize,
+) -> Result<(Uuid, EntryRevision), EngineError> {
+    for cf in &fields.custom_fields {
+        refuse_reserved_field_name(&cf.name)?;
+    }
+    validate_attachment_edits(&edits)?;
+    if let Some(name) = edits.remove.first() {
+        return Err(EngineError::AttachmentNotFound { name: name.clone() });
+    }
+    let session = session_key(protector)?;
+    let group_uuid_str = group_uuid.to_string();
+    let entry_uuid_str = new_uuid.to_string();
+
+    let tx = conn.transaction()?;
+    if !group_exists(&tx, &group_uuid_str)? {
+        return Err(EngineError::NotFound { entity: "group" });
+    }
+
+    let adding: Vec<&[u8]> = edits.put.iter().map(|a| a.bytes.as_slice()).collect();
+    ensure_room_for(&tx, &adding, limit)?;
+
+    write_new_entry_fields(
+        &tx,
+        fingerprint_key,
+        &session,
+        &group_uuid_str,
+        &entry_uuid_str,
+        &fields,
+        now,
+    )?;
+    for attachment in &edits.put {
+        apply_attachment_put(&tx, &entry_uuid_str, &attachment.name, &attachment.bytes)?;
+    }
+
+    // The revision of exactly what this call wrote, read in the transaction
+    // before the commit, with the session key already held.
+    let revision = read_entry_content(&tx, &entry_uuid_str, &session)?.revision(fingerprint_key);
     tx.commit()?;
-    Ok(entry_uuid)
+    Ok((new_uuid, revision))
 }
 
 fn insert_tags(tx: &Transaction<'_>, entry_uuid: &str, tags: &[String]) -> Result<(), EngineError> {
@@ -918,7 +1011,8 @@ pub(crate) fn update_entry(
         )?;
     }
 
-    finish_entry_edit(tx, uuid, &start, &session, now)
+    let (changed, _revision) = finish_entry_edit(tx, uuid, &start, &session, fingerprint_key, now)?;
+    Ok(changed)
 }
 
 /// Apply the full desired state of an entry in ONE transaction with
@@ -984,6 +1078,27 @@ pub(crate) fn save_entry(
         return Err(EngineError::EntryChangedSinceRead);
     }
 
+    write_entry_save_fields(&tx, fingerprint_key, &session, &uuid_str, &save)?;
+
+    // ── Archive + stamp (or roll back a no-op) ──
+    let (changed, _revision) = finish_entry_edit(tx, uuid, &start, &session, fingerprint_key, now)?;
+    Ok(changed)
+}
+
+/// Apply an entry save's field edits to `tx`: standard columns and the
+/// derived password columns, the full custom-field set (replace-all, the
+/// canonical Password slot rewritten first), and tags (set-semantics). The
+/// caller owns the transaction, the revision check and the single history
+/// snapshot ([`begin_entry_edit`] / [`finish_entry_edit`]); this writes
+/// only the fields, so the plain save and the save-with-attachments path
+/// both archive one snapshot over one logical edit.
+fn write_entry_save_fields(
+    tx: &Transaction<'_>,
+    fingerprint_key: &[u8; 32],
+    session: &SessionKey,
+    uuid_str: &str,
+    save: &EntrySave,
+) -> Result<(), EngineError> {
     // ── Standard columns + derived password columns ──
     let url_host = parse_host(&save.url);
     let (icon_index, icon_custom_uuid) = icon_parts(&save.icon);
@@ -1024,7 +1139,7 @@ pub(crate) fn save_entry(
         "DELETE FROM entry_custom_field WHERE entry_uuid = ?1",
         params![uuid_str],
     )?;
-    let wrapped_pw = wrap(&session, pw_plain.as_bytes())?;
+    let wrapped_pw = wrap(session, pw_plain.as_bytes())?;
     tx.execute(
         "INSERT INTO entry_protected (entry_uuid, field_name, wrapped_blob) \
          VALUES (?1, ?2, ?3)",
@@ -1032,9 +1147,9 @@ pub(crate) fn save_entry(
     )?;
     for cf in &save.custom_fields {
         write_new_custom_field(
-            &tx,
-            &session,
-            &uuid_str,
+            tx,
+            session,
+            uuid_str,
             &cf.name,
             cf.value.expose_secret(),
             cf.protected,
@@ -1046,11 +1161,172 @@ pub(crate) fn save_entry(
         "DELETE FROM entry_tag WHERE entry_uuid = ?1",
         params![uuid_str],
     )?;
-    insert_tags(&tx, &uuid_str, &save.tags)?;
-    gc_orphan_tags(&tx)?;
+    insert_tags(tx, uuid_str, &save.tags)?;
+    gc_orphan_tags(tx)?;
+    Ok(())
+}
 
-    // ── Archive + stamp (or roll back a no-op) ──
-    finish_entry_edit(tx, uuid, &start, &session, now)
+/// Save an entry's fields and a set of attachment edits in ONE transaction,
+/// under AT MOST ONE history snapshot — the all-or-none funnel the entry
+/// editor drives when a save touches attachments too.
+///
+/// The field edits are applied exactly as [`save_entry`] applies them; the
+/// attachment edits are applied in the same transaction, before the single
+/// [`finish_entry_edit`], so one save archives one snapshot whether it
+/// changed fields, files, or both. `base_revision` already MACs the entry's
+/// attachments, so the one revision check guards a file another device
+/// changed since the read just as it guards the fields — a `put` under a
+/// name that device added is refused, not silently overwritten.
+///
+/// Refused, with nothing written, on any of: a stale `base_revision`
+/// ([`EngineError::EntryChangedSinceRead`]); a `remove` of a name the entry
+/// doesn't hold ([`EngineError::AttachmentNotFound`]); a name repeated in
+/// `put`, or in both `put` and `remove`
+/// ([`EngineError::ConflictingAttachmentEdit`]); or the `put` files not
+/// fitting under `limit` ([`EngineError::VaultTooLarge`]). The size check
+/// measures the `put` set as a deliberate add, so a file this same save
+/// replaces or removes still counts against the limit (its bytes are only
+/// reclaimed once no live link, history version or parked conflict holds
+/// them).
+///
+/// Returns whether the save changed the entry, and the [`EntryRevision`] of
+/// the resulting state — of exactly what this call saved, computed in the
+/// transaction (so it predates any later conflict dissolve) and usable as
+/// the next save's `base_revision` without a re-read.
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub(crate) fn save_entry_with_attachments(
+    conn: &mut Connection,
+    fingerprint_key: &[u8; 32],
+    protector: &dyn FieldProtector,
+    uuid: Uuid,
+    save: EntrySave,
+    edits: AttachmentEdits,
+    now: i64,
+    limit: usize,
+) -> Result<(bool, EntryRevision), EngineError> {
+    for cf in &save.custom_fields {
+        refuse_reserved_field_name(&cf.name)?;
+    }
+    validate_attachment_edits(&edits)?;
+    let uuid_str = uuid.to_string();
+    let session = session_key(protector)?;
+    let tx = conn.transaction()?;
+    if !entry_exists(&tx, &uuid_str)? {
+        return Err(EngineError::NotFound { entity: "entry" });
+    }
+
+    // The pre-save state, captured before any field or file mutates;
+    // archived as ONE snapshot only if the save changes something.
+    let start = begin_entry_edit(&tx, &uuid_str, &session)?;
+    if start.content.revision(fingerprint_key) != save.base_revision {
+        return Err(EngineError::EntryChangedSinceRead);
+    }
+
+    // Every removal must name a file the entry currently holds — checked
+    // before any write, so a mismatch refuses the whole save rather than
+    // silently dropping the removal (a client comparing names some way
+    // other than byte-for-byte would otherwise leave the file behind while
+    // showing it gone).
+    for name in &edits.remove {
+        if !attachment_exists(&tx, &uuid_str, name)? {
+            return Err(EngineError::AttachmentNotFound { name: name.clone() });
+        }
+    }
+    // Size-check the whole `put` set once, before writing anything, with
+    // the deliberate-add (strict) measure.
+    let adding: Vec<&[u8]> = edits.put.iter().map(|a| a.bytes.as_slice()).collect();
+    ensure_room_for(&tx, &adding, limit)?;
+
+    write_entry_save_fields(&tx, fingerprint_key, &session, &uuid_str, &save)?;
+    for name in &edits.remove {
+        apply_attachment_remove(&tx, &uuid_str, name)?;
+    }
+    for attachment in &edits.put {
+        apply_attachment_put(&tx, &uuid_str, &attachment.name, &attachment.bytes)?;
+    }
+
+    // ── Archive + stamp (or roll back a no-op) ── returns the revision of
+    // the state this call saved, computed in the transaction.
+    finish_entry_edit(tx, uuid, &start, &session, fingerprint_key, now)
+}
+
+/// Refuse attachment edits that contradict themselves: a name repeated in
+/// `put`, or a name in both `put` and `remove`. Checked before any write.
+/// A name repeated in `remove` is harmless (removing it once suffices) and
+/// is not refused.
+fn validate_attachment_edits(edits: &AttachmentEdits) -> Result<(), EngineError> {
+    let mut put_names: HashSet<&str> = HashSet::new();
+    for attachment in &edits.put {
+        if !put_names.insert(attachment.name.as_str()) {
+            return Err(EngineError::ConflictingAttachmentEdit {
+                name: attachment.name.clone(),
+            });
+        }
+    }
+    for name in &edits.remove {
+        if put_names.contains(name.as_str()) {
+            return Err(EngineError::ConflictingAttachmentEdit { name: name.clone() });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `uuid_str` currently links an attachment named `name`
+/// (byte-for-byte).
+fn attachment_exists(
+    tx: &Transaction<'_>,
+    uuid_str: &str,
+    name: &str,
+) -> Result<bool, EngineError> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM entry_attachment WHERE entry_uuid = ?1 AND attachment_name = ?2",
+            params![uuid_str, name],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Add or replace an attachment on `uuid_str` within `tx`: the blob joins
+/// the content-addressed pool (dedup'd by SHA-256) and the per-entry link
+/// row is upserted by name. The caller owns the transaction, the history
+/// snapshot and the `modified_at` bump; blob GC stays a separate concern.
+fn apply_attachment_put(
+    tx: &Transaction<'_>,
+    uuid_str: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), EngineError> {
+    let sha = Sha256::digest(bytes);
+    let sha_bytes: &[u8] = sha.as_slice();
+    let size_i64 = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    tx.execute(
+        "INSERT OR IGNORE INTO attachment_blob (sha256, bytes, size) VALUES (?1, ?2, ?3)",
+        params![sha_bytes, bytes, size_i64],
+    )?;
+    tx.execute(
+        "INSERT INTO entry_attachment (entry_uuid, attachment_name, blob_sha256) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(entry_uuid, attachment_name) DO UPDATE SET blob_sha256 = excluded.blob_sha256",
+        params![uuid_str, name, sha_bytes],
+    )?;
+    Ok(())
+}
+
+/// Drop `uuid_str`'s link to the attachment named `name` within `tx`. The
+/// pool blob stays (shared by SHA; GC is separate). The caller owns the
+/// transaction, the history snapshot and the `modified_at` bump.
+fn apply_attachment_remove(
+    tx: &Transaction<'_>,
+    uuid_str: &str,
+    name: &str,
+) -> Result<(), EngineError> {
+    tx.execute(
+        "DELETE FROM entry_attachment WHERE entry_uuid = ?1 AND attachment_name = ?2",
+        params![uuid_str, name],
+    )?;
+    Ok(())
 }
 
 /// An entry's state captured before an edit's writes: the snapshot an
@@ -1075,7 +1351,8 @@ fn begin_entry_edit(
 }
 
 /// Close out an entry edit whose writes have been applied to `tx`, and
-/// report whether it changed anything.
+/// report whether it changed anything together with the [`EntryRevision`]
+/// of the state it leaves.
 ///
 /// If the entry's content now equals `start.content`, the edit is a
 /// no-op: the transaction rolls back, so nothing is archived,
@@ -1085,22 +1362,31 @@ fn begin_entry_edit(
 /// ingest recomputes them. Otherwise `start.snapshot` is archived as ONE
 /// history snapshot, `modified_at` is bumped ([`stamp_over`]), and the edit
 /// commits.
+///
+/// The returned revision is of the post-write content, read once inside
+/// the transaction — equal to `start.content`'s on a no-op. It ignores the
+/// `modified_at` stamp, so it equals what a later [`entry_revision`] read
+/// returns for this committed state; a caller can base its next save on it
+/// without a re-read.
 fn finish_entry_edit(
     tx: Transaction<'_>,
     uuid: Uuid,
     start: &EditStart,
     session: &SessionKey,
+    fingerprint_key: &[u8; 32],
     now: i64,
-) -> Result<bool, EngineError> {
+) -> Result<(bool, EntryRevision), EngineError> {
     let uuid_str = uuid.to_string();
-    if read_entry_content(&tx, &uuid_str, session)? == start.content {
+    let content = read_entry_content(&tx, &uuid_str, session)?;
+    let revision = content.revision(fingerprint_key);
+    if content == start.content {
         tx.rollback()?;
-        return Ok(false);
+        return Ok((false, revision));
     }
     archive_snapshot(&tx, uuid, &start.snapshot)?;
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
-    Ok(true)
+    Ok((true, revision))
 }
 
 /// An entry's content as a KDBX `<Entry>` carries it, in a form two reads
@@ -2652,24 +2938,7 @@ pub(crate) fn set_attachment(
     }
     ensure_room_for(&tx, &[bytes], limit)?;
     push_history_snapshot(&tx, uuid)?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let sha = hasher.finalize();
-    let sha_bytes: &[u8] = sha.as_slice();
-    let size_i64 = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-    tx.execute(
-        "INSERT OR IGNORE INTO attachment_blob (sha256, bytes, size) VALUES (?1, ?2, ?3)",
-        params![sha_bytes, bytes, size_i64],
-    )?;
-    // Upsert the link: replacing an attachment's bytes under the same
-    // name re-points the link row at the new blob.
-    tx.execute(
-        "INSERT INTO entry_attachment (entry_uuid, attachment_name, blob_sha256) \
-         VALUES (?1, ?2, ?3) \
-         ON CONFLICT(entry_uuid, attachment_name) DO UPDATE SET blob_sha256 = excluded.blob_sha256",
-        params![uuid_str, name, sha_bytes],
-    )?;
+    apply_attachment_put(&tx, &uuid_str, name, bytes)?;
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
     Ok(())
@@ -2687,12 +2956,7 @@ pub(crate) fn remove_attachment(
         return Err(EngineError::NotFound { entity: "entry" });
     }
     push_history_snapshot(&tx, uuid)?;
-    // Don't GC `attachment_blob` rows here; blobs are shared by SHA and
-    // GC is a separate concern.
-    tx.execute(
-        "DELETE FROM entry_attachment WHERE entry_uuid = ?1 AND attachment_name = ?2",
-        params![uuid_str, name],
-    )?;
+    apply_attachment_remove(&tx, &uuid_str, name)?;
     bump_modified(&tx, &uuid_str, now)?;
     tx.commit()?;
     Ok(())
@@ -3942,6 +4206,484 @@ mod tests {
         conn.execute("DELETE FROM entry_history", []).unwrap();
         assert_eq!(count(&conn, "attachment_blob"), 2);
         attach(&mut conn, &entry, "c", b"x", ROOM).expect("there is room again");
+    }
+
+    // ── Atomic fields+attachments save: the engine-level guarantees the
+    //    keyhole scenarios can't reach (a mid-write failure, a tiny limit). ──
+
+    fn blank_save(base: EntryRevision) -> EntrySave {
+        EntrySave {
+            title: String::new(),
+            username: String::new(),
+            url: String::new(),
+            notes: String::new(),
+            password: SecretString::from("pw".to_owned()),
+            icon: IconRef::Builtin(0),
+            expires_at: None,
+            custom_fields: Vec::new(),
+            tags: Vec::new(),
+            base_revision: base,
+        }
+    }
+
+    fn new_fields(title: &str) -> crate::model::NewEntryFields {
+        crate::model::NewEntryFields {
+            title: title.to_owned(),
+            username: String::new(),
+            url: String::new(),
+            notes: String::new(),
+            password: SecretString::from("pw".to_owned()),
+            icon: IconRef::Builtin(0),
+            custom_fields: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+
+    fn root_of(conn: &Connection) -> Uuid {
+        let s: String = conn
+            .query_row("SELECT uuid FROM \"group\" LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        Uuid::parse_str(&s).unwrap()
+    }
+
+    fn notes_of(conn: &Connection, entry: &str) -> String {
+        conn.query_row(
+            "SELECT notes FROM entry WHERE uuid = ?1",
+            params![entry],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// All-or-none past the first write: a save that fails midway through its
+    /// attachment writes rolls back the fields, the earlier attachment, its
+    /// blob and the history snapshot — nothing persists. A trigger aborts the
+    /// second attachment write, standing in for any mid-transaction failure.
+    /// (The keyhole `AttachmentNotFound` case is refused *before* any write,
+    /// so only this exercises rollback after a write has landed.)
+    #[test]
+    fn an_atomic_save_that_fails_after_a_write_rolls_everything_back() {
+        let (mut conn, entry) = bare_db_with_entry();
+        let uuid = Uuid::parse_str(&entry).unwrap();
+        let key = [0u8; 32];
+        let protector = FixedProtector([0x9c; 32]);
+        conn.execute_batch(
+            "CREATE TRIGGER boom BEFORE INSERT ON entry_attachment \
+             WHEN NEW.attachment_name = 'boom' \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .unwrap();
+
+        let before =
+            ["attachment_blob", "entry_attachment", "entry_history"].map(|t| count(&conn, t));
+        let base = entry_revision(&mut conn, &key, &protector, uuid).unwrap();
+        let save = EntrySave {
+            notes: "should-roll-back".to_owned(),
+            ..blank_save(base)
+        };
+        // "ok" writes a link + blob, then "boom" trips the trigger.
+        let edits = AttachmentEdits {
+            put: vec![
+                crate::model::NewAttachment {
+                    name: "ok".to_owned(),
+                    bytes: b"ok".to_vec(),
+                },
+                crate::model::NewAttachment {
+                    name: "boom".to_owned(),
+                    bytes: b"x".to_vec(),
+                },
+            ],
+            remove: Vec::new(),
+        };
+        let res = save_entry_with_attachments(
+            &mut conn,
+            &key,
+            &protector,
+            uuid,
+            save,
+            edits,
+            2,
+            limit_with_room(1000),
+        );
+        assert!(res.is_err(), "the aborted second write must fail the save");
+        let after =
+            ["attachment_blob", "entry_attachment", "entry_history"].map(|t| count(&conn, t));
+        assert_eq!(
+            after, before,
+            "a save that fails after a write rolls fields, blobs, links and history all back"
+        );
+        assert_eq!(
+            notes_of(&conn, &entry),
+            "",
+            "the rolled-back save left no notes behind"
+        );
+    }
+
+    /// The size check guards both new calls: a `put` that doesn't fit is
+    /// refused, with nothing written and no entry created. (Deleting either
+    /// `ensure_room_for` call would turn one of these red.)
+    #[test]
+    fn an_atomic_save_or_create_past_the_limit_writes_nothing() {
+        const ROOM: usize = 10;
+        let key = [0u8; 32];
+        let protector = FixedProtector([0x9c; 32]);
+
+        // --- save path ---
+        let (mut conn, entry) = bare_db_with_entry();
+        let uuid = Uuid::parse_str(&entry).unwrap();
+        let before =
+            ["attachment_blob", "entry_attachment", "entry_history"].map(|t| count(&conn, t));
+        let base = entry_revision(&mut conn, &key, &protector, uuid).unwrap();
+        let save = EntrySave {
+            notes: "too-big".to_owned(),
+            ..blank_save(base)
+        };
+        let edits = AttachmentEdits {
+            put: vec![crate::model::NewAttachment {
+                name: "big".to_owned(),
+                bytes: b"12345678901".to_vec(), // 11 > ROOM
+            }],
+            remove: Vec::new(),
+        };
+        assert_refused(
+            save_entry_with_attachments(
+                &mut conn,
+                &key,
+                &protector,
+                uuid,
+                save,
+                edits,
+                2,
+                limit_with_room(ROOM),
+            )
+            .map(|_| ()),
+            11,
+            ROOM,
+        );
+        let after =
+            ["attachment_blob", "entry_attachment", "entry_history"].map(|t| count(&conn, t));
+        assert_eq!(after, before, "a refused atomic save writes nothing");
+        assert_eq!(
+            notes_of(&conn, &entry),
+            "",
+            "a refused atomic save left no notes behind"
+        );
+
+        // --- create path ---
+        let root = root_of(&conn);
+        let before_entries = count(&conn, "entry");
+        let edits = AttachmentEdits {
+            put: vec![crate::model::NewAttachment {
+                name: "big".to_owned(),
+                bytes: b"12345678901".to_vec(), // 11 > ROOM
+            }],
+            remove: Vec::new(),
+        };
+        assert_refused(
+            create_entry_with_attachments(
+                &mut conn,
+                &key,
+                &protector,
+                root,
+                new_fields("New"),
+                edits,
+                1,
+                Uuid::new_v4(),
+                limit_with_room(ROOM),
+            )
+            .map(|_| ()),
+            11,
+            ROOM,
+        );
+        assert_eq!(
+            count(&conn, "entry"),
+            before_entries,
+            "a refused create makes no entry"
+        );
+    }
+
+    /// A byte-identical atomic save — the same fields and a `put` of the same
+    /// bytes under a name the entry already holds — archives nothing, leaves
+    /// `modified_at` untouched and returns the base revision unchanged
+    /// (`finish_entry_edit` rolls the no-op back). A save that always archived
+    /// would turn this red.
+    #[test]
+    fn a_no_op_atomic_save_archives_nothing_and_returns_the_base_revision() {
+        let (mut conn, entry) = bare_db_with_entry();
+        let uuid = Uuid::parse_str(&entry).unwrap();
+        let key = [0u8; 32];
+        let protector = FixedProtector([0x9c; 32]);
+
+        // Establish a known state: blank fields, notes "state", one attachment.
+        let base0 = entry_revision(&mut conn, &key, &protector, uuid).unwrap();
+        let setup = EntrySave {
+            notes: "state".to_owned(),
+            ..blank_save(base0)
+        };
+        let put_a = AttachmentEdits {
+            put: vec![crate::model::NewAttachment {
+                name: "a".to_owned(),
+                bytes: b"hello".to_vec(),
+            }],
+            remove: Vec::new(),
+        };
+        let (changed0, rev1) = save_entry_with_attachments(
+            &mut conn,
+            &key,
+            &protector,
+            uuid,
+            setup,
+            put_a,
+            1,
+            limit_with_room(1000),
+        )
+        .unwrap();
+        assert!(changed0, "the setup save changes the entry");
+
+        let history_before = count(&conn, "entry_history");
+        let modified_before: i64 = conn
+            .query_row(
+                "SELECT modified_at FROM entry WHERE uuid = ?1",
+                params![entry],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // The same fields and the same bytes under the same name: a no-op.
+        let same = EntrySave {
+            notes: "state".to_owned(),
+            ..blank_save(rev1.clone())
+        };
+        let (changed, rev2) = save_entry_with_attachments(
+            &mut conn,
+            &key,
+            &protector,
+            uuid,
+            same,
+            AttachmentEdits {
+                put: vec![crate::model::NewAttachment {
+                    name: "a".to_owned(),
+                    bytes: b"hello".to_vec(),
+                }],
+                remove: Vec::new(),
+            },
+            2,
+            limit_with_room(1000),
+        )
+        .unwrap();
+
+        assert!(!changed, "a byte-identical re-save is a no-op");
+        assert_eq!(rev2, rev1, "a no-op returns the unchanged revision");
+        assert_eq!(
+            count(&conn, "entry_history"),
+            history_before,
+            "a no-op archives nothing"
+        );
+        let modified_after: i64 = conn
+            .query_row(
+                "SELECT modified_at FROM entry WHERE uuid = ?1",
+                params![entry],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            modified_after, modified_before,
+            "a no-op leaves modified_at untouched"
+        );
+    }
+
+    /// All-or-none on create too: a create whose second attachment write
+    /// aborts leaves no entry, blob or link. The same trigger stands in for
+    /// any mid-transaction failure.
+    #[test]
+    fn a_create_that_fails_after_a_write_makes_no_entry() {
+        let (mut conn, _entry) = bare_db_with_entry();
+        let key = [0u8; 32];
+        let protector = FixedProtector([0x9c; 32]);
+        conn.execute_batch(
+            "CREATE TRIGGER boom_c BEFORE INSERT ON entry_attachment \
+             WHEN NEW.attachment_name = 'boom' \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .unwrap();
+        let root = root_of(&conn);
+        let before = ["entry", "attachment_blob", "entry_attachment"].map(|t| count(&conn, t));
+        let edits = AttachmentEdits {
+            put: vec![
+                crate::model::NewAttachment {
+                    name: "ok".to_owned(),
+                    bytes: b"ok".to_vec(),
+                },
+                crate::model::NewAttachment {
+                    name: "boom".to_owned(),
+                    bytes: b"x".to_vec(),
+                },
+            ],
+            remove: Vec::new(),
+        };
+        let res = create_entry_with_attachments(
+            &mut conn,
+            &key,
+            &protector,
+            root,
+            new_fields("New"),
+            edits,
+            1,
+            Uuid::new_v4(),
+            limit_with_room(1000),
+        );
+        assert!(res.is_err(), "the aborted write fails the create");
+        let after = ["entry", "attachment_blob", "entry_attachment"].map(|t| count(&conn, t));
+        assert_eq!(
+            after, before,
+            "a failed create rolls the entry, blob and link all back"
+        );
+    }
+
+    /// A create can't remove an attachment the new entry doesn't hold: refused
+    /// `AttachmentNotFound`, with no entry made (the check precedes the write).
+    #[test]
+    fn a_create_removing_an_absent_attachment_is_refused() {
+        let (mut conn, _entry) = bare_db_with_entry();
+        let key = [0u8; 32];
+        let protector = FixedProtector([0x9c; 32]);
+        let root = root_of(&conn);
+        let before = count(&conn, "entry");
+        let res = create_entry_with_attachments(
+            &mut conn,
+            &key,
+            &protector,
+            root,
+            new_fields("New"),
+            AttachmentEdits {
+                put: Vec::new(),
+                remove: vec!["ghost".to_owned()],
+            },
+            1,
+            Uuid::new_v4(),
+            limit_with_room(1000),
+        );
+        assert!(
+            matches!(res, Err(EngineError::AttachmentNotFound { .. })),
+            "got {res:?}"
+        );
+        assert_eq!(
+            count(&conn, "entry"),
+            before,
+            "a refused create makes no entry"
+        );
+    }
+
+    /// A create whose `put` names one attachment twice is refused
+    /// `ConflictingAttachmentEdit` before any write, with no entry made.
+    #[test]
+    fn a_create_with_a_repeated_put_name_is_refused() {
+        let (mut conn, _entry) = bare_db_with_entry();
+        let key = [0u8; 32];
+        let protector = FixedProtector([0x9c; 32]);
+        let root = root_of(&conn);
+        let before = count(&conn, "entry");
+        let res = create_entry_with_attachments(
+            &mut conn,
+            &key,
+            &protector,
+            root,
+            new_fields("New"),
+            AttachmentEdits {
+                put: vec![
+                    crate::model::NewAttachment {
+                        name: "dup".to_owned(),
+                        bytes: b"one".to_vec(),
+                    },
+                    crate::model::NewAttachment {
+                        name: "dup".to_owned(),
+                        bytes: b"two".to_vec(),
+                    },
+                ],
+                remove: Vec::new(),
+            },
+            1,
+            Uuid::new_v4(),
+            limit_with_room(1000),
+        );
+        assert!(
+            matches!(res, Err(EngineError::ConflictingAttachmentEdit { .. })),
+            "got {res:?}"
+        );
+        assert_eq!(
+            count(&conn, "entry"),
+            before,
+            "a refused create makes no entry"
+        );
+    }
+
+    /// The size check measures the live pool plus the `put` set, and doesn't
+    /// credit a file this same save replaces or removes — those bytes aren't
+    /// freed until the save has committed. So a save that replaces a file with
+    /// different bytes, or removes one to make room for another, is refused
+    /// when the pool can't briefly hold both. (Deliberately conservative; a
+    /// later save reclaims the freed room.)
+    #[test]
+    fn a_replaced_or_removed_file_still_counts_toward_the_limit() {
+        const ROOM: usize = 10;
+        let key = [0u8; 32];
+        let protector = FixedProtector([0x9c; 32]);
+
+        // --- replace: old (6) + new (6) can't both fit in ROOM 10 ---
+        let (mut conn, entry) = bare_db_with_entry();
+        let uuid = Uuid::parse_str(&entry).unwrap();
+        attach(&mut conn, &entry, "a", b"567890", limit_with_room(1000)).expect("seed a=6");
+        let base = entry_revision(&mut conn, &key, &protector, uuid).unwrap();
+        assert_refused(
+            save_entry_with_attachments(
+                &mut conn,
+                &key,
+                &protector,
+                uuid,
+                blank_save(base),
+                AttachmentEdits {
+                    put: vec![crate::model::NewAttachment {
+                        name: "a".to_owned(),
+                        bytes: b"abcdef".to_vec(), // 6 different bytes
+                    }],
+                    remove: Vec::new(),
+                },
+                2,
+                limit_with_room(ROOM),
+            )
+            .map(|_| ()),
+            12,
+            ROOM,
+        );
+
+        // --- remove doesn't free room in the same save: pool a(6)+b(4)=10,
+        //     removing b while putting c(4) still measures b, so 14 > 10 ---
+        let (mut conn, entry) = bare_db_with_entry();
+        let uuid = Uuid::parse_str(&entry).unwrap();
+        attach(&mut conn, &entry, "a", b"567890", limit_with_room(1000)).expect("seed a=6");
+        attach(&mut conn, &entry, "b", b"1234", limit_with_room(1000)).expect("seed b=4");
+        let base = entry_revision(&mut conn, &key, &protector, uuid).unwrap();
+        assert_refused(
+            save_entry_with_attachments(
+                &mut conn,
+                &key,
+                &protector,
+                uuid,
+                blank_save(base),
+                AttachmentEdits {
+                    put: vec![crate::model::NewAttachment {
+                        name: "c".to_owned(),
+                        bytes: b"wxyz".to_vec(), // 4 new bytes
+                    }],
+                    remove: vec!["b".to_owned()],
+                },
+                2,
+                limit_with_room(ROOM),
+            )
+            .map(|_| ()),
+            14,
+            ROOM,
+        );
     }
 
     #[test]

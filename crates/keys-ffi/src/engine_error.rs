@@ -342,12 +342,27 @@ pub enum EngineError {
     /// A delete that was to go to the Recycle Bin
     /// (`PermanentDelete::Refuse`) can only be permanent now: the vault no
     /// longer has a bin, or the group is already inside it. Nothing was
-    /// written. Last in the enum so no earlier variant's wire index moves.
+    /// written.
     ///
     /// Contract: ask the user again, saying the delete is permanent, and pass
     /// `PermanentDelete::Allow` if they agree.
     #[error("the delete would be permanent, not a move to the Recycle Bin")]
     WouldDeletePermanently,
+
+    /// An atomic save's `remove` named an attachment the entry doesn't
+    /// hold. Nothing was written. Reconcile the editor's view of the
+    /// entry's attachments against the engine and retry. The name is not
+    /// carried in the message (a file name can be personal and may reach a
+    /// log). Last in the enum so no earlier variant's wire index moves.
+    #[error("the entry has no attachment by that name to remove")]
+    AttachmentNotFound,
+
+    /// An atomic save's attachment edits contradict themselves: one name
+    /// appears twice in `put`, or in both `put` and `remove`. Nothing was
+    /// written — a client planning bug. The name is not carried in the
+    /// message. Last in the enum so no earlier variant's wire index moves.
+    #[error("an attachment name has conflicting edits")]
+    ConflictingAttachmentEdit,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -360,6 +375,8 @@ impl From<keys_engine::EngineError> for EngineError {
                 entity: entity.to_owned(),
             },
             E::EntryChangedSinceRead => Self::EntryChangedSinceRead,
+            E::AttachmentNotFound { .. } => Self::AttachmentNotFound,
+            E::ConflictingAttachmentEdit { .. } => Self::ConflictingAttachmentEdit,
             E::NotEvaluable => Self::NotEvaluable,
             E::ResolutionMismatch { reason } => Self::ResolutionMismatch { reason },
             E::CycleDetected => Self::CycleDetected,

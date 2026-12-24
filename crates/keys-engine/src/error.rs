@@ -139,6 +139,32 @@ pub enum EngineError {
     #[error("the entry changed since this save's state was read")]
     EntryChangedSinceRead,
 
+    /// An atomic save's `remove` named an attachment the entry doesn't
+    /// hold. Nothing was written. A client that plans removals by exact,
+    /// byte-for-byte names against a state matching its `base_revision`
+    /// never triggers this; it catches a client that compares names some
+    /// other way (e.g. Unicode-insensitively), which a silent no-op would
+    /// leave in the vault while the editor shows the file gone.
+    #[error("the entry has no attachment by that name to remove")]
+    AttachmentNotFound {
+        /// The name the removal asked for, as given. Kept engine-side for
+        /// callers that inspect it; deliberately NOT in the message, which
+        /// is the only thing a flat FFI error carries to a client (a file
+        /// name can be personal and may reach a log).
+        name: String,
+    },
+
+    /// An atomic save's attachment edits contradict themselves: one name
+    /// appears twice in `put`, or in both `put` and `remove`. Nothing was
+    /// written. The intended bytes for such a name can't be known, so the
+    /// save is refused rather than resolved by a hidden precedence rule.
+    #[error("an attachment name has conflicting edits")]
+    ConflictingAttachmentEdit {
+        /// The name named by two conflicting edits. Kept engine-side only;
+        /// deliberately not in the message (see `AttachmentNotFound`).
+        name: String,
+    },
+
     /// The requested entity (entry, field, attachment, …) does
     /// not exist. Used by reveal paths and other lookup methods that
     /// have a "not found" failure mode distinct from a SQL-level error.

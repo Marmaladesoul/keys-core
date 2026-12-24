@@ -15,8 +15,9 @@ use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{CustomFieldValue, EntryId, HistoryPolicy, NewEntry};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    AttachmentChoice, ChangeEvent, ConflictResolution, ConflictSide, DataChangeObserver, DbKey,
-    Engine, EngineError, KeyProvider, KeyProviderError,
+    AttachmentChoice, AttachmentEdits, ChangeEvent, ConflictResolution, ConflictSide,
+    DataChangeObserver, DbKey, Engine, EngineError, EntrySave, EntryUpdate, IconRef, KeyProvider,
+    KeyProviderError,
 };
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
@@ -1627,4 +1628,273 @@ fn reveal_conflict_field_after_apply_resolution_returns_not_found() {
         EngineError::NotFound { entity } => assert_eq!(entity, "conflict_payload"),
         other => panic!("expected NotFound, got {other:?}"),
     }
+}
+
+// ── a committed save whose post-save sweep fails is reported, not lost ──
+
+/// A [`FieldProtector`] that hands out the session key normally until
+/// `fail_from` is armed, then errors once the acquire count reaches it.
+/// Lets a test let a save's own key acquire through and fail the next one —
+/// the post-save conflict sweep's — deterministically.
+#[derive(Debug)]
+struct ArmableProtector {
+    key: [u8; 32],
+    count: std::sync::atomic::AtomicUsize,
+    fail_from: std::sync::atomic::AtomicUsize,
+}
+
+impl FieldProtector for ArmableProtector {
+    fn acquire_session_key(&self) -> Result<SessionKey, ProtectorError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.count.fetch_add(1, SeqCst);
+        if n >= self.fail_from.load(SeqCst) {
+            return Err(ProtectorError::KeyUnavailable("armed test failure".into()));
+        }
+        Ok(SessionKey::from_bytes(self.key))
+    }
+}
+
+/// Build an engine on the armable protector with one seeded entry and a HELD
+/// title conflict already parked (the mirror keeps `local_title`, the disk
+/// holds `disk_title`). Returns the pieces the forced-sweep-failure tests
+/// drive; the protector starts disarmed. The `TempDir` is returned so the
+/// caller keeps the vault files alive for the test's lifetime.
+fn armable_engine_with_held_title_conflict(
+    local_title: &str,
+    disk_title: &str,
+) -> (
+    std::sync::Arc<ArmableProtector>,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Engine,
+    Uuid,
+) {
+    let protector = std::sync::Arc::new(ArmableProtector {
+        key: SESSION_KEY_BYTES,
+        count: std::sync::atomic::AtomicUsize::new(0),
+        fail_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
+    });
+
+    // Build a vault + engine. The engine uses the armable protector; the
+    // KDBX keeps the module's fixed one (they are independent stores).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("keys.db");
+    let kdbx_path = dir.path().join("vault.kdbx");
+    let mut kdbx = fresh_kdbx();
+    let root = kdbx.vault().root.id;
+    let seed_id = kdbx
+        .add_entry(
+            root,
+            NewEntry::new("seed")
+                .username("alice")
+                .password(SecretString::new("orig-pw".into())),
+        )
+        .expect("seed entry");
+    let uuid = seed_id.0;
+    let mut engine = Engine::open(
+        &db_path,
+        &FixedKey(DB_KEY_BYTES),
+        protector.clone() as std::sync::Arc<dyn FieldProtector>,
+        None,
+    )
+    .expect("open engine");
+    engine.ingest_from_kdbx(&kdbx).expect("ingest");
+    engine
+        .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+        .expect("initial save");
+    let kdbx_reread = reopen_kdbx(&kdbx_path);
+    engine
+        .ingest_from_kdbx(&kdbx_reread)
+        .expect("re-ingest from disk");
+
+    // Drive a HELD title conflict so the post-save sweep has real work to do
+    // (and so acquires the key).
+    engine
+        .update_entry(
+            uuid,
+            EntryUpdate {
+                title: Some(local_title.into()),
+                ..Default::default()
+            },
+        )
+        .expect("local edit");
+    let mut external = reopen_kdbx(&kdbx_path);
+    let disk_owned = disk_title.to_string();
+    external
+        .edit_entry(EntryId(uuid), HistoryPolicy::Snapshot, |e| {
+            e.set_title(disk_owned.clone());
+        })
+        .expect("disk edit");
+    let bytes = external.save_to_bytes().expect("save");
+    std::fs::write(&kdbx_path, &bytes).expect("write");
+    engine
+        .reconcile_with_disk_park_conflicts(&kdbx_path, &composite(), chrono::Utc::now())
+        .expect("park a held conflict");
+    (protector, dir, kdbx_path, engine, uuid)
+}
+
+/// A save that commits but whose post-save conflict sweep then fails must
+/// still report success — the durable revision plus `conflicts_unsettled`,
+/// never an error that reads as "not saved". Arming the sweep's key acquire
+/// to fail is the forced failure; the save's own acquire goes through, so the
+/// write lands and only the sweep is left undone.
+#[test]
+fn a_committed_save_reports_a_failed_sweep_without_losing_the_save() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (protector, _dir, _kdbx_path, mut engine, uuid) =
+        armable_engine_with_held_title_conflict("local-title", "disk-title");
+
+    // Read the base revision BEFORE arming (this acquires the key too).
+    let base_revision = engine.entry_revision(uuid).expect("base revision");
+
+    // Arm: the save's own acquire succeeds, the sweep's acquire (the next
+    // one) fails.
+    protector
+        .fail_from
+        .store(protector.count.load(SeqCst) + 1, SeqCst);
+
+    let save = EntrySave {
+        title: "local-title".to_owned(),
+        username: "alice".to_owned(),
+        url: String::new(),
+        notes: "saved-despite-failed-sweep".to_owned(),
+        password: SecretString::new("orig-pw".into()),
+        icon: IconRef::Builtin(0),
+        expires_at: None,
+        custom_fields: Vec::new(),
+        tags: Vec::new(),
+        base_revision,
+    };
+    let outcome = engine
+        .save_entry_with_attachments(uuid, save, AttachmentEdits::default())
+        .expect("a committed save never surfaces as an error");
+
+    assert!(
+        outcome.conflicts_unsettled,
+        "a failed post-save sweep must be reported in the outcome, not swallowed"
+    );
+
+    // Disarm so the read below can unseal, and prove the save landed.
+    protector.fail_from.store(usize::MAX, SeqCst);
+    let saved = engine
+        .entry(uuid)
+        .expect("read back")
+        .expect("entry still present");
+    assert_eq!(
+        saved.notes, "saved-despite-failed-sweep",
+        "the save committed even though its post-save sweep failed"
+    );
+}
+
+/// The common case: a save with nothing to settle reports
+/// `conflicts_unsettled == false`. Guards the flag against being wired
+/// always-true, which would make every ordinary save read as conflicted.
+#[test]
+fn an_ordinary_save_reports_conflicts_settled() {
+    let mut f = fixture();
+    let base_revision = f.engine.entry_revision(f.seed_uuid).expect("base revision");
+    let save = EntrySave {
+        title: "seed".to_owned(),
+        username: "alice".to_owned(),
+        url: String::new(),
+        notes: "an ordinary edit".to_owned(),
+        password: SecretString::new("orig-pw".into()),
+        icon: IconRef::Builtin(0),
+        expires_at: None,
+        custom_fields: Vec::new(),
+        tags: Vec::new(),
+        base_revision,
+    };
+    let outcome = f
+        .engine
+        .save_entry_with_attachments(f.seed_uuid, save, AttachmentEdits::default())
+        .expect("save");
+    assert!(
+        !outcome.conflicts_unsettled,
+        "an ordinary save has nothing unsettled"
+    );
+}
+
+/// A failed post-save sweep is not a dead end: a later ordinary save's sweep
+/// settles the conflict it left behind. The first save converges the clashing
+/// title to the disk value (so the sweep has a conflict to dissolve) but is
+/// armed to fail, so the conflict stays parked and `conflicts_unsettled` is
+/// true. A second save, disarmed, sweeps cleanly: the flag is false and the
+/// badge clears.
+#[test]
+fn a_later_save_settles_the_conflict_a_failed_sweep_left() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (protector, _dir, _kdbx_path, mut engine, uuid) =
+        armable_engine_with_held_title_conflict("local-keeps", "disk-alt");
+    assert_eq!(
+        engine.entries_with_parked_conflict().expect("badge"),
+        vec![uuid],
+        "a conflict is parked to start",
+    );
+
+    // First save: converge the title to the disk value, with the sweep armed
+    // to fail (the save's own key acquire goes through, the sweep's fails).
+    let base_revision = engine.entry_revision(uuid).expect("base revision");
+    protector
+        .fail_from
+        .store(protector.count.load(SeqCst) + 1, SeqCst);
+    let converge = EntrySave {
+        title: "disk-alt".to_owned(),
+        username: "alice".to_owned(),
+        url: String::new(),
+        notes: String::new(),
+        password: SecretString::new("orig-pw".into()),
+        icon: IconRef::Builtin(0),
+        expires_at: None,
+        custom_fields: Vec::new(),
+        tags: Vec::new(),
+        base_revision,
+    };
+    let outcome1 = engine
+        .save_entry_with_attachments(uuid, converge, AttachmentEdits::default())
+        .expect("the converging save commits");
+    assert!(
+        outcome1.conflicts_unsettled,
+        "the armed sweep failed, so the save reports the conflict unsettled"
+    );
+
+    // Disarm, then confirm the failed sweep left the conflict parked.
+    protector.fail_from.store(usize::MAX, SeqCst);
+    assert_eq!(
+        engine.entries_with_parked_conflict().expect("badge"),
+        vec![uuid],
+        "the failed sweep left the conflict parked",
+    );
+
+    // Second save: an ordinary change; its sweep now runs and settles the
+    // conflict the first save converged.
+    let base2 = engine.entry_revision(uuid).expect("base revision 2");
+    let later = EntrySave {
+        title: "disk-alt".to_owned(),
+        username: "alice".to_owned(),
+        url: String::new(),
+        notes: "a later edit".to_owned(),
+        password: SecretString::new("orig-pw".into()),
+        icon: IconRef::Builtin(0),
+        expires_at: None,
+        custom_fields: Vec::new(),
+        tags: Vec::new(),
+        base_revision: base2,
+    };
+    let outcome2 = engine
+        .save_entry_with_attachments(uuid, later, AttachmentEdits::default())
+        .expect("the later save commits");
+    assert!(
+        !outcome2.conflicts_unsettled,
+        "a later save's sweep runs cleanly"
+    );
+    assert!(
+        engine
+            .entries_with_parked_conflict()
+            .expect("badge")
+            .is_empty(),
+        "the later sweep settled the conflict the failed one left",
+    );
 }

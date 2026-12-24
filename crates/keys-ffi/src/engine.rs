@@ -63,11 +63,12 @@ use crate::engine_file_watcher::{self, VaultFileWatcher};
 use crate::engine_observer::{BridgeObserver, VaultDataChangeObserver};
 use crate::engine_portable::EnginePortableEntry;
 use crate::engine_types::{
-    AttachmentBlobStats, ConflictPayloadFfi, EngineDatabaseMetadata, EngineEntrySummary, EntryFull,
-    EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode, GroupRestore, GroupUpdate, HistoricEntry,
-    IconRef, KdbxStateSignatureFfi, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
-    PermanentDelete, PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope, SmartFolder,
-    StoredAttachment, SyncWithDiskFfi, TagUsageCount, VaultState, parse_uuid,
+    AttachmentBlobStats, AttachmentEdits, ConflictPayloadFfi, CreatedEntry, EngineDatabaseMetadata,
+    EngineEntrySummary, EntryFull, EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode,
+    GroupRestore, GroupUpdate, HistoricEntry, IconRef, KdbxStateSignatureFfi, NewEntryFields,
+    NewGroupFields, Page, ParkConflictsResultFfi, PermanentDelete, PersistenceStateFfi, Predicate,
+    RecycleBinFilter, SaveOutcome, SearchScope, SmartFolder, StoredAttachment, SyncWithDiskFfi,
+    TagUsageCount, VaultState, parse_uuid,
 };
 use crate::kdf::{KdfSettings, KdfSummary};
 use crate::keyfile::KeyfileBytes;
@@ -847,6 +848,24 @@ impl Engine {
         self.with_engine_mut(|e| Ok(e.create_entry(g, f)?.to_string()))
     }
 
+    /// Create an entry together with an initial set of attachments in ONE
+    /// transaction — the entry and its files land together, or nothing
+    /// does. Returns the new entry's uuid and revision. See
+    /// [`keys_engine::Engine::create_entry_with_attachments`]. A new entry
+    /// holds nothing to remove, so a non-empty `attachments.remove` is
+    /// refused (`AttachmentNotFound`).
+    pub fn create_entry_with_attachments(
+        &self,
+        group_uuid: String,
+        fields: NewEntryFields,
+        attachments: AttachmentEdits,
+    ) -> Result<CreatedEntry, EngineError> {
+        let g = parse_uuid(&group_uuid, "group")?;
+        let f: eng::NewEntryFields = fields.try_into()?;
+        let a: eng::AttachmentEdits = attachments.into();
+        self.with_engine_mut(|e| Ok(e.create_entry_with_attachments(g, f, a)?.into()))
+    }
+
     pub fn update_entry(&self, uuid: String, update: EntryUpdate) -> Result<(), EngineError> {
         let u = parse_uuid(&uuid, "entry")?;
         let upd: eng::EntryUpdate = update.try_into()?;
@@ -864,6 +883,43 @@ impl Engine {
         let u = parse_uuid(&uuid, "entry")?;
         let s: eng::EntrySave = save.try_into()?;
         self.with_engine_mut(|e| Ok(e.save_entry(u, s)?))
+    }
+
+    /// See [`keys_engine::Engine::save_entry_with_attachments`]. Applies
+    /// the full desired entry state AND a set of attachment deltas
+    /// (`attachments.put` add-or-replace by name, `attachments.remove`
+    /// unlink by name) in ONE transaction with AT MOST ONE history
+    /// snapshot — the editor's single "Save" when it also touches files.
+    /// Returns a [`SaveOutcome`]: the entry's resulting revision (pass it as
+    /// the next save's `base_revision`; a no-op save returns the unchanged
+    /// revision), plus `conflicts_unsettled`, which is `true` only when the
+    /// save committed but the post-save conflict sweep could not finish. The
+    /// save is durable in that case too; the sweep retries on the next
+    /// reconcile pass.
+    ///
+    /// `save.base_revision` covers the entry's attachments too, so a file
+    /// another device changed under the same name since the read is refused
+    /// (`EntryChangedSinceRead`), not overwritten. A `remove` of a name the
+    /// entry doesn't hold is refused (`AttachmentNotFound`); a name repeated
+    /// in `put`, or in both `put` and `remove`, is refused
+    /// (`ConflictingAttachmentEdit`). On any refusal nothing is written.
+    ///
+    /// After `EntryChangedSinceRead`, a "save mine anyway" must re-read the
+    /// entry and re-plan the attachment deltas against it as it now is, not
+    /// just resend the first attempt's `put`/`remove` with a new
+    /// `base_revision`: if another device removed the same file meanwhile,
+    /// the stale `remove` now names a name the entry doesn't hold and the
+    /// retry is refused with `AttachmentNotFound`.
+    pub fn save_entry_with_attachments(
+        &self,
+        uuid: String,
+        save: EntrySave,
+        attachments: AttachmentEdits,
+    ) -> Result<SaveOutcome, EngineError> {
+        let u = parse_uuid(&uuid, "entry")?;
+        let s: eng::EntrySave = save.try_into()?;
+        let a: eng::AttachmentEdits = attachments.into();
+        self.with_engine_mut(|e| Ok(e.save_entry_with_attachments(u, s, a)?.into()))
     }
 
     /// The entry's current revision, to pass as `EntrySave.base_revision`.
