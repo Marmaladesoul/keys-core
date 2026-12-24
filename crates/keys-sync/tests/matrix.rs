@@ -12,8 +12,8 @@ use std::sync::atomic::Ordering;
 
 use common::{Account, Device, FakeIdentity, FakeNet, Peer, SETTLE, until, vault, wanted};
 use keys_sync::{
-    DocId, MergeStatus, NodePhase, Phase, PublishStatus, SyncHint, VaultId, VaultSyncWanted,
-    WaitReason,
+    DocId, IngestError, IngestOutcome, MergeStatus, NodePhase, Phase, PublishStatus, SyncHint,
+    VaultId, VaultSyncWanted, WaitReason,
 };
 
 /// A device running one synced vault, and a second device of the account
@@ -404,6 +404,27 @@ async fn lock_during_a_merge() {
     assert_eq!(engine.ingest_count(), 0);
     let again = rig.me.unlock(&rig.v).await;
     until("the merge", || again.ingest_count() == 1).await;
+    rig.merged().await;
+}
+
+/// A merge that gave up because the vault's own mirror kept changing under it
+/// (another connection committing between the projection and the write lock,
+/// repeatedly) is transient, not a failure: the head is left pending and a
+/// later round retries it by itself, with no unlock needed. Route it to
+/// `report.fail` instead and this test hangs waiting on `pending`/`merged`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_that_gave_up_under_a_moving_mirror_is_retried() {
+    let rig = Rig::new().await;
+    let engine = rig.me.unlock(&rig.v).await;
+    // The mirror keeps moving under the merge, so it gives up without writing.
+    engine.script(|_| Err(IngestError::MirrorMoved));
+    rig.peer_publishes(1, b"theirs");
+    // Left pending for a later round, exactly like a busy or locked engine.
+    rig.pending(1).await;
+    assert!(engine.ingest_count() >= 1, "the merge was attempted");
+    // The mirror settles; the next round takes the copy with no unlock.
+    engine.script(|_| Ok(IngestOutcome::Merged));
+    rig.me.service.hint(SyncHint::NetworkChanged);
     rig.merged().await;
 }
 
