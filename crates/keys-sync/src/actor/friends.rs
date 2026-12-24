@@ -1086,8 +1086,10 @@ impl<B: TransportBinder> Actor<B> {
             let _ = reply.send(Err(VerbError::NotEnrolled));
             return;
         };
-        // Read with the fleet document, which has been read.
-        let Some(roster) = self.roster.clone() else {
+        // Read with the fleet document, which has been read. Until that shows
+        // this device's own enrolment, it would find nothing owed.
+        let roster = self.roster.clone().filter(|_| self.own_fleet_writes_read());
+        let Some(roster) = roster else {
             let _ = reply.send(Err(VerbError::FleetUnread));
             return;
         };
@@ -1227,15 +1229,17 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
+    /// Whether the latest fleet read lists all this device wrote there.
+    fn own_fleet_writes_read(&self) -> bool {
+        (self.account.as_ref()).is_some_and(|a| a.own_writes == OwnWrites::Read)
+    }
+
     /// Writes again each removal of a Person that too few current devices
     /// have written, so nobody can bring the Person back by suppressing one
     /// device's entries. It is signed by the account already, so this needs
     /// no unlock.
     pub(super) fn restate_removals(&mut self) {
-        let settled = self
-            .account
-            .as_ref()
-            .is_some_and(|a| a.own_writes == OwnWrites::Read);
+        let settled = self.own_fleet_writes_read();
         let (Some(read), Some((_, me))) = (self.complete_read(), self.enrolled()) else {
             return;
         };
