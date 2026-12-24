@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use keepass_core::model::{KDBX_TIMESTAMP_MAX_UNIX_SECS, KDBX_TIMESTAMP_MIN_UNIX_SECS};
 use rusqlite::{Connection, OptionalExtension, params};
 
-const MS_PER_SECOND: i64 = 1000;
+pub(crate) const MS_PER_SECOND: i64 = 1000;
 
 /// Parse the host out of a URL, lowercased, for the indexed
 /// `entry.url_host` column (`AutoFill` lookups are case-insensitive).

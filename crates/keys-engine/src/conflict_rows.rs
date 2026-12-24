@@ -38,8 +38,10 @@ use crate::projection::snapshot_to_entry;
 /// The snapshot's derived fields (`url_host`, password strength) ride along
 /// unread: the rebuild reads only what [`snapshot_to_entry`] restores.
 ///
-/// The record is local-only and re-derivable (the next ingest from the peer
-/// rewrites it), so the shape carries no back-compat defaults.
+/// The record is local-only, and the shape carries no back-compat defaults. A
+/// peer's is re-derivable: the next ingest from that peer rewrites it. The
+/// vault file's isn't, once a save has gone over the file: then the record
+/// may be the only copy of that version.
 #[derive(Serialize, Deserialize)]
 struct PeerEntryIo {
     entry: HistorySnapshotIo,
@@ -256,6 +258,27 @@ pub(crate) fn drop_conflict_rows_for_owner(
         params![owner, uuid_str],
     )?;
     Ok(())
+}
+
+/// Store `row` under the owner id `owner` instead, in place of any row it had
+/// for the entry.
+pub(crate) fn change_owner(
+    conn: &Connection,
+    row: &ParkedRow,
+    owner: &str,
+) -> Result<(), EngineError> {
+    let uuid = row.entry_uuid.to_string();
+    drop_conflict_rows_for_owner(conn, owner, row.entry_uuid)?;
+    // The new row first: the blob list refers to it.
+    conn.execute(
+        "INSERT INTO conflict_entry (owner, entry_uuid, entry_json) VALUES (?1, ?2, ?3)",
+        params![owner, uuid, row.entry_json],
+    )?;
+    conn.execute(
+        "UPDATE conflict_entry_blob_ref SET owner = ?1 WHERE owner = ?2 AND entry_uuid = ?3",
+        params![owner, row.owner, uuid],
+    )?;
+    drop_conflict_rows_for_owner(conn, &row.owner, row.entry_uuid)
 }
 
 /// Drop `row` if it is still the stored row for its owner and entry,
@@ -555,6 +578,36 @@ mod tests {
         drop_conflict_rows(&conn, id).expect("drop all");
         assert_eq!(parked_conflict_uuids(&conn).unwrap(), Vec::<Uuid>::new());
         assert_eq!(blob_refs(&conn, "peerC", id), 0, "blob refs dropped too");
+    }
+
+    /// Under its new owner the row is the same version, attachments included,
+    /// and the bytes only it refers to are still the pool GC's to keep.
+    #[test]
+    fn change_owner_moves_the_whole_row() {
+        let conn = mem_conn();
+        let id = Uuid::new_v4();
+        let mut version = simple(id, "A", "pw");
+        version.attachments = vec![Attachment::new("doc.txt", 0)];
+        park(&conn, "from", &version, &[b"doc-bytes"]);
+        park(&conn, "to", &simple(id, "older", "pw"), &[]);
+        let whole = |owner: &str| {
+            let mut pool = Vec::new();
+            let rebuilt = rebuild(&conn, owner, id, &mut pool);
+            let pool: Vec<&[u8]> = pool.iter().map(|b| b.data.as_slice()).collect();
+            comparable(&rebuilt, &pool)
+        };
+        let before = whole("from");
+        assert_eq!(before[0].1.len(), 1, "the attachment is in it");
+
+        let row = read_peer_row(&conn, "from", id)
+            .expect("read")
+            .expect("row");
+        change_owner(&conn, &row, "to").expect("change owner");
+
+        assert_eq!(conflict_owners_for(&conn, id).expect("owners"), ["to"]);
+        assert_eq!(blob_refs(&conn, "from", id), 0);
+        assert_eq!(blob_refs(&conn, "to", id), 1);
+        assert_eq!(whole("to"), before);
     }
 
     #[test]

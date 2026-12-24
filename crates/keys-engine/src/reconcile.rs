@@ -46,6 +46,10 @@ use crate::util::tree::{contains_entry, find_entry};
 /// The owner id the vault's own file has in the mirror's tables.
 const FILE_OWNER_ID: &str = "file";
 
+/// What the owner id of a version the vault's file held before begins with
+/// ([`Owner::set_aside`]).
+const SET_ASIDE_PREFIX: &str = "file:";
+
 /// Whose copy an ingest merges: its conflicts are stored under this owner,
 /// each replacing only that owner's last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,15 +60,15 @@ pub(crate) enum Owner<'a> {
     Peer(PeerOwner<'a>),
 }
 
-/// A peer's owner id: any but the one that stands for the vault's own file.
+/// A peer's owner id: any but those that stand for the vault's own file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PeerOwner<'a>(&'a str);
 
 impl<'a> PeerOwner<'a> {
     /// # Errors
-    /// [`EngineError::ReservedOwner`] for the vault file's own id.
+    /// [`EngineError::ReservedOwner`] for the vault file's own ids.
     pub(crate) fn new(id: &'a str) -> Result<Self, EngineError> {
-        if id == FILE_OWNER_ID {
+        if Owner::is_file_id(id) {
             Err(EngineError::ReservedOwner)
         } else {
             Ok(Self(id))
@@ -73,6 +77,19 @@ impl<'a> PeerOwner<'a> {
 }
 
 impl<'a> Owner<'a> {
+    /// The owner id for `version`, which the vault's file held and a later
+    /// one displaced while its conflict was unresolved. No ingest refreshes or
+    /// drops its row: it goes when the user resolves it, or once it no longer
+    /// clashes.
+    pub(crate) fn set_aside(version: &crate::history_version::HistoryVersionId) -> String {
+        format!("{SET_ASIDE_PREFIX}{}", version.as_str())
+    }
+
+    /// Does `id` stand for the vault's own file, now or as it was?
+    pub(crate) fn is_file_id(id: &str) -> bool {
+        id == FILE_OWNER_ID || id.starts_with(SET_ASIDE_PREFIX)
+    }
+
     /// The id the mirror's tables store.
     pub(crate) fn id(self) -> &'a str {
         match self {

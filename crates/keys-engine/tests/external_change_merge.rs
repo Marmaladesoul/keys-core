@@ -533,3 +533,126 @@ fn digest_equal_adoption_never_settles_over_pending_local_change() {
          settling would silently drop the pending change"
     );
 }
+
+// ── The file's side of a held conflict ──────────────────────────────────
+
+/// A mirror holding a conflict with the vault file, with its own version
+/// since saved over the file's: the file's is in the conflict alone.
+fn fixture_with_the_only_copy_held() -> (Fixture, uuid::Uuid) {
+    let mut f = fixture();
+    let seed = f
+        .engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    rename(&mut f.engine, seed, "ours");
+    write_externally(&f, |kdbx| {
+        kdbx.edit_entry(
+            keepass_core::model::EntryId(seed),
+            keepass_core::model::HistoryPolicy::Snapshot,
+            |e| e.set_title("theirs"),
+        )
+        .expect("external edit");
+    });
+    reconcile(&mut f);
+    assert_eq!(f.engine.conflict_owners(seed).expect("owners"), ["file"]);
+    let mut envelope = reopen_kdbx(&f.kdbx_path);
+    f.engine
+        .save_to_kdbx(&f.kdbx_path, &mut envelope, None)
+        .expect("save over the file");
+    (f, seed)
+}
+
+fn rename(engine: &mut Engine, entry: uuid::Uuid, title: &str) {
+    let update = keys_engine::EntryUpdate {
+        title: Some(title.into()),
+        ..Default::default()
+    };
+    engine.update_entry(entry, update).expect("rename");
+}
+
+/// Another app opens the vault file, changes it with `edit` and writes it.
+fn write_externally(f: &Fixture, edit: impl FnOnce(&mut Kdbx<Unlocked>)) {
+    let mut external = reopen_kdbx(&f.kdbx_path);
+    edit(&mut external);
+    let bytes = external.save_to_bytes().expect("serialise");
+    std::fs::write(&f.kdbx_path, bytes).expect("write");
+}
+
+fn reconcile(f: &mut Fixture) -> ParkConflictsResult {
+    f.engine
+        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
+        .expect("reconcile")
+}
+
+/// The file agreeing with the mirror settles nothing when the mirror wrote
+/// it: the held version is still there to choose.
+#[test]
+fn a_file_the_mirror_wrote_does_not_settle_the_conflict() {
+    let (mut f, seed) = fixture_with_the_only_copy_held();
+    write_externally(&f, |_| {});
+    reconcile(&mut f);
+    assert_eq!(f.engine.conflict_owners(seed).expect("owners"), ["file"]);
+}
+
+/// A second clashing version from the file doesn't displace a held one that
+/// neither copy has, and a third that descends from the second adds nothing.
+#[test]
+fn another_clash_from_the_file_keeps_the_version_held() {
+    let (mut f, seed) = fixture_with_the_only_copy_held();
+    // Ours moves on unsaved, so the file's next rename clashes with it.
+    rename(&mut f.engine, seed, "ours again");
+    for title in ["theirs too", "theirs three"] {
+        write_externally(&f, |kdbx| {
+            kdbx.edit_entry(
+                keepass_core::model::EntryId(seed),
+                keepass_core::model::HistoryPolicy::Snapshot,
+                |e| e.set_title(title),
+            )
+            .expect("external edit");
+        });
+        reconcile(&mut f);
+        let owners = f.engine.conflict_owners(seed).expect("owners");
+        assert_eq!(owners.len(), 2, "{title}: {owners:?}");
+        assert_eq!(owners[0], "file");
+        assert!(owners[1].starts_with("file:"), "{owners:?}");
+    }
+}
+
+/// A deletion of an entry whose conflict holds a version nobody else has
+/// brings the entry back, dated after the deletion so that every copy agrees,
+/// even when the deletion is dated ahead of this clock.
+#[test]
+fn a_deletion_does_not_take_a_held_version_with_it() {
+    for ahead in [chrono::TimeDelta::zero(), chrono::TimeDelta::days(1)] {
+        let (mut f, seed) = fixture_with_the_only_copy_held();
+        let deleted_at = chrono::Utc::now() + ahead;
+        write_externally(&f, |kdbx| {
+            kdbx.delete_entry(keepass_core::model::EntryId(seed))
+                .expect("external delete");
+            let mut vault = kdbx.vault().clone();
+            for tombstone in &mut vault.deleted_objects {
+                tombstone.deleted_at = Some(deleted_at);
+            }
+            kdbx.replace_vault(vault);
+        });
+        let result = reconcile(&mut f);
+        assert!(
+            matches!(
+                result,
+                ParkConflictsResult::Applied {
+                    needs_write_back: true,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(f.engine.conflict_owners(seed).expect("owners"), ["file"]);
+        let kept = f.engine.entry(seed).expect("read").expect("entry kept");
+        assert!(
+            kept.modified_at / 1000 > deleted_at.timestamp(),
+            "{} doesn't win over {deleted_at:?}",
+            kept.modified_at
+        );
+    }
+}

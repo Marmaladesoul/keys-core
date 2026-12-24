@@ -37,7 +37,10 @@ use crate::reconcile::Owner;
 use crate::strength;
 use crate::totp;
 use crate::util::PASSWORD_FIELD;
-use crate::util::sql::{dt_to_ms, entry_exists, expiry_ms, group_exists, parse_host, upsert_tag};
+use crate::util::sql::{
+    MS_PER_SECOND, clamp_ms_to_kdbx_range, dt_to_ms, entry_exists, expiry_ms, group_exists,
+    parse_host, upsert_tag,
+};
 use crate::util::tree::{collect_entries, collect_entries_with_parent};
 
 /// Outcome of an ingest pass. Captured uuids let the engine fire a
@@ -1115,13 +1118,13 @@ pub(crate) fn ingest_peer(
             // conflict we already settled (the bug that made resolve-on-one
             // fail to clear-on-all). Local unchanged → no save.
             _ if winner == Some(ResolutionWinner::Local) => {
-                conflict_rows::drop_conflict_rows_for_owner(&tx, owner.id(), uuid)?;
+                drop_settled_rows(&tx, owner, uuid)?;
                 history_base = HistoryBase::Untouched;
             }
             // The peer's side settled it → adopt its value:
             // resolve-on-one ⇒ clears-on-all.
             _ if winner == Some(ResolutionWinner::Peer) => {
-                conflict_rows::drop_conflict_rows_for_owner(&tx, owner.id(), uuid)?;
+                drop_settled_rows(&tx, owner, uuid)?;
                 advance_local_entry(
                     &tx,
                     peer,
@@ -1144,7 +1147,7 @@ pub(crate) fn ingest_peer(
             // copy from bumping the watermark and re-saving local unchanged on
             // every pull; the peer catches up by pulling local's head.
             _ if peer_behind => {
-                settle_in_sync(&tx, owner.id(), uuid, &mut outcome)?;
+                settle_in_sync(&tx, owner, uuid, &mut outcome)?;
                 history_base = HistoryBase::Ahead;
             }
             Classification::InSync => {
@@ -1158,7 +1161,7 @@ pub(crate) fn ingest_peer(
                         peer.binaries.len(),
                     );
                 }
-                settle_in_sync(&tx, owner.id(), uuid, &mut outcome)?;
+                settle_in_sync(&tx, owner, uuid, &mut outcome)?;
                 history_base = HistoryBase::Local;
             }
             Classification::AutoMerged {
@@ -1211,7 +1214,7 @@ pub(crate) fn ingest_peer(
                         }
                     }
                 }
-                conflict_rows::drop_conflict_rows_for_owner(&tx, owner.id(), uuid)?;
+                drop_settled_rows(&tx, owner, uuid)?;
                 outcome.auto_merged.push(uuid);
                 history_base = HistoryBase::AutoMerged(Box::new(merged));
             }
@@ -1227,6 +1230,16 @@ pub(crate) fn ingest_peer(
                 // peer row carries the exact entry, history and tombstones
                 // included, so resolving merges them 3-way against the
                 // shared ancestor exactly as a clean pull would.
+                if owner == Owner::File {
+                    set_aside_unseen_version(
+                        &tx,
+                        [
+                            (&conflict.remote, &peer.binaries),
+                            (local_entry, &local.binaries),
+                        ],
+                        &session_key,
+                    )?;
+                }
                 conflict_rows::drop_conflict_rows_for_owner(&tx, owner.id(), uuid)?;
                 conflict_rows::write_peer_entry(
                     &tx,
@@ -1365,7 +1378,14 @@ pub(crate) fn ingest_peer(
     //      still holds content is resurrected (kept, tombstone scrubbed).
     //      Deciding from the merged tree — not transient ingest-time
     //      emptiness — is what makes cross-peer group delete converge.
-    reconcile_peer_deletes(&tx, &local_by_uuid, &peer_uuids, &peer_tomb, &mut outcome)?;
+    reconcile_peer_deletes(
+        &tx,
+        &local_by_uuid,
+        &peer_uuids,
+        &peer_tomb,
+        now,
+        &mut outcome,
+    )?;
     union_peer_tombstones(&tx, &peer_tomb)?;
     union_peer_custom_icons(&tx, &peer.meta.custom_icons)?;
     mark_protected_blobs(&tx, &peer.binaries)?;
@@ -1519,6 +1539,7 @@ fn reconcile_peer_deletes(
     local_by_uuid: &HashMap<Uuid, &Entry>,
     peer_uuids: &HashSet<Uuid>,
     peer_tomb: &HashMap<Uuid, Option<DateTime<Utc>>>,
+    now: DateTime<Utc>,
     outcome: &mut IngestPeerOutcome,
 ) -> Result<(), EngineError> {
     // A local entry the peer no longer holds may have been deleted there:
@@ -1530,6 +1551,11 @@ fn reconcile_peer_deletes(
     //     silently drop a live edit. No surfaced conflict: the case is rare and
     //     the peer resurrects on its own pull of our still-present entry, so the
     //     two sides still converge (the edit wins everywhere).
+    //   - peer tombstoned it + it holds a conflict with the vault file → keep
+    //     local, and stamp it as edited since, so the entry comes back
+    //     everywhere: whoever deleted it never saw the held version, which may
+    //     be nowhere else (see `drop_settled_rows`). Once the conflict is
+    //     resolved, the entry can be deleted like any other.
     //   - no peer tombstone                          → the peer simply hasn't
     //     seen our add yet; keep it.
     for (uuid, local_entry) in local_by_uuid {
@@ -1542,9 +1568,36 @@ fn reconcile_peer_deletes(
         if live_edit_wins(local_entry.times.last_modification_time, peer_deleted_at) {
             continue; // edit wins → keep local (the union below skips its tombstone).
         }
+        let owners = conflict_rows::conflict_owners_for(tx, *uuid)?;
+        if owners.iter().any(|owner| Owner::is_file_id(owner)) {
+            stamp_as_edited_since(tx, *uuid, peer_deleted_at, now)?;
+            outcome.auto_merged.push(*uuid);
+            continue;
+        }
         delete_local_entry(tx, &uuid.to_string())?;
         outcome.deleted.push(*uuid);
     }
+    Ok(())
+}
+
+/// Date the mirror's entry after a deletion at `deleted_at`, so that it wins
+/// over that deletion on every copy ([`live_edit_wins`]). KDBX keeps whole
+/// seconds, so it is dated at least one later. Only over a deletion dated at
+/// the last second a file can hold does it tie, and lose elsewhere.
+fn stamp_as_edited_since(
+    tx: &Connection,
+    uuid: Uuid,
+    deleted_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<(), EngineError> {
+    let now = dt_to_ms(Some(now));
+    let edited = deleted_at.map_or(now, |at| {
+        now.max(dt_to_ms(Some(at)).saturating_add(MS_PER_SECOND))
+    });
+    tx.execute(
+        "UPDATE entry SET modified_at = ?1 WHERE uuid = ?2",
+        params![clamp_ms_to_kdbx_range(edited), uuid.to_string()],
+    )?;
     Ok(())
 }
 
@@ -2359,16 +2412,59 @@ fn reconcile_entry_history_tombstones(
     Ok(changed)
 }
 
-/// The bookkeeping for an entry whose verdict leaves local as it is: drop
+/// Drop `owner`'s conflict row for an entry its copy no longer clashes on.
+///
+/// Not the vault file's: once a save has written the mirror's version over
+/// the file's, the row holds the only copy of the other version, and the
+/// file's copy agrees because this mirror wrote it, not because anyone chose.
+/// The sweep after the ingest decides on that row instead
+/// ([`crate::reconcile::reconcile_all_conflict_rows`]), by whether the two
+/// versions still clash given the histories as they now are. A version
+/// someone chose over is in a history, and no longer clashes.
+fn drop_settled_rows(tx: &Connection, owner: Owner<'_>, uuid: Uuid) -> Result<(), EngineError> {
+    match owner {
+        Owner::File => Ok(()),
+        Owner::Peer(_) => conflict_rows::drop_conflict_rows_for_owner(tx, owner.id(), uuid),
+    }
+}
+
+/// Keep the version the vault file's conflict row holds, when the file now
+/// brings another that clashes too, under an owner of its own
+/// ([`Owner::set_aside`]): the row may hold the only copy (see
+/// [`drop_settled_rows`]). Not if either of `copies`, the file's and the
+/// mirror's, is that version or has it in its history.
+fn set_aside_unseen_version(
+    tx: &Connection,
+    copies: [(&Entry, &[Binary]); 2],
+    session_key: &SessionKey,
+) -> Result<(), EngineError> {
+    let uuid = copies[0].0.id.0;
+    let Some(row) = conflict_rows::read_peer_row(tx, Owner::File.id(), uuid)? else {
+        return Ok(());
+    };
+    let mut pool = Vec::new();
+    let held = conflict_rows::reconstruct_peer_entry(tx, &row, session_key, &mut pool)?;
+    let held = identify(&held, &pool)?;
+    for (copy, binaries) in copies {
+        for version in std::iter::once(copy).chain(&copy.history) {
+            if identify(version, binaries)? == held {
+                return Ok(());
+            }
+        }
+    }
+    conflict_rows::change_owner(tx, &row, &Owner::set_aside(&held))
+}
+
+/// The bookkeeping for an entry whose verdict leaves local as it is: settle
 /// `owner`'s stale conflict rows for it and count it in sync. Its history stays
 /// local's, so the history pass folds the peer's snapshots into that.
 fn settle_in_sync(
     tx: &rusqlite::Transaction<'_>,
-    owner: &str,
+    owner: Owner<'_>,
     uuid: Uuid,
     outcome: &mut IngestPeerOutcome,
 ) -> Result<(), EngineError> {
-    conflict_rows::drop_conflict_rows_for_owner(tx, owner, uuid)?;
+    drop_settled_rows(tx, owner, uuid)?;
     outcome.in_sync += 1;
     Ok(())
 }
