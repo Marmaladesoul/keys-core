@@ -245,8 +245,8 @@ impl Engine {
     }
 
     /// Hex-encoded SHA-256 digest of the vault's user-visible content
-    /// (fields, locations, icons, group tree, recycle-bin state —
-    /// history/timestamps/tombstones excluded). Equal digests ⇔
+    /// (fields, locations, icons, group tree and expiry, recycle-bin state —
+    /// history, other timestamps and tombstones excluded). Equal digests ⇔
     /// converged replicas, for digests produced by the same build;
     /// never persist the value. See
     /// [`keys_engine::Engine::content_digest`] and the scope contract
