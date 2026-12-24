@@ -121,6 +121,24 @@ impl<T: Transport> RunningNode<T> {
 /// What a bind brings: the node, and this device's keys if it has them yet.
 type NewNode<T> = (RunningNode<T>, Option<Arc<DeviceSyncKeys>>);
 
+/// Shuts down every node that arrived behind the stop. One that comes later
+/// still finds the queue closed, and its bind shuts it down.
+///
+/// `recv` and not `try_recv`: it alone also waits for a send that began
+/// before the queue closed.
+async fn shut_down_late_nodes<T: Transport>(mut inputs: mpsc::UnboundedReceiver<Input<T>>) {
+    inputs.close();
+    while let Some(input) = inputs.recv().await {
+        if let Input::Bound {
+            result: Ok((running, _)),
+            ..
+        } = input
+        {
+            tokio::spawn(running.shut_down());
+        }
+    }
+}
+
 /// Everything the actor can be told.
 pub(crate) enum Input<T> {
     SetDesired {
@@ -1169,6 +1187,7 @@ impl<B: TransportBinder> Actor<B> {
                 source = None;
             }
             if self.stopped {
+                shut_down_late_nodes(inputs).await;
                 return;
             }
         }

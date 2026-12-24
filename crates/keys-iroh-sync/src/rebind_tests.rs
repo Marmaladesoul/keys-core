@@ -4,16 +4,17 @@
 //! Everything here is bound to loopback only.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use keys_pairing::DeviceSyncKeys;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_sync::{
-    FileError, IdentityError, KeyError, NodePhase, NodeSecret, SyncActivity, SyncConfig, SyncHint,
-    SyncHost, SyncIdentityStore, SyncObserver, SyncService, Tunables, VaultFileSnapshot,
-    VaultFiles, VaultId, VaultKey, VaultKeyProvider,
+    EventSink, FileError, IdentityError, KeyError, NodePhase, NodeSecret, SyncActivity, SyncConfig,
+    SyncHint, SyncHost, SyncIdentityStore, SyncObserver, SyncService, TransportBinder,
+    TransportError, Tunables, VaultFileSnapshot, VaultFiles, VaultId, VaultKey, VaultKeyProvider,
 };
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 use crate::node::bind_loopback_for_test;
@@ -181,6 +182,15 @@ fn service(dir: &Path, tunables: Tunables) -> SyncService<IrohBinder> {
 }
 
 fn service_for(client: Arc<NodeOnly>, dir: &Path, tunables: Tunables) -> SyncService<IrohBinder> {
+    service_with(loopback_binder_for_test(dir), client, dir, tunables)
+}
+
+fn service_with<B: TransportBinder>(
+    binder: B,
+    client: Arc<NodeOnly>,
+    dir: &Path,
+    tunables: Tunables,
+) -> SyncService<B> {
     let mut config = SyncConfig::new(dir.join("state"), dir.join("temp"));
     config.tunables = tunables;
     SyncService::start(
@@ -191,7 +201,7 @@ fn service_for(client: Arc<NodeOnly>, dir: &Path, tunables: Tunables) -> SyncSer
             identity: Arc::clone(&client) as _,
             observer: client,
         },
-        loopback_binder_for_test(dir),
+        binder,
     )
 }
 
@@ -305,4 +315,82 @@ async fn a_bind_no_longer_wanted_opens_no_stores() {
     tokio::time::sleep(STARTS_WITHIN).await;
     assert!(!dir.path().join("blobs").exists(), "the stores were opened");
     service.shutdown().await;
+}
+
+/// Hands its node over only when told to.
+struct HeldBinder {
+    inner: IrohBinder,
+    /// The node, once it is bound.
+    bound: Arc<Mutex<Weak<IrohTransport>>>,
+    is_bound: Arc<Notify>,
+    hand_over: Arc<Notify>,
+}
+
+impl TransportBinder for HeldBinder {
+    type Transport = IrohTransport;
+
+    fn new_node_secret(&self) -> Result<NodeSecret, TransportError> {
+        self.inner.new_node_secret()
+    }
+
+    async fn bind(
+        &self,
+        secret: NodeSecret,
+        events: EventSink,
+    ) -> Result<Arc<IrohTransport>, TransportError> {
+        let node = self.inner.bind(secret, events).await?;
+        *self.bound.lock().expect("lock") = Arc::downgrade(&node);
+        self.is_bound.notify_one();
+        self.hand_over.notified().await;
+        Ok(node)
+    }
+}
+
+/// A node that arrives as the service stops, too late for it to be run, is
+/// shut down all the same. On one thread, so that it is always behind the
+/// stop in the queue.
+#[tokio::test]
+async fn a_node_bound_as_the_service_stops_is_shut_down() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bound = Arc::new(Mutex::new(Weak::new()));
+    let (is_bound, hand_over) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let binder = HeldBinder {
+        inner: loopback_binder_for_test(dir.path()),
+        bound: Arc::clone(&bound),
+        is_bound: Arc::clone(&is_bound),
+        hand_over: Arc::clone(&hand_over),
+    };
+    let service = service_with(
+        binder,
+        Arc::new(NodeOnly::default()),
+        dir.path(),
+        Tunables::default(),
+    );
+    tokio::join!(
+        async {
+            service.node().await.map(|_| ()).expect_err("stopped");
+        },
+        async {
+            is_bound.notified().await;
+            // The bind is woken first, then the service it answers to.
+            hand_over.notify_one();
+            service.shutdown().await;
+        },
+    );
+    // Nobody waits for the late node, so its end is waited for here: it is
+    // let go of once it has shut down, or without that if nothing did it.
+    let late = bound.lock().expect("lock").clone();
+    tokio::time::timeout(BINDS_WITHIN, async {
+        while late.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the late node is let go of");
+
+    bind(&Identity::generate(), dir.path())
+        .await
+        .shutdown()
+        .await
+        .expect("shutdown");
 }
