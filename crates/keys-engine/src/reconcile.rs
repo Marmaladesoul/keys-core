@@ -717,6 +717,12 @@ pub(crate) fn reconcile_conflict_rows(
     if conflict_rows::conflict_owners_for(engine.conn(), entry_uuid)?.is_empty() {
         return Ok(false);
     }
+    #[cfg(test)]
+    if FAIL_NEXT_SWEEP.with(std::cell::Cell::take) {
+        return Err(EngineError::Serialise(
+            "injected post-commit sweep failure (test)".to_owned(),
+        ));
+    }
     let mut local = LocalProjection::take(engine)?;
     let session_key = engine
         .field_protector_arc()
@@ -724,6 +730,50 @@ pub(crate) fn reconcile_conflict_rows(
         .map_err(|e| EngineError::Serialise(format!("acquire session key: {e}")))?;
     let settled = settle_entry_rows(engine, &mut local, &session_key, entry_uuid)?;
     Ok(settled.abandoned)
+}
+
+/// Best-effort post-commit conflict sweep for the single-entry and group
+/// mutation paths. The mutation has already committed; this reconciles any
+/// parked conflict rows the edit may have dissolved. A failure here cannot
+/// unwrite the committed edit; its only visible effect is that the entry's
+/// conflict badge may over-report until the next settle, which heals it. So the
+/// error is swallowed, not propagated — propagating would make a saved edit
+/// look failed and risk a client discarding its own copy. Logged by KIND only:
+/// a reconcile error can carry an entry UUID, and this is a library whose
+/// stderr may be a client's log.
+///
+/// The atomic save does NOT use this — it folds the same outcome into its
+/// `SaveOutcome::conflicts_unsettled` flag instead, so a client can retry the
+/// sweep deliberately.
+pub(crate) fn sweep_conflict_rows_after_commit(engine: &mut Engine, entry_uuid: uuid::Uuid) {
+    if let Err(err) = reconcile_conflict_rows(engine, entry_uuid) {
+        // Kind only — never `{err}`, whose Display can carry a UUID or path.
+        let kind = match &err {
+            EngineError::Sqlite(_) => "sqlite",
+            EngineError::Projection(_) => "projection",
+            EngineError::Serialise(_) => "serialise",
+            _ => "other",
+        };
+        eprintln!(
+            "keys-engine: post-commit conflict sweep failed ({kind}); the edit is saved \
+             and the conflict stays held, so its badge may over-report until the next settle"
+        );
+    }
+}
+
+// Test-only seam: arm the next post-commit sweep (the one `reconcile_conflict_rows`
+// does when an entry actually has parked rows) to fail with a synthetic error,
+// so a test can prove the mutation still returns `Ok` and the conflict stays
+// held. Mirrors projection's `arm_after_snapshot_interpose`; compiled out of
+// release builds. (Plain `//`, not `///`: rustdoc can't document a macro call.)
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_sweep_failure() {
+    FAIL_NEXT_SWEEP.with(|c| c.set(true));
 }
 
 /// Reconcile EVERY parked entry's conflict rows in one pass — the

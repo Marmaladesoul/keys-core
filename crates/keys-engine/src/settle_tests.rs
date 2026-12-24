@@ -553,6 +553,69 @@ fn an_abandoned_settle_reports_conflicts_unsettled() {
     );
 }
 
+/// A post-commit conflict sweep that genuinely FAILS (not merely abandons) on a
+/// non-atomic mutation is swallowed: the edit still commits, and the conflict
+/// stays held for a later settle rather than the saved edit looking failed and
+/// a client discarding its own copy. (The atomic save reports the same outcome
+/// through `conflicts_unsettled` instead; this covers the entry/group paths,
+/// which can't carry a flag.)
+#[test]
+fn a_failed_post_commit_sweep_is_swallowed_and_leaves_the_conflict_settleable() {
+    let mut f = fixture();
+    set_username(&mut f, "u-local");
+    // A peer parks a username-only conflict (local "u-local" vs peer "u-shared";
+    // same title, so converging the username dissolves it entirely).
+    f.engine
+        .ingest_peer("a", &peer(&f, "seed", "u-shared"))
+        .expect("ingest a");
+    assert_eq!(
+        f.engine.conflict_owners(f.seed).expect("owners"),
+        vec!["a".to_owned()],
+        "setup: the peer's differing username is parked",
+    );
+
+    // Converging local onto the shared value would dissolve the conflict in the
+    // post-commit sweep — but force that sweep to fail. `set_username` goes
+    // through `update_entry`, whose sweep is now best-effort; its `.expect`
+    // would fire if the mutation returned Err instead of swallowing.
+    crate::reconcile::arm_sweep_failure();
+    set_username(&mut f, "u-shared");
+
+    // The edit committed despite the failed sweep.
+    assert_eq!(
+        f.engine
+            .entry(f.seed)
+            .expect("read")
+            .expect("present")
+            .username,
+        "u-shared",
+        "the edit is saved even though its sweep failed",
+    );
+    // The conflict is still held — the failed sweep dissolved nothing, so it
+    // wasn't silently dropped.
+    assert_eq!(
+        f.engine.conflict_owners(f.seed).expect("owners"),
+        vec!["a".to_owned()],
+        "a swallowed sweep failure must leave the conflict held, not lost",
+    );
+
+    // And it can still be settled: a clean sweep now dissolves it (the injection
+    // armed only the one failed sweep, so this run is not injected).
+    let abandoned = crate::reconcile::reconcile_conflict_rows(&mut f.engine, f.seed)
+        .expect("a later sweep runs cleanly");
+    assert!(
+        !abandoned,
+        "the later settle finished rather than abandoning"
+    );
+    assert!(
+        f.engine
+            .entries_with_parked_conflict()
+            .expect("parked")
+            .is_empty(),
+        "the held conflict settled on the later pass",
+    );
+}
+
 /// Resolver open retries a settle the mirror's moving abandoned, so `None`
 /// still means nothing is left: the dissolved row is settled, not left
 /// parked behind a resolver that has nothing to show.
