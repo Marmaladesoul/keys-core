@@ -168,12 +168,17 @@ impl TransportBinder for IrohBinder {
         };
         #[cfg(feature = "test-hooks")]
         let peers = match &self.peers_dir {
-            Some(dir) => Some(loopback_peers::share(&node, dir.clone()).map_err(|e| {
-                tracing::warn!(error = %e, "sharing the loopback address");
-                TransportError::Failed
-            })?),
+            Some(dir) => match loopback_peers::share(&node, dir.clone()) {
+                Ok(peers) => Some(peers),
+                Err(e) => {
+                    tracing::warn!(error = %e, "sharing the loopback address");
+                    let _ = node.shutdown().await;
+                    return Err(TransportError::Failed);
+                }
+            },
             None => None,
         };
+        let node = node.claim();
         Ok(Arc::new(IrohTransport {
             node_id: NodeId(node.endpoint_id_bytes()),
             author: AuthorId(*author.as_bytes()),
@@ -649,6 +654,21 @@ mod loopback_peers {
     }
 }
 
+/// Loopback nodes on stores under `dir`, for this crate's tests.
+#[cfg(test)]
+pub(crate) fn loopback_binder_for_test(dir: &std::path::Path) -> IrohBinder {
+    IrohBinder {
+        blob_dir: dir.join("blobs"),
+        doc_dir: dir.join("docs"),
+        relay_urls: Vec::new(),
+        network: Network::Loopback,
+        #[cfg(feature = "test-hooks")]
+        peers_dir: None,
+        #[cfg(feature = "test-hooks")]
+        unfetchable: BTreeSet::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -674,22 +694,9 @@ mod tests {
         events: EventSource,
     }
 
-    fn binder(dir: &TempDir) -> IrohBinder {
-        IrohBinder {
-            blob_dir: dir.path().join("blobs"),
-            doc_dir: dir.path().join("docs"),
-            relay_urls: Vec::new(),
-            network: Network::Loopback,
-            #[cfg(feature = "test-hooks")]
-            peers_dir: None,
-            #[cfg(feature = "test-hooks")]
-            unfetchable: BTreeSet::new(),
-        }
-    }
-
     async fn node() -> Node {
         let dir = tempfile::tempdir().expect("tempdir");
-        let binder = binder(&dir);
+        let binder = loopback_binder_for_test(dir.path());
         let secret = binder.new_node_secret().expect("secret");
         let (sink, events) = EventSink::new();
         let transport = binder.bind(secret, sink).await.expect("bind");

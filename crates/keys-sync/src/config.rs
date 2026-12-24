@@ -51,6 +51,12 @@ pub const ROUNDS_FAILING_AFTER: Duration = Duration::from_mins(10);
 pub const ROUNDS_FAILING_MIN_FAILURES: u32 = 2;
 /// How long shutdown waits for the state file, and then for the transport.
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a new node waits for the one before it to finish shutting down,
+/// so that the two never hold the transport's stores at once. Past it the new
+/// one binds all the same: an old node that never finishes can delay sync,
+/// not stop it. Longer than a bind waits for a relay, since a bind no longer
+/// wanted is waited for too.
+pub const NODE_HANDOVER_DEADLINE: Duration = Duration::from_secs(45);
 /// How many activity lines wait for the client before the oldest go.
 pub const ACTIVITY_RING_CAPACITY: usize = 256;
 /// The longest one read of the account's fleet document runs: what isn't
@@ -126,6 +132,7 @@ pub struct Tunables {
     pub rounds_failing_after: Duration,
     pub rounds_failing_min_failures: u32,
     pub shutdown_deadline: Duration,
+    pub node_handover_deadline: Duration,
     pub activity_ring_capacity: usize,
     pub fleet_read_deadline: Duration,
     pub fleet_read_interval: Duration,
@@ -154,6 +161,7 @@ impl Default for Tunables {
             rounds_failing_after: ROUNDS_FAILING_AFTER,
             rounds_failing_min_failures: ROUNDS_FAILING_MIN_FAILURES,
             shutdown_deadline: SHUTDOWN_DEADLINE,
+            node_handover_deadline: NODE_HANDOVER_DEADLINE,
             activity_ring_capacity: ACTIVITY_RING_CAPACITY,
             fleet_read_deadline: FLEET_READ_DEADLINE,
             fleet_read_interval: FLEET_READ_INTERVAL,
