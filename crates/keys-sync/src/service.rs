@@ -838,7 +838,9 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// As [`Self::remove_device`] (with [`VerbError::FleetUnread`] until
-    /// the read missed nothing of the devices that remain); also
+    /// the read missed nothing of the devices that remain: a read under way
+    /// while one of them writes can miss its newest entry, so ask again
+    /// after a moment, as the next read takes it); also
     /// [`keys_account::fleet::RemovalRefused::VaultsNotRekeyed`] naming every
     /// indexed vault not handled when the read missed anything;
     /// [`keys_account::fleet::RemovalRefused::NotHeldByRemover`] for a

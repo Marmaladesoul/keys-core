@@ -886,7 +886,10 @@ async fn held<T: Transport>(
 /// One whose entry was replaced by the time it arrived is missed. It ends
 /// once every fetch has, at the deadline, or once nothing has arrived for
 /// [`FetchLimits::quiet`] and no sound writer is still to be tried. What
-/// `fetching` has under way then goes on, for a later call to take.
+/// `fetching` has under way then goes on, for a later call to take. Should
+/// the deadline pass while the store is still being asked, what is left is
+/// missed, and nothing is fetched nor any writer counted failing for it:
+/// it was the store that was slow, not they.
 pub(crate) async fn fetch<T: Transport>(
     transport: &Arc<T>,
     doc: DocId,
@@ -899,13 +902,21 @@ pub(crate) async fn fetch<T: Transport>(
     let mut outstanding = Outstanding::default();
     let mut writers = BTreeSet::new();
     let mut waiting = Vec::new();
-    for entry in entries {
+    let mut entries = entries.into_iter();
+    while let Some(entry) = entries.next() {
         writers.insert(entry.author);
         if let Some(value) = held(transport, doc, &entry, limits).await? {
             with_values.push((entry, value));
         } else {
             outstanding.add(entry.author);
             waiting.push(entry);
+        }
+        if limits.deadline <= Instant::now() {
+            entries.for_each(|entry| outstanding.add(entry.author));
+            return Ok(Fetched {
+                entries: with_values,
+                missed: outstanding.missed(),
+            });
         }
     }
     fetching.take_on(&waiting, &writers);
