@@ -728,7 +728,7 @@ impl TypeAwaitingConfirm {
     /// freed-memory watch, by reference, so the test makes no copy of its
     /// own.
     pub(crate) fn watch_secrets(&self) {
-        crate::heap_watch::register(self.mac_key.as_bytes());
+        crate::heap_watch::register_in_parts(self.mac_key.as_bytes());
         crate::heap_watch::register(self.keys.send.as_bytes());
         crate::heap_watch::register(self.keys.receive.as_bytes());
     }

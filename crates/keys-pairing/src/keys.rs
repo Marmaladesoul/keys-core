@@ -639,12 +639,12 @@ impl AccountKeys {
         self.recovery_public
     }
 
-    /// Registers the identity seed and the encryption secret with the
+    /// Registers both identity seeds and the encryption secret with the
     /// freed-memory watch, by reference, so the test makes no copy of its
     /// own.
     #[cfg(test)]
     pub(crate) fn watch_secrets(&self) {
-        crate::heap_watch::register(self.identity.as_seeds());
+        crate::heap_watch::register_in_parts(self.identity.as_seeds());
         crate::heap_watch::register(self.encryption.as_seed());
     }
 }
@@ -799,7 +799,7 @@ impl DeviceSyncKeys {
 
     #[cfg(test)]
     fn watch_secrets(&self) {
-        crate::heap_watch::register(self.signing.as_seeds());
+        crate::heap_watch::register_in_parts(self.signing.as_seeds());
         crate::heap_watch::register(self.relay.as_seed());
     }
 }
