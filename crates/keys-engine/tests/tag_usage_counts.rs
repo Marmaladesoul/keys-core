@@ -13,6 +13,7 @@ use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
     DbKey, Engine, IconRef, KeyProvider, KeyProviderError, NewEntryFields, NewGroupFields,
+    PermanentDelete,
 };
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -155,7 +156,9 @@ fn recycled_entries_count_toward_totals() {
         )
         .expect("doomed");
 
-    engine.recycle_entry(doomed).expect("recycle_entry");
+    engine
+        .recycle_entry(doomed, PermanentDelete::Allow)
+        .expect("recycle_entry");
 
     let counts = engine.tag_usage_counts().expect("tag_usage_counts");
     assert_eq!(

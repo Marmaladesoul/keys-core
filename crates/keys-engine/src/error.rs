@@ -412,6 +412,12 @@ pub enum EngineError {
     /// was read or written.
     #[error("a peer's copy can't be ingested under the vault file's own owner id")]
     ReservedOwner,
+
+    /// A delete that may not be permanent ([`crate::PermanentDelete::Refuse`])
+    /// can't be kept: the vault has no Recycle Bin and keeps none, or the
+    /// group is already inside the bin. Nothing was written.
+    #[error("the delete would be permanent, not a move to the Recycle Bin")]
+    WouldDeletePermanently,
 }
 
 /// True when a `keepass-core` unlock failed because the composite key

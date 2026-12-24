@@ -338,6 +338,16 @@ pub enum EngineError {
         /// Which limit the vault is over, and its size where known.
         detail: String,
     },
+
+    /// A delete that was to go to the Recycle Bin
+    /// (`PermanentDelete::Refuse`) can only be permanent now: the vault no
+    /// longer has a bin, or the group is already inside it. Nothing was
+    /// written. Last in the enum so no earlier variant's wire index moves.
+    ///
+    /// Contract: ask the user again, saying the delete is permanent, and pass
+    /// `PermanentDelete::Allow` if they agree.
+    #[error("the delete would be permanent, not a move to the Recycle Bin")]
+    WouldDeletePermanently,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -387,6 +397,7 @@ impl From<keys_engine::EngineError> for EngineError {
             E::RecycleBinInsideGroup => Self::RecycleBinInsideGroup,
             E::HistoryTombstonesUnreadable => Self::HistoryTombstonesUnreadable,
             E::HistoryVersionGone => Self::HistoryVersionGone,
+            E::WouldDeletePermanently => Self::WouldDeletePermanently,
             E::VaultTooLarge(too_large) => Self::VaultTooLarge {
                 detail: too_large.to_string(),
             },

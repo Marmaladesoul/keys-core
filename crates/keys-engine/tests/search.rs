@@ -12,7 +12,8 @@ use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::NewEntry;
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, KeyProvider, KeyProviderError, Pagination, RecycleBinFilter, SearchScope,
+    DbKey, Engine, KeyProvider, KeyProviderError, Pagination, PermanentDelete, RecycleBinFilter,
+    SearchScope,
 };
 use secrecy::SecretString;
 
@@ -688,7 +689,9 @@ fn engine_with_one_recycled() -> (Engine, tempfile::TempDir) {
         .pop()
         .expect("doomed present")
         .uuid;
-    engine.recycle_entry(doomed).expect("recycle");
+    engine
+        .recycle_entry(doomed, PermanentDelete::Allow)
+        .expect("recycle");
     (engine, dir)
 }
 

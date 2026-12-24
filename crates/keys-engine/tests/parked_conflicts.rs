@@ -22,6 +22,7 @@ use keepass_core::model::{NewEntry, NewGroup};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
     DbKey, Engine, HistoryVersionId, KeyProvider, KeyProviderError, ParkConflictsResult,
+    PermanentDelete,
 };
 
 // ── Fixtures (duplicated from external_change_merge.rs intentionally —
@@ -2181,8 +2182,12 @@ fn two_engine_empty_recycle_bin_propagates() {
     engine_a.set_recycle_bin(true, None).expect("enable bin");
     // A recycles both victims (bin lazily created), then saves — so the
     // recycled state is what B forks from.
-    engine_a.recycle_entry(v1).expect("recycle v1");
-    engine_a.recycle_entry(v2).expect("recycle v2");
+    engine_a
+        .recycle_entry(v1, PermanentDelete::Allow)
+        .expect("recycle v1");
+    engine_a
+        .recycle_entry(v2, PermanentDelete::Allow)
+        .expect("recycle v2");
     engine_a
         .save_to_kdbx(&kdbx_a, &mut kdbx, None)
         .expect("a save recycled");

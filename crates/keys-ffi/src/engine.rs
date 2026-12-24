@@ -66,8 +66,8 @@ use crate::engine_types::{
     AttachmentBlobStats, ConflictPayloadFfi, EngineDatabaseMetadata, EngineEntrySummary, EntryFull,
     EntrySave, EntryUpdate, GroupDiscardPlan, GroupNode, GroupRestore, GroupUpdate, HistoricEntry,
     IconRef, KdbxStateSignatureFfi, NewEntryFields, NewGroupFields, Page, ParkConflictsResultFfi,
-    PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope, SmartFolder, StoredAttachment,
-    SyncWithDiskFfi, TagUsageCount, VaultState, parse_uuid,
+    PermanentDelete, PersistenceStateFfi, Predicate, RecycleBinFilter, SearchScope, SmartFolder,
+    StoredAttachment, SyncWithDiskFfi, TagUsageCount, VaultState, parse_uuid,
 };
 use crate::kdf::{KdfSettings, KdfSummary};
 use crate::keyfile::KeyfileBytes;
@@ -874,9 +874,20 @@ impl Engine {
         self.with_engine_mut(|e| Ok(e.entry_revision(u)?.0.to_vec()))
     }
 
-    pub fn recycle_entry(&self, uuid: String) -> Result<(), EngineError> {
+    /// Move an entry to the Recycle Bin (nothing to do if it is there). When
+    /// the vault has no bin and keeps none, the entry can only be deleted
+    /// permanently: `permanent` says whether that may happen. Pass `Refuse`
+    /// when `recycling_keeps_entries` said the bin would keep it, and on
+    /// `WouldDeletePermanently` ask the user again. With `Allow` the entry
+    /// still goes to a bin the vault has by now: the change event says which
+    /// happened (`EntriesRecycled` or `EntriesDeleted`).
+    pub fn recycle_entry(
+        &self,
+        uuid: String,
+        permanent: PermanentDelete,
+    ) -> Result<(), EngineError> {
         let u = parse_uuid(&uuid, "entry")?;
-        self.with_engine_mut(|e| Ok(e.recycle_entry(u)?))
+        self.with_engine_mut(|e| Ok(e.recycle_entry(u, permanent.into())?))
     }
 
     pub fn restore_entry(&self, uuid: String) -> Result<(), EngineError> {
@@ -1053,7 +1064,8 @@ impl Engine {
     /// What `discard_group` would do to the group, without doing it: how
     /// many entries and subgroups go with it, and whether the group moves to
     /// the Recycle Bin or is deleted permanently. For the delete's
-    /// confirmation. Fails as `discard_group` would.
+    /// confirmation. Fails as `discard_group` would, except that a permanent
+    /// delete is the plan's `fate`, not an error.
     pub fn discard_group_plan(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
         let u = parse_uuid(&uuid, "group")?;
         self.with_engine(|e| Ok(e.discard_group_plan(u)?.into()))
@@ -1063,13 +1075,19 @@ impl Engine {
     /// group moves into the Recycle Bin whole, its subgroups and entries
     /// inside it, keeping the folder structure. With no bin, or for a group
     /// already in the bin, the group and everything under it are deleted
-    /// permanently. All or nothing. Returns what it did. Refuses with
+    /// permanently, if `permanent` allows it: pass `Refuse` when the plan
+    /// promised the bin, and on `WouldDeletePermanently` read the plan and ask
+    /// again. All or nothing. Returns what it did. Refuses with
     /// `RecycleBinInsideGroup` for the Recycle Bin or a group holding it,
     /// `CycleDetected` for the root, and `GroupTooDeep` when the group would
     /// nest too deep under the bin, writing nothing.
-    pub fn discard_group(&self, uuid: String) -> Result<GroupDiscardPlan, EngineError> {
+    pub fn discard_group(
+        &self,
+        uuid: String,
+        permanent: PermanentDelete,
+    ) -> Result<GroupDiscardPlan, EngineError> {
         let u = parse_uuid(&uuid, "group")?;
-        self.with_engine_mut(|e| Ok(e.discard_group(u)?.into()))
+        self.with_engine_mut(|e| Ok(e.discard_group(u, permanent.into())?.into()))
     }
 
     pub fn move_group(&self, uuid: String, new_parent_uuid: String) -> Result<(), EngineError> {

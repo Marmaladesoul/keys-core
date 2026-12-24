@@ -9,7 +9,7 @@ use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::NewEntry;
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
-use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError};
+use keys_engine::{DbKey, Engine, KeyProvider, KeyProviderError, PermanentDelete};
 use secrecy::SecretString;
 use uuid::Uuid;
 
@@ -406,7 +406,9 @@ fn search_by_service_excludes_recycled_entries() {
             .expect("doomed present")
             .uuid
     };
-    engine.recycle_entry(doomed_uuid).expect("recycle");
+    engine
+        .recycle_entry(doomed_uuid, PermanentDelete::Allow)
+        .expect("recycle");
 
     let rows = engine.search_by_service("google.com", 10).expect("search");
     assert_eq!(rows.len(), 1);
@@ -503,7 +505,9 @@ fn search_by_service_with_bin_disabled_treats_every_entry_as_live() {
         .find(|s| s.title == "binned")
         .expect("binned present")
         .uuid;
-    engine.recycle_entry(binned_uuid).expect("recycle");
+    engine
+        .recycle_entry(binned_uuid, PermanentDelete::Allow)
+        .expect("recycle");
     assert_eq!(
         engine
             .search_by_service("google.com", 10)

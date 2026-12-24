@@ -560,6 +560,29 @@ impl From<eng::EntryFull> for EntryFull {
     }
 }
 
+/// Whether a delete may be permanent when the vault can't keep what it
+/// deletes: it has no Recycle Bin and keeps none, or a group is already inside
+/// the bin. Pass what the user was told: a merge can turn the bin off, or move
+/// the group into it, after they were asked.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermanentDelete {
+    /// The user was told it goes to the Recycle Bin: refuse with
+    /// `WouldDeletePermanently`, writing nothing.
+    Refuse,
+    /// The user was told it is deleted permanently: delete it. If the bin can
+    /// keep it by now, it goes there instead.
+    Allow,
+}
+
+impl From<PermanentDelete> for eng::PermanentDelete {
+    fn from(p: PermanentDelete) -> Self {
+        match p {
+            PermanentDelete::Refuse => Self::Refuse,
+            PermanentDelete::Allow => Self::Allow,
+        }
+    }
+}
+
 /// What a user's delete of a group does to it.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupDiscardFate {
