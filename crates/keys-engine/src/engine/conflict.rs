@@ -428,7 +428,11 @@ impl Engine {
     /// the vault's own file (`"file"`), [`EngineError::VaultIdentityMismatch`]
     /// if `peer` is a different vault, or [`EngineError::TestVaultMarkerMismatch`] if exactly one of
     /// `peer` and the mirror is a test vault (in each case the mirror is
-    /// untouched). Returns [`EngineError`] if projecting
+    /// untouched). Returns [`EngineError::MirrorChangedMeanwhile`] if the
+    /// mirror kept moving under the merge: the projection is retaken against
+    /// the current state a bounded number of times, and if every attempt is
+    /// outrun by another connection's commit the merge gives up with nothing
+    /// written (re-read and retry). Returns [`EngineError`] if projecting
     /// the local vault fails, or if any `SQLite` write / field-seal during the
     /// per-entry classification fails (the whole pass runs in one
     /// transaction, so a failure rolls back).
