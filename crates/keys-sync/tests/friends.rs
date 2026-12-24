@@ -902,6 +902,27 @@ async fn a_third_device(net: &FakeNet, alice: &Pair, tuned: Tunables) -> Peer {
     peer
 }
 
+/// A device that asks before it has read its own enrolment back isn't told
+/// that nothing is owed: its friends have yet to hear of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_device_is_not_told_nothing_is_owed_before_it_reads_itself() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    let tuned = Tunables {
+        fleet_read_interval: Duration::from_millis(500),
+        ..tunables()
+    };
+    let device = f.alice.account.device();
+    let third = a_device_not_enrolled(&net, &f.alice, &device, tuned).await;
+    reads(&third, BOB, 1, "Bob").await;
+    enrol(&third, &device).await;
+    let service = &third.service;
+    let account = &f.alice.account;
+    let tended = asked(|| service.tend_friendships(account.keys(), Some("Alice".to_owned()))).await;
+    assert_ne!(tended, Ok(Tended::default()));
+    reads(&f.bob.peer, ALICE, 3, "Alice").await;
+}
+
 /// `device`, given the account's fleet document and key.
 async fn a_device_not_enrolled(
     net: &FakeNet,
