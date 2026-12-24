@@ -99,6 +99,9 @@ type Binding<T> = (Arc<T>, Option<Arc<DeviceSyncKeys>>);
 /// The right to hold the transport's stores, kept from before a node binds
 /// until it has shut down. `None` for a node that stopped waiting for it
 /// ([`NODE_HANDOVER_DEADLINE`](crate::config::NODE_HANDOVER_DEADLINE)).
+/// A bind that outlasts the limit on a transport's call gives it up there,
+/// while the transport may still be closing what it opened: the back-off
+/// before the next bind covers that.
 type StoresTurn = Option<OwnedMutexGuard<()>>;
 
 /// A bound node with its turn at the stores.
@@ -2379,7 +2382,14 @@ impl<B: TransportBinder> Actor<B> {
     fn leave_node(&mut self, next: Node<B::Transport>) -> Option<RunningNode<B::Transport>> {
         self.node_generation += 1;
         match std::mem::replace(&mut self.node, next) {
-            Node::Bound { running, .. } => Some(running),
+            Node::Bound { mut running, .. } => {
+                // Bound without a turn: it takes one now if it can, so the
+                // next node waits for this one too.
+                if running.turn.is_none() {
+                    running.turn = Arc::clone(&self.stores).try_lock_owned().ok();
+                }
+                Some(running)
+            }
             _ => None,
         }
     }
@@ -3278,7 +3288,7 @@ impl<B: TransportBinder> Actor<B> {
     fn start_bind(&mut self) {
         self.node_generation += 1;
         let generation = self.node_generation;
-        let (wanted, unwanted) = oneshot::channel();
+        let (wanted, mut unwanted) = oneshot::channel();
         self.node = Node::Binding { _wanted: wanted };
         let (sink, source) = EventSink::new();
         self.pending_source = Some((generation, source));
@@ -3293,13 +3303,13 @@ impl<B: TransportBinder> Actor<B> {
             // so may a bind that is no longer wanted.
             let turn = tokio::select! {
                 biased;
-                _ = unwanted => return,
+                _ = &mut unwanted => return,
                 turn = tokio::time::timeout(
                     tunables.node_handover_deadline,
                     stores.lock_owned(),
                 ) => turn.ok(),
             };
-            let result = bind(identity, binder, gate, tunables, sink)
+            let result = bind(identity, binder, gate, tunables, sink, unwanted)
                 .await
                 .map(|(transport, device)| (RunningNode { transport, turn }, device));
             // A node nobody is left to run is shut down here.
@@ -4832,6 +4842,7 @@ async fn bind<B: TransportBinder>(
     gate: Gate,
     tunables: crate::config::Tunables,
     sink: EventSink,
+    mut unwanted: oneshot::Receiver<()>,
 ) -> Result<(Arc<B::Transport>, Option<Arc<DeviceSyncKeys>>), WaitReason> {
     let timeout = tunables.foreign_call_timeout;
     let store = Arc::clone(&identity);
@@ -4864,6 +4875,11 @@ async fn bind<B: TransportBinder>(
     // Not enrolled yet: the node still runs, for the account's own work
     // (pairing, the fleet document), and vault documents wait.
     let device = read_device_keys(identity, &gate, timeout).await?;
+    // Given up on while it read those: it opens nothing, and the bind that
+    // took its place doesn't wait for it. Nobody reads the reason.
+    if unwanted.try_recv() == Err(oneshot::error::TryRecvError::Closed) {
+        return Err(WaitReason::BindFailed);
+    }
     match tokio::time::timeout(tunables.transport_call_timeout, binder.bind(secret, sink)).await {
         Ok(Ok(transport)) => Ok((transport, device)),
         Ok(Err(TransportError::Offline)) => Err(WaitReason::Offline),

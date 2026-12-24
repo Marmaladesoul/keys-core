@@ -321,7 +321,8 @@ pub struct IrohNode {
     /// for iOS: the background hook may invoke shutdown from multiple
     /// code paths and every caller's `await` must observe the
     /// shutdown as truly finished before the OS suspends the process.
-    shutdown_cell: tokio::sync::OnceCell<()>,
+    /// Shared with the task that runs the teardown.
+    shutdown_cell: Arc<tokio::sync::OnceCell<()>>,
 }
 
 /// A doc this node has joined, with the task that re-dials its peers
@@ -1890,22 +1891,34 @@ impl IrohNode {
         // same future, and post-completion callers see the cached
         // result and return immediately. Either way every caller's
         // `await` resolves only after the work has finished.
-        self.shutdown_cell
-            .get_or_init(|| async {
-                // Stop re-dialling before the transport goes away, so no
-                // re-dial races the teardown.
-                for joined in self.joined.lock().await.values() {
-                    joined.redial.abort();
-                }
+        //
+        // In a task, so that a caller that stops waiting doesn't stop the
+        // teardown: the router ends for good on the first try, and one cut
+        // off partway would leave the stores held with nothing to retry.
+        //
+        // Stop re-dialling before the transport goes away, so no re-dial
+        // races the teardown.
+        for joined in self.joined.lock().await.values() {
+            joined.redial.abort();
+        }
+        let cell = Arc::clone(&self.shutdown_cell);
+        let router = self.router.clone();
+        let endpoint = self.endpoint.clone();
+        let teardown = tokio::spawn(async move {
+            cell.get_or_init(|| async move {
                 // Best-effort: log but don't abort if any step fails.
                 // The caller can't usefully retry a partial shutdown,
                 // and returning lets them proceed to drop the handle.
-                if let Err(e) = self.router.shutdown().await {
+                if let Err(e) = router.shutdown().await {
                     tracing::warn!(error = ?e, "router shutdown error");
                 }
-                self.endpoint.close().await;
+                endpoint.close().await;
             })
             .await;
+        });
+        if let Err(e) = teardown.await {
+            tracing::warn!(error = ?e, "node teardown error");
+        }
         Ok(())
     }
 }
@@ -2412,17 +2425,22 @@ pub(crate) async fn bind_loopback_for_test(config: NodeConfig) -> Result<Arc<Iro
 }
 
 impl IrohNode {
-    /// Closes the node, then makes every shutdown of it wait for ever.
+    /// Closes the node, but holds every shutdown of it until the returned
+    /// sender is used or dropped.
     #[cfg(test)]
-    pub(crate) async fn never_finish_shutdown_for_test(self: &Arc<Self>) {
+    pub(crate) async fn hold_shutdown_for_test(self: &Arc<Self>) -> oneshot::Sender<()> {
         self.router.shutdown().await.expect("router shutdown");
+        let (release, released) = oneshot::channel::<()>();
         let node = Arc::clone(self);
         tokio::spawn(async move {
             node.shutdown_cell
-                .get_or_init(std::future::pending::<()>)
+                .get_or_init(|| async {
+                    let _ = released.await;
+                })
                 .await;
         });
         tokio::task::yield_now().await;
+        release
     }
 
     /// The endpoint pairing connections use: the node's own.
@@ -2656,7 +2674,7 @@ impl IrohNode {
             docs,
             joined: Mutex::new(HashMap::new()),
             pairing,
-            shutdown_cell: tokio::sync::OnceCell::new(),
+            shutdown_cell: Arc::default(),
         }))
     }
 }

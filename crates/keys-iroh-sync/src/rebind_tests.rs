@@ -10,9 +10,9 @@ use std::time::Duration;
 use keys_pairing::DeviceSyncKeys;
 use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
 use keys_sync::{
-    FileError, IdentityError, KeyError, NodeSecret, SyncActivity, SyncConfig, SyncHint, SyncHost,
-    SyncIdentityStore, SyncObserver, SyncService, Tunables, VaultFileSnapshot, VaultFiles, VaultId,
-    VaultKey, VaultKeyProvider,
+    FileError, IdentityError, KeyError, NodePhase, NodeSecret, SyncActivity, SyncConfig, SyncHint,
+    SyncHost, SyncIdentityStore, SyncObserver, SyncService, Tunables, VaultFileSnapshot,
+    VaultFiles, VaultId, VaultKey, VaultKeyProvider,
 };
 use zeroize::Zeroizing;
 
@@ -100,20 +100,49 @@ async fn a_bind_given_up_on_leaves_the_stores_free() {
     assert!(given_up > 0, "no bind was given up on");
 }
 
-/// A client with no vaults and no account: only the node's own secret.
+/// A shutdown its caller stops waiting for still finishes, and one asked for
+/// after it waits for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_given_up_on_still_closes_the_stores() {
+    /// Within a loopback node's shutdown, which takes some 30 ms.
+    const LATEST: Duration = Duration::from_millis(20);
+    const STEP: Duration = Duration::from_millis(1);
+
+    let mut given = Duration::ZERO;
+    while given <= LATEST {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let identity = Identity::generate();
+        let node = bind(&identity, dir.path()).await;
+        let _ = tokio::time::timeout(given, node.shutdown()).await;
+        node.shutdown().await.expect("shutdown");
+        bind(&identity, dir.path())
+            .await
+            .shutdown()
+            .await
+            .expect("shutdown");
+        given += STEP;
+    }
+}
+
+/// A client with no vaults and no account: only the node's own secret, which
+/// can't be read while `reading` is locked.
 #[derive(Default)]
-struct NodeOnly(Mutex<Option<Vec<u8>>>);
+struct NodeOnly {
+    secret: Mutex<Option<Vec<u8>>>,
+    reading: tokio::sync::Mutex<()>,
+}
 
 impl SyncIdentityStore for NodeOnly {
     fn load(&self) -> Result<Option<NodeSecret>, IdentityError> {
-        let secret = self.0.lock().expect("lock");
+        let _reading = self.reading.blocking_lock();
+        let secret = self.secret.lock().expect("lock");
         Ok(secret
             .as_ref()
             .map(|s| NodeSecret::new(Zeroizing::new(s.clone()))))
     }
 
     fn store(&self, secret: &NodeSecret) -> Result<(), IdentityError> {
-        *self.0.lock().expect("lock") = Some(secret.expose().to_vec());
+        *self.secret.lock().expect("lock") = Some(secret.expose().to_vec());
         Ok(())
     }
 
@@ -148,7 +177,10 @@ impl SyncObserver for NodeOnly {
 
 /// The core over loopback nodes on stores under `dir`.
 fn service(dir: &Path, tunables: Tunables) -> SyncService<IrohBinder> {
-    let client = Arc::new(NodeOnly::default());
+    service_for(Arc::new(NodeOnly::default()), dir, tunables)
+}
+
+fn service_for(client: Arc<NodeOnly>, dir: &Path, tunables: Tunables) -> SyncService<IrohBinder> {
     let mut config = SyncConfig::new(dir.join("state"), dir.join("temp"));
     config.tunables = tunables;
     SyncService::start(
@@ -210,7 +242,7 @@ async fn a_node_that_never_finishes_shutting_down_only_delays_the_next() {
         },
     );
     let old = service.node().await.expect("the first node");
-    old.node().never_finish_shutdown_for_test().await;
+    let _held = old.node().hold_shutdown_for_test().await;
 
     let asked = tokio::time::Instant::now();
     let next = node_after(&service, Duration::ZERO).await;
@@ -219,5 +251,58 @@ async fn a_node_that_never_finishes_shutting_down_only_delays_the_next() {
         "it didn't wait for the old node"
     );
     next.node().create_doc().await.expect("a working node");
+    service.shutdown().await;
+}
+
+/// A node bound without waiting out the one before it is still waited for
+/// itself, once that one has finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_bound_past_the_limit_is_waited_for_in_its_turn() {
+    const HANDOVER: Duration = Duration::from_millis(500);
+    /// Long enough for a released shutdown to end.
+    const ENDS_WITHIN: Duration = Duration::from_millis(200);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let service = service(
+        dir.path(),
+        Tunables {
+            node_handover_deadline: HANDOVER,
+            ..Tunables::default()
+        },
+    );
+    let old = service.node().await.expect("the first node");
+    let held = old.node().hold_shutdown_for_test().await;
+    node_after(&service, Duration::ZERO).await;
+    drop(held);
+    tokio::time::sleep(ENDS_WITHIN).await;
+
+    let next = node_after(&service, Duration::ZERO).await;
+    next.node().create_doc().await.expect("a working node");
+    service.shutdown().await;
+}
+
+/// A bind no longer wanted by the time it has read its identity opens
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bind_no_longer_wanted_opens_no_stores() {
+    /// Long enough for a bind to start, and to have opened the stores.
+    const STARTS_WITHIN: Duration = Duration::from_millis(500);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = Arc::new(NodeOnly::default());
+    let service = service_for(Arc::clone(&client), dir.path(), Tunables::default());
+    let slow = client.reading.lock().await;
+    let asked = async {
+        service.node().await.map(|_| ()).expect_err("suspended");
+    };
+    let away = async {
+        tokio::time::sleep(STARTS_WITHIN).await;
+        assert_eq!(service.node_status().phase, NodePhase::Binding);
+        service.hint(SyncHint::AppBackground);
+    };
+    tokio::join!(asked, away);
+    drop(slow);
+    tokio::time::sleep(STARTS_WITHIN).await;
+    assert!(!dir.path().join("blobs").exists(), "the stores were opened");
     service.shutdown().await;
 }
