@@ -358,6 +358,20 @@ pub struct EntryFull {
     pub custom_data: Vec<CustomDataItemRef>,
 }
 
+/// Whether a delete may be permanent when the vault can't keep what it
+/// deletes: it has no Recycle Bin and keeps none, or a group is already inside
+/// the bin. A client passes what the user was told, because a merge can turn
+/// the bin off, or move the group into it, after the user was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PermanentDelete {
+    /// The user was told it goes to the Recycle Bin: refuse with
+    /// [`crate::EngineError::WouldDeletePermanently`], writing nothing.
+    Refuse,
+    /// The user was told it is deleted permanently: delete it. If the bin can
+    /// keep it by now, it goes there instead.
+    Allow,
+}
+
 /// What a user's delete of a group does to it (see
 /// [`crate::Engine::discard_group`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

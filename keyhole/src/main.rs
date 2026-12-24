@@ -401,6 +401,10 @@ enum Command {
         vault: PathBuf,
         /// UUID of the entry to recycle (see `list`).
         uuid: String,
+        /// The user was told it goes to the bin: refuse with
+        /// `WouldDeletePermanently` if the vault has none by now.
+        #[arg(long)]
+        expect_bin: bool,
         /// Mutate the in-memory mirror but do NOT write back to disk.
         #[arg(long)]
         no_save: bool,
@@ -907,6 +911,10 @@ enum Command {
         /// Print the plan (`discard_group_plan`) and change nothing.
         #[arg(long)]
         plan: bool,
+        /// The user was told it goes to the bin: refuse with
+        /// `WouldDeletePermanently` if it can't by now.
+        #[arg(long, conflicts_with = "plan")]
+        expect_bin: bool,
     },
     /// Re-parent a group under another group, then persist. The
     /// divergence-maker for 5d group move (re-parent LWW).
@@ -2525,11 +2533,12 @@ async fn main() -> Result<()> {
         Command::Recycle {
             vault,
             uuid,
+            expect_bin,
             no_save,
         } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.recycle(&uuid, !no_save)?;
+            session.recycle(&uuid, permanent_delete(expect_bin), !no_save)?;
             if !no_save {
                 session.finish().await?;
             }
@@ -2864,10 +2873,15 @@ async fn main() -> Result<()> {
             session.delete_group(&uuid)?;
             session.finish().await?;
         }
-        Command::DiscardGroup { vault, uuid, plan } => {
+        Command::DiscardGroup {
+            vault,
+            uuid,
+            plan,
+            expect_bin,
+        } => {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
-            session.discard_group(&uuid, plan)?;
+            session.discard_group(&uuid, plan, permanent_delete(expect_bin))?;
             session.finish().await?;
         }
         Command::ReorderGroup {
@@ -3673,9 +3687,14 @@ impl Session {
     /// the honest message. The reopen-from-disk check that proves
     /// persistence lives in the scenario script, not here — a fresh
     /// process is the only honest test of "did it hit the disk".
-    fn recycle(&self, uuid: &str, will_persist: bool) -> Result<()> {
+    fn recycle(
+        &self,
+        uuid: &str,
+        permanent: keys_ffi::PermanentDelete,
+        will_persist: bool,
+    ) -> Result<()> {
         self.engine
-            .recycle_entry(uuid.to_owned())
+            .recycle_entry(uuid.to_owned(), permanent)
             .map_err(|e| anyhow::anyhow!("recycle_entry: {e:?}"))?;
 
         if will_persist {
@@ -4305,14 +4324,19 @@ impl Session {
     }
 
     /// A user's group delete, or with `plan_only` just its plan.
-    fn discard_group(&self, uuid: &str, plan_only: bool) -> Result<()> {
+    fn discard_group(
+        &self,
+        uuid: &str,
+        plan_only: bool,
+        permanent: keys_ffi::PermanentDelete,
+    ) -> Result<()> {
         let plan = if plan_only {
             self.engine
                 .discard_group_plan(uuid.to_owned())
                 .map_err(|e| anyhow::anyhow!("discard_group_plan: {e:?}"))?
         } else {
             self.engine
-                .discard_group(uuid.to_owned())
+                .discard_group(uuid.to_owned(), permanent)
                 .map_err(|e| anyhow::anyhow!("discard_group: {e:?}"))?
         };
         let fate = match plan.fate {
@@ -4892,6 +4916,15 @@ async fn create_vault(
     }
     println!("created {}", vault.display());
     Ok(())
+}
+
+/// What a delete may do, from whether the user was told it goes to the bin.
+fn permanent_delete(expect_bin: bool) -> keys_ffi::PermanentDelete {
+    if expect_bin {
+        keys_ffi::PermanentDelete::Refuse
+    } else {
+        keys_ffi::PermanentDelete::Allow
+    }
 }
 
 /// Destroy a vault's LOCAL-device data: its persistent `SQLCipher`

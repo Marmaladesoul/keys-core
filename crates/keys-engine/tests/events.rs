@@ -8,7 +8,7 @@ use keepass_core::model::{Entry, EntryId, Group, GroupId};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
     ChangeEvent, DataChangeObserver, DbKey, Engine, EntryUpdate, IconRef, KeyProvider,
-    KeyProviderError, NewEntryFields, NewGroupFields, Predicate,
+    KeyProviderError, NewEntryFields, NewGroupFields, PermanentDelete, Predicate,
 };
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -137,7 +137,9 @@ fn recycle_then_restore_emits_correct_events() {
     let (mut engine, root, _dir) = vault_with_recycle_bin();
     let uuid = engine.create_entry(root, new_entry("a", "p")).expect("ce");
     let observer = install_observer(&mut engine);
-    engine.recycle_entry(uuid).expect("recycle");
+    engine
+        .recycle_entry(uuid, PermanentDelete::Allow)
+        .expect("recycle");
     engine.restore_entry(uuid).expect("restore");
     let events = observer.snapshot();
     assert_eq!(events.len(), 2);
@@ -157,7 +159,9 @@ fn first_recycle_on_a_binless_vault_announces_the_minted_bin() {
     let uuid = engine.create_entry(root, new_entry("a", "p")).expect("ce");
     let observer = install_observer(&mut engine);
 
-    engine.recycle_entry(uuid).expect("recycle");
+    engine
+        .recycle_entry(uuid, PermanentDelete::Allow)
+        .expect("recycle");
 
     let bin = engine
         .recycle_bin_uuid()
@@ -173,10 +177,33 @@ fn first_recycle_on_a_binless_vault_announces_the_minted_bin() {
     // Once the bin exists, a later recycle announces only the entry.
     let second = engine.create_entry(root, new_entry("b", "p")).expect("ce");
     let observer = install_observer(&mut engine);
-    engine.recycle_entry(second).expect("recycle");
+    engine
+        .recycle_entry(second, PermanentDelete::Allow)
+        .expect("recycle");
     let events = observer.snapshot();
     assert_eq!(events.len(), 1, "events: {events:?}");
     assert!(matches!(events[0], ChangeEvent::EntriesRecycled(ref v) if v == &vec![second]));
+}
+
+#[test]
+fn a_refused_permanent_delete_announces_nothing_and_owes_no_save() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(false, None).expect("disable bin");
+    let group = engine.create_group(root, new_group("g")).expect("cg");
+    let uuid = engine.create_entry(group, new_entry("a", "p")).expect("ce");
+    let seq = engine.persistence_state().expect("state").mutation_seq;
+    let observer = install_observer(&mut engine);
+
+    engine
+        .recycle_entry(uuid, PermanentDelete::Refuse)
+        .expect_err("no bin");
+    engine
+        .discard_group(group, PermanentDelete::Refuse)
+        .expect_err("no bin");
+
+    let events = observer.snapshot();
+    assert!(events.is_empty(), "events: {events:?}");
+    assert_eq!(engine.persistence_state().expect("state").mutation_seq, seq);
 }
 
 #[test]
@@ -189,7 +216,9 @@ fn recycle_with_the_bin_disabled_announces_a_delete() {
     let uuid = engine.create_entry(group, new_entry("a", "p")).expect("ce");
     let observer = install_observer(&mut engine);
 
-    engine.recycle_entry(uuid).expect("recycle");
+    engine
+        .recycle_entry(uuid, PermanentDelete::Allow)
+        .expect("recycle");
 
     assert!(
         engine.entry(uuid).expect("entry").is_none(),
@@ -220,7 +249,9 @@ fn recycle_into_a_designated_but_disabled_bin_announces_a_recycle() {
     let uuid = engine.create_entry(root, new_entry("a", "p")).expect("ce");
     let observer = install_observer(&mut engine);
 
-    engine.recycle_entry(uuid).expect("recycle");
+    engine
+        .recycle_entry(uuid, PermanentDelete::Allow)
+        .expect("recycle");
 
     let events = observer.snapshot();
     assert_eq!(events.len(), 1, "events: {events:?}");
@@ -424,7 +455,9 @@ fn discard_group_emits_minted_bin_then_group_recycled() {
     let child = engine.create_group(parent, new_group("c")).expect("cg c");
     engine.create_entry(child, new_entry("e", "p")).expect("ce");
     let observer = install_observer(&mut engine);
-    engine.discard_group(parent).expect("discard");
+    engine
+        .discard_group(parent, PermanentDelete::Allow)
+        .expect("discard");
     let bin: Uuid = engine
         .recycle_bin_uuid()
         .unwrap()
@@ -448,7 +481,9 @@ fn discard_group_without_a_bin_emits_the_delete_cascade() {
         .create_entry(parent, new_entry("e", "p"))
         .expect("ce");
     let observer = install_observer(&mut engine);
-    engine.discard_group(parent).expect("discard");
+    engine
+        .discard_group(parent, PermanentDelete::Allow)
+        .expect("discard");
     let events = observer.snapshot();
     assert_eq!(events.len(), 2, "{events:?}");
     assert!(

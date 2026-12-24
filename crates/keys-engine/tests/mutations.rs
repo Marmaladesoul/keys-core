@@ -8,8 +8,8 @@ use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
     DbKey, Engine, EngineError, EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate,
     GroupDiscardPlan, GroupRestore, GroupRestorePlacement, GroupUpdate, IconRef, KeyProvider,
-    KeyProviderError, NewCustomField, NewEntryFields, NewGroupFields, Pagination, RecycleBinFilter,
-    SearchScope,
+    KeyProviderError, NewCustomField, NewEntryFields, NewGroupFields, Pagination, PermanentDelete,
+    RecycleBinFilter, SearchScope,
 };
 use rusqlite::{Connection, params};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -297,7 +297,9 @@ fn recycle_then_restore_round_trip() {
     let uuid = engine
         .create_entry(root, new_entry("x", "p"))
         .expect("create");
-    engine.recycle_entry(uuid).expect("recycle");
+    engine
+        .recycle_entry(uuid, PermanentDelete::Allow)
+        .expect("recycle");
     assert!(engine.entry(uuid).unwrap().unwrap().is_recycled);
     engine.restore_entry(uuid).expect("restore");
     assert!(!engine.entry(uuid).unwrap().unwrap().is_recycled);
@@ -335,7 +337,9 @@ fn edits_to_a_recycled_entry_apply_in_place_in_the_bin() {
     let uuid = engine
         .create_entry(home, new_entry("binned", "p"))
         .expect("create");
-    engine.recycle_entry(uuid).expect("recycle");
+    engine
+        .recycle_entry(uuid, PermanentDelete::Allow)
+        .expect("recycle");
 
     engine
         .save_from_current(
@@ -426,7 +430,9 @@ fn recycle_entry_enabled_without_bin_lazy_creates_and_recycles() {
         .create_entry(root, new_entry("x", "p"))
         .expect("create");
 
-    engine.recycle_entry(uuid).expect("recycle");
+    engine
+        .recycle_entry(uuid, PermanentDelete::Allow)
+        .expect("recycle");
 
     let entry = engine
         .entry(uuid)
@@ -496,7 +502,12 @@ fn discard_group_enabled_without_bin_mints_the_bin_and_moves_the_group_in() {
         "the plan minted no bin"
     );
 
-    assert_eq!(engine.discard_group(group).expect("discard"), expected);
+    assert_eq!(
+        engine
+            .discard_group(group, PermanentDelete::Allow)
+            .expect("discard"),
+        expected
+    );
     let bin: Uuid = engine
         .recycle_bin_uuid()
         .unwrap()
@@ -546,7 +557,9 @@ fn discard_group_keeps_the_folder_structure_and_its_entries_read_as_recycled() {
         .expect("e");
     assert_eq!(engine.entry_count_excluding_recycle_bin().unwrap(), 3);
 
-    let plan = engine.discard_group(banking).expect("discard");
+    let plan = engine
+        .discard_group(banking, PermanentDelete::Allow)
+        .expect("discard");
     assert_eq!(
         plan,
         GroupDiscardPlan {
@@ -614,7 +627,9 @@ fn discard_group_with_no_entries_still_moves_to_the_bin() {
     let group = engine
         .create_group(root, group_fields("Empty"))
         .expect("group");
-    engine.discard_group(group).expect("discard");
+    engine
+        .discard_group(group, PermanentDelete::Allow)
+        .expect("discard");
     let bin: Uuid = engine
         .recycle_bin_uuid()
         .unwrap()
@@ -639,7 +654,10 @@ fn discard_group_without_a_bin_deletes_permanently() {
         fate: GroupDiscardFate::DeletedPermanently,
     };
     assert_eq!(engine.discard_group_plan(group).unwrap(), expected);
-    assert_eq!(engine.discard_group(group).unwrap(), expected);
+    assert_eq!(
+        engine.discard_group(group, PermanentDelete::Allow).unwrap(),
+        expected
+    );
     assert!(
         engine.recycle_bin_uuid().unwrap().is_none(),
         "no bin minted"
@@ -654,9 +672,14 @@ fn discard_group_already_in_the_bin_deletes_permanently() {
     engine.set_recycle_bin(true, None).expect("enable");
     let group = engine.create_group(root, group_fields("G")).expect("group");
     let entry = engine.create_entry(group, new_entry("x", "p")).expect("e");
-    engine.discard_group(group).expect("to the bin");
+    engine
+        .discard_group(group, PermanentDelete::Allow)
+        .expect("to the bin");
     assert_eq!(
-        engine.discard_group(group).unwrap().fate,
+        engine
+            .discard_group(group, PermanentDelete::Allow)
+            .unwrap()
+            .fate,
         GroupDiscardFate::DeletedPermanently
     );
     assert!(engine.entry(entry).unwrap().is_none());
@@ -679,7 +702,11 @@ fn discard_group_refuses_a_move_that_nests_too_deep_under_the_bin() {
     }
     let too_deep = |e: EngineError| matches!(e, EngineError::GroupTooDeep { .. });
     assert!(too_deep(engine.discard_group_plan(top).unwrap_err()));
-    assert!(too_deep(engine.discard_group(top).unwrap_err()));
+    assert!(too_deep(
+        engine
+            .discard_group(top, PermanentDelete::Allow)
+            .unwrap_err()
+    ));
     assert_eq!(parent_of(&engine, top), Some(root), "nothing moved");
     assert!(
         engine.recycle_bin_uuid().unwrap().is_none(),
@@ -713,7 +740,10 @@ fn a_designated_bin_counts_while_disabled() {
     assert!(!engine.recycle_bin_enabled().unwrap());
 
     assert_eq!(
-        engine.discard_group(folder.0).unwrap().fate,
+        engine
+            .discard_group(folder.0, PermanentDelete::Refuse)
+            .unwrap()
+            .fate,
         GroupDiscardFate::MovedToRecycleBin
     );
     assert_eq!(parent_of(&engine, folder.0), Some(bin.0));
@@ -789,7 +819,9 @@ fn live_count_excludes_a_directly_recycled_entry() {
         .expect("create");
 
     assert_eq!(engine.entry_count_excluding_recycle_bin().unwrap(), 2);
-    engine.recycle_entry(bin_me).expect("recycle");
+    engine
+        .recycle_entry(bin_me, PermanentDelete::Allow)
+        .expect("recycle");
     assert_eq!(
         engine.entry_count_excluding_recycle_bin().unwrap(),
         1,
@@ -871,7 +903,9 @@ fn live_count_equals_total_when_bin_disabled() {
     let b = engine
         .create_entry(root, new_entry("b", "p"))
         .expect("create");
-    engine.recycle_entry(b).expect("recycle");
+    engine
+        .recycle_entry(b, PermanentDelete::Allow)
+        .expect("recycle");
     assert_eq!(engine.entry_count_excluding_recycle_bin().unwrap(), 1);
 
     engine.set_recycle_bin(false, None).expect("disable bin");
@@ -938,7 +972,8 @@ fn replicas_of_a_vault_mint_the_same_recycle_bin() {
     let bin_a = a.ensure_recycle_bin().expect("ensure").expect("bin");
     let bin_b = b.ensure_recycle_bin().expect("ensure").expect("bin");
     let entry = c.create_entry(root, new_entry("x", "p")).expect("create");
-    c.recycle_entry(entry).expect("recycle");
+    c.recycle_entry(entry, PermanentDelete::Allow)
+        .expect("recycle");
     let bin_c = c.recycle_bin_uuid().unwrap().expect("lazy bin");
 
     assert_eq!(bin_a, bin_b, "two ensure mints agree");
@@ -1036,7 +1071,7 @@ fn recycle_entry_disabled_without_bin_hard_deletes_and_tombstones() {
     let path = dir.path().join("keys.db");
 
     engine
-        .recycle_entry(uuid)
+        .recycle_entry(uuid, PermanentDelete::Allow)
         .expect("recycle (no bin → hard delete)");
     assert!(
         engine.entry(uuid).unwrap().is_none(),
@@ -1055,10 +1090,93 @@ fn recycle_entry_disabled_without_bin_hard_deletes_and_tombstones() {
     assert_eq!(tomb_ct, 1, "no-bin recycle recorded a tombstone");
 }
 
+/// How many permanent deletions the vault records.
+fn tombstone_count(path: &std::path::Path) -> i64 {
+    raw_open(path)
+        .query_row("SELECT COUNT(*) FROM meta_deleted_object", [], |r| r.get(0))
+        .expect("count tombstones")
+}
+
+#[test]
+fn a_recycle_that_may_not_be_permanent_is_refused_without_a_bin() {
+    let (mut engine, root, dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(false, None).expect("disable");
+    let uuid = engine
+        .create_entry(root, new_entry("x", "p"))
+        .expect("create");
+    let before = engine.entry(uuid).unwrap();
+
+    let err = engine
+        .recycle_entry(uuid, PermanentDelete::Refuse)
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::WouldDeletePermanently),
+        "{err:?}"
+    );
+    assert_eq!(engine.entry(uuid).unwrap(), before, "entry untouched");
+    assert!(
+        engine.recycle_bin_uuid().unwrap().is_none(),
+        "no bin minted"
+    );
+    engine.close().expect("close");
+    assert_eq!(tombstone_count(&dir.path().join("keys.db")), 0);
+}
+
+#[test]
+fn a_recycle_that_may_not_be_permanent_still_mints_an_enabled_bin() {
+    let (mut engine, root, _dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(true, None).expect("enable");
+    let uuid = engine
+        .create_entry(root, new_entry("x", "p"))
+        .expect("create");
+    // The second recycle finds it in the bin already.
+    for _ in 0..2 {
+        engine
+            .recycle_entry(uuid, PermanentDelete::Refuse)
+            .expect("to the bin");
+        assert_eq!(listed_as_recycled(&engine), vec![uuid]);
+    }
+}
+
+#[test]
+fn a_group_delete_that_may_not_be_permanent_is_refused_without_a_bin_or_inside_it() {
+    let (mut engine, root, dir) = engine_with_empty_vault();
+    engine.set_recycle_bin(false, None).expect("disable");
+    let group = engine.create_group(root, group_fields("G")).expect("group");
+    let entry = engine.create_entry(group, new_entry("x", "p")).expect("e");
+    let refused = |engine: &mut Engine| {
+        let err = engine
+            .discard_group(group, PermanentDelete::Refuse)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::WouldDeletePermanently),
+            "{err:?}"
+        );
+        assert!(engine.entry(entry).unwrap().is_some());
+    };
+
+    refused(&mut engine);
+    assert_eq!(engine.group_parent_uuid(group).unwrap(), Some(root));
+
+    engine.set_recycle_bin(true, None).expect("enable");
+    engine
+        .discard_group(group, PermanentDelete::Refuse)
+        .expect("to the bin");
+    let bin = engine.group_parent_uuid(group).unwrap();
+    assert_ne!(bin, Some(root));
+
+    refused(&mut engine);
+    assert_eq!(engine.group_parent_uuid(group).unwrap(), bin);
+    engine.close().expect("close");
+    assert_eq!(tombstone_count(&dir.path().join("keys.db")), 0);
+}
+
 #[test]
 fn recycle_entry_unknown_returns_not_found() {
     let (mut engine, _root, _dir) = engine_with_empty_vault();
-    let err = engine.recycle_entry(Uuid::new_v4()).unwrap_err();
+    let err = engine
+        .recycle_entry(Uuid::new_v4(), PermanentDelete::Allow)
+        .unwrap_err();
     assert!(matches!(
         err,
         keys_engine::EngineError::NotFound { entity: "entry" }
@@ -1098,8 +1216,12 @@ fn empty_recycle_bin_purges_contents_keeps_bin_and_tombstones() {
     let v2 = engine
         .create_entry(root, new_entry("victim-two", "p"))
         .expect("v2");
-    engine.recycle_entry(v1).expect("recycle v1");
-    engine.recycle_entry(v2).expect("recycle v2");
+    engine
+        .recycle_entry(v1, PermanentDelete::Allow)
+        .expect("recycle v1");
+    engine
+        .recycle_entry(v2, PermanentDelete::Allow)
+        .expect("recycle v2");
 
     // A subgroup parked in the bin, holding its own entry → empty-bin must
     // cascade (the nested entry AND the subgroup), not just the loose ones.
@@ -1334,7 +1456,9 @@ fn move_entry_within_bin_keeps_recycled_and_origin() {
     let uuid = engine
         .create_entry(nest, new_entry("x", "p"))
         .expect("create");
-    engine.recycle_entry(uuid).expect("recycle");
+    engine
+        .recycle_entry(uuid, PermanentDelete::Allow)
+        .expect("recycle");
 
     engine.move_entry(uuid, sorted).expect("bin → bin move");
     let moved = engine.entry(uuid).unwrap().unwrap();
@@ -1864,7 +1988,9 @@ fn restore_group_goes_back_where_it_came_from() {
         .create_group(banking, group_fields("Cards"))
         .expect("g");
     let entry = engine.create_entry(cards, new_entry("x", "p")).expect("e");
-    engine.discard_group(banking).expect("to the bin");
+    engine
+        .discard_group(banking, PermanentDelete::Allow)
+        .expect("to the bin");
 
     let restore = engine.restore_group(banking, None).expect("restore");
     assert_eq!(
@@ -1896,9 +2022,11 @@ fn restore_group_says_when_its_original_parent_is_unavailable() {
     let banking = engine
         .create_group(finance, group_fields("Banking"))
         .expect("g");
-    engine.discard_group(banking).expect("to the bin");
     engine
-        .discard_group(finance)
+        .discard_group(banking, PermanentDelete::Allow)
+        .expect("to the bin");
+    engine
+        .discard_group(finance, PermanentDelete::Allow)
         .expect("Finance to the bin too");
     assert_eq!(engine.restore_group(banking, None).unwrap(), top_level);
     assert_eq!(parent_of(&engine, banking), Some(root));
@@ -1909,7 +2037,9 @@ fn restore_group_says_when_its_original_parent_is_unavailable() {
     let flights = engine
         .create_group(travel, group_fields("Flights"))
         .expect("g");
-    engine.discard_group(flights).expect("to the bin");
+    engine
+        .discard_group(flights, PermanentDelete::Allow)
+        .expect("to the bin");
     engine.delete_group(travel).expect("Travel gone");
     assert_eq!(engine.restore_group(flights, None).unwrap(), top_level);
     assert_eq!(parent_of(&engine, flights), Some(root));
@@ -1932,7 +2062,9 @@ fn restoring_a_group_from_inside_a_deleted_group_goes_to_the_top_level() {
     engine
         .move_group(s, g)
         .expect("S moved from Elsewhere into G");
-    engine.discard_group(g).expect("G to the bin");
+    engine
+        .discard_group(g, PermanentDelete::Allow)
+        .expect("G to the bin");
 
     assert_eq!(
         engine.restore_group(s, None).unwrap(),
@@ -2217,7 +2349,9 @@ fn largest_attachments_names_everything_that_holds_each() {
         .attach_file(second, "copy.png", b"a large scan".to_vec())
         .expect("attach");
     engine.remove_attachment(first, "scan.png").expect("remove");
-    engine.recycle_entry(second).expect("recycle");
+    engine
+        .recycle_entry(second, PermanentDelete::Allow)
+        .expect("recycle");
 
     let largest = engine.largest_attachments(10).expect("list");
     let sizes: Vec<u64> = largest.iter().map(|a| a.size).collect();

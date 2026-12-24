@@ -36,7 +36,7 @@ use crate::history_snapshot::{
 };
 use crate::model::{
     EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
-    GroupRestorePlacement, GroupUpdate, IconRef, NewEntryFields, NewGroupFields,
+    GroupRestorePlacement, GroupUpdate, IconRef, NewEntryFields, NewGroupFields, PermanentDelete,
 };
 use crate::strength;
 use crate::totp;
@@ -1537,6 +1537,7 @@ pub(crate) fn set_recycle_bin(
 pub(crate) fn recycle_entry(
     conn: &mut Connection,
     uuid: Uuid,
+    permanent: PermanentDelete,
     now: i64,
 ) -> Result<RecycleEntryOutcome, EngineError> {
     let uuid_str = uuid.to_string();
@@ -1572,6 +1573,8 @@ pub(crate) fn recycle_entry(
     let outcome = if let Some(bin) = bin_for_recycling(&tx, now)? {
         move_entry_to_bin(&tx, &uuid_str, &bin, now)?;
         RecycleEntryOutcome::InRecycleBin
+    } else if permanent == PermanentDelete::Refuse {
+        return Err(EngineError::WouldDeletePermanently);
     } else {
         // Recycle bin genuinely disabled and none exists. KeePass semantics
         // make a delete here *permanent*: a soft `is_recycled` flag has no
@@ -3121,16 +3124,19 @@ pub(crate) fn discard_group_plan(
 ///
 /// With no bin and none kept, or with the group already inside the bin, the
 /// group, its subgroups and their entries are deleted permanently, with
-/// tombstones, as [`delete_group`] deletes them.
+/// tombstones, as [`delete_group`] deletes them, if `permanent` allows it.
 ///
-/// Refuses, writing nothing: [`EngineError::RecycleBinInsideGroup`] when the
-/// group is the bin or the bin sits inside it (the delete would take the bin
-/// and all it holds), [`EngineError::CycleDetected`] for the root, and
+/// Refuses, writing nothing: [`EngineError::WouldDeletePermanently`] when the
+/// delete would be permanent and `permanent` is [`PermanentDelete::Refuse`],
+/// [`EngineError::RecycleBinInsideGroup`] when the group is the bin or the
+/// bin sits inside it (the delete would take the bin and all it holds),
+/// [`EngineError::CycleDetected`] for the root, and
 /// [`EngineError::GroupTooDeep`] when the group's subtree would nest too
 /// deep under the bin for a vault file.
 pub(crate) fn discard_group(
     conn: &mut Connection,
     uuid: Uuid,
+    permanent: PermanentDelete,
     now: i64,
 ) -> Result<DiscardGroupOutcome, EngineError> {
     let uuid_str = uuid.to_string();
@@ -3143,6 +3149,9 @@ pub(crate) fn discard_group(
                 entity: "recycle_bin",
             })?;
             reparent_group(&tx, uuid, parse_group_uuid(&bin)?, now)?;
+        }
+        GroupDiscardFate::DeletedPermanently if permanent == PermanentDelete::Refuse => {
+            return Err(EngineError::WouldDeletePermanently);
         }
         GroupDiscardFate::DeletedPermanently => {
             let parent: String = tx.query_row(

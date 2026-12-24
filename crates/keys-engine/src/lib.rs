@@ -59,8 +59,8 @@ pub use model::{
     AttachmentRef, CustomDataItemRef, CustomFieldRef, EntryFull, EntryRevision, EntrySave,
     EntrySummary, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupNode, GroupRestore,
     GroupRestorePlacement, GroupUpdate, HistoricCustomField, HistoricEntry, IconRef,
-    NewCustomField, NewEntryFields, NewGroupFields, Pagination, RecycleBinFilter, SearchScope,
-    SmartFolder, StrengthBucket,
+    NewCustomField, NewEntryFields, NewGroupFields, Pagination, PermanentDelete, RecycleBinFilter,
+    SearchScope, SmartFolder, StrengthBucket,
 };
 pub use portable::{PortableAttachment, PortableEntry};
 pub use predicate::Predicate;

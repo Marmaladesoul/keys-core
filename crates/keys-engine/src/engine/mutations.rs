@@ -15,6 +15,7 @@ use crate::history_version::HistoryVersionId;
 use crate::model::{
     EntryRevision, EntrySave, EntryUpdate, GroupDiscardFate, GroupDiscardPlan, GroupRestore,
     GroupRestorePlacement, GroupUpdate, HistoricEntry, NewEntryFields, NewGroupFields,
+    PermanentDelete,
 };
 use crate::mutations::{self, RecycleEntryOutcome};
 use crate::portable::PortableEntry;
@@ -273,18 +274,26 @@ impl Engine {
     /// [`ChangeEvent::GroupsAdded`] ahead of
     /// [`ChangeEvent::EntriesRecycled`].
     ///
-    /// With no bin and none kept, the entry is deleted permanently instead,
-    /// as [`Engine::delete_entry`] deletes it, and announced with
+    /// With no bin and none kept, the entry can only be deleted permanently.
+    /// `permanent` says whether that may happen: [`PermanentDelete::Allow`]
+    /// deletes it as [`Engine::delete_entry`] does, announced with
     /// [`ChangeEvent::EntriesDeleted`].
     ///
     /// # Errors
     ///
+    /// - [`EngineError::WouldDeletePermanently`] if the vault has no bin and
+    ///   keeps none, and `permanent` is [`PermanentDelete::Refuse`]. Nothing
+    ///   was written.
     /// - [`EngineError::NotFound`] (`entity = "entry"`) if no row matches.
     /// - [`EngineError::Sqlite`] on update failure.
-    pub fn recycle_entry(&mut self, uuid: Uuid) -> Result<(), EngineError> {
+    pub fn recycle_entry(
+        &mut self,
+        uuid: Uuid,
+        permanent: PermanentDelete,
+    ) -> Result<(), EngineError> {
         let bin_before = self.recycle_bin_uuid()?;
         let now = self.now_ms();
-        let outcome = mutations::recycle_entry(&mut self.conn, uuid, now)?;
+        let outcome = mutations::recycle_entry(&mut self.conn, uuid, permanent, now)?;
         crate::reconcile::reconcile_conflict_rows(self, uuid)?;
         match outcome {
             RecycleEntryOutcome::InRecycleBin => {
@@ -730,7 +739,8 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// As [`Engine::discard_group`], from the same checks.
+    /// As [`Engine::discard_group`], from the same checks, except
+    /// [`EngineError::WouldDeletePermanently`]: the plan's fate says that.
     pub fn discard_group_plan(&self, uuid: Uuid) -> Result<GroupDiscardPlan, EngineError> {
         mutations::discard_group_plan(&self.conn, uuid)
     }
@@ -741,13 +751,14 @@ impl Engine {
     /// the bin when it is enabled but has no group). Everything under it
     /// then reads as recycled, by ancestry. With no bin and none kept, or
     /// with the group already inside the bin, the group and everything under
-    /// it are deleted permanently as [`Engine::delete_group`] deletes them.
-    /// Either all of it happens or none.
+    /// it are deleted permanently as [`Engine::delete_group`] deletes them, if
+    /// `permanent` allows it. Either all of it happens or none.
     ///
     /// Returns what it did, in [`Engine::discard_group_plan`]'s terms. A
-    /// client reads the plan for its confirmation, then calls this; the
-    /// result says what actually happened if the vault changed in between
-    /// (a sync, say).
+    /// client reads the plan for its confirmation, then calls this with
+    /// [`PermanentDelete::Refuse`] if the plan promised the bin. If the vault
+    /// has changed in between (a sync, say) so that the group can't be kept,
+    /// that refuses; any other change shows in the result.
     ///
     /// A move to the bin emits `GroupsRecycled` (after `GroupsAdded` for a
     /// minted bin), as [`Engine::recycle_group`] does. A permanent delete
@@ -759,6 +770,8 @@ impl Engine {
     /// Every error below but the last comes before anything is written. An
     /// error reconciling parked conflict rows, after the delete has
     /// committed, leaves the delete done.
+    /// - [`EngineError::WouldDeletePermanently`] if the group can't go to the
+    ///   bin and `permanent` is [`PermanentDelete::Refuse`].
     /// - [`EngineError::RecycleBinInsideGroup`] if the group is the Recycle
     ///   Bin or the bin sits inside it: the delete would take the bin and
     ///   everything in it.
@@ -771,10 +784,14 @@ impl Engine {
     /// - [`EngineError::Sqlite`].
     /// - Any error from reconciling a deleted entry's parked conflict rows,
     ///   after the commit.
-    pub fn discard_group(&mut self, uuid: Uuid) -> Result<GroupDiscardPlan, EngineError> {
+    pub fn discard_group(
+        &mut self,
+        uuid: Uuid,
+        permanent: PermanentDelete,
+    ) -> Result<GroupDiscardPlan, EngineError> {
         let bin_before = self.recycle_bin_uuid()?;
         let now = self.now_ms();
-        let outcome = mutations::discard_group(&mut self.conn, uuid, now)?;
+        let outcome = mutations::discard_group(&mut self.conn, uuid, permanent, now)?;
         match outcome.plan.fate {
             GroupDiscardFate::MovedToRecycleBin => {
                 self.announce_minted_bin(bin_before.as_deref())?;
