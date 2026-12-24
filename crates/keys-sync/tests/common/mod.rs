@@ -481,6 +481,23 @@ impl FakeNet {
         lock(&self.0).stalled.remove(&author);
     }
 
+    /// The node at `endpoint` connects to every other that has `doc` open.
+    pub fn connects(&self, endpoint: NodeId, doc: DocId) {
+        let sinks: Vec<_> = {
+            let net = lock(&self.0);
+            (net.nodes.iter())
+                .filter(|(node, n)| **node != endpoint && n.bound && n.open.contains(&doc))
+                .filter_map(|(_, n)| n.sink.clone())
+                .collect()
+        };
+        for sink in sinks {
+            sink.send(TransportEvent::Doc {
+                doc,
+                event: DocEvent::NeighborUp(endpoint),
+            });
+        }
+    }
+
     /// `device` publishes `copy` as its head number `sequence`.
     pub fn publish_as(&self, device: &Device, doc: DocId, sequence: u64, copy: &[u8]) {
         self.write(doc, device.author, VAULT_COPY_KEY, copy.to_vec());

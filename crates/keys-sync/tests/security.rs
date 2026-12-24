@@ -16,9 +16,9 @@ use keys_sync::{
     KdfCostId, KeyError, MergeFailure, PeerKdf, Phase, PublishStatus, RefusalKind, Removal,
     SyncHint, SyncProblem, Tunables, VaultEngine, VaultId, VerbError,
 };
-// Only the restart test, behind `testing`, names a node problem.
+// Only tests behind `testing` name these.
 #[cfg(feature = "testing")]
-use keys_sync::NodeProblem;
+use keys_sync::{NodeId, NodeProblem};
 
 /// How many times the reentrant observer calls verbs.
 const REENTRANT_VERBS: usize = 8;
@@ -1612,6 +1612,32 @@ async fn an_accounts_rest_ends_by_itself_and_its_hanging_device_waits_longer() {
         t.net.stalls_by(hanging.author) == 2
     })
     .await;
+}
+
+/// A device that was out of reach each time it was asked is asked again when
+/// it connects, though that is while it is being asked, and not only once the
+/// wait it had earned is over.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_comes_back_is_asked_again_before_its_wait_ends() {
+    let tuned = short_rests();
+    let asking = tuned.transport_call_timeout;
+    let t = two_tuned(tuned).await;
+    t.engine.script(|_| Ok(IngestOutcome::NoChange));
+    let them = Account::new();
+    let away = them.device();
+    t.net.stall_fetches_by(away.author);
+    t.net.publish_as(&away, t.doc, 1, b"written before it went");
+    t.me.service
+        .set_other_accounts_for_testing(t.v.clone(), common::others([them.listing(&[&away])]));
+    until("it to be asked twice", || t.net.stalls_by(away.author) == 2).await;
+    let asked_again = std::time::Instant::now();
+    t.net.unstall_fetches_by(away.author);
+    t.net.connects(NodeId(away.enrolment.endpoint_id()), t.doc);
+    until("its copy to merge", || t.engine.ingest_count() == 1).await;
+    // Four times its account's rest, after two in a row.
+    let wait = asking * keys_sync::config::OTHERS_REST_FACTOR * 4;
+    assert!(asked_again.elapsed() < wait, "it waited all the same");
 }
 
 /// An account whose copies are all served, but slowly, gets a turn of one
