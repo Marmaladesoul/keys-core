@@ -16,6 +16,7 @@ use common::{
 use keys_account::fleet::{FleetRecord, FriendshipLink, PersonId, PersonPin};
 use keys_account::friendship::{FriendRecord, Friendship, FriendshipPlace, seal_friend_record};
 use keys_pairing::{FleetKey, FriendshipKey};
+use keys_sync::friends::UNKNOWN_WRITERS_PER_READ;
 use keys_sync::state_file::{
     self, FriendshipRecord, FriendshipState, Loaded, PersistedState, load, store,
 };
@@ -1069,6 +1070,28 @@ async fn a_flood_by_strangers_hides_nothing_a_known_writer_says() {
     .await;
     tend(&f.bob.peer, &f.bob.account, "Robert").await;
     reads(&f.alice.a, BOB, 1, "Robert").await;
+}
+
+/// Strangers whose entries nobody serves don't keep a new device from what
+/// the friend said for longer than going through them once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_nobody_serves_hides_nothing_from_a_new_device() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    // Two reads' worth.
+    let strangers = 2 * u32::try_from(UNKNOWN_WRITERS_PER_READ).expect("fits") - 1;
+    for stranger in net.crowd(DocId(f.place.doc_id), 0, strangers) {
+        net.stall_fetches_by(stranger);
+    }
+    // As by default, a fetch nobody answers ends well within a read, which so
+    // has time to look under the keys it turns up.
+    let tuned = Tunables {
+        transport_call_timeout: Duration::from_millis(500),
+        friendship_read_deadline: Duration::from_secs(2),
+        ..tunables()
+    };
+    let third = a_third_device(&net, &f.alice, tuned).await;
+    reads(&third, BOB, 1, "Bob").await;
 }
 
 /// `peer`, started again after `change` was made to what it remembers of the

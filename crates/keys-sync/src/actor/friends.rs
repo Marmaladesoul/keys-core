@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 use super::moving::LetGo;
 use super::{AccountRecord, Actor, Input, OwnWrites, Reply, SealedFleetWrite, answer};
 use crate::budget::backoff;
+use crate::config::LISTING_REST_FACTOR;
 use crate::fleet::{FetchedCache, ReadFailure};
 use crate::friends::{
     self, FriendDoc, FriendReadInput, FriendReadOutcome, FriendshipPhase, FriendshipProblem,
@@ -746,6 +747,9 @@ impl<B: TransportBinder> Actor<B> {
             session.problems.insert(FriendshipProblem::Incomplete);
         }
         let new = session.read.as_deref() != Some(&outcome.read);
+        // Listing them is work for as long as somebody goes on writing.
+        let rested = Instant::now() + outcome.listing * LISTING_REST_FACTOR;
+        session.read_not_before = session.read_not_before.max(Some(rested));
         let (got_to, roll) = (outcome.got_to, outcome.roll);
         match session.sweep.read(got_to, roll, outcome.incomplete, new) {
             ReadAgain::No => session.attempt = 0,
