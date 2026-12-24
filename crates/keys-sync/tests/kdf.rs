@@ -886,3 +886,20 @@ async fn an_account_declined_often_enough_asks_no_more_until_the_user_says_so() 
     })
     .await;
 }
+
+/// Asking about an account again with none named is answered so: waiting for
+/// a read of the fleet document wouldn't help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_again_with_no_account_named_says_so() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (mine, theirs) = (account.device(), Account::new().device());
+    let me = Peer::start(&net, &mine);
+    let v = vault("v");
+    me.files.set(&v, b"one");
+    me.unlock(&v).await;
+    me.service.set_desired(Vec::new()).await.expect("desired");
+    me.service.create_doc(v.clone()).await.expect("create");
+    let asked = me.service.ask_about_peer_kdf_again(v, theirs.id()).await;
+    assert_eq!(asked, Err(VerbError::NoAccount));
+}

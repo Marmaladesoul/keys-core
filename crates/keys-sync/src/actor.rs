@@ -2375,7 +2375,10 @@ impl<B: TransportBinder> Actor<B> {
         if !running {
             return Err(VerbError::NotRunning);
         }
-        let readers = self.readers(vault).ok_or(VerbError::FleetUnread)?;
+        let readers = self.readers(vault).ok_or(match self.account {
+            Some(_) => VerbError::FleetUnread,
+            None => VerbError::NoAccount,
+        })?;
         let Some(record) = self.state.vaults.get_mut(vault) else {
             return Err(VerbError::NotRunning);
         };

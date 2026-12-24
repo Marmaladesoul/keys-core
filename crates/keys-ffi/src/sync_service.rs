@@ -1017,7 +1017,8 @@ impl SyncService {
     ///
     /// # Errors
     /// [`SyncVerbError::FleetUnread`] until the account's own devices are
-    /// known (ask again), or another [`SyncVerbError`].
+    /// known (ask again), [`SyncVerbError::NoAccount`] where none is named,
+    /// or another [`SyncVerbError`].
     pub async fn ask_about_peer_kdf_again(
         &self,
         vault_id: String,

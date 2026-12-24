@@ -179,7 +179,7 @@ const VAULT_MAX_WIRE: usize = VAULT_ID_MAX_WIRE
     + 2
     + MAX_PEERS * (ID + U64)
     + 2
-    + MAX_ACCEPTED_OWN * (ID + ID)
+    + MAX_ACCEPTED * (ID + ID)
     + 2
     + MAX_DECLINED_ACCOUNTS * (ID + 1 + MAX_DECLINED_PER_ACCOUNT * ID);
 
@@ -260,7 +260,9 @@ pub struct VaultRecord {
     pub last_seen: BTreeMap<NodeId, u64>,
     /// The KDF settings the user declined, per device of the account's own:
     /// its copies with these settings aren't asked about again. At most
-    /// [`MAX_ACCEPTED_OWN`].
+    /// [`MAX_ACCEPTED`]: an earlier file can name other accounts' devices
+    /// here, and one of the account's own stays after it is removed until
+    /// its place is needed.
     pub declined: BTreeMap<DeviceId, KdfCostId>,
     /// The KDF settings the user declined from each other account, by its
     /// identity key's id, whichever of its devices asked. Each has one to
@@ -741,9 +743,7 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
         out.extend_from_slice(&node.0);
         out.extend_from_slice(&ms.to_be_bytes());
     }
-    let declined: Vec<_> = (record.declined.iter())
-        .take(take(MAX_ACCEPTED_OWN))
-        .collect();
+    let declined: Vec<_> = record.declined.iter().take(take(MAX_ACCEPTED)).collect();
     put_count16(out, declined.len());
     for (device, cost) in declined {
         out.extend_from_slice(&device.0);
@@ -823,7 +823,7 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
         record.last_seen.insert(node, r.u64()?);
     }
     let mut previous = None;
-    for _ in 0..r.count16(cap(MAX_ACCEPTED_OWN))? {
+    for _ in 0..r.count16(cap(MAX_ACCEPTED))? {
         let device = DeviceId(r.array()?);
         ascending(previous.as_ref(), &device)?;
         previous = Some(device);
@@ -1509,10 +1509,15 @@ mod tests {
         };
         for i in 0..=u8::try_from(MAX_ACCEPTED).unwrap() {
             record.accepted.insert(DeviceId([i; 32]), u64::from(i));
+            record
+                .declined
+                .insert(DeviceId([i; 32]), KdfCostId([i; 32]));
         }
         state.vaults.insert(vault("v"), record);
         let back = PersistedState::decode(&state.encode()).unwrap();
         assert_eq!(back.vaults[&vault("v")].accepted.len(), MAX_ACCEPTED);
+        // As many as an earlier version wrote, too.
+        assert_eq!(back.vaults[&vault("v")].declined.len(), MAX_ACCEPTED);
     }
 
     #[test]
@@ -1550,7 +1555,7 @@ mod tests {
                 let i = u8::try_from(i).unwrap();
                 record.accepted.insert(DeviceId([i; 32]), 0);
             }
-            for i in 0..MAX_ACCEPTED_OWN {
+            for i in 0..MAX_ACCEPTED {
                 let i = u8::try_from(i).unwrap();
                 record
                     .declined
