@@ -10,7 +10,8 @@ use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::NewEntry;
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, KeyProvider, KeyProviderError, ParkConflictsResult, PersistenceTap, VouchedFile,
+    DbKey, Engine, IconRef, KeyProvider, KeyProviderError, MirrorHeld, NewGroupFields,
+    ParkConflictsResult, PersistenceTap, VouchedFile,
 };
 
 #[derive(Debug)]
@@ -55,7 +56,7 @@ fn unlock(path: &Path) -> Kdbx<Unlocked> {
 struct Fixture {
     engine: Engine,
     kdbx_path: PathBuf,
-    heard: Arc<Mutex<Vec<VouchedFile>>>,
+    heard: Arc<Mutex<Vec<(VouchedFile, MirrorHeld)>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -83,7 +84,7 @@ fn fixture() -> Fixture {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&heard);
     engine.set_persistence_tap(Some(PersistenceTap::new(Arc::new(
-        move |file: &VouchedFile| sink.lock().expect("lock").push(*file),
+        move |file: &VouchedFile, held| sink.lock().expect("lock").push((*file, held)),
     ))));
     Fixture {
         engine,
@@ -95,7 +96,32 @@ fn fixture() -> Fixture {
 
 impl Fixture {
     fn heard(&self) -> Vec<VouchedFile> {
-        self.heard.lock().expect("lock").clone()
+        let heard = self.heard.lock().expect("lock");
+        heard.iter().map(|(file, _)| *file).collect()
+    }
+
+    /// How much of the mirror the last file reported held.
+    fn held(&self) -> MirrorHeld {
+        self.heard.lock().expect("lock").last().expect("reported").1
+    }
+
+    /// How far the mirror has come.
+    fn changes(&self) -> i64 {
+        self.engine.persistence_state().expect("state").mutation_seq
+    }
+
+    fn edit(&mut self) {
+        let root = unlock(&self.kdbx_path).vault().root.id.0;
+        self.engine
+            .create_group(
+                root,
+                NewGroupFields {
+                    name: "added here".into(),
+                    notes: String::new(),
+                    icon: IconRef::Builtin(0),
+                },
+            )
+            .expect("edit");
     }
 
     /// What the file at the path is now.
@@ -125,6 +151,38 @@ fn a_save_reports_the_bytes_it_wrote() {
         Some(heard[0].signature),
         f.engine.kdbx_state_signature().expect("signature")
     );
+}
+
+/// A file is reported with how much of the mirror it holds: all of it as it
+/// is saved, and no more than that once the mirror has moved on, however
+/// often the same file is reported.
+#[test]
+fn a_file_is_reported_with_how_much_of_the_mirror_it_holds() {
+    let mut f = fixture();
+    f.edit();
+    f.save();
+    let saved = f.changes();
+    assert_eq!(f.held(), MirrorHeld::UpTo(saved));
+
+    f.edit();
+    assert!(f.changes() > saved);
+    assert!(f.engine.vouch_current_file(&f.kdbx_path).expect("vouch"));
+    assert_eq!(f.held(), MirrorHeld::UpTo(saved));
+
+    f.save();
+    assert_eq!(f.held(), MirrorHeld::UpTo(f.changes()));
+}
+
+/// An ingest replaces the mirror with the file, so it says nothing of what
+/// the mirror held before.
+#[test]
+fn an_ingest_is_reported_as_replacing_the_mirror() {
+    let mut f = fixture();
+    let file = f.on_disk();
+    f.engine
+        .record_ingested_kdbx_signature(file)
+        .expect("record");
+    assert_eq!(f.held(), MirrorHeld::Replaced);
 }
 
 #[test]

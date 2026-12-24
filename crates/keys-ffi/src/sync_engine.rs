@@ -13,11 +13,12 @@ use std::sync::Arc;
 use keepass_core::kdbx::Kdbx;
 use keys_engine::kdf_cost::{KdfCeiling, KdfCost};
 use keys_engine::{
-    EngineError as Engine2Error, ParkConflictsResult, PeerCopyIngest, PersistenceTap, VouchedFile,
+    EngineError as Engine2Error, MirrorHeld, ParkConflictsResult, PeerCopyIngest, PersistenceState,
+    PersistenceTap, VouchedFile,
 };
 use keys_sync::{
-    ContentHash, DeviceId, IngestError, IngestOutcome, KdfBounds, KdfCostId, PeerKdf, VaultEngine,
-    VaultKey, Vouched,
+    ContentHash, DeviceId, IngestError, IngestOutcome, Ingested, KdfBounds, KdfCostId, MirrorPoint,
+    PeerKdf, VaultEngine, VaultKey, Vouched,
 };
 use secrecy::SecretString;
 
@@ -66,15 +67,6 @@ impl SyncVaultEngine {
         }
     }
 
-    /// Whether a merge that applied something left the mirror owing its
-    /// file a write: the client's save path writes that, and the core waits
-    /// for the save to publish.
-    fn owes_write(&self) -> Result<bool, IngestError> {
-        self.engine
-            .with_engine(|e| Ok(e.persistence_state()?.is_dirty()))
-            .map_err(|_| IngestError::Closed)
-    }
-
     /// The KDF settings the vault recorded for its file.
     fn vault_cost(&self) -> Result<KdfCost, IngestError> {
         self.engine
@@ -96,6 +88,12 @@ impl SyncVaultEngine {
             _ => IngestError::Failed(failure::ENGINE),
         }
     }
+}
+
+/// The point a merge that left the mirror as `state` says waits for, if the
+/// mirror owes its file a write.
+fn owed(state: &PersistenceState) -> Option<MirrorPoint> {
+    state.is_dirty().then_some(MirrorPoint(state.mutation_seq))
 }
 
 /// What a merge did, to the core: whether it `changed` the vault, so that
@@ -162,12 +160,17 @@ fn owner_id(owner: DeviceId) -> String {
 
 impl VaultEngine for SyncVaultEngine {
     fn subscribe_persistence(&self, tap: keys_sync::PersistenceTap) {
-        let report = move |file: &VouchedFile| {
-            tap.vouched(Vouched {
+        let report = move |file: &VouchedFile, held: MirrorHeld| {
+            let vouched = Vouched {
                 hash: ContentHash(file.content_hash),
                 mtime_ms: file.signature.mtime_ms,
                 size: file.signature.byte_count,
-            });
+            };
+            let held = match held {
+                MirrorHeld::UpTo(seq) => keys_sync::MirrorHeld::UpTo(MirrorPoint(seq)),
+                MirrorHeld::Replaced => keys_sync::MirrorHeld::Replaced,
+            };
+            tap.vouched(vouched, held);
         };
         let vault_file = self.vault_file.clone();
         // A locked engine has nothing to report; the core attaches another
@@ -187,18 +190,28 @@ impl VaultEngine for SyncVaultEngine {
         owner: DeviceId,
         copy: &Path,
         key: &VaultKey,
-    ) -> Result<IngestOutcome, IngestError> {
+    ) -> Result<Ingested, IngestError> {
         let composite = crate::keyfile::composite_for_engine(&key.password, key.keyfile.as_ref())
             .map_err(|_| IngestError::Failed(failure::KEY_UNUSABLE))?;
         let owner = owner_id(owner);
         let merged = self
             .engine
-            .with_engine_mut(|e| Ok(e.ingest_peer_from_kdbx(copy, &composite, &owner)))
+            .with_engine_mut(|e| {
+                let merged = e.ingest_peer_from_kdbx(copy, &composite, &owner);
+                // Before anything else can change the mirror or save it.
+                Ok((merged, e.persistence_state()?))
+            })
             .map_err(|_| IngestError::Closed)?;
+        let (merged, state) = merged;
         let PeerCopyIngest { result, settled } = merged.map_err(Self::refusal)?;
-        // Applied only counts once the mirror owes its file the change.
-        let changed = applied(&result)? && self.owes_write()?;
-        Ok(outcome(changed, settled))
+        // Applied only counts once the mirror owes its file the change: the
+        // client's save path writes that, and the core waits for it.
+        let owed = owed(&state);
+        let changed = applied(&result)? && owed.is_some();
+        Ok(Ingested {
+            outcome: outcome(changed, settled),
+            owed,
+        })
     }
 
     fn adopt_peer_kdf(
@@ -210,7 +223,7 @@ impl VaultEngine for SyncVaultEngine {
         key: &VaultKey,
         vault_file: &Path,
         save_temp_dir: Option<&Path>,
-    ) -> Result<IngestOutcome, IngestError> {
+    ) -> Result<Ingested, IngestError> {
         // The approval covers exactly the settings the user was shown, judged
         // as they were then, so a copy carrying any others, or a vault whose
         // own settings have moved since, is refused before anything derives.
@@ -245,7 +258,10 @@ impl VaultEngine for SyncVaultEngine {
         match adopted {
             // The adoption saved the vault's file itself, so what it applied
             // is already written.
-            Ok(PeerCopyIngest { result, settled }) => Ok(outcome(applied(&result)?, settled)),
+            Ok((PeerCopyIngest { result, settled }, state)) => Ok(Ingested {
+                outcome: outcome(applied(&result)?, settled),
+                owed: owed(&state),
+            }),
             Err(EngineError::NotFound { .. }) => Err(IngestError::Closed),
             Err(EngineError::KdfParametersMismatch { .. }) => Err(IngestError::KdfChange(
                 classify(&cost_of_file(copy)?, &self.vault_cost()?),

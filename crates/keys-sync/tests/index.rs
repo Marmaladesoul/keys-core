@@ -9,13 +9,15 @@ use common::index::{
     take_part_request, taken,
 };
 use common::{
-    FakeNet, SETTLE, also_syncing, config, pair, syncing, tunables, until, vault, wanted,
+    FakeEngine, FakeNet, Pair, SETTLE, also_syncing, config, pair, syncing, tunables, until, vault,
+    wanted,
 };
 use keys_account::fleet::{IndexRefused, MemberState, VaultId as FleetVaultId};
 use keys_pairing::AccountKeys;
 use keys_sync::{
-    IndexOutcome, IndexVault, IndexVaultError, IndexedVault, KeyError, PublishStatus, TakePart,
-    TakenPart, VaultId, VaultSyncWanted, VerbError,
+    ContentHash, FailureCode, IndexOutcome, IndexVault, IndexVaultError, IndexedVault, IngestError,
+    IngestOutcome, KeyError, PublishStatus, TakePart, TakenPart, VaultId, VaultSyncWanted,
+    VerbError,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -666,4 +668,90 @@ async fn a_vault_renamed_while_its_ticket_is_fetched_is_left_alone() {
     assert_eq!(taken_meanwhile, Ok(taken(vec![])));
     tokio::time::sleep(SETTLE).await;
     assert_eq!(net.hashes_by(p.fleet, p.da.author), before);
+}
+
+/// What a's fleet read says b holds of a's copies, if b has one of its own.
+fn claimed_of_a(p: &Pair, fleet_vault: FleetVaultId) -> Option<Vec<[u8; 32]>> {
+    let vault = indexed(&p.a, fleet_vault)?;
+    let (_, holding) = (vault.holdings.iter()).find(|(device, _)| *device == p.db.fleet_id())?;
+    holding.own_head?;
+    let of_a = (holding.peer_heads.iter()).filter(|(device, _)| *device == p.da.fleet_id());
+    Some(of_a.map(|(_, copy)| *copy).collect())
+}
+
+/// What a device told the account it had merged is taken back once its file
+/// was replaced, though the app was killed before it could: another device
+/// may let its own copy go on that word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_from_before_the_file_was_replaced_is_taken_back() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let doc = syncing(&p, &v, None).await;
+    let fleet_vault = index_alone(&p, &v, doc).await;
+    naming(&p.b, &v, doc, fleet_vault).await;
+    let engine_a = p.a.unlock(&v).await;
+    engine_a.script(|_| Ok(IngestOutcome::NoChange));
+    let engine_b = p.b.unlock(&v).await;
+    engine_b.save(b"b's own");
+    p.b.offers(doc, b"b's own").await;
+    let copy = ContentHash::of(b"one");
+    until("b to hold a's copy", || {
+        p.b.status(&v).merged_copies == Some(vec![(p.da.id(), copy)])
+    })
+    .await;
+    once_read(|| p.b.service.take_part(take_part_request(&p)))
+        .await
+        .expect("takes part");
+    until("a to read that b holds its copy", || {
+        claimed_of_a(&p, fleet_vault) == Some(vec![copy.0])
+    })
+    .await;
+
+    engine_b.script(|_| Err(IngestError::Failed(FailureCode(1))));
+    engine_b.replace(b"an old backup");
+    until("b to claim nothing", || {
+        p.b.status(&v).merged_copies == Some(Vec::new())
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+    p.b.service.shutdown().await;
+    let b = p.b.relaunch();
+    b.service
+        .set_account(Some(config(&p.account, &p.key, p.fleet)))
+        .await
+        .expect("account");
+    naming(&b, &v, doc, fleet_vault).await;
+    // Set to fail before it's attached: a round can start as soon as it is.
+    let unmerged = FakeEngine::new(&v, &b.files);
+    unmerged.script(|_| Err(IngestError::Failed(FailureCode(1))));
+    b.attach(&v, &unmerged).await;
+    once_read(|| b.service.take_part(take_part_request(&p)))
+        .await
+        .expect("takes part again");
+    until("a to read that b no longer says so", || {
+        claimed_of_a(&p, fleet_vault) == Some(Vec::new())
+    })
+    .await;
+
+    // Merged again, it is left be from the next launch on.
+    b.service.detach_engine(v.clone());
+    let merged = FakeEngine::new(&v, &b.files);
+    merged.script(|_| Ok(IngestOutcome::NoChange));
+    b.attach(&v, &merged).await;
+    until("b to hold a's copy again", || {
+        b.status(&v).merged_copies == Some(vec![(p.da.id(), copy)])
+    })
+    .await;
+    tokio::time::sleep(SETTLE).await;
+    b.service.shutdown().await;
+    let b = b.relaunch();
+    b.service
+        .set_account(Some(config(&p.account, &p.key, p.fleet)))
+        .await
+        .expect("account");
+    naming(&b, &v, doc, fleet_vault).await;
+    let last = b.unlock(&v).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(last.ingest_count(), 0);
 }

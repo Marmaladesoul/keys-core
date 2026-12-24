@@ -1735,6 +1735,11 @@ enum Command {
         establish: bool,
         #[arg(long)]
         lock_file: Option<PathBuf>,
+        /// While this file exists the run saves nothing, as when every save
+        /// fails, and a lock deletes the mirror with what it owes, as a
+        /// client that keeps no mirror past a lock does.
+        #[arg(long)]
+        unsaved_while: Option<PathBuf>,
         #[arg(long)]
         stop_file: PathBuf,
         #[arg(long)]
@@ -2227,6 +2232,7 @@ async fn main() -> Result<()> {
             join,
             establish,
             lock_file,
+            unsaved_while,
             stop_file,
             diagnostic_log,
             new_account,
@@ -2295,6 +2301,7 @@ async fn main() -> Result<()> {
                     sheet: sheet.map(|rendezvous| sync_account::Sheet { rendezvous, dials }),
                 },
                 lock_file,
+                unsaved_while,
                 stop_file,
                 diagnostic_log,
                 password,

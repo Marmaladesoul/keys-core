@@ -60,6 +60,9 @@ pub struct VaultToIndex<'a> {
 pub struct Heads {
     pub own: Option<HeadHash>,
     pub peers: Vec<(DeviceId, HeadHash)>,
+    /// What the device said before that it had merged may be gone from its
+    /// copy since: only `own` and `peers` are said.
+    pub claims_void: bool,
 }
 
 /// Why a vault can't be indexed as asked.
@@ -407,6 +410,7 @@ fn seal_and_hold(
     // and still has a copy of its own.
     let claimed = said.filter(|holding| {
         heads.own.is_some()
+            && !heads.claims_void
             && !holding.released
             && holding.epoch == binding.epoch
             && holding.doc_id == binding.doc_id
@@ -426,7 +430,9 @@ fn seal_and_hold(
         peer_heads,
         released: false,
     };
-    if said != Some(&holding) {
+    // Written again though it reads the same where earlier claims are void:
+    // one still on its way there may make them.
+    if heads.claims_void || said != Some(&holding) {
         records.push(FleetRecord::Holding(holding));
     }
     Ok(records)

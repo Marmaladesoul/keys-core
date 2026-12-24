@@ -49,7 +49,7 @@
 //!   id length (u8, 1..=128) | id (UTF-8)
 //!   flags (u8): 1 document, 2 vouched, 4 proved, 8 own head,
 //!     16 awaiting a copy (never with proved), 32 an id to index under,
-//!     64 declined from other accounts
+//!     64 declined from other accounts, 128 file replaced
 //!   [document id (32)]                         if document
 //!   [hash (32) | mtime ms (i64) | size (u64)]  if vouched
 //!   [sequence (u64) | head entry (32) | copy (32)]  if own head
@@ -154,13 +154,8 @@ const FLAG_OWN_HEAD: u8 = 8;
 const FLAG_AWAITING_COPY: u8 = 16;
 const FLAG_TO_INDEX: u8 = 32;
 const FLAG_DECLINED_FROM_OTHERS: u8 = 64;
-const FLAGS_DEFINED: u8 = FLAG_DOC
-    | FLAG_VOUCHED
-    | FLAG_PROVED
-    | FLAG_OWN_HEAD
-    | FLAG_AWAITING_COPY
-    | FLAG_TO_INDEX
-    | FLAG_DECLINED_FROM_OTHERS;
+/// The last bit there is: every one is defined.
+const FLAG_FILE_REPLACED: u8 = 128;
 
 const ID: usize = 32;
 const FLEET_VAULT_ID: usize = std::mem::size_of::<FleetVaultId>();
@@ -274,6 +269,10 @@ pub struct VaultRecord {
     /// the account's index that the vault may be indexed under, or named
     /// by and still publish. Forgotten once a read indexes it.
     pub to_index: Option<FleetVaultId>,
+    /// The vault's file was replaced, so it may lack the copies merged into
+    /// the one before: the last of each device's is merged again, and no
+    /// claim to the account from before is repeated.
+    pub file_replaced: bool,
 }
 
 impl VaultRecord {
@@ -707,6 +706,9 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
     if !declined_from.is_empty() {
         flags |= FLAG_DECLINED_FROM_OTHERS;
     }
+    if has_doc && record.file_replaced {
+        flags |= FLAG_FILE_REPLACED;
+    }
     out.push(flags);
     if let Some(doc) = record.doc {
         out.extend_from_slice(&doc.0);
@@ -765,9 +767,6 @@ fn encode_record(out: &mut Vec<u8>, record: &VaultRecord) {
 
 fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
     let flags = r.u8()?;
-    if flags & !FLAGS_DEFINED != 0 {
-        return Err(Malformed);
-    }
     let has_doc = flags & FLAG_DOC != 0;
     // All but the file last vouched for belong to the document.
     if !has_doc && flags & !FLAG_VOUCHED != 0 {
@@ -829,6 +828,7 @@ fn decode_record(r: &mut Reader<'_>) -> Result<VaultRecord, Malformed> {
         previous = Some(device);
         record.declined.insert(device, KdfCostId(r.array()?));
     }
+    record.file_replaced = flags & FLAG_FILE_REPLACED != 0;
     if flags & FLAG_DECLINED_FROM_OTHERS != 0 {
         record.declined_from = decode_declined_from(r)?;
     }
@@ -1076,6 +1076,7 @@ mod tests {
                 copy: ContentHash([2; 32]),
             }),
             to_index: Some([15; FLEET_VAULT_ID]),
+            file_replaced: true,
             ..VaultRecord::default()
         };
         record.accepted.insert(DeviceId([4; 32]), 9);
@@ -1452,9 +1453,12 @@ mod tests {
         let a_flags = MAGIC.len() + 1 + 4 + 2;
         assert_eq!(bytes[a_flags], FLAG_VOUCHED);
 
-        let mut undefined_flag = bytes.clone();
-        undefined_flag[a_flags] |= 0x80;
-        assert_eq!(PersistedState::decode(&undefined_flag), Err(Malformed));
+        let mut replaced_without_doc = bytes.clone();
+        replaced_without_doc[a_flags] |= FLAG_FILE_REPLACED;
+        assert_eq!(
+            PersistedState::decode(&replaced_without_doc),
+            Err(Malformed)
+        );
 
         let mut proved_without_doc = bytes.clone();
         proved_without_doc[a_flags] |= FLAG_PROVED;

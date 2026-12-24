@@ -1619,6 +1619,7 @@ impl Engine {
                 temp_dir,
             )
             .await?
+            .0
             .result
             .into())
     }
@@ -2470,7 +2471,8 @@ fn wrap_engine(inner: eng::Engine) -> Arc<Engine> {
 
 impl Engine {
     /// [`Self::adopt_peer_kdbx`], with whether the copy is settled
-    /// ([`keys_engine::PeerCopyIngest`]).
+    /// ([`keys_engine::PeerCopyIngest`]), and how the engine stood right
+    /// after.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn adopt_peer_copy(
         &self,
@@ -2481,7 +2483,7 @@ impl Engine {
         keyfile: Option<KeyfileBytes>,
         approved_kdf: KdfSettings,
         temp_dir: Option<String>,
-    ) -> Result<eng::PeerCopyIngest, EngineError> {
+    ) -> Result<(eng::PeerCopyIngest, eng::PersistenceState), EngineError> {
         let approved = crate::kdf::cost_of_settings(&approved_kdf)?;
         // The approval covers the vault's own file too, should it already
         // carry the same settings (re-keyed by the same change). The key
@@ -2503,7 +2505,7 @@ impl Engine {
         let vault = PathBuf::from(vault_kdbx_path);
         let temp_dir = temp_dir.map(PathBuf::from);
         self.with_engine_mut(|e| {
-            Ok(e.adopt_peer_kdf(
+            let adopted = e.adopt_peer_kdf(
                 &peer,
                 &composite,
                 &owner_id,
@@ -2511,7 +2513,9 @@ impl Engine {
                 crate::kdf::ceiling(),
                 &vault,
                 temp_dir.as_deref(),
-            )?)
+            )?;
+            // Before anything else can change the mirror or save it.
+            Ok((adopted, e.persistence_state()?))
         })
     }
 }
