@@ -219,6 +219,9 @@ pub fn apply_pending(conn: &mut Connection) -> Result<(), MigrationError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
     use super::*;
 
     fn fresh_conn() -> Connection {
@@ -248,44 +251,69 @@ mod tests {
         conn
     }
 
-    /// The in-transaction re-read (the migration applier's concurrency
-    /// guard): when another process applies the pending migrations in the gap
-    /// between the applier's pre-loop version read and its acquiring the write
-    /// lock, the applier must re-read the version *inside* its transaction and
-    /// skip what that process already did — never run the same migration a
-    /// second time (which errors, since the schema already has it).
-    ///
-    /// Made deterministic by the write lock: a stand-in "other process" takes
-    /// the lock on an empty (version 0) mirror and holds it, so our applier
-    /// reads version 0 and then blocks at `BEGIN IMMEDIATE`; the stand-in then
-    /// applies every migration and commits, releasing the lock; our applier
-    /// wakes, re-reads the now-current version, and skips every migration.
-    /// Without the re-read it re-runs migration v1 against a schema that
-    /// already has it and the thread returns an error — i.e. this test is red
-    /// without the guard.
-    #[test]
-    fn a_concurrent_applier_reruns_nothing_after_re_reading_the_version() {
-        use std::time::Duration;
+    /// Serialises the two concurrent-applier tests below: they share the
+    /// one-shot busy-handler signal, so they must not run at the same time.
+    static CONCURRENT_APPLIER_TEST: Mutex<()> = Mutex::new(());
+
+    /// The applier thread's busy handler sends on this the first time its
+    /// `BEGIN IMMEDIATE` meets the held lock — i.e. once it has finished its
+    /// pre-loop version read and is now waiting. The main thread blocks on the
+    /// receiving end, so there is no sleep and no race over "has it read yet".
+    static APPLIER_BLOCKED: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
+
+    fn signal_when_applier_blocks(_attempts: i32) -> bool {
+        if let Some(tx) = APPLIER_BLOCKED.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        // Keep waiting for the lock; a tiny pause so we don't hot-spin while
+        // the stand-in finishes and commits.
+        std::thread::sleep(Duration::from_millis(1));
+        true
+    }
+
+    /// A WAL mirror on disk at `version`: `schema_version` present and
+    /// migrations v1..=`version` applied, so a test can start an applier part
+    /// way through.
+    fn file_mirror_at(path: &std::path::Path, version: u32) {
+        let conn = Connection::open(path).expect("create mirror");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;\n\
+             CREATE TABLE IF NOT EXISTS schema_version (\
+                version INTEGER NOT NULL PRIMARY KEY\
+             )",
+        )
+        .expect("init mirror");
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= version) {
+            conn.execute_batch(migration.sql)
+                .expect("apply earlier migration");
+            conn.execute(
+                "INSERT INTO schema_version (version) VALUES (?1)",
+                params![migration.version],
+            )
+            .expect("record version");
+        }
+    }
+
+    /// Run `apply_pending` on a fresh applier while a stand-in "other process"
+    /// holds the write lock on a mirror at `start_version`. The applier reads
+    /// that version, then blocks at its first `BEGIN IMMEDIATE`; once it is
+    /// *provably* blocked — its busy handler has signalled, so no sleep and no
+    /// race — `while_blocked` runs on the stand-in and the stand-in commits,
+    /// releasing the lock. The applier then wakes, re-reads the version inside
+    /// its transaction, and finishes. Returns the applier's result and the
+    /// mirror's final recorded version.
+    fn with_blocked_applier(
+        start_version: u32,
+        while_blocked: impl FnOnce(&Connection),
+    ) -> (Result<(), MigrationError>, i64) {
+        let _serialised = CONCURRENT_APPLIER_TEST.lock().unwrap();
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("schema.db");
+        file_mirror_at(&path, start_version);
 
-        // An empty mirror: WAL on (so the openers below don't race the
-        // journal-mode switch) and `schema_version` already present at version
-        // 0, nothing applied.
-        {
-            let conn = Connection::open(&path).expect("create mirror");
-            conn.execute_batch(
-                "PRAGMA journal_mode = WAL;\n\
-                 CREATE TABLE IF NOT EXISTS schema_version (\
-                    version INTEGER NOT NULL PRIMARY KEY\
-                 )",
-            )
-            .expect("init empty mirror");
-        }
-
-        // The stand-in other process grabs the write lock on the still-empty
-        // mirror and holds it, so our applier reads version 0 then blocks.
+        // The stand-in grabs and holds the write lock, so our applier reads the
+        // starting version then blocks.
         let blocker = Connection::open(&path).expect("open blocker");
         blocker
             .execute_batch("PRAGMA busy_timeout = 0")
@@ -294,49 +322,108 @@ mod tests {
             .execute_batch("BEGIN IMMEDIATE")
             .expect("blocker takes the write lock");
 
-        // Our applier, configured as the engine opens it: IMMEDIATE write
-        // transactions + a busy timeout, so `BEGIN IMMEDIATE` waits for the
-        // lock rather than failing at once.
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        *APPLIER_BLOCKED.lock().unwrap() = Some(tx);
+
+        // The applier, configured as the engine opens it: IMMEDIATE write
+        // transactions, and a busy handler that signals the moment BEGIN waits.
         let mut applier = Connection::open(&path).expect("open applier");
         applier.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         applier
-            .busy_timeout(Duration::from_millis(5_000))
-            .expect("applier busy_timeout");
+            .busy_handler(Some(signal_when_applier_blocks))
+            .expect("applier busy handler");
 
-        let worker = std::thread::spawn(move || {
-            // Pre-loop read sees version 0 (the blocker's work is uncommitted);
-            // the first migration's `BEGIN IMMEDIATE` then blocks on the lock.
-            apply_pending(&mut applier).map(|()| applier)
+        let worker = std::thread::spawn(move || apply_pending(&mut applier).map(|()| applier));
+
+        // Deterministic hand-off: proceed only once the applier is blocked at
+        // BEGIN, which means it has already done its pre-loop read.
+        rx.recv()
+            .expect("applier reached its blocked BEGIN IMMEDIATE");
+        *APPLIER_BLOCKED.lock().unwrap() = None;
+
+        while_blocked(&blocker);
+        blocker.execute_batch("COMMIT").expect("blocker commits");
+
+        let result = worker.join().expect("applier thread").map(|_applier| ());
+        let version: i64 = Connection::open(&path)
+            .expect("reopen mirror")
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read final version");
+        (result, version)
+    }
+
+    /// The in-transaction re-read (the migration applier's concurrency guard):
+    /// when another process applies the pending migrations in the gap between
+    /// the applier's pre-loop version read and its acquiring the write lock,
+    /// the applier must re-read the version *inside* its transaction and skip
+    /// what that process already did — never run the same migration a second
+    /// time (which errors, since the schema already has it). Deterministic: the
+    /// applier is held at its BEGIN until it has provably read version 0, so
+    /// without the re-read it re-runs migration v1 and this test is red.
+    #[test]
+    fn a_concurrent_applier_reruns_nothing_after_re_reading_the_version() {
+        let latest = MIGRATIONS.last().unwrap().version;
+        let (result, version) = with_blocked_applier(0, |blocker| {
+            for migration in MIGRATIONS {
+                blocker
+                    .execute_batch(migration.sql)
+                    .expect("blocker applies migration");
+                blocker
+                    .execute(
+                        "INSERT INTO schema_version (version) VALUES (?1)",
+                        params![migration.version],
+                    )
+                    .expect("blocker records version");
+            }
         });
+        result.expect("re-reading the version lets the applier skip, not double-apply");
+        assert_eq!(
+            version,
+            i64::from(latest),
+            "the mirror ends at the latest version, each migration applied exactly once"
+        );
+    }
 
-        // Let the worker reach its blocked `BEGIN IMMEDIATE`, then the stand-in
-        // applies every migration and commits, releasing the lock.
-        std::thread::sleep(Duration::from_millis(200));
-        for migration in MIGRATIONS {
-            blocker
-                .execute_batch(migration.sql)
-                .expect("blocker applies migration");
+    /// The in-transaction re-read also refuses a schema newer than this binary:
+    /// if a newer build commits migrations past `binary_max` in the gap, the
+    /// applier's re-read catches it and returns [`MigrationError::SchemaTooNew`]
+    /// rather than skipping its own migration and reporting success against a
+    /// schema it can't read. The pre-loop `SchemaTooNew` check never saw it —
+    /// the stale read was still in range — so this exercises the in-transaction
+    /// check specifically.
+    #[test]
+    fn a_concurrent_applier_refuses_a_schema_newer_than_it_knows() {
+        let binary_max = MIGRATIONS.last().unwrap().version;
+        let newer = binary_max + 1;
+        let (result, version) = with_blocked_applier(0, |blocker| {
+            // A newer build's version, past what this binary knows. Only the
+            // recorded version matters to the guard, so no real schema change
+            // is needed.
             blocker
                 .execute(
                     "INSERT INTO schema_version (version) VALUES (?1)",
-                    params![migration.version],
+                    params![newer],
                 )
-                .expect("blocker records version");
+                .expect("blocker records a newer version");
+        });
+        match result {
+            Err(MigrationError::SchemaTooNew {
+                binary_max: bm,
+                file_current,
+            }) => {
+                assert_eq!(bm, binary_max);
+                assert_eq!(file_current, newer);
+            }
+            other => panic!("expected SchemaTooNew from the in-transaction re-read, got {other:?}"),
         }
-        blocker.execute_batch("COMMIT").expect("blocker commits");
-
-        let applier = worker
-            .join()
-            .expect("applier thread")
-            .expect("re-reading the version lets the applier skip, not double-apply");
-
-        let version: i64 = applier
-            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
-            .expect("read version");
         assert_eq!(
             version,
-            i64::from(MIGRATIONS.last().unwrap().version),
-            "the mirror ends at the latest version, each migration applied exactly once"
+            i64::from(newer),
+            "the refused applier wrote nothing; only the newer version stands"
         );
     }
 

@@ -99,7 +99,13 @@ pub(crate) enum ProjectedIngest {
 
 /// Whether [`ingest_peer`] merged the peer, or found the mirror had moved
 /// since the projection it was handed and did nothing.
+//
+// `Ingested` carries the whole merge outcome while `MirrorMoved` is a unit, so
+// the variants differ in size. The value lives only long enough for
+// `ingest_owned` to match it and is never stored, so boxing the common arm to
+// shrink the rare one would only add an allocation on the hot ingest path.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PeerIngest {
     /// The merge ran against a still-current projection and committed.
     Ingested(IngestPeerOutcome),
@@ -107,6 +113,20 @@ pub(crate) enum PeerIngest {
     /// lock, so the projection the merge would classify against is stale:
     /// nothing was written. The caller re-projects and retries.
     MirrorMoved,
+}
+
+/// A projection of the local mirror paired with the `mutation_seq` it was
+/// taken at. The two travel together so a caller can't pass a projection with
+/// the wrong (or no) sequence: [`ingest_peer`] re-reads the sequence under the
+/// write lock and refuses the merge if the mirror moved since `at_seq`, which
+/// only guards correctly when the sequence is the one read just before this
+/// projection.
+pub(crate) struct ProjectedLocal<'a> {
+    /// The mirror's `mutation_seq` read immediately before `vault` was
+    /// projected.
+    pub at_seq: i64,
+    /// The whole mirror projected to a vault, the merge's view of local.
+    pub vault: &'a Vault,
 }
 
 /// Replace the mirror with `vault`, rebuilt in memory from a projection of
@@ -901,11 +921,17 @@ pub(crate) fn ingest_peer(
     fingerprint_key: &[u8; 32],
     protector: &dyn FieldProtector,
     owner: Owner<'_>,
-    projected_at_seq: i64,
-    local: &Vault,
+    local: &ProjectedLocal<'_>,
     peer: &Vault,
     now: DateTime<Utc>,
 ) -> Result<PeerIngest, EngineError> {
+    // Unpack the projection and the sequence it was taken at: the guard below
+    // re-reads the sequence under the write lock and refuses if the mirror
+    // moved since (see [`ProjectedLocal`]).
+    let &ProjectedLocal {
+        at_seq: projected_at_seq,
+        vault: local,
+    } = local;
     refuse_repeated_group_ids(&peer.root)?;
     // One session-key fetch per call — same discipline as `ingest`.
     let session_key = protector
@@ -3449,7 +3475,8 @@ mod ingest_peer_tests {
     //! history-identity soak is the Phase-4 gate.
 
     use super::{
-        IngestPeerOutcome, PeerIngest, ProjectedIngest, ingest_peer, ingest_projected_vault,
+        IngestPeerOutcome, PeerIngest, ProjectedIngest, ProjectedLocal, ingest_peer,
+        ingest_projected_vault,
     };
     use crate::conflict_rows;
     use crate::migrations;
@@ -3667,8 +3694,10 @@ mod ingest_peer_tests {
             &FP_KEY,
             &TestProtector,
             Owner::Peer(PeerOwner::new("p").expect("a peer's id")),
-            at,
-            &local,
+            &ProjectedLocal {
+                at_seq: at,
+                vault: &local,
+            },
             &peer,
             ingest_now(),
         )
@@ -3696,8 +3725,10 @@ mod ingest_peer_tests {
             &FP_KEY,
             &TestProtector,
             Owner::Peer(PeerOwner::new("p").expect("a peer's id")),
-            now,
-            &local,
+            &ProjectedLocal {
+                at_seq: now,
+                vault: &local,
+            },
             &peer,
             ingest_now(),
         )
@@ -3865,8 +3896,10 @@ mod ingest_peer_tests {
             &FP_KEY,
             &TestProtector,
             Owner::Peer(PeerOwner::new(owner).expect("a peer's id")),
-            at,
-            local,
+            &ProjectedLocal {
+                at_seq: at,
+                vault: local,
+            },
             peer,
             ingest_now(),
         )

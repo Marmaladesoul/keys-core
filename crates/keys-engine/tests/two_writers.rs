@@ -92,7 +92,11 @@ const BUSY_WAIT_ENTERED_FLOOR_MS: u128 = 2_000;
 const NO_HANG_CEILING_MS: u128 = EXPECTED_BUSY_TIMEOUT_MS * 3;
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 fn is_busy(err: &EngineError) -> bool {
@@ -137,8 +141,8 @@ fn keyed_blocker(path: &std::path::Path) -> Connection {
 /// `BEGIN` takes the write lock up front, where the busy handler runs — and
 /// succeeds once the lock frees, instead of failing at once. And a second
 /// writer that commits its own change while we wait doesn't cost us ours:
-/// both survive. This is the race that used to surface as SQLITE_BUSY /
-/// BUSY_SNAPSHOT under the old read-then-upgrade (DEFERRED) path.
+/// both survive. This is the race that used to surface as `SQLITE_BUSY` /
+/// `SQLITE_BUSY_SNAPSHOT` under the old read-then-upgrade (DEFERRED) path.
 #[test]
 fn a_contended_write_waits_then_succeeds_without_losing_either_change() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -290,13 +294,13 @@ fn entry_revision_answers_at_once_while_a_writer_holds_the_lock() {
 
 /// Several processes opening the SAME existing mirror at once all succeed —
 /// the real two-process shape: the main app creates the mirror, then it and
-/// the AutoFill extension open it concurrently. The mirror is created first so
+/// the `AutoFill` extension open it concurrently. The mirror is created first so
 /// WAL and the schema are already in place; the IMMEDIATE default plus the
 /// busy timeout keep any open-time read or write from failing on contention.
 ///
 /// Concurrent CREATION of a brand-new mirror is deliberately not tested here:
 /// that races in SQLite's WAL-mode switch on a fresh file (an opener can get
-/// SQLITE_BUSY from `PRAGMA journal_mode = WAL`), which is a separate,
+/// `SQLITE_BUSY` from `PRAGMA journal_mode = WAL`), which is a separate,
 /// lower-level concern — the mirror is created once in practice, not by two
 /// processes at the same instant. The migration applier's guard against
 /// double-applying a migration (re-reading the schema version inside the
@@ -304,6 +308,8 @@ fn entry_revision_answers_at_once_while_a_writer_holds_the_lock() {
 /// test of it would require that same fresh-creation race.
 #[test]
 fn concurrent_opens_of_an_existing_mirror_all_succeed() {
+    const OPENERS: usize = 4;
+
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("keys.db");
 
@@ -312,7 +318,6 @@ fn concurrent_opens_of_an_existing_mirror_all_succeed() {
     // live, existing mirror.
     let (_keep, _uuid) = seed_kdbx_and_engine(&path);
 
-    const OPENERS: usize = 4;
     let handles: Vec<_> = (0..OPENERS)
         .map(|_| {
             let p = path.clone();
