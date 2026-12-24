@@ -61,6 +61,33 @@ use crate::util::codec::{b64_decode, hex_to_bytes};
 use crate::util::row::{builtin_icon_index, parse_optional_uuid_col, parse_uuid_col};
 use crate::util::sql::clamp_ms_to_kdbx_range;
 
+// Test seam: a one-shot action a unit test can arm to run from a second
+// connection after `project` has taken its snapshot (its first read) and
+// before it reads the entry rows — the exact window in which a torn
+// projection would form. It lets a test commit a concurrent change at that
+// point and assert the projection still reads one snapshot. Compiled out of
+// non-test builds entirely, so `project` carries no runtime cost for it.
+#[cfg(test)]
+thread_local! {
+    static AFTER_SNAPSHOT_INTERPOSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Arms the projection's after-snapshot interpose. The action runs once, on
+/// the next `project` call on this thread, then disarms itself.
+#[cfg(test)]
+pub(crate) fn arm_after_snapshot_interpose(action: impl FnOnce() + 'static) {
+    AFTER_SNAPSHOT_INTERPOSE.with(|cell| *cell.borrow_mut() = Some(Box::new(action)));
+}
+
+#[cfg(test)]
+fn run_after_snapshot_interpose() {
+    let armed = AFTER_SNAPSHOT_INTERPOSE.with(|cell| cell.borrow_mut().take());
+    if let Some(action) = armed {
+        action();
+    }
+}
+
 /// Top-level projection entry point. Runs every read inside a single
 /// deferred transaction so the snapshot is consistent (deferred, so the
 /// read never takes the write lock; see the transaction note below).
@@ -97,6 +124,12 @@ pub(crate) fn project(
     let (mut root, recycle_bin_uuid) = build_group_tree(group_rows)?;
     let group_facets = facets::load_all_group_facets(conn)?;
     apply_group_facets(&mut root, &group_facets)?;
+
+    // Test seam: the snapshot is now taken (the group read above pinned it);
+    // fire any armed interpose before the entry read, in exactly the window a
+    // torn projection would form. A no-op outside test builds.
+    #[cfg(test)]
+    run_after_snapshot_interpose();
 
     // 2. Entries: load every entry row with its derived columns.
     let entry_rows = load_entry_rows(conn)?;
