@@ -696,6 +696,167 @@ async fn a_removal_waits_out_a_read_of_records_replaced_since_they_were_listed()
     ));
 }
 
+/// A removal re-keys nothing from a read that newer records have overtaken,
+/// though that read missed nothing: a re-keyed the vault since, and a
+/// removal by b from where the vault was before would shut a out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_waits_out_a_read_that_newer_records_have_overtaken() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = third_device(&net, &p).await;
+    let b = &p.b.service;
+    until("b to read all three", || {
+        b.account_status()
+            .read
+            .is_some_and(|read| read.view.devices.len() == 3)
+    })
+    .await;
+    // b has read a's older records, and still finds them after the re-key.
+    *lock(&p.b.faults().listed_before_replaced) = net.written_by(p.fleet, p.da.author);
+    assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
+    tokio::time::sleep(SETTLE).await;
+    lock(&p.b.faults().listed_before_replaced).clear();
+
+    let removed = once_read(|| {
+        b.remove_device(RemoveDevice {
+            removed: dc.fleet_id(),
+            account: p.account.keys(),
+            rekeyed: vec![RekeyedVaultInput {
+                vault_id: fleet_vault,
+                keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+                members: vec![p.da.fleet_id(), p.db.fleet_id()],
+            }],
+            written_off: Vec::new(),
+        })
+    })
+    .await;
+    assert!(
+        matches!(
+            removed,
+            Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fleet_vault
+        ),
+        "{removed:?}"
+    );
+}
+
+/// A removal cut short before any other device could see it, and asked again
+/// once the vault has been re-keyed without it, doesn't finish as planned:
+/// that would re-key the vault from where it no longer is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_nobody_saw_isnt_finished_once_the_vault_has_moved() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = third_device(&net, &p).await;
+    let b = &p.b.service;
+    let remove_c = || {
+        b.remove_device(RemoveDevice {
+            removed: dc.fleet_id(),
+            account: p.account.keys(),
+            rekeyed: vec![RekeyedVaultInput {
+                vault_id: fleet_vault,
+                keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+                members: vec![p.da.fleet_id(), p.db.fleet_id()],
+            }],
+            written_off: Vec::new(),
+        })
+    };
+    let made = net.docs_made();
+    lock(&p.b.faults().fail_set_entry_in).insert(p.fleet);
+    let cut_short = once_read(remove_c).await;
+    assert!(
+        matches!(
+            cut_short,
+            Err(RemoveDeviceError::Verb(VerbError::Transport(_)))
+        ),
+        "{cut_short:?}"
+    );
+    let new_docs = docs_since(&net, made);
+    assert_eq!(new_docs.len(), 2, "the account's and the vault's");
+    lock(&p.b.faults().fail_set_entry_in).clear();
+
+    assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
+    until("b to read that the vault moved", || {
+        b.account_status().read.is_some_and(|read| {
+            read.view
+                .vaults
+                .iter()
+                .any(|entry| entry.vault_id == fleet_vault && entry.doc_id != old_doc.0)
+        })
+    })
+    .await;
+    let asked_again = once_read(remove_c).await;
+    assert!(
+        matches!(
+            asked_again,
+            Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fleet_vault
+        ),
+        "{asked_again:?}"
+    );
+    // A record that failed to land may land yet, naming them.
+    for doc in new_docs {
+        assert!(net.in_store(p.b.node().expect("a node"), doc), "{doc:?}");
+    }
+}
+
+/// The documents made on `net` since `made` were.
+fn docs_since(net: &FakeNet, made: u64) -> Vec<DocId> {
+    (made + 1..=net.docs_made()).map(made_doc).collect()
+}
+
+/// A vault re-keyed elsewhere while a removal is under way, after it was
+/// first checked, still stops it: nothing the others follow is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_overtaken_while_it_runs_doesnt_finish() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let (dc, _c) = third_device(&net, &p).await;
+    let b = &p.b.service;
+    let remove_c = || {
+        b.remove_device(RemoveDevice {
+            removed: dc.fleet_id(),
+            account: p.account.keys(),
+            rekeyed: vec![RekeyedVaultInput {
+                vault_id: fleet_vault,
+                keyfile_key: Zeroizing::new(NEW_KEYFILE_KEY),
+                members: vec![p.da.fleet_id(), p.db.fleet_id()],
+            }],
+            written_off: Vec::new(),
+        })
+    };
+    // Held once it has its new document to make, past its first check.
+    let made = net.docs_made();
+    let holding = async {
+        until("the removal to make a document", || net.docs_made() > made).await;
+        let new_docs = docs_since(&net, made);
+        assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
+        p.b.faults()
+            .hang_share_ticket
+            .store(false, Ordering::SeqCst);
+        new_docs
+    };
+    p.b.faults().hang_share_ticket.store(true, Ordering::SeqCst);
+    let (removed, new_docs) = tokio::join!(once_read(remove_c), holding);
+    assert!(
+        matches!(
+            removed,
+            Err(RemoveDeviceError::Refused(RemovalRefused::NotHeldByRemover(id))) if id == fleet_vault
+        ),
+        "{removed:?}"
+    );
+    for doc in new_docs {
+        until("the document it made to go", || {
+            !net.in_store(p.b.node().expect("a node"), doc)
+        })
+        .await;
+    }
+}
+
 /// A removal refuses to re-key a vault the remover's list doesn't name by
 /// its id in the account: without the id, the remover would neither stop
 /// publishing to the old document nor be able to take its own re-key up.

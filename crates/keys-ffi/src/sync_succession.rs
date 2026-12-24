@@ -17,7 +17,8 @@
 //! members, as for a device that follows), carries this device's word
 //! over, and writes the old document's successor and tombstone. On an
 //! error, ask again with the same vaults: once the new document is written,
-//! asking again finishes the same removal rather than starting another.
+//! asking again finishes the same removal rather than starting another,
+//! unless newer records have overtaken it.
 //! Nothing about the vaults changes on this device until the move is named:
 //! then each re-keyed vault reports [`crate::SyncPublishStatus::MovedOn`],
 //! and every member, this device included, takes the re-key up
@@ -318,18 +319,20 @@ impl SyncService {
     /// ([`SyncService::set_account`]), as for any move. On an error nothing
     /// has changed for the client: within this run, asking again to remove
     /// the same device with the same vaults finishes the same removal once
-    /// its new document was written (see
+    /// its new document was written, or plans it afresh if newer records
+    /// have overtaken it (see
     /// [`keys_sync::SyncService::remove_device`] for a restart).
     ///
     /// # Errors
-    /// [`SyncVerbError::RemovalRefused`] with the reason (nothing written
-    /// to the old document); [`SyncVerbError::InvalidId`],
+    /// [`SyncVerbError::RemovalRefused`] with the reason (this call wrote
+    /// nothing to the old document); [`SyncVerbError::InvalidId`],
     /// [`SyncVerbError::KeyfileUnreadable`];
     /// [`SyncVerbError::MoveInFlight`] while a removal runs or a move
     /// waits to be named; [`SyncVerbError::FleetUnread`] before the fleet
     /// has been read in full (a move removing exactly one device may miss
-    /// that device's entries), or since this device's latest fleet write
-    /// (ask again); [`SyncVerbError::NoAccount`],
+    /// that device's entries), since this device's latest fleet write, or
+    /// since newer records reached this device from any but the one being
+    /// removed (ask again); [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::Superseded`],
     /// [`SyncVerbError::NodeUnavailable`], [`SyncVerbError::Unsealable`];
     /// [`SyncVerbError::KeyUnavailable`] (ask again) or

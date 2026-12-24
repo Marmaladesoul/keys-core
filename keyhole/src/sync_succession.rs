@@ -115,6 +115,15 @@ pub async fn remove_device(
     not_members.push(removed.clone());
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     wait_until_listed(service, &not_members, deadline).await?;
+    if let Some(told) = &removing.once {
+        println!("serve: ready to remove a device");
+        while !told.exists() {
+            if tokio::time::Instant::now() >= deadline {
+                bail!("never told to remove the device");
+            }
+            tokio::time::sleep(SYNC_POLL).await;
+        }
+    }
     let account = PairingAccountKeys::from_stored(read(dir, ACCOUNT_FILE)?)?;
     // Minted once, so asking again finishes the same removal.
     let keyfile = new_keyfile()?;

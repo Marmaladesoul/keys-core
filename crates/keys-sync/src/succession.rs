@@ -16,7 +16,8 @@
 //! device's sealed key and ticket, this one's included, then the successor,
 //! then the tombstone). Until the tombstone is in, nothing has changed for
 //! the client: the call failed, and asking again writes the same old
-//! document's records again.
+//! document's records again, unless newer records have overtaken the
+//! removal, when it is planned afresh into another document.
 //!
 //! # Lost or Stolen
 //!
@@ -55,6 +56,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use keys_account::DeviceEnrolment;
 use keys_account::fleet::{
@@ -70,7 +72,7 @@ use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey, RecoverySecret};
 use zeroize::Zeroizing;
 
 use crate::config::{Clock, Tunables};
-use crate::fleet::{self, AccountConfig, FetchedCache, Fetching, ReadFailure, ReadInput};
+use crate::fleet::{self, AccountConfig, FetchedCache, Fetching, Listing, ReadFailure, ReadInput};
 use crate::ids::{AuthorId, DocId};
 use crate::service::VerbError;
 use crate::transport::{Transport, TransportError};
@@ -458,13 +460,13 @@ impl Asked {
 /// Why a removal didn't finish.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoveDeviceError {
-    /// The removal can't run as asked; nothing was written to the old
+    /// The removal can't run as asked; this call wrote nothing to the old
     /// document.
     #[error(transparent)]
     Refused(#[from] RemovalRefused),
     /// The verb failed; ask again. Once the new document is written, asking
     /// again to remove the same device writes the same old document's
-    /// records again.
+    /// records again, unless newer records have overtaken the removal.
     #[error(transparent)]
     Verb(#[from] VerbError),
 }
@@ -497,6 +499,12 @@ pub(crate) struct NewDocWritten {
     /// The re-keyed vaults' new documents, which go where the new fleet
     /// document goes: only it names them.
     pub(crate) vault_docs: Vec<DocId>,
+    /// What must still stand as the old document's records are written.
+    /// None for Lost or Stolen, or once another device may be following.
+    pub(crate) planned_from: Option<PlannedFrom>,
+    /// Whether writing those records was tried, so that some may have
+    /// landed.
+    pub(crate) tried: bool,
 }
 
 impl NewDocWritten {
@@ -633,6 +641,58 @@ pub(crate) struct Removing {
     pub(crate) rekey_from: Vec<RekeyFrom>,
     /// Whether that read listed and fetched every entry.
     pub(crate) read: ReadCompleteness,
+    /// What has to stand still for it to finish, for a removal.
+    pub(crate) planned_from: Option<PlannedFrom>,
+}
+
+/// What a removal was planned from. In memory only.
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedFrom {
+    /// The old document, and what the read of it was made from.
+    pub(crate) doc: DocId,
+    pub(crate) listing: Arc<Listing>,
+    /// The writers whose newer entries don't count.
+    pub(crate) but: BTreeSet<AuthorId>,
+}
+
+impl PlannedFrom {
+    /// For a removal of `set` from `doc`, planned from `old`, which was made
+    /// from `listing`. A removal re-keys vaults from where the read says
+    /// they are, so one that newer records have overtaken would strand
+    /// whoever wrote them. Lost or Stolen doesn't wait to find out: None.
+    pub(crate) fn of(
+        set: RemovalSet,
+        old: &FleetRead,
+        doc: DocId,
+        listing: Arc<Listing>,
+    ) -> Option<Self> {
+        match set.may_miss(old) {
+            MayMiss::Only(but) => Some(Self { doc, listing, but }),
+            MayMiss::Nothing | MayMiss::AllBut(_) | MayMiss::Anything => None,
+        }
+    }
+
+    /// Refuses the removal ([`VerbError::FleetUnread`], ask again) if newer
+    /// records have overtaken the read. The removed device's own don't
+    /// count, so what it writes as itself doesn't put its removal off. What
+    /// it writes under an author the account doesn't know still does, as an
+    /// entry nobody serves would.
+    pub(crate) async fn refuse_overtaken<T: Transport>(
+        &self,
+        transport: &Arc<T>,
+        call_timeout: Duration,
+    ) -> Result<(), VerbError> {
+        let stands = self
+            .listing
+            .still_stands(transport, self.doc, &self.but, call_timeout)
+            .await
+            .map_err(VerbError::Transport)?;
+        if stands {
+            Ok(())
+        } else {
+            Err(VerbError::FleetUnread)
+        }
+    }
 }
 
 /// Where this device holds a vault a move re-keys: the document, and its
@@ -837,6 +897,7 @@ async fn fill_new_doc<T: Transport>(
         old_config,
         me,
         request,
+        planned_from,
         ..
     } = removing;
     let Planned {
@@ -879,6 +940,8 @@ async fn fill_new_doc<T: Transport>(
             last_sequence: last,
         },
         vault_docs,
+        planned_from: planned_from.clone(),
+        tried: false,
     })
 }
 
