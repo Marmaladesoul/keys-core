@@ -132,6 +132,73 @@ async fn a_file_that_never_stops_changing_is_reported_and_nothing_is_closed() {
         .expect("the file is still again, so it saves and closes");
 }
 
+/// Hands out the session key, and each time has another engine write the same
+/// mirror first, as another process would, for as many `writes` as are left.
+struct BusyMirror {
+    other: Arc<Engine>,
+    writes: AtomicU64,
+}
+
+impl VaultFieldProtector for BusyMirror {
+    fn acquire_session_key(&self) -> Result<Vec<u8>, VaultProtectorError> {
+        let left = self.writes.load(Ordering::SeqCst);
+        if left > 0 {
+            self.writes.store(left - 1, Ordering::SeqCst);
+            add_group(&self.other, &format!("Theirs {left}"));
+        }
+        Ok(vec![0x9c; 32])
+    }
+}
+
+/// A merge gives up when another process keeps writing the mirror under it.
+/// The call then goes round again, and says so only if that never ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_another_process_keeps_writing_is_merged_once_it_pauses() {
+    let dir = TempDir::new().expect("tempdir");
+    let (other, _file, path) = open_vault(&dir).await;
+    let mirror = Arc::new(BusyMirror {
+        other,
+        writes: AtomicU64::new(0),
+    });
+    let engine = Engine::open(
+        dir.path().join("keys.db").to_string_lossy().into_owned(),
+        Arc::new(FixedDbKey),
+        mirror.clone(),
+        None,
+    )
+    .expect("open the engine again");
+    let changed = edited(&path, |kdbx| {
+        let root = kdbx.vault().root.id;
+        kdbx.add_entry(root, NewEntry::new("From another app"))
+            .expect("add an entry");
+    });
+    std::fs::write(&path, changed).expect("another app's file");
+    let save_owed = || engine.save_owed(path.clone(), PASSWORD.to_owned(), None, None, None);
+
+    mirror.writes.store(u64::MAX, Ordering::SeqCst);
+    let refused = save_owed().await;
+    assert!(
+        matches!(refused, Err(SaveOwedError::KeptChanging)),
+        "got {refused:?}"
+    );
+
+    // As many as one merge tries before it gives up.
+    mirror.writes.store(3, Ordering::SeqCst);
+    let saved = save_owed().await.expect("merges once the writes stop");
+    assert_eq!(saved.outcome, SaveOwedOutcome::Merged { wrote: true });
+    assert_eq!(mirror.writes.load(Ordering::SeqCst), 0);
+    let entries = engine
+        .list_entries(
+            None,
+            keys_ffi::Page {
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .expect("list");
+    assert!(entries.iter().any(|e| e.title == "From another app"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_close_says_the_vault_is_already_closed() {
     let dir = TempDir::new().expect("tempdir");
