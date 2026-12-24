@@ -183,8 +183,9 @@ pub enum VerbError {
     NoOtherDevice,
     /// No other current device said it holds the release, or the fleet
     /// document couldn't be read whole after one did, before the deadline;
-    /// or, for [`SyncService::release_switched_off`], that read no longer
-    /// allows it. Nothing was removed. The release stands; the vault keeps
+    /// or by that read none that did counts any more (removed, or, for
+    /// [`SyncService::release_switched_off`], no longer vouching). Nothing
+    /// was removed. The release stands; the vault keeps
     /// syncing until it is asked again.
     #[error("no other device has the release yet")]
     ReleaseUnseen,
@@ -608,8 +609,13 @@ impl<B: TransportBinder> SyncService<B> {
     /// the same moment. Of two that do, each answering the other, the read of
     /// at least one shows the other's release, so if each keeps its copy
     /// where the read leaves no other device with one, a copy remains. Where
-    /// a third device answered both, that rests on its having passed the
-    /// first release on by then.
+    /// a third device answered either, or more than two let go at once, that
+    /// rests on the releases having been passed on by then.
+    ///
+    /// A copy kept that way is one the core has already removed: it syncs
+    /// nowhere, and the account reads this device as having let it go. Tell
+    /// the user, keep its keyfile with it, and add the vault back to sync it
+    /// again.
     ///
     /// Each call writes the release afresh, so a call after
     /// [`VerbError::ReleaseUnseen`] waits for a device to hold its own
@@ -657,12 +663,12 @@ impl<B: TransportBinder> SyncService<B> {
     /// the intent's writer or not, and not switched off itself, says it holds
     /// `present_head` (the content hash of this device's present copy) by
     /// the account's latest complete fleet read; only such a device is
-    /// asked to hold the release. All of that is judged again by the read
-    /// begun after one answered, so of two devices letting the vault go at
-    /// once, each holding what the other vouches for, one keeps it. After
-    /// [`VerbError::ReleaseUnseen`] (no such device answered in time, or by
-    /// that read none vouches for the copy any more or the vault is switched
-    /// on here again) the released holding stands and
+    /// asked to hold the release. All of that is judged again, of a device
+    /// that answered, by the read begun after one did. It may have let its
+    /// own copy go since that read, so the copy is kept recoverable below.
+    /// After [`VerbError::ReleaseUnseen`] (no such device answered in time,
+    /// or by that read none that did vouches for the copy any more or the
+    /// vault is switched on here again) the released holding stands and
     /// [`Self::switched_off`] leaves the vault out until this device takes
     /// its part again; don't ask again on every read meanwhile. Once it returns `Ok`, keep
     /// the vault's copy out of sync but recoverable as a file until the

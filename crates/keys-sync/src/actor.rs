@@ -972,9 +972,9 @@ struct PendingRelease {
     entry: ContentHash,
     asked: ReleaseAsked,
     phase: ReleasePhase,
-    /// The devices that said they hold it, kept until one of them counts:
-    /// one that isn't a current device by this device's roster now may be
-    /// once a read brings the roster up to date.
+    /// The devices that said they hold it: one that isn't a current device
+    /// by this device's roster now may be once a read brings the roster up
+    /// to date, and the read that finishes the release judges them again.
     holders: BTreeSet<NodeId>,
     reply: Reply<Removal>,
     /// The task that writes the release and then asks the other devices;
@@ -4080,8 +4080,7 @@ impl<B: TransportBinder> Actor<B> {
     /// The release of `vault` was heard, and the fleet read since: remove
     /// the vault, unless it has
     /// moved to another document since (switching its sync off isn't a
-    /// move), or it was let go at another device's word and that read no
-    /// longer allows it.
+    /// move) or that read no longer allows it.
     fn finish_release(&mut self, vault: &VaultId) {
         let Some(pending) = self.releases.remove(vault) else {
             return;
@@ -4094,30 +4093,36 @@ impl<B: TransportBinder> Actor<B> {
         }
         if self.vault_doc(vault) != Some(pending.doc) {
             let _ = pending.reply.send(Err(VerbError::Superseded));
-        } else if let ReleaseAsked::SwitchedOff { present_head } = pending.asked
-            && !self.still_vouched_for(&pending, &present_head)
-        {
+        } else if !self.still_heard(&pending) {
             let _ = pending.reply.send(Err(VerbError::ReleaseUnseen));
         } else {
             self.remove(vault, pending.reply);
         }
     }
 
-    /// Whether the latest read still has the vault of `pending` switched off
-    /// here by another device, and a device vouching for `present_head`: one
-    /// that did when the release was written may have let its own copy go
-    /// since.
-    fn still_vouched_for(&self, pending: &PendingRelease, present_head: &HeadHash) -> bool {
+    /// Whether a device that said it holds the release still counts by the
+    /// latest read. For a device's own, one that is still current. For one
+    /// at another device's word, the vault still switched off here by
+    /// another device, and one that still vouches for this device's copy: it
+    /// may have let its own go since.
+    fn still_heard(&self, pending: &PendingRelease) -> bool {
         let (Some((_, device)), Some(read)) = (self.enrolled(), self.complete_read()) else {
             return false;
         };
-        read.view
-            .vaults
-            .iter()
-            .find(|v| v.vault_id == pending.fleet_vault && v.doc_id == pending.doc.0)
-            .is_some_and(|epoch| {
-                vouching_for(epoch, read, &device.device_id(), present_head).is_ok()
-            })
+        let count: BTreeSet<NodeId> = match &pending.asked {
+            ReleaseAsked::Here => self.other_endpoints(&device),
+            ReleaseAsked::SwitchedOff { present_head } => read
+                .view
+                .vaults
+                .iter()
+                .find(|v| v.vault_id == pending.fleet_vault && v.doc_id == pending.doc.0)
+                .and_then(|epoch| vouching_for(epoch, read, &device.device_id(), present_head).ok())
+                .and_then(|vouching| self.endpoints_of(&vouching).ok())
+                .into_iter()
+                .flatten()
+                .collect(),
+        };
+        !pending.holders.is_disjoint(&count)
     }
 
     /// Forgets each release whose caller stopped waiting: it removes
