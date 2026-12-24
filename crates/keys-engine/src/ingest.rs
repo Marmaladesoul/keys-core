@@ -827,7 +827,7 @@ pub struct IngestPeerOutcome {
     /// locally so entries can be placed into them (Phase 5d group adoption).
     /// The local side changed → the caller must persist.
     pub groups_added: Vec<Uuid>,
-    /// Existing groups whose metadata (name / notes / icon) the peer changed
+    /// Existing groups whose metadata (name / notes / icon / expiry) the peer changed
     /// more recently than us — adopted by LWW on the group's
     /// `modified_at` (Phase 5d group metadata). The local side changed →
     /// the caller must persist.
@@ -1703,7 +1703,7 @@ fn resolution_times(
 ///   `<Meta>` reconciliation is its own deferred slice, and minting a
 ///   second bin from a peer's would corrupt the single-bin invariant.
 /// - **present locally** → metadata LWW: if the peer's group changed more
-///   recently, adopt its name / notes / icon, id → `outcome.groups_updated`.
+///   recently, adopt its name / notes / icon / expiry, id → `outcome.groups_updated`.
 ///
 /// Group *tombstone-driven deletion* is the final 5d slice — this pass never
 /// removes a group. Metadata LWW keys on `modified_at`; re-parent LWW keys on
