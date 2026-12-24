@@ -13,15 +13,14 @@ use zeroize::Zeroizing;
 
 use super::{Actor, Input, Node, OwnWrites, Reply};
 use crate::foreign::{Called, Trait};
-use crate::ids::DocId;
-use crate::ids::VaultId;
+use crate::ids::{AuthorId, DocId, VaultId};
 use crate::keyfile::KeyfileKeys;
 use crate::service::VerbError;
 use crate::state_file::FleetRecord;
 use crate::status::WaitReason;
 use crate::succession::{
-    self, Asked, Ctx, FleetMove, Followed, MayMiss, Moved, NewDocWritten, RekeyFrom, RemovalSet,
-    RemoveDeviceError, Removing,
+    self, Asked, Ctx, FleetMove, Followed, MayMiss, Moved, NewDocWritten, PlannedFrom, RekeyFrom,
+    RemovalSet, RemoveDeviceError, Removing,
 };
 use crate::transport::{NodeSecret, Transport, TransportBinder, TransportError};
 
@@ -223,7 +222,9 @@ impl<B: TransportBinder> Actor<B> {
     /// Finishes a move whose new document was `written` (asked again after
     /// it was): the old document's part, against `read`, a read past the
     /// move's gate. One naming another successor means the account moved on
-    /// without this removal, which the next read's follow lets go of.
+    /// without this removal, which the next read's follow lets go of. One
+    /// naming none leaves a removal only as good as what it was planned
+    /// from ([`PlannedFrom`]).
     fn finish_move(
         &mut self,
         token: u64,
@@ -254,8 +255,13 @@ impl<B: TransportBinder> Actor<B> {
             let _ = reply.send(Err(keys_account::fleet::RemovalRefused::MovedOn.into()));
             return self.follow_if_moved();
         }
+        // Named there, others may be following it already.
+        let mut written = *written;
+        if read.view.successor.is_some() {
+            written.planned_from = None;
+        }
         account.moving = Moving::Removing { token, doc: None };
-        self.write_old_doc(token, *written, reply);
+        self.write_old_doc(token, written, reply);
     }
 
     /// Runs a move this device was asked to make: removing a device (see
@@ -314,6 +320,8 @@ impl<B: TransportBinder> Actor<B> {
         let Some(account) = self.account.as_mut() else {
             return refuse(reply, VerbError::NoAccount);
         };
+        let (doc, listing) = (account.config.doc, Arc::clone(&account.listing));
+        let mut planned_from = PlannedFrom::of(request.removal_set(), &old, doc, listing);
         account.moving = Moving::Removing { token, doc: None };
         let read = if account.missed_nothing() {
             ReadCompleteness::Whole
@@ -328,6 +336,14 @@ impl<B: TransportBinder> Actor<B> {
         tokio::spawn(async move {
             let result = async {
                 let rekey_from = rekey_keys(&keys, sources).await?;
+                if let Some(planned_from) = &mut planned_from {
+                    let timeout = ctx.tunables.transport_call_timeout;
+                    planned_from
+                        .refuse_overtaken(&ctx.transport, timeout)
+                        .await?;
+                    // From here on this device writes there itself.
+                    planned_from.but.insert(AuthorId(me.author_id()));
+                }
                 let removing = Removing {
                     old,
                     old_config,
@@ -336,6 +352,7 @@ impl<B: TransportBinder> Actor<B> {
                     request,
                     rekey_from,
                     read,
+                    planned_from,
                 };
                 succession::write_new_doc(&ctx, removing).await
             }
@@ -374,6 +391,8 @@ impl<B: TransportBinder> Actor<B> {
             Err(error) => {
                 account.moving = Moving::Idle;
                 self.account_version += 1;
+                // Asking again needs a newer read.
+                account.dirty |= error == RemoveDeviceError::Verb(VerbError::FleetUnread);
                 // Rounds held vaults the account indexes while it moved; with
                 // no move after all, they publish what they held now.
                 self.mark_all_dirty();
@@ -395,8 +414,9 @@ impl<B: TransportBinder> Actor<B> {
 
     /// Writes a removal's records into the old document, each at this
     /// device's next sequence there (recorded first), in order: each
-    /// remaining device's key and ticket, the successor, the tombstone.
-    fn write_old_doc(&mut self, token: u64, written: NewDocWritten, reply: RemovalReply) {
+    /// remaining device's key and ticket, the successor, the tombstone. None
+    /// of them if newer records have overtaken what it was planned from.
+    fn write_old_doc(&mut self, token: u64, mut written: NewDocWritten, reply: RemovalReply) {
         if let Some(account) = self.account.as_mut().filter(|a| a.moving.is(token)) {
             account.moving = Moving::Removing {
                 token,
@@ -419,13 +439,24 @@ impl<B: TransportBinder> Actor<B> {
         }
         let me = self.me.clone();
         let node_generation = self.node_generation;
+        let timeout = self.config.tunables.transport_call_timeout;
         tokio::spawn(async move {
-            let mut result = Ok(());
-            for write in writes {
-                result = write.put(Arc::clone(&transport)).await;
-                if result.is_err() {
-                    break;
+            let mut result = match &written.planned_from {
+                Some(planned_from) => planned_from.refuse_overtaken(&transport, timeout).await,
+                None => Ok(()),
+            };
+            if result.is_ok() {
+                written.tried = true;
+                for write in writes {
+                    result = write.put(Arc::clone(&transport)).await;
+                    if result.is_err() {
+                        break;
+                    }
                 }
+            } else {
+                // Counted as under way until gone, which would leave the
+                // next read owing another.
+                drop(writes);
             }
             Self::send(
                 &me,
@@ -440,7 +471,9 @@ impl<B: TransportBinder> Actor<B> {
         });
     }
 
-    /// The old document's records are written, or some didn't land.
+    /// The old document's records are written, or some didn't land, or the
+    /// removal was overtaken: then it is let go of, for the next to be
+    /// planned from a newer read.
     pub(super) fn removal_old_doc(
         &mut self,
         token: u64,
@@ -461,6 +494,21 @@ impl<B: TransportBinder> Actor<B> {
                 account.moving = Moving::Ready(Box::new(written.moved));
                 self.account_version += 1;
                 let _ = reply.send(Ok(moved));
+            }
+            Err(VerbError::FleetUnread) => {
+                account.moving = Moving::Idle;
+                account.dirty = true;
+                self.account_version += 1;
+                self.mark_all_dirty();
+                self.let_go_of_written(
+                    &written,
+                    if written.tried {
+                        LetGo::Leave
+                    } else {
+                        LetGo::Drop
+                    },
+                );
+                let _ = reply.send(Err(VerbError::FleetUnread.into()));
             }
             Err(error) => {
                 let lost = error == VerbError::Transport(TransportError::NodeLost);

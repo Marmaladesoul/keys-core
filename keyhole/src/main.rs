@@ -1781,6 +1781,10 @@ enum Command {
         /// it.
         #[arg(long)]
         remove_device: Option<PathBuf>,
+        /// With `--remove-device`: once the fleet lists the device, wait for
+        /// this file to exist before asking.
+        #[arg(long, requires = "remove_device")]
+        remove_once: Option<PathBuf>,
         /// With `--remove-device` or `--lost-or-stolen`: re-key the vault
         /// the account indexes, by its id kept here, under a newly minted
         /// keyfile, for every remaining device but those `--leave-out`
@@ -2223,6 +2227,7 @@ async fn main() -> Result<()> {
             sheet,
             dials,
             remove_device,
+            remove_once,
             rekey,
             rekey_vault,
             leave_out,
@@ -2287,6 +2292,7 @@ async fn main() -> Result<()> {
                 },
                 remove_device: remove_device.map(|device| sync_serve::RemoveDevice {
                     device,
+                    once: remove_once,
                     rekey,
                     leave_out: leave_out.clone(),
                     write_off,
