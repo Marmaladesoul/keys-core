@@ -36,13 +36,14 @@ use keepass_core::kdbx::{HeaderRead, Kdbx, Unlocked};
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+use crate::conflict_resolution::record_put_back;
 use crate::conflict_rows;
 use crate::engine::Engine;
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, ConflictPayload};
 use crate::ingest::{
-    drop_archived_copy_of_live, keep_in_history, keep_uncompared_if_later, lacks_uncompared_of,
-    parts_put_back, restore_parts, with_history_of,
+    drop_archived_copy_of_live, keep_in_history, lacks_uncompared_of, parts_put_back,
+    restore_parts, settle_uncompared, with_history_of,
 };
 use crate::kdf_cost::{self, KdfCeiling, KdfCost, KdfPolicy};
 use crate::util::tree::{contains_entry, find_entry};
@@ -498,9 +499,7 @@ fn dissolve_decision(
         )
         .map_err(|e| EngineError::Serialise(format!("apply_merge: {e}")))?;
         keepass_merge::reconcile_timestamps(&mut merged, &theirs);
-        if Owner::is_file_id(owner) {
-            merged = land_held_from_file(local_vault, &theirs, merged, id)?;
-        }
+        let merged = land_held(local_vault, &theirs, merged, id)?;
         if find_entry(&merged.root, id).is_some_and(|m| same_entry(m, local_entry)) {
             drops.push(row);
         } else {
@@ -513,15 +512,16 @@ fn dissolve_decision(
     Ok(DissolveDecision { drops, adopt: None })
 }
 
-/// `merged`, the clean merge of `theirs`, a version held from the vault file,
-/// into `local`, but for two things the merge can't tell. A value someone put
-/// back stays put back ([`parts_put_back`]). And what the merge doesn't
-/// compare, an expiry say, isn't taken from a held version that is older
-/// ([`keep_uncompared_if_later`]). Where either leaves out something of the
-/// held version's, that version goes in the entry's history: it may be the
-/// only copy, and nobody chose over it. The versions before it always do: a
-/// merge of two that now read the same takes none of them.
-fn land_held_from_file(
+/// `merged`, the clean merge of `theirs`, a version held, into `local`, but
+/// for two things the merge can't tell. A value someone put back stays put
+/// back ([`parts_put_back`]), and is recorded as the choice it is, so that
+/// other devices take it as they take a conflict resolved here. And what the
+/// merge doesn't compare, an expiry say, comes from the version that changed
+/// it ([`settle_uncompared`]). Where either leaves out something of the held
+/// version's, that version goes in the entry's history: it may be the only
+/// copy, and nobody chose over it. The versions before it always do: a merge
+/// of two that now read the same takes none of them.
+fn land_held(
     local: &keepass_core::model::Vault,
     theirs: &keepass_core::model::Vault,
     mut merged: keepass_core::model::Vault,
@@ -544,7 +544,11 @@ fn land_held_from_file(
     // now in it.
     let modified = |e: &keepass_core::model::Entry| e.times.last_modification_time;
     landed.times.last_modification_time = modified(ours).max(modified(held));
-    keep_uncompared_if_later(&mut landed, ours, held)?;
+    settle_uncompared(
+        &mut landed,
+        (ours, &local.binaries),
+        (held, &theirs.binaries),
+    )?;
     if !put_back.is_empty() {
         restore_parts(&mut landed, ours, &put_back);
         drop_archived_copy_of_live(&mut landed, &merged.binaries)?;
@@ -555,6 +559,9 @@ fn land_held_from_file(
         with_history_of
     };
     landed = keep(&landed, &mut merged.binaries, held, &theirs.binaries)?;
+    if let Some(chosen_at) = landed.times.last_modification_time {
+        record_put_back(&mut merged, id, &put_back, chosen_at)?;
+    }
     swap_entry_in_tree(&mut merged.root, landed);
     Ok(merged)
 }

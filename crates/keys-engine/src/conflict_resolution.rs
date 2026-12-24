@@ -55,6 +55,8 @@
 //! the conflict stays held, and the caller rebuilds the resolver from
 //! `held_conflict_payload`.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use keepass_core::model::{EntryId, Vault};
 use keepass_merge::{ConflictKind, ConflictResolution, MergeOutcome, Resolution};
@@ -65,6 +67,7 @@ use crate::conflict_rows;
 use crate::engine::Engine;
 use crate::error::EngineError;
 use crate::events::{ChangeEvent, ConflictPayload};
+use crate::ingest::EntryPart;
 use crate::reconcile::MergeStats;
 
 use crate::util::PASSWORD_FIELD;
@@ -294,6 +297,37 @@ fn record_resolutions_into_meta(
             resolved_at(*entry),
             None,
         ))?;
+    }
+    Ok(())
+}
+
+/// Record the `parts` of `entry` a user put back, against a version held, as
+/// [`record_resolutions_into_meta`] does a conflict resolved: putting a value
+/// back chooses it over the other. Dated as the entry is, so a change made
+/// elsewhere since isn't covered.
+pub(crate) fn record_put_back(
+    vault: &mut Vault,
+    entry: EntryId,
+    parts: &HashSet<EntryPart>,
+    chosen_at: DateTime<Utc>,
+) -> Result<(), EngineError> {
+    for part in parts {
+        let field = |name: &str| (ConflictKind::Field, Some(name.to_owned()));
+        let (kind, key) = match part {
+            EntryPart::Title => field("Title"),
+            EntryPart::UserName => field("UserName"),
+            EntryPart::Password => field("Password"),
+            EntryPart::Url => field("URL"),
+            EntryPart::Notes => field("Notes"),
+            EntryPart::Field(name) => field(name),
+            EntryPart::Attachment(name) => (ConflictKind::Attachment, Some(name.clone())),
+            EntryPart::Icon => (ConflictKind::Icon, None),
+            // Tags merge one by one: no two versions of them clash.
+            EntryPart::Tags => continue,
+        };
+        let record = ConflictResolution::new(entry.0, kind, key, chosen_at, None);
+        keepass_merge::add_conflict_resolution(&mut vault.meta.custom_data, &record)
+            .map_err(|e| EngineError::Serialise(format!("add_conflict_resolution: {e}")))?;
     }
     Ok(())
 }

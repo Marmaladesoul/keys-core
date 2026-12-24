@@ -666,6 +666,266 @@ fn a_later_edit_keeps_the_group_expiry_it_merged() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Two devices with a file each, which both change the one entry of the same
+/// vault, `a`'s first, and then hold each other's version.
+fn devices_holding(vault: &Vault, a_sets: EntryUpdate, b_sets: EntryUpdate) -> [Device; 2] {
+    let [mut a, mut b] = [Device::opening(vault), Device::opening(vault)];
+    a.edit(vault, a_sets);
+    b.edit(vault, b_sets);
+    pull_both_ways(&mut a, &mut b);
+    assert_eq!(
+        [held(&a), held(&b)],
+        [1, 1],
+        "each holds the other's version"
+    );
+    [a, b]
+}
+
+/// Each device merges the other's saved copy, as `b` and then `a`.
+fn pull_both_ways(a: &mut Device, b: &mut Device) {
+    let (of_a, of_b) = (a.saved(), b.saved());
+    b.engine.ingest_peer("a", &of_a).expect("pull");
+    a.engine.ingest_peer("b", &of_b).expect("pull");
+}
+
+fn held(device: &Device) -> usize {
+    let held = device.engine.entries_with_parked_conflict().expect("held");
+    held.len()
+}
+
+fn username(name: &str) -> EntryUpdate {
+    EntryUpdate {
+        username: Some(name.into()),
+        ..Default::default()
+    }
+}
+
+/// A custom icon picked again is a choice as any value put back is, though a
+/// version's identity leaves the icon out: it stands on both devices, and
+/// neither asks again.
+#[test]
+fn a_custom_icon_put_back_stands_on_both_devices() {
+    let (mut vault, _) = plain_and_set();
+    vault.root.groups[0].entries[0].custom_icon_uuid = Some(ICON);
+    let pick = |icon| EntryUpdate {
+        icon: Some(IconRef::Custom(icon)),
+        ..Default::default()
+    };
+    let [mut a, mut b] = [Device::opening(&vault), Device::opening(&vault)];
+    for (device, png) in [(&mut a, b"of a"), (&mut b, b"of b")] {
+        let icon = device.engine.add_custom_icon(png).expect("add icon");
+        device.edit(&vault, pick(icon.parse().expect("an icon's id")));
+        // Two icons picked in one second make one version, icons apart.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+    }
+    pull_both_ways(&mut a, &mut b);
+    assert_eq!(
+        [held(&a), held(&b)],
+        [1, 1],
+        "each holds the other's version"
+    );
+    a.edit(&vault, pick(ICON));
+    for _ in 0..2 {
+        pull_both_ways(&mut a, &mut b);
+    }
+    for device in [&mut a, &mut b] {
+        assert_eq!(held(device), 0, "nothing is asked again");
+        assert_eq!(entry(&device.saved()).custom_icon_uuid, Some(ICON));
+    }
+}
+
+/// Longer than the seconds a few edits made at once are spread over: each is
+/// dated a second past the one before.
+const PAST_EARLIER_EDITS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A title changed and put back before `b` gave it another was no answer to
+/// `b`'s, and `b`'s is the later. Putting the username back leaves it be.
+#[test]
+fn a_value_put_back_before_a_later_choice_does_not_undo_it() {
+    let (vault, _) = plain_and_set();
+    let titled = |title: &str| EntryUpdate {
+        title: Some(title.into()),
+        ..Default::default()
+    };
+    let [mut a, mut b] = [Device::opening(&vault), Device::opening(&vault)];
+    for update in [titled("passing"), titled(""), username("from a")] {
+        a.edit(&vault, update);
+    }
+    std::thread::sleep(PAST_EARLIER_EDITS);
+    b.edit(&vault, titled("of b"));
+    b.edit(&vault, username("from b"));
+    pull_both_ways(&mut a, &mut b);
+    assert_eq!(
+        [held(&a), held(&b)],
+        [1, 1],
+        "each holds the other's version"
+    );
+    std::thread::sleep(PAST_EARLIER_EDITS);
+    a.edit(&vault, username(""));
+    for _ in 0..2 {
+        pull_both_ways(&mut a, &mut b);
+    }
+    for device in [&mut a, &mut b] {
+        assert_eq!(held(device), 0);
+        let saved = device.saved();
+        let got = entry(&saved);
+        assert_eq!((got.title.as_str(), got.username.as_str()), ("of b", ""));
+    }
+}
+
+/// With two fields clashing, one put back waits for the other. What `b` edits
+/// elsewhere in the entry meanwhile is no later choice of that field.
+#[test]
+fn a_value_put_back_outlasts_a_later_edit_of_another_field() {
+    let (vault, _) = plain_and_set();
+    let both = |value: &str| EntryUpdate {
+        password: Some(value.to_owned().into()),
+        ..username(value)
+    };
+    let [mut a, mut b] = devices_holding(&vault, both("from a"), both("from b"));
+    std::thread::sleep(PAST_EARLIER_EDITS);
+    a.edit(&vault, username(""));
+    std::thread::sleep(PAST_EARLIER_EDITS);
+    let notes = EntryUpdate {
+        notes: Some("of b".into()),
+        ..Default::default()
+    };
+    b.edit(&vault, notes);
+    pull_both_ways(&mut a, &mut b);
+    assert_eq!(held(&a), 1, "the password still clashes");
+    std::thread::sleep(PAST_EARLIER_EDITS);
+    let password = EntryUpdate {
+        password: Some(String::new().into()),
+        ..Default::default()
+    };
+    a.edit(&vault, password);
+    for _ in 0..2 {
+        pull_both_ways(&mut a, &mut b);
+    }
+    for device in [&mut a, &mut b] {
+        assert_eq!(held(device), 0);
+        let saved = device.saved();
+        let got = entry(&saved);
+        assert_eq!((got.username.as_str(), got.notes.as_str()), ("", "of b"));
+    }
+}
+
+/// The merge compares no expiry and no built-in icon. Set in the version held,
+/// and never touched here, they clash with nothing: both devices have them
+/// once the clash is over, whether `a` puts its value back or types `b`'s.
+#[test]
+fn settings_only_the_held_version_changed_reach_both_devices() {
+    let (vault, _) = plain_and_set();
+    let mut wrong = Vec::new();
+    for title in [None, Some("titled by b")] {
+        for typed in ["", "from b"] {
+            let of_b = EntryUpdate {
+                title: title.map(str::to_owned),
+                expires_at: Some(Some(EXPIRES * 1_000)),
+                icon: Some(IconRef::Builtin(42)),
+                ..username("from b")
+            };
+            let [mut a, mut b] = devices_holding(&vault, username("from a"), of_b);
+            a.edit(&vault, username(typed));
+            for _ in 0..2 {
+                pull_both_ways(&mut a, &mut b);
+            }
+            for (name, device) in [("a", &mut a), ("b", &mut b)] {
+                let saved = device.saved();
+                let got = entry(&saved);
+                let settings = (got.times.expires, got.times.expiry_time, got.icon_id);
+                if held(device) != 0
+                    || got.username != typed
+                    || got.title != title.unwrap_or_default()
+                    || settings != (true, at(EXPIRES), 42)
+                {
+                    wrong.push(format!("{title:?}, {typed:?} typed, {name}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One set here since the two versions parted stays, in the same edit that
+/// puts the username back or in one before it.
+#[test]
+fn an_expiry_set_here_is_not_replaced_by_the_held_versions() {
+    const OURS: i64 = EXPIRES + 1_000;
+    let (vault, _) = plain_and_set();
+    let ours = |name| EntryUpdate {
+        expires_at: Some(Some(OURS * 1_000)),
+        ..username(name)
+    };
+    let of_b = || EntryUpdate {
+        expires_at: Some(Some(EXPIRES * 1_000)),
+        ..username("from b")
+    };
+    for (first, then) in [
+        (username("from a"), ours("")),
+        (ours("from a"), username("")),
+    ] {
+        let [mut a, mut b] = devices_holding(&vault, first, of_b());
+        a.edit(&vault, then);
+        for _ in 0..2 {
+            pull_both_ways(&mut a, &mut b);
+        }
+        for device in [&mut a, &mut b] {
+            assert_eq!(entry(&device.saved()).times.expiry_time, at(OURS));
+        }
+        assert_eq!(held(&a) + held(&b), 0);
+    }
+}
+
+/// A merge between devices carries no expiry, so one set before the clash is
+/// on the device that set it alone. Neither side changed it since, and neither
+/// loses it, though the held version is without it or changed its icon.
+#[test]
+fn an_expiry_only_one_device_has_outlasts_a_clash() {
+    let (vault, _) = plain_and_set();
+    let expiry = || EntryUpdate {
+        expires_at: Some(Some(EXPIRES * 1_000)),
+        ..Default::default()
+    };
+    let mut wrong = Vec::new();
+    for set_on_a in [true, false] {
+        for typed in ["", "from b"] {
+            let [mut a, mut b] = [Device::opening(&vault), Device::opening(&vault)];
+            let setter = if set_on_a { &mut a } else { &mut b };
+            setter.edit(&vault, expiry());
+            pull_both_ways(&mut a, &mut b);
+            a.edit(&vault, username("from a"));
+            let of_b = EntryUpdate {
+                icon: Some(IconRef::Builtin(42)),
+                ..username("from b")
+            };
+            b.edit(&vault, of_b);
+            pull_both_ways(&mut a, &mut b);
+            assert_eq!(
+                [held(&a), held(&b)],
+                [1, 1],
+                "each holds the other's version"
+            );
+            a.edit(&vault, username(typed));
+            for _ in 0..2 {
+                pull_both_ways(&mut a, &mut b);
+            }
+            let settings = |device: &mut Device| {
+                let saved = device.saved();
+                (entry(&saved).times.expiry_time, entry(&saved).icon_id)
+            };
+            let got = [settings(&mut a), settings(&mut b)];
+            let want = (at(EXPIRES), 42);
+            // Typing `b`'s value leaves `b` nothing to take from `a`.
+            let b_gets_it = !set_on_a || typed.is_empty();
+            if got[0] != want || (b_gets_it && got[1] != want) {
+                wrong.push(format!("set on a: {set_on_a}, {typed:?}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Copies whose groups differ only in the expiry haven't converged: a file
 /// without the mirror's is written again.
 #[test]
