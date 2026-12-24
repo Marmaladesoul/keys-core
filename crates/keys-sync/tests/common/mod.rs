@@ -318,8 +318,20 @@ pub struct Faults {
     /// Entries a full listing gives as they were here, though they have been
     /// replaced since, as one under way when the newer ones land does.
     pub listed_before_replaced: Mutex<Vec<Entry>>,
+    /// Entries a read gives as they were here, with the values this device
+    /// holds, though they have been replaced since: as one that ended just before the newer
+    /// ones landed did, so what it read was whole but is overtaken.
+    pub read_before_replaced: Mutex<Vec<Entry>>,
     /// Blobs this device fetches with their last byte changed.
     pub corrupt: Mutex<BTreeSet<ContentHash>>,
+    /// Content gone from this device's own store, as evicted content is,
+    /// though it fetched or wrote it.
+    pub gone_from_store: Mutex<BTreeSet<ContentHash>>,
+    /// Content this device's own store can't read back.
+    pub unreadable_in_store: Mutex<BTreeSet<ContentHash>>,
+    /// Content this device's own store gives back cut short, as a read the
+    /// store's end of stopped part way through can.
+    pub cut_short_in_store: Mutex<BTreeSet<ContentHash>>,
 }
 
 #[derive(Default)]
@@ -960,9 +972,10 @@ impl Transport for FakeTransport {
         if entries.len() > max_entries {
             return Err(TransportError::TooManyEntries);
         }
-        let before = lock(&self.faults.listed_before_replaced);
+        let listed = lock(&self.faults.listed_before_replaced);
+        let read = lock(&self.faults.read_before_replaced);
         let as_it_was = |entry: Entry| {
-            let mut before = before.iter();
+            let mut before = listed.iter().chain(read.iter());
             let was = before.find(|e| e.author == entry.author && e.key == entry.key);
             was.cloned().unwrap_or(entry)
         };
@@ -1041,8 +1054,10 @@ impl Transport for FakeTransport {
         {
             *last ^= 1;
         } else {
-            // A store keeps only what matches its hash.
+            // A store keeps only what matches its hash, and a fetch puts
+            // back what it had lost.
             lock(&self.net.0).held.insert((self.endpoint, hash));
+            lock(&self.faults.gone_from_store).remove(&hash);
         }
         Ok(blob)
     }
@@ -1055,20 +1070,37 @@ impl Transport for FakeTransport {
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, TransportError> {
         self.up()?;
+        if lock(&self.faults.unreadable_in_store).contains(&hash) {
+            return Err(TransportError::Failed);
+        }
+        if lock(&self.faults.gone_from_store).contains(&hash) {
+            return Ok(None);
+        }
+        let read_before = lock(&self.faults.read_before_replaced)
+            .iter()
+            .any(|e| e.author == entry.author && e.key == entry.key && e.hash == hash);
         let net = lock(&self.net.0);
-        let named = net
-            .docs
-            .get(&doc)
-            .and_then(|d| d.get(&(entry.author, entry.key)))
-            .is_some_and(|e| e.hash == hash);
-        Ok(net
+        let named = read_before
+            || net
+                .docs
+                .get(&doc)
+                .and_then(|d| d.get(&(entry.author, entry.key)))
+                .is_some_and(|e| e.hash == hash);
+        let held = net
             .blobs
             .get(&hash)
             .filter(|_| named)
             .filter(|blob| {
                 net.held.contains(&(self.endpoint, hash)) && blob.len() as u64 <= max_bytes
             })
-            .cloned())
+            .cloned();
+        let cut_short = lock(&self.faults.cut_short_in_store).contains(&hash);
+        Ok(held.map(|mut blob| {
+            if cut_short {
+                blob.truncate(blob.len() / 2);
+            }
+            blob
+        }))
     }
 
     async fn set_entry(

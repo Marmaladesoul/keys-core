@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, pair,
-    ticket_for, tunables, until,
+    Account, Device, FakeNet, Pair, Peer, SETTLE, config, devices_seen, enrol, fleet_key, lock,
+    pair, ticket_for, tunables, until,
 };
 use keys_account::fleet::{FleetRecord, FriendshipLink, PersonId, PersonPin};
 use keys_account::friendship::{FriendRecord, Friendship, FriendshipPlace, seal_friend_record};
@@ -652,6 +652,30 @@ async fn a_relaunch_reads_on_from_what_it_kept() {
         .expect("account");
     reads(&bob, ALICE, 2, "Alice").await;
     assert!(!friendship(&bob, ALICE).expect("status").owed);
+}
+
+/// A read takes nothing over from the one before: what Bob read of Alice
+/// once, his store can't give back now and nobody serves, so his next read
+/// misses it rather than taking it as no entry, and keeps what it kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_gone_from_the_store_is_missed_not_taken_as_none() {
+    let net = FakeNet::default();
+    let f = befriended(&net, tunables()).await;
+    let doc = DocId(f.place.doc_id);
+    let faults = f.bob.peer.faults();
+    for device in [&f.alice.da, &f.alice.db] {
+        net.stall_fetches_by(device.author);
+        lock(&faults.gone_from_store).extend(net.hashes_by(doc, device.author));
+    }
+    assert!(!lock(&faults.gone_from_store).is_empty());
+    // Bob's own write, which his store has, makes for another read.
+    tend(&f.bob.peer, &f.bob.account, "Robert").await;
+    until("a read that missed Alice's entries", || {
+        friendship(&f.bob.peer, ALICE)
+            .is_some_and(|status| status.problems.contains(&FriendshipProblem::Incomplete))
+    })
+    .await;
+    reads(&f.bob.peer, ALICE, 2, "Alice").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

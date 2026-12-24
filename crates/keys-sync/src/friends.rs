@@ -86,7 +86,7 @@ use keys_account::friendship::{
 use keys_account::{DeviceEnrolment, Roster};
 use keys_pairing::AccountKeys;
 
-use crate::fleet::{self, FetchLimits, FetchedCache, Fetching, Missed, ReadFailure};
+use crate::fleet::{self, FetchLimits, Fetching, Missed, ReadFailure};
 use crate::ids::{AuthorId, DocId};
 use crate::state_file::MAX_KEPT_FRIENDSHIP_ENTRIES;
 use crate::transport::{
@@ -233,7 +233,6 @@ pub(crate) struct FriendReadInput {
     pub(crate) our_devices: BTreeSet<DeviceId>,
     pub(crate) our_writers: BTreeSet<AuthorId>,
     pub(crate) kept: BTreeSet<FriendEntry>,
-    pub(crate) previous: Arc<FetchedCache>,
     pub(crate) turn: Turn,
     pub(crate) call_timeout: Duration,
     pub(crate) patience: Duration,
@@ -341,7 +340,6 @@ impl Sweep {
 /// How a read went.
 pub(crate) struct FriendReadOutcome {
     pub(crate) read: FriendshipRead,
-    pub(crate) fetched: FetchedCache,
     pub(crate) incomplete: bool,
     /// A writer this device knows holds more entries than a read lists.
     pub(crate) overflowed: bool,
@@ -359,7 +357,6 @@ pub(crate) async fn read<T: Transport>(
     transport: Arc<T>,
     input: FriendReadInput,
 ) -> Result<FriendReadOutcome, ReadFailure> {
-    let deadline = tokio::time::Instant::now() + input.deadline;
     let reader = Arc::new(FriendReader {
         friend: input.friend,
         our_devices: input.our_devices,
@@ -381,6 +378,8 @@ pub(crate) async fn read<T: Transport>(
         input.call_timeout,
     )
     .await?;
+    // From here, as a fleet read's does.
+    let deadline = tokio::time::Instant::now() + input.deadline;
     let limits = FetchLimits {
         max_bytes: MAX_FRIENDSHIP_VALUE_BYTES,
         call_timeout: input.call_timeout,
@@ -395,7 +394,6 @@ pub(crate) async fn read<T: Transport>(
     let mut roll = WriterRoll::new();
     let mut listing = Duration::ZERO;
     let mut found = Vec::new();
-    let mut fetched = FetchedCache::new();
     let mut incomplete = listed.incomplete;
     for _ in 0..FETCH_PASSES {
         let keys: BTreeSet<[u8; 32]> = read.wanted.difference(&asked).copied().collect();
@@ -413,17 +411,8 @@ pub(crate) async fn read<T: Transport>(
             .unknown
             .extend(unknown.entries.iter().map(|e| e.author));
         let entries = under(&listed.entries, &keys).chain(unknown.entries);
-        let got = fleet::fetch(
-            &transport,
-            doc,
-            entries,
-            limits,
-            &input.previous,
-            &mut fetching,
-        )
-        .await?;
+        let got = fleet::fetch(&transport, doc, entries, limits, &mut fetching).await?;
         incomplete |= got.missed != Missed::Nothing;
-        fetched.extend(got.values);
         found.extend(got.entries.into_iter().map(|(entry, value)| FriendEntry {
             key: entry.key,
             value,
@@ -433,7 +422,6 @@ pub(crate) async fn read<T: Transport>(
     }
     Ok(FriendReadOutcome {
         read,
-        fetched,
         incomplete,
         overflowed: listed.overflowed.any(),
         got_to,
@@ -454,13 +442,6 @@ pub(crate) async fn hold<T: Transport>(
     patience: Duration,
     deadline: Duration,
 ) -> Result<(), ReadFailure> {
-    let limits = FetchLimits {
-        max_bytes: MAX_FRIENDSHIP_VALUE_BYTES,
-        call_timeout,
-        patience,
-        quiet: deadline,
-        deadline: tokio::time::Instant::now() + deadline,
-    };
     let listed = fleet::list_by(
         &transport,
         doc,
@@ -469,19 +450,19 @@ pub(crate) async fn hold<T: Transport>(
         call_timeout,
     )
     .await?;
+    // From here, as a read's does.
+    let limits = FetchLimits {
+        max_bytes: MAX_FRIENDSHIP_VALUE_BYTES,
+        call_timeout,
+        patience,
+        quiet: deadline,
+        deadline: tokio::time::Instant::now() + deadline,
+    };
     let others = Writers::Except(our_writers);
     let keys = &wanted.wanted;
     let unknown = look_at(&transport, doc, keys, &others, &Turn::default(), limits).await?;
     let entries = under(&listed.entries, keys).chain(unknown.entries);
-    let got = fleet::fetch(
-        &transport,
-        doc,
-        entries,
-        limits,
-        &FetchedCache::new(),
-        &mut Fetching::default(),
-    )
-    .await?;
+    let got = fleet::fetch(&transport, doc, entries, limits, &mut Fetching::default()).await?;
     if listed.incomplete || unknown.incomplete || got.missed != Missed::Nothing {
         return Err(ReadFailure::Transport(TransportError::ContentUnavailable));
     }

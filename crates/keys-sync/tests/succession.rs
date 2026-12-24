@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -1557,6 +1558,128 @@ async fn a_removal_waits_for_a_remaining_devices_write_it_never_fetched() {
     ));
 }
 
+/// How this device's own store fails to give back a value it read before.
+#[derive(Clone, Copy, Debug)]
+enum StoreLoss {
+    /// Gone, as evicted content is.
+    Gone,
+    /// There, but it can't be read.
+    Unreadable,
+    /// Read, but cut short.
+    CutShort,
+}
+
+/// A read takes nothing over from the one before: a value this device read
+/// once but its store can't give back now, and nobody serves, is missed,
+/// never taken as no entry, so a removal still waits for it.
+async fn a_value_the_store_cant_give_back_is_missed(loss: StoreLoss) {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let a = &fleet.peers[0];
+    let author = fleet.devices[1].author;
+    let read_before: BTreeSet<_> = net.hashes_by(fleet.doc, author).into_iter().collect();
+    assert!(!read_before.is_empty());
+    net.stall_fetches_by(author);
+    let faults = a.faults();
+    match loss {
+        StoreLoss::Gone => *lock(&faults.gone_from_store) = read_before,
+        StoreLoss::Unreadable => *lock(&faults.unreadable_in_store) = read_before,
+        StoreLoss::CutShort => *lock(&faults.cut_short_in_store) = read_before,
+    }
+    // Another device's write, served as usual, makes for another read.
+    fleet.peers[2]
+        .service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    read_incomplete(a).await;
+    assert!(
+        matches!(
+            fleet.remove(0, 2).await,
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+        ),
+        "{loss:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_gone_from_the_store_is_missed() {
+    a_value_the_store_cant_give_back_is_missed(StoreLoss::Gone).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_the_store_cant_read_is_missed() {
+    a_value_the_store_cant_give_back_is_missed(StoreLoss::Unreadable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_the_store_gives_back_cut_short_is_missed() {
+    a_value_the_store_cant_give_back_is_missed(StoreLoss::CutShort).await;
+}
+
+/// A value this device read once, gone from its store but served by its
+/// writer, is fetched again and the read completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_gone_from_the_store_is_fetched_again() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let a = &fleet.peers[0];
+    let author = fleet.devices[1].author;
+    let read_before: BTreeSet<_> = net.hashes_by(fleet.doc, author).into_iter().collect();
+    assert!(!read_before.is_empty());
+    let fetched_before: usize = read_before.iter().map(|h| net.fetches_of(*h).len()).sum();
+    *lock(&a.faults().gone_from_store) = read_before.clone();
+    fleet.peers[2]
+        .service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    until("every lost value to be fetched again", || {
+        lock(&a.faults().gone_from_store).is_empty()
+    })
+    .await;
+    let fetched: usize = read_before.iter().map(|h| net.fetches_of(*h).len()).sum();
+    assert!(fetched > fetched_before);
+    until("a read that missed nothing", || {
+        let status = a.service.account_status();
+        status.problems.is_empty() && platform_of(&fleet, a, 2).as_deref() == Some("linux")
+    })
+    .await;
+    fleet.remove_once_read(0, 2).await;
+}
+
+/// An entry this device read and holds, listed though it has been replaced
+/// since, is missed, not read as no entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_entry_replaced_since_it_was_listed_is_missed() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, b) = (&fleet.peers[0], &fleet.peers[1]);
+    let author = fleet.devices[1].author;
+    let before = net.written_by(fleet.doc, author);
+    b.service
+        .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+        .await
+        .expect("info");
+    until("the first write to be read", || {
+        platform_of(&fleet, a, 1).as_deref() == Some("linux")
+    })
+    .await;
+    let after = net.written_by(fleet.doc, author);
+    let held = after.into_iter().find(|entry| !before.contains(entry));
+    // Replaced, though a's reads still list it.
+    *lock(&a.faults().listed_before_replaced) = vec![held.expect("written")];
+    b.service
+        .write_fleet(FleetRecord::DeviceInfo(info("windows")))
+        .await
+        .expect("info");
+    read_incomplete(a).await;
+    assert!(matches!(
+        fleet.remove(0, 2).await,
+        Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_or_stolen_under_account_keys_already_replaced_is_refused() {
     let net = FakeNet::default();
@@ -2420,14 +2543,14 @@ async fn a_replacement_runs_from_a_read_that_newer_records_have_overtaken() {
     let net = FakeNet::default();
     let fleet = Fleet::of(&net, 3).await;
     let (a, kept) = (&fleet.peers[0], fleet.devices[1].author);
-    *lock(&a.faults().listed_before_replaced) = net.written_by(fleet.doc, kept);
+    *lock(&a.faults().read_before_replaced) = net.written_by(fleet.doc, kept);
     fleet.peers[1]
         .service
         .write_fleet(FleetRecord::DeviceInfo(info("linux")))
         .await
         .expect("info");
     tokio::time::sleep(SETTLE).await;
-    lock(&a.faults().listed_before_replaced).clear();
+    lock(&a.faults().read_before_replaced).clear();
     let moved = fleet
         .lost_or_stolen(0, &[1], &replaced(&fleet), true)
         .await

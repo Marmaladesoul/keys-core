@@ -46,8 +46,8 @@ use crate::config::SyncConfig;
 use crate::engine::{IngestOutcome, KdfCostId, PersistenceTap, VaultEngine, Vouched};
 use crate::first_copy::{self, CopyOpener, FirstCopy, FirstCopyRefused};
 use crate::fleet::{
-    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, DocAnswers, FetchedCache,
-    Fetching, Listing, Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome,
+    self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, DocAnswers, Fetching,
+    Listing, Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome,
 };
 use crate::foreign::{Called, Gate, Trait};
 use crate::friends::{FriendReadOutcome, FriendshipRefused, PersonEnded, Tended};
@@ -818,7 +818,6 @@ struct AccountSlot {
     overflowed: Overflowed,
     /// What that read was made from. Held with it, never stored.
     listing: Arc<Listing>,
-    fetched: Arc<FetchedCache>,
     /// The fetches the reads began, but while a read has them.
     fetching: Option<Fetching>,
     /// What the last read kept, while it is more than the state file holds.
@@ -875,7 +874,6 @@ impl AccountSlot {
             missed: Missed::Nothing,
             overflowed: Overflowed::default(),
             listing: Arc::default(),
-            fetched: Arc::default(),
             fetching: None,
             kept_over_cap: None,
             problems: BTreeSet::new(),
@@ -3161,7 +3159,6 @@ impl<B: TransportBinder> Actor<B> {
             config: account.config.clone(),
             kept,
             known,
-            previous: Arc::clone(&account.fetched),
             fetching: account.fetching.take().unwrap_or_else(|| {
                 let me = self.me.clone();
                 Fetching::telling(move || Self::send(&me, Input::FleetEntryArrived))
@@ -3250,7 +3247,6 @@ impl<B: TransportBinder> Actor<B> {
             account.problems.remove(&AccountProblem::Incomplete);
             account.attempt = 0;
         }
-        account.fetched = Arc::new(outcome.fetched);
         if outcome.fetching.has_arrivals() {
             account.dirty = true;
         }

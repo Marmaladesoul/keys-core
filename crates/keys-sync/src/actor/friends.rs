@@ -22,7 +22,7 @@ use super::moving::LetGo;
 use super::{AccountRecord, Actor, Input, OwnWrites, Reply, SealedFleetWrite, answer};
 use crate::budget::backoff;
 use crate::config::LISTING_REST_FACTOR;
-use crate::fleet::{FetchedCache, ReadFailure};
+use crate::fleet::ReadFailure;
 use crate::friends::{
     self, FriendDoc, FriendReadInput, FriendReadOutcome, FriendshipPhase, FriendshipProblem,
     FriendshipRefused, FriendshipStatus, PersonEnded, ReadAgain, Sweep, Tended,
@@ -89,7 +89,6 @@ struct Session {
     read_retry_at: Option<Instant>,
     read_not_before: Option<Instant>,
     read: Option<Arc<FriendshipRead>>,
-    fetched: Arc<FetchedCache>,
     /// How far reads have gone through the writers this device doesn't know.
     sweep: Sweep,
     problems: BTreeSet<FriendshipProblem>,
@@ -114,7 +113,6 @@ impl Session {
             read_retry_at: None,
             read_not_before: None,
             read: None,
-            fetched: Arc::default(),
             sweep: Sweep::default(),
             problems: BTreeSet::new(),
             last_read_ms: None,
@@ -655,7 +653,6 @@ impl<B: TransportBinder> Actor<B> {
                     our_devices,
                     our_writers,
                     kept,
-                    previous: Arc::clone(&session.fetched),
                     turn: session.sweep.turn(),
                     call_timeout,
                     patience,
@@ -759,7 +756,6 @@ impl<B: TransportBinder> Actor<B> {
         if outcome.overflowed || session.sweep.under_way() {
             session.problems.insert(FriendshipProblem::TooManyEntries);
         }
-        session.fetched = Arc::new(outcome.fetched);
         session.last_read_ms = Some(now_ms);
         if session.own_writes == OwnWrites::BeingRead {
             session.own_writes = OwnWrites::Read;

@@ -714,10 +714,10 @@ async fn a_removal_waits_out_a_read_that_newer_records_have_overtaken() {
     })
     .await;
     // b has read a's older records, and still finds them after the re-key.
-    *lock(&p.b.faults().listed_before_replaced) = net.written_by(p.fleet, p.da.author);
+    *lock(&p.b.faults().read_before_replaced) = net.written_by(p.fleet, p.da.author);
     assert_eq!(rekeys(&p, &p.a, &v, &[&p.a, &p.b]).await, Ok(()));
     tokio::time::sleep(SETTLE).await;
-    lock(&p.b.faults().listed_before_replaced).clear();
+    lock(&p.b.faults().read_before_replaced).clear();
 
     let removed = once_read(|| {
         b.remove_device(RemoveDevice {
