@@ -41,7 +41,7 @@ use iroh_docs::{
 };
 use iroh_gossip::{ALPN as GOSSIP_ALPN, net::Gossip};
 use n0_future::{Stream, task::AbortOnDropHandle};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::error::{Result, SyncError};
@@ -321,7 +321,8 @@ pub struct IrohNode {
     /// for iOS: the background hook may invoke shutdown from multiple
     /// code paths and every caller's `await` must observe the
     /// shutdown as truly finished before the OS suspends the process.
-    shutdown_cell: tokio::sync::OnceCell<()>,
+    /// Shared with the task that runs the teardown.
+    shutdown_cell: Arc<tokio::sync::OnceCell<()>>,
 }
 
 /// A doc this node has joined, with the task that re-dials its peers
@@ -1146,6 +1147,42 @@ impl From<BindFailure> for SyncError {
     }
 }
 
+/// A node nobody has taken charge of yet. Dropped before it is claimed, it
+/// shuts the node down, which dropping the node alone doesn't do.
+pub(crate) struct UnclaimedNode {
+    node: Option<Arc<IrohNode>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl UnclaimedNode {
+    fn new(node: Arc<IrohNode>) -> Self {
+        Self {
+            node: Some(node),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    pub(crate) fn claim(mut self) -> Arc<IrohNode> {
+        self.node.take().expect("only claiming takes the node")
+    }
+}
+
+impl std::ops::Deref for UnclaimedNode {
+    type Target = IrohNode;
+
+    fn deref(&self) -> &IrohNode {
+        self.node.as_ref().expect("only claiming takes the node")
+    }
+}
+
+impl Drop for UnclaimedNode {
+    fn drop(&mut self) {
+        if let Some(node) = self.node.take() {
+            self.runtime.spawn(async move { node.shutdown().await });
+        }
+    }
+}
+
 /// Where a node keeps its stores, and the relays it prefers.
 pub(crate) struct NodeDirs {
     pub(crate) blob_dir: PathBuf,
@@ -1854,22 +1891,34 @@ impl IrohNode {
         // same future, and post-completion callers see the cached
         // result and return immediately. Either way every caller's
         // `await` resolves only after the work has finished.
-        self.shutdown_cell
-            .get_or_init(|| async {
-                // Stop re-dialling before the transport goes away, so no
-                // re-dial races the teardown.
-                for joined in self.joined.lock().await.values() {
-                    joined.redial.abort();
-                }
+        //
+        // In a task, so that a caller that stops waiting doesn't stop the
+        // teardown: the router ends for good on the first try, and one cut
+        // off partway would leave the stores held with nothing to retry.
+        //
+        // Stop re-dialling before the transport goes away, so no re-dial
+        // races the teardown.
+        for joined in self.joined.lock().await.values() {
+            joined.redial.abort();
+        }
+        let cell = Arc::clone(&self.shutdown_cell);
+        let router = self.router.clone();
+        let endpoint = self.endpoint.clone();
+        let teardown = tokio::spawn(async move {
+            cell.get_or_init(|| async move {
                 // Best-effort: log but don't abort if any step fails.
                 // The caller can't usefully retry a partial shutdown,
                 // and returning lets them proceed to drop the handle.
-                if let Err(e) = self.router.shutdown().await {
+                if let Err(e) = router.shutdown().await {
                     tracing::warn!(error = ?e, "router shutdown error");
                 }
-                self.endpoint.close().await;
+                endpoint.close().await;
             })
             .await;
+        });
+        if let Err(e) = teardown.await {
+            tracing::warn!(error = ?e, "node teardown error");
+        }
         Ok(())
     }
 }
@@ -2376,6 +2425,24 @@ pub(crate) async fn bind_loopback_for_test(config: NodeConfig) -> Result<Arc<Iro
 }
 
 impl IrohNode {
+    /// Closes the node, but holds every shutdown of it until the returned
+    /// sender is used or dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_shutdown_for_test(self: &Arc<Self>) -> oneshot::Sender<()> {
+        self.router.shutdown().await.expect("router shutdown");
+        let (release, released) = oneshot::channel::<()>();
+        let node = Arc::clone(self);
+        tokio::spawn(async move {
+            node.shutdown_cell
+                .get_or_init(|| async {
+                    let _ = released.await;
+                })
+                .await;
+        });
+        tokio::task::yield_now().await;
+        release
+    }
+
     /// The endpoint pairing connections use: the node's own.
     pub(crate) fn pairing_endpoint(&self) -> &Endpoint {
         &self.endpoint
@@ -2403,35 +2470,43 @@ impl IrohNode {
             doc_dir: PathBuf::from(&config.doc_dir),
             relay_urls: config.relay_urls,
         };
-        Ok(Self::bind_secret(secret, dirs, gc_interval, network).await?)
+        Ok(Self::bind_secret(secret, dirs, gc_interval, network)
+            .await?
+            .claim())
     }
 
     /// [`IrohNode::bind`] from the secret key itself, saying whether the
     /// relay was out of reach.
+    ///
+    /// The stores take one holder at a time, and the blob store stays open
+    /// until it is told to shut down, so one left behind keeps every later
+    /// bind out until the process ends. Hence the task: dropping this future
+    /// asks it to stop, and it closes whatever it had opened.
     pub(crate) async fn bind_secret(
         secret: SecretKey,
         dirs: NodeDirs,
         gc_interval: Duration,
         network: Network,
-    ) -> std::result::Result<Arc<Self>, BindFailure> {
-        let NodeDirs {
-            blob_dir,
-            doc_dir,
-            relay_urls,
-        } = dirs;
+    ) -> std::result::Result<UnclaimedNode, BindFailure> {
+        let (mut caller, opened) = oneshot::channel();
+        tokio::spawn(async move {
+            let node = Self::open(secret, dirs, gc_interval, network, &mut caller).await;
+            // Refused or never read, the node comes back unclaimed and so
+            // shuts down.
+            let _ = caller.send(node.map(UnclaimedNode::new));
+        });
+        opened.await.unwrap_or_else(|_| {
+            Err(BindFailure::Failed(SyncError::Generic(
+                "the bind stopped before it finished".into(),
+            )))
+        })
+    }
 
-        // Caller owns directory lifecycle but we create the leaf if it
-        // doesn't exist — saves every consumer writing the same
-        // `create_dir_all` dance.
-        tokio::fs::create_dir_all(&blob_dir)
-            .await
-            .with_context(|| format!("create blob_dir {}", blob_dir.display()))
-            .map_err(SyncError::from)?;
-        tokio::fs::create_dir_all(&doc_dir)
-            .await
-            .with_context(|| format!("create doc_dir {}", doc_dir.display()))
-            .map_err(SyncError::from)?;
-
+    async fn bind_endpoint(
+        secret: SecretKey,
+        relay_urls: Vec<String>,
+        network: Network,
+    ) -> Result<Endpoint> {
         let mut builder = match network {
             Network::Public => endpoint_builder(secret),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -2455,20 +2530,71 @@ impl IrohNode {
             .await
             .context("bind endpoint")
             .map_err(SyncError::from)?;
+        Ok(endpoint)
+    }
+
+    /// Loads the blob store, unless `caller` stops waiting: iroh-blobs 0.103
+    /// never returns if another node has the store.
+    async fn load_blob_store<T>(
+        blob_dir: &std::path::Path,
+        gc: GcConfig,
+        caller: &mut oneshot::Sender<T>,
+    ) -> anyhow::Result<FsStore> {
+        let mut options = BlobStoreOptions::new(blob_dir);
+        options.gc = Some(gc);
+        tokio::select! {
+            loaded = FsStore::load_with_opts(blob_dir.join(BLOB_STORE_DB_FILE), options) => {
+                loaded.context("load fs blob store")
+            }
+            () = caller.closed() => anyhow::bail!("gave up loading the blob store"),
+        }
+    }
+
+    /// Opens a node, closing all it opened if any step fails or `caller`
+    /// stops waiting.
+    async fn open(
+        secret: SecretKey,
+        dirs: NodeDirs,
+        gc_interval: Duration,
+        network: Network,
+        caller: &mut oneshot::Sender<std::result::Result<UnclaimedNode, BindFailure>>,
+    ) -> std::result::Result<Arc<Self>, BindFailure> {
+        let NodeDirs {
+            blob_dir,
+            doc_dir,
+            relay_urls,
+        } = dirs;
+
+        // Caller owns directory lifecycle but we create the leaf if it
+        // doesn't exist — saves every consumer writing the same
+        // `create_dir_all` dance.
+        tokio::fs::create_dir_all(&blob_dir)
+            .await
+            .with_context(|| format!("create blob_dir {}", blob_dir.display()))
+            .map_err(SyncError::from)?;
+        tokio::fs::create_dir_all(&doc_dir)
+            .await
+            .with_context(|| format!("create doc_dir {}", doc_dir.display()))
+            .map_err(SyncError::from)?;
+
+        let endpoint = Self::bind_endpoint(secret, relay_urls, network).await?;
 
         // The sweep asks the docs engine which content its docs still
         // refer to before each run; the handler is that engine's end of
         // the question.
         let (protect_handler, protect_cb) = ProtectCallbackHandler::new();
-        let mut blob_options = BlobStoreOptions::new(&blob_dir);
-        blob_options.gc = Some(GcConfig {
+        let gc = GcConfig {
             interval: gc_interval,
             add_protected: Some(protect_cb),
-        });
-        let blobs_store = FsStore::load_with_opts(blob_dir.join(BLOB_STORE_DB_FILE), blob_options)
-            .await
-            .context("load fs blob store")
-            .map_err(SyncError::from)?;
+        };
+        let blobs_store = Self::load_blob_store(&blob_dir, gc, caller).await;
+        let blobs_store = match blobs_store {
+            Ok(store) => store,
+            Err(e) => {
+                endpoint.close().await;
+                return Err(SyncError::from(e).into());
+            }
+        };
 
         let gossip = Gossip::builder().spawn(endpoint.clone());
 
@@ -2476,8 +2602,17 @@ impl IrohNode {
             .protect_handler(protect_handler)
             .spawn(endpoint.clone(), (*blobs_store).clone(), gossip.clone())
             .await
-            .context("spawn docs")
-            .map_err(SyncError::from)?;
+            .context("spawn docs");
+        let docs = match docs {
+            Ok(docs) => docs,
+            Err(e) => {
+                if let Err(e) = blobs_store.shutdown().await {
+                    tracing::warn!(error = ?e, "closing the blob store of a failed bind");
+                }
+                endpoint.close().await;
+                return Err(SyncError::from(e).into());
+            }
+        };
 
         let pairing = PairingHub::new();
         let router = Router::builder(endpoint.clone())
@@ -2508,23 +2643,28 @@ impl IrohNode {
         // — and the caller has no way to recover except killing the
         // process. 30s is generous compared to a working DERP (~1-3s)
         // and short enough that a stuck network surfaces as an error.
-        if network == Network::Public
-            && tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                endpoint.home_relay_status().initialized(),
-            )
-            .await
-            .is_err()
-        {
-            // Clean up the half-bound endpoint before bailing —
-            // leaving it live would leak QUIC sockets and a
-            // background DERP-retry task.
-            endpoint.close().await;
-            return Err(BindFailure::RelayUnreachable(SyncError::Generic(
-                "DERP home-relay registration did not complete within 30s — \
-                 check network reachability and the configured relay_urls"
-                    .into(),
-            )));
+        if network == Network::Public {
+            let mut home_relay = endpoint.home_relay_status();
+            let relay = tokio::select! {
+                relay = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    home_relay.initialized(),
+                ) => relay.is_ok(),
+                () = caller.closed() => false,
+            };
+            if !relay {
+                // The router shuts the stores down with its protocols, and
+                // then the endpoint.
+                if let Err(e) = router.shutdown().await {
+                    tracing::warn!(error = ?e, "router shutdown error");
+                }
+                endpoint.close().await;
+                return Err(BindFailure::RelayUnreachable(SyncError::Generic(
+                    "DERP home-relay registration did not complete within 30s — \
+                     check network reachability and the configured relay_urls"
+                        .into(),
+                )));
+            }
         }
 
         Ok(Arc::new(Self {
@@ -2534,7 +2674,7 @@ impl IrohNode {
             docs,
             joined: Mutex::new(HashMap::new()),
             pairing,
-            shutdown_cell: tokio::sync::OnceCell::new(),
+            shutdown_cell: Arc::default(),
         }))
     }
 }

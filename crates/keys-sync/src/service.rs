@@ -1368,6 +1368,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// Writes the state file, shuts the node down and stops the core,
     /// waiting at most the configured deadline for each of the two. Verbs
     /// do nothing afterwards.
+    ///
+    /// A node still binding is shut down too, but not waited for: a service
+    /// started again at once on the same folders may find them still held.
     pub async fn shutdown(&self) {
         let (reply, done) = oneshot::channel();
         if self.inputs.send(Input::Shutdown { reply }).is_ok() {

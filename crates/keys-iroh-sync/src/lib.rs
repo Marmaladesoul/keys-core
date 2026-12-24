@@ -45,6 +45,8 @@ mod identity;
 mod node;
 mod pairing;
 mod policy;
+#[cfg(test)]
+mod rebind_tests;
 mod sync_transport;
 mod ticket;
 

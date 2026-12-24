@@ -32,7 +32,7 @@ use keys_account::friendship::FriendshipPlace;
 use keys_account::{OtherAccounts, Roster, VaultReaders};
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
 use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -95,6 +95,49 @@ type Reply<R> = oneshot::Sender<Result<R, VerbError>>;
 
 /// A bound node, and this device's keys if it has them yet.
 type Binding<T> = (Arc<T>, Option<Arc<DeviceSyncKeys>>);
+
+/// The right to hold the transport's stores, kept from before a node binds
+/// until it has shut down. `None` for a node that stopped waiting for it
+/// ([`NODE_HANDOVER_DEADLINE`](crate::config::NODE_HANDOVER_DEADLINE)).
+/// A bind that outlasts the limit on a transport's call gives it up there,
+/// while the transport may still be closing what it opened: the back-off
+/// before the next bind covers that.
+type StoresTurn = Option<OwnedMutexGuard<()>>;
+
+/// A bound node with its turn at the stores.
+pub(crate) struct RunningNode<T> {
+    transport: Arc<T>,
+    turn: StoresTurn,
+}
+
+impl<T: Transport> RunningNode<T> {
+    /// Shuts the node down, and only then lets the next one bind.
+    async fn shut_down(self) {
+        self.transport.shutdown().await;
+        drop(self.turn);
+    }
+}
+
+/// What a bind brings: the node, and this device's keys if it has them yet.
+type NewNode<T> = (RunningNode<T>, Option<Arc<DeviceSyncKeys>>);
+
+/// Shuts down every node that arrived behind the stop. One that comes later
+/// still finds the queue closed, and its bind shuts it down.
+///
+/// `recv` and not `try_recv`: it alone also waits for a send that began
+/// before the queue closed.
+async fn shut_down_late_nodes<T: Transport>(mut inputs: mpsc::UnboundedReceiver<Input<T>>) {
+    inputs.close();
+    while let Some(input) = inputs.recv().await {
+        if let Input::Bound {
+            result: Ok((running, _)),
+            ..
+        } = input
+        {
+            tokio::spawn(running.shut_down());
+        }
+    }
+}
 
 /// Everything the actor can be told.
 pub(crate) enum Input<T> {
@@ -393,7 +436,7 @@ pub(crate) enum Input<T> {
     },
     Bound {
         generation: u64,
-        result: Result<Binding<T>, WaitReason>,
+        result: Result<NewNode<T>, WaitReason>,
     },
     Paired {
         vault: VaultId,
@@ -446,9 +489,13 @@ pub(crate) fn spawn<B: TransportBinder>(
 
 enum Node<T> {
     Unbound,
-    Binding,
+    Binding {
+        /// Dropped with this state, which tells a bind still waiting for its
+        /// turn that nobody wants it any more.
+        _wanted: oneshot::Sender<()>,
+    },
     Bound {
-        transport: Arc<T>,
+        running: RunningNode<T>,
         /// This device's keys from its account enrolment; `None` until it
         /// is enrolled, when the node runs for the account alone and no
         /// vault document opens.
@@ -961,6 +1008,8 @@ struct Actor<B: TransportBinder> {
     me: mpsc::WeakUnboundedSender<Input<B::Transport>>,
     gate: Gate,
     node: Node<B::Transport>,
+    /// Held by the node that has the transport's stores open.
+    stores: Arc<tokio::sync::Mutex<()>>,
     node_generation: u64,
     node_attempt: u32,
     pending_source: Option<(u64, EventSource)>,
@@ -1033,6 +1082,7 @@ impl<B: TransportBinder> Actor<B> {
             me,
             gate: Gate::default(),
             node: Node::Unbound,
+            stores: Arc::default(),
             node_generation: 0,
             node_attempt: 0,
             pending_source: None,
@@ -1137,6 +1187,7 @@ impl<B: TransportBinder> Actor<B> {
                 source = None;
             }
             if self.stopped {
+                shut_down_late_nodes(inputs).await;
                 return;
             }
         }
@@ -1391,7 +1442,9 @@ impl<B: TransportBinder> Actor<B> {
 
     fn bound(&self) -> Option<Binding<B::Transport>> {
         match &self.node {
-            Node::Bound { transport, device } => Some((Arc::clone(transport), device.clone())),
+            Node::Bound { running, device } => {
+                Some((Arc::clone(&running.transport), device.clone()))
+            }
             _ => None,
         }
     }
@@ -1579,8 +1632,8 @@ impl<B: TransportBinder> Actor<B> {
             Input::ForgetAccount { reply } => self.forget_account(reply),
             Input::Forgotten { result, reply } => self.forgotten(result, reply),
             Input::Node { reply } => match (&self.node, self.node_unavailable()) {
-                (Node::Bound { transport, .. }, _) => {
-                    let _ = reply.send(Ok(Arc::clone(transport)));
+                (Node::Bound { running, .. }, _) => {
+                    let _ = reply.send(Ok(Arc::clone(&running.transport)));
                 }
                 (Node::Waiting { retry_at, .. }, Some(reason)) if *retry_at > Instant::now() => {
                     let _ = reply.send(Err(VerbError::NodeUnavailable(reason)));
@@ -1915,7 +1968,7 @@ impl<B: TransportBinder> Actor<B> {
     fn refresh_device_keys(&mut self, done: Vec<Reply<()>>) {
         match self.node {
             Node::Bound { .. } => {}
-            Node::Binding => {
+            Node::Binding { .. } => {
                 self.keys_waiters.extend(done);
                 return;
             }
@@ -2343,12 +2396,27 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    fn suspend(&mut self) {
-        if let Some((transport, _)) = self.bound() {
-            tokio::spawn(async move { transport.shutdown().await });
-        }
+    /// Leaves the node, bound or binding, for `next`: the bound one, for the
+    /// caller to shut down.
+    fn leave_node(&mut self, next: Node<B::Transport>) -> Option<RunningNode<B::Transport>> {
         self.node_generation += 1;
-        self.node = Node::Suspended;
+        match std::mem::replace(&mut self.node, next) {
+            Node::Bound { mut running, .. } => {
+                // Bound without a turn: it takes one now if it can, so the
+                // next node waits for this one too.
+                if running.turn.is_none() {
+                    running.turn = Arc::clone(&self.stores).try_lock_owned().ok();
+                }
+                Some(running)
+            }
+            _ => None,
+        }
+    }
+
+    fn suspend(&mut self) {
+        if let Some(running) = self.leave_node(Node::Suspended) {
+            tokio::spawn(running.shut_down());
+        }
         for waiter in self.node_waiters.drain(..) {
             let _ = waiter.send(Err(VerbError::NodeUnavailable(WaitReason::Suspended)));
         }
@@ -2366,9 +2434,7 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     fn stop(&mut self, reply: Option<oneshot::Sender<()>>) {
-        let transport = self.bound().map(|(t, _)| t);
-        self.node_generation += 1;
-        self.node = Node::ShutDown;
+        let running = self.leave_node(Node::ShutDown);
         self.stopped = true;
         self.fail_requests(VerbError::ShutDown);
         for waiter in self.node_waiters.drain(..) {
@@ -2395,8 +2461,8 @@ impl<B: TransportBinder> Actor<B> {
             // vouched for must survive a transport that's slow to stop.
             let write = tokio::task::spawn_blocking(move || persister.flush(&dir));
             let _ = tokio::time::timeout(deadline, write).await;
-            if let Some(transport) = transport {
-                let _ = tokio::time::timeout(deadline, transport.shutdown()).await;
+            if let Some(running) = running {
+                let _ = tokio::time::timeout(deadline, running.shut_down()).await;
             }
             board.set_node(NodeStatus {
                 phase: NodePhase::ShutDown,
@@ -2446,11 +2512,9 @@ impl<B: TransportBinder> Actor<B> {
     /// Shuts the node down and starts the sessions over: the next reconcile
     /// binds it again, reading its identity afresh.
     fn unbind(&mut self) {
-        if let Some((transport, _)) = self.bound() {
-            tokio::spawn(async move { transport.shutdown().await });
+        if let Some(running) = self.leave_node(Node::Unbound) {
+            tokio::spawn(running.shut_down());
         }
-        self.node_generation += 1;
-        self.node = Node::Unbound;
         answer_all(std::mem::take(&mut self.keys_waiters));
         self.drop_source = true;
         self.reset_sessions();
@@ -2460,7 +2524,7 @@ impl<B: TransportBinder> Actor<B> {
     /// said and what the state file holds.
     fn recover(&mut self) {
         self.node_problems.insert(NodeProblem::Restarted);
-        if matches!(self.node, Node::Binding) {
+        if matches!(self.node, Node::Binding { .. }) {
             self.node_generation += 1;
             self.node = Node::Unbound;
             answer_all(std::mem::take(&mut self.keys_waiters));
@@ -3243,7 +3307,8 @@ impl<B: TransportBinder> Actor<B> {
     fn start_bind(&mut self) {
         self.node_generation += 1;
         let generation = self.node_generation;
-        self.node = Node::Binding;
+        let (wanted, mut unwanted) = oneshot::channel();
+        self.node = Node::Binding { _wanted: wanted };
         let (sink, source) = EventSink::new();
         self.pending_source = Some((generation, source));
         let identity = Arc::clone(&self.host.identity);
@@ -3251,23 +3316,36 @@ impl<B: TransportBinder> Actor<B> {
         let gate = self.gate.clone();
         let tunables = self.config.tunables.clone();
         let me = self.me.clone();
+        let stores = Arc::clone(&self.stores);
         tokio::spawn(async move {
-            let result = bind(identity, binder, gate, tunables, sink).await;
+            // The node before this one may still have the stores open, and
+            // so may a bind that is no longer wanted.
+            let turn = tokio::select! {
+                biased;
+                _ = &mut unwanted => return,
+                turn = tokio::time::timeout(
+                    tunables.node_handover_deadline,
+                    stores.lock_owned(),
+                ) => turn.ok(),
+            };
+            let result = bind(identity, binder, gate, tunables, sink, unwanted)
+                .await
+                .map(|(transport, device)| (RunningNode { transport, turn }, device));
             // A node nobody is left to run is shut down here.
             if let Err(Input::Bound {
-                result: Ok((transport, _)),
+                result: Ok((running, _)),
                 ..
             }) = Self::deliver(&me, Input::Bound { generation, result })
             {
-                transport.shutdown().await;
+                running.shut_down().await;
             }
         });
     }
 
-    fn bound_done(&mut self, generation: u64, result: Result<Binding<B::Transport>, WaitReason>) {
-        if generation != self.node_generation || !matches!(self.node, Node::Binding) {
-            if let Ok((transport, _)) = result {
-                tokio::spawn(async move { transport.shutdown().await });
+    fn bound_done(&mut self, generation: u64, result: Result<NewNode<B::Transport>, WaitReason>) {
+        if generation != self.node_generation || !matches!(self.node, Node::Binding { .. }) {
+            if let Ok((running, _)) = result {
+                tokio::spawn(running.shut_down());
             }
             return;
         }
@@ -3277,16 +3355,16 @@ impl<B: TransportBinder> Actor<B> {
             .filter(|(g, _)| *g == generation)
             .map(|(_, s)| s);
         match result {
-            Ok((transport, device)) => {
-                let node = transport.node_id();
+            Ok((running, device)) => {
+                let node = running.transport.node_id();
                 for waiter in self.node_waiters.drain(..) {
-                    let _ = waiter.send(Ok(Arc::clone(&transport)));
+                    let _ = waiter.send(Ok(Arc::clone(&running.transport)));
                 }
                 // The bind may have read the keys before they were stored,
                 // or before the account a waiter named.
                 let waiters = std::mem::take(&mut self.keys_waiters);
                 let read_again = device.is_none() || !waiters.is_empty();
-                self.node = Node::Bound { transport, device };
+                self.node = Node::Bound { running, device };
                 self.node_attempt = 0;
                 if read_again {
                     self.refresh_device_keys(waiters);
@@ -4574,9 +4652,9 @@ impl<B: TransportBinder> Actor<B> {
     fn node_status(&self) -> NodeStatus {
         let phase = match &self.node {
             Node::Unbound => NodePhase::Unbound,
-            Node::Binding => NodePhase::Binding,
-            Node::Bound { transport, .. } => NodePhase::Bound {
-                node: transport.node_id(),
+            Node::Binding { .. } => NodePhase::Binding,
+            Node::Bound { running, .. } => NodePhase::Bound {
+                node: running.transport.node_id(),
             },
             Node::Waiting { reason, retry_at } => NodePhase::Waiting {
                 reason: *reason,
@@ -4610,7 +4688,7 @@ impl<B: TransportBinder> Actor<B> {
                 reason: WaitReason::NotEnrolled,
                 retry_at_ms: None,
             },
-            Node::Unbound | Node::Binding | Node::Bound { .. } => Phase::Starting,
+            Node::Unbound | Node::Binding { .. } | Node::Bound { .. } => Phase::Starting,
         };
         let record = self.state.vaults.get(vault);
         let phase = match slot.phase {
@@ -4783,6 +4861,7 @@ async fn bind<B: TransportBinder>(
     gate: Gate,
     tunables: crate::config::Tunables,
     sink: EventSink,
+    mut unwanted: oneshot::Receiver<()>,
 ) -> Result<(Arc<B::Transport>, Option<Arc<DeviceSyncKeys>>), WaitReason> {
     let timeout = tunables.foreign_call_timeout;
     let store = Arc::clone(&identity);
@@ -4815,6 +4894,11 @@ async fn bind<B: TransportBinder>(
     // Not enrolled yet: the node still runs, for the account's own work
     // (pairing, the fleet document), and vault documents wait.
     let device = read_device_keys(identity, &gate, timeout).await?;
+    // Given up on while it read those: it opens nothing, and the bind that
+    // took its place doesn't wait for it. Nobody reads the reason.
+    if unwanted.try_recv() == Err(oneshot::error::TryRecvError::Closed) {
+        return Err(WaitReason::BindFailed);
+    }
     match tokio::time::timeout(tunables.transport_call_timeout, binder.bind(secret, sink)).await {
         Ok(Ok(transport)) => Ok((transport, device)),
         Ok(Err(TransportError::Offline)) => Err(WaitReason::Offline),
