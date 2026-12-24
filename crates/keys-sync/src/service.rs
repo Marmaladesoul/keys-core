@@ -1307,8 +1307,8 @@ impl<B: TransportBinder> SyncService<B> {
     ///
     /// # Errors
     /// [`VerbError::NotRunning`] if the vault isn't syncing,
-    /// [`VerbError::FleetUnread`] until the account's own devices are known,
-    /// or [`VerbError::ShutDown`].
+    /// [`VerbError::NoAccount`], [`VerbError::FleetUnread`] until the
+    /// account's own devices are known, or [`VerbError::ShutDown`].
     pub async fn ask_about_peer_kdf_again(
         &self,
         vault: VaultId,
