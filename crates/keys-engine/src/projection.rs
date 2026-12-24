@@ -71,11 +71,24 @@ pub(crate) fn project(
         .acquire_session_key()
         .map_err(|e| EngineError::Projection(ProjectionError::SessionKey(e.to_string())))?;
 
-    // Read-only — we don't open a transaction. SQLite serialises
-    // statements per-connection so individual reads see a consistent
-    // page state, and the engine holds the only handle. If we ever
-    // grow concurrent writers we'll want a deferred read transaction
-    // here; for now any added ceremony is dead weight.
+    // Read every table under one DEFERRED read transaction, so the whole
+    // projection sees a single consistent snapshot. The mirror is shared
+    // across processes (an app and its extension open the same file), so
+    // without an enclosing transaction each SELECT ran in its own implicit
+    // snapshot: another process committing mid-projection could leave the
+    // projected vault torn — groups from before a write, entries from after.
+    // The save path writes the projected vault to the KDBX file, so a torn
+    // projection could reach disk. One transaction pins the snapshot for
+    // every read below.
+    //
+    // DEFERRED, explicitly: the connection now defaults write transactions to
+    // IMMEDIATE (so mutations take the write lock at BEGIN), and
+    // `new_unchecked` would otherwise inherit that default and make this
+    // read-only projection take the write lock, blocking writers for no
+    // reason. A DEFERRED transaction takes only a read snapshot, released when
+    // `tx` drops at return (it is never committed — there is nothing to write).
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)?;
+    let conn = &*tx;
 
     // 1. Groups: load all rows, build a tree.
     let group_rows = load_group_rows(conn)?;
