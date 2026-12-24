@@ -44,17 +44,31 @@ if grep -qE -- "$refused" "$WORK/a.out"; then
 else
     lost=b kept=a kept_doc="$a_doc" lost_doc="$b_doc"
 fi
+# This run's first publish by the one kept is of its edit, made since its last.
+await "$kept" "^activity: Published( |$)"
 as c; serve c "$C" "$VC"
 await c "^serve: took up re-key doc "
+# A device that takes up the re-key the account didn't keep is refused the
+# other from then on, so it gets nothing more: say so, not that a wait ran out.
+if ! grep -qxF "serve: took up re-key doc $kept_doc" "$WORK/c.out"; then
+    echo "FAIL: C is stranded: it took up $lost's re-key, and the account kept $kept's"
+    dump; exit 1
+fi
 await c "^serve: took part$"
-await "$kept" "$SETTLED"
-await c "$SETTLED"
+# That edit merged and on C's disk. C's status can't say so: it was settled on
+# the old document before it took up the re-key, and `await` takes any line of
+# the run.
+await c "^activity: Merged( |$)"
+await c "^serve: saved$"
 await "$lost" "publish=MovedOn"
 stop a
 stop b
 stop c
 never "$kept" "$refused"
 never "$kept" "publish=MovedOn"
+if grep -qE -- "$refused" "$WORK/c.out"; then
+    echo "FAIL: C is stranded: it was refused the re-key the account kept"; dump; exit 1
+fi
 [ "$(cat "$WORK/device-$kept/sync.doc")" = "$kept_doc" ] \
     || { echo "FAIL: $kept left the document it made"; exit 1; }
 [ "$(cat "$WORK/device-$lost/sync.doc")" = "$lost_doc" ] \
