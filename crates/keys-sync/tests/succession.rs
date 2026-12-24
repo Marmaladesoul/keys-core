@@ -2124,6 +2124,82 @@ async fn writers_that_keep_coming_dont_keep_out_a_kept_device() {
     assert_eq!(moved.epoch, 1);
 }
 
+/// The lost device enrols as many more as there are places to fetch in, and
+/// each keeps adding entries, all of them served, none of them late.
+/// A freshly launched device still reads a kept one's word, and Lost or
+/// Stolen runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writers_whose_entries_keep_arriving_dont_keep_out_a_kept_device() {
+    const BUSY: usize = 8;
+    // More than are fetched before a read's deadline.
+    const EACH: usize = 40;
+    let net = FakeNet::default();
+    // So that no fetch is late but one that should be.
+    let patient = Tunables {
+        fleet_fetch_patience: Duration::from_millis(500),
+        ..tunables()
+    };
+    let mut fleet = Fleet::of_tuned(&net, 3, &patient).await;
+    let mut busy = Vec::new();
+    for _ in 0..BUSY {
+        let extra = fleet.account.device();
+        let enrolment = FleetRecord::Enrolment(extra.enrolment.clone());
+        let written = fleet.peers[2].service.write_fleet(enrolment).await;
+        written.expect("enrolment");
+        busy.push(extra.author);
+    }
+    until("the busy writers to be read", || {
+        let read = fleet.peers[0].service.account_status().read;
+        read.is_some_and(|r| r.view.devices.len() == fleet.devices.len() + BUSY)
+    })
+    .await;
+    let doc = fleet.doc;
+    let add = |round: usize| {
+        for &author in &busy {
+            for i in 0..EACH {
+                let (key, value) = (
+                    format!("busy {round} {i}"),
+                    format!("{author:?} {i} {round}"),
+                );
+                net.write(doc, author, key.as_bytes(), value.into_bytes());
+            }
+        }
+    };
+    for &author in &busy {
+        net.slow_fetches_by(author, patient.fleet_fetch_patience / 5);
+    }
+    add(0);
+    relaunch(&mut fleet, 0).await;
+    let adding = async {
+        let mut ticks = tokio::time::interval(tunables().fleet_read_deadline);
+        let mut round = 0;
+        loop {
+            ticks.tick().await;
+            round += 1;
+            add(round);
+        }
+    };
+    let shut_out = async {
+        // The busy writers have their places before the kept device's word.
+        tokio::time::sleep(patient.fleet_fetch_patience * 2).await;
+        fleet.peers[1]
+            .service
+            .write_fleet(FleetRecord::DeviceInfo(info("linux")))
+            .await
+            .expect("info");
+        until("the kept device's word to be read", || {
+            platform_of(&fleet, &fleet.peers[0], 1).as_deref() == Some("linux")
+        })
+        .await;
+        lost_or_stolen_once_read(&fleet, 0, &[1], &replaced(&fleet)).await
+    };
+    let moved = tokio::select! {
+        moved = shut_out => moved,
+        () = adding => unreachable!("it never ends"),
+    };
+    assert_eq!(moved.epoch, 1);
+}
+
 /// The lost device, 2, keeps replacing entries faster than either other
 /// device, freshly launched, reads them: whatever they list of its has been
 /// replaced by the time they ask for it. It also goes on writing, waking
