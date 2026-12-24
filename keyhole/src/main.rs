@@ -53,12 +53,12 @@ use keys_ffi::{
     AttachmentChoiceFfi, AttachmentChoiceKindFfi, AttachmentEdits, ConflictPayloadFfi,
     ConflictSideFfi, CreatedEntry, DeleteEditChoiceEntryFfi, DeleteEditChoiceFfi, Engine,
     EngineEntryUpdate, EntryAttachmentChoiceFfi, EntryFieldChoiceFfi, EntryIconChoiceFfi,
-    EntrySave, FieldChoiceFfi, IconRef, KdfCeilingProfile, KdfSettings, NewAttachment,
-    NewCustomField, NewEntryFields, Page, ParkConflictsResultFfi, RecycleBinFilter, ResolutionFfi,
-    SearchScope, SettledPartFfi, SidecarRebuildReason, SyncWithDiskFfi, VaultIdentityVerdict,
-    create_vault as ffi_create_vault, create_vault_deterministic as ffi_create_vault_deterministic,
-    open_vault_self_healing, purge_vault_local_data, rebuild_vault_local_data,
-    verify_vault_identity,
+    EntrySave, FieldChoiceFfi, IconRef, KdfCeilingProfile, KdfSettings, LostConflicts,
+    NewAttachment, NewCustomField, NewEntryFields, Page, ParkConflictsResultFfi, RecycleBinFilter,
+    ResolutionFfi, SearchScope, SelfHealingOpen, SettledPartFfi, SidecarRebuildReason,
+    SyncWithDiskFfi, VaultIdentityVerdict, create_vault as ffi_create_vault,
+    create_vault_deterministic as ffi_create_vault_deterministic, open_vault_self_healing,
+    purge_vault_local_data, rebuild_vault_local_data, verify_vault_identity,
 };
 
 use adapters::{FixedDbKey, FixedProtector, RecordingDbKey};
@@ -3292,6 +3292,31 @@ pub(crate) struct Session {
     keyfile: Option<Vec<u8>>,
 }
 
+/// Say on stderr what a self-healing open repaired; scenarios grep these
+/// markers. The two reasons are printed distinctly because they are distinct
+/// facts: one is a mirror key that no longer opens the sidecar, the other a
+/// session key that no longer opens what the sidecar sealed.
+fn note_self_heal(outcome: &SelfHealingOpen) {
+    match outcome.rebuilt {
+        Some(SidecarRebuildReason::StaleDbKey) => {
+            eprintln!("note: self-heal: rebuilt mirror from kdbx (stale sidecar db key)");
+        }
+        Some(SidecarRebuildReason::RotatedSessionKey) => {
+            eprintln!("note: self-heal: rebuilt mirror from kdbx (rotated session key)");
+        }
+        None => {}
+    }
+    match outcome.lost_conflicts {
+        LostConflicts::NothingLost => {}
+        LostConflicts::Lost { entries } => {
+            eprintln!("note: self-heal: unresolved conflicts lost: {entries}");
+        }
+        LostConflicts::MayHaveBeenLost => {
+            eprintln!("note: self-heal: unresolved conflicts may have been lost");
+        }
+    }
+}
+
 impl Session {
     /// Open the engine over the vault's persistent mirror, then bring
     /// the mirror current the way a real client does on unlock:
@@ -3367,24 +3392,7 @@ impl Session {
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("engine open: {e:?}"))?;
-                // Diagnostics on stderr; scenarios grep these markers. The
-                // two reasons are printed distinctly because they are
-                // distinct facts: one is a mirror key that no longer opens
-                // the sidecar, the other a session key that no longer opens
-                // what the sidecar sealed.
-                match outcome.rebuilt {
-                    Some(SidecarRebuildReason::StaleDbKey) => {
-                        eprintln!(
-                            "note: self-heal: rebuilt mirror from kdbx (stale sidecar db key)"
-                        );
-                    }
-                    Some(SidecarRebuildReason::RotatedSessionKey) => {
-                        eprintln!(
-                            "note: self-heal: rebuilt mirror from kdbx (rotated session key)"
-                        );
-                    }
-                    None => {}
-                }
+                note_self_heal(&outcome);
                 outcome.engine
             }
         };
