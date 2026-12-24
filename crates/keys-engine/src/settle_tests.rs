@@ -10,7 +10,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    ConflictResolution, ConflictSide, DbKey, Engine, EntryUpdate, KeyProvider, KeyProviderError,
+    AttachmentEdits, ConflictResolution, ConflictSide, DbKey, Engine, EntrySave, EntryUpdate,
+    IconRef, KeyProvider, KeyProviderError,
 };
 use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
@@ -466,6 +467,70 @@ fn a_settle_drops_nothing_once_the_mirror_moves() {
         f.engine.conflict_owners(f.seed).expect("owners"),
         vec!["a".to_owned(), "b".to_owned()],
         "a row judged on a stale projection was dropped"
+    );
+}
+
+/// An abandoned settle sets `conflicts_unsettled` on the save that triggered
+/// it. Two owners park the same value, so a save that converges local onto
+/// that value dissolves both; but a second connection moves the mirror as the
+/// settle lands, so it abandons. The save still commits — and reports, through
+/// the only mutation that carries the flag, that the sweep did not finish.
+/// (Without the flag being wired, the save would silently claim the conflict
+/// settled.)
+#[test]
+fn an_abandoned_settle_reports_conflicts_unsettled() {
+    let mut f = fixture();
+    set_username(&mut f, "u-local");
+    f.engine
+        .ingest_peer("a", &peer(&f, "seed", "u-shared"))
+        .expect("ingest a");
+    f.engine
+        .ingest_peer("b", &peer(&f, "seed-b", "u-shared"))
+        .expect("ingest b");
+
+    // Converge onto the shared username through the atomic save path — the
+    // only mutation that returns `conflicts_unsettled` — rebuilding the seed's
+    // other fields exactly as they stand so only the username changes, as
+    // `set_username` would. A second engine moves the mirror as the dissolve
+    // lands, abandoning the settle.
+    f.hook.arm(
+        UPDATE_REQUESTS_BEFORE_LANDING,
+        edit_other(f.db_path.clone(), f.other, "meanwhile"),
+    );
+    let base = f.engine.entry_revision(f.seed).expect("revision");
+    let outcome = f
+        .engine
+        .save_entry_with_attachments(
+            f.seed,
+            EntrySave {
+                title: "seed".to_owned(),
+                username: "u-shared".to_owned(),
+                url: String::new(),
+                notes: String::new(),
+                password: SecretString::from("pw0".to_owned()),
+                icon: IconRef::Builtin(0),
+                expires_at: None,
+                custom_fields: Vec::new(),
+                tags: Vec::new(),
+                base_revision: base,
+            },
+            AttachmentEdits::default(),
+        )
+        .expect("the save commits even when its sweep can't finish");
+    assert!(f.hook.fired(), "the second engine never wrote");
+
+    assert!(
+        outcome.conflicts_unsettled,
+        "an abandoned settle must report that the sweep did not finish"
+    );
+    // The save committed, and the settle abandoned its landing, so the rows it
+    // would have dissolved stay parked for a later pass.
+    assert!(
+        !f.engine
+            .entries_with_parked_conflict()
+            .expect("parked")
+            .is_empty(),
+        "the abandoned settle left the conflict parked"
     );
 }
 

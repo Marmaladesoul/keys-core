@@ -762,9 +762,10 @@ pub struct SaveOutcome {
     /// this only reports that a still-held conflict was not settled now. A
     /// later reconcile pass settles it: the next save or update of the entry
     /// that actually changes it (a no-op returns before the sweep), the
-    /// resolver opening the conflict, or a client open path that re-ingests
-    /// (the engine's own open does not sweep). Surfaced here, not as an
-    /// error, so a committed save never reports itself as failed.
+    /// resolver opening the conflict, any sync that ingests a peer's copy or
+    /// the vault file (each sweeps every parked entry), or a client open path
+    /// that re-ingests (the engine's own open does not sweep). Surfaced here,
+    /// not as an error, so a committed save never reports itself as failed.
     pub conflicts_unsettled: bool,
 }
 
