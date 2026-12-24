@@ -6,8 +6,8 @@
      Reply   { Y_T, tag_T }                     -->
                                                 <--  Confirm { tag_D }
 
-   Protocol version 3 (version 2's exchange; it changed only the recovery
-   key a Person's key set carries): an X-Wing exchange is folded into
+   Protocol version 4 (version 2's exchange; versions 3 and 4 changed only
+   the keys a Person's key set carries): an X-Wing exchange is folded into
    CPace. `ek_T` is
    the typing side's CPace AD and `ct_D` the displaying side's, and the
    ISK is hashed with the KEM's shared secret into ISK', from which the

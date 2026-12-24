@@ -153,7 +153,7 @@ pub(crate) enum Input<T> {
         accounts: Arc<OtherAccounts>,
     },
     SetAccount {
-        account: Option<AccountConfig>,
+        account: Option<Box<AccountConfig>>,
         reply: Reply<()>,
     },
     CreateFleet {
@@ -1509,7 +1509,7 @@ impl<B: TransportBinder> Actor<B> {
                     self.mark_all_dirty();
                 }
             }
-            Input::SetAccount { account, reply } => match self.set_account(account.as_ref()) {
+            Input::SetAccount { account, reply } => match self.set_account(account.as_deref()) {
                 // Named once the device's enrolment is stored: its keys may
                 // be new, so the reply waits until they are read again. The
                 // account's status is published first, so a caller that
@@ -1872,7 +1872,7 @@ impl<B: TransportBinder> Actor<B> {
         let taken_up = match (&self.account, account) {
             (Some(slot), Some(config)) if config.recovery == slot.config.recovery => {
                 match &slot.moving {
-                    Moving::Ready(moved) if moved.moved.named_by(config, slot.config.identity) => {
+                    Moving::Ready(moved) if moved.moved.named_by(config, &slot.config.identity) => {
                         Some(((**moved).clone(), slot.config.doc))
                     }
                     _ => None,
@@ -4188,7 +4188,7 @@ impl<B: TransportBinder> Actor<B> {
                                     && d.source.answers_for(&d.device, readers)
                             })
                         })
-                        .copied()
+                        .cloned()
                         .collect();
                     Some((doc, due, &slot.first_copy))
                 }
@@ -5024,7 +5024,11 @@ mod tests {
 
     /// A new account listing `count` new devices, with their ids.
     fn listing(count: usize) -> (keys_account::AccountIdentity, Roster, Vec<DeviceId>) {
-        let key = || DeviceKeys::generate().expect("rng").public_keys().signing;
+        let key = || {
+            keys_pairing::keys::ed25519_half(
+                &DeviceKeys::generate().expect("rng").public_keys().signing,
+            )
+        };
         let (account, _) = AccountKeys::generate().expect("rng");
         let identity = account.public_keys().identity;
         let enrolments: Vec<_> = (0..count)

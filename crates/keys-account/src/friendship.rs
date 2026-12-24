@@ -101,8 +101,8 @@ pub const MAX_FRIENDSHIP_TICKET_BYTES: usize = MAX_FLEET_TICKET_BYTES;
 
 /// The version of a record's byte form, which its signature covers. The
 /// signature of a version 1 record didn't cover the place's fingerprint, and
-/// it isn't read.
-const RECORD_VERSION: u8 = 2;
+/// a version 2 record was signed with Ed25519 alone. Neither is read.
+const RECORD_VERSION: u8 = 3;
 /// Length of a record before its body: the version, the kind and the
 /// account.
 const HEADER_BYTES: usize = 2 + KEY_ID_BYTES;
@@ -128,12 +128,13 @@ const MAX_RECORD_BYTES: usize = {
 pub const MAX_FRIENDSHIP_VALUE_BYTES: usize = SEALED_OVERHEAD_BYTES + MAX_RECORD_BYTES;
 
 /// The two accounts of a friendship, as one of them sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Friendship {
-    /// This account's identity public key.
-    pub ours: [u8; SIGNING_PUBLIC_KEY_BYTES],
-    /// The other account's, as its Person's pin has it.
-    pub theirs: [u8; SIGNING_PUBLIC_KEY_BYTES],
+    ours: [u8; SIGNING_PUBLIC_KEY_BYTES],
+    theirs: [u8; SIGNING_PUBLIC_KEY_BYTES],
+    /// Each account's id, ours then theirs, worked out once: every record
+    /// names both.
+    account_ids: [KeyId; 2],
 }
 
 /// One of a friendship's two accounts.
@@ -155,6 +156,34 @@ impl Side {
 }
 
 impl Friendship {
+    /// The friendship between this account, of identity public key `ours`,
+    /// and the other, of `theirs` as its Person's pin has it.
+    #[must_use]
+    pub fn new(
+        ours: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+        theirs: &[u8; SIGNING_PUBLIC_KEY_BYTES],
+    ) -> Self {
+        let account_ids =
+            [ours, theirs].map(|key| KeyId::of_signing_key(KeyRole::AccountIdentity, key));
+        Self {
+            ours: *ours,
+            theirs: *theirs,
+            account_ids,
+        }
+    }
+
+    /// This account's identity public key.
+    #[must_use]
+    pub fn ours(&self) -> &[u8; SIGNING_PUBLIC_KEY_BYTES] {
+        &self.ours
+    }
+
+    /// The other account's identity public key.
+    #[must_use]
+    pub fn theirs(&self) -> &[u8; SIGNING_PUBLIC_KEY_BYTES] {
+        &self.theirs
+    }
+
     fn identity(&self, side: Side) -> &[u8; SIGNING_PUBLIC_KEY_BYTES] {
         match side {
             Side::Ours => &self.ours,
@@ -163,7 +192,10 @@ impl Friendship {
     }
 
     fn account_id(&self, side: Side) -> KeyId {
-        KeyId::of_signing_key(KeyRole::AccountIdentity, self.identity(side))
+        match side {
+            Side::Ours => self.account_ids[0],
+            Side::Theirs => self.account_ids[1],
+        }
     }
 
     fn side_of(&self, account: &KeyId) -> Option<Side> {

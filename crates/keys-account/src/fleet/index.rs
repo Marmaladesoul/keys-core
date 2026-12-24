@@ -310,13 +310,15 @@ fn check_current(view: &FleetView, me: &DeviceEnrolment) -> Result<(), IndexRefu
     }
 }
 
-/// Whether `me` is a current device in `view`, as enrolled.
+/// Whether `me` is a current device in `view`, as enrolled: by its request,
+/// so a twin of its enrolment (the same request signed again) counts too
+/// ([`DeviceEnrolment::has_request_of`]).
 pub(super) fn is_current(view: &FleetView, me: &DeviceEnrolment) -> bool {
     let me_id = me.device_id();
     view.devices
         .iter()
         .find(|d| d.enrolment.device_id() == me_id)
-        .is_some_and(|d| d.enrolment == *me)
+        .is_some_and(|d| d.enrolment.has_request_of(me))
 }
 
 /// The current sealers (among `devices`) of every keyfile key sealed to

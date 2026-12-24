@@ -30,18 +30,20 @@ NEW_SIGNING="$(field "device signing")"
 NEW_RELAY="$(field "device relay")"
 NEW_VAULT="$(field "device vault")"
 
-# The transport's endpoint and author ids are Ed25519 keys; other devices'
-# signing keys stand in for them.
+# The transport's endpoint and author ids are Ed25519 keys; the Ed25519
+# halves of other devices' signing keys (their last 32 bytes) stand in for
+# them.
 run account-device-keygen "$WORK/endpoint"
-ENDPOINT="$(field "device signing")"
+ENDPOINT="$(field "device signing")"; ENDPOINT="${ENDPOINT: -64}"
 run account-device-keygen "$WORK/author"
-AUTHOR="$(field "device signing")"
+AUTHOR="$(field "device signing")"; AUTHOR="${AUTHOR: -64}"
 run account-enrol "$WORK/account" --device "$WORK/new" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/enrolment"
 expect "enrolment: signed"
-# version, signing key, X-Wing relay and vault keys (1,216 bytes each),
-# endpoint, author, device signature, account signature.
-[ "$(wc -c <"$WORK/enrolment" | tr -d ' ')" = 2657 ] || { echo "FAIL: enrolment is not 2657 bytes"; exit 1; }
+# version, composite signing key (1,984 bytes), X-Wing relay and vault keys
+# (1,216 bytes each), endpoint, author, device signature, account signature
+# (composite, 3,373 bytes each).
+[ "$(wc -c <"$WORK/enrolment" | tr -d ' ')" = 11227 ] || { echo "FAIL: enrolment is not 11227 bytes"; exit 1; }
 
 # It checks out against its account and says what it certifies.
 run account-open-enrolment "$WORK/enrolment" --identity "$IDENTITY"
@@ -60,7 +62,7 @@ expect "refused: enrolment enrolment-not-signed-by-account"
 # The account's signature covers each key and the device's signature, and
 # is itself checked: a flipped byte at the start and end of each field is
 # refused.
-for offset in 1 32 33 1248 1249 2464 2465 2496 2497 2528 2529 2592 2593 2656; do
+for offset in 1 1984 1985 3200 3201 4416 4417 4448 4449 4480 4481 7853 7854 11226; do
     cp "$WORK/enrolment" "$WORK/altered"
     flip "$WORK/altered" "$offset"
     run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
@@ -70,7 +72,7 @@ done
 cp "$WORK/enrolment" "$WORK/altered"; flip "$WORK/altered" 0
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
-cp "$WORK/enrolment" "$WORK/altered"; truncate_to "$WORK/altered" 2656
+cp "$WORK/enrolment" "$WORK/altered"; truncate_to "$WORK/altered" 11226
 run account-open-enrolment "$WORK/altered" --identity "$IDENTITY"
 expect "refused: enrolment enrolment-malformed"
 { cat "$WORK/enrolment"; printf '\0'; } >"$WORK/altered"
@@ -93,9 +95,10 @@ run account-enrol "$WORK/account" --device "$WORK/merged" \
     --endpoint "$ENDPOINT" --author "$AUTHOR" --out "$WORK/merged-enrolment"
 expect "refused: enrolment enrolment-unusable-key"
 [ ! -e "$WORK/merged-enrolment" ] || { echo "FAIL: an unusable enrolment was written"; exit 1; }
-# Nor for one key in two roles (the device's own signing key, or the
-# account's identity key, as its endpoint id), or an endpoint id that isn't a key.
-for endpoint in "$NEW_SIGNING" "$IDENTITY" "$(printf '00%.0s' {1..32})"; do
+# Nor for one key in two roles (the Ed25519 half of the device's own signing
+# key, or of the account's identity key, as its endpoint id), or an endpoint
+# id that isn't a key.
+for endpoint in "${NEW_SIGNING: -64}" "${IDENTITY: -64}" "$(printf '00%.0s' {1..32})"; do
     rm -f "$WORK/unusable"
     run account-enrol "$WORK/account" --device "$WORK/new" \
         --endpoint "$endpoint" --author "$AUTHOR" --out "$WORK/unusable"

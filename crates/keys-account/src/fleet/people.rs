@@ -40,6 +40,7 @@
 //! ([`keys_pairing::invite`]). A received invite's name and account id
 //! were chosen by whoever made it: show them as a claim.
 
+use crate::signature::Signature;
 use keys_pairing::address::{MAX_DISPLAY_NAME_BYTES, MAX_RELAY_URL_BYTES};
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES, KemPublic, KeyId, KeyRole};
 use keys_pairing::invite::{INVITE_ID_BYTES, InviteRecord};
@@ -108,7 +109,7 @@ pub struct PersonPin {
     keys: AccountPublicKeys,
     verified_by: DeviceId,
     verified_at: u64,
-    signature: [u8; SIGNATURE_BYTES],
+    signature: Signature,
 }
 
 impl PersonPin {
@@ -139,7 +140,7 @@ impl PersonPin {
             keys: keys.clone(),
             verified_by: *verified_by,
             verified_at,
-            signature,
+            signature: signature.into(),
         })
     }
 
@@ -184,7 +185,7 @@ impl PersonPin {
         out.extend_from_slice(self.keys.encryption.as_bytes());
         out.extend_from_slice(self.verified_by.as_bytes());
         out.extend_from_slice(&self.verified_at.to_be_bytes());
-        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(self.signature.as_slice());
     }
 
     pub(super) fn decode(
@@ -205,7 +206,7 @@ impl PersonPin {
             },
             verified_by: reader.device_id()?,
             verified_at: reader.u64()?,
-            signature: reader.array()?,
+            signature: reader.array()?.into(),
         };
         reader.finish()?;
         if !pin_keys_are_usable(&pin.keys, identity) {
@@ -248,7 +249,7 @@ fn with_pin_fields<R>(
 /// verification that completed is a fact on both sides, and ending a
 /// verified Person is its own act ([`PersonRemoved`]), with the friendship
 /// it ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonRetired(PersonEnd);
 
 impl PersonRetired {
@@ -282,7 +283,7 @@ impl PersonRetired {
 /// The end of a verified Person, and of the account's friendship with them.
 /// It outranks every pin of theirs, whenever made, so a pin written by a
 /// device that hadn't seen the removal doesn't bring them back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonRemoved(PersonEnd);
 
 impl PersonRemoved {
@@ -315,23 +316,25 @@ impl PersonRemoved {
 
 /// What a retirement and a removal both are: a Person's id, signed by the
 /// account under that record's own label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PersonEnd {
     person_id: PersonId,
-    signature: [u8; SIGNATURE_BYTES],
+    signature: Signature,
 }
 
 impl PersonEnd {
     fn sign(statement: SignedStatement, account: &AccountKeys, person_id: &PersonId) -> Self {
         Self {
             person_id: *person_id,
-            signature: account.sign_statement(statement, &end_fields(person_id)),
+            signature: account
+                .sign_statement(statement, &end_fields(person_id))
+                .into(),
         }
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.person_id);
-        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(self.signature.as_slice());
     }
 
     fn decode(
@@ -341,7 +344,7 @@ impl PersonEnd {
     ) -> Result<Self, RecordError> {
         let end = Self {
             person_id: reader.array()?,
-            signature: reader.array()?,
+            signature: reader.array()?.into(),
         };
         reader.finish()?;
         if !statement.verify(identity, &end_fields(&end.person_id), &end.signature) {

@@ -4,7 +4,7 @@
 //! a session frame.
 //!
 //! A panic is a bug. So is acceptance: a key set is accepted only with a
-//! strict Ed25519 signature, by the identity key it names, over a
+//! composite signature, by the identity key it names, over a
 //! transcript the fuzzer doesn't control.
 
 #![no_main]

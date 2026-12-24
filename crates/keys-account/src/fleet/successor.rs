@@ -39,6 +39,7 @@
 //! signed over `version ‖ previous ‖ epoch ‖ check`; the secrets are `epoch ‖ check ‖ member ‖
 //! length ‖ sealed`, the member a device id.
 
+use crate::signature::Signature;
 use keys_pairing::fleet_key::{FLEET_KEY_BYTES, SUCCESSOR_CHECK_BYTES};
 use keys_pairing::hybrid::KEY_ID_BYTES;
 use keys_pairing::keys::{SIGNATURE_BYTES, SIGNING_PUBLIC_KEY_BYTES};
@@ -79,15 +80,27 @@ const BINDING_BYTES: usize =
 /// The account's statement that its fleet document `previous` moves on: to
 /// the document and fleet key `check` names, at `epoch`. Made by the account
 /// identity key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetSuccessor {
     previous: [u8; DOC_ID_BYTES],
     epoch: u64,
     check: [u8; SUCCESSOR_CHECK_BYTES],
-    signature: [u8; SIGNATURE_BYTES],
+    signature: Signature,
 }
 
 impl FleetSuccessor {
+    /// Test-only: a twin of this successor, as a holder of the new identity
+    /// key could make one: the same successor under other signature bytes,
+    /// which stand for a second valid signature.
+    #[cfg(test)]
+    pub(crate) fn twin(&self) -> Self {
+        let mut twin = self.clone();
+        let mut signature = *twin.signature;
+        signature[0] ^= 1;
+        twin.signature = signature.into();
+        twin
+    }
+
     /// The account's successor to document `previous`, naming document
     /// `doc_id` under fleet key `key`, at fleet epoch `epoch`.
     ///
@@ -113,7 +126,7 @@ impl FleetSuccessor {
             previous: *previous,
             epoch,
             check,
-            signature,
+            signature: signature.into(),
         })
     }
 
@@ -160,7 +173,7 @@ impl FleetSuccessor {
         out.extend_from_slice(&self.previous);
         out.extend_from_slice(&self.epoch.to_be_bytes());
         out.extend_from_slice(&self.check);
-        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(self.signature.as_slice());
     }
 
     pub(super) fn decode(
@@ -171,7 +184,7 @@ impl FleetSuccessor {
             previous: reader.array()?,
             epoch: reader.u64()?,
             check: reader.array()?,
-            signature: reader.array()?,
+            signature: reader.array()?.into(),
         };
         reader.finish()?;
         if successor.epoch == 0 {

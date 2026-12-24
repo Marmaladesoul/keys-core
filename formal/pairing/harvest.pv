@@ -8,27 +8,28 @@
    CPace value then falls; what keeps the run's secrets is the X-Wing
    shared secret folded into ISK'.
 
-   Left out: S1 and S2 of secrecy.pv. The bundle's account identity and
-   encryption private keys are Ed25519 and X25519 keys whose public halves
-   are public, so the break hands them over whatever the pairing does,
-   until their own post-quantum slices replace them. What is asked here is
-   what the pairing adds. *)
+   All of secrecy.pv's S1-S10 are asked. The bundle's account identity key
+   is composite (ML-DSA-65 + Ed25519) and its encryption key X-Wing, so the
+   break gives neither from its public half: what keeps them is the
+   pairing's sealing, which the X-Wing secret in ISK' carries. *)
 
 query a: pkey, i: skey, e: xsk, fk: aeadkey, ft: bitstring, c: code,
       t: bitstring, p: bitstring, k: aeadkey, j: aeadkey;
 
-  (* H1-H2. S3-S4: the bundle's fleet key and fleet ticket stay secret
-     unless the attacker guessed the code of a device pairing of that very
-     account while it was live, or took them from a compromised device of
-     that account. *)
+  (* H1-H4. S1-S4: the bundle's account identity and encryption private
+     keys, fleet key and fleet ticket stay secret unless the attacker
+     guessed the code of a device pairing of that very account while it was
+     live, or took them from a compromised device of that account. *)
+  attacker(i) && event(AccountSecrets(a, i, e, fk, ft)) ==> (event(Lucky(c)) && event(TrustedCode(a, c))) || event(LongTermLeaked(a));
+  attacker(e) && event(AccountSecrets(a, i, e, fk, ft)) ==> (event(Lucky(c)) && event(TrustedCode(a, c))) || event(LongTermLeaked(a));
   attacker(fk) && event(AccountSecrets(a, i, e, fk, ft)) ==> (event(Lucky(c)) && event(TrustedCode(a, c))) || event(LongTermLeaked(a));
   attacker(ft) && event(AccountSecrets(a, i, e, fk, ft)) ==> (event(Lucky(c)) && event(TrustedCode(a, c))) || event(LongTermLeaked(a));
 
-  (* H3-H4. S5-S6: a friendship's ticket and pairwise key. *)
+  (* H5-H6. S5-S6: a friendship's ticket and pairwise key. *)
   attacker(t) && event(FriendshipSecrets(c, t, k)) ==> event(Lucky(c)) || event(AdversaryPeer(c));
   attacker(k) && event(FriendshipSecrets(c, t, k)) ==> event(Lucky(c)) || event(AdversaryPeer(c));
 
-  (* H5-H8. S7-S10: both session keys, as each side holds them. *)
+  (* H7-H10. S7-S10: both session keys, as each side holds them. *)
   attacker(k) && event(DisplayKeys(c, p, k, j)) ==> event(Lucky(c)) || event(AdversaryPeer(c));
   attacker(j) && event(DisplayKeys(c, p, k, j)) ==> event(Lucky(c)) || event(AdversaryPeer(c));
   attacker(k) && event(TypeKeys(c, p, k, j)) ==> event(Lucky(c)) || event(AdversaryPeer(c));

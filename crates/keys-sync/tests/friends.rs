@@ -446,10 +446,7 @@ async fn a_list_nothing_outranks_leaves_nothing_owed() {
     let net = FakeNet::default();
     let f = befriended(&net, tunables()).await;
     let alice = &f.alice;
-    let friendship_of = Friendship {
-        ours: alice.account.identity(),
-        theirs: f.bob.account.identity(),
-    };
+    let friendship_of = Friendship::new(&alice.account.identity(), &f.bob.account.identity());
     let last = FriendRecord::Devices {
         counter: u64::MAX,
         devices: vec![alice.da.fleet_id()],

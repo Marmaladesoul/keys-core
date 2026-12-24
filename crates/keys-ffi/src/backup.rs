@@ -120,8 +120,9 @@ pub enum BackupFfiError {
         "the backup key is out of step with the replacement: set it up again from the recovery code"
     )]
     BackupKeyOutOfStep,
-    /// A device id or writer identity that isn't 32 bytes.
-    #[error("a device id or writer identity must be 32 bytes")]
+    /// A device id that isn't 32 bytes, or a writer identity that isn't an
+    /// identity key's length.
+    #[error("a device id or writer identity isn't its type's length")]
     InvalidKeyLength,
     /// The system random source failed.
     #[error("the system random source failed")]
@@ -620,8 +621,9 @@ pub enum BackupChoice {
 /// `backups`; none for none.
 ///
 /// # Errors
-/// [`BackupFfiError::InvalidKeyLength`] for a writer identity that isn't 32
-/// bytes, [`BackupFfiError::Invalid`] for more than an index counts.
+/// [`BackupFfiError::InvalidKeyLength`] for a writer identity that isn't an
+/// identity key's length, [`BackupFfiError::Invalid`] for more than an
+/// index counts.
 #[uniffi::export]
 pub fn choose_backup(backups: Vec<BackupStanding>) -> Result<Option<BackupChoice>, BackupFfiError> {
     let standings = backups

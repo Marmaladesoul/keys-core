@@ -81,12 +81,14 @@ fn fixture() -> &'static Fixture {
         let fleet_key = FleetKey::generate().expect("scripted random");
         let device = DeviceKeys::generate().expect("scripted random");
         let keys = device.public_keys();
-        // The author id is an Ed25519 key; another device's signing key
-        // stands in for it.
-        let author_id = DeviceKeys::generate()
-            .expect("scripted random")
-            .public_keys()
-            .signing;
+        // The author id is an Ed25519 key; the Ed25519 half of another
+        // device's signing key stands in for it.
+        let author_id = keys_pairing::keys::ed25519_half(
+            &DeviceKeys::generate()
+                .expect("scripted random")
+                .public_keys()
+                .signing,
+        );
         let mut genuine_keys = vec![PAYLOAD_VERSION];
         for key in [
             keys.signing.as_slice(),

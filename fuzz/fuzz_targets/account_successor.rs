@@ -41,11 +41,15 @@ struct Fixture {
 
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
 
+/// A usable Ed25519 key, for an endpoint or an author: the Ed25519 half of
+/// a fresh signing key.
 fn usable_key() -> [u8; 32] {
-    DeviceKeys::generate()
-        .expect("scripted random")
-        .public_keys()
-        .signing
+    keys_pairing::keys::ed25519_half(
+        &DeviceKeys::generate()
+            .expect("scripted random")
+            .public_keys()
+            .signing,
+    )
 }
 
 fn fixture() -> &'static Fixture {
@@ -77,7 +81,7 @@ fn fixture() -> &'static Fixture {
         .expect("seals");
         Fixture {
             identity: account.identity_public_key(),
-            genuine_successor: FleetRecord::FleetSuccessor(successor)
+            genuine_successor: FleetRecord::FleetSuccessor(successor.clone())
                 .encode()
                 .expect("encodes"),
             genuine_secrets: FleetRecord::SuccessorSecrets(secrets)

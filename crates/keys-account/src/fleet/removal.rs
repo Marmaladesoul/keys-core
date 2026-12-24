@@ -411,14 +411,14 @@ pub fn plan_removal(
             .map(FleetRecord::SuccessorSecrets)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    old_doc.push(FleetRecord::FleetSuccessor(successor));
-    old_doc.push(FleetRecord::Tombstone(tombstone));
+    old_doc.push(FleetRecord::FleetSuccessor(successor.clone()));
+    old_doc.push(FleetRecord::Tombstone(tombstone.clone()));
 
     // The new document: the successor that names it, the account's own
     // records (all but older successors, and the epochs being replaced),
     // the tombstone, the re-keyed vaults, then what any device may set.
     let mut new_doc = vec![
-        FleetRecord::FleetSuccessor(successor),
+        FleetRecord::FleetSuccessor(successor.clone()),
         FleetRecord::Tombstone(tombstone),
     ];
     new_doc.extend(
@@ -666,7 +666,7 @@ fn check_in_step(
     if current(removed).is_none() {
         return Err(RemovalRefused::NotCurrent);
     }
-    if current(&remover_id).is_none_or(|d| d.enrolment != *by.enrolment) {
+    if current(&remover_id).is_none_or(|d| !d.enrolment.has_request_of(by.enrolment)) {
         return Err(RemovalRefused::RemoverNotCurrent);
     }
     // A successor naming this very removal's document is its own, from a

@@ -140,14 +140,10 @@ let World =
    ClassicalIntact: no break. ClassicalBrokenAfterUse (harvest): the break
    is handed over in a second phase, after every seal and every opening,
    to an attacker that recorded everything. ClassicalBroken: the attacker
-   holds the break from the start. SignaturesBroken: the classical break
-   from the start with the signing keys too, which is where things stand
-   until signatures are composite. *)
+   holds the break from the start. *)
 
 let ClassicalIntact = 0.
 
 let ClassicalBrokenAfterUse = phase 1; out(net, classicalBreak).
 
 let ClassicalBroken = out(net, classicalBreak).
-
-let SignaturesBroken = out(net, (classicalBreak, signatureBreak)).

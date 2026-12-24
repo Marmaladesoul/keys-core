@@ -55,6 +55,7 @@
 //! sealed field an envelope of an account's stored
 //! form ([`SEALED_ACCOUNT_KEYS_BYTES`] long).
 
+use crate::signature::Signature;
 use keys_pairing::backup::GENERATION_BYTES;
 use keys_pairing::hybrid::{KEM_PUBLIC_BYTES, KEY_ID_BYTES, KemPublic, KeyId};
 use keys_pairing::keys::{
@@ -91,7 +92,7 @@ const AUTHORITY_ACCOUNT_KEY: u8 = 2;
 /// to and its SLH-DSA signature.
 pub(crate) const RECOVERY_AUTHORISATION_BYTES: usize = GENERATION_BYTES + RECOVERY_SIGNATURE_BYTES;
 /// The longer of the two authorisations after the authority byte: the
-/// recovery key's, or the old identity key's Ed25519 signature.
+/// recovery key's, or the old identity key's composite signature.
 const LONGEST_AUTHORISATION_BYTES: usize = if RECOVERY_AUTHORISATION_BYTES > SIGNATURE_BYTES {
     RECOVERY_AUTHORISATION_BYTES
 } else {
@@ -292,10 +293,10 @@ enum Authorisation {
         generation: u32,
         signature: Box<[u8; RECOVERY_SIGNATURE_BYTES]>,
     },
-    /// The replaced identity key's Ed25519 signature, boxed as the
-    /// recovery key's is, so neither kind leaves the space of the other's
-    /// signature unwritten.
-    AccountKey(Box<[u8; SIGNATURE_BYTES]>),
+    /// The replaced identity key's signature, boxed as the recovery key's
+    /// is, so neither kind leaves the space of the other's signature
+    /// unwritten.
+    AccountKey(Signature),
 }
 
 impl Authorisation {
@@ -339,7 +340,7 @@ impl Authorisation {
                 generation: u32::from_be_bytes(reader.array()?),
                 signature: Box::new(reader.array()?),
             },
-            AUTHORITY_ACCOUNT_KEY => Self::AccountKey(Box::new(reader.array()?)),
+            AUTHORITY_ACCOUNT_KEY => Self::AccountKey(reader.array()?.into()),
             _ => return Err(RecordError::Malformed),
         })
     }
@@ -451,7 +452,7 @@ impl AccountReplacement {
             survivors,
             successor,
             // A stand-in until the fields are signed; never encoded.
-            authorisation: Authorisation::AccountKey(Box::new([0; SIGNATURE_BYTES])),
+            authorisation: Authorisation::AccountKey([0; SIGNATURE_BYTES].into()),
         };
         replacement.authorisation = replacement.with_signed_fields(
             old_identity,
@@ -465,9 +466,10 @@ impl AccountReplacement {
                         signature,
                     })
                     .map_err(|_| SealError::Random),
-                ReplacementSigner::AccountKey(keys) => Ok(Authorisation::AccountKey(Box::new(
-                    keys.sign_statement(SignedStatement::AccountReplaced, fields),
-                ))),
+                ReplacementSigner::AccountKey(keys) => Ok(Authorisation::AccountKey(
+                    keys.sign_statement(SignedStatement::AccountReplaced, fields)
+                        .into(),
+                )),
             },
         )?;
         Ok(replacement)
@@ -553,10 +555,21 @@ impl AccountReplacement {
         self.authorisation.generation()
     }
 
+    /// Test-only: a survivor's twin of this replacement: the same one with
+    /// its successor signed again by the new identity key, which the
+    /// authority's signature doesn't cover ([`FleetSuccessor::twin`]).
+    #[cfg(test)]
+    pub(crate) fn with_twin_successor(&self) -> Self {
+        Self {
+            successor: self.successor.twin(),
+            ..self.clone()
+        }
+    }
+
     /// The successor it is: signed by the new identity key.
     #[must_use]
     pub fn successor(&self) -> FleetSuccessor {
-        self.successor
+        self.successor.clone()
     }
 
     /// The new account identity key.

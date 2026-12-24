@@ -53,7 +53,16 @@ impl Frames {
             PairingKindFfi::Person => None,
             PairingKindFfi::Device => Some(DeviceParts {
                 new_device: PairingDeviceKeys::generate()?,
-                author: PairingDeviceKeys::generate()?.public_keys().signing,
+                // An author id is an Ed25519 key: a fresh signing key's
+                // Ed25519 half is one that is no device's.
+                author: keys_pairing::keys::ed25519_half(
+                    &PairingDeviceKeys::generate()?
+                        .public_keys()
+                        .signing
+                        .try_into()
+                        .expect("a signing key's length"),
+                )
+                .to_vec(),
                 account: generate_pairing_account()?.keys,
                 fleet_key: FleetKey::generate()?,
                 opened: RefCell::new(None),

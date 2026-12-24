@@ -2251,9 +2251,9 @@ mod tests {
     /// Runs one pairing with this thread's frees watched, registering the
     /// run's secrets as they come into being, and returns how many blocks
     /// were freed with one of them still inside. Registered: the code, the
-    /// displaying side's scalar, the confirmation key (its first half),
-    /// both session keys and, for a Person pairing, both accounts' identity
-    /// seeds and encryption secrets. Not registered (nothing outside the
+    /// displaying side's scalar, the confirmation key, both session keys
+    /// and, for a Person pairing, both of each account's identity seeds and
+    /// its encryption secret. Not registered (nothing outside the
     /// call that computes them can reach them): K, the ISK and the typing
     /// side's scalar.
     fn secrets_left_in_freed_memory(person: bool, ending: WatchedEnding) -> usize {

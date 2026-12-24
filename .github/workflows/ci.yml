@@ -84,7 +84,8 @@ jobs:
         run: scripts/gates.sh test
 
       # keys-pairing's freed-memory checks depend on what the optimiser
-      # does with a secret, so they run in the release profile too.
+      # does with a secret, so they run in the release profile and
+      # unoptimised too (the dev profile optimises keys-pairing).
       - name: test (keys-pairing, release)
         run: scripts/gates.sh test-pairing-release
 

@@ -36,7 +36,7 @@ const MIN_FRESH_NEEDLE_BYTES: usize = 16;
 /// The longest secret a test can register.
 const MAX_NEEDLE_BYTES: usize = 32;
 /// How many secrets one watch can hold.
-const MAX_NEEDLES: usize = 12;
+const MAX_NEEDLES: usize = 16;
 
 struct Needle {
     bytes: [u8; MAX_NEEDLE_BYTES],
@@ -161,8 +161,8 @@ pub(crate) fn start() {
     });
 }
 
-/// Registers `secret` (or its first [`MAX_NEEDLE_BYTES`] bytes) with this
-/// thread's watch. Pass a reference to the secret where it lives: a copy
+/// Registers `secret`, at most [`MAX_NEEDLE_BYTES`] long (register a longer
+/// one in parts), with this thread's watch. Pass a reference to the secret where it lives: a copy
 /// made to pass it here is one more thing to leave behind.
 pub(crate) fn register(secret: &[u8]) {
     WATCH.with_borrow_mut(|watch| {
@@ -170,15 +170,27 @@ pub(crate) fn register(secret: &[u8]) {
         assert!(watch.count < MAX_NEEDLES, "too many secrets for one watch");
         assert!(!secret.is_empty(), "an empty secret matches everything");
         assert!(
+            secret.len() <= MAX_NEEDLE_BYTES,
+            "a secret longer than a needle: register it in parts"
+        );
+        assert!(
             secret.iter().any(|&byte| byte != FRESH_BLOCK_FILL),
             "a secret made only of the fill byte would be found in every fresh block"
         );
-        let len = secret.len().min(MAX_NEEDLE_BYTES);
+        let len = secret.len();
         let slot = watch.count;
         watch.needles[slot].bytes[..len].copy_from_slice(&secret[..len]);
         watch.needles[slot].len = len;
         watch.count += 1;
     });
+}
+
+/// Registers `secret` one [`MAX_NEEDLE_BYTES`] part at a time, for a secret
+/// longer than a needle (two composite seeds, a 64-byte key).
+pub(crate) fn register_in_parts(secret: &[u8]) {
+    for part in secret.chunks(MAX_NEEDLE_BYTES) {
+        register(part);
+    }
 }
 
 /// Stops watching and returns how many blocks were found holding a

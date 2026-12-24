@@ -1,11 +1,14 @@
-(* The classical break from the start, Ed25519 identity keys with it.
+(* The classical break from the start.
 
    Secrecy's three still hold (the first three): every file is sealed with
    X-Wing, and an honest device seals to the backup key it was given at
-   set-up. Authenticity's 1 and 2 fail (the next two), tracked: they rest
-   on the identity keys' signatures (1's writer, and 2's writer after the
-   code's link, which a forged identity-signed link can move), so they are
-   turned on when identity signatures are composite. Authenticity's 3 to 6
+   set-up. Authenticity's 1 and 2 hold (the next two): they rest on the
+   identity keys' signatures (1's writer, and 2's writer after the code's
+   link, which only a forged identity-signed link could move), and those
+   are composite, which the break doesn't forge. In the variants that keep
+   the identity keys Ed25519 (`repeats`, `unsignedgen`, `keyraises`, the
+   witnesses below) they fail, as they did before the identity keys became
+   composite. Authenticity's 3 to 6
    hold (the last four): 3 rests on the recovery key's signature, which
    is SLH-DSA and no break gives, and 6 on it and on a code link counting
    only above the chain's generation (a forged link back to the identity

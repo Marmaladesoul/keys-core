@@ -52,11 +52,15 @@ struct Fixture {
 
 static FIXTURE: OnceLock<Fixture> = OnceLock::new();
 
+/// A usable Ed25519 key, for an endpoint or an author: the Ed25519 half of
+/// a fresh signing key.
 fn usable_key() -> [u8; 32] {
-    DeviceKeys::generate()
-        .expect("scripted random")
-        .public_keys()
-        .signing
+    keys_pairing::keys::ed25519_half(
+        &DeviceKeys::generate()
+            .expect("scripted random")
+            .public_keys()
+            .signing,
+    )
 }
 
 fn fixture() -> &'static Fixture {

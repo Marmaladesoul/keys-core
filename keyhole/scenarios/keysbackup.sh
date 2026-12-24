@@ -277,9 +277,10 @@ expect "backup: opened"
 
 # ── the recovery key's signature on the backup key ──────────────────────────
 # The stored backup key is its record: a version byte, the binding (suite,
-# generation, the X-Wing public key, the identity key, and the recovery key's
-# SLH-DSA-SHA2-128s signature, 7,856 bytes) and a chain of no links.
-SIG_AT=$((1 + 2 + 4 + 1216 + 32))
+# generation, the X-Wing public key, the composite identity key, and the
+# recovery key's SLH-DSA-SHA2-128s signature, 7,856 bytes) and a chain of no
+# links.
+SIG_AT=$((1 + 2 + 4 + 1216 + 1984))
 [ "$(wc -c <"$DEV/backup.key" | tr -d ' ')" -eq $((SIG_AT + 7856 + 2)) ] \
     || { echo "FAIL: the stored backup key isn't one SLH-DSA-signed binding"; exit 1; }
 # A damaged signature, anywhere in it, vouches for nothing: no backup is
@@ -348,13 +349,13 @@ expect "backup choose preferred $WORK/lost.keysbackup"
 # The longest such record still writes and opens; the code vouches for none
 # of its links, so the file says so and gains no generation. It is as long
 # as the format's longest but for each link's authorisation: the old identity
-# key's Ed25519 signature (64 bytes) where the longest record has the
+# key's composite signature (3,373 bytes) where the longest record has the
 # recovery key's 4-byte generation and SLH-DSA signature (7,856), which a lost
 # device can't make.
 run backup-pad-chain "$DEV" "$WORK/padded.keysbackup" --links 14 --device-name MacBook \
     --vault "$(original personal)"
 expect "backup chain-links 14"
-[ "$(field "backup record-bytes")" -eq $(( $(field "backup record-max-bytes") - 14 * (4 + 7856 - 64) )) ] \
+[ "$(field "backup record-bytes")" -eq $(( $(field "backup record-max-bytes") - 14 * (4 + 7856 - 3373) )) ] \
     || { echo "FAIL: the padded record isn't the longest a lost device can make"; exit 1; }
 expect "backup: written"
 run backup-restore "$WORK/padded.keysbackup" "$CODE" "$WORK/r-padded"

@@ -768,8 +768,9 @@ pub struct FleetReplacement {
 /// bytes is refused ([`FleetRefusal::NotAnAuthor`]) and the rest are read.
 ///
 /// # Errors
-/// [`AccountFfiError::InvalidKeyLength`] if `account_identity`,
-/// `account_recovery` or `doc_id` isn't 32 bytes.
+/// [`AccountFfiError::InvalidKeyLength`] if `account_identity` isn't a
+/// composite signing key's length, or `account_recovery` or `doc_id` isn't
+/// 32 bytes.
 #[uniffi::export]
 pub fn read_fleet(
     account_identity: Vec<u8>,

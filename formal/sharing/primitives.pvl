@@ -126,9 +126,9 @@ const nothingBound: bitstring.
    namespace secret from the document's id. X-Wing's X25519 half falls too,
    which gives nothing while ML-KEM holds.
 
-   It leaves out the accounts' and devices' signing keys, which fall to the
-   same break until signatures are composite: these worlds ask what sealing
-   gives, with signatures taken to hold.
-   ../vault-secrets/broken-signatures.pv shows what falls without them. *)
+   It gives no account's or device's signing key: those keys are composite
+   ML-DSA-65 + Ed25519, a signature counts only if both halves verify, and
+   the break gives only the Ed25519 half. So these worlds take signatures
+   to hold, and ask what sealing gives. *)
 const classicalBreak: bitstring [private].
 reduc forall cap: bitstring; nsBreak(classicalBreak, docOf(cap)) = cap.

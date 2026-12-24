@@ -108,14 +108,14 @@ impl FleetMove {
     pub(crate) fn named_by(
         &self,
         config: &AccountConfig,
-        identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
+        identity: &[u8; SIGNING_PUBLIC_KEY_BYTES],
     ) -> bool {
         // One document has one key: the key's check of the document tells
         // two keys apart without comparing secrets.
         config.doc == self.doc
             && config.fleet_key.successor_check(&self.doc.0)
                 == self.fleet_key.successor_check(&self.doc.0)
-            && config.identity == self.new_identity().unwrap_or(identity)
+            && config.identity == self.new_identity().unwrap_or(*identity)
     }
 
     /// The account's new identity public key, if Lost or Stolen replaced it.
@@ -354,7 +354,7 @@ enum MoveKind {
     /// Replacing the account's keys with ones of this identity, keeping
     /// these devices, with the recovery key or without.
     LostOrStolen {
-        identity: [u8; SIGNING_PUBLIC_KEY_BYTES],
+        identity: Box<[u8; SIGNING_PUBLIC_KEY_BYTES]>,
         survivors: BTreeSet<FleetDeviceId>,
         with_recovery: bool,
     },
@@ -365,7 +365,7 @@ impl Asked {
         let kind = match self {
             Self::Remove(request) => MoveKind::Remove(request.removed),
             Self::LostOrStolen(request) => MoveKind::LostOrStolen {
-                identity: request.new_account.identity_public_key(),
+                identity: Box::new(request.new_account.identity_public_key()),
                 survivors: request.survivors.iter().copied().collect(),
                 with_recovery: request.recovery.is_some(),
             },

@@ -91,7 +91,7 @@ fun encapsCt(bitstring, kcoins): bitstring.
 fun encapsSs(bitstring, kcoins): kss.
 fun rejectedSs(kemsk, bitstring): kss [private].
 
-(* ISK' = HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v3 hybrid
+(* ISK' = HKDF-SHA512(salt = ISK, ikm = ss, info = "keys-pairing v4 hybrid
    isk"): everything the exchange derives (the tags and both session keys)
    is derived from ISK', so from both the CPace value and the KEM's. *)
 fun hybridIsk(isk, kss): isk.
@@ -107,10 +107,9 @@ fun hybridIsk(isk, kss): isk.
    than a real break gives: it would need the generator, and so the code);
    a share's scalar on a generator it can name (with a guessed code, say);
    and an endpoint's identity secret from its id, which turns the
-   authenticated transport into the claimed one. It leaves out the
-   account's own Ed25519 and X25519 keys, which fall to the same break on
-   their own until their post-quantum slices: the harvest queries are about
-   what the pairing adds, not about those keys.
+   authenticated transport into the claimed one. It gives no account key:
+   the identity key is composite (ML-DSA-65 + Ed25519), whose ML-DSA half
+   no classical break reaches, and the encryption key is X-Wing.
 
    `pqBreak` stands for the KEM giving nothing while runs are live: the
    attacker sets the shared secret each side takes from the KEM, each side

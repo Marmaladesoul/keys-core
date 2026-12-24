@@ -706,7 +706,7 @@ mod tests {
 
     #[test]
     fn a_binding_is_its_fields_and_signature_exactly() {
-        assert_eq!(BINDING_BYTES, 2 + 4 + 1216 + 32 + 7856);
+        assert_eq!(BINDING_BYTES, 2 + 4 + 1216 + 1984 + 7856);
         // Every field the recovery key signs is versioned, past the X25519
         // binding of version 1 and the one of version 2, whose generation
         // counted code links that signed none.

@@ -4,9 +4,10 @@
 
 use super::*;
 use crate::test_support::{
-    FIRST_CODE_GENERATION, code, code_signs, stand_in_device_id, usable_ed25519,
+    FIRST_CODE_GENERATION, code, code_signs, stand_in_device_id, usable_ed25519, usable_signing_key,
 };
 use keys_pairing::hybrid::KEM_PUBLIC_BYTES;
+use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
 use keys_pairing::{AccountPublicKeys, DevicePublicKeys};
 
 /// What a device is left with once it follows: the new document's reader,
@@ -263,7 +264,7 @@ fn the_recovery_code_reinstates_devices_a_thief_removed_first() {
     let (old, new) = w.lost(old, &replaced);
     let at_old = w.read_old(&old).view;
     assert_eq!(
-        at_old.successor.as_deref().copied(),
+        at_old.successor.as_deref().cloned(),
         at_old
             .replacing
             .as_deref()
@@ -449,7 +450,7 @@ fn a_replacement_outranks_any_successor_the_old_key_signed() {
     let view = w.read_old(&old).view;
     let replacement = view.replacing.clone().expect("replaced");
     assert_eq!(
-        view.successor.as_deref().copied(),
+        view.successor.as_deref().cloned(),
         Some(replacement.successor())
     );
     w.follow(&old, &w.bob, &replaced);
@@ -653,7 +654,7 @@ fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
     };
     let replacement = sign(&w.alice.enrolment, vec![w.bob.id(), w.alice.id()]).expect("signs");
     assert!(replacement.is_authorised(&w.identity(), &w.account.recovery_public_key()));
-    assert!(!replacement.is_authorised(&usable_ed25519(), &w.account.recovery_public_key()));
+    assert!(!replacement.is_authorised(&usable_signing_key(), &w.account.recovery_public_key()));
     let record = FleetRecord::AccountReplacement(Box::new(replacement.clone()));
     assert!(record.is_the_accounts());
     assert_eq!(record.signed_again(&replaced), Ok(None));
@@ -664,7 +665,7 @@ fn a_replacement_has_one_byte_form_and_its_remover_is_the_old_keys() {
     );
     // Under another account, its remover isn't enrolled.
     assert_eq!(
-        FleetRecord::decode(FleetKind::AccountReplacement, &bytes, &usable_ed25519()),
+        FleetRecord::decode(FleetKind::AccountReplacement, &bytes, &usable_signing_key()),
         Err(RecordError::NotAccountSigned)
     );
     for length in [bytes.len() - 1, bytes.len() + 1] {
@@ -714,7 +715,7 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
     assert_eq!(bytes.len(), crate::statement::MAX_PAYLOAD_BYTES);
     let sealed = seal_record(&w.old_key, &OLD_DOC, w.alice.keys.sync_keys(), 1, &longest)
         .expect("the longest statement seals");
-    assert!(sealed.value.len() <= MAX_SEALED_BYTES);
+    assert_eq!(sealed.value.len(), MAX_SEALED_BYTES);
     assert_eq!(
         FleetRecord::decode(FleetKind::AccountReplacement, &bytes, &w.identity()),
         Ok(longest)
@@ -723,7 +724,7 @@ fn the_longest_replacement_is_the_longest_statement_and_seals() {
     assert_eq!(sign(MAX_SURVIVORS + 1), Err(RecordError::Invalid.into()));
     // The longest form with one more usable survivor in its list, in
     // order.
-    let survivors_at = 32
+    let survivors_at = SIGNING_PUBLIC_KEY_BYTES
         + KEM_PUBLIC_BYTES
         + crate::enrolment::ENROLMENT_BYTES
         + 1
@@ -1268,4 +1269,23 @@ fn lost_or_stolen_rekeys_from_below_an_epoch_only_the_old_key_signed() {
             .map(|_| ()),
         Err(RemovalRefused::NotHeldByRemover(SHARED))
     );
+}
+
+/// A survivor can sign the successor in a replacement again (the authority's
+/// signature doesn't cover the successor's), making a twin that ties the
+/// original on authority, epoch and check. A read then picks one of the two
+/// by subject, the same one in either order, so the replacement a reader
+/// follows doesn't flap between them.
+#[test]
+fn a_twin_replacement_doesnt_change_which_one_a_read_follows() {
+    let w = World::new();
+    let replaced = w.account.replaced().expect("rng");
+    let (old, _) = w.lost(w.before(), &replaced);
+    let replacement = w.read_old(&old).view.replacing.expect("replaced");
+    let twin = replacement.with_twin_successor();
+    assert!(!twin.is_same_as(&replacement));
+    let first = super::read::highest_replacement([&replacement, &twin].into_iter());
+    let second = super::read::highest_replacement([&twin, &replacement].into_iter());
+    assert!(first.is_some());
+    assert_eq!(first, second);
 }
