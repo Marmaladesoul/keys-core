@@ -1199,6 +1199,65 @@ impl Engine {
         Ok(())
     }
 
+    /// The tail of a save that writes a NEW file for this vault — a save-as to
+    /// the vault's own file ([`Engine::save_to_new_kdbx`]) or a KDF re-key on
+    /// adoption — after `save_inner` has written `file`, projected at
+    /// `seq_at_start`, and recorded the mirror as corresponding to it there.
+    /// Refreshes the recorded outer-header facts (cipher, KDF settings) from
+    /// `header`, which the new file carries, and settles the watermark against
+    /// the file.
+    ///
+    /// The fact rows live under `meta.%` keys, so writing them bumps
+    /// `mutation_seq`; the new file holds those facts, so the watermark must
+    /// move past them or the mirror would wrongly owe the file a rewrite (the
+    /// normal case when the KDF cost changed). But a change ANOTHER connection
+    /// committed while the save ran is in no file yet, and settling over it
+    /// would mark it saved. One IMMEDIATE transaction tells the two apart: the
+    /// save's file still holds the whole mirror only if nothing has moved it
+    /// since the projection, i.e. `mutation_seq == seq_at_start`. (Not
+    /// `mutation_seq == persisted_seq`: another writer that also records its
+    /// own save restores that equality while leaving the file short.) When it
+    /// still holds: the sole thing that moved
+    /// `mutation_seq` under the lock is this transaction's own fact write, so
+    /// re-reading it settles past exactly the facts. When another writer moved
+    /// the mirror first: settle at `seq_at_start`, what the file holds, so the
+    /// mirror owes the rest — set explicitly, because the correspondence write
+    /// below re-points the mirror at this file and another writer's save may
+    /// have left `persisted_seq` reading equal to `mutation_seq`.
+    pub(crate) fn settle_new_file(
+        &mut self,
+        file: &crate::save::VouchedFile,
+        header: &keepass_core::format::OuterHeader,
+        seq_at_start: i64,
+    ) -> Result<(), EngineError> {
+        // Test seam: let a test fully save from another connection here, in the
+        // window between `save_inner`'s record and this settle's lock.
+        #[cfg(test)]
+        crate::save::run_pre_settle_interpose();
+        // IMMEDIATE, so no other connection can write between the check and the
+        // settle.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let still_holds = crate::PersistenceState::read(&tx)?.mutation_seq == seq_at_start;
+        crate::meta::refresh_kdbx_outer_header_facts(&tx, header)?;
+        write_kdbx_correspondence(&tx, file)?;
+        let settled = if still_holds {
+            // The only write since the projection is this transaction's own
+            // facts; settle past exactly them.
+            crate::PersistenceState::read(&tx)?.mutation_seq
+        } else {
+            // Another writer moved the mirror; the file holds only up to the
+            // projection. Leave the rest owed.
+            seq_at_start
+        };
+        write_persisted_seq(&tx, settled)?;
+        tx.commit()?;
+        self.merged_file = None;
+        self.file_shortfall = crate::FileShortfall::default();
+        Ok(())
+    }
+
     /// Mark the mirror as owing its file a write, for content the file turned
     /// out to lack though the mirror had been saved. In the watermark, so that
     /// it outlives this engine, and an ingest refuses to replace the mirror

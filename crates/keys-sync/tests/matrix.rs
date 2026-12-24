@@ -409,9 +409,13 @@ async fn lock_during_a_merge() {
 
 /// A merge that gave up because the vault's own mirror kept changing under it
 /// (another connection committing between the projection and the write lock,
-/// repeatedly) is transient, not a failure: the head is left pending and a
-/// later round retries it by itself, with no unlock needed. Route it to
-/// `report.fail` instead and this test hangs waiting on `pending`/`merged`.
+/// repeatedly) is transient, not a failure: the head is left pending, to be
+/// retaken whenever a round next runs — the periodic safety tick picks it up
+/// unaided in production, with no unlock needed. Route it to `report.fail`
+/// instead and this test hangs waiting on `pending`/`merged`. The test drives
+/// that next round with a hint rather than waiting out the safety tick; what it
+/// proves is that the head is left pending (not set aside) and merges on a later
+/// round without an unlock, not the unaided-tick timing itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_that_gave_up_under_a_moving_mirror_is_retried() {
     let rig = Rig::new().await;
@@ -422,7 +426,8 @@ async fn a_merge_that_gave_up_under_a_moving_mirror_is_retried() {
     // Left pending for a later round, exactly like a busy or locked engine.
     rig.pending(1).await;
     assert!(engine.ingest_count() >= 1, "the merge was attempted");
-    // The mirror settles; the next round takes the copy with no unlock.
+    // The mirror settles; a later round (nudged here by a hint, so the test
+    // needn't wait out the safety tick) takes the copy with no unlock.
     engine.script(|_| Ok(IngestOutcome::Merged));
     rig.me.service.hint(SyncHint::NetworkChanged);
     rig.merged().await;

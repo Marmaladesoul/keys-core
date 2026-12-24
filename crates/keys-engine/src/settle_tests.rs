@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     AttachmentEdits, ConflictResolution, ConflictSide, DbKey, Engine, EntrySave, EntryUpdate,
-    IconRef, KeyProvider, KeyProviderError,
+    IconRef, KdfCeiling, KdfCost, KeyProvider, KeyProviderError,
 };
 use keepass_core::CompositeKey;
+use keepass_core::format::KdfParams;
 use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{EntryId, Group, HistoryPolicy, NewEntry, Vault};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
@@ -795,10 +796,11 @@ fn a_merge_whose_mirror_keeps_moving_gives_up() {
 ///
 /// `mutation_seq` is the observable: it is what the read-then-write guard
 /// [`crate::save::mirror_moved_since`] compares (and what the save path
-/// watermarks before projecting), and the sidecar's write moves it. (A
-/// deterministic in-`project` interpose would need rusqlite's `hooks`
-/// feature, which the shipped build doesn't carry; this exercises the
-/// identical `new_unchecked`/`Deferred` transaction instead.)
+/// watermarks before projecting), and the sidecar's write moves it. Its
+/// companion [`project_reads_one_snapshot_though_the_mirror_moves_between_reads`]
+/// drives the real `project` through a `#[cfg(test)]` interpose between its two
+/// reads; this one exercises the identical `new_unchecked`/`Deferred`
+/// transaction directly, pinning the snapshot semantics even if that seam moves.
 #[test]
 fn a_deferred_transaction_reads_one_snapshot_though_the_mirror_moves_between_reads() {
     let f = fixture();
@@ -904,5 +906,171 @@ fn project_reads_one_snapshot_though_the_mirror_moves_between_reads() {
     assert!(
         after.iter().any(|n| n == MID_READ_NOTES),
         "a later projection sees the committed write: {after:?}",
+    );
+}
+
+/// A peer replica of the fixture's vault, carrying an extra entry and re-keyed
+/// to a cheaper Argon2 cost (so it sits under [`KdfCeiling::STANDARD`]),
+/// written to `peer_path`. Returns the KDF cost the user would approve.
+fn peer_at_other_kdf(f: &Fixture, peer_path: &std::path::Path) -> KdfCost {
+    let mut copy = reopen_kdbx(&f.kdbx_path);
+    let root = copy.vault().root.id;
+    copy.add_entry(root, NewEntry::new("from-peer"))
+        .expect("peer entry");
+    let mut params = copy.outer_header().decode_kdf_params().expect("kdf params");
+    let KdfParams::Argon2 { memory_bytes, .. } = &mut params else {
+        panic!("the fixture vault is Argon2");
+    };
+    // Halve the memory cost: a KDF different from the vault's, and cheaper, so
+    // the adoption's own ceiling check passes.
+    *memory_bytes /= 2;
+    copy.rekey_with_kdf(&composite(), &params)
+        .expect("re-key peer copy");
+    std::fs::write(peer_path, copy.save_to_bytes().expect("peer bytes")).expect("write peer");
+    KdfCost::of(&params)
+}
+
+/// An adoption re-keys and saves the vault's own file, then settles the mirror
+/// against it. A change another engine commits to the mirror while that save
+/// projects is in no file yet, so the adoption must leave the mirror owing it a
+/// write — not mark it saved. The tail re-reads `mutation_seq` after refreshing
+/// its header facts; without checking the mirror was clean first, a concurrent
+/// write lifts that re-read and is over-claimed as saved (the tail had no
+/// check at all before). The interpose fires inside the one save the adoption
+/// makes — its merge writes the mirror, not a file, so takes none.
+#[test]
+fn an_adoption_whose_mirror_moved_during_the_save_still_owes_a_write() {
+    let mut f = fixture();
+    let peer_path = f.kdbx_path.with_file_name("peer.kdbx");
+    let approved = peer_at_other_kdf(&f, &peer_path);
+    crate::save::arm_post_projection_interpose(edit_other(
+        f.db_path.clone(),
+        f.other,
+        "moved mid-adoption",
+    ));
+    f.engine
+        .adopt_peer_kdf(
+            &peer_path,
+            &composite(),
+            "peer",
+            &approved,
+            KdfCeiling::STANDARD,
+            &f.kdbx_path,
+            None,
+        )
+        .expect("adopt");
+    assert!(
+        f.engine.persistence_state().expect("state").is_dirty(),
+        "the adoption marked the mirror saved though the written file lacks a concurrent change",
+    );
+}
+
+/// A save-as that becomes the vault's file settles the mirror against it
+/// through the same tail. A change another engine commits while that save
+/// projects is in no file yet, so the mirror is left owing it a write.
+#[test]
+fn a_save_as_whose_mirror_moved_during_it_still_owes_a_write() {
+    let mut f = fixture();
+    assert!(
+        !f.engine.persistence_state().expect("state").is_dirty(),
+        "the fixture starts saved",
+    );
+    crate::save::arm_post_projection_interpose(edit_other(
+        f.db_path.clone(),
+        f.other,
+        "moved mid save-as",
+    ));
+    let new_path = f.kdbx_path.with_file_name("vault-new.kdbx");
+    // No field protector on the envelope: the save projects the mirror over it,
+    // and `replace_vault` isn't supported on a protected handle.
+    let mut envelope = Kdbx::create_empty_v4(&composite(), "test").expect("envelope");
+    f.engine
+        .save_to_new_kdbx(
+            &new_path,
+            &mut envelope,
+            crate::save::NewFileRole::VaultFile,
+            None,
+        )
+        .expect("save-as");
+    assert!(
+        f.engine.persistence_state().expect("state").is_dirty(),
+        "the save-as marked the mirror saved though the written file lacks a concurrent change",
+    );
+}
+
+/// A clean check on `mutation_seq == persisted_seq` is fooled when, in the
+/// window between a save-as's own record and its settle, another process both
+/// moves the mirror AND records its own save — that restores the equality while
+/// the file this save wrote, projected earlier, stays short of the other
+/// process's change. `settle_new_file` checks `mutation_seq == seq_at_start`
+/// instead, so the mirror is left owing the write.
+#[test]
+fn a_save_as_is_not_fooled_by_another_writer_recording_its_own_save() {
+    let mut f = fixture();
+    let db_path = f.db_path.clone();
+    let other = f.other;
+    // Reproduce the state that interleaving leaves at the settle: a mirror
+    // write (mutation_seq moves) plus the other process's own record of its
+    // save (persisted_seq brought up to meet it — a blind write of what
+    // `write_persisted_seq` records on a real save). Our save-as's file,
+    // already written when this fires, lacks the mirror write.
+    crate::save::arm_pre_settle_interpose(move || {
+        let mut sc = sidecar(&db_path);
+        sc.update_entry(
+            other,
+            EntryUpdate {
+                notes: Some("another writer's change".into()),
+                ..Default::default()
+            },
+        )
+        .expect("the other writer mutates the mirror");
+        let moved_to = sc.persistence_state().expect("state").mutation_seq;
+        drop(sc);
+        keyed_conn(&db_path)
+            .execute(
+                "UPDATE setting SET value = ?1 WHERE key = 'persistence.persisted_seq'",
+                rusqlite::params![moved_to],
+            )
+            .expect("the other writer records its own save");
+    });
+    // Same cipher and KDF cost as the vault, so the fact refresh writes nothing
+    // and cannot itself move the watermark: the mirror is left owing the write
+    // purely on the sequence check.
+    let new_path = f.kdbx_path.with_file_name("vault-relocated.kdbx");
+    let mut envelope = Kdbx::create_empty_v4(&composite(), "test").expect("envelope");
+    f.engine
+        .save_to_new_kdbx(
+            &new_path,
+            &mut envelope,
+            crate::save::NewFileRole::VaultFile,
+            None,
+        )
+        .expect("save-as");
+    assert!(
+        f.engine.persistence_state().expect("state").is_dirty(),
+        "the save-as was fooled: marked saved against a file that lacks \
+         another writer's change",
+    );
+    // The owed write isn't lost: the next save projects the mirror (which does
+    // hold the other writer's change) onto the new file, and reading that file
+    // back shows the change arrived.
+    let mut again = reopen_kdbx(&new_path);
+    f.engine
+        .save_to_kdbx(&new_path, &mut again, None)
+        .expect("the next save");
+    assert!(
+        !f.engine.persistence_state().expect("state").is_dirty(),
+        "the next save settled the owed write",
+    );
+    let note = reopen_kdbx(&new_path)
+        .vault()
+        .iter_entries()
+        .find(|e| e.title == "other")
+        .expect("the other entry on the new file")
+        .notes
+        .clone();
+    assert_eq!(
+        note, "another writer's change",
+        "the next save carried the owed change through to the new file",
     );
 }

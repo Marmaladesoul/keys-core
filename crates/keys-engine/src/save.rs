@@ -307,12 +307,16 @@ impl KdbxStateSignature {
 
 /// Engine-internal entry point. Called from
 /// [`Engine::save_to_kdbx`](crate::engine::Engine::save_to_kdbx).
+///
+/// Returns the file written and the `mutation_seq` it was projected at, which
+/// a new-file tail needs to settle the watermark against (see
+/// [`Engine::settle_new_file`](crate::engine::Engine::settle_new_file)).
 pub(crate) fn save(
     engine: &mut Engine,
     path: &Path,
     kdbx: &mut Kdbx<Unlocked>,
     temp_dir: Option<&Path>,
-) -> Result<VouchedFile, EngineError> {
+) -> Result<(VouchedFile, i64), EngineError> {
     save_inner(engine, path, kdbx, temp_dir, None, Destination::VaultFile)
 }
 
@@ -329,20 +333,16 @@ pub(crate) fn save_new(
         NewFileRole::VaultFile => Destination::NewVaultFile,
         NewFileRole::Copy => Destination::NewCopy,
     };
-    let written = save_inner(engine, path, envelope, temp_dir, None, destination)?;
+    let (written, seq_at_start) = save_inner(engine, path, envelope, temp_dir, None, destination)?;
     if role == NewFileRole::Copy {
         return Ok(());
     }
-    // The new envelope's facts become the recorded ones. They are mirror
-    // state, so settle the watermark past them, or the mirror would owe the
-    // file just written a rewrite — unless it already owes one, for a change
-    // another writer made to the mirror since the save read it.
-    let dirty = engine.persistence_state()?.is_dirty();
-    crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), envelope.outer_header())?;
-    if !dirty {
-        let settled = engine.persistence_state()?.mutation_seq;
-        engine.rerecord_kdbx_correspondence(&written, settled)?;
-    }
+    // The new envelope's facts (cipher, KDF settings) become the recorded
+    // ones, and the file just written holds them, so the mirror still
+    // corresponds to it: refresh the facts and settle the watermark past them,
+    // unless another writer moved the mirror while the save ran — then the
+    // file lacks that change and the mirror is left owing a write.
+    engine.settle_new_file(&written, envelope.outer_header(), seq_at_start)?;
     Ok(())
 }
 
@@ -398,14 +398,70 @@ pub(crate) fn save_rekeyed(
     new_key: &CompositeKey,
     temp_dir: Option<&Path>,
 ) -> Result<VouchedFile, EngineError> {
-    save_inner(
+    let (written, _seq_at_start) = save_inner(
         engine,
         path,
         kdbx,
         temp_dir,
         Some(new_key),
         Destination::VaultFile,
-    )
+    )?;
+    Ok(written)
+}
+
+// Test seam: a one-shot action a unit test can arm to run inside a save,
+// after the mirror is projected (so the bytes about to be written are fixed)
+// and before the correspondence is recorded — the exact window a write by
+// another connection would land in, one the file can't hold. It lets a test
+// commit such a change and assert the save leaves the mirror owing it rather
+// than marking it saved. Compiled out of non-test builds entirely.
+#[cfg(test)]
+thread_local! {
+    static POST_PROJECTION_INTERPOSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arms the save's post-projection interpose. The action runs once, inside the
+/// next save on this thread, then disarms itself.
+#[cfg(test)]
+pub(crate) fn arm_post_projection_interpose(action: impl FnOnce() + 'static) {
+    POST_PROJECTION_INTERPOSE.with(|cell| *cell.borrow_mut() = Some(Box::new(action)));
+}
+
+#[cfg(test)]
+fn run_post_projection_interpose() {
+    let armed = POST_PROJECTION_INTERPOSE.with(|cell| cell.borrow_mut().take());
+    if let Some(action) = armed {
+        action();
+    }
+}
+
+// Test seam: a one-shot action a unit test can arm to run at the start of a
+// new-file tail ([`Engine::settle_new_file`]) — the window between a save's own
+// record of its file and the tail's settle. It lets a test have another
+// connection fully save there (moving the mirror and recording its own save, so
+// `mutation_seq == persisted_seq` is restored) and assert the tail still leaves
+// the mirror owing the change this save's file lacks. Compiled out of non-test
+// builds entirely.
+#[cfg(test)]
+thread_local! {
+    static PRE_SETTLE_INTERPOSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arms the new-file tail's pre-settle interpose. The action runs once, at the
+/// start of the next [`Engine::settle_new_file`] on this thread, then disarms.
+#[cfg(test)]
+pub(crate) fn arm_pre_settle_interpose(action: impl FnOnce() + 'static) {
+    PRE_SETTLE_INTERPOSE.with(|cell| *cell.borrow_mut() = Some(Box::new(action)));
+}
+
+#[cfg(test)]
+pub(crate) fn run_pre_settle_interpose() {
+    let armed = PRE_SETTLE_INTERPOSE.with(|cell| cell.borrow_mut().take());
+    if let Some(action) = armed {
+        action();
+    }
 }
 
 /// Shared body of [`save`], [`save_rekeyed`] and [`save_new`].
@@ -423,7 +479,7 @@ fn save_inner(
     temp_dir: Option<&Path>,
     rekey: Option<&CompositeKey>,
     destination: Destination,
-) -> Result<VouchedFile, EngineError> {
+) -> Result<(VouchedFile, i64), EngineError> {
     // A mirror that never captured its file's facets would write a file
     // without them: refuse before anything is projected or written.
     engine.ensure_facets_captured()?;
@@ -453,6 +509,12 @@ fn save_inner(
     // 2. Install the projected vault on `kdbx`. The handle's previous
     //    vault contents (entries, groups, meta) are replaced wholesale.
     kdbx.replace_vault(projected);
+
+    // Test seam: the bytes to be written are now fixed (projection taken,
+    // installed on `kdbx`), and `seq_at_start` predates any write a test fires
+    // here, so such a write stays dirty past this save. A no-op outside tests.
+    #[cfg(test)]
+    run_post_projection_interpose();
 
     // 2b. Re-key path only: rotate the crypto envelope (fresh master
     //     seed, IV, and KDF salt/transform-seed; transformed key
@@ -492,7 +554,7 @@ fn save_inner(
     // A copy isn't the file this mirror corresponds to, so nothing below
     // concerns it.
     if let Destination::NewCopy = destination {
-        return Ok(written);
+        return Ok((written, seq_at_start));
     }
 
     // 5. Record signature.
@@ -527,7 +589,7 @@ fn save_inner(
         eprintln!("keys-engine: attachment blob GC failed (save unaffected): {e}");
     }
 
-    Ok(written)
+    Ok((written, seq_at_start))
 }
 
 /// Refuse with [`EngineError::VaultFileChanged`] unless the file now at

@@ -998,14 +998,13 @@ pub(crate) fn adopt_peer_kdf(
         })?;
     crate::save::ensure_replaceable(engine, vault_path)?;
     let ingested = ingest_kdbx_as_owner(engine, &peer, Owner::Peer(owner))?;
-    let written = crate::save::save(engine, vault_path, &mut template, temp_dir)?;
-    // The adopted settings become the recorded ones. The fact rows are
-    // mirror state, so the file just written still corresponds: settle the
-    // watermark past them, or the mirror would owe the file a rewrite. The
-    // save already reported the file.
-    crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), template.outer_header())?;
-    let settled = engine.persistence_state()?.mutation_seq;
-    engine.rerecord_kdbx_correspondence(&written, settled)?;
+    let (written, seq_at_start) = crate::save::save(engine, vault_path, &mut template, temp_dir)?;
+    // The adopted settings become the recorded ones, and the file just written
+    // holds them, so settle the watermark past the fact rows — unless another
+    // writer moved the mirror while the save ran, in which case the file lacks
+    // that change and the mirror is left owing a write. The save already
+    // reported the file.
+    engine.settle_new_file(&written, template.outer_header(), seq_at_start)?;
     // Only now, so a failed save leaves this copy to be asked about again.
     if ingested.settled {
         head.record(engine)?;
