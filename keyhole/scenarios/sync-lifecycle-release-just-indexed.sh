@@ -41,14 +41,14 @@ serve a "$A" "$VA" --index-vault --release
 await a "^serve: vault indexed$"
 await a "^serve: (released|release refused) "
 never a "^serve: release refused"
-await a "^serve: copy deleted$"
+await a "^serve: copy kept aside$"
 await b "^fleet: indexed epoch=1 ready=[0-9]+ released=1$"
 stop a
 stop b
 for gone in "$VA" "$VA.mirror" "$A/sync.doc" "$A/sync.fleet-vault"; do
     [ ! -e "$gone" ] || { echo "FAIL: $gone is still there"; exit 1; }
 done
-echo "ok: the release just after indexing was heard, and A deleted its copy"
+echo "ok: the release just after indexing was heard, and A took its copy out of sync"
 
 # ── across a close and reopen ───────────────────────────────────────────────
 rm -rf "$VB.mirror"

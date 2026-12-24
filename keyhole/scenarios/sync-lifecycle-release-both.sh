@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
-# Scenario: two devices that let the same vault go at once don't both
-# delete it.
+# Scenario: of two devices that let the same vault go at once, at least one
+# leaves its copy in place.
 #
 # Devices A and B are the only two with the vault, both up to date. Each
 # asks the sync service to release and remove it at the same moment, and
-# each can be answered by the other. A device deletes its copy only if
-# another device still has one by the read of the account that began after
-# it was answered, so at least one of the two copies stays on disk, and
-# opens with everything in it.
+# each can be answered by the other. A device sets its copy aside only
+# if another device still has one by the read of the account that began
+# after it was answered, so at least one of the two copies stays in place,
+# and opens with everything in it.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -55,7 +55,7 @@ echo "ok: each device reads that the other has a copy"
 
 serve a "$A" "$VA" --release
 serve b "$B" "$VB" --release
-settled="^serve: (copy deleted|copy kept, no other device has one|release refused \(ReleaseUnseen\))$"
+settled="^serve: (copy kept aside|copy kept, no other device has one|release refused \(ReleaseUnseen\))$"
 SYNC_WAIT_SECS=$RELEASE_UNSEEN_WAIT_SECS await a "$settled"
 SYNC_WAIT_SECS=$RELEASE_UNSEEN_WAIT_SECS await b "$settled"
 stop a
@@ -75,7 +75,7 @@ for vault in "$VA" "$VB"; do
     on_disk "$vault" "Made before sync"
     kept=$((kept + 1))
 done
-[ "$kept" -ge 1 ] || { echo "FAIL: both devices deleted their copy"; exit 1; }
-echo "ok: $kept of the two copies stayed"
+[ "$kept" -ge 1 ] || { echo "FAIL: both devices set their copy aside"; exit 1; }
+echo "ok: $kept of the two copies stayed in place"
 
 echo "PASS: sync-lifecycle-release-both"

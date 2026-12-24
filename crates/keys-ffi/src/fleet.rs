@@ -229,7 +229,7 @@ pub enum FleetRecordInput {
     /// document it syncs through, as the fleet read gives them), and the
     /// copies it has. `released` when this device lets the vault go (its
     /// sync switched off here), with no secrets and no heads: write it and
-    /// publish it to the fleet document before deleting the copy, so other
+    /// publish it to the fleet document before taking the copy out of sync, so other
     /// devices stop counting this one as a copy. Switched on again, write a
     /// fresh holding, not released. `peer_heads` holds at most 14 peers (as
     /// many as fit in one statement beside the rest); more is refused, so an

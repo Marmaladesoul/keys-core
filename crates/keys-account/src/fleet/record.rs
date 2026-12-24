@@ -623,8 +623,8 @@ pub struct VaultLook {
 /// A device that lets the vault go (its sync switched off there) says so
 /// with a released holding, which names no secrets and no copies; the form
 /// refuses one that names either. It writes it, and publishes it to the
-/// fleet document, before it deletes its copy, so other devices' last-copy
-/// guards stop counting it as a copy. A device switched on again writes a
+/// fleet document, before it takes its copy out of sync, so other devices'
+/// last-copy guards stop counting it as a copy. A device switched on again writes a
 /// fresh holding, not released. A release names its epoch like any
 /// holding, so after a re-key that still lists the device as a member, it
 /// writes its release again at the new epoch (or reads as waiting to sync

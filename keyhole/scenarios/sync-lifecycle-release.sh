@@ -13,8 +13,8 @@
 # With B down, nobody can say so: after the service's deadline the release
 # is refused as unseen, nothing is removed, and A's copy is still on disk.
 # With B up, B fetches it and says so when asked, the service removes the
-# vault, and only then does A delete its copy (the vault file, its mirror
-# and the ids it kept).
+# vault, and only then does A take its copy out of sync: the vault file is
+# kept aside, still holding its entry, and its mirror and the ids it kept go.
 #
 # Across a close and reopen: B, in a fresh process with its mirror gone,
 # still reads A's release from what its fleet reads kept, and still holds
@@ -73,7 +73,7 @@ echo "ok: each device reads that the other has a copy"
 serve a "$A" "$VA" --release
 SYNC_WAIT_SECS=$RELEASE_UNSEEN_WAIT_SECS await a "^serve: release refused \(ReleaseUnseen\)$"
 stop a
-never a "^serve: (released|copy deleted)"
+never a "^serve: (released|copy kept aside)"
 [ -e "$A/sync.doc" ] || { echo "FAIL: A dropped its document id unheard"; exit 1; }
 on_disk "$VA" "Made before sync"
 echo "ok: with B down, the release went unheard and A kept its copy"
@@ -83,14 +83,16 @@ serve b "$B" "$VB"
 await b "^fleet: indexed epoch=1"
 serve a "$A" "$VA" --release
 await a "^serve: released \(Done\)$"
-await a "^serve: copy deleted$"
+await a "^serve: copy kept aside$"
 await b "^fleet: indexed epoch=1 ready=1 released=1$"
 stop a
 stop b
 for gone in "$VA" "$VA.mirror" "$A/sync.doc" "$A/sync.fleet-vault"; do
     [ ! -e "$gone" ] || { echo "FAIL: $gone is still there"; exit 1; }
 done
-echo "ok: once B had the release, A removed the vault and deleted its copy"
+cp "$VA.switched-off" "$WORK/kept.kdbx"
+on_disk "$WORK/kept.kdbx" "Made before sync"
+echo "ok: once B had the release, A removed the vault and kept its copy aside"
 
 # ── across a close and reopen ───────────────────────────────────────────────
 rm -rf "$VB.mirror"

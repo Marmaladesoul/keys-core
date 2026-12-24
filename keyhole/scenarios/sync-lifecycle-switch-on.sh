@@ -21,7 +21,7 @@
 # with the vault's keyfile and holds both entries, both read two members
 # ready, and switching B on again writes nothing.
 #
-# Last, B lets the vault go, deleting its copy, which also says B is
+# Last, B lets the vault go, its copy set aside, which also says B is
 # switched off. A switches it on for B again: nothing is sealed afresh, as
 # the seal B let go of still stands at that epoch, and the switch intent,
 # later than B's release, brings it back. B takes it up with no copy of its
@@ -107,11 +107,11 @@ echo "ok: fresh, both copies hold both entries, B opens only with the vault's ke
 # ── B lets the vault go; switched on again, B takes a first copy ──────────
 as a; serve a "$A" "$VA"
 as b; serve b "$B" "$VB" --release
-await b "^serve: copy deleted$"
+await b "^serve: copy kept aside$"
 await a "^fleet: indexed epoch=1 ready=1 released=1$"
 await a "^fleet: switches off=1 here=unset$"
 stop a
-[ ! -e "$VB" ] || { echo "FAIL: B kept its copy"; exit 1; }
+[ ! -e "$VB" ] || { echo "FAIL: B left its copy in place"; exit 1; }
 as a; serve a "$A" "$VA" --switch-on "$B"
 await a "^serve: switched on AlreadySealed$"
 await a "^fleet: switches off=0 here=unset$"

@@ -1764,7 +1764,7 @@ enum Command {
         #[arg(long)]
         index_vault: bool,
         /// Let the vault go once it runs and the fleet indexes it (with
-        /// --index-vault, at once), then delete the copy and end the run.
+        /// --index-vault, at once), then keep the copy aside and end the run.
         #[arg(long)]
         release: bool,
         /// With the account identity key alone, sign the vault the account

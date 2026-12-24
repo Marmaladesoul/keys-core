@@ -145,7 +145,7 @@ impl Member {
     }
 
     /// It lets the vault at `epoch` in document `doc` go: a released
-    /// holding, naming nothing, written before it would delete its copy.
+    /// holding, naming nothing, written before it would take its copy out of sync.
     async fn releases(&self, world: &World, (epoch, doc): (u64, &str)) -> Result<Written> {
         self.write(
             &world.fleet,

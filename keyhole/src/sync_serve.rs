@@ -85,18 +85,18 @@
 //! `--index-vault`, as soon as this run has indexed it, whether or not the
 //! fleet has been read since): it asks the service to release and remove it, which returns only once
 //! another device says it holds the release and the fleet has been read
-//! since, and then deletes the copy (the vault file, its mirror and
-//! `sync.doc`), unless that read leaves no other device with one, and ends
-//! the run.
+//! since. If by that read another device still has a copy, it keeps this
+//! one out of sync, moved aside to `<vault>.switched-off` (where a client
+//! keeps it recoverable until the user discards it), and drops the mirror
+//! and the ids it kept; if none does, it leaves the copy in place. Then it
+//! ends the run.
 //!
 //! Every run that has taken its part acts on a switch-off another device
 //! wrote for it, as a client does with no one asked: once the core's
 //! `switched_off` lists the vault, it asks `release_switched_off` with its
 //! own copy's head, printing each new refusal (`serve: switch-off waits
 //! (…)`) and asking again on later ticks. Once it's let go, it keeps the
-//! copy out of sync, moved aside to `<vault>.switched-off` (where a client keeps
-//! it recoverable until the user discards it), drops the mirror and the ids it kept, and ends
-//! the run.
+//! copy aside and ends the run in the same way.
 //!
 //! `--also-reads <device dir>` (as often as needed) tells the core that the
 //! device whose directory that is, one of another account, writes the vault
@@ -253,8 +253,10 @@ pub struct Serve {
     /// document.
     pub index_vault: bool,
     /// Let the vault go once it runs and the fleet indexes it, or, indexed
-    /// by this run, without waiting for the fleet to say so: release it, and on success delete the vault file, its mirror and `sync.doc`,
-    /// then end the run.
+    /// by this run, without waiting for the fleet to say so: release it, and
+    /// on success move the vault file aside and delete its mirror and
+    /// `sync.doc`, or, if no other device still has a copy, leave them all
+    /// in place. Then end the run.
     pub release: bool,
     /// Sign the indexed vault an epoch on a document nobody syncs it on,
     /// with the account identity key alone (no move proof).
@@ -873,11 +875,12 @@ impl Reported {
 }
 
 /// Lets the vault go through the core's `release_and_remove`, asking again
-/// while the fleet hasn't been read enough, as a client does, then deletes
-/// the copy: only once the call returns, so only once another device says
-/// it holds the release, and only if by the read since another device still
-/// has a copy, as it may have let its own go at the same moment. Says
-/// whether the vault was let go; a refusal is printed and deletes nothing.
+/// while the fleet hasn't been read enough, as a client does, then keeps
+/// the copy aside: only once the call returns, so only once another device
+/// says it holds the release. If by the read since no other device still
+/// has a copy, as each may have let its own go at the same moment, it stays
+/// in place. Says whether the vault was let go; a refusal is printed and
+/// moves nothing.
 async fn release(
     serve: &Serve,
     service: &SyncService,
@@ -900,8 +903,7 @@ async fn release(
                 open.finish().await?;
             }
             if copy_elsewhere(serve, service)?.context("the fleet lists no such vault")? {
-                let_copy_go(serve, CopyFate::Deleted)?;
-                println!("serve: copy deleted");
+                keep_copy_aside(serve)?;
             } else {
                 println!("serve: copy kept, no other device has one");
             }
@@ -1350,7 +1352,7 @@ impl Switching {
     }
 }
 
-/// Where a copy let go at another device's word is kept out of sync.
+/// Where a copy let go is kept out of sync.
 fn switched_off_copy(vault: &Path) -> PathBuf {
     let mut aside = vault.as_os_str().to_owned();
     aside.push(".switched-off");
@@ -1394,8 +1396,7 @@ impl Switching {
                     service.detach_engine(VAULT_ID.to_owned())?;
                     open.finish().await?;
                 }
-                let_copy_go(serve, CopyFate::KeptAside)?;
-                println!("serve: copy kept aside");
+                keep_copy_aside(serve)?;
                 Ok(true)
             }
             Err(
@@ -1701,30 +1702,13 @@ fn fleet_vault(serve: &Serve, service: &SyncService) -> Result<FleetVault> {
     })
 }
 
-/// What becomes of the device's copy once the vault is let go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CopyFate {
-    /// Deleted, as the user here asked.
-    Deleted,
-    /// Kept out of sync, as another device asked: moved aside to
-    /// `<vault>.switched-off`, where a client keeps it recoverable until
-    /// the user discards it.
-    KeptAside,
-}
-
-/// Lets the device's copy of the vault go, as a client does once a release
-/// is heard: the vault file (deleted or kept aside), its mirror, and the
-/// ids it kept.
-fn let_copy_go(serve: &Serve, fate: CopyFate) -> Result<()> {
-    match fate {
-        CopyFate::Deleted => fs::remove_file(&serve.vault)
-            .with_context(|| format!("delete {}", serve.vault.display()))?,
-        CopyFate::KeptAside => {
-            let aside = switched_off_copy(&serve.vault);
-            fs::rename(&serve.vault, &aside)
-                .with_context(|| format!("move {} aside", serve.vault.display()))?;
-        }
-    }
+/// Takes the device's copy of the vault out of sync, as a client does once
+/// a release is heard: moves the vault file aside to `<vault>.switched-off`,
+/// where a client keeps it recoverable until the user discards it, and
+/// deletes its mirror and the ids it kept.
+fn keep_copy_aside(serve: &Serve) -> Result<()> {
+    fs::rename(&serve.vault, switched_off_copy(&serve.vault))
+        .with_context(|| format!("move {} aside", serve.vault.display()))?;
     let mirror = crate::mirror_dir_for(&serve.vault);
     if mirror.exists() {
         fs::remove_dir_all(&mirror).with_context(|| format!("delete {}", mirror.display()))?;
@@ -1734,6 +1718,7 @@ fn let_copy_go(serve: &Serve, fate: CopyFate) -> Result<()> {
     if fleet_vault.exists() {
         fs::remove_file(fleet_vault).context("delete the vault's id in the account")?;
     }
+    println!("serve: copy kept aside");
     Ok(())
 }
 
