@@ -576,9 +576,10 @@ fn a_genuine_record_moved_to_another_place_doesnt_count() {
     }
 }
 
-/// The fields a signature covers, set out here by hand. A signature made as
-/// version 1 made them, without the place's fingerprint, counts under neither
-/// version.
+/// The fields a signature covers, set out here by hand. A record of an older
+/// version isn't read: version 1, whose signature didn't cover the place's
+/// fingerprint, and version 2, which was signed with Ed25519 alone. A
+/// signature made as either made it counts under no version.
 #[test]
 fn a_signature_covers_the_place_and_an_older_one_doesnt_count() {
     let friends = Friends::new();
@@ -606,14 +607,23 @@ fn a_signature_covers_the_place_and_an_older_one_doesnt_count() {
         .concat();
         friends.read([friends.forge(&slot, &bytes)])
     };
-    let read = signed(2, 2, &[&ID, &DOC, &fingerprint]);
+    let current = super::RECORD_VERSION;
+    let read = signed(current, current, &[&ID, &DOC, &fingerprint]);
     assert_eq!(read.theirs.name.as_deref(), Some("Bob"));
     assert_eq!(
         reasons(&signed(1, 1, &[&ID, &DOC])),
         [FriendRefused::Malformed]
     );
-    for signed_version in [1, 2] {
-        let read = signed(2, signed_version, &[&ID, &DOC]);
+    assert_eq!(
+        reasons(&signed(2, 2, &[&ID, &DOC, &fingerprint])),
+        [FriendRefused::Malformed]
+    );
+    assert_eq!(
+        reasons(&signed(current, 2, &[&ID, &DOC, &fingerprint])),
+        [FriendRefused::NotSigned]
+    );
+    for signed_version in [1, 2, current] {
+        let read = signed(current, signed_version, &[&ID, &DOC]);
         assert_eq!(reasons(&read), [FriendRefused::NotSigned]);
     }
 }

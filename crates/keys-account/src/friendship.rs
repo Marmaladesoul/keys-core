@@ -101,8 +101,8 @@ pub const MAX_FRIENDSHIP_TICKET_BYTES: usize = MAX_FLEET_TICKET_BYTES;
 
 /// The version of a record's byte form, which its signature covers. The
 /// signature of a version 1 record didn't cover the place's fingerprint, and
-/// it isn't read.
-const RECORD_VERSION: u8 = 2;
+/// a version 2 record was signed with Ed25519 alone. Neither is read.
+const RECORD_VERSION: u8 = 3;
 /// Length of a record before its body: the version, the kind and the
 /// account.
 const HEADER_BYTES: usize = 2 + KEY_ID_BYTES;
