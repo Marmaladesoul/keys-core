@@ -2852,6 +2852,30 @@ fn histories_identical(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
             .all(|(x, y)| same_record((x, a.1), (y, b.1)))
 }
 
+/// The entries both vaults hold for which `file` lacks an old version that
+/// `mirror` has.
+pub(crate) fn lacking_old_versions(mirror: &Vault, file: &Vault) -> Vec<Uuid> {
+    let in_file: std::collections::HashMap<Uuid, &Entry> =
+        crate::util::tree::collect_entries(&file.root)
+            .into_iter()
+            .map(|e| (e.id.0, e))
+            .collect();
+    crate::util::tree::collect_entries(&mirror.root)
+        .into_iter()
+        .filter(|ours| {
+            in_file.get(&ours.id.0).is_some_and(|theirs| {
+                ours.history.iter().any(|old| {
+                    !theirs
+                        .history
+                        .iter()
+                        .any(|h| same_record((old, &mirror.binaries), (h, &file.binaries)))
+                })
+            })
+        })
+        .map(|e| e.id.0)
+        .collect()
+}
+
 /// Are `a` and `b` the same history record: the same whole-second mtime and
 /// [`same_content`]? Conservative like [`same_content`].
 fn same_record(a: (&Entry, &[Binary]), b: (&Entry, &[Binary])) -> bool {
