@@ -199,6 +199,10 @@ pub struct Engine {
     /// write is owed for it. Nothing once this engine writes or ingests the
     /// file.
     file_shortfall: crate::FileShortfall,
+    /// The vault file, where [`Engine::file_is_short`]. In memory only: the
+    /// next process reconciles that file again, as no signature is recorded
+    /// for it.
+    short_file: Option<crate::VouchedFile>,
     /// Optional file watcher. When `Some`, the engine registers an
     /// internal [`FileWatcherObserver`] on it during
     /// [`Engine::open`] that translates [`FileWatcherEvent`]s into
@@ -548,6 +552,7 @@ impl Engine {
             persistence_tap: None,
             merged_file: None,
             file_shortfall: crate::FileShortfall::default(),
+            short_file: None,
             file_watcher,
             pending_conflicts: Arc::new(Mutex::new(HashMap::new())),
             pending_conflict_contexts: Arc::new(Mutex::new(HashMap::new())),
@@ -971,6 +976,18 @@ impl Engine {
         &self.file_shortfall
     }
 
+    /// Whether the vault file this engine last merged holds less than the
+    /// mirror though the mirror is owed no write
+    /// ([`crate::PersistenceState::is_dirty`] is false): it was left with a conflict,
+    /// or with an entry this build can't merge, and writing it for that alone
+    /// would lose the file's version. So a clean mirror doesn't by itself mean
+    /// that the file holds everything. False again once the file is saved,
+    /// taken in or settled against.
+    #[must_use]
+    pub fn file_is_short(&self) -> bool {
+        self.short_file.is_some()
+    }
+
     /// How the mirror stands against the vault file at `path`: whether a
     /// merge or a save is due before the file holds all the mirror does. A
     /// stat and two reads of the mirror's settings; the file isn't opened.
@@ -1124,6 +1141,7 @@ impl Engine {
         write_persisted_seq(&tx, persisted_seq_value)?;
         tx.commit()?;
         self.merged_file = None;
+        self.short_file = None;
         self.file_shortfall = crate::FileShortfall::default();
         Ok(())
     }
@@ -1186,6 +1204,7 @@ impl Engine {
         write_kdbx_correspondence(&tx, &file)?;
         tx.commit()?;
         self.merged_file = None;
+        self.short_file = None;
         self.file_shortfall = crate::FileShortfall::default();
         self.vouch(&file, crate::save::MirrorHeld::Replaced);
         Ok(())
@@ -1199,6 +1218,11 @@ impl Engine {
     /// after the correspondence is recorded, on the recording thread, so
     /// it must be cheap and must not call back into the engine. `None`
     /// removes it.
+    ///
+    /// A reconcile that leaves the file short ([`Self::file_is_short`])
+    /// records no correspondence, and is reported as
+    /// [`crate::MirrorHeld::Short`]: what earlier files held of the mirror,
+    /// this one may not.
     pub fn set_persistence_tap(&mut self, tap: Option<crate::save::PersistenceTap>) {
         self.persistence_tap = tap;
     }
@@ -1207,9 +1231,11 @@ impl Engine {
     /// is still exactly the file the mirror last came to correspond with:
     /// its bytes hash to the content hash recorded then. For a tap set on a
     /// mirror already current with its file, which no save, ingest or
-    /// reconcile would report again. Returns whether it reported; a mirror
-    /// that recorded no content hash yet reports nothing until its next
-    /// save, ingest or settling reconcile.
+    /// reconcile would report again. Failing that, reports the file a
+    /// reconcile before the tap was set found short ([`Self::file_is_short`]).
+    /// Returns whether it reported; a mirror that recorded no content hash yet
+    /// otherwise reports nothing until its next save, ingest or settling
+    /// reconcile.
     ///
     /// # Errors
     ///
@@ -1225,13 +1251,19 @@ impl Engine {
             Err(rusqlite::Error::QueryReturnedNoRows) => None,
             Err(err) => return Err(EngineError::Sqlite(err)),
         };
-        let Some(recorded) = recorded else {
-            return Ok(false);
+        let current = match recorded {
+            Some(recorded) => {
+                let (_, file) = crate::save::VouchedFile::read(path)?;
+                (recorded == file.content_hash).then_some(file)
+            }
+            None => None,
         };
-        let (_, file) = crate::save::VouchedFile::read(path)?;
-        if recorded != file.content_hash {
-            return Ok(false);
-        }
+        let Some(file) = current else {
+            if let Some(short) = &self.short_file {
+                self.vouch(short, crate::save::MirrorHeld::Short);
+            }
+            return Ok(self.short_file.is_some());
+        };
         // Only what was already saved: the mirror may have changed since.
         let saved = self.persistence_state()?.persisted_seq;
         self.vouch(&file, crate::save::MirrorHeld::UpTo(saved));
@@ -1413,6 +1445,7 @@ impl Engine {
         let reconcile::DiskReconcile {
             result,
             read,
+            settled,
             shortfall,
         } = reconcile::reconcile_with_disk_park_conflicts(
             self,
@@ -1442,6 +1475,7 @@ impl Engine {
             recorded: self.kdbx_state_signature()?,
         });
         self.file_shortfall = shortfall;
+        self.short_file = None;
 
         // Digest-proven convergence is a mirror↔disk correspondence
         // point — but only when the mirror was CLEAN going in. Then
@@ -1477,6 +1511,9 @@ impl Engine {
             )
         {
             self.settle_reconciled(&read, seen)?;
+        } else if !settled && !self.persistence_state()?.is_dirty() {
+            self.short_file = Some(read);
+            self.vouch(&read, crate::save::MirrorHeld::Short);
         }
         Ok(result)
     }
