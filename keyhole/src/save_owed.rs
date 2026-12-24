@@ -99,6 +99,8 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
         Ok(SavedState {
             outcome,
             held_conflicts,
+            unmerged_entries,
+            old_versions_missing,
         }) => {
             let outcome = match outcome {
                 SaveOwedOutcome::NothingOwed => "nothing-owed",
@@ -107,6 +109,12 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
                 SaveOwedOutcome::Merged { wrote: false } => "merged",
             };
             println!("outcome={outcome} held={}", held_conflicts.len());
+            if !unmerged_entries.is_empty() {
+                println!("unmerged={}", unmerged_entries.len());
+            }
+            if !old_versions_missing.is_empty() {
+                println!("old-versions-missing={}", old_versions_missing.len());
+            }
             if close {
                 anyhow::ensure!(
                     matches!(

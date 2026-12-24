@@ -100,8 +100,7 @@ pub enum DisconnectReason {
 /// ([`Engine::file_standing`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStanding {
-    /// The mirror has never corresponded with a vault file and owes none a
-    /// write: it holds nothing of its own.
+    /// The mirror holds no vault, so there is nothing to lose with the file.
     NothingHeld,
     /// There is no file at the path.
     Missing,
@@ -115,13 +114,13 @@ pub enum FileStanding {
 }
 
 /// A vault file reconciled into the mirror without a correspondence recorded.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct MergedFile {
     signature: crate::KdbxStateSignature,
-    /// The reconcile found the file holding less than the mirror. The
-    /// persistence watermark doesn't show this when an older copy was put
-    /// back under a clean mirror.
-    lacks_mirror_content: bool,
+    /// The correspondence recorded when it was merged. Another process on
+    /// this mirror records a later one with its save, and what this file was
+    /// found to hold then says nothing of the mirror since.
+    recorded: Option<crate::KdbxStateSignature>,
 }
 
 /// `SQLCipher`-backed `SQLite` engine handle.
@@ -196,6 +195,10 @@ pub struct Engine {
     /// save precondition, `save::ensure_replaceable`). In memory only: a new
     /// process reconciles again before it saves over such a file.
     merged_file: Option<MergedFile>,
+    /// What the last file reconciled holds less of than the mirror, though no
+    /// write is owed for it. Nothing once this engine writes or ingests the
+    /// file.
+    file_shortfall: crate::FileShortfall,
     /// Optional file watcher. When `Some`, the engine registers an
     /// internal [`FileWatcherObserver`] on it during
     /// [`Engine::open`] that translates [`FileWatcherEvent`]s into
@@ -544,6 +547,7 @@ impl Engine {
             observer: None,
             persistence_tap: None,
             merged_file: None,
+            file_shortfall: crate::FileShortfall::default(),
             file_watcher,
             pending_conflicts: Arc::new(Mutex::new(HashMap::new())),
             pending_conflict_contexts: Arc::new(Mutex::new(HashMap::new())),
@@ -956,7 +960,14 @@ impl Engine {
     /// The stat signature of the vault file this engine last reconciled into
     /// its mirror without recording a correspondence since (see the field).
     pub(crate) fn merged_file(&self) -> Option<crate::KdbxStateSignature> {
-        self.merged_file.map(|merged| merged.signature)
+        self.merged_file.as_ref().map(|merged| merged.signature)
+    }
+
+    /// What the vault file holds less of than the mirror though no write is
+    /// owed for it, as this engine's last reconcile found it.
+    #[must_use]
+    pub fn file_shortfall(&self) -> &crate::FileShortfall {
+        &self.file_shortfall
     }
 
     /// How the mirror stands against the vault file at `path`: whether a
@@ -970,7 +981,7 @@ impl Engine {
     pub fn file_standing(&self, path: &Path) -> Result<FileStanding, EngineError> {
         let recorded = self.kdbx_state_signature()?;
         let dirty = self.persistence_state()?.is_dirty();
-        if recorded.is_none() && !dirty {
+        if recorded.is_none() && !dirty && !self.holds_a_vault()? {
             return Ok(FileStanding::NothingHeld);
         }
         let on_disk = match crate::KdbxStateSignature::from_path(path) {
@@ -983,12 +994,21 @@ impl Engine {
         if recorded == Some(on_disk) {
             return Ok(FileStanding::Absorbed { owes_write: dirty });
         }
-        Ok(match self.merged_file {
-            Some(merged) if merged.signature == on_disk => FileStanding::Absorbed {
-                owes_write: dirty || merged.lacks_mirror_content,
-            },
+        Ok(match &self.merged_file {
+            Some(merged) if merged.signature == on_disk && merged.recorded == recorded => {
+                FileStanding::Absorbed { owes_write: dirty }
+            }
             _ => FileStanding::Changed,
         })
+    }
+
+    /// Whether the mirror holds a vault at all: every one has a root group.
+    fn holds_a_vault(&self) -> Result<bool, EngineError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM \"group\" WHERE parent_uuid IS NULL)",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     /// The `(mtime, size)` of the KDBX file whose contents this engine's
@@ -1100,12 +1120,48 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let tx = self.conn.transaction()?;
         write_kdbx_correspondence(&tx, file)?;
-        tx.execute(
-            "UPDATE setting SET value = ?1 WHERE key = 'persistence.persisted_seq'",
-            rusqlite::params![persisted_seq_value],
-        )?;
+        write_persisted_seq(&tx, persisted_seq_value)?;
         tx.commit()?;
         self.merged_file = None;
+        self.file_shortfall = crate::FileShortfall::default();
+        Ok(())
+    }
+
+    /// Record `file`, just reconciled into a clean mirror and found to hold
+    /// all the mirror does, unless another connection has written to the
+    /// mirror since `seen` ([`data_version`]). What that wrote may be in no
+    /// file, and settling the watermark over it would mark it saved; the
+    /// mirror is left owing a write instead.
+    fn settle_reconciled(
+        &mut self,
+        file: &crate::save::VouchedFile,
+        seen: i64,
+    ) -> Result<(), EngineError> {
+        // IMMEDIATE, so nothing is written between the check and the record.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if data_version(&tx)? != seen {
+            return Ok(());
+        }
+        let seq = crate::PersistenceState::read(&tx)?.mutation_seq;
+        write_kdbx_correspondence(&tx, file)?;
+        write_persisted_seq(&tx, seq)?;
+        tx.commit()?;
+        self.merged_file = None;
+        self.vouch(file, crate::save::MirrorHeld::UpTo(seq));
+        Ok(())
+    }
+
+    /// Mark the mirror as owing its file a write, for content the file turned
+    /// out to lack though the mirror had been saved. In the watermark, so that
+    /// it outlives this engine, and an ingest refuses to replace the mirror
+    /// meanwhile.
+    fn owe_a_write(&self) -> Result<(), EngineError> {
+        self.conn.execute(
+            "UPDATE setting SET value = value + 1 WHERE key = 'persistence.mutation_seq'",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1129,6 +1185,7 @@ impl Engine {
         write_kdbx_correspondence(&tx, &file)?;
         tx.commit()?;
         self.merged_file = None;
+        self.file_shortfall = crate::FileShortfall::default();
         self.vouch(&file, crate::save::MirrorHeld::Replaced);
         Ok(())
     }
@@ -1350,8 +1407,13 @@ impl Engine {
         now: chrono::DateTime<chrono::Utc>,
         kdf: KdfPolicy<'_>,
     ) -> Result<ParkConflictsResult, EngineError> {
+        let seen = data_version(&self.conn)?;
         let was_dirty = self.persistence_state()?.is_dirty();
-        let (result, read_signature) = reconcile::reconcile_with_disk_park_conflicts(
+        let reconcile::DiskReconcile {
+            result,
+            read,
+            shortfall,
+        } = reconcile::reconcile_with_disk_park_conflicts(
             self,
             kdbx_path,
             composite_key,
@@ -1361,15 +1423,22 @@ impl Engine {
         // Whatever it adopted or held, the mirror has now absorbed this file:
         // a save may replace it, even where nothing below records it.
         self.merged_file = Some(MergedFile {
-            signature: read_signature.signature,
-            lacks_mirror_content: matches!(
-                result,
-                ParkConflictsResult::Applied {
-                    needs_write_back: true,
-                    ..
-                }
-            ),
+            signature: read.signature,
+            recorded: self.kdbx_state_signature()?,
         });
+        self.file_shortfall = shortfall;
+        // Dirty already if anything came in; not if an older copy was put
+        // back under a clean mirror.
+        if matches!(
+            result,
+            ParkConflictsResult::Applied {
+                needs_write_back: true,
+                ..
+            }
+        ) && !self.persistence_state()?.is_dirty()
+        {
+            self.owe_a_write()?;
+        }
 
         // Digest-proven convergence is a mirror↔disk correspondence
         // point — but only when the mirror was CLEAN going in. Then
@@ -1392,6 +1461,9 @@ impl Engine {
         // ([`Self::ingest_peer_from_kdbx`]) digests against a fetched
         // peer blob, which says nothing about the vault file this
         // engine corresponds to.
+        //
+        // The bumps are the reconcile's own only if no other process wrote
+        // to the mirror meanwhile, which settling checks.
         if !was_dirty
             && matches!(
                 result,
@@ -1401,7 +1473,7 @@ impl Engine {
                 }
             )
         {
-            self.record_kdbx_state_signature(read_signature)?;
+            self.settle_reconciled(&read, seen)?;
         }
         Ok(result)
     }
@@ -2172,6 +2244,21 @@ fn swap_in_mirror(staged: &Path, db_path: &Path) -> Result<u32, std::io::Error> 
 /// came to correspond with ([`Engine::vouch_current_file`]). Written with
 /// the signature, so the two always describe the same file.
 const KDBX_VOUCHED_CONTENT_HASH: &str = "kdbx_vouched_content_hash";
+
+/// Move the watermark: the vault file holds the mirror up to `seq`.
+fn write_persisted_seq(tx: &rusqlite::Transaction<'_>, seq: i64) -> Result<(), EngineError> {
+    tx.execute(
+        "UPDATE setting SET value = ?1 WHERE key = 'persistence.persisted_seq'",
+        rusqlite::params![seq],
+    )?;
+    Ok(())
+}
+
+/// A number that changes, as this connection reads it, only when another
+/// connection commits to the mirror.
+fn data_version(conn: &Connection) -> Result<i64, EngineError> {
+    Ok(conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+}
 
 /// Records `file` as the one the mirror corresponds with: its signature and
 /// its content hash.

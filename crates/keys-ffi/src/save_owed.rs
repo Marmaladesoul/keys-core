@@ -30,8 +30,9 @@ const MAX_STEPS: usize = 8;
 /// What a call that succeeded did ([`SavedState`]).
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveOwedOutcome {
-    /// The file already held everything and hadn't changed. Nothing was
-    /// opened, so this says nothing about the password.
+    /// The file already held everything, and nothing came in from it. If it
+    /// hadn't changed it wasn't opened, so this says nothing about the
+    /// password.
     NothingOwed,
     /// The file was written. Nothing came in from it.
     Saved,
@@ -45,7 +46,13 @@ pub enum SaveOwedOutcome {
 }
 
 /// The answer of [`Engine::save_owed`] and [`Engine::save_owed_and_close`]:
-/// the vault file holds everything the mirror does, but for conflicts held.
+/// the vault file holds every entry and group the mirror does as they are now,
+/// but for those named here.
+///
+/// A file another writer replaced isn't rewritten for less than that: for
+/// old versions it lacks ([`Self::old_versions_missing`] names them), the
+/// record of what was deleted, or the vault's own settings (its name, its
+/// custom icons).
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct SavedState {
     pub outcome: SaveOwedOutcome,
@@ -54,11 +61,24 @@ pub struct SavedState {
     /// mirror, so don't delete the mirror while this names any, unless
     /// another copy is known to hold that side.
     pub held_conflicts: Vec<String>,
+    /// The entries this version can't merge, as it can't read part of what
+    /// one side holds (a newer version's data, or damage). The file and the
+    /// mirror each keep their own: don't delete the mirror while this names
+    /// any.
+    pub unmerged_entries: Vec<String>,
+    /// The entries whose old versions the file doesn't all hold, though it
+    /// has them as they are now: another writer put back a file without them.
+    /// A client about to delete its mirror saves first
+    /// ([`Engine::save_to_kdbx`] writes whatever is owed or not), or tells
+    /// the user. Known from this engine's own merges: one opened since then
+    /// names none.
+    pub old_versions_missing: Vec<String>,
 }
 
 /// Why the vault file doesn't hold everything the mirror does. Whichever it
 /// is, nothing is lost: the engine is still open, and what the mirror owed
-/// it still owes.
+/// it still owes. Content may have come in from the file before the failure,
+/// so read the lists again.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 #[non_exhaustive]
 pub enum SaveOwedError {
@@ -193,11 +213,12 @@ impl From<StepError> for SaveOwedError {
         }
         match error {
             E::Io(e) if reading && e.kind() == std::io::ErrorKind::NotFound => Self::FileMissing,
+            // The kind alone: the error's own text can name a path.
             E::Io(e) if reading => Self::FileUnreadable {
-                detail: e.to_string(),
+                detail: e.kind().to_string(),
             },
             E::Io(e) => Self::WriteRefused {
-                detail: e.to_string(),
+                detail: e.kind().to_string(),
             },
             E::KdbxUnreadable(detail) => Self::FileUnreadable { detail },
             E::VaultKeyRefused => Self::KeyRefused,
@@ -233,10 +254,17 @@ enum Then {
     Close,
 }
 
+fn names(entries: &[uuid::Uuid]) -> Vec<String> {
+    entries.iter().map(ToString::to_string).collect()
+}
+
 /// What a check found.
 enum Check {
     /// Nothing is left to do. Under [`Then::Close`] the engine is closed.
-    Settled { held_conflicts: Vec<String> },
+    Settled {
+        held_conflicts: Vec<uuid::Uuid>,
+        shortfall: eng::FileShortfall,
+    },
     /// The file changed: reconcile with it.
     MergeDue,
     /// The file is one the mirror has taken in, and it is owed a write.
@@ -286,11 +314,13 @@ impl Engine {
     /// this engine can land between them.
     ///
     /// **It refuses to close on every error.** The engine is then still open
-    /// and still owes what it owed. A client whose mirror outlives the lock
-    /// may [`Self::close`] it: the next open writes what's owed. One that
-    /// deletes its mirror must keep the engine and try again, or ask the user
-    /// before losing the changes. Neither may leave the vault on screen
-    /// meanwhile: hiding it doesn't need the engine closed.
+    /// and still owes what it owed. For a lock, don't keep it open to wait
+    /// for a save: ask once more on [`SaveOwedError::KeptChanging`], then
+    /// [`Self::close`] it whatever the answer. A mirror that outlives the
+    /// lock keeps what's owed, and the next open writes it. A client that
+    /// deletes its mirror loses that by closing, so it tells the user what
+    /// wasn't saved and why (and on [`SaveOwedError::FileMissing`] first
+    /// writes a new file with [`Self::save_to_new_kdbx`]).
     ///
     /// # Errors
     ///
@@ -329,7 +359,11 @@ impl Engine {
         let mut steps = 0;
         loop {
             let check = self.check(&path, then)?;
-            if let Check::Settled { held_conflicts } = check {
+            if let Check::Settled {
+                held_conflicts,
+                shortfall,
+            } = check
+            {
                 let outcome = match (merged, wrote) {
                     (true, wrote) => SaveOwedOutcome::Merged { wrote },
                     (false, true) => SaveOwedOutcome::Saved,
@@ -337,7 +371,9 @@ impl Engine {
                 };
                 return Ok(SavedState {
                     outcome,
-                    held_conflicts,
+                    held_conflicts: names(&held_conflicts),
+                    unmerged_entries: names(&shortfall.unmerged),
+                    old_versions_missing: names(&shortfall.old_versions),
                 });
             }
             if steps == MAX_STEPS {
@@ -377,10 +413,8 @@ impl Engine {
         }
         let held_conflicts = engine
             .entries_with_parked_conflict()
-            .map_err(StepError::Reading)?
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+            .map_err(StepError::Reading)?;
+        let shortfall = engine.file_shortfall().clone();
         if then == Then::Close
             && let Some(engine) = guard.take()
             && let Err(e) = engine.close()
@@ -389,7 +423,10 @@ impl Engine {
             // this isn't the "still open, still owed" an error would claim.
             eprintln!("keys-ffi: closing the mirror after its last save failed: {e}");
         }
-        Ok(Check::Settled { held_conflicts })
+        Ok(Check::Settled {
+            held_conflicts,
+            shortfall,
+        })
     }
 
     /// Reconcile with the changed file at `path`. Returns whether content

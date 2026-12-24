@@ -740,8 +740,11 @@ fn swap_entry_in_tree(
 /// `Applied`. This structural guarantee replaces the old `park_merge_is_no_op`
 /// tree-compare guard. One addition, loop-safe because it writes only what
 /// the file lacks: a clean mirror over a file that holds less than it (an
-/// older copy put back, no conflict parked) ⇒ `Applied` with empty stats and
+/// older copy put back) ⇒ `Applied` with empty stats and
 /// `needs_write_back: true`, so the file is rewritten rather than settled on.
+/// Entries held in a conflict don't count as lacking: once the rest is
+/// written, two devices sharing the file differ in those alone, and neither
+/// writes its own side over the other's again.
 ///
 /// The badge ([`entries_with_parked_conflict`]) and the resolver's "theirs"
 /// ([`held_conflict_payload`]) both read the owner rows directly — no derived
@@ -755,15 +758,15 @@ fn swap_entry_in_tree(
 /// clients (two clients sharing a vault over syncthing/rsync) would
 /// ping-pong forever.
 ///
-/// Also returns the signature of the file as it was read, for the caller to
-/// record if the reconcile settled.
+/// Also returns the file as it was read, for the caller to record if the
+/// reconcile settled.
 pub(crate) fn reconcile_with_disk_park_conflicts(
     engine: &mut Engine,
     kdbx_path: &Path,
     composite_key: &CompositeKey,
     _now: chrono::DateTime<chrono::Utc>,
     kdf: KdfPolicy<'_>,
-) -> Result<(ParkConflictsResult, crate::VouchedFile), EngineError> {
+) -> Result<DiskReconcile, EngineError> {
     // The disk file is one peer under Owner::File — the
     // file-watcher / Syncthing / external-client path. It is the vault's own
     // file, whose KDF settings its user may legitimately change in any
@@ -773,12 +776,16 @@ pub(crate) fn reconcile_with_disk_park_conflicts(
     let disk = parse_kdbx_header(bytes)?;
     kdf_cost::check_vault_header(&disk, recorded_kdf_cost(engine)?.as_ref(), kdf)?;
     let disk = unlock_kdbx(engine, disk, composite_key)?;
-    let result = ingest_kdbx_as_owner(engine, &disk, Owner::File)?.result;
+    let ingested = ingest_kdbx_as_owner(engine, &disk, Owner::File)?;
     // This mirror now saves under this file's envelope, so its recorded
     // cipher / KDF cost follow the file — recorded only once the file has
     // decrypted and passed the replica gate inside the ingest.
     crate::meta::refresh_kdbx_outer_header_facts(engine.conn(), disk.outer_header())?;
-    Ok((result, read))
+    Ok(DiskReconcile {
+        result: ingested.result,
+        read,
+        shortfall: ingested.shortfall,
+    })
 }
 
 /// Per-device-key sync transport: ingest a fetched peer KDBX blob under the
@@ -1065,6 +1072,28 @@ pub struct PeerCopyIngest {
     pub settled: bool,
 }
 
+/// What [`reconcile_with_disk_park_conflicts`] did with the vault file.
+pub(crate) struct DiskReconcile {
+    pub(crate) result: ParkConflictsResult,
+    /// The file as it was read.
+    pub(crate) read: crate::VouchedFile,
+    pub(crate) shortfall: FileShortfall,
+}
+
+/// What a vault file holds less of than the mirror after a reconcile that
+/// owes it no write ([`Engine::file_shortfall`]). Writing it for these would
+/// have two devices that share it rewrite it in turn, so a caller about to
+/// delete the mirror is told instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileShortfall {
+    /// Entries left alone on both sides, as this build can't read what one of
+    /// them holds: an unrecognised verdict or an unreadable tombstone list.
+    pub unmerged: Vec<uuid::Uuid>,
+    /// Entries the file has as they are now, without an old version the mirror
+    /// holds.
+    pub old_versions: Vec<uuid::Uuid>,
+}
+
 /// What [`ingest_kdbx_as_owner`] did with one copy.
 struct OwnerIngest {
     result: ParkConflictsResult,
@@ -1077,6 +1106,8 @@ struct OwnerIngest {
     /// a build that can read it, and what was left behind is taken from the
     /// same bytes if only our side has changed since.
     settled: bool,
+    /// Empty for a peer's copy, and when the copy is owed a write.
+    shortfall: FileShortfall,
 }
 
 impl From<OwnerIngest> for PeerCopyIngest {
@@ -1106,11 +1137,9 @@ fn ingest_kdbx_as_owner(
     // on auto-merge and writes owner rows on a held conflict, committing its
     // own transaction.
     let outcome = engine.ingest_owned(owner, &remote_vault)?;
-    let versions_settled = outcome.conflicted.is_empty()
-        && outcome.unrecognised.is_empty()
-        && outcome.tombstones_unreadable.is_empty();
-    let settled = versions_settled && outcome.left_for_peer.is_empty();
-    let done = |result| OwnerIngest { result, settled };
+    let unmerged = [&outcome.unrecognised[..], &outcome.tombstones_unreadable].concat();
+    let settled =
+        outcome.conflicted.is_empty() && unmerged.is_empty() && outcome.left_for_peer.is_empty();
 
     // Loop-safety discriminator: only an advanced local side (a non-empty
     // `auto_merged`, `added`, `deleted`, `moved`, or `history_pruned`) is
@@ -1143,24 +1172,41 @@ fn ingest_kdbx_as_owner(
         // — a recycle or delete comes back. Only for the file: a peer that's
         // behind catches up by pulling local's head. Only over a clean mirror:
         // a dirty one already owes the file a write, which stays the save
-        // orchestrator's to flush (and a re-ingest refuses it meanwhile). A
-        // pass that only parked conflicts keeps the park model's no-save rule
-        // (see above). An entry left for the peer (`left_for_peer`) doesn't
-        // stop the write: another device on this file reads our version from
-        // it, over the history we decided by. Old versions only the replaced
-        // file held go with it, if no device that wrote it is still there.
-        if owner == Owner::File
-            && versions_settled
-            && !engine.persistence_state()?.is_dirty()
-            && crate::facets::vault_digest(&remote_vault)? != engine.content_digest()?
-        {
-            return Ok(done(ParkConflictsResult::Applied {
-                applied: MergeStats::default(),
-                parked: ParkedConflictsSummary::default(),
-                needs_write_back: true,
-            }));
+        // orchestrator's to flush (and a re-ingest refuses it meanwhile).
+        // Entries whose versions weren't settled are left out of the
+        // comparison: they keep the park model's no-save rule (see above),
+        // and say nothing of what else the file lacks. An entry left for the
+        // peer (`left_for_peer`) doesn't stop the write: another device on
+        // this file reads our version from it, over the history we decided
+        // by. Old versions only the replaced file held go with it, if no
+        // device that wrote it is still there.
+        let mut result = ParkConflictsResult::NoChange;
+        let mut shortfall = FileShortfall::default();
+        if owner == Owner::File && !engine.persistence_state()?.is_dirty() {
+            let unsettled = [&outcome.conflicted[..], &unmerged].concat();
+            let mut local_vault = engine.project_to_vault()?;
+            leave_out(&mut local_vault.root, &unsettled);
+            leave_out(&mut remote_vault.root, &unsettled);
+            if crate::facets::vault_digest(&remote_vault)?
+                == crate::facets::vault_digest(&local_vault)?
+            {
+                shortfall = FileShortfall {
+                    unmerged,
+                    old_versions: crate::ingest::lacking_old_versions(&local_vault, &remote_vault),
+                };
+            } else {
+                result = ParkConflictsResult::Applied {
+                    applied: MergeStats::default(),
+                    parked: parked_summary(&outcome.conflicted),
+                    needs_write_back: true,
+                };
+            }
         }
-        return Ok(done(ParkConflictsResult::NoChange));
+        return Ok(OwnerIngest {
+            result,
+            settled,
+            shortfall,
+        });
     }
 
     let stats = MergeStats {
@@ -1174,14 +1220,7 @@ fn ingest_kdbx_as_owner(
         groups_deleted: outcome.groups_deleted.len(),
         history_pruned: outcome.history_pruned.len(),
     };
-    let parked = ParkedConflictsSummary {
-        entries_with_parked_conflict: outcome
-            .conflicted
-            .iter()
-            .map(uuid::Uuid::to_string)
-            .collect(),
-        ..Default::default()
-    };
+    let parked = parked_summary(&outcome.conflicted);
 
     // The write-back discriminator: does the merged local state differ from
     // what the file we just ingested holds? Compared with the content-digest
@@ -1192,18 +1231,46 @@ fn ingest_kdbx_as_owner(
     // conflict's held local value — which the park model deliberately projects
     // over the file until resolved). Computed only on the Applied arm, so the
     // common NoChange path never pays for a projection.
+    let local_vault = engine.project_to_vault()?;
     let needs_write_back =
-        crate::facets::vault_digest(&remote_vault)? != engine.content_digest()?;
+        crate::facets::vault_digest(&remote_vault)? != crate::facets::vault_digest(&local_vault)?;
+    let shortfall = if owner == Owner::File && !needs_write_back {
+        FileShortfall {
+            unmerged,
+            old_versions: crate::ingest::lacking_old_versions(&local_vault, &remote_vault),
+        }
+    } else {
+        FileShortfall::default()
+    };
 
     engine.emit(ChangeEvent::ExternalChangeMerged {
         applied: stats.clone(),
     });
 
-    Ok(done(ParkConflictsResult::Applied {
-        applied: stats,
-        parked,
-        needs_write_back,
-    }))
+    Ok(OwnerIngest {
+        result: ParkConflictsResult::Applied {
+            applied: stats,
+            parked,
+            needs_write_back,
+        },
+        settled,
+        shortfall,
+    })
+}
+
+fn parked_summary(conflicted: &[uuid::Uuid]) -> ParkedConflictsSummary {
+    ParkedConflictsSummary {
+        entries_with_parked_conflict: conflicted.iter().map(uuid::Uuid::to_string).collect(),
+        ..Default::default()
+    }
+}
+
+/// Take `entries` out of `group` and every group under it.
+fn leave_out(group: &mut keepass_core::model::Group, entries: &[uuid::Uuid]) {
+    group.entries.retain(|e| !entries.contains(&e.id.0));
+    for child in &mut group.groups {
+        leave_out(child, entries);
+    }
 }
 
 // ---------------------------------------------------------------------------

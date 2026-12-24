@@ -17,9 +17,15 @@
 #      session key: between its merge and its write among them. Nothing of
 #      any writer's is lost, whichever point it was.
 #   5. An older copy is put back under a mirror that owes nothing → it is
-#      rewritten with what it lacks. When that write fails, the next call
-#      still knows it is due.
+#      rewritten with what it lacks. When that write fails, a later process
+#      still knows it is due, and an ingest of the older file is refused.
 #   6. Both sides changed one field → the conflict is held and reported.
+#   7. The same, over a mirror that owes nothing, in a file that also lacks an
+#      entry → the entry is written all the same. Two devices passing the file
+#      to and fro then stop writing it, and the one whose value the file
+#      doesn't have still holds the conflict.
+#   8. An older copy lacks nothing but an entry's old version → the file is
+#      left alone, and the answer names the entry.
 #
 # Self-contained: keyhole's own verbs; throwaway vaults.
 
@@ -100,10 +106,12 @@ cp "$E" "$TMP/e-older.kdbx"
 "$KEYHOLE" create-entry "$E" "Newer" >/dev/null || fail "newer edit"
 CASE="older copy put back, write refused"
 mv "$TMP/e-older.kdbx" "$E"
-if out="$(engine_already_open save-owed "$E" --temp-dir "$TMP/no-such-dir" 2>/dev/null)"; then
-    fail "$CASE: expected a refusal, got: $out"
+expect_refused WriteRefused save-owed "$E" --temp-dir "$TMP/no-such-dir"
+# The process has gone, and the debt with it if it was only in memory: a
+# client that replaces its mirror from the older file must be refused.
+if out="$(engine_already_open reingest "$E" 2>&1)"; then
+    fail "$CASE: the older file replaced the mirror: $out"
 fi
-expect_line "$out" "refused=WriteRefused dirty=false"
 CASE="older copy put back"
 out="$(engine_already_open save-owed "$E")" || fail "$CASE: $out"
 expect_line "$out" "outcome=saved held=0"
@@ -123,5 +131,52 @@ out="$(engine_already_open save-owed "$F" --edit "Owed")" || fail "$CASE: $out"
 grep -E "^outcome=.*saved held=1$" <<<"$out" >/dev/null || fail "$CASE: not reported: $out"
 file_holds "$F" "Original" "Owed"
 [ -n "$("$KEYHOLE" list-conflicts "$F" | grep "$uuid")" ] || fail "$CASE: the conflict isn't held"
+
+# ── 7. A conflict, over a mirror that owed nothing, in a file that lacks more
+CASE="a conflict and a missing entry, nothing owed before"
+G="$TMP/g.kdbx"
+H="$TMP/h.kdbx"
+new_vault "$G"
+cp "$G" "$H"
+"$KEYHOLE" update-entry "$H" "$("$KEYHOLE" list "$H" | awk '/Original/ && !seen++ {print $1}')" \
+    --username theirs >/dev/null || fail "their edit"
+"$KEYHOLE" update-entry "$G" "$("$KEYHOLE" list "$G" | awk '/Original/ && !seen++ {print $1}')" \
+    --username ours >/dev/null || fail "our edit"
+"$KEYHOLE" create-entry "$G" "Newer" >/dev/null || fail "newer edit"
+cp "$H" "$TMP/g-next.kdbx" && mv "$TMP/g-next.kdbx" "$G"
+out="$(engine_already_open save-owed "$G")" || fail "$CASE: $out"
+expect_line "$out" "outcome=saved held=1"
+file_holds "$G" "Original" "Newer"
+
+# The other device takes it in and gives the file back. Once each side's file
+# has all but the conflict, neither writes again.
+CASE="the conflict goes back and forth"
+for from in "$G" "$H" "$G" "$H"; do
+    [ "$from" = "$G" ] && to="$H" || to="$G"
+    cp "$from" "$TMP/next.kdbx" && mv "$TMP/next.kdbx" "$to"
+    before="$(cksum <"$to")"
+    out="$(engine_already_open save-owed "$to")" || fail "$CASE: $out"
+    # The file settles on H's value, which leaves H nothing to hold.
+    [ "$to" = "$H" ] || grep -F "held=1" <<<"$out" >/dev/null || fail "$CASE: the conflict isn't held: $out"
+    file_holds "$to" "Original" "Newer"
+    after="$(cksum <"$to")"
+done
+[ "$before" = "$after" ] || fail "$CASE: the two devices are still answering each other: $out"
+
+# ── 8. An older copy short of an old version alone ───────────────────────
+CASE="an old version missing"
+I="$TMP/i.kdbx"
+new_vault "$I"
+uuid="$("$KEYHOLE" list "$I" | awk '/Original/ && !seen++ {print $1}')"
+"$KEYHOLE" update-entry "$I" "$uuid" --username first >/dev/null || fail "first value"
+cp "$I" "$TMP/i-older.kdbx"
+"$KEYHOLE" update-entry "$I" "$uuid" --username second >/dev/null || fail "second value"
+"$KEYHOLE" update-entry "$I" "$uuid" --username first >/dev/null || fail "first value again"
+mv "$TMP/i-older.kdbx" "$I"
+before="$(cksum <"$I")"
+out="$(engine_already_open lock "$I")" || fail "$CASE: $out"
+expect_line "$out" "outcome=nothing-owed held=0"
+expect_line "$out" "old-versions-missing=1"
+[ "$before" = "$(cksum <"$I")" ] || fail "$CASE: the file was rewritten"
 
 echo "PASS: save-owed-merges (a file landing was tried at $((point - 1)) points)"

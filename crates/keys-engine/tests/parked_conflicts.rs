@@ -21,8 +21,8 @@ use keepass_core::kdbx::{Kdbx, Unlocked};
 use keepass_core::model::{NewEntry, NewGroup};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use keys_engine::{
-    DbKey, Engine, HistoryVersionId, KeyProvider, KeyProviderError, ParkConflictsResult,
-    PermanentDelete,
+    ChangeEvent, DataChangeObserver, DbKey, Engine, FileStanding, HistoryVersionId, KeyProvider,
+    KeyProviderError, ParkConflictsResult, PermanentDelete,
 };
 
 // ── Fixtures (duplicated from external_change_merge.rs intentionally —
@@ -2555,4 +2555,215 @@ fn an_unreadable_tombstone_list_in_a_copy_leaves_it_unsettled() {
         .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
         .expect("the disk reconcile succeeds");
     assert_eq!(username(&f.engine), "v3");
+}
+
+// ── What the file still lacks once a conflict is parked ──
+
+/// Rename the seed entry on both sides and leave the mirror clean over the
+/// file the other side wrote. Returns the entry.
+fn both_sides_renamed(f: &mut Fixture, edit_mirror: impl FnOnce(&mut Engine)) -> uuid::Uuid {
+    let seed = f
+        .engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    let mut theirs = reopen_kdbx(&f.kdbx_path);
+    theirs
+        .edit_entry(
+            keepass_core::model::EntryId(seed),
+            keepass_core::model::HistoryPolicy::Snapshot,
+            |e| {
+                e.set_title("theirs");
+            },
+        )
+        .expect("their edit");
+    f.engine
+        .update_entry(
+            seed,
+            keys_engine::EntryUpdate {
+                title: Some("ours".into()),
+                ..Default::default()
+            },
+        )
+        .expect("our edit");
+    edit_mirror(&mut f.engine);
+    let mut envelope = reopen_kdbx(&f.kdbx_path);
+    f.engine
+        .save_to_kdbx(&f.kdbx_path, &mut envelope, None)
+        .expect("save ours");
+    assert!(!f.engine.persistence_state().expect("state").is_dirty());
+    std::fs::write(&f.kdbx_path, theirs.save_to_bytes().expect("serialise")).expect("write");
+    seed
+}
+
+fn reconcile(f: &mut Fixture) -> ParkConflictsResult {
+    f.engine
+        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
+        .expect("reconcile")
+}
+
+/// The file differs from the mirror in the held entry alone: nothing is
+/// written, or two devices sharing the file would answer each other for ever.
+#[test]
+fn a_held_conflict_alone_owes_the_file_nothing() {
+    let mut f = fixture();
+    let seed = both_sides_renamed(&mut f, |_| {});
+    let result = reconcile(&mut f);
+    assert!(
+        matches!(result, ParkConflictsResult::NoChange),
+        "got {result:?}"
+    );
+    assert_eq!(
+        f.engine.entries_with_parked_conflict().expect("held"),
+        vec![seed]
+    );
+    assert_eq!(
+        f.engine.file_standing(&f.kdbx_path).expect("standing"),
+        FileStanding::Absorbed { owes_write: false }
+    );
+}
+
+/// The file also lacks an entry the clean mirror holds: the conflict doesn't
+/// hide it, and the write is owed until it is made.
+#[test]
+fn a_held_conflict_does_not_hide_what_else_the_file_lacks() {
+    let mut f = fixture();
+    let seed = both_sides_renamed(&mut f, |engine| {
+        let root = engine
+            .group_tree()
+            .expect("groups")
+            .into_iter()
+            .find(|g| g.parent_uuid.is_none())
+            .expect("root")
+            .uuid;
+        engine
+            .create_group(
+                root,
+                keys_engine::NewGroupFields {
+                    name: "Newer".into(),
+                    notes: String::new(),
+                    icon: keys_engine::IconRef::Builtin(0),
+                },
+            )
+            .expect("create");
+    });
+    let result = reconcile(&mut f);
+    let ParkConflictsResult::Applied {
+        needs_write_back: true,
+        parked,
+        ..
+    } = &result
+    else {
+        panic!("the file lacks a group, got {result:?}");
+    };
+    assert_eq!(parked.entries_with_parked_conflict, vec![seed.to_string()]);
+    assert_eq!(
+        f.engine.file_standing(&f.kdbx_path).expect("standing"),
+        FileStanding::Absorbed { owes_write: true }
+    );
+}
+
+/// Commits an edit to the mirror through a second engine as soon as the first
+/// reports a merge, which is before the first records the file.
+#[derive(Debug)]
+struct EditsOnMerge {
+    db: std::path::PathBuf,
+}
+
+impl DataChangeObserver for EditsOnMerge {
+    fn on_event(&self, event: ChangeEvent) {
+        if matches!(event, ChangeEvent::ExternalChangeMerged { .. }) {
+            let mut other = Engine::open(&self.db, &FixedKey(DB_KEY_BYTES), protector(), None)
+                .expect("a second engine");
+            let seed = other
+                .list_entries(None, keys_engine::Pagination::all())
+                .expect("list")[0]
+                .uuid;
+            other
+                .update_entry(
+                    seed,
+                    keys_engine::EntryUpdate {
+                        notes: Some("from the other process".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("the other process's edit");
+        }
+    }
+}
+
+/// A merge that proves the file holds everything doesn't mark as saved an
+/// edit another process made to the same mirror meanwhile.
+#[test]
+fn settling_a_merge_keeps_another_processes_edit_owed() {
+    let mut f = fixture();
+    let mut theirs = reopen_kdbx(&f.kdbx_path);
+    let root = theirs.vault().root.id;
+    theirs
+        .add_entry(root, NewEntry::new("added elsewhere"))
+        .expect("their entry");
+    std::fs::write(&f.kdbx_path, theirs.save_to_bytes().expect("serialise")).expect("write");
+    f.engine.set_observer(Arc::new(EditsOnMerge {
+        db: f.kdbx_path.with_file_name("keys.db"),
+    }));
+    let result = reconcile(&mut f);
+    assert!(
+        matches!(
+            result,
+            ParkConflictsResult::Applied {
+                needs_write_back: false,
+                ..
+            }
+        ),
+        "got {result:?}"
+    );
+    assert!(
+        f.engine.persistence_state().expect("state").is_dirty(),
+        "the other process's edit is in no file"
+    );
+}
+
+/// A file put back that has an entry as it is now, but not an old version the
+/// mirror holds, isn't rewritten. It is named, until the file is saved.
+#[test]
+fn a_file_without_an_old_version_is_named_not_rewritten() {
+    let mut f = fixture();
+    let older = std::fs::read(&f.kdbx_path).expect("read");
+    let seed = f
+        .engine
+        .list_entries(None, keys_engine::Pagination::all())
+        .expect("list")[0]
+        .uuid;
+    for title in ["changed", "seed"] {
+        f.engine
+            .update_entry(
+                seed,
+                keys_engine::EntryUpdate {
+                    title: Some(title.into()),
+                    ..Default::default()
+                },
+            )
+            .expect("edit");
+    }
+    let mut envelope = reopen_kdbx(&f.kdbx_path);
+    f.engine
+        .save_to_kdbx(&f.kdbx_path, &mut envelope, None)
+        .expect("save");
+    std::fs::write(&f.kdbx_path, older).expect("put the older file back");
+
+    let result = reconcile(&mut f);
+    assert!(
+        matches!(result, ParkConflictsResult::NoChange),
+        "got {result:?}"
+    );
+    assert_eq!(f.engine.file_shortfall().old_versions, vec![seed]);
+
+    let mut envelope = reopen_kdbx(&f.kdbx_path);
+    f.engine
+        .save_to_kdbx(&f.kdbx_path, &mut envelope, None)
+        .expect("save outright");
+    assert_eq!(
+        *f.engine.file_shortfall(),
+        keys_engine::FileShortfall::default()
+    );
 }

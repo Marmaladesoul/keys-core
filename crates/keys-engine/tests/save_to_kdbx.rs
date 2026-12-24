@@ -469,15 +469,24 @@ fn file_standing_names_what_is_due() {
         .expect("second save");
     assert_eq!(standing(&engine), settled);
 
-    // An older copy put back under a mirror that owes nothing: the watermark
-    // stays clean, and the merge is what knows the file lacks something.
+    // An older copy put back under a mirror that owes nothing: the merge finds
+    // the file lacks something, and the watermark says so from then on. An
+    // ingest of the older file is refused meanwhile.
     std::fs::write(&kdbx_path, older).expect("put the older copy back");
     assert_eq!(standing(&engine), FileStanding::Changed);
     engine
         .reconcile_with_disk_park_conflicts(&kdbx_path, &composite, chrono::Utc::now())
         .expect("reconcile");
-    assert!(!engine.persistence_state().expect("state").is_dirty());
+    assert!(engine.persistence_state().expect("state").is_dirty());
     assert_eq!(standing(&engine), owed);
+    let refused = engine.ingest_from_kdbx(&kdbx);
+    assert!(
+        matches!(
+            refused,
+            Err(keys_engine::EngineError::MirrorOwesWrite { .. })
+        ),
+        "got {refused:?}"
+    );
     engine
         .save_to_kdbx(&kdbx_path, &mut kdbx, None)
         .expect("write it back");
@@ -487,4 +496,21 @@ fn file_standing_names_what_is_due() {
     // only copy.
     std::fs::remove_file(&kdbx_path).expect("remove vault file");
     assert_eq!(standing(&engine), FileStanding::Missing);
+}
+
+/// A mirror that took in a vault but never recorded which file it came from
+/// (the process died in between) may be the only copy: with the file gone, it
+/// isn't "nothing held".
+#[test]
+fn an_unsigned_mirror_that_holds_a_vault_misses_its_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut engine = open_engine(&dir.path().join("keys.db"));
+    engine.ingest_from_kdbx(&fresh_kdbx()).expect("ingest");
+    assert_eq!(engine.kdbx_state_signature().expect("signature"), None);
+    assert_eq!(
+        engine
+            .file_standing(&dir.path().join("gone.kdbx"))
+            .expect("file_standing"),
+        FileStanding::Missing
+    );
 }
