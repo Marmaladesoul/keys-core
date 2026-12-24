@@ -42,7 +42,9 @@ use crate::reconcile::Owner;
 /// The record is local-only, and the shape carries no back-compat defaults. A
 /// peer's is re-derivable: the next ingest from that peer rewrites it. The
 /// vault file's isn't, once a save has gone over the file: then the record
-/// may be the only copy of that version.
+/// may be the only copy of that version. So a change to this shape, or to
+/// [`HistorySnapshotIo`], must still read the vault file's records as they
+/// were written: one that doesn't read fails every merge of that file.
 #[derive(Serialize, Deserialize)]
 struct PeerEntryIo {
     entry: HistorySnapshotIo,
