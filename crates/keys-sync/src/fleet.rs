@@ -103,7 +103,7 @@ pub const MAX_ENTRIES_PER_KNOWN_WRITER: usize = crate::state_file::MAX_KEPT_FLEE
 /// [`FetchLimits::call_timeout`], so what is under way at once is at most
 /// this many for each [`FetchLimits::patience`] in that, which anyone who
 /// can write to the document can bring about.
-const FETCHES_AT_ONCE: usize = 8;
+pub(crate) const FETCHES_AT_ONCE: usize = 8;
 
 /// The account the device belongs to: its identity key, its fleet key, and
 /// its fleet document.

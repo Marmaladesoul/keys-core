@@ -425,19 +425,22 @@ impl FakeNet {
     }
 
     /// `count` strangers, numbered from `from`, each write junk under every
-    /// key in `doc`.
-    pub fn crowd(&self, doc: DocId, from: u32, count: u32) {
+    /// key in `doc`. Returns who they are.
+    pub fn crowd(&self, doc: DocId, from: u32, count: u32) -> Vec<AuthorId> {
         let keys: BTreeSet<Vec<u8>> = lock(&self.0).docs[&doc]
             .keys()
             .map(|(_, key)| key.clone())
             .collect();
+        let mut strangers = Vec::new();
         for index in from..from + count {
             let mut author = [0; 32];
             author[4..8].copy_from_slice(&index.to_be_bytes());
             for key in &keys {
                 self.write(doc, AuthorId(author), key, author.to_vec());
             }
+            strangers.push(AuthorId(author));
         }
+        strangers
     }
 
     /// `endpoint`'s store now holds `hash` whole, however it came by it.
