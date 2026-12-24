@@ -639,8 +639,10 @@ impl Engine {
     /// XML, ...), which the engine converges through its facet bundle.
     /// Two replicas that have genuinely converged produce equal digests;
     /// any user-visible divergence (fields, location, icons, group tree,
-    /// recycle-bin state, content facets) produces different ones.
-    /// History, timestamps, tombstones and usage/view state are excluded —
+    /// recycle-bin state, content facets, a group's expiry) produces
+    /// different ones.
+    /// History, timestamps (but for a group's expiry), tombstones and
+    /// usage/view state are excluded —
     /// see the keepass-merge module docs for the rest of the contract.
     ///
     /// Deterministic per `keepass-merge` build, **not** stable across
