@@ -1786,6 +1786,18 @@ impl Engine {
         reconcile::entries_with_parked_conflict(self)
     }
 
+    /// How many of [`Self::entries_with_parked_conflict`] have a version held
+    /// from the vault's own file. That version may be nowhere else, so
+    /// discarding the mirror can lose it; another device's comes back when
+    /// the two next sync.
+    ///
+    /// # Errors
+    ///
+    /// - [`EngineError::Sqlite`] on storage failure.
+    pub fn entries_with_file_conflict(&self) -> Result<usize, EngineError> {
+        crate::conflict_rows::count_held_from_file(&self.conn)
+    }
+
     /// The distinct peer owner ids currently holding a parked conflict row
     /// for `entry_uuid`, sorted ascending — empty if the entry carries no
     /// parked conflict.

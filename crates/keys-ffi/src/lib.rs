@@ -57,8 +57,8 @@ pub use backup::{
 };
 pub use db_key_provider::{VaultDbKeyProvider, VaultDbKeyProviderError};
 pub use engine::{
-    Engine, SelfHealingOpen, SidecarRebuildReason, open_vault_self_healing, purge_vault_local_data,
-    rebuild_vault_local_data,
+    Engine, LostConflicts, SelfHealingOpen, SidecarRebuildReason, open_vault_self_healing,
+    purge_vault_local_data, rebuild_vault_local_data,
 };
 pub use engine_error::EngineError;
 pub use engine_file_watcher::{FileWatcherEvent, VaultFileWatcher, VaultFileWatcherObserver};

@@ -115,6 +115,20 @@ pub(crate) fn parked_conflict_uuids(conn: &Connection) -> Result<Vec<Uuid>, Engi
     Ok(out)
 }
 
+/// How many entries have a version held from the vault's own file.
+pub(crate) fn count_held_from_file(conn: &Connection) -> Result<usize, EngineError> {
+    let mut stmt = conn.prepare("SELECT entry_uuid, owner FROM conflict_entry")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut entries = HashSet::new();
+    for row in rows {
+        let (entry, owner) = row?;
+        if Owner::is_file_id(&owner) {
+            entries.insert(entry);
+        }
+    }
+    Ok(entries.len())
+}
+
 /// The distinct owner ids holding a conflict row for `uuid` — one per peer
 /// (native multi-peer: an entry can carry several owners' divergent values).
 pub(crate) fn conflict_owners_for(

@@ -2287,6 +2287,21 @@ pub enum SidecarRebuildReason {
     RotatedSessionKey,
 }
 
+/// What discarding the sidecar did to the conflicts with the vault file that
+/// nobody had resolved. The file's version in one may have been nowhere else,
+/// and the rebuilt sidecar has no conflict to show. Conflicts with other
+/// devices come back when they next sync, so they aren't counted.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostConflicts {
+    /// There were none, or nothing was discarded.
+    NothingLost,
+    /// The conflicts of this many entries went with the sidecar.
+    Lost { entries: u32 },
+    /// The sidecar couldn't be read to tell. A client says that some may have
+    /// been lost, never that none were.
+    MayHaveBeenLost,
+}
+
 /// The outcome of [`open_vault_self_healing`]: the opened engine, plus
 /// why the open had to self-heal a stale sidecar, if it did.
 #[derive(uniffi::Record, Debug)]
@@ -2301,6 +2316,10 @@ pub struct SelfHealingOpen {
     /// key material is being lost repeatedly — a deeper problem the
     /// self-heal would otherwise paper over.
     pub rebuilt: Option<SidecarRebuildReason>,
+    /// The unresolved conflicts the rebuild lost. A client tells its user of
+    /// anything but [`LostConflicts::NothingLost`]. A repair that fails gives
+    /// an error and no count, and the next open may find nothing left to count.
+    pub lost_conflicts: LostConflicts,
 }
 
 /// Open the vault's `SQLCipher` sidecar at `db_path`, self-healing a stale
@@ -2373,7 +2392,8 @@ pub async fn open_vault_self_healing(
         // could still be read: the rebuild holds the file to it, as any open
         // would.
         let heal = |reason: SidecarRebuildReason,
-                    recorded: Option<eng::KdfCost>|
+                    recorded: Option<eng::KdfCost>,
+                    lost_conflicts: LostConflicts|
          -> Result<SelfHealingOpen, EngineError> {
             let (unlocked, read_signature) = crate::kdf::open_vault_file(
                 &kdbx,
@@ -2393,6 +2413,7 @@ pub async fn open_vault_self_healing(
             Ok(SelfHealingOpen {
                 engine: wrap_engine(inner),
                 rebuilt: Some(reason),
+                lost_conflicts,
             })
         };
 
@@ -2422,21 +2443,29 @@ pub async fn open_vault_self_healing(
                 match inner.session_key_status()? {
                     eng::SessionKeyStatus::Rotated => {
                         let recorded = inner.recorded_kdf_cost()?;
+                        let lost = match inner.entries_with_file_conflict().map(u32::try_from) {
+                            Ok(Ok(0)) => LostConflicts::NothingLost,
+                            Ok(Ok(entries)) => LostConflicts::Lost { entries },
+                            Ok(Err(_)) | Err(_) => LostConflicts::MayHaveBeenLost,
+                        };
                         drop(inner);
-                        heal(SidecarRebuildReason::RotatedSessionKey, recorded)
+                        heal(SidecarRebuildReason::RotatedSessionKey, recorded, lost)
                     }
                     eng::SessionKeyStatus::Matches | eng::SessionKeyStatus::NoProtectedData => {
                         Ok(SelfHealingOpen {
                             engine: wrap_engine(inner),
                             rebuilt: None,
+                            lost_conflicts: LostConflicts::NothingLost,
                         })
                     }
                 }
             }
-            // The mirror can't be read, nor its recorded cost.
-            Err(e) if e.is_recoverable_sidecar_failure() => {
-                heal(SidecarRebuildReason::StaleDbKey, None)
-            }
+            // The mirror can't be read, nor its recorded cost, nor what it held.
+            Err(e) if e.is_recoverable_sidecar_failure() => heal(
+                SidecarRebuildReason::StaleDbKey,
+                None,
+                LostConflicts::MayHaveBeenLost,
+            ),
             Err(e) => Err(e.into()),
         }
     })
