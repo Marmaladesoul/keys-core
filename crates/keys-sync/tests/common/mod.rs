@@ -34,7 +34,7 @@ use keys_pairing::{
 use keys_sync::{
     AccountConfig, AuthorId, ContentHash, DeviceId, DocEvent, DocId, Entry, EntryPick, EntryQuery,
     EntryRef, EventSink, FileError, IdentityError, IngestError, IngestOutcome, KdfBounds, KeyError,
-    NodeId, NodeSecret, PersistenceTap, Picked, SyncActivity, SyncConfig, SyncHost,
+    NodeId, NodeSecret, PersistenceTap, Picked, RoundEnd, SyncActivity, SyncConfig, SyncHost,
     SyncIdentityStore, SyncObserver, SyncService, Transport, TransportBinder, TransportError,
     TransportEvent, Tunables, VaultEngine, VaultFileSnapshot, VaultFiles, VaultId, VaultKey,
     VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched, Writers,
@@ -401,6 +401,15 @@ impl FakeNet {
             });
         }
         hash
+    }
+
+    /// Tells `node` that its round on `doc` with `peer` ended so.
+    pub fn round_ended(&self, node: NodeId, doc: DocId, peer: NodeId, end: RoundEnd) {
+        let sink = lock(&self.0).nodes[&node].sink.clone();
+        sink.expect("a node running").send(TransportEvent::Doc {
+            doc,
+            event: DocEvent::SyncFinished { peer, end },
+        });
     }
 
     /// Writes `count` small entries under `author`, each under its own key,

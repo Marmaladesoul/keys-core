@@ -22,6 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use keys_account::fleet::{
     CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
@@ -784,6 +785,17 @@ enum OwnWrites {
 }
 
 impl AccountSlot {
+    /// [`AccountStatus::no_longer_served_by`].
+    fn no_longer_served_by(&self, after: Duration) -> Vec<NodeId> {
+        let devices = self
+            .read
+            .iter()
+            .flat_map(|(read, _)| &read.view.devices)
+            .map(|device| NodeId(device.enrolment.endpoint_id()))
+            .collect();
+        self.answers.no_longer_served_by(after, &devices)
+    }
+
     fn new(config: AccountConfig) -> Self {
         Self {
             config,
@@ -2433,6 +2445,7 @@ impl<B: TransportBinder> Actor<B> {
             account.busy = false;
             account.dirty = true;
             account.phase = FleetPhase::Closed;
+            account.answers = DocAnswers::default();
             self.account_version += 1;
         }
         self.reset_friend_sessions(generation);
@@ -2492,9 +2505,9 @@ impl<B: TransportBinder> Actor<B> {
         };
         if let Some(account) = self.account.as_mut().filter(|a| a.config.doc == doc) {
             let after = self.config.tunables.not_served_after;
-            let before = account.answers.no_longer_served_by(after);
+            let before = account.no_longer_served_by(after);
             account.answers.note(&event, Instant::now(), after);
-            if account.answers.no_longer_served_by(after) != before {
+            if account.no_longer_served_by(after) != before {
                 self.account_version += 1;
             }
             if matches!(
@@ -3272,9 +3285,7 @@ impl<B: TransportBinder> Actor<B> {
             last_read_ms: account.last_read_ms,
             moved: account.moving.ready().cloned(),
             yet_to_follow: self.yet_to_follow(),
-            no_longer_served_by: account
-                .answers
-                .no_longer_served_by(self.config.tunables.not_served_after),
+            no_longer_served_by: account.no_longer_served_by(self.config.tunables.not_served_after),
             friendships: self.friendship_statuses(),
         }
     }

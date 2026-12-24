@@ -19,8 +19,8 @@ use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load, store};
 use keys_sync::{
     AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, LostOrStolen,
-    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, RemoveDevice, RemoveDeviceError, Tunables,
-    VerbError,
+    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, NodeId, RemoveDevice, RemoveDeviceError,
+    RoundEnd, SyncHint, Tunables, VerbError,
 };
 
 /// Every device of an account running the core on one fleet document, each
@@ -337,6 +337,46 @@ async fn a_device_yet_to_follow_is_named_and_stops_no_removal() {
         waiting() == Some(vec![fleet.devices[1].fleet_id()])
     })
     .await;
+}
+
+/// A device that goes on refusing the document is named, and what it said
+/// before this device was suspended counts for nothing afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusals_either_side_of_a_suspension_are_no_stretch() {
+    const AFTER: Duration = Duration::from_millis(100);
+    let net = FakeNet::default();
+    let tuned = Tunables {
+        not_served_after: AFTER,
+        ..tunables()
+    };
+    let fleet = Fleet::of_tuned(&net, 2, &tuned).await;
+    let a = &fleet.peers[0];
+    let other = NodeId(fleet.devices[1].enrolment.endpoint_id());
+    let refuses = || {
+        let node = a.node().expect("a node");
+        net.round_ended(node, fleet.doc, other, RoundEnd::NotServed);
+    };
+    let named = || a.service.account_status().no_longer_served_by;
+    let open = || a.service.account_status().phase == AccountPhase::Open;
+    until("a to read both devices", || {
+        let read = a.service.account_status().read;
+        read.is_some_and(|read| read.view.devices.len() == 2)
+    })
+    .await;
+
+    refuses();
+    tokio::time::sleep(SETTLE).await;
+    a.service.hint(SyncHint::AppBackground);
+    until("a to be suspended", || a.node().is_none()).await;
+    a.service.hint(SyncHint::AppForeground);
+    until("a to have the document open again", open).await;
+    tokio::time::sleep(AFTER).await;
+    refuses();
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(named(), []);
+
+    refuses();
+    until("the refusals to be named", || named() == [other]).await;
 }
 
 /// The test tunables, with a move serving the document it left for
