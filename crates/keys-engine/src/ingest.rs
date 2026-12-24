@@ -885,18 +885,6 @@ pub struct IngestPeerOutcome {
     /// this is reconciled out-of-band like the location pass. (The name
     /// predates the fold.) The local side changed → the caller must persist.
     pub history_pruned: Vec<Uuid>,
-    /// Shared entries whose `keys.history_tombstones.v1` list doesn't parse on
-    /// one side or both (damaged, or a shape this build can't read). Nothing
-    /// of such an entry is taken from the peer: local's entry (fields,
-    /// location, history, tombstone list) stays exactly as it is. A caller
-    /// must not treat the pass as proof the copy is merged, any more than for
-    /// `unrecognised`. A list unreadable on both sides (the same damaged value
-    /// on each) keeps the copy unsettled until one side is repaired.
-    pub tombstones_unreadable: Vec<Uuid>,
-    /// Shared entries whose classify verdict this build doesn't know (the
-    /// enum is `#[non_exhaustive]`). Left untouched locally; a caller must not
-    /// treat the pass as proof the other side can be overwritten with local.
-    pub unrecognised: Vec<Uuid>,
     /// Shared entries where our version stands and the peer has yet to take
     /// it, and part of what the peer's copy holds beside its version (history,
     /// tombstones, facets) was left there until it does, because taking it now
@@ -944,6 +932,8 @@ pub(crate) fn ingest_peer(
     // A payload either side protects is protected on both before anything
     // compares versions: the flag is part of an entry's content hash.
     let (local, peer, raised) = share_protected_flags(local, peer);
+    let local = without_unreadable_tombstones(local);
+    let peer = without_unreadable_tombstones(peer);
     let (local, peer): (&Vault, &Vault) = (&local, &peer);
     let protection_raised = entries_using_binaries(&local.root, &raised);
 
@@ -1059,16 +1049,6 @@ pub(crate) fn ingest_peer(
             outcome.added.push(uuid);
             continue;
         };
-        // A history tombstone list that doesn't parse, on either side, can't
-        // be unioned, and the verdict arms below can replace local's entry
-        // with a version whose history only that union would carry over. So
-        // nothing of this entry is taken from this peer: no field merge, no
-        // adoption, no move, no history; local's entry stays exactly as it
-        // is until a build (or a repaired copy) can read both lists.
-        if !history_tombstones_readable(local_entry) || !history_tombstones_readable(peer_entry) {
-            outcome.tombstones_unreadable.push(uuid);
-            continue;
-        }
         // Which history the verdict arm leaves in the mirror, and so what the
         // history pass below folds from. Held until an arm says otherwise —
         // the conservative default for a verdict this code doesn't know.
@@ -1250,13 +1230,14 @@ pub(crate) fn ingest_peer(
                 )?;
                 outcome.conflicted.push(uuid);
             }
-            // `Classification` is `#[non_exhaustive]`; a future verdict variant
-            // must be handled explicitly above. Until one exists, conservatively
-            // do nothing for this entry — never silently advance (and thus
-            // overwrite) the local side on a verdict we don't understand —
-            // and record it, so the caller doesn't overwrite the other side
-            // with local either.
-            _ => outcome.unrecognised.push(uuid),
+            // `Classification` is `#[non_exhaustive]`: a new verdict must be
+            // handled explicitly above. Until it is, the whole merge fails and
+            // changes neither side, so it can't pass unnoticed.
+            _ => {
+                return Err(EngineError::Serialise(
+                    "merge: a verdict this build doesn't handle".to_owned(),
+                ));
+            }
         }
 
         // Location LWW (Phase 5d), orthogonal to the content verdict above:
@@ -1391,10 +1372,7 @@ pub(crate) fn ingest_peer(
     mark_protected_blobs(&tx, &peer.binaries)?;
     // Raising a pool flag changes what local's file holds for these entries.
     for uuid in protection_raised {
-        if !outcome.auto_merged.contains(&uuid)
-            && !outcome.deleted.contains(&uuid)
-            && !outcome.tombstones_unreadable.contains(&uuid)
-        {
+        if !outcome.auto_merged.contains(&uuid) && !outcome.deleted.contains(&uuid) {
             outcome.auto_merged.push(uuid);
         }
     }
@@ -2343,9 +2321,41 @@ fn has_history_tombstone(entry: &Entry) -> bool {
         .any(|c| c.key == keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY)
 }
 
-/// Does `entry`'s `keys.history_tombstones.v1` list (if any) parse?
-fn history_tombstones_readable(entry: &Entry) -> bool {
-    keepass_merge::parse_tombstones(&entry.custom_data).is_ok()
+/// Does `entry` carry a `keys.history_tombstones.v1` list that doesn't parse?
+fn has_unreadable_tombstones(entry: &Entry) -> bool {
+    keepass_merge::parse_tombstones(&entry.custom_data).is_err()
+}
+
+/// `vault` with every history tombstone list that doesn't parse left out of
+/// its entry, borrowed if there is none. A list that can't be read names no
+/// deletion, so the merge goes by the other side's; `keepass_merge` reads one
+/// the same way. A version the list recorded as deleted can come back from a
+/// copy that still has it, which loses nothing; holding the entry back
+/// instead would keep every edit to it from every other copy.
+///
+/// Only damage should do this. A list of a new shape takes a new key
+/// ([`keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY`] ends in its version), or a
+/// build that can't read it would drop it here.
+fn without_unreadable_tombstones(vault: Cow<'_, Vault>) -> Cow<'_, Vault> {
+    fn drop_from(group: &mut Group) {
+        for entry in &mut group.entries {
+            if has_unreadable_tombstones(entry) {
+                entry
+                    .custom_data
+                    .retain(|c| c.key != keepass_merge::TOMBSTONE_CUSTOM_DATA_KEY);
+            }
+        }
+        group.groups.iter_mut().for_each(drop_from);
+    }
+    let damaged = collect_entries(&vault.root)
+        .into_iter()
+        .any(has_unreadable_tombstones);
+    if !damaged {
+        return vault;
+    }
+    let mut vault = vault.into_owned();
+    drop_from(&mut vault.root);
+    Cow::Owned(vault)
 }
 
 /// Reconcile history-snapshot deletions for an entry held in conflict — the
@@ -5038,101 +5048,84 @@ mod ingest_peer_tests {
         .expect("read tombstone slot")
     }
 
+    /// A tombstone list that doesn't parse, on either side, reads as empty:
+    /// the entry merges like any other.
     #[test]
-    fn an_unreadable_local_tombstone_list_holds_back_only_that_entry() {
-        // `id`'s local tombstone list doesn't parse; the peer edited its title
-        // and holds a snapshot local lacks. `other` carries an ordinary peer
-        // edit in the same pass.
-        let id = Uuid::new_v4();
-        let other = Uuid::new_v4();
-        let s1 = snap(id, "T", "s1", 1000);
-        let local = vault_of(vec![
-            with_tombstone_slot(
-                live(id, "T", "p", 4000, vec![s1.clone()]),
+    fn an_unreadable_tombstone_list_does_not_hold_its_entry_back() {
+        for (ours_damaged, theirs_damaged) in [(true, false), (false, true), (true, true)] {
+            let id = Uuid::new_v4();
+            let s1 = snap(id, "T", "s1", 1000);
+            let damaged = |entry: Entry, damaged: bool| {
+                if damaged {
+                    with_tombstone_slot(entry, UNREADABLE_TOMBSTONES)
+                } else {
+                    entry
+                }
+            };
+            let ours = live(id, "T", "p", 4000, vec![s1.clone()]);
+            let history = vec![s1, snap(id, "T", "s2", 2000), snap(id, "T", "p", 4000)];
+            let theirs = live(id, "T-PEER", "p", 5000, history);
+            let local = vault_of(vec![damaged(ours, ours_damaged)]);
+            let peer = vault_of(vec![damaged(theirs, theirs_damaged)]);
+            let (conn, outcome) = run(&local, "peerB", &peer);
+            assert_eq!(outcome.auto_merged, vec![id], "{outcome:?}");
+            assert_eq!(local_title(&conn, id), "T-PEER");
+            assert_eq!(history_rows(&conn, id), 3);
+        }
+    }
+
+    /// The list that does parse is the one the merged entry goes by, whichever
+    /// side has it: the deletion it records is still carried out.
+    #[test]
+    fn a_readable_tombstone_list_wins_over_an_unreadable_one() {
+        for ours_damaged in [true, false] {
+            let id = Uuid::new_v4();
+            let kept = snap(id, "T", "kept", 1000);
+            let deleted = snap(id, "T", "deleted", 2000);
+            let mut readable = live(id, "T", "p", 4000, vec![kept.clone()]);
+            keepass_merge::add_history_tombstone(
+                &mut readable,
+                &deleted,
+                &[],
+                keepass_merge::TombstoneReason::UserDelete,
+                None,
+                chrono::DateTime::from_timestamp(4000, 0).expect("time"),
+            )
+            .expect("tombstone");
+            let unreadable = with_tombstone_slot(
+                live(id, "T", "p", 4000, vec![kept, deleted]),
                 UNREADABLE_TOMBSTONES,
-            ),
-            live(other, "O", "o0", 1000, vec![]),
-        ]);
-        let peer = vault_of(vec![
-            live(
-                id,
-                "T-PEER",
-                "p",
-                5000,
-                vec![s1, snap(id, "T", "s2", 2000), snap(id, "T", "p", 4000)],
-            ),
-            live(other, "O", "o1", 2000, vec![snap(other, "O", "o0", 1000)]),
-        ]);
-        let (conn, outcome) = run(&local, "peerB", &peer);
-        assert_eq!(outcome.tombstones_unreadable, vec![id]);
-        assert!(!outcome.auto_merged.contains(&id), "{outcome:?}");
-        assert!(!outcome.history_pruned.contains(&id), "{outcome:?}");
-        assert_eq!(local_title(&conn, id), "T", "the peer's edit is not taken");
-        assert_eq!(history_rows(&conn, id), 1, "nor its snapshots");
-        assert_eq!(
-            tombstone_slot(&conn, id).as_deref(),
-            Some(UNREADABLE_TOMBSTONES),
-            "the slot is left exactly as it was"
-        );
-        assert_eq!(
-            outcome.auto_merged,
-            vec![other],
-            "the rest of the pass applies"
-        );
-        assert_eq!(
-            history_rows(&conn, other),
-            1,
-            "and folds the peer's history"
-        );
+            );
+            let (ours, theirs) = if ours_damaged {
+                (unreadable, readable)
+            } else {
+                (readable, unreadable)
+            };
+            let (conn, _) = run(&vault_of(vec![ours]), "peerB", &vault_of(vec![theirs]));
+            assert_eq!(history_rows(&conn, id), 1, "ours damaged: {ours_damaged}");
+            let list = tombstone_slot(&conn, id).expect("the list that parses");
+            assert!(
+                serde_json::from_str::<Vec<serde_json::Value>>(&list).is_ok_and(|l| l.len() == 1)
+            );
+        }
     }
 
+    /// A clash the peer resolved is settled by its answer, though the peer's
+    /// list doesn't parse: its history shows that it knew our version.
     #[test]
-    fn an_unreadable_peer_tombstone_list_leaves_the_local_entry_as_it_is() {
-        let id = Uuid::new_v4();
-        let s1 = snap(id, "T", "s1", 1000);
-        let local = vault_of(vec![live(id, "T", "p", 4000, vec![s1.clone()])]);
-        let peer = vault_of(vec![with_tombstone_slot(
-            live(
-                id,
-                "T-PEER",
-                "p",
-                5000,
-                vec![s1, snap(id, "T", "s2", 2000), snap(id, "T", "p", 4000)],
-            ),
-            UNREADABLE_TOMBSTONES,
-        )]);
-        let (conn, outcome) = run(&local, "peerB", &peer);
-        assert_eq!(outcome.tombstones_unreadable, vec![id]);
-        assert!(outcome.auto_merged.is_empty(), "{outcome:?}");
-        assert!(outcome.history_pruned.is_empty(), "{outcome:?}");
-        assert_eq!(local_title(&conn, id), "T");
-        assert_eq!(history_rows(&conn, id), 1);
-        assert_eq!(
-            tombstone_slot(&conn, id),
-            None,
-            "nothing written to the slot"
-        );
-    }
-
-    #[test]
-    fn an_unreadable_tombstone_list_blocks_adopting_a_peer_resolution() {
-        // The peer resolved a title clash, so the adopt arm would replace
-        // local's entry, history included, with the peer's. With the peer's
-        // list unreadable nothing of the entry is taken: local's value and
-        // its history stay, and no conflict row is written.
+    fn an_unreadable_tombstone_list_does_not_block_a_peer_resolution() {
         let id = Uuid::new_v4();
         let local = vault_of(vec![forked(id, ("T", "p0"), 1000, ("T-MINE", "p0"))]);
-        let mut peer_entry = forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0"));
-        peer_entry = with_tombstone_slot(peer_entry, UNREADABLE_TOMBSTONES);
-        let peer = with_resolution(vault_of(vec![peer_entry]), id, "Title", 2000);
+        let mut ours = local.root.entries[0].clone();
+        ours.history.clear();
+        let mut theirs = forked(id, ("T", "p0"), 1000, ("T-THEIRS", "p0"));
+        theirs.history.push(ours);
+        let theirs = with_tombstone_slot(theirs, UNREADABLE_TOMBSTONES);
+        let peer = with_resolution(vault_of(vec![theirs]), id, "Title", 2000);
         let (conn, outcome) = run(&local, "peerB", &peer);
-        assert_eq!(outcome.tombstones_unreadable, vec![id]);
-        assert!(outcome.auto_merged.is_empty(), "{outcome:?}");
         assert!(outcome.conflicted.is_empty(), "{outcome:?}");
-        assert_eq!(local_title(&conn, id), "T-MINE", "local's value stays");
-        assert_eq!(history_titles(&conn, id), vec!["T"], "and its history");
+        assert_eq!(local_title(&conn, id), "T-THEIRS");
         assert_eq!(conflict_rows_for(&conn, id), 0);
-        assert_eq!(tombstone_slot(&conn, id), None);
     }
 
     #[test]

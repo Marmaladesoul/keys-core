@@ -1113,12 +1113,6 @@ pub(crate) struct DiskReconcile {
 /// delete the mirror is told instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileShortfall {
-    /// Entries left alone on both sides, as this build can't read what one of
-    /// them holds: an unrecognised verdict or an unreadable tombstone list.
-    /// The file's copy may exist nowhere else, and is in no conflict row, so
-    /// while there is one a merge that took nothing in doesn't owe the file a
-    /// write for what else it lacks.
-    pub unmerged: Vec<uuid::Uuid>,
     /// Entries the file has, without everything the mirror holds of them: an
     /// old version, the expiry, the built-in icon or the custom data.
     pub held_in_part: Vec<uuid::Uuid>,
@@ -1127,14 +1121,11 @@ pub struct FileShortfall {
 /// What [`ingest_kdbx_as_owner`] did with one copy.
 struct OwnerIngest {
     result: ParkConflictsResult,
-    /// The merge took everything the copy holds: it parked no conflict, met
-    /// no classify verdict this build doesn't know, read every history
-    /// tombstone list, and left nothing for the peer to take our version
-    /// first. Only then is the copy done with ([`PeerHead`]): a parked peer
-    /// value lives only in conflict rows, which dismissing the badge drops, an
-    /// unrecognised verdict or unreadable tombstone list leaves its entry for
-    /// a build that can read it, and what was left behind is taken from the
-    /// same bytes if only our side has changed since.
+    /// The merge took everything the copy holds: it parked no conflict, and
+    /// left nothing for the peer to take our version first. Only then is the
+    /// copy done with ([`PeerHead`]): a parked peer value lives only in
+    /// conflict rows, which dismissing the badge drops, and what was left
+    /// behind is taken from the same bytes if only our side has changed since.
     settled: bool,
     /// Empty for a peer's copy.
     shortfall: FileShortfall,
@@ -1167,9 +1158,7 @@ fn ingest_kdbx_as_owner(
     // on auto-merge and writes owner rows on a held conflict, committing its
     // own transaction.
     let outcome = engine.ingest_owned(owner, &remote_vault)?;
-    let unmerged = [&outcome.unrecognised[..], &outcome.tombstones_unreadable].concat();
-    let settled =
-        outcome.conflicted.is_empty() && unmerged.is_empty() && outcome.left_for_peer.is_empty();
+    let settled = outcome.conflicted.is_empty() && outcome.left_for_peer.is_empty();
 
     // Loop-safety discriminator: only an advanced local side (a non-empty
     // `auto_merged`, `added`, `deleted`, `moved`, or `history_pruned`) is
@@ -1210,26 +1199,22 @@ fn ingest_kdbx_as_owner(
         // this file reads our version from it, over the history we decided
         // by. Old versions only the replaced file held go with it, if no
         // device that wrote it is still there.
-        // Nor is a file written that holds an entry this build can't read:
-        // its copy is in no conflict row, so the write would lose it.
         let mut result = ParkConflictsResult::NoChange;
         let mut shortfall = FileShortfall::default();
         if owner == Owner::File {
             let clean = !engine.persistence_state()?.is_dirty();
             let mut local_vault = engine.project_to_vault()?;
-            let unsettled = [&outcome.conflicted[..], &unmerged].concat();
-            leave_out(&mut local_vault.root, &unsettled);
-            leave_out(&mut remote_vault.root, &unsettled);
+            leave_out(&mut local_vault.root, &outcome.conflicted);
+            leave_out(&mut remote_vault.root, &outcome.conflicted);
             shortfall.held_in_part = crate::ingest::held_in_part(&local_vault, &remote_vault);
             let lacks_more = file_lacks_content(&mut local_vault, &remote_vault)?;
-            if clean && lacks_more && unmerged.is_empty() {
+            if clean && lacks_more {
                 result = ParkConflictsResult::Applied {
                     applied: MergeStats::default(),
                     parked: parked_summary(&outcome.conflicted),
                     needs_write_back: true,
                 };
             }
-            shortfall.unmerged = unmerged;
         }
         return Ok(OwnerIngest {
             result,
@@ -1263,12 +1248,9 @@ fn ingest_kdbx_as_owner(
     let mut local_vault = engine.project_to_vault()?;
     let (needs_write_back, shortfall) = if owner == Owner::File {
         let mut held_in_part = crate::ingest::held_in_part(&local_vault, &remote_vault);
-        // Named as held or unmerged already.
-        held_in_part.retain(|id| !outcome.conflicted.contains(id) && !unmerged.contains(id));
-        let shortfall = FileShortfall {
-            unmerged,
-            held_in_part,
-        };
+        // Named as held already.
+        held_in_part.retain(|id| !outcome.conflicted.contains(id));
+        let shortfall = FileShortfall { held_in_part };
         (
             file_lacks_content(&mut local_vault, &remote_vault)?,
             shortfall,

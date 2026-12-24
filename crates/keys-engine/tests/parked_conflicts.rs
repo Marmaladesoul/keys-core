@@ -2457,41 +2457,13 @@ fn an_edit_at_the_cap_leaves_an_unreadable_tombstone_list_alone() {
         history_tombstone_slot(&f.engine, seed).as_deref(),
         Some(UNREADABLE_TOMBSTONES),
     );
-
-    // Saved and read back by a fresh engine, the slot is still as it was. The
-    // save needs the file reconciled first (it was written outside the
-    // engine); that pass skips the entry, whose list is unreadable on both
-    // sides.
-    f.engine
-        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
-        .expect("reconcile");
-    f.engine
-        .save_to_kdbx(&f.kdbx_path, &mut reopen_kdbx(&f.kdbx_path), None)
-        .expect("save the edit");
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut fresh = Engine::open(
-        &dir.path().join("fresh.db"),
-        &FixedKey(DB_KEY_BYTES),
-        protector(),
-        None,
-    )
-    .expect("open fresh");
-    fresh
-        .ingest_from_kdbx(&reopen_kdbx(&f.kdbx_path))
-        .expect("fresh ingest");
-    assert_eq!(fresh.history(seed).expect("history").len(), 1);
-    assert_eq!(
-        history_tombstone_slot(&fresh, seed).as_deref(),
-        Some(UNREADABLE_TOMBSTONES),
-    );
 }
 
-/// A copy carrying an unreadable tombstone list on one entry still merges
-/// (the disk reconcile and a peer pull both succeed, and an ordinary change
-/// elsewhere in it applies), takes nothing of that entry, and is left
-/// unsettled so it is offered again.
+/// A copy carrying an unreadable tombstone list on one entry merges in full,
+/// that entry too, from a peer and from the vault file, and the damaged list
+/// isn't passed on.
 #[test]
-fn an_unreadable_tombstone_list_in_a_copy_leaves_it_unsettled() {
+fn a_copy_with_an_unreadable_tombstone_list_merges_in_full() {
     let mut f = fixture();
     let seed = seed_with_history(&mut f);
     f.engine
@@ -2525,7 +2497,7 @@ fn an_unreadable_tombstone_list_in_a_copy_leaves_it_unsettled() {
         .engine
         .ingest_peer_from_kdbx(&copy_path, &composite(), "device-b")
         .expect("the pass succeeds");
-    assert!(!ingested.settled, "the copy must stay unsettled");
+    assert!(ingested.settled, "nothing was left behind");
     assert!(
         matches!(ingested.result, ParkConflictsResult::Applied { .. }),
         "the rest of the copy applies, got {:?}",
@@ -2540,24 +2512,21 @@ fn an_unreadable_tombstone_list_in_a_copy_leaves_it_unsettled() {
         "the copy's added entry arrived",
     );
     let username = |e: &Engine| e.entry(seed).expect("entry").expect("present").username;
-    assert_eq!(
-        username(&f.engine),
-        "v3",
-        "the copy's edit to the seed is not taken"
-    );
+    assert_eq!(username(&f.engine), "v4");
     assert_eq!(
         f.engine.history(seed).expect("history").len(),
-        history_before,
-        "nor its history",
+        history_before + 1,
     );
     assert_eq!(history_tombstone_slot(&f.engine, seed), None);
 
-    // The disk reconcile of a file carrying it succeeds too.
+    // As the vault file, it settles: nothing is owed, and nothing written.
+    save(&mut f);
     std::fs::copy(&copy_path, &f.kdbx_path).expect("copy over the vault file");
-    f.engine
-        .reconcile_with_disk_park_conflicts(&f.kdbx_path, &composite(), chrono::Utc::now())
-        .expect("the disk reconcile succeeds");
-    assert_eq!(username(&f.engine), "v3");
+    for _ in 0..2 {
+        let _ = reconcile(&mut f);
+        assert!(!f.engine.persistence_state().expect("state").is_dirty());
+    }
+    assert_eq!(username(&f.engine), "v4");
 }
 
 // ── What the file still lacks once a conflict is parked ──
@@ -2802,12 +2771,10 @@ fn add_newer_group(engine: &mut Engine) {
         .expect("create");
 }
 
-/// The file's copy of an entry this build can't merge is in no conflict row,
-/// so where nothing came in from a file holding one, the file isn't owed a
-/// write, whatever else it lacks: the entry is named instead. Every later
-/// merge names it again.
+/// A damaged list in a file doesn't keep the file from being owed what it
+/// lacks, and once written the file settles: it isn't written again.
 #[test]
-fn a_file_holding_an_entry_that_cannot_be_merged_is_not_written() {
+fn a_file_holding_an_unreadable_tombstone_list_is_written_once() {
     let mut f = fixture();
     let seed = the_entry(&f.engine);
     write_tombstone_slot_to_file(&mut f, seed, UNREADABLE_TOMBSTONES);
@@ -2817,13 +2784,11 @@ fn a_file_holding_an_entry_that_cannot_be_merged_is_not_written() {
     save(&mut f);
     std::fs::write(&f.kdbx_path, &theirs).expect("put theirs back");
 
+    let _ = reconcile(&mut f);
+    assert!(f.engine.persistence_state().expect("state").is_dirty());
+    save(&mut f);
     for _ in 0..2 {
-        let result = reconcile(&mut f);
-        assert!(
-            matches!(result, ParkConflictsResult::NoChange),
-            "got {result:?}"
-        );
-        assert_eq!(f.engine.file_shortfall().unmerged, vec![seed]);
+        let _ = reconcile(&mut f);
         assert!(!f.engine.persistence_state().expect("state").is_dirty());
     }
 }

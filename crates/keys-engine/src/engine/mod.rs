@@ -1006,8 +1006,7 @@ impl Engine {
     /// Whether the vault file this engine last merged holds less than the
     /// mirror though the mirror is owed no write
     /// ([`crate::PersistenceState::is_dirty`] is false): it was left with a conflict,
-    /// or with an entry this build can't merge, and writing it for that alone
-    /// would lose the file's version. So a clean mirror doesn't by itself mean
+    /// and writing it for that alone would lose the file's version. So a clean mirror doesn't by itself mean
     /// that the file holds everything. False again once the file is saved,
     /// taken in or settled against.
     #[must_use]

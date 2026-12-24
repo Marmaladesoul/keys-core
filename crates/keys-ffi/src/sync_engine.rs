@@ -291,7 +291,7 @@ impl VaultEngine for SyncVaultEngine {
 mod tests {
     use keepass_core::CompositeKey;
     use keepass_core::format::{Argon2Variant, Argon2Version, KdfParams};
-    use keepass_core::model::{CustomDataItem, EntryId, HistoryPolicy, NewEntry};
+    use keepass_core::model::{EntryId, HistoryPolicy, NewEntry};
 
     use super::*;
     use crate::{
@@ -404,10 +404,8 @@ mod tests {
 
     const PASSWORD: &str = "test-password";
 
-    /// The vault file at `path`, with its entry `id` renamed by another app,
-    /// which leaves the entry's list of deleted history unreadable if
-    /// `damaged`.
-    fn renamed(path: &Path, id: EntryId, title: &str, damaged: bool) -> Vec<u8> {
+    /// The vault file at `path`, with its entry `id` renamed by another app.
+    fn renamed(path: &Path, id: EntryId, title: &str) -> Vec<u8> {
         let mut kdbx = Kdbx::open(path)
             .expect("open")
             .read_header()
@@ -416,21 +414,13 @@ mod tests {
             .expect("unlock");
         kdbx.edit_entry(id, HistoryPolicy::Snapshot, |e| {
             e.set_title(title);
-            if damaged {
-                e.custom_data_mut().push(CustomDataItem::new(
-                    "keys.history_tombstones.v1".to_owned(),
-                    "not a list this build can read".to_owned(),
-                    None,
-                ));
-            }
         })
         .expect("edit");
         kdbx.save_to_bytes().expect("bytes")
     }
 
     /// A clean mirror isn't proof that the file holds it. Another app's file
-    /// that the engine leaves as it is, for a conflict or for an entry it
-    /// can't merge, may lack what a peer's copy brought: the core hears so,
+    /// that the engine leaves as it is, for a conflict, may lack what a peer's copy brought: the core hears so,
     /// even attached afterwards, and the same copy merged again counts only
     /// once a later save holds it.
     #[test]
@@ -440,90 +430,79 @@ mod tests {
             keyfile: None,
         };
         let peer_id = DeviceId([7; 32]);
-        for unreadable in [false, true] {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            let dir = tempfile::tempdir().expect("tempdir");
-            let vault = dir.path().join("vault.kdbx");
-            let copy = dir.path().join("copy.kdbx");
-            let path = vault.to_string_lossy().into_owned();
-            let mut first =
-                Kdbx::create_empty_v4(&CompositeKey::from_password(PASSWORD.as_bytes()), "test")
-                    .expect("create");
-            let root = first.vault().root.id;
-            let id = first.add_entry(root, NewEntry::new("before")).expect("add");
-            std::fs::write(&vault, first.save_to_bytes().expect("bytes")).expect("write");
-            std::fs::write(&copy, renamed(&vault, id, "the peer's", false)).expect("write copy");
-            let theirs = renamed(&vault, id, "another app's", unreadable);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = dir.path().join("vault.kdbx");
+        let copy = dir.path().join("copy.kdbx");
+        let path = vault.to_string_lossy().into_owned();
+        let mut first =
+            Kdbx::create_empty_v4(&CompositeKey::from_password(PASSWORD.as_bytes()), "test")
+                .expect("create");
+        let root = first.vault().root.id;
+        let id = first.add_entry(root, NewEntry::new("before")).expect("add");
+        std::fs::write(&vault, first.save_to_bytes().expect("bytes")).expect("write");
+        std::fs::write(&copy, renamed(&vault, id, "the peer's")).expect("write copy");
+        let theirs = renamed(&vault, id, "another app's");
 
-            let engine = Engine::open(
-                dir.path().join("keys.db").to_string_lossy().into_owned(),
-                Arc::new(FixedKeys),
-                Arc::new(FixedKeys),
-                None,
-            )
-            .expect("open engine");
-            let save_owed = || {
-                runtime
-                    .block_on(engine.save_owed(path.clone(), PASSWORD.to_owned(), None, None, None))
-                    .expect("save owed")
-            };
+        let engine = Engine::open(
+            dir.path().join("keys.db").to_string_lossy().into_owned(),
+            Arc::new(FixedKeys),
+            Arc::new(FixedKeys),
+            None,
+        )
+        .expect("open engine");
+        let save_owed = || {
             runtime
-                .block_on(engine.sync_with_disk(
-                    path.clone(),
-                    PASSWORD.to_owned(),
-                    None,
-                    None,
-                    None,
-                ))
-                .expect("first sync");
-            let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let attach = || {
-                let sink = Arc::clone(&heard);
-                let adapter = SyncVaultEngine::new(
-                    Arc::clone(&engine),
-                    vault.clone(),
-                    runtime.handle().clone(),
-                );
-                adapter.subscribe_persistence(keys_sync::PersistenceTap::new(Arc::new(
-                    move |_, held| sink.lock().expect("lock").push(held),
-                )));
-                adapter
-            };
-            let last_heard = || *heard.lock().expect("lock").last().expect("a report");
-            let adapter = attach();
+                .block_on(engine.save_owed(path.clone(), PASSWORD.to_owned(), None, None, None))
+                .expect("save owed")
+        };
+        runtime
+            .block_on(engine.sync_with_disk(path.clone(), PASSWORD.to_owned(), None, None, None))
+            .expect("first sync");
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attach = || {
+            let sink = Arc::clone(&heard);
+            let adapter =
+                SyncVaultEngine::new(Arc::clone(&engine), vault.clone(), runtime.handle().clone());
+            adapter.subscribe_persistence(keys_sync::PersistenceTap::new(Arc::new(
+                move |_, held| sink.lock().expect("lock").push(held),
+            )));
+            adapter
+        };
+        let last_heard = || *heard.lock().expect("lock").last().expect("a report");
+        let adapter = attach();
 
-            let merged = adapter.ingest_peer(peer_id, &copy, &key).expect("merge");
-            assert_eq!(merged.outcome, IngestOutcome::Merged);
-            save_owed();
-            let point = merged.owed.expect("unsaved");
-            assert!(matches!(last_heard(), keys_sync::MirrorHeld::UpTo(at) if at >= point));
-            let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
-            assert_eq!(again.owed, None, "the file holds it");
+        let merged = adapter.ingest_peer(peer_id, &copy, &key).expect("merge");
+        assert_eq!(merged.outcome, IngestOutcome::Merged);
+        save_owed();
+        let point = merged.owed.expect("unsaved");
+        assert!(matches!(last_heard(), keys_sync::MirrorHeld::UpTo(at) if at >= point));
+        let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
+        assert_eq!(again.owed, None, "the file holds it");
 
-            std::fs::write(&vault, &theirs).expect("their file lands");
-            save_owed();
-            assert_eq!(
-                std::fs::read(&vault).expect("read"),
-                theirs,
-                "left as it is"
-            );
-            let clean = |e: &Engine| !e.persistence_state().expect("state").is_dirty;
-            assert!(clean(&engine), "nothing is owed for it");
-            assert_eq!(last_heard(), keys_sync::MirrorHeld::Short);
-            heard.lock().expect("lock").clear();
-            let adapter = attach();
-            assert_eq!(last_heard(), keys_sync::MirrorHeld::Short, "attached since");
+        std::fs::write(&vault, &theirs).expect("their file lands");
+        save_owed();
+        assert_eq!(
+            std::fs::read(&vault).expect("read"),
+            theirs,
+            "left as it is"
+        );
+        let clean = |e: &Engine| !e.persistence_state().expect("state").is_dirty;
+        assert!(clean(&engine), "nothing is owed for it");
+        assert_eq!(last_heard(), keys_sync::MirrorHeld::Short);
+        heard.lock().expect("lock").clear();
+        let adapter = attach();
+        assert_eq!(last_heard(), keys_sync::MirrorHeld::Short, "attached since");
 
-            let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
-            assert_eq!(again.outcome, IngestOutcome::NoChange);
-            let point = again.owed.expect("the file may lack it");
-            runtime
-                .block_on(engine.save_to_kdbx(path.clone(), PASSWORD.to_owned(), None))
-                .expect("save over it");
-            assert!(matches!(last_heard(), keys_sync::MirrorHeld::UpTo(at) if at >= point));
-            let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
-            assert_eq!(again.owed, None, "the file holds it again");
-        }
+        let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
+        assert_eq!(again.outcome, IngestOutcome::NoChange);
+        let point = again.owed.expect("the file may lack it");
+        runtime
+            .block_on(engine.save_to_kdbx(path.clone(), PASSWORD.to_owned(), None))
+            .expect("save over it");
+        assert!(matches!(last_heard(), keys_sync::MirrorHeld::UpTo(at) if at >= point));
+        let again = adapter.ingest_peer(peer_id, &copy, &key).expect("again");
+        assert_eq!(again.owed, None, "the file holds it again");
     }
 
     /// The save an adoption ends with writes its temporary file where the
