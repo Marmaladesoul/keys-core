@@ -16,7 +16,7 @@ use crate::{
 };
 use keepass_core::CompositeKey;
 use keepass_core::kdbx::{Kdbx, Unlocked};
-use keepass_core::model::{EntryId, HistoryPolicy, NewEntry, Vault};
+use keepass_core::model::{EntryId, Group, HistoryPolicy, NewEntry, Vault};
 use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -838,5 +838,71 @@ fn a_deferred_transaction_reads_one_snapshot_though_the_mirror_moves_between_rea
         crate::save::mirror_moved_since(&pconn, seq_at_first_read)
             .expect("re-read the sequence outside the transaction"),
         "the sidecar write moved the mirror's sequence",
+    );
+}
+
+/// The value a second connection writes to `f.other` in the middle of a
+/// projection, chosen not to collide with any seed value.
+const MID_READ_NOTES: &str = "committed between the projection's reads";
+
+/// Every entry's notes in a projected vault, depth-first.
+fn all_notes(group: &Group, out: &mut Vec<String>) {
+    for entry in &group.entries {
+        out.push(entry.notes.clone());
+    }
+    for sub in &group.groups {
+        all_notes(sub, out);
+    }
+}
+
+/// Projects the mirror at `path` through [`crate::projection::project`] and
+/// returns every entry's notes.
+fn projected_notes(path: &std::path::Path) -> Vec<String> {
+    let conn = keyed_conn(path);
+    let vault = crate::projection::project(&conn, &FixedProtector).expect("project the mirror");
+    let mut notes = Vec::new();
+    all_notes(&vault.root, &mut notes);
+    notes
+}
+
+/// `project` reads every table under one deferred snapshot, so a commit that
+/// lands after its first read is invisible to its later reads: no torn vault
+/// (groups from before a write, entries from after) can reach a save. The
+/// companion test above drives that transaction by hand; this one drives it
+/// through `project` itself. An armed interpose has a second connection commit
+/// a change to `f.other` in the window between the group read (which pins the
+/// snapshot) and the entry read. Drop the deferred transaction in `project`
+/// and the entry read would land in its own later snapshot, so `during` would
+/// carry the mid-read notes and this test would fail.
+#[test]
+fn project_reads_one_snapshot_though_the_mirror_moves_between_reads() {
+    let f = fixture();
+
+    // The mid-read value is absent to begin with.
+    let before = projected_notes(&f.db_path);
+    assert!(
+        !before.iter().any(|n| n == MID_READ_NOTES),
+        "the mid-read value is absent before the write: {before:?}",
+    );
+
+    // A second connection commits a change to f.other after project() takes
+    // its snapshot (its first read) and before it reads the entry rows.
+    crate::projection::arm_after_snapshot_interpose(edit_other(
+        f.db_path.clone(),
+        f.other,
+        MID_READ_NOTES,
+    ));
+    let during = projected_notes(&f.db_path);
+    assert!(
+        !during.iter().any(|n| n == MID_READ_NOTES),
+        "project held one snapshot across the mid-read commit: {during:?}",
+    );
+
+    // The write really did land: a later projection, nothing interposed, sees
+    // it — so the test exercised a genuine concurrent commit, not a no-op.
+    let after = projected_notes(&f.db_path);
+    assert!(
+        after.iter().any(|n| n == MID_READ_NOTES),
+        "a later projection sees the committed write: {after:?}",
     );
 }
