@@ -36,6 +36,7 @@ mod kdf;
 mod pairing;
 mod pairing_frames;
 mod pairing_net;
+mod save_owed;
 mod sync_account;
 mod sync_serve;
 mod sync_succession;
@@ -441,6 +442,14 @@ enum Command {
         /// Path to the .kdbx vault.
         vault: PathBuf,
     },
+    /// Merge the vault file if it changed, then save if a write is owed: the
+    /// one call a client makes on a save or a file event. Prints
+    /// `outcome=<nothing-owed|saved|merged|merged-and-saved> held=<n>`, or
+    /// `refused=<case> dirty=<bool>` with a non-zero exit.
+    SaveOwed(save_owed::SaveOwedArgs),
+    /// `save-owed`, then close the engine in the same step: the one call a
+    /// client makes to lock or quit. A refusal leaves the engine open.
+    Lock(save_owed::SaveOwedArgs),
     /// Re-ingest the KDBX over the mirror — the client unlock path that
     /// decrypts the file to verify the password, then rebuilds the
     /// mirror from it. Prints `reingested`. An ingest REPLACES the
@@ -2579,6 +2588,28 @@ async fn main() -> Result<()> {
             let session =
                 Session::open(&vault, &password, clock_ms, uuid_seed, keyfile.clone()).await?;
             session.flush().await?;
+        }
+        Command::SaveOwed(args) => {
+            let session = Session::open(
+                args.vault(),
+                &password,
+                clock_ms,
+                uuid_seed,
+                keyfile.clone(),
+            )
+            .await?;
+            save_owed::run(session, args, false).await?;
+        }
+        Command::Lock(args) => {
+            let session = Session::open(
+                args.vault(),
+                &password,
+                clock_ms,
+                uuid_seed,
+                keyfile.clone(),
+            )
+            .await?;
+            save_owed::run(session, args, true).await?;
         }
         Command::Reingest { vault } => {
             let session =

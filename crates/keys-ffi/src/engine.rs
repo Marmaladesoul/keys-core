@@ -77,11 +77,12 @@ use crate::merge::{
     resolution_ffi_to_km,
 };
 use crate::protector::{BridgeProtector, VaultFieldProtector};
+use crate::save_owed::KeyFactors;
 
 /// FFI handle to a [`keys_engine::Engine`]. See module docs.
 #[derive(uniffi::Object)]
 pub struct Engine {
-    inner: Mutex<Option<eng::Engine>>,
+    pub(crate) inner: Mutex<Option<eng::Engine>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -187,6 +188,11 @@ impl Engine {
 
     /// Close the engine; subsequent method calls return
     /// [`EngineError::NotFound`] (`entity = "engine"`). Idempotent.
+    ///
+    /// This doesn't save. What the mirror still owes the vault file stays in
+    /// the mirror for the next open to write, so a client that deletes its
+    /// mirror afterwards loses it. [`Self::save_owed_and_close`] saves first
+    /// and closes only once nothing is owed.
     ///
     /// # Errors
     ///
@@ -1943,36 +1949,13 @@ impl Engine {
         keyfile: Option<KeyfileBytes>,
         temp_dir: Option<String>,
     ) -> Result<(), EngineError> {
-        let temp_dir = temp_dir.map(PathBuf::from);
-        let path_for_open = path.clone();
-        // The template is derived at the cost recorded for it: a file whose
-        // KDF settings changed under the mirror needs approval through the
-        // reconcile, not a silent derive here.
-        let recorded = self.with_engine(|e| Ok(e.recorded_kdf_cost()?))?;
-        let (mut kdbx, _read_signature) = tokio::task::spawn_blocking(move || {
-            crate::kdf::open_vault_file(
-                &path_for_open,
-                &pw,
-                keyfile.as_ref(),
-                recorded.as_ref(),
-                None,
-            )
-        })
-        .await
-        .map_err(|e| EngineError::Internal(format!("join: {e}")))??;
-        self.with_engine_mut(|e| {
-            // The template IS the file at `path` (as read above): refuse to
-            // overwrite it if it is a different vault or the other kind of
-            // vault (test vault vs ordinary). Checked under the same
-            // engine lock as the save, so no other engine op interleaves; a
-            // swap of the file itself between the read above and the rename
-            // is a residual window this gate does not close.
-            e.ensure_same_replica(
-                keys_engine::identity::file_identity(&kdbx),
-                &kdbx.vault().meta.custom_data,
-            )?;
-            Ok(e.save_to_kdbx(&path, &mut kdbx, temp_dir.as_deref())?)
-        })
+        let factors = KeyFactors {
+            password: pw,
+            keyfile,
+        };
+        Ok(self
+            .save_over_file(&path, &factors, temp_dir.as_deref())
+            .await?)
     }
 
     /// Shared core of the three constructors: bridge the foreign

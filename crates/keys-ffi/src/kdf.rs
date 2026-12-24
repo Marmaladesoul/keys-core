@@ -270,20 +270,19 @@ pub(crate) fn open_vault_file(
 ) -> Result<(Kdbx<Unlocked>, VouchedFile), EngineError> {
     let composite =
         crate::keyfile::composite_for_engine(password.expose_secret().as_bytes(), keyfile)?;
-    let (bytes, signature) =
-        VouchedFile::read(path).map_err(|e| EngineError::Internal(format!("open kdbx: {e}")))?;
-    let read = Kdbx::open_from_bytes(bytes)
-        .and_then(Kdbx::read_header)
-        .map_err(|e| EngineError::Internal(format!("open kdbx: {e}")))?;
-    kdf_cost::check_vault_header(&read, recorded, policy(approved))?;
-    let unlocked = read.unlock(&composite).map_err(|e| {
-        if keys_engine::error::is_key_refusal(&e) {
-            EngineError::VaultKeyRefused
-        } else {
+    keys_engine::reconcile::open_vault_file(path, &composite, recorded, policy(approved))
+        .map_err(open_failure)
+}
+
+/// What failing to open the vault's own file means across the seam: an
+/// unreadable file is [`EngineError::Internal`], anything else its own case.
+pub(crate) fn open_failure(error: keys_engine::EngineError) -> EngineError {
+    match error {
+        e @ (keys_engine::EngineError::Io(_) | keys_engine::EngineError::KdbxUnreadable(_)) => {
             EngineError::Internal(format!("open kdbx: {e}"))
         }
-    })?;
-    Ok((unlocked, signature))
+        other => other.into(),
+    }
 }
 
 /// Gate a file read with no mirror to hold it to: it may be derived within

@@ -163,6 +163,13 @@ pub enum EngineError {
     #[error("kdbx serialise failed: {0}")]
     Serialise(String),
 
+    /// The bytes of a KDBX file (the vault file, or a peer's copy) aren't a
+    /// whole file this build can read: truncated, damaged, or in a format it
+    /// doesn't know. Distinct from [`Self::VaultKeyRefused`], a file the key
+    /// didn't open.
+    #[error("the kdbx file can't be read: {0}")]
+    KdbxUnreadable(String),
+
     /// The supplied predicate (or the predicate persisted in a smart
     /// folder) cannot be compiled to SQL — typically because it
     /// contains a [`Predicate::Unknown`](crate::Predicate::Unknown)
@@ -435,12 +442,19 @@ pub fn is_key_refusal(err: &keepass_core::Error) -> bool {
 
 /// What a failed `unlock` of a KDBX file means: [`EngineError::VaultKeyRefused`]
 /// when the key didn't open it ([`is_key_refusal`]), otherwise
-/// [`EngineError::Serialise`] naming `context` and the cause.
+/// [`EngineError::KdbxUnreadable`] naming `context` and the cause. A derivation
+/// that couldn't run (too little memory) or a field protector with no key says
+/// nothing about the file, so those are [`EngineError::Serialise`].
 pub(crate) fn unlock_failure(context: &str, err: &keepass_core::Error) -> EngineError {
+    use keepass_core::{Error, crypto::CryptoError};
+
     if is_key_refusal(err) {
-        EngineError::VaultKeyRefused
-    } else {
-        EngineError::Serialise(format!("{context}: {err}"))
+        return EngineError::VaultKeyRefused;
+    }
+    let message = format!("{context}: {err}");
+    match err {
+        Error::Crypto(CryptoError::Kdf) | Error::Protector(_) => EngineError::Serialise(message),
+        _ => EngineError::KdbxUnreadable(message),
     }
 }
 
@@ -460,6 +474,20 @@ pub fn recorded_kdf_suffix<T: std::fmt::Display + ?Sized>(recorded: Option<&T>) 
 }
 
 impl EngineError {
+    /// Whether this is a disk with no room left (or a quota reached), met
+    /// writing a file or the mirror itself.
+    #[must_use]
+    pub fn is_storage_full(&self) -> bool {
+        match self {
+            Self::Io(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ),
+            Self::Sqlite(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            _ => false,
+        }
+    }
+
     /// True iff this error means the vault's local `SQLCipher` *sidecar* —
     /// a disposable derived cache of the canonical KDBX — can't be used
     /// because its cached key material is missing/invalid, so the engine
@@ -665,6 +693,30 @@ mod tests {
             panic!("a KDF failure must stay a Serialise error");
         };
         assert!(msg.starts_with("unlock disk kdbx: "), "{msg}");
+        assert!(matches!(
+            unlock_failure(
+                "unlock disk kdbx",
+                &CryptoError::HmacMismatch { index: 0 }.into()
+            ),
+            EngineError::KdbxUnreadable(_)
+        ));
+    }
+
+    #[test]
+    fn a_full_disk_is_told_from_other_failures() {
+        use std::io::ErrorKind;
+        let io = |kind: ErrorKind| EngineError::Io(kind.into());
+        assert!(io(ErrorKind::StorageFull).is_storage_full());
+        assert!(io(ErrorKind::QuotaExceeded).is_storage_full());
+        assert!(!io(ErrorKind::PermissionDenied).is_storage_full());
+        let sqlite = |code| {
+            EngineError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        assert!(sqlite(rusqlite::ffi::SQLITE_FULL).is_storage_full());
+        assert!(!sqlite(rusqlite::ffi::SQLITE_BUSY).is_storage_full());
     }
 
     #[test]

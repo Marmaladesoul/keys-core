@@ -28,6 +28,7 @@ mod pairing;
 mod people;
 mod protector;
 mod removal;
+mod save_owed;
 mod sync_account;
 mod sync_engine;
 mod sync_first_copy;
@@ -124,6 +125,7 @@ pub use removal::{
     FleetCarryOver, FleetReadCompleteness, FleetRemovalPlan, FleetRemovalRace, FleetSuccession,
     FleetUnindexedVault, FollowedFleet, HeldVaultInput, RekeyedVaultInput, SealedFleetBatch,
 };
+pub use save_owed::{SaveOwedError, SaveOwedOutcome, SavedState};
 pub use sync_account::{
     SyncAccount, SyncAccountNode, SyncAccountPhase, SyncAccountProblem, SyncAccountStatus,
 };
