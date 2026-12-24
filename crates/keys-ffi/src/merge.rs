@@ -15,7 +15,7 @@ use keepass_core::model::{Entry as KcEntry, EntryId, GroupId};
 use keepass_merge::{
     AttachmentChoice as KmAttachmentChoice, AttachmentDeltaKind as KmAttachmentDeltaKind,
     ConflictSide as KmConflictSide, DeleteEditChoice as KmDeleteEditChoice,
-    FieldDeltaKind as KmFieldDeltaKind, Resolution as KmResolution,
+    FieldDeltaKind as KmFieldDeltaKind, Resolution as KmResolution, SettledPart as KmSettledPart,
 };
 use keys_engine::is_login_code_secret;
 use uuid::Uuid;
@@ -48,6 +48,61 @@ pub struct EntryConflictFfi {
     /// through the auto-merge buckets instead). Mirrors
     /// `keepass_merge::EntryConflict::icon_delta`.
     pub icon_delta: Option<IconDeltaFfi>,
+    /// The parts that differ between the sides but aren't questions: the
+    /// merge keeps the change one side made since the common ancestor.
+    /// Names each part and the side kept, never a value. A field in
+    /// neither `field_deltas` nor here has the same value on both sides;
+    /// the same goes for attachments and the custom icon. Tags merge as a
+    /// set and aren't listed. Mirrors `keepass_merge::EntryConflict::settled`.
+    pub settled: Vec<SettledPartFfi>,
+}
+
+/// A part of an [`EntryConflictFfi`]'s entry that the merge settled without
+/// asking, and the side whose change it keeps. Mirrors
+/// `keepass_merge::SettledPart`.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SettledPartFfi {
+    /// A standard or custom field, by key.
+    Field { key: String, kept: ConflictSideFfi },
+    /// An attachment, by name.
+    Attachment { name: String, kept: ConflictSideFfi },
+    /// The custom icon.
+    Icon { kept: ConflictSideFfi },
+    /// A future `keepass_merge::SettledPart` (or side) this build of the
+    /// FFI facade doesn't recognise. Surfaced rather than panicked across
+    /// the FFI boundary, as [`FieldDeltaKindFfi::Unknown`] is: a client
+    /// must not read it as "identical".
+    Unknown,
+}
+
+impl From<&KmSettledPart> for SettledPartFfi {
+    fn from(part: &KmSettledPart) -> Self {
+        let side = |kept: &KmConflictSide| match kept {
+            KmConflictSide::Local => Some(ConflictSideFfi::Local),
+            KmConflictSide::Remote => Some(ConflictSideFfi::Remote),
+            _ => None,
+        };
+        let mapped = match part {
+            KmSettledPart::Field { key, kept } => side(kept).map(|kept| Self::Field {
+                key: key.clone(),
+                kept,
+            }),
+            KmSettledPart::Attachment { name, kept } => side(kept).map(|kept| Self::Attachment {
+                name: name.clone(),
+                kept,
+            }),
+            KmSettledPart::Icon { kept } => side(kept).map(|kept| Self::Icon { kept }),
+            _ => None,
+        };
+        mapped.unwrap_or_else(|| {
+            debug_assert!(
+                false,
+                "unmapped keepass_merge::SettledPart in keys-ffi facade: {part:?}"
+            );
+            Self::Unknown
+        })
+    }
 }
 
 /// Per-entry icon difference between the two sides of an

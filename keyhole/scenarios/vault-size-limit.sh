@@ -77,7 +77,7 @@ owes "$A" false || fail add "a refused attachment left the mirror owing a write"
 "$KEYHOLE" set-attachment "$B" "$second" two.bin --file "$TMP/two.bin" >/dev/null
 refused merge "$A" "$KEYHOLE" ingest-peer "$A" "$B" --owner device-b
 # The attachments' own size: refused before the file, XML and all, was built.
-grep "holds $((2 * ATTACHMENT_BYTES)) bytes" "$TMP/refused.out" >/dev/null \
+grep " $((2 * ATTACHMENT_BYTES)) bytes, over" "$TMP/refused.out" >/dev/null \
   || fail merge "refused only once the file was built: $(cat "$TMP/refused.out")"
 owes "$A" true || fail merge "the merge isn't owed to the file"
 refused "save again" "$A" "$KEYHOLE" flush "$A"
