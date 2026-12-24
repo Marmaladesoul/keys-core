@@ -308,6 +308,20 @@ gate_deny_fuzz() {
 # crates.io or this repo, except keepass-core and keepass-merge; those two come
 # from keepass-core's URL, locked at exactly the manifest's full rev; and that
 # rev is on keepass-core's own main. Needs the network.
+# git can finish a fetch by writing a commit-graph in a detached background
+# process (auto gc / maintenance). That process can still hold
+# <repo>/objects/info/commit-graphs when this gate's EXIT trap removes $tmp, so
+# `rm -rf` fails with "Directory not empty". Make a bare repo that never
+# auto-gcs, auto-maintains, writes a commit-graph on fetch, or detaches a gc,
+# so no background git outlives the fetch into the clean-up.
+init_quiet_bare() {
+    git init -q --bare "$1"
+    git --git-dir="$1" config gc.auto 0
+    git --git-dir="$1" config gc.autoDetach false
+    git --git-dir="$1" config maintenance.auto false
+    git --git-dir="$1" config fetch.writeCommitGraph false
+}
+
 gate_keepass_pin() {
     require_command jq "install jq (it reads cargo metadata's JSON)"
     local config tmp manifest metadata locked sources rev status
@@ -368,7 +382,7 @@ gate_keepass_pin() {
     # No lazy fetch, so a commit not on main stays missing rather than being
     # fetched on demand from the fork network.
     export GIT_NO_LAZY_FETCH=1
-    git init -q --bare "$tmp/keepass-core.git"
+    init_quiet_bare "$tmp/keepass-core.git"
     git --git-dir="$tmp/keepass-core.git" fetch -q --filter=tree:0 "$KEEPASS_CORE_URL" \
         "+refs/heads/$KEEPASS_CORE_BRANCH:refs/heads/$KEEPASS_CORE_BRANCH"
     status=0
@@ -379,7 +393,7 @@ gate_keepass_pin() {
     fi
 
     if [ -n "$iroh_rows" ]; then
-        git init -q --bare "$tmp/iroh-docs.git"
+        init_quiet_bare "$tmp/iroh-docs.git"
         git --git-dir="$tmp/iroh-docs.git" fetch -q --filter=tree:0 "$IROH_DOCS_URL" \
             "+refs/heads/$IROH_DOCS_BRANCH:refs/heads/$IROH_DOCS_BRANCH"
         status=0
