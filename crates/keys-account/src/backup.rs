@@ -151,7 +151,7 @@ pub const HEADER_BYTES: usize = MAGIC.len()
 /// a chain on). It isn't set by a length field: the record travels under a
 /// 4-byte length in a file and in a pairing bundle. With the recovery key's
 /// SLH-DSA signature on every link and composite identity keys and
-/// signatures, the longest record is 377,655 bytes, past what a 2-byte
+/// signatures, the longest record is 378,103 bytes, past what a 2-byte
 /// length holds.
 pub const MAX_CHAIN_LINKS: usize = 14;
 /// The longest a record's byte form can be: longer is refused as it is read.

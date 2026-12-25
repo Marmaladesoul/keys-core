@@ -185,6 +185,7 @@ impl SyncService {
     /// but by then the new device is waiting for its bundle.
     ///
     /// # Errors
+    /// [`SyncVerbError::NoAccount`] with no account named;
     /// [`SyncVerbError::AccountFull`]; [`SyncVerbError::FleetUnread`]
     /// before the account's first read (ask again).
     pub fn room_for_device(&self) -> Result<(), SyncVerbError> {
@@ -193,7 +194,8 @@ impl SyncService {
 
     /// Whether the account has room for one more vault, by its latest read.
     /// Cheap; never waits on the core. Ask before offering to sync a vault:
-    /// [`Self::create_doc`] refuses the same way.
+    /// [`Self::create_doc`] refuses the same way. With no account named,
+    /// always room.
     ///
     /// # Errors
     /// [`SyncVerbError::AccountFull`]; [`SyncVerbError::FleetUnread`]

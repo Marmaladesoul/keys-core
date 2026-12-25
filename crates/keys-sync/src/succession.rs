@@ -795,15 +795,23 @@ async fn plan<T: Transport>(
     }
 }
 
+/// Entries a move leaves free under one writer's cap in its new document.
+/// Once the move is named, the device that ran it takes part in each vault
+/// it holds, sealing it to itself again: an entry for each, up to as many
+/// vaults as an account supports. A move that filled the cap exactly would
+/// overflow it then, and no device would read the account in full again.
+const MOVE_HEADROOM_ENTRIES: usize = keys_account::fleet::MAX_ACCOUNT_VAULTS;
+
 /// Refuses what this device would write to a move's new document if it
-/// takes more entries than a reader takes from one writer
-/// ([`fleet::MAX_ENTRIES_PER_KNOWN_WRITER`]): no device would read the
-/// account in full again, and no later move could run.
+/// leaves less than [`MOVE_HEADROOM_ENTRIES`] free of what a reader takes
+/// from one writer ([`fleet::MAX_ENTRIES_PER_KNOWN_WRITER`]): past it no
+/// device would read the account in full again, and no later move could
+/// run.
 fn within_one_writer<'r>(
     records: impl IntoIterator<Item = &'r AccountRecord>,
 ) -> Result<(), RemovalRefused> {
     let entries: BTreeSet<Vec<u8>> = records.into_iter().map(AccountRecord::slot).collect();
-    if entries.len() > fleet::MAX_ENTRIES_PER_KNOWN_WRITER {
+    if entries.len() + MOVE_HEADROOM_ENTRIES > fleet::MAX_ENTRIES_PER_KNOWN_WRITER {
         return Err(RemovalRefused::TooLarge);
     }
     Ok(())

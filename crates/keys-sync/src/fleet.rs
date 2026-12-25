@@ -258,20 +258,28 @@ impl AccountStatus {
     /// refuses the same way after.
     ///
     /// # Errors
-    /// [`VerbError::FleetUnread`] before the account's first read (ask
-    /// again); [`VerbError::AccountFull`] with [`AccountFull::Devices`].
+    /// [`VerbError::NoAccount`] with no account named, as `share_fleet`
+    /// refuses; [`VerbError::FleetUnread`] before the account's first read
+    /// (ask again); [`VerbError::AccountFull`] with [`AccountFull::Devices`].
     pub fn room_for_device(&self) -> Result<(), VerbError> {
+        if self.phase == AccountPhase::NoAccount {
+            return Err(VerbError::NoAccount);
+        }
         room_in(self.read.as_deref(), FleetView::room_for_device)
     }
 
     /// Whether the account has room for one more vault: ask before offering
     /// to sync one, as [`crate::SyncService::create_doc`] refuses the same
-    /// way after.
+    /// way after. With no account named there is no limit, as `create_doc`
+    /// counts nothing then.
     ///
     /// # Errors
     /// [`VerbError::FleetUnread`] before the account's first read (ask
     /// again); [`VerbError::AccountFull`] with [`AccountFull::Vaults`].
     pub fn room_for_vault(&self) -> Result<(), VerbError> {
+        if self.phase == AccountPhase::NoAccount {
+            return Ok(());
+        }
         room_in(self.read.as_deref(), FleetView::room_for_vault)
     }
 

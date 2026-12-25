@@ -9,7 +9,8 @@
 //! the account's limits, which only the verbs that add a device or a vault
 //! check: that is how a scenario stands up an account already past them.
 //! Each made-up device's id is kept in `fake-devices/<n>.id` in the device
-//! directory, for `--remove-device` to name.
+//! directory, `n` counting from 0 the made-up devices ever made there, for
+//! `--remove-device` to name.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -41,6 +42,8 @@ fn spare_point() -> Result<Vec<u8>> {
 
 /// What a made-up vault's ids start with, so none is a real one's.
 const FAKE_ID_MARK: u8 = 0xfa;
+/// Marks a made-up id as a vault's, after [`FAKE_ID_MARK`].
+const FAKE_VAULT_KIND: u8 = b'v';
 
 /// The read's count of current devices and indexed vaults, once it is in
 /// full.
@@ -68,6 +71,13 @@ async fn read_until(service: &SyncService, done: impl Fn(usize, usize) -> bool) 
 }
 
 /// An id of `N` bytes for the `n`th made-up thing of a `kind`.
+/// The ids of the made-up vaults [`fill`] numbers 0 to `count - 1`: the
+/// first `count` it made in an account that indexed no vault before its
+/// fills (each fill numbers on from the vaults the account indexes).
+pub fn filled_vaults(count: usize) -> impl Iterator<Item = Vec<u8>> {
+    (0..count).map(|n| fake_id::<16>(FAKE_VAULT_KIND, n).to_vec())
+}
+
 fn fake_id<const N: usize>(kind: u8, n: usize) -> [u8; N] {
     let mut id = [FAKE_ID_MARK; N];
     id[1] = kind;
@@ -91,7 +101,10 @@ pub async fn fill(
         make_secret_dir(&fakes)?;
     }
     let want_devices = devices.unwrap_or(have_devices);
-    for n in have_devices..want_devices {
+    // Numbered by how many were ever made here, not by the count now, so a
+    // fill after a removal names a new file rather than a current device's.
+    let made = std::fs::read_dir(&fakes)?.count();
+    for n in made..made + want_devices.saturating_sub(have_devices) {
         let device = PairingDeviceKeys::generate()?;
         let enrolment =
             account.enrol_device(Arc::clone(&device), spare_point()?, spare_point()?)?;
@@ -105,7 +118,7 @@ pub async fn fill(
     let want_vaults = vaults.unwrap_or(have_vaults);
     for n in have_vaults..want_vaults {
         let vault_epoch = account.sign_vault_epoch(
-            fake_id::<16>(b'v', n).to_vec(),
+            fake_id::<16>(FAKE_VAULT_KIND, n).to_vec(),
             fake_id::<32>(b'd', n).to_vec(),
             1,
             keys_ffi::generate_keyfile()?,

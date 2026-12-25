@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use common::{
     Account, Device, FakeNet, Peer, config, devices_seen, enrol, fleet_key, until, vault, wanted,
 };
-use keys_account::fleet::FleetRecord;
+use keys_account::fleet::{AccountFull, FleetRecord, MAX_ACCOUNT_VAULTS};
 use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load};
 use keys_sync::{
@@ -449,4 +449,60 @@ async fn naming_no_account_keeps_what_was_kept() {
     assert_eq!(record.doc, fleet);
     assert!(!record.kept.is_empty());
     assert!(record.last_sequence.is_some());
+}
+
+/// Turning a vault's sync on with an account named makes nothing before the
+/// account's first read, nor once it indexes the most vaults an account
+/// supports; with no account named there is always room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_document_is_made_only_once_read_and_while_the_account_has_room() {
+    let net = FakeNet::default();
+    let account = Account::new();
+    let (da, db) = (account.device(), account.device());
+    let (a, key, fleet) = one_device_fleet(&net, &account, &da).await;
+
+    let b = Peer::start(&net, &db);
+    b.service.set_desired(Vec::new()).await.expect("desired");
+    assert_eq!(b.service.account_status().room_for_vault(), Ok(()));
+    assert_eq!(
+        b.service.account_status().room_for_device(),
+        Err(VerbError::NoAccount)
+    );
+    // Named before it is joined, so never read.
+    b.service
+        .set_account(Some(config(&account, &key, fleet)))
+        .await
+        .expect("account");
+    until("the document to be missing", || {
+        b.service.account_status().phase == AccountPhase::Missing
+    })
+    .await;
+    let made = net.docs_made();
+    assert_eq!(
+        b.service.create_doc(vault("before any read")).await,
+        Err(VerbError::FleetUnread)
+    );
+
+    for n in 0..MAX_ACCOUNT_VAULTS {
+        let n = u8::try_from(n).expect("fits a byte");
+        a.service
+            .write_fleet(FleetRecord::VaultEpoch(account.vault_epoch(
+                [n; 16],
+                DocId([n; 32]),
+                1,
+            )))
+            .await
+            .expect("epoch written");
+    }
+    until("the account to index the most vaults it supports", || {
+        a.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.vaults.len() == MAX_ACCOUNT_VAULTS)
+    })
+    .await;
+    let full = VerbError::AccountFull(AccountFull::Vaults);
+    assert_eq!(a.service.account_status().room_for_vault(), Err(full));
+    assert_eq!(a.service.create_doc(vault("one too many")).await, Err(full));
+    assert_eq!(net.docs_made(), made, "a refused create makes no document");
 }

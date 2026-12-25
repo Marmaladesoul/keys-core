@@ -243,8 +243,9 @@ pub enum AccountFfiError {
     #[error("a vault's epoch can't go any higher; write it off and add it again")]
     RemovalVaultEpochExhausted,
     /// The device running the removal would write more to the new document
-    /// than a reader takes from one device: the account holds more vaults
-    /// than it supports. Nothing was written; remove vaults first.
+    /// than a reader takes from one device. Only the sync service's removal
+    /// returns it ([`crate::SyncRemovalRefused::TooLarge`] says what makes
+    /// it fit); the planner here never does.
     #[error("the account holds too much for a removal to carry over")]
     RemovalTooLarge,
 }

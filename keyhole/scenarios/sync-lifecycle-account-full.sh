@@ -19,10 +19,11 @@
 # device, B following.
 #
 # Last, a removal that would carry over more than a reader takes from one
-# device: A and B each write half of 2,200 made-up vaults, which no reader
-# keeps between reads but each reads in full, and A's removal of a made-up
+# device: B writes about 200 and A about 1,900 of 2,150 made-up vaults,
+# which no reader keeps between reads but each reads in full, and A's removal of a made-up
 # device is refused as too large. Nothing is written: no move is named, and
-# the account still lists that device.
+# the account still lists that device. The same removal, writing off 500 of
+# the made-up vaults (which no device holds), then fits and runs.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -72,6 +73,7 @@ serve c "$C" "$VC" --join-account "$ROOM_C" --name Device-C --create "$WORK/tick
 await a "^serve: account paired$"
 await c "^serve: account paired$"
 open_with a 16
+await c "^serve: room refused \(AccountFull \{ full: Vaults \}\)$"
 await c "^serve: create refused \(AccountFull \{ full: Vaults \}\)$"
 await c "^serve: stopped$"
 stop a
@@ -142,3 +144,11 @@ serve a "$A" "$VA"
 await a "^account: open devices=16 roster=16 problems=\[KeptTooLarge\]$"
 stop a
 echo "ok: a removal too large to carry over is refused, and nothing moves"
+
+# ── writing off vaults nobody holds makes it fit ─────────────────────────────
+# The made-up vaults have no holder, so a removal may write them off; the
+# same removal, writing off 500 of them, carries over the rest and runs.
+serve a "$A" "$VA" --remove-device "$A/fake-devices/6.id" --write-off-filled 500
+await a "^serve: removed device epoch=2$"
+stop a
+echo "ok: writing off vaults nobody holds lets the removal run"

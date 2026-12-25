@@ -110,8 +110,10 @@ const REPLACEMENT_FIXED_BYTES: usize = SIGNING_PUBLIC_KEY_BYTES
     + LONGEST_AUTHORISATION_BYTES
     + LENGTH_BYTES
     + SUCCESSOR_BYTES;
-/// The most devices a replacement can name as remaining.
-pub const MAX_SURVIVORS: usize = 14;
+/// The most devices a replacement can name as remaining, the one running
+/// it among them: enough for an account of the most devices it supports
+/// ([`super::MAX_ACCOUNT_DEVICES`]) to lose one and keep the rest.
+pub const MAX_SURVIVORS: usize = 15;
 /// The longest replacement: one the recovery key signed, naming the most
 /// survivors.
 pub(crate) const MAX_REPLACEMENT_BYTES: usize =
