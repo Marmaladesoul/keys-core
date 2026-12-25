@@ -4,6 +4,10 @@
 # client deletes it on locking). The release is heard, the vault file is kept
 # aside whole, and the ids the device kept for the vault go: there's nothing
 # to say about a mirror, and its absence doesn't stop the rest.
+#
+# Before that, a copy kept aside earlier has its mirror with it: the run stops
+# without letting the vault go, nothing is touched, and once that copy is out
+# of the way the next run lets the vault go.
 
 set -euo pipefail
 source "$(dirname "$0")/sync-common.inc"
@@ -39,8 +43,30 @@ serve b "$B" "$VB"
 await a "^fleet: copy elsewhere=true$"
 stop a
 
-rm -rf "$VA.mirror"
+# ── an earlier copy that needs its mirror is in the way ─────────────────────
 touch "$LOCK"
+[ -d "$VA.mirror" ] || { echo "FAIL(setup): A has no mirror"; exit 1; }
+EARLIER="$VA.switched-off"
+echo "earlier copy" >"$EARLIER"
+mkdir "$EARLIER.mirror"
+echo "earlier mirror" >"$EARLIER.mirror/held"
+serve a "$A" "$VA" --lock-file "$LOCK" --release
+await a "a copy kept aside earlier needs its mirror"
+status=0
+wait "$(cat "$WORK/a.pid")" || status=$?
+rm "$WORK/a.pid"
+[ "$status" -ne 0 ] || { echo "FAIL: the run ended as if it had kept the copy aside"; exit 1; }
+never a "^serve: (released|copy kept aside)"
+for kept in "$VA" "$VA.mirror" "$A/sync.doc"; do
+    [ -e "$kept" ] || { echo "FAIL: $kept is gone"; exit 1; }
+done
+[ "$(cat "$EARLIER" "$EARLIER.mirror/held")" = "earlier copy
+earlier mirror" ] || { echo "FAIL: the earlier copy was touched"; exit 1; }
+rm -rf "$EARLIER" "$EARLIER.mirror"
+echo "ok: an earlier copy kept with its mirror isn't replaced"
+
+# ── nothing in the way, and no mirror ───────────────────────────────────────
+rm -rf "$VA.mirror"
 serve a "$A" "$VA" --lock-file "$LOCK" --release
 await a "^serve: released \(Done\)$"
 await a "^serve: copy kept aside$"

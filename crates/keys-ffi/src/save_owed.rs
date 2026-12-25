@@ -65,11 +65,15 @@ pub struct SavedState {
     pub held_conflicts: Vec<String>,
     /// The entries the file has without everything the mirror holds of them:
     /// an old version, the expiry, the built-in icon or the custom data.
-    /// Another writer put back a file without it. A client that deletes its
-    /// mirror on closing calls [`Engine::save_owed`] first, and where this
-    /// names any saves outright ([`Engine::save_to_kdbx`] writes whether or
-    /// not anything is owed) or tells the user, then closes. Known from this
-    /// engine's own merges: one opened since then may name none.
+    /// Another writer put back a file without it. Known from this engine's
+    /// own merges: one opened since then may name none, though the file is
+    /// still short.
+    ///
+    /// So a client that deletes its mirror calls [`Engine::save_owed`] first
+    /// and, unless [`Self::held_conflicts`] names any, saves outright whether
+    /// or not this does ([`Engine::save_to_kdbx`] writes even if nothing is
+    /// owed). It then calls [`Engine::save_owed_and_close`], and deletes the
+    /// mirror only if that succeeds with both lists empty.
     pub entries_held_in_part: Vec<String>,
 }
 

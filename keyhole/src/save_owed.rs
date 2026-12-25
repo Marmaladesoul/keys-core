@@ -331,8 +331,14 @@ fn unlock_again_at(
 }
 
 fn unlock_and_edit(vault: &Path, password: &str, keyfile: Option<Vec<u8>>) -> Result<Session> {
+    // The open-time sync runs even where the scenario has the first engine
+    // skip its own.
     let session = tokio::runtime::Runtime::new()?
-        .block_on(Session::open(vault, password, None, None, keyfile))
+        .block_on(async {
+            let session = Session::open_mirror(vault, password, None, None, keyfile).await?;
+            session.sync_on_open().await?;
+            anyhow::Ok(session)
+        })
         .context("unlock the vault again")?;
     create_entry_in(
         &session.engine,

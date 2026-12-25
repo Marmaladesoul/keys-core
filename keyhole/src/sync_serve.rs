@@ -705,10 +705,13 @@ async fn lock(
         } else {
             match save_owed::settle(&closing, None, true).await {
                 Ok(saved) => println!("serve: closing {}", save_owed::outcome_name(saved.outcome)),
-                Err(refusal) => println!(
-                    "serve: closing unsaved ({})",
-                    save_owed::case_name(&refusal)
-                ),
+                Err(refusal) => {
+                    println!(
+                        "serve: closing unsaved ({})",
+                        save_owed::case_name(&refusal)
+                    );
+                    closing.engine.close()?;
+                }
             }
         }
     }
@@ -959,6 +962,7 @@ async fn release(
     service: &SyncService,
     session: &mut Option<Session>,
 ) -> Result<bool> {
+    ensure_place_aside(serve)?;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let released = loop {
         match service.release_and_remove(VAULT_ID.to_owned()).await {
@@ -1577,6 +1581,7 @@ impl Switching {
         if !listed {
             return Ok(false);
         }
+        ensure_place_aside(serve)?;
         // Read once the loop has saved what the engine owed the file: the
         // copy this device would publish now.
         let present_head = copy_head(fs::read(&serve.vault)?);
@@ -1893,25 +1898,32 @@ fn fleet_vault(serve: &Serve, service: &SyncService) -> Result<FleetVault> {
     })
 }
 
+/// Refuses if a copy kept aside earlier has its mirror with it, which may
+/// hold what's nowhere else. Asked before the vault is let go: a run that
+/// stopped after that would leave a vault no later run could let go.
+fn ensure_place_aside(serve: &Serve) -> Result<()> {
+    let mirror_aside = crate::mirror_dir_for(&switched_off_copy(&serve.vault));
+    anyhow::ensure!(
+        !mirror_aside.exists(),
+        "a copy kept aside earlier needs its mirror, {}: move both elsewhere first",
+        mirror_aside.display()
+    );
+    Ok(())
+}
+
 /// Takes the device's copy of the vault out of sync, as a client does once
 /// a release is heard: moves the vault file aside to `<vault>.switched-off`,
 /// where a client keeps it recoverable until the user discards it, and
 /// deletes the ids it kept, and its mirror unless that's needed: then it
-/// goes with the file, and opens with it.
+/// goes with the file, and opens with it. A copy kept there earlier is
+/// replaced; [`ensure_place_aside`] has seen that it has no such mirror.
 fn keep_copy_aside(serve: &Serve, mirror_needed: bool) -> Result<()> {
     let aside = switched_off_copy(&serve.vault);
-    // An earlier copy kept there is replaced, and its mirror isn't this
-    // file's: gone first, so the two are never side by side.
-    let mirror_aside = crate::mirror_dir_for(&aside);
-    if mirror_aside.exists() {
-        fs::remove_dir_all(&mirror_aside)
-            .with_context(|| format!("delete {}", mirror_aside.display()))?;
-    }
     fs::rename(&serve.vault, &aside)
         .with_context(|| format!("move {} aside", serve.vault.display()))?;
     let mirror = crate::mirror_dir_for(&serve.vault);
     if mirror_needed {
-        fs::rename(&mirror, &mirror_aside)
+        fs::rename(&mirror, crate::mirror_dir_for(&aside))
             .with_context(|| format!("move {} aside", mirror.display()))?;
         println!("serve: mirror kept with it");
     } else if mirror.exists() {
