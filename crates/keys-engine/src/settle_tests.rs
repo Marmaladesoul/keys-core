@@ -33,6 +33,9 @@ const UPDATE_REQUESTS_BEFORE_LANDING: usize = 3;
 /// Session-key requests resolver-open makes before its settle lands: the
 /// projection's and its own. The landing's is the next one.
 const RESOLVER_OPEN_REQUESTS_BEFORE_LANDING: usize = 2;
+/// Session-key requests the sweep before a merge makes before it lands a held
+/// version: the projection's and its own. The landing's is the next one.
+const SWEEP_REQUESTS_BEFORE_LANDING: usize = 2;
 /// Session-key requests between an abandoned settle's landing and its
 /// retry's: the re-projection the abandoned settle takes.
 const REQUESTS_BEFORE_RETRY_LANDING: usize = 1;
@@ -614,6 +617,114 @@ fn a_failed_post_commit_sweep_is_swallowed_and_leaves_the_conflict_settleable() 
             .is_empty(),
         "the held conflict settled on the later pass",
     );
+}
+
+/// The username put back to what it was before `a`'s version was held,
+/// though the sweep that would have settled that failed, and the copy `a`
+/// sends again.
+fn put_back_but_unsettled() -> (Fixture, Vault) {
+    let mut f = fixture();
+    let copy = peer(&f, "seed", "u-a");
+    set_username(&mut f, "u-local");
+    f.engine.ingest_peer("a", &copy).expect("ingest a");
+    crate::reconcile::arm_sweep_failure();
+    set_username(&mut f, "alice");
+    assert_eq!(
+        f.engine.conflict_owners(f.seed).expect("owners"),
+        vec!["a".to_owned()],
+        "setup: the sweep left the version held"
+    );
+    (f, copy)
+}
+
+fn assert_the_value_put_back_stands(f: &Fixture) {
+    let entry = f.engine.entry(f.seed).expect("read").expect("present");
+    assert_eq!(entry.username, "alice", "the value put back was replaced");
+    assert!(
+        f.engine
+            .entries_with_parked_conflict()
+            .expect("parked")
+            .is_empty(),
+        "putting it back settled the conflict"
+    );
+}
+
+/// A merge settles what an edit's own sweep didn't, before it merges: to it,
+/// a value put back looks never changed.
+#[test]
+fn a_value_put_back_stands_though_its_sweep_failed() {
+    let (mut f, copy) = put_back_but_unsettled();
+    let outcome = f.engine.ingest_peer("a", &copy).expect("a's next copy");
+    assert_the_value_put_back_stands(&f);
+    assert_eq!(outcome.landed_from_held, vec![f.seed], "reported as landed");
+}
+
+/// Hold a version of `entry` that can't be read, from an owner whose id sorts
+/// after `a`.
+fn hold_an_unreadable_version(f: &Fixture, entry: Uuid) {
+    keyed_conn(&f.db_path)
+        .execute(
+            "INSERT INTO conflict_entry (owner, entry_uuid, entry_json) VALUES ('z', ?1, '{}')",
+            [entry.to_string()],
+        )
+        .expect("hold it");
+}
+
+/// A held version that can't be read stops neither the merge nor the settling
+/// of the rest, and doesn't hide that the mirror moved under that. (Entries
+/// are settled in the order of their ids, so the one that fails has to come
+/// first.)
+#[test]
+fn a_held_version_that_cant_be_read_stops_nothing_else() {
+    for mirror_moves in [false, true] {
+        let (mut f, copy) = std::iter::repeat_with(put_back_but_unsettled)
+            .find(|(f, _)| f.other.to_string() < f.seed.to_string())
+            .expect("one of any number");
+        hold_an_unreadable_version(&f, f.other);
+        if mirror_moves {
+            f.hook.arm(
+                SWEEP_REQUESTS_BEFORE_LANDING,
+                edit_other(f.db_path.clone(), f.other, "meanwhile"),
+            );
+        }
+        let outcome = f.engine.ingest_peer("a", &copy).expect("a's next copy");
+        assert!(f.hook.fired(), "the second engine never wrote");
+        assert_eq!(outcome.landed_from_held, vec![f.seed]);
+        let entry = f.engine.entry(f.seed).expect("read").expect("present");
+        assert_eq!(entry.username, "alice", "the value put back was replaced");
+        assert_eq!(
+            f.engine.entries_with_parked_conflict().expect("parked"),
+            vec![f.other],
+            "it stays held"
+        );
+    }
+}
+
+/// One owner's version landed is reported, though another's of the same entry
+/// then can't be read.
+#[test]
+fn a_landing_is_reported_though_the_entry_then_fails_to_settle() {
+    let (mut f, copy) = put_back_but_unsettled();
+    hold_an_unreadable_version(&f, f.seed);
+    let outcome = f.engine.ingest_peer("a", &copy).expect("a's next copy");
+    assert_eq!(outcome.landed_from_held, vec![f.seed]);
+    assert_eq!(
+        f.engine.conflict_owners(f.seed).expect("owners"),
+        vec!["z".to_owned()]
+    );
+}
+
+/// Nor does it merge while that is still to settle because the mirror moved.
+#[test]
+fn a_value_put_back_stands_though_the_mirror_moves_as_a_merge_settles_it() {
+    let (mut f, copy) = put_back_but_unsettled();
+    f.hook.arm(
+        SWEEP_REQUESTS_BEFORE_LANDING,
+        edit_other(f.db_path.clone(), f.other, "meanwhile"),
+    );
+    f.engine.ingest_peer("a", &copy).expect("a's next copy");
+    assert!(f.hook.fired(), "the second engine never wrote");
+    assert_the_value_put_back_stands(&f);
 }
 
 /// Resolver open retries a settle the mirror's moving abandoned, so `None`

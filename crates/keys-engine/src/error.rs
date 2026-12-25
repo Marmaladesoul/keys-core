@@ -477,7 +477,8 @@ pub enum EngineError {
     /// operation was planned on and the write lock it then took, so another
     /// connection committed a mutation meanwhile. Acting on the stale plan
     /// could overwrite that change or act on a row that has since shifted, so
-    /// nothing was written. Re-read the current state and retry.
+    /// nothing of it was written (though a merge may have settled a held
+    /// conflict first). Re-read the current state and retry.
     #[error("the vault changed while this operation was being prepared; re-read and retry")]
     MirrorChangedMeanwhile,
 }
