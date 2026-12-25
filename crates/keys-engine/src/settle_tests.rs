@@ -1233,6 +1233,102 @@ fn a_written_not_recorded_adoption_is_not_marked_merged() {
     );
 }
 
+/// Adopting a peer's KDF, a SETTLE-TAIL failure — after `record_after_write`
+/// has recorded the correspondence — is a different written-not-recorded from
+/// the one above, and heals differently. Because the correspondence IS
+/// recorded, this engine's signature already is the written file, so the file
+/// reads [`crate::FileStanding::Absorbed`], NOT `Changed`: the merge path a
+/// `Changed` file takes finds nothing to do. But the adopted KDF cost was not
+/// settled, so the recorded cost stays old — a plain direct save would open at
+/// that cost with no approval and be refused `KdfApprovalRequired`. The heal
+/// is RE-ADOPTION: the failed settle leaves the sync head unrecorded, so the
+/// peer copy is asked about again, and the adoption's template gate accepts a
+/// file already at the approved cost. This test proves the typed error, that
+/// the file is recorded (not `Changed`), that the cost is not yet adopted, and
+/// that re-adopting against the same peer heals it end to end.
+///
+/// Companion to `a_written_not_recorded_adoption_is_not_marked_merged`, which
+/// covers the EARLIER failure (inside the save, before the correspondence
+/// record, where the file reads `Changed` and the merge path heals it).
+#[test]
+fn a_written_not_recorded_adoption_settle_tail_heals_by_re_adoption() {
+    let mut f = fixture();
+    let peer_path = f.kdbx_path.with_file_name("peer.kdbx");
+    let approved = peer_at_other_kdf(&f, &peer_path);
+
+    // Fault the settle tail (which runs after the correspondence record), not
+    // the record itself: install the abort trigger at settle start. One-shot
+    // interpose, but the trigger is a persistent schema object — drop it before
+    // the heal below.
+    let db_path = f.db_path.clone();
+    crate::save::arm_pre_settle_interpose(move || {
+        let conn = keyed_conn(&db_path);
+        conn.execute_batch(
+            "CREATE TRIGGER fail_adoption_settle BEFORE INSERT ON setting \
+             WHEN NEW.key = 'kdbx_state_signature_mtime_ms' \
+             BEGIN SELECT RAISE(ABORT, 'injected settle fault'); END;",
+        )
+        .expect("install the settle-fault trigger");
+    });
+
+    let err = f
+        .engine
+        .adopt_peer_kdf(
+            &peer_path,
+            &composite(),
+            "peer",
+            &approved,
+            KdfCeiling::STANDARD,
+            &f.kdbx_path,
+            None,
+        )
+        .expect_err("a settle fault after the write surfaces an error");
+    assert!(
+        matches!(err, crate::EngineError::SaveWrittenNotRecorded(_)),
+        "an adoption settle-tail failure must be typed written-not-recorded, got {err:?}",
+    );
+    // The correspondence was recorded before the settle faulted, so the file is
+    // recorded — not `Changed`. (Contrast the earlier-failure test above.)
+    assert_ne!(
+        f.engine.file_standing(&f.kdbx_path).expect("file standing"),
+        crate::FileStanding::Changed,
+        "a settle-tail failure leaves the file recorded, so it is not Changed",
+    );
+    // The adopted cost was not settled: the mirror still records the old cost,
+    // which is why a plain direct save would hit `KdfApprovalRequired`.
+    assert_ne!(
+        crate::reconcile::recorded_kdf_cost(&f.engine).expect("recorded cost"),
+        Some(approved.clone()),
+        "the adopted KDF cost is not recorded until the settle completes",
+    );
+
+    // Re-adoption heals it. Drop the persistent trigger first (the one-shot
+    // interpose has already fired and cleared itself, so it won't re-arm).
+    keyed_conn(&f.db_path)
+        .execute_batch("DROP TRIGGER fail_adoption_settle;")
+        .expect("drop the settle-fault trigger");
+    f.engine
+        .adopt_peer_kdf(
+            &peer_path,
+            &composite(),
+            "peer",
+            &approved,
+            KdfCeiling::STANDARD,
+            &f.kdbx_path,
+            None,
+        )
+        .expect("re-adopting the same peer heals the written-not-recorded settle");
+    assert_eq!(
+        crate::reconcile::recorded_kdf_cost(&f.engine).expect("recorded cost"),
+        Some(approved),
+        "the heal records the adopted KDF cost",
+    );
+    assert!(
+        !f.engine.persistence_state().expect("state").is_dirty(),
+        "the heal leaves the mirror saved",
+    );
+}
+
 /// A save-as that becomes the vault's file settles the mirror against it
 /// through the same tail. A change another engine commits while that save
 /// projects is in no file yet, so the mirror is left owing it a write.

@@ -386,20 +386,33 @@ pub enum EngineError {
     VaultFileChanged,
 
     /// A save's durable file write **succeeded** — the projected bytes ARE on
-    /// disk at the save path — but a post-write bookkeeping step then failed:
-    /// reading the written file's signature, or recording the mirror↔file
-    /// correspondence ([`crate::Engine::record_kdbx_state_signature`]). The
-    /// underlying cause is carried inside.
+    /// disk at the save path — but a post-write bookkeeping step then failed.
+    /// The underlying cause is carried inside. Two kinds of step raise it, and
+    /// the mirror is left in a different state by each:
     ///
-    /// Callers must **not** treat this as a "nothing written" failure: unlike
-    /// a pre-write refusal (facets, attachment size, projection, serialise,
-    /// `VaultFileChanged`, or the atomic write itself), the file at the path
-    /// now holds this mirror's projection. The mirror's `persisted_seq` /
-    /// `kdbx_state_signature` are left stale, so it still counts the write as
-    /// owed. Save again on this engine, whose merged-file mark lets that
-    /// through, or reconcile with the file on a new one. After a save that
-    /// changed the vault's KDF settings, reconcile here too: this engine
-    /// refuses another save with [`Self::VaultFileChanged`].
+    /// - **The recording inside the save** — reading the written file's
+    ///   signature, or recording the mirror↔file correspondence
+    ///   ([`crate::Engine::record_kdbx_state_signature`]). The correspondence
+    ///   did not commit, so `persisted_seq` / `kdbx_state_signature` stay
+    ///   stale and the mirror still counts the write as owed. Save again on
+    ///   this engine, whose merged-file mark lets that through, or reconcile
+    ///   on a new one; after a save that changed the vault's KDF settings no
+    ///   mark is set, so this engine refuses the next save with
+    ///   [`Self::VaultFileChanged`] and the reconcile is the only heal.
+    /// - **A settle tail that runs after the correspondence was recorded** —
+    ///   `settle_new_file` for a new vault file or a KDF-cost adoption (and
+    ///   the sync-head record on the adoption path). The correspondence IS
+    ///   committed, so the recorded
+    ///   signature already is the file and [`Self::VaultFileChanged`] does
+    ///   NOT arise. For a new file the next ordinary save records the rest.
+    ///   For a KDF adoption the recorded cost is left stale, so the next
+    ///   direct save is refused [`Self::KdfApprovalRequired`] and a reconcile
+    ///   returns unchanged; the heal is re-adopting the peer copy.
+    ///
+    /// Either way, callers must **not** treat this as a "nothing written"
+    /// failure: unlike a pre-write refusal (facets, attachment size,
+    /// projection, serialise, `VaultFileChanged`, or the atomic write
+    /// itself), the file at the path now holds this mirror's projection.
     #[error("the vault file was written but recording the correspondence did not complete: {0}")]
     SaveWrittenNotRecorded(Box<EngineError>),
 

@@ -355,11 +355,15 @@ pub(crate) fn save_new(
     // The write has already landed, so a failure settling it is a
     // written-not-recorded, never a "nothing written": the file at `path`
     // holds this save's bytes. It opens next time regardless (it is a complete
-    // KDBX on disk), and `record_after_write` above already recorded the
-    // correspondence and marked the file merged (a new vault file keeps its
-    // KDF cost), so the next ordinary save on this engine recognises it and
-    // records the rest — it is not refused forever. Surface it typed so the
-    // caller keeps the new file rather than treating the save as failed.
+    // KDBX on disk). `record_after_write` above already recorded the
+    // mirror↔file correspondence, so this engine's recorded signature IS the
+    // file just written (recording the correspondence also clears the
+    // transient merged-file mark — it is the signature, not the mark, that
+    // makes the file recognisable, and the signature survives a restart). A
+    // new vault file keeps its KDF cost, so `ensure_absorbed` passes and the
+    // next ordinary save on this engine recognises the file by that signature
+    // and records the rest — it is not refused forever. Surface it typed so
+    // the caller keeps the new file rather than treating the save as failed.
     engine
         .settle_new_file(&written, envelope.outer_header(), seq_at_start)
         .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))?;
