@@ -37,19 +37,6 @@ HEAR_SECS=5
 # How long the two have to merge what each publishes on merging the other's.
 SETTLE_SECS=5
 
-# await_count <name> <regex> <n>: wait until <n> lines of <name>'s current
-# run match.
-await_count() {
-    local name="$1" pattern="$2" n="$3" waited=0
-    until [ "$(grep -cE -- "$pattern" "$WORK/$name.out" 2>/dev/null)" -ge "$n" ]; do
-        if [ "$waited" -ge $((SYNC_WAIT_SECS * 10)) ]; then
-            echo "FAIL: $name never showed '$pattern' $n times"; dump; exit 1
-        fi
-        sleep 0.1
-        waited=$((waited + 1))
-    done
-}
-
 serve a "$A" "$VA" --new-account Device-A --add-device "$ROOM" --create "$WORK/ticket" \
     --index-vault
 serve b "$B" "$VB" --join-account "$ROOM" --name Device-B --join "$WORK/ticket"

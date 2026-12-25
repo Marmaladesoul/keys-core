@@ -39,7 +39,7 @@ b_owes() {
     await b "^activity: Merged( |$)"
 }
 
-# lock_b: one rename, so B never sees saving allowed again before the lock.
+# lock_b: one rename, so B is never allowed to save again before the lock.
 lock_b() { mv "$UNSAVED" "$LOCK"; }
 
 # b_file_holds <title>: B's file as it stands, its mirror left alone.
@@ -79,20 +79,12 @@ await b "^serve: closing unsaved \(FileUnreadable\)$"
 await b "^serve: locked$"
 echo "ok: a lock that couldn't save said so, and locked"
 
+# A holds that entry too, so it goes first: only B's mirror can supply it.
+stop a
 mv "$WORK/whole.kdbx" "$VB"
 rm "$LOCK"
-await_count_unlocked() {
-    local waited=0
-    until [ "$(grep -c "^serve: unlocked$" "$WORK/b.out")" -ge 2 ]; do
-        [ "$waited" -lt $((SYNC_WAIT_SECS * 10)) ] \
-            || { echo "FAIL: B never unlocked again"; dump; exit 1; }
-        sleep 0.1
-        waited=$((waited + 1))
-    done
-}
-await_count_unlocked
+await_count b "^serve: unlocked$" 2
 stop b
-stop a
 on_disk "$VB" "Owed through a lock"
 echo "ok: what it owed reached the file after the next unlock"
 

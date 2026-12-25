@@ -95,8 +95,8 @@
 //! since. If by that read another device still has a copy, it keeps this
 //! one out of sync, moved aside to `<vault>.switched-off` (where a client
 //! keeps it recoverable until the user discards it), and drops the ids it
-//! kept, and the mirror unless something is only there; if none does, it leaves the copy in place. Then it
-//! ends the run.
+//! kept, and the mirror unless it holds something the file doesn't; if none
+//! does, it leaves the copy in place. Then it ends the run.
 //!
 //! Every run that has taken its part acts on a switch-off another device
 //! wrote for it, as a client does with no one asked: once the core's
@@ -140,12 +140,12 @@ use anyhow::{Context, Result, bail};
 use keys_account::{AccountIdentity, OtherAccounts, Roster};
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetLastCopy, FleetMemberState, FleetRecordInput,
-    PairingAccountKeys, SyncActivity, SyncCopiesSkipped, SyncDirs, SyncFirstCopyRefused,
-    SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus, SyncNodeStatus,
-    SyncOfferedMove, SyncPhase, SyncPublishStatus, SyncRekeyRefused, SyncRekeyVouch, SyncService,
-    SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
-    SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
-    VaultSyncStatus, copy_head, open_device_enrolment,
+    PairingAccountKeys, SavedState, SyncActivity, SyncCopiesSkipped, SyncDirs,
+    SyncFirstCopyRefused, SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus,
+    SyncNodeStatus, SyncOfferedMove, SyncPhase, SyncPublishStatus, SyncRekeyRefused,
+    SyncRekeyVouch, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
+    SyncVaultFiles, SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted,
+    SyncVerbError, VaultSyncStatus, copy_head, open_device_enrolment,
 };
 
 use crate::Session;
@@ -266,9 +266,10 @@ pub struct Serve {
     pub index_vault: bool,
     /// Let the vault go once it runs and the fleet indexes it, or, indexed
     /// by this run, without waiting for the fleet to say so: release it, and
-    /// on success move the vault file aside and delete its mirror and
-    /// `sync.doc`, or, if no other device still has a copy, leave them all
-    /// in place. Then end the run.
+    /// on success move the vault file aside, with its mirror if that holds
+    /// something the file doesn't, and delete the mirror otherwise, and
+    /// `sync.doc`; or, if no other device still has a copy, leave them all in
+    /// place. Then end the run.
     pub release: bool,
     /// Sign the indexed vault an epoch on a document nobody syncs it on,
     /// with the account identity key alone (no move proof).
@@ -596,8 +597,14 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut awaited_keys = None;
     let mut first_copy = FirstCopy::default();
     while !serve.stop_file.exists() {
-        let locked = serve.lock_file.as_ref().is_some_and(|f| f.exists());
+        let lock_asked = || serve.lock_file.as_ref().is_some_and(|f| f.exists());
+        let mut locked = lock_asked();
         let unsaved = serve.unsaved_while.as_ref().is_some_and(|f| f.exists());
+        if !unsaved {
+            // One file renamed to the other between the two looks is a lock,
+            // not leave to save first.
+            locked = lock_asked();
+        }
         match (&session, locked) {
             (None, false) if !serve.vault.exists() => {
                 first_copy.take(serve, service).await?;
@@ -709,40 +716,49 @@ async fn lock(
     Ok(())
 }
 
-/// Closes a vault this device has let go, saving what it owes. Says whether
-/// the file, which is kept aside, needs its mirror kept with it: while a
-/// conflict is held, whose other side may be nowhere else, or if the file
-/// couldn't be brought to hold everything. A locked vault can't be asked, so
-/// its mirror is kept.
-async fn close_let_go(service: &SyncService, session: Option<Session>) -> Result<bool> {
+/// Closes a vault this device has let go. Says whether the file, which is
+/// kept aside, needs its mirror kept with it: while a conflict is held, whose
+/// other side may be nowhere else, or if the file couldn't be written whole.
+/// With no conflict held it's always written outright: `save_owed` leaves a
+/// file short of an old version alone, and names it only from the engine that
+/// merged that file. A locked vault can't be asked, so its mirror, if it has
+/// one, is kept.
+async fn close_let_go(
+    serve: &Serve,
+    service: &SyncService,
+    session: Option<Session>,
+) -> Result<bool> {
     let Some(open) = session else {
-        println!("serve: mirror needed (locked)");
-        return Ok(true);
+        let mirror_exists = crate::mirror_dir_for(&serve.vault).exists();
+        if mirror_exists {
+            println!("serve: mirror needed (locked)");
+        }
+        return Ok(mirror_exists);
     };
     service.detach_engine(VAULT_ID.to_owned())?;
-    let saved = match save_owed::settle(&open, None, false).await {
-        Ok(saved) => saved,
-        Err(refusal) => {
-            println!(
-                "serve: mirror needed (unsaved: {})",
-                save_owed::case_name(&refusal)
-            );
-            return Ok(true);
+    let needed_for = match write_whole_and_close(&open).await {
+        Ok(saved) if !saved.held_conflicts.is_empty() => {
+            format!("held {}", saved.held_conflicts.len())
         }
+        Ok(saved) if !saved.entries_held_in_part.is_empty() => {
+            format!("held in part {}", saved.entries_held_in_part.len())
+        }
+        Ok(_) => return Ok(false),
+        Err(error) => format!("unsaved: {error:#}"),
     };
-    if !saved.entries_held_in_part.is_empty() {
-        // Nothing is owed by the core's rule, so only an outright save
-        // writes these.
-        if let Err(error) = open.save().await {
-            println!("serve: mirror needed (held in part: {error})");
-            return Ok(true);
-        }
+    println!("serve: mirror needed ({needed_for})");
+    Ok(true)
+}
+
+/// Saves what the vault owes, writes the file outright unless a conflict is
+/// held, and closes. The answer is the close's own: a merge that was under way
+/// when the engine was detached can still park a conflict before it.
+async fn write_whole_and_close(open: &Session) -> Result<SavedState> {
+    let saved = save_owed::settle(open, None, false).await?;
+    if saved.held_conflicts.is_empty() {
+        open.save().await?;
     }
-    if !saved.held_conflicts.is_empty() {
-        println!("serve: mirror needed (held {})", saved.held_conflicts.len());
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(save_owed::settle(open, None, true).await?)
 }
 
 /// Taking a first copy, for a device with no copy of the vault.
@@ -955,7 +971,7 @@ async fn release(
     match released {
         Ok(removal) => {
             println!("serve: released ({removal:?})");
-            let mirror_needed = close_let_go(service, session.take()).await?;
+            let mirror_needed = close_let_go(serve, service, session.take()).await?;
             if copy_elsewhere(serve, service)?.context("the fleet lists no such vault")? {
                 keep_copy_aside(serve, mirror_needed)?;
             } else {
@@ -1570,7 +1586,7 @@ impl Switching {
         {
             Ok(removal) => {
                 println!("serve: switched off here ({removal:?})");
-                let mirror_needed = close_let_go(service, session.take()).await?;
+                let mirror_needed = close_let_go(serve, service, session.take()).await?;
                 keep_copy_aside(serve, mirror_needed)?;
                 Ok(true)
             }
@@ -1884,14 +1900,15 @@ fn fleet_vault(serve: &Serve, service: &SyncService) -> Result<FleetVault> {
 /// goes with the file, and opens with it.
 fn keep_copy_aside(serve: &Serve, mirror_needed: bool) -> Result<()> {
     let aside = switched_off_copy(&serve.vault);
-    fs::rename(&serve.vault, &aside)
-        .with_context(|| format!("move {} aside", serve.vault.display()))?;
-    // One left by an earlier copy kept there isn't this file's.
+    // An earlier copy kept there is replaced, and its mirror isn't this
+    // file's: gone first, so the two are never side by side.
     let mirror_aside = crate::mirror_dir_for(&aside);
     if mirror_aside.exists() {
         fs::remove_dir_all(&mirror_aside)
             .with_context(|| format!("delete {}", mirror_aside.display()))?;
     }
+    fs::rename(&serve.vault, &aside)
+        .with_context(|| format!("move {} aside", serve.vault.display()))?;
     let mirror = crate::mirror_dir_for(&serve.vault);
     if mirror_needed {
         fs::rename(&mirror, &mirror_aside)
