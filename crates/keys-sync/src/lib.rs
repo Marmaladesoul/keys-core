@@ -120,7 +120,10 @@ pub use host::{
 };
 pub use ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId, VaultIdError};
 pub use index::{IndexOutcome, IndexVault, IndexVaultError, IndexedVault, TakePart, TakenPart};
-pub use rekey::{RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault};
+pub use rekey::{
+    MoveWord, OfferedMove, RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault,
+    Vouch,
+};
 pub use service::{Removal, SyncHint, SyncService, VaultSyncWanted, VerbError};
 pub use status::{
     FileProblem, MergeFailure, MergeStatus, NodePhase, NodeProblem, NodeStatus, PeerKdfChange,

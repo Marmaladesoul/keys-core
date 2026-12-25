@@ -33,7 +33,7 @@ use keys_account::friendship::FriendshipPlace;
 use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders};
 use keys_pairing::hybrid::KeyId;
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
-use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey};
+use keys_pairing::{AccountKeys, DeviceSyncKeys, DeviceVaultKey, FleetKey};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -58,10 +58,10 @@ use crate::ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId};
 use crate::index::{IndexVault, KeyfileKey, TakePart, TakenPart};
 use crate::keyfile::KeyfileKeys;
 use crate::redact;
-use crate::rekey::RekeyVault;
+use crate::rekey::{RekeyOffer, RekeyVault};
 use crate::round::{
-    self, AdoptionSave, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, Merge, ProblemKey,
-    RoundInput, RoundMemo, RoundReport, Source, account_id,
+    self, AdoptionSave, CommittedEpoch, IndexSays, KdfDecision, KdfVerdict, LateMerge, Line, Merge,
+    ProblemKey, RoundInput, RoundMemo, RoundReport, Source, account_id,
 };
 use crate::service::{Removal, SyncHint, VaultSyncWanted, VerbError};
 use crate::state_file::{
@@ -244,6 +244,12 @@ pub(crate) enum Input<T> {
     /// A holding that carries no earlier claim was written for each vault,
     /// planned when its merges had been forgotten that many times.
     ClaimsDropped(Vec<(VaultId, u64)>),
+    /// What the user can vouch for of a vault's move.
+    RekeyOffer {
+        vault: VaultId,
+        vault_key: Arc<DeviceVaultKey>,
+        reply: Reply<RekeyOffer>,
+    },
     /// The keyfile's key sealed to this device for a re-key or a vault
     /// switched on for it.
     SealedKeyfile {
@@ -600,6 +606,13 @@ struct Slot {
     /// a file, or a file was found short of it: what it and those before it
     /// merged may not be in the file.
     void_through: Option<u64>,
+    /// The document the vault was on when a re-key's keyfile was last handed
+    /// over on the user's word. No copy from it ends the vault's wait from
+    /// then on: it opens under the keyfile the client is replacing, so it
+    /// shows nothing of whoever made the new one, whatever the account says
+    /// of the document. In memory only: a client that starts again changes
+    /// nothing with a keyfile it was given before.
+    handed_over_on: Option<DocId>,
     /// How often [`Actor::forget_merged`] has run.
     forgets: u64,
     /// This device has written a holding since that claims nothing from
@@ -625,8 +638,9 @@ struct AttachedMirror {
 struct Waiting {
     /// The document the copy came from.
     doc: DocId,
-    /// A file that holds the mirror up to here holds the merge.
-    at: MirrorPoint,
+    /// A file that holds the mirror up to here holds the merge; `None` if
+    /// the file held it already.
+    at: Option<MirrorPoint>,
     merge: Merge,
 }
 
@@ -732,10 +746,37 @@ impl Slot {
             engine: None,
             merged_copies: BTreeMap::new(),
             void_through: None,
+            handed_over_on: None,
             forgets: 0,
             claims_dropped: false,
             decisions: Vec::new(),
         }
+    }
+
+    /// The devices whose last accepted copy from `doc` the next round merges
+    /// again. In `record`, that round's own, a merge waiting for its save
+    /// counts as accepted.
+    fn merge_again(&self, doc: DocId, record: &mut VaultRecord) -> BTreeSet<DeviceId> {
+        // Whose last accepted copy may have gone when the file was replaced.
+        let mut merge_again = BTreeSet::new();
+        if record.file_replaced {
+            merge_again.extend(record.accepted.keys().copied());
+            merge_again.retain(|device| !self.merged_copies.contains_key(device));
+        }
+        if record.proof == Proof::AwaitingCopy && self.handed_over_on != Some(doc) {
+            // One merged before the wait began doesn't end it, so it is
+            // opened again.
+            merge_again.extend(record.accepted.keys().copied());
+        }
+        // A copy merged and waiting for its save isn't read again meanwhile.
+        for waiting in (self.waiting.iter()).filter(|waiting| waiting.doc == doc) {
+            if let Some((sequence, _)) = waiting.merge.settled {
+                merge_again.remove(&waiting.merge.device);
+                let last = record.accepted.entry(waiting.merge.device).or_insert(0);
+                *last = (*last).max(sequence);
+            }
+        }
+        merge_again
     }
 
     /// Adds a problem in place of any other under its key.
@@ -765,9 +806,11 @@ pub(crate) enum JoinedFor {
     /// To sync it, with a ticket the client was given, or to take up a
     /// re-key: the document may give standing.
     Sync,
-    /// To take up a vault switched on for this device: nothing is published
-    /// until a peer's copy from the document merges ([`Proof::AwaitingCopy`]).
-    SwitchOn,
+    /// To take up a vault switched on for this device, or a re-key on the
+    /// user's word: nothing has shown the document holds this vault, so
+    /// nothing is published until a peer's copy from it merges
+    /// ([`Proof::AwaitingCopy`]).
+    Unshown,
 }
 
 /// How a pairing brought a vault to its document.
@@ -1478,6 +1521,9 @@ impl<B: TransportBinder> Actor<B> {
             Input::SealedKeyfile { reply, .. } | Input::SealedKeyfileFrom { reply, .. } => {
                 let _ = reply.send(Err(unavailable));
             }
+            Input::RekeyOffer { reply, .. } => {
+                let _ = reply.send(Err(unavailable));
+            }
             Input::SwitchedOn { reply } => {
                 let _ = reply.send(Err(unavailable));
             }
@@ -1733,6 +1779,13 @@ impl<B: TransportBinder> Actor<B> {
                 reply,
             } => self.take_part_tickets(&request, &held, *left_out, reply),
             Input::ClaimsDropped(vaults) => self.claims_dropped(vaults),
+            Input::RekeyOffer {
+                vault,
+                vault_key,
+                reply,
+            } => {
+                let _ = reply.send(self.rekey_offer(&vault, &vault_key));
+            }
             Input::SealedKeyfile { request, reply } => self.sealed_keyfile(*request, reply),
             Input::SealedKeyfileFrom {
                 request,
@@ -2542,6 +2595,14 @@ impl<B: TransportBinder> Actor<B> {
     fn establish(&mut self, vault: &VaultId, doc: DocId) -> Result<(), VerbError> {
         if self.wanted_doc(vault) != Some(doc) {
             return Err(VerbError::NoDoc);
+        }
+        // The wait may be for the document the vault moves to, which this
+        // word isn't about.
+        if self.synced_record_waits(vault, IndexSays::MovedOn) {
+            return Err(VerbError::MovedOn);
+        }
+        if self.synced_record_waits(vault, IndexSays::Unread) {
+            return Err(VerbError::FleetUnread);
         }
         let record = self
             .state
@@ -3492,6 +3553,28 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
+    /// The epoch the latest read indexes `vault` at on `doc`, by the id the
+    /// list names it by if it names one, where that read says `index` of the
+    /// document: none if anything speaks against it.
+    fn committed_epoch(
+        &self,
+        vault: &VaultId,
+        doc: DocId,
+        index: IndexSays,
+    ) -> Option<CommittedEpoch> {
+        if index != IndexSays::Publish {
+            return None;
+        }
+        let (read, _) = self.account.as_ref()?.read.as_ref()?;
+        let named = self.wanted_fleet_vault(vault);
+        let vault = (read.view.vaults.iter())
+            .find(|v| v.doc_id == doc.0 && named.is_none_or(|named| v.vault_id == named))?;
+        Some(CommittedEpoch {
+            binding: vault.binding(),
+            commitment: vault.keyfile_commitment,
+        })
+    }
+
     /// The documents the latest read indexes the list's vaults on, by the
     /// ids it names them by: among them, a re-keyed vault's new document
     /// before this device takes it up.
@@ -4414,9 +4497,9 @@ impl<B: TransportBinder> Actor<B> {
         record.set_doc(Some(doc));
         match arrival {
             Arrival::Created => record.proof = Proof::Proved,
-            // A document joined for a switch-on waits for a peer's copy
-            // even where it has standing, unless it proved itself already.
-            Arrival::Joined(JoinedFor::SwitchOn) if record.proof == Proof::Unproved => {
+            // Such a document waits for a peer's copy even where it has
+            // standing, unless it proved itself already.
+            Arrival::Joined(JoinedFor::Unshown) if record.proof == Proof::Unproved => {
                 record.proof = Proof::AwaitingCopy;
             }
             Arrival::Joined(_) => {}
@@ -4650,25 +4733,14 @@ impl<B: TransportBinder> Actor<B> {
         let Some((transport, device)) = self.enrolled() else {
             return;
         };
+        // The account may have been read since.
+        self.record_saved_merges(vault);
         self.settle_replaced(vault, doc);
         let mut record = self.state.vaults.get(vault).cloned().unwrap_or_default();
-        let slot = self.slot(vault);
-        // Whose last accepted copy may have gone when the file was replaced.
-        let mut merge_again = BTreeSet::new();
-        if record.file_replaced {
-            merge_again.extend(record.accepted.keys().copied());
-            merge_again.retain(|device| !slot.merged_copies.contains_key(device));
-        }
-        // A copy merged and waiting for its save isn't read again meanwhile.
-        for waiting in slot.waiting.iter().filter(|waiting| waiting.doc == doc) {
-            if let Some((sequence, _)) = waiting.merge.settled {
-                merge_again.remove(&waiting.merge.device);
-                let last = record.accepted.entry(waiting.merge.device).or_insert(0);
-                *last = (*last).max(sequence);
-            }
-        }
+        let merge_again = self.slot(vault).merge_again(doc, &mut record);
         let standing = self.has_standing(vault, doc);
         let index = self.index_says(vault, doc);
+        let epoch = self.committed_epoch(vault, doc, index);
         let attached = self.engines.get(vault);
         let engine = attached.map(|a| Arc::clone(&a.engine));
         let attachment = attached.map(|a| a.attachment);
@@ -4714,6 +4786,7 @@ impl<B: TransportBinder> Actor<B> {
             merge_again,
             standing,
             index,
+            epoch,
             memo,
             hold_publish,
             attachment,
@@ -5019,27 +5092,39 @@ impl<B: TransportBinder> Actor<B> {
         self.slots.get(vault).map_or(0, |slot| slot.forgets)
     }
 
+    /// Whether `vault`'s record awaits a copy while the account's index says
+    /// `index` of its document. The wait may then be for the document the
+    /// vault moves to, written down before it is joined.
+    fn synced_record_waits(&self, vault: &VaultId, index: IndexSays) -> bool {
+        self.state.vaults.get(vault).is_some_and(|record| {
+            record.proof == Proof::AwaitingCopy
+                && record
+                    .doc
+                    .is_some_and(|doc| self.index_says(vault, doc) == index)
+        })
+    }
+
     /// Records each waiting merge the vault file has come to hold.
     fn record_saved_merges(&mut self, vault: &VaultId) {
         let slot = self.slot(vault);
-        let Some(saved) = slot.engine.and_then(|mirror| mirror.saved) else {
-            return;
-        };
+        let saved = slot.engine.and_then(|mirror| mirror.saved);
         let (held, waiting) = std::mem::take(&mut slot.waiting)
             .into_iter()
             .partition(|waiting: &Waiting| waiting.at <= saved);
         slot.waiting = waiting;
         let held: Vec<Waiting> = held;
-        for Waiting { doc, merge, .. } in held {
-            self.record_merge(vault, doc, merge);
+        for merge in held {
+            self.record_merge(vault, merge);
         }
     }
 
-    /// Records what `merge`, of a copy from `doc`, shows now that the vault
-    /// file holds it: the document holds the vault, and the copy, if it was
+    /// Records what a merge shows now that the vault file holds it: the
+    /// document its copy came from holds the vault, and the copy, if it was
     /// settled, is this device's too.
-    fn record_merge(&mut self, vault: &VaultId, doc: DocId, merge: Merge) {
+    fn record_merge(&mut self, vault: &VaultId, merged: Waiting) {
+        let Waiting { doc, merge, .. } = merged;
         let readers = self.readers(vault);
+        let handed_over = self.slot(vault).handed_over_on == Some(doc);
         let Some(record) = self
             .state
             .vaults
@@ -5048,8 +5133,12 @@ impl<B: TransportBinder> Actor<B> {
         else {
             return;
         };
-        let mut changed = record.proof != Proof::Proved;
-        record.proof = Proof::Proved;
+        let mut changed = false;
+        let ends_wait = !handed_over || record.proof != Proof::AwaitingCopy;
+        if record.proof != Proof::Proved && ends_wait {
+            record.proof = Proof::Proved;
+            changed = true;
+        }
         if let Some((sequence, copy)) = merge.settled {
             if make_room(&mut record.accepted, &merge.device, readers.as_ref()) {
                 let last = record.accepted.entry(merge.device).or_insert(0);
@@ -5084,10 +5173,12 @@ impl<B: TransportBinder> Actor<B> {
             .iter()
             .filter(|_| attached == report.attachment);
         for &merge in merges {
-            match merge.owed {
-                Some(at) => self.slot(vault).waiting.push(Waiting { doc, at, merge }),
-                None => self.record_merge(vault, doc, merge),
-            }
+            let slot = self.slot(vault);
+            slot.waiting.push(Waiting {
+                doc,
+                at: merge.owed,
+                merge,
+            });
         }
         // Its save may have been reported before the round was.
         self.record_saved_merges(vault);

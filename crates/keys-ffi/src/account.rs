@@ -504,6 +504,16 @@ impl DeviceSyncKeys {
         self.inner.device_id().as_bytes().to_vec()
     }
 
+    /// This device's code, `XXXX-XXXX-XXXX`, for its own sync screen: the
+    /// user types it into another of their devices to say this one is with
+    /// them ([`crate::SyncRekeyVouch`]). The same on every launch. Only
+    /// this device's own is given: any other's can be worked out from its
+    /// id, so a client must never do that, nor show one.
+    #[must_use]
+    pub fn device_code(&self) -> String {
+        keys_account::DeviceCode::of(&self.inner.device_id()).to_string()
+    }
+
     #[must_use]
     pub fn relay_public_key(&self) -> Vec<u8> {
         self.inner.relay_public_key().as_bytes().to_vec()

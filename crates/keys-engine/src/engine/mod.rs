@@ -1643,7 +1643,23 @@ impl Engine {
         composite_key: &CompositeKey,
         owner: &str,
     ) -> Result<crate::reconcile::PeerCopyIngest, EngineError> {
-        reconcile::ingest_peer_from_kdbx(self, kdbx_path, composite_key, owner)
+        reconcile::ingest_peer_from_kdbx(self, kdbx_path, composite_key, owner, false)
+    }
+
+    /// [`Self::ingest_peer_from_kdbx`], but the bytes last merged from
+    /// `owner` are opened and merged like any others: an `Ok` shows the copy
+    /// opens under `composite_key`, whatever key it was merged under before.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ingest_peer_from_kdbx`].
+    pub fn open_and_ingest_peer_from_kdbx(
+        &mut self,
+        kdbx_path: &Path,
+        composite_key: &CompositeKey,
+        owner: &str,
+    ) -> Result<crate::reconcile::PeerCopyIngest, EngineError> {
+        reconcile::ingest_peer_from_kdbx(self, kdbx_path, composite_key, owner, true)
     }
 
     /// Adopt a peer replica whose KDF settings differ from this vault's,

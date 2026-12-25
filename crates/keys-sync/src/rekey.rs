@@ -62,14 +62,35 @@
 //! key it holds the vault with. The account's claim of a move, with no
 //! proof checked, is enough to stop publishing or sharing the old document,
 //! which fails safe.
+//!
+//! **On the user's word.** Honest devices can lack the proof as well:
+//! one that took up the other of two re-keys made at once, or missed more
+//! re-keys than an epoch carries proofs of. The user can vouch for the move
+//! instead ([`MoveWord::User`]), by the device that gave this one the
+//! vault's new secrets: they say it is theirs, and with them, by typing the
+//! code it shows ([`DeviceCode`]). Its name can't say it, since any device
+//! of the account can rename any other. [`RekeyOffer`] is what they are
+//! asked about, and their [`Vouch`] counts for that move and that device
+//! alone: if either has changed since, it is refused and asked again. It
+//! shows the device is to hand, not that it can be trusted: one somebody
+//! else controls still shows its code.
+//!
+//! Every other check stands. This device must be a current one, and take
+//! what that device sealed to it at the vault's current epoch, so neither a
+//! removed device nor one the re-key left out gets anything by it; and it
+//! writes nothing for any other device. Nothing is published to the document
+//! until another device's copy from it has merged, which shows it holds this
+//! vault, as for a vault switched on ([`crate::switch`]).
 
 use std::fmt;
 use std::sync::Arc;
 
-use keys_account::fleet::{DeviceId as FleetDeviceId, VaultRekeyRefused};
+use keys_account::DeviceCode;
+use keys_account::fleet::{DeviceId as FleetDeviceId, FleetVault, VaultRekeyRefused};
+use keys_pairing::vault_seal::KEYFILE_COMMITMENT_BYTES;
 use keys_pairing::{AccountKeys, DeviceVaultKey};
 
-use crate::ids::VaultId;
+use crate::ids::{DocId, VaultId};
 use crate::service::VerbError;
 
 /// What re-keying one vault takes: the vault, as this device's list syncs
@@ -103,17 +124,69 @@ pub enum RekeyVaultError {
     Verb(#[from] VerbError),
 }
 
-/// What taking up a re-key takes: the vault, and this device's vault key
-/// (the app is unlocked).
+/// What taking up a re-key takes: the vault, this device's vault key (the
+/// app is unlocked), and on whose word the move is taken.
 pub struct RekeyedVault {
     pub vault: VaultId,
     pub vault_key: Arc<DeviceVaultKey>,
+    pub word: MoveWord,
+}
+
+/// On whose word a device takes a vault's move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveWord {
+    /// A holder's: the proof it left from the document this device syncs
+    /// the vault on. Without one, [`RekeyRefused::MoveUnproven`].
+    Proof,
+    /// The user's, after that refusal. It stands in for the proof and nothing
+    /// else.
+    User(Vouch),
+}
+
+/// The move of a vault to its current epoch, as the user is asked about it:
+/// the epoch's number, its document and the keyfile the account committed to
+/// for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferedMove {
+    pub epoch: u64,
+    pub doc: DocId,
+    pub keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
+}
+
+impl OfferedMove {
+    pub(crate) fn of(vault: &FleetVault) -> Self {
+        Self {
+            epoch: vault.epoch,
+            doc: DocId(vault.doc_id),
+            keyfile_commitment: vault.keyfile_commitment,
+        }
+    }
+}
+
+/// What the user can vouch for: a vault's move, and the other current
+/// devices that sealed this one the vault's secrets there, in ascending order
+/// of id and never none. They gave it the new keyfile; the account doesn't
+/// say which of them, if any, moved the vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RekeyOffer {
+    pub moved: OfferedMove,
+    pub from: Vec<FleetDeviceId>,
+}
+
+/// The user's word for `moved`: that `device`, one of the offer's, is theirs
+/// and with them, by the `code` they typed from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vouch {
+    pub moved: OfferedMove,
+    pub device: FleetDeviceId,
+    pub code: DeviceCode,
 }
 
 impl fmt::Debug for RekeyedVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RekeyedVault")
             .field("vault", &self.vault)
+            .field("word", &self.word)
             .finish_non_exhaustive()
     }
 }
@@ -139,9 +212,17 @@ pub enum RekeyRefused {
     /// last few documents the vault left. A device that missed more re-keys
     /// than that, or one before a removal re-keyed the vault, or that took
     /// up the other of two re-keys made at once, is refused this way too,
-    /// and is given the vault again.
+    /// and takes the vault up on the user's word ([`MoveWord::User`]).
     #[error("the vault's move isn't proven by the document it syncs on here")]
     MoveUnproven,
+    /// The user vouched for another move than the account's latest, or for a
+    /// device whose secrets for it no longer open here: ask them again, about
+    /// a new [`RekeyOffer`].
+    #[error("the vault's move isn't the one the user vouched for any more")]
+    OfferChanged,
+    /// The code the user typed isn't the device's.
+    #[error("the code typed isn't that device's")]
+    CodeDiffers,
     /// The key provider doesn't give the new keyfile's key for the vault
     /// yet: change the vault to the keyfile
     /// [`crate::SyncService::rekeyed_keyfile`] gives, and give that to the

@@ -227,11 +227,14 @@ pub enum Proof {
     /// standing.
     #[default]
     Unproved,
-    /// Joined to take up a vault switched on for this device: it publishes
-    /// once a peer's copy from the document merges, standing or not. The
-    /// index says which vault a document is for only on the word of
-    /// whoever signs as the account, so only a merge shows the document
-    /// holds the vault this device's copy is.
+    /// Joined to take up a vault switched on for this device, or a re-key
+    /// on the user's word (written down before the document is joined): it
+    /// publishes once a peer's copy from the document merges, standing or
+    /// not. None merges unless the account's epoch there commits to the
+    /// keyfile the vault has now, and each has to open under it, even one
+    /// merged before. The index says which vault a document is for only on
+    /// the word of whoever signs as the account, so only a merge shows the
+    /// document holds the vault this device's copy is.
     AwaitingCopy,
     /// This device created the document, the client established it, or a
     /// peer's copy from it merged: it may publish there.

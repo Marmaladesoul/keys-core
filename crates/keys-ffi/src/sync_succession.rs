@@ -90,13 +90,14 @@ pub struct SyncRekeyedVault {
 
 /// Device ids as a client gives them.
 pub(crate) fn device_ids(ids: &[Vec<u8>]) -> Result<Vec<DeviceId>, SyncVerbError> {
-    ids.iter()
-        .map(|id| {
-            id32(id).map_err(|_| SyncVerbError::InvalidId {
-                kind: SyncIdKind::Device,
-            })
-        })
-        .collect()
+    ids.iter().map(|id| fleet_device_id(id)).collect()
+}
+
+/// A device id as a client gives it.
+pub(crate) fn fleet_device_id(id: &[u8]) -> Result<DeviceId, SyncVerbError> {
+    id32(id).map_err(|_| SyncVerbError::InvalidId {
+        kind: SyncIdKind::Device,
+    })
 }
 
 impl SyncRekeyedVault {

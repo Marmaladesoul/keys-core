@@ -210,7 +210,9 @@ pub trait VaultEngine: Send + Sync {
     fn subscribe_persistence(&self, tap: PersistenceTap);
 
     /// Merges the peer copy at `copy`, written by device `owner`, under the
-    /// vault's key factors.
+    /// vault's key factors. An engine may answer a copy it remembers merging
+    /// [`IngestOutcome::NoChange`] without opening it, unless `must_open`:
+    /// then an `Ok` also shows that the copy opens under `key`.
     ///
     /// # Errors
     /// [`IngestError`].
@@ -219,6 +221,7 @@ pub trait VaultEngine: Send + Sync {
         owner: DeviceId,
         copy: &Path,
         key: &VaultKey,
+        must_open: bool,
     ) -> Result<Ingested, IngestError>;
 
     /// Adopts the KDF settings of the peer copy at `copy`, written by device
