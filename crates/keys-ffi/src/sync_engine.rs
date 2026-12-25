@@ -284,8 +284,8 @@ impl VaultEngine for SyncVaultEngine {
                 Err(IngestError::TestVaultMarkerMismatch)
             }
             Err(EngineError::VaultKeyRefused) => Err(IngestError::VaultKeyRefused),
-            // The adoption gave up under a mirror that kept moving: nothing
-            // was written, so it's transient and the round retries.
+            // The adoption gave up under a mirror that kept moving: none
+            // of the copy was applied, so it's transient and the round retries.
             Err(EngineError::MirrorChangedMeanwhile) => Err(IngestError::MirrorMoved),
             Err(_) => Err(IngestError::Failed(failure::ENGINE)),
         }
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn a_mirror_that_kept_moving_under_a_merge_is_a_transient_refusal() {
         // The engine gives up a merge whose mirror kept moving with
-        // `MirrorChangedMeanwhile`, having written nothing. The core must read
+        // `MirrorChangedMeanwhile`, with none of it applied. The core must read
         // that as transient — the head is left pending for a later round —
         // not as a hard engine failure, which would strand the head until a
         // new head or an unlock. Without this arm it falls to the catch-all

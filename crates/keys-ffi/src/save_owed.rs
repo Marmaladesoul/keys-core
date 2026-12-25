@@ -383,8 +383,8 @@ impl Engine {
             if let Check::MergeDue = check {
                 match self.merge_file(&path, &factors, approved.as_ref()) {
                     Ok(changed) => merged |= changed,
-                    // Another process kept writing the mirror, so nothing was
-                    // merged: it is still due.
+                    // Another process kept writing the mirror, so nothing of
+                    // the file was merged: it is still due.
                     Err(StepError::Reading(eng::EngineError::MirrorChangedMeanwhile)) => {}
                     Err(e) => return Err(e.into()),
                 }

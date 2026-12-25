@@ -366,7 +366,8 @@ pub enum EngineError {
     /// A read-then-write operation found the vault had changed under it while
     /// it was being prepared: another process committed a change between the
     /// read the operation planned on and the write lock it then took, so
-    /// nothing was written.
+    /// nothing of it was written (though a merge may have settled a held
+    /// conflict first).
     ///
     /// Contract: re-read the current state and retry the operation (for a
     /// history restore/delete, re-list the versions and re-pick).

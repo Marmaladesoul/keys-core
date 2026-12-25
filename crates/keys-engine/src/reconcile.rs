@@ -294,10 +294,9 @@ pub(crate) fn held_conflict_payload(
         // would cause (drop owner B's dissolved row, NOT peer C's live one).
         // A settle the mirror's moving abandoned gets one more try, against
         // the projection it refreshed.
-        let mut settled = settle_entry_rows(engine, &mut local, &session_key, uuid)?;
-        if settled.abandoned {
-            settled = settle_entry_rows(engine, &mut local, &session_key, uuid)?;
-        }
+        let mut settle =
+            || settle_entry_rows(engine, &mut local, &session_key, uuid, &mut Vec::new());
+        let abandoned = settle()? && settle()?;
 
         // Build "theirs" from the first remaining owner that still clashes.
         // A remaining owner can merge clean: a settle abandoned because the
@@ -334,7 +333,7 @@ pub(crate) fn held_conflict_payload(
         }
         // Nothing to show for this entry. If its settle was abandoned twice,
         // dissolved rows may still be parked, which the badge still lists.
-        unsettled |= settled.abandoned;
+        unsettled |= abandoned;
     }
     if unsettled {
         return Err(EngineError::ResolutionMismatch {
@@ -630,52 +629,38 @@ fn same_entry(a: &keepass_core::model::Entry, b: &keepass_core::model::Entry) ->
 /// of the entry or resolver open) rather than retrying against a mirror
 /// something else is writing. `local` is re-projected, so the caller's next
 /// entry is checked against the mirror as it now is.
+///
+/// Notes the entry in `landed` when a merge lands, so also where a later step
+/// fails. Returns whether the settle was abandoned: it stopped because the
+/// mirror moved after the projection it was deciding on, so rows it would
+/// have dropped or landed may still be parked.
 fn settle_entry_rows(
     engine: &mut Engine,
     local: &mut LocalProjection,
     session_key: &keepass_core::protector::SessionKey,
     uuid: uuid::Uuid,
-) -> Result<Settled, EngineError> {
-    let mut adopted = false;
+    landed: &mut Vec<uuid::Uuid>,
+) -> Result<bool, EngineError> {
     loop {
         let owners = conflict_rows::conflict_owners_for(engine.conn(), uuid)?;
         if owners.is_empty() {
-            return Ok(Settled {
-                adopted,
-                abandoned: false,
-            });
+            return Ok(false);
         }
         let decision = dissolve_decision(engine, &local.vault, session_key, uuid, &owners)?;
         match apply_dissolve(engine, uuid, decision, local.at_seq)? {
-            Dissolved::Unchanged => {
-                return Ok(Settled {
-                    adopted,
-                    abandoned: false,
-                });
-            }
+            Dissolved::Unchanged => return Ok(false),
             Dissolved::Adopted => {
-                adopted = true;
+                if !landed.contains(&uuid) {
+                    landed.push(uuid);
+                }
                 *local = LocalProjection::take(engine)?;
             }
             Dissolved::MirrorMoved => {
                 *local = LocalProjection::take(engine)?;
-                return Ok(Settled {
-                    adopted,
-                    abandoned: true,
-                });
+                return Ok(true);
             }
         }
     }
-}
-
-/// What [`settle_entry_rows`] did.
-struct Settled {
-    /// A merge landed: local changed.
-    adopted: bool,
-    /// The settle stopped because the mirror moved after the projection it
-    /// was deciding on, so rows it would have dropped or landed may still
-    /// be parked.
-    abandoned: bool,
 }
 
 /// Reconcile ONE entry's parked conflict rows against the current local
@@ -728,8 +713,13 @@ pub(crate) fn reconcile_conflict_rows(
         .field_protector_arc()
         .acquire_session_key()
         .map_err(|e| EngineError::Serialise(format!("acquire session key: {e}")))?;
-    let settled = settle_entry_rows(engine, &mut local, &session_key, entry_uuid)?;
-    Ok(settled.abandoned)
+    settle_entry_rows(
+        engine,
+        &mut local,
+        &session_key,
+        entry_uuid,
+        &mut Vec::new(),
+    )
 }
 
 /// Best-effort post-commit conflict sweep for the single-entry and group
@@ -746,18 +736,34 @@ pub(crate) fn reconcile_conflict_rows(
 /// `SaveOutcome::conflicts_unsettled` flag instead, so a client can retry the
 /// sweep deliberately.
 pub(crate) fn sweep_conflict_rows_after_commit(engine: &mut Engine, entry_uuid: uuid::Uuid) {
-    if let Err(err) = reconcile_conflict_rows(engine, entry_uuid) {
-        // Kind only — never `{err}`, whose Display can carry a UUID or path.
-        let kind = match &err {
-            EngineError::Sqlite(_) => "sqlite",
-            EngineError::Projection(_) => "projection",
-            EngineError::Serialise(_) => "serialise",
-            _ => "other",
-        };
-        eprintln!(
-            "keys-engine: post-commit conflict sweep failed ({kind}); the edit is saved \
-             and the conflict stays held, so its badge may over-report until the next settle"
-        );
+    let why = match reconcile_conflict_rows(engine, entry_uuid) {
+        Ok(false) => return,
+        Ok(true) => "abandoned: another connection wrote meanwhile",
+        Err(err) => sweep_failure_kind(&err),
+    };
+    eprintln!(
+        "keys-engine: post-commit conflict sweep didn't finish ({why}); the edit is saved \
+         and the conflict stays held, so its badge may over-report until the next settle"
+    );
+}
+
+/// Say that a sweep around a merge couldn't settle something.
+pub(crate) fn log_unsettled(err: &EngineError) {
+    eprintln!(
+        "keys-engine: a conflict sweep around a merge failed ({}); what it couldn't \
+         settle stays held",
+        sweep_failure_kind(err)
+    );
+}
+
+/// What to log of a sweep's failure: its kind only, never the error's text,
+/// which can carry a UUID or path.
+fn sweep_failure_kind(err: &EngineError) -> &'static str {
+    match err {
+        EngineError::Sqlite(_) => "sqlite",
+        EngineError::Projection(_) => "projection",
+        EngineError::Serialise(_) => "serialise",
+        _ => "other",
     }
 }
 
@@ -776,35 +782,42 @@ pub(crate) fn arm_sweep_failure() {
     FAIL_NEXT_SWEEP.with(|c| c.set(true));
 }
 
-/// Reconcile EVERY parked entry's conflict rows in one pass — the
-/// post-ingest sweep. A sync can dissolve a conflict with peer C as a
-/// side effect of adopting peer B's value (the ingest arms only clear
-/// the ingested owner, owner-scoped), so after ingest we sweep the whole
-/// parked set to drop any rows that dissolved. Projects the vault once,
-/// and again only after a dissolve lands an adopted merge or finds the
-/// mirror moved (see [`settle_entry_rows`]).
+/// Reconcile EVERY parked entry's conflict rows in one pass, before a merge
+/// and after it. A sync can dissolve a conflict with peer C as a side effect
+/// of adopting peer B's value (the ingest arms only clear the ingested owner,
+/// owner-scoped), so after ingest we sweep the whole parked set to drop any
+/// rows that dissolved. Before it, for a row an edit dissolved whose own sweep
+/// didn't finish. Projects the vault once, and again only after a dissolve
+/// lands an adopted merge or finds the mirror moved (see
+/// [`settle_entry_rows`]).
 ///
-/// Returns the entries whose dissolve landed a merge — local changed, so
-/// the caller reports them as merged (and saves).
+/// Adds to `landed` the entries whose dissolve landed a merge — local
+/// changed, so the caller reports them as merged (and saves). An entry that
+/// can't be settled is logged, stays held and doesn't keep the rest from it.
+/// Returns whether any entry's settle was abandoned, as
+/// [`reconcile_conflict_rows`] does.
 pub(crate) fn reconcile_all_conflict_rows(
     engine: &mut Engine,
-) -> Result<Vec<uuid::Uuid>, EngineError> {
+    landed: &mut Vec<uuid::Uuid>,
+) -> Result<bool, EngineError> {
     let parked = conflict_rows::parked_conflict_uuids(engine.conn())?;
     if parked.is_empty() {
-        return Ok(Vec::new());
+        return Ok(false);
     }
     let mut local = LocalProjection::take(engine)?;
     let session_key = engine
         .field_protector_arc()
         .acquire_session_key()
         .map_err(|e| EngineError::Serialise(format!("acquire session key: {e}")))?;
-    let mut adopted = Vec::new();
+    let mut abandoned = false;
     for uuid in parked {
-        if settle_entry_rows(engine, &mut local, &session_key, uuid)?.adopted {
-            adopted.push(uuid);
-        }
+        abandoned |= settle_entry_rows(engine, &mut local, &session_key, uuid, landed)
+            .unwrap_or_else(|err| {
+                log_unsettled(&err);
+                false
+            });
     }
-    Ok(adopted)
+    Ok(abandoned)
 }
 
 /// The synthetic "theirs" vault for a parked conflict `row`: `local_vault`

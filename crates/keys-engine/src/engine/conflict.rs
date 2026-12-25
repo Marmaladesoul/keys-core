@@ -33,7 +33,7 @@ use crate::util::tree::find_entry_parent_group;
 /// How many times a merge re-projects and retries when it finds the mirror
 /// moved out from under its projection (another connection committed while it
 /// was projecting). A contended merge is rare and each retry is cheap (a
-/// re-projection and a lock acquisition that writes nothing), but the mirror
+/// re-projection and a lock acquisition), but the mirror
 /// can't move forever: a small bound keeps a pathological writer from spinning
 /// the merge indefinitely, after which it refuses with
 /// [`EngineError::MirrorChangedMeanwhile`] rather than merge a stale view.
@@ -432,7 +432,7 @@ impl Engine {
     /// mirror kept moving under the merge: the projection is retaken against
     /// the current state a bounded number of times, and if every attempt is
     /// outrun by another connection's commit the merge gives up with nothing
-    /// written (re-read and retry). Returns [`EngineError`] if projecting
+    /// of the peer written (re-read and retry). Returns [`EngineError`] if projecting
     /// the local vault fails, or if any `SQLite` write / field-seal during the
     /// per-entry classification fails (the whole pass runs in one
     /// transaction, so a failure rolls back).
@@ -467,7 +467,18 @@ impl Engine {
         // bounded number of times, then refuse rather than merge a stale view.
         // Each attempt is one aborted-and-retried merge, not a partial write:
         // `ingest_peer` writes nothing when it reports the mirror moved.
+        let mut landed = Vec::new();
         for _ in 0..MERGE_REPROJECT_ATTEMPTS {
+            // A value put back over a version held looks never changed to the
+            // merge, which would replace it with this owner's copy, unasked.
+            // The sweep that settles it runs after the edit, but may have
+            // failed, or not have got to run. So settle first. Where that
+            // fails the merge still goes ahead: one row that can't be settled
+            // mustn't stop every sync, and what gives way is in the history.
+            if self.settle_held_conflicts(&mut landed) {
+                // The mirror moved: something is still to settle.
+                continue;
+            }
             let projected_at_seq = self.persistence_state()?.mutation_seq;
             let local = self.project_to_vault()?;
             let now = self.now();
@@ -495,15 +506,28 @@ impl Engine {
             // resolver-open to lazily heal it. A dissolve that lands the
             // peer's remaining changes advanced local: report it as merged, so
             // the caller saves.
-            for uuid in crate::reconcile::reconcile_all_conflict_rows(self)? {
-                outcome.landed_from_held.push(uuid);
-                if !outcome.auto_merged.contains(&uuid) {
-                    outcome.auto_merged.push(uuid);
+            // The merge has landed, so a failure here mustn't read as its own.
+            self.settle_held_conflicts(&mut landed);
+            for uuid in &landed {
+                if !outcome.auto_merged.contains(uuid) {
+                    outcome.auto_merged.push(*uuid);
                 }
             }
+            outcome.landed_from_held = landed;
             return Ok(outcome);
         }
         Err(EngineError::MirrorChangedMeanwhile)
+    }
+
+    /// The sweep before and after a merge: settle every held conflict that is
+    /// over, adding the entries it changed to `landed`. A failure is logged:
+    /// the rows it was about stay held. Returns whether the mirror moved
+    /// meanwhile, leaving something to settle.
+    fn settle_held_conflicts(&mut self, landed: &mut Vec<Uuid>) -> bool {
+        crate::reconcile::reconcile_all_conflict_rows(self, landed).unwrap_or_else(|err| {
+            crate::reconcile::log_unsettled(&err);
+            false
+        })
     }
 
     /// The vault-identity gate: refuse unless `found` — the root-group UUID

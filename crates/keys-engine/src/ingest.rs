@@ -886,7 +886,7 @@ pub struct IngestPeerOutcome {
     /// this is reconciled out-of-band like the location pass. (The name
     /// predates the fold.) The local side changed → the caller must persist.
     pub history_pruned: Vec<Uuid>,
-    /// Entries the sweep after the merge changed, landing what a held version
+    /// Entries the sweeps before and after the merge changed, landing what a held version
     /// still carried. Its old versions may be in no file.
     pub landed_from_held: Vec<Uuid>,
     /// Shared entries where our version stands and the peer has yet to take
