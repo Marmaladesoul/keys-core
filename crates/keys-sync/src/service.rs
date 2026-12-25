@@ -397,7 +397,8 @@ impl<B: TransportBinder> SyncService<B> {
 
     /// A ticket for the account's fleet document: its write secret, for a
     /// pairing bundle and nothing else. Refused, so no bundle goes, once the
-    /// account has the most devices it may.
+    /// account has the most devices it may: ask before pairing begins
+    /// ([`AccountStatus::room_for_device`]).
     ///
     /// # Errors
     /// [`VerbError::NoAccount`]; [`VerbError::FleetUnread`] before the
@@ -552,10 +553,11 @@ impl<B: TransportBinder> SyncService<B> {
     /// named, a vault is synced only to be indexed, so nothing is made
     /// while the account's latest read indexes the most vaults it may
     /// ([`VerbError::AccountFull`] with [`AccountFull::Vaults`]), nor
-    /// until a read of it missed nothing ([`VerbError::FleetUnread`]: ask
-    /// again): the
-    /// vault stays as it is, unsynced. Two devices adding at once can each
-    /// pass this, so indexing checks again ([`Self::index_vault`]).
+    /// before its first read ([`VerbError::FleetUnread`]: ask again): the
+    /// vault stays as it is, unsynced. Ask first
+    /// ([`AccountStatus::room_for_vault`]). Two devices adding at once, or
+    /// a read that missed some of the index, can let one more past this,
+    /// so indexing checks again ([`Self::index_vault`]).
     ///
     /// # Errors
     /// [`VerbError`].

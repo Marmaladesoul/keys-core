@@ -1,13 +1,13 @@
 //! The size of account supported: how many of its own devices and vaults it
 //! may grow to.
 //!
-//! Every cap a reader holds the fleet document to (entries and bytes per
-//! writer, entries kept between reads) is set to fit an account of this
-//! size with room to spare, even after a removal, whose remover writes the
-//! most. An account that grew past the caps would never be read in full
-//! again, so no removal could run in it. So the account stops growing here
-//! instead: adding a device or a vault past these is refused, with this
-//! reason, before anything is written.
+//! A reader holds the fleet document to caps (entries per writer, entries
+//! kept between reads), and an account that grew past them would never be
+//! read in full again, so no removal could run in it. So the account stops
+//! growing at a size bounded in advance: adding a device or a vault past
+//! these is refused, with this reason, before anything is written. A
+//! removal that would still carry over more than one writer's cap is
+//! refused too ([`super::RemovalRefused::TooLarge`]).
 //!
 //! Only adding is refused. An account already past either (two devices
 //! adding at once can take it there) opens, syncs and removes as any

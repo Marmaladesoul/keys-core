@@ -870,10 +870,14 @@ impl SyncService {
 
     /// Creates the vault's document, returning its id for the client to
     /// keep with the vault once the core has written its own record of it,
-    /// as `join` does.
+    /// as `join` does. With an account named, nothing is made, and the
+    /// vault stays unsynced, while the account has the most vaults it may,
+    /// or before its first read: ask first
+    /// ([`crate::SyncService::room_for_vault`]).
     ///
     /// # Errors
-    /// [`SyncVerbError`].
+    /// [`SyncVerbError::AccountFull`]; [`SyncVerbError::FleetUnread`] (ask
+    /// again); or another [`SyncVerbError`].
     pub async fn create_doc(&self, vault_id: String) -> Result<Vec<u8>, SyncVerbError> {
         let doc = self.inner.create_doc(self::vault_id(vault_id)?).await?;
         Ok(doc.0.to_vec())

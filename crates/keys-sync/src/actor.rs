@@ -25,9 +25,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use keys_account::fleet::{
-    AccountFull, CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead,
-    FleetRecord as AccountRecord, FleetVault, FleetView, HeadHash, Holding, LastCopy, PersonId,
-    SealedRecord, SwitchIntent, VaultId as FleetVaultId, moved_off,
+    CopyState, DeviceId as FleetDeviceId, FleetEntry, FleetRead, FleetRecord as AccountRecord,
+    FleetVault, FleetView, HeadHash, Holding, LastCopy, PersonId, SealedRecord, SwitchIntent,
+    VaultId as FleetVaultId, moved_off,
 };
 use keys_account::friendship::FriendshipPlace;
 use keys_account::{AccountIdentity, OtherAccounts, Roster, VaultReaders};
@@ -49,7 +49,7 @@ use crate::engine::{
 use crate::first_copy::{self, CopyOpener, FirstCopy, FirstCopyRefused};
 use crate::fleet::{
     self, AccountConfig, AccountPhase, AccountProblem, AccountStatus, DocAnswers, Fetching,
-    Listing, Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome,
+    Listing, Missed, Overflowed, ReadFailure, ReadInput, ReadOutcome, room_in,
 };
 use crate::foreign::{Called, Gate, Trait};
 use crate::friends::{FriendReadOutcome, FriendshipRefused, PersonEnded, Tended};
@@ -1875,10 +1875,7 @@ impl<B: TransportBinder> Actor<B> {
             }
             Input::Create { vault, reply } => {
                 if self.account.is_some()
-                    // Counted from a read that missed nothing: one that
-                    // missed what fills the account would make a document
-                    // that indexing then refuses.
-                    && let Err(refused) = room_in(self.complete_read(), FleetView::room_for_vault)
+                    && let Err(refused) = room_in(self.latest_read(), FleetView::room_for_vault)
                 {
                     let _ = reply.send(Err(refused));
                     return;
@@ -3647,7 +3644,8 @@ impl<B: TransportBinder> Actor<B> {
         self.desired.as_ref()?.get(vault)?.fleet_vault
     }
 
-    /// The account's latest fleet read, whatever it missed.
+    /// The account's latest fleet read, whatever it missed: what the room
+    /// left in the account is counted from ([`room_in`]).
     fn latest_read(&self) -> Option<&FleetRead> {
         self.account
             .as_ref()
@@ -3927,11 +3925,6 @@ impl<B: TransportBinder> Actor<B> {
                     let _ = reply.send(Err(VerbError::NoAccount));
                     return;
                 };
-                // Counted from the latest read, whatever it missed: a
-                // missed enrolment lets one device more in, which an account
-                // past its limits bears, where waiting for a read that
-                // misses nothing would hold Add Device off while any
-                // device's entries can't be fetched.
                 if let Err(refused) = room_in(self.latest_read(), FleetView::room_for_device) {
                     let _ = reply.send(Err(refused));
                     return;
@@ -5703,16 +5696,6 @@ fn keep_declined(
     }
     let costs = declined.entry(id).or_default();
     costs.len() < MAX_DECLINED_PER_ACCOUNT && costs.insert(cost)
-}
-
-/// Whether `read` leaves `room` for one more: [`VerbError::FleetUnread`]
-/// without one.
-fn room_in(
-    read: Option<&FleetRead>,
-    room: impl Fn(&FleetView) -> Result<(), AccountFull>,
-) -> Result<(), VerbError> {
-    let read = read.ok_or(VerbError::FleetUnread)?;
-    room(&read.view).map_err(VerbError::AccountFull)
 }
 
 #[cfg(test)]
