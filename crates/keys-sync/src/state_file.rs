@@ -117,7 +117,13 @@ const TEMP_FILE_NAME: &str = "keys-sync.state.tmp";
 const MAGIC: &[u8; 16] = b"keys-sync-state\n";
 const VERSION: u8 = 3;
 
-/// The most vaults the file records.
+/// The most vaults the file records: a bound on what decoding it takes,
+/// well above the most an account may index
+/// ([`keys_account::fleet::MAX_ACCOUNT_VAULTS`]) on purpose. That limit
+/// refuses only growing the index, so an account already past it (two
+/// devices each adding the last vault at once, say) must still load its
+/// state and sync every vault it has; lowering this to match would drop
+/// vaults from such an account. Keep the two apart.
 pub const MAX_VAULTS: usize = 256;
 /// The most of the account's own devices whose last accepted head one vault
 /// records.

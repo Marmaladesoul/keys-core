@@ -23,7 +23,12 @@ use super::read::FleetView;
 
 /// The most of its own devices an account may enrol.
 pub const MAX_ACCOUNT_DEVICES: usize = 16;
-/// The most vaults an account may index.
+/// The most vaults an account may index, checked only where the index
+/// grows. Deliberately below the sync core's state-file bound
+/// (`keys_sync::state_file::MAX_VAULTS`, 256), which limits decoding and
+/// must take an account already past this one: two devices indexing the
+/// last vault at once both succeed, and nothing already in may be dropped.
+/// Keep the two apart.
 pub const MAX_ACCOUNT_VAULTS: usize = 50;
 
 // An account lists every one of its devices to a friend: one at the limit
