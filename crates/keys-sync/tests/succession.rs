@@ -12,7 +12,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{
-    Account, Device, FakeNet, Peer, SETTLE, WAIT_LIMIT, config, fleet_key, lock, tunables, until,
+    Account, Device, FakeNet, Peer, SETTLE, WAIT_LIMIT, config, devices_seen, fleet_key, lock,
+    tunables, until,
 };
 use keys_account::fleet::{DeviceInfo, FleetRecord, FleetRefused, RemovalRefused, Tombstone};
 use keys_pairing::AccountKeys;
@@ -76,6 +77,8 @@ impl Fleet {
                 .await
                 .expect("info");
             if index == 0 {
+                // No ticket goes before the account's first read.
+                devices_seen(peer, 1).await;
                 ticket = Some(peer.service.share_fleet().await.expect("ticket"));
             }
         }
