@@ -4,7 +4,8 @@
 //! **Switching on** ([`SyncService::switch_on`]) is the user's choice of a
 //! device, made on a device that holds the vault: the core seals the chosen
 //! device the vault's secrets at its current epoch (its document's ticket
-//! from the node, its keyfile's key from [`crate::SyncVaultKeys`]). The
+//! from the node, its keyfile's key from [`crate::SyncVaultKeys`], and the
+//! key its password is sealed under in the account). The
 //! vault is one the list syncs by its id in the account on the document the
 //! account indexes it on, and this device has taken its part
 //! ([`SyncService::take_part`]). Name the device by its device id as this
@@ -23,12 +24,18 @@
 //! 2. Keep the id beside the copy of the vault it goes with, and name it in
 //!    the list with no document yet ([`crate::SyncVaultWanted`],
 //!    `fleet_vault_id` set, `doc_id` none).
-//! 3. [`SyncService::switched_on_keyfile`] gives the vault's keyfile (a
-//!    `KeePass` `.keyx`). Store it beside any keyfile the copy opens with
-//!    now, change the copy to it (keeping the password), then make it the
-//!    vault's keyfile so [`crate::SyncVaultKeys`] gives it.
+//! 3. [`SyncService::switched_on_factors`] gives the vault's keyfile (a
+//!    `KeePass` `.keyx`) and its password. Store them beside any the copy
+//!    opens with now, change the copy to both (keeping its password where
+//!    none is given), then make them the vault's so
+//!    [`crate::SyncVaultKeys`] gives them.
+//!    A device that had the vault before is refused
+//!    [`SyncTakeUpRefused::PasswordNeeded`]: ask the user for the vault's
+//!    password, never showing or hinting at it, and ask again with it. A
+//!    vault shut here takes its password to open, and removing it and
+//!    switching it on again mustn't get round that.
 //! 4. [`SyncService::take_up_switch_on`] joins the vault's document (the
-//!    ticket never leaves the core) once the key store gives that keyfile.
+//!    ticket never leaves the core) once the key store gives those.
 //!    Record the document it returns in the list, as for
 //!    [`SyncService::join`], then [`SyncService::take_part`].
 //!
@@ -39,9 +46,9 @@
 //!
 //! Nothing is published to the document until a copy from it has merged
 //! (the vault's status reads `AwaitingSwitchOnCopy`): until then nothing shows
-//! the document holds the vault the copy is. Keep the keyfile step 3
-//! replaced until then, and put it back if the user abandons the take-up
-//! before a copy merges.
+//! the document holds the vault the copy is. Keep the keyfile and password
+//! step 3 replaced until then, and put them back if the user abandons the
+//! take-up before a copy merges.
 
 // uniffi exports take owned arguments.
 #![allow(clippy::needless_pass_by_value)]
@@ -53,7 +60,9 @@ use keys_sync as ks;
 use zeroize::Zeroizing;
 
 use crate::account::{DeviceVaultKey, id32, key32};
-use crate::sync_service::{SyncIdKind, SyncRemoval, SyncService, SyncVerbError, vault_id};
+use crate::sync_service::{
+    SyncIdKind, SyncRemoval, SyncSealedFactors, SyncService, SyncVerbError, vault_id,
+};
 
 /// Why a vault can't be switched on for a device as asked; nothing was
 /// written.
@@ -76,6 +85,9 @@ pub enum SyncSwitchRefused {
     /// The keyfile the vault opens with here isn't the one sealed for it in
     /// the account (or it opens with none).
     KeyfileDiffers,
+    /// The password the vault opens with here isn't the account's current
+    /// one for it.
+    PasswordDiffers,
 }
 
 impl From<SwitchRefused> for SyncVerbError {
@@ -88,6 +100,7 @@ impl From<SwitchRefused> for SyncVerbError {
             SwitchRefused::NotIndexedHere => R::NotIndexedHere,
             SwitchRefused::NotMemberHere => R::NotMemberHere,
             SwitchRefused::KeyfileDiffers => R::KeyfileDiffers,
+            SwitchRefused::PasswordDiffers => R::PasswordDiffers,
             // Sealing failed: no record was made.
             SwitchRefused::Seal(_) => return Self::Unsealable,
         };
@@ -201,10 +214,17 @@ pub enum SyncTakeUpRefused {
     /// Nothing sealed to this device at the vault's current epoch opens
     /// here.
     NotSealedHere,
+    /// This device had the vault before: ask the user for its password, and
+    /// ask again with what they type.
+    PasswordNeeded,
+    /// What the user typed isn't the vault's password.
+    PasswordWrong,
     /// The key store doesn't give the sealed keyfile for the vault yet:
-    /// change the vault to the keyfile [`SyncService::switched_on_keyfile`]
-    /// gives, and store it, first.
+    /// change the vault to the factors [`SyncService::switched_on_factors`]
+    /// gives, and store them, first.
     KeyfileNotTaken,
+    /// As [`Self::KeyfileNotTaken`], of the vault's password.
+    PasswordNotTaken,
 }
 
 impl From<ks::TakeUpRefused> for SyncVerbError {
@@ -215,7 +235,10 @@ impl From<ks::TakeUpRefused> for SyncVerbError {
             ks::TakeUpRefused::AlreadySynced => R::AlreadySynced,
             ks::TakeUpRefused::NotSwitchedOn => R::NotSwitchedOn,
             ks::TakeUpRefused::NotSealedHere => R::NotSealedHere,
+            ks::TakeUpRefused::PasswordNeeded => R::PasswordNeeded,
+            ks::TakeUpRefused::PasswordWrong => R::PasswordWrong,
             ks::TakeUpRefused::KeyfileNotTaken => R::KeyfileNotTaken,
+            ks::TakeUpRefused::PasswordNotTaken => R::PasswordNotTaken,
         };
         Self::TakeUpRefused { reason }
     }
@@ -357,7 +380,7 @@ impl SyncService {
     /// any vault the user removes: never put it beside the file, and never
     /// re-key the copy to open with the password alone. Until the vault is
     /// re-keyed or written off, switching this device on again gives the
-    /// keyfile back (`switched_on_keyfile`); after, only a backup that
+    /// keyfile back (`switched_on_factors`); after, only a backup that
     /// carries it opens the copy.
     ///
     /// # Errors
@@ -380,12 +403,12 @@ impl SyncService {
     }
 
     /// The keyfile sealed to this device for the vault `vault_id`, switched
-    /// on for it, as a `KeePass` `.keyx` file's contents (every member's is
-    /// the same). The list names the vault by its id in the account with no
-    /// document yet. `my_key` is this device's vault key (the app is
-    /// unlocked). Change this device's copy of the vault to it, keeping the
-    /// password, and store it as the vault's keyfile, then
-    /// [`Self::take_up_switch_on`].
+    /// on for it, and the vault's password. The list names the vault by its
+    /// id in the account with no document yet. `my_key` is this device's
+    /// vault key (the app is unlocked), and `typed_password` what the user
+    /// typed once asked for the vault's password. Change this device's copy
+    /// of the vault to both (keeping its password where none is given), and
+    /// store them as the vault's, then [`Self::take_up_switch_on`].
     ///
     /// # Errors
     /// [`SyncVerbError::TakeUpRefused`] with the reason;
@@ -393,24 +416,26 @@ impl SyncService {
     /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`] (also if this device isn't a current
     /// device), [`SyncVerbError::NodeUnavailable`].
-    pub async fn switched_on_keyfile(
+    pub async fn switched_on_factors(
         &self,
         vault_id: String,
         my_key: Arc<DeviceVaultKey>,
-    ) -> Result<Vec<u8>, SyncVerbError> {
-        let key = self
+        typed_password: Option<Vec<u8>>,
+    ) -> Result<SyncSealedFactors, SyncVerbError> {
+        let typed_password = typed_password.map(Zeroizing::new);
+        let sealed = self
             .inner
-            .switched_on_keyfile(ks::SwitchedOnVault {
+            .switched_on_factors(ks::SwitchedOnVault {
                 vault: self::vault_id(vault_id)?,
                 vault_key: my_key.shared(),
+                typed_password,
             })
             .await?;
-        let keyfile = Zeroizing::new(keepass_core::keyfile_to_keyx_v2(&key));
-        Ok(keyfile.as_bytes().to_vec())
+        Ok(sealed.into())
     }
 
     /// Takes up the vault `vault_id`, switched on for this device: once the
-    /// key store gives the keyfile [`Self::switched_on_keyfile`] gives,
+    /// key store gives the factors [`Self::switched_on_factors`] gives,
     /// joins the vault's document with the ticket sealed to this device
     /// beside it. Record the document it returns in the list, as for
     /// [`Self::join`], then [`Self::take_part`]. Asked again once the vault
@@ -419,8 +444,9 @@ impl SyncService {
     /// # Errors
     /// [`SyncVerbError::TakeUpRefused`] with the reason
     /// ([`SyncTakeUpRefused::KeyfileNotTaken`] while the key store gives
-    /// another keyfile or none); [`SyncVerbError::KeyUnavailable`] (ask
-    /// again); [`SyncVerbError::KeyFactorsUnusable`];
+    /// another keyfile or none, [`SyncTakeUpRefused::PasswordNotTaken`]
+    /// while it gives another password); [`SyncVerbError::KeyUnavailable`]
+    /// (ask again); [`SyncVerbError::KeyFactorsUnusable`];
     /// [`SyncVerbError::FleetUnread`] (ask again);
     /// [`SyncVerbError::MoveInFlight`], [`SyncVerbError::NoAccount`],
     /// [`SyncVerbError::NotEnrolled`], [`SyncVerbError::NodeUnavailable`],
@@ -435,6 +461,7 @@ impl SyncService {
             .take_up_switch_on(ks::SwitchedOnVault {
                 vault: self::vault_id(vault_id)?,
                 vault_key: my_key.shared(),
+                typed_password: None,
             })
             .await?;
         Ok(doc.0.to_vec())

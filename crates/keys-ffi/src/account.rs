@@ -114,6 +114,10 @@ pub enum AccountFfiError {
     /// vault's epoch: it isn't the vault's keyfile there.
     #[error("the keyfile isn't the one the account committed to for the vault")]
     KeyfileNotCommitted,
+    /// A vault's master password longer than its account can send its
+    /// devices ([`crate::max_vault_password_bytes`]): it is never cut short.
+    #[error("the vault's password is too long to send to the account's devices")]
+    VaultPasswordTooLong,
     /// An envelope couldn't be sealed (beyond the AEAD's limit, which no
     /// caller's secret comes near).
     #[error("the envelope could not be sealed")]

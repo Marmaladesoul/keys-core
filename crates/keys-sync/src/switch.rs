@@ -2,7 +2,7 @@
 //! run by the sync service: the device that holds it seals the other its
 //! secrets ([`crate::SyncService::switch_on`]), and the other takes it up
 //! ([`crate::SyncService::switched_on`],
-//! [`crate::SyncService::switched_on_keyfile`],
+//! [`crate::SyncService::switched_on_factors`],
 //! [`crate::SyncService::take_up_switch_on`]); any device says a device
 //! should or shouldn't sync it ([`crate::SyncService::write_switch`]), and
 //! a device switched off lets it go ([`crate::SyncService::switched_off`],
@@ -21,10 +21,12 @@
 //!
 //! **Switching on** is the user's choice of a device, on a device that
 //! holds the vault: the core seals the chosen device the vault's secrets at
-//! its current epoch ([`keys_account::fleet::plan_switch_on`]), the
-//! document's ticket from the node and the keyfile's key from the client's
-//! key provider, so what the member is given is what the account's members
-//! hold. The client names the member by its device id as it knows it from
+//! its current epoch ([`keys_account::fleet::plan_switch_on`]): the
+//! document's ticket from the node, the keyfile's key, and the key the
+//! vault's password is sealed under. The keyfile and password the client's
+//! key provider gives must be the account's, so what the member is given is
+//! what the account's members hold, and a vault the user has shut isn't
+//! switched on from here. The client names the member by its device id as it knows it from
 //! outside the fleet (the rule, "Whom to seal to", is in
 //! KNOWN-SECURITY-LIMITATIONS.md §5); the core checks it is a current
 //! device other than this one. A device that let the vault go at its
@@ -56,7 +58,7 @@
 //! is never re-keyed to open with the password alone. Until the vault is
 //! re-keyed or written off, switching the device on again gives the
 //! keyfile back
-//! ([`crate::SyncService::switched_on_keyfile`]); after a re-key or a
+//! ([`crate::SyncService::switched_on_factors`]); after a re-key or a
 //! write-off, only a backup that carries the keyfile opens the copy. So
 //! it recovers a raced switch-off, whose seal still stands; a forged one
 //! followed by a re-key or write-off (KNOWN-SECURITY-LIMITATIONS.md §5)
@@ -71,15 +73,22 @@
 //!    ([`crate::VaultSyncWanted::fleet_vault`]): no device syncs a vault its
 //!    list doesn't name by its id, as only a named vault stops publishing
 //!    to a document a re-key moves it off.
-//! 3. [`crate::SyncService::switched_on_keyfile`] opens the keyfile's key
-//!    sealed to it. The key is itself a keyfile the vault opens with: the
-//!    client changes its copy of the vault to it (the password stays as it
-//!    is) and gives it to its key provider.
+//! 3. [`crate::SyncService::switched_on_factors`] opens the keyfile's key
+//!    sealed to it, and the vault's password. The key is itself a keyfile the
+//!    vault opens with: the client changes any copy of the vault it has to
+//!    both and gives them to its key provider.
 //! 4. [`crate::SyncService::take_up_switch_on`] checks the key provider now
-//!    gives that key, then joins the epoch's document with the ticket
+//!    gives those, then joins the epoch's document with the ticket
 //!    sealed beside it (which never leaves the core). The client records
 //!    the document it returns, as for [`crate::SyncService::join`], then
 //!    takes its part ([`crate::SyncService::take_part`]).
+//!
+//! **A device that had the vault before must be given its password**
+//! ([`TakeUpRefused::PasswordNeeded`]): one whose own seal stands at the
+//! vault's epoch, or that says it holds the vault or let it go, at any epoch
+//! ([`keys_account::fleet::FleetVault::had_by`]). A vault the user has shut
+//! takes its password to open, and removing it and adding it back must not
+//! get round that.
 //!
 //! The device's own copy and the copies on the document are merged as any
 //! sync round merges them: switching on combines, it doesn't choose. A
@@ -97,6 +106,7 @@ use std::sync::Arc;
 
 use keys_account::fleet::{DeviceId as FleetDeviceId, SwitchRefused};
 use keys_pairing::DeviceVaultKey;
+use zeroize::Zeroizing;
 
 use crate::ids::VaultId;
 use crate::service::VerbError;
@@ -147,6 +157,9 @@ pub enum SwitchOnError {
 pub struct SwitchedOnVault {
     pub vault: VaultId,
     pub vault_key: Arc<DeviceVaultKey>,
+    /// The password the user typed, once asked for it
+    /// ([`TakeUpRefused::PasswordNeeded`]).
+    pub typed_password: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl fmt::Debug for SwitchedOnVault {
@@ -189,10 +202,19 @@ pub enum TakeUpRefused {
     /// a ticket for the epoch's document with a keyfile key beside it.
     #[error("nothing sealed to this device at the vault's epoch opens")]
     NotSealedHere,
+    /// This device had the vault before: ask the user for its password.
+    #[error("the vault's password must be typed")]
+    PasswordNeeded,
+    /// The password the user typed isn't the vault's.
+    #[error("the password typed isn't the vault's")]
+    PasswordWrong,
     /// The key provider doesn't give the sealed keyfile's key for the vault
-    /// yet: change the vault to the keyfile
-    /// [`crate::SyncService::switched_on_keyfile`] gives, and give that to
+    /// yet: change the vault to the factors
+    /// [`crate::SyncService::switched_on_factors`] gives, and give those to
     /// the key provider, first.
     #[error("the vault doesn't open with the sealed keyfile here yet")]
     KeyfileNotTaken,
+    /// As [`Self::KeyfileNotTaken`], of the vault's password.
+    #[error("the vault doesn't open with its password in the account here yet")]
+    PasswordNotTaken,
 }

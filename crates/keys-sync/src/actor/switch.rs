@@ -7,17 +7,16 @@
 use std::sync::Arc;
 
 use keys_account::fleet::{
-    FleetRead, FleetVault, HeldVault, KeyfileKeyRefused, MemberState, SwitchIntent,
-    SwitchOn as Planned, SwitchRefused, VaultId as FleetVaultId, plan_switch_intent,
-    plan_switch_on, switched_on,
+    FleetRead, FleetVault, KeyfileKeyRefused, MemberState, SwitchIntent, SwitchOn as Planned,
+    SwitchRefused, VaultId as FleetVaultId, plan_switch_intent, plan_switch_on, switched_on,
 };
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::indexing::put_all;
+use super::indexing::{held_vault, put_all};
 use super::{Actor, Input, Reply, answer};
 use crate::ids::{DocId, VaultId};
-use crate::index::KeyfileKey;
+use crate::keyfile::HeldFactors;
 use crate::service::VerbError;
 use crate::succession::RemovalSet;
 use crate::switch::{SwitchOn, SwitchOnError, SwitchedOn, TakeUpRefused};
@@ -27,7 +26,7 @@ pub(super) type SwitchReply = oneshot::Sender<Result<SwitchedOn, SwitchOnError>>
 
 impl<B: TransportBinder> Actor<B> {
     /// Switches a vault on for another device; see
-    /// [`crate::SyncService::switch_on`]. First the vault's keyfile key,
+    /// [`crate::SyncService::switch_on`]. First what the vault opens with,
     /// from the key provider, and its document's ticket, from the node.
     pub(super) fn switch_on(&mut self, request: SwitchOn, reply: SwitchReply) {
         let asked = self.kept_vault_asked(&request.vault);
@@ -42,8 +41,8 @@ impl<B: TransportBinder> Actor<B> {
         let keys = self.keyfile_keys();
         let timeout = self.config.tunables.transport_call_timeout;
         tokio::spawn(async move {
-            let keyfile_key = match keys.of(&request.vault).await {
-                Ok(Some(key)) => key,
+            let factors = match keys.factors(&request.vault).await {
+                Ok(Some(factors)) => factors,
                 // Indexed, so its keyfile is the one sealed for it: one that
                 // opens without one has changed.
                 Ok(None) => {
@@ -68,7 +67,7 @@ impl<B: TransportBinder> Actor<B> {
                     request: Box::new(request),
                     doc,
                     ticket,
-                    keyfile_key,
+                    factors: Box::new(factors),
                     reply,
                 },
             );
@@ -76,13 +75,13 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Plans the switch-on from the vault document's `ticket` and the
-    /// vault's `keyfile_key`, and writes it.
+    /// vault's `factors`, and writes it.
     pub(super) fn switch_on_ticket(
         &mut self,
         request: &SwitchOn,
         doc: DocId,
         ticket: &Zeroizing<String>,
-        keyfile_key: &KeyfileKey,
+        factors: &HeldFactors,
         reply: SwitchReply,
     ) {
         let planned = (|| {
@@ -100,13 +99,9 @@ impl<B: TransportBinder> Actor<B> {
                 &read.view,
                 &me,
                 &request.vault_key,
-                &HeldVault {
-                    vault_id: fleet_vault,
-                    ticket: ticket.as_bytes(),
-                    keyfile_key,
-                },
+                &held_vault(fleet_vault, ticket, factors),
                 &request.member,
-                |ticket| transport.write_ticket_document(ticket).map(|doc| doc.0),
+                |ticket| transport.write_access(ticket),
             )?;
             let Planned { seal, intent } = planned;
             let switched = if seal.is_some() {

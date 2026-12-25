@@ -49,7 +49,7 @@ echo "ok: created and joined, nothing published"
 # ── A loses its state, then signs the document into the index ──────────────
 rm -rf "$A/sync-state"
 "$KEYHOLE" create-entry "$VA" "Added on A" $(keyfile) >/dev/null
-serve a "$A" "$VA" --index-vault
+serve a "$A" "$VA" --index-vault --switch-on "$B"
 serve b "$B" "$VB"
 await a "^serve: vault indexed$"
 await a "^fleet: indexed epoch=1 "

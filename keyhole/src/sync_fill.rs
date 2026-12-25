@@ -16,8 +16,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use keys_account::WriteAccess;
+use keys_account::fleet::{FIRST_VAULT_EPOCH, FleetRecord, VaultEpoch};
 use keys_ffi::{FleetRecordInput, PairingAccountKeys, PairingDeviceKeys, SyncService};
+use keys_pairing::AccountKeys;
 use keys_pairing::keys::{SIGNING_PUBLIC_KEY_BYTES, ed25519_half};
+use keys_pairing::vault_seal::VaultFactors;
 
 use crate::account::{ACCOUNT_FILE, make_secret_dir, read, write_secret};
 use crate::account_net::{SYNC_POLL, SYNC_WAIT};
@@ -116,15 +120,27 @@ pub async fn fill(
         )?;
     }
     let want_vaults = vaults.unwrap_or(have_vaults);
+    let signer = AccountKeys::from_stored(&read(dir, ACCOUNT_FILE)?)?;
     for n in have_vaults..want_vaults {
-        let vault_epoch = account.sign_vault_epoch(
-            fake_id::<16>(FAKE_VAULT_KIND, n).to_vec(),
-            fake_id::<32>(b'd', n).to_vec(),
-            1,
-            keys_ffi::generate_keyfile()?,
-        )?;
+        // Signed by the core's own types: the seam reads a document from its
+        // ticket, and a made-up one has none. Its secret is as made up, so
+        // the epoch's word that a holder made it opens for nobody.
+        let access = WriteAccess {
+            doc_id: fake_id(b'd', n),
+            secret: fake_id::<32>(b's', n).into(),
+        };
+        let epoch = VaultEpoch::sign(
+            &signer,
+            &fake_id(FAKE_VAULT_KIND, n),
+            &access,
+            FIRST_VAULT_EPOCH,
+            &VaultFactors::mint()?,
+            &[],
+        );
         service
-            .write_fleet(FleetRecordInput::VaultEpoch { vault_epoch })
+            .write_fleet(FleetRecordInput::VaultEpoch {
+                vault_epoch: FleetRecord::VaultEpoch(epoch).encode()?,
+            })
             .await?;
     }
     read_until(service, |d, v| d >= want_devices && v >= want_vaults).await?;

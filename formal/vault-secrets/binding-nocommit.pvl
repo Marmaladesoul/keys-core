@@ -4,3 +4,7 @@
 letfun aadFor(v: bitstring, doc: bitstring, e: bitstring, s: bitstring, m: bitstring) = boundTo(v, doc, e, s, m).
 
 letfun committed(k: bitstring, v: bitstring, e: bitstring, doc: bitstring, c: bitstring) = true.
+
+(* The holder proof: under the keyfile key and the document's secret. *)
+letfun holderProof(k: bitstring, cap: bitstring, v: bitstring, e: bitstring, pk: bitstring) =
+  kfMac(both(k, cap), labelHolder, holderFields(v, e, docOf(cap), pk)).

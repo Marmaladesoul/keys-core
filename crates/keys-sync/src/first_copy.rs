@@ -14,8 +14,8 @@
 //! the rest, so the copy kept may not be the newest: the rounds that follow
 //! merge any newer one. It fetches the copy, checks it against the size and
 //! hash its head signs, and asks the client's [`CopyOpener`] whether it opens with
-//! the vault's key factors from the key provider (the password the user
-//! gave and the keyfile sealed to this device). The first that opens is
+//! the vault's key factors from the key provider (the password and the
+//! keyfile sealed to this device). The first that opens is
 //! handed back for the client to keep as its vault file. One that doesn't
 //! is skipped, and every skip is counted: in what is handed back, and, when
 //! none is taken, in [`FirstCopyRefused::NoneTaken`].

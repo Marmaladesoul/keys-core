@@ -6,7 +6,7 @@ mod common;
 
 use common::index::{
     KEYFILE_KEY, index_alone, index_named, index_request, indexed, naming, once_read,
-    take_part_request, taken,
+    switched_on_for_b, take_part_request, taken,
 };
 use common::{
     FakeEngine, FakeNet, Pair, SETTLE, also_syncing, config, pair, syncing, tunables, until, vault,
@@ -21,6 +21,7 @@ use keys_sync::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // One story, step by step.
 async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
     let net = FakeNet::default();
     let p = pair(&net, tunables()).await;
@@ -95,9 +96,31 @@ async fn a_synced_vault_is_indexed_once_and_each_holder_takes_its_part() {
     tokio::time::sleep(SETTLE).await;
     assert!(!indexed(&p.a, fleet_vault).expect("indexed").may_hold(&b_id));
 
-    // Named, b takes its part: it seals itself the secrets, so a removal of
-    // it re-keys the vault.
+    // Named, b says it holds the vault, so a removal of it re-keys the
+    // vault, but it hasn't been given the key the password is sealed under:
+    // it is no member until another device switches the vault on for it.
     naming(&p.b, &v, doc, fleet_vault).await;
+    assert_eq!(
+        once_read(|| p.b.service.take_part(take_part_request(&p))).await,
+        Ok(TakenPart {
+            not_switched_on: vec![v.clone()],
+            ..TakenPart::default()
+        })
+    );
+    until("a to read that b holds the vault", || {
+        indexed(&p.a, fleet_vault).is_some_and(|vault| vault.may_hold(&b_id))
+    })
+    .await;
+    assert!(
+        !indexed(&p.a, fleet_vault)
+            .expect("indexed")
+            .members
+            .iter()
+            .any(|member| member.device_id == b_id)
+    );
+
+    // Switched on, b takes its part: it seals itself the secrets.
+    switched_on_for_b(&p, &v, fleet_vault).await;
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(taken(vec![IndexedVault {
@@ -455,6 +478,7 @@ async fn a_vault_named_by_its_id_is_found_by_it_beside_another_on_its_document()
 
     // b, naming the vault by its id, takes its part in that one.
     naming(&p.b, &v, doc, named).await;
+    switched_on_for_b(&p, &v, named).await;
     assert_eq!(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(taken(vec![IndexedVault {
@@ -534,6 +558,12 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
         ])
         .await
         .expect("both named");
+    switched_on_for_b(&p, &v, v_id).await;
+    switched_on_for_b(&p, &w, w_id).await;
+    let b_id = p.db.fleet_id();
+    let has_part = |fleet_vault: FleetVaultId| {
+        indexed(&p.a, fleet_vault).is_some_and(|vault| vault.sealed_by_itself(&b_id).is_some())
+    };
 
     // b's key store can't give v's keyfile key now: w goes ahead, v waits
     // to be asked again.
@@ -551,8 +581,7 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
         }],
         later,
         unusable,
-        keyfile_changed: vec![],
-        to_name: vec![],
+        ..TakenPart::default()
     };
     refuse(KeyError::Locked);
     assert_eq!(
@@ -565,12 +594,8 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
         once_read(|| p.b.service.take_part(take_part_request(&p))).await,
         Ok(only_w(vec![], vec![v.clone()]))
     );
-    let b_id = p.db.fleet_id();
-    until("a to read b as a member of w", || {
-        indexed(&p.a, w_id).is_some_and(|vault| vault.may_hold(&b_id))
-    })
-    .await;
-    assert!(!indexed(&p.a, v_id).expect("indexed").may_hold(&b_id));
+    until("a to read b's part in w", || has_part(w_id)).await;
+    assert!(!has_part(v_id));
 
     // Asked again with it to hand, v takes its part too.
     p.b.keys.keyfile_refused.lock().expect("lock").clear();
@@ -592,10 +617,7 @@ async fn a_vault_whose_keyfile_key_cant_be_had_waits_while_the_others_take_part(
             },
         ])
     );
-    until("a to read b as a member of v", || {
-        indexed(&p.a, v_id).is_some_and(|vault| vault.may_hold(&b_id))
-    })
-    .await;
+    until("a to read b's part in v", || has_part(v_id)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

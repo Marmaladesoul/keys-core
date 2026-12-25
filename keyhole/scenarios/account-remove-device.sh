@@ -17,8 +17,10 @@
 # document; he writes the account's word that Alice and Bob may hold it (its
 # carried members). Alice and Bob, in a process each, read the old document
 # until it names a successor, open it, join the new document, say their own
-# word there again and seal themselves `mine` so they stay members, and open
-# `shared`'s new ticket and keyfile. Carol reads that she was removed, says
+# word there again, each copying what it had sealed for the vaults that
+# weren't re-keyed, and open `shared`'s new ticket, keyfile and password.
+# Alice sealed `mine` for both, so both stay its members once she has
+# followed. Carol reads that she was removed, says
 # so, can't open the successor, and her one write after is refused.
 #
 # Each device is then read by a fresh process from its own stores, with and
@@ -29,8 +31,8 @@
 # key Bob opened does.
 #
 # Then again with two things added (in one run, to keep the scenario short):
-#  - Bob follows locked, with his relay key alone; `mine` isn't sealed to
-#    him and `shared`'s keyfile key isn't opened until he unlocks;
+#  - Bob follows locked, with his relay key alone; `shared`'s keyfile key and
+#    password aren't opened until he unlocks;
 #  - Carol is handed the new document's key and ticket anyway: she opens
 #    nothing of it, her write there is refused, and the old document's
 #    entries she copies into it verbatim (the successor among them) count
@@ -143,7 +145,6 @@ followed() {
     local who="$1"
     expect "$who: fleet epoch=none successor=1"
     expect "$who: followed epoch=1"
-    expect "$who: not resealed shared"
     moved_on "$who"
     expect "$who: done"
 }
@@ -179,9 +180,8 @@ expect "dave: done"
 for who in alice bob; do
     out honest "$who"
     followed "$who"
-    refute_re "not resealed mine"
-    expect "$who: opened shared ticket=yes keyfile-key=yes"
-    expect_re "^$who: vault mine epoch=1 members=(alice,bob|$who)$"
+    expect "$who: opened shared ticket=yes keyfile-key=yes password=yes"
+    expect_re "^$who: vault mine epoch=1 members=(alice|bob|alice,bob)?$"
     [ "$(grep -c 'refused author=dave' <<<"$OUT")" = 1 ] \
         || { echo "FAIL: $who refused more of Dave's than Carol's enrolment:"; echo "$OUT"; exit 1; }
 done
@@ -231,19 +231,16 @@ echo "ok: honest"
 
 # ─── locked and leaked ──────────────────────────────────────────────────────
 
-# locked_bob <label>: Bob followed locked. He can't seal anything without
-# his vault key, but a device carries over, as written, the secrets it
-# sealed for a vault the new document keeps at the same epoch and document
-# (never one the removal re-keyed). Bob sealed himself `bobs`, so he is
+# locked_bob <label>: Bob followed locked. A device carries over, as written,
+# the secrets it sealed for a vault the new document keeps at the same epoch
+# and document (never one the removal re-keyed), which takes no key. Bob sealed himself `bobs`, so he is
 # still its member there. Alice sealed `mine` for both, so who is its
 # member in Bob's read depends on how far Alice has followed.
 locked_bob() {
     out "$1" bob
     expect "bob: locked"
     followed bob
-    expect "bob: not resealed mine"
-    expect "bob: not resealed bobs"
-    expect "bob: opened shared ticket=yes keyfile-key=no"
+    expect "bob: opened shared ticket=yes keyfile-key=no password=no"
     expect_re "^bob: vault mine epoch=1 members=(alice|bob|alice,bob)?$"
     expect "bob: vault bobs epoch=1 members=bob"
 }
@@ -253,8 +250,8 @@ locked_bob locked-leaked
 
 carol_removed locked-leaked
 expect "carol: read the leaked document"
-expect "carol: opened shared ticket=no keyfile-key=no"
-expect "carol: opened mine ticket=no keyfile-key=no"
+expect "carol: opened shared ticket=no keyfile-key=no password=no"
+expect "carol: opened mine ticket=no keyfile-key=no password=no"
 copied="$(awk '/^carol: copied [0-9]+ entries/ { print $3 }' <<<"$OUT")"
 [ "${copied:-0}" -gt 0 ] || { echo "FAIL: Carol copied nothing:"; echo "$OUT"; exit 1; }
 
@@ -269,18 +266,16 @@ run account-removal-read "$ROOM/dave" --forget-kept
 moved_on reopened
 expect "reopened: refused author=carol reason=removed"
 
-# Unlocked: Bob opens shared's new keyfile key. The secrets he carried over
-# for bobs open for him, so he doesn't seal it again; he seals himself mine
-# only if Alice's carried seal hasn't reached him yet.
+# Unlocked: Bob opens shared's new keyfile key and its password. The secrets
+# he carried over for bobs, and Alice for mine, open for him still.
 run account-removal-unlock "$ROOM/bob"
-expect "bob: opened shared keyfile-key=yes"
-refute_re "resealed (shared|bobs)"
+expect "bob: opened shared keyfile-key=yes password=yes"
 moved_on bob
 expect "bob: vault bobs epoch=1 members=bob"
-expect_re "^bob: vault mine epoch=1 members=(alice,)?bob$"
+expect_re "^bob: vault mine epoch=1 members=(alice|bob|alice,bob)?$"
 run account-removal-read "$ROOM/bob" --forget-kept
 moved_on reopened
-expect_re "^reopened: vault mine epoch=1 members=(alice,)?bob$"
+expect_re "^reopened: vault mine epoch=1 members=(alice|bob|alice,bob)?$"
 expect "reopened: holds shared current=yes"
 expect "reopened: holds mine current=yes"
 cmp -s "$ROOM/bob/vault-shared.keyfile" "$ROOM/carol/vault-shared.keyfile" \
@@ -323,7 +318,7 @@ expect "alice: done"
 out locked-removed-bob dave
 expect "dave: fleet epoch=1 successor=2"
 expect "dave: followed epoch=2"
-expect "dave: opened shared ticket=yes keyfile-key=yes"
+expect "dave: opened shared ticket=yes keyfile-key=yes password=yes"
 expect "dave: fleet epoch=2 successor=none"
 expect "dave: vault shared epoch=3 members=alice,dave"
 expect "dave: vault mine epoch=2 members=alice"

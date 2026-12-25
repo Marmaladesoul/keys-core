@@ -3,13 +3,14 @@
 //!
 //! **A vault's secrets** ([`VaultSecrets`]) are what a device needs to sync
 //! and open one epoch of a vault: the vault document's write ticket, sealed
-//! to the member's relay key, and the vault's keyfile key, sealed to its
-//! vault key ([`keys_pairing::vault_seal`]). A device that holds the vault
+//! to the member's relay key, and the vault's factors, sealed to its vault
+//! key ([`keys_pairing::vault_seal`]): the keyfile's key, and the password
+//! key, which the vault's master password is sealed under in the account's
+//! fleet document ([`super::password`]). A device that holds the vault
 //! writes them for a member, in its own word, one record per (vault,
 //! member): switching a vault onto a device is exactly that. A locked
 //! member can open the ticket and keep relaying the encrypted copy; it can
-//! open the keyfile key, and so the vault, once the app is next unlocked on
-//! it.
+//! open the factors, and so the vault, once the app is next unlocked on it.
 //!
 //! **Membership is not a list; it follows from the secrets.** A device is a
 //! member of a vault when a current device has written it that vault's
@@ -28,11 +29,15 @@
 //! envelope opens only in the record it was sealed for. The envelope is
 //! HPKE base mode, which names no sender: anyone holding a member's public
 //! keys can seal to it, and the sealer is only the record's signature. So
-//! **a keyfile key counts only if the account committed to it**: the
-//! epoch's account-signed commitment ([`VaultEpoch::commits_to`]). Opening
-//! drops a key that doesn't match it, and sealing refuses one, so a device
-//! whose sync keys leaked can't plant a keyfile key of its own on another
-//! member, and nobody can make honest members disagree.
+//! **factors count only if the epoch's checks match them**
+//! ([`EpochChecks`], which the account signs in the epoch): its commitment
+//! to the keyfile key, and its holder proof, which covers the password key
+//! and takes the document's secret as well as the keyfile key to make.
+//! Opening drops factors that don't match, both keys together, and sealing
+//! refuses them. So a device whose sync keys leaked can't plant a key of its
+//! own on another member, nobody can make honest members disagree, and an
+//! epoch signed by somebody who holds the account identity key but never had
+//! the vault gives no member a password key.
 //!
 //! **The record names the epoch's document too**, so a reader counts it
 //! only for the epoch it was sealed for, even where two epochs of one
@@ -46,15 +51,16 @@
 //! ([`super::FleetVault::left_documents`]), so a planted one is dropped.
 //!
 //! The byte form ([`layout`]): `vault id ‖ document ‖ member ‖ epoch ‖
-//! sealed keyfile key ‖ length ‖ sealed ticket`, then, if it holds any,
+//! sealed factors ‖ length ‖ sealed ticket`, then, if it holds any,
 //! `length ‖ sealed move keys`; the member a device id, each sealed field an
 //! envelope of its plaintext's length.
 
 use keys_pairing::hybrid::KEY_ID_BYTES;
 use keys_pairing::vault_seal::{
-    EpochPlace, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES, MOVE_KEY_BYTES, MoveKey,
-    SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES, VaultSealError, keyfile_commitment_matches,
-    seal_keyfile_key, seal_move_keys, seal_ticket,
+    DOC_SECRET_BYTES, EpochPlace, HOLDER_PROOF_BYTES, KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES,
+    MOVE_KEY_BYTES, MoveKey, SEALED_FACTORS_BYTES, SEALED_OVERHEAD_BYTES, VaultFactors,
+    VaultSealError, holder_proof, holder_proof_matches, keyfile_commitment,
+    keyfile_commitment_matches, seal_factors, seal_move_keys, seal_ticket,
 };
 use keys_pairing::{DeviceSyncKeys, DeviceVaultKey};
 use zeroize::Zeroizing;
@@ -71,16 +77,15 @@ use crate::ticket::is_document_ticket;
 /// that take one apart.
 pub mod layout {
     use super::{
-        DOC_ID_BYTES, EPOCH_BYTES, KEY_ID_BYTES, LENGTH_BYTES, SEALED_KEYFILE_KEY_BYTES,
-        VAULT_ID_BYTES,
+        DOC_ID_BYTES, EPOCH_BYTES, KEY_ID_BYTES, LENGTH_BYTES, SEALED_FACTORS_BYTES, VAULT_ID_BYTES,
     };
 
     pub const DOC_ID_AT: usize = VAULT_ID_BYTES;
     pub const MEMBER_AT: usize = DOC_ID_AT + DOC_ID_BYTES;
     pub const EPOCH_AT: usize = MEMBER_AT + KEY_ID_BYTES;
-    pub const SEALED_KEYFILE_KEY_AT: usize = EPOCH_AT + EPOCH_BYTES;
+    pub const SEALED_FACTORS_AT: usize = EPOCH_AT + EPOCH_BYTES;
     /// The sealed ticket's length, then the sealed ticket to the end.
-    pub const SEALED_TICKET_LENGTH_AT: usize = SEALED_KEYFILE_KEY_AT + SEALED_KEYFILE_KEY_BYTES;
+    pub const SEALED_TICKET_LENGTH_AT: usize = SEALED_FACTORS_AT + SEALED_FACTORS_BYTES;
     pub const SEALED_TICKET_AT: usize = SEALED_TICKET_LENGTH_AT + LENGTH_BYTES;
 }
 
@@ -115,32 +120,80 @@ pub struct EpochBinding {
 }
 
 impl EpochBinding {
-    /// Whether `keyfile_key` is the one `commitment` commits to here.
+    /// What the account signs of this epoch's `factors`, by a device that
+    /// has them and the epoch document's secret.
     #[must_use]
-    pub fn commits_to(
+    pub fn checks(
         &self,
-        keyfile_key: &[u8; KEYFILE_KEY_BYTES],
-        commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
-    ) -> bool {
-        keyfile_commitment_matches(
-            keyfile_key,
-            &EpochPlace {
-                vault_id: &self.vault_id,
-                epoch: self.epoch,
-                doc_id: &self.doc_id,
-            },
-            commitment,
-        )
+        factors: &VaultFactors,
+        doc_secret: &[u8; DOC_SECRET_BYTES],
+    ) -> EpochChecks {
+        EpochChecks {
+            keyfile_commitment: keyfile_commitment(&factors.keyfile_key, &self.place()),
+            holder_proof: holder_proof(factors, &self.place(), doc_secret),
+        }
     }
+
+    /// Whether `keyfile_key` is the one `checks` commit to here. Says
+    /// nothing of who made the epoch, or of its password key:
+    /// [`Self::made_with`] does.
+    #[must_use]
+    pub fn commits_to(&self, keyfile_key: &[u8; KEYFILE_KEY_BYTES], checks: &EpochChecks) -> bool {
+        keyfile_commitment_matches(keyfile_key, &self.place(), &checks.keyfile_commitment)
+    }
+
+    /// Whether `factors` are the ones a holder of the vault made this epoch
+    /// with: both keys match `checks`, by the epoch document's secret.
+    #[must_use]
+    pub fn made_with(
+        &self,
+        factors: &VaultFactors,
+        doc_secret: &[u8; DOC_SECRET_BYTES],
+        checks: &EpochChecks,
+    ) -> bool {
+        self.commits_to(&factors.keyfile_key, checks)
+            && holder_proof_matches(factors, &self.place(), doc_secret, &checks.holder_proof)
+    }
+
+    fn place(&self) -> EpochPlace<'_> {
+        EpochPlace {
+            vault_id: &self.vault_id,
+            epoch: self.epoch,
+            doc_id: &self.doc_id,
+        }
+    }
+
+    /// Its byte form: the vault, the document, the number.
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.vault_id);
+        out.extend_from_slice(&self.doc_id);
+        out.extend_from_slice(&self.epoch.to_be_bytes());
+    }
+
+    pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Self, RecordError> {
+        Ok(Self {
+            vault_id: reader.array()?,
+            doc_id: reader.array()?,
+            epoch: reader.u64()?,
+        })
+    }
+}
+
+/// What an epoch's factors must match, as the account signs it in the epoch
+/// ([`EpochBinding::made_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochChecks {
+    /// The commitment to the keyfile key
+    /// ([`keys_pairing::vault_seal::keyfile_commitment`]).
+    pub keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
+    /// The proof that a holder of the vault made the epoch, with its
+    /// password key ([`keys_pairing::vault_seal::holder_proof`]).
+    pub holder_proof: [u8; HOLDER_PROOF_BYTES],
 }
 
 impl From<&VaultEpoch> for EpochBinding {
     fn from(epoch: &VaultEpoch) -> Self {
-        Self {
-            vault_id: epoch.vault_id(),
-            doc_id: epoch.doc_id(),
-            epoch: epoch.epoch(),
-        }
+        epoch.binding()
     }
 }
 
@@ -173,12 +226,29 @@ pub enum SealSecretsError {
     /// [`MAX_VAULT_TICKET_BYTES`] bytes.
     #[error("not a vault document ticket a member can be sealed")]
     Ticket,
-    /// The keyfile key isn't the one the account committed to for the
-    /// epoch.
-    #[error("the keyfile key isn't the one the account committed to")]
+    /// The factors aren't the ones a holder of the vault made the epoch with
+    /// ([`EpochBinding::made_with`]).
+    #[error("the vault's keys aren't the ones its epoch was made with")]
     NotCommitted,
+    /// The vault's master password is longer than
+    /// [`super::MAX_VAULT_PASSWORD_BYTES`].
+    #[error("the vault's password is too long to send to the account's devices")]
+    PasswordTooLong,
     #[error(transparent)]
     Seal(#[from] VaultSealError),
+}
+
+/// A vault's secrets at one epoch, as the device that seals them holds them.
+/// No `Debug`: they are secret.
+pub struct HeldSecrets<'a> {
+    /// The write ticket of the epoch's document.
+    pub ticket: &'a [u8],
+    /// That document's secret, as the ticket gives it.
+    pub doc_secret: &'a [u8; DOC_SECRET_BYTES],
+    pub factors: &'a VaultFactors,
+    /// The move keys of the documents the epoch proves its move from, in its
+    /// order, or none where this device doesn't have them.
+    pub move_keys: &'a [MoveKey],
 }
 
 /// A vault's secrets at one epoch, sealed by the device that wrote them for
@@ -189,19 +259,16 @@ pub struct VaultSecrets {
     doc_id: [u8; DOC_ID_BYTES],
     member: DeviceId,
     epoch: u64,
-    sealed_keyfile_key: [u8; SEALED_KEYFILE_KEY_BYTES],
+    sealed_factors: [u8; SEALED_FACTORS_BYTES],
     sealed_ticket: Vec<u8>,
     /// The move keys of the documents the vault left, if it was sealed any.
     sealed_move_keys: Option<Vec<u8>>,
 }
 
 impl VaultSecrets {
-    /// `epoch`'s secrets, the vault document's write ticket and the vault's
-    /// keyfile key, sealed by this device (`sealer`) for `member`. `epoch`
-    /// is one the account signed, as a fleet read gives it, with the
-    /// keyfile commitment it carries: a key it doesn't commit to is never
-    /// sealed. `move_keys` are those of the documents the epoch proves its
-    /// move from, in its order, or none where this device doesn't have them.
+    /// `epoch`'s secrets, sealed by this device (`sealer`) for `member`.
+    /// `epoch` is one the account signed, as a fleet read gives it, with the
+    /// `checks` it carries: factors that don't match them are never sealed.
     ///
     /// Sealing to a device gives it the vault. Seal only to a device the user
     /// chose, by its device id as the client knows it from outside the fleet,
@@ -210,41 +277,39 @@ impl VaultSecrets {
     /// "Whom to seal to", is in KNOWN-SECURITY-LIMITATIONS.md §5.
     ///
     /// # Errors
-    /// [`SealSecretsError::Ticket`] if `ticket` isn't a document ticket that
-    /// fits, [`SealSecretsError::NotCommitted`] if `epoch` doesn't commit to
-    /// `keyfile_key` (nothing is sealed), [`SealSecretsError::Seal`] if
+    /// [`SealSecretsError::Ticket`] if the ticket isn't a document ticket
+    /// that fits, [`SealSecretsError::NotCommitted`] if `epoch` wasn't made
+    /// with these factors (nothing is sealed), [`SealSecretsError::Seal`] if
     /// sealing fails.
     pub fn seal(
         sealer: &DeviceId,
         epoch: &EpochBinding,
-        commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
+        checks: &EpochChecks,
         member: &DeviceEnrolment,
-        ticket: &[u8],
-        keyfile_key: &[u8; KEYFILE_KEY_BYTES],
-        move_keys: &[MoveKey],
+        held: &HeldSecrets<'_>,
     ) -> Result<Self, SealSecretsError> {
-        if !is_document_ticket(ticket, MAX_VAULT_TICKET_BYTES) {
+        if !is_document_ticket(held.ticket, MAX_VAULT_TICKET_BYTES) {
             return Err(SealSecretsError::Ticket);
         }
-        if !epoch.commits_to(keyfile_key, commitment) {
+        if !epoch.made_with(held.factors, held.doc_secret, checks) {
             return Err(SealSecretsError::NotCommitted);
         }
         let member_id = member.device_id();
         let keys = member.device_keys();
         let aad = binding(epoch, sealer, &member_id);
-        let sealed_keyfile_key = seal_keyfile_key(keys, &aad, keyfile_key)?;
-        let sealed_ticket = seal_ticket(keys, &aad, ticket)?;
-        let sealed_move_keys = if move_keys.is_empty() {
+        let sealed_factors = seal_factors(keys, &aad, held.factors)?;
+        let sealed_ticket = seal_ticket(keys, &aad, held.ticket)?;
+        let sealed_move_keys = if held.move_keys.is_empty() {
             None
         } else {
-            Some(seal_move_keys(keys, &aad, move_keys)?)
+            Some(seal_move_keys(keys, &aad, held.move_keys)?)
         };
         Ok(Self {
             vault_id: epoch.vault_id,
             doc_id: epoch.doc_id,
             member: member_id,
             epoch: epoch.epoch,
-            sealed_keyfile_key,
+            sealed_factors,
             sealed_ticket,
             sealed_move_keys,
         })
@@ -267,11 +332,31 @@ impl VaultSecrets {
         is_document_ticket(&ticket, MAX_VAULT_TICKET_BYTES).then_some(ticket)
     }
 
-    /// The vault's keyfile key, for this device, `me` (its device id) with
-    /// vault key `my_key`, at `epoch`, from the record `sealer` signed.
-    /// `None` unless the record is for `me` at exactly `epoch`, the key
-    /// opens for exactly this, and it is the key `commitment` (the epoch's,
-    /// as the account signed it) commits to.
+    /// The vault's factors, for this device, `me` (its device id) with vault
+    /// key `my_key`, at `epoch`, from the record `sealer` signed. `None`
+    /// unless the record is for `me` at exactly `epoch`, they open for exactly
+    /// this, and both are the ones a holder of the vault made the epoch with:
+    /// `checks` is the epoch's, as the account signed it, and `doc_secret` its
+    /// document's.
+    #[must_use]
+    pub fn open_factors(
+        &self,
+        me: &DeviceId,
+        my_key: &DeviceVaultKey,
+        sealer: &DeviceId,
+        epoch: &EpochBinding,
+        checks: &EpochChecks,
+        doc_secret: &[u8; DOC_SECRET_BYTES],
+    ) -> Option<VaultFactors> {
+        let aad = self.binding_for(sealer, me, epoch)?;
+        my_key
+            .open_factors(&aad, &self.sealed_factors)
+            .filter(|factors| epoch.made_with(factors, doc_secret, checks))
+    }
+
+    /// The vault's keyfile key alone, as [`Self::open_factors`] opens it but
+    /// checked only against the epoch's commitment, by a device that hasn't
+    /// the document's secret at hand.
     #[must_use]
     pub fn open_keyfile_key(
         &self,
@@ -279,12 +364,13 @@ impl VaultSecrets {
         my_key: &DeviceVaultKey,
         sealer: &DeviceId,
         epoch: &EpochBinding,
-        commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
+        checks: &EpochChecks,
     ) -> Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>> {
         let aad = self.binding_for(sealer, me, epoch)?;
         my_key
-            .open_keyfile_key(&aad, &self.sealed_keyfile_key)
-            .filter(|key| epoch.commits_to(key, commitment))
+            .open_factors(&aad, &self.sealed_factors)
+            .map(|factors| factors.keyfile_key)
+            .filter(|key| epoch.commits_to(key, checks))
     }
 
     /// The move keys of the documents the vault left, for this device, `me`
@@ -301,23 +387,6 @@ impl VaultSecrets {
     ) -> Option<Vec<MoveKey>> {
         let aad = self.binding_for(sealer, me, epoch)?;
         my_key.open_move_keys(&aad, self.sealed_move_keys.as_ref()?)
-    }
-
-    /// Whether any move keys are sealed with these secrets.
-    pub(super) fn holds_move_keys(&self) -> bool {
-        self.sealed_move_keys.is_some()
-    }
-
-    /// These secrets with the move keys `earlier` holds, still sealed: for a
-    /// device that seals again what it sealed before without its vault key,
-    /// which opens them. `earlier` is one by the same sealer for the same
-    /// member at the same epoch, or its move keys won't open here.
-    #[must_use]
-    pub(super) fn with_move_keys_of(self, earlier: &Self) -> Self {
-        Self {
-            sealed_move_keys: earlier.sealed_move_keys.clone(),
-            ..self
-        }
     }
 
     /// The associated data to open with, as sealed by `sealer`, if this
@@ -378,7 +447,7 @@ impl VaultSecrets {
         out.extend_from_slice(&self.doc_id);
         out.extend_from_slice(self.member.as_bytes());
         out.extend_from_slice(&self.epoch.to_be_bytes());
-        out.extend_from_slice(&self.sealed_keyfile_key);
+        out.extend_from_slice(&self.sealed_factors);
         push_field(out, &self.sealed_ticket);
         if let Some(sealed) = &self.sealed_move_keys {
             push_field(out, sealed);
@@ -392,7 +461,7 @@ impl VaultSecrets {
             doc_id: reader.array()?,
             member: reader.device_id()?,
             epoch: reader.u64()?,
-            sealed_keyfile_key: reader.array()?,
+            sealed_factors: reader.array()?,
             sealed_ticket: reader.field()?.to_vec(),
             sealed_move_keys: if reader.0.is_empty() {
                 None
@@ -420,7 +489,7 @@ impl VaultSecrets {
         doc_id: [u8; DOC_ID_BYTES],
         member: DeviceId,
         epoch: u64,
-        sealed_keyfile_key: &[u8; SEALED_KEYFILE_KEY_BYTES],
+        sealed_factors: &[u8; SEALED_FACTORS_BYTES],
         sealed_ticket: Vec<u8>,
     ) -> Self {
         Self {
@@ -428,7 +497,7 @@ impl VaultSecrets {
             doc_id,
             member,
             epoch,
-            sealed_keyfile_key: *sealed_keyfile_key,
+            sealed_factors: *sealed_factors,
             sealed_ticket,
             sealed_move_keys: None,
         }

@@ -1,0 +1,15 @@
+(* rekey-authenticity.pv's three queries where the attacker also holds the
+   vault's keyfile, as a current device may that never had the vault: the
+   user picked the file, and keeps it elsewhere too. It still takes nobody
+   anywhere, as the proof needs the old document's secret as well.
+
+   Under `keyonly`, whose proof is made under the keyfile key alone, all
+   three fail: the attacker proves a move to a document and a key of its
+   own. *)
+
+query d: bitstring, e: bitstring, k: bitstring, k2: bitstring;
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k2));
+  event(TookUpMove(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k));
+  event(Joined(vaultId, d, e, k)) ==> event(Rekeyed(vaultId, d, e, k)).
+
+process ClassicalIntact | SharedKeyfileWorld

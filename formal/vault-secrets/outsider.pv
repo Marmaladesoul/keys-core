@@ -1,0 +1,17 @@
+(* What a current device that never had the vault gets from holding its
+   keyfile, with the account identity key every device holds (OutsiderWorld).
+
+   1. A member takes only a password key a holder of the vault chose, for the
+      epoch it chose it for. So signing a higher epoch on the vault's own
+      document gives nobody a password of the outsider's choosing.
+   2. The attacker can't tell a right guess at the password from a wrong one:
+      nothing it reads tests one.
+
+   Under `keyonly`, whose holder proof is made under the keyfile key alone,
+   the first fails. *)
+
+query e: bitstring, k: bitstring;
+  event(MemberTook(e, k)) ==> event(HolderChose(e, k)).
+weaksecret thePassword.
+
+process ClassicalIntact | OutsiderWorld
