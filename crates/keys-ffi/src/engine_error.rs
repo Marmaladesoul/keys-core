@@ -392,18 +392,31 @@ pub enum EngineError {
     /// The vault file's bytes were written durably to disk, but recording
     /// the write afterwards — reading the written file's signature, or the
     /// mirror↔file correspondence — did not complete. The data IS on disk:
-    /// the file at the path holds this save's bytes, under whatever new key
-    /// a re-key applied. Only the bookkeeping failed; a later save on this
-    /// engine records it, and a reconcile on a fresh one absorbs the file.
+    /// the file at the path holds this save's bytes (under whatever new key
+    /// a re-key applied), unless another writer has since replaced the file
+    /// at that path. Only the bookkeeping failed.
     ///
     /// A client MUST treat this as the save (or re-key) HAVING TAKEN EFFECT,
     /// not as a failure: after a re-key the file now opens only under the new
     /// factors, so keep the new ones, never the old — treating it as failed
     /// and keeping the old factors is refused at every later save and can
-    /// lock the vault out. The owed-save path reports the same outcome as
-    /// [`crate::SaveOwedError::WrittenNotRecorded`]; this is its direct-verb
-    /// counterpart (`save_to_kdbx`, `rekey_to_kdbx`, `save_to_new_kdbx`,
-    /// `sync_with_disk`).
+    /// lock the vault out.
+    ///
+    /// Recovery: a later ordinary save on this engine records it (its
+    /// merged-file mark lets that one write through), or a reconcile on a
+    /// fresh engine absorbs the file. Two cases need the reconcile rather
+    /// than a plain re-save, because no merged-file mark was set — a save
+    /// that changed the vault's KDF settings (adopting a peer's KDF), and a
+    /// failure in the early recording steps — and this engine then refuses
+    /// the next direct save with [`Self::VaultFileChanged`].
+    ///
+    /// Surfaced by the direct verbs — `save_to_kdbx`, `rekey_to_kdbx`,
+    /// `save_to_new_kdbx`, `sync_with_disk`'s write-back, and a peer-KDF
+    /// adoption — when the recording inside the save itself fails. A later
+    /// settle step some of them run after the save (a new file's
+    /// registration, the KDF-adoption finish) is outside this outcome, so a
+    /// failure there still reports [`Self::Internal`]. The owed-save path
+    /// reports the same outcome as [`crate::SaveOwedError::WrittenNotRecorded`].
     ///
     /// Last in the enum so no earlier variant's wire index moves.
     #[error("the vault file was written, but recording the save did not complete")]
