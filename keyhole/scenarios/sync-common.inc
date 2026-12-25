@@ -202,6 +202,23 @@ on_disk() {
         || { echo "FAIL: '$2' isn't in $1 on disk:"; echo "$listed"; exit 1; }
 }
 
+# await_in_file <vault> <title>: wait until the vault's file holds an entry
+# titled <title>, while its run goes on: read from a copy, with no mirror.
+await_in_file() {
+    local copy="$WORK/await-in-file.kdbx" waited=0 listed
+    while :; do
+        rm -rf "$copy.mirror"
+        cp "$1" "$copy"
+        listed="$("$KEYHOLE" list "$copy" $(keyfile))"
+        grep -qF -- "$2" <<<"$listed" && return 0
+        if [ "$waited" -ge "$SYNC_WAIT_SECS" ]; then
+            echo "FAIL: '$2' never reached $1:"; echo "$listed"; dump; exit 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
 # as <name>: what `serve` and keyhole's verbs take as that device's keyfile.
 as() { KEYFILE="$WORK/$1.keyfile"; }
 

@@ -99,13 +99,15 @@ stop b
 stop c
 for who in b c; do never "$who" "re-key refused"; done
 together a b c
-# A's copy takes in both edits by the end of a run in which it met each
-# device; a fresh run settles what the first left.
+# A may have been stopped before it merged both edits, and looks settled
+# before it hears of the other's copy, so a fresh run goes on until A's file
+# has them.
 as a; serve a "$A" "$VA"
 as b; serve b "$B" "$VB"
 as c; serve c "$C" "$VC"
-await_met a b
-await_met a c
+as a
+await_in_file "$VA" "Made on B, away"
+await_in_file "$VA" "Made on C, part-way"
 for who in a b c; do await "$who" "$SETTLED"; done
 stop a
 stop b
