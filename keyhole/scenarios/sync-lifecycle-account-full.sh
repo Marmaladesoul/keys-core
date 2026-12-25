@@ -126,6 +126,10 @@ echo "ok: an account past its limits opens, syncs and removes a device"
 # writes a few hundred, which A fetches, then A writes the rest itself.
 # Running, B would be fetching A's thousands for longer than this waits,
 # and nothing here needs it to.
+# Records are written one at a time, and a slow machine writes about 16 a
+# second: two minutes for A's 1,900, and nearly as long for the removal below
+# that carries over the rest.
+SYNC_WAIT_SECS=300
 serve b "$B" "$VB" --fill-vaults 250
 await b "^serve: filled devices=16 vaults=250$"
 serve a "$A" "$VA"
