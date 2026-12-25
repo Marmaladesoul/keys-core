@@ -773,6 +773,33 @@ fn a_value_put_back_before_a_later_choice_does_not_undo_it() {
     }
 }
 
+/// A list of resolutions this client can't read, a newer one's say, stops no
+/// merge: the value put back stands on both devices by the entry's history,
+/// and the list is left as it is.
+#[test]
+fn a_value_put_back_stands_though_the_resolutions_cant_be_read() {
+    const LIST: &str = "keys.conflict_resolutions.v1";
+    const FROM_A_NEWER_CLIENT: &str = r#"[{"kind":"not known here"}]"#;
+    let (mut vault, _) = plain_and_set();
+    vault.meta.custom_data.push(CustomDataItem::new(
+        LIST.into(),
+        FROM_A_NEWER_CLIENT.into(),
+        at(CREATED),
+    ));
+    let [mut a, mut b] = devices_holding(&vault, username("from a"), username("from b"));
+    a.edit(&vault, username(""));
+    for _ in 0..2 {
+        pull_both_ways(&mut a, &mut b);
+    }
+    for device in [&mut a, &mut b] {
+        assert_eq!(held(device), 0, "nothing is asked again");
+        let saved = device.saved();
+        assert_eq!(entry(&saved).username, "");
+        let list = saved.meta.custom_data.iter().find(|item| item.key == LIST);
+        assert_eq!(list.expect("the list").value, FROM_A_NEWER_CLIENT);
+    }
+}
+
 /// With two fields clashing, one put back waits for the other. What `b` edits
 /// elsewhere in the entry meanwhile is no later choice of that field.
 #[test]
