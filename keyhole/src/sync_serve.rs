@@ -217,6 +217,9 @@ pub struct RemoveDevice {
     pub write_off: bool,
     /// The file holding the account's id of another vault to write off.
     pub write_off_vault: Option<PathBuf>,
+    /// How many of the vaults `--fill-vaults` made up to write off, first
+    /// made first.
+    pub write_off_filled: usize,
 }
 
 impl RemoveDevice {
@@ -229,6 +232,7 @@ impl RemoveDevice {
             leave_out: Vec::new(),
             write_off: false,
             write_off_vault: None,
+            write_off_filled: 0,
         }
     }
 }
@@ -441,6 +445,7 @@ pub async fn run(serve: Serve) -> Result<()> {
         let rekeyed = moved_vault(device, removing.rekey)?;
         let mut written_off = written_off_vault(removing.write_off_vault.as_deref())?;
         written_off.extend(moved_vault(device, removing.write_off)?);
+        written_off.extend(crate::sync_fill::filled_vaults(removing.write_off_filled));
         sync_succession::remove_device(&service, device, removing, rekeyed, written_off).await?;
     }
     if let Some(args) = &serve.lost_or_stolen {
@@ -479,8 +484,11 @@ async fn create_and_share(
 /// Makes the vault a document, as a client does when the user turns its
 /// sync on: with an account named, once the account is read in full, and
 /// asking first whether it has room (`room_for_vault`), as a client asks
-/// before offering. A refusal is printed (`serve: create refused (…)`), and
-/// nothing is made: the vault goes on unsynced, its file untouched.
+/// before offering. It creates whatever the ask said, so a refusal comes
+/// from `create_doc` itself; an ask that said full is printed
+/// (`serve: room refused (…)`), and a create it let through is an error.
+/// A refusal is printed (`serve: create refused (…)`), and nothing is made:
+/// the vault goes on unsynced, its file untouched.
 async fn create_doc(service: &SyncService) -> Result<Option<Vec<u8>>> {
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
     let named = service.account_status().phase != SyncAccountPhase::NoAccount;
@@ -491,16 +499,15 @@ async fn create_doc(service: &SyncService) -> Result<Option<Vec<u8>>> {
         tokio::time::sleep(SYNC_POLL).await;
     }
     loop {
-        let room = if named {
-            service.room_for_vault()
-        } else {
-            Ok(())
+        let said_full = match service.room_for_vault() {
+            Err(error @ SyncVerbError::AccountFull { .. }) => {
+                println!("serve: room refused ({error:?})");
+                true
+            }
+            _ => false,
         };
-        let created = match room {
-            Ok(()) => service.create_doc(VAULT_ID.to_owned()).await,
-            Err(refused) => Err(refused),
-        };
-        match created {
+        match service.create_doc(VAULT_ID.to_owned()).await {
+            Ok(_) if said_full => bail!("create made a document the account had no room for"),
             Ok(doc) => return Ok(Some(doc)),
             Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(SYNC_POLL).await;

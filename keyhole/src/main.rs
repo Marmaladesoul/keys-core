@@ -1919,6 +1919,10 @@ enum Command {
         /// not have.
         #[arg(long, requires = "moving")]
         write_off_vault: Option<PathBuf>,
+        /// With `--remove-device`: also write off the first N vaults
+        /// `--fill-vaults` made up, which no device holds.
+        #[arg(long, requires = "remove_device", default_value_t = 0)]
+        write_off_filled: usize,
         /// Run Lost or Stolen: keep the devices `--keep` names (and this
         /// one), remove every other and replace the account's keys, once
         /// the fleet lists them.
@@ -2352,6 +2356,7 @@ async fn main() -> Result<()> {
             device_code,
             write_off,
             write_off_vault,
+            write_off_filled,
             lost_or_stolen,
             keep,
             recovery_code,
@@ -2420,6 +2425,7 @@ async fn main() -> Result<()> {
                     leave_out: leave_out.clone(),
                     write_off,
                     write_off_vault: write_off_vault.clone(),
+                    write_off_filled,
                 }),
                 lost_or_stolen: lost_or_stolen.then_some(sync_succession::LostOrStolenArgs {
                     keep,

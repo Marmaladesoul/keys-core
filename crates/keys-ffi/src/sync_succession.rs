@@ -227,8 +227,12 @@ pub enum SyncRemovalRefused {
     /// document.
     VaultTicketInvalid { vault_id: Vec<u8> },
     /// This device would write more to the account's new document than a
-    /// reader takes from one device: the account holds more vaults than it
-    /// supports. Nothing was written; remove vaults first.
+    /// reader takes from one device, less what it needs free after. What it
+    /// carries grows with the account's vaults (released or not), its
+    /// devices past and present, its People and its settings. Nothing was
+    /// written. What makes it fit: writing off vaults no remaining device
+    /// holds (released on every remaining device first), or Lost or Stolen
+    /// keeping fewer devices, which then pair again.
     TooLarge,
 }
 

@@ -296,10 +296,16 @@ pub enum RemovalRefused {
     #[error("a re-keyed vault's move isn't from an epoch the remover holds")]
     MoveUnproven(VaultId),
     /// The device running the removal would write more entries to the new
-    /// document than a reader takes from one writer, so no device would
-    /// ever read the account in full again: it is past the size an account
-    /// may grow to ([`super::MAX_ACCOUNT_VAULTS`]). Nothing is written; the
-    /// user removes vaults first.
+    /// document than a reader takes from one writer, less what it needs
+    /// free to take part after, so no device would read the account in full
+    /// again. Raised by the sync service, which knows those caps, not by
+    /// [`plan_removal`]. What it carries grows with the account's vaults
+    /// (each one's epoch, look, members and switch intents, released or
+    /// not), its devices past and present (each removed device's enrolment
+    /// and tombstone), its People and its settings. Nothing is written.
+    /// What makes it fit: writing off vaults no remaining device holds
+    /// (released on every remaining device first), or Lost or Stolen
+    /// keeping fewer devices, which then pair again.
     #[error("the account holds too much for a removal to carry over")]
     TooLarge,
     /// The system random source failed while signing: nothing was made.

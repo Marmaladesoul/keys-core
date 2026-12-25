@@ -73,7 +73,16 @@ impl<B: TransportBinder> Actor<B> {
                         if let Some(moved) = moved_off(&read.view, &doc.0) {
                             return Err(IndexRefused::DocMovedOff(moved).into());
                         }
-                        match indexed_as(&read, doc) {
+                        let indexed = indexed_as(&read, doc);
+                        // A vault new to the index is refused before an id
+                        // is handed out for it, as indexing refuses it again
+                        // once named.
+                        if indexed.is_none()
+                            && let Err(full) = read.view.room_for_vault()
+                        {
+                            return Err(IndexRefused::Full(full).into());
+                        }
+                        match indexed {
                             Some(fleet_vault) => Err(ToName::Indexed(fleet_vault)),
                             None => Err(ToName::HandedOut(
                                 match self.to_index(&request.vault, doc) {
