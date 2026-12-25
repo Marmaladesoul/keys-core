@@ -63,8 +63,13 @@
 //!    if the user gives up before then, put it back. Put it back too if
 //!    the second is refused [`SyncRekeyRefused::NotMovedOn`] once the copy
 //!    has changed: the account has the vault on its old document again,
-//!    whose copies open with the old keyfile. The vault then publishes
-//!    there again as before once the [`SyncService`] has been started again.
+//!    whose copies open with the old keyfile. Either way, should the
+//!    account have the vault on its old document again, it publishes there
+//!    only once the [`SyncService`] has been started again: so start it
+//!    again after putting the keyfile back, or when the user gives up with
+//!    the copy not yet changed. Until a copy has merged, create or join no
+//!    other document for the vault, don't take it out of sync and put the
+//!    same copy back, and list it only on the document the second answers with.
 //!    This device's copy, edits and all, is merged with the others'.
 //!    The keyfile to keep is the one the last merged copy opened with: asked
 //!    a second time before any has merged, go on keeping that one, not the
@@ -367,7 +372,9 @@ impl SyncService {
     /// [`SyncRekeyRefused::MoveUnproven`],
     /// [`SyncRekeyRefused::OfferChanged`] and
     /// [`SyncRekeyRefused::CodeDiffers`]; [`SyncVerbError::InvalidId`] for
-    /// an id in `vouch` that isn't one; [`SyncVerbError::StateUnwritable`]
+    /// an id in `vouch` that isn't one; [`SyncVerbError::PairingInFlight`]
+    /// while a document is still being joined or created for the vault, by
+    /// an earlier take-up say (ask again); [`SyncVerbError::StateUnwritable`]
     /// if it couldn't be written down that the vault waits for a copy.
     pub async fn vouched_rekey_keyfile(
         &self,
