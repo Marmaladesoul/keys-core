@@ -68,7 +68,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::activity::ActivityKind;
-use crate::budget::DeriveBudget;
+use crate::budget::Budget;
 use crate::config::{Clock, OTHERS_REST_FACTOR, OTHERS_UNSERVED_WAIT_MAX, Tunables};
 use crate::engine::{
     IngestError, IngestOutcome, Ingested, KdfBounds, KdfCostId, MirrorPoint, PeerKdf, VaultEngine,
@@ -160,7 +160,7 @@ pub(crate) struct RoundMemo {
     /// Heads that merged with parked conflicts since the last unlock, per
     /// device, by sequence.
     pub(crate) parked: BTreeMap<DeviceId, u64>,
-    pub(crate) budgets: BTreeMap<Source, DeriveBudget>,
+    pub(crate) budgets: BTreeMap<Source, Budget>,
     /// A vouched file whose bytes on disk turned out different: nothing is
     /// read for it again until it is vouched again or a hint says the file
     /// may have changed.
@@ -347,7 +347,7 @@ impl RoundMemo {
             let Source::Account(account) = source else {
                 return None;
             };
-            Some((account.clone(), budget.full_at(t)))
+            Some((account.clone(), budget.full_at(t.derive_rate())))
         });
         let rests = self
             .resting
@@ -1483,13 +1483,13 @@ pub(crate) type LateMerge = Arc<Mutex<Option<bool>>>;
 /// Whether `source` has a merge left in its budget.
 fn has_merge_left(report: &mut RoundReport, t: &Tunables, source: &Source) -> bool {
     let now = Instant::now();
-    budget(report, t, source, now).available(t, now)
+    budget(report, t, source, now).available(t.derive_rate(), now)
 }
 
 /// Takes one merge from `source`'s budget.
 fn charge(report: &mut RoundReport, t: &Tunables, source: &Source) {
     let now = Instant::now();
-    budget(report, t, source, now).take(t, now);
+    budget(report, t, source, now).take(t.derive_rate(), now);
 }
 
 fn budget<'r>(
@@ -1497,12 +1497,12 @@ fn budget<'r>(
     t: &Tunables,
     source: &Source,
     now: Instant,
-) -> &'r mut DeriveBudget {
+) -> &'r mut Budget {
     report
         .memo
         .budgets
         .entry(source.clone())
-        .or_insert_with(|| DeriveBudget::new(t, now))
+        .or_insert_with(|| Budget::new(t.derive_rate(), now))
 }
 
 /// Merges one fetched copy.
@@ -2136,8 +2136,8 @@ mod tests {
             Arc::new(keys_account::OtherAccounts::default()),
         );
         let mut memo = RoundMemo::default();
-        let mut spent = DeriveBudget::new(&t, start);
-        assert!(spent.take(&t, start));
+        let mut spent = Budget::new(t.derive_rate(), start);
+        assert!(spent.take(t.derive_rate(), start));
         let source = Source::Account(Box::new(account(0)));
         memo.budgets.insert(source, spent);
         memo.keep_only(&nobody, start, &t);

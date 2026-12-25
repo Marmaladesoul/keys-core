@@ -386,6 +386,7 @@ pub(crate) async fn read<T: Transport>(
         patience: input.patience,
         quiet: input.deadline,
         deadline,
+        allowances: None,
     };
     let mut fetching = Fetching::default();
     let others = Writers::Except(known);
@@ -457,6 +458,7 @@ pub(crate) async fn hold<T: Transport>(
         patience,
         quiet: deadline,
         deadline: tokio::time::Instant::now() + deadline,
+        allowances: None,
     };
     let others = Writers::Except(our_writers);
     let keys = &wanted.wanted;

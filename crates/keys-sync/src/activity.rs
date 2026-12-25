@@ -54,6 +54,13 @@ pub enum ActivityKind {
     StateFileUnreadable,
     /// The core's loop failed and restarted.
     Restarted,
+    /// A writer to the account's fleet document wrote more than its
+    /// allowance covers, so its newest entries wait (the account reads as
+    /// missing them). `peer_prefix` names the writer when it is one of the
+    /// account's devices, which is misbehaving if it keeps at it: removing
+    /// it is the cure. Without one, it is writers the account doesn't
+    /// count, together.
+    FleetWriterOverAllowance,
     /// Lines were dropped because the client fell behind; `count` carries
     /// how many.
     LinesDropped,

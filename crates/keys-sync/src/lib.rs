@@ -101,14 +101,15 @@ pub mod switch;
 pub mod transport;
 
 pub use activity::{ActivityKind, SyncActivity};
-pub use config::{Clock, SyncConfig, SystemClock, Tunables};
+pub use config::{ALLOWANCE_UNIT_BYTES, Clock, Rate, SyncConfig, SystemClock, Tunables};
 pub use engine::{
     IngestError, IngestOutcome, Ingested, KdfBounds, KdfCostId, MirrorHeld, MirrorPoint, PeerKdf,
     PersistenceTap, VaultEngine, Vouched,
 };
 pub use first_copy::{CopiesSkipped, CopyOpener, CopyOpens, FirstCopy, FirstCopyRefused};
 pub use fleet::{
-    AccountConfig, AccountPhase, AccountProblem, AccountStatus, MAX_ENTRIES_PER_KNOWN_WRITER,
+    AccountConfig, AccountPhase, AccountProblem, AccountStatus, MAX_BYTES_BY_OTHERS,
+    MAX_BYTES_PER_KNOWN_WRITER, MAX_BYTES_PER_READ, MAX_ENTRIES_PER_KNOWN_WRITER,
     MAX_FLEET_ENTRIES,
 };
 pub use friends::{

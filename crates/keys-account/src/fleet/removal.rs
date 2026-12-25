@@ -308,6 +308,14 @@ pub enum RemovalRefused {
     /// keeping fewer devices, which then pair again.
     #[error("the account holds too much for a removal to carry over")]
     TooLarge,
+    /// Removing a device waits to read every writer to the account's
+    /// document but that device, and the only ones still unread are
+    /// writers the account doesn't count among its devices. Anyone holding
+    /// the document's write secret (a removed or lost device) can keep that
+    /// up, so asking again may never succeed: Lost or Stolen, which reads
+    /// only the devices kept, is the way past. Nothing is written.
+    #[error("writers the account doesn't count are unread, so the removal waits")]
+    UnknownWritersUnread,
     /// The system random source failed while signing: nothing was made.
     #[error("the system random source failed")]
     Random,

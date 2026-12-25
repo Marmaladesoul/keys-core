@@ -234,6 +234,12 @@ pub enum SyncRemovalRefused {
     /// holds (released on every remaining device first), or Lost or Stolen
     /// keeping fewer devices, which then pair again.
     TooLarge,
+    /// Removing a device waits for every writer but that device, and the
+    /// only ones unread are writers the account doesn't count among its
+    /// devices, which a removed or lost device can keep writing. Nothing
+    /// was written: point the user to Lost or Stolen, which doesn't wait
+    /// for them.
+    UnknownWritersUnread,
 }
 
 fn ids(vaults: Vec<keys_account::fleet::VaultId>) -> Vec<Vec<u8>> {
@@ -293,6 +299,7 @@ impl From<RemovalRefused> for SyncVerbError {
                 vault_id: id.to_vec(),
             },
             RemovalRefused::TooLarge => R::TooLarge,
+            RemovalRefused::UnknownWritersUnread => R::UnknownWritersUnread,
             // Sealing or signing failed: no record was made.
             RemovalRefused::Seal(_) | RemovalRefused::Record(_) | RemovalRefused::Random => {
                 return Self::Unsealable;

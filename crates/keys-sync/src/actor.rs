@@ -952,6 +952,13 @@ struct AccountSlot {
     own_writes: OwnWrites,
     /// What its other devices answer when asked to sync the document.
     answers: DocAnswers,
+    /// The writers a move this device was asked for waits for: reads take
+    /// them first ([`ReadInput::first`]). In memory only; cleared as the
+    /// move ends or another is asked.
+    waited_for: BTreeSet<AuthorId>,
+    /// The writers the latest read found over their allowance, logged as
+    /// they went over.
+    over_allowance: BTreeSet<AuthorId>,
 }
 
 /// Whether the account's reads list this device's fleet writes.
@@ -1001,6 +1008,8 @@ impl AccountSlot {
             moving: Moving::Idle,
             own_writes: OwnWrites::Unread,
             answers: DocAnswers::default(),
+            waited_for: BTreeSet::new(),
+            over_allowance: BTreeSet::new(),
         }
     }
 
@@ -3043,7 +3052,7 @@ impl<B: TransportBinder> Actor<B> {
                 }
             }
             for budget in slot.memo.budgets.values() {
-                if let Some(at) = budget.next_refill(&self.config.tunables) {
+                if let Some(at) = budget.next_refill(self.config.tunables.derive_rate()) {
                     consider(at);
                 }
             }
@@ -3079,8 +3088,11 @@ impl<B: TransportBinder> Actor<B> {
         let tunables = self.config.tunables.clone();
         for slot in self.slots.values_mut() {
             for budget in slot.memo.budgets.values_mut() {
-                if budget.next_refill(&tunables).is_some_and(|at| at <= now) {
-                    budget.refill(&tunables, now);
+                if budget
+                    .next_refill(tunables.derive_rate())
+                    .is_some_and(|at| at <= now)
+                {
+                    budget.refill(tunables.derive_rate(), now);
                     slot.dirty = true;
                 }
             }
@@ -3324,10 +3336,17 @@ impl<B: TransportBinder> Actor<B> {
         account.dirty = false;
         account.read_retry_at = None;
         account.read_not_before = Some(now + interval);
+        let first = account
+            .waited_for
+            .iter()
+            .copied()
+            .chain(std::iter::once(transport.author_id()))
+            .collect();
         let input = ReadInput {
             config: account.config.clone(),
             kept,
             known,
+            first,
             fetching: account.fetching.take().unwrap_or_else(|| {
                 let me = self.me.clone();
                 Fetching::telling(move || Self::send(&me, Input::FleetEntryArrived))
@@ -3335,6 +3354,10 @@ impl<B: TransportBinder> Actor<B> {
             call_timeout,
             patience,
             deadline,
+            allowances: fleet::Allowances {
+                writer: tunables.fleet_writer_allowance,
+                others: tunables.fleet_others_allowance,
+            },
         };
         let key = Arc::clone(&input.config.fleet_key);
         let me = self.me.clone();
@@ -3382,6 +3405,7 @@ impl<B: TransportBinder> Actor<B> {
         // A vault held because the last read missed entries is freed, or
         // moved on, only by what a later read says of it.
         let missed_before = self.complete_read().is_none();
+        let board = Arc::clone(&self.board);
         let Some(account) = self.account.as_mut().filter(|a| a.generation == generation) else {
             return;
         };
@@ -3419,6 +3443,7 @@ impl<B: TransportBinder> Actor<B> {
         if outcome.fetching.has_arrivals() {
             account.dirty = true;
         }
+        log_over_allowance(&board, &mut account.over_allowance, &outcome, now_ms);
         account.fetching = Some(outcome.fetching);
         account.missed = outcome.missed;
         account.overflowed = outcome.overflowed;
@@ -5696,6 +5721,49 @@ fn keep_declined(
     }
     let costs = declined.entry(id).or_default();
     costs.len() < MAX_DECLINED_PER_ACCOUNT && costs.insert(cost)
+}
+
+/// The writers `read` counts as the account's current devices.
+fn device_authors(read: &FleetRead) -> BTreeSet<AuthorId> {
+    read.view
+        .devices
+        .iter()
+        .map(|device| AuthorId(device.enrolment.author_id()))
+        .collect()
+}
+
+/// Logs the writers `outcome` found over their allowance that `over`, the
+/// last read's, didn't hold, and takes them as `over`: a device by name;
+/// writers the account doesn't count, which anyone with the write ticket
+/// can make any number of, in one line.
+fn log_over_allowance(
+    board: &Arc<Board>,
+    over: &mut BTreeSet<AuthorId>,
+    outcome: &ReadOutcome,
+    now_ms: u64,
+) {
+    let devices = device_authors(&outcome.read);
+    let newly: Vec<AuthorId> = outcome
+        .fetching
+        .over_allowance
+        .difference(over)
+        .copied()
+        .collect();
+    let others_already = over.iter().any(|a| !devices.contains(a));
+    let others_newly = newly.iter().any(|a| !devices.contains(a));
+    let named = newly.iter().filter(|a| devices.contains(a)).map(Some);
+    let others = (others_newly && !others_already).then_some(None);
+    for author in named.chain(others) {
+        board.activity(SyncActivity {
+            at_ms: now_ms,
+            vault_token: None,
+            kind: ActivityKind::FleetWriterOverAllowance,
+            peer_prefix: author.map(|author| redact::id_prefix(&author.0)),
+            hash_prefix: None,
+            count: None,
+        });
+    }
+    over.clone_from(&outcome.fetching.over_allowance);
 }
 
 #[cfg(test)]

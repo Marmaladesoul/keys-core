@@ -21,8 +21,9 @@ use keys_pairing::FleetKey;
 use keys_sync::state_file::{Loaded, load, store};
 use keys_sync::{
     AccountConfig, AccountPhase, AccountProblem, DocId, FleetMove, LostOrStolen,
-    MAX_ENTRIES_PER_KNOWN_WRITER, MAX_FLEET_ENTRIES, NodeId, RemoveDevice, RemoveDeviceError,
-    RoundEnd, SyncHint, Tunables, VerbError,
+    MAX_BYTES_PER_KNOWN_WRITER, MAX_BYTES_PER_READ, MAX_ENTRIES_PER_KNOWN_WRITER,
+    MAX_FLEET_ENTRIES, NodeId, RemoveDevice, RemoveDeviceError, RoundEnd, SyncHint, Tunables,
+    VerbError,
 };
 
 /// Every device of an account running the core on one fleet document, each
@@ -1901,11 +1902,14 @@ async fn lost_or_stolen_runs_past_an_unbound_writers_flood_and_a_removal_waits()
             .contains(&AccountProblem::TooManyEntries)
     })
     .await;
-    // A removal doesn't stand against whoever can write: it waits.
+    // A removal doesn't stand against whoever can write: it waits, and
+    // says why, pointing to Lost or Stolen.
     for _ in 0..3 {
         assert!(matches!(
             fleet.remove(0, 1).await,
-            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+            Err(RemoveDeviceError::Refused(
+                RemovalRefused::UnknownWritersUnread
+            ))
         ));
         tokio::time::sleep(SETTLE).await;
     }
@@ -1970,6 +1974,7 @@ async fn an_unserved_entry_under_an_unbound_writer_holds_a_removal_off() {
     unbound_writer(&net, &fleet);
     read_incomplete(&fleet.peers[0]).await;
     let made = net.docs_made();
+    // One entry is no flood: it may be a device joining.
     for _ in 0..3 {
         assert!(matches!(
             fleet.remove(0, 1).await,
@@ -2621,4 +2626,178 @@ async fn a_kept_devices_word_is_read_past_entries_that_keep_being_replaced() {
         .await;
     })
     .await;
+}
+
+/// `count` entries of the longest a record can be, under `author`: junk
+/// that costs a reader its whole size to fetch, and opens as nothing.
+fn write_full_records(
+    net: &FakeNet,
+    doc: DocId,
+    author: keys_sync::AuthorId,
+    tag: u8,
+    count: usize,
+) {
+    for index in 0..count {
+        let key = format!("bulk-{tag}-{index}");
+        let mut value = vec![tag; keys_account::fleet::MAX_SEALED_BYTES];
+        value[..8].copy_from_slice(&index.to_le_bytes());
+        net.write(doc, author, key.as_bytes(), value);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_or_stolen_finishes_while_a_stolen_device_crowds_out_a_survivor() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let (a, stolen) = (&fleet.peers[0], &fleet.peers[2]);
+    let record = keys_account::fleet::MAX_SEALED_BYTES as u64;
+    // The survivor has written a fair amount, as a device holding many
+    // vaults would.
+    let survivor_records = usize::try_from(MAX_BYTES_PER_KNOWN_WRITER / record / 8).expect("fits");
+    write_full_records(
+        &net,
+        fleet.doc,
+        fleet.devices[1].author,
+        1,
+        survivor_records,
+    );
+    // Whoever has the stolen device enrols devices of its own with the
+    // account key, each writing a little less than the survivor, and
+    // enough of them to fill a read: smallest first, they would come
+    // before it every time.
+    let each = survivor_records - 1;
+    let crowd = usize::try_from(MAX_BYTES_PER_READ / (each as u64 * record)).expect("fits") + 2;
+    let mut fakes = Vec::new();
+    for _ in 0..crowd {
+        let fake = fleet.account.device();
+        stolen
+            .service
+            .write_fleet(FleetRecord::Enrolment(fake.enrolment.clone()))
+            .await
+            .expect("enrolment");
+        fakes.push(fake);
+    }
+    until("a to read the crowd enrolled", || {
+        a.service
+            .account_status()
+            .read
+            .is_some_and(|r| r.view.devices.len() == 3 + crowd)
+    })
+    .await;
+    for (index, fake) in fakes.iter().enumerate() {
+        let tag = 2 + u8::try_from(index).expect("few");
+        write_full_records(&net, fleet.doc, fake.author, tag, each);
+    }
+    until("a read past the bytes a read takes", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    })
+    .await;
+    // The flood goes on: the crowd keeps rewriting what it wrote.
+    let flooding = {
+        let (net, doc) = (net.clone(), fleet.doc);
+        let authors: Vec<_> = fakes.iter().map(|fake| fake.author).collect();
+        tokio::spawn(async move {
+            let mut round = 0u8;
+            loop {
+                for author in &authors {
+                    net.write(doc, *author, b"bulk-again", vec![round; 64]);
+                }
+                round = round.wrapping_add(1);
+                tokio::time::sleep(SETTLE).await;
+            }
+        })
+    };
+    let new_account = replaced(&fleet);
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    let mut refused = 0;
+    let moved = loop {
+        match fleet.lost_or_stolen(0, &[1], &new_account, true).await {
+            Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+                if tokio::time::Instant::now() < deadline =>
+            {
+                refused += 1;
+                tokio::time::sleep(SETTLE).await;
+            }
+            result => break result.expect("replaced"),
+        }
+    };
+    flooding.abort();
+    assert!(
+        refused > 0,
+        "the survivor was crowded out of the first read"
+    );
+    assert_eq!(moved.epoch, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_held_by_a_device_s_own_unread_write_is_not_put_down_to_a_flood() {
+    let net = FakeNet::default();
+    let fleet = Fleet::of(&net, 3).await;
+    let a = &fleet.peers[0];
+    // A device the account counts is unread, and unknown writers flood.
+    write_unserved(&net, &fleet, 1).await;
+    read_incomplete(a).await;
+    net.flood(
+        fleet.doc,
+        keys_sync::AuthorId([9; 32]),
+        MAX_FLEET_ENTRIES + 1,
+    );
+    until("a read past the cap", || {
+        a.service
+            .account_status()
+            .problems
+            .contains(&AccountProblem::TooManyEntries)
+    })
+    .await;
+    assert!(matches!(
+        fleet.remove(0, 2).await,
+        Err(RemoveDeviceError::Verb(VerbError::FleetUnread))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_over_its_allowance_is_logged_once_and_strangers_together() {
+    let net = FakeNet::default();
+    let record = keys_account::fleet::MAX_SEALED_BYTES as u64;
+    // An allowance of a few records, refilled far slower than the test.
+    let few = 8;
+    let tuned = Tunables {
+        fleet_writer_allowance: keys_sync::Rate {
+            burst: few * record / keys_sync::ALLOWANCE_UNIT_BYTES,
+            refill: Duration::from_secs(3600),
+        },
+        ..tunables()
+    };
+    let tuned = Tunables {
+        fleet_others_allowance: tuned.fleet_writer_allowance,
+        ..tuned
+    };
+    let fleet = Fleet::of_tuned(&net, 2, &tuned).await;
+    let a = &fleet.peers[0];
+    let many = usize::try_from(few).expect("few") * 2;
+    write_full_records(&net, fleet.doc, fleet.devices[1].author, 1, many);
+    for stranger in 0..3u8 {
+        write_full_records(
+            &net,
+            fleet.doc,
+            keys_sync::AuthorId([0xe0 + stranger; 32]),
+            2 + stranger,
+            many,
+        );
+    }
+    let over = |named: bool| {
+        lock(&a.observer.lines)
+            .iter()
+            .filter(|line| line.kind == keys_sync::ActivityKind::FleetWriterOverAllowance)
+            .filter(|line| line.peer_prefix.is_some() == named)
+            .count()
+    };
+    until("both kinds of line", || over(true) > 0 && over(false) > 0).await;
+    // Reads go on; nobody is logged again while still over.
+    tokio::time::sleep(SETTLE * 4).await;
+    assert_eq!(over(true), 1, "the device, by name, once");
+    assert_eq!(over(false), 1, "every stranger, in one line");
 }

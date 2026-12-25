@@ -4,6 +4,7 @@
 //! document to the devices still on it and, for a window, to a device it
 //! removed, and forgetting the account.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use keys_account::fleet::{FleetRead, ReadCompleteness, RemovalRefused};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::{Actor, Input, Node, OwnWrites, Reply};
+use super::{Actor, Input, Node, OwnWrites, Reply, device_authors};
 use crate::foreign::{Called, Trait};
 use crate::ids::{AuthorId, DocId, VaultId};
 use crate::keyfile::KeyfileKeys;
@@ -113,6 +114,15 @@ impl<B: TransportBinder> Actor<B> {
             .and_then(|fleet| fleet.accepted_epoch)
     }
 
+    /// [`Self::read_to_move_from`] for a move asked anew: what an earlier
+    /// one waited for counts no more.
+    fn read_for_move(&mut self, removing: RemovalSet<'_>) -> Result<Arc<FleetRead>, VerbError> {
+        if let Some(account) = self.account.as_mut() {
+            account.waited_for.clear();
+        }
+        self.read_to_move_from(removing)
+    }
+
     /// The account's latest fleet read, to run, finish or follow a move
     /// removing the devices `removing` names from; the only way a move gets
     /// one. It must have listed and fetched every entry but those
@@ -121,7 +131,8 @@ impl<B: TransportBinder> Actor<B> {
     /// yet fetched would leave a removed device's successor counting), and
     /// list every fleet write this device sealed, since its word carried
     /// over is what the read says. Otherwise [`VerbError::FleetUnread`],
-    /// with another read asked for if a write may be what it misses.
+    /// with another read asked for if a write may be what it misses, and
+    /// the writers the move waits for read first from then on.
     pub(super) fn read_to_move_from(
         &mut self,
         removing: RemovalSet<'_>,
@@ -136,20 +147,66 @@ impl<B: TransportBinder> Actor<B> {
             .as_ref()
             .map(|(read, _)| Arc::clone(read))
             .ok_or(VerbError::FleetUnread)?;
-        let enough = match removing.may_miss(&read) {
-            MayMiss::Nothing => account.missed_nothing(),
+        let (enough, waited_for) = match removing.may_miss(&read) {
+            MayMiss::Nothing => (account.missed_nothing(), None),
             MayMiss::Only(writers) => {
-                account.missed.only_by(&writers) && account.overflowed.only_by(&writers)
+                let others = device_authors(&read)
+                    .into_iter()
+                    .filter(|author| !writers.contains(author))
+                    .collect();
+                let enough =
+                    account.missed.only_by(&writers) && account.overflowed.only_by(&writers);
+                (enough, Some(others))
             }
             MayMiss::AllBut(writers) => {
-                account.missed.spares(&writers) && account.overflowed.spares(&writers)
+                let enough = account.missed.spares(&writers) && account.overflowed.spares(&writers);
+                (enough, Some(writers))
             }
-            MayMiss::Anything => true,
+            MayMiss::Anything => (true, None),
         };
         if !enough {
+            // A move waits for these: should a read past its byte cap have
+            // left one of them out, the reads from now on take them first,
+            // however many others write more or less, so asking again finds
+            // them read.
+            if let Some(waited_for) = waited_for {
+                account.waited_for = waited_for;
+                account.dirty = true;
+            }
             return Err(VerbError::FleetUnread);
         }
         Ok(read)
+    }
+
+    /// Whether removing a device is held up only by a flood from writers
+    /// the account doesn't count among its devices: everything the latest
+    /// read missed or left unlisted is theirs, or the removed device's, and
+    /// they wrote past their cap or their allowance. A device that joined
+    /// moments ago, whose enrolment isn't read yet, is no such flood: it
+    /// writes far less, and waiting for it is right.
+    fn held_by_unknown_flood(&self, removing: RemovalSet<'_>) -> bool {
+        let Some(account) = self.account.as_ref() else {
+            return false;
+        };
+        let Some((read, _)) = account.read.as_ref() else {
+            return false;
+        };
+        let MayMiss::Only(removed) = removing.may_miss(read) else {
+            return false;
+        };
+        let devices: BTreeSet<AuthorId> = device_authors(read)
+            .into_iter()
+            .filter(|author| !removed.contains(author))
+            .collect();
+        let flooded = account.overflowed.others_past_cap()
+            || account
+                .over_allowance
+                .iter()
+                .any(|a| !devices.contains(a) && !removed.contains(a));
+        account.own_writes == OwnWrites::Read
+            && flooded
+            && account.missed.spares(&devices)
+            && account.overflowed.spares(&devices)
     }
 
     /// Whether the account keys a move was given aren't the account as
@@ -282,7 +339,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         let token = self.next_generation();
         let read = match self.enrolled() {
-            Some(_) => self.read_to_move_from(request.removal_set()),
+            Some(_) => self.read_for_move(request.removal_set()),
             None => Err(VerbError::NotEnrolled),
         };
         let Some(account) = self.account.as_mut() else {
@@ -306,6 +363,9 @@ impl<B: TransportBinder> Actor<B> {
         };
         let old = match read {
             Ok(old) => old,
+            Err(VerbError::FleetUnread) if self.held_by_unknown_flood(request.removal_set()) => {
+                return answer(reply, RemovalRefused::UnknownWritersUnread.into());
+            }
             Err(refused) => return refuse(reply, refused),
         };
         let me = match request.mover(&old, ctx.device.device_id()) {
@@ -492,6 +552,7 @@ impl<B: TransportBinder> Actor<B> {
             Ok(()) => {
                 let moved = written.moved.moved.clone();
                 account.moving = Moving::Ready(Box::new(written.moved));
+                account.waited_for.clear();
                 self.account_version += 1;
                 let _ = reply.send(Ok(moved));
             }

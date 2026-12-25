@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use crate::budget::Rate;
+
 /// The most a peer's copy of a vault may be, in bytes: a head naming a
 /// larger copy is refused before anything is fetched.
 pub const MAX_COPY_BYTES: u64 = 50 * 1024 * 1024;
@@ -115,6 +117,25 @@ pub const RELEASE_SEEN_DEADLINE: Duration = Duration::from_secs(60);
 /// How long the core waits before asking a device again whether it holds a
 /// release, after the device couldn't be reached or stopped answering.
 pub const RELEASE_ASK_RETRY: Duration = Duration::from_secs(2);
+/// The bytes one token of a fetch allowance stands for.
+pub const ALLOWANCE_UNIT_BYTES: u64 = 1024;
+/// What a known fleet writer's newly fetched values may cost: at once, as
+/// much as a read takes from it, so a new device's first read of a writer
+/// within the limits never waits on the allowance; then 4 MiB an hour,
+/// about 800 saves of a holding.
+pub const FLEET_WRITER_ALLOWANCE: Rate = Rate {
+    burst: crate::fleet::MAX_BYTES_PER_KNOWN_WRITER / ALLOWANCE_UNIT_BYTES,
+    refill: per_hour(4 * 1024),
+};
+/// What the fleet's unknown writers, together, may cost: as one known
+/// writer.
+pub const FLEET_OTHERS_ALLOWANCE: Rate = FLEET_WRITER_ALLOWANCE;
+
+/// One unit back every so often, `units` an hour.
+const fn per_hour(units: u64) -> Duration {
+    const NANOS_AN_HOUR: u64 = 3_600_000_000_000;
+    Duration::from_nanos(NANOS_AN_HOUR / units)
+}
 
 /// Wall-clock time, injected so tests control it.
 pub trait Clock: Send + Sync {
@@ -169,6 +190,21 @@ pub struct Tunables {
     pub ended_friendship_serve_window: Duration,
     pub release_seen_deadline: Duration,
     pub release_ask_retry: Duration,
+    /// Each known fleet writer's, in [`ALLOWANCE_UNIT_BYTES`].
+    pub fleet_writer_allowance: Rate,
+    /// The fleet's unknown writers', together.
+    pub fleet_others_allowance: Rate,
+}
+
+impl Tunables {
+    /// The merges a device's copies may cost.
+    #[must_use]
+    pub fn derive_rate(&self) -> Rate {
+        Rate {
+            burst: u64::from(self.derive_burst),
+            refill: self.derive_refill,
+        }
+    }
 }
 
 impl Default for Tunables {
@@ -201,6 +237,8 @@ impl Default for Tunables {
             ended_friendship_serve_window: ENDED_FRIENDSHIP_SERVE_WINDOW,
             release_seen_deadline: RELEASE_SEEN_DEADLINE,
             release_ask_retry: RELEASE_ASK_RETRY,
+            fleet_writer_allowance: FLEET_WRITER_ALLOWANCE,
+            fleet_others_allowance: FLEET_OTHERS_ALLOWANCE,
         }
     }
 }

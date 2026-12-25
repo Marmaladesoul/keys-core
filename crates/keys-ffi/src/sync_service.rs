@@ -482,6 +482,7 @@ pub enum SyncActivityKind {
     PeerForgotten,
     StateFileUnreadable,
     Restarted,
+    FleetWriterOverAllowance,
     LinesDropped,
 }
 
@@ -1654,6 +1655,7 @@ impl From<ks::ActivityKind> for SyncActivityKind {
             A::PeerForgotten => Self::PeerForgotten,
             A::StateFileUnreadable => Self::StateFileUnreadable,
             A::Restarted => Self::Restarted,
+            A::FleetWriterOverAllowance => Self::FleetWriterOverAllowance,
             A::LinesDropped => Self::LinesDropped,
         }
     }
