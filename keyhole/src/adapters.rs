@@ -90,6 +90,11 @@ pub fn on_key_request(nth: NonZeroUsize, action: impl FnOnce() + Send + 'static)
     });
 }
 
+/// Drop the armed action if it hasn't run: the call it was for has ended.
+pub fn disarm() {
+    ARMED.lock().unwrap().take();
+}
+
 /// Count one session-key request against the armed action, running it if
 /// it is due. The lock is released first: the action may itself open an
 /// engine that asks for the key.

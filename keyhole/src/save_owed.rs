@@ -5,7 +5,9 @@
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use clap::Args;
@@ -16,6 +18,11 @@ use crate::{Session, adapters, create_entry_in, kdf};
 /// The gap between two `--edit-during` edits: short against a key
 /// derivation, so several land in each save.
 const EDIT_GAP: Duration = Duration::from_millis(20);
+/// The gap between two `--file-keeps-changing` changes: shorter than any
+/// merge or save, so each of them finds the file changed again.
+const CHANGE_GAP: Duration = Duration::from_millis(1);
+/// The entry a vault unlocked again part-way through a lock creates.
+const AGAIN_TITLE: &str = "Unlocked again";
 
 #[derive(Args)]
 pub(crate) struct SaveOwedArgs {
@@ -47,6 +54,21 @@ pub(crate) struct SaveOwedArgs {
     /// The directory for the save's temporary file.
     #[arg(long)]
     temp_dir: Option<PathBuf>,
+    /// Give the vault file a new date over and over while the call runs, as
+    /// a writer that never stops would.
+    #[arg(long, conflicts_with_all = ["edit_during", "land_file", "die_at"])]
+    file_keeps_changing: bool,
+    /// (`lock` only.) Close whatever the answer, as a client that keeps its
+    /// mirror does: ask once more if the vault kept changing, and close the
+    /// engine on a refusal, leaving what's owed to the mirror.
+    #[arg(long, conflicts_with = "edit_during")]
+    then_close: bool,
+    /// (`lock` only.) At the call's session key request of this number, 1
+    /// being the first, unlock the vault again from another thread, over the
+    /// same mirror, and create an entry ("Unlocked again"). It's locked in
+    /// its turn after this call. A number past the last does nothing.
+    #[arg(long, conflicts_with_all = ["land_file", "die_at"])]
+    unlock_again_at: Option<NonZeroUsize>,
 }
 
 impl SaveOwedArgs {
@@ -59,6 +81,10 @@ impl SaveOwedArgs {
 /// `refused=<case> dirty=<bool>` and a failing exit. The session isn't
 /// flushed afterwards, so what a refusal leaves owed is still owed.
 pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Result<()> {
+    anyhow::ensure!(
+        close || !(args.then_close || args.unlock_again_at.is_some()),
+        "--then-close and --unlock-again-at are for `lock`"
+    );
     for title in args.edits {
         create_entry_in(&session.engine, title, String::new(), String::new(), None)?;
     }
@@ -75,6 +101,15 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
         // No destructor runs, so nothing is flushed or closed on the way out.
         adapters::on_key_request(nth, || std::process::abort());
     }
+    let first_done = Arc::new(AtomicBool::new(false));
+    let unlocked_again = args
+        .unlock_again_at
+        .map(|nth| unlock_again_at(nth, &session, Arc::clone(&first_done)));
+    let changer = args.file_keeps_changing.then(|| {
+        let vault = args.vault.clone();
+        let done = Arc::clone(&first_done);
+        std::thread::spawn(move || change_until(&vault, &done))
+    });
     let editor = (args.edit_during > 0).then(|| {
         let engine = Arc::clone(&session.engine);
         let count = args.edit_during;
@@ -82,32 +117,56 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
     });
 
     let temp_dir = args.temp_dir.map(|d| d.to_string_lossy().into_owned());
-    let result = loop {
-        let result = call(&session, temp_dir.clone(), close).await;
-        if editor.is_none() || !matches!(result, Err(SaveOwedError::KeptChanging)) {
-            break result;
+    let result = if args.then_close {
+        settle(&session, temp_dir, close).await
+    } else {
+        loop {
+            let result = call(&session, temp_dir.clone(), close).await;
+            if editor.is_none() || !matches!(result, Err(SaveOwedError::KeptChanging)) {
+                break result;
+            }
+            eprintln!("note: the vault kept changing; asking again");
         }
-        eprintln!("note: the vault kept changing; asking again");
     };
+    first_done.store(true, Ordering::SeqCst);
+    if let Some(changer) = changer {
+        changer.join().expect("the changing thread")?;
+    }
     if let Some(editor) = editor {
         for title in editor.join().expect("the editing thread") {
             println!("accepted: {title}");
         }
     }
+    report(&session, result, close, args.then_close)?;
+    if let Some(unlocked_again) = unlocked_again
+        && let Some(again) = unlocked_again.take()?
+    {
+        println!("unlocked again during={}", again.during);
+        let result = settle(&again.session, None, true).await;
+        report(&again.session, result, true, false)?;
+    }
+    Ok(())
+}
 
+/// Print what the call answered. A refusal is an error, unless `then_close`:
+/// then the engine is closed over it.
+fn report(
+    session: &Session,
+    result: Result<SavedState, SaveOwedError>,
+    close: bool,
+    then_close: bool,
+) -> Result<()> {
     match result {
         Ok(SavedState {
             outcome,
             held_conflicts,
             entries_held_in_part,
         }) => {
-            let outcome = match outcome {
-                SaveOwedOutcome::NothingOwed => "nothing-owed",
-                SaveOwedOutcome::Saved => "saved",
-                SaveOwedOutcome::Merged { wrote: true } => "merged-and-saved",
-                SaveOwedOutcome::Merged { wrote: false } => "merged",
-            };
-            println!("outcome={outcome} held={}", held_conflicts.len());
+            println!(
+                "outcome={} held={}",
+                outcome_name(outcome),
+                held_conflicts.len()
+            );
             if !entries_held_in_part.is_empty() {
                 println!("held-in-part={}", entries_held_in_part.len());
             }
@@ -123,16 +182,54 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
             Ok(())
         }
         Err(e) => {
-            // The variant's name alone: what a scenario matches on.
-            let debug = format!("{e:?}");
-            let case = debug.split([' ', '{']).next().unwrap_or(&debug);
             let state = session
                 .engine
                 .persistence_state()
                 .map_err(|e| anyhow::anyhow!("the engine isn't open after a refusal: {e:?}"))?;
-            println!("refused={case} dirty={}", state.is_dirty);
-            Err(e.into())
+            println!("refused={} dirty={}", case_name(&e), state.is_dirty);
+            if !then_close {
+                return Err(e.into());
+            }
+            session
+                .engine
+                .close()
+                .map_err(|e| anyhow::anyhow!("close: {e:?}"))?;
+            println!("closed");
+            Ok(())
         }
+    }
+}
+
+pub(crate) fn outcome_name(outcome: SaveOwedOutcome) -> &'static str {
+    match outcome {
+        SaveOwedOutcome::NothingOwed => "nothing-owed",
+        SaveOwedOutcome::Saved => "saved",
+        SaveOwedOutcome::Merged { wrote: true } => "merged-and-saved",
+        SaveOwedOutcome::Merged { wrote: false } => "merged",
+    }
+}
+
+/// The variant's name alone: what a scenario matches on.
+pub(crate) fn case_name(refusal: &SaveOwedError) -> String {
+    let debug = format!("{refusal:?}");
+    let name = debug.split([' ', '{']).next().unwrap_or(&debug);
+    name.to_owned()
+}
+
+/// Save what `session` owes, and `close` it, asking once more if the vault
+/// kept changing. After a refusal the engine is still open: a client locking
+/// then closes it, and the mirror keeps what's owed.
+pub(crate) async fn settle(
+    session: &Session,
+    temp_dir: Option<String>,
+    close: bool,
+) -> Result<SavedState, SaveOwedError> {
+    match call(session, temp_dir.clone(), close).await {
+        Err(SaveOwedError::KeptChanging) => {
+            eprintln!("note: the vault kept changing; asking once more");
+            call(session, temp_dir, close).await
+        }
+        answered => answered,
     }
 }
 
@@ -169,4 +266,78 @@ fn edit_until_closed(engine: &Engine, count: usize) -> Vec<String> {
         std::thread::sleep(EDIT_GAP);
     }
     accepted
+}
+
+/// Give `vault` a date it hasn't had, over and over, until `done`.
+fn change_until(vault: &Path, done: &AtomicBool) -> Result<()> {
+    let mut date = SystemTime::now();
+    while !done.load(Ordering::SeqCst) {
+        date += Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(vault)
+            .and_then(|file| file.set_modified(date))
+            .context("give the vault file another date")?;
+        std::thread::sleep(CHANGE_GAP);
+    }
+    Ok(())
+}
+
+/// A vault unlocked again part-way through its lock.
+struct Again {
+    session: Session,
+    /// Whether the lock was still running once this was unlocked and edited.
+    during: bool,
+}
+
+/// What `--unlock-again-at` waits for.
+struct UnlockingAgain(mpsc::Receiver<Result<Again>>);
+
+impl UnlockingAgain {
+    /// The vault unlocked again, once it is; none if the lock never reached
+    /// the request that sets it off.
+    fn take(self) -> Result<Option<Again>> {
+        adapters::disarm();
+        self.0.recv().ok().transpose()
+    }
+}
+
+/// At the `nth` session key request, unlock `session`'s vault again as the
+/// app would, on a thread of its own: the request is made part-way through
+/// an engine call, which mustn't wait for a second engine.
+fn unlock_again_at(
+    nth: NonZeroUsize,
+    session: &Session,
+    first_done: Arc<AtomicBool>,
+) -> UnlockingAgain {
+    let (vault, password, keyfile) = (
+        session.vault_path.clone(),
+        session.password.clone(),
+        session.keyfile.clone(),
+    );
+    let (send, receive) = mpsc::channel();
+    adapters::on_key_request(nth, move || {
+        std::thread::spawn(move || {
+            let again = unlock_and_edit(&vault, &password, keyfile).map(|session| Again {
+                session,
+                during: !first_done.load(Ordering::SeqCst),
+            });
+            let _ = send.send(again);
+        });
+    });
+    UnlockingAgain(receive)
+}
+
+fn unlock_and_edit(vault: &Path, password: &str, keyfile: Option<Vec<u8>>) -> Result<Session> {
+    let session = tokio::runtime::Runtime::new()?
+        .block_on(Session::open(vault, password, None, None, keyfile))
+        .context("unlock the vault again")?;
+    create_entry_in(
+        &session.engine,
+        AGAIN_TITLE.to_owned(),
+        String::new(),
+        String::new(),
+        None,
+    )?;
+    Ok(session)
 }
