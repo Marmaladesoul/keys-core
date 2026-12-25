@@ -644,6 +644,7 @@ async fn a_relaunch_reads_on_from_what_it_kept() {
         })
     })
     .await;
+    f.bob.peer.service.shutdown().await;
     let bob = f.bob.peer.relaunch();
     bob.service.set_desired(Vec::new()).await.expect("desired");
     bob.service
@@ -1062,6 +1063,7 @@ async fn a_join_cut_short_before_its_link_is_taken_up_after_a_relaunch() {
         Err(VerbError::Transport(_))
     ));
     failing.fail_set_entry.store(false, Ordering::SeqCst);
+    bob.peer.service.shutdown().await;
     let relaunched = bob.peer.relaunch();
     let service = &relaunched.service;
     service.set_desired(Vec::new()).await.expect("desired");
@@ -1069,6 +1071,8 @@ async fn a_join_cut_short_before_its_link_is_taken_up_after_a_relaunch() {
         .set_account(Some(config(&bob.account, &bob.key, bob.fleet)))
         .await
         .expect("account");
+    // Until the node is up, any verb answers `NotEnrolled`.
+    until("the node to bind", || relaunched.node().is_some()).await;
     // The session is run again, so she is verified again too.
     let join = || asked(|| service.join_friendship(ALICE, bob.account.keys(), place.clone()));
     assert_eq!(join().await, Err(FriendshipRefused::VerifyAgain.into()));
