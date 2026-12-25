@@ -491,6 +491,8 @@ async fn a_move_stamped_ahead_of_the_clock_serves_a_window_from_now() {
     let moved = fleet.remove(0, 1).await.expect("removed");
     name_alone(&fleet, a, &moved).await;
     let _ = fleet_record(a).await;
+    // Before its state file is changed, which it would write over.
+    a.service.shutdown().await;
 
     // As if the clock had read a year ahead when the move was taken up.
     let Loaded::Read(mut state) = load(&a.state_dir()) else {
@@ -506,6 +508,12 @@ async fn a_move_stamped_ahead_of_the_clock_serves_a_window_from_now() {
     a.service.set_desired(Vec::new()).await.expect("desired");
     name_alone(&fleet, &a, &moved).await;
     let node = a.node().expect("node");
+    // The core opens it in a task of its own, so it may not be open yet. A
+    // relaunch slower than the window never needs to open it.
+    until("a to serve the old document, or the window to pass", || {
+        net.is_open(node, fleet.doc) || relaunched_at.elapsed() >= window
+    })
+    .await;
     until("a to let the old document go", || {
         !net.is_open(node, fleet.doc)
     })
@@ -529,6 +537,7 @@ async fn the_window_runs_from_the_move_across_a_relaunch() {
 
     // Relaunched, a serves the old document again: the window is the
     // move's, not the run's.
+    a.service.shutdown().await;
     let a = a.relaunch();
     a.service.set_desired(Vec::new()).await.expect("desired");
     name_alone(&fleet, &a, &moved).await;
@@ -545,6 +554,7 @@ async fn the_window_runs_from_the_move_across_a_relaunch() {
         previous_doc_serve_window: Duration::from_millis(now_ms() - took_up_at),
         ..tunables()
     };
+    a.service.shutdown().await;
     let a = a.relaunch_tuned(tuned);
     a.service.set_desired(Vec::new()).await.expect("desired");
     name_alone(&fleet, &a, &moved).await;
