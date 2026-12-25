@@ -808,6 +808,67 @@ mod written_not_recorded_tests {
         ))
     }
 
+    const NEW_PASSWORD: &str = "test-password-rotated";
+
+    /// A re-key whose write lands but whose record then fails reaches the
+    /// DIRECT verb's caller as the typed
+    /// [`crate::EngineError::SaveWrittenNotRecorded`], not a flattened
+    /// `Internal`. This is the lock-out guard: the file now opens only under
+    /// the NEW password, so a caller told "written, not recorded" keeps the
+    /// new factors; one told a bare `Internal` (a failure) might keep the old
+    /// and strand the vault at every later save.
+    #[test]
+    fn a_rekey_written_but_not_recorded_is_typed_not_internal() {
+        let s = synced();
+        let before = std::fs::read(&s.vault_path).expect("read vault before re-key");
+
+        let conn = keyed_conn(&s.db_path);
+        install_record_fault(&conn);
+
+        let err = s
+            .runtime
+            .block_on(s.engine.rekey_to_kdbx(
+                s.vault_path.clone(),
+                PASSWORD.to_owned(),
+                NEW_PASSWORD.to_owned(),
+                None,
+            ))
+            .expect_err("a record fault after the re-key write surfaces an error");
+        assert!(
+            matches!(err, crate::EngineError::SaveWrittenNotRecorded),
+            "a direct-verb re-key written-but-unrecorded must be typed, got {err:?}",
+        );
+
+        // The re-key's bytes did land: the file changed from the pre-re-key
+        // snapshot, so the file at the path now needs the NEW password — which
+        // is exactly why the caller must be told the write took effect.
+        let after = std::fs::read(&s.vault_path).expect("read vault after re-key");
+        assert_ne!(after, before, "the re-key wrote the file despite the fault");
+    }
+
+    /// The same for the plain direct save verb `save_to_kdbx`: a landed write
+    /// whose record fails is typed, not `Internal`.
+    #[test]
+    fn a_direct_save_written_but_not_recorded_is_typed_not_internal() {
+        let s = synced();
+        mutate(&s);
+
+        let conn = keyed_conn(&s.db_path);
+        install_record_fault(&conn);
+
+        let err = s
+            .runtime
+            .block_on(
+                s.engine
+                    .save_to_kdbx(s.vault_path.clone(), PASSWORD.to_owned(), None),
+            )
+            .expect_err("a record fault after the save write surfaces an error");
+        assert!(
+            matches!(err, crate::EngineError::SaveWrittenNotRecorded),
+            "a direct-verb save written-but-unrecorded must be typed, got {err:?}",
+        );
+    }
+
     /// (1a) A persistent record fault: the save-owed loop writes once, retries
     /// exactly once, then reports `WrittenNotRecorded` — bounded, not spinning.
     /// The whole point is the write COUNT: two durable writes (one + one

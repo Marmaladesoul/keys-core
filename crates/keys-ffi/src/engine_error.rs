@@ -388,6 +388,26 @@ pub enum EngineError {
     /// with a character a vault file can't store, and let them rename it.
     #[error("an attachment name holds a character a vault file can't store")]
     UnstorableAttachmentName,
+
+    /// The vault file's bytes were written durably to disk, but recording
+    /// the write afterwards — reading the written file's signature, or the
+    /// mirror↔file correspondence — did not complete. The data IS on disk:
+    /// the file at the path holds this save's bytes, under whatever new key
+    /// a re-key applied. Only the bookkeeping failed; a later save on this
+    /// engine records it, and a reconcile on a fresh one absorbs the file.
+    ///
+    /// A client MUST treat this as the save (or re-key) HAVING TAKEN EFFECT,
+    /// not as a failure: after a re-key the file now opens only under the new
+    /// factors, so keep the new ones, never the old — treating it as failed
+    /// and keeping the old factors is refused at every later save and can
+    /// lock the vault out. The owed-save path reports the same outcome as
+    /// [`crate::SaveOwedError::WrittenNotRecorded`]; this is its direct-verb
+    /// counterpart (`save_to_kdbx`, `rekey_to_kdbx`, `save_to_new_kdbx`,
+    /// `sync_with_disk`).
+    ///
+    /// Last in the enum so no earlier variant's wire index moves.
+    #[error("the vault file was written, but recording the save did not complete")]
+    SaveWrittenNotRecorded,
 }
 
 impl From<keys_engine::EngineError> for EngineError {
@@ -445,6 +465,11 @@ impl From<keys_engine::EngineError> for EngineError {
             },
             E::MirrorChangedMeanwhile => Self::MirrorChangedMeanwhile,
             E::UnstorableAttachmentName { .. } => Self::UnstorableAttachmentName,
+            // The file's bytes landed; only recording the save failed. Kept
+            // typed (not collapsed to Internal) so a direct verb's caller —
+            // a re-key above all — knows the write took effect and must adopt
+            // the new factors rather than treat it as a failure.
+            E::SaveWrittenNotRecorded(_) => Self::SaveWrittenNotRecorded,
             // Everything else — Sqlite, Io, Random, Ingest, Projection,
             // Reveal, Serialise, Wrap, SessionKey, FileWatcher —
             // collapses to Internal. Sealed by `#[non_exhaustive]` on
