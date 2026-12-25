@@ -15,6 +15,9 @@
 # With B up, B fetches it and says so when asked, the service removes the
 # vault, and only then does A take its copy out of sync: the vault file is
 # kept aside, still holding its entry, and its mirror and the ids it kept go.
+# Another writer had put in place a file with an entry of its own and without
+# some of another's old versions, and A was opened over it in an earlier process: the copy kept aside has them,
+# as nothing else will once the mirror is gone.
 #
 # Across a close and reopen: B, in a fresh process with its mirror gone,
 # still reads A's release from what its fleet reads kept, and still holds
@@ -78,6 +81,29 @@ never a "^serve: (released|copy kept aside)"
 on_disk "$VA" "Made before sync"
 echo "ok: with B down, the release went unheard and A kept its copy"
 
+# ── A's file loses old versions only its mirror and no engine remembers ─────
+uuid="$("$KEYHOLE" list "$VA" $(keyfile) | awk '/Made before sync/ && !seen++ {print $1}')"
+"$KEYHOLE" update-entry "$VA" $(keyfile) "$uuid" --username first >/dev/null
+cp "$VA" "$WORK/older.kdbx"
+"$KEYHOLE" update-entry "$VA" $(keyfile) "$uuid" --username second >/dev/null
+"$KEYHOLE" update-entry "$VA" $(keyfile) "$uuid" --username first >/dev/null
+# An entry of its own to bring in: a merge that takes something, from a file
+# whose present fields all match, records that file as holding everything.
+"$KEYHOLE" create-entry "$WORK/older.kdbx" "From another writer" $(keyfile) >/dev/null
+mv "$WORK/older.kdbx" "$VA"
+"$KEYHOLE" list "$VA" $(keyfile) >/dev/null
+# has_old_version <vault>: read with no mirror.
+has_old_version() {
+    rm -rf "$WORK/versions.kdbx" "$WORK/versions.kdbx.mirror"
+    cp "$1" "$WORK/versions.kdbx"
+    local versions
+    versions="$("$KEYHOLE" history "$WORK/versions.kdbx" $(keyfile) "$uuid")"
+    grep -qw "second" <<<"$versions"
+}
+if has_old_version "$VA"; then
+    echo "FAIL(setup): A's file has the old version"; exit 1
+fi
+
 # ── B hears it: the vault goes, then the copy ───────────────────────────────
 serve b "$B" "$VB"
 await b "^fleet: indexed epoch=1"
@@ -92,7 +118,9 @@ for gone in "$VA" "$VA.mirror" "$A/sync.doc" "$A/sync.fleet-vault"; do
 done
 cp "$VA.switched-off" "$WORK/kept.kdbx"
 on_disk "$WORK/kept.kdbx" "Made before sync"
-echo "ok: once B had the release, A removed the vault and kept its copy aside"
+has_old_version "$VA.switched-off" \
+    || { echo "FAIL: the old version went with the mirror"; exit 1; }
+echo "ok: once B had the release, A removed the vault and kept its whole copy aside"
 
 # ── across a close and reopen ───────────────────────────────────────────────
 rm -rf "$VB.mirror"

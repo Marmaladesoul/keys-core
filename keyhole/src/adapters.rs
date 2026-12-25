@@ -91,8 +91,9 @@ pub fn on_key_request(nth: NonZeroUsize, action: impl FnOnce() + Send + 'static)
 }
 
 /// Drop the armed action if it hasn't run: the call it was for has ended.
-pub fn disarm() {
-    ARMED.lock().unwrap().take();
+/// Says whether there was one to drop.
+pub fn disarm() -> bool {
+    ARMED.lock().unwrap().take().is_some()
 }
 
 /// Count one session-key request against the armed action, running it if

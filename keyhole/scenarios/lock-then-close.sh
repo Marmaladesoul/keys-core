@@ -10,9 +10,8 @@
 #      left without the edit and the next save, once the file is quiet, puts
 #      it there.
 #   2. The vault is unlocked again and edited, over the same mirror, at every
-#      point the lock asks for the session key → the first lock still
-#      answers for its own edit, closes only its own engine, and both edits
-#      are in the file after the second lock.
+#      point the lock asks for the session key → each lock closes
+#      only its own engine, and both edits are in the file after the second.
 #   3. The same with another writer's change in the file too → all three.
 #
 # Self-contained: keyhole's own verbs; throwaway vaults.

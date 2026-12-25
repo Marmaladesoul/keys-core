@@ -297,8 +297,10 @@ impl UnlockingAgain {
     /// The vault unlocked again, once it is; none if the lock never reached
     /// the request that sets it off.
     fn take(self) -> Result<Option<Again>> {
-        adapters::disarm();
-        self.0.recv().ok().transpose()
+        if adapters::disarm() {
+            return Ok(None);
+        }
+        self.0.recv().context("the unlocking thread")?.map(Some)
     }
 }
 
