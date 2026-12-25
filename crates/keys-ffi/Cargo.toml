@@ -67,3 +67,11 @@ uuid = { version = "1", features = ["v4"] }
 # only exposes `save_to_bytes`; if it ever gains a `save_to_path`, the
 # facade collapses to one call.
 tempfile = "3"
+
+[dev-dependencies]
+# Tests only: open the mirror's SQLCipher database on a second connection to
+# inject a real fault (a trigger that aborts the correspondence write), so the
+# save-owed loop's written-but-unrecorded handling is exercised against a
+# genuine SQLite failure rather than a seam. Same version and features as the
+# engine's own rusqlite, so the one bundled SQLCipher is shared.
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }

@@ -803,6 +803,10 @@ impl Engine {
     ///   rejects the spliced vault.
     /// - [`EngineError::Io`] for tempfile creation / write / rename /
     ///   stat failures.
+    /// - [`EngineError::SaveWrittenNotRecorded`] if the bytes DID reach `path`
+    ///   but a post-write bookkeeping step then failed: the save landed, only
+    ///   its recording did not. Do not treat it as "nothing
+    ///   written" (see the variant's own note).
     pub fn save_to_kdbx(
         &mut self,
         path: &Path,
@@ -867,6 +871,7 @@ impl Engine {
     /// - [`EngineError::Io`] for tempfile / write / rename / stat
     ///   failures (the original file is left intact on a write failure,
     ///   exactly as for [`Self::save_to_kdbx`]).
+    /// - [`EngineError::SaveWrittenNotRecorded`] as for [`Self::save_to_kdbx`].
     pub fn rekey_to_kdbx(
         &mut self,
         path: &Path,
@@ -998,6 +1003,29 @@ impl Engine {
     /// its mirror without recording a correspondence since (see the field).
     pub(crate) fn merged_file(&self) -> Option<crate::KdbxStateSignature> {
         self.merged_file.as_ref().map(|merged| merged.signature)
+    }
+
+    /// Mark `signature` the mirror's merged file, paired with the
+    /// correspondence `recorded` at the time — the RAM-only twin of what a
+    /// reconcile sets internally (the field's other writer).
+    ///
+    /// Used by [`crate::save`] on the post-write path: the file the save just
+    /// wrote IS the mirror's own projection, so it is accurate to mark it
+    /// merged. If the correspondence record then fails after the durable
+    /// write, this is what lets the file the save left on disk still read as
+    /// [`FileStanding::Absorbed`] (via [`crate::save::ensure_absorbed`] /
+    /// [`Engine::file_standing`]) rather than as an outside change — an
+    /// OUTSIDE write with a different signature still fails those checks.
+    /// Cleared again by `record_kdbx_correspondence` on success.
+    pub(crate) fn set_merged_file(
+        &mut self,
+        signature: crate::KdbxStateSignature,
+        recorded: Option<crate::KdbxStateSignature>,
+    ) {
+        self.merged_file = Some(MergedFile {
+            signature,
+            recorded,
+        });
     }
 
     /// What this engine's last reconcile found that the vault file and the

@@ -385,6 +385,24 @@ pub enum EngineError {
     #[error("the vault file changed since this mirror was brought current with it")]
     VaultFileChanged,
 
+    /// A save's durable file write **succeeded** — the projected bytes ARE on
+    /// disk at the save path — but a post-write bookkeeping step then failed:
+    /// reading the written file's signature, or recording the mirror↔file
+    /// correspondence ([`crate::Engine::record_kdbx_state_signature`]). The
+    /// underlying cause is carried inside.
+    ///
+    /// Callers must **not** treat this as a "nothing written" failure: unlike
+    /// a pre-write refusal (facets, attachment size, projection, serialise,
+    /// `VaultFileChanged`, or the atomic write itself), the file at the path
+    /// now holds this mirror's projection. The mirror's `persisted_seq` /
+    /// `kdbx_state_signature` are left stale, so it still counts the write as
+    /// owed. Save again on this engine, whose merged-file mark lets that
+    /// through, or reconcile with the file on a new one. After a save that
+    /// changed the vault's KDF settings, reconcile here too: this engine
+    /// refuses another save with [`Self::VaultFileChanged`].
+    #[error("the vault file was written but recording the correspondence did not complete: {0}")]
+    SaveWrittenNotRecorded(Box<EngineError>),
+
     /// This mirror was built before it kept every facet of its vault file
     /// ([`crate::FacetCapture::PredatesBundle`]): what the file holds
     /// beyond the mirror's own fields was never read into it, so a file

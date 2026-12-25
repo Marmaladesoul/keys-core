@@ -1139,6 +1139,56 @@ fn an_adoption_whose_mirror_moved_during_the_save_still_owes_a_write() {
     );
 }
 
+/// Adopting a peer's KDF changes the vault's KDF COST. A written-but-unrecorded
+/// adoption — the durable write lands, then the correspondence record fails —
+/// must NOT be marked the mirror's merged file: the recorded KDF facts stay
+/// old, so the file must read [`crate::FileStanding::Changed`] and heal through
+/// the merge path (which re-derives and honours KDF approval), not the direct
+/// `SaveDue` path (which opens under no approval and would spin on
+/// `KdfApprovalRequired`).
+///
+/// What the user meets next, and why it is not a loop: the next save reads
+/// `Changed` → merges → re-derives against the file's adopted KDF, honours the
+/// approval, and records what landed; the next unlock opens the file under its
+/// adopted KDF. A single heal, not a repeated prompt.
+///
+/// This is the real-path companion to save.rs's
+/// `a_written_not_recorded_rekey_is_marked_merged_like_a_plain_save`: the
+/// re-key (same cost) is marked merged; the adoption (new cost) is not.
+#[test]
+fn a_written_not_recorded_adoption_is_not_marked_merged() {
+    let mut f = fixture();
+    let peer_path = f.kdbx_path.with_file_name("peer.kdbx");
+    let approved = peer_at_other_kdf(&f, &peer_path);
+    // The adoption's durable write lands, then its correspondence record fails —
+    // the one save the adoption makes runs under this armed one-shot seam.
+    crate::save::arm_post_write_failure();
+    let err = f
+        .engine
+        .adopt_peer_kdf(
+            &peer_path,
+            &composite(),
+            "peer",
+            &approved,
+            KdfCeiling::STANDARD,
+            &f.kdbx_path,
+            None,
+        )
+        .expect_err("the post-write bookkeeping failure surfaces as an error");
+    assert!(
+        matches!(err, crate::EngineError::SaveWrittenNotRecorded(_)),
+        "expected SaveWrittenNotRecorded, got {err:?}",
+    );
+    // The adoption changed the KDF cost, so it left NO merged-file mark: its
+    // file reads Changed and heals through the merge path, which honours KDF
+    // approval — never the direct SaveDue path that would spin on approval.
+    assert_eq!(
+        f.engine.file_standing(&f.kdbx_path).expect("file standing"),
+        crate::FileStanding::Changed,
+        "a written-not-recorded adoption is not marked merged",
+    );
+}
+
 /// A save-as that becomes the vault's file settles the mirror against it
 /// through the same tail. A change another engine commits while that save
 /// projects is in no file yet, so the mirror is left owing it a write.
