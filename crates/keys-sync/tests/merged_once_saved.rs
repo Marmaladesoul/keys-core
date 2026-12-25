@@ -230,7 +230,13 @@ async fn a_merge_that_lands_during_a_save_waits_for_the_next() {
     rig.net.publish_as(&rig.others[1], rig.doc, 1, b"during");
     until("the second merge", || engine.ingest_count() == 2).await;
     engine.save_as_of(b"b's own and before", save_began);
-    tokio::time::sleep(SETTLE).await;
+    // A kill before the round that merged it ends would have it made again.
+    let before = ContentHash::of(b"before");
+    until("the first copy to be held", || {
+        let named = rig.b.status(&rig.v).merged_copies;
+        named.is_some_and(|held| held.iter().any(|(_, copy)| *copy == before))
+    })
+    .await;
     let named = rig.b.status(&rig.v).merged_copies.unwrap_or_default();
     assert!(
         named
