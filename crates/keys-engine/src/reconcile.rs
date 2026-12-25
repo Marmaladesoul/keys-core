@@ -559,7 +559,7 @@ fn land_held(
     };
     landed = keep(&landed, &mut merged.binaries, held, &theirs.binaries)?;
     if let Some(chosen_at) = landed.times.last_modification_time {
-        record_put_back(&mut merged, id, &put_back, chosen_at)?;
+        record_put_back(&mut merged, id, &put_back, chosen_at);
     }
     swap_entry_in_tree(&mut merged.root, landed);
     Ok(merged)

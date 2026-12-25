@@ -263,8 +263,11 @@ fn record_resolutions_into_meta(
     };
     let cd = &mut merged.meta.custom_data;
     let mut add = |record: &ConflictResolution| -> Result<(), EngineError> {
-        keepass_merge::add_conflict_resolution(cd, record)
-            .map_err(|e| EngineError::Serialise(format!("add_conflict_resolution: {e}")))
+        // Not the parser's text, which can quote the list: it holds the
+        // names of fields and attachments.
+        keepass_merge::add_conflict_resolution(cd, record).map_err(|_| {
+            EngineError::Serialise("the vault's list of conflict resolutions can't be read".into())
+        })
     };
 
     for (entry, fields) in &resolution.entry_field_choices {
@@ -305,12 +308,16 @@ fn record_resolutions_into_meta(
 /// [`record_resolutions_into_meta`] does a conflict resolved: putting a value
 /// back chooses it over the other. Dated as the entry is, so a change made
 /// elsewhere since isn't covered.
+///
+/// A list that can't be read, a newer client's say, is left as it is, and the
+/// choice goes unrecorded. Other devices mostly know it by the entry's
+/// history all the same, and the version held has to be settled.
 pub(crate) fn record_put_back(
     vault: &mut Vault,
     entry: EntryId,
     parts: &HashSet<EntryPart>,
     chosen_at: DateTime<Utc>,
-) -> Result<(), EngineError> {
+) {
     for part in parts {
         let field = |name: &str| (ConflictKind::Field, Some(name.to_owned()));
         let (kind, key) = match part {
@@ -326,10 +333,14 @@ pub(crate) fn record_put_back(
             EntryPart::Tags => continue,
         };
         let record = ConflictResolution::new(entry.0, kind, key, chosen_at, None);
-        keepass_merge::add_conflict_resolution(&mut vault.meta.custom_data, &record)
-            .map_err(|e| EngineError::Serialise(format!("add_conflict_resolution: {e}")))?;
+        if keepass_merge::add_conflict_resolution(&mut vault.meta.custom_data, &record).is_err() {
+            eprintln!(
+                "keys-engine: the vault's list of conflict resolutions can't be read; \
+                 a value put back goes unrecorded"
+            );
+            return;
+        }
     }
-    Ok(())
 }
 
 /// Reveal a single field on the local side of a stashed conflict.
@@ -430,6 +441,23 @@ mod tests {
         let records = parse_conflict_resolutions(&vault.meta.custom_data).expect("parse");
         assert_eq!(records.len(), 1);
         records[0].resolved_at
+    }
+
+    /// The list names fields and attachments, and the error can reach a log.
+    #[test]
+    fn a_list_that_cant_be_read_is_not_quoted() {
+        let id = EntryId(Uuid::new_v4());
+        let mut vault = Vault::empty(GroupId(Uuid::new_v4()));
+        vault.meta.custom_data = vec![keepass_core::model::CustomDataItem::new(
+            keepass_merge::CONFLICT_RESOLUTION_CUSTOM_DATA_KEY.into(),
+            r#""a field's name""#.into(),
+            None,
+        )];
+        let mut choice = Resolution::default();
+        choice.entry_icon_choices.insert(id, ConflictSide::Local);
+        let error = record_resolutions_into_meta(&mut vault, &choice, Utc::now())
+            .expect_err("the list can't be read");
+        assert!(!error.to_string().contains("a field's name"), "{error}");
     }
 
     /// An icon clash goes by whether the other side's icon was set by the time
