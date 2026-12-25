@@ -3337,6 +3337,31 @@ impl Session {
         uuid_seed: Option<u64>,
         keyfile: Option<Vec<u8>>,
     ) -> Result<Self> {
+        let session = Self::open_mirror(vault, password, clock_ms, uuid_seed, keyfile).await?;
+
+        // Scenario hook: open over the mirror as it stands, skipping the
+        // open-time sync — the state of a client whose engine was already
+        // open when the file changed under it (before its watcher fires).
+        // Lets a scenario drive a save / re-key at a file the mirror never
+        // reconciled with.
+        if std::env::var(SKIP_OPEN_SYNC_ENV).is_ok_and(|v| v == SKIP_OPEN_SYNC_ON) {
+            eprintln!("note: open-time sync skipped ({SKIP_OPEN_SYNC_ENV})");
+            return Ok(session);
+        }
+
+        adapters::arm_file_landing(vault);
+        session.sync_on_open().await?;
+        Ok(session)
+    }
+
+    /// Open the vault's mirror as it stands, without reading the file.
+    pub(crate) async fn open_mirror(
+        vault: &Path,
+        password: &str,
+        clock_ms: Option<i64>,
+        uuid_seed: Option<u64>,
+        keyfile: Option<Vec<u8>>,
+    ) -> Result<Self> {
         anyhow::ensure!(vault.exists(), "vault not found: {}", vault.display());
 
         let mirror_dir = mirror_dir_for(vault);
@@ -3397,35 +3422,26 @@ impl Session {
             }
         };
 
-        let session = Self {
+        Ok(Self {
             engine,
             vault_path: vault.to_path_buf(),
             password: password.to_owned(),
             keyfile,
-        };
+        })
+    }
 
-        // Scenario hook: open over the mirror as it stands, skipping the
-        // open-time sync — the state of a client whose engine was already
-        // open when the file changed under it (before its watcher fires).
-        // Lets a scenario drive a save / re-key at a file the mirror never
-        // reconciled with.
-        if std::env::var(SKIP_OPEN_SYNC_ENV).is_ok_and(|v| v == SKIP_OPEN_SYNC_ON) {
-            eprintln!("note: open-time sync skipped ({SKIP_OPEN_SYNC_ENV})");
-            return Ok(session);
-        }
-
-        adapters::arm_file_landing(vault);
-
+    /// Bring the mirror current with the file, as an unlock does.
+    pub(crate) async fn sync_on_open(&self) -> Result<()> {
         // The whole "bring the mirror current" gate — fresh-ingest /
         // signature-skip / reconcile / write-back — lives below the
         // seam now: one verb, no save decision left up here. keyhole
         // only narrates the outcome (stderr; scenarios parse stdout).
-        let outcome = session
+        let outcome = self
             .engine
             .sync_with_disk(
-                vault.to_string_lossy().into_owned(),
-                password.to_owned(),
-                session.keyfile.clone(),
+                self.vault_path.to_string_lossy().into_owned(),
+                self.password.clone(),
+                self.keyfile.clone(),
                 None,
                 kdf::approved(),
             )
@@ -3445,7 +3461,7 @@ impl Session {
             }
         }
 
-        Ok(session)
+        Ok(())
     }
 
     /// Print the engine-owned persistence watermark. Stdout is the
