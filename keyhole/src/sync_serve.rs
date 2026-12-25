@@ -140,7 +140,7 @@ use anyhow::{Context, Result, bail};
 use keys_account::{AccountIdentity, OtherAccounts, Roster};
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetLastCopy, FleetMemberState, FleetRecordInput,
-    PairingAccountKeys, SavedState, SyncActivity, SyncCopiesSkipped, SyncDirs,
+    PairingAccountKeys, SavedState, SyncAccountPhase, SyncActivity, SyncCopiesSkipped, SyncDirs,
     SyncFirstCopyRefused, SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus,
     SyncNodeStatus, SyncOfferedMove, SyncPhase, SyncPublishStatus, SyncRekeyRefused,
     SyncRekeyVouch, SyncService, SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot,
@@ -158,7 +158,7 @@ use crate::account_pair::{
 use crate::pairing::hex;
 use crate::save_owed;
 use crate::sync_account::{
-    AccountSetup, describe_account, describe_standing, make_device, roster_size,
+    AccountSetup, describe_account, describe_standing, make_device, read_in_full, roster_size,
     set_up as set_up_account,
 };
 use crate::sync_succession;
@@ -477,13 +477,30 @@ async fn create_and_share(
 }
 
 /// Makes the vault a document, as a client does when the user turns its
-/// sync on: asked again while the account hasn't been read yet. A refusal
-/// is printed (`serve: create refused (…)`), and nothing is made: the vault
-/// goes on unsynced, its file untouched.
+/// sync on: with an account named, once the account is read in full, and
+/// asking first whether it has room (`room_for_vault`), as a client asks
+/// before offering. A refusal is printed (`serve: create refused (…)`), and
+/// nothing is made: the vault goes on unsynced, its file untouched.
 async fn create_doc(service: &SyncService) -> Result<Option<Vec<u8>>> {
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
+    let named = service.account_status().phase != SyncAccountPhase::NoAccount;
+    while named && !read_in_full(service) {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the account was never read in full");
+        }
+        tokio::time::sleep(SYNC_POLL).await;
+    }
     loop {
-        match service.create_doc(VAULT_ID.to_owned()).await {
+        let room = if named {
+            service.room_for_vault()
+        } else {
+            Ok(())
+        };
+        let created = match room {
+            Ok(()) => service.create_doc(VAULT_ID.to_owned()).await,
+            Err(refused) => Err(refused),
+        };
+        match created {
             Ok(doc) => return Ok(Some(doc)),
             Err(SyncVerbError::FleetUnread) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(SYNC_POLL).await;

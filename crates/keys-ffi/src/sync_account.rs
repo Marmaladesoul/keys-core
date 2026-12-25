@@ -179,6 +179,29 @@ impl SyncService {
         }
     }
 
+    /// Whether the account has room for one more of its own devices, by
+    /// its latest read. Cheap; never waits on the core. Ask before Add
+    /// Device begins pairing: [`Self::share_fleet`] refuses the same way,
+    /// but by then the new device is waiting for its bundle.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::AccountFull`]; [`SyncVerbError::FleetUnread`]
+    /// before the account's first read (ask again).
+    pub fn room_for_device(&self) -> Result<(), SyncVerbError> {
+        Ok(self.inner.account_status().room_for_device()?)
+    }
+
+    /// Whether the account has room for one more vault, by its latest read.
+    /// Cheap; never waits on the core. Ask before offering to sync a vault:
+    /// [`Self::create_doc`] refuses the same way.
+    ///
+    /// # Errors
+    /// [`SyncVerbError::AccountFull`]; [`SyncVerbError::FleetUnread`]
+    /// before the account's first read (ask again).
+    pub fn room_for_vault(&self) -> Result<(), SyncVerbError> {
+        Ok(self.inner.account_status().room_for_vault()?)
+    }
+
     /// Creates a fleet document for a new account, returning its id. Name
     /// it with [`Self::set_account`] once the account is stored.
     ///
@@ -198,10 +221,14 @@ impl SyncService {
     }
 
     /// A ticket for the account's fleet document, for the pairing bundle a
-    /// new device joins with.
+    /// new device joins with. Refused while the account has the most
+    /// devices it may, or before its first read: ask before pairing begins
+    /// ([`Self::room_for_device`]), so the new device isn't left waiting.
     ///
     /// # Errors
-    /// [`SyncVerbError::NoAccount`], or another [`SyncVerbError`].
+    /// [`SyncVerbError::NoAccount`]; [`SyncVerbError::AccountFull`];
+    /// [`SyncVerbError::FleetUnread`] (ask again); or another
+    /// [`SyncVerbError`].
     pub async fn share_fleet(&self) -> Result<String, SyncVerbError> {
         Ok(self.inner.share_fleet().await?)
     }

@@ -76,8 +76,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use keys_account::fleet::{
-    AccountAnchor, FleetEntry, FleetRead, FleetRecord, FleetRefused, MAX_SEALED_BYTES,
-    SealedRecord, fleet_entry_to_fetch, read_fleet, seal_record,
+    AccountAnchor, AccountFull, FleetEntry, FleetRead, FleetRecord, FleetRefused, FleetView,
+    MAX_SEALED_BYTES, SealedRecord, fleet_entry_to_fetch, read_fleet, seal_record,
 };
 use keys_account::next_sequence;
 use keys_pairing::keys::{RECOVERY_PUBLIC_KEY_BYTES, SIGNING_PUBLIC_KEY_BYTES};
@@ -236,7 +236,45 @@ pub struct AccountStatus {
     pub friendships: Vec<FriendshipStatus>,
 }
 
+/// Whether `read` leaves `room` for one more: [`VerbError::FleetUnread`]
+/// without one.
+///
+/// Counted from the latest read, whatever it missed. A missed enrolment or
+/// index entry lets one more in, which an account past its limits bears,
+/// and indexing counts vaults again ([`keys_account::fleet::IndexRefused::Full`]);
+/// waiting for a read that missed nothing would hold adding off, at any
+/// size, while any device's entries can't be fetched.
+pub(crate) fn room_in(
+    read: Option<&FleetRead>,
+    room: impl Fn(&FleetView) -> Result<(), AccountFull>,
+) -> Result<(), VerbError> {
+    let read = read.ok_or(VerbError::FleetUnread)?;
+    room(&read.view).map_err(VerbError::AccountFull)
+}
+
 impl AccountStatus {
+    /// Whether the account has room for one more of its own devices: ask
+    /// before Add Device begins pairing, as [`crate::SyncService::share_fleet`]
+    /// refuses the same way after.
+    ///
+    /// # Errors
+    /// [`VerbError::FleetUnread`] before the account's first read (ask
+    /// again); [`VerbError::AccountFull`] with [`AccountFull::Devices`].
+    pub fn room_for_device(&self) -> Result<(), VerbError> {
+        room_in(self.read.as_deref(), FleetView::room_for_device)
+    }
+
+    /// Whether the account has room for one more vault: ask before offering
+    /// to sync one, as [`crate::SyncService::create_doc`] refuses the same
+    /// way after.
+    ///
+    /// # Errors
+    /// [`VerbError::FleetUnread`] before the account's first read (ask
+    /// again); [`VerbError::AccountFull`] with [`AccountFull::Vaults`].
+    pub fn room_for_vault(&self) -> Result<(), VerbError> {
+        room_in(self.read.as_deref(), FleetView::room_for_vault)
+    }
+
     pub(crate) fn none() -> Self {
         Self {
             identity: None,
