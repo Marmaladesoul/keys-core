@@ -400,14 +400,15 @@ pub enum EngineError {
     ///   mark is set, so this engine refuses the next save with
     ///   [`Self::VaultFileChanged`] and the reconcile is the only heal.
     /// - **A settle tail that runs after the correspondence was recorded** —
-    ///   `settle_new_file` for a new vault file or a KDF-cost adoption (and
-    ///   the sync-head record on the adoption path). The correspondence IS
-    ///   committed, so the recorded
-    ///   signature already is the file and [`Self::VaultFileChanged`] does
-    ///   NOT arise. For a new file the next ordinary save records the rest.
-    ///   For a KDF adoption the recorded cost is left stale, so the next
-    ///   direct save is refused [`Self::KdfApprovalRequired`] and a reconcile
-    ///   returns unchanged; the heal is re-adopting the peer copy.
+    ///   `settle_new_file` for a new vault file or a KDF-cost adoption. The
+    ///   correspondence IS committed, so the recorded signature already is
+    ///   the file and [`Self::VaultFileChanged`] does NOT arise. For a new
+    ///   file the next ordinary save records what settling would have. For a
+    ///   KDF adoption the recorded cost is left stale, so the next direct
+    ///   save is refused [`Self::KdfApprovalRequired`] and a reconcile
+    ///   returns unchanged; the heal is re-adopting the peer copy. (The
+    ///   adoption path's later sync-head record raises the same outcome, but
+    ///   by then the cost is settled, so the next save simply succeeds.)
     ///
     /// Either way, callers must **not** treat this as a "nothing written"
     /// failure: unlike a pre-write refusal (facets, attachment size,
