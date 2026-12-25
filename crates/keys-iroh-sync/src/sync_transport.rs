@@ -30,7 +30,7 @@ use iroh_docs::{AuthorId as IrohAuthorId, DocTicket, NamespaceId, engine::LiveEv
 use keys_sync::{
     AuthorId, ContentHash, DocEvent, DocId, Entry, EntryPick, EntryQuery, EntryRef, EventSink,
     NodeId, NodeSecret, Picked, RoundEnd, Transport, TransportBinder, TransportError,
-    TransportEvent, Writers,
+    TransportEvent, WriteAccess, Writers,
 };
 use n0_future::task::AbortOnDropHandle;
 use zeroize::{Zeroize, Zeroizing};
@@ -376,8 +376,8 @@ impl Transport for IrohTransport {
             .collect())
     }
 
-    fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId> {
-        crate::write_ticket_document(ticket).map(DocId)
+    fn write_access(&self, ticket: &[u8]) -> Option<WriteAccess> {
+        crate::ticket_write_access(ticket)
     }
 
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {

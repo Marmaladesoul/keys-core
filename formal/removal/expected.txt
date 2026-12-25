@@ -20,12 +20,13 @@
 # enrolment on the account's signature alone, without the device's;
 # `nsproof` proves a vault's move with a signature under the old document's
 # namespace secret, as it once was; `proofnocommit` leaves the commitment
-# out of the move proof.
+# out of the move proof; `keyonly` makes it under the keyfile key alone,
+# without the old document's secret.
 #
 # Each model runs one world, which its last line names: no break, the
 # classical break after everything (harvest, lost-harvest), or the
 # classical break from the start (broken, lost-broken, rekey-broken,
-# lost-rekey-broken, catchup-broken). run.sh refuses a model that names none,
+# lost-rekey-broken, shared-broken, catchup-broken). run.sh refuses a model that names none,
 # or two.
 #
 # The lost-* models are Lost or Stolen's world: the attacker holds the old
@@ -126,6 +127,16 @@ lost-rekey-broken   fleet nsproof - false false false
 rekey-authenticity  fleet proofnocommit - true false false
 rekey-broken        fleet proofnocommit - true false false
 
+# The attacker also holds the vault's keyfile (SharedKeyfileWorld), as a
+# current device that never had the vault may hold a file the user picked.
+# The proof needs the old document's secret too, so it still moves nobody;
+# made under the keyfile key alone, it moves them where it likes. Under the
+# break the document's secret is no secret, so a vault still on a keyfile
+# held outside it is moved (all three, owed); its first re-key ends that.
+shared-authenticity   fleet current - true true true
+shared-authenticity   fleet keyonly - false false false
+shared-broken         fleet current - false false false
+
 # Catching up (CatchUpWorld): the vault moves twice, the second move proven
 # from both documents it left by a device that was only ever sealed the
 # first's move key, and members that missed the first move take the second
@@ -133,15 +144,15 @@ rekey-broken        fleet proofnocommit - true false false
 # device left out before the third document is its in the first two and the
 # witness; in catchup-secrecy and catchup-captured, one that was a member
 # only at the third, and so was sealed the move keys of the first two.
-catchup-authenticity  fleet current - true true true
-catchup-broken        fleet current - true true true
+catchup-authenticity  fleet current - true true
+catchup-broken        fleet current - true true
 catchup-secrecy       fleet current - true true
 
-# The first three: each member does take a move up. The fourth: a left-out
-# device moves a member still on the document it held. The fifth, why a
+# The first two: each member does take a move up. The third: a left-out
+# device moves a member still on the document it held. The fourth, why a
 # member checks only the proof under the keyfile key it holds: one that also
 # followed a proof from a document it had left would be moved by any device
 # left out since. catchup-captured is the move keys' own cost: a device left
 # out later moves a member still on a document from before its time.
-catchup-witness       fleet current - false false false false false
+catchup-witness       fleet current - false false false false
 catchup-captured      fleet current - false

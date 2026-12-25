@@ -6,11 +6,13 @@
 //! members the user chooses, and every device stays in the account.
 //!
 //! **Re-keying one vault** makes the vault's new document, mints its new
-//! keyfile's key, seals each member both, and last writes the epoch, which is
-//! what moves the vault ([`keys_account::fleet::plan_vault_rekey`]). The key
-//! is minted here, a new one for each ask, and never handed to the client: a
-//! device left out by an ask made again may have been sealed the key of the
-//! one that failed. Nothing about a re-key is stored here: cut short before
+//! keyfile's key and the key its password is sealed under, seals each member
+//! all three, writes the password, and last the epoch, which is what moves
+//! the vault ([`keys_account::fleet::plan_vault_rekey`]). The keys
+//! are minted here, new ones for each ask, and never handed to the client: a
+//! device left out by an ask made again may have been sealed the keys of the
+//! one that failed. The password is the one the key provider gives, checked
+//! against the account's, so a vault the user has shut isn't re-keyed. Nothing about a re-key is stored here: cut short before
 //! the epoch is in, nothing has moved and it is asked again; once it is in,
 //! the device that re-keyed takes it up as every member does. A chosen member
 //! that doesn't sync the vault yet takes it up as a vault switched on for it
@@ -32,16 +34,22 @@
 //! The device takes it up in three steps, the device that re-keyed
 //! included:
 //!
-//! 1. [`crate::SyncService::rekeyed_keyfile`] opens the new keyfile's key
-//!    sealed to it at the new epoch. That key is itself a keyfile the vault
-//!    can open with: the client changes its own copy of the vault to it
-//!    (the password stays as it is) and gives it to its key provider.
+//! 1. [`crate::SyncService::rekeyed_factors`] opens the new keyfile's key
+//!    sealed to it at the new epoch, and the vault's password there. The key
+//!    is itself a keyfile the vault can open with: the client keeps aside the
+//!    keyfile and password its copy opens with, changes the copy to the new
+//!    ones and gives those to its key provider. The provider must have the
+//!    old password when asked, so a vault the user has shut isn't opened by
+//!    a re-key.
 //! 2. [`crate::SyncService::take_up_rekey`] checks the key provider now
-//!    gives that same key, so nothing reaches the new document under the
-//!    old one, then joins the new document with the ticket sealed to this
+//!    gives those same factors, so nothing reaches the new document under the
+//!    old ones, then joins the new document with the ticket sealed to this
 //!    device (which never leaves the core) and switches the vault to it,
 //!    letting go of the old one. The client records the document it
-//!    returns, as for [`crate::SyncService::join`].
+//!    returns, as for [`crate::SyncService::join`], and only then drops the
+//!    old factors: the move is proven under the old keyfile
+//!    ([`RekeyedVault::previous_keyfile`]) until the document is joined, and
+//!    another re-key may land before it is.
 //! 3. [`crate::SyncService::take_part`], as at each unlock, says this
 //!    device holds the vault at the new epoch.
 //!
@@ -51,17 +59,18 @@
 //! Whoever holds the account identity key can sign an epoch, so the epoch
 //! alone doesn't say a holder of the vault moved it. The device that
 //! re-keys proves the move (the vault, the document moved from, the new
-//! document, the new epoch's number and its keyfile commitment) with an
-//! HMAC under a key derived from the keyfile key of the document moved
-//! from, and the epoch carries that proof
+//! document, the new epoch's number and what its factors must match) with an
+//! HMAC under a key derived from the keyfile key and the secret of the
+//! document moved from, and the epoch carries that proof
 //! ([`keys_account::fleet::RekeyProof`]), beside one from each of the last
 //! few documents the vault left before
 //! ([`keys_account::fleet::MAX_MOVE_PROOFS`]), so a member that was away for
 //! a few re-keys takes up the latest. A member takes a re-key only if it is
-//! proven to have left the document it syncs the vault on, under the keyfile
-//! key it holds the vault with. The account's claim of a move, with no
-//! proof checked, is enough to stop publishing or sharing the old document,
-//! which fails safe.
+//! proven to have left the document it syncs the vault on, under that
+//! document's secret and the keyfile key it held the vault with there: the
+//! keyfile alone may be one the user keeps elsewhere too. The account's claim
+//! of a move, with no proof checked, is enough to stop publishing or sharing
+//! the old document, which fails safe.
 //!
 //! **On the user's word.** Honest devices can lack the proof as well:
 //! one that took up the other of two re-keys made at once, or missed more
@@ -73,7 +82,9 @@
 //! asked about, and their [`Vouch`] counts for that move and that device
 //! alone: if either has changed since, it is refused and asked again. It
 //! shows the device is to hand, not that it can be trusted: one somebody
-//! else controls still shows its code.
+//! else controls still shows its code. So where the move brings a password
+//! other than the one this device's copy opens with, the user must type that
+//! too ([`RekeyRefused::PasswordNeeded`]).
 //!
 //! Every other check stands. This device must be a current one, and take
 //! what that device sealed to it at the vault's current epoch, so neither a
@@ -86,11 +97,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use keys_account::DeviceCode;
-use keys_account::fleet::{DeviceId as FleetDeviceId, FleetVault, VaultRekeyRefused};
-use keys_pairing::vault_seal::KEYFILE_COMMITMENT_BYTES;
+use keys_account::fleet::{DeviceId as FleetDeviceId, EpochChecks, FleetVault, VaultRekeyRefused};
 use keys_pairing::{AccountKeys, DeviceVaultKey};
+use zeroize::Zeroizing;
 
 use crate::ids::{DocId, VaultId};
+use crate::index::KeyfileKey;
 use crate::service::VerbError;
 
 /// What re-keying one vault takes: the vault, as this device's list syncs
@@ -130,6 +142,13 @@ pub struct RekeyedVault {
     pub vault: VaultId,
     pub vault_key: Arc<DeviceVaultKey>,
     pub word: MoveWord,
+    /// The key of the keyfile this device's copy opened with on the document
+    /// it still syncs on, which the client kept aside when it changed the
+    /// copy to a re-key's; `None` while the copy still opens with it.
+    pub previous_keyfile: Option<KeyfileKey>,
+    /// The password the user typed, once asked for it
+    /// ([`RekeyRefused::PasswordNeeded`]).
+    pub typed_password: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// On whose word a device takes a vault's move.
@@ -144,13 +163,12 @@ pub enum MoveWord {
 }
 
 /// The move of a vault to its current epoch, as the user is asked about it:
-/// the epoch's number, its document and the keyfile the account committed to
-/// for it.
+/// the epoch's number, its document and what its factors must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OfferedMove {
     pub epoch: u64,
     pub doc: DocId,
-    pub keyfile_commitment: [u8; KEYFILE_COMMITMENT_BYTES],
+    pub checks: EpochChecks,
 }
 
 impl OfferedMove {
@@ -158,7 +176,7 @@ impl OfferedMove {
         Self {
             epoch: vault.epoch,
             doc: DocId(vault.doc_id),
-            keyfile_commitment: vault.keyfile_commitment,
+            checks: vault.checks,
         }
     }
 }
@@ -223,10 +241,21 @@ pub enum RekeyRefused {
     /// The code the user typed isn't the device's.
     #[error("the code typed isn't that device's")]
     CodeDiffers,
+    /// The move the user vouched for brings a password other than the one
+    /// this device's copy opens with: ask them for it, "the password you chose
+    /// on that device", never showing or hinting at it.
+    #[error("the vault's new password must be typed")]
+    PasswordNeeded,
+    /// The password the user typed isn't the one the move brings.
+    #[error("the password typed isn't the vault's new one")]
+    PasswordWrong,
     /// The key provider doesn't give the new keyfile's key for the vault
-    /// yet: change the vault to the keyfile
-    /// [`crate::SyncService::rekeyed_keyfile`] gives, and give that to the
+    /// yet: change the vault to the factors
+    /// [`crate::SyncService::rekeyed_factors`] gives, and give those to the
     /// key provider, first.
     #[error("the vault doesn't open with the new keyfile here yet")]
     KeyfileNotRekeyed,
+    /// As [`Self::KeyfileNotRekeyed`], of the vault's password.
+    #[error("the vault doesn't open with its new password here yet")]
+    PasswordNotRekeyed,
 }

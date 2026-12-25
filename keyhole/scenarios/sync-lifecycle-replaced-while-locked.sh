@@ -51,7 +51,7 @@ await_count() {
 }
 
 serve a "$A" "$VA" --new-account Device-A --add-device "$ROOM" --create "$WORK/ticket" \
-    --index-vault
+    --index-vault --switch-on "$B"
 serve b "$B" "$VB" --join-account "$ROOM" --name Device-B --join "$WORK/ticket"
 await a "^serve: vault indexed$"
 await b "^serve: took part$"

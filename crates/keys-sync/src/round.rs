@@ -55,7 +55,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use keys_account::fleet::EpochBinding;
+use keys_account::fleet::{EpochBinding, EpochChecks};
 use keys_account::vault_head::{VAULT_COPY_KEY, VAULT_HEAD_BYTES, VAULT_HEAD_KEY};
 use keys_account::{
     AccountIdentity, HeadIgnored, HeadRefused, MAX_OTHER_ACCOUNTS, Roster, VaultHead, VaultReaders,
@@ -63,7 +63,6 @@ use keys_account::{
 };
 use keys_pairing::DeviceSyncKeys;
 use keys_pairing::hybrid::{KeyId, KeyRole};
-use keys_pairing::vault_seal::KEYFILE_COMMITMENT_BYTES;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -548,12 +547,12 @@ pub(crate) struct RoundInput<T: Transport> {
     pub(crate) decisions: Vec<KdfDecision>,
 }
 
-/// A vault's epoch in the account's index, with the account's commitment to
-/// its keyfile's key.
+/// A vault's epoch in the account's index, with what the account says its
+/// keys must match.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CommittedEpoch {
     pub(crate) binding: EpochBinding,
-    pub(crate) commitment: [u8; KEYFILE_COMMITMENT_BYTES],
+    pub(crate) checks: EpochChecks,
 }
 
 /// Whether a round's merges count now: always, but for a vault awaiting a
@@ -576,7 +575,7 @@ async fn merges_count<T: Transport>(input: &RoundInput<T>) -> bool {
     };
     matches!(
         keys.of(&input.vault).await,
-        Ok(Some(key)) if epoch.binding.commits_to(&key, &epoch.commitment)
+        Ok(Some(key)) if epoch.binding.commits_to(&key, &epoch.checks)
     )
 }
 

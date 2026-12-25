@@ -28,8 +28,9 @@ use keys_account::DeviceEnrolment;
 use keys_account::fleet::record::VAULT_ID_BYTES;
 use keys_account::fleet::{
     self, DeviceInfo, DeviceName, FleetEntry, FleetRead, FleetRecord, FleetRefused, FleetVault,
-    Holding, MemberState, RecordError, ReplacementAuthority, SealError, Setting, SwitchIntent,
-    Tombstone, VaultEpoch, VaultLook,
+    HeldSecrets, Holding, MemberState, PasswordSlot, PasswordVersion, RecordError,
+    ReplacementAuthority, SealError, Setting, SwitchIntent, Tombstone, VaultEpoch, VaultLook,
+    VaultPassword, VaultSecrets,
 };
 use keys_account::statement::{FleetKind, StatementError};
 use keys_pairing as kp;
@@ -152,37 +153,88 @@ impl PairingAccountKeys {
         Ok(FleetRecord::Tombstone(Tombstone::sign(&self.inner, &id32(&device_id)?)).encode()?)
     }
 
-    /// The account's statement that epoch `epoch` of the vault `vault_id`
-    /// syncs through document `doc_id` under `keyfile` (its file contents,
-    /// in any format a vault's keyfile may take), whose key it commits to,
-    /// with no proof of a move to it: a
-    /// vault's first epoch (a member takes no re-key to an epoch without
-    /// one; a removal signs those). Seal it as
-    /// [`FleetRecordInput::VaultEpoch`].
+    /// Epoch `epoch` of the vault `vault_id`, on the document `ticket` gives
+    /// write access to, under `keyfile` (its file contents, in any format a
+    /// vault's keyfile may take) and the master password `password` (UTF-8
+    /// bytes), with no proof of a move to it: a vault's first epoch (a
+    /// member takes no re-key to an epoch without one; a removal signs
+    /// those). `my_enrolment` is this device's enrolment, as
+    /// [`Self::enrol_device`] gave it. The key the password is sealed under
+    /// is made here and is nowhere but in this device's own secrets, so
+    /// write them and the password before the epoch.
     ///
     /// # Errors
-    /// [`AccountFfiError::InvalidVaultIdLength`] or
-    /// [`AccountFfiError::InvalidKeyLength`];
-    /// [`AccountFfiError::KeyfileEmpty`], [`AccountFfiError::KeyfileUnreadable`].
+    /// [`AccountFfiError::InvalidVaultIdLength`];
+    /// [`AccountFfiError::VaultTicketInvalid`] for a ticket that isn't a
+    /// write ticket, or is too long to seal;
+    /// [`AccountFfiError::KeyfileEmpty`], [`AccountFfiError::KeyfileUnreadable`];
+    /// [`AccountFfiError::VaultPasswordTooLong`];
+    /// [`AccountFfiError::DeviceUnknown`] if `my_enrolment` isn't one this
+    /// account signed; [`AccountFfiError::Random`].
     pub fn sign_vault_epoch(
         &self,
         vault_id: Vec<u8>,
-        doc_id: Vec<u8>,
+        ticket: Vec<u8>,
         epoch: u64,
         keyfile: Vec<u8>,
-    ) -> Result<Vec<u8>, AccountFfiError> {
-        let id = self::vault_id(&vault_id)?;
-        let keyfile_key = crate::removal::keyfile_key(&Zeroizing::new(keyfile))?;
-        Ok(FleetRecord::VaultEpoch(VaultEpoch::sign(
+        password: Vec<u8>,
+        my_enrolment: Vec<u8>,
+    ) -> Result<SignedVaultEpoch, AccountFfiError> {
+        let ticket = Zeroizing::new(ticket);
+        let password = Zeroizing::new(password);
+        let factors = crate::vault_secrets::new_factors(&Zeroizing::new(keyfile))?;
+        let access =
+            crate::removal::write_access(&ticket).ok_or(AccountFfiError::VaultTicketInvalid)?;
+        let me = DeviceEnrolment::open(&my_enrolment, &self.inner.identity_public_key())
+            .map_err(|_| AccountFfiError::DeviceUnknown)?;
+        let me_id = me.device_id();
+        let epoch = VaultEpoch::sign(
             &self.inner,
-            &id,
-            &key32(&doc_id)?,
+            &self::vault_id(&vault_id)?,
+            &access,
             epoch,
-            &keyfile_key,
+            &factors,
             &[],
-        ))
-        .encode()?)
+        );
+        let binding = epoch.binding();
+        let sealed_password = VaultPassword::seal(
+            &me_id,
+            &binding,
+            PasswordSlot::A,
+            PasswordVersion::first().map_err(|_| AccountFfiError::Random)?,
+            &factors.password_key,
+            &password,
+        )?;
+        let secrets = VaultSecrets::seal(
+            &me_id,
+            &binding,
+            &epoch.checks(),
+            &me,
+            &HeldSecrets {
+                ticket: &ticket,
+                doc_secret: &access.secret,
+                factors: &factors,
+                move_keys: &[],
+            },
+        )?;
+        Ok(SignedVaultEpoch {
+            my_secrets: FleetRecord::VaultSecrets(secrets).encode()?,
+            password: FleetRecord::VaultPassword(Box::new(sealed_password)).encode()?,
+            vault_epoch: FleetRecord::VaultEpoch(epoch).encode()?,
+        })
     }
+}
+
+/// An epoch of a vault and what the device that made it writes with it
+/// ([`PairingAccountKeys::sign_vault_epoch`]), in the order to write them.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct SignedVaultEpoch {
+    /// This device's own secrets there: [`FleetRecordInput::VaultSecrets`].
+    pub my_secrets: Vec<u8>,
+    /// The vault's password there: [`FleetRecordInput::VaultPassword`].
+    pub password: Vec<u8>,
+    /// The epoch: [`FleetRecordInput::VaultEpoch`].
+    pub vault_epoch: Vec<u8>,
 }
 
 // ─── writing ────────────────────────────────────────────────────────────────
@@ -207,6 +259,9 @@ pub enum FleetRecordInput {
     /// A vault's secrets for a member, from
     /// [`crate::FleetVaultSecrets::seal_for`].
     VaultSecrets { secrets: Vec<u8> },
+    /// A vault's sealed password, from
+    /// [`PairingAccountKeys::sign_vault_epoch`].
+    VaultPassword { password: Vec<u8> },
     /// What this device says about itself. Times in microseconds since the
     /// Unix epoch; `platform` a lower-case identifier such as `macos`.
     DeviceInfo {
@@ -304,6 +359,9 @@ impl FleetRecordInput {
             }
             Self::VaultSecrets { secrets } => {
                 FleetRecord::decode(FleetKind::VaultSecrets, &secrets, identity)?
+            }
+            Self::VaultPassword { password } => {
+                FleetRecord::decode(FleetKind::VaultPassword, &password, identity)?
             }
             Self::DeviceInfo {
                 platform,

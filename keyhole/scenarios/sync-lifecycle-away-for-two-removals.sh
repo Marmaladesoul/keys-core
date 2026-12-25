@@ -26,7 +26,7 @@ add() { as "$1"; "$KEYHOLE" create-entry "$WORK/$1.kdbx" "$2" $(keyfile) >/dev/n
 mkdir -m 700 "$WORK/room-d"
 cp "$WORK/b.kdbx" "$WORK/d.kdbx"
 cp "$WORK/old.keyfile" "$WORK/d.keyfile"
-srv a --add-device "$WORK/room-d"
+srv a --add-device "$WORK/room-d" --switch-on "$WORK/device-d"
 srv b
 srv c
 srv d --join-account "$WORK/room-d" --name Device-D --join "$WORK/ticket"

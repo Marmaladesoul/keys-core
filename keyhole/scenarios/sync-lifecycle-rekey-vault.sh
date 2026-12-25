@@ -74,6 +74,7 @@ cmp -s "$WORK/a.keyfile" "$WORK/c.keyfile" \
     || { echo "FAIL: C didn't change to the first re-key's keyfile"; exit 1; }
 [ "$(cat "$C/sync.doc")" = "$first_doc" ] || { echo "FAIL: C joined the new document"; exit 1; }
 cp "$WORK/a.keyfile" "$WORK/middle.keyfile"
+cp "$WORK/c.keyfile.previous-$first_doc" "$WORK/leftover.keyfile"
 echo "ok: A took its re-key up; C holds its keyfile, on the first document"
 
 # ── B and C edit while apart; A re-keys the vault again ─────────────────────
@@ -117,6 +118,9 @@ echo "ok: B and C each took up the second re-key and kept their edits"
 
 # ── A re-keys the vault leaving C out ───────────────────────────────────────
 c_doc="$(cat "$C/sync.doc")"
+# As if B had been killed before it deleted the keyfile it kept aside for the
+# first document: it must not take that for the one to prove this move from.
+cp "$WORK/leftover.keyfile" "$WORK/b.keyfile.previous-$first_doc"
 as a; serve a "$A" "$VA" --rekey-vault --leave-out "$C"
 as b; serve b "$B" "$VB"
 as c; serve c "$C" "$VC"
@@ -127,6 +131,9 @@ stop a
 stop b
 stop c
 together a b
+never b "re-key refused"
+[ ! -e "$WORK/b.keyfile.previous-$first_doc" ] \
+    || { echo "FAIL: B still keeps the first document's keyfile"; exit 1; }
 [ "$(cat "$C/sync.doc")" = "$c_doc" ] || { echo "FAIL: C moved off its document"; exit 1; }
 ! cmp -s "$WORK/a.keyfile" "$WORK/c.keyfile" \
     || { echo "FAIL: C has the re-key's keyfile"; exit 1; }

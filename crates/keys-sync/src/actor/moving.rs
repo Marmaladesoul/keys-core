@@ -11,7 +11,7 @@ use keys_account::fleet::{FleetRead, ReadCompleteness, RemovalRefused};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::{Actor, Input, Node, OwnWrites, Reply};
+use super::{Actor, Input, Node, OwnWrites, Reply, doc_ticket};
 use crate::foreign::{Called, Trait};
 use crate::ids::{AuthorId, DocId, VaultId};
 use crate::keyfile::KeyfileKeys;
@@ -335,7 +335,7 @@ impl<B: TransportBinder> Actor<B> {
         let node_generation = self.node_generation;
         tokio::spawn(async move {
             let result = async {
-                let rekey_from = rekey_keys(&keys, sources).await?;
+                let rekey_from = rekeyed_from(&ctx, &keys, sources).await?;
                 if let Some(planned_from) = &mut planned_from {
                     let timeout = ctx.tunables.transport_call_timeout;
                     planned_from
@@ -588,7 +588,7 @@ impl<B: TransportBinder> Actor<B> {
         let Ok(followed) =
             read.view
                 .open_successor(succession::epoch_floor(accepted), &ctx.device, |ticket| {
-                    ctx.transport.write_ticket_document(ticket).map(|doc| doc.0)
+                    ctx.transport.write_access(ticket)
                 })
         else {
             return;
@@ -1019,24 +1019,24 @@ pub(super) struct RekeySource {
     vault: VaultId,
 }
 
-/// Each source's keyfile key, from the key provider: the old epoch's key,
-/// which proves the move. A vault that opens without a keyfile can't be in
-/// the account's index, so it has none to prove with
-/// ([`VerbError::KeyfileRequired`]).
-async fn rekey_keys(
+/// What each source's move is proven from and its password goes on as: the
+/// access to its document, from the node, and what it opens with, from the key
+/// provider. A vault that opens without a keyfile can't be in the account's
+/// index, so it has none to prove with ([`VerbError::KeyfileRequired`]).
+async fn rekeyed_from<T: Transport>(
+    ctx: &Ctx<T>,
     keys: &KeyfileKeys,
     sources: Vec<RekeySource>,
 ) -> Result<Vec<RekeyFrom>, RemoveDeviceError> {
+    let timeout = ctx.tunables.transport_call_timeout;
     let mut from = Vec::with_capacity(sources.len());
     for source in sources {
-        let keyfile_key = keys
-            .of(&source.vault)
+        let factors = keys
+            .factors(&source.vault)
             .await?
             .ok_or(VerbError::KeyfileRequired)?;
-        from.push(RekeyFrom {
-            doc: source.doc,
-            keyfile_key,
-        });
+        let (_, access) = doc_ticket(timeout, &*ctx.transport, source.doc).await?;
+        from.push(RekeyFrom { access, factors });
     }
     Ok(from)
 }

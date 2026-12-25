@@ -120,6 +120,7 @@ pub use host::{
 };
 pub use ids::{AuthorId, ContentHash, DeviceId, DocId, NodeId, VaultId, VaultIdError};
 pub use index::{IndexOutcome, IndexVault, IndexVaultError, IndexedVault, TakePart, TakenPart};
+pub use keyfile::SealedFactors;
 pub use rekey::{
     MoveWord, OfferedMove, RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault,
     Vouch,
@@ -138,5 +139,5 @@ pub use switch::{
 pub use transport::{
     AuthorOrder, AuthorRank, DocEvent, Entry, EntryPick, EntryQuery, EntryRef, EventSink,
     EventSource, MAX_WRITER_ROLL, NodeSecret, Picked, Picking, RoundEnd, Transport,
-    TransportBinder, TransportError, TransportEvent, WriterRoll, Writers,
+    TransportBinder, TransportError, TransportEvent, WriteAccess, WriterRoll, Writers,
 };

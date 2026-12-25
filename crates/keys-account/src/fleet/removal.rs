@@ -33,9 +33,9 @@
 //! What a device says about itself only that device can write, so each
 //! remaining device, the one running the removal included, says it again in
 //! the new document once it follows ([`carry_over`]): what it says about
-//! itself, what it holds, the invites it issued or opened, and, once the app
-//! is unlocked on it, the secrets of each vault it holds that wasn't
-//! re-keyed, sealed to itself, so it stays a member.
+//! itself, what it holds, the secrets it sealed and the passwords it wrote
+//! for each vault that wasn't re-keyed, so the members stay members, and the
+//! invites it issued or opened.
 //!
 //! What this doesn't do: replace the account identity key (Lost or Stolen
 //! does that), or check that the removed device is honest. It still holds
@@ -44,21 +44,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::vault_seal::VaultFactors;
 use keys_pairing::{AccountKeys, FleetKey};
 
 use super::carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 use super::intent::SwitchIntent;
+use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
 use super::people::PersonName;
 use super::read::{FleetVault, FleetView, PersonState, UnindexedVault};
 use super::record::{
     DeviceId, DeviceName, FleetRecord, LeftDocument, MovedFrom, RecordError, Setting, Tombstone,
     VaultEpoch, VaultId, move_keys,
 };
-use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
+use super::secrets::{EpochBinding, HeldSecrets, SealSecretsError, VaultSecrets};
 use super::successor::{FleetSuccessor, SuccessorSecrets};
 use crate::DeviceEnrolment;
 use crate::statement::DOC_ID_BYTES;
+use crate::ticket::WriteAccess;
 
 /// The device running the removal: its enrolment, and the account's keys
 /// (removal is a user-present act, so the app is unlocked).
@@ -76,8 +78,9 @@ pub struct NewFleet<'a> {
 }
 
 /// A vault re-keyed by the device running the removal: its new document's
-/// id and write ticket, its new keyfile's key, the remaining devices the
-/// user chose as its members (never read from the fleet: KNOWN-SECURITY-
+/// id and write ticket, its new factors (its new keyfile's key, and a new
+/// password key), its master password from here on (the one it had, or a new
+/// one the user chose), the remaining devices the user chose as its members (never read from the fleet: KNOWN-SECURITY-
 /// LIMITATIONS.md §5, "Whom to seal to"), and where the device running the
 /// removal holds the vault now (`from`), whose keyfile key proves the move
 /// ([`RekeyProof`](super::RekeyProof)): the document it syncs the vault on, having taken up
@@ -87,7 +90,8 @@ pub struct RekeyedVault<'a> {
     pub vault_id: VaultId,
     pub doc_id: [u8; DOC_ID_BYTES],
     pub ticket: &'a [u8],
-    pub keyfile_key: &'a [u8; KEYFILE_KEY_BYTES],
+    pub factors: &'a VaultFactors,
+    pub password: &'a [u8],
     pub members: Vec<DeviceId>,
     pub from: MovedFrom<'a>,
 }
@@ -295,6 +299,10 @@ pub enum RemovalRefused {
     /// which only its holders have.
     #[error("a re-keyed vault's move isn't from an epoch the remover holds")]
     MoveUnproven(VaultId),
+    /// A re-keyed vault's master password is longer than
+    /// [`super::MAX_VAULT_PASSWORD_BYTES`].
+    #[error("a re-keyed vault's password is too long to send to the account's devices")]
+    PasswordTooLong(VaultId),
     /// The system random source failed while signing: nothing was made.
     #[error("the system random source failed")]
     Random,
@@ -317,14 +325,15 @@ impl From<super::SealError> for RemovalRefused {
 /// which has accepted fleet epochs up to `accepted_epoch`, as read from the
 /// old document (`old`, a fresh read by the device running the removal),
 /// with the new fleet document `new_fleet` and the vaults re-keyed for it,
-/// `rekeyed`. `write_document` reads a ticket: the document it gives write
-/// access to, if any.
+/// `rekeyed`. `write_access` reads a ticket: what it gives, if it is a write
+/// ticket.
 ///
-/// The plan is the same for the same inputs but for fresh envelopes, and
+/// The plan is the same for the same inputs but for fresh envelopes (and the
+/// random id of each re-keyed vault's first password version), and
 /// the old document's records are in the order a partial write can be run
 /// again from: the successor's secrets, then the successor, then the
 /// tombstone. So a caller keeps the new fleet document's key and ticket,
-/// and each re-keyed vault's ticket and keyfile, before writing anything;
+/// and each re-keyed vault's ticket and factors, before writing anything;
 /// and if it stops before the tombstone is written, plans again with them
 /// and writes it all again. Once the tombstone is in, the removal is done.
 ///
@@ -357,9 +366,9 @@ pub fn plan_removal(
     new_fleet: &NewFleet<'_>,
     rekeyed: &[RekeyedVault<'_>],
     written_off: &[VaultId],
-    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<RemovalPlan, RemovalRefused> {
-    check_in_step(old, accepted_epoch, removed, by, new_fleet, &write_document)?;
+    check_in_step(old, accepted_epoch, removed, by, new_fleet, &write_access)?;
     let removed_set = BTreeSet::from([*removed]);
     // The removed device's own entries are all a removal's read may miss,
     // and what they say of its holdings it could already overwrite.
@@ -442,7 +451,7 @@ pub fn plan_removal(
             &remaining,
             vault,
             Counted::Every,
-            &write_document,
+            &write_access,
         )?);
     }
     for vault in old.vaults.iter().filter(|v| !replaced(&v.vault_id)) {
@@ -653,7 +662,7 @@ fn check_in_step(
     removed: &DeviceId,
     by: &Remover<'_>,
     new_fleet: &NewFleet<'_>,
-    write_document: &impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: &impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<(), RemovalRefused> {
     let remover_id = by.enrolment.device_id();
     if *removed == remover_id {
@@ -679,7 +688,7 @@ fn check_in_step(
         return Err(RemovalRefused::MovedOn);
     }
     check_at_accepted_epoch(old, accepted_epoch)?;
-    check_new_document(old, new_fleet, write_document)
+    check_new_document(old, new_fleet, write_access)
 }
 
 /// The read is at the fleet epoch the device accepted. The account's first
@@ -698,12 +707,12 @@ fn check_at_accepted_epoch(old: &FleetView, accepted_epoch: u64) -> Result<(), R
 pub(super) fn check_new_document(
     old: &FleetView,
     new_fleet: &NewFleet<'_>,
-    write_document: &impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: &impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<(), RemovalRefused> {
     if new_fleet.doc_id == old.doc_id {
         return Err(RemovalRefused::SameDocument);
     }
-    if write_document(new_fleet.ticket) != Some(new_fleet.doc_id) {
+    if write_access(new_fleet.ticket).is_none_or(|access| access.doc_id != new_fleet.doc_id) {
         return Err(RemovalRefused::FleetTicketNotForDocument);
     }
     Ok(())
@@ -724,7 +733,7 @@ fn check_held_by_remover(
 ) -> Result<(), RemovalRefused> {
     match rekeyed.iter().find(|vault| {
         !old.vaults.iter().any(|v| {
-            v.vault_id == vault.vault_id && (vault.from.doc_id != v.doc_id || v.may_hold(by))
+            v.vault_id == vault.vault_id && (vault.from.access.doc_id != v.doc_id || v.may_hold(by))
         })
     }) {
         Some(vault) => Err(RemovalRefused::NotHeldByRemover(vault.vault_id)),
@@ -760,7 +769,7 @@ fn check_proven_from(
     counted: Counted<'_>,
     remains: impl Fn(&DeviceId) -> bool,
 ) -> Result<(), RemovalRefused> {
-    if from.doc_id == vault.doc_id {
+    if from.access.doc_id == vault.doc_id {
         // From the current epoch: under the key the account committed to
         // there, or the proof would prove nothing to its other holders.
         return if vault.commits_to(from.keyfile_key) {
@@ -774,7 +783,7 @@ fn check_proven_from(
         // reader orders two epochs of one number.
         let held_below = vault.holdings.iter().any(|(holder, holding)| {
             holder == by
-                && holding.doc_id == from.doc_id
+                && holding.doc_id == from.access.doc_id
                 && (holding.epoch, holding.doc_id) < (vault.epoch, vault.doc_id)
                 && holding.has_secrets
                 && !holding.released
@@ -852,7 +861,7 @@ pub(super) fn rekey(
     remaining: &[&DeviceEnrolment],
     vault: &RekeyedVault<'_>,
     counted: Counted<'_>,
-    write_document: &impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: &impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<Vec<FleetRecord>, RemovalRefused> {
     let current = old
         .vaults
@@ -866,15 +875,15 @@ pub(super) fn rekey(
     // a re-key from reusing the current or moved-from document or key; an
     // older epoch's could only be reused by a holder of it, and the proof
     // binds the document moved from and the new epoch's number anyway.
-    if vault.doc_id == current.doc_id || vault.doc_id == vault.from.doc_id {
+    if vault.doc_id == current.doc_id || vault.doc_id == vault.from.access.doc_id {
         return Err(RemovalRefused::SameDocument);
     }
-    if vault.keyfile_key == vault.from.keyfile_key {
+    if *vault.factors.keyfile_key == *vault.from.keyfile_key {
         return Err(RemovalRefused::SameKeyfile(vault.vault_id));
     }
-    if write_document(vault.ticket) != Some(vault.doc_id) {
-        return Err(RemovalRefused::VaultTicketNotForDocument(vault.vault_id));
-    }
+    let access = write_access(vault.ticket)
+        .filter(|access| access.doc_id == vault.doc_id)
+        .ok_or(RemovalRefused::VaultTicketNotForDocument(vault.vault_id))?;
     if !vault.members.contains(&by.enrolment.device_id()) {
         return Err(RemovalRefused::NotHeldByRemover(vault.vault_id));
     }
@@ -902,55 +911,64 @@ pub(super) fn rekey(
     // Proven from the document it moves from alone: the move keys of any
     // before it are sealed to this device's vault key, which a removal isn't
     // given.
-    let (epoch, secrets) = moved_epoch(
+    // Its present password isn't in the new document, so either slot is free.
+    moved_epoch(
         account,
         &by.enrolment.device_id(),
         vault,
+        &access,
         next,
         &[LeftDocument::from(&vault.from)],
         &members,
-    )?;
-    Ok(std::iter::once(epoch).chain(secrets).collect())
+        PasswordSlot::A,
+    )
+    .map_err(|error| match error {
+        SealSecretsError::PasswordTooLong => RemovalRefused::PasswordTooLong(vault.vault_id),
+        error => error.into(),
+    })
 }
 
-/// `vault`'s epoch `next`, signed by `account` and proven from each of
-/// `left`, and its secrets sealed by `sealer` to each of `members`, with the
-/// move keys of `left`.
+/// The records of `vault`'s epoch `next` on the document `access` writes to,
+/// in the order to write them: its secrets sealed by `sealer` to each of
+/// `members`, with the move keys of `left`; its password, in `sealer`'s slot
+/// `slot`; and last the epoch, signed by `account` and proven from each of
+/// `left`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn moved_epoch(
     account: &AccountKeys,
     sealer: &DeviceId,
     vault: &RekeyedVault<'_>,
+    access: &WriteAccess,
     next: u64,
     left: &[LeftDocument],
     members: &[&DeviceEnrolment],
-) -> Result<(FleetRecord, Vec<FleetRecord>), SealSecretsError> {
-    let epoch = VaultEpoch::sign(
-        account,
-        &vault.vault_id,
-        &vault.doc_id,
-        next,
-        vault.keyfile_key,
-        left,
-    );
-    let binding = EpochBinding::from(&epoch);
-    let commitment = epoch.keyfile_commitment();
-    let move_keys = move_keys(left);
-    let secrets = members
+    slot: PasswordSlot,
+) -> Result<Vec<FleetRecord>, SealSecretsError> {
+    let epoch = VaultEpoch::sign(account, &vault.vault_id, access, next, vault.factors, left);
+    let binding = epoch.binding();
+    let held = HeldSecrets {
+        ticket: vault.ticket,
+        doc_secret: &access.secret,
+        factors: vault.factors,
+        move_keys: &move_keys(left),
+    };
+    let mut records = members
         .iter()
         .map(|member| {
-            VaultSecrets::seal(
-                sealer,
-                &binding,
-                &commitment,
-                member,
-                vault.ticket,
-                vault.keyfile_key,
-                &move_keys,
-            )
-            .map(FleetRecord::VaultSecrets)
+            VaultSecrets::seal(sealer, &binding, &epoch.checks(), member, &held)
+                .map(FleetRecord::VaultSecrets)
         })
-        .collect::<Result<_, _>>()?;
-    Ok((FleetRecord::VaultEpoch(epoch), secrets))
+        .collect::<Result<Vec<_>, _>>()?;
+    records.push(FleetRecord::VaultPassword(Box::new(VaultPassword::seal(
+        sealer,
+        &binding,
+        slot,
+        PasswordVersion::first()?,
+        &vault.factors.password_key,
+        vault.password,
+    )?)));
+    records.push(FleetRecord::VaultEpoch(epoch));
+    Ok(records)
 }
 
 /// A vault not re-keyed: the account's statement, for the new document, of
@@ -1009,54 +1027,20 @@ pub(super) fn ahead_of_index(old: &FleetView, carried: &CarriedMembers) -> bool 
         .is_some_and(|vault| carried.epoch() > vault.epoch)
 }
 
-/// A vault this device holds, as it keeps it: the epoch's document ticket
-/// and the keyfile's key.
-pub struct HeldVault<'a> {
-    pub vault_id: VaultId,
-    pub ticket: &'a [u8],
-    pub keyfile_key: &'a [u8; KEYFILE_KEY_BYTES],
-}
-
-/// What a device carries over into the account's new fleet document.
-#[derive(Debug, Clone, Default)]
-pub struct CarriedOver {
-    /// Its own word, to write under its own author.
-    pub records: Vec<FleetRecord>,
-    /// Vaults it holds whose secrets it couldn't seal to itself: the app
-    /// isn't unlocked on it, or what it holds isn't the vault's current
-    /// epoch in the new document (a vault re-keyed by the removal, whose new
-    /// secrets it opens instead).
-    pub not_resealed: Vec<VaultId>,
-}
-
 /// What this device (`me`) says again in the account's new fleet document,
-/// in the order to write it (what it says about itself last): of what it
-/// said in the old one, each statement newer than its own in the same slot
-/// of the new one, so carrying over again (a device following once more, or
-/// after writing to the old document) carries what it said since, and
-/// never buries what it has said in the new one;
-/// as read from the old one (`old`, its last read there) and the new one
-/// (`new`): what it says about itself, what it holds, the secrets it sealed
-/// each current member of a vault the new one keeps at the same epoch and
-/// document, the invites it issued or opened, and the secrets of each vault
-/// it holds (`held`, given once the app is unlocked, as the keyfile keys are
-/// behind it) at the vault's current epoch in the new document, sealed to
-/// itself, where the account committed to the keyfile key it holds there,
-/// with the move keys of the documents the vault left that its own earlier
-/// seal holds (`held` doesn't give them: where another device alone sealed
-/// it them, they come over with that device's word).
-/// `write_document` reads a ticket: the document it gives write access to,
-/// if any.
-///
-/// # Errors
-/// [`SealSecretsError`] if sealing fails.
-pub fn carry_over(
-    old: &FleetView,
-    new: &FleetView,
-    me: &DeviceEnrolment,
-    held: &[HeldVault<'_>],
-    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
-) -> Result<CarriedOver, SealSecretsError> {
+/// in the order to write it under its own author (what it says about itself
+/// last): of what it said in the old one, each statement newer than its own
+/// in the same slot of the new one, so carrying over again (a device
+/// following once more, or after writing to the old document) carries what it
+/// said since, and never buries what it has said in the new one; as read from
+/// the old one (`old`, its last read there) and the new one (`new`): what it
+/// says about itself, what it holds, the secrets it sealed each current
+/// member and the password it wrote of a vault the new one keeps at the same
+/// epoch and document, and the invites it issued or opened. None of it needs
+/// the app unlocked: a device that holds a vault but hasn't sealed itself its
+/// secrets there takes its part once it is ([`super::plan_take_part`]).
+#[must_use]
+pub fn carry_over(old: &FleetView, new: &FleetView, me: &DeviceEnrolment) -> Vec<FleetRecord> {
     let me_id = me.device_id();
     // A statement of the old document's, unless the new one has a newer
     // or the same in its slot.
@@ -1081,10 +1065,10 @@ pub fn carry_over(
         if let Some((_, holding)) = vault.holdings.iter().find(|(id, _)| *id == me_id) {
             records.push(FleetRecord::Holding(holding.clone()));
         }
-        // The secrets it sealed each current member, where the vault is at
-        // the same epoch and document there: they bind no fleet document,
-        // so they open there as they are, and a member that hasn't opened
-        // them yet still finds them.
+        // The secrets it sealed each current member, and the password it
+        // wrote, where the vault is at the same epoch and document there:
+        // they bind no fleet document, so they open there as they are, and a
+        // member that hasn't opened them yet still finds them.
         if here.binding() == vault.binding() {
             let sealed = vault
                 .members
@@ -1093,6 +1077,10 @@ pub fn carry_over(
                 .flat_map(|member| &member.sealed)
                 .filter(|(sealer, _)| *sealer == me_id);
             records.extend(sealed.map(|(_, secrets)| FleetRecord::VaultSecrets(secrets.clone())));
+            let written = vault.passwords.iter().filter(|(by, _)| *by == me_id);
+            records.extend(
+                written.map(|(_, password)| FleetRecord::VaultPassword(Box::new(password.clone()))),
+            );
         }
     }
     for person in &old.people.people {
@@ -1107,47 +1095,6 @@ pub fn carry_over(
         }
     }
     records.retain(&newer);
-
-    let mut not_resealed = Vec::new();
-    for vault in held {
-        let current = new
-            .vaults
-            .iter()
-            .find(|v| v.vault_id == vault.vault_id)
-            .filter(|v| write_document(vault.ticket) == Some(v.doc_id));
-        // Only the key the account committed to is sealed: a holder whose
-        // key differs never passes it on.
-        match current.filter(|current| current.commits_to(vault.keyfile_key)) {
-            Some(current) => {
-                let sealed = VaultSecrets::seal(
-                    &me_id,
-                    &current.binding(),
-                    &current.keyfile_commitment,
-                    me,
-                    vault.ticket,
-                    vault.keyfile_key,
-                    &[],
-                )?;
-                // It takes the place of the one this device sealed itself
-                // before, in either document, so it keeps the move keys of
-                // whichever holds them.
-                let there = old
-                    .vaults
-                    .iter()
-                    .find(|v| v.vault_id == vault.vault_id && v.binding() == current.binding());
-                let earlier = there
-                    .into_iter()
-                    .chain([current])
-                    .filter_map(|v| v.sealed_by_itself(&me_id))
-                    .find(|secrets| secrets.holds_move_keys());
-                records.push(FleetRecord::VaultSecrets(match earlier {
-                    Some(earlier) => sealed.with_move_keys_of(earlier),
-                    None => sealed,
-                }));
-            }
-            None => not_resealed.push(vault.vault_id),
-        }
-    }
     // What it says about itself goes last: once that is in the new
     // document, the rest of its word, written before it, is too.
     if let Some(info) = old
@@ -1160,10 +1107,7 @@ pub fn carry_over(
     {
         records.push(info);
     }
-    Ok(CarriedOver {
-        records,
-        not_resealed,
-    })
+    records
 }
 
 /// The invites among `invites` that `me` wrote.

@@ -51,6 +51,10 @@ event SealedTo(spkey, bitstring, bitstring, spkey, bitstring, bitstring).
 (* member, sealer, vault, epoch, then what was taken. *)
 event AcceptedTicket(spkey, spkey, bitstring, bitstring, bitstring).
 event AcceptedKeyfile(spkey, spkey, bitstring, bitstring, bitstring).
+(* vault, epoch, the password key, the password sealed under it. *)
+event EpochPassword(bitstring, bitstring, bitstring, bitstring).
+(* member, vault, epoch, password key. *)
+event AcceptedPasswordKey(spkey, bitstring, bitstring, bitstring).
 
 let HonestDevice =
   new sk: sigkey; new rk: kemsk; new vk: kemsk;
@@ -83,18 +87,23 @@ let CopierDevice =
 
 (* A re-key or a vault's creation: a user-present act, so the account key
    signs the epoch, with its commitment to the epoch's keyfile key. Every
-   epoch has a document and a keyfile key of its own. *)
+   epoch has a document, a keyfile key and a password key of its own, and
+   its password is in the fleet document, sealed under the last. *)
 let Epoch =
   in(net, v: bitstring);
   new cap: bitstring; new e: bitstring; new keyfile: bitstring;
+  new passwordKey: bitstring; new password: bitstring;
   event EpochSecrets(v, e, cap, keyfile);
-  let statement = epochOf(v, docOf(cap), e, commitment(keyfile, v, e, docOf(cap))) in
+  event EpochPassword(v, e, passwordKey, password);
+  let statement = epochOf(v, docOf(cap), e, commitment(keyfile, v, e, docOf(cap)),
+                          holderProof(keyfile, cap, v, e, passwordKey)) in
   out(net, (statement, sign(ska, statement)));
-  insert epochs(v, cap, e, keyfile).
+  out(net, pwSeal(passwordKey, passwordPlace(v, e, docOf(cap)), password));
+  insert epochs(v, cap, e, factors(keyfile, passwordKey)).
 
 let Seal =
   get honest(sid, ssk, srk, svk) in
-  get epochs(v, cap, e, keyfile) in
+  get epochs(v, cap, e, factors(keyfile, passwordKey)) in
   in(net, (cert: bitstring, certSig: bitstring));
   if verify(spk(ska), cert, certSig) then
   let enrolment(member, relay, vault) = cert in
@@ -102,13 +111,15 @@ let Seal =
   let aad = aadFor(v, doc, e, keyid(sid), keyid(member)) in
   let ticket = writeTicket(cap, peersOf(sid)) in
   let (encT: bitstring, ctT: bitstring) = hpkeSeal(relay, infoTicket, aad, ticket) in
-  let (encK: bitstring, ctK: bitstring) = hpkeSeal(vault, infoKeyfile, aad, keyfile) in
+  let (encK: bitstring, ctK: bitstring) = hpkeSeal(vault, infoKeyfile, aad, factors(keyfile, passwordKey)) in
   event SealedTo(sid, v, e, member, ticket, keyfile);
   let record = secretsRecord(v, doc, keyid(member), e, encK, ctK, encT, ctT) in
   out(net, (keyid(sid), record, sign(ssk, (keyid(sid), record)))).
 
 (* The ticket and the keyfile key are taken apart, which accepts more than
-   a take-up does (it wants both from one record). *)
+   a take-up does (it wants both from one record). The password key is taken
+   as a take-up takes it: with the ticket from the same record, whose
+   document secret the epoch's holder proof needs. *)
 let Open =
   get honest(me, msk, mrk, mvk) in
   in(net, (signer: bitstring, record: bitstring, recordSig: bitstring, cert: bitstring,
@@ -119,18 +130,78 @@ let Open =
   if verify(sealer, (signer, record), recordSig) then
   let secretsRecord(v, doc, =keyid(me), e, encK, ctK, encT, ctT) = record in
   if verify(spk(ska), statement, statementSig) then
-  let epochOf(=v, =doc, =e, c) = statement in
+  let epochOf(=v, =doc, =e, c, h) = statement in
   let aad = aadFor(v, doc, e, signer, keyid(me)) in
   ( (let writeTicket(cap, peers) = hpkeOpen(mrk, infoTicket, aad, encT, ctT) in
      if docOf(cap) = doc then
      event AcceptedTicket(me, sealer, v, e, writeTicket(cap, peers)))
-  | (let keyfile = hpkeOpen(mvk, infoKeyfile, aad, encK, ctK) in
+  | (let factors(keyfile, passwordKey) = hpkeOpen(mvk, infoKeyfile, aad, encK, ctK) in
      if committed(keyfile, v, e, doc, c) then
-     event AcceptedKeyfile(me, sealer, v, e, keyfile)) ).
+     event AcceptedKeyfile(me, sealer, v, e, keyfile);
+     let writeTicket(cap, peers) = hpkeOpen(mrk, infoTicket, aad, encT, ctT) in
+     if docOf(cap) = doc then
+     if h = holderProof(keyfile, cap, v, e, passwordKey) then
+     event AcceptedPasswordKey(me, v, e, passwordKey)) ).
 
 let World =
   out(net, spk(ska));
   (!HonestDevice | !CompromisedDevice | !SyncLeakedDevice | !CopierDevice | !Epoch | !Seal | !Open).
+
+(* ─── An outsider with the vault's keyfile ────────────────────────────────
+
+   One vault, on one document, whose keyfile the user picked and the attacker
+   holds as well: a current device of the account that never had the vault,
+   but has the file from another vault or from where it was kept. It holds
+   the account identity key, as every device does, so it signs any epoch it
+   likes, one above the vault's own on the vault's own document included, and
+   seals the members any factors. Nothing moves, so no move proof is asked
+   for. It doesn't have the document's secret, which only the vault's members
+   are given.
+
+   A member of the vault takes an epoch's password key: from any epoch the
+   account signed on the document it syncs, if the factors sealed to it match
+   the epoch's commitment and its holder proof. The password itself is one
+   name, so ProVerif can also ask whether the attacker could test a guess at
+   it. *)
+
+free vaultCap: bitstring [private].
+free sharedKeyfile: bitstring [private].
+free thePassword: bitstring [private].
+free vkM: kemsk [private].
+free theVault: bitstring.
+
+(* epoch, password key. *)
+event HolderChose(bitstring, bitstring).
+event MemberTook(bitstring, bitstring).
+
+fun outsiderBound(bitstring, bitstring): bitstring [data].
+
+let HolderEpoch =
+  in(net, e: bitstring);
+  new passwordKey: bitstring;
+  let doc = docOf(vaultCap) in
+  event HolderChose(e, passwordKey);
+  let statement = epochOf(theVault, doc, e, commitment(sharedKeyfile, theVault, e, doc),
+                          holderProof(sharedKeyfile, vaultCap, theVault, e, passwordKey)) in
+  out(net, (statement, sign(ska, statement)));
+  out(net, hpkeSeal(kempub(vkM), infoKeyfile, outsiderBound(theVault, e),
+                    factors(sharedKeyfile, passwordKey)));
+  out(net, pwSeal(passwordKey, passwordPlace(theVault, e, doc), thePassword)).
+
+let MemberTakes =
+  in(net, (statement: bitstring, statementSig: bitstring, enc: bitstring, ct: bitstring));
+  if verify(spk(ska), statement, statementSig) then
+  let doc = docOf(vaultCap) in
+  let epochOf(=theVault, =doc, e, c, h) = statement in
+  let factors(keyfile, passwordKey) =
+    hpkeOpen(vkM, infoKeyfile, outsiderBound(theVault, e), enc, ct) in
+  if c = commitment(keyfile, theVault, e, doc) then
+  if h = holderProof(keyfile, vaultCap, theVault, e, passwordKey) then
+  event MemberTook(e, passwordKey).
+
+let OutsiderWorld =
+  out(net, (ska, sharedKeyfile, docOf(vaultCap), kempub(vkM)));
+  ((!HolderEpoch) | (!MemberTakes)).
 
 (* ─── the worlds ──────────────────────────────────────────────────────────
 

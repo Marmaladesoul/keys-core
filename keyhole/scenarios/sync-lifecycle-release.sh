@@ -45,7 +45,7 @@ cp "$VA" "$VB"
 
 # ── one run each: account, Add Device, the vault, and its epoch ─────────────
 serve a "$A" "$VA" --new-account Device-A --add-device "$ROOM" --create "$WORK/ticket" \
-    --index-vault
+    --index-vault --switch-on "$B"
 serve b "$B" "$VB" --join-account "$ROOM" --name Device-B --join "$WORK/ticket"
 await a "^serve: account paired$"
 await b "^serve: account paired$"

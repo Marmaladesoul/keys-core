@@ -37,9 +37,9 @@
 //! (sealed to it by a current device, above the epoch it accepted, to a key
 //! and document the account's check names) joins the new document, reads it
 //! until the removal's records are there, and writes this device's own word
-//! into it, locked or not: its name and kind, its holdings and its invites
-//! (the secrets of the vaults it holds are sealed again once the app is
-//! unlocked, as the client's own write).
+//! into it, locked or not: its name and kind, its holdings, the secrets it
+//! sealed and the passwords it wrote of the vaults that weren't re-keyed, and
+//! its invites.
 //!
 //! # The client's part
 //!
@@ -65,17 +65,17 @@ use keys_account::fleet::{
     RemovalRefused, Remover, ReplacedBy, ReplacementAuthority, VaultId as FleetVaultId, carry_over,
     plan_lost_or_stolen, plan_removal,
 };
-use keys_account::statement::DOC_ID_BYTES;
 use keys_pairing::keys::SIGNING_PUBLIC_KEY_BYTES;
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, PasswordKey, VaultFactors};
 use keys_pairing::{AccountKeys, DeviceSyncKeys, FleetKey, RecoverySecret};
 use zeroize::Zeroizing;
 
 use crate::config::{Clock, Tunables};
 use crate::fleet::{self, AccountConfig, Fetching, Listing, ReadFailure, ReadInput};
 use crate::ids::{AuthorId, DocId};
+use crate::keyfile::HeldFactors;
 use crate::service::VerbError;
-use crate::transport::{Transport, TransportError};
+use crate::transport::{Transport, TransportError, WriteAccess};
 
 /// The account moved to a new fleet document, by a removal run on this
 /// device or one it followed: what the client names, then stores in place
@@ -130,8 +130,10 @@ impl FleetMove {
 /// A vault the device removing another re-keys: its id in the account, its
 /// new keyfile's key, and the remaining devices the user chose as its
 /// members (this device among them). The removal makes the vault's new
-/// document; each member, this device included, then takes the re-key up
-/// ([`crate::rekey`]), changing its own copy of the vault to the new
+/// document and mints the key its password is sealed under there (the
+/// password is the one the key provider gives, so a vault the user has shut
+/// is opened first); each member, this device included, then takes the re-key
+/// up ([`crate::rekey`]), changing its own copy of the vault to the new
 /// keyfile.
 pub struct RekeyedVaultInput {
     pub vault_id: FleetVaultId,
@@ -524,13 +526,6 @@ pub(crate) struct Ctx<T> {
 }
 
 impl<T: Transport> Ctx<T> {
-    /// The document a write ticket is for.
-    fn write_document(&self, ticket: &[u8]) -> Option<[u8; 32]> {
-        self.transport
-            .write_ticket_document(ticket)
-            .map(|doc| doc.0)
-    }
-
     /// Seals `records` in order as this device's under `config`, at the
     /// sequences after `last`, and writes each: the last sequence used.
     ///
@@ -695,12 +690,13 @@ impl PlannedFrom {
     }
 }
 
-/// Where this device holds a vault a move re-keys: the document, and its
-/// epoch's keyfile key, which proves the move to the vault's other holders
-/// there. No `Debug`: the key is secret.
+/// Where this device holds a vault a move re-keys: the access to the
+/// document and what the vault opens with there. Its keyfile key proves the
+/// move, with the document's secret, to the vault's other holders there, and
+/// its password goes with the vault.
 pub(crate) struct RekeyFrom {
-    pub(crate) doc: DocId,
-    pub(crate) keyfile_key: Zeroizing<[u8; KEYFILE_KEY_BYTES]>,
+    pub(crate) access: WriteAccess,
+    pub(crate) factors: HeldFactors,
 }
 
 /// What a planned move writes: the new document's epoch, and the records
@@ -751,21 +747,33 @@ async fn plan<T: Transport>(
             let ticket = within(timeout, ctx.transport.share_ticket(doc)).await?;
             tickets.push(Zeroizing::new(ticket.into_bytes()));
         }
+        let factors = request
+            .rekeyed()
+            .iter()
+            .map(|vault| {
+                Ok(VaultFactors {
+                    keyfile_key: vault.keyfile_key.clone(),
+                    password_key: PasswordKey::mint().map_err(|_| VerbError::Unsealable)?,
+                })
+            })
+            .collect::<Result<Vec<_>, VerbError>>()?;
         let rekeyed: Vec<RekeyedVault<'_>> = request
             .rekeyed()
             .iter()
+            .zip(&factors)
             .zip(&vault_docs)
             .zip(&tickets)
             .zip(rekey_from)
-            .map(|(((vault, doc), ticket), from)| RekeyedVault {
+            .map(|((((vault, factors), doc), ticket), from)| RekeyedVault {
                 vault_id: vault.vault_id,
                 doc_id: doc.0,
                 ticket,
-                keyfile_key: &vault.keyfile_key,
+                factors,
+                password: &from.factors.password,
                 members: vault.members.clone(),
                 from: MovedFrom {
-                    doc_id: from.doc.0,
-                    keyfile_key: &from.keyfile_key,
+                    access: &from.access,
+                    keyfile_key: &from.factors.keyfile_key,
                 },
             })
             .collect();
@@ -774,8 +782,8 @@ async fn plan<T: Transport>(
             doc_id: new_doc.0,
             ticket: &ticket,
         };
-        let write_document = |ticket: &[u8]| ctx.write_document(ticket);
-        let plan = plan_asked(removing, &new_fleet, &rekeyed, write_document)?;
+        let write_access = |ticket: &[u8]| ctx.transport.write_access(ticket);
+        let plan = plan_asked(removing, &new_fleet, &rekeyed, write_access)?;
         Ok::<_, RemoveDeviceError>((plan, new_key))
     }
     .await;
@@ -800,7 +808,7 @@ fn plan_asked(
     removing: &Removing,
     new_fleet: &NewFleet<'_>,
     rekeyed: &[RekeyedVault<'_>],
-    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<MovePlan, RemovalRefused> {
     let Removing {
         old,
@@ -823,7 +831,7 @@ fn plan_asked(
                 new_fleet,
                 rekeyed,
                 &request.written_off,
-                write_document,
+                write_access,
             )?;
             MovePlan {
                 epoch: plan.epoch,
@@ -848,7 +856,7 @@ fn plan_asked(
                 rekeyed,
                 &request.written_off,
                 *read,
-                write_document,
+                write_access,
             )?;
             MovePlan {
                 epoch: plan.epoch,
@@ -920,13 +928,8 @@ async fn fill_new_doc<T: Transport>(
     let new = ctx
         .read_until(&config, &known, |read| read.view.epoch == Some(plan.epoch))
         .await?;
-    // What it holds of the vaults it keeps it seals itself again by taking
-    // part once the move is named, as a device that follows does.
-    let carried = carry_over(&old.view, &new.view, &me, &[], |ticket| {
-        ctx.write_document(ticket)
-    })
-    .map_err(RemovalRefused::Seal)?;
-    let last = ctx.write(&config, &carried.records, last).await?;
+    let carried = carry_over(&old.view, &new.view, &me);
+    let last = ctx.write(&config, &carried, last).await?;
     Ok(NewDocWritten {
         asked: request.key(),
         old_doc: plan.old_doc,
@@ -996,14 +999,10 @@ pub(crate) async fn follow<T: Transport>(
     // Of this device's word, only what is newer than its own copy here is
     // carried (see `carry_over`), so following again never buries what it
     // has said here since. Its writes here go above what it has written
-    // here already. With no held vaults nothing is sealed, so nothing can
-    // fail to be.
+    // here already.
     let floor = new.last_sequences.get(&me_id).copied();
-    let carried = carry_over(&old.view, &new.view, me, &[], |ticket| {
-        ctx.write_document(ticket)
-    })
-    .map_err(|_| VerbError::Unsealable)?;
-    let last = ctx.write(&config, &carried.records, floor).await?;
+    let carried = carry_over(&old.view, &new.view, me);
+    let last = ctx.write(&config, &carried, floor).await?;
     // Under a new identity key the new document's tombstones don't count in
     // the old one, which the old key anchors.
     let tombstones = if replaced_by.is_some() {

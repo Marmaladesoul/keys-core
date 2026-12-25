@@ -5,9 +5,9 @@
 //! Taking the vault up there, once the app is unlocked:
 //!
 //! 1. Take it up as [`crate::sync_switch`] says, with no copy to change to
-//!    the keyfile [`SyncService::switched_on_keyfile`] gives: store that
-//!    keyfile as the vault's, with the password the user gives for the
-//!    vault, so [`crate::SyncVaultKeys`] gives both, then
+//!    the keyfile and password [`SyncService::switched_on_factors`] gives:
+//!    store both as the vault's (asking the user for the password only where
+//!    it gives none), so [`crate::SyncVaultKeys`] gives them, then
 //!    [`SyncService::take_up_switch_on`] and record the document.
 //! 2. Once the vault's status counts peers' copies waiting
 //!    (`SyncMergeStatus::PendingUnlock`), [`SyncService::take_first_copy`]
@@ -131,9 +131,8 @@ impl SyncService {
     /// Keeps a first copy of the vault `vault_id` at `path`, for a device
     /// that syncs the vault's document with no copy of its own (a vault
     /// switched on for it, taken up with
-    /// [`Self::take_up_switch_on`] once the key store gives the keyfile
-    /// [`Self::switched_on_keyfile`] gives and the password the user gives
-    /// for the vault). Ask once the vault's status counts peers' copies
+    /// [`Self::take_up_switch_on`] once the key store gives the keyfile and
+    /// password [`Self::switched_on_factors`] gives). Ask once the vault's status counts peers' copies
     /// waiting (`SyncMergeStatus::PendingUnlock`). It keeps the newest
     /// peer's copy (those from devices an earlier call skipped last) that
     /// checks out

@@ -34,6 +34,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use keys_account::WriteAccess;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -417,9 +418,14 @@ pub trait Transport: Send + Sync + 'static {
     /// Every document in the store, open or not.
     fn list_docs(&self) -> impl Future<Output = Result<Vec<DocId>, TransportError>> + Send;
 
-    /// The document a write ticket gives write access to, if it is one:
-    /// the transport's own ticket parser, with no node needed.
-    fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId>;
+    /// The document a write ticket gives write access to and its secret, if
+    /// it is one: the transport's own ticket parser, with no node needed.
+    fn write_access(&self, ticket: &[u8]) -> Option<WriteAccess>;
+
+    /// The document alone, as [`Self::write_access`] reads it.
+    fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId> {
+        self.write_access(ticket).map(|access| DocId(access.doc_id))
+    }
 
     /// A ticket that lets another device write to an open document.
     fn share_ticket(

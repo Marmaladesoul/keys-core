@@ -421,11 +421,12 @@ let ProveOtherMove(v: bitstring, fromCap: bitstring, fromKey: bitstring) =
 
 (* Step one: the move proven under the old key, the new key the one the
    epoch commits to. *)
-let TakeUp(v: bitstring, fromDoc: bitstring, fromKey: bitstring) =
+let TakeUp(v: bitstring, fromCap: bitstring, fromKey: bitstring) =
+  let fromDoc = docOf(fromCap) in
   in(net, (ep: bitstring, epSig: bitstring, enc: bitstring, ct: bitstring));
   if verify(spk(ska), ep, epSig) then
   let movedEpoch(=v, newDoc, e, c, =fromDoc, tag) = ep in
-  if moveProven(fromKey, fromDoc, v, newDoc, e, c, tag) then
+  if moveProven(fromKey, fromCap, v, newDoc, e, c, tag) then
   let k = hpkeOpen(vkM, infoKeyfile, rekeyBound(v, newDoc, e), enc, ct) in
   if c = commitment(k, v, e, newDoc) then
   event TookUpMove(v, newDoc, e, k);
@@ -452,22 +453,24 @@ let TakeUpUnproven(v: bitstring, fromDoc: bitstring) =
 
 (* A member still on the old document once a left-out device is the
    attacker's. *)
-let TakeUpLate(v: bitstring, fromDoc: bitstring, fromKey: bitstring) =
+let TakeUpLate(v: bitstring, fromCap: bitstring, fromKey: bitstring) =
+  let fromDoc = docOf(fromCap) in
   in(net, (ep: bitstring, epSig: bitstring));
   if verify(spk(ska), ep, epSig) then
   let movedEpoch(=v, newDoc, e, c, =fromDoc, tag) = ep in
-  if moveProven(fromKey, fromDoc, v, newDoc, e, c, tag) then
+  if moveProven(fromKey, fromCap, v, newDoc, e, c, tag) then
   event TookUpLate(newDoc).
 
 (* A member syncing the vault on some document other than the old one, with
    that document's keyfile key: one of the attacker's, as no remaining
    device does once the attacker's own epoch moved the vault there. *)
 let TakeUpElsewhere(v: bitstring, notFrom: bitstring) =
-  in(net, (from: bitstring, fromKey: bitstring, ep: bitstring, epSig: bitstring));
+  in(net, (fromCap: bitstring, fromKey: bitstring, ep: bitstring, epSig: bitstring));
+  let from = docOf(fromCap) in
   if from <> notFrom then
   if verify(spk(ska), ep, epSig) then
   let movedEpoch(=v, newDoc, e, c, =from, tag) = ep in
-  if moveProven(fromKey, from, v, newDoc, e, c, tag) then
+  if moveProven(fromKey, fromCap, v, newDoc, e, c, tag) then
   event TookUpElsewhere(newDoc).
 
 (* One vault on its old document: its holders re-key it and prove what
@@ -476,7 +479,7 @@ let VaultOnOld(v: bitstring, fromCap: bitstring, fromKey: bitstring) =
   ( (!Rekey(v, fromCap, fromKey))
   | (!SignEntry(fromCap))
   | (!ProveOtherMove(v, fromCap, fromKey))
-  | (!TakeUp(v, docOf(fromCap), fromKey))
+  | (!TakeUp(v, fromCap, fromKey))
   | (!Join(v, docOf(fromCap)))
   | (!TakeUpUnproven(v, docOf(fromCap)))
   | (!TakeUpElsewhere(v, docOf(fromCap))) ).
@@ -487,8 +490,15 @@ let RekeyWorld =
   out(net, docOf(oldVaultCap));
   ( VaultOnOld(vaultId, oldVaultCap, oldKeyfile)
   | (!OwnDocument)
-  | (phase 1; !TakeUpLate(vaultId, docOf(oldVaultCap), oldKeyfile))
+  | (phase 1; !TakeUpLate(vaultId, oldVaultCap, oldKeyfile))
   | (phase 1; out(net, (writeTicket(oldVaultCap), oldKeyfile))) ).
+
+(* The same, where the vault's keyfile is one the user picked and the
+   attacker holds it too: a current device that never held the vault, but
+   has the file from another vault or from where it was kept. It has the
+   account identity key and the old keyfile key, and not the old document's
+   secret, which only the vault's members are given. *)
+let SharedKeyfileWorld = out(net, oldKeyfile); RekeyWorld.
 
 (* ─── Catching up: a member that missed a re-key ─────────────────────────
 
@@ -526,7 +536,6 @@ event HolderMoved(bitstring, bitstring, bitstring).
 (* A member's step one: on the first document with its keyfile key; on the
    first document with the second's; on the third, past both. *)
 event CaughtUp(bitstring, bitstring, bitstring).
-event CaughtUpPartWay(bitstring, bitstring, bitstring).
 event TookUpPast(bitstring, bitstring, bitstring).
 event CaughtUpLate(bitstring).
 event FollowedFromLeft(bitstring).
@@ -546,7 +555,7 @@ let FirstMove =
   out(net, (ep, sign(ska, ep)));
   out(net, hpkeSeal(kempub(vkM), infoKeyfile, rekeyBound(vaultId, doc, e), secondKeyfile));
   out(net, hpkeSeal(kempub(vkM), infoMoveKeys, rekeyBound(vaultId, doc, e),
-                    oneMoveKey(moveKey(oldKeyfile)))).
+                    oneMoveKey(moveKey(oldKeyfile, oldVaultCap)))).
 
 (* By a device on the second document. The move key it was sealed is taken
    on the word of the epoch that moved the vault there, both off the net. *)
@@ -567,7 +576,7 @@ let SecondMove =
   out(net, (epNext, sign(ska, epNext)));
   out(net, hpkeSeal(kempub(vkM), infoKeyfile, rekeyBound(vaultId, doc, e), thirdKeyfile));
   out(net, hpkeSeal(kempub(vkM), infoMoveKeys, rekeyBound(vaultId, doc, e),
-                    twoMoveKeys(moveKey(secondKeyfile), mk))).
+                    twoMoveKeys(moveKey(secondKeyfile, secondCap), mk))).
 
 (* Any later move, by a device on the third document. *)
 let LaterMove =
@@ -582,11 +591,12 @@ let LaterMove =
   out(net, (ep, sign(ska, ep)));
   out(net, hpkeSeal(kempub(vkM), infoKeyfile, rekeyBound(vaultId, doc, e), nextKeyfile)).
 
-(* Whether an epoch's list lets a member on `on`, holding `key`, take it. *)
+(* Whether an epoch's list lets a member whose document's secret is `on`,
+   with that document's keyfile key `key`, take it. *)
 letfun listProves(on: bitstring, key: bitstring, doc: bitstring, e: bitstring, c: bitstring,
                   d1: bitstring, t1: bitstring, d2: bitstring, t2: bitstring) =
-  ((on = d1) || (on = d2)) &&
-  (moveProven(key, d1, vaultId, doc, e, c, t1) || moveProven(key, d2, vaultId, doc, e, c, t2)).
+  ((docOf(on) = d1) && moveProven(key, on, vaultId, doc, e, c, t1))
+  || ((docOf(on) = d2) && moveProven(key, on, vaultId, doc, e, c, t2)).
 
 let CatchUp =
   in(net, (ep: bitstring, epSig: bitstring, enc: bitstring, ct: bitstring));
@@ -594,10 +604,8 @@ let CatchUp =
   let movedAgain(=vaultId, doc, e, c, d1, t1, d2, t2) = ep in
   let k = hpkeOpen(vkM, infoKeyfile, rekeyBound(vaultId, doc, e), enc, ct) in
   if c = commitment(k, vaultId, e, doc) then
-  ( (if listProves(docOf(oldVaultCap), oldKeyfile, doc, e, c, d1, t1, d2, t2) then
-     event CaughtUp(doc, e, k))
-  | (if listProves(docOf(oldVaultCap), secondKeyfile, doc, e, c, d1, t1, d2, t2) then
-     event CaughtUpPartWay(doc, e, k)) ).
+  if listProves(oldVaultCap, oldKeyfile, doc, e, c, d1, t1, d2, t2) then
+  event CaughtUp(doc, e, k).
 
 (* A member past both documents. *)
 let TakeUpPast =
@@ -606,7 +614,7 @@ let TakeUpPast =
   let movedAgain(=vaultId, doc, e, c, d1, t1, d2, t2) = ep in
   let k = hpkeOpen(vkM, infoKeyfile, rekeyBound(vaultId, doc, e), enc, ct) in
   if c = commitment(k, vaultId, e, doc) then
-  if listProves(docOf(thirdCap), thirdKeyfile, doc, e, c, d1, t1, d2, t2) then
+  if listProves(thirdCap, thirdKeyfile, doc, e, c, d1, t1, d2, t2) then
   event TookUpPast(doc, e, k).
 
 (* Once a left-out device is the attacker's: a member still on the first
@@ -617,9 +625,9 @@ let AfterCapture =
   in(net, (ep: bitstring, epSig: bitstring));
   if verify(spk(ska), ep, epSig) then
   let movedAgain(=vaultId, doc, e, c, d1, t1, d2, t2) = ep in
-  ( (if listProves(docOf(oldVaultCap), oldKeyfile, doc, e, c, d1, t1, d2, t2) then
+  ( (if listProves(oldVaultCap, oldKeyfile, doc, e, c, d1, t1, d2, t2) then
      event CaughtUpLate(doc))
-  | (if moveProven(oldKeyfile, docOf(oldVaultCap), vaultId, doc, e, c, t2) then
+  | (if moveProven(oldKeyfile, oldVaultCap, vaultId, doc, e, c, t2) then
      event FollowedFromLeft(doc)) ).
 
 let CatchUpWorld =
@@ -639,7 +647,7 @@ let LeftOutCaptured =
 
 let LeftOutLaterCaptured =
   phase 1;
-  out(net, (writeTicket(thirdCap), thirdKeyfile, moveKey(oldKeyfile), moveKey(secondKeyfile))).
+  out(net, (writeTicket(thirdCap), thirdKeyfile, moveKey(oldKeyfile, oldVaultCap), moveKey(secondKeyfile, secondCap))).
 
 (* ─── Lost or Stolen, and the vaults the lost device held ────────────────
 

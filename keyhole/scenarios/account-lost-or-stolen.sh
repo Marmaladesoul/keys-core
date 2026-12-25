@@ -169,8 +169,8 @@ expect "bob: replacement authority=recovery epoch=1 remover=alice names-me=yes"
 expect "bob: followed epoch=1"
 expect "bob: follows new account keys"
 expect "bob: took up the account keys"
-expect "bob: opened shared ticket=yes keyfile-key=yes"
-expect "bob: opened mine ticket=yes keyfile-key=yes"
+expect "bob: opened shared ticket=yes keyfile-key=yes password=yes"
+expect "bob: opened mine ticket=yes keyfile-key=yes password=yes"
 moved_on bob
 
 out honest dave
@@ -178,14 +178,14 @@ expect "dave: locked"
 expect "dave: followed epoch=1"
 expect "dave: follows new account keys"
 expect "dave: account keys not taken up"
-expect "dave: opened shared ticket=yes keyfile-key=no"
+expect "dave: opened shared ticket=yes keyfile-key=no password=no"
 moved_on dave
 
 carol_removed honest recovery
 
 run account-removal-unlock "$ROOM/dave"
 expect "dave: took up the account keys"
-expect "dave: opened shared keyfile-key=yes"
+expect "dave: opened shared keyfile-key=yes password=yes"
 moved_on dave
 
 # Closed and reopened, as the new identity's, with and without what it kept.

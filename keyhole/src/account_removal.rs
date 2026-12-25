@@ -6,8 +6,8 @@
 //! A directory stands in for one device, as `account-pair-*` keeps it (its
 //! stored keys, its node's identity and document store, and what it keeps
 //! between fleet reads), plus the fleet epoch it has accepted and, for each
-//! vault it holds, the vault document's write ticket and the keyfile, one
-//! file each.
+//! vault it holds, the vault document's write ticket, the keyfile and the
+//! master password, one file each.
 //!
 //! The setup is by fiat, in one process: an account of four devices,
 //! Alice, Bob, Carol and Dave, and three vaults, `shared` (all four
@@ -36,14 +36,14 @@ use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{DownloadPolicy, write_ticket_document};
 use keys_ffi::{
     AccountFfiError, DeviceVaultKey, FleetKey, FleetReadResult, FleetRecordInput, FleetRemovalPlan,
-    FleetRemovalRace, FollowedFleet, HeldVaultInput, PairingAccountKeys, RekeyedVaultInput,
-    SealedFleetBatch, generate_keyfile, generate_pairing_account,
+    FleetRemovalRace, FollowedFleet, PairingAccountKeys, RekeyedVaultInput, SealedFleetBatch,
+    generate_keyfile, generate_pairing_account,
 };
 
 use crate::account::{
     ACCOUNT_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE, read, write_secret,
 };
-use crate::account_net::{SYNC_POLL, SYNC_WAIT, unhex};
+use crate::account_net::{SYNC_POLL, SYNC_WAIT, signed_epoch_records, unhex};
 use crate::account_pair::{
     Device, FLEET_DOC_FILE, FLEET_IDENTITY_FILE, FLEET_KEPT_FILE, FLEET_KEY_FILE,
     FLEET_SEQUENCE_FILE, Fleet, device_keys, encode_kept, wait_for, wait_for_within, write_whole,
@@ -81,6 +81,13 @@ const VAULTS: [Vault; 3] = [
         members: &[BOB],
     },
 ];
+impl Vault {
+    /// Its master password, as this setup chooses it.
+    fn password(&self) -> Vec<u8> {
+        format!("the {} password", self.name).into_bytes()
+    }
+}
+
 /// A vault's first epoch, as this setup signs it.
 pub(crate) const VAULT_FIRST_EPOCH: u64 = 1;
 
@@ -106,10 +113,12 @@ pub(crate) fn accepted_epoch(dir: &Path) -> Result<u64> {
 /// A device directory's files beyond what `account-pair-*` keeps.
 const FLEET_EPOCH_FILE: &str = "fleet.epoch";
 const NAMES_FILE: &str = "keyhole.names";
-/// A held vault's files: `vault-<name>.ticket` and `vault-<name>.keyfile`.
+/// A held vault's files: `vault-<name>.ticket`, `vault-<name>.keyfile` and
+/// `vault-<name>.password`.
 const VAULT_FILE_PREFIX: &str = "vault-";
 const TICKET_SUFFIX: &str = ".ticket";
 const KEYFILE_SUFFIX: &str = ".keyfile";
+const PASSWORD_SUFFIX: &str = ".password";
 /// The new account encryption key a followed replacement signed, kept until
 /// the new account keys are taken up, which must hold exactly it.
 const AWAITED_ENCRYPTION_FILE: &str = "account.encryption.awaited";
@@ -340,22 +349,50 @@ fn vault_file(vault: &Vault, suffix: &str) -> String {
     format!("{VAULT_FILE_PREFIX}{}{suffix}", vault.name)
 }
 
+/// A vault this device holds, as it keeps it.
+struct HeldVault {
+    vault_id: Vec<u8>,
+    ticket: Vec<u8>,
+    keyfile: Vec<u8>,
+    password: Vec<u8>,
+}
+
 /// Stores what this device holds of `vault`.
-fn store_held(dir: &Path, vault: &Vault, ticket: &[u8], keyfile: &[u8]) -> Result<()> {
+fn store_held(
+    dir: &Path,
+    vault: &Vault,
+    ticket: &[u8],
+    keyfile: &[u8],
+    password: &[u8],
+) -> Result<()> {
     write_whole(dir, &vault_file(vault, TICKET_SUFFIX), ticket)?;
-    write_whole(dir, &vault_file(vault, KEYFILE_SUFFIX), keyfile)
+    write_whole(dir, &vault_file(vault, KEYFILE_SUFFIX), keyfile)?;
+    write_whole(dir, &vault_file(vault, PASSWORD_SUFFIX), password)
+}
+
+/// `vault`'s password, opened from `view` by the device `me` once unlocked.
+fn open_password(
+    view: &FleetReadResult,
+    vault: &Vault,
+    me: &Device,
+    my_key: &Arc<DeviceVaultKey>,
+) -> Result<Vec<u8>> {
+    view.secrets
+        .open_password(vault.id.to_vec(), me.sync_keys.clone(), my_key.clone())?
+        .with_context(|| format!("{}: {}'s password hasn't arrived", me.name, vault.name))
 }
 
 /// The vaults this device holds, as it keeps them.
-fn held(dir: &Path) -> Result<Vec<HeldVaultInput>> {
+fn held(dir: &Path) -> Result<Vec<HeldVault>> {
     VAULTS
         .iter()
         .filter(|vault| dir.join(vault_file(vault, TICKET_SUFFIX)).exists())
         .map(|vault| {
-            Ok(HeldVaultInput {
+            Ok(HeldVault {
                 vault_id: vault.id.to_vec(),
                 ticket: read(dir, &vault_file(vault, TICKET_SUFFIX))?,
                 keyfile: read(dir, &vault_file(vault, KEYFILE_SUFFIX))?,
+                password: read(dir, &vault_file(vault, PASSWORD_SUFFIX))?,
             })
         })
         .collect()
@@ -508,20 +545,19 @@ pub async fn setup(room: &Path, shared_keyfile: &Path, thief: Option<&Thief<'_>>
             })
     };
     for (device, fleet) in devices.iter().zip(fleets.iter_mut()) {
-        let view = read_until(device, fleet, &names, "the vaults' members", settled).await?;
         let vault_key = DeviceVaultKey::from_stored(read(&device.dir, DEVICE_VAULT_FILE)?)?;
         // The creator keeps the keyfile it made; the other members open theirs.
         let opens = |v: &&Vault| v.members.contains(&device.name) && v.members[0] != device.name;
+        let view = read_until(device, fleet, &names, "the vaults' members", |read| {
+            settled(read)
+                && VAULTS
+                    .iter()
+                    .filter(opens)
+                    .all(|vault| open_password(read, vault, device, &vault_key).is_ok())
+        })
+        .await?;
         for vault in VAULTS.iter().filter(opens) {
-            let ticket = view
-                .secrets
-                .open_ticket(vault.id.to_vec(), device.sync_keys.clone())?;
-            let keyfile_key = view.secrets.open_keyfile_key(
-                vault.id.to_vec(),
-                device.sync_keys.clone(),
-                vault_key.clone(),
-            )?;
-            store_held(&device.dir, vault, &ticket, &keyfile_key)?;
+            open_and_keep(&view, vault, device, &vault_key)?;
         }
         store_fleet(&device.dir, fleet, FIRST_FLEET_EPOCH)?;
         print_view(device.name, &view, &names, device.device_id());
@@ -534,6 +570,25 @@ pub async fn setup(room: &Path, shared_keyfile: &Path, thief: Option<&Thief<'_>>
     }
     println!("setup: done");
     Ok(())
+}
+
+/// Opens what `device` was sealed of `vault`, and keeps it in its directory.
+fn open_and_keep(
+    view: &FleetReadResult,
+    vault: &Vault,
+    device: &Device,
+    vault_key: &Arc<DeviceVaultKey>,
+) -> Result<()> {
+    let ticket = view
+        .secrets
+        .open_ticket(vault.id.to_vec(), device.sync_keys.clone())?;
+    let keyfile_key = view.secrets.open_keyfile_key(
+        vault.id.to_vec(),
+        device.sync_keys.clone(),
+        vault_key.clone(),
+    )?;
+    let password = open_password(view, vault, device, vault_key)?;
+    store_held(&device.dir, vault, &ticket, &keyfile_key, &password)
 }
 
 /// `thief` tombstones the devices it names with the account identity key,
@@ -576,8 +631,9 @@ async fn tombstone_by(
     Ok(())
 }
 
-/// Each vault's first member creates it, keeping the keyfile it made, and
-/// seals each member its secrets, so `bobs` is known to Bob alone.
+/// Each vault's first member creates it, keeping the keyfile it made and the
+/// password, and seals each other member its secrets, so `bobs` is known to
+/// Bob alone.
 async fn create_vaults(
     devices: &[Device],
     fleets: &mut [Fleet],
@@ -596,31 +652,36 @@ async fn create_vaults(
         } else {
             generate_keyfile()?
         };
-        fleet
-            .write(
-                creator,
-                FleetRecordInput::VaultEpoch {
-                    vault_epoch: account.sign_vault_epoch(
-                        vault.id.to_vec(),
-                        unhex(&vault_doc)?,
-                        VAULT_FIRST_EPOCH,
-                        keyfile.clone(),
-                    )?,
-                },
-            )
-            .await?;
-        store_held(&creator.dir, vault, vault_ticket.as_bytes(), &keyfile)?;
+        let vault_key = DeviceVaultKey::from_stored(read(&creator.dir, DEVICE_VAULT_FILE)?)?;
+        let signed = account.sign_vault_epoch(
+            vault.id.to_vec(),
+            vault_ticket.clone().into_bytes(),
+            VAULT_FIRST_EPOCH,
+            keyfile.clone(),
+            vault.password(),
+            read(&creator.dir, ENROLMENT_FILE)?,
+        )?;
+        for record in signed_epoch_records(signed) {
+            fleet.write(creator, record).await?;
+        }
+        store_held(
+            &creator.dir,
+            vault,
+            vault_ticket.as_bytes(),
+            &keyfile,
+            &vault.password(),
+        )?;
         let view = read_until(creator, fleet, names, vault.name, |view| {
             view.vaults.iter().any(|v| v.vault_id == vault.id)
         })
         .await?;
-        for member in vault.members {
+        for member in &vault.members[1..] {
             let secrets = view.secrets.seal_for(
                 vault.id.to_vec(),
                 names.id(member)?,
-                creator.device_id().to_vec(),
+                creator.sync_keys.clone(),
+                vault_key.clone(),
                 vault_ticket.as_bytes().to_vec(),
-                keyfile.clone(),
             )?;
             fleet
                 .write(creator, FleetRecordInput::VaultSecrets { secrets })
@@ -648,7 +709,7 @@ async fn rekey(
     read: &FleetReadResult,
     removed: &[u8],
     written_off: &[Vec<u8>],
-    held: &[HeldVaultInput],
+    held: &[HeldVault],
 ) -> Result<Vec<RekeyedVaultInput>> {
     let mut rekeyed = Vec::new();
     for vault_id in read.succession.vaults_to_rekey(removed.to_vec())? {
@@ -668,6 +729,7 @@ async fn rekey(
             vault_id,
             ticket: me.node.share_doc(doc, true).await?.into_bytes(),
             keyfile: generate_keyfile()?,
+            password: here.password.clone(),
             members: current
                 .members
                 .iter()
@@ -760,11 +822,10 @@ pub async fn remove(dir: &Path, removed: &str, options: &RemoveOptions<'_>) -> R
     let carried = old_read.succession.carry_over(
         new_read.succession.clone(),
         me.sync_keys.clone(),
-        held_before,
         new.last_sequence,
         now_micros()?,
     )?;
-    write_batch(&me, &mut new, carried.sealed).await?;
+    write_batch(&me, &mut new, carried).await?;
     // The device moves over (what it holds of each re-keyed vault, and the
     // fleet document it reads) only once the tombstone is in: a removal that
     // stops before then is planned again from the old document. keyhole
@@ -805,7 +866,7 @@ async fn rekey_for(
     vault_ids: &BTreeSet<Vec<u8>>,
     remaining: &[&str],
     names: &Names,
-    held: &[HeldVaultInput],
+    held: &[HeldVault],
 ) -> Result<Vec<RekeyedVaultInput>> {
     let mut rekeyed = Vec::new();
     for vault_id in vault_ids {
@@ -821,6 +882,7 @@ async fn rekey_for(
             vault_id: vault_id.clone(),
             ticket: me.node.share_doc(doc, true).await?.into_bytes(),
             keyfile: generate_keyfile()?,
+            password: here.password.clone(),
             members: vault
                 .members
                 .iter()
@@ -833,36 +895,41 @@ async fn rekey_for(
 }
 
 /// What this device holds of `vault_id` now: the write ticket of the
-/// document it syncs the vault on, and the keyfile under whose key it
-/// proves the vault's move.
-fn current_held<'a>(held: &'a [HeldVaultInput], vault_id: &[u8]) -> Result<&'a HeldVaultInput> {
+/// document it syncs the vault on and the keyfile, from which it proves the
+/// vault's move, and the password.
+fn current_held<'a>(held: &'a [HeldVault], vault_id: &[u8]) -> Result<&'a HeldVault> {
     held.iter()
         .find(|vault| vault.vault_id == vault_id)
         .context("a vault to re-key isn't held here; switch it onto this device first")
 }
 
-/// The re-keyed vaults' tickets and keyfiles, kept from the plan's inputs
-/// to store once the old document's entries are written.
-struct RekeyedHeld(Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>);
+/// The re-keyed vaults as this device then holds them, kept from the plan's
+/// inputs to store once the old document's entries are written.
+struct RekeyedHeld(Vec<HeldVault>);
 
 impl RekeyedHeld {
     fn of(rekeyed: &[RekeyedVaultInput]) -> Self {
         Self(
             rekeyed
                 .iter()
-                .map(|v| (v.vault_id.clone(), v.ticket.clone(), v.keyfile.clone()))
+                .map(|v| HeldVault {
+                    vault_id: v.vault_id.clone(),
+                    ticket: v.ticket.clone(),
+                    keyfile: v.keyfile.clone(),
+                    password: v.password.clone(),
+                })
                 .collect(),
         )
     }
 
     /// Stores each as the vault this device now holds, saying so.
     fn store(&self, dir: &Path, who: &str) -> Result<()> {
-        for (vault_id, ticket, keyfile) in &self.0 {
+        for held in &self.0 {
             let vault = VAULTS
                 .iter()
-                .find(|v| v.id == vault_id.as_slice())
+                .find(|v| v.id == held.vault_id.as_slice())
                 .context("a re-keyed vault this script doesn't know")?;
-            store_held(dir, vault, ticket, keyfile)?;
+            store_held(dir, vault, &held.ticket, &held.keyfile, &held.password)?;
             println!("{who}: re-keyed {}", vault.name);
         }
         Ok(())
@@ -978,11 +1045,10 @@ pub async fn lost_or_stolen(dir: &Path, options: &LostOptions<'_>) -> Result<()>
     let carried = old_read.succession.carry_over(
         new_read.succession.clone(),
         me.sync_keys.clone(),
-        held_before,
         new.last_sequence,
         now_micros()?,
     )?;
-    write_batch(&me, &mut new, carried.sealed).await?;
+    write_batch(&me, &mut new, carried).await?;
     let me_id = me.device_id().to_vec();
     if old_read.removed.contains(&me_id) {
         // A device the old identity key tombstoned has no word of its own
@@ -1251,26 +1317,7 @@ pub async fn follow(
     let identity = match &followed.new_identity {
         Some(identity) => {
             println!("{who}: follows new account keys");
-            // Locked or not: the backup key follows the replacement, and
-            // vouches for the new keys once they are taken up. One out of
-            // step with the code's replacement stays as it is until the
-            // code sets it up again (`backup-setup`).
-            if let Some(key) = crate::backup::stored(dir)? {
-                match old_read
-                    .succession
-                    .carry_backup_key(key, old.recovery.clone())
-                {
-                    Ok(Some(carried)) => {
-                        write_whole(dir, crate::backup::BACKUP_KEY_FILE, &carried.stored_form())?;
-                        println!("{who}: backup-key carried");
-                    }
-                    Ok(None) => {}
-                    Err(keys_ffi::BackupFfiError::BackupKeyOutOfStep) => {
-                        println!("{who}: backup-key out-of-step");
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            carry_backup_key(dir, who, &old_read, &old)?;
             identity.clone()
         }
         None => old.identity.clone(),
@@ -1310,7 +1357,12 @@ pub async fn follow(
                 }))
     })
     .await?;
-    let carried = carry_over_following(dir, &me, &old_read, &new_read, locked)?;
+    let carried = old_read.succession.carry_over(
+        new_read.succession.clone(),
+        me.sync_keys.clone(),
+        None,
+        now_micros()?,
+    )?;
     write_batch(&me, &mut new, carried).await?;
     if reinstated {
         new.write(&me, info_record()).await?;
@@ -1323,6 +1375,31 @@ pub async fn follow(
     store_fleet(dir, &new, followed.epoch)?;
     print_view(who, &view, &names, me.device_id());
     finish(&me, rendezvous, serving).await
+}
+
+/// Locked or not, the backup key follows the replacement `old_read` shows,
+/// and vouches for the new keys once they are taken up. One out of step with
+/// the code's replacement stays as it is until the code sets it up again
+/// (`backup-setup`).
+fn carry_backup_key(dir: &Path, who: &str, old_read: &FleetReadResult, old: &Fleet) -> Result<()> {
+    let Some(key) = crate::backup::stored(dir)? else {
+        return Ok(());
+    };
+    match old_read
+        .succession
+        .carry_backup_key(key, old.recovery.clone())
+    {
+        Ok(Some(carried)) => {
+            write_whole(dir, crate::backup::BACKUP_KEY_FILE, &carried.stored_form())?;
+            println!("{who}: backup-key carried");
+        }
+        Ok(None) => {}
+        Err(keys_ffi::BackupFfiError::BackupKeyOutOfStep) => {
+            println!("{who}: backup-key out-of-step");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 /// Keeps the new account encryption key a followed replacement signed until
@@ -1340,39 +1417,10 @@ fn keep_new_encryption(dir: &Path, followed: &FollowedFleet) -> Result<Option<Ve
     Ok(Some(encryption))
 }
 
-/// What this device (`me`, kept in `dir`) carries over from `old_read` into
-/// `new_read` as it follows, saying each vault it doesn't reseal. Locked,
-/// the keyfiles are behind the unlock: it gives none, so it reseals none,
-/// and each vault it holds waits for the unlock.
-fn carry_over_following(
-    dir: &Path,
-    me: &Device,
-    old_read: &FleetReadResult,
-    new_read: &FleetReadResult,
-    locked: bool,
-) -> Result<SealedFleetBatch> {
-    let (given, kept_back) = if locked {
-        (Vec::new(), held(dir)?)
-    } else {
-        (held(dir)?, Vec::new())
-    };
-    let carried = old_read.succession.carry_over(
-        new_read.succession.clone(),
-        me.sync_keys.clone(),
-        given,
-        None,
-        now_micros()?,
-    )?;
-    let kept_back = kept_back.iter().map(|vault| &vault.vault_id);
-    for vault in carried.not_resealed.iter().chain(kept_back) {
-        println!("{}: not resealed {}", me.name, vault_named(vault));
-    }
-    Ok(carried.sealed)
-}
-
 /// Opens what this device was sealed of each vault at its current epoch and
 /// stores what differs from what it holds: the ticket with its relay key,
-/// the keyfile key with its vault key (`vault_key`, once unlocked).
+/// the keyfile key and the password with its vault key (`vault_key`, once
+/// unlocked).
 fn store_opened(
     dir: &Path,
     who: &str,
@@ -1399,19 +1447,22 @@ fn store_opened(
         if let Some(keyfile_key) = keyfile_key.transpose()? {
             write_whole(dir, &vault_file(vault, KEYFILE_SUFFIX), &keyfile_key)?;
         }
+        if let Some(key) = vault_key {
+            let password = open_password(view, vault, me, key)?;
+            write_whole(dir, &vault_file(vault, PASSWORD_SUFFIX), &password)?;
+        }
+        let unlocked = yes(vault_key.is_some());
         println!(
-            "{who}: opened {} ticket=yes keyfile-key={}",
+            "{who}: opened {} ticket=yes keyfile-key={unlocked} password={unlocked}",
             vault.name,
-            yes(vault_key.is_some()),
         );
     }
     Ok(())
 }
 
 /// `account-removal-unlock`: the device kept in `dir`, unlocked after it
-/// followed locked, opens the keyfile keys of re-keyed vaults it was sealed
-/// and seals itself, from its own store, the secrets of each vault it holds
-/// that it isn't a member of at the vault's current epoch.
+/// followed locked, opens the keyfile keys and passwords of re-keyed vaults
+/// it was sealed.
 pub async fn unlock(dir: &Path) -> Result<()> {
     let names = Names::load(dir)?;
     let me = names.open(dir).await?;
@@ -1436,30 +1487,16 @@ pub async fn unlock(dir: &Path) -> Result<()> {
             Ok(key) => {
                 let keyfile = vault_file(vault, KEYFILE_SUFFIX);
                 if read(dir, &keyfile)? != key {
+                    let password = open_password(&view, vault, &me, &my_key)?;
                     write_whole(dir, &keyfile, &key)?;
-                    println!("{who}: opened {} keyfile-key=yes", vault.name);
+                    write_whole(dir, &vault_file(vault, PASSWORD_SUFFIX), &password)?;
+                    println!("{who}: opened {} keyfile-key=yes password=yes", vault.name);
                 }
             }
-            Err(AccountFfiError::VaultSecretsNotOpened) => {
-                let Some(held) = held(dir)?.into_iter().find(|h| h.vault_id == vault.id) else {
-                    continue;
-                };
-                let secrets = view.secrets.seal_for(
-                    vault.id.to_vec(),
-                    me.device_id().to_vec(),
-                    me.device_id().to_vec(),
-                    held.ticket,
-                    held.keyfile,
-                )?;
-                fleet
-                    .write(&me, FleetRecordInput::VaultSecrets { secrets })
-                    .await?;
-                println!("{who}: resealed {}", vault.name);
-            }
+            Err(AccountFfiError::VaultSecretsNotOpened) => {}
             Err(error) => return Err(error.into()),
         }
     }
-    let view = fleet.read(&me).await?;
     store_fleet(dir, &fleet, epoch)?;
     print_view(who, &view, &names, me.device_id());
     me.node.shutdown().await?;
@@ -1560,11 +1597,16 @@ async fn use_leaked(
             .secrets
             .open_keyfile_key(vault.vault_id.clone(), me.sync_keys.clone(), my_key.clone())
             .is_ok();
+        let password = view
+            .secrets
+            .open_password(vault.vault_id.clone(), me.sync_keys.clone(), my_key.clone())
+            .is_ok_and(|password| password.is_some());
         println!(
-            "{who}: opened {} ticket={} keyfile-key={}",
+            "{who}: opened {} ticket={} keyfile-key={} password={}",
             vault_named(&vault.vault_id),
             yes(ticket),
             yes(keyfile_key),
+            yes(password),
         );
     }
     new.write(me, info_record()).await?;

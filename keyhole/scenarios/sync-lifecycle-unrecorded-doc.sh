@@ -69,7 +69,7 @@ stop a
 echo "ok: C's next run found the document it joined and syncs it"
 
 # ── A indexes the vault; B and C take their part ────────────────────────────
-as a; serve a "$A" "$VA" --index-vault
+as a; serve a "$A" "$VA" --index-vault --switch-on "$B" --switch-on "$C"
 await a "^serve: vault indexed$"
 await b "^serve: took part$"
 await c "^serve: took part$"

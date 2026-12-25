@@ -21,8 +21,9 @@
 # deleting it, and A reads B released.
 #
 # The user then adds the vault back on B, from the copy kept aside. As a
-# client does, B first writes its own switch-on over A's switch-off, then
-# takes the vault up again and takes its part, and keeps the vault: its
+# client does, B first writes its own switch-on over A's switch-off. As B
+# had the vault before, the core asks for its password rather than giving
+# it; typed, B takes the vault up again and takes its part, and keeps it: its
 # own switch-on outranks A's switch-off, as the latest switch for B.
 #
 # Across a close and reopen: A, in a fresh process with its mirror gone,
@@ -62,7 +63,7 @@ await_count() {
 
 # ── one run each: account, Add Device, the vault, and its epoch ─────────────
 serve a "$A" "$VA" --new-account Device-A --add-device "$ROOM" --create "$WORK/ticket" \
-    --index-vault
+    --index-vault --switch-on "$B"
 serve b "$B" "$VB" --join-account "$ROOM" --name Device-B --join "$WORK/ticket"
 await a "^serve: vault indexed$"
 await b "^serve: took part$"
@@ -72,10 +73,10 @@ await b "$SETTLED"
 await a "$SETTLED"
 stop b
 stop a
-never a "^fleet: switches"
-never b "^fleet: switches"
+never a "^fleet: switches off=1"
+never b "^fleet: switches off=1"
 on_disk "$VA" "Made on B"
-echo "ok: account made, vault synced and indexed, nothing switched"
+echo "ok: account made, vault synced, indexed and switched on for B, nothing switched off"
 
 # ── A switches B off; B, holding a newer copy, waits ────────────────────────
 # A names B by the id `device-id` prints, in a file, as for a device whose
@@ -123,7 +124,10 @@ echo "ok: A, the one other holder, vouched for B's copy, and B let the vault go,
 mv "$VB.switched-off" "$VB"
 serve a "$A" "$VA"
 serve b "$B" "$VB" --switched-on --add-back
+await b "^serve: switch-on refused \(TakeUpRefused \{ reason: PasswordNeeded \}\)$"
 await b "^serve: added back$"
+stop b
+serve b "$B" "$VB" --switched-on --typed-password-env KEYHOLE_PASSWORD
 await b "^serve: took up switch-on doc "
 await b "^serve: took part$"
 await b "^fleet: switches off=0 here=on$"

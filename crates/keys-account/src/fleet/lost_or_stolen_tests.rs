@@ -24,7 +24,8 @@ impl World {
             vault_id: MINE,
             doc_id: MINE_NEXT_DOC,
             ticket: MINE_NEXT_TICKET,
-            keyfile_key: &NEW_KEYFILE_KEY,
+            factors: kept(factors(&NEW_KEYFILE_KEY)),
+            password: PASSWORD,
             members: vec![self.alice.id(), self.bob.id()],
             from: held_at(MINE_DOC, &OLD_KEYFILE_KEY),
         }
@@ -68,7 +69,7 @@ impl World {
             &[self.rekeyed_shared(), self.rekeyed_mine()],
             &[],
             ReadCompleteness::Whole,
-            write_document,
+            write_access,
         )
     }
 
@@ -108,7 +109,7 @@ impl World {
     fn follow(&self, old: &[FleetEntry], me: &Device, replaced: &AccountKeys) -> Followed {
         let view = self.read_old(old).view;
         let followed = view
-            .open_successor(0, me.keys.sync_keys(), write_document)
+            .open_successor(0, me.keys.sync_keys(), write_access)
             .expect("follows");
         assert_eq!((followed.epoch, followed.doc_id), (1, NEW_DOC));
         let recovery = self.account.recovery_public_key();
@@ -234,7 +235,7 @@ fn lost_or_stolen_moves_the_remaining_devices_to_new_account_keys() {
     assert!(at_old.is_removed(&w.carol.id()));
     assert_eq!(
         at_old
-            .open_successor(0, w.carol.keys.sync_keys(), write_document)
+            .open_successor(0, w.carol.keys.sync_keys(), write_access)
             .unwrap_err(),
         SuccessorRefused::NothingOpens
     );
@@ -359,7 +360,7 @@ fn lost_or_stolen_completes_past_a_tombstoned_throwaway_on_a_survivors_ids() {
             &[w.rekeyed_shared(), w.rekeyed_mine()],
             &[],
             ReadCompleteness::Whole,
-            write_document,
+            write_access,
         )
         .expect("plans");
     }
@@ -431,7 +432,7 @@ fn lost_or_stolen_seals_only_to_keys_the_survivor_signed() {
             &[w.rekeyed_shared(), w.rekeyed_mine()],
             &[],
             ReadCompleteness::Whole,
-            write_document,
+            write_access,
         )
         .unwrap_err(),
         RemovalRefused::SurvivorNotEnrolled(stranger_id)
@@ -521,7 +522,7 @@ fn lost_or_stolen_stopped_part_way_runs_again() {
         &[w.rekeyed_shared(), w.rekeyed_mine()],
         &[],
         ReadCompleteness::Whole,
-        write_document,
+        write_access,
     )
     .expect("plans again");
     assert_eq!(plan.replacement.generation(), Some(FIRST_CODE_GENERATION));
@@ -545,7 +546,7 @@ fn lost_or_stolen_stopped_part_way_runs_again() {
             &[w.rekeyed_shared(), w.rekeyed_mine()],
             &[],
             ReadCompleteness::Whole,
-            write_document,
+            write_access,
         )
         .unwrap_err(),
         RemovalRefused::MovedOn
@@ -570,7 +571,7 @@ fn lost_or_stolen_refuses_what_it_cant_stand_behind() {
                 rekeyed,
                 &[],
                 ReadCompleteness::Whole,
-                write_document,
+                write_access,
             )
             .unwrap_err()
         };
@@ -796,7 +797,7 @@ fn an_old_key_replacement_reinstates_nobody() {
     assert_eq!(
         w.read_old(&old)
             .view
-            .open_successor(0, w.bob.keys.sync_keys(), write_document)
+            .open_successor(0, w.bob.keys.sync_keys(), write_access)
             .unwrap_err(),
         SuccessorRefused::NothingOpens
     );
@@ -834,7 +835,7 @@ fn the_recovery_code_outranks_an_old_key_replacement_a_thief_races() {
     assert_eq!(read.identity(), rogue_keys.identity_public_key());
     assert_eq!(
         raced
-            .open_successor(0, w.bob.keys.sync_keys(), write_document)
+            .open_successor(0, w.bob.keys.sync_keys(), write_access)
             .unwrap_err(),
         SuccessorRefused::NothingOpens
     );
@@ -954,7 +955,7 @@ fn a_vault_the_old_key_put_at_the_highest_epoch_is_written_off_not_rekeyed() {
                 rekeyed,
                 written_off,
                 ReadCompleteness::Whole,
-                write_document,
+                write_access,
             )
         };
         // Re-keying it is refused; written off, though Alice and Bob hold
@@ -985,7 +986,7 @@ fn a_removal_is_told_when_lost_or_stolen_replaces_the_keys_from_its_document() {
     // The removal's own device has accepted that epoch already, so it can't
     // follow: it pairs again.
     assert!(matches!(
-        read.open_successor(1, w.alice.keys.sync_keys(), write_document),
+        read.open_successor(1, w.alice.keys.sync_keys(), write_access),
         Err(SuccessorRefused::Stale { .. })
     ));
 }
@@ -1008,7 +1009,7 @@ fn lost_or_stolen_seals_to_the_survivors_enrolment_read_first_not_a_squatter() {
         &[w.rekeyed_shared(), w.rekeyed_mine()],
         &[],
         ReadCompleteness::Whole,
-        write_document,
+        write_access,
     )
     .expect("plans");
     // Re-signed under the new identity, Bob keeps the keys first read.
@@ -1050,7 +1051,7 @@ const FORGED_DOC: [u8; 32] = [0xf6; 32];
 #[test]
 fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
     let w = World::new();
-    let forged = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, &[]);
+    let forged = sign_epoch(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, &[]);
     let binding = EpochBinding::from(&forged);
     let replaced = w.account.replaced().expect("rng");
     let lost = |old: &[FleetEntry], written_off: &[VaultId]| {
@@ -1064,7 +1065,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
             &[w.rekeyed_shared(), w.rekeyed_mine()],
             written_off,
             ReadCompleteness::Whole,
-            write_document,
+            write_access,
         )
     };
     let removal = |old: &[FleetEntry], written_off: &[VaultId]| {
@@ -1076,7 +1077,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
             &w.new_fleet(),
             &[w.rekeyed_shared()],
             written_off,
-            write_document,
+            write_access,
         )
     };
     let mut base = w.before();
@@ -1098,7 +1099,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
     );
     // Seals Carol makes to Alice and Bob, at the epoch and above it.
     let mut sealed = base.clone();
-    let ahead = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 2, &OLD_KEYFILE_KEY, &[]);
+    let ahead = sign_epoch(&w.account, &FORGED, &FORGED_DOC, 2, &OLD_KEYFILE_KEY, &[]);
     for member in [&w.alice, &w.bob, &w.carol] {
         for epoch in [&forged, &ahead] {
             sealed.push(w.old(
@@ -1137,7 +1138,7 @@ fn lost_or_stolen_writes_off_a_vault_only_forgeable_records_say_remains_held() {
 #[test]
 fn lost_or_stolen_lets_a_vault_only_removed_devices_name_drop_out_of_the_index() {
     let w = World::new();
-    let unindexed = VaultEpoch::sign(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, &[]);
+    let unindexed = sign_epoch(&w.account, &FORGED, &FORGED_DOC, 1, &OLD_KEYFILE_KEY, &[]);
     let replaced = w.account.replaced().expect("rng");
     let lost = |old: &[FleetEntry]| {
         plan_lost_or_stolen(
@@ -1150,7 +1151,7 @@ fn lost_or_stolen_lets_a_vault_only_removed_devices_name_drop_out_of_the_index()
             &[w.rekeyed_shared(), w.rekeyed_mine()],
             &[],
             ReadCompleteness::Whole,
-            write_document,
+            write_access,
         )
     };
     // Carol names a vault whose epoch record never arrived: Lost or Stolen
@@ -1187,7 +1188,7 @@ fn a_read_missing_entries_makes_every_vault_one_to_rekey_or_write_off() {
     let w = World::new();
     // A vault only Bob, who remains, holds.
     let mut old = w.before();
-    let bobs = VaultEpoch::sign(&w.account, &BOBS, &BOBS_DOC, 1, &OLD_KEYFILE_KEY, &[]);
+    let bobs = sign_epoch(&w.account, &BOBS, &BOBS_DOC, 1, &OLD_KEYFILE_KEY, &[]);
     old.push(w.old(&w.alice, &FleetRecord::VaultEpoch(bobs.clone())));
     old.push(w.old(
         &w.bob,
@@ -1206,7 +1207,7 @@ fn a_read_missing_entries_makes_every_vault_one_to_rekey_or_write_off() {
             &[w.rekeyed_shared(), w.rekeyed_mine()],
             written_off,
             read,
-            write_document,
+            write_access,
         )
     };
     // From a whole read, no removed device may hold it.
@@ -1234,7 +1235,7 @@ fn a_read_missing_entries_makes_every_vault_one_to_rekey_or_write_off() {
 fn lost_or_stolen_rekeys_from_below_an_epoch_only_the_old_key_signed() {
     let w = World::new();
     let replaced = w.account.replaced().expect("rng");
-    let moved_off = VaultEpoch::sign(
+    let moved_off = sign_epoch(
         &w.account,
         &SHARED,
         &NOBODY_SYNCS_DOC,

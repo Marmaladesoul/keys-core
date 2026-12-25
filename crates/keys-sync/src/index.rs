@@ -25,11 +25,14 @@
 //! device that syncs an indexed vault but hasn't taken part is tied to it
 //! by nothing in the fleet: removing it doesn't re-key the vault.
 //!
-//! Both seal the key of the keyfile the vault opens with, which the core
-//! asks the client's key provider for
-//! ([`crate::VaultKeyProvider::keyfile_key`]), so what a member is given is
-//! what opens the vault. A vault that opens without a keyfile isn't
-//! indexed ([`VerbError::KeyfileRequired`]): the client adds one first.
+//! Both seal the key of the keyfile the vault opens with, and its master
+//! password ([`keys_account::fleet::VaultPassword`]), which the core asks
+//! the client's key provider for ([`crate::VaultKeyProvider`]), so what a
+//! member is given is what opens the vault. A vault that opens without a
+//! keyfile isn't indexed ([`VerbError::KeyfileRequired`]): the client adds
+//! one first. Nor is one the user has shut, whose password the provider
+//! doesn't have ([`VerbError::KeyUnavailable`]), and this device takes its
+//! part in it once it is next opened.
 
 use std::fmt;
 use std::sync::Arc;
@@ -116,7 +119,7 @@ pub struct TakenPart {
     /// Each vault the account indexes that this device took its part in
     /// (or had already), by its id in the account.
     pub indexed: Vec<IndexedVault>,
-    /// Each vault the account indexes whose keyfile key or document ticket
+    /// Each vault the account indexes whose key factors or document ticket
     /// this device couldn't have (or seal) now: nothing was written for it;
     /// ask again.
     pub later: Vec<VaultId>,
@@ -131,6 +134,17 @@ pub struct TakenPart {
     /// ([`IndexRefused::KeyfileDiffers`]). Nothing was written for it;
     /// indexing it again is refused the same way. The user's to see to.
     pub keyfile_changed: Vec<VaultId>,
+    /// Each of [`Self::indexed`] whose password here isn't the account's
+    /// current one. This device wrote its part but the password; indexing
+    /// the vault again, or switching it on for another device, is refused.
+    /// The user's to see to.
+    pub password_differs: Vec<VaultId>,
+    /// Each vault the account indexes and this device holds, but no member
+    /// has sealed it the key the vault's password is sealed under. It wrote
+    /// that it holds the vault, so removing this device re-keys it, but is no
+    /// member until another device switches the vault on for it, or it
+    /// re-keys the vault itself.
+    pub not_switched_on: Vec<VaultId>,
     /// Each vault the account indexes on the document the list syncs it on
     /// that the list names by no id in the account, or by the id this device
     /// handed out for it ([`IndexOutcome::ToName`]) where another device

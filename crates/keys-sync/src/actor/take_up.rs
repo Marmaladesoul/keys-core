@@ -1,10 +1,11 @@
 //! The actor's part in taking up secrets sealed to this device: a re-key
 //! of a vault it syncs ([`crate::rekey`]) or a vault switched on for it
-//! ([`crate::switch`]). Both open the keyfile's key sealed to this device
-//! for the client, and, once the key provider gives that key, join the
-//! epoch's document with the ticket sealed beside it in the same record.
-//! They differ only in which vault the account has for them to take up,
-//! how a refusal reads, and what the joined document's record starts as.
+//! ([`crate::switch`]). Both open the factors sealed to this device for the
+//! client, the keyfile's key and the vault's password, and, once the key
+//! provider gives those, join the epoch's document with the ticket sealed
+//! beside them in the same record. They differ only in which vault the
+//! account has for them to take up, what this device must show first, how a
+//! refusal reads, and what the joined document's record starts as.
 
 use std::sync::Arc;
 
@@ -12,19 +13,20 @@ use keys_account::fleet::{
     DeviceId as FleetDeviceId, FleetRead, FleetVault, KeyfileKeyRefused, OpenedSecrets,
 };
 use keys_pairing::DeviceVaultKey;
-use keys_pairing::vault_seal::KEYFILE_KEY_BYTES;
+use zeroize::Zeroizing;
 
 use super::rekey::rekey_refused;
 use super::switch::take_up_refused;
-use super::{Actor, Input, JoinedFor, Reply, Request};
+use super::{Actor, Input, JoinedFor, Reply, Request, doc_ticket};
 use crate::ids::{DocId, VaultId};
 use crate::index::KeyfileKey;
+use crate::keyfile::{HeldFactors, SealedFactors};
 use crate::rekey::{MoveWord, OfferedMove, RekeyOffer, RekeyRefused, RekeyedVault};
 use crate::service::VerbError;
 use crate::state_file::Proof;
 use crate::succession::RemovalSet;
 use crate::switch::{SwitchedOnVault, TakeUpRefused};
-use crate::transport::{Transport, TransportBinder};
+use crate::transport::{Transport, TransportBinder, WriteAccess};
 
 /// What this device takes up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,26 @@ impl TakeUp {
         }
     }
 
+    /// The key provider doesn't give the vault's password there yet.
+    fn password_not_taken(self) -> VerbError {
+        match self {
+            Self::Rekey(_) => RekeyRefused::PasswordNotRekeyed.into(),
+            Self::SwitchOn => TakeUpRefused::PasswordNotTaken.into(),
+        }
+    }
+
+    /// Why the password the user must type, `typed` so far, isn't
+    /// `password`; `Ok` if it is.
+    fn typed(self, typed: Option<&[u8]>, password: &[u8]) -> Result<(), VerbError> {
+        match (self, typed) {
+            (_, Some(typed)) if typed == password => Ok(()),
+            (Self::Rekey(_), Some(_)) => Err(RekeyRefused::PasswordWrong.into()),
+            (Self::Rekey(_), None) => Err(RekeyRefused::PasswordNeeded.into()),
+            (Self::SwitchOn, Some(_)) => Err(TakeUpRefused::PasswordWrong.into()),
+            (Self::SwitchOn, None) => Err(TakeUpRefused::PasswordNeeded.into()),
+        }
+    }
+
     /// What the joined document's record starts as.
     fn joined_for(self) -> JoinedFor {
         match self {
@@ -73,11 +95,60 @@ impl TakeUp {
 }
 
 /// A take-up: what it takes up, the vault as the client's list names it,
-/// and this device's vault key (the app is unlocked).
+/// this device's vault key (the app is unlocked), the keyfile the client kept
+/// aside when it changed its copy, if it has, and the password the user typed.
 pub(crate) struct TakeUpRequest {
     pub(super) take_up: TakeUp,
     pub(super) vault: VaultId,
     pub(super) vault_key: Arc<DeviceVaultKey>,
+    previous_keyfile: Option<KeyfileKey>,
+    typed_password: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl TakeUpRequest {
+    fn typed_password(&self) -> Option<&[u8]> {
+        self.typed_password.as_deref().map(Vec::as_slice)
+    }
+}
+
+/// What was sealed to this device for a vault it takes up, with the vault's
+/// password, if a record of it opens.
+struct Sealed {
+    secrets: OpenedSecrets,
+    password: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl From<Sealed> for SealedFactors {
+    fn from(sealed: Sealed) -> Self {
+        Self {
+            keyfile_key: sealed.secrets.factors.keyfile_key,
+            password: sealed.password,
+        }
+    }
+}
+
+/// What this device holds a vault with as it takes it up. No `Debug`: it is
+/// secret.
+pub(crate) struct HeldHere {
+    /// What the key provider says the vault opens with, if it opens with a
+    /// keyfile.
+    factors: Option<HeldFactors>,
+    /// For a re-key on a holder's word, the access to the document this
+    /// device syncs the vault on.
+    synced_on: Option<WriteAccess>,
+}
+
+impl HeldHere {
+    /// What a re-key's move must be proven from: the document this device
+    /// syncs the vault on, and the keyfile it held it with there.
+    fn moved_from<'a>(
+        &'a self,
+        request: &'a TakeUpRequest,
+    ) -> Option<(&'a WriteAccess, &'a KeyfileKey)> {
+        let kept_aside = request.previous_keyfile.as_ref();
+        let keyfile_key = kept_aside.or(self.factors.as_ref().map(|held| &held.keyfile_key))?;
+        Some((self.synced_on.as_ref()?, keyfile_key))
+    }
 }
 
 impl From<RekeyedVault> for TakeUpRequest {
@@ -86,6 +157,8 @@ impl From<RekeyedVault> for TakeUpRequest {
             take_up: TakeUp::Rekey(request.word),
             vault: request.vault,
             vault_key: request.vault_key,
+            previous_keyfile: request.previous_keyfile,
+            typed_password: request.typed_password,
         }
     }
 }
@@ -96,70 +169,78 @@ impl From<SwitchedOnVault> for TakeUpRequest {
             take_up: TakeUp::SwitchOn,
             vault: request.vault,
             vault_key: request.vault_key,
+            previous_keyfile: None,
+            typed_password: request.typed_password,
         }
     }
 }
 
 impl<B: TransportBinder> Actor<B> {
-    /// The keyfile's key sealed to this device for the vault `request`
-    /// takes up; see [`crate::SyncService::rekeyed_keyfile`] and
-    /// [`crate::SyncService::switched_on_keyfile`]. For a re-key, first the
-    /// key provider's key for the vault: the old epoch's, which the move
-    /// must be proven under before the client changes its copy to the new
-    /// key, or the new epoch's, where the client changed it already. One
-    /// taken on the user's word has no proof to check.
-    pub(super) fn sealed_keyfile(&mut self, request: TakeUpRequest, reply: Reply<KeyfileKey>) {
-        if request.take_up != TakeUp::Rekey(MoveWord::Proof) {
-            return self.open_sealed_keyfile(&request, None, reply);
-        }
-        if let Err(e) = self.node_ready() {
-            let _ = reply.send(Err(e));
+    /// The factors sealed to this device for the vault `request` takes up;
+    /// see [`crate::SyncService::rekeyed_factors`] and
+    /// [`crate::SyncService::switched_on_factors`]. For a re-key, first what
+    /// this device holds the vault with: the move must be proven from that,
+    /// or, on the user's word, its password compared.
+    pub(super) fn sealed_factors(&mut self, request: TakeUpRequest, reply: Reply<SealedFactors>) {
+        if request.take_up == TakeUp::SwitchOn {
+            let sealed = self
+                .node_ready()
+                .and_then(|()| self.read_to_take_up())
+                .and_then(|read| self.switched_on_sealed(&read, &request));
+            let _ = reply.send(sealed);
             return;
         }
-        let me = self.me.clone();
-        let keys = self.keyfile_keys();
-        tokio::spawn(async move {
-            match keys.of(&request.vault).await {
-                Ok(Some(held_key)) => Self::send(
-                    &me,
-                    Input::SealedKeyfileFrom {
-                        request: Box::new(request),
-                        held_key,
-                        reply,
-                    },
-                ),
-                // A vault that opens without a keyfile isn't synced: there
-                // is no old key to prove the move with.
-                Ok(None) => {
-                    let _ = reply.send(Err(RekeyRefused::MoveUnproven.into()));
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
+        self.held_here(request, reply, |request, held, reply| {
+            Input::SealedFactorsFrom {
+                request,
+                held,
+                reply,
             }
         });
     }
 
-    /// The keyfile's key sealed to this device for the vault `request`
-    /// takes up, a re-key proven under (or already taken up with) `held_key`
-    /// where there is one.
-    pub(super) fn open_sealed_keyfile(
+    /// The factors of a vault switched on for this device. Had it the vault
+    /// before, the user must have typed its password: the vault may be one
+    /// they shut, which removing it and adding it back mustn't open.
+    fn switched_on_sealed(
+        &self,
+        read: &FleetRead,
+        request: &TakeUpRequest,
+    ) -> Result<SealedFactors, VerbError> {
+        let (vault, sealed) = self.sealed_to_take_up(read, request, None)?;
+        let (_, me) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+        if vault.had_by(&me.device_id())
+            && let Some(password) = &sealed.password
+        {
+            request.take_up.typed(request.typed_password(), password)?;
+        }
+        Ok(sealed.into())
+    }
+
+    /// The factors sealed to this device for the re-key `request` takes up,
+    /// for a device that holds the vault as `held`.
+    pub(super) fn sealed_factors_from(
         &mut self,
         request: &TakeUpRequest,
-        held_key: Option<&KeyfileKey>,
-        reply: Reply<KeyfileKey>,
+        held: &HeldHere,
+        reply: Reply<SealedFactors>,
     ) {
-        let opened = self
-            .node_ready()
-            .and_then(|()| self.read_to_take_up())
-            .and_then(|read| {
-                Ok(self
-                    .secrets_to_take_up(&read, request, held_key.map(|key| &**key))?
-                    .keyfile_key)
-            });
+        let opened = self.read_to_take_up().and_then(|read| {
+            // A vault that opens without a keyfile isn't synced: there is
+            // nothing to prove the move with.
+            let factors = held.factors.as_ref().ok_or(RekeyRefused::MoveUnproven)?;
+            let (_, sealed) = self.sealed_to_take_up(&read, request, Some(held))?;
+            if matches!(request.take_up, TakeUp::Rekey(MoveWord::User(_)))
+                && let Some(password) = &sealed.password
+                && **password != *factors.password
+            {
+                request.take_up.typed(request.typed_password(), password)?;
+            }
+            Ok(sealed.into())
+        });
         match opened {
-            Ok(key) if matches!(request.take_up, TakeUp::Rekey(MoveWord::User(_))) => {
-                self.hand_over_vouched(&request.vault, key, reply);
+            Ok(sealed) if matches!(request.take_up, TakeUp::Rekey(MoveWord::User(_))) => {
+                self.hand_over_vouched(&request.vault, sealed, reply);
             }
             opened => {
                 let _ = reply.send(opened);
@@ -167,12 +248,68 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    /// Gives `reply` the key of a re-key of `vault` the user vouched for,
+    /// Asks what this device holds the vault `request` takes up with, once
+    /// the account has it to take up and what was sealed opens, and goes on
+    /// with `then`.
+    fn held_here<R: Send + 'static>(
+        &mut self,
+        request: TakeUpRequest,
+        reply: Reply<R>,
+        then: impl FnOnce(Box<TakeUpRequest>, Box<HeldHere>, Reply<R>) -> Input<B::Transport>
+        + Send
+        + 'static,
+    ) {
+        let asked = (|| {
+            self.node_ready()?;
+            let read = self.read_to_take_up()?;
+            self.sealed_to_take_up(&read, &request, None)?;
+            let (transport, _) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
+            let synced_doc = if request.take_up == TakeUp::Rekey(MoveWord::Proof) {
+                self.synced_doc(&request.vault)
+            } else {
+                None
+            };
+            Ok((transport, synced_doc))
+        })();
+        let (transport, synced_doc) = match asked {
+            Ok(asked) => asked,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let me = self.me.clone();
+        let keys = self.keyfile_keys();
+        let timeout = self.config.tunables.transport_call_timeout;
+        tokio::spawn(async move {
+            let held = async {
+                let factors = keys.factors(&request.vault).await?;
+                let synced_on = match synced_doc {
+                    Some(doc) => Some(doc_ticket(timeout, &*transport, doc).await?.1),
+                    None => None,
+                };
+                Ok(HeldHere { factors, synced_on })
+            }
+            .await;
+            match held {
+                Ok(held) => Self::send(&me, then(Box::new(request), Box::new(held), reply)),
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
+        });
+    }
+
+    /// Gives `reply` the factors of a re-key of `vault` the user vouched for,
     /// once it is on disk that the vault waits for a peer's copy wherever it
-    /// goes next. With the key the client changes its copy, and then nothing
-    /// tells the move from one that was proven, so a take-up cut short and
-    /// begun again without the user's word must find the wait already there.
-    fn hand_over_vouched(&mut self, vault: &VaultId, key: KeyfileKey, reply: Reply<KeyfileKey>) {
+    /// goes next: with them the client changes its copy, and whatever this
+    /// device does after must find the wait already there.
+    fn hand_over_vouched(
+        &mut self,
+        vault: &VaultId,
+        sealed: SealedFactors,
+        reply: Reply<SealedFactors>,
+    ) {
         let Some(record) = self.record_mut(vault) else {
             let _ = reply.send(Err(VerbError::TooManyVaults));
             return;
@@ -188,7 +325,7 @@ impl<B: TransportBinder> Actor<B> {
         let durable = self.made_durable();
         tokio::spawn(async move {
             let answer = if durable.await {
-                Ok(key)
+                Ok(sealed)
             } else {
                 Err(VerbError::StateUnwritable)
             };
@@ -197,64 +334,46 @@ impl<B: TransportBinder> Actor<B> {
     }
 
     /// Takes up what `request` asks; see [`crate::SyncService::take_up_rekey`]
-    /// and [`crate::SyncService::take_up_switch_on`]. First the vault's
-    /// keyfile key, from the key provider.
+    /// and [`crate::SyncService::take_up_switch_on`]. First what this device
+    /// holds the vault with.
     pub(super) fn take_up(&mut self, request: TakeUpRequest, reply: Reply<DocId>) {
-        let asked = (|| {
-            self.node_ready()?;
-            let read = self.read_to_take_up()?;
-            self.secrets_to_take_up(&read, &request, None)?;
-            Ok(())
-        })();
-        if let Err(e) = asked {
-            let _ = reply.send(Err(e));
-            return;
-        }
-        let me = self.me.clone();
-        let keys = self.keyfile_keys();
-        tokio::spawn(async move {
-            match keys.of(&request.vault).await {
-                Ok(keyfile_key) => Self::send(
-                    &me,
-                    Input::TakeUpKeyfile {
-                        request: Box::new(request),
-                        keyfile_key,
-                        reply,
-                    },
-                ),
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
-            }
+        self.held_here(request, reply, |request, held, reply| Input::TakeUpFrom {
+            request,
+            held,
+            reply,
         });
     }
 
-    /// Joins the epoch's document for `request` if the key provider's
-    /// `keyfile_key` for the vault is the one sealed to this device there.
-    pub(super) fn take_up_keyfile(
+    /// Joins the epoch's document for `request` if this device holds the
+    /// vault (`held`) with the factors sealed to it there.
+    pub(super) fn take_up_from(
         &mut self,
         request: &TakeUpRequest,
-        keyfile_key: Option<&KeyfileKey>,
+        held: &HeldHere,
         reply: Reply<DocId>,
     ) {
         let take_up = request.take_up;
-        let sealed = (|| {
+        let planned = (|| {
             let read = self.read_to_take_up()?;
-            let sealed = self.secrets_to_take_up(&read, request, None)?;
-            if keyfile_key.is_none_or(|key| **key != *sealed.keyfile_key) {
-                return Err(take_up.keyfile_not_taken());
+            let (_, sealed) = self.sealed_to_take_up(&read, request, Some(held))?;
+            let factors = held
+                .factors
+                .as_ref()
+                .filter(|held| *held.keyfile_key == *sealed.secrets.factors.keyfile_key)
+                .ok_or_else(|| take_up.keyfile_not_taken())?;
+            if let Some(password) = &sealed.password
+                && **password != *factors.password
+            {
+                return Err(take_up.password_not_taken());
             }
-            Ok(sealed)
-        })();
-        let planned = sealed.and_then(|sealed| {
             // A document ticket is printable ASCII.
-            let ticket =
-                String::from_utf8(sealed.ticket.to_vec()).map_err(|_| take_up.not_sealed())?;
+            let ticket = String::from_utf8(sealed.secrets.ticket.to_vec())
+                .map_err(|_| take_up.not_sealed())?;
             let pairing = self
                 .begin_pairing(&request.vault)
                 .ok_or(VerbError::PairingInFlight)?;
             Ok((ticket, pairing))
-        });
+        })();
         match planned {
             Ok((ticket, pairing)) => self.request(Request::Join {
                 vault: request.vault.clone(),
@@ -269,21 +388,47 @@ impl<B: TransportBinder> Actor<B> {
         }
     }
 
-    /// The secrets sealed to this device in `read` for the vault `request`
-    /// takes up, opened together from one record whose ticket gives write
-    /// access to the epoch's document and whose keyfile key the account
-    /// committed to for the epoch. A re-key's move must be proven under
-    /// `held_key` where it is given ([`Self::rekey_in`]).
+    /// The vault `request` takes up in `read`, and what was sealed to this
+    /// device for it: secrets opened together from one record whose ticket
+    /// gives write access to the epoch's document and whose factors a holder
+    /// of the vault made the epoch with, and the password they open. A
+    /// re-key's move must be proven from what this device holds where that is
+    /// given ([`Self::rekey_in`]).
+    fn sealed_to_take_up<'r>(
+        &self,
+        read: &'r FleetRead,
+        request: &TakeUpRequest,
+        held: Option<&HeldHere>,
+    ) -> Result<(&'r FleetVault, Sealed), VerbError> {
+        let vault = match request.take_up {
+            TakeUp::Rekey(word) => {
+                let from = match (word, held) {
+                    (MoveWord::Proof, Some(held)) => {
+                        let (access, key) =
+                            held.moved_from(request).ok_or(RekeyRefused::MoveUnproven)?;
+                        Some((access, &**key))
+                    }
+                    _ => None,
+                };
+                self.rekey_in(read, &request.vault, word, from)?
+            }
+            TakeUp::SwitchOn => self.switched_on_in(read, &request.vault)?,
+        };
+        let secrets = self.secrets_to_take_up(read, vault, request)?;
+        let password = vault
+            .open_password(&secrets.factors.password_key)
+            .map(|opened| opened.password);
+        Ok((vault, Sealed { secrets, password }))
+    }
+
+    /// The secrets sealed to this device for `vault`, for what `request`
+    /// takes up.
     fn secrets_to_take_up(
         &self,
         read: &FleetRead,
+        vault: &FleetVault,
         request: &TakeUpRequest,
-        held_key: Option<&[u8; KEYFILE_KEY_BYTES]>,
     ) -> Result<OpenedSecrets, VerbError> {
-        let vault = match request.take_up {
-            TakeUp::Rekey(word) => self.rekey_in(read, &request.vault, word, held_key)?,
-            TakeUp::SwitchOn => self.switched_on_in(read, &request.vault)?,
-        };
         if let TakeUp::Rekey(MoveWord::User(vouch)) = request.take_up {
             // What that device sealed, and no other's; nor this one's own,
             // which is never offered.
@@ -352,7 +497,7 @@ impl<B: TransportBinder> Actor<B> {
 
     /// What `pick` takes of the secrets sealed to this device (vault key
     /// `vault_key`) for `vault` at its current epoch in `read`: the epoch's
-    /// ticket and the keyfile's key, by the device that sealed them.
+    /// ticket and factors, by the device that sealed them.
     fn secrets_by_sealer<T>(
         &self,
         read: &FleetRead,
@@ -363,7 +508,7 @@ impl<B: TransportBinder> Actor<B> {
         let (transport, device) = self.enrolled().ok_or(VerbError::NotEnrolled)?;
         self.enrolment_in(read).ok_or(VerbError::NotEnrolled)?;
         let mut opened = vault.opened_by_sealer(&read.view.devices, &device, vault_key, |ticket| {
-            transport.write_ticket_document(ticket).map(|doc| doc.0)
+            transport.write_access(ticket)
         });
         Ok(pick(&mut opened))
     }

@@ -18,8 +18,16 @@
 //! secrets at the current epoch and says what it holds, so it is a member
 //! that a removal of it re-keys. A device seals only to itself here, which
 //! gives it nothing it didn't have: it already holds the document's ticket
-//! and the vault's keyfile. Sealing to another device is the user's choice
-//! of that device, and isn't done here.
+//! and the vault's keyfile, and it takes the password key from a seal some
+//! member made for it. One that holds the vault with no such seal says only
+//! that it holds it (enough for a removal of it to re-key the vault), until
+//! a member switches the vault on for it. Sealing to another device is the
+//! user's choice of that device, and isn't done here.
+//!
+//! **The vault's password** ([`super::password`]) goes in with the vault:
+//! indexing mints the password key and writes the first version. Taking
+//! part writes this device's own copy of the current version, once this
+//! device's password is that one.
 //!
 //! Both are pure: they plan records for the device to write, in order, from
 //! the read it is given, and never read the member list or another device's
@@ -27,30 +35,33 @@
 
 use std::collections::BTreeMap;
 
-use keys_pairing::vault_seal::{KEYFILE_COMMITMENT_BYTES, KEYFILE_KEY_BYTES};
+use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, PasswordKey, VaultFactors, VaultSealError};
 use keys_pairing::{AccountKeys, DeviceVaultKey};
+use zeroize::Zeroizing;
 
 use super::intent::SwitchIntent;
-use super::read::{FleetDevice, FleetVault, FleetView};
+use super::password::{PasswordSlot, PasswordVersion, VaultPassword};
+use super::read::{FleetVault, FleetView};
 use super::record::{
     DeviceId, FleetRecord, HeadHash, Holding, MAX_PEER_HEADS, VaultEpoch, VaultId, move_keys,
 };
-use super::removal::HeldVault;
-use super::secrets::{EpochBinding, SealSecretsError, VaultSecrets};
+use super::secrets::{EpochBinding, HeldSecrets, SealSecretsError, VaultSecrets};
 use crate::DeviceEnrolment;
 use crate::statement::DOC_ID_BYTES;
+use crate::ticket::WriteAccess;
 
 /// The epoch a vault is indexed at: the first. A re-key moves it on from
 /// here, one at a time.
 pub const FIRST_VAULT_EPOCH: u64 = 1;
 
-/// A vault to index: its id in the account, the document it syncs through,
-/// that document's write ticket and the vault's keyfile key.
-pub struct VaultToIndex<'a> {
+/// A vault this device holds, as it keeps it: its id in the account, the
+/// write ticket of the document it syncs through, the keyfile's key and the
+/// master password.
+pub struct HeldVault<'a> {
     pub vault_id: VaultId,
-    pub doc_id: [u8; DOC_ID_BYTES],
     pub ticket: &'a [u8],
     pub keyfile_key: &'a [u8; KEYFILE_KEY_BYTES],
+    pub password: &'a [u8],
 }
 
 /// What a device has of a vault's copies, for the holding it writes: the
@@ -101,45 +112,54 @@ pub enum IndexRefused {
     /// sealed it.
     #[error("the vault's keyfile key isn't the one the account committed to")]
     KeyfileDiffers,
+    /// The master password the vault opens with here isn't the vault's
+    /// current one in the account.
+    #[error("the vault's password isn't the account's current one")]
+    PasswordDiffers,
     #[error(transparent)]
     Seal(#[from] SealSecretsError),
 }
 
-/// The records that put `vault` into the account's index, written by this
-/// device (`me`), as read in `view`, in the order to write them: the
-/// account's first epoch of the vault, signed by `account`, naming its
-/// document; this device's secrets for it, sealed to itself with its vault
-/// key; and its holding, with `heads`. `write_document` reads a ticket: the
-/// document it gives write access to, if any.
+impl From<VaultSealError> for IndexRefused {
+    fn from(error: VaultSealError) -> Self {
+        Self::Seal(error.into())
+    }
+}
+
+/// The records that put `vault` into the account's index on `doc_id`, the
+/// document it syncs through, written by this device (`me`), as read in
+/// `view`, in the order to write them: this device's secrets for it, sealed to
+/// itself with its vault key, and its password, both under a password key
+/// minted here; then the account's first epoch of the vault, signed by
+/// `account`, which is what indexes it; and this device's holding, with
+/// `heads`. `write_access` reads a ticket: what it gives, if it is a write
+/// ticket.
 ///
-/// Asking again once some of them are written plans only what the read
-/// doesn't show yet, so a write cut short is finished by indexing again
-/// with the same vault id.
+/// The epoch comes after what only this device has, as the password key is
+/// nowhere but in its seal: cut short before the epoch, nothing is indexed,
+/// and asking again mints another and writes them all again. Cut short after
+/// it, asking again plans only what the read doesn't show yet.
 ///
 /// # Errors
 /// [`IndexRefused`].
+#[allow(clippy::too_many_arguments)]
 pub fn plan_index(
     view: &FleetView,
     account: &AccountKeys,
     me: &DeviceEnrolment,
     vault_key: &DeviceVaultKey,
-    vault: &VaultToIndex<'_>,
+    vault: &HeldVault<'_>,
+    doc_id: &[u8; DOC_ID_BYTES],
     heads: Heads,
-    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<Vec<FleetRecord>, IndexRefused> {
     if DeviceEnrolment::open(&me.to_bytes(), &account.identity_public_key()).is_err() {
         return Err(IndexRefused::NotTheAccount);
     }
     check_current(view, me)?;
-    if write_document(vault.ticket) != Some(vault.doc_id) {
-        return Err(IndexRefused::TicketNotForDocument);
-    }
-    let mut records = Vec::new();
-    let held = HeldVault {
-        vault_id: vault.vault_id,
-        ticket: vault.ticket,
-        keyfile_key: vault.keyfile_key,
-    };
+    let access = write_access(vault.ticket)
+        .filter(|access| access.doc_id == *doc_id)
+        .ok_or(IndexRefused::TicketNotForDocument)?;
     // The vault's own entry first: a vault the index holds is finished
     // where it is indexed, or refused naming nothing, whatever other vault
     // the index puts on its document. Only a vault the index doesn't hold
@@ -147,55 +167,66 @@ pub fn plan_index(
     // left the account); the old identity key can sign any vault onto any
     // document, and a client renaming an indexed vault to that id would
     // publish under it.
-    match view.vaults.iter().find(|v| v.vault_id == vault.vault_id) {
-        Some(current) if current.doc_id != vault.doc_id => {
+    if let Some(current) = view.vaults.iter().find(|v| v.vault_id == vault.vault_id) {
+        if current.doc_id != *doc_id {
             return Err(IndexRefused::IndexedElsewhere);
         }
-        Some(current) => {
-            records.extend(seal_and_hold(
-                Some(current),
-                &view.devices,
-                &current.binding(),
-                &current.keyfile_commitment,
-                me,
-                vault_key,
-                &held,
-                heads,
-            )?);
-        }
-        None => {
-            if let Some(other) = view.vaults.iter().find(|v| v.doc_id == vault.doc_id) {
-                return Err(IndexRefused::DocIndexedAsAnother(other.vault_id));
-            }
-            // On the account's claim alone: a device whose copy opens with
-            // another keyfile than the epoch moved from couldn't check the
-            // proof, and refusing fails safe.
-            if let Some(moved) = moved_off(view, &vault.doc_id) {
-                return Err(IndexRefused::DocMovedOff(moved));
-            }
-            let epoch = VaultEpoch::sign(
-                account,
-                &vault.vault_id,
-                &vault.doc_id,
-                FIRST_VAULT_EPOCH,
-                vault.keyfile_key,
-                &[],
-            );
-            let binding = EpochBinding::from(&epoch);
-            let commitment = epoch.keyfile_commitment();
-            records.push(FleetRecord::VaultEpoch(epoch));
-            records.extend(seal_and_hold(
-                None,
-                &view.devices,
-                &binding,
-                &commitment,
-                me,
-                vault_key,
-                &held,
-                heads,
-            )?);
-        }
+        let part = part_in(view, current, me, vault_key, vault, &access, heads)?;
+        return if part.password == HeldPassword::Differs {
+            Err(IndexRefused::PasswordDiffers)
+        } else {
+            Ok(part.records)
+        };
     }
+    if let Some(other) = view.vaults.iter().find(|v| v.doc_id == *doc_id) {
+        return Err(IndexRefused::DocIndexedAsAnother(other.vault_id));
+    }
+    // On the account's claim alone: a device whose copy opens with
+    // another keyfile than the epoch moved from couldn't check the
+    // proof, and refusing fails safe.
+    if let Some(moved) = moved_off(view, doc_id) {
+        return Err(IndexRefused::DocMovedOff(moved));
+    }
+    let me_id = me.device_id();
+    let factors = VaultFactors {
+        keyfile_key: Zeroizing::new(*vault.keyfile_key),
+        password_key: PasswordKey::mint()?,
+    };
+    let epoch = VaultEpoch::sign(
+        account,
+        &vault.vault_id,
+        &access,
+        FIRST_VAULT_EPOCH,
+        &factors,
+        &[],
+    );
+    let binding = epoch.binding();
+    let password = VaultPassword::seal(
+        &me_id,
+        &binding,
+        PasswordSlot::A,
+        PasswordVersion::first()?,
+        &factors.password_key,
+        vault.password,
+    )?;
+    let secrets = VaultSecrets::seal(
+        &me_id,
+        &binding,
+        &epoch.checks(),
+        me,
+        &HeldSecrets {
+            ticket: vault.ticket,
+            doc_secret: &access.secret,
+            factors: &factors,
+            move_keys: &[],
+        },
+    )?;
+    let mut records = vec![
+        FleetRecord::VaultSecrets(secrets),
+        FleetRecord::VaultPassword(Box::new(password)),
+        FleetRecord::VaultEpoch(epoch),
+    ];
+    records.extend(holding(None, &binding, &me_id, heads));
     Ok(records)
 }
 
@@ -218,7 +249,9 @@ pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> 
 /// vault it holds (`held`, each with the heads this device has of it), as read
 /// in `view`, in the order to write them: its secrets for the vault at the
 /// current epoch, sealed to itself with its vault key, unless it already
-/// sealed itself them there, and its holding, unless it already says the
+/// sealed itself them there or no member has sealed it the password key; the
+/// vault's current password in its own word, if that is the one it holds and
+/// it isn't there already; its holding, unless it already says the
 /// same; and, where the latest switch intent for this device is its own
 /// switch-off (a release that failed, or a vault the user added back
 /// here), its switch-on of itself, as it holds the vault again. A
@@ -230,7 +263,7 @@ pub fn moved_off(view: &FleetView, doc: &[u8; DOC_ID_BYTES]) -> Option<VaultId> 
 /// its ticket isn't for (a re-key this device hasn't taken up); its keyfile
 /// key differs from one sealed to this device there
 /// ([`IndexRefused::KeyfileDiffers`]); or its ticket can't be sealed.
-/// `write_document` reads a ticket.
+/// `write_access` reads a ticket.
 ///
 /// # Errors
 /// [`IndexRefused::NotCurrent`], or [`IndexRefused::Seal`] if sealing
@@ -240,7 +273,7 @@ pub fn plan_take_part(
     me: &DeviceEnrolment,
     vault_key: &DeviceVaultKey,
     held: &[(HeldVault<'_>, Heads)],
-    write_document: impl Fn(&[u8]) -> Option<[u8; DOC_ID_BYTES]>,
+    write_access: impl Fn(&[u8]) -> Option<WriteAccess>,
 ) -> Result<TakenPart, IndexRefused> {
     check_current(view, me)?;
     let mut taken = TakenPart::default();
@@ -249,23 +282,20 @@ pub fn plan_take_part(
             .vaults
             .iter()
             .find(|v| v.vault_id == vault.vault_id)
-            .filter(|v| write_document(vault.ticket) == Some(v.doc_id));
-        let Some(current) = current else {
+            .and_then(|v| Some((v, v.access(vault.ticket, &write_access)?)));
+        let Some((current, access)) = current else {
             taken.skipped.push(vault.vault_id);
             continue;
         };
-        match seal_and_hold(
-            Some(current),
-            &view.devices,
-            &current.binding(),
-            &current.keyfile_commitment,
-            me,
-            vault_key,
-            vault,
-            heads.clone(),
-        ) {
-            Ok(records) => {
-                taken.records.extend(records);
+        let part = part_in(view, current, me, vault_key, vault, &access, heads.clone());
+        match part {
+            Ok(part) => {
+                taken.records.extend(part.records);
+                match part.password {
+                    HeldPassword::Current => {}
+                    HeldPassword::NoKey => taken.without_password_key.push(vault.vault_id),
+                    HeldPassword::Differs => taken.password_differs.push(vault.vault_id),
+                }
                 let me_id = me.device_id();
                 if current
                     .switch_of(&me_id)
@@ -302,6 +332,13 @@ pub struct TakenPart {
     /// Held vaults whose ticket can't be sealed
     /// ([`SealSecretsError::Ticket`]); as given.
     pub ticket_unsealable: Vec<VaultId>,
+    /// Held vaults no member has sealed this device the password key of; as
+    /// given. Its holding of each is planned, but not its secrets, so it is no
+    /// member until one switches the vault on for it.
+    pub without_password_key: Vec<VaultId>,
+    /// Held vaults whose password here isn't the account's current one; as
+    /// given. This device takes its part in them, but writes no password.
+    pub password_differs: Vec<VaultId>,
 }
 
 /// Refused unless `me` is a current device, as enrolled.
@@ -324,86 +361,117 @@ pub(super) fn is_current(view: &FleetView, me: &DeviceEnrolment) -> bool {
         .is_some_and(|d| d.enrolment.has_request_of(me))
 }
 
-/// The current sealers (among `devices`) of every keyfile key sealed to
-/// this device (`me`, vault key `vault_key`) at `binding` in `current` (the
-/// vault as read, if it is indexed yet) that opens and is the one
-/// `commitment` commits to.
-pub(super) fn committed_sealers(
-    current: Option<&FleetVault>,
-    devices: &[FleetDevice],
-    binding: &EpochBinding,
-    commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
-    me: &DeviceId,
-    vault_key: &DeviceVaultKey,
-) -> Vec<DeviceId> {
-    current
-        .into_iter()
-        .flat_map(|vault| &vault.members)
-        .filter(|member| member.device_id == *me)
-        .flat_map(|member| &member.sealed)
-        .filter(|(sealer, secrets)| {
-            devices
-                .iter()
-                .any(|device| device.enrolment.device_id() == *sealer)
-                && secrets
-                    .open_keyfile_key(me, vault_key, sealer, binding, commitment)
-                    .is_some()
-        })
-        .map(|(sealer, _)| *sealer)
-        .collect()
+/// How the password this device holds for a vault stands against the
+/// account's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldPassword {
+    /// It is the vault's current one, or none has reached this device yet.
+    Current,
+    /// It isn't the vault's current one.
+    Differs,
+    /// Nobody sealed this device the key the password is sealed under.
+    NoKey,
 }
 
-/// This device's secrets at `binding`, sealed to itself, unless `current`
-/// (the vault as read, if it is indexed yet) has them from it already; then
-/// its holding, unless it says the same already. While this device has a
-/// copy of its own (`heads.own`), the holding keeps what its holding there
-/// already claims and adds `heads` (a peer's head as now), so a device
-/// that has merged less since a restart doesn't take back a copy it said
-/// it had; one with no copy of its own (it joined afresh) claims only
-/// `heads`. It lists the peers with the lowest device ids that fit in one statement
-/// ([`MAX_PEER_HEADS`]), so an account of more devices than that names only
-/// those.
-#[allow(clippy::too_many_arguments)]
-fn seal_and_hold(
-    current: Option<&FleetVault>,
-    devices: &[FleetDevice],
-    binding: &EpochBinding,
-    commitment: &[u8; KEYFILE_COMMITMENT_BYTES],
+/// What this device writes to take its part in one vault.
+struct Part {
+    records: Vec<FleetRecord>,
+    password: HeldPassword,
+}
+
+/// This device's part in `vault`, which it holds as `held` (`access`, to its
+/// document): its secrets sealed to itself, unless its own seal there opens
+/// already, with the factors another member sealed it; the vault's current
+/// password in its own word, if that is the one it holds and it isn't there
+/// already; and its holding ([`holding`]).
+fn part_in(
+    view: &FleetView,
+    vault: &FleetVault,
     me: &DeviceEnrolment,
     vault_key: &DeviceVaultKey,
     held: &HeldVault<'_>,
+    access: &WriteAccess,
     heads: Heads,
-) -> Result<Vec<FleetRecord>, IndexRefused> {
+) -> Result<Part, IndexRefused> {
     let me_id = me.device_id();
-    let mut records = Vec::new();
+    let binding = vault.binding();
     // A holder whose key isn't the one the account committed to for the
     // epoch refuses: it never seals, or adopts, another key within an
     // epoch. Only a proven move changes the key.
-    if !binding.commits_to(held.keyfile_key, commitment) {
+    if !vault.commits_to(held.keyfile_key) {
         return Err(IndexRefused::KeyfileDiffers);
     }
-    // Its own seal of the committed key, if one opens, stands; one that
+    let mut records = Vec::new();
+    // Its own seal of the epoch's factors, if one opens, stands; one that
     // doesn't is sealed over.
-    let sealers = committed_sealers(current, devices, binding, commitment, &me_id, vault_key);
-    if !sealers.contains(&me_id) {
-        let left = current.map_or_else(Vec::new, |vault| {
-            vault.left_documents(devices, &me_id, vault_key)
-        });
-        records.push(FleetRecord::VaultSecrets(VaultSecrets::seal(
-            &me_id,
-            binding,
-            commitment,
-            me,
-            held.ticket,
-            held.keyfile_key,
-            &move_keys(&left),
-        )?));
-    }
+    let mut sealed: Vec<(DeviceId, VaultFactors)> = vault
+        .factors_by_sealer(&view.devices, me_id, vault_key, access)
+        .collect();
+    let own = sealed.iter().position(|(sealer, _)| *sealer == me_id);
+    let password = if sealed.is_empty() {
+        HeldPassword::NoKey
+    } else {
+        let (_, factors) = sealed.swap_remove(own.unwrap_or(0));
+        if own.is_none() {
+            let left = vault.left_documents(&view.devices, &me_id, vault_key);
+            records.push(FleetRecord::VaultSecrets(VaultSecrets::seal(
+                &me_id,
+                &binding,
+                &vault.checks,
+                me,
+                &HeldSecrets {
+                    ticket: held.ticket,
+                    doc_secret: &access.secret,
+                    factors: &factors,
+                    move_keys: &move_keys(&left),
+                },
+            )?));
+        }
+        // None opening says nothing: only the device that signs an epoch
+        // writes its first version, as any other may have missed a change.
+        match vault.open_password(&factors.password_key) {
+            Some(current) if *current.password != *held.password => HeldPassword::Differs,
+            Some(current) => {
+                if !vault.has_password_of(&me_id, &factors.password_key, current.version) {
+                    let password = VaultPassword::seal(
+                        &me_id,
+                        &binding,
+                        vault.password_slot_of(&me_id).unwrap_or(PasswordSlot::A),
+                        current.version,
+                        &factors.password_key,
+                        held.password,
+                    )?;
+                    records.push(FleetRecord::VaultPassword(Box::new(password)));
+                }
+                HeldPassword::Current
+            }
+            None => HeldPassword::Current,
+        }
+    };
+    records.extend(holding(Some(vault), &binding, &me_id, heads));
+    Ok(Part { records, password })
+}
+
+/// This device's holding at `binding`, unless `current` (the vault as read,
+/// if it is indexed yet) has it saying the same already. While this device
+/// has a copy of its own (`heads.own`), the holding keeps what its holding
+/// there already claims and adds `heads` (a peer's head as now), so a device
+/// that has merged less since a restart doesn't take back a copy it said it
+/// had; one with no copy of its own (it joined afresh) claims only `heads`.
+/// It lists the peers with the lowest device ids that fit in one statement
+/// ([`MAX_PEER_HEADS`]), so an account of more devices than that names only
+/// those.
+fn holding(
+    current: Option<&FleetVault>,
+    binding: &EpochBinding,
+    me: &DeviceId,
+    heads: Heads,
+) -> Option<FleetRecord> {
     let said = current.and_then(|vault| {
         vault
             .holdings
             .iter()
-            .find(|(device, _)| *device == me_id)
+            .find(|(device, _)| device == me)
             .map(|(_, holding)| holding)
     });
     // What this device already says it holds there, if it still holds it
@@ -419,21 +487,17 @@ fn seal_and_hold(
         .map(|holding| holding.peer_heads.iter().copied().collect())
         .unwrap_or_default();
     peers.extend(heads.peers);
-    peers.remove(&me_id);
-    let peer_heads: Vec<(DeviceId, HeadHash)> = peers.into_iter().take(MAX_PEER_HEADS).collect();
+    peers.remove(me);
     let holding = Holding {
         vault_id: binding.vault_id,
         epoch: binding.epoch,
         doc_id: binding.doc_id,
         has_secrets: true,
         own_head: heads.own,
-        peer_heads,
+        peer_heads: peers.into_iter().take(MAX_PEER_HEADS).collect(),
         released: false,
     };
     // Written again though it reads the same where earlier claims are void:
     // one still on its way there may make them.
-    if heads.claims_void || said != Some(&holding) {
-        records.push(FleetRecord::Holding(holding));
-    }
-    Ok(records)
+    (heads.claims_void || said != Some(&holding)).then_some(FleetRecord::Holding(holding))
 }

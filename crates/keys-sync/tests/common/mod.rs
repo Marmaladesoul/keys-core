@@ -38,7 +38,7 @@ use keys_sync::{
     SyncActivity, SyncConfig, SyncHost, SyncIdentityStore, SyncObserver, SyncService, Transport,
     TransportBinder, TransportError, TransportEvent, Tunables, VaultEngine, VaultFileSnapshot,
     VaultFiles, VaultId, VaultKey, VaultKeyProvider, VaultSyncStatus, VaultSyncWanted, Vouched,
-    Writers,
+    WriteAccess, Writers,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -212,7 +212,7 @@ impl Account {
     /// The account's statement that `vault`'s epoch `epoch` syncs through
     /// `doc`, under the keyfile whose key is [`index::KEYFILE_KEY`].
     pub fn vault_epoch(&self, vault: [u8; 16], doc: DocId, epoch: u64) -> VaultEpoch {
-        VaultEpoch::sign(&self.keys, &vault, &doc.0, epoch, &index::KEYFILE_KEY, &[])
+        self.epoch_with(vault, doc, epoch, index::KEYFILE_KEY, &[])
     }
 
     /// The account's statement that `vault` moved to `doc` at `epoch`, under
@@ -225,17 +225,20 @@ impl Account {
         epoch: u64,
         moved_from: Option<&MovedFrom<'_>>,
     ) -> VaultEpoch {
-        VaultEpoch::sign(
-            &self.keys,
-            &vault,
-            &doc.0,
-            epoch,
-            &rekey::NEW_KEYFILE_KEY,
-            &moved_from
-                .map(LeftDocument::from)
-                .into_iter()
-                .collect::<Vec<_>>(),
-        )
+        let left: Vec<_> = moved_from.map(LeftDocument::from).into_iter().collect();
+        self.epoch_with(vault, doc, epoch, rekey::NEW_KEYFILE_KEY, &left)
+    }
+
+    fn epoch_with(
+        &self,
+        vault: [u8; 16],
+        doc: DocId,
+        epoch: u64,
+        keyfile_key: [u8; KEYFILE_KEY_BYTES],
+        left: &[LeftDocument],
+    ) -> VaultEpoch {
+        let factors = index::factors(keyfile_key);
+        VaultEpoch::sign(&self.keys, &vault, &access(doc), epoch, &factors, left)
     }
 
     pub fn roster(&self, devices: &[&Arc<Device>]) -> Roster {
@@ -315,6 +318,8 @@ pub struct Faults {
     pub hang_set_entry: AtomicBool,
     /// Ticket shares wait while set.
     pub hang_share_ticket: AtomicBool,
+    /// Shares of this document's ticket wait while set.
+    pub hang_share_ticket_of: Mutex<Option<DocId>>,
     /// Listings of unknown writers say there are too many while set, as a
     /// document flooded with them does.
     pub flooded: AtomicBool,
@@ -908,7 +913,7 @@ impl Transport for FakeTransport {
             .unwrap_or_default())
     }
 
-    fn write_ticket_document(&self, ticket: &[u8]) -> Option<DocId> {
+    fn write_access(&self, ticket: &[u8]) -> Option<WriteAccess> {
         let hex = std::str::from_utf8(ticket)
             .ok()?
             .strip_prefix(TICKET_PREFIX)?;
@@ -917,10 +922,14 @@ impl Transport for FakeTransport {
             .keys()
             .copied()
             .find(|d| hex_of(&d.0) == hex)
+            .map(access)
     }
 
     async fn share_ticket(&self, doc: DocId) -> Result<String, TransportError> {
         hang_while(&self.faults.hang_share_ticket).await;
+        while *lock(&self.faults.hang_share_ticket_of) == Some(doc) {
+            tokio::time::sleep(POLL).await;
+        }
         self.up()?;
         Ok(ticket_for(doc))
     }
@@ -1174,6 +1183,15 @@ impl Transport for FakeTransport {
     }
 }
 
+/// What `doc`'s ticket gives over the fake network: a secret of its own.
+pub fn access(doc: DocId) -> WriteAccess {
+    let secret = doc.0.map(|byte| !byte);
+    WriteAccess {
+        doc_id: doc.0,
+        secret: secret.into(),
+    }
+}
+
 /// A ticket for `doc`, as the fake transport writes them.
 pub fn ticket_for(doc: DocId) -> String {
     format!("{TICKET_PREFIX}{}", hex_of(&doc.0))
@@ -1251,6 +1269,10 @@ pub struct FakeKeys {
     /// Why the vaults' key factors are refused, while their keyfile key is
     /// still given.
     pub vault_key_refused: Mutex<Option<KeyError>>,
+    /// The vaults' master password, [`index::PASSWORD`] unless changed.
+    pub password: Mutex<Vec<u8>>,
+    /// The keyfile key a client keeps aside while it takes a re-key up.
+    kept_aside: Mutex<Option<[u8; KEYFILE_KEY_BYTES]>>,
     /// Vaults whose keyfile key the provider refuses, and how.
     pub keyfile_refused: Mutex<BTreeMap<VaultId, KeyError>>,
 }
@@ -1263,6 +1285,8 @@ impl Default for FakeKeys {
             hang: AtomicBool::new(false),
             keyfile_key: Mutex::new(Some(index::KEYFILE_KEY)),
             vault_key_refused: Mutex::new(None),
+            password: Mutex::new(index::PASSWORD.to_vec()),
+            kept_aside: Mutex::new(None),
             keyfile_refused: Mutex::new(BTreeMap::new()),
         }
     }
@@ -1271,6 +1295,24 @@ impl Default for FakeKeys {
 impl FakeKeys {
     pub fn set_keyfile_key(&self, key: Option<[u8; KEYFILE_KEY_BYTES]>) {
         *lock(&self.keyfile_key) = key;
+    }
+
+    /// Changes the copy to a re-key's `keyfile_key`, keeping aside the one it
+    /// opened with, as a client does until the new document is joined. Asked
+    /// again before then, the first one stays kept.
+    pub fn change_copy(&self, keyfile_key: [u8; KEYFILE_KEY_BYTES]) {
+        let held = lock(&self.keyfile_key).replace(keyfile_key);
+        let mut kept_aside = lock(&self.kept_aside);
+        *kept_aside = kept_aside.or(held);
+    }
+
+    pub fn kept_aside(&self) -> Option<Zeroizing<[u8; KEYFILE_KEY_BYTES]>> {
+        (*lock(&self.kept_aside)).map(Zeroizing::new)
+    }
+
+    /// The new document is joined: what was kept aside is let go.
+    pub fn let_go_of_kept_aside(&self) {
+        *lock(&self.kept_aside) = None;
     }
 }
 
@@ -1285,7 +1327,7 @@ impl VaultKeyProvider for FakeKeys {
             return Err(refused);
         }
         Ok(VaultKey {
-            password: Zeroizing::new(b"test-only".to_vec()),
+            password: Zeroizing::new(lock(&self.password).clone()),
             keyfile: None,
         })
     }

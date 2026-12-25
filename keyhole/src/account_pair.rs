@@ -53,7 +53,7 @@ use crate::account::{
     ACCOUNT_FILE, DEVICE_SYNC_FILE, DEVICE_VAULT_FILE, ENROLMENT_FILE, RECOVERY_CODE_FILE,
     make_secret_dir, read, store_device, write_secret,
 };
-use crate::account_net::{SYNC_POLL, SYNC_WAIT, sequence, unhex};
+use crate::account_net::{SYNC_POLL, SYNC_WAIT, sequence, signed_epoch_records, unhex};
 use crate::pairing::{hex, kebab, set_up_word};
 use crate::pairing_net::{RUN_START_WAIT, RunEnd, display_run, type_run};
 
@@ -135,6 +135,7 @@ const LENGTH_BYTES: usize = 4;
 /// The vault the account starts with, and how it looks.
 const VAULT_ID: [u8; 16] = [0x7a; 16];
 const VAULT_FIRST_EPOCH: u64 = 1;
+const VAULT_PASSWORD: &[u8] = b"keyhole account-pair password";
 const VAULT_NAME: &str = "Family";
 
 /// The id of this setup's vault named `name`, if it has one: for
@@ -319,7 +320,10 @@ impl Fleet {
     /// The reader's contract: fetch every entry small enough to be a
     /// record, from any author, read them with what was kept last time, and
     /// keep what the read says to keep. An entry whose fetch fails is left
-    /// for the next read.
+    /// for the next read. All are fetched at once: a device may stop having
+    /// heard of entries whose content it never fetched, and read later with
+    /// nobody left to serve them, which then costs one fetch's deadline
+    /// however many there are.
     pub(crate) async fn read(&mut self, device: &Device) -> Result<FleetReadResult> {
         Ok(self.read_noting_misses(device).await?.0)
     }
@@ -329,22 +333,23 @@ impl Fleet {
         &mut self,
         device: &Device,
     ) -> Result<(FleetReadResult, FleetReadCompleteness)> {
-        let mut fetched = Vec::new();
-        let mut completeness = FleetReadCompleteness::Whole;
+        let mut under_way = Vec::new();
         for entry in device.node.list_entries(self.doc.clone()).await? {
             if !fleet_entry_to_fetch(entry.size_bytes) {
                 continue;
             }
-            match device
-                .node
-                .fetch_checked_blob(self.doc.clone(), entry.hash_hex, fleet_entry_max_bytes())
-                .await
-            {
-                Ok(value) => fetched.push(FleetEntryRecord {
-                    author: unhex(&entry.author)?,
-                    key: entry.key,
-                    value,
-                }),
+            let (node, doc) = (device.node.clone(), self.doc.clone());
+            let fetch = tokio::spawn(async move {
+                node.fetch_checked_blob(doc, entry.hash_hex, fleet_entry_max_bytes())
+                    .await
+            });
+            under_way.push((unhex(&entry.author)?, entry.key, fetch));
+        }
+        let mut fetched = Vec::new();
+        let mut completeness = FleetReadCompleteness::Whole;
+        for (author, key, fetch) in under_way {
+            match fetch.await? {
+                Ok(value) => fetched.push(FleetEntryRecord { author, key, value }),
                 Err(_) => completeness = FleetReadCompleteness::MissedEntries,
             }
         }
@@ -489,19 +494,23 @@ pub async fn fleet_create(dir: &Path, name: &str, without_backup_key: bool) -> R
         device.author.clone(),
     )?;
     write_secret(dir, ENROLMENT_FILE, &enrolment)?;
-    let vault_doc = unhex(&device.node.create_doc().await?)?;
+    let vault_doc = device.node.create_doc().await?;
+    let signed = account.keys.sign_vault_epoch(
+        VAULT_ID.to_vec(),
+        device.node.share_doc(vault_doc, true).await?.into_bytes(),
+        VAULT_FIRST_EPOCH,
+        keys_ffi::generate_keyfile()?,
+        VAULT_PASSWORD.to_vec(),
+        enrolment.clone(),
+    )?;
+    let [secrets, password, epoch] = signed_epoch_records(signed);
     let records = [
         enrolment_record(enrolment),
         info_record(TRUSTED_PLATFORM),
         name_record(device.device_id(), name),
-        FleetRecordInput::VaultEpoch {
-            vault_epoch: account.keys.sign_vault_epoch(
-                VAULT_ID.to_vec(),
-                vault_doc,
-                VAULT_FIRST_EPOCH,
-                keys_ffi::generate_keyfile()?,
-            )?,
-        },
+        secrets,
+        password,
+        epoch,
         FleetRecordInput::VaultLook {
             vault_id: VAULT_ID.to_vec(),
             name: VAULT_NAME.to_owned(),

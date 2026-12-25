@@ -94,14 +94,33 @@ fun commitFields(bitstring, bitstring, bitstring): bitstring [data].
 letfun commitment(k: bitstring, v: bitstring, e: bitstring, doc: bitstring) =
   kfMac(k, labelCommit, commitFields(v, e, doc)).
 
+(* ─── the password key and the holder proof ────────────────────────────── *)
+
+(* An epoch's two factors, in one envelope: the keyfile key and the password
+   key. *)
+fun factors(bitstring, bitstring): bitstring [data].
+(* HMAC-SHA256(HKDF-SHA256(keyfile key ‖ document secret, label),
+   lv_cat(fields)) (keys-pairing vault_seal::holder_proof): the same MAC as
+   the commitment's, keyed by both secrets under a label of its own. *)
+fun both(bitstring, bitstring): bitstring [data].
+const labelHolder: bitstring.
+(* What it covers: vault, epoch, document, password key. *)
+fun holderFields(bitstring, bitstring, bitstring, bitstring): bitstring [data].
+(* The password in the fleet document: a perfect AEAD under the password key,
+   bound to its vault, epoch and document. The padding hides its length,
+   which the model has none of. *)
+fun pwSeal(bitstring, bitstring, bitstring): bitstring.
+reduc forall k: bitstring, a: bitstring, m: bitstring; pwOpen(k, a, pwSeal(k, a, m)) = m.
+fun passwordPlace(bitstring, bitstring, bitstring): bitstring [data].
+
 (* ─── what the account and its devices sign ───────────────────────────── *)
 
 (* Each is a statement of its own label, so none reads as another. An
    enrolment: the device's signing key, relay key and vault key. *)
 fun enrolment(spkey, kempk, kempk): bitstring [data].
 (* A vault epoch: vault, document, epoch, the commitment to its keyfile
-   key. *)
-fun epochOf(bitstring, bitstring, bitstring, bitstring): bitstring [data].
+   key, its holder proof. *)
+fun epochOf(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 (* vault, document, member (by id), epoch, then the two envelopes. *)
 fun secretsRecord(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring, bitstring): bitstring [data].
 (* The associated data an envelope binds: vault, document, epoch, sealer,

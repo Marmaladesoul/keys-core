@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 use keys_ffi::keys_iroh_sync::{Identity, IrohNode, NodeConfig, bind_local_node_for_testing};
 use keys_ffi::{
     DeviceSyncKeys, FleetEntryRecord, FleetKey, FleetReadResult, FleetRecordInput,
-    PairingAccountKeys, PairingDeviceKeys, fleet_entry_max_bytes, fleet_entry_to_fetch,
-    next_statement_sequence, read_fleet,
+    PairingAccountKeys, PairingDeviceKeys, SignedVaultEpoch, fleet_entry_max_bytes,
+    fleet_entry_to_fetch, next_statement_sequence, read_fleet,
 };
 
 use crate::pairing::hex;
@@ -44,6 +44,22 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// What the device that signed a vault's epoch writes, in order: its own
+/// secrets and the password, then the epoch.
+pub(crate) fn signed_epoch_records(signed: SignedVaultEpoch) -> [FleetRecordInput; 3] {
+    [
+        FleetRecordInput::VaultSecrets {
+            secrets: signed.my_secrets,
+        },
+        FleetRecordInput::VaultPassword {
+            password: signed.password,
+        },
+        FleetRecordInput::VaultEpoch {
+            vault_epoch: signed.vault_epoch,
+        },
+    ]
 }
 
 /// One device: its keys and a node on the loopback interface.

@@ -7,13 +7,16 @@ use keys_pairing::address::{MAX_DISPLAY_NAME_CHARS, MAX_RELAY_URL_BYTES};
 use keys_pairing::hybrid::{KeyId, KeyRole};
 use keys_pairing::invite::INVITE_ID_BYTES;
 use keys_pairing::keys::SIGNATURE_BYTES;
-use keys_pairing::vault_seal::{KEYFILE_KEY_BYTES, MoveKey};
+use keys_pairing::vault_seal::{
+    HOLDER_PROOF_BYTES, KEYFILE_KEY_BYTES, MOVE_PROOF_BYTES, MoveKey, PasswordKey, VaultFactors,
+};
 use keys_pairing::{
     AccountKeys, DeviceKeys, DevicePublicKeys, FleetKey, FriendshipKey, Invite, PairingAddress,
     RecoverySecret,
 };
 use zeroize::Zeroizing;
 
+use super::password::CHANGE_ID_BYTES;
 use super::read::FleetRefused;
 use super::record::MAX_PEER_HEADS;
 use super::*;
@@ -21,9 +24,11 @@ use crate::enrolment::{DeviceEnrolment, EnrolmentRequest};
 use crate::friendship::{FriendshipPlace, MAX_FRIENDSHIP_TICKET_BYTES};
 use crate::statement::{FleetKind, Placement, Statement, StatementError, StatementKind};
 use crate::test_support::{
-    code_signs, commitment, kat_account, kat_device_sync, left, rekey_proof, stand_in_device_id,
-    unhex, usable_ed25519, usable_signing_key, with_ed25519_half,
+    PASSWORD, PASSWORD_KEY, access, checks, code_signs, factors, kat_account, kat_device_sync,
+    left, rekey_proof, seal_secrets, sign_epoch, stand_in_device_id, unhex, usable_ed25519,
+    usable_signing_key, with_ed25519_half,
 };
+use crate::ticket::WriteAccess;
 
 const DOC: [u8; 32] = [0xf1; 32];
 const VAULT: VaultId = [0x7a; 16];
@@ -136,7 +141,7 @@ impl Fleet {
     }
 
     fn epoch(&self, epoch: u64, doc: [u8; 32]) -> FleetRecord {
-        FleetRecord::VaultEpoch(VaultEpoch::sign(
+        FleetRecord::VaultEpoch(sign_epoch(
             &self.account,
             &VAULT,
             &doc,
@@ -145,6 +150,12 @@ impl Fleet {
             &[],
         ))
     }
+}
+
+/// The move key of the stand-in document `doc`, whose epoch's keyfile key is
+/// `keyfile_key`.
+fn move_key(doc: &[u8; 32], keyfile_key: &[u8; KEYFILE_KEY_BYTES]) -> MoveKey {
+    MoveKey::of(keyfile_key, &access(doc).secret)
 }
 
 fn name(device: &Device, name: &str) -> FleetRecord {
@@ -451,7 +462,7 @@ fn account_records_not_signed_by_this_account_are_refused() {
         fleet.own(
             &fleet.alice,
             4,
-            &FleetRecord::VaultEpoch(VaultEpoch::sign(
+            &FleetRecord::VaultEpoch(sign_epoch(
                 &other.account,
                 &VAULT,
                 &VAULT_DOC,
@@ -873,7 +884,7 @@ fn every_record_round_trips_through_its_byte_form() {
     let from = left(&DOC, &from_key);
     let most = vec![from.clone(); MAX_MOVE_PROOFS];
     let epoch = |moved_from: &[LeftDocument]| {
-        FleetRecord::VaultEpoch(VaultEpoch::sign(
+        FleetRecord::VaultEpoch(sign_epoch(
             &account,
             &VAULT,
             &VAULT_DOC,
@@ -895,6 +906,8 @@ fn every_record_round_trips_through_its_byte_form() {
             .expect("usable keys"),
         ),
         FleetRecord::Tombstone(Tombstone::sign(&account, &device)),
+        vault_password(&device, &VAULT_EPOCH_3, PasswordSlot::A, 1, PASSWORD),
+        vault_password(&device, &VAULT_EPOCH_3, PasswordSlot::B, u64::MAX, b""),
         epoch(&[]),
         epoch(&[from]),
         epoch(&most),
@@ -999,7 +1012,7 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
     match kind {
         FleetKind::Enrolment => FleetRecord::Enrolment(bob.clone()),
         FleetKind::Tombstone => FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &alice)),
-        FleetKind::VaultEpoch => FleetRecord::VaultEpoch(VaultEpoch::sign(
+        FleetKind::VaultEpoch => FleetRecord::VaultEpoch(sign_epoch(
             &fleet.account,
             &VAULT,
             &VAULT_DOC,
@@ -1064,14 +1077,14 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             knock: InviteKnock::Opened,
         }),
         FleetKind::VaultSecrets => FleetRecord::VaultSecrets(
-            VaultSecrets::seal(
+            seal_secrets(
                 &alice,
                 &at,
-                &commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, u64::MAX),
+                &checks(&KEYFILE_KEY, &VAULT, &VAULT_DOC, u64::MAX),
                 bob,
                 &[b't'; MAX_VAULT_TICKET_BYTES],
                 &KEYFILE_KEY,
-                &vec![MoveKey::of(&KEYFILE_KEY); MAX_MOVE_PROOFS],
+                &vec![move_key(&DOC, &KEYFILE_KEY); MAX_MOVE_PROOFS],
             )
             .expect("seals"),
         ),
@@ -1127,7 +1140,32 @@ fn longest_record(fleet: &Fleet, recovery: &RecoverySecret, kind: FleetKind) -> 
             u64::MAX,
             &[b't'; MAX_FRIENDSHIP_TICKET_BYTES],
         ),
+        FleetKind::VaultPassword => vault_password(
+            &alice,
+            &at,
+            PasswordSlot::B,
+            u64::MAX,
+            &[b'p'; MAX_VAULT_PASSWORD_BYTES],
+        ),
     }
+}
+
+/// `writer`'s record of `password` as version `version` at `at`, under
+/// [`PASSWORD_KEY`].
+fn vault_password(
+    writer: &DeviceId,
+    at: &EpochBinding,
+    slot: PasswordSlot,
+    version: u64,
+    password: &[u8],
+) -> FleetRecord {
+    let version = PasswordVersion {
+        version,
+        change_id: [0x3e; CHANGE_ID_BYTES],
+    };
+    FleetRecord::VaultPassword(Box::new(
+        VaultPassword::seal(writer, at, slot, version, &PASSWORD_KEY, password).expect("seals"),
+    ))
 }
 
 /// The account's link from `person` to a friendship at `epoch`.
@@ -1225,7 +1263,7 @@ fn the_accounts_records_signed_again_count_only_under_the_new_key() {
             .expect("usable keys"),
         ),
         FleetRecord::Tombstone(Tombstone::sign(&account, &device)),
-        FleetRecord::VaultEpoch(VaultEpoch::sign(
+        FleetRecord::VaultEpoch(sign_epoch(
             &account,
             &VAULT,
             &VAULT_DOC,
@@ -1281,10 +1319,10 @@ fn an_epoch_signed_again_keeps_its_commitment_and_proof_exactly() {
     let from_key = [0x6b; KEYFILE_KEY_BYTES];
     let from = [left(&DOC, &from_key), left(&KAT_FROM_DOC, &[0x6c; 32])];
     for moved_from in [&from[..0], &from[..1], &from[..]] {
-        let epoch = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, moved_from);
+        let epoch = sign_epoch(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, moved_from);
         assert_eq!(epoch.moved_from().len(), moved_from.len());
         let again = epoch.signed_again(&replaced);
-        assert_eq!(again.keyfile_commitment(), epoch.keyfile_commitment());
+        assert_eq!(again.checks(), epoch.checks());
         assert_eq!(again.moved_from(), epoch.moved_from());
         assert!(again.commits_to(&KEYFILE_KEY));
         assert!(!again.commits_to(&from_key));
@@ -1296,7 +1334,7 @@ fn an_epoch_signed_again_keeps_its_commitment_and_proof_exactly() {
         .expect("the new key's") else {
             panic!("an epoch");
         };
-        assert_eq!(read.keyfile_commitment(), epoch.keyfile_commitment());
+        assert_eq!(read.checks(), epoch.checks());
         assert_eq!(read.moved_from(), epoch.moved_from());
         // The signed fields but the signature are the old epoch's, byte
         // for byte.
@@ -1492,45 +1530,37 @@ fn account_records_known_answer() {
         .encode()
         .expect("encodes");
     assert_eq!(tombstone, unhex(KAT_TOMBSTONE));
-    let epoch = FleetRecord::VaultEpoch(VaultEpoch::sign(
-        &account,
-        &VAULT,
-        &VAULT_DOC,
-        3,
-        &KEYFILE_KEY,
-        &[],
-    ))
-    .encode()
-    .expect("encodes");
-    assert_eq!(epoch, unhex(KAT_VAULT_EPOCH));
-    let from = left(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY);
-    let moved = VaultEpoch::sign(&account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, &[from]);
-    let proof = moved.moved_from()[0];
-    let committed = commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
-    let bytes = FleetRecord::VaultEpoch(moved).encode().expect("encodes");
+    let checks = EpochChecks {
+        holder_proof: KAT_HOLDER_PROOF,
+        ..checks(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3)
+    };
+    let epoch = |moved_from: Vec<RekeyProof>| {
+        FleetRecord::VaultEpoch(VaultEpoch::sign_checked(
+            &account,
+            &VAULT_EPOCH_3,
+            &checks,
+            moved_from,
+        ))
+        .encode()
+        .expect("encodes")
+    };
+    assert_eq!(epoch(vec![]), unhex(KAT_VAULT_EPOCH));
+    let bytes = epoch(vec![KAT_REKEY_PROOF]);
     assert_eq!(bytes, unhex(KAT_MOVED_VAULT_EPOCH));
     let identity = account.public_keys().identity;
     let opened = VaultEpoch::open(&bytes, &identity).expect("opens");
-    assert_eq!(opened.moved_from(), [proof]);
+    assert_eq!(opened.binding(), VAULT_EPOCH_3);
+    assert_eq!(opened.checks(), checks);
+    assert_eq!(opened.moved_from(), [KAT_REKEY_PROOF]);
     assert!(opened.commits_to(&KEYFILE_KEY));
     assert!(!opened.commits_to(&KAT_FROM_KEYFILE_KEY));
-    assert!(proof.proves(
-        &MoveKey::of(&KAT_FROM_KEYFILE_KEY),
-        &VAULT,
-        &VAULT_DOC,
-        3,
-        &committed
-    ));
-    assert!(!proof.proves(
-        &MoveKey::of(&KAT_FROM_KEYFILE_KEY),
-        &VAULT,
-        &[0xd3; 32],
-        3,
-        &committed
-    ));
-    // The account signs the commitment and the proof with the rest: a
+    // The account signs the commitment and the proofs with the rest: a
     // different one fails it.
-    for at in [VAULT_EPOCH_FLAG - 1, bytes.len() - SIGNATURE_BYTES - 1] {
+    for at in [
+        VAULT_EPOCH_FLAG - HOLDER_PROOF_BYTES - 1,
+        VAULT_EPOCH_FLAG - 1,
+        bytes.len() - SIGNATURE_BYTES - 1,
+    ] {
         let mut forged = bytes.clone();
         forged[at] ^= 1;
         assert_eq!(
@@ -1541,13 +1571,14 @@ fn account_records_known_answer() {
     }
 }
 
-/// A move proof proves exactly its move, and only under the keyfile key of
-/// the epoch the vault moved from: not under any other key (the account
-/// identity key's holder has none of the vault's), and not for another
-/// vault, new document or new epoch; and a proof claiming another document
-/// to move from proves nothing either.
+/// A move proof proves exactly its move, and only under the keyfile key and
+/// the document secret of the epoch the vault moved from: not under any other
+/// (the account identity key's holder has none of the vault's), and not for
+/// another vault, new document or new epoch, or other keys there; and a proof
+/// claiming another document to move from proves nothing either.
 #[test]
-fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
+fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_keys() {
+    const OTHER_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6c; KEYFILE_KEY_BYTES];
     let from_key = KAT_FROM_KEYFILE_KEY;
     let proof = rekey_proof(
         &from_key,
@@ -1557,37 +1588,53 @@ fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
         3,
         &KEYFILE_KEY,
     );
-    let committed = commitment(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
-    assert!(proof.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 3, &committed));
+    let to = VAULT_EPOCH_3;
+    let theirs = checks(&KEYFILE_KEY, &VAULT, &VAULT_DOC, 3);
+    let held = move_key(&KAT_FROM_DOC, &from_key);
+    assert!(proof.proves(&held, &to, &theirs));
     assert!(proof.claims_from(&KAT_FROM_DOC));
     assert!(!proof.claims_from(&VAULT_DOC));
-    // The new epoch's own key, or any other, proves nothing.
-    for key in [
-        KEYFILE_KEY,
-        [0; KEYFILE_KEY_BYTES],
-        [0x6c; KEYFILE_KEY_BYTES],
-    ] {
-        assert!(!proof.proves(&MoveKey::of(&key), &VAULT, &VAULT_DOC, 3, &committed));
+    // The new epoch's own key, or any other, proves nothing, nor does the
+    // old one with another document's secret.
+    for key in [KEYFILE_KEY, [0; KEYFILE_KEY_BYTES], OTHER_KEY] {
+        assert!(!proof.proves(&move_key(&KAT_FROM_DOC, &key), &to, &theirs));
     }
-    // Another vault, new document, new epoch or new keyfile.
-    assert!(!proof.proves(
-        &MoveKey::of(&from_key),
-        &[0x7b; 16],
-        &VAULT_DOC,
-        3,
-        &committed
-    ));
-    assert!(!proof.proves(&MoveKey::of(&from_key), &VAULT, &[0xd3; 32], 3, &committed));
-    assert!(!proof.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 4, &committed));
-    assert!(!proof.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 2, &committed));
-    let other_key = commitment(&[0x6c; KEYFILE_KEY_BYTES], &VAULT, &VAULT_DOC, 3);
-    assert!(!proof.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 3, &other_key));
+    assert!(!proof.proves(&move_key(&VAULT_DOC, &from_key), &to, &theirs));
+    // Another vault, new document or new epoch.
+    for elsewhere in [
+        EpochBinding {
+            vault_id: [0x7b; 16],
+            ..to
+        },
+        EpochBinding {
+            doc_id: [0xd3; 32],
+            ..to
+        },
+        EpochBinding { epoch: 4, ..to },
+        EpochBinding { epoch: 2, ..to },
+    ] {
+        assert!(!proof.proves(&held, &elsewhere, &theirs), "{elsewhere:?}");
+    }
+    // Another keyfile, or another password key.
+    let other_keyfile = checks(&OTHER_KEY, &VAULT, &VAULT_DOC, 3);
+    let other_password_key = VaultFactors {
+        password_key: PasswordKey::mint().expect("rng"),
+        ..factors(&KEYFILE_KEY)
+    };
+    let other_password_key = to.checks(&other_password_key, &access(&VAULT_DOC).secret);
+    assert_eq!(
+        other_password_key.keyfile_commitment,
+        theirs.keyfile_commitment
+    );
+    for other in [other_keyfile, other_password_key] {
+        assert!(!proof.proves(&held, &to, &other));
+    }
     // The same MAC, claiming another document moved from.
     let other_doc = RekeyProof {
         from_doc: [0x98; 32],
         ..proof
     };
-    assert!(!other_doc.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 3, &committed));
+    assert!(!other_doc.proves(&held, &to, &theirs));
     // Made under another key, for the same move: proves only under that
     // key.
     let planted = rekey_proof(
@@ -1599,7 +1646,7 @@ fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
         &KEYFILE_KEY,
     );
     assert_ne!(planted.mac, proof.mac);
-    assert!(!planted.proves(&MoveKey::of(&from_key), &VAULT, &VAULT_DOC, 3, &committed));
+    assert!(!planted.proves(&held, &to, &theirs));
 }
 
 /// Whoever holds the account identity key can re-sign a moved epoch, but
@@ -1610,14 +1657,12 @@ fn a_rekey_proof_proves_only_its_move_under_the_old_epochs_key() {
 fn a_moved_epoch_resigned_with_another_commitment_is_unproven() {
     let fleet = Fleet::new();
     let from = left(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY);
-    let honest = VaultEpoch::sign(&fleet.account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, &[from]);
+    let honest = sign_epoch(&fleet.account, &VAULT, &VAULT_DOC, 3, &KEYFILE_KEY, &[from]);
     let planted_key = [0x6c; KEYFILE_KEY_BYTES];
-    let swapped = VaultEpoch::sign_committed(
+    let swapped = VaultEpoch::sign_checked(
         &fleet.account,
-        &VAULT,
-        &VAULT_DOC,
-        3,
-        &commitment(&planted_key, &VAULT, &VAULT_DOC, 3),
+        &VAULT_EPOCH_3,
+        &checks(&planted_key, &VAULT, &VAULT_DOC, 3),
         honest.moved_from().to_vec(),
     );
     let read = |epoch: VaultEpoch| {
@@ -1626,10 +1671,10 @@ fn a_moved_epoch_resigned_with_another_commitment_is_unproven() {
         fleet.read(entries).view.vaults.remove(0)
     };
     let (honest, swapped) = (read(honest), read(swapped));
-    assert!(honest.move_proven_from(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY));
+    assert!(honest.move_proven_from(&access(&KAT_FROM_DOC), &KAT_FROM_KEYFILE_KEY));
     assert!(swapped.claims_moved_from(&KAT_FROM_DOC));
     assert!(swapped.commits_to(&planted_key));
-    assert!(!swapped.move_proven_from(&KAT_FROM_DOC, &KAT_FROM_KEYFILE_KEY));
+    assert!(!swapped.move_proven_from(&access(&KAT_FROM_DOC), &KAT_FROM_KEYFILE_KEY));
 }
 
 /// A vault epoch's byte form is exact: a count of proofs that aren't there
@@ -1663,8 +1708,21 @@ fn a_vault_epoch_not_in_its_exact_form_is_malformed() {
 }
 
 /// Where a vault epoch's count of proofs sits: after the vault id, document,
-/// epoch and keyfile commitment.
-const VAULT_EPOCH_FLAG: usize = 16 + 32 + 8 + 32;
+/// epoch, keyfile commitment and holder proof.
+const VAULT_EPOCH_FLAG: usize = 16 + 32 + 8 + 32 + HOLDER_PROOF_BYTES;
+
+const VAULT_EPOCH_3: EpochBinding = EpochBinding {
+    vault_id: VAULT,
+    doc_id: VAULT_DOC,
+    epoch: 3,
+};
+/// Stand-ins, as the account signs the fields without reading them. The
+/// proofs' own known answers are in `keys_pairing::vault_seal`.
+const KAT_HOLDER_PROOF: [u8; HOLDER_PROOF_BYTES] = [0x4d; HOLDER_PROOF_BYTES];
+const KAT_REKEY_PROOF: RekeyProof = RekeyProof {
+    from_doc: KAT_FROM_DOC,
+    mac: [0x3c; MOVE_PROOF_BYTES],
+};
 
 /// The document [`KAT_MOVED_VAULT_EPOCH`] moves from, at epoch 2, and that
 /// epoch's keyfile key.
@@ -1673,115 +1731,116 @@ const KAT_FROM_KEYFILE_KEY: [u8; KEYFILE_KEY_BYTES] = [0x6b; KEYFILE_KEY_BYTES];
 const KAT_MOVED_VAULT_EPOCH: &str = concat!(
     "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
     "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983",
-    "eb5d8857870df09663341b49de1fbf5811ec15b99c250b810199999999999999",
-    "99999999999999999999999999999999999999999999999999197c8cc626066a",
-    "3cbf255327f38e4bed987df259db3b09b75674370377c9c0382cb600cb706d39",
-    "dd334dfa4c8099db5f6a03b155a226e9683bb08f83184c60bf067da12e196bee",
-    "b7c46fb9096b152ff13b2badeac375471964810ce5286e7f99790f85769daa89",
-    "45d331856ca555779427f3623b9b937bf6842b6fb1e3efff76432cf8de411efa",
-    "4b5b1a0628c5bde10a0502c3a5738f269eef679616113d826c8d8410f8f51195",
-    "ba68ddb4a39a09c5c130da56ef34135d5c22b4119b0452d0b218b3b205ae509b",
-    "54a99c197c6e1061243f4e502b1de78e93c54a0b4dbd31eefe30252c6a8cd135",
-    "bdabe1c9bbd0a013cb8477672334477254fcb4c86584ca80b65566761827cebc",
-    "169e9af112193970866db387655e72adf91c8c4f88a66bfcc9f352caa3cfbd53",
-    "7cb2aa4b7ef85e5adb888c800108302cbe8df682dbbfba69a707d833d95ef226",
-    "8f26549d15d8acbd2e8fd6f81584fcabc48570185b47ebd5ef83c0d9ed9f3ad7",
-    "3c5061a300d0d9d837ff3f7ec65f2153fbe10755dbb3e5cbc806ca9be73e9102",
-    "583b4108bcbf8528fd1e57f046cce3c936435217696934f805a08fd5fb32138b",
-    "f68024596cd0f29b626fad46f095b869e9d845ca0917442f36e7b2c4f71b09fb",
-    "a7c8f72c0f6b5bd7cccd26b7edff56de074eaf21908f13fc3644cdd19a1366ec",
-    "a02c76d1c993ee42c9570b96069878e85b93dce267bc143d31eb3557e6757adf",
-    "0f346d40faa1e2aec224ea4aaea5d7b246b4313f906e00d4bdafe218b666d1d0",
-    "2bc762af348d1f22a00ae9c84f60de75e2bd09b465e1d87a1c08f24c886d99b4",
-    "228efa3f24aeaebfbce900b8078e27e0b2e306b1969732a63eb4afd2ffdab03b",
-    "fe3adc075ec1331f187541d35e2ebfc3cb7e41b664c5e5187a0b14c5bbac9129",
-    "abb9971e025717983741a32f60a9faa1a89349de093a4a0c8fdc4270ff499d18",
-    "02f34fa4af62a8a3d5aa9893aa74f77c38e85e91e425903443bff20b55589f06",
-    "05dac2cfa01e17cf27387e715526835b7cd2f87ba9236013da74dc3048d4ae64",
-    "1f3f524789773054e24c83dc23a4f49d33e688b03b92a593f58a6192a43633fe",
-    "155a16788d78f736321396f8c1ba3ac97b977766dd3e3142b0f59f5e15c389e8",
-    "0c76e83c9a197842a19b5684298d3d352b36b93245e47724cb6cae248d514531",
-    "f417230a91fb86165925dfdfe87962db192020055c832de8560f4a0c7bf9ee73",
-    "913da540b1dab7614d647e9469f2faa7a5fa3b5769999c40b5b842c1768a5abb",
-    "a590b7f3a2eccd2f7adb1f4753de13550febdf10c92d9dcc9cb6bcbf27b9a393",
-    "0caa8a8044fc3c043369331efa71d97bd7d3b6899041fef19198171fa999da1c",
-    "1284241312293b9e5e66d8a0ee775a6f964095559a7631d311842d6cfb9d1faa",
-    "3da5e746f7300f50fde84e9a537b20da0ca58e1ce210d9d58ca2152e3e8403d0",
-    "d0df7a086b9147cb9ddaa9f11cd2161a78ef7d86f77d6c87fa519bc8086619d2",
-    "7f941717d6e1078a05e71bcc8bad7af60d69a7189dec09be47cc38832b89858a",
-    "3cf6f4ef9f59bf188ca781e0d473e29aedf91f273c016595eb3f33d8b7618df7",
-    "5be680672713b9895e5b0634ad9c2ff5246b65c9de11e2e4b6217fa054b4bf8a",
-    "1f690ad30ff805846dbd6155a57b5c388c70558955cdac3091253f815e105d79",
-    "c98d2657b6d16f3d566df4b08de56125998714b2a485845b2c1fcb4c5ed1c4f0",
-    "a9f29a95ca44aaaf0728ff0e0160f8539be6103f7afe024e80923c8867bd82fe",
-    "feb50397dc9a721ce19fb6f12665426362ee111ea693c4fd1d63d5346acf699f",
-    "2ba763f4a711de455bc5e6c9a7a821ca8269e796709623547f5d57aa0d9cec63",
-    "d15855708a23379c4890f1d9e018ed6dc830be704c0fc3fcb853cffdec47bd15",
-    "fa334aa5f165697102d90d05ea9a80d2a4ee45f8d3651121036e3fb9d8248528",
-    "fcc4917adf36ec5084b2bcb7a9e7e8eb08690422ce9d176668237a63d1a99a6d",
-    "aa1fc40165d19e3e9f84c4d355dac94f03550cd659e44e8fdf4dddc6d2972e3e",
-    "37d9300ef4623b1db967048230f740d9b4567443d96937f13e3225e613e282ef",
-    "72cea897d77f1ac0fe80a5641d99edf99b9092ba09d64dd0e20923e001a2650a",
-    "bbd9bdc761fc6b44869ea29e694341110d95957eaccb8f6e0a3da6effb58c788",
-    "e02d9ba7d6528c1e43261cfbf358ad69f264314628862e592cc9232cf27dc3ed",
-    "75563eb5df59da2a3d30537ce532fdbbd9dba99daf71d08dde1b50e44f625485",
-    "f90e74bc9be1fa424572e95c7679ef18391329271dac8da963d2255b87f3b7ab",
-    "3e30ea425b68f97054d99e80b8337ccb96fa3c4c5debe9d4ca6927480bed403b",
-    "eab50e45b54c83a7aa03e10d2dc47911da3330ca36909fb206ea33bc877346ca",
-    "654b2e162e597f47708f6a321fa1460ddec5f0a80d42abeb449f2d3493c10813",
-    "1b71e3b1bd464e81b76c4f7991a6f9d04515fb2796a2508fbbeee7fae63a29f9",
-    "b7d54289d6f132d2ace5c9366db61572a00ee42c5cdd911fb1085835316eb9f7",
-    "a501994e1d00ecc55453b425b23b36c0878f69ca0179c61411962010317a66be",
-    "a9b99895749e2c147abe04d0054f81a2b89143bd496ce97cd67d3764888cb16a",
-    "b286de81a129cb07a95b22b2521f4bd04561bc7ea7563db05f0cb6da99543519",
-    "a8622df9d36fc7520554ca005efe1596e68833e1ac2d4738f3f20bd6484fd88a",
-    "5f0af12abddf5fdd2a1d0abc1a8a45a6586b70f4018214723c3f6578f49a86cc",
-    "704026ecaaf797debb05c45773dc08cdc47696222dec9e91a061b31c2c394288",
-    "60db7065e3c4a613949b4f83602c7c7b2e647641890795e03b3954564e574f50",
-    "d26e920748f4bc21d8fe1b72f38a2041395e7ee506cf74907b0d6e0dea3ef9b1",
-    "26ea26c4d9ff5834f03dec009becbb9dcf52b279822fa8d1e7e26f40e52a2c4e",
-    "622e5332215de7c3337a4e78cd97e21dfea573e827e54596248db6ad0711bb75",
-    "a15302fa2624a9bbfbcd0e210570fa8900e7556ce07da8ad8958bd83e092e090",
-    "15da94e414101bafccd1ae67e51a66bc9c09e899c30d4f5b09b495670ce689df",
-    "bdf842a5261d43834a81924abb0501731563343aa507cbd0759ecae712508f4c",
-    "8eb4cf0b6a49251598f9e0d1044d6c03bc93e651a4016ae5e80fe57c4eab5022",
-    "9fefd6f3055340dae1f4103da87d1fae1f082c5dc97e70f8658440c96ccd1d5c",
-    "21ddf21dc82da8ea8e9e371db430bc49eb3f49db7610b1a1563a492b4d26e148",
-    "dd321a49e323e6d00d3e1d6dfd083cd7b91837a693bde1650644f8bbd3eaa649",
-    "680c0f65e84984b6550486ade6cf0c9a6a4fdb03ca0d4287ddbf2fab61a736cb",
-    "4abaf6c8016846783cb34e33f7862a502359135cb8ff9e60eb09bbc9e96b9677",
-    "efb4b8772f6ba1477fee2a58d5502f75287a8a7cad23def85455f94517f91b1e",
-    "b15310d497aa56d06853d00be4e8e49308b9e548ac597dd95a9855f2edb37311",
-    "4432b8df940a1d4a980f581773389f52a5dc6fe709c5a867327155190a6acf68",
-    "1a74ff9c2d4812af774f92e4f8e5591e4d4dc3c246f8ef96d11f53099ead534b",
-    "a595d490561068c9225a20c0c26e6b52bdab84930e99beb2cef75fc6250454ee",
-    "ba256bd89eefda83a02a8241e30b16d5923df07e65195a520e8c9eeef151f150",
-    "eb1eb9cbcfc82495ec608a667dd41e280eb86f75e4cbefe7a8cc0bb466ba4318",
-    "181d3e95797dc7216c6528831ee3bc73c184f5efd2599ffc9a6d91e3b170f079",
-    "9161b4360af21cc350f5fce7c2db6f255340b9631ef86b89596d7c9597355618",
-    "03fa73fb28cc151a512c16d8806b9f0a424d3a16864f90248fad1b528ebd5122",
-    "ad6f1ed5c1de60e81cfbd9c10ca9c0640d2987ada44af5cb5c55328c8d19b6a1",
-    "284ebf272112d5465db8a5a0066754d29a5e67cca81a626cea5c24b305c83e20",
-    "bf971258d10e725ccd6dafb6dc6b669f817c5676871ecbf1c25ddd093e550730",
-    "2feb03357a4cafcaaefab38e1c9031439b07415dd7398be6e3b3ab0ff736e4ad",
-    "d9b9762577f21e974638f699e154c823252f6d1e8945f72a769eba7f7d418828",
-    "5b7654f5dd30a4c8b672eda8cfadf278934f357bdbe7e02330e8c17ef889025b",
-    "ee31959bedee28606e99c532ba14da6780631990e5e1736f7b614caf7f6a803b",
-    "dc32cc36b50bf4191cd9c337c3404e8dfb96fcfa2eb803734802714a3b9c8464",
-    "dcd424f6c1e423f4e5f3da49a4a8be410d44dfa38baf1c74eb1dbdf8e832e300",
-    "b852bec7a9e185e529310f9f68b6be88ee55e78d50523124513a8dc3e2acf788",
-    "578085728582e99963d9e783890ea4431656a6c2189733c4f9d9c42aa4c7cddc",
-    "957fc41287e9b547293967aa38a1f242bc5ccaa8a9715b521e409cbbfe32f6b1",
-    "5b41a337a882bcab72fbf0cda496878cb83b26171444cd4e043bbb1a8475178a",
-    "1d661cd5b5851fdf7c0d4e4c67ba4971ca792cd230c3abaa2a34173e61dee9f8",
-    "4aed6608d617fe8b5cdccc5990ad3092582e74e20f6efe99d3b1432d6ce7dfe2",
-    "92063dae7d723caff0eb88fa4260b527f5a7a0affa1f827cdcc14e1d12cc6fe7",
-    "591d66849855927731f58aaade948059702b2592d77771be3d17bca7195908eb",
-    "43ca365c27445a735214294a6373879ca0c4006eabaec9dbe8042b51a7afd249",
-    "565db7e9f0084b53afd0edf507105494bf000000000000000000000000000000",
-    "0910161c2328a04ffe4e51c3ee4fad21c43216c33588f45b201654a772e0eac2",
-    "8174faba924738d69f9f3c936d1dc9fb568410147f5978a89966586452f136ff",
-    "4d8ac987770d",
+    "eb5d8857870df09663341b49de1fbf5811ec15b99c250b814d4d4d4d4d4d4d4d",
+    "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d0199999999999999",
+    "999999999999999999999999999999999999999999999999993c3c3c3c3c3c3c",
+    "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c180f4c0b016081",
+    "3476ce0d06b97de6914fa87ff418670a080076309931f507754668ae14b3ba88",
+    "a384a62c8caa60c79e1c60477adcfa2a7300b467977b4e86813c0c9921e4a9a9",
+    "0b1f17b4c9ac14080f6129a7687602f430a00829223fa0268fedf6573345b183",
+    "130db0fad95aa46fb068ecd811271f9b6f670b435985f1aae70c0ec6ec6bf9f3",
+    "ca5f6970e2e162201f15ab90246d583d56b2b63eedbf509acf285952b0e93404",
+    "7a67e313d02367ea3975bced4a8fa8f2bdad71a5a98ecb0fc4988c82cc7b95d2",
+    "4981e60b1f1a40c538a5897257314a21811a9022b3077afc286f6437afafc586",
+    "650574b7aea74350b80f10ba268a767c8d2943b42f3cc4408270650fcb4f8111",
+    "9b761e3a039e0fef6e8de51cb755cea3f16f9959eb8b832deff55e79958e2ab8",
+    "9abfe4f5808e1b83c62e6b81bfd67f8bf8c4e5e7a78c18d36f4678dc1ca29cbb",
+    "e54ac6e66732a5d80219d25fedf98d5b9d770a3d8378c4ee6ca1642df7687790",
+    "36107c708347ded877c1b0a6c31d547cecc6694fc2764c703a8f6849940d33b0",
+    "4ee0a2346f5694083cf2517700230f6d3c3ccc87b8316571091c196b0d97f2ef",
+    "3b69f43336a647e87104020316dea7db74a09dd6166972c7a6fef4a1b23b5a3d",
+    "46aaf0d95583ef762fecf2faf502028f2879e46ff2d8a27290a2e324d761ede7",
+    "6ca5887268c6964f6b06dd89467891e8e9476a0e0b5fae42797c235eefa4d732",
+    "50f229d2275a5bfcaf1f65cbe36e28a3a41a54c08cb1cb85a32bcd79a967e03a",
+    "2700b452cf2366a385fef40c713333e37a6b1224ab7c0f94fb37e24512c28184",
+    "7a6809e043ac83065894de4d3d25687af4abb3e14cb4bfcb297f943198625044",
+    "a1fcf0a4c67c20cae4d4dfa0eb086394513da28bfd58c5eb4ee20ef5eb5309c9",
+    "14d147996cc5dfc930152656cb5a85fe26d282e976379bc8e6a3c8c6cebbdd6f",
+    "a1aa7357fbb03dacc0fbf6ff3596454efb13f9445c8f8eb00ec51db21de97735",
+    "ec431091b44e8bf391c281c84974b2936cd5039003eba3c94f2fe98e484e7c68",
+    "4ff568d0f5512aa9d49b263fa5cb2053c2683a6178201944897a7ff63ac5f5c0",
+    "38f08a3784fbae8e34d05327110ae32601cdf2e18e0294c3d92c3b63f7b1b334",
+    "2fc3f19e2c9f98eabaf17d611064645739ef97b50366e4722586ae748e21e7b7",
+    "c963ede0a2f695cbb5c04e744918ed1632933cee60d9b29708d3c85b0c16262c",
+    "915b22e34e99835cbd7d45ea19b88c899c6b35fbc0f0703fcc90db686cb63d1d",
+    "0a23e65fe436d622c1ebe478d3662e69eca56bc9178f5cd711b23e853cfc099d",
+    "601d971bbbf794c4abbe18866ba18e2b57b4c3cf396b1a035c9e08d21eb109c6",
+    "7a5bf70a6f33adeed2fe6a00d622bca495d7d8ed8ae5f9b0a815033e887fe519",
+    "fde54e549b8aa15729b70725b9d4e39d067612103331d4a70487d2e8f7916fb1",
+    "4b04807d6fefab4ccfac27b1b9c35858cdd2fcdf2ec8f192ef4ed629a7275c60",
+    "5d31045b44f6c003183615ad57828491a12dce6abb5177e7a9478607ae59c999",
+    "9145ac0689e437bfa992be0345c9d6c0452c4be3c029cea14d977144d29563ee",
+    "129317dfe63494cb33574d991f187d575bd0cded63139ac96212c233e0a85b0b",
+    "8f17ffa3124c051dc0519e76a1f9254dde4006a380546a7760e583c4b40f91d4",
+    "a6a43e72ba0896c87caa060bfc36f2d76a0f95a33e4aacb99a0678c4b07c8693",
+    "8d58e63f63aadbfeaccb8add427577ecf5a7deedf386aa05c5895a88f0f7f28d",
+    "f05176e6dd427d1273e8ba36583c107d8a15b6bc7fd0c90ba84baa76c2a20fbf",
+    "b86ea9cbf76789a2e693d3e9d5e35088e866e751be009a72fa60c86e08e879c7",
+    "9d83177f9ab886c1f5481447cecca165d7fcf3c26b327c766e7edaaf1a3e1a81",
+    "6a4c03144308d37665c92b5c7eff6bec537c97e6d55614433a4e20ea23a68c16",
+    "3d91a69ffc4acc083fd1e68506178b56c62a861a3eff198f1930bc0c5021fd22",
+    "9669b95fdc6c6d37942d00195b3d0d76611889482f01b37aee834d08be87e182",
+    "764b7e82fcf4878b5aaf6bce725746b56320237b4c0377496898047d089e91e9",
+    "2b659cf60be11455d74a861e814c755e6b33fd0ccc57c735bb24d29f15229941",
+    "d546d705e2bdb8a113577c60de0f0a7f0d228a4d7110cd645633c1cd5f644077",
+    "26bf01a1a4b2892cccaa50c5a4c9d20d427d92b4e6bb649dd42075a6d4c6482d",
+    "2b08277024a7e1938f49fe8c34a4803badd3a8cdd80e63d918aac5826e0b033b",
+    "4a09b0127215fb102f7d1babafa38d10bc20d5ab839a32f5cd0403f8688a3564",
+    "a2905b954f7987ce7190f46b7286fd4d0266446e79a2d2bdee2a60ba607ac8a4",
+    "ebbccdbe4bfbce49d9a23eb5e8443cd3081640ac4ea4d3784c0a74948cd509c7",
+    "24e5af9835491d038929782750b001d9ffd46701a6316d13dd834556c1082e18",
+    "c5a43365442752997230a88a2ac1e49e79efdd419f026ee3ac73bf910fb005f3",
+    "01e215d2b8f5fee05cbb1120f0c6a0f1b0dc2f2e61008721a2ebcca9e73c8898",
+    "8bcabdf58c885d91289274894c7ea5a009a05d70dfdcc1a400a353557b877f24",
+    "c96093db5d5825ba619831e150977d2ecf1dcff49e1d5383d787cad3137efbcc",
+    "2bb3e27365428421c48929fbc15cad05ca0fbab26dd9c406b3c594be094db3a5",
+    "aaa326512f0dae41d92dffe415e5ad40f966f5cb50369ad80b33807b62675781",
+    "f63253d4c01c6caaf4a2686da36f39efcc46208f960562845cbecc0c8c61aa15",
+    "99796be847ea14ea7fdfb0c60063501b69434b6d4315e21b8f2a9dd2865ae750",
+    "eae19a6f83e79e92f1c97231dacfc97fcaec0fc5f1d04c5f0ce10713fdf9abfa",
+    "b877694effde3eb70489170eb5ee4f6b2b3a0d6a1753bae5cb59295d499e41b0",
+    "9ed92f9f301c901585c005be4ce65ecd48e11dd79775c8ff9ba855ded4df6c65",
+    "d142d962a9cefd8439c78892e7fc487962d7d90bbc76317d20d687edd6527c2b",
+    "47192782f0e9ee69a89a327e48a60f0cbb5291d715160e012bb22b7cf9d502bb",
+    "fbaeaed423b2e8bdf525746a6d09a4f196840923b67afefdbc611332d03f5918",
+    "e6ecbbc0ab8aaea2e0267ffc76b42ede17d026755ce791f1e6e2dd2b4c5fbc79",
+    "47b04dfdc2dffcd1f3017cc855d6d406e5d83387b97e020b0de1def72444baa3",
+    "5e5fcc81ce513690394b2902d8b40e1817bbd3144624e4cce77e7117281f69d0",
+    "51e2d7cc36fb7fc26d61160d9863bbbacda33e1757976a5856391db31e336692",
+    "8b5416146e8de8c0be3a91835704b70c98978ded04ed88e9976f7f00b590e077",
+    "28919bb2c8ab8b1416503941f9a49ebfaf1f889e9e010c32544f7df53c50e2a1",
+    "6e1e39c0a2f404a9d86a1e6c6d9039fe4d19f934bba05ae7f58b1b21410d2404",
+    "2db24bd61ad14a1fe1b4889facbb114ffb421c7b17edfb5883927bcdf01600af",
+    "2aec5059618fea32816a05fb82cad9bad954e5122c2eb835a1399fdbf427387a",
+    "89c75783abe16db4c17228501ed6c6e330735eab9c3c7ee84a7ecbadfba866b2",
+    "4b4fe6c7439c313aae992439ae088a78b12e521d11689c3bc614f9fef6a8fd43",
+    "83de969e0ce54e0e52086c945fa8d535832d6e4a427592d2a580bead4ecab795",
+    "942f697c1525cf08619b724de6ddea815630fdf3110777dbab496ae558b7838e",
+    "d5f9fa2d689a20dcf513f7bde83e0da613cd36de5f2ca05c74dd80a608c5b1c3",
+    "8bf6b7dc9ae4183f651ca6c4245b81f1106806326477cd2fb4728a8d3804f3c7",
+    "b2f5da66f87f979072aecde43aa6e20212795f9b19852f067fc16699c89afbd1",
+    "83e4299af26307aa4061b4f24b56cdf7adaefcaab2cd799a9fc0811e46a24e08",
+    "a12562d62f4625678389db6bb896cccb2dcdfd3ae1a984962669722cdc515ed7",
+    "368342126dadb5222d4bc065483cbd18ef9999de2365433d3345c6d7703d5f3c",
+    "99e4a2b5df6400ac6fbd32c498b51d097e12e08fe6ce68696786bcbfe2494a1e",
+    "536dc001a05381242d263b259058eb48874cad808abadcec763c89ee604d6204",
+    "63144e6ffee9f5250dc6c49f8c0cb5add035fa505352afc10c3cf2fd7d597a48",
+    "9d99fead67a5f425a45256c3fe00c57cd4d6858a1c183c6ac839b104d8bb6354",
+    "4280cd56a42cc728b42b8c4dfebc79226dbb751c62a8d4f1890f97ed506d122a",
+    "37f092b4e6ffc8d0ad6ba91243b74d7d0e663201b355b4882a5dc6ea08ff9d70",
+    "f710001f31230a848affb69eb959eac55f2ff6b88176b76708a8dec9d403d1cc",
+    "97cade4870f080edcaac99e397a4833ab0edf8758aeb576f812eaef90a5e489f",
+    "01eb68172605a30b9134ff1e5af7c2f9c2b4cf31cdef7ddab72fdd8e2e72268f",
+    "afab21236101e12df6d8f9415ba930b1b6272199990d2338f31d43dbfcc06340",
+    "776e2583076345bb554d875dd77f87ac347148f7f5dd6be78994b0506d3d6609",
+    "234e55b7b7029c7318993a83c818f3aea894d2b772c4a4a2a53923920aa501aa",
+    "60b6fef322d3bf9a811dec5bacd1f7588c6a19cd2832e78d2edcc09ca04a5c76",
+    "875a07331802c4d9eee0506e30076046059d4b0471e6f877d254142f8b72d817",
+    "a86516a7f20790d3d618465f88b243647e91a3bcd4daef103c47c70042f1fb34",
+    "5a5d78e049ad0000000000000000000000000000000000000000000000000000",
+    "050e12161b1d16570112091d84ef85ef571ca5227ecba796ce598e2f7971b318",
+    "4f63c5a444dbb0e213440c6087e891b0bef1c81864c560b864d3a38f920b25b3",
+    "73c84474910e",
 );
 
 const KAT_TOMBSTONE: &str = concat!(
@@ -1896,113 +1955,114 @@ const KAT_TOMBSTONE: &str = concat!(
 const KAT_VAULT_EPOCH: &str = concat!(
     "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7ad2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
     "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2000000000000000389148b4dc9e78983",
-    "eb5d8857870df09663341b49de1fbf5811ec15b99c250b8100ee28f63ec21dc1",
-    "34031aa3bb0057426d0d2afb214c6704111277a6aff7677faf02b3a9f0f6a92f",
-    "b22192dab17f1e30bce47d1461f4b60b5e57dffc334e0385be9b701f4fccd0b1",
-    "e20ba623020aa61ab78b0b70548594887f1e6af38f111152446be2f81951598b",
-    "53b6460a8e39159fb7f2b8a22f72fbe9037c5e64af751087696f13acf9d12612",
-    "45645f05eb6fd5317e3ef112427d69ea03777262ba20e4eafb401fe94eb35c85",
-    "5d0ec4766975b293389d69493a7f9f072ed04799054e45369e4692d63352efc0",
-    "f17c98fadab0f5b3d2d9913e0918204223bf2dba8979910fe2507355f2a2fdce",
-    "6eca418f710b5f760a8e764fccd892474ee9a1a220b328bafc8d7982c7b2539c",
-    "cb97f0c08997aac73dd2343077364dc4497a0c5cf7c8984c826c739f991b44e3",
-    "ca3a94d5cb5b357b33b14ce8d4faf53ba645ebbf1735341dbf2df57fc075a044",
-    "de1bae528c8069d8b6684369e484c53246ea567ee38e619bd037b83a791216e9",
-    "ab9f99db1f65cd34a23a83a6e6a916088e74cf0f9247affe98cd30582f4eaf98",
-    "623c371be29686b3f6b2798e75fc5ce56be38d6e08c67c90620995d632d6f9b2",
-    "8c7542cd7de73f252fab65a25b01e67f93c3fcc39dfc527ba50f56850bb6fda8",
-    "09043560ca03a3e9e8fc7c4a18543a0bcc8da5018732b02a60d56b8cd2008097",
-    "c6224f089d62af841a03ed41f7c575a1c4a64b02293f24a7f7eb8d7d54f33c04",
-    "0d3d4168b10448947e28bdc09bb618f193b9135beedfde613176b6ac8b846b7b",
-    "303d5ebf64f25692f82f5389ece43636e07231985a0a316b379570179162b5e8",
-    "17c8313b1c17615ac0efb7ec7b2677b8b42a20b20d70814195a26c7f3a6c73fc",
-    "ff9057e964eb663f834068d6162d300fd63bacd24cc9d89a6e609195556455ed",
-    "e837f550aab5d42e5dcb02727cce01fa6ab5ecdb6714d8bf7f80a789cedfa97a",
-    "0bcf671d14b11c7a268b5a79253354b5b20916763b48f305a121a27e50af641d",
-    "d09a8cf368b424e23cd54a23bc58dbe8a5dec571197a2f2a65be8bb1c50b6daf",
-    "8522848e7684eac86f75c4e25f06ed7ff38c647acbfca5359fa5af031768d36e",
-    "4b8fc96c1921ff23fc7e6b137e48d25ef2aa98737f0a67a0ba2d7c6af653d21d",
-    "7d77fa70132a48ca67935dfd90cc0f82ef335a2a11bc63771d6a059966441846",
-    "c71721d96e083a271e7a1dfcbf925c06f26412b7e6923ceb0bec06e23b7aaeb5",
-    "cf52baa4761a83073e6ecc3bbfe95c402f0588cfeac090537aed64b3569f3128",
-    "f02b5c1b8affdf337aeefce5b784a294cb7a3deeb4beedfb4784c2c783ff9b24",
-    "12dc2ddd18f783589df789e9a463d884216b9f75d07177f28ad91a1e971ecc33",
-    "46225779b1d41aa75f8e1f0ff827f208f25ab23ad7315f94a38780a28f40e715",
-    "0c84c7a473637fe82e4ef474ed7f27d04ba22e5adc817ac359410a6e9bdbca59",
-    "30e73e103ad098daf27001768178a4968984e5e0a3ef6b4db85f793d2ba45080",
-    "37204ed975de59db2a761dad08ff1728bf41798c9e50282f0c60e064db008c8f",
-    "69807bb11eb4bf05875e6955f03d71581c7b96a98d0dba6becd3fc18d297ef98",
-    "8e2dec37fdba8dbf6015a076862a04d3c7790f7d74e99fbcdccfddcdf2b1dc27",
-    "2ef8ac6447db9723483a9721ac827060694968a3a8bab3ad0dc2a50f8395f8f6",
-    "99d6c640f1faa411106f755347359e8795c323025b79c87212288a50736404db",
-    "99f3d8d1d2c318a84c42fda7f6339c19843ffcb963f190b688e04e739e0d2d39",
-    "068f7a166c40e3cfa321068680f7c468f8e7752437ce6dbdb25afa50efd6d9c7",
-    "4e375c53a684d1c104699c977c2158e962d196a3e6e3c69580130c2c148a0218",
-    "959a30510d614b2782b6f6c4585cb57f178cf8b11bec6961d8d9ae3fc4e9258c",
-    "3480eb00d3bf97cfc6b922202ae914212337871715533b5b148503fe7f9da3eb",
-    "bd9a6a7b2373556e00cf702594f465615c105f447d4760e0a3e8b3930da89aaa",
-    "2c5eb816021ec26fcaed507f7bb57cfcaf650e8486c4b1da81f0e8bf11b5aa15",
-    "3b160aef59c0b14440a9f312a495fbb82fbcb9ab0b9be302b6914175240854e4",
-    "efd5b334b6b44bfb148c3b7ebe0789a7afb32af025a81f206decf915844b1e2b",
-    "3470e21a6895a2125596ead5bda948aec76d9a6bc1125bf762d008a9f5b4b76b",
-    "80c65f0650a598daf64311692990cba0dc5eeeeb232e2aa6f4ffd599793c66bb",
-    "9855a54f5299f6ebb3b9ac0ec3e6eb5212b37cd29f9477f0a7e20b208307a0ef",
-    "fbebc0dabf247b70b3b056cbe297843dcf355b7a4b0c7cbb63a483b7831e79e1",
-    "60e8db0834430c4671420c83f20e93d44e8fcb147c677afd8fea1815067fb787",
-    "ec9e0a51c7271b7897e91ebf0acc3d5ffd445832ac1b20f4914587389e5d1b07",
-    "a6874319a14fd3198377720580502cb48f57853343878b9631a29c7c3e5c6906",
-    "46105e102e14d4496ca6e390103939e2df334d0f39175bd6bc8b7a7e3e8fd9d4",
-    "8565cf235985bfa7d63053649e345f9f5c1464a3b2be71a589b164d39e53ef4b",
-    "3897dbb4fa205e88a974fe2682a59d754f635e1f07a4cacd51834d78ba156af4",
-    "ae96612504eb80c95755aa388768e0740e9054c32ecaf761880a7726c32770fc",
-    "cd0fdf778d82637380563112810a2c1904996b3923d2cff14da519bc77857949",
-    "0947c867e582b1803d71c9e9b96c9020c861534ffa0393b842bf063123d23e08",
-    "7c8b0321d6cc3fdce99bf186e85fd4f75e66b7f93ace98e952ca4a235463adf0",
-    "1348d65aa30e205f802155d563cefdfd09d0b6a0c95dbdfca926d2c056c58c76",
-    "5685e702bc168ba7c515283027207480cae01945c9494864880156f32c1fc5ad",
-    "f21643ac93a3fed4886e620a8757a97b12a5d642c51cdd2c9ba28705b54187fa",
-    "a77bdd4b3e78020e8e0ff227283cc39b85b7805b826b18ac6d4ddd2567c4e245",
-    "0544c1e055759abf4e32c99812f60a6f869e8036d6096691730531589d1cf17a",
-    "9e7316ee99ca4c071186cef356c0cb636717cf4cf3bf19beb6dcff3756938105",
-    "1580be1f385b387ee71e25ef2e0c5085fcd60915a36b8bfad2276359c1250d66",
-    "55240e06275c9d49010d38cf897442974ff8439c89dcb168081415d57c659384",
-    "564dd511b18fcf65237e31225d17d16a1cb6ebccb5672adabee74d5a62239980",
-    "3c06e7cd0b5592b6c3b778b79c17dcad6d2fac2007ef5ede23518bb26266bef9",
-    "a2bc0d5e1885cb73f54d84807cf547d91616ec5e45059af02ff79c0526eb3460",
-    "d382c9431ac7fd482eb2f76b11cdf1f01f517ed3e12cdf8b88b9060dfd37b83e",
-    "9b763e36a9580cbc842d56ac02aa09dca89a250629df9c7179bb03e696b85c39",
-    "96d4e72aeb9170fd0c8c2b3fd297372a5887f6548675a859459af7bc18a84e88",
-    "3319034b776a10b9c71f97f704635909a0812a46eb6e05b37ffb7c8cd0c9eea4",
-    "c4b7bea95658af1bb6e090f7f9f4659c8b623366b539580644d6d224b72954b1",
-    "05028ba509def213a35f8e59ea4a3210db6f1262f015a7e04530d13c591d2d91",
-    "ded3e1a250547ddced293b64a5653dd1d9d1974bfad20d57f2e335f7b0c77add",
-    "71e33122ac709af5eaf3cbaa122620d539a4ba446de4677b09aed04286764c2d",
-    "f29117bfab78f5fba229ff9d39981da68c4464ef43e7e987c7a25e13c56cba10",
-    "e59e8a0c2681b603a87d9c6acc82cc24aedc572900d8460a06a1c8ac0ad601cf",
-    "b732d825d349fa419a14c32cec16026b11ca562cf4674e386cb8d2b3c38d76ff",
-    "bc5a7fcb253a9d358c1f5a5ef6ee499bb8ceb1c25ce4f24f1f2c750733f648ce",
-    "564b9825facc6ed6bb4f54f24558fa78e9ea48cd0b02edb14e2df3c9b26e73be",
-    "f8c26dbde5b0a510b9d46e04fab9aaf9059e1ba32a31ad3f5bc217d2f0c25352",
-    "d224c3349c5791721936cb06babd9f0f2f70756f24aa243d5241c98a6c14c4a9",
-    "74ad9c341f59c03e7b1eaec3836f2b86d31662e63a9ae81cfd748d510836c5d2",
-    "e40b58dd4c13f1ba74f64c7aff718918c0c28813b28e57f9248ed49b8cb1c4a0",
-    "e4ce8688303169f8f8eedadbe3f1665b8fa8d17c3e389519d8bf17426e968af4",
-    "ad27d8c41807455364c56a3fdf9956833b055853ae883de2746ea7586d298b09",
-    "575cba1a80b8d1fce06c96817d1e4aec4f3b12cc45c4f5157a7812b51087612f",
-    "b1e625bf45315570a65980ce4449a3fd45b1665f88a4bbcd9225acb51d54b23e",
-    "aaa701014c7c62e08212e0a845e4ec5ce9eb6fd3ebf33951b4da5ed7b99c1fbd",
-    "6fec55f4c464681998beca341adce0eddfe03dfdd5e00533315eb9da7c550848",
-    "f3cf59cdcdd7b42a3db297be84f968d196d9dd96b15866e2edbc3564b7400450",
-    "4314a46b126c5627ab7962aefa33ad1723c9ad2da121b89fce3d416946d61e7b",
-    "c1e504aa7fd401f611e90dfa5b617974859b5ece68ab42f8850eeef6224b4607",
-    "2d03333951d5f68a636f5abe3b84ca2bd6fca143706268c2f2a7bfb823de67a3",
-    "1dc3f2cf3147d15608860a4430536d1f028b3c2ab89193b6fb6da58a5b282462",
-    "13c71c333352f456086accd832cc1a3d85418cab643bc3db475f9adcb5693615",
-    "5296ea5beb13ba056419a0a6bfd8ef20337dc1f40e2647aacedfecff1f394d55",
-    "71829da0a2dee3eef0434f5688dd499daabcd6fa000000000000000000000000",
-    "060b1320252b7c34ee5532a0ccb2e71468b628e7cba6a5d1e96173c35dc73807",
-    "72985cd2b6e176a8c5bcd1a1d3f220e7cadfdfc314cb6f80041cac3c667c6921",
-    "ce6c67b80b00",
+    "eb5d8857870df09663341b49de1fbf5811ec15b99c250b814d4d4d4d4d4d4d4d",
+    "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d006c1a10d281834a",
+    "df3ea2c08860daeb65de3b697f9df30d60c08b8b71cfa29965fdd368e4e8d7b7",
+    "458c447938767e1be44337b74e6c2964d5ef5b9eb3ae148edf9137a1147a8e47",
+    "08d1cfa16a5dc787b618c4b0980da160070a36df0f6cfb3f90ff5f3c0fb03b19",
+    "5c46072078dae5fb425676bf5e6db20b64c3ae673f44e7ea9cb481834a8cd216",
+    "fc98190e6c250c991bdf9bf889d098c37a0f7095a6bbf046f03353c2701663ff",
+    "51cf7232513ff9a43e0caeaa994cdfbbe04be34a02087f75c8efa12e3478cc46",
+    "3331f4c6f854356a3e48174223b6190c68ec46d1c591b7d132890c11bb7009ad",
+    "d0632873712d2f59e24476f24b9dea307bc2bd7e8548d58618d2aead35fc919b",
+    "8271d5307221b52a72706301ac65d7bd917f04bbbd7b1e338877f23d3aa95ca6",
+    "c893c86cdc2afe31a280b2df6212f71c27211d8910ddaaaeb068cfa9cb6f9b6c",
+    "3216427d678c617ac0543bbcf4a1e83b46ebc8a84456dad20e615ee7641ebed7",
+    "64abc3e825821949e78d3dc356f2bf02be414d7dc645d5a6299d226d7df34352",
+    "6e2101d36e8b780836dd60c9b2ca87cb7df68d0eef51ce3e566c7b5c0eda6f4b",
+    "a865079d2baebe7b6bd7fc176c4242f24c02e7bdcc8d7a49df2cc68b4f8e27fc",
+    "155d866df04fb22e7be7ce2dc6de0ae7069f16bf4329d424e1657ffb63cf6d07",
+    "d129d705956a39175737b417d0e643b4a23a5d9ca27ade2564b5fe453ae79a37",
+    "9ede0366353cf2a948f5e0112a665d91552520210d666b30abee132605cd3b29",
+    "0d96a6df7e0dd158b1f419a20c6c369d2d201f57bf22001cdba52592118c5dae",
+    "72a1f8e677cb41989725d33e00f5edc2583d255cfa43e52239e11df31598c5aa",
+    "fe82c0e83d7469432320d48baa71090577b297cea86164ab7fa22ddf5f1226c2",
+    "03d603eac6ae4a639c2a286b842e727b272e90734184088396cc5c6ee76f24f6",
+    "1f4af4abd50576d48222bff698be8285ee7b863e214243859963abd21ad13506",
+    "4fb55ea16810a89229b937add8881f5f5ace739aa83011483f82634a1045b793",
+    "f7e2e95b2f45b7d1792b2a545020160b9a8f0d49f600d0da02435804f7841849",
+    "91efbf63a8e1a1e251aba3c07022ff26938c47e3d957dede6a6294b5af26e4d3",
+    "c6a59f842945e501bae1a473fc57dc73dd0e279b4ad56b0c328d0d924f47b79d",
+    "747c88030208e47cd60fabefdb88b5ded48ab891431cc3de70c26398c5992d57",
+    "dd6e7704f21177cd0e53c25d1819b93292310a3affbcfe1dcba4c12ad2dffb71",
+    "f6e9997333e570d8be411748739c6d1e9ff33cda8e888570a9531d86d99214a1",
+    "0d242e893ed362f5a4999f8e6d39a5884f19274d0bc21273c6dc44f9e2d7edd1",
+    "e32e1a613162f712e4faf807a25b19f972617317e0ea695a809526b8615d7317",
+    "67490afa636744a84006dd7fa4ef93a21d224a51172f2b4474e2a001bf9dae94",
+    "caf260b2b0d616314c0b0842d4708def81f210cf6ad4f1ed2a2431920ec3836f",
+    "810b66cc9556a6bc0539d14ba16e8aa0b8daeb2c27ceb1bc1eec375bb7000175",
+    "a49e9c71329b57711c2a6c1f6164fe35b0caabc449cd81d5ad17095af9519c1a",
+    "b94f36d0084d911b98adb4932e479af810e09179c3d32aa1609c91c70119990e",
+    "50bc7ad84dff0b519656cdccd8bcf49fd059bd01918166fab7d992c0ba63fc96",
+    "cb7a26f4cfef13e4907faa9a92a03c1c4669d25880f841d3a02c4718e7c043d1",
+    "eb01639e7209d0adf92fbd156e3f9d44b9c416dbff5f24c4b5bda13fef74ecd1",
+    "743020f3879ce611042f99814165f7294e11521c44239b0e2505fb6f6eab7ecd",
+    "f2cec8d53c2fe08d048cbb6a235ef95f00d26acc4e016b56f6986b62af95299e",
+    "5d78280b9f69a986233798c192526a3805f827376456ae61cf32652445cc3d05",
+    "fbea0af8db0786aefb2dd90d1dee7dafe1f144039c23959bf548c1ce736fa522",
+    "09f4504b165b949d37d90557120773b7406fa059ebea9a28cd7a9cd22cb2c404",
+    "0cf07dc99d49a928780d4807e4143673d50ea20642ffb957a0b1f335468d5383",
+    "b1e14a5824eefb233d8798eba81580e73348da89cdb2e92f6f8bc50b2cb82466",
+    "edc0c6359df056a646853e6049216e1898899a416d0798a211d2cda6512d9096",
+    "fe413fcfc04eac2811d9c56d29c97d899d6f6345b86c755f25f1084ca8ada18f",
+    "002bc3c0be1a348a863886863cb7b673a691c0130d763e372d10dacc3f298fea",
+    "cc803433bcc23df67e4de636ff0d8949698dba4093606c61ef41d4ddbe6712fc",
+    "a98a2c61fe96818f64ececc373a17bc7dce88bf4ce439acd3b22afcc6d4032cf",
+    "f05e4d4d18eb4b624f643eda16ea27d210ddf3d2a1eb5842824d9ba2f3631ceb",
+    "ed538a79c487b31fa32cc9a8434d71f55fb19cd58c5d1e0bef32ab39c6837c8e",
+    "d3b63973a1ffd0afcb433f62148452aa4b7176645d2a09bdee45313056eff926",
+    "5efb023cc679f032ff0aaea7598a21690dc9c900e5d767356f29e55707a752d0",
+    "3286a550da76bb2362c4c6ef86a3e71984d60223e4d4cd608e57a5b30a7c763f",
+    "00124237ed983f7a6a4f1acd4dccfcaad818ef0e33e76453b4af02900eb77b76",
+    "a6a0726a85bbce10bd654ac252e053a501ce12fe8e64a21764bf36c0d5ff03da",
+    "43cc09e755d5be67215c3aa26260617354ff7ed5d501fd86ae826ebe7bb049b0",
+    "ad966f68ede2dd14ede5e559054952b8fb31c95b4dfcb6b35e61fc47c2604348",
+    "45e01aa71cfcd812d6632b1536079df74a31066006386336431519557c612066",
+    "73ef4f0034254ab08f994cdd9892942ad88f3e533ac480582a95bf1c87d36366",
+    "a0bbc1cdf9059b332f180791a81b43ebffcf09c04d2e52180152353a51726a77",
+    "106de7b430389d26138a480f2a7a06718df1496d5afe9c4662f76cf0608b6a7f",
+    "5307092db0b902b4b1617daf48e4f91da3750f23ad8f12fc91175d0f20f95a36",
+    "defbf99cd09bb62d8ebc3794b5407f756cd635805a38b2e684adbecd25071045",
+    "efd75ade974e287db67a61afb6726e8b361311ce022c0dddbd863463b46d045c",
+    "e89e5b62e5fda963a1246dc2952a9f64216e9ae5f1cae2df9bd0217c119c3913",
+    "6cb2603949867ac475af19d2d238396c1f78acc253b66a1931de5b9c692a4fe0",
+    "0d43afea59e84a3d9eae0dd23294cd3a5fa253bc781ec9374d1c3f957f1cef7e",
+    "4051157184c70f7d9945eb98d7750069d9f26ef07080737b85f1585b2cb39432",
+    "25b6d58ea04d2e7e7a8ee28d8fc38d9c91ed0fad2e7c78ac0aaa50665d4c92fd",
+    "76ba80186a2c0a7b57a856edd85c6ffdad21f1a3b28874402061fbaf4b0ea538",
+    "98bcedd192cc8cc54664c2f56c71e51f63252e498369731123f62b1d2b0a8535",
+    "d36044df324f751fa4926adf9d793b90b0395c07db9f2cba497c16cc382f3a89",
+    "2587146a09412fba90fd64bda9d3b6e2c8323d7f4545af7e754ad52bbc7bbcca",
+    "dda9a17200342d3b8ecc883235c464dc236c65468732c39aeb695f790f233118",
+    "3818903f18bf1bdfd74c86bdfd099a23f61c0215f3423228410786edbc0851d7",
+    "853468414bdc56c0918d09d43d9162ea88a94cce79166146035c1b7f3f61683d",
+    "8d1817a7909f328d6654c2fc423f9d8508e5b34cf17081e819faa10f9676ddfe",
+    "b8ae76ed91a08e81b580c291bf48f9b90297a1d8986b7630ce9f82c475c5442a",
+    "88562998ff4de90e8110d6954bf1b8a142574d9f94707e16e2865bfb1844a075",
+    "c5219f00611add3e69d1920fa87918dff7b49ce0ee847fbdc95ba52d30522961",
+    "849d392ddfc615ae3a299f7a008bcb5f2f67231f92bf7f73c3128a6f8f44176b",
+    "a1ea2623b582a5434c7cb9a795dc2f49cdc91cdd31d89bfe2a5f45ab2cd338ab",
+    "8617dac7a42fe19c99f2bcefe03c24350c21c819c85ad5faa0d2354c4281898a",
+    "3fb793112104b5c6ac149eedd245df29cf66c00098f68e28bb0ab13881cb998e",
+    "87f1b457bbf0c68955118192179e8d37b8d11d4bb0486d25e12fd372d97c18af",
+    "07859efc5a8dd66417396c99ae68ee06fc54c1f52330c2a11514e02d2196f54f",
+    "b13dd9dcf0c6014a15fda0b0cdaa6273e73a36b5c70ec6dfeabd754ea0013a00",
+    "528fcf70cad48ebbaea64cc7c98fa1a1f84e41afca311c71e10966d6ac3b76ed",
+    "d4a9bf087245e62090a61c5c3c07f0922b7ed896c18181f217cf7caf253bca79",
+    "ee840a6bd9c16b698b3d837971453fe43b465405d3501e08a7eb8cfc92775032",
+    "837bde26b87cb29aadb1dbe097d1fd8a80721308365df2510077020d41db8da3",
+    "bdc8e2f913e727ef1b8d2a3c05ef59fb5679c0f786a8edab37c9a62369ca2cc7",
+    "e50a22f60cf5102b98ecb0813e5f3035c23cb733c390ea2175e4cb1fb8ad3654",
+    "82110f78806829230112e2bb18eec448f5991e04936b5286ef047e27080df0b5",
+    "e24ba5ba486c35d4713313fba998be89b73e99fc42a7a7a40ae78d5a3b170b98",
+    "45a4c04d2f6ac87772c6b0a80f3a883087140bab45a62183b2d0944fa886e9f7",
+    "03dbbce761f792bd77442cc8b600d23caad9a0d0ff5acb6446600e3890953d63",
+    "1d56e9b17f47210fcca0496f9fb93f68f1b2f977e930011eede7436ddeb21f23",
+    "e39ddc32b1a388f66512272a2c6b76ccda1743595b71b1cb6a739dd9e46ca132",
+    "601f81c3cce80000000000000000000000000000000000000000000000000000",
+    "080f1416181d85a43d5c3b9c7c02224922db28743c1e889b08fe345b45df11c4",
+    "2852d9cdd28839850707e6a9be26c7db3c17719e00e1ce8be57ba9e0193afc6d",
+    "82e115fa5c04",
 );
 
 #[test]
@@ -3700,7 +3760,7 @@ mod people {
 }
 
 mod vault_secrets {
-    use keys_pairing::vault_seal::{SEALED_KEYFILE_KEY_BYTES, SEALED_OVERHEAD_BYTES};
+    use keys_pairing::vault_seal::{SEALED_FACTORS_BYTES, SEALED_OVERHEAD_BYTES};
 
     use super::*;
     use crate::fleet::secrets::layout::SEALED_TICKET_LENGTH_AT;
@@ -3727,7 +3787,7 @@ mod vault_secrets {
             doc_at(epoch),
             member,
             epoch,
-            &[0xab; SEALED_KEYFILE_KEY_BYTES],
+            &[0xab; SEALED_FACTORS_BYTES],
             vec![0xcd; SEALED_OVERHEAD_BYTES + ticket_bytes],
         ))
     }
@@ -4013,12 +4073,12 @@ mod vault_secrets {
     }
 
     mod sealed {
-        use keys_pairing::vault_seal::{EpochPlace, SEALED_KEYFILE_KEY_BYTES, keyfile_commitment};
+        use keys_pairing::vault_seal::SEALED_FACTORS_BYTES;
 
         use super::*;
         use crate::fleet::record::VAULT_ID_BYTES;
         use crate::fleet::secrets::layout::{
-            DOC_ID_AT, EPOCH_AT, MEMBER_AT, SEALED_KEYFILE_KEY_AT as KEYFILE_AT,
+            DOC_ID_AT, EPOCH_AT, MEMBER_AT, SEALED_FACTORS_AT as KEYFILE_AT,
             SEALED_TICKET_AT as TICKET_AT,
         };
         use crate::fleet::{EpochBinding, KeyfileKeyRefused, SealSecretsError};
@@ -4028,7 +4088,7 @@ mod vault_secrets {
         const OTHER_DOCUMENT_TICKET: &[u8] = b"docaaaaticketforanotherdocument";
 
         fn epoch(fleet: &Fleet, vault: &VaultId, doc: &[u8; 32], number: u64) -> VaultEpoch {
-            VaultEpoch::sign(&fleet.account, vault, doc, number, &KEYFILE_KEY, &[])
+            sign_epoch(&fleet.account, vault, doc, number, &KEYFILE_KEY, &[])
         }
 
         fn sealed_for(fleet: &Fleet, member: &Device, ticket: &[u8]) -> VaultSecrets {
@@ -4050,18 +4110,10 @@ mod vault_secrets {
             keyfile_key: &[u8; KEYFILE_KEY_BYTES],
         ) -> VaultSecrets {
             let at = EpochBinding::from(&epoch(fleet, &VAULT, &VAULT_DOC, 1));
-            let commitment = keyfile_commitment(
-                keyfile_key,
-                &EpochPlace {
-                    vault_id: &at.vault_id,
-                    epoch: at.epoch,
-                    doc_id: &at.doc_id,
-                },
-            );
-            VaultSecrets::seal(
+            seal_secrets(
                 &sealer.enrolment.device_id(),
                 &at,
-                &commitment,
+                &checks(keyfile_key, &VAULT, &VAULT_DOC, 1),
                 &member.enrolment,
                 ticket,
                 keyfile_key,
@@ -4072,10 +4124,10 @@ mod vault_secrets {
 
         /// The document a ticket gives write access to, as the document
         /// layer would read these stand-ins.
-        fn write_document(ticket: &[u8]) -> Option<[u8; 32]> {
+        fn write_access(ticket: &[u8]) -> Option<WriteAccess> {
             match ticket {
-                TICKET => Some(VAULT_DOC),
-                OTHER_DOCUMENT_TICKET => Some([0xd9; 32]),
+                TICKET => Some(access(&VAULT_DOC)),
+                OTHER_DOCUMENT_TICKET => Some(access(&[0xd9; 32])),
                 _ => None,
             }
         }
@@ -4087,22 +4139,22 @@ mod vault_secrets {
             sealer: &Device,
             at: &VaultEpoch,
         ) -> (Option<Vec<u8>>, Option<[u8; KEYFILE_KEY_BYTES]>) {
-            let commitment = at.keyfile_commitment();
+            let checks = at.checks();
             let at = &EpochBinding::from(at);
             let sealer = sealer.enrolment.device_id();
+            let me = member.enrolment.device_id();
+            let vault_key = member.keys.vault_key();
+            let keyfile_key = secrets
+                .open_keyfile_key(&me, vault_key, &sealer, at, &checks)
+                .map(|key| *key);
+            let doc_secret = access(&at.doc_id).secret;
+            let factors = secrets.open_factors(&me, vault_key, &sealer, at, &checks, &doc_secret);
+            assert_eq!(factors.map(|factors| *factors.keyfile_key), keyfile_key);
             (
                 secrets
                     .open_ticket(member.keys.sync_keys(), &sealer, at)
                     .map(|ticket| ticket.to_vec()),
-                secrets
-                    .open_keyfile_key(
-                        &member.enrolment.device_id(),
-                        member.keys.vault_key(),
-                        &sealer,
-                        at,
-                        &commitment,
-                    )
-                    .map(|key| *key),
+                keyfile_key,
             )
         }
 
@@ -4159,7 +4211,7 @@ mod vault_secrets {
                         fleet.bob.keys.vault_key(),
                         &copier,
                         &binding,
-                        &at.keyfile_commitment(),
+                        &at.checks(),
                     )
                     .is_none()
             );
@@ -4180,12 +4232,9 @@ mod vault_secrets {
             let fleet = Fleet::new();
             let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
             let later = epoch(&fleet, &VAULT, &VAULT_DOC, 2);
-            for (key, commitment) in [
-                (OTHER_KEY, at.keyfile_commitment()),
-                (KEYFILE_KEY, later.keyfile_commitment()),
-            ] {
+            for (key, commitment) in [(OTHER_KEY, at.checks()), (KEYFILE_KEY, later.checks())] {
                 assert_eq!(
-                    VaultSecrets::seal(
+                    seal_secrets(
                         &fleet.alice.enrolment.device_id(),
                         &(&at).into(),
                         &commitment,
@@ -4209,7 +4258,7 @@ mod vault_secrets {
                         fleet.bob.keys.vault_key(),
                         &fleet.alice.enrolment.device_id(),
                         &(&at).into(),
-                        &later.keyfile_commitment(),
+                        &later.checks(),
                     )
                     .is_none()
             );
@@ -4300,15 +4349,14 @@ mod vault_secrets {
         fn the_two_envelopes_swapped_open_nothing() {
             let fleet = Fleet::new();
             let at = epoch(&fleet, &VAULT, &VAULT_DOC, 1);
-            // A ticket as long as a keyfile key, so the envelopes are the same
+            // A ticket as long as the factors, so the envelopes are the same
             // length and can trade places.
-            let ticket = [b'k'; KEYFILE_KEY_BYTES];
+            let ticket = [b'k'; SEALED_FACTORS_BYTES - SEALED_OVERHEAD_BYTES];
             let mut bytes = bytes_of(&sealed_for(&fleet, &fleet.bob, &ticket));
-            let keyfile = bytes[KEYFILE_AT..KEYFILE_AT + SEALED_KEYFILE_KEY_BYTES].to_vec();
+            let keyfile = bytes[KEYFILE_AT..KEYFILE_AT + SEALED_FACTORS_BYTES].to_vec();
             let sealed_ticket = bytes[TICKET_AT..].to_vec();
             assert_eq!(keyfile.len(), sealed_ticket.len());
-            bytes[KEYFILE_AT..KEYFILE_AT + SEALED_KEYFILE_KEY_BYTES]
-                .copy_from_slice(&sealed_ticket);
+            bytes[KEYFILE_AT..KEYFILE_AT + SEALED_FACTORS_BYTES].copy_from_slice(&sealed_ticket);
             bytes[TICKET_AT..].copy_from_slice(&keyfile);
             let swapped = record_of(&fleet, &bytes);
             assert_eq!(
@@ -4330,10 +4378,10 @@ mod vault_secrets {
                 b"not\na ticket",
             ] {
                 assert_eq!(
-                    VaultSecrets::seal(
+                    seal_secrets(
                         &fleet.alice.enrolment.device_id(),
                         &(&at).into(),
-                        &at.keyfile_commitment(),
+                        &at.checks(),
                         &fleet.bob.enrolment,
                         ticket,
                         &KEYFILE_KEY,
@@ -4361,7 +4409,7 @@ mod vault_secrets {
             let devices = &read.view.devices;
             let vault = &read.view.vaults[0];
             assert_eq!(sealers(&read, &fleet.bob).len(), 2);
-            let ticket = vault.open_ticket(devices, fleet.bob.keys.sync_keys(), write_document);
+            let ticket = vault.open_ticket(devices, fleet.bob.keys.sync_keys(), write_access);
             assert_eq!(ticket.as_deref().map(Vec::as_slice), Some(TICKET));
             let bob = fleet.bob.enrolment.device_id();
             let key = vault.open_keyfile_key(devices, &bob, fleet.bob.keys.vault_key());
@@ -4369,7 +4417,7 @@ mod vault_secrets {
             // A non-member opens nothing.
             assert!(
                 vault
-                    .open_ticket(devices, carol.keys.sync_keys(), write_document)
+                    .open_ticket(devices, carol.keys.sync_keys(), write_access)
                     .is_none()
             );
             let carol_id = carol.enrolment.device_id();
@@ -4424,7 +4472,7 @@ mod vault_secrets {
             let vault = &read.view.vaults[0];
             assert!(
                 vault
-                    .open_ticket(devices, fleet.bob.keys.sync_keys(), write_document)
+                    .open_ticket(devices, fleet.bob.keys.sync_keys(), write_access)
                     .is_none()
             );
             let bob = fleet.bob.enrolment.device_id();
@@ -4445,7 +4493,7 @@ mod vault_secrets {
             ];
             both.sort_unstable();
             assert_eq!(sealers(&read, &fleet.bob), both);
-            let ticket = vault.open_ticket(devices, fleet.bob.keys.sync_keys(), write_document);
+            let ticket = vault.open_ticket(devices, fleet.bob.keys.sync_keys(), write_access);
             assert_eq!(ticket.as_deref().map(Vec::as_slice), Some(TICKET));
             assert_eq!(
                 vault
@@ -4487,11 +4535,8 @@ mod vault_secrets {
                 );
                 let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
                 let vault = &read.view.vaults[0];
-                let ticket = vault.open_ticket(
-                    &read.view.devices,
-                    fleet.bob.keys.sync_keys(),
-                    write_document,
-                );
+                let ticket =
+                    vault.open_ticket(&read.view.devices, fleet.bob.keys.sync_keys(), write_access);
                 assert_eq!(ticket.as_deref().map(Vec::as_slice), Some(TICKET));
             }
             // With Carol's alone, nothing is taken.
@@ -4512,11 +4557,7 @@ mod vault_secrets {
             let vault = &read.view.vaults[0];
             assert!(
                 vault
-                    .open_ticket(
-                        &read.view.devices,
-                        fleet.bob.keys.sync_keys(),
-                        write_document
-                    )
+                    .open_ticket(&read.view.devices, fleet.bob.keys.sync_keys(), write_access)
                     .is_none()
             );
         }
@@ -4569,6 +4610,95 @@ mod vault_secrets {
             );
         }
 
+        /// The secrets of a device that has the vault's keyfile key but not
+        /// its document's secret, or not its password key: an envelope with
+        /// either wrong is dropped whole, and another sealer's taken.
+        #[test]
+        fn a_planted_password_key_beside_the_committed_keyfile_key_is_dropped() {
+            for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
+                let fleet = Fleet::new();
+                let carol = Fleet::device(&fleet.account);
+                let at = EpochBinding {
+                    vault_id: VAULT,
+                    doc_id: VAULT_DOC,
+                    epoch: 1,
+                };
+                let planted = VaultFactors {
+                    password_key: PasswordKey::mint().expect("rng"),
+                    ..factors(&KEYFILE_KEY)
+                };
+                let doc_secret = access(&VAULT_DOC).secret;
+                let carols = VaultSecrets::seal(
+                    &carol.enrolment.device_id(),
+                    &at,
+                    &at.checks(&planted, &doc_secret),
+                    &fleet.bob.enrolment,
+                    &HeldSecrets {
+                        ticket: TICKET,
+                        doc_secret: &doc_secret,
+                        factors: &planted,
+                        move_keys: &[],
+                    },
+                )
+                .expect("seals");
+                let read = sealed_by_alice_and_carol(&fleet, &carol, carols);
+                let vault = &read.view.vaults[0];
+                assert_eq!(sealers(&read, &fleet.bob).len(), 2);
+                let opened: Vec<DeviceId> = vault
+                    .opened_by_sealer(
+                        &read.view.devices,
+                        fleet.bob.keys.sync_keys(),
+                        fleet.bob.keys.vault_key(),
+                        write_access,
+                    )
+                    .map(|(sealer, _)| sealer)
+                    .collect();
+                assert_eq!(opened, [fleet.alice.enrolment.device_id()]);
+            }
+        }
+
+        /// The account identity key and the vault's keyfile key sign it a
+        /// higher epoch on the document it is on, whose write secret they
+        /// don't have: its secrets open for nobody, so nobody takes a password
+        /// key from them.
+        #[test]
+        fn an_epoch_made_without_the_documents_secret_opens_for_nobody() {
+            let fleet = Fleet::new();
+            let at = EpochBinding {
+                vault_id: VAULT,
+                doc_id: VAULT_DOC,
+                epoch: 2,
+            };
+            let theirs = factors(&KEYFILE_KEY);
+            let guessed = [0x77; 32];
+            let checks = at.checks(&theirs, &guessed);
+            let forged = VaultEpoch::sign_checked(&fleet.account, &at, &checks, vec![]);
+            assert!(forged.commits_to(&KEYFILE_KEY));
+            let secrets = VaultSecrets::seal(
+                &fleet.alice.enrolment.device_id(),
+                &at,
+                &checks,
+                &fleet.bob.enrolment,
+                &HeldSecrets {
+                    ticket: TICKET,
+                    doc_secret: &guessed,
+                    factors: &theirs,
+                    move_keys: &[],
+                },
+            )
+            .expect("seals");
+            let mut entries = fleet.enrolled();
+            entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+            entries.push(fleet.own(&fleet.alice, 3, &FleetRecord::VaultSecrets(secrets)));
+            entries.push(fleet.own(&fleet.alice, 4, &FleetRecord::VaultEpoch(forged)));
+            let read = fleet.read(entries);
+            assert_eq!(read.view.vaults[0].epoch, 2);
+            assert_eq!(
+                opened_secrets(&fleet, &read),
+                Err(KeyfileKeyRefused::NothingOpens)
+            );
+        }
+
         #[test]
         fn keyfile_keys_that_agree_between_sealers_are_taken() {
             let fleet = Fleet::new();
@@ -4594,9 +4724,9 @@ mod vault_secrets {
                     &read.view.devices,
                     fleet.bob.keys.sync_keys(),
                     fleet.bob.keys.vault_key(),
-                    write_document,
+                    write_access,
                 )
-                .map(|opened| (opened.ticket.to_vec(), *opened.keyfile_key))
+                .map(|opened| (opened.ticket.to_vec(), *opened.factors.keyfile_key))
         }
 
         #[test]
@@ -4681,11 +4811,7 @@ mod vault_secrets {
             assert_eq!(vault.epoch, 2);
             assert!(
                 vault
-                    .open_ticket(
-                        &read.view.devices,
-                        fleet.bob.keys.sync_keys(),
-                        write_document
-                    )
+                    .open_ticket(&read.view.devices, fleet.bob.keys.sync_keys(), write_access)
                     .is_none()
             );
         }
@@ -5029,28 +5155,24 @@ mod index {
 
     /// The document a ticket gives write access to, as the document layer
     /// would read these stand-ins.
-    fn write_document(ticket: &[u8]) -> Option<[u8; 32]> {
+    fn write_access(ticket: &[u8]) -> Option<WriteAccess> {
         match ticket {
-            TICKET => Some(VAULT_DOC),
-            OTHER_DOCUMENT_TICKET => Some(OTHER_DOC),
+            TICKET => Some(access(&VAULT_DOC)),
+            OTHER_DOCUMENT_TICKET => Some(access(&OTHER_DOC)),
             _ => None,
         }
     }
 
-    fn to_index(vault_id: VaultId, ticket: &'static [u8]) -> VaultToIndex<'static> {
-        VaultToIndex {
-            vault_id,
-            doc_id: VAULT_DOC,
-            ticket,
-            keyfile_key: &KEYFILE_KEY,
-        }
+    fn held(ticket: &[u8]) -> HeldVault<'_> {
+        held_as(VAULT, ticket)
     }
 
-    fn held(ticket: &[u8]) -> HeldVault<'_> {
+    fn held_as(vault_id: VaultId, ticket: &[u8]) -> HeldVault<'_> {
         HeldVault {
-            vault_id: VAULT,
+            vault_id,
             ticket,
             keyfile_key: &KEYFILE_KEY,
+            password: PASSWORD,
         }
     }
 
@@ -5060,9 +5182,10 @@ mod index {
             &fleet.account,
             &fleet.alice.enrolment,
             fleet.alice.keys.vault_key(),
-            &to_index(VAULT, TICKET),
+            &held(TICKET),
+            &VAULT_DOC,
             Heads::default(),
-            write_document,
+            write_access,
         )
     }
 
@@ -5097,8 +5220,9 @@ mod index {
         assert_eq!(
             kinds(&records),
             [
-                FleetKind::VaultEpoch,
                 FleetKind::VaultSecrets,
+                FleetKind::VaultPassword,
+                FleetKind::VaultEpoch,
                 FleetKind::Holding
             ]
         );
@@ -5118,12 +5242,27 @@ mod index {
             vault.open_ticket(
                 &read.view.devices,
                 fleet.alice.keys.sync_keys(),
-                write_document
+                write_access
             ),
             Some(zeroize::Zeroizing::new(TICKET.to_vec()))
         );
         assert!(vault.may_hold(&alice));
         assert!(!vault.may_hold(&fleet.bob.enrolment.device_id()));
+        assert_eq!(password_for(&read, &fleet.alice), Some(PASSWORD.to_vec()));
+    }
+
+    /// The vault's password as `device` reads it from what it is sealed.
+    fn password_for(read: &FleetRead, device: &Device) -> Option<Vec<u8>> {
+        let vault = &read.view.vaults[0];
+        let opened = vault.open_secrets(
+            &read.view.devices,
+            device.keys.sync_keys(),
+            device.keys.vault_key(),
+            write_access,
+        );
+        vault
+            .open_password(&opened.ok()?.factors.password_key)
+            .map(|opened| opened.password.to_vec())
     }
 
     #[test]
@@ -5131,10 +5270,20 @@ mod index {
         let fleet = Fleet::new();
         let read = fleet.read(fleet.enrolled());
         let records = plan(&fleet, &read).expect("plans");
-        let epoch_only = written(&fleet, &read, &fleet.alice, 2, &records[..1]);
+        // Until the epoch is in, nothing is indexed, and all of it is written
+        // again under another password key.
+        for cut_short in 1..3 {
+            let read = written(&fleet, &read, &fleet.alice, 2, &records[..cut_short]);
+            assert_eq!(read.view.vaults.len(), 0);
+            let again = plan(&fleet, &read).expect("plans");
+            assert_eq!(kinds(&again), kinds(&records));
+            let read = written(&fleet, &read, &fleet.alice, 6, &again);
+            assert_eq!(password_for(&read, &fleet.alice), Some(PASSWORD.to_vec()));
+        }
+        let indexed = written(&fleet, &read, &fleet.alice, 2, &records[..3]);
         assert_eq!(
-            kinds(&plan(&fleet, &epoch_only).expect("plans")),
-            [FleetKind::VaultSecrets, FleetKind::Holding]
+            kinds(&plan(&fleet, &indexed).expect("plans")),
+            [FleetKind::Holding]
         );
         let whole = written(&fleet, &read, &fleet.alice, 2, &records);
         assert_eq!(plan(&fleet, &whole), Ok(vec![]));
@@ -5146,36 +5295,32 @@ mod index {
         let read = fleet.read(fleet.enrolled());
         let (stranger, _) = AccountKeys::generate().expect("rng");
         let refused =
-            |account: &AccountKeys, me: &Device, read: &FleetRead, vault: &VaultToIndex<'_>| {
+            |account: &AccountKeys, me: &Device, read: &FleetRead, vault: &HeldVault<'_>| {
                 plan_index(
                     &read.view,
                     account,
                     &me.enrolment,
                     me.keys.vault_key(),
                     vault,
+                    &VAULT_DOC,
                     Heads::default(),
-                    write_document,
+                    write_access,
                 )
                 .expect_err("refused")
             };
         let alice = &fleet.alice;
         let account = &fleet.account;
         assert_eq!(
-            refused(&stranger, alice, &read, &to_index(VAULT, TICKET)),
+            refused(&stranger, alice, &read, &held(TICKET)),
             IndexRefused::NotTheAccount
         );
         assert_eq!(
-            refused(
-                account,
-                alice,
-                &read,
-                &to_index(VAULT, OTHER_DOCUMENT_TICKET)
-            ),
+            refused(account, alice, &read, &held(OTHER_DOCUMENT_TICKET)),
             IndexRefused::TicketNotForDocument
         );
         let outsider = Fleet::device(&fleet.account);
         assert_eq!(
-            refused(account, &outsider, &read, &to_index(VAULT, TICKET)),
+            refused(account, &outsider, &read, &held(TICKET)),
             IndexRefused::NotCurrent
         );
         let indexed = written(
@@ -5186,7 +5331,7 @@ mod index {
             &[fleet.epoch(FIRST_VAULT_EPOCH, VAULT_DOC)],
         );
         assert_eq!(
-            refused(account, alice, &indexed, &to_index(OTHER_VAULT, TICKET)),
+            refused(account, alice, &indexed, &held_as(OTHER_VAULT, TICKET)),
             IndexRefused::DocIndexedAsAnother(VAULT)
         );
         let elsewhere = written(
@@ -5197,7 +5342,7 @@ mod index {
             &[fleet.epoch(FIRST_VAULT_EPOCH, OTHER_DOC)],
         );
         assert_eq!(
-            refused(account, alice, &elsewhere, &to_index(VAULT, TICKET)),
+            refused(account, alice, &elsewhere, &held(TICKET)),
             IndexRefused::IndexedElsewhere
         );
 
@@ -5205,7 +5350,7 @@ mod index {
         // changes neither: an indexed vault is finished where it is, or
         // refused naming nothing, and never told the other vault's id to
         // be renamed to.
-        let other_on_doc = FleetRecord::VaultEpoch(VaultEpoch::sign(
+        let other_on_doc = FleetRecord::VaultEpoch(sign_epoch(
             &fleet.account,
             &OTHER_VAULT,
             &VAULT_DOC,
@@ -5226,7 +5371,7 @@ mod index {
         assert_eq!(beside.view.vaults.len(), 2);
         assert_eq!(
             kinds(&plan(&fleet, &beside).expect("plans")),
-            [FleetKind::VaultSecrets, FleetKind::Holding]
+            [FleetKind::Holding]
         );
         let elsewhere_beside = written(
             &fleet,
@@ -5236,55 +5381,166 @@ mod index {
             &[fleet.epoch(FIRST_VAULT_EPOCH, OTHER_DOC), other_on_doc],
         );
         assert_eq!(
-            refused(account, alice, &elsewhere_beside, &to_index(VAULT, TICKET)),
+            refused(account, alice, &elsewhere_beside, &held(TICKET)),
             IndexRefused::IndexedElsewhere
         );
     }
 
+    /// Bob taking his part in the vault, held as `held`, as read in `read`.
+    fn bob_takes_part(fleet: &Fleet, read: &FleetRead, held: HeldVault<'_>) -> TakenPart {
+        plan_take_part(
+            &read.view,
+            &fleet.bob.enrolment,
+            fleet.bob.keys.vault_key(),
+            &[(
+                held,
+                Heads {
+                    own: Some(HEAD),
+                    peers: vec![],
+                    claims_void: false,
+                },
+            )],
+            write_access,
+        )
+        .expect("plans")
+    }
+
     #[test]
-    fn a_holder_takes_its_part_once_and_a_removal_of_it_then_rekeys_the_vault() {
+    fn a_holder_sealed_the_vault_takes_its_part_once() {
         let fleet = Fleet::new();
-        let read = fleet.read(fleet.enrolled());
-        let indexed = written(
-            &fleet,
-            &read,
-            &fleet.alice,
-            2,
-            &plan(&fleet, &read).expect("plans"),
-        );
+        let sealed = sealed_to_bob(&fleet);
         let bob = fleet.bob.enrolment.device_id();
-        assert!(!indexed.view.vaults[0].may_hold(&bob));
-        let take_part = |read: &FleetRead| {
-            plan_take_part(
-                &read.view,
-                &fleet.bob.enrolment,
-                fleet.bob.keys.vault_key(),
-                &[(
-                    held(TICKET),
-                    Heads {
-                        own: Some(HEAD),
-                        peers: vec![],
-                        claims_void: false,
-                    },
-                )],
-                write_document,
-            )
-            .expect("plans")
-        };
-        let taken = take_part(&indexed);
+        assert!(sealed.view.vaults[0].sealed_by_itself(&bob).is_none());
+        let taken = bob_takes_part(&fleet, &sealed, held(TICKET));
         assert_eq!(
             kinds(&taken.records),
-            [FleetKind::VaultSecrets, FleetKind::Holding]
+            [
+                FleetKind::VaultSecrets,
+                FleetKind::VaultPassword,
+                FleetKind::Holding
+            ]
         );
         assert_eq!(taken.skipped, Vec::<VaultId>::new());
-        let joined = written(&fleet, &indexed, &fleet.bob, 2, &taken.records);
+        assert_eq!(taken.without_password_key, Vec::<VaultId>::new());
+        let joined = written(&fleet, &sealed, &fleet.bob, 2, &taken.records);
         let vault = &joined.view.vaults[0];
         assert!(vault.may_hold(&bob));
+        assert!(vault.sealed_by_itself(&bob).is_some());
         let opened = vault
             .open_keyfile_key(&joined.view.devices, &bob, fleet.bob.keys.vault_key())
             .expect("opens");
         assert_eq!(*opened, KEYFILE_KEY);
-        assert_eq!(take_part(&joined).records, Vec::<FleetRecord>::new());
+        let again = bob_takes_part(&fleet, &joined, held(TICKET));
+        assert_eq!(again.records, Vec::<FleetRecord>::new());
+        // His own word outlives alice's: with her records of it gone, he
+        // still opens the vault, password and all.
+        let bobs: Vec<FleetRecord> = taken.records;
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &joined_epoch(&fleet, &joined)));
+        entries.extend(
+            bobs.iter()
+                .zip(2..)
+                .map(|(r, at)| fleet.own(&fleet.bob, at, r)),
+        );
+        assert_eq!(
+            password_for(&fleet.read(entries), &fleet.bob),
+            Some(PASSWORD.to_vec())
+        );
+    }
+
+    /// The vault's epoch as `read` has it, signed again.
+    fn joined_epoch(fleet: &Fleet, read: &FleetRead) -> FleetRecord {
+        let vault = &read.view.vaults[0];
+        FleetRecord::VaultEpoch(VaultEpoch::sign_checked(
+            &fleet.account,
+            &vault.binding(),
+            &vault.checks,
+            vault.moved_from.clone(),
+        ))
+    }
+
+    /// A device that holds the vault but was never sealed its password key
+    /// says that it holds it, and seals itself nothing: it is no member until
+    /// one switches the vault on for it.
+    #[test]
+    fn a_holder_nobody_sealed_the_password_key_writes_only_what_it_holds() {
+        let fleet = Fleet::new();
+        let indexed = indexed_by_alice(&fleet);
+        let bob = fleet.bob.enrolment.device_id();
+        assert!(!indexed.view.vaults[0].may_hold(&bob));
+        let taken = bob_takes_part(&fleet, &indexed, held(TICKET));
+        assert_eq!(kinds(&taken.records), [FleetKind::Holding]);
+        assert_eq!(taken.without_password_key, [VAULT]);
+        let holding = written(&fleet, &indexed, &fleet.bob, 2, &taken.records);
+        let vault = &holding.view.vaults[0];
+        assert!(vault.may_hold(&bob));
+        assert_eq!(vault.member_state(&bob), None);
+    }
+
+    /// A password that isn't the vault's current one is never written over
+    /// it, nor handed on.
+    #[test]
+    fn a_password_other_than_the_vaults_is_reported_and_never_written() {
+        let fleet = Fleet::new();
+        let other = |vault| HeldVault {
+            password: b"another password",
+            ..vault
+        };
+        let sealed = sealed_to_bob(&fleet);
+        let taken = bob_takes_part(&fleet, &sealed, other(held(TICKET)));
+        assert_eq!(
+            kinds(&taken.records),
+            [FleetKind::VaultSecrets, FleetKind::Holding]
+        );
+        assert_eq!(taken.password_differs, [VAULT]);
+        assert_eq!(
+            plan_index(
+                &sealed.view,
+                &fleet.account,
+                &fleet.alice.enrolment,
+                fleet.alice.keys.vault_key(),
+                &other(held(TICKET)),
+                &VAULT_DOC,
+                Heads::default(),
+                write_access,
+            ),
+            Err(IndexRefused::PasswordDiffers)
+        );
+        assert_eq!(
+            plan_switch_on(
+                &sealed.view,
+                &fleet.alice.enrolment,
+                fleet.alice.keys.vault_key(),
+                &other(held(TICKET)),
+                &fleet.bob.enrolment.device_id(),
+                write_access,
+            ),
+            Err(SwitchRefused::PasswordDiffers)
+        );
+    }
+
+    #[test]
+    fn a_vault_whose_password_is_too_long_to_send_isnt_indexed() {
+        let fleet = Fleet::new();
+        let read = fleet.read(fleet.enrolled());
+        let password = [b'x'; MAX_VAULT_PASSWORD_BYTES + 1];
+        let refused = plan_index(
+            &read.view,
+            &fleet.account,
+            &fleet.alice.enrolment,
+            fleet.alice.keys.vault_key(),
+            &HeldVault {
+                password: &password,
+                ..held(TICKET)
+            },
+            &VAULT_DOC,
+            Heads::default(),
+            write_access,
+        );
+        assert_eq!(
+            refused,
+            Err(IndexRefused::Seal(SealSecretsError::PasswordTooLong))
+        );
     }
 
     #[test]
@@ -5297,7 +5553,7 @@ mod index {
                 &fleet.bob.enrolment,
                 fleet.bob.keys.vault_key(),
                 &[(held(ticket), Heads::default())],
-                write_document,
+                write_access,
             )
             .expect("plans")
         };
@@ -5330,13 +5586,14 @@ mod index {
             &fleet.account,
             &fleet.alice.enrolment,
             fleet.alice.keys.vault_key(),
-            &to_index(VAULT, TICKET),
+            &held(TICKET),
+            &VAULT_DOC,
             Heads {
                 own: Some(HEAD),
                 peers: peers.clone(),
                 claims_void: false,
             },
-            write_document,
+            write_access,
         )
         .expect("plans");
         let Some(FleetRecord::Holding(holding)) = records.last() else {
@@ -5367,12 +5624,13 @@ mod index {
                 &fleet.account,
                 &fleet.alice.enrolment,
                 fleet.alice.keys.vault_key(),
-                &VaultToIndex {
+                &HeldVault {
                     keyfile_key: &OTHER_KEYFILE_KEY,
-                    ..to_index(VAULT, TICKET)
+                    ..held(TICKET)
                 },
+                &VAULT_DOC,
                 Heads::default(),
-                write_document,
+                write_access,
             ),
             Err(IndexRefused::KeyfileDiffers)
         );
@@ -5390,7 +5648,7 @@ mod index {
                     },
                     Heads::default(),
                 )],
-                write_document,
+                write_access,
             )
             .expect("plans")
         };
@@ -5406,72 +5664,63 @@ mod index {
         assert_eq!(skipped.keyfile_differs, [VAULT]);
         assert_eq!(skipped.skipped, Vec::<VaultId>::new());
     }
+
     /// A keyfile key another device seals a holder doesn't sway it either
-    /// way: only the account's commitment does. Alice seals bob a key the
+    /// way: only the account's commitment does. Carol seals bob a key the
     /// epoch doesn't commit to (as any device can, base mode naming no
-    /// sender); bob, holding the committed key, takes part as ever, and
-    /// bob holding the sealed key instead is skipped, though a sealer
-    /// "agrees" with it.
+    /// sender), beside alice's seal; bob, holding the committed key, takes
+    /// part as ever, and bob holding the sealed key instead is skipped, though
+    /// a sealer "agrees" with it.
     #[test]
     fn a_keyfile_key_another_device_seals_a_holder_neither_sways_nor_stops_it() {
-        use keys_pairing::vault_seal::{EpochPlace, keyfile_commitment};
         const PLANTED_KEY: [u8; KEYFILE_KEY_BYTES] = [0xa5; KEYFILE_KEY_BYTES];
-        let fleet = Fleet::new();
-        let read = fleet.read(fleet.enrolled());
-        let planned = plan(&fleet, &read).expect("plans");
-        let indexed = written(&fleet, &read, &fleet.alice, 2, &planned);
-        let binding = indexed.view.vaults[0].binding();
-        let planted_commitment = keyfile_commitment(
-            &PLANTED_KEY,
-            &EpochPlace {
-                vault_id: &binding.vault_id,
-                epoch: binding.epoch,
-                doc_id: &binding.doc_id,
-            },
-        );
-        let secrets = VaultSecrets::seal(
-            &fleet.alice.enrolment.device_id(),
-            &binding,
-            &planted_commitment,
-            &fleet.bob.enrolment,
-            TICKET,
-            &PLANTED_KEY,
-            &[],
-        )
-        .expect("seals");
-        let with_planted = written(
-            &fleet,
-            &indexed,
-            &fleet.alice,
-            2 + planned.len() as u64,
-            &[FleetRecord::VaultSecrets(secrets)],
-        );
-        let take_part = |keyfile_key: &[u8; KEYFILE_KEY_BYTES]| {
-            plan_take_part(
-                &with_planted.view,
+        for _ in 0..FLEETS_AGAINST_CHANCE_ORDER {
+            let fleet = Fleet::new();
+            let sealed = sealed_to_bob(&fleet);
+            let carol = Fleet::device(&fleet.account);
+            let binding = sealed.view.vaults[0].binding();
+            let secrets = seal_secrets(
+                &carol.enrolment.device_id(),
+                &binding,
+                &checks(&PLANTED_KEY, &VAULT, &VAULT_DOC, binding.epoch),
                 &fleet.bob.enrolment,
-                fleet.bob.keys.vault_key(),
-                &[(
-                    HeldVault {
-                        keyfile_key,
-                        ..held(TICKET)
-                    },
-                    Heads::default(),
-                )],
-                write_document,
+                TICKET,
+                &PLANTED_KEY,
+                &[],
             )
-            .expect("plans")
-        };
-        let committed = take_part(&KEYFILE_KEY);
-        assert_eq!(
-            kinds(&committed.records),
-            [FleetKind::VaultSecrets, FleetKind::Holding]
-        );
-        assert_eq!(committed.keyfile_differs, Vec::<VaultId>::new());
-        assert_eq!(committed.skipped, Vec::<VaultId>::new());
-        let sealed = take_part(&PLANTED_KEY);
-        assert_eq!(sealed.records, Vec::<FleetRecord>::new());
-        assert_eq!(sealed.keyfile_differs, [VAULT]);
+            .expect("seals");
+            let with_planted = written(
+                &fleet,
+                &sealed,
+                &carol,
+                1,
+                &[
+                    FleetRecord::Enrolment(carol.enrolment.clone()),
+                    FleetRecord::VaultSecrets(secrets),
+                ],
+            );
+            let committed = bob_takes_part(&fleet, &with_planted, held(TICKET));
+            assert_eq!(
+                kinds(&committed.records),
+                [
+                    FleetKind::VaultSecrets,
+                    FleetKind::VaultPassword,
+                    FleetKind::Holding
+                ]
+            );
+            assert_eq!(committed.keyfile_differs, Vec::<VaultId>::new());
+            assert_eq!(committed.skipped, Vec::<VaultId>::new());
+            let taken = bob_takes_part(
+                &fleet,
+                &with_planted,
+                HeldVault {
+                    keyfile_key: &PLANTED_KEY,
+                    ..held(TICKET)
+                },
+            );
+            assert_eq!(taken.records, Vec::<FleetRecord>::new());
+            assert_eq!(taken.keyfile_differs, [VAULT]);
+        }
     }
 
     #[test]
@@ -5491,7 +5740,7 @@ mod index {
                 &fleet.bob.enrolment,
                 fleet.bob.keys.vault_key(),
                 &[(held(TICKET), Heads::default())],
-                write_document,
+                write_access,
             )
             .expect("plans")
             .records
@@ -5545,7 +5794,7 @@ mod index {
                 &fleet.bob.enrolment,
                 fleet.bob.keys.vault_key(),
                 &[(held(TICKET), heads)],
-                write_document,
+                write_access,
             )
             .expect("plans")
             .records
@@ -5631,12 +5880,11 @@ mod index {
             &me.enrolment,
             me.keys.vault_key(),
             &HeldVault {
-                vault_id: VAULT,
-                ticket,
                 keyfile_key,
+                ..held(ticket)
             },
             member,
-            write_document,
+            write_access,
         )
     }
 
@@ -5671,7 +5919,7 @@ mod index {
             &fleet,
             &indexed,
             &fleet.alice,
-            5,
+            6,
             &[*record, intent.clone()],
         );
         let vault = &switched.view.vaults[0];
@@ -5683,11 +5931,11 @@ mod index {
                 &switched.view.devices,
                 fleet.bob.keys.sync_keys(),
                 fleet.bob.keys.vault_key(),
-                write_document,
+                write_access,
             )
             .expect("opens");
         assert_eq!(*opened.ticket, TICKET);
-        assert_eq!(*opened.keyfile_key, KEYFILE_KEY);
+        assert_eq!(*opened.factors.keyfile_key, KEYFILE_KEY);
         assert_eq!(
             switch_on(&switched, &fleet.alice, TICKET, &KEYFILE_KEY, &bob),
             Ok(SwitchOn { seal: None, intent })
@@ -5727,7 +5975,7 @@ mod index {
             &fleet,
             &indexed,
             &fleet.alice,
-            5,
+            6,
             &[FleetRecord::Tombstone(Tombstone::sign(
                 &fleet.account,
                 &bob,
@@ -5778,7 +6026,7 @@ mod index {
             fleet,
             &indexed,
             &fleet.alice,
-            5,
+            6,
             &[*planned.seal.expect("seals")],
         )
     }
@@ -5807,7 +6055,7 @@ mod index {
             &fleet,
             &switched,
             &fleet.alice,
-            6,
+            7,
             &[switch(&fleet.bob, false)],
         );
         assert_eq!(switched_on(&off.view, &bob), Vec::<VaultId>::new());
@@ -5825,7 +6073,7 @@ mod index {
             &fleet,
             &let_go,
             &fleet.alice,
-            8,
+            9,
             &[switch(&fleet.bob, true)],
         );
         assert_eq!(switched_on(&on_again.view, &bob), [VAULT]);
@@ -5839,7 +6087,7 @@ mod index {
             &fleet,
             &switched,
             &fleet.alice,
-            6,
+            7,
             &[switch(&fleet.bob, true)],
         );
         let then_let_go = written(&fleet, &on_first, &fleet.bob, 7, &[released()]);
@@ -5884,7 +6132,7 @@ mod index {
             &fleet,
             &indexed,
             &fleet.alice,
-            5,
+            6,
             &[FleetRecord::Holding(Holding {
                 vault_id: VAULT,
                 epoch: FIRST_VAULT_EPOCH,
@@ -5926,5 +6174,147 @@ mod index {
             plan(&sealed, &fleet.bob, &bob, true),
             Ok(switch(&fleet.bob, true))
         );
+    }
+}
+
+mod passwords {
+    use super::*;
+
+    const HIS: &[u8] = b"his password";
+
+    /// Alice and Bob enrolled, and the vault at epoch 1.
+    fn indexed(fleet: &Fleet) -> Vec<FleetEntry> {
+        let mut entries = fleet.enrolled();
+        entries.push(fleet.own(&fleet.alice, 2, &fleet.epoch(1, VAULT_DOC)));
+        entries
+    }
+
+    fn at(epoch: u64, doc_id: [u8; 32]) -> EpochBinding {
+        EpochBinding {
+            vault_id: VAULT,
+            doc_id,
+            epoch,
+        }
+    }
+
+    /// `by`'s record at epoch 1 of `password`, as `version` with change id
+    /// `change`, under `key`.
+    fn password(
+        by: &Device,
+        slot: PasswordSlot,
+        (version, change): (u64, u8),
+        key: &PasswordKey,
+        password: &[u8],
+    ) -> FleetRecord {
+        let by = by.enrolment.device_id();
+        let version = PasswordVersion {
+            version,
+            change_id: [change; CHANGE_ID_BYTES],
+        };
+        let sealed = VaultPassword::seal(&by, &at(1, VAULT_DOC), slot, version, key, password);
+        FleetRecord::VaultPassword(Box::new(sealed.expect("seals")))
+    }
+
+    fn opened(read: &FleetRead) -> Option<(u64, Vec<u8>)> {
+        read.view.vaults[0]
+            .open_password(&PASSWORD_KEY)
+            .map(|opened| (opened.version.version, opened.password.to_vec()))
+    }
+
+    #[test]
+    fn the_highest_version_that_opens_is_the_vaults_password() {
+        use PasswordSlot::{A, B};
+        let fleet = Fleet::new();
+        let mut entries = indexed(&fleet);
+        assert_eq!(opened(&fleet.read(entries.clone())), None);
+        let alices = |sequence, record| fleet.own(&fleet.alice, sequence, &record);
+        let bobs = |sequence, record| fleet.own(&fleet.bob, sequence, &record);
+        entries.push(alices(
+            3,
+            password(&fleet.alice, A, (1, 9), &PASSWORD_KEY, PASSWORD),
+        ));
+        assert_eq!(
+            opened(&fleet.read(entries.clone())),
+            Some((1, PASSWORD.to_vec()))
+        );
+        entries.push(bobs(3, password(&fleet.bob, A, (2, 1), &PASSWORD_KEY, HIS)));
+        assert_eq!(
+            opened(&fleet.read(entries.clone())),
+            Some((2, HIS.to_vec()))
+        );
+        // Two of one version: the higher change id, whoever wrote it.
+        let mut two_at_once = entries.clone();
+        two_at_once.push(alices(
+            4,
+            password(&fleet.alice, A, (2, 2), &PASSWORD_KEY, PASSWORD),
+        ));
+        assert_eq!(
+            opened(&fleet.read(two_at_once)),
+            Some((2, PASSWORD.to_vec()))
+        );
+        // One under another key, or an older version put back, changes nothing.
+        let stranger = PasswordKey::mint().expect("rng");
+        entries.push(alices(
+            5,
+            password(&fleet.alice, B, (u64::MAX, 9), &stranger, b"planted"),
+        ));
+        entries.push(alices(
+            6,
+            password(&fleet.alice, A, (1, 9), &PASSWORD_KEY, PASSWORD),
+        ));
+        assert_eq!(
+            opened(&fleet.read(entries.clone())),
+            Some((2, HIS.to_vec()))
+        );
+        // Nor does what a removed device wrote.
+        let bob = fleet.bob.enrolment.device_id();
+        entries.push(fleet.own(
+            &fleet.alice,
+            7,
+            &FleetRecord::Tombstone(Tombstone::sign(&fleet.account, &bob)),
+        ));
+        assert_eq!(opened(&fleet.read(entries)), Some((1, PASSWORD.to_vec())));
+    }
+
+    /// A record copied under another writer's name doesn't open.
+    #[test]
+    fn a_password_signed_by_another_device_doesnt_open() {
+        let fleet = Fleet::new();
+        let mut entries = indexed(&fleet);
+        let alices = password(&fleet.alice, PasswordSlot::A, (3, 3), &PASSWORD_KEY, HIS);
+        entries.push(fleet.own(&fleet.bob, 3, &alices));
+        assert_eq!(opened(&fleet.read(entries)), None);
+    }
+
+    /// A vault's password at an epoch it moved on from isn't its password,
+    /// and isn't kept.
+    #[test]
+    fn a_password_of_an_earlier_epoch_goes_with_it() {
+        let fleet = Fleet::new();
+        let mut entries = indexed(&fleet);
+        let first = password(&fleet.alice, PasswordSlot::A, (9, 9), &PASSWORD_KEY, HIS);
+        entries.push(fleet.own(&fleet.alice, 3, &first));
+        entries.push(fleet.own(&fleet.alice, 4, &fleet.epoch(2, [0xd3; 32])));
+        let read = fleet.read(entries.clone());
+        assert_eq!(opened(&read), None);
+        let kept = read.kept.len();
+        entries.retain(|entry| *entry != fleet.own(&fleet.alice, 3, &first));
+        assert!(kept <= entries.len());
+        // One written ahead of its epoch counts once the epoch arrives.
+        let ahead = VaultPassword::seal(
+            &fleet.bob.enrolment.device_id(),
+            &at(3, [0xd4; 32]),
+            PasswordSlot::A,
+            PasswordVersion::first().expect("rng"),
+            &PASSWORD_KEY,
+            PASSWORD,
+        )
+        .expect("seals");
+        entries.push(fleet.own(&fleet.bob, 3, &FleetRecord::VaultPassword(Box::new(ahead))));
+        let read = fleet.read(entries);
+        assert_eq!(opened(&read), None);
+        let mut entries = read.kept;
+        entries.push(fleet.own(&fleet.alice, 5, &fleet.epoch(3, [0xd4; 32])));
+        assert_eq!(opened(&fleet.read(entries)), Some((1, PASSWORD.to_vec())));
     }
 }

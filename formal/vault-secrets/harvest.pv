@@ -8,12 +8,16 @@
    2. Expected to fail: a document's write ticket doesn't. Its id is in the
       fleet document, and the break gives the namespace secret from the
       id. What that secret guards is who may write the document, not what
-      is in it. *)
+      is in it.
+   3. The password in the fleet document stays secret as the keyfile key
+      does. *)
 
-query v: bitstring, e: bitstring, cap: bitstring, t: bitstring, k: bitstring, s: spkey, m: spkey;
+query v: bitstring, e: bitstring, cap: bitstring, t: bitstring, k: bitstring, s: spkey, m: spkey, pk: bitstring, w: bitstring;
   attacker(k) phase 1 && event(EpochSecrets(v, e, cap, k)) ==>
     event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m));
   attacker(cap) phase 1 && event(EpochSecrets(v, e, cap, k)) ==>
-    event(SealedTo(s, v, e, m, t, k)).
+    event(SealedTo(s, v, e, m, t, k));
+  attacker(w) phase 1 && event(EpochPassword(v, e, pk, w)) ==>
+    event(SealedTo(s, v, e, m, t, k)) && event(Compromised(m)).
 
 process ClassicalBrokenAfterUse | World

@@ -36,18 +36,24 @@
 //!
 //! `--index-vault` puts the vault into the account's index through the
 //! core's `index_vault`, with the account's keys (the core takes the
-//! vault's keyfile from the run's key factors, `--keyfile`, and refuses a
-//! vault without one), and keeps the id it returns; a refusal is printed
+//! vault's keyfile and password from the run's key factors, and refuses a
+//! vault without a keyfile), and keeps the id it returns; a refusal is printed
 //! (`serve: indexing refused (…)`) and the run goes on. At each unlock, a run
 //! takes its part in the vault once the account indexes its document (the
 //! core's `take_part`): a vault it doesn't name by its id yet is given the
 //! id, which it keeps and names, and the next pass seals itself the vault's
-//! secrets and says what it holds, so removing it re-keys the vault.
+//! secrets and says what it holds, so removing it re-keys the vault. Until
+//! another device has switched the vault on for it, it can only say what it
+//! holds (`serve: held but not switched on`), and asks again on later ticks.
 //! When the vault's status says the account moved it to another document
 //! (a removal re-keyed it), an unlocked run takes the re-key up: it opens
-//! the new keyfile sealed to this device, changes the vault to it and keeps
-//! it at `--keyfile`, joins the new document with the core's
-//! `take_up_rekey` and keeps it in `sync.doc`, then takes its part again.
+//! the new keyfile and the password sealed to this device, changes the
+//! vault to them and keeps the keyfile at `--keyfile`, joins the new
+//! document with the core's `take_up_rekey` and keeps it in `sync.doc`,
+//! then takes its part again. The keyfile the old document's copies open
+//! with is kept aside, at `<keyfile>.previous`, until the new document is
+//! joined. A password taken from the account is the run's own: give it to
+//! later runs in `$KEYHOLE_PASSWORD`.
 //! A device the re-key left out is told so and keeps nothing new.
 //! `--rekey-vault` re-keys the vault on its own (the core's `rekey_vault`)
 //! for every device the fleet lists but those `--leave-out` names, and this
@@ -60,28 +66,29 @@
 //! client keeps it while its question is up; it is offered afresh after each
 //! new read of the account, which may hold a later move. A later run with `--vouch-for
 //! <device dir> --vouch-code <code>` takes that offer up on the user's word
-//! (`vouched_rekey_keyfile`, `take_up_vouched_rekey`). `--device-code`
+//! (`vouched_rekey_factors`, `take_up_vouched_rekey`). `--device-code`
 //! prints the run's own code, which is what the user types.
 //! `--switch-off <device dir>` writes a switch intent to the fleet document
 //! saying that device should no longer sync the vault, once this one has
 //! taken its part; each run prints the vault's intents as they change
 //! (`fleet: switches off=<n> here=<on|off|unset>`) once there are any.
 //! `--switch-on <device dir>` switches the vault on for that device once
-//! this one has taken its part: the core's `switch_on` seals it the
+//! this one has taken its part, as often as given: the core's `switch_on` seals it the
 //! vault's secrets at its current epoch, the device named by its id as
 //! read from its own directory (a client's pairing record). `--switched-on`,
 //! on a device with a copy of its own and no document yet, takes up a vault
 //! switched on for it, as a client does: it waits for the core's
 //! `switched_on` to list one, names the vault by that id, opens the keyfile
-//! sealed to it (`switched_on_keyfile`), changes its copy to that keyfile
-//! and keeps it at `--keyfile`, joins the document with
+//! and password sealed to it (`switched_on_factors`; a device that had the
+//! vault before must type the password, `--typed-password-env`), changes its
+//! copy to them and keeps the keyfile at `--keyfile`, joins the document with
 //! `take_up_switch_on`, keeps it in `sync.doc` and then takes its part.
 //! With `--add-back`, as a client does when the user adds back a vault a
 //! switch-off let go here, it first writes this device's own switch-on
 //! (the core's `write_switch`) over the switch-off that stands for it.
-//! A device with no copy (no file at `--vault`) keeps the keyfile sealed to
-//! it at `--keyfile` instead, and before it can open the vault takes a
-//! first copy (the core's `take_first_copy`), asked again each time the
+//! A device with no copy (no file at `--vault`) keeps the keyfile at
+//! `--keyfile` and takes the password instead, whatever `$KEYHOLE_PASSWORD`
+//! holds, and before it can open the vault takes a first copy (the core's `take_first_copy`), asked again each time the
 //! count of peers' copies waiting changes: it prints what that skipped, or
 //! each new refusal.
 //! `--move-vault-unproven` signs the vault the account indexes, by the id
@@ -129,6 +136,10 @@
 //! (`serve: removed from the account successor_epoch=<n>`), as a client
 //! tells its user, and runs on: forgetting the account is a run of its own
 //! (`--forget-account`), as the user's answer to that is.
+//! `serve: account quiet=true` says the run has everything its last read of
+//! the account names and nothing new has come for a while: a device's
+//! records arrive one by one, so another stopped before then may leave this
+//! one without some of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -140,13 +151,15 @@ use anyhow::{Context, Result, bail};
 use keys_account::{AccountIdentity, OtherAccounts, Roster};
 use keys_ffi::{
     DeviceSyncKeys, DeviceVaultKey, FleetLastCopy, FleetMemberState, FleetRecordInput,
-    PairingAccountKeys, SyncActivity, SyncCopiesSkipped, SyncDirs, SyncFirstCopyRefused,
-    SyncIdentityError, SyncIdentityStore, SyncIndexOutcome, SyncMergeStatus, SyncNodeStatus,
-    SyncOfferedMove, SyncPhase, SyncPublishStatus, SyncRekeyRefused, SyncRekeyVouch, SyncService,
-    SyncStatusObserver, SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles,
-    SyncVaultKeyError, SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError,
-    VaultSyncStatus, copy_head, open_device_enrolment,
+    PairingAccountKeys, SyncAccountProblem, SyncAccountStatus, SyncActivity, SyncCopiesSkipped,
+    SyncDirs, SyncFirstCopyRefused, SyncIdentityError, SyncIdentityStore, SyncIndexOutcome,
+    SyncMergeStatus, SyncNodeStatus, SyncOfferedMove, SyncPhase, SyncPublishStatus,
+    SyncRekeyRefused, SyncRekeyVouch, SyncSealedFactors, SyncService, SyncStatusObserver,
+    SyncVaultFileError, SyncVaultFileSnapshot, SyncVaultFiles, SyncVaultKeyError,
+    SyncVaultKeyFactors, SyncVaultKeys, SyncVaultWanted, SyncVerbError, VaultSyncStatus, copy_head,
+    open_device_enrolment,
 };
+use keys_sync::config::FLEET_READ_INTERVAL;
 
 use crate::Session;
 use crate::account::{ACCOUNT_FILE, ENROLMENT_FILE};
@@ -170,8 +183,8 @@ const TEMP_DIR: &str = "sync-temp";
 const SAVE_TEMP_DIR: &str = "save-temp";
 /// The vault's document id, as the client's registry keeps it.
 const DOC_FILE: &str = "sync.doc";
-/// The move last offered to the user: its epoch, document and keyfile
-/// commitment, a line each.
+/// The move last offered to the user: its epoch, document, keyfile
+/// commitment and holder's proof, a line each.
 const OFFER_FILE: &str = "sync.offer";
 /// The id keyhole gives the one vault a device syncs.
 const VAULT_ID: &str = "keyhole-vault";
@@ -181,10 +194,18 @@ const FLEET_VAULT_FILE: &str = "sync.fleet-vault";
 /// How often a run looks at its sentinel files, saves what is owed and
 /// reports a changed status.
 const TICK: Duration = Duration::from_millis(100);
+/// How long without a new read of the account counts as quiet: longer than
+/// the core leaves between two reads, so what arrived just after one has been
+/// read too.
+const ACCOUNT_QUIET: Duration = FLEET_READ_INTERVAL.saturating_add(Duration::from_secs(1));
 /// How long a joiner waits for the creator's ticket.
 const TICKET_WAIT: Duration = Duration::from_secs(60);
 /// What a file being written is called until it is whole.
 const PARTIAL_SUFFIX: &str = ".partial";
+/// Beside the vault's keyfile: a new one before the vault is changed to it,
+/// and the one it opened with on the document this device still syncs.
+const STAGED_SUFFIX: &str = ".new";
+const PREVIOUS_SUFFIX: &str = ".previous-";
 /// The code a host trait reports for a failure it has no name for.
 const HOST_FAILURE: u32 = 1;
 
@@ -285,6 +306,10 @@ pub struct Serve {
     /// Take up a re-key whose move isn't proven to this device on the user's
     /// word, for this device, with the code typed.
     pub vouch: Option<(PathBuf, String)>,
+    /// The vault's password as the user types it when asked: by a re-key
+    /// taken up on their word that changes it, or a switch-on for a device
+    /// that had the vault before.
+    pub typed_password: Option<String>,
     /// Print this device's own code.
     pub show_device_code: bool,
     /// Devices whose content the node never fetches.
@@ -294,9 +319,9 @@ pub struct Serve {
     pub previous_doc_window: Option<Duration>,
     /// Forget the account, delete its keys and the device's, and end.
     pub forget_account: bool,
-    /// Switch the vault on for the device whose directory this is, once
+    /// Switch the vault on for each device whose directory this is, once
     /// the fleet lists it and this device has taken its part.
-    pub switch_on: Option<PathBuf>,
+    pub switch_on: Vec<PathBuf>,
     /// Switch the vault off for the device whose directory this is, once
     /// the fleet lists it and this device has taken its part.
     pub switch_off: Option<PathBuf>,
@@ -358,8 +383,10 @@ pub async fn run(serve: Serve) -> Result<()> {
         make_device(device)?;
     }
     let keys = Arc::new(Keys {
-        password: serve.password.as_bytes().to_vec(),
-        keyfile: Mutex::new(serve.keyfile.clone()),
+        factors: Mutex::new(Factors {
+            password: serve.password.clone(),
+            keyfile: serve.keyfile.clone(),
+        }),
     });
     let service = start_service(&serve, Arc::clone(&keys)).await?;
     set_up_account(&service, device, &serve.account, serve.network.reach()).await?;
@@ -376,7 +403,7 @@ pub async fn run(serve: Serve) -> Result<()> {
     }
 
     let doc_file = device.join(DOC_FILE);
-    let stored = stored_doc(&service, &doc_file).await?;
+    let stored = stored_doc(&serve, &service, &doc_file).await?;
     match (&serve.doc, stored) {
         (DocSource::Stored { establish }, Some(doc)) => {
             service
@@ -391,7 +418,7 @@ pub async fn run(serve: Serve) -> Result<()> {
         (DocSource::Stored { .. }, None) => bail!("no document yet: pass --create or --join"),
         (DocSource::SwitchedOn, None) => {
             if !take_up_switch_on(&serve, &service, &keys).await? {
-                return end_unrecorded(&service).await;
+                return end_early(&service).await;
             }
         }
         (DocSource::Create(_) | DocSource::Join(_) | DocSource::SwitchedOn, Some(_)) => {
@@ -411,7 +438,8 @@ pub async fn run(serve: Serve) -> Result<()> {
             let ticket = wait_for_file(ticket_file).await?;
             let doc = service.join(VAULT_ID.to_owned(), ticket).await?;
             if serve.recording == Recording::Lose {
-                return end_unrecorded(&service).await;
+                println!("serve: doc not recorded");
+                return end_early(&service).await;
             }
             write_whole(&doc_file, hex(&doc).as_bytes())?;
             println!("serve: doc {}", hex(&doc));
@@ -452,8 +480,13 @@ pub async fn run(serve: Serve) -> Result<()> {
 /// The vault's document as `doc_file` keeps it, or as the core's `doc_of`
 /// names it where that differs, kept now: asked before any list, as a
 /// client asks at launch, so a run that ended before keeping what a verb
-/// returned keeps it.
-async fn stored_doc(service: &SyncService, doc_file: &Path) -> Result<Option<Vec<u8>>> {
+/// returned keeps it, and lets the keyfile kept aside for the document
+/// before it go.
+async fn stored_doc(
+    serve: &Serve,
+    service: &SyncService,
+    doc_file: &Path,
+) -> Result<Option<Vec<u8>>> {
     let kept = if doc_file.exists() {
         Some(unhex(fs::read_to_string(doc_file)?.trim())?)
     } else {
@@ -462,6 +495,7 @@ async fn stored_doc(service: &SyncService, doc_file: &Path) -> Result<Option<Vec
     Ok(match service.doc_of(VAULT_ID.to_owned()).await? {
         Some(doc) if kept.as_ref() != Some(&doc) => {
             write_whole(doc_file, hex(&doc).as_bytes())?;
+            drop_left_keyfiles(serve)?;
             println!("serve: doc recovered {}", hex(&doc));
             Some(doc)
         }
@@ -488,8 +522,7 @@ pub(crate) fn start_without_vaults(device: &Path, peers: &Path) -> Result<Arc<Sy
         None,
         Arc::new(Files(device.join("no-vault"))),
         Arc::new(Keys {
-            password: Vec::new(),
-            keyfile: Mutex::new(None),
+            factors: Mutex::default(),
         }),
         Arc::new(Identity(device.to_owned())),
         Arc::new(Printer),
@@ -529,11 +562,10 @@ async fn start_service(serve: &Serve, keys: Arc<Keys>) -> Result<Arc<SyncService
     })
 }
 
-/// Ends the run as a client killed before it recorded the document a verb
-/// returned; the core had its own record of it on disk before the verb
-/// returned.
-async fn end_unrecorded(service: &SyncService) -> Result<()> {
-    println!("serve: doc not recorded");
+/// Ends the run before its loop: a switch-on refused, or a client killed
+/// before it recorded the document a verb returned (the core had its own
+/// record of it on disk before the verb returned).
+async fn end_early(service: &SyncService) -> Result<()> {
     service.shutdown().await;
     println!("serve: stopped");
     Ok(())
@@ -590,6 +622,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
     let mut last_held = None;
     let mut released = false;
     let mut took_part = false;
+    let mut last_part = None;
     let mut rekeying = Rekeying::default();
     let mut switching = Switching::default();
     let mut awaited_keys = None;
@@ -602,9 +635,7 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
                 first_copy.take(serve, service).await?;
             }
             (None, false) => {
-                let opened =
-                    Session::open(&serve.vault, &serve.password, None, None, keys.keyfile())
-                        .await?;
+                let opened = keys.open(&serve.vault).await?;
                 service.attach_engine(
                     VAULT_ID.to_owned(),
                     Arc::clone(&opened.engine),
@@ -644,13 +675,13 @@ async fn serve_until_stopped(serve: &Serve, service: &SyncService, keys: &Keys) 
         match rekeying.step(serve, service, keys, &mut session).await? {
             Some(RekeyStep::CutShort) => break,
             Some(RekeyStep::Settled | RekeyStep::AskAgain) => took_part = false,
-            Some(RekeyStep::Offered) | None => {}
+            Some(RekeyStep::AskNextRead) | None => {}
         }
         if session.is_some()
             && !took_part
             && matches!(reported.fleet, Some(FleetVault::Indexed { .. }))
         {
-            took_part = take_part(serve, service).await?;
+            took_part = take_part(serve, service, &mut last_part).await?;
             switching = Switching::default(); // taking part again may be at a new epoch
         }
         if took_part && switching.settle(serve, service, &mut session).await? {
@@ -796,6 +827,9 @@ struct Reported {
     roster: Option<usize>,
     /// The last `yet-to-follow=` line.
     standing: String,
+    /// When the account was last read, and when this run saw that.
+    account_read: Option<(u64, tokio::time::Instant)>,
+    account_quiet: Option<bool>,
     epoch: Option<u64>,
     fleet: Option<FleetVault>,
     switches: Option<String>,
@@ -837,6 +871,7 @@ impl Reported {
             println!("serve: {standing}");
             self.standing = standing;
         }
+        self.print_quiet(&account_status);
         let epoch = account_status.read.and_then(|read| read.epoch);
         if epoch != self.epoch {
             if let Some(epoch) = epoch {
@@ -883,6 +918,24 @@ impl Reported {
             self.removed = removed;
         }
         Ok(())
+    }
+
+    /// Prints whether the account has gone quiet, once it has been read.
+    fn print_quiet(&mut self, account: &SyncAccountStatus) {
+        let Some(read_at) = account.last_read_ms else {
+            return;
+        };
+        let since = match self.account_read {
+            Some((at, since)) if at == read_at => since,
+            _ => tokio::time::Instant::now(),
+        };
+        self.account_read = Some((read_at, since));
+        let quiet = since.elapsed() >= ACCOUNT_QUIET
+            && !account.problems.contains(&SyncAccountProblem::Incomplete);
+        if self.account_quiet != Some(quiet) {
+            println!("serve: account quiet={quiet}");
+            self.account_quiet = Some(quiet);
+        }
     }
 }
 
@@ -1069,13 +1122,10 @@ async fn index_vault(serve: &Serve, service: &SyncService) -> Result<()> {
 }
 
 /// A document id no device syncs anything on: where an epoch signed with
-/// the account identity key alone moves the vault.
-const DOC_NOBODY_SYNCS: [u8; 32] = [0xd0; 32];
-
-/// Signs the vault the account indexes, by the id kept here, `epoch` on
-/// [`DOC_NOBODY_SYNCS`] with the account identity key alone, carrying no
-/// proof of the move, and writes it into the fleet document, once the
-/// fleet has been read in full. A device reading it sees the vault moved
+/// Signs the vault the account indexes, by the id kept here, `epoch` on a
+/// document nobody syncs, made for this and thrown away, with the account
+/// identity key alone, carrying no proof of the move, and writes it into the
+/// fleet document, once the fleet has been read in full. A device reading it sees the vault moved
 /// on and stops publishing, with nothing to take up.
 async fn move_vault_unproven(
     serve: &Serve,
@@ -1109,15 +1159,24 @@ async fn move_vault_unproven(
             .context("no epoch above the vault's")?,
         UnprovenEpoch::Highest => u64::MAX,
     };
-    // Nobody syncs the document, so no keyfile of any vault is moved to it.
-    let vault_epoch = account.sign_vault_epoch(
+    // Nobody syncs the document, so no keyfile or password of any vault is
+    // moved to it, and the secrets made with the epoch are never written.
+    let nobody = crate::account_net::Device::start("nobody").await?;
+    let doc = nobody.node.create_doc().await?;
+    let ticket = nobody.node.share_doc(doc, true).await?;
+    let signed = account.sign_vault_epoch(
         fleet_vault,
-        DOC_NOBODY_SYNCS.to_vec(),
+        ticket.into_bytes(),
         next,
         keys_ffi::generate_keyfile()?,
+        b"no vault's password".to_vec(),
+        nobody.enrol(&account)?,
     )?;
+    nobody.node.shutdown().await?;
     service
-        .write_fleet(FleetRecordInput::VaultEpoch { vault_epoch })
+        .write_fleet(FleetRecordInput::VaultEpoch {
+            vault_epoch: signed.vault_epoch,
+        })
         .await?;
     println!("serve: moved the vault unproven epoch={next}");
     Ok(())
@@ -1126,8 +1185,14 @@ async fn move_vault_unproven(
 /// Takes this device's part in the vault, which the fleet indexes, and
 /// keeps and names its id. Says whether it's done until the next unlock
 /// or move: not while the core asks to be asked again, nor once it gave
-/// the vault's id to name first (the next pass takes part, named).
-async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
+/// the vault's id to name first (the next pass takes part, named), nor
+/// until another device has switched the vault on for this one. Prints what
+/// came of it when that isn't `last`.
+async fn take_part(
+    serve: &Serve,
+    service: &SyncService,
+    last: &mut Option<&'static str>,
+) -> Result<bool> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
     match service.take_part(my_key).await {
         Ok(taken) => {
@@ -1138,16 +1203,26 @@ async fn take_part(serve: &Serve, service: &SyncService) -> Result<bool> {
             if listed(&taken.later) || taken.to_name.iter().any(|v| v.vault_id == VAULT_ID) {
                 return Ok(false);
             }
-            if taken.indexed.iter().any(|v| v.vault_id == VAULT_ID) {
-                println!("serve: took part");
+            let not_switched_on = listed(&taken.not_switched_on);
+            let part = if listed(&taken.password_differs) {
+                "took part (password differs)"
+            } else if taken.indexed.iter().any(|v| v.vault_id == VAULT_ID) {
+                "took part"
+            } else if not_switched_on {
+                "held but not switched on"
             } else if listed(&taken.unusable) {
-                println!("serve: taking part left the vault out (unusable)");
+                "taking part left the vault out (unusable)"
             } else if listed(&taken.keyfile_changed) {
-                println!("serve: taking part left the vault out (keyfile changed)");
+                "taking part left the vault out (keyfile changed)"
             } else {
-                println!("serve: taking part left the vault out");
+                "taking part left the vault out"
+            };
+            // Asked over and over only while it waits to be switched on.
+            if !not_switched_on || *last != Some(part) {
+                println!("serve: {part}");
             }
-            Ok(true)
+            *last = Some(part);
+            Ok(!not_switched_on)
         }
         Err(
             SyncVerbError::FleetUnread
@@ -1169,10 +1244,11 @@ enum Rekeying {
     Due,
     /// Nothing more to do until the account moves the vault again.
     Settled,
-    /// Offered to the user, and when the account had last been read in full
-    /// by then. An offer stands for that read only: a later one may hold a
-    /// later move, so the user is asked afresh.
-    Offered { read_at: Option<u64> },
+    /// Refused by what the account showed when it had last been read in
+    /// full: asked again once it is read again. A move offered to the user
+    /// stands for that read only, as a later one may hold a later move; and a
+    /// device left out of the re-key may be switched on again.
+    UntilRead { read_at: Option<u64> },
 }
 
 impl Rekeying {
@@ -1194,14 +1270,14 @@ impl Rekeying {
             return Ok(None);
         }
         let read_at = service.account_status().last_read_ms;
-        if session.is_none() || *self == Self::Settled || *self == (Self::Offered { read_at }) {
+        if session.is_none() || *self == Self::Settled || *self == (Self::UntilRead { read_at }) {
             return Ok(None);
         }
         let step = take_up_rekey(serve, service, keys, session).await?;
         *self = match step {
             RekeyStep::Settled | RekeyStep::CutShort => Self::Settled,
             RekeyStep::AskAgain => Self::Due,
-            RekeyStep::Offered => Self::Offered { read_at },
+            RekeyStep::AskNextRead => Self::UntilRead { read_at },
         };
         Ok(Some(step))
     }
@@ -1215,9 +1291,10 @@ enum RekeyStep {
     Settled,
     /// The core asks to be asked again.
     AskAgain,
-    /// Refused for want of a proof, and offered to the user: asked again
-    /// once the account is read again.
-    Offered,
+    /// Refused for want of a proof, and offered to the user, or for want of
+    /// secrets sealed to this device: asked again once the account is read
+    /// again.
+    AskNextRead,
     /// Left part-way, as `--unrecorded` (taken up, its document kept
     /// nowhere) or `--unjoined` asks: the run ends.
     CutShort,
@@ -1256,10 +1333,11 @@ async fn offer_rekey(
         Ok(offer) => {
             let moved = &offer.moved;
             let kept = format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n",
                 moved.epoch,
                 hex(&moved.doc_id),
-                hex(&moved.keyfile_commitment)
+                hex(&moved.keyfile_commitment),
+                hex(&moved.holder_proof)
             );
             write_whole(&device.join(OFFER_FILE), kept.as_bytes())?;
             let by: Vec<String> = offer.device_ids.iter().map(|id| hex(id)).collect();
@@ -1283,15 +1361,17 @@ fn kept_offer(device: &Path) -> Result<SyncOfferedMove> {
         epoch: line()?.parse()?,
         doc_id: unhex(line()?)?,
         keyfile_commitment: unhex(line()?)?,
+        holder_proof: unhex(line()?)?,
     })
 }
 
 /// Takes up a re-key of the vault, as a client does once its status says
-/// the account moved it: opens the new keyfile sealed to this device,
-/// changes the vault to it (the engine detached first, so nothing is saved
-/// under the old keyfile after) and keeps it at `--keyfile`, then joins
-/// the new document and keeps and names it. The session is closed by the
-/// re-key and reopened by the next pass under the new keyfile.
+/// the account moved it: opens the new keyfile and the password sealed to
+/// this device, changes the vault to them (the engine detached first, so
+/// nothing is saved under the old ones after) and keeps the keyfile at
+/// `--keyfile`, the old one aside, then joins the new document, keeps and
+/// names it, and lets the old keyfile go. The session is closed by the
+/// re-key and reopened by the next pass under the new ones.
 async fn take_up_rekey(
     serve: &Serve,
     service: &SyncService,
@@ -1300,9 +1380,13 @@ async fn take_up_rekey(
 ) -> Result<RekeyStep> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
     let mut vouch = None;
-    let mut offered = false;
+    let mut refused = RekeyStep::Settled;
     let mut opened = service
-        .rekeyed_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key))
+        .rekeyed_factors(
+            VAULT_ID.to_owned(),
+            Arc::clone(&my_key),
+            previous_keyfile(serve)?,
+        )
         .await;
     if let Err(SyncVerbError::RekeyRefused {
         reason: SyncRekeyRefused::MoveUnproven,
@@ -1310,32 +1394,32 @@ async fn take_up_rekey(
     {
         if let Some((device, code)) = &serve.vouch {
             println!("serve: vouching for a re-key that isn't proven here");
-            let given = SyncRekeyVouch {
-                moved: kept_offer(&serve.device)?,
-                device_id: device_id_at(device)?,
-                code: code.clone(),
-            };
+            let given = rekey_vouch(serve, device, code)?;
             vouch = Some(given.clone());
             opened = service
-                .vouched_rekey_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key), given)
+                .vouched_rekey_factors(
+                    VAULT_ID.to_owned(),
+                    Arc::clone(&my_key),
+                    given,
+                    typed_password(serve),
+                )
                 .await;
         } else {
             offer_rekey(&serve.device, service, Arc::clone(&my_key)).await?;
-            offered = true;
+            refused = RekeyStep::AskNextRead;
         }
     }
-    let keyfile = match opened {
-        Ok(keyfile) => keyfile,
+    let sealed = match opened {
+        Ok(sealed) => sealed,
         Err(SyncVerbError::FleetUnread | SyncVerbError::MoveInFlight) => {
             return Ok(RekeyStep::AskAgain);
         }
         Err(error) => {
             println!("serve: re-key refused ({error:?})");
-            return Ok(if offered {
-                RekeyStep::Offered
-            } else {
-                RekeyStep::Settled
-            });
+            if left_out(&error) {
+                refused = RekeyStep::AskNextRead;
+            }
+            return Ok(refused);
         }
     };
     // Nothing more goes to the document the account moved the vault off, a
@@ -1344,12 +1428,13 @@ async fn take_up_rekey(
         Ok(_) => println!("serve: shared a moved-off document"),
         Err(error) => println!("serve: share refused ({error:?})"),
     }
-    if keys.keyfile().as_deref() != Some(keyfile.as_slice()) {
+    let factors = keys.sealed(sealed)?;
+    if keys.factors() != factors {
         service.detach_engine(VAULT_ID.to_owned())?;
         let open = session
             .take()
             .context("a re-key is taken up only while the vault is unlocked")?;
-        change_keyfile(serve, keys, open, keyfile).await?;
+        change_factors(serve, keys, open, factors).await?;
         println!("serve: vault changed to the re-key's keyfile");
     }
     if serve.unjoined {
@@ -1362,21 +1447,20 @@ async fn take_up_rekey(
                 .take_up_vouched_rekey(VAULT_ID.to_owned(), my_key, vouch)
                 .await
         }
-        None => service.take_up_rekey(VAULT_ID.to_owned(), my_key).await,
+        None => {
+            service
+                .take_up_rekey(VAULT_ID.to_owned(), my_key, previous_keyfile(serve)?)
+                .await
+        }
     };
     match taken_up {
         Ok(_) if serve.recording == Recording::Lose => {
             println!("serve: doc not recorded");
             Ok(RekeyStep::CutShort)
         }
-        Ok(doc) => {
-            write_whole(&serve.device.join(DOC_FILE), hex(&doc).as_bytes())?;
-            service
-                .set_desired(vec![wanted(Some(doc.clone()), named(&serve.device)?)])
-                .await?;
-            println!("serve: took up re-key doc {}", hex(&doc));
-            Ok(RekeyStep::Settled)
-        }
+        Ok(doc) => keep_rekeyed_doc(serve, service, doc)
+            .await
+            .map(|()| RekeyStep::Settled),
         Err(
             SyncVerbError::FleetUnread
             | SyncVerbError::MoveInFlight
@@ -1399,20 +1483,114 @@ async fn take_up_rekey(
     }
 }
 
-/// Changes the vault `open` holds to `keyfile`, keeping the password, and
-/// keeps the keyfile at `--keyfile`. The new keyfile is kept beside the old
-/// before the vault changes, and takes the old one's place only after: a
-/// stop part-way leaves a vault that opens with one of the two.
-async fn change_keyfile(serve: &Serve, keys: &Keys, open: Session, keyfile: Vec<u8>) -> Result<()> {
+/// Whether a re-key was refused because this device was sealed nothing at it.
+fn left_out(error: &SyncVerbError) -> bool {
+    matches!(
+        error,
+        SyncVerbError::RekeyRefused {
+            reason: SyncRekeyRefused::NotSealedHere,
+        }
+    )
+}
+
+/// The user's word for the move the last run offered, given for `device`,
+/// whose code they typed.
+fn rekey_vouch(serve: &Serve, device: &Path, code: &str) -> Result<SyncRekeyVouch> {
+    Ok(SyncRekeyVouch {
+        moved: kept_offer(&serve.device)?,
+        device_id: device_id_at(device)?,
+        code: code.to_owned(),
+    })
+}
+
+/// Keeps and names the document a re-key was taken up onto, and lets go of
+/// the keyfile kept aside until then.
+async fn keep_rekeyed_doc(serve: &Serve, service: &SyncService, doc: Vec<u8>) -> Result<()> {
+    write_whole(&serve.device.join(DOC_FILE), hex(&doc).as_bytes())?;
+    service
+        .set_desired(vec![wanted(Some(doc.clone()), named(&serve.device)?)])
+        .await?;
+    drop_left_keyfiles(serve)?;
+    println!("serve: took up re-key doc {}", hex(&doc));
+    Ok(())
+}
+
+/// Changes the vault `open` holds to `factors`, and keeps the keyfile at
+/// `--keyfile`. The new keyfile is kept beside the old before the vault
+/// changes, and takes the old one's place only after: a stop part-way leaves
+/// a vault that opens with one of the two. The old one stays aside as the
+/// one this device's present document opens with, unless one is there
+/// already: a re-key taken up part-way, which this one overtook.
+async fn change_factors(serve: &Serve, keys: &Keys, open: Session, factors: Factors) -> Result<()> {
     let path = kept_keyfile(serve)?;
-    let staged = PathBuf::from(format!("{}.new", path.display()));
+    let keyfile = factors.keyfile.clone().context("a vault with no keyfile")?;
+    let aside = kept_aside(serve)?;
+    if let (false, Some(present)) = (aside.exists(), keys.factors().keyfile) {
+        write_whole(&aside, &present)?;
+    }
+    let staged = self::aside(path, STAGED_SUFFIX);
     write_whole(&staged, &keyfile)?;
     open.finish().await?;
-    open.rekey(serve.password.clone(), Some(keyfile.clone()))
-        .await?;
+    open.rekey(factors.password.clone(), Some(keyfile)).await?;
     fs::rename(&staged, path).with_context(|| format!("putting {} in place", staged.display()))?;
-    keys.set_keyfile(keyfile);
+    keys.set(factors);
     Ok(())
+}
+
+/// The file beside the keyfile at `path` named with `suffix`.
+fn aside(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+/// The keyfile the document this device still syncs on opened with, if a
+/// re-key taken up part-way changed the vault from it.
+fn previous_keyfile(serve: &Serve) -> Result<Option<Vec<u8>>> {
+    let file = kept_aside(serve)?;
+    if !file.exists() {
+        return Ok(None);
+    }
+    Ok(Some(fs::read(file)?))
+}
+
+/// Where the keyfile the vault opened with on the document this device keeps
+/// it on is kept aside. The name has the document's id, so one left behind by
+/// a run that ended before deleting it is never taken for a later document's.
+fn kept_aside(serve: &Serve) -> Result<PathBuf> {
+    let doc_file = serve.device.join(DOC_FILE);
+    let doc = if doc_file.exists() {
+        fs::read_to_string(doc_file)?
+    } else {
+        String::new()
+    };
+    let suffix = format!("{PREVIOUS_SUFFIX}{}", doc.trim());
+    Ok(aside(kept_keyfile(serve)?, &suffix))
+}
+
+/// Lets the keyfiles kept aside for documents this device has left go, once
+/// it keeps the one it syncs on.
+fn drop_left_keyfiles(serve: &Serve) -> Result<()> {
+    let Some(path) = &serve.keyfile_path else {
+        return Ok(());
+    };
+    let present = kept_aside(serve)?;
+    let named = aside(path, PREVIOUS_SUFFIX);
+    let beside = named.parent().context("a keyfile with no folder")?;
+    for file in fs::read_dir(beside)? {
+        let file = file?.path();
+        let kept = file.to_string_lossy();
+        if kept.starts_with(&*named.to_string_lossy()) && file != present {
+            fs::remove_file(&file).with_context(|| format!("deleting {}", file.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The vault's password as the user types it, if this run has them do so.
+fn typed_password(serve: &Serve) -> Option<Vec<u8>> {
+    serve
+        .typed_password
+        .as_ref()
+        .map(|typed| typed.as_bytes().to_vec())
 }
 
 /// Where the vault's keyfile is kept: `--keyfile`.
@@ -1423,14 +1601,10 @@ fn kept_keyfile(serve: &Serve) -> Result<&Path> {
         .context("keeping the vault's keyfile needs --keyfile")
 }
 
-/// Switches the vault on for the device whose directory `--switch-on`
-/// names, if any, by the device id this device knows it by from pairing,
-/// once the fleet lists it. Says whether it's settled: not while the core
-/// asks to be asked again.
-async fn switch_on(serve: &Serve, service: &SyncService) -> Result<bool> {
-    let Some(member) = &serve.switch_on else {
-        return Ok(true);
-    };
+/// Switches the vault on for the device whose directory is `member`, by the
+/// device id this device knows it by from pairing, once the fleet lists it.
+/// Says whether it's settled: not while the core asks to be asked again.
+async fn switch_on(serve: &Serve, service: &SyncService, member: &Path) -> Result<bool> {
     let member = device_id_at(member)?;
     let listed = service.account_status().read.is_some_and(|read| {
         read.devices
@@ -1459,12 +1633,12 @@ async fn switch_on(serve: &Serve, service: &SyncService) -> Result<bool> {
     }
 }
 
-/// Whether `--switch-on` and `--switch-off` are settled since this device
-/// last took its part, and the switch-off refusal last printed for this
+/// How many of `--switch-on` and whether `--switch-off` are settled since
+/// this device last took its part, and the switch-off refusal last printed for this
 /// device, so each is printed once.
 #[derive(Default)]
 struct Switching {
-    on: bool,
+    on: usize,
     off: bool,
     waiting: Option<String>,
 }
@@ -1478,8 +1652,11 @@ impl Switching {
         service: &SyncService,
         session: &mut Option<Session>,
     ) -> Result<bool> {
-        if !self.on {
-            self.on = switch_on(serve, service).await?;
+        while let Some(member) = serve.switch_on.get(self.on) {
+            if !switch_on(serve, service, member).await? {
+                break;
+            }
+            self.on += 1;
         }
         if !self.off {
             self.off = switch_off(serve, service).await?;
@@ -1594,10 +1771,12 @@ async fn switch_off(serve: &Serve, service: &SyncService) -> Result<bool> {
 
 /// Takes up the vault the account switches on for this device, as a client
 /// does once the app is unlocked: names it by its id in the account with no
-/// document yet, opens the keyfile sealed to this device, changes this
-/// device's own copy to it and keeps it at `--keyfile`, then joins the
-/// vault's document and keeps and names it. A refusal ends the run. Says
-/// whether it kept the document: not with `--unrecorded`.
+/// document yet, opens the keyfile and password sealed to this device,
+/// changes this device's own copy to them and keeps the keyfile at
+/// `--keyfile`, then joins the
+/// vault's document and keeps and names it. A refusal of the
+/// factors is printed. Says whether it kept the document: not refused, nor
+/// with `--unrecorded`.
 async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) -> Result<bool> {
     let my_key = DeviceVaultKey::from_stored(read(&serve.device, DEVICE_VAULT_FILE)?)?;
     let deadline = tokio::time::Instant::now() + SYNC_WAIT;
@@ -1635,28 +1814,39 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
     service
         .set_desired(vec![wanted(None, Some(fleet_vault.clone()))])
         .await?;
-    let keyfile = loop {
+    let sealed = loop {
         match service
-            .switched_on_keyfile(VAULT_ID.to_owned(), Arc::clone(&my_key))
+            .switched_on_factors(
+                VAULT_ID.to_owned(),
+                Arc::clone(&my_key),
+                typed_password(serve),
+            )
             .await
         {
-            Ok(keyfile) => break keyfile,
+            Ok(sealed) => break sealed,
             Err(error) if retry(&error) => tokio::time::sleep(SYNC_POLL).await,
-            Err(error) => bail!("the switched-on keyfile refused ({error:?})"),
+            Err(error) => {
+                println!("serve: switch-on refused ({error:?})");
+                return Ok(false);
+            }
         }
     };
-    if keys.keyfile().as_deref() == Some(keyfile.as_slice()) {
+    let (present, factors) = (keys.factors(), keys.sealed(sealed)?);
+    if present == factors {
         // Taken already.
     } else if serve.vault.exists() {
-        let open = Session::open(&serve.vault, &serve.password, None, None, keys.keyfile()).await?;
-        change_keyfile(serve, keys, open, keyfile).await?;
+        let open = keys.open(&serve.vault).await?;
+        change_factors(serve, keys, open, factors).await?;
         println!("serve: vault changed to the switch-on's keyfile");
-    } else if keys.keyfile().is_some() {
-        bail!("--keyfile holds another keyfile, and no vault at --vault opens with it");
     } else {
-        write_whole(kept_keyfile(serve)?, &keyfile)?;
-        keys.set_keyfile(keyfile);
-        println!("serve: kept the switch-on's keyfile");
+        if present.keyfile.is_none() {
+            let keyfile = factors.keyfile.as_deref().unwrap_or_default();
+            write_whole(kept_keyfile(serve)?, keyfile)?;
+            println!("serve: kept the switch-on's keyfile");
+        } else if present.keyfile != factors.keyfile {
+            bail!("--keyfile holds another keyfile, and no vault at --vault opens with it");
+        }
+        keys.set(factors);
     }
     let doc = loop {
         match service
@@ -1669,12 +1859,14 @@ async fn take_up_switch_on(serve: &Serve, service: &SyncService, keys: &Keys) ->
         }
     };
     if serve.recording == Recording::Lose {
+        println!("serve: doc not recorded");
         return Ok(false);
     }
     write_whole(&serve.device.join(DOC_FILE), hex(&doc).as_bytes())?;
     service
         .set_desired(vec![wanted(Some(doc.clone()), Some(fleet_vault))])
         .await?;
+    drop_left_keyfiles(serve)?;
     println!("serve: took up switch-on doc {}", hex(&doc));
     Ok(true)
 }
@@ -1992,34 +2184,63 @@ impl SyncVaultFiles for Files {
     }
 }
 
-/// The vault's key factors, as this process was given them.
+/// What the vault opens with.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Factors {
+    password: String,
+    keyfile: Option<Vec<u8>>,
+}
+
+/// The vault's key factors, as this process was given them, and as a re-key
+/// or a switch-on it took up changed them.
 struct Keys {
-    password: Vec<u8>,
-    /// Changed when a re-key is taken up.
-    keyfile: Mutex<Option<Vec<u8>>>,
+    factors: Mutex<Factors>,
 }
 
 impl Keys {
-    fn keyfile(&self) -> Option<Vec<u8>> {
-        self.keyfile
+    fn factors(&self) -> Factors {
+        self.factors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    fn set_keyfile(&self, keyfile: Vec<u8>) {
+    fn set(&self, factors: Factors) {
+        if factors.password != self.factors().password {
+            println!("serve: took the password sealed in the account");
+        }
         *self
-            .keyfile
+            .factors
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keyfile);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = factors;
+    }
+
+    /// What the account sealed to this device, with the present password
+    /// where it sealed none that opens.
+    fn sealed(&self, sealed: SyncSealedFactors) -> Result<Factors> {
+        let password = match sealed.password {
+            Some(password) => String::from_utf8(password).context("a password that isn't UTF-8")?,
+            None => self.factors().password,
+        };
+        Ok(Factors {
+            password,
+            keyfile: Some(sealed.keyfile),
+        })
+    }
+
+    /// Opens the vault with them.
+    async fn open(&self, vault: &Path) -> Result<Session> {
+        let Factors { password, keyfile } = self.factors();
+        Session::open(vault, &password, None, None, keyfile).await
     }
 }
 
 impl SyncVaultKeys for Keys {
     fn vault_key(&self, _vault_id: String) -> Result<SyncVaultKeyFactors, SyncVaultKeyError> {
+        let Factors { password, keyfile } = self.factors();
         Ok(SyncVaultKeyFactors {
-            password: self.password.clone(),
-            keyfile: self.keyfile(),
+            password: password.into_bytes(),
+            keyfile,
         })
     }
 }

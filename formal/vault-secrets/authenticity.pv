@@ -21,10 +21,13 @@
       leaked). So a device whose signing key the attacker holds can't pass
       off an honest device's envelope as its own. The exceptions are in
       events rather than attacker knowledge so that ProVerif can rebuild
-      the trace where it fails. *)
+      the trace where it fails.
+   7. A password key a member takes is the one the epoch was made with,
+      whoever sealed it. *)
 
 query m: spkey, s: spkey, s2: spkey, m2: spkey, h: spkey, v: bitstring, e: bitstring,
-      cap: bitstring, p: bitstring, t: bitstring, t2: bitstring, k: bitstring;
+      cap: bitstring, p: bitstring, t: bitstring, t2: bitstring, k: bitstring,
+      pk: bitstring, w: bitstring;
   event(AcceptedTicket(m, s, v, e, writeTicket(cap, p))) ==> event(EpochSecrets(v, e, cap, k));
   event(AcceptedKeyfile(m, s, v, e, k)) ==> event(EpochSecrets(v, e, cap, k));
   event(AcceptedTicket(m, s, v, e, t)) ==>
@@ -39,6 +42,7 @@ query m: spkey, s: spkey, s2: spkey, m2: spkey, h: spkey, v: bitstring, e: bitst
     || (event(SealedTo(s2, v, e, m2, t2, k)) && event(SyncLeaked(m2)))
     || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Copier(m2, h)) && event(SyncLeaked(h)));
   event(AcceptedKeyfile(m, s, v, e, k)) && event(EpochSecrets(v, e, cap, k)) ==>
-    event(SealedTo(s, v, e, m, t, k)) || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Compromised(m2))).
+    event(SealedTo(s, v, e, m, t, k)) || (event(SealedTo(s2, v, e, m2, t2, k)) && event(Compromised(m2)));
+  event(AcceptedPasswordKey(m, v, e, pk)) ==> event(EpochPassword(v, e, pk, w)).
 
 process ClassicalIntact | World

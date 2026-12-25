@@ -1529,7 +1529,8 @@ enum Command {
     /// document, over real document sync on loopback: a vault created with
     /// two of three devices as members, the member opening its ticket and
     /// keyfile key, with one thing that must not work per case. Prints one
-    /// `who: what` line per event. Needs no vault and no password.
+    /// `who: what` line per event. Needs no vault; `$KEYHOLE_PASSWORD` is the
+    /// vault's master password, which travels with its keyfile's key.
     AccountVaultSecrets {
         /// What else happens.
         #[arg(long, value_enum, default_value_t = account_vault_secrets::SecretsCase::Created)]
@@ -1541,6 +1542,9 @@ enum Command {
         /// keyfile.
         #[arg(long)]
         member_keyfile: PathBuf,
+        /// Where the member stores the password it opens.
+        #[arg(long)]
+        member_password: PathBuf,
     },
     /// The last-copy guard over the fleet document's holding statements,
     /// over real document sync on loopback: where each other device holding
@@ -1894,6 +1898,12 @@ enum Command {
         /// was refused it was offered it.
         #[arg(long, requires = "vouch_code")]
         vouch_for: Option<PathBuf>,
+        /// The environment variable holding the vault's password as the
+        /// user types it when asked: with `--vouch-for`, where the re-key's
+        /// differs from this device's, or with `--switched-on`, where this
+        /// device had the vault before.
+        #[arg(long)]
+        typed_password_env: Option<String>,
         /// With `--vouch-for`: the code the user read off that device.
         #[arg(long, requires = "vouch_for")]
         vouch_code: Option<String>,
@@ -1938,9 +1948,9 @@ enum Command {
         forget_account: bool,
         /// Switch the vault on for this device (its directory, or a file
         /// holding its id), once the fleet lists it and this device has
-        /// taken its part.
+        /// taken its part. May be given more than once.
         #[arg(long)]
-        switch_on: Option<PathBuf>,
+        switch_on: Vec<PathBuf>,
         /// Switch the vault off for this device (its directory, or a file
         /// holding its id): a switch intent in the fleet document, once the
         /// fleet lists it and this device has taken its part.
@@ -2171,7 +2181,15 @@ async fn main() -> Result<()> {
             case,
             vault_keyfile,
             member_keyfile,
-        } => return account_vault_secrets::run(*case, vault_keyfile, member_keyfile).await,
+            member_password,
+        } => {
+            let stores = account_vault_secrets::MemberStores {
+                keyfile: member_keyfile,
+                password: member_password,
+            };
+            let password = read_password(&cli.password_env)?;
+            return account_vault_secrets::run(*case, vault_keyfile, password, &stores).await;
+        }
         Command::AccountLastCopy { case } => return account_last_copy::run(*case).await,
         Command::AccountPeople { case } => return account_people::run(*case).await,
         Command::AccountFriends { case } => return account_friends::run(*case).await,
@@ -2335,6 +2353,7 @@ async fn main() -> Result<()> {
             rekey_vault,
             leave_out,
             unjoined,
+            typed_password_env,
             vouch_for,
             vouch_code,
             device_code,
@@ -2417,6 +2436,9 @@ async fn main() -> Result<()> {
                 rekey_vault: rekey_vault.then_some(sync_succession::RekeyVaultArgs { leave_out }),
                 unjoined,
                 vouch: vouch_for.zip(vouch_code),
+                typed_password: typed_password_env
+                    .map(|var| read_password(&var))
+                    .transpose()?,
                 show_device_code: device_code,
                 never_fetch_from,
                 previous_doc_window: serve_window_secs.map(std::time::Duration::from_secs),

@@ -3,7 +3,7 @@
 //! **Indexing** ([`SyncService::index_vault`]) is a user-present act on one
 //! device, for a vault this device syncs: the account signs the vault's
 //! first epoch on its document, and this device seals itself the vault's
-//! secrets and says what it holds. It does so only for a vault the list
+//! secrets, its password with them, and says what it holds. It does so only for a vault the list
 //! names by its id in the account: for one it names by none it writes
 //! nothing and gives the id (the index's for the vault's document where it
 //! has one, else one this device hands out) to keep beside the vault and name in the list ([`crate::SyncVaultWanted::fleet_vault_id`])
@@ -15,7 +15,10 @@
 //! once the app is unlocked (at each unlock, and after naming a move): for
 //! each vault it syncs, by its id in the account, that the account indexes,
 //! this device seals itself its secrets there and says what it holds, so a
-//! removal of it re-keys the vault. A vault the account indexes that the
+//! removal of it re-keys the vault. The key the vault's password is sealed
+//! under is one a member gives it, by switching the vault on: a device that
+//! already synced the vault when another indexed it says only that it holds
+//! it until then ([`SyncTakenPart::not_switched_on`]). A vault the account indexes that the
 //! list names by no id yet takes no part: it comes back with its id, to
 //! keep and name as above before taking part again. It returns the rest by
 //! why: those whose keyfile or ticket it couldn't
@@ -24,7 +27,7 @@
 //! to see to. It seals to no other device.
 //!
 //! **A removal re-keys a vault only for a device that has taken part.** A
-//! device that syncs an indexed vault but hasn't been unlocked since it was
+//! device that syncs an indexed vault but hasn't had it open since it was
 //! indexed (or runs a client that doesn't take part) is tied to it by
 //! nothing in the fleet, so removing it neither re-keys the vault nor
 //! refuses for it, though it still holds the document's ticket and the
@@ -53,7 +56,7 @@
 
 use std::sync::Arc;
 
-use keys_account::fleet::IndexRefused;
+use keys_account::fleet::{IndexRefused, SealSecretsError};
 use keys_sync as ks;
 
 use crate::account::DeviceVaultKey;
@@ -94,6 +97,12 @@ pub enum SyncIndexRefused {
     /// changed without a re-key, this device hasn't taken up the keyfile a
     /// re-key sealed it, or a seal is wrong.
     KeyfileDiffers,
+    /// The password the vault opens with here isn't the account's current
+    /// one for it.
+    PasswordDiffers,
+    /// The vault's password is longer than the account can send its devices
+    /// ([`crate::max_vault_password_bytes`]).
+    PasswordTooLong,
     /// The list names the vault by an id the account doesn't index, and
     /// this device didn't hand it out for the vault on its document
     /// ([`SyncIndexOutcome::ToName`]): the vault left the account (a move
@@ -123,6 +132,8 @@ impl From<IndexRefused> for SyncVerbError {
                 fleet_vault_id: id.to_vec(),
             },
             IndexRefused::KeyfileDiffers => R::KeyfileDiffers,
+            IndexRefused::PasswordDiffers => R::PasswordDiffers,
+            IndexRefused::Seal(SealSecretsError::PasswordTooLong) => R::PasswordTooLong,
             // Sealing failed: no record was made.
             IndexRefused::Seal(_) => return Self::Unsealable,
         };
@@ -200,6 +211,19 @@ pub struct SyncTakenPart {
     /// ([`SyncIndexRefused::KeyfileDiffers`]). Nothing was written for it,
     /// and indexing it again is refused the same way: the user's to see to.
     pub keyfile_changed: Vec<String>,
+    /// Each of [`Self::indexed`] (by the client's id) whose password here
+    /// isn't the account's current one. This device wrote its part but the
+    /// password; indexing the vault again, or switching it on for another
+    /// device, is refused. The user's to see to.
+    pub password_differs: Vec<String>,
+    /// Each vault (by the client's id) the account indexes and this device
+    /// holds, but no member has sealed it the key the vault's password is
+    /// sealed under. It wrote that it holds the vault, so removing this
+    /// device re-keys it, but is no member until another device switches the
+    /// vault on for it ([`SyncService::switch_on`]): say so. Where no member
+    /// is left to, re-keying the vault here
+    /// ([`SyncService::rekey_vault`]) makes this device one.
+    pub not_switched_on: Vec<String>,
     /// Each vault the account indexes on the document the list syncs it on
     /// that the list names by no id in the account, or by the id this device
     /// handed out for it (`SyncIndexOutcome::ToName`) where another device
@@ -225,7 +249,14 @@ impl SyncService {
     /// if it has one, else a new one. Keep it beside the vault, name it in
     /// the list, and call this again.
     ///
-    /// On an error, ask again: indexing again finishes what was written.
+    /// Where another device already indexed the vault, this one takes its part
+    /// in it and no more: it may not be a member yet
+    /// ([`SyncTakenPart::not_switched_on`], which [`Self::take_part`] says).
+    ///
+    /// On an error, or the app stopping part-way, ask again: indexing again
+    /// finishes what was written. Until it does, what was written can name a
+    /// vault the account doesn't index, and removing a device is refused for
+    /// that ([`crate::SyncRemovalRefused`]) unless the vault is written off.
     ///
     /// # Errors
     /// [`SyncVerbError::IndexRefused`] with the reason (nothing written);
@@ -278,7 +309,8 @@ impl SyncService {
     /// each vault that took part with its id ([`SyncTakenPart::indexed`]),
     /// and the rest by why ([`SyncTakenPart::later`]: ask again;
     /// [`SyncTakenPart::unusable`] and [`SyncTakenPart::keyfile_changed`]:
-    /// the user's to see to). Left out of every list: a vault the account
+    /// the user's to see to; [`SyncTakenPart::password_differs`] and
+    /// [`SyncTakenPart::not_switched_on`]). Left out of every list: a vault the account
     /// doesn't index there (or not by the id the list names), one this
     /// device is letting go, and one that moved meanwhile.
     ///
@@ -304,6 +336,8 @@ impl SyncService {
             later: client_ids(taken.later),
             unusable: client_ids(taken.unusable),
             keyfile_changed: client_ids(taken.keyfile_changed),
+            password_differs: client_ids(taken.password_differs),
+            not_switched_on: client_ids(taken.not_switched_on),
             to_name: indexed_vaults(taken.to_name),
         })
     }

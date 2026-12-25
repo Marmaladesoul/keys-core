@@ -1,6 +1,7 @@
 //! The account's fleet document: one per account, written by all of its
 //! devices, holding the roster, the tombstones, the vault index, each
-//! vault's secrets for its members ([`secrets`]), what each device holds,
+//! vault's secrets for its members ([`secrets`]) and its password
+//! ([`password`]), what each device holds,
 //! the account's settings, and its People index ([`people`]). When a
 //! device is removed the document is replaced by a new one ([`removal`];
 //! [`lost_or_stolen`] replaces the account's keys too), and the old one
@@ -34,6 +35,7 @@ pub mod index;
 pub mod intent;
 pub mod last_copy;
 pub mod lost_or_stolen;
+pub mod password;
 pub mod people;
 pub mod read;
 pub mod record;
@@ -53,20 +55,21 @@ use crate::statement::{DOC_ID_BYTES, MAX_STATEMENT_BYTES, Placement, Statement, 
 pub use carried::{CarriedMembers, MAX_CARRIED_MEMBERS};
 pub use friendship_link::FriendshipLink;
 pub use index::{
-    FIRST_VAULT_EPOCH, Heads, IndexRefused, TakenPart, VaultToIndex, moved_off, plan_index,
+    FIRST_VAULT_EPOCH, Heads, HeldVault, IndexRefused, TakenPart, moved_off, plan_index,
     plan_take_part,
 };
 pub use intent::{DeviceSwitch, SwitchIntent};
 pub use last_copy::{CopyState, LastCopy, OtherCopy};
 pub use lost_or_stolen::{LostOrStolenPlan, NewAccount, plan_lost_or_stolen};
+pub use password::{MAX_VAULT_PASSWORD_BYTES, PasswordSlot, PasswordVersion, VaultPassword};
 pub use people::{
     InviteKnock, IssuedInvite, PERSON_ID_BYTES, PersonId, PersonName, PersonPin, PersonRemoved,
     PersonRetired, ReceivedInvite,
 };
 pub use read::{
     AccountAnchor, FleetDevice, FleetEntry, FleetPerson, FleetRead, FleetRefused, FleetSetting,
-    FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, OpenedSecrets,
-    PeopleIndex, PersonState, Refusal, RemovedPerson, SpentInvite, SuccessorRefused,
+    FleetVault, FleetView, FollowedSuccessor, KeyfileKeyRefused, MemberState, OpenedPassword,
+    OpenedSecrets, PeopleIndex, PersonState, Refusal, RemovedPerson, SpentInvite, SuccessorRefused,
     UnindexedVault, VaultMember, read_fleet,
 };
 pub use record::{
@@ -76,14 +79,16 @@ pub use record::{
 };
 pub use rekey::{VaultRekeyRefused, plan_vault_rekey};
 pub use removal::{
-    CarriedOver, HeldVault, NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault,
-    RemovalPlan, RemovalRaced, RemovalRefused, Remover, carry_over, plan_removal,
+    NewFleet, NotTheOldDocument, ReadCompleteness, RekeyedVault, RemovalPlan, RemovalRaced,
+    RemovalRefused, Remover, carry_over, plan_removal,
 };
 pub use replacement::{
     AccountReplacement, CodeAuthority, MAX_SURVIVORS, ReplacedBy, ReplacementAuthority,
     ReplacementSigner, SealedAccountKeys,
 };
-pub use secrets::{EpochBinding, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets};
+pub use secrets::{
+    EpochBinding, EpochChecks, HeldSecrets, MAX_VAULT_TICKET_BYTES, SealSecretsError, VaultSecrets,
+};
 pub use successor::{FleetSuccessor, MAX_FLEET_TICKET_BYTES, SuccessorSecrets};
 pub use switch::{
     SwitchIntentRefused, SwitchOn, SwitchRefused, plan_switch_intent, plan_switch_on, switched_on,
