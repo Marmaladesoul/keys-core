@@ -2521,15 +2521,18 @@ impl IrohNode {
     pub(crate) async fn hold_shutdown_for_test(self: &Arc<Self>) -> oneshot::Sender<()> {
         self.router.shutdown().await.expect("router shutdown");
         let (release, released) = oneshot::channel::<()>();
+        let (took_cell, cell_taken) = oneshot::channel::<()>();
         let node = Arc::clone(self);
         tokio::spawn(async move {
             node.shutdown_cell
                 .get_or_init(|| async {
+                    let _ = took_cell.send(());
                     let _ = released.await;
                 })
                 .await;
         });
-        tokio::task::yield_now().await;
+        // Until the task has the cell, a shutdown could take it first.
+        cell_taken.await.expect("nothing has shut the node down");
         release
     }
 
