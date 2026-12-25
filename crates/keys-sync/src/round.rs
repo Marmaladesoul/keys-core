@@ -519,6 +519,10 @@ pub(crate) struct RoundInput<T: Transport> {
     /// The devices whose last accepted copy is merged again, if they still
     /// offer it.
     pub(crate) merge_again: BTreeSet<DeviceId>,
+    /// A re-key's keyfile was handed over on the user's word while the vault
+    /// was on this document, so no copy from it shows the document holds the
+    /// vault.
+    pub(crate) handed_over: bool,
     /// The account's latest fleet read signs this document as a vault's at
     /// its current epoch: it may be published to, as a document this device
     /// created may.
@@ -1828,7 +1832,10 @@ async fn publish<T: Transport>(
         report.publish = held;
         return;
     }
-    if let Some(wait) = publish_wait(input.record.proof, input.standing, report.proved()) {
+    let proof = input.record.proof;
+    let shows_nothing = input.handed_over && proof == Proof::AwaitingCopy;
+    let merged = report.proved() && !shows_nothing;
+    if let Some(wait) = publish_wait(proof, input.standing, merged) {
         report.publish = wait;
         return;
     }

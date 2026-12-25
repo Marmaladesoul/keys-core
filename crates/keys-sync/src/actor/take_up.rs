@@ -172,7 +172,16 @@ impl<B: TransportBinder> Actor<B> {
     /// goes next. With the key the client changes its copy, and then nothing
     /// tells the move from one that was proven, so a take-up cut short and
     /// begun again without the user's word must find the wait already there.
+    ///
+    /// Refused while a document is still being joined or created for the
+    /// vault: it would move there afterwards, and that document is one this
+    /// re-key leaves too, and one just created would land as proved, which
+    /// ends the wait.
     fn hand_over_vouched(&mut self, vault: &VaultId, key: KeyfileKey, reply: Reply<KeyfileKey>) {
+        if self.pairings.contains_key(vault) {
+            let _ = reply.send(Err(VerbError::PairingInFlight));
+            return;
+        }
         let Some(record) = self.record_mut(vault) else {
             let _ = reply.send(Err(VerbError::TooManyVaults));
             return;
@@ -184,7 +193,7 @@ impl<B: TransportBinder> Actor<B> {
         }
         // Nor may a copy from the document it leaves end that wait.
         let slot = self.slot(vault);
-        slot.handed_over_on = left;
+        slot.handed_over_on.extend(left);
         let durable = self.made_durable();
         tokio::spawn(async move {
             let answer = if durable.await {

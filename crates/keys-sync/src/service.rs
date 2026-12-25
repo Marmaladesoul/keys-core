@@ -986,7 +986,9 @@ impl<B: TransportBinder> SyncService<B> {
     /// [`VerbError::Rekey`] ([`RekeyRefused::NotMovedOn`],
     /// [`RekeyRefused::MoveUnproven`], [`RekeyRefused::NotSealedHere`]; on
     /// the user's word, [`RekeyRefused::OfferChanged`] and
-    /// [`RekeyRefused::CodeDiffers`]),
+    /// [`RekeyRefused::CodeDiffers`]), on the user's word also
+    /// [`VerbError::PairingInFlight`] (a document is still being joined or
+    /// created for the vault: ask again once it has been),
     /// [`VerbError::FleetUnread`] (ask
     /// again), [`VerbError::MoveInFlight`], [`VerbError::NoAccount`],
     /// [`VerbError::NotEnrolled`] (also if this device isn't a current

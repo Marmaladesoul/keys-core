@@ -22,11 +22,11 @@ use keys_account::fleet::{
     VaultSecrets,
 };
 use keys_sync::{
-    AccountConfig, AccountProblem, AuthorId, DocId, FleetMove, IndexOutcome, IndexVault,
-    IndexVaultError, IndexedVault, IngestOutcome, LostOrStolen, MoveWord, OfferedMove,
-    PublishStatus, RekeyOffer, RekeyRefused, RekeyVault, RekeyVaultError, RekeyedVault,
-    RekeyedVaultInput, RemoveDevice, RemoveDeviceError, TakePart, Transport, Tunables, VaultId,
-    VaultSyncWanted, VerbError, Vouch,
+    AccountConfig, AccountProblem, AuthorId, ContentHash, DocId, FleetMove, IndexOutcome,
+    IndexVault, IndexVaultError, IndexedVault, IngestError, IngestOutcome, KdfBounds, KdfCostId,
+    LostOrStolen, MoveWord, OfferedMove, PeerKdf, PublishStatus, RekeyOffer, RekeyRefused,
+    RekeyVault, RekeyVaultError, RekeyedVault, RekeyedVaultInput, RemoveDevice, RemoveDeviceError,
+    TakePart, Transport, Tunables, VaultId, VaultSyncWanted, VerbError, Vouch,
 };
 use zeroize::Zeroizing;
 
@@ -1538,6 +1538,7 @@ async fn a_vouched_wait_outlasts_the_old_document_named_again() {
 /// a copy it had merged already.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
+    const EDITED: &[u8] = b"b's own edit";
     for (old_keyfile, undone) in [(false, false), (true, false), (true, true)] {
         let net = FakeNet::default();
         let p = pair(&net, tunables()).await;
@@ -1554,6 +1555,7 @@ async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
             .await
             .expect("opened");
 
+        engine.save(EDITED);
         engine_a.save(b"a's, from the old document");
         let back = if old_keyfile {
             p.account.vault_epoch(fleet_vault, old_doc, NEW_EPOCH + 1)
@@ -1569,8 +1571,15 @@ async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
             })
         })
         .await;
+        until("b to wait there, a's copy merged if it can be", || {
+            p.b.status(&v).publish == PublishStatus::AwaitingSwitchOnCopy
+                && (engine.ingest_count() > 0) == old_keyfile
+        })
+        .await;
         tokio::time::sleep(SETTLE).await;
         assert_eq!(p.b.status(&v).publish, PublishStatus::AwaitingSwitchOnCopy);
+        assert_eq!(engine.ingest_count() > 0, old_keyfile, "a's copy merged");
+        assert!(!net.offers(old_doc, p.db.author, EDITED), "not even there");
         if undone {
             drop(engine);
             p.b.service.shutdown().await;
@@ -1581,9 +1590,12 @@ async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
                 .set_account(Some(config(&p.account, &p.key, p.fleet)))
                 .await
                 .expect("account");
-            let _engine = again.unlock(&v).await;
+            let engine = FakeEngine::new(&v, &again.files);
+            engine.script(|_| Ok(IngestOutcome::NoChange));
+            again.attach(&v, &engine).await;
             until("b to publish there again", || {
                 again.status(&v).publish == PublishStatus::Current
+                    && net.offers(old_doc, p.db.author, EDITED)
             })
             .await;
             continue;
@@ -1613,6 +1625,152 @@ async fn a_vouched_wait_isnt_ended_from_the_document_it_leaves() {
         tokio::time::sleep(SETTLE).await;
         assert_eq!(net.entries_by(moved, p.db.author), 0);
     }
+}
+
+/// Every document a vault left on the user's word is remembered, not only the
+/// last: moved on their word once, and then again back to the document it
+/// began on, no copy from there ends the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vouched_wait_isnt_ended_from_any_document_left_before() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (old_doc, fleet_vault) = indexed_on_both(&p, &v).await;
+    let engine = p.b.unlock(&v).await;
+    let engine_a = p.a.unlock(&v).await;
+    engine.script(|_| Ok(IngestOutcome::NoChange));
+    let unproven = MoveProof::Unproven;
+    let moved = rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], unproven).await;
+    until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
+    for (epoch, doc) in [(NEW_EPOCH, moved), (NEW_EPOCH + 1, old_doc)] {
+        if doc == old_doc {
+            let back = p.account.moved_epoch(fleet_vault, doc, epoch, None);
+            let record = FleetRecord::VaultEpoch(back);
+            p.a.service.write_fleet(record).await.expect("epoch");
+            until("both to read the vault back on the old document", || {
+                [&p.a, &p.b].iter().all(|peer| {
+                    indexed(peer, fleet_vault).is_some_and(|vault| vault.epoch == epoch)
+                })
+            })
+            .await;
+            seal_too(&p.a, fleet_vault, &p.b).await;
+            until("b to read the seal", || {
+                indexed(&p.b, fleet_vault).is_some_and(|vault| {
+                    (vault.members.iter())
+                        .any(|m| m.device_id == p.db.fleet_id() && !m.sealed.is_empty())
+                })
+            })
+            .await;
+        }
+        let word = word_for(&p.b, &v, &p.da).await;
+        let opened = once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+            .await
+            .expect("opened");
+        *p.b.keys.keyfile_key.lock().expect("lock") = Some(*opened);
+        assert_eq!(
+            once_read(|| p.b.service.take_up_rekey(vouched(&p.b, &v, word))).await,
+            Ok(doc)
+        );
+        naming(&p.b, &v, doc, fleet_vault).await;
+    }
+    let merged = engine.ingest_count();
+    engine_a.save(b"a's, from the old document");
+    until("b to merge a's copy", || engine.ingest_count() > merged).await;
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(p.b.status(&v).publish, PublishStatus::AwaitingSwitchOnCopy);
+}
+
+/// No keyfile is handed over on the user's word while the vault is still
+/// joining a document, which it would move to afterwards without that being
+/// remembered as one it left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_keyfile_is_handed_over_on_the_users_word_during_a_join() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let _engine = p.b.unlock(&v).await;
+    let unproven = MoveProof::Unproven;
+    let moved = rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], unproven).await;
+    until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
+    let word = word_for(&p.b, &v, &p.da).await;
+    let hand_over = || once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)));
+    let opened = hand_over().await.expect("opened");
+    *p.b.keys.keyfile_key.lock().expect("lock") = Some(*opened);
+
+    p.b.faults().hang_pairing.store(true, Ordering::SeqCst);
+    let during = async {
+        // Handed over again until the join has begun.
+        let refused = tokio::time::timeout(WAIT_LIMIT, async {
+            loop {
+                if let Err(refused) = hand_over().await {
+                    break refused;
+                }
+                tokio::time::sleep(SETTLE / 10).await;
+            }
+        });
+        let refused = refused.await.expect("a refusal");
+        p.b.faults().hang_pairing.store(false, Ordering::SeqCst);
+        refused
+    };
+    let take_up = once_read(|| p.b.service.take_up_rekey(vouched(&p.b, &v, word)));
+    let (taken, refused) = tokio::join!(take_up, during);
+    assert_eq!(refused, VerbError::PairingInFlight);
+    assert_eq!(taken, Ok(moved));
+    // The join has ended, and with it the refusal: b is on the new document,
+    // so there is nothing left to take up.
+    assert_eq!(
+        hand_over().await.err(),
+        Some(VerbError::Rekey(RekeyRefused::NotMovedOn))
+    );
+}
+
+/// A copy whose KDF settings wait for the user's answer is no way round the
+/// wait either: adopting them merges the copy, so it is refused until the
+/// account indexes the vault where it is, under the keyfile it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vouched_wait_isnt_ended_by_adopting_a_copys_kdf() {
+    let net = FakeNet::default();
+    let p = pair(&net, tunables()).await;
+    let v = vault("v");
+    let (_, fleet_vault) = indexed_on_both(&p, &v).await;
+    let engine = p.b.unlock(&v).await;
+    let engine_a = p.a.unlock(&v).await;
+    engine.script(|_| {
+        Err(IngestError::KdfChange(PeerKdf {
+            proposed: "Argon2id".to_owned(),
+            bounds: KdfBounds::Within {
+                weakens: false,
+                strengthens: false,
+                exceeds_constrained: false,
+            },
+            cost: KdfCostId([0xaa; 32]),
+        }))
+    });
+    let copy = b"a's, under other settings";
+    engine_a.save(copy);
+    let asked = || {
+        let changes = p.b.status(&v).kdf_changes;
+        (changes.into_iter()).find(|change| change.hash == ContentHash::of(copy))
+    };
+    until("the question", || asked().is_some()).await;
+    let change = asked().expect("the question");
+
+    let forged = MoveProof::ForgedFromIndexed;
+    rekey_by(&p.a, &p, fleet_vault, &[&p.a, &p.b], forged).await;
+    until("b to read the seal", || sealed_to(&p.b, fleet_vault, 1)).await;
+    let word = word_for(&p.b, &v, &p.da).await;
+    once_read(|| p.b.service.rekeyed_keyfile(vouched(&p.b, &v, word)))
+        .await
+        .expect("opened");
+    let file = std::path::PathBuf::from("/vaults/v.kdbx");
+    assert_eq!(
+        p.b.service
+            .adopt_peer_kdf(v.clone(), change.owner, change.hash, file, None)
+            .await,
+        Err(VerbError::MovedOn)
+    );
+    assert!(engine.adopted.lock().expect("lock").is_empty());
 }
 
 /// On the user's word a member takes up a re-key it was refused for want of

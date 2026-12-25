@@ -518,6 +518,51 @@ mod tests {
         assert_eq!(again.owed, None, "the file holds it again");
     }
 
+    /// The copy last merged from a peer is known on sight, whatever key comes
+    /// with it, unless the core asks that it open: then only the vault's own
+    /// key will do.
+    #[test]
+    fn a_known_copy_must_open_only_when_the_core_asks() {
+        let key = |password: &str| VaultKey {
+            password: password.as_bytes().to_vec().into(),
+            keyfile: None,
+        };
+        let peer_id = DeviceId([7; 32]);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = dir.path().join("vault.kdbx");
+        let copy = dir.path().join("copy.kdbx");
+        let mut first =
+            Kdbx::create_empty_v4(&CompositeKey::from_password(PASSWORD.as_bytes()), "test")
+                .expect("create");
+        let root = first.vault().root.id;
+        let id = first.add_entry(root, NewEntry::new("before")).expect("add");
+        std::fs::write(&vault, first.save_to_bytes().expect("bytes")).expect("write");
+        std::fs::write(&copy, renamed(&vault, id, "the peer's")).expect("write copy");
+        let engine = Engine::open(
+            dir.path().join("keys.db").to_string_lossy().into_owned(),
+            Arc::new(FixedKeys),
+            Arc::new(FixedKeys),
+            None,
+        )
+        .expect("open engine");
+        let path = vault.to_string_lossy().into_owned();
+        runtime
+            .block_on(engine.sync_with_disk(path, PASSWORD.to_owned(), None, None, None))
+            .expect("first sync");
+        let adapter = SyncVaultEngine::new(engine, vault, runtime.handle().clone());
+        let ingest = |password: &str, must_open| {
+            adapter
+                .ingest_peer(peer_id, &copy, &key(password), must_open)
+                .map(|ingested| ingested.outcome)
+        };
+
+        assert_eq!(ingest(PASSWORD, false), Ok(IngestOutcome::Merged));
+        assert_eq!(ingest("another", false), Ok(IngestOutcome::NoChange));
+        assert_eq!(ingest("another", true), Err(IngestError::VaultKeyRefused));
+        assert_eq!(ingest(PASSWORD, true), Ok(IngestOutcome::NoChange));
+    }
+
     /// The save an adoption ends with writes its temporary file where the
     /// caller said, never beside the vault instead: told of a folder that
     /// isn't there it fails and leaves the vault file as it was.

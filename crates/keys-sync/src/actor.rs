@@ -606,13 +606,13 @@ struct Slot {
     /// a file, or a file was found short of it: what it and those before it
     /// merged may not be in the file.
     void_through: Option<u64>,
-    /// The document the vault was on when a re-key's keyfile was last handed
-    /// over on the user's word. No copy from it ends the vault's wait from
-    /// then on: it opens under the keyfile the client is replacing, so it
-    /// shows nothing of whoever made the new one, whatever the account says
-    /// of the document. In memory only: a client that starts again changes
-    /// nothing with a keyfile it was given before.
-    handed_over_on: Option<DocId>,
+    /// The documents the vault was on when a re-key's keyfile was handed over
+    /// on the user's word. No copy from one ends the vault's wait from then
+    /// on: it opens under the keyfile the client is replacing, so it shows
+    /// nothing of whoever made the new one, whatever the account says of the
+    /// document. In memory only: a client that starts again changes nothing
+    /// with a keyfile it was given before.
+    handed_over_on: BTreeSet<DocId>,
     /// How often [`Actor::forget_merged`] has run.
     forgets: u64,
     /// This device has written a holding since that claims nothing from
@@ -746,7 +746,7 @@ impl Slot {
             engine: None,
             merged_copies: BTreeMap::new(),
             void_through: None,
-            handed_over_on: None,
+            handed_over_on: BTreeSet::new(),
             forgets: 0,
             claims_dropped: false,
             decisions: Vec::new(),
@@ -763,7 +763,7 @@ impl Slot {
             merge_again.extend(record.accepted.keys().copied());
             merge_again.retain(|device| !self.merged_copies.contains_key(device));
         }
-        if record.proof == Proof::AwaitingCopy && self.handed_over_on != Some(doc) {
+        if record.proof == Proof::AwaitingCopy && !self.handed_over_on.contains(&doc) {
             // One merged before the wait began doesn't end it, so it is
             // opened again.
             merge_again.extend(record.accepted.keys().copied());
@@ -4784,6 +4784,7 @@ impl<B: TransportBinder> Actor<B> {
             engine,
             record,
             merge_again,
+            handed_over: self.slot(vault).handed_over_on.contains(&doc),
             standing,
             index,
             epoch,
@@ -5124,7 +5125,7 @@ impl<B: TransportBinder> Actor<B> {
     fn record_merge(&mut self, vault: &VaultId, merged: Waiting) {
         let Waiting { doc, merge, .. } = merged;
         let readers = self.readers(vault);
-        let handed_over = self.slot(vault).handed_over_on == Some(doc);
+        let handed_over = self.slot(vault).handed_over_on.contains(&doc);
         let Some(record) = self
             .state
             .vaults
