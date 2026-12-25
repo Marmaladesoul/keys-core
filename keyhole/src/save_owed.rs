@@ -64,9 +64,10 @@ pub(crate) struct SaveOwedArgs {
     #[arg(long, conflicts_with = "edit_during")]
     then_close: bool,
     /// (`lock` only.) At the call's session key request of this number, 1
-    /// being the first, unlock the vault again from another thread, over the
-    /// same mirror, and create an entry ("Unlocked again"). It's locked in
-    /// its turn after this call. A number past the last does nothing.
+    /// being the first, unlock the vault again over the same mirror and
+    /// create an entry ("Unlocked again"), before the call goes on. It's
+    /// locked in its turn after this call. A number past the last does
+    /// nothing.
     #[arg(long, conflicts_with_all = ["land_file", "die_at"])]
     unlock_again_at: Option<NonZeroUsize>,
 }
@@ -101,13 +102,13 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
         // No destructor runs, so nothing is flushed or closed on the way out.
         adapters::on_key_request(nth, || std::process::abort());
     }
-    let first_done = Arc::new(AtomicBool::new(false));
     let unlocked_again = args
         .unlock_again_at
-        .map(|nth| unlock_again_at(nth, &session, Arc::clone(&first_done)));
+        .map(|nth| unlock_again_at(nth, &session));
+    let call_done = Arc::new(AtomicBool::new(false));
     let changer = args.file_keeps_changing.then(|| {
         let vault = args.vault.clone();
-        let done = Arc::clone(&first_done);
+        let done = Arc::clone(&call_done);
         std::thread::spawn(move || change_until(&vault, &done))
     });
     let editor = (args.edit_during > 0).then(|| {
@@ -128,7 +129,7 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
             eprintln!("note: the vault kept changing; asking again");
         }
     };
-    first_done.store(true, Ordering::SeqCst);
+    call_done.store(true, Ordering::SeqCst);
     if let Some(changer) = changer {
         changer.join().expect("the changing thread")?;
     }
@@ -141,9 +142,9 @@ pub(crate) async fn run(session: Session, args: SaveOwedArgs, close: bool) -> Re
     if let Some(unlocked_again) = unlocked_again
         && let Some(again) = unlocked_again.take()?
     {
-        println!("unlocked again during={}", again.during);
-        let result = settle(&again.session, None, true).await;
-        report(&again.session, result, true, false)?;
+        println!("unlocked again");
+        let result = settle(&again, None, true).await;
+        report(&again, result, true, false)?;
     }
     Ok(())
 }
@@ -283,20 +284,13 @@ fn change_until(vault: &Path, done: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-/// A vault unlocked again part-way through its lock.
-struct Again {
-    session: Session,
-    /// Whether the lock was still running once this was unlocked and edited.
-    during: bool,
-}
+/// What `--unlock-again-at` leaves behind.
+struct UnlockedAgain(mpsc::Receiver<Result<Session>>);
 
-/// What `--unlock-again-at` waits for.
-struct UnlockingAgain(mpsc::Receiver<Result<Again>>);
-
-impl UnlockingAgain {
-    /// The vault unlocked again, once it is; none if the lock never reached
-    /// the request that sets it off.
-    fn take(self) -> Result<Option<Again>> {
+impl UnlockedAgain {
+    /// The vault unlocked again; none if the lock never reached the request
+    /// that sets it off.
+    fn take(self) -> Result<Option<Session>> {
         if adapters::disarm() {
             return Ok(None);
         }
@@ -305,13 +299,11 @@ impl UnlockingAgain {
 }
 
 /// At the `nth` session key request, unlock `session`'s vault again as the
-/// app would, on a thread of its own: the request is made part-way through
-/// an engine call, which mustn't wait for a second engine.
-fn unlock_again_at(
-    nth: NonZeroUsize,
-    session: &Session,
-    first_done: Arc<AtomicBool>,
-) -> UnlockingAgain {
+/// app would and edit it, holding the request until that's done: left to
+/// race, a slow machine would finish the lock first and test nothing. The
+/// engine asks for the key before it opens a transaction, never inside one,
+/// so the second engine can write meanwhile.
+fn unlock_again_at(nth: NonZeroUsize, session: &Session) -> UnlockedAgain {
     let (vault, password, keyfile) = (
         session.vault_path.clone(),
         session.password.clone(),
@@ -319,15 +311,13 @@ fn unlock_again_at(
     );
     let (send, receive) = mpsc::channel();
     adapters::on_key_request(nth, move || {
-        std::thread::spawn(move || {
-            let again = unlock_and_edit(&vault, &password, keyfile).map(|session| Again {
-                session,
-                during: !first_done.load(Ordering::SeqCst),
-            });
-            let _ = send.send(again);
-        });
+        // A thread of its own, as the request can come from inside a runtime.
+        let again = std::thread::spawn(move || unlock_and_edit(&vault, &password, keyfile))
+            .join()
+            .expect("the unlocking thread");
+        let _ = send.send(again);
     });
-    UnlockingAgain(receive)
+    UnlockedAgain(receive)
 }
 
 fn unlock_and_edit(vault: &Path, password: &str, keyfile: Option<Vec<u8>>) -> Result<Session> {
