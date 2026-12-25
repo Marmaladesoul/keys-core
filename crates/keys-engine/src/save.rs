@@ -317,7 +317,15 @@ pub(crate) fn save(
     kdbx: &mut Kdbx<Unlocked>,
     temp_dir: Option<&Path>,
 ) -> Result<(VouchedFile, i64), EngineError> {
-    save_inner(engine, path, kdbx, temp_dir, None, Destination::VaultFile)
+    save_inner(
+        engine,
+        path,
+        kdbx,
+        temp_dir,
+        None,
+        Destination::VaultFile,
+        false,
+    )
 }
 
 /// Save-as entry point. Called from
@@ -333,7 +341,8 @@ pub(crate) fn save_new(
         NewFileRole::VaultFile => Destination::NewVaultFile,
         NewFileRole::Copy => Destination::NewCopy,
     };
-    let (written, seq_at_start) = save_inner(engine, path, envelope, temp_dir, None, destination)?;
+    let (written, seq_at_start) =
+        save_inner(engine, path, envelope, temp_dir, None, destination, false)?;
     if role == NewFileRole::Copy {
         return Ok(());
     }
@@ -405,8 +414,40 @@ pub(crate) fn save_rekeyed(
         temp_dir,
         Some(new_key),
         Destination::VaultFile,
+        // A re-key rotates only the crypto envelope (fresh salt and seeds); the
+        // KDF COST is unchanged, so the recorded KDF facts still match the file
+        // and a written-but-unrecorded re-key is marked merged like a plain
+        // save. KDF-cost changes go through `save_adopting_kdf`.
+        false,
     )?;
     Ok(written)
+}
+
+/// Peer-KDF-adoption entry point. Called from
+/// [`Engine::adopt_peer_kdf`](crate::engine::Engine::adopt_peer_kdf), which
+/// re-keys the handle to the approved KDF settings in place before this save.
+///
+/// Identical to [`save`] but flags the save as KDF-cost-changing: on a
+/// post-write correspondence-record failure the written file is NOT marked the
+/// mirror's merged file, so it reads `FileStanding::Changed` and heals through
+/// the merge path — which re-derives and honours KDF approval — rather than the
+/// direct `SaveDue` path, which opens under no approval and would spin on
+/// `KdfApprovalRequired`.
+pub(crate) fn save_adopting_kdf(
+    engine: &mut Engine,
+    path: &Path,
+    kdbx: &mut Kdbx<Unlocked>,
+    temp_dir: Option<&Path>,
+) -> Result<(VouchedFile, i64), EngineError> {
+    save_inner(
+        engine,
+        path,
+        kdbx,
+        temp_dir,
+        None,
+        Destination::VaultFile,
+        true,
+    )
 }
 
 // Test seam: a one-shot action a unit test can arm to run inside a save,
@@ -464,6 +505,70 @@ pub(crate) fn run_pre_settle_interpose() {
     }
 }
 
+// Test seam: a one-shot failure a unit test can arm to fire inside the
+// post-write bookkeeping of `save_inner` — after the durable write AND after
+// the written signature is read and the merged-file mark is set, right before
+// `record_kdbx_correspondence`. It models that `?` (the SQLite touch that
+// records the correspondence) failing with the bytes already on disk, so a
+// test can prove the save returns the typed `SaveWrittenNotRecorded` outcome
+// while the file on disk carries the write and the merged-file mark lets the
+// next direct save proceed. Compiled out of non-test builds entirely.
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_DURABLE_WRITE: std::cell::RefCell<bool> =
+        const { std::cell::RefCell::new(false) };
+}
+
+/// Arms a one-shot post-write failure. The next save on this thread fails
+/// right after its durable write has landed on disk, then disarms itself.
+#[cfg(test)]
+pub(crate) fn arm_post_write_failure() {
+    FAIL_AFTER_DURABLE_WRITE.with(|cell| *cell.borrow_mut() = true);
+}
+
+#[cfg(test)]
+fn fail_after_durable_write() -> Result<(), EngineError> {
+    let armed = FAIL_AFTER_DURABLE_WRITE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if armed {
+        // A plausible post-write bookkeeping failure — the SQLite touch that
+        // records the correspondence. Bare, it carries no indication the file
+        // was already written; `save_inner` wraps it as the typed
+        // `SaveWrittenNotRecorded`, which is what the test asserts on.
+        return Err(EngineError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("post-write bookkeeping failed".to_owned()),
+        )));
+    }
+    Ok(())
+}
+
+// A counter of durable KDBX writes on the current thread, for a test that
+// asserts a save path writes the file no more times than it should — e.g. the
+// save-owed loop retrying a write-that-didn't-record AT MOST ONCE rather than
+// rewriting it round after round. Observation only: it injects no fault (a
+// test supplies the fault itself, e.g. a SQLite trigger on a second
+// connection), and it is gated on the `test-hooks` feature so a shipped build
+// never contains it. Thread-local like `FAIL_AFTER_DURABLE_WRITE`, so a test
+// sees only the writes its own thread drove — the save-owed loop runs the
+// write inline on the thread that drives the call.
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static DURABLE_WRITE_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Zero the durable-write counter on this thread (feature `test-hooks`).
+#[cfg(feature = "test-hooks")]
+pub fn reset_durable_write_count() {
+    DURABLE_WRITE_COUNT.with(|cell| cell.set(0));
+}
+
+/// The durable KDBX writes counted on this thread since the last reset
+/// (feature `test-hooks`).
+#[cfg(feature = "test-hooks")]
+pub fn durable_write_count() -> u32 {
+    DURABLE_WRITE_COUNT.with(std::cell::Cell::get)
+}
+
 /// Shared body of [`save`], [`save_rekeyed`] and [`save_new`].
 ///
 /// They differ in *where the new ciphertext's key comes from* — a plain
@@ -479,6 +584,10 @@ fn save_inner(
     temp_dir: Option<&Path>,
     rekey: Option<&CompositeKey>,
     destination: Destination,
+    // Whether this save changes the vault's KDF COST (a peer-KDF adoption). A
+    // re-key that only rotates the envelope is not that. Gates the merged-file
+    // mark in `record_after_write`.
+    kdf_changed: bool,
 ) -> Result<(VouchedFile, i64), EngineError> {
     // A mirror that never captured its file's facets would write a file
     // without them: refuse before anything is projected or written.
@@ -548,43 +657,122 @@ fn save_inner(
         Destination::NewVaultFile | Destination::NewCopy => Existing::Refuse,
     };
     let written_file = write_durably(path, &bytes, temp_dir, existing)?;
-    let written_meta = written_signature(path, written_file)?;
+    // The bytes are durably on disk now, whatever the bookkeeping below does.
+    #[cfg(feature = "test-hooks")]
+    DURABLE_WRITE_COUNT.with(|cell| cell.set(cell.get() + 1));
 
-    let written = VouchedFile::of(&bytes, KdbxStateSignature::from_metadata(&written_meta)?);
+    // Everything past the durable write is post-write bookkeeping: the bytes
+    // are already on disk. A `?`-failure in any of it would otherwise surface
+    // as a bare error indistinguishable from a pre-write "nothing written"
+    // refusal — yet the file at `path` now holds this mirror's projection.
+    // Report such a failure as `SaveWrittenNotRecorded` carrying the cause, so
+    // the caller knows the write landed. Saving again on this engine records
+    // it, as does a reconcile on a new one.
+    // Pre-write failures above keep their plain error: they genuinely wrote
+    // nothing.
+    record_after_write(
+        engine,
+        path,
+        &bytes,
+        written_file,
+        seq_at_start,
+        destination,
+        kdf_changed,
+    )
+    .map_err(|cause| EngineError::SaveWrittenNotRecorded(Box::new(cause)))
+}
+
+/// The post-write bookkeeping of [`save_inner`]. The projected bytes are
+/// already durably on disk at `path`; this reads the written file's
+/// signature, marks it the mirror's merged file, records the mirror↔file
+/// correspondence, and records the self-write signature. Separated out so
+/// [`save_inner`] can wrap every `?`-failure here as
+/// [`EngineError::SaveWrittenNotRecorded`] — the file is written, only the
+/// recording failed.
+fn record_after_write(
+    engine: &mut Engine,
+    path: &Path,
+    bytes: &[u8],
+    written_file: File,
+    seq_at_start: i64,
+    destination: Destination,
+    kdf_changed: bool,
+) -> Result<(VouchedFile, i64), EngineError> {
+    let written_meta = written_signature(path, written_file)?;
+    let signature = KdbxStateSignature::from_metadata(&written_meta)?;
+    let written = VouchedFile::of(bytes, signature);
     // A copy isn't the file this mirror corresponds to, so nothing below
     // concerns it.
     if let Destination::NewCopy = destination {
         return Ok((written, seq_at_start));
     }
 
-    // 5. Record signature.
-    engine.set_last_self_write(SelfWriteSignature {
+    // Read the self-write signature's inputs now, up front, so the
+    // correspondence record below is the last fallible step: a failure reading
+    // these can never leave a correspondence that WAS recorded reported as
+    // unrecorded.
+    let self_write = SelfWriteSignature {
         mtime: written_meta.modified()?,
         size: written_meta.len(),
-    });
+    };
 
-    // 6. Record the kdbx-state signature so Keys-Mac can skip re-ingest
-    //    on the next unlock if SQLite already matches the on-disk KDBX.
-    //    Stored separately from the self-write signature because that
-    //    one is consume-on-match (file-watcher suppression) — sharing
-    //    would let an ingest's signature swallow a real subsequent
-    //    external-change event. The same call advances the persistence
-    //    watermark to the sequence snapshotted at step 0 — the file
-    //    just written corresponds to the mirror as of save start, not
-    //    as of now. The file is vouched for by the bytes just written;
-    //    the stat is only the hint that goes with them, and it is of the
-    //    file this save wrote, whatever is at `path` now.
+    // Record the self-write signature BEFORE anything that touches the mirror. On
+    // a failure there our own write's file-watcher event is then still
+    // suppressed (the signature is armed), so a persistent post-write fault
+    // cannot drive the watcher into repeated reconcile/save rounds across
+    // events. The heal instead waits for the next explicit save, which the
+    // merged-file mark below lets through in one write.
+    engine.set_last_self_write(self_write);
+
+    // Mark the file just written the mirror's merged file, paired with the
+    // signature currently recorded. On the success path this is inert —
+    // `record_kdbx_correspondence` clears it at the end. On a failure path (the
+    // correspondence record below returning Err) it is what lets the next
+    // direct save recognise our own on-disk file as `Absorbed { owes_write }`
+    // through `ensure_absorbed` and re-save it, rather than refusing it as
+    // `VaultFileChanged` against the stale recorded signature. Our written file
+    // IS the mirror's own projection, so marking it merged is accurate; an
+    // OUTSIDE write with a different signature must still fall to
+    // `FileStanding::Changed` / `VaultFileChanged`, which it does — its
+    // signature matches neither the recorded one nor this merged one.
+    //
+    // NOT for a KDF-COST-changing save (adopting a peer's KDF settings). On a
+    // failure the recorded KDF facts stay as they were, so the file must read
+    // `Changed` and heal through the merge path, which re-derives and honours
+    // KDF approval; marking it merged would route the next save to the direct
+    // `SaveDue` path, which opens under no approval and would spin on
+    // `KdfApprovalRequired`. A plain re-key keeps the KDF cost — its recorded
+    // facts still match the file — so it IS marked merged, like any save.
+    if !kdf_changed {
+        let recorded = engine.kdbx_state_signature()?;
+        engine.set_merged_file(signature, recorded);
+    }
+
+    // Test seam: the correspondence record (the SQLite touch) failing after
+    // the durable write. A no-op outside tests.
+    #[cfg(test)]
+    fail_after_durable_write()?;
+
+    // Record the kdbx-state signature so a client can skip re-ingest on the
+    // next unlock if SQLite already matches the on-disk KDBX. Stored
+    // separately from the self-write signature because that one is
+    // consume-on-match (file-watcher suppression) — sharing would let an
+    // ingest's signature swallow a real subsequent external-change event. The
+    // same call advances the persistence watermark to the sequence snapshotted
+    // at step 0 — the file just written corresponds to the mirror as of save
+    // start, not as of now. The file is vouched for by the bytes just written;
+    // the stat is only the hint that goes with them, and it is of the file
+    // this save wrote, whatever is at `path` now.
     engine.record_kdbx_correspondence(written, seq_at_start)?;
 
-    // 7. Sweep the mirror's attachment blob pool — the mirror-side twin
-    //    of keepass-core's save-time `gc_binaries_pool` for the file
-    //    just written. Runs after the projection so the serialised
-    //    state never references a row this removes (it only ever drops
-    //    rows nothing references: no live link, no history snapshot, no
-    //    parked-conflict root). A GC failure must not fail a save that
-    //    already landed on disk — surfaced on stderr, never swallowed
-    //    silently (the transaction rolls back, so a failed sweep just
-    //    leaves the garbage for the next save).
+    // Sweep the mirror's attachment blob pool — the mirror-side twin of
+    // keepass-core's save-time `gc_binaries_pool` for the file just written.
+    // Runs after the projection so the serialised state never references a row
+    // this removes (it only ever drops rows nothing references: no live link,
+    // no history snapshot, no parked-conflict root). A GC failure must not
+    // fail a save that already landed on disk — surfaced on stderr, never
+    // swallowed silently (the transaction rolls back, so a failed sweep just
+    // leaves the garbage for the next save).
     if let Err(e) = crate::mutations::gc_attachment_blobs(engine.conn_mut()) {
         eprintln!("keys-engine: attachment blob GC failed (save unaffected): {e}");
     }
@@ -764,6 +952,343 @@ pub(crate) fn sync_parent_dir(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keepass_core::model::{EntryId, NewEntry};
+    use keepass_core::protector::{FieldProtector, ProtectorError, SessionKey};
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    const PASSWORD: &[u8] = b"pw";
+    const DB_KEY_BYTES: [u8; 32] = [0x42; 32];
+    const SESSION_KEY_BYTES: [u8; 32] = [0x9c; 32];
+
+    #[derive(Debug)]
+    struct FixedKey;
+
+    impl crate::KeyProvider for FixedKey {
+        fn acquire_db_key(&self) -> Result<crate::DbKey, crate::KeyProviderError> {
+            Ok(crate::DbKey::from_bytes(DB_KEY_BYTES))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixedProtector;
+
+    impl FieldProtector for FixedProtector {
+        fn acquire_session_key(&self) -> Result<SessionKey, ProtectorError> {
+            Ok(SessionKey::from_bytes(SESSION_KEY_BYTES))
+        }
+    }
+
+    fn composite() -> CompositeKey {
+        CompositeKey::from_password(PASSWORD)
+    }
+
+    fn protector() -> Arc<dyn FieldProtector> {
+        Arc::new(FixedProtector)
+    }
+
+    fn reopen(path: &Path) -> Kdbx<Unlocked> {
+        Kdbx::open(path)
+            .expect("open kdbx")
+            .read_header()
+            .expect("read header")
+            .unlock_with_protector(&composite(), Some(protector()))
+            .expect("unlock kdbx")
+    }
+
+    /// A save left in the written-but-unrecorded state: a one-entry vault
+    /// ingested, saved once (so a `kdbx_state_signature` is recorded) and
+    /// re-ingested from its file, then a large distinctive mutation, then a
+    /// save with the post-write failure armed. On return the file on disk
+    /// carries the mutation but the correspondence was never recorded.
+    struct WrittenButUnrecorded {
+        _dir: tempfile::TempDir,
+        db_path: PathBuf,
+        kdbx_path: PathBuf,
+        engine: Engine,
+        seed: Uuid,
+        big_notes: String,
+        first_bytes: Vec<u8>,
+        err: EngineError,
+    }
+
+    fn written_but_unrecorded() -> WrittenButUnrecorded {
+        let dir = tempfile::tempdir().expect("dir");
+        let db_path = dir.path().join("keys.db");
+        let kdbx_path = dir.path().join("vault.kdbx");
+
+        // 1. A vault with one entry, ingested into a fresh engine and saved
+        //    once so a kdbx_state_signature is recorded, then re-ingested from
+        //    the saved file (as a real client does after its first save).
+        let mut kdbx =
+            Kdbx::create_empty_v4_with_protector(&composite(), "test", Some(protector()))
+                .expect("create empty vault");
+        let root = kdbx.vault().root.id;
+        let seed = kdbx
+            .add_entry(root, NewEntry::new("seed").username("alice"))
+            .expect("add seed entry")
+            .0;
+        let mut engine = Engine::open(&db_path, &FixedKey, protector(), None).expect("open engine");
+        engine.ingest_from_kdbx(&kdbx).expect("ingest");
+        engine
+            .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+            .expect("initial save");
+        engine
+            .ingest_from_kdbx(&reopen(&kdbx_path))
+            .expect("re-ingest from saved file");
+
+        // The file as the initial save left it.
+        let first_bytes = std::fs::read(&kdbx_path).expect("read after first save");
+
+        // 2. A mutation the mirror now owes a save. A large, distinctive notes
+        //    value so the written file's byte count (not just its mtime) is
+        //    sure to change — the signature check must see it move.
+        let big_notes = "mutated-".repeat(512);
+        engine
+            .update_entry(
+                seed,
+                crate::EntryUpdate {
+                    notes: Some(big_notes.clone()),
+                    ..Default::default()
+                },
+            )
+            .expect("mutate the entry");
+        assert!(
+            engine.persistence_state().expect("state").is_dirty(),
+            "the mutation left the mirror owing a save",
+        );
+
+        // 3. Arm the post-write failure, then save again: the durable write
+        //    lands on disk, then the correspondence record fails.
+        let mut again = reopen(&kdbx_path);
+        crate::save::arm_post_write_failure();
+        let err = engine
+            .save_to_kdbx(&kdbx_path, &mut again, None)
+            .expect_err("the post-write bookkeeping failure surfaces as an error");
+
+        WrittenButUnrecorded {
+            _dir: dir,
+            db_path,
+            kdbx_path,
+            engine,
+            seed,
+            big_notes,
+            first_bytes,
+            err,
+        }
+    }
+
+    /// A save whose durable write lands but whose post-write correspondence
+    /// record then fails returns the TYPED `SaveWrittenNotRecorded` outcome
+    /// (carrying the underlying cause), not the bare post-write error — so a
+    /// caller can tell it from a pre-write "nothing written" failure. The file
+    /// on disk is updated all the same.
+    #[test]
+    fn a_save_that_commits_then_fails_bookkeeping_reports_the_written_not_recorded_outcome() {
+        let w = written_but_unrecorded();
+
+        // The error is the typed written-but-unrecorded outcome, carrying the
+        // injected post-write cause.
+        let EngineError::SaveWrittenNotRecorded(cause) = &w.err else {
+            panic!(
+                "expected SaveWrittenNotRecorded carrying the cause, got {:?}",
+                w.err,
+            );
+        };
+        assert!(
+            matches!(**cause, EngineError::Sqlite(_)),
+            "expected the injected post-write Sqlite cause, got {cause:?}",
+        );
+
+        // The write LANDED despite the error: the file on disk changed.
+        let after_bytes = std::fs::read(&w.kdbx_path).expect("read after failed save");
+        assert_ne!(
+            after_bytes, w.first_bytes,
+            "the failed save still rewrote the file on disk",
+        );
+        // Its own write's watcher event is still known for its own.
+        let on_disk = std::fs::metadata(&w.kdbx_path).expect("stat the file");
+        let armed = w.engine.last_self_write().expect("a self-write signature");
+        assert_eq!(armed.size, on_disk.len());
+        assert_eq!(armed.mtime, on_disk.modified().expect("mtime"));
+    }
+
+    /// (a) After a written-but-unrecorded save, the merged-file mark lets the
+    /// next ordinary save to the same path SUCCEED — `ensure_absorbed`
+    /// recognises our own on-disk file rather than refusing it as
+    /// `VaultFileChanged` against the stale recorded signature.
+    #[test]
+    fn after_a_written_not_recorded_save_the_next_save_succeeds() {
+        let mut w = written_but_unrecorded();
+
+        let mut again = reopen(&w.kdbx_path);
+        w.engine
+            .save_to_kdbx(&w.kdbx_path, &mut again, None)
+            .expect("the merged-file mark lets the next save proceed");
+
+        // The correspondence is now recorded and the mirror no longer owes a
+        // write: the save settled cleanly.
+        assert!(
+            !w.engine.persistence_state().expect("state").is_dirty(),
+            "the successful save settled the watermark",
+        );
+        // The mirror still holds the mutation.
+        assert_eq!(
+            entry_notes(&w.engine, w.seed),
+            w.big_notes,
+            "the mutation survived",
+        );
+    }
+
+    /// (b) The merged-file mark vouches ONLY for our own write. After a
+    /// written-but-unrecorded save, a genuine OUTSIDE write to the path (a
+    /// different file) is still caught: the next save refuses with
+    /// `VaultFileChanged`.
+    #[test]
+    fn after_a_written_not_recorded_save_an_outside_write_is_still_refused() {
+        let mut w = written_but_unrecorded();
+
+        // Open a save handle from the file as our write left it, BEFORE the
+        // outside change — a save needs a valid handle to serialise, and the
+        // outside write is what the signature check must then catch.
+        let mut again = reopen(&w.kdbx_path);
+
+        // Someone else rewrites the vault file with different bytes (a
+        // different size, so its signature cannot coincide with our write's).
+        std::fs::write(&w.kdbx_path, b"an outside change, not our write")
+            .expect("simulate an outside write");
+
+        let err = w
+            .engine
+            .save_to_kdbx(&w.kdbx_path, &mut again, None)
+            .expect_err("a genuine outside change must still be refused");
+        assert!(
+            matches!(err, EngineError::VaultFileChanged),
+            "expected VaultFileChanged for the outside write, got {err:?}",
+        );
+    }
+
+    /// (c) The merged-file mark is RAM-only. A fresh process on the same
+    /// mirror + file has no mark, but the file on disk already holds the
+    /// mutation (the failed save wrote it), so reconciling is the no-op
+    /// self-merge path: it converges with nothing to take and parks no
+    /// conflict, and no data is lost.
+    #[test]
+    fn a_fresh_process_reconciles_the_written_not_recorded_file_cleanly() {
+        let w = written_but_unrecorded();
+        let (db_path, kdbx_path, seed, big_notes) = (w.db_path, w.kdbx_path, w.seed, w.big_notes);
+        // Drop the original engine so the RAM-only merged-file mark is gone,
+        // as it would be for a new process.
+        drop(w.engine);
+
+        let mut fresh =
+            Engine::open(&db_path, &FixedKey, protector(), None).expect("reopen engine");
+        let result = fresh
+            .reconcile_with_disk_park_conflicts(&kdbx_path, &composite(), chrono::Utc::now())
+            .expect("reconcile the written-but-unrecorded file");
+
+        // Nothing came in and nothing was parked: the file already holds the
+        // mirror's content (the failed save wrote exactly it).
+        assert!(
+            matches!(result, crate::ParkConflictsResult::NoChange),
+            "expected a no-op self-merge (NoChange), got {result:?}",
+        );
+        assert!(
+            fresh
+                .entries_with_parked_conflict()
+                .expect("parked query")
+                .is_empty(),
+            "no conflict should be parked",
+        );
+        // No data lost: the mutation is still there.
+        assert_eq!(
+            entry_notes(&fresh, seed),
+            big_notes,
+            "the mutation survived the fresh-process reconcile",
+        );
+    }
+
+    /// A re-key rotates only the crypto envelope — fresh salt and seeds — and
+    /// keeps the vault's KDF COST, so a re-key whose durable write lands but
+    /// whose correspondence record then fails IS marked the mirror's merged
+    /// file, like any plain save: the recorded KDF facts still match the file,
+    /// so its on-disk file reads `Absorbed { owes_write: true }`, not `Changed`,
+    /// and the next save records it through the direct path.
+    ///
+    /// The merged mark is withheld only for a KDF-COST change (a peer adoption),
+    /// which `save_adopting_kdf` flags; a re-key is not that and must not be
+    /// caught by it. The adoption case — a written-but-unrecorded adoption
+    /// reading `Changed` — is proven against the real path in `settle_tests`.
+    #[test]
+    fn a_written_not_recorded_rekey_is_marked_merged_like_a_plain_save() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db_path = dir.path().join("keys.db");
+        let kdbx_path = dir.path().join("vault.kdbx");
+
+        // A one-entry vault, ingested, saved once (so a signature is recorded),
+        // then re-ingested from the saved file — the same lead-in as
+        // `written_but_unrecorded`, but ending in a re-key rather than a plain
+        // save.
+        let mut kdbx =
+            Kdbx::create_empty_v4_with_protector(&composite(), "test", Some(protector()))
+                .expect("create empty vault");
+        let root = kdbx.vault().root.id;
+        let seed = kdbx
+            .add_entry(root, NewEntry::new("seed").username("alice"))
+            .expect("add seed entry")
+            .0;
+        let mut engine = Engine::open(&db_path, &FixedKey, protector(), None).expect("open engine");
+        engine.ingest_from_kdbx(&kdbx).expect("ingest");
+        engine
+            .save_to_kdbx(&kdbx_path, &mut kdbx, None)
+            .expect("initial save");
+        engine
+            .ingest_from_kdbx(&reopen(&kdbx_path))
+            .expect("re-ingest from saved file");
+
+        // A large, distinctive mutation so the re-keyed file's byte count (not
+        // just its mtime) is sure to differ from the recorded signature.
+        let big_notes = "mutated-".repeat(512);
+        engine
+            .update_entry(
+                seed,
+                crate::EntryUpdate {
+                    notes: Some(big_notes),
+                    ..Default::default()
+                },
+            )
+            .expect("mutate the entry");
+
+        // Arm the post-write failure, then RE-KEY the vault: the durable write
+        // lands under the new key, then the correspondence record fails.
+        let mut again = reopen(&kdbx_path);
+        let new_key = CompositeKey::from_password(b"a new password");
+        crate::save::arm_post_write_failure();
+        let err = save_rekeyed(&mut engine, &kdbx_path, &mut again, &new_key, None)
+            .expect_err("the post-write bookkeeping failure surfaces as an error");
+        assert!(
+            matches!(err, EngineError::SaveWrittenNotRecorded(_)),
+            "expected SaveWrittenNotRecorded, got {err:?}",
+        );
+
+        // The re-key kept the KDF cost, so it IS marked merged: its on-disk file
+        // reads Absorbed and the next save records it through the direct path,
+        // rather than having to heal through the merge path.
+        assert_eq!(
+            engine.file_standing(&kdbx_path).expect("file standing"),
+            crate::FileStanding::Absorbed { owes_write: true },
+            "a written-not-recorded re-key is marked merged like a plain save",
+        );
+    }
+
+    /// The seed entry's notes, projected from `engine`'s mirror.
+    fn entry_notes(engine: &Engine, seed: Uuid) -> String {
+        let vault = engine.project_to_vault().expect("project");
+        crate::util::tree::find_entry(&vault.root, EntryId(seed))
+            .expect("seed entry present")
+            .notes
+            .clone()
+    }
 
     #[test]
     fn a_new_write_never_replaces_a_file_already_there() {

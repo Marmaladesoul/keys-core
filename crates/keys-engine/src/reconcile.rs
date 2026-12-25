@@ -1148,7 +1148,12 @@ pub(crate) fn adopt_peer_kdf(
         })?;
     crate::save::ensure_replaceable(engine, vault_path)?;
     let ingested = ingest_kdbx_as_owner(engine, &peer, Owner::Peer(owner))?;
-    let (written, seq_at_start) = crate::save::save(engine, vault_path, &mut template, temp_dir)?;
+    // Adopting the peer's KDF changes the vault's KDF COST, so this goes through
+    // `save_adopting_kdf`: a write that lands but fails to record must leave the
+    // file reading `Changed` (healed through the merge path, which honours KDF
+    // approval), not marked merged and routed to the direct save path.
+    let (written, seq_at_start) =
+        crate::save::save_adopting_kdf(engine, vault_path, &mut template, temp_dir)?;
     // The adopted settings become the recorded ones, and the file just written
     // holds them, so settle the watermark past the fact rows — unless another
     // writer moved the mirror while the save ran, in which case the file lacks

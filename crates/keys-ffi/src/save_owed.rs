@@ -73,7 +73,9 @@ pub struct SavedState {
     /// and, unless [`Self::held_conflicts`] names any, saves outright whether
     /// or not this does ([`Engine::save_to_kdbx`] writes even if nothing is
     /// owed). It then calls [`Engine::save_owed_and_close`], and deletes the
-    /// mirror only if that succeeds with both lists empty.
+    /// mirror only if all three succeed and the last names nothing in either
+    /// list. The last can succeed after the outright save was refused, as
+    /// nothing may be owed by its rule.
     pub entries_held_in_part: Vec<String>,
 }
 
@@ -157,6 +159,19 @@ pub enum SaveOwedError {
     /// Anything else.
     #[error("the vault couldn't be saved: {detail}")]
     Internal { detail: String },
+
+    /// The vault file was written, but recording that failed, and failed again
+    /// on one retry. The file holds what the mirror did, unless another writer
+    /// has replaced it since; the mirror still counts the write as owed. So
+    /// don't tell the user that nothing was saved, don't undo the edit, and
+    /// keep the mirror, even where closing would delete it: a later call, once
+    /// the fault has passed, records the write. Don't call again at once, as
+    /// each call may write the whole file more than once. Last in the enum so
+    /// no earlier variant's wire index moves.
+    #[error(
+        "the vault file was written but the save could not be recorded; it will be with a later save"
+    )]
+    WrittenNotRecorded,
 }
 
 /// A vault's key factors, held for as long as one call runs.
@@ -243,10 +258,38 @@ impl From<StepError> for SaveOwedError {
                 detail: too_large.to_string(),
             },
             E::MirrorNeedsRebuild => Self::MirrorNeedsRebuild,
+            E::SaveWrittenNotRecorded(_) => Self::WrittenNotRecorded,
             other => Self::Internal {
                 detail: other.to_string(),
             },
         }
+    }
+}
+
+/// What to answer when a save reached the file, recording it failed, and a
+/// *later* step of the same call failed with `error`.
+///
+/// An error the user must act on is answered as itself, and so is one that
+/// shows the file at the path is no longer the one written: gone, or not a
+/// whole vault file. Any other failure (IO, storage, SQLite) becomes
+/// [`SaveOwedError::WrittenNotRecorded`], as "no room" or "can't write" would
+/// say that nothing was saved.
+fn after_pending_record(error: StepError) -> SaveOwedError {
+    // The file was read, and isn't a vault file: FileUnreadable is also what a
+    // read that failed gives, which says nothing about the file.
+    let not_a_vault = matches!(
+        error,
+        StepError::Reading(eng::EngineError::KdbxUnreadable(_))
+    );
+    match SaveOwedError::from(error) {
+        answer if not_a_vault => answer,
+        answer @ (SaveOwedError::KeyRefused
+        | SaveOwedError::KdfApprovalRequired { .. }
+        | SaveOwedError::DifferentVault { .. }
+        | SaveOwedError::DifferentKind { .. }
+        | SaveOwedError::FileMissing
+        | SaveOwedError::AlreadyClosed) => answer,
+        _ => SaveOwedError::WrittenNotRecorded,
     }
 }
 
@@ -361,9 +404,19 @@ impl Engine {
         let approved = crate::kdf::approved_cost(approved_kdf).map_err(StepError::Other)?;
         let mut merged = false;
         let mut wrote = false;
+        // A save's bytes reached the file but recording them failed. Retried
+        // once: a second such write means the fault persists, and going round
+        // again would only rewrite the whole file. Until it's recorded or
+        // another writer's change replaces it, a failure is reported as
+        // `after_pending_record` says.
+        let mut wrote_pending_record = false;
         let mut steps = 0;
         loop {
-            let check = self.check(&path, then)?;
+            let check = match self.check(&path, then) {
+                Ok(check) => check,
+                Err(e) if wrote_pending_record => return Err(after_pending_record(e)),
+                Err(e) => return Err(e.into()),
+            };
             if let Check::Settled {
                 held_conflicts,
                 shortfall,
@@ -381,15 +434,28 @@ impl Engine {
                 });
             }
             if steps == MAX_STEPS {
-                return Err(SaveOwedError::KeptChanging);
+                return Err(if wrote_pending_record {
+                    SaveOwedError::WrittenNotRecorded
+                } else {
+                    SaveOwedError::KeptChanging
+                });
             }
             steps += 1;
             if let Check::MergeDue = check {
                 match self.merge_file(&path, &factors, approved.as_ref()) {
-                    Ok(changed) => merged |= changed,
+                    Ok(changed) => {
+                        merged |= changed;
+                        // What came in owes the file a write of its own.
+                        if changed {
+                            wrote_pending_record = false;
+                        }
+                    }
                     // Another process kept writing the mirror, so nothing of
-                    // the file was merged: it is still due.
+                    // the file was merged: it is still due. A write waiting to
+                    // be recorded still waits, so this can't earn it another
+                    // retry.
                     Err(StepError::Reading(eng::EngineError::MirrorChangedMeanwhile)) => {}
+                    Err(e) if wrote_pending_record => return Err(after_pending_record(e)),
                     Err(e) => return Err(e.into()),
                 }
                 continue;
@@ -398,9 +464,25 @@ impl Engine {
                 .save_over_file(&path, &factors, temp_dir.as_deref())
                 .await
             {
-                Ok(()) => wrote = true,
-                // The file changed after the check: the next one says so.
-                Err(StepError::Writing(eng::EngineError::VaultFileChanged)) => {}
+                Ok(()) => {
+                    wrote = true;
+                    wrote_pending_record = false;
+                }
+                // The file changed after the check: the next one says so. It
+                // holds another writer's bytes now, not the ones to record.
+                Err(StepError::Writing(eng::EngineError::VaultFileChanged)) => {
+                    wrote_pending_record = false;
+                }
+                // The engine marked the file it wrote as merged, so the next
+                // check finds a save owed over it, not a changed file.
+                Err(StepError::Writing(eng::EngineError::SaveWrittenNotRecorded(_))) => {
+                    if wrote_pending_record {
+                        return Err(SaveOwedError::WrittenNotRecorded);
+                    }
+                    wrote = true;
+                    wrote_pending_record = true;
+                }
+                Err(e) if wrote_pending_record => return Err(after_pending_record(e)),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -520,5 +602,433 @@ impl Engine {
             .save_to_kdbx(path, &mut kdbx, temp_dir.map(Path::new))
             .map_err(StepError::Writing)?;
         Ok(())
+    }
+}
+
+// The save-owed loop caps the write-that-didn't-record retry: the write is
+// attempted once, retried AT MOST once, and a second landed-but-unrecorded
+// write is reported as `WrittenNotRecorded` rather than spun on round after
+// round. Driven against a genuine SQLite fault — a trigger on a second
+// connection that aborts the correspondence write — with the engine's durable
+// KDBX writes counted so the cap itself is asserted, not merely the outcome.
+//
+// Gated on `mirror-test-hooks` so the durable-write counter (behind the
+// engine's `test-hooks` feature) is compiled in; a shipped build carries
+// neither the counter nor this module.
+#[cfg(all(test, feature = "mirror-test-hooks"))]
+mod written_not_recorded_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use keepass_core::CompositeKey;
+    use keepass_core::kdbx::Kdbx;
+    use keepass_core::model::NewEntry;
+
+    use super::{SaveOwedError, SaveOwedOutcome};
+    use crate::engine::Engine;
+    use crate::engine_types::{IconRef, NewEntryFields, Page};
+    use crate::{
+        VaultDbKeyProvider, VaultDbKeyProviderError, VaultFieldProtector, VaultProtectorError,
+    };
+
+    const PASSWORD: &str = "test-password";
+    /// The raw 32-byte SQLCipher key the engine applies for [`FixedKeys`], as
+    /// `PRAGMA key = "x'4242…42'"` and nothing else (default SQLCipher config).
+    const DB_KEY_BYTES: [u8; 32] = [0x42; 32];
+    const SESSION_KEY_BYTES: [u8; 32] = [0x9c; 32];
+
+    #[derive(Debug)]
+    struct FixedKeys;
+
+    impl VaultDbKeyProvider for FixedKeys {
+        fn acquire_db_key(&self) -> Result<Vec<u8>, VaultDbKeyProviderError> {
+            Ok(DB_KEY_BYTES.to_vec())
+        }
+        fn delete_db_key(&self) -> Result<(), VaultDbKeyProviderError> {
+            Ok(())
+        }
+    }
+
+    impl VaultFieldProtector for FixedKeys {
+        fn acquire_session_key(&self) -> Result<Vec<u8>, VaultProtectorError> {
+            Ok(SESSION_KEY_BYTES.to_vec())
+        }
+    }
+
+    /// Session keys for a second engine over the mirror of `other`, which
+    /// writes that mirror at each of the next `writes` requests, as another
+    /// process might part-way through a merge.
+    struct BusyMirror {
+        other: Arc<Engine>,
+        root: String,
+        writes: AtomicU32,
+    }
+
+    impl VaultFieldProtector for BusyMirror {
+        fn acquire_session_key(&self) -> Result<Vec<u8>, VaultProtectorError> {
+            let left = self.writes.load(Ordering::SeqCst);
+            if left > 0 {
+                self.writes.store(left - 1, Ordering::SeqCst);
+                self.other
+                    .create_entry(self.root.clone(), new_entry(&format!("theirs {left}")))
+                    .expect("another process's entry");
+            }
+            Ok(SESSION_KEY_BYTES.to_vec())
+        }
+    }
+
+    /// Lower-case hex of `bytes`, for a `PRAGMA key = "x'…'"`.
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+    }
+
+    /// A second keyed connection to the mirror at `path`, opened exactly as the
+    /// engine keys its own: the raw db key as `PRAGMA key = "x'…'"`, nothing
+    /// else. The precedent is `keys-engine`'s `settle_tests::keyed_conn`.
+    fn keyed_conn(path: &std::path::Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).expect("open mirror conn");
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .expect("set busy timeout");
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\"", hex(&DB_KEY_BYTES)))
+            .expect("key the mirror conn");
+        conn
+    }
+
+    /// A schema trigger that aborts the correspondence write every save makes —
+    /// the `INSERT OR REPLACE INTO setting` for `kdbx_state_signature_mtime_ms`.
+    /// Persistent (not TEMP) so the engine's own connection sees it. The
+    /// durable KDBX write has already landed by the time this fires, so each
+    /// firing models a write-that-didn't-record.
+    fn install_record_fault(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_record BEFORE INSERT ON setting \
+             WHEN NEW.key = 'kdbx_state_signature_mtime_ms' \
+             BEGIN SELECT RAISE(ABORT, 'injected record fault'); END;",
+        )
+        .expect("install the record-fault trigger");
+    }
+
+    fn drop_record_fault(conn: &rusqlite::Connection) {
+        conn.execute_batch("DROP TRIGGER fail_record;")
+            .expect("drop the record-fault trigger");
+    }
+
+    /// Field values for a throwaway entry, built-in icon, no custom fields.
+    fn new_entry(title: &str) -> NewEntryFields {
+        NewEntryFields {
+            title: title.to_owned(),
+            username: String::new(),
+            url: String::new(),
+            notes: String::new(),
+            password: String::new(),
+            icon: IconRef::Builtin { index: 0 },
+            custom_fields: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+
+    /// A fresh vault file on disk plus an engine synced to it, returned with
+    /// its runtime and the vault path. The temp dir is returned so the files
+    /// outlive the test.
+    struct Synced {
+        _dir: tempfile::TempDir,
+        runtime: tokio::runtime::Runtime,
+        engine: Arc<Engine>,
+        db_path: PathBuf,
+        vault_path: String,
+        root: String,
+    }
+
+    fn synced() -> Synced {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("keys.db");
+        let vault_path = dir.path().join("vault.kdbx");
+
+        // A fresh one-group vault file, keyed by the password the engine syncs
+        // with. The root group's UUID is read from the handle and handed to
+        // `create_entry` once the mirror has ingested the file.
+        let kdbx = Kdbx::create_empty_v4(&CompositeKey::from_password(PASSWORD.as_bytes()), "test")
+            .expect("create empty vault");
+        let root = kdbx.vault().root.id.0.to_string();
+        std::fs::write(&vault_path, kdbx.save_to_bytes().expect("serialise vault"))
+            .expect("write vault file");
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let engine = Engine::open(
+            db_path.to_string_lossy().into_owned(),
+            Arc::new(FixedKeys),
+            Arc::new(FixedKeys),
+            None,
+        )
+        .expect("open engine");
+        let vault_path = vault_path.to_string_lossy().into_owned();
+        runtime
+            .block_on(engine.sync_with_disk(
+                vault_path.clone(),
+                PASSWORD.to_owned(),
+                None,
+                None,
+                None,
+            ))
+            .expect("first sync records the correspondence");
+
+        Synced {
+            _dir: dir,
+            runtime,
+            engine,
+            db_path,
+            vault_path,
+            root,
+        }
+    }
+
+    /// Dirty the mirror so a write is owed: a create the file does not hold.
+    fn mutate(s: &Synced) {
+        s.engine
+            .create_entry(s.root.clone(), new_entry("owed"))
+            .expect("create an entry the file does not hold");
+        assert!(
+            s.engine.persistence_state().expect("state").is_dirty,
+            "the create left the mirror owing a write",
+        );
+    }
+
+    fn save_owed(s: &Synced) -> Result<super::SavedState, SaveOwedError> {
+        s.runtime.block_on(s.engine.save_owed(
+            s.vault_path.clone(),
+            PASSWORD.to_owned(),
+            None,
+            None,
+            None,
+        ))
+    }
+
+    /// (1a) A persistent record fault: the save-owed loop writes once, retries
+    /// exactly once, then reports `WrittenNotRecorded` — bounded, not spinning.
+    /// The whole point is the write COUNT: two durable writes (one + one
+    /// retry). Were the cap to regress to the old loop this would climb toward
+    /// `MAX_STEPS`.
+    #[test]
+    fn a_persistent_record_fault_is_bounded_and_written_not_recorded() {
+        let s = synced();
+        mutate(&s);
+        let before = std::fs::read(&s.vault_path).expect("read vault before save");
+
+        // The trigger lives on a second connection but is schema-wide, so the
+        // engine's own connection fires it. Installed after the sync + create,
+        // with no engine transaction open, so `CREATE TRIGGER` takes its write
+        // lock cleanly.
+        let conn = keyed_conn(&s.db_path);
+        install_record_fault(&conn);
+
+        keys_engine::save::reset_durable_write_count();
+        let err = save_owed(&s).expect_err("a persistent record fault surfaces");
+        assert!(
+            matches!(err, SaveOwedError::WrittenNotRecorded),
+            "expected WrittenNotRecorded, got {err:?}",
+        );
+        assert_eq!(
+            keys_engine::save::durable_write_count(),
+            2,
+            "the loop wrote once and retried exactly once — the cap held",
+        );
+
+        // A write did land: the file on disk changed from the pre-save snapshot.
+        let after = std::fs::read(&s.vault_path).expect("read vault after save");
+        assert_ne!(after, before, "the save wrote the file despite the fault");
+    }
+
+    /// (1b) With no fault, a clean save writes the file exactly once.
+    #[test]
+    fn a_clean_save_writes_the_file_exactly_once() {
+        let s = synced();
+        mutate(&s);
+
+        keys_engine::save::reset_durable_write_count();
+        let saved = save_owed(&s).expect("a clean save succeeds");
+        assert_eq!(
+            saved.outcome,
+            SaveOwedOutcome::Saved,
+            "an owed write with nothing coming in from the file is Saved",
+        );
+        assert_eq!(
+            keys_engine::save::durable_write_count(),
+            1,
+            "a clean save writes the file once",
+        );
+    }
+
+    /// (1c) Cross-call heal: a save-owed call left written-but-unrecorded by the
+    /// fault records what landed on the NEXT call once the fault clears — the
+    /// merged-file mark the failed write set lets that call recognise our own
+    /// on-disk file and save over it rather than refusing it as changed.
+    #[test]
+    fn a_later_call_records_what_an_earlier_one_left_unrecorded() {
+        let s = synced();
+        mutate(&s);
+
+        let conn = keyed_conn(&s.db_path);
+        install_record_fault(&conn);
+        let err = save_owed(&s).expect_err("the fault leaves the first call unrecorded");
+        assert!(
+            matches!(err, SaveOwedError::WrittenNotRecorded),
+            "expected WrittenNotRecorded, got {err:?}",
+        );
+
+        // Clear the fault; the next call records the write that already landed.
+        drop_record_fault(&conn);
+        let healed = save_owed(&s).expect("the next call heals");
+        assert_eq!(
+            healed.outcome,
+            SaveOwedOutcome::Saved,
+            "the heal settles as a plain save",
+        );
+        assert!(
+            !s.engine.persistence_state().expect("state").is_dirty,
+            "the heal cleared what was owed",
+        );
+        // The mutation survived the heal: the created entry is still there.
+        let entries = s
+            .engine
+            .list_entries(
+                Some(s.root.clone()),
+                Page {
+                    offset: 0,
+                    limit: u64::MAX,
+                },
+            )
+            .expect("list the root's entries");
+        assert!(
+            entries.iter().any(|e| e.title == "owed"),
+            "the created entry survived the written-not-recorded heal",
+        );
+    }
+
+    /// Both retries in one call: the merge goes round again while another
+    /// process writes the mirror, brings in another app's change, and then no
+    /// write can be recorded. The rounds before it earn the write no more than
+    /// its one retry.
+    #[test]
+    fn a_merge_that_went_round_again_leaves_the_write_its_one_retry() {
+        let s = synced();
+        mutate(&s);
+        let busy = Arc::new(BusyMirror {
+            other: Arc::clone(&s.engine),
+            root: s.root.clone(),
+            writes: AtomicU32::new(0),
+        });
+        let engine = Engine::open(
+            s.db_path.to_string_lossy().into_owned(),
+            Arc::new(FixedKeys),
+            busy.clone(),
+            None,
+        )
+        .expect("open a second engine");
+
+        let mut theirs = Kdbx::open(&s.vault_path)
+            .expect("open the file")
+            .read_header()
+            .expect("read its header")
+            .unlock(&CompositeKey::from_password(PASSWORD.as_bytes()))
+            .expect("unlock it");
+        let root = theirs.vault().root.id;
+        theirs
+            .add_entry(root, NewEntry::new("from another app"))
+            .expect("add an entry");
+        std::fs::write(&s.vault_path, theirs.save_to_bytes().expect("serialise"))
+            .expect("write another app's file");
+
+        let conn = keyed_conn(&s.db_path);
+        install_record_fault(&conn);
+        // How many writes it takes one merge, on its own, to give up. Under
+        // just that many, the call below gives up once and goes round again.
+        busy.writes.store(u32::MAX, Ordering::SeqCst);
+        let gave_up = engine.merge_file(
+            std::path::Path::new(&s.vault_path),
+            &super::KeyFactors {
+                password: PASSWORD.to_owned().into(),
+                keyfile: None,
+            },
+            None,
+        );
+        assert!(matches!(
+            gave_up,
+            Err(super::StepError::Reading(
+                keys_engine::EngineError::MirrorChangedMeanwhile
+            ))
+        ));
+
+        let to_give_up = u32::MAX - busy.writes.load(Ordering::SeqCst);
+        busy.writes.store(to_give_up, Ordering::SeqCst);
+        keys_engine::save::reset_durable_write_count();
+        let result = s.runtime.block_on(engine.save_owed(
+            s.vault_path.clone(),
+            PASSWORD.to_owned(),
+            None,
+            None,
+            None,
+        ));
+        assert!(
+            matches!(result, Err(SaveOwedError::WrittenNotRecorded)),
+            "expected WrittenNotRecorded, got {result:?}",
+        );
+        assert_eq!(
+            busy.writes.load(Ordering::SeqCst),
+            0,
+            "the mirror was written under the merge",
+        );
+        assert_eq!(
+            keys_engine::save::durable_write_count(),
+            2,
+            "one write and one retry",
+        );
+    }
+
+    /// What a failure after an unrecorded write is answered as: itself where
+    /// the user must act or the file is no longer the one written, and
+    /// otherwise that the file was written.
+    #[test]
+    fn a_failure_after_an_unrecorded_write_says_what_is_true_of_the_file() {
+        use super::StepError::{Closed, Reading, Writing};
+        use keys_engine::EngineError as E;
+        use std::io::ErrorKind;
+
+        let after = super::after_pending_record;
+        let kdf = crate::kdf::approved_cost(Some(crate::KdfSettings::AesKdf { rounds: 1 }))
+            .expect("modelled settings")
+            .expect("a cost");
+        assert!(matches!(
+            after(Reading(E::VaultKeyRefused)),
+            SaveOwedError::KeyRefused
+        ));
+        assert!(matches!(
+            after(Reading(E::KdfApprovalRequired {
+                recorded: None,
+                file: kdf,
+            })),
+            SaveOwedError::KdfApprovalRequired { .. }
+        ));
+        assert!(matches!(
+            after(Reading(E::Io(ErrorKind::NotFound.into()))),
+            SaveOwedError::FileMissing
+        ));
+        assert!(matches!(
+            after(Reading(E::KdbxUnreadable("cut short".to_owned()))),
+            SaveOwedError::FileUnreadable { .. }
+        ));
+        assert!(matches!(after(Closed), SaveOwedError::AlreadyClosed));
+
+        for unsaid in [
+            Reading(E::Io(ErrorKind::PermissionDenied.into())),
+            Writing(E::Io(ErrorKind::PermissionDenied.into())),
+            Writing(E::Io(ErrorKind::StorageFull.into())),
+        ] {
+            assert!(matches!(after(unsaid), SaveOwedError::WrittenNotRecorded));
+        }
     }
 }
